@@ -23,6 +23,11 @@ change a JSON key.
   and never rotate the view.
   For games: call `camera.enable_shake(Shake::default())` once.
   Use `camera.kick(0.6)` on impact and `camera.set_matrices` for the view.
+- On Windows, Direct3D 12 saves compiled shaders to disk and reuses them on
+  later launches, so only the first launch pays for shader compilation. Amper
+  carries a patched copy of `wgpu-hal` 30.0.2 for this. Games must add
+  `[patch.crates-io] wgpu-hal = { git = "https://github.com/alaarab/amper", tag = "v0.3.6" }`
+  to their root `Cargo.toml`. `disable_pipeline_cache` turns it off.
 
 ### Changed
 
