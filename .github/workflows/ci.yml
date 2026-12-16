@@ -29,11 +29,20 @@ jobs:
           mesa=$(sed -n 's/^ARG MESA=//p' ci/Dockerfile)
           echo "deb https://snapshot.ubuntu.com/ubuntu/$snapshot noble-updates main universe" | sudo tee /etc/apt/sources.list.d/mesa-snapshot.list
           sudo apt-get update
-          sudo apt-get install -y --allow-downgrades libwayland-dev libxkbcommon-dev libasound2-dev libudev-dev libdbus-1-dev libegl1 \
+          sudo apt-get install -y --allow-downgrades libwayland-dev libxkbcommon-dev libasound2-dev libudev-dev libdbus-1-dev libegl1 ffmpeg \
             "mesa-vulkan-drivers=$mesa" "libgl1-mesa-dri=$mesa" "mesa-libgallium=$mesa" "libgbm1=$mesa" "libglx-mesa0=$mesa" "libegl-mesa0=$mesa"
           dpkg-query -W mesa-vulkan-drivers libgl1-mesa-dri
           rustup show active-toolchain
           cargo fmt --all -- --check
+      - name: Install the glTF validator the art pipeline runs
+        run: |
+          dir="$RUNNER_TEMP/gltf-validator"
+          mkdir -p "$dir/bin"
+          npm install --prefix "$dir" --no-audit --no-fund gltf-validator@2.0.0-dev.3.10
+          cp ci/gltf-validator.mjs "$dir/"
+          printf '#!/bin/sh\nexec node "%s/gltf-validator.mjs" "$@"\n' "$dir" > "$dir/bin/gltf_validator"
+          chmod +x "$dir/bin/gltf_validator"
+          echo "$dir/bin" >> "$GITHUB_PATH"
       - run: cargo clippy --workspace --all-targets -- -D warnings
       # Software Vulkan handles portable tests. Exact captures need the pinned Mesa image, and gi::tests::gameplay
       # asserts frame-time budgets that a shared 4-core runner can't hold; the gitboy heavy pipeline runs all three.
