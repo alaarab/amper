@@ -56,7 +56,7 @@ without wgpu. Headless runs can record their commands without a GPU.
 | `amper_client` | `capture` | PNG writer, video pipe to ffmpeg, staging-buffer ring | `amper_tools`, tests |
 | `amper_client` | `dynamic` | link everything through `amper_dylib` | native dev builds only |
 
-Native backends: Vulkan and D3D12 on Windows (Vulkan default with a D3D12 fallback, either selectable in settings), Vulkan on Linux and
+Native backends: Vulkan and D3D12 on Windows (D3D12 by default with a Vulkan fallback, either selectable in settings), Vulkan on Linux and
 Steam Deck, Metal on macOS. wgpu's native GLES backend is off in shipped builds.
 
 ### 1.3 Threads
@@ -1649,7 +1649,7 @@ fn suspended(&mut self, _cx: &mut ShellCx<'_>) {
 
 Redundant events do nothing: each hook runs once per real transition. Audio is silenced with
 `Audio::set_suspended`, which leaves the game's mute setting and the bus sliders intact for the resume. The
-automatic backend is Vulkan with a DX12 fallback on Windows, Metal on macOS and iOS, Vulkan with a GL fallback
+automatic backend is D3D12 with a Vulkan fallback on Windows, Metal on macOS and iOS, Vulkan with a GL fallback
 on Android, and Vulkan on other native targets.
 
 ### 8.4 Settings (`amper_client::settings`)

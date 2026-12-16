@@ -1745,6 +1745,10 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
             }
         }
         #[cfg(not(target_arch = "wasm32"))]
+        if presented {
+            super::timing::presented_frame();
+        }
+        #[cfg(not(target_arch = "wasm32"))]
         let first_present = presented && !live.first_present_marked;
         #[cfg(target_os = "windows")]
         if first_present {
@@ -1773,6 +1777,11 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
         #[cfg(not(target_arch = "wasm32"))]
         if first_present {
             mark_gpu_memory("first-present", &live.surface.gpu);
+            #[cfg(windows)]
+            if let Some(cache) = &live.surface.gpu.shader_cache {
+                let (hits, misses) = cache.stats();
+                log::info!("DX12 shader cache at first present: hits={hits} misses={misses}");
+            }
         }
         #[cfg(not(target_arch = "wasm32"))]
         if presented && !scene_suppressed && !live.first_scene_marked {
@@ -1912,8 +1921,8 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
         };
         let saved_display = self.saved_display;
         #[cfg(not(target_arch = "wasm32"))]
-        let cache_policy = (!settings.disable_pipeline_cache)
-            .then(|| super::gpu::CachePolicy::new(self.config.settings_key));
+        let cache_policy =
+            super::gpu::CachePolicy::from_settings(settings, self.config.settings_key);
         #[cfg(target_arch = "wasm32")]
         let cache_policy = None;
         // Browser startup outlives this borrow. Native startup runs inline and
@@ -1922,7 +1931,7 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
         let mut settings = settings.display.clone();
         #[cfg(not(target_arch = "wasm32"))]
         let settings = &mut settings.display;
-        let descriptor = display::descriptor(event_loop, settings.backend);
+        let descriptor = display::descriptor(event_loop);
         self.window = Some(Arc::clone(&window));
         self.surface_requested = true;
         #[cfg(target_arch = "wasm32")]

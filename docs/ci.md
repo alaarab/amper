@@ -223,7 +223,7 @@ Game code that builds an engine context itself breaks on every field the engine 
 
 ## D3D12 shaders and FXC
 
-On Windows the client renders with Vulkan when the machine has a Vulkan driver and with D3D12 otherwise, or when the player selects it. For D3D12, wgpu translates WGSL to HLSL with naga, and the client loads DXC only from beside its executable. It uses Windows FXC (`d3dcompiler_47.dll`) if DXC is absent or leaves no usable D3D12 adapter or surface. The GNU Windows target cannot link static DXC. Avoid wgpu's Auto mode because it can pick up an SDK from PATH.
+On Windows, Auto tries D3D12 first and falls back to Vulkan if no compatible D3D12 adapter is available. `WGPU_BACKEND` overrides Auto. Players can select either backend explicitly. For D3D12, wgpu translates WGSL to HLSL with naga, and the client loads DXC only from beside its executable. It uses Windows FXC (`d3dcompiler_47.dll`) if DXC is absent or leaves no usable D3D12 adapter or surface. The GNU Windows target cannot link static DXC. Avoid wgpu's Auto mode because it can pick up an SDK from PATH.
 
 Run both compilers on the same Windows GPU build from WSL:
 

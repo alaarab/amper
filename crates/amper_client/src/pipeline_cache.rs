@@ -78,7 +78,11 @@ impl Policy {
         self.path_for(&identity)
     }
 
-    fn path_for(&self, identity: &Identity) -> Result<PathBuf, Error> {
+    pub(crate) fn from_settings(settings: &crate::settings::Settings, key: &str) -> Option<Self> {
+        (!settings.disable_pipeline_cache).then(|| Self::new(key))
+    }
+
+    pub(crate) fn directory(&self) -> Result<PathBuf, Error> {
         let key = crate::settings::valid_key(&self.settings_key)?;
         #[cfg(test)]
         let data = match &self.root {
@@ -87,8 +91,12 @@ impl Policy {
         };
         #[cfg(not(test))]
         let data = cache_root()?;
-        Ok(data
-            .join(key)
+        Ok(data.join(key))
+    }
+
+    fn path_for(&self, identity: &Identity) -> Result<PathBuf, Error> {
+        Ok(self
+            .directory()?
             .join("pipeline-cache")
             .join(format!("{}.bin", identity.adapter)))
     }
@@ -121,11 +129,7 @@ impl Policy {
 }
 
 fn cache_root() -> Result<PathBuf, Error> {
-    #[cfg(target_os = "android")]
-    let root = crate::app::ANDROID_FILES_DIR.get().cloned();
-    #[cfg(not(target_os = "android"))]
-    let root = dirs::data_local_dir();
-    root.ok_or_else(|| "no platform local data directory".into())
+    crate::settings::data_local_dir().ok_or_else(|| "no platform local data directory".into())
 }
 
 fn load_from(
@@ -133,7 +137,7 @@ fn load_from(
     settings_key: &str,
     identity: &Identity,
 ) -> Result<Option<Vec<u8>>, Error> {
-    let Some(bytes) = read_path(path)? else {
+    let Some(bytes) = read_path(path, MAX_CACHE_BYTES)? else {
         return Ok(None);
     };
     decode(&bytes, settings_key, identity)
@@ -151,7 +155,7 @@ fn save_to(
     write_path(path, &bytes)
 }
 
-fn read_path(path: &Path) -> Result<Option<Vec<u8>>, Error> {
+pub(crate) fn read_path(path: &Path, limit: u64) -> Result<Option<Vec<u8>>, Error> {
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
@@ -165,18 +169,18 @@ fn read_path(path: &Path) -> Result<Option<Vec<u8>>, Error> {
     if !opened.is_file() {
         return Err("pipeline cache is not a regular file".into());
     }
-    if opened.len() > MAX_CACHE_BYTES {
+    if opened.len() > limit {
         return Err("pipeline cache file is oversized".into());
     }
-    let mut bytes = Vec::with_capacity(opened.len().min(MAX_CACHE_BYTES) as usize);
-    file.take(MAX_CACHE_BYTES + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_CACHE_BYTES {
+    let mut bytes = Vec::with_capacity(opened.len().min(limit) as usize);
+    file.take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
         return Err("pipeline cache file is oversized".into());
     }
     Ok(Some(bytes))
 }
 
-fn write_path(path: &Path, bytes: &[u8]) -> Result<(), Error> {
+pub(crate) fn write_path(path: &Path, bytes: &[u8]) -> Result<(), Error> {
     write_path_with(path, bytes, |from, to| fs::rename(from, to))
 }
 
@@ -221,7 +225,7 @@ where
     result
 }
 
-fn create_private_dir(dir: &Path) -> Result<(), Error> {
+pub(crate) fn create_private_dir(dir: &Path) -> Result<(), Error> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
@@ -368,7 +372,7 @@ impl<'a> Cursor<'a> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::sync::{Arc, Barrier};
 
@@ -380,10 +384,10 @@ mod tests {
         }
     }
 
-    struct TempDir(PathBuf);
+    pub(crate) struct TempDir(pub(crate) PathBuf);
 
     impl TempDir {
-        fn new(name: &str) -> Self {
+        pub(crate) fn new(name: &str) -> Self {
             static NEXT: AtomicUsize = AtomicUsize::new(0);
             let path = std::env::temp_dir().join(format!(
                 "amper-pipeline-cache-{name}-{}-{}",

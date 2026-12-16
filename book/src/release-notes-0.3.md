@@ -59,9 +59,9 @@ the API, the wire format or the file formats changed, so moving from `v0.3.0` is
 - **Windows startup.** A 0.3.0 client on D3D12 showed a blank window for minutes. D3D12 has no
   pipeline cache in wgpu, so each launch compiles every shader with FXC, and the lit material had
   grown from 2 s of FXC time to 94 s. On D3D12 the shader now takes a form FXC compiles in 10 to
-  17 s, with the same output; the other backends keep the form that renders fastest. Windows now
-  starts on Vulkan, which keeps a pipeline cache, and uses D3D12 when the machine has no Vulkan
-  driver. Select D3D12 with `WGPU_BACKEND=dx12` or `"backend": "d3d12"`.
+  17 s, with the same output; the other backends keep the form that renders fastest. Versions 0.3.1
+  through 0.3.5 preferred Vulkan on Windows and used D3D12 if no Vulkan driver was available.
+  See [Windows exports](export-desktop.md) for the current default.
 - **D3D12 with screen reflections.** FXC could not compile one 0.3.0 resolve shader at all, so a
   D3D12 client on the High preset with screen reflections failed to build that pipeline. It
   compiles again.
@@ -84,8 +84,8 @@ formats changed, so moving from `v0.3.1` is a tag bump.
   `dxil.dll` and their licence files into the package, and `ci/fetch-dxc.sh` downloads a pinned,
   checksummed release. On an RTX 3080 the `practice` example then presents its first D3D12 frame
   in 1.4 s, where FXC takes 13.5 s. The client loads DXC only from its own folder and falls back
-  to FXC when the library cannot be used. A game without DXC behaves as in 0.3.1. Vulkan is still
-  the default, and its startup is unchanged.
+  to FXC when the library cannot be used. A game without DXC behaves as in 0.3.1. Vulkan remained
+  the default in 0.3.2, with no change to its startup.
 - **FXC startup limit.** On FXC the 120-second renderer startup limit restarts after each finished
   pipeline, so a game with many pipelines is not stopped while it is still making progress.
 - **Software renderers.** The desktop client prefers a hardware GPU across the enabled backends,
@@ -173,3 +173,25 @@ bump and behaves as before until it opts in.
   See [desktop export](export-desktop.md).
 - **Release checks.** The pre-tag performance check has budgets from three quiet series, including
   the first limits for the time to the first menu frame and to the first scene.
+
+## 0.3.6
+
+Tagged `v0.3.6` on 2026-12-16. A point release for Windows. Move from `v0.3.5` by changing the tag
+and adding one `[patch.crates-io]` line for `wgpu-hal` to the root `Cargo.toml` (see
+[Getting started](getting-started.md)); without it a Windows build does not compile.
+
+- **Direct3D 12 by default on Windows.** Auto asks for Direct3D 12 and tries Vulkan only when no
+  Direct3D 12 adapter fits the window. Vulkan stays selectable, and a saved `"backend": "vulkan"`
+  is kept. Players with that saved can hit the Vulkan driver stall in issue #7.
+- **Shaders kept between launches.** On Windows, Direct3D 12 saves compiled shader bytecode under
+  `<settings_key>/shader-cache-dx12/` beside the pipeline cache. The first launch compiles shaders
+  as needed. Later launches skip compilation for matching shaders. Missing or damaged files are
+  rebuilt. The cache stops adding files at 128 MiB and skips files larger than 8 MiB. Set
+  `"disable_pipeline_cache": true` and restart to disable both shader and pipeline persistence.
+  The first-present log reports DX12 shader cache hits and misses.
+- **Boot check.** `tools/windows-boot-matrix/run` boots a Windows build in Auto, Direct3D 12 and
+  Vulkan, cold and warm, under a throwaway `AMPER_PROFILE_DIR`. See
+  [the boot check](windows-boot-check.md). Games put their own player files under
+  `amper_client::settings::config_dir()` and `data_local_dir()` so the check can run.
+- **Shake.** Video offers Off, Low and Full. Full stays the default.
+

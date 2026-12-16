@@ -260,8 +260,9 @@ UI, audio and input fit into the same loop.
 ## Camera motion
 
 Call `camera.enable_shake(Shake::default())` once and `camera.kick(0.6)` on impact.
-Trauma adds up to one and decays on the camera timeline. Its square scales the
-seeded translation and roll. Use `set_matrices` so picking and drawing share the
+Trauma adds up to one. Shake never rotates the view and fades within 150 ms
+of real time. [Video options](video-options.md) limit translation to 0.0036
+view units at Full, half at Low and none at Off. Use `set_matrices` so picking and drawing share the
 shaken view. Combined matrices and capture overrides stay exact.
 
 For follow, seed the target with `set_target`. Each frame use the point returned

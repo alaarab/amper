@@ -5,6 +5,40 @@ All notable changes to Amper are recorded here. The format follows
 follow semantic versioning yet: one release may rename a method, add a field or
 change a JSON key.
 
+## [0.3.6] - 2026-12-16
+
+Direct3D 12 by default on Windows, with shaders kept between launches, and a
+boot check for every graphics mode. Games add one `[patch.crates-io]` line for
+`wgpu-hal` (see Added). Shake and the profile folder are opt-in for games.
+
+### Added
+
+- `AMPER_PROFILE_DIR` moves settings and the pipeline cache into one folder, for
+  checks that must leave the player's own profile alone. Games can use
+  `amper_client::settings::config_dir()` and `data_local_dir()` to put their
+  own player files there too.
+- `tools/windows-boot-matrix/run` boots a Windows build in Auto, Direct3D 12 and
+  Vulkan, cold and warm, and fails on a hang, a frozen picture, a crash or a
+  slow menu. `AMPER_FRAME_HEARTBEAT` makes a build print its presented frame
+  count every second for it. See
+  [Check that a Windows build boots in every graphics mode](book/src/windows-boot-check.md).
+- Video now offers Off, Low and Full for camera and UI shake. Full is the
+  default, as before, or Off with system reduced motion. Bursts last at most 150 ms
+  and never rotate the view.
+  For games: call `camera.enable_shake(Shake::default())` once.
+  Use `camera.kick(0.6)` on impact and `camera.set_matrices` for the view.
+- On Windows, Direct3D 12 saves compiled shaders to disk and reuses them on
+  later launches, so only the first launch pays for shader compilation. Amper
+  carries a patched copy of `wgpu-hal` 30.0.2 for this. Games must add
+  `[patch.crates-io] wgpu-hal = { git = "https://github.com/alaarab/amper", tag = "v0.3.6" }`
+  to their root `Cargo.toml`. `disable_pipeline_cache` turns it off.
+
+### Changed
+
+- Auto now uses Direct3D 12 on Windows and falls back to Vulkan only when no
+  Direct3D 12 adapter fits the window. Vulkan stays selectable, and a saved
+  `"backend": "vulkan"` is kept. See #7.
+
 ## [0.3.5] - 2026-12-15
 
 Faster startup, data-driven tuning and smaller exports. Every new behaviour is

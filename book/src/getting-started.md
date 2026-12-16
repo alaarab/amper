@@ -125,7 +125,15 @@ edition = "2024"
 
 [dependencies]
 amper_client = { git = "https://github.com/alaarab/amper.git", branch = "engine" }
+
+[patch.crates-io]
+wgpu-hal = { git = "https://github.com/alaarab/amper.git", branch = "engine" }
 ```
+
+Amper carries a patched `wgpu-hal` that lets Direct3D 12 keep compiled shaders
+between launches. Cargo applies patches only from the root `Cargo.toml` of the
+game's workspace, so add the `[patch.crates-io]` line there and keep its
+`branch` or `tag` the same as the engine dependency's.
 
 If you have the engine checked out next to your game, a path dependency is faster and works offline:
 

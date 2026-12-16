@@ -28,7 +28,7 @@ pub struct Settings {
     pub accessibility: AccessibilitySettings,
     /// Game-owned JSON fields stored alongside engine preferences.
     pub game: serde_json::Map<String, serde_json::Value>,
-    /// Native only: disables the persistent Vulkan pipeline cache until restart.
+    /// Native only: disables the persistent Vulkan pipeline and DX12 shader caches until restart.
     #[cfg(not(target_arch = "wasm32"))]
     pub disable_pipeline_cache: bool,
 }
@@ -38,8 +38,9 @@ pub struct Settings {
 /// Graphics API preference for device creation.
 pub enum Backend {
     #[default]
-    /// Honor the native environment override before platform defaults. Browser builds use
-    /// the backend selected at compile time.
+    /// Honor `WGPU_BACKEND` before native platform defaults. Windows tries Direct3D 12
+    /// first and falls back to Vulkan if no compatible adapter is available.
+    /// Browser builds use the backend selected at compile time.
     Auto,
     /// Request Direct3D 12.
     D3d12,
@@ -504,16 +505,107 @@ pub struct AccessibilitySettings {
     /// Request reduced movement in presentation effects.
     pub reduce_motion: bool,
     /// Camera shake strength from zero to one.
-    pub screen_shake: f32,
+    pub screen_shake: ScreenShake,
     /// Flash strength multiplier from zero to one.
     pub flash_intensity: f32,
+}
+
+pub use amper_ui::ScreenShake;
+
+fn shake_default(reduced: bool) -> ScreenShake {
+    if reduced {
+        ScreenShake::Off
+    } else {
+        ScreenShake::Full
+    }
+}
+
+fn reduced_motion() -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        web_sys::window()
+            .and_then(|w| {
+                w.match_media("(prefers-reduced-motion: reduce)")
+                    .ok()
+                    .flatten()
+            })
+            .is_some_and(|m| m.matches())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        objc2_app_kit::NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW,
+        };
+        let mut enabled = 1i32;
+        // SAFETY: the query writes one BOOL to this live, aligned buffer.
+        #[allow(unsafe_code)]
+        let ok = unsafe {
+            SystemParametersInfoW(
+                SPI_GETCLIENTAREAANIMATION,
+                0,
+                std::ptr::addr_of_mut!(enabled).cast(),
+                0,
+            )
+        };
+        ok != 0 && enabled == 0
+    }
+    #[cfg(target_os = "linux")]
+    {
+        static REDUCED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *REDUCED.get_or_init(|| {
+            std::process::Command::new("timeout")
+                .args([
+                    "0.3",
+                    "gsettings",
+                    "get",
+                    "org.gnome.desktop.interface",
+                    "enable-animations",
+                ])
+                .output()
+                .is_ok_and(|o| o.status.success() && o.stdout == b"false\n")
+        })
+    }
+    #[cfg(not(any(
+        target_arch = "wasm32",
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "windows"
+    )))]
+    {
+        false
+    }
+}
+
+#[test]
+fn shake_preferences() {
+    use ScreenShake::*;
+    assert_eq!(shake_default(true), Off);
+    assert_eq!(shake_default(false), Full);
+    for (old, level, saved) in [
+        (0., Off, 0.),
+        (0.2, Low, 0.5),
+        (0.5, Low, 0.5),
+        (0.6, Full, 1.),
+    ] {
+        let data = serde_json::json!({"accessibility":{"screen_shake":old}});
+        let s = Settings::parse(&data.to_string()).unwrap();
+        assert_eq!(s.accessibility.screen_shake, level);
+        assert_eq!(
+            serde_json::to_value(s).unwrap()["accessibility"]["screen_shake"],
+            saved
+        );
+    }
 }
 
 impl Default for AccessibilitySettings {
     fn default() -> Self {
         Self {
             reduce_motion: false,
-            screen_shake: 1.0,
+            screen_shake: shake_default(reduced_motion()),
             flash_intensity: 1.0,
         }
     }
@@ -704,7 +796,7 @@ impl Settings {
         let accessibility = &values["accessibility"];
         let target = &mut settings.accessibility;
         field!(accessibility, target, reduce_motion);
-        field!(accessibility, target, screen_shake, ratio);
+        field!(accessibility, target, screen_shake);
         field!(accessibility, target, flash_intensity, ratio);
         field!(values, settings, game);
         #[cfg(not(target_arch = "wasm32"))]
@@ -786,7 +878,6 @@ impl Settings {
             audio.sfx,
             audio.voice,
             audio.ui,
-            self.accessibility.screen_shake,
             self.accessibility.flash_intensity,
         ]
         .into_iter()
@@ -873,12 +964,50 @@ fn settings_path(key: &str) -> Result<std::path::PathBuf, Error> {
     if let Some(dir) = TEST_CONFIG.with_borrow(Clone::clone) {
         return Ok(dir.join(key).join("settings.json"));
     }
-    #[cfg(target_os = "android")]
-    let config = crate::app::ANDROID_FILES_DIR.get();
-    #[cfg(not(target_os = "android"))]
-    let config = dirs::config_dir();
-    let config = config.ok_or("no platform configuration directory")?;
+    let config = config_dir().ok_or("no platform configuration directory")?;
     Ok(config.join(key).join("settings.json"))
+}
+
+/// The environment variable that moves every player file Amper writes into one folder.
+///
+/// A boot check or a benchmark sets it to a throwaway folder so the player's own settings,
+/// pipeline cache and saves stay untouched. On Windows the platform folders come from the
+/// shell and ignore `APPDATA` and `LOCALAPPDATA`, so those variables cannot do this.
+pub const PROFILE_DIR_ENV: &str = "AMPER_PROFILE_DIR";
+
+#[cfg(not(target_arch = "wasm32"))]
+fn profile_dir(sub: &str) -> Option<std::path::PathBuf> {
+    std::env::var_os(PROFILE_DIR_ENV)
+        .filter(|dir| !dir.is_empty())
+        .map(|dir| std::path::PathBuf::from(dir).join(sub))
+}
+
+/// The folder for a game's settings and other roaming player files: `config` under
+/// [`PROFILE_DIR_ENV`] when it is set, otherwise the platform configuration folder.
+/// Games should use this, not `dirs::config_dir`, for their own files.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn config_dir() -> Option<std::path::PathBuf> {
+    if let Some(dir) = profile_dir("config") {
+        return Some(dir);
+    }
+    #[cfg(target_os = "android")]
+    return crate::app::ANDROID_FILES_DIR.get().cloned();
+    #[cfg(not(target_os = "android"))]
+    dirs::config_dir()
+}
+
+/// The folder for caches, logs and other machine-local player files: `local` under
+/// [`PROFILE_DIR_ENV`] when it is set, otherwise the platform local data folder.
+/// Games should use this, not `dirs::data_local_dir`, for their own files.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn data_local_dir() -> Option<std::path::PathBuf> {
+    if let Some(dir) = profile_dir("local") {
+        return Some(dir);
+    }
+    #[cfg(target_os = "android")]
+    return crate::app::ANDROID_FILES_DIR.get().cloned();
+    #[cfg(not(target_os = "android"))]
+    dirs::data_local_dir()
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1406,6 +1535,37 @@ mod tests {
         restored.input.apply(&mut input);
         assert_eq!(input.bindings(input.action("cast")), Some([].as_slice()));
         assert_eq!(input.deadzones(), zones);
+        Ok(())
+    }
+
+    #[test]
+    fn profile_dir_keeps_settings_and_local_files_out_of_the_player_folders() -> Result<(), Error> {
+        // The variable is process-wide, so the check runs in a child of this test binary.
+        const CHILD: &str = "AMPER_PROFILE_DIR_TEST_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let mut settings = Settings::default();
+            settings.display.backend = Backend::Vulkan;
+            settings.save("profile-check")?;
+            assert_eq!(
+                Settings::load("profile-check")?.display.backend,
+                Backend::Vulkan
+            );
+            return Ok(());
+        }
+        let profile =
+            std::env::temp_dir().join(format!("amper-profile-dir-{}", std::process::id()));
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "settings::tests::profile_dir_keeps_settings_and_local_files_out_of_the_player_folders",
+            ])
+            .env(CHILD, "1")
+            .env(PROFILE_DIR_ENV, &profile)
+            .status()?;
+        assert!(status.success());
+        let saved = std::fs::read_to_string(profile.join("config/profile-check/settings.json"))?;
+        assert!(saved.contains("\"vulkan\""), "{saved}");
+        std::fs::remove_dir_all(profile)?;
         Ok(())
     }
 }

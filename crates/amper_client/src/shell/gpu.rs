@@ -171,6 +171,8 @@ pub struct GpuDevice {
     #[cfg(not(target_arch = "wasm32"))]
     /// Persistence policy for the optional pipeline cache.
     pub cache_policy: Option<CachePolicy>,
+    #[cfg(windows)]
+    pub(crate) shader_cache: Option<std::sync::Arc<crate::shader_cache::Store>>,
     #[cfg(not(target_arch = "wasm32"))]
     /// Graphics instance retained for the device lifetime.
     pub instance: Instance,
@@ -336,6 +338,12 @@ impl GpuDevice {
         }
         #[cfg(not(target_arch = "wasm32"))]
         let cache_requested = policy.is_some();
+        #[cfg(windows)]
+        let shader_cache = if info.backend == Backend::Dx12 {
+            crate::shader_cache::install(policy.as_ref())
+        } else {
+            None
+        };
         #[cfg(not(target_arch = "wasm32"))]
         let cache_policy = policy.filter(|policy| {
             cache_backend_supported(info.backend)
@@ -438,6 +446,8 @@ impl GpuDevice {
             cache,
             #[cfg(not(target_arch = "wasm32"))]
             cache_policy,
+            #[cfg(windows)]
+            shader_cache,
             #[cfg(not(target_arch = "wasm32"))]
             instance: instance.clone(),
         })
