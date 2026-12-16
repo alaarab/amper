@@ -451,6 +451,22 @@ pub(super) fn drawable_size(window: &Window) -> [u32; 2] {
     size.into()
 }
 
+/// Frames the surface may queue. The setting allows one or two, but Vulkan on Windows always gets
+/// two under FIFO: with one, an NVIDIA driver can spin inside the second frame and never present
+/// it again, while Windows still reports the window as responding.
+fn frame_latency(setting: u32, mode: WgpuMode, backend: wgpu::Backend, windows: bool) -> u32 {
+    let latency = setting.clamp(1, 2);
+    let fifo = matches!(
+        mode,
+        WgpuMode::Fifo | WgpuMode::FifoRelaxed | WgpuMode::AutoVsync
+    );
+    if windows && backend == wgpu::Backend::Vulkan && fifo {
+        2
+    } else {
+        latency
+    }
+}
+
 /// A combined mask lets wgpu choose Vulkan first, so Windows needs separate requests.
 fn auto_backends(windows: bool) -> Backends {
     if windows {
@@ -613,7 +629,12 @@ impl SurfaceGpu {
             .get_default_config(&gpu.adapter, size[0].max(1), size[1].max(1))
             .ok_or("adapter has no compatible surface configuration")?;
         config.present_mode = display.present_mode.resolve(&supported);
-        config.desired_maximum_frame_latency = display.frame_latency.clamp(1, 2);
+        config.desired_maximum_frame_latency = frame_latency(
+            display.frame_latency,
+            config.present_mode,
+            gpu.adapter.get_info().backend,
+            cfg!(windows),
+        );
         if !config.format.is_srgb() {
             config.view_formats.push(config.format.add_srgb_suffix());
         }
@@ -757,11 +778,15 @@ impl SurfaceGpu {
         Ok(())
     }
 
-    /// Resolve the presentation mode and clamp queued frame latency to one or two before
-    /// reconfiguring.
+    /// Resolve the presentation mode and the queued frame latency before reconfiguring.
     pub fn apply(&mut self, display: &DisplaySettings, window: &Window) {
         let mode = display.present_mode.resolve(&self.supported);
-        let latency = display.frame_latency.clamp(1, 2);
+        let latency = frame_latency(
+            display.frame_latency,
+            mode,
+            self.gpu.adapter.get_info().backend,
+            cfg!(windows),
+        );
         if self.config.present_mode != mode || self.config.desired_maximum_frame_latency != latency
         {
             self.config.present_mode = mode;
@@ -1097,6 +1122,18 @@ mod tests {
             }),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn vulkan_on_windows_queues_two_frames_under_fifo() {
+        use wgpu::Backend as B;
+        assert_eq!(frame_latency(1, WgpuMode::Fifo, B::Vulkan, true), 2);
+        assert_eq!(frame_latency(1, WgpuMode::FifoRelaxed, B::Vulkan, true), 2);
+        assert_eq!(frame_latency(1, WgpuMode::Mailbox, B::Vulkan, true), 1);
+        assert_eq!(frame_latency(1, WgpuMode::Fifo, B::Dx12, true), 1);
+        assert_eq!(frame_latency(1, WgpuMode::Fifo, B::Vulkan, false), 1);
+        assert_eq!(frame_latency(9, WgpuMode::Immediate, B::Dx12, true), 2);
+        assert_eq!(frame_latency(0, WgpuMode::Fifo, B::Metal, false), 1);
     }
 
     #[test]

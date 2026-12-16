@@ -67,6 +67,9 @@ that order. Closing before the first scene leaves direct saves on disk.
    list. Native phones and tablets omit the window, monitor and resolution
    rows. Browsers also omit VSync, frame latency and the unfocused cap.
    Both still offer frame caps and graphics options.
+   With VSync on, Vulkan on Windows always queues two frames, whatever
+   the frame latency setting says: with one, some drivers stop presenting
+   after the first frame.
 
 5. Select Apply to try changes. Keep becomes available after the new frame
    presents and any window resize settles. Revert or Back cancels a trial
