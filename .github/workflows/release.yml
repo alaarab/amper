@@ -1,0 +1,65 @@
+name: Release
+
+# Tags a reviewed commit on engine as vX.Y.Z and publishes a GitHub release whose notes are that version's
+# CHANGELOG section. Games pin the tag (`git = "https://github.com/alaarab/amper", tag = "vX.Y.Z"`), so a tag is
+# only made for a commit that passed the quick checks on GitHub and the heavy checks on gitboy (docs/releases.md).
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version to release, without the v (must match [workspace.package] version in Cargo.toml)
+        required: true
+        type: string
+
+permissions: {}
+
+jobs:
+  release:
+    if: github.repository == 'alaarab/amper' && github.actor == github.repository_owner && github.ref == 'refs/heads/engine'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    concurrency:
+      group: release-${{ inputs.version }}
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      actions: read
+      statuses: read
+    env:
+      # The input reaches bash only through this variable, as data.
+      VERSION: ${{ inputs.version }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Check the version, the changelog and the tag
+        run: |
+          [[ $VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Version must look like 0.3.6, got '$VERSION'"; exit 1; }
+          workspace=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)
+          [[ $workspace == "$VERSION" ]] || { echo "Cargo.toml says $workspace, not $VERSION"; exit 1; }
+          awk -v v="$VERSION" '
+            $0 ~ "^## \\[" v "\\]" { on = 1; next }
+            on && /^## \[/ { exit }
+            on { print }
+          ' CHANGELOG.md | sed -e '/./,$!d' > "$RUNNER_TEMP/notes.md"
+          [[ -s $RUNNER_TEMP/notes.md ]] || { echo "CHANGELOG.md has no '## [$VERSION]' section"; exit 1; }
+          if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/v$VERSION" --silent 2>/dev/null; then
+            echo "Tag v$VERSION already exists"; exit 1
+          fi
+
+      - name: Require passing quick and heavy checks on this exact commit
+        run: |
+          quick=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&status=success&per_page=1" --jq '.total_count')
+          [[ $quick -gt 0 ]] || { echo "No successful CI run for $GITHUB_SHA"; exit 1; }
+          heavy=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/status" --jq '[.statuses[] | select(.context == "gitboy/heavy")][0].state // "missing"')
+          [[ $heavy == success ]] || { echo "gitboy/heavy is '$heavy' for $GITHUB_SHA; run Heavy CI first"; exit 1; }
+
+      - name: Tag and publish the release
+        run: |
+          tag=$(gh api "repos/$GITHUB_REPOSITORY/git/tags" -f tag="v$VERSION" -f message="Amper $VERSION" \
+            -f object="$GITHUB_SHA" -f type=commit --jq .sha)
+          gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/v$VERSION" -f sha="$tag" --silent
+          gh release create "v$VERSION" --repo "$GITHUB_REPOSITORY" --verify-tag --title "Amper $VERSION" \
+            --notes-file "$RUNNER_TEMP/notes.md"
