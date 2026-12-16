@@ -121,11 +121,7 @@ impl Policy {
 }
 
 fn cache_root() -> Result<PathBuf, Error> {
-    #[cfg(target_os = "android")]
-    let root = crate::app::ANDROID_FILES_DIR.get().cloned();
-    #[cfg(not(target_os = "android"))]
-    let root = dirs::data_local_dir();
-    root.ok_or_else(|| "no platform local data directory".into())
+    crate::settings::data_local_dir().ok_or_else(|| "no platform local data directory".into())
 }
 
 fn load_from(

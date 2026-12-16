@@ -1745,6 +1745,10 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
             }
         }
         #[cfg(not(target_arch = "wasm32"))]
+        if presented {
+            super::timing::presented_frame();
+        }
+        #[cfg(not(target_arch = "wasm32"))]
         let first_present = presented && !live.first_present_marked;
         #[cfg(target_os = "windows")]
         if first_present {
