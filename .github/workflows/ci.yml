@@ -35,7 +35,8 @@ jobs:
           rustup show active-toolchain
           cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
-      # Software Vulkan handles portable tests. Exact captures need the pinned Mesa image.
-      - run: cargo test --workspace -- --skip lavapipe_ --skip cosmetic_variants_golden --skip debug_views
+      # Software Vulkan handles portable tests. Exact captures need the pinned Mesa image, and gi::tests::gameplay
+      # asserts frame-time budgets that a shared 4-core runner can't hold; the gitboy heavy pipeline runs all three.
+      - run: cargo test --workspace -- --skip lavapipe_ --skip cosmetic_variants_golden --skip debug_views --skip gi::tests::gameplay
       - run: cargo build --locked -p amper_client --target wasm32-unknown-unknown --features net,webgpu
       - run: cargo build --locked -p amper_client --target wasm32-unknown-unknown --features net,webgl2
