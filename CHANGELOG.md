@@ -9,7 +9,8 @@ change a JSON key.
 
 Direct3D 12 by default on Windows, with shaders kept between launches, and a
 boot check for every graphics mode. Games add one `[patch.crates-io]` line for
-`wgpu-hal` (see Added). Shake and the profile folder are opt-in for games.
+`wgpu-hal` (see Added). The profile folder is opt-in for games. `screen_shake`
+becomes an enum (see Changed).
 
 ### Added
 
@@ -38,6 +39,10 @@ boot check for every graphics mode. Games add one `[patch.crates-io]` line for
 - Auto now uses Direct3D 12 on Windows and falls back to Vulkan only when no
   Direct3D 12 adapter fits the window. Vulkan stays selectable, and a saved
   `"backend": "vulkan"` is kept. See #7.
+- `AccessibilitySettings::screen_shake` is now `ScreenShake` (`Off`, `Low`,
+  `Full`) instead of an `f32`. Use `f32::from(level)` or `.into()` for the old
+  strength (0, 0.5 or 1). Saved files still hold a number: 0 loads as Off,
+  up to 0.5 as Low and above 0.5 as Full.
 
 ## [0.3.5] - 2026-12-15
 
