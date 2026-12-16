@@ -48,6 +48,10 @@ mod atmosphere_tests;
 mod batch;
 mod gpu;
 mod layers;
+mod light;
+pub use amper_render::effect_lights::EffectLightSettings;
+use amper_render::effect_lights::EffectLights;
+pub use light::LightCurve;
 mod mesh;
 mod particles;
 mod recipe;
@@ -309,6 +313,7 @@ pub struct Instance {
     resolved: Option<Anchored>,
     spawn: SpawnParams,
     live: LiveParams,
+    overlap_gain: Option<f32>,
     tint_alpha: f32,
     life: f32,
     age: f32,
@@ -639,6 +644,7 @@ impl Instance {
             fresh: true,
             kept: true,
             released: None,
+            overlap_gain: None,
             tint_alpha: 1.0,
             holder: Holder::Nobody,
             endless: false,
@@ -675,6 +681,8 @@ impl Instance {
 // Preserve the recorder's placeholder handles for callers that submit a numeric ID
 // before the recipe data arrives. These instances have a lifetime and no layers.
 static PLACEHOLDER: Recipe = Recipe {
+    light_curve: None,
+    disable_light: false,
     tip_socket: None,
     decal_limit: None,
     recipe: String::new(),
@@ -754,6 +762,13 @@ impl Recipe {
         });
         let mut tint = instance.color(layer.color);
         tint[3] *= layer.tint_alpha * instance.tint_alpha;
+        if layer.queue(self.draw_order) < OVERLAY_QUEUE
+            && !matches!(self.layers[index], Layer::Telegraph(_))
+        {
+            for channel in &mut tint[..3] {
+                *channel *= instance.overlap_gain.unwrap_or(1.);
+            }
+        }
         Some(LayerFrame {
             age,
             progress: (age / lifetime).clamp(0.0, 1.0),
@@ -785,9 +800,55 @@ pub struct VfxStats {
     pub dropped_telegraphs: u64,
 }
 
+/// Screen-space density budget for cosmetic recipe layers, independent of bloom.
+#[derive(Clone, Copy, Debug)]
+pub struct Overlap {
+    /// First protected priority.
+    pub primary: Priority,
+    /// Anchor influence radius in normalized device coordinates.
+    pub radius: f32,
+    /// Minimum retained linear intensity.
+    pub floor: f32,
+    /// Response time in seconds.
+    pub seconds: f32,
+}
+impl Overlap {
+    /// Opt-in settings for the active rendering tier.
+    pub fn for_preset(preset: amper_render::Preset) -> Self {
+        Self {
+            primary: Priority::Major,
+            radius: 0.18,
+            floor: if preset == amper_render::Preset::Mobile {
+                0.15
+            } else {
+                0.2
+            },
+            seconds: 0.08,
+        }
+    }
+    /// Smooth radial weight of another projected center.
+    pub fn coverage(self, distance_squared: f32) -> f32 {
+        let x = (1. - distance_squared / self.radius.max(0.001).powi(2)).clamp(0., 1.);
+        x * x * (3. - 2. * x)
+    }
+    /// Linear RGB multiplier for a recipe or manually drawn effect.
+    pub fn gain(self, priority: Priority, neighbors: f32) -> f32 {
+        if priority >= self.primary {
+            return 1.;
+        }
+        let floor = self.floor.clamp(0., 1.);
+        floor + (1. - floor) / (1. + neighbors.max(0.) * 0.5)
+    }
+    fn smooth(self, previous: f32, target: f32, dt: f32) -> f32 {
+        target + (previous - target) * (-dt.max(0.) / self.seconds.max(0.001)).exp()
+    }
+}
+
 /// The effects runtime. Load recipes and meshes at startup, spawn and keep instances during
 /// play, then call [`Vfx::update`] and [`Vfx::submit_scene`] once per frame.
 pub struct Vfx {
+    overlap: Option<(Overlap, Mat4)>,
+    centers: Vec<(VfxHandle, Vec2)>,
     #[cfg(all(debug_assertions, feature = "dev", not(target_arch = "wasm32")))]
     recipe_files: std::collections::BTreeSet<std::path::PathBuf>,
     recipes: IdMap<String, Recipe>,
@@ -797,6 +858,9 @@ pub struct Vfx {
     retained: Pool<Retained>,
     mesh_draws: Vec<mesh::MeshDraw>,
     lights: Vec<PointLight>,
+    effect_lights: EffectLights,
+    effect_settings: EffectLightSettings,
+    effect_view: Mat4,
     pending_quads: Vec<Quad>,
     /// Pending quads at or after this index are known to be gameplay quads. A full queue
     /// looks for a cosmetic quad to give up only below it, so the search is linear per frame.
@@ -835,12 +899,17 @@ impl Vfx {
         Self {
             #[cfg(all(debug_assertions, feature = "dev", not(target_arch = "wasm32")))]
             recipe_files: Default::default(),
+            overlap: None,
+            centers: Vec::new(),
             recipes: IdMap::new(),
             instances: Pool::with_capacity(instances),
             active: Vec::with_capacity(instances),
             retained: Pool::with_capacity(instances),
             mesh_draws: Vec::with_capacity(instances.saturating_mul(8)),
             lights: Vec::with_capacity(LIGHT_CAPACITY),
+            effect_lights: EffectLights::default(),
+            effect_settings: EffectLightSettings::default(),
+            effect_view: Mat4::IDENTITY,
             pending_quads: Vec::with_capacity(QUAD_CAPACITY),
             pending_gameplay_from: QUAD_CAPACITY,
             frame_quads: Vec::with_capacity(QUAD_CAPACITY),
@@ -861,9 +930,11 @@ impl Vfx {
 
         self.instances.reserved_bytes()
             + vec_bytes(&self.active)
+            + vec_bytes(&self.centers)
             + self.retained.reserved_bytes()
             + vec_bytes(&self.mesh_draws)
             + vec_bytes(&self.lights)
+            + self.effect_lights.reserved_bytes()
             + vec_bytes(&self.pending_quads)
             + vec_bytes(&self.frame_quads)
             + vec_bytes(&self.pending_telegraphs)
@@ -916,7 +987,8 @@ impl Vfx {
         for r in &recipes {
             if r.recipe.is_empty()
                 || r.anchor.is_empty()
-                || r.layers.is_empty()
+                || (r.layers.is_empty() && r.light_curve.is_none())
+                || r.light_curve.is_some_and(|curve| !curve.valid())
                 || r.decal_limit.is_some_and(|n| {
                     n == 0
                         || r.looping
@@ -1393,12 +1465,67 @@ impl Vfx {
         self.pending_telegraphs.clear();
     }
 
+    /// Set the camera and secondary effect budget before update. None restores full tint.
+    pub fn set_overlap(&mut self, settings: Option<(Overlap, Mat4)>) {
+        if self.overlap.is_some()
+            && self.overlap.map(|(s, _)| s.primary) != settings.map(|(s, _)| s.primary)
+        {
+            for &handle in &self.active {
+                if let Some(i) = self.instances.get_mut(handle) {
+                    i.overlap_gain = None;
+                }
+            }
+        }
+        if settings.is_some() && self.centers.capacity() < self.active.capacity() {
+            self.centers.clear();
+            self.centers.reserve(self.active.capacity());
+        }
+        self.overlap = settings;
+    }
+
+    fn dim_overlaps(&mut self, dt: f32) {
+        let Some((settings, vp)) = self.overlap else {
+            return;
+        };
+        self.centers.clear();
+        for &handle in &self.active {
+            let Some(at) = self.instances.get(handle).and_then(|i| i.resolved) else {
+                continue;
+            };
+            let p = vp * at.position.extend(1.);
+            if p.is_finite() && p.w > 0. && p.z >= 0. && p.z <= p.w {
+                self.centers.push((handle, p.truncate().truncate() / p.w));
+            }
+        }
+        // Only visit anchors within one radius on the horizontal axis. The
+        // radial kernel reaches zero at the boundary, including on camera pans.
+        self.centers
+            .sort_unstable_by(|a, b| a.1.x.total_cmp(&b.1.x));
+        let radius = settings.radius.max(0.001);
+        let (mut left, mut right) = (0, 0);
+        for &(handle, center) in &self.centers {
+            let i = self.instances.get_mut(handle).expect("active instance");
+            if i.priority >= settings.primary {
+                continue;
+            }
+            left += self.centers[left..].partition_point(|(_, p)| p.x < center.x - radius);
+            right += self.centers[right..].partition_point(|(_, p)| p.x <= center.x + radius);
+            let density = self.centers[left..right]
+                .iter()
+                .map(|(_, point)| settings.coverage(center.distance_squared(*point)))
+                .sum::<f32>();
+            let target = settings.gain(i.priority, (density - 1.).max(0.));
+            i.overlap_gain = Some(settings.smooth(i.overlap_gain.unwrap_or(target), target, dt));
+        }
+    }
+
     /// Advances effect clocks, resolves animated anchors and retries retained requests before
     /// preparing scene contributions.
     pub fn update(&mut self, time: FrameTime, timelines: &Timelines, sockets: &dyn Sockets) {
         amper_client_core::heap_scope!(Vfx);
         self.instance_update(time, timelines, sockets);
         self.respawn_retained(time, timelines, sockets);
+        self.dim_overlaps(time.real_dt);
         self.mesh_draws.clear();
         self.lights.clear();
         for instance in self.instances.iter() {
@@ -1420,7 +1547,7 @@ impl Vfx {
                             self.mesh_draws.push(mesh::MeshDraw { model, ..draw });
                         }
                     }
-                    Layer::Light(light) => {
+                    Layer::Light(light) if !recipe.disable_light => {
                         if let Some(light) = layers::point_light(light, at, frame) {
                             add_light(&mut self.lights, light);
                         }
@@ -1429,6 +1556,7 @@ impl Vfx {
                 }
             }
         }
+        self.advance_lights();
         self.quad_game = std::mem::take(&mut self.pending_quad_game);
         std::mem::swap(&mut self.pending_quads, &mut self.frame_quads);
         self.pending_quads.clear();
@@ -1489,6 +1617,7 @@ impl Vfx {
         for &light in &self.lights {
             scene.light(light);
         }
+        self.effect_lights.submit(scene);
     }
 }
 
@@ -1919,4 +2048,63 @@ impl Vfx {
             }
         }
     }
+}
+
+#[test]
+fn overlap_is_continuous_bounded_and_protects_primary_even_on_mobile() {
+    for preset in [amper_render::Preset::High, amper_render::Preset::Mobile] {
+        let s = Overlap::for_preset(preset);
+        assert_eq!(s.coverage(0.), 1.);
+        assert_eq!(s.coverage(s.radius.powi(2)), 0.);
+        assert!(s.coverage((s.radius - 0.0001).powi(2)) < 0.00001);
+        let mut last = 1.;
+        for n in 0..10000 {
+            let density = n as f32 * 0.01;
+            let next = s.gain(Priority::Minor, density);
+            assert!((s.floor..=last).contains(&next) && last - next < 0.005);
+            assert_eq!(s.gain(Priority::Major, density), 1.);
+            last = next;
+        }
+        assert!(last < 0.25);
+        let mid = s.smooth(1., last, 0.016);
+        assert!(mid > last && mid < 1.);
+        assert!((s.smooth(mid, last, 0.016) - s.smooth(1., last, 0.032)).abs() < 0.00001);
+    }
+}
+
+#[test]
+fn projected_minor_recipes_dim_locally_and_reset() {
+    let mut fx = Vfx::with_capacity(4);
+    fx.load_recipes(&DataPath::from_bytes("spark.json",
+        &br#"{"recipe":"spark","anchor":"event","clock":"world","life":1,"priority":"minor","layers":[{"quad":{"shape":"glow"}}]}"#[..],0)).unwrap();
+    let id = fx.recipe("spark").unwrap();
+    let mut add = |x, priority| {
+        let point = Vec3::new(x, 0., 0.5);
+        let h = fx.spawn(id, Anchor::Point(point), &SpawnParams::default());
+        let i = fx.instances.get_mut(h).unwrap();
+        i.resolved = Some(Anchored::point(point));
+        i.priority = priority;
+        h
+    };
+    let minor = add(0., Priority::Minor);
+    let primary = add(0., Priority::Major);
+    let distant = add(0.7, Priority::Minor);
+    let tint = |fx: &Vfx, h| {
+        let i = fx.instances.get(h).unwrap();
+        definition(&fx.recipes, i.recipe)
+            .layer_frame(i, 0)
+            .unwrap()
+            .tint[0]
+    };
+    let base = tint(&fx, minor);
+    fx.set_overlap(Some((
+        Overlap::for_preset(amper_render::Preset::Mobile),
+        Mat4::IDENTITY,
+    )));
+    fx.dim_overlaps(0.);
+    assert!(tint(&fx, minor) < base);
+    assert_eq!(tint(&fx, primary), base);
+    assert_eq!(tint(&fx, distant), base);
+    fx.set_overlap(None);
+    assert_eq!(tint(&fx, minor), base);
 }

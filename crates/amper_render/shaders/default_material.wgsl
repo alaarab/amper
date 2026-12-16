@@ -477,10 +477,12 @@ fn pbr_terms(v: Fragment, front: bool, albedo: vec4<f32>) -> DebugTerms {
         var attenuation = shadow;
         var transmitted = sunlight;
         if slot >= 5u {
+            if outside_local_lights(v.world) { break; }
             let i = slot - 5u;
             let light = frame.point_geometry[i];
             let delta = light.xyz - v.world;
             let d2 = dot(delta, delta);
+            if frame.local_bounds[0].w > 0.0 && d2 >= light.w * light.w { continue; }
             let range = max(1.0 - d2 / (light.w * light.w), 0.0);
             direction = delta * inverseSqrt(max(d2, 1e-6));
             color = frame.point_color[i].rgb;
