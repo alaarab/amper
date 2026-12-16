@@ -9,6 +9,15 @@ change a JSON key.
 
 ### Added
 
+- `AMPER_PROFILE_DIR` moves settings and the pipeline cache into one folder, for
+  checks that must leave the player's own profile alone. Games can use
+  `amper_client::settings::config_dir()` and `data_local_dir()` to put their
+  own player files there too.
+- `tools/windows-boot-matrix/run` boots a Windows build in Auto, Direct3D 12 and
+  Vulkan, cold and warm, and fails on a hang, a frozen picture, a crash or a
+  slow menu. `AMPER_FRAME_HEARTBEAT` makes a build print its presented frame
+  count every second for it. See
+  [Check that a Windows build boots in every graphics mode](book/src/windows-boot-check.md).
 - Video now offers Off, Low and Full for camera and UI shake. Full is the
   default, as before, or Off with system reduced motion. Bursts last at most 150 ms
   and never rotate the view.

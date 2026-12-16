@@ -144,6 +144,7 @@
 - [Android](android.md)
 - [Export desktop and web builds](export-desktop.md)
 - [Check a game at different screen sizes](platform-checks.md)
+- [Check that a Windows build boots in every graphics mode](windows-boot-check.md)
 - [Edit single-line text](editing-text.md)
 - [Save a name as the player types](text-changes.md)
 - [Export an Android game](export-android.md)

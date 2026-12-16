@@ -963,12 +963,50 @@ fn settings_path(key: &str) -> Result<std::path::PathBuf, Error> {
     if let Some(dir) = TEST_CONFIG.with_borrow(Clone::clone) {
         return Ok(dir.join(key).join("settings.json"));
     }
-    #[cfg(target_os = "android")]
-    let config = crate::app::ANDROID_FILES_DIR.get();
-    #[cfg(not(target_os = "android"))]
-    let config = dirs::config_dir();
-    let config = config.ok_or("no platform configuration directory")?;
+    let config = config_dir().ok_or("no platform configuration directory")?;
     Ok(config.join(key).join("settings.json"))
+}
+
+/// The environment variable that moves every player file Amper writes into one folder.
+///
+/// A boot check or a benchmark sets it to a throwaway folder so the player's own settings,
+/// pipeline cache and saves stay untouched. On Windows the platform folders come from the
+/// shell and ignore `APPDATA` and `LOCALAPPDATA`, so those variables cannot do this.
+pub const PROFILE_DIR_ENV: &str = "AMPER_PROFILE_DIR";
+
+#[cfg(not(target_arch = "wasm32"))]
+fn profile_dir(sub: &str) -> Option<std::path::PathBuf> {
+    std::env::var_os(PROFILE_DIR_ENV)
+        .filter(|dir| !dir.is_empty())
+        .map(|dir| std::path::PathBuf::from(dir).join(sub))
+}
+
+/// The folder for a game's settings and other roaming player files: `config` under
+/// [`PROFILE_DIR_ENV`] when it is set, otherwise the platform configuration folder.
+/// Games should use this, not `dirs::config_dir`, for their own files.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn config_dir() -> Option<std::path::PathBuf> {
+    if let Some(dir) = profile_dir("config") {
+        return Some(dir);
+    }
+    #[cfg(target_os = "android")]
+    return crate::app::ANDROID_FILES_DIR.get().cloned();
+    #[cfg(not(target_os = "android"))]
+    dirs::config_dir()
+}
+
+/// The folder for caches, logs and other machine-local player files: `local` under
+/// [`PROFILE_DIR_ENV`] when it is set, otherwise the platform local data folder.
+/// Games should use this, not `dirs::data_local_dir`, for their own files.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn data_local_dir() -> Option<std::path::PathBuf> {
+    if let Some(dir) = profile_dir("local") {
+        return Some(dir);
+    }
+    #[cfg(target_os = "android")]
+    return crate::app::ANDROID_FILES_DIR.get().cloned();
+    #[cfg(not(target_os = "android"))]
+    dirs::data_local_dir()
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1496,6 +1534,37 @@ mod tests {
         restored.input.apply(&mut input);
         assert_eq!(input.bindings(input.action("cast")), Some([].as_slice()));
         assert_eq!(input.deadzones(), zones);
+        Ok(())
+    }
+
+    #[test]
+    fn profile_dir_keeps_settings_and_local_files_out_of_the_player_folders() -> Result<(), Error> {
+        // The variable is process-wide, so the check runs in a child of this test binary.
+        const CHILD: &str = "AMPER_PROFILE_DIR_TEST_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let mut settings = Settings::default();
+            settings.display.backend = Backend::Vulkan;
+            settings.save("profile-check")?;
+            assert_eq!(
+                Settings::load("profile-check")?.display.backend,
+                Backend::Vulkan
+            );
+            return Ok(());
+        }
+        let profile =
+            std::env::temp_dir().join(format!("amper-profile-dir-{}", std::process::id()));
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "settings::tests::profile_dir_keeps_settings_and_local_files_out_of_the_player_folders",
+            ])
+            .env(CHILD, "1")
+            .env(PROFILE_DIR_ENV, &profile)
+            .status()?;
+        assert!(status.success());
+        let saved = std::fs::read_to_string(profile.join("config/profile-check/settings.json"))?;
+        assert!(saved.contains("\"vulkan\""), "{saved}");
+        std::fs::remove_dir_all(profile)?;
         Ok(())
     }
 }
