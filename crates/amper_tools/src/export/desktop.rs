@@ -1,6 +1,7 @@
 mod assets;
 mod audio;
 mod packs;
+mod png_opt;
 mod report;
 mod textures;
 use std::{
@@ -39,6 +40,10 @@ pub(super) fn run(platform: &str, flags: &[String]) -> io::Result<()> {
         }
         if flag == "--recompress-packs" {
             options.recompress = true;
+            continue;
+        }
+        if flag == "--optimize-png" {
+            options.optimize_png = true;
             continue;
         }
         if flag == "--strip-buffer-gaps" {
@@ -126,6 +131,7 @@ pub(super) fn run(platform: &str, flags: &[String]) -> io::Result<()> {
                     | "--texture"
                     | "--compress-textures"
                     | "--strip-buffer-gaps"
+                    | "--optimize-png"
                     | "--recompress-packs"
                     | "--recompress-textures"
                     | "--audio-kbps"
