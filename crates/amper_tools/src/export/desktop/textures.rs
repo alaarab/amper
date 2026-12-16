@@ -61,6 +61,38 @@ fn pad(bytes: &mut Vec<u8>, value: u8) {
 // Keep the model and sidecar contract. Replace only embedded image views,
 // preserving the alignment of subsequent views even when stripping gaps.
 pub(super) fn glb(input: &[u8], compress: bool, strip: bool, dense: bool) -> io::Result<Vec<u8>> {
+    repack(
+        input,
+        Mode::Textures {
+            compress,
+            strip,
+            dense,
+        },
+    )
+}
+
+pub(super) fn optimize_glb(input: &[u8]) -> io::Result<Vec<u8>> {
+    repack(input, Mode::Png)
+}
+
+enum Mode {
+    Textures {
+        compress: bool,
+        strip: bool,
+        dense: bool,
+    },
+    Png,
+}
+
+fn repack(input: &[u8], mode: Mode) -> io::Result<Vec<u8>> {
+    let (compress, strip, dense) = match mode {
+        Mode::Textures {
+            compress,
+            strip,
+            dense,
+        } => (compress, strip, dense),
+        Mode::Png => (false, false, false),
+    };
     let header = input.get(..20).ok_or_else(invalid)?;
     let end = 20 + u32::from_le_bytes(header[12..16].try_into().unwrap()) as usize;
     if &header[..8] != b"glTF\x02\0\0\0"
@@ -71,44 +103,67 @@ pub(super) fn glb(input: &[u8], compress: bool, strip: bool, dense: bool) -> io:
     }
     let mut doc: Value = serde_json::from_slice(input.get(20..end).ok_or_else(invalid)?)?;
     let mut uses = BTreeMap::new();
-    for m in doc["materials"].as_array().into_iter().flatten() {
-        let p = &m["pbrMetallicRoughness"];
-        for (slot, usage) in [
-            (&p["baseColorTexture"], Usage::Color),
-            (&m["emissiveTexture"], Usage::Color),
-            (&m["normalTexture"], Usage::Normal),
-            (&m["occlusionTexture"], Usage::Data),
-            (&p["metallicRoughnessTexture"], Usage::Data),
-        ] {
-            if slot.is_null() {
-                continue;
+    if compress {
+        for m in doc["materials"].as_array().into_iter().flatten() {
+            let p = &m["pbrMetallicRoughness"];
+            for (slot, usage) in [
+                (&p["baseColorTexture"], Usage::Color),
+                (&m["emissiveTexture"], Usage::Color),
+                (&m["normalTexture"], Usage::Normal),
+                (&m["occlusionTexture"], Usage::Data),
+                (&p["metallicRoughnessTexture"], Usage::Data),
+            ] {
+                if slot.is_null() {
+                    continue;
+                }
+                let image = number(&doc["textures"][number(&slot["index"])?]["source"])?;
+                let source = &doc["images"][image];
+                if source["bufferView"].is_null()
+                    || !matches!(
+                        source["mimeType"].as_str(),
+                        Some("image/png" | "image/jpeg")
+                    )
+                {
+                    continue;
+                }
+                let view = number(&source["bufferView"])?;
+                uses.entry(view)
+                    .and_modify(|old| {
+                        if *old != Some(usage) {
+                            *old = None
+                        }
+                    })
+                    .or_insert(Some(usage));
             }
-            let image = number(&doc["textures"][number(&slot["index"])?]["source"])?;
-            let source = &doc["images"][image];
-            if source["bufferView"].is_null()
-                || !matches!(
-                    source["mimeType"].as_str(),
-                    Some("image/png" | "image/jpeg")
-                )
-            {
-                continue;
-            }
-            let view = number(&source["bufferView"])?;
-            uses.entry(view)
-                .and_modify(|old| {
-                    if *old != Some(usage) {
-                        *old = None
-                    }
-                })
-                .or_insert(Some(usage));
         }
     }
-    if !compress {
-        uses.clear()
+    let mut png_views = std::collections::BTreeSet::new();
+    if matches!(mode, Mode::Png) {
+        // Meshopt extensions can refer directly to offsets outside the view table.
+        if doc["extensionsUsed"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|ext| {
+                matches!(
+                    ext.as_str(),
+                    Some("EXT_meshopt_compression" | "KHR_meshopt_compression")
+                )
+            })
+        {
+            return Ok(input.to_vec());
+        }
+        for image in doc["images"].as_array().into_iter().flatten() {
+            if image["mimeType"] == "image/png"
+                && let Some(view) = image.get("bufferView")
+            {
+                png_views.insert(number(view)?);
+            }
+        }
     }
     // Extensions can address data outside buffer views. Never strip those files.
     let strip = strip && doc["extensionsUsed"].is_null() && !doc["bufferViews"].is_null();
-    if uses.is_empty() && !strip {
+    if uses.is_empty() && png_views.is_empty() && !strip {
         return Ok(input.to_vec());
     }
     let bin = input.get(end + 8..).ok_or_else(invalid)?;
@@ -129,6 +184,21 @@ pub(super) fn glb(input: &[u8], compress: bool, strip: bool, dense: bool) -> io:
         ranges.push((start, stop, i));
     }
     ranges.sort_unstable();
+    use rayon::prelude::*;
+    let mut optimized: BTreeMap<_, _> = if png_views.is_empty() {
+        BTreeMap::new()
+    } else {
+        ranges
+            .par_iter()
+            .filter(|(_, _, i)| png_views.contains(i))
+            .filter_map(|&(start, stop, i)| {
+                super::png_opt::smaller(&bin[start..stop]).map(|bytes| (i, bytes))
+            })
+            .collect()
+    };
+    if matches!(mode, Mode::Png) && optimized.is_empty() {
+        return Ok(input.to_vec());
+    }
     let mut data = Vec::new();
     let mut cursor = 0;
     let mut replaced = Vec::new();
@@ -143,12 +213,16 @@ pub(super) fn glb(input: &[u8], compress: bool, strip: bool, dense: bool) -> io:
         };
         data.extend(&bin[cursor..cursor + gap]);
         views[i]["byteOffset"] = data.len().into();
-        if let Some(Some(usage)) = uses.get(&i) {
-            let encoded = encode(&bin[start..stop], *usage, dense)?;
+        let encoded = if let Some(Some(usage)) = uses.get(&i) {
+            replaced.push(i);
+            Some(encode(&bin[start..stop], *usage, dense)?)
+        } else {
+            optimized.remove(&i)
+        };
+        if let Some(encoded) = encoded {
             views[i]["byteLength"] = encoded.len().into();
             data.extend(encoded);
             data.resize(data.len() + (stop + 4 - data.len() % 4) % 4, 0);
-            replaced.push(i);
         } else {
             data.extend(&bin[start..stop])
         }

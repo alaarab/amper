@@ -5,6 +5,12 @@ All notable changes to Amper are recorded here. The format follows
 follow semantic versioning yet: one release may rename a method, add a field or
 change a JSON key.
 
+## [Unreleased]
+
+### Added
+
+- Use `amper export --optimize-png` to shrink PNG files and images inside GLB models without changing their pixels.
+
 ## [0.3.5] - 2026-12-15
 
 Faster startup, data-driven tuning and smaller exports. Every new behaviour is

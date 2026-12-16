@@ -9,6 +9,7 @@ use std::{
 
 #[derive(Default)]
 pub(super) struct Report {
+    pub(super) png_saved: Option<(u64, u64)>,
     files: BTreeMap<&'static str, Vec<(u64, PathBuf)>>,
     references: BTreeSet<PathBuf>,
 }
@@ -88,6 +89,11 @@ impl Report {
         }
     }
     pub(super) fn print(mut self) {
+        if let Some((loose, embedded)) = self.png_saved {
+            eprintln!(
+                "PNG optimization saved {loose} bytes in loose images and {embedded} bytes in GLBs"
+            );
+        }
         for (kind, files) in &mut self.files {
             files.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
             eprintln!(

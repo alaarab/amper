@@ -93,6 +93,8 @@ crates/amper_tools/src/editor.rs tower
 crates/amper_tools/src/editor/anim/panel.rs lane
 crates/amper_tools/src/editor/viewport.rs holes
 =crates/amper_tools/src/motion/measure.rs heroes #[serde(default, alias = "complete_heroes")]
+crates/amper_tools/src/export/desktop/png_opt.rs par
+crates/amper_tools/src/export/desktop/textures.rs par
 crates/amper_tools/src/netsim/demo.rs lane
 crates/amper_tools/src/retarget/mod.rs hand
 crates/amper_tools/src/retarget/quality.rs hand hands
