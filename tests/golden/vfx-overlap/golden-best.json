@@ -1,0 +1,18 @@
+{
+  "lavapipe": {
+    "overlap": {
+      "frame": {
+        "flip_mean": 0.0,
+        "flip_p99": 0.0,
+        "ssim": 1.0
+      },
+      "masks": {
+        "crossings": {
+          "flip_mean": 0.0,
+          "flip_p99": 0.0,
+          "ssim": 1.0
+        }
+      }
+    }
+  }
+}

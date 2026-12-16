@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:,">
+<title>Amper · Reference</title>
+<style>
+body {margin:0; background:#0a1019; color:#dae5ef; font:16px system-ui}
+nav {display:flex; flex-wrap:wrap; gap:0.6rem 1rem; padding:1rem 3vw; align-items:center}
+a {color:#a8deda}
+canvas {display:block; width:min(100vw,155vh); aspect-ratio:16/9; margin:auto}
+#key {display:none}
+@media (max-width:1100px), (max-height:690px) {
+    #key:not([hidden]) {display:grid; grid-template-columns:repeat(5,minmax(0,1fr)); text-align:center;
+        max-width:min(100vw,155vh); margin:0.5rem auto; font-size:clamp(13px,2.3vw,16px)}
+    #key span {padding:0.4rem 0.1rem; border-top:1px solid #283648; overflow-wrap:anywhere}
+}
+#summary {margin:0.5rem 3vw; color:#a8deda}
+output[data-samples]:not([data-done])::after {content:" " attr(data-samples) " / " attr(data-total)}
+output {display:block; margin:1rem 3vw; font:14px monospace; overflow-wrap:anywhere}
+</style>
+<nav><strong>AMPER</strong><a href="?scene=materials">Finishes</a>
+<a href="?scene=gallery">Gallery</a><a href="?scene=valley">Valley</a></nav>
+<canvas id="amper" tabindex="0" aria-label="Reference scene"></canvas>
+<section id="key" hidden aria-label="Finishes in display order"></section>
+<div id="summary"></div>
+<output id="result" aria-live="polite"></output>
+<script type="module">
+
+const url = new URL(location.href);
+for (const a of document.querySelectorAll('nav a')) {
+    const target = new URL(url);
+    target.searchParams.set('scene', new URL(a.href).searchParams.get('scene'));
+    target.searchParams.delete('amper-retry');
+    a.href = target;
+}
+const key = document.querySelector('#key');
+if ((url.searchParams.get('scene') ?? 'materials') === 'materials') {
+    for (const name of [
+        'Painted metal', 'Brushed steel', 'Chrome', 'Gold', 'Car paint',
+        'Rough oak', 'Polished walnut', 'Stone', 'Concrete', 'Brick',
+        'Linen', 'Leather', 'Skin', 'Wax', 'Plastic',
+        'Glass', 'Water', 'Rubber', 'Ground', 'Grass'
+    ]) {
+        const cell = document.createElement('span');
+        cell.textContent = name;
+        key.append(cell);
+    }
+    key.hidden = false;
+}
+const result = document.querySelector('#result');
+if (url.searchParams.has('frames')) {
+    url.searchParams.set('trace', '1');
+    history.replaceState(null, '', url);
+    result.dataset.total = url.searchParams.get('frames');
+    result.textContent = 'Measuring frames…';
+    const observer = new MutationObserver(() => {
+        if (!result.textContent.startsWith('{')) return;
+        const link = document.createElement('a');
+        const report = JSON.parse(result.textContent);
+        observer.disconnect();
+        result.dataset.done = '1';
+        report.requested_preset = url.searchParams.get('preset') || 'high';
+        report.gi_requested = report.scene === 'Gallery' && !url.searchParams.has('no-gi');
+        report.capabilities = window.amper?.capabilities ?? null;
+        if (report.backend === 'webgl2') {
+            const gl = document.querySelector('canvas').getContext('webgl2');
+            const info = gl?.getExtension('WEBGL_debug_renderer_info');
+            report.adapter = gl?.getParameter(info?.UNMASKED_RENDERER_WEBGL ?? gl.RENDERER) ?? null;
+        } else {
+            report.probe_adapter = window.amper?.probeAdapter ?? null;
+        }
+        document.querySelector('#summary').textContent =
+            `${report.frames} frames · ${report.backend} · median ${report.frame_ms.p50.toFixed(2)} ms · p95 ${report.frame_ms.p95.toFixed(2)} ms`;
+        result.textContent = JSON.stringify(report);
+        link.download = [report.scene, report.backend, report.preset, report.frames].join('-')+'.json';
+        link.href = URL.createObjectURL(new Blob([result.textContent], {type:'application/json'}));
+        link.textContent = 'Save JSON';
+        document.querySelector('nav').append(link);
+    });
+    observer.observe(result, {childList:true});
+}
+try {
+    const {default: init} = await import('./reference.js');
+    await init();
+    if (url.searchParams.has('frames')) {
+        let previous = -1;
+        const timer = setInterval(() => {
+            if (!result.textContent.startsWith('Measuring')) return clearInterval(timer);
+            const count = result.dataset.samples || 'waiting';
+            if (previous === count) {
+                result.textContent = 'Sampling stalled. Check the console and reload with trace=1.';
+                clearInterval(timer);
+            }
+            previous = count;
+        }, 60000);
+    }
+} catch (error) { result.textContent = String(error); }
+</script>
+</html>

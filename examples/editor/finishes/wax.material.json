@@ -1,0 +1,16 @@
+{
+  "shading": "Pbr",
+  "base_color": [
+    1,
+    0.63,
+    0.23,
+    1
+  ],
+  "roughness": 0.44,
+  "metallic": 0,
+  "lobes": {
+    "scattering": 0.9,
+    "transmittance": 0.7,
+    "wax_mix": 1
+  }
+}

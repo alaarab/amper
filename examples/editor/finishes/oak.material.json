@@ -1,0 +1,13 @@
+{
+  "shading": "Pbr",
+  "base_color": [
+    0.75,
+    0.39,
+    0.17,
+    1
+  ],
+  "roughness": 0.79,
+  "metallic": 0,
+  "base_color_texture": "finishes/oak.png",
+  "normal_texture": "finishes/oak-n.png"
+}

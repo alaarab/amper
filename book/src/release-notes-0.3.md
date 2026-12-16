@@ -1,0 +1,175 @@
+# Release notes: 0.3
+
+Amper 0.3.0 was tagged `v0.3.0` on 2026-12-13. Its aim is a complete, production-ready engine and
+editor. Pin the tag, then follow the [migration guide](migrating-0.2-to-0.3.md) to move a 0.2 game.
+The [changelog](https://github.com/alaarab/amper/blob/engine/CHANGELOG.md) lists every train.
+
+## What's new
+
+- **2D.** Sprites, Camera2D, 2D lights, parallax and nine-patch, plus tilemaps with terrains, a
+  TileSet editor and 2D physics with character bodies and one-way platforms. The editor's XY view
+  draws the real artwork and edits collision shapes.
+- **Editor.** Profiler and debugger panels, a remote inspector, Rhai scripting with breakpoints and
+  single-stepping, a visual shader editor, and the scene editor at 10,000 entities within a 16 ms frame.
+- **Rendering.** Spot and point shadows, mesh LOD, GPU particles, occlusion culling, depth of field,
+  motion blur, TAA, sky and aerial perspective, one Environment resource, and subsurface and coat
+  material lobes. Browser games pick WebGPU and fall back to WebGL2.
+- **Runtime.** Rapier 3D physics with a character controller and simulate-in-editor, hot reload of
+  game code, shaders and assets, audio effects and cinematic sequencing, and navigation crowds.
+- **Starting points.** Reference scenes, editable PBR materials, a benchmark runner and starter kits
+  for a platformer, a multiplayer race and VR.
+- **Security.** Signed update manifests, validated prefab and texture paths, and fuzzing of every
+  untrusted input format. See [fuzzing](fuzzing.md).
+
+## Upgrading
+
+0.3 changes APIs, file formats and the network protocol. Read the [migration guide](migrating-0.2-to-0.3.md)
+before upgrading. The changes most likely to affect a shipped game are:
+
+- Network packets carry the full 32-bit world tick (wire protocol 2). Deploy clients, spectators and
+  servers together.
+- Dedicated-server worlds must implement `PartialEq`.
+- Prefab links and material texture paths must be relative. APAK v3 packs need the 0.3 reader.
+
+## Experimental
+
+Parent-relative placement (Local) for scene and prefab children is opt-in and marked experimental in
+the editor. Scenes that don't opt in keep their 0.2 bytes. Don't rely on it for shipped content
+yet; the remaining work is tracked in issue #216.
+
+## Known issues
+
+- Non-blocking findings from the final whole-engine review are tracked in issue #222. They include
+  light and reflection-probe limits, some render-path costs, editor workflow gaps, starter coverage
+  and export packaging.
+- Not yet validated on physical hardware: GPU frame times and pipeline-cache savings, Android safe
+  areas, XR headsets, and iOS builds on a Mac. Report problems with the exact version you pin.
+
+## How 0.3.0 was checked
+
+Each area went through five rounds of independent review. The final round fixed
+every crash, data-loss, security and broken-workflow finding before the tag. One gate over every
+engine package passed on the release commit, with 1,964 tests, Clippy, and the WebGPU and WebGL2 builds.
+
+## 0.3.1
+
+Tagged `v0.3.1` on 2026-12-14, with fixes for what the games found while moving to 0.3.0. Nothing in
+the API, the wire format or the file formats changed, so moving from `v0.3.0` is a tag bump.
+
+- **Windows startup.** A 0.3.0 client on D3D12 showed a blank window for minutes. D3D12 has no
+  pipeline cache in wgpu, so each launch compiles every shader with FXC, and the lit material had
+  grown from 2 s of FXC time to 94 s. On D3D12 the shader now takes a form FXC compiles in 10 to
+  17 s, with the same output; the other backends keep the form that renders fastest. Windows now
+  starts on Vulkan, which keeps a pipeline cache, and uses D3D12 when the machine has no Vulkan
+  driver. Select D3D12 with `WGPU_BACKEND=dx12` or `"backend": "d3d12"`.
+- **D3D12 with screen reflections.** FXC could not compile one 0.3.0 resolve shader at all, so a
+  D3D12 client on the High preset with screen reflections failed to build that pipeline. It
+  compiles again.
+- **High preset shadows.** High terrain materials with nine extra textures lost their sun shadows
+  and surface detail, because the frame's texture count went over the limit and the renderer fell
+  back to stock shading. The decal maps moved to the material bind group.
+- **Reliable events.** An event type with a custom 24-bit age no longer overflows when it fits.
+- **`wasm32-wasip1`.** `amper_tools` builds for it again.
+
+The FXC check now also fails a shader that compiles too slowly, and it is part of the release gate.
+
+## 0.3.2
+
+Tagged `v0.3.2` on 2026-12-14. It takes the first engine costs the games measured on 0.3: startup,
+GPU memory and per-frame CPU. The API only gains items, and nothing in the wire format or the file
+formats changed, so moving from `v0.3.1` is a tag bump.
+
+- **D3D12 startup with DXC.** A Windows game can ship Microsoft's DXC shader compiler beside its
+  executable. `amper export windows --dxc DIR`, or `AMPER_DXC_DIR`, copies `dxcompiler.dll`,
+  `dxil.dll` and their licence files into the package, and `ci/fetch-dxc.sh` downloads a pinned,
+  checksummed release. On an RTX 3080 the `practice` example then presents its first D3D12 frame
+  in 1.4 s, where FXC takes 13.5 s. The client loads DXC only from its own folder and falls back
+  to FXC when the library cannot be used. A game without DXC behaves as in 0.3.1. Vulkan is still
+  the default, and its startup is unchanged.
+- **FXC startup limit.** On FXC the 120-second renderer startup limit restarts after each finished
+  pipeline, so a game with many pipelines is not stopped while it is still making progress.
+- **Software renderers.** The desktop client prefers a hardware GPU across the enabled backends,
+  and starts at Low on a software renderer unless the player has saved a quality choice.
+- **Depth without stencil.** A scene whose materials use no stencil gets a depth target without a
+  stencil plane: 33 MB of GPU memory instead of 66 MB at 1920×1080 with 4× MSAA. Scenes with
+  screen outlines or stencil passes keep the old format, and so does WebGL2.
+- **Render preparation.** The per-frame Prep step reuses its job order and model lookups. On an
+  M1 Max, 300 draws and 5,000 instances went from 2.88 to 1.98 ms.
+- **Shipping builds.** `amper export --release` builds with the game workspace's `shipping`
+  profile when it has one. The profile `amper new` writes now uses fat LTO and one codegen unit.
+  On one game that cut the Windows executable from 100 MB to 68 MB and CPU time per frame by 5 to
+  8 percent. The desktop export chapter has the TOML for an existing game.
+- **Headless quality.** `Headless::new_with_display` gives a headless run the windowed client's
+  quality settings, render scale and shadow size.
+
+About 2,100 more public items in the client, core, render, assets and animation crates have doc
+comments.
+
+## 0.3.3
+
+Tagged `v0.3.3` on 2026-12-14. It adds one friend list across every game and takes two more of the
+engine costs the games measured on 0.3: UI texture memory and renderer startup. The API only gains
+items, and nothing that existed changed in the wire format or the file formats, so a game that
+does not use friends moves from `v0.3.2` with a tag bump.
+
+- **Friends across games.** An account has one friend list for every game on the same account
+  service. Players add each other by exact display name or friend code, accept, decline, remove
+  and block, see which game a friend is playing, and join or invite a friend who is in the same
+  game and lobby. The stock Social screen shows it, and guest lobbies without accounts behave as
+  before. Upgrade the account service first, then the lobbies, then the clients: a lobby asks the
+  account service whether it serves friends and keeps the 0.3.1 local workflow when it does not.
+  [Add a friend across games](friends.md) has the player steps, the upgrade order and the rules
+  for what a lobby shows while two refreshes overlap.
+- **UI texture memory.** The glyph and image textures start small and grow as a game adds text and
+  images, where they were allocated at full size. Both ui-kit HUDs went from 32 MiB to 1.5 MiB of
+  GPU memory, and the Expedition menu text from 16 MiB to 256 KiB, with the same pixels.
+- **Renderer startup.** At native startup the renderer builds material shaders on its pipeline
+  workers, and a material's debug views share the material's shader module where they needed a
+  second one. On an M1 Max a rebuild of 96 pipelines took 44.9 ms with four workers and
+  166.9 ms with one. The browser's stepped warm-up is unchanged.
+- **Animation strike flag.** `RigTrace::strike` clears when the layer that set it finishes fading
+  out.
+- **Crash uploads.** `amper_crash::Destination::new` rejects a URL with an empty host.
+
+About 1,500 more public items have doc comments, and about 170 comments that described behaviour
+wrongly are corrected. Releases are now measured before the tag: `ci/perf-check.sh` checks first
+present on Vulkan and D3D12, frame CPU, GPU memory and executable size against budgets.
+
+## 0.3.4
+
+Tagged `v0.3.4` on 2026-12-14. It adds a stock Video options page. The API only gains items, and
+nothing that existed changed in the wire format or the file formats, so a game moves from `v0.3.3`
+with a tag bump.
+
+- **Video options.** Games can load a themed [Video page](video-options.md) with monitor selection,
+  borderless fullscreen, frame pacing and quality controls. A display change previews first, and
+  the countdown to keep it starts only after the renderer and window have applied it; if the
+  player does not keep it, the client restores the previous display, window and quality exactly.
+  A game's own direct settings saves keep the confirmed display, never a preview.
+- **Monitors that share a name.** The client keeps the selected monitor index while its name still
+  matches; a unique name still follows its monitor when the index changes.
+- **Reverted preset trials.** Reverting a preset trial restores custom quality values even when they
+  match another preset, where the client could save that preset's defaults instead.
+
+## 0.3.5
+
+Tagged `v0.3.5` on 2026-12-15. Every addition is opt-in, the API only gains items, and nothing that
+existed changed in the wire format or the file formats, so a game moves from `v0.3.4` with a tag
+bump and behaves as before until it opts in.
+
+- **Menu while shaders compile.** A desktop game that calls `InitCx::menu_first()` draws an
+  interactive menu while the scene renderer compiles, then checks `cx.render.pipelines_warm()`
+  before entering play. With Intel Iris Xe and Vulkan the median first menu frame came at 1.4 s
+  cold and 0.9 s warm, against 19.3 s and 4.0 s before the first scene. Display changes made in
+  the menu apply after the first scene, when the Video confirmation controls unlock. See
+  [The frame](the-frame.md#show-a-menu-while-desktop-shaders-compile).
+- **Data-driven tuning.** `Tuning<T>` loads unit stats and other numbers from JSON in
+  `data/tuning/`, reloads valid edits in development before the next simulation step and keeps the
+  last good values when an edit is invalid. Exports include the folder. See
+  [hot reload](hot-reload.md).
+- **Smaller exports.** `amper export` reports shipped bytes by asset kind, the largest files and
+  files nothing references. Opt-in options compress textures to BC7/BC5 KTX2 with a CPU fallback,
+  losslessly recompress textures and packs, strip unused buffer bytes and encode audio as Vorbis.
+  See [desktop export](export-desktop.md).
+- **Release checks.** The pre-tag performance check has budgets from three quiet series, including
+  the first limits for the time to the first menu frame and to the first scene.

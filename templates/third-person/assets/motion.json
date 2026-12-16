@@ -1,0 +1,10 @@
+{
+  "graph": "courier",
+  "params": {"pace": "f32"},
+  "layers": [{
+    "name": "base", "timeline": "world",
+    "states": {"travel": {"loop": true, "blend1d": {
+      "param": "pace", "points": [[0,"idle"],[1,"walk"],[2,"run"],[3,"jump"]]
+    }}}
+  }]
+}

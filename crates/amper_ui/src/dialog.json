@@ -1,0 +1,10 @@
+{
+  "screen": "dialog", "layer": "modal", "default_focus": "cancel", "on_back": "cancel",
+  "root": {"box": {"style": {"size":["100%","100%"], "background":[0,0,0,0.62], "align":"center", "justify":"center"}, "children":[
+    {"box":{"style":{"size":[352,200],"padding":24,"gap":16,"radius":16,"background":[27,34,52]}, "children":[
+      {"text":{"text":"Apply changes?", "style":{"font_size":28}}},
+      {"button":{"id":"apply","label":"Apply","on":{"activate":"apply"},"style":{"size":[304,48],"background":[32,108,92]}}},
+      {"button":{"id":"cancel","label":"Cancel","on":{"activate":"cancel"},"style":{"size":[304,48],"background":[51,64,88]}}}
+    ]}}
+  ]}}
+}

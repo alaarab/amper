@@ -1,0 +1,13 @@
+{
+  "shading": "Pbr",
+  "base_color": [
+    0.33,
+    0.077,
+    0.035,
+    1
+  ],
+  "roughness": 0.47,
+  "metallic": 0,
+  "base_color_texture": "finishes/leather.png",
+  "normal_texture": "finishes/leather-n.png"
+}

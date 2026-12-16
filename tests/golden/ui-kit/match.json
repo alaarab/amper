@@ -1,0 +1,328 @@
+{
+  "model": {
+    "hud.health": 0.62,
+    "hud.energy": 0.25,
+    "hud.stamina": 0.7,
+    "hud.dodge_cost": 0.3,
+    "hud.health_text": "62 / 100",
+    "hud.energy_text": "25 / 100",
+    "hud.score": "12 : 09",
+    "hud.clock": "12:45",
+    "hud.fps": "60 FPS",
+    "hud.ping": "24 ms",
+    "hud.gold": "1,240",
+    "hud.shop": true,
+    "hud.pin": false,
+    "hud.scale": 0.65,
+    "hud.slots": [
+      {
+        "name": "Diagonal",
+        "key": "Q",
+        "icon": "diagonal",
+        "sweep": 0.0,
+        "cooling": false
+      },
+      {
+        "name": "Outline",
+        "key": "W",
+        "icon": "outline",
+        "sweep": 0.0,
+        "cooling": false
+      },
+      {
+        "name": "Motion",
+        "key": "E",
+        "icon": "motion",
+        "sweep": 0.72,
+        "cooling": true
+      },
+      {
+        "name": "Pulse",
+        "key": "R",
+        "icon": "pulse",
+        "sweep": 0.31,
+        "cooling": true
+      }
+    ],
+    "hud.feed": [
+      {
+        "name": "ناعمة",
+        "detail": " → Defeated Orion"
+      },
+      {
+        "name": "Rook",
+        "detail": " → Secured East ridge"
+      }
+    ]
+  },
+  "plates": [
+    {
+      "at": [
+        -0.12,
+        0.23,
+        0.5
+      ],
+      "health": 62,
+      "max": 100,
+      "trail": 0.78,
+      "overlay": 0.12,
+      "colour": [
+        0.38,
+        0.78,
+        0.59
+      ],
+      "segments": 5,
+      "avoid_overlap": true
+    },
+    {
+      "at": [
+        0.07,
+        0.01,
+        0.5
+      ],
+      "health": 46,
+      "max": 100,
+      "trail": 0.6,
+      "overlay": 0.0,
+      "colour": [
+        0.86,
+        0.32,
+        0.29
+      ],
+      "segments": 5,
+      "avoid_overlap": true
+    }
+  ],
+  "fonts": [
+    "fonts/Inter-Regular.ttf",
+    "fonts/NotoSansArabic.ttf"
+  ],
+  "strings": "ui/strings/en.json",
+  "screen": "ui/screens/hud.json",
+  "clear": [
+    0.022,
+    0.037,
+    0.055,
+    1
+  ],
+  "number_family": "Inter",
+  "item_fields": {
+    "hud.slots": {
+      "icon": "text",
+      "key": "text",
+      "sweep": "float",
+      "cooling": "bool",
+      "name": "text"
+    },
+    "hud.feed": {
+      "name": "text",
+      "detail": "text"
+    }
+  },
+  "widgets": {
+    "minimap": {
+      "size": [
+        202,
+        168
+      ],
+      "quads": [
+        {
+          "at": [
+            0,
+            0
+          ],
+          "size": [
+            1,
+            1
+          ],
+          "color": [
+            0.12,
+            0.19,
+            0.24
+          ]
+        },
+        {
+          "at": [
+            0,
+            0.42
+          ],
+          "size": [
+            1,
+            0.16
+          ],
+          "color": [
+            0.25,
+            0.32,
+            0.36
+          ]
+        },
+        {
+          "at": [
+            0.43,
+            0
+          ],
+          "size": [
+            0.14,
+            1
+          ],
+          "color": [
+            0.25,
+            0.32,
+            0.36
+          ]
+        },
+        {
+          "at": [
+            0.15,
+            0.46
+          ],
+          "size": [
+            0.06,
+            0.08
+          ],
+          "color": [
+            0.4,
+            0.75,
+            0.92
+          ]
+        },
+        {
+          "at": [
+            0.29,
+            0.48
+          ],
+          "size": [
+            0.04,
+            0.05
+          ],
+          "color": [
+            0.4,
+            0.75,
+            0.92
+          ]
+        },
+        {
+          "at": [
+            0.49,
+            0.22
+          ],
+          "size": [
+            0.05,
+            0.06
+          ],
+          "color": [
+            0.4,
+            0.75,
+            0.92
+          ]
+        },
+        {
+          "at": [
+            0.48,
+            0.58
+          ],
+          "size": [
+            0.06,
+            0.08
+          ],
+          "color": [
+            0.93,
+            0.43,
+            0.37
+          ]
+        },
+        {
+          "at": [
+            0.78,
+            0.45
+          ],
+          "size": [
+            0.06,
+            0.08
+          ],
+          "color": [
+            0.93,
+            0.43,
+            0.37
+          ]
+        },
+        {
+          "at": [
+            0.47,
+            0.45
+          ],
+          "size": [
+            0.08,
+            0.1
+          ],
+          "color": [
+            0.92,
+            0.73,
+            0.4
+          ]
+        }
+      ]
+    }
+  },
+  "images": {
+    "diagonal": "icons/diagonal.png",
+    "outline": "icons/outline.png",
+    "motion": "icons/motion.png",
+    "pulse": "icons/pulse.png"
+  },
+  "numbers": [
+    {
+      "at": [
+        0.06,
+        0.15,
+        0.5
+      ],
+      "value": 128,
+      "color": [
+        0.9,
+        0.75,
+        0.55
+      ],
+      "scale": 1,
+      "age": 0.17,
+      "opacity": 1
+    },
+    {
+      "at": [
+        -0.13,
+        0.37,
+        0.5
+      ],
+      "value": 48,
+      "color": [
+        0.46,
+        0.96,
+        0.75
+      ],
+      "scale": 1,
+      "age": 0.26,
+      "opacity": 0.85,
+      "plus": true
+    }
+  ],
+  "markers": [
+    {
+      "at": [
+        0.52,
+        -0.05,
+        0.5
+      ],
+      "style": "ping",
+      "color": [
+        0.96,
+        0.77,
+        0.33
+      ],
+      "size": 1.8
+    }
+  ],
+  "bench": {
+    "slot": "hud.clock",
+    "minutes": 12
+  }
+}

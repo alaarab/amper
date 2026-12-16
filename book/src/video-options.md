@@ -1,0 +1,167 @@
+# Video options
+
+Use the stock Video modal to edit the player's display settings.
+
+With [menu-first startup](the-frame.md#show-a-menu-while-desktop-shaders-compile),
+you can edit the draft while shaders compile. Apply, Keep and Revert unlock
+after the first scene presents. No trial or rollback runs during startup.
+The same deadline covers stage A through that first scene.
+
+The game sees one pending value in `cx.settings.display`. Edits change
+it immediately. Window and presentation requests update it as each callback
+returns. Game Keep remembers the current value. Game Revert restores the
+last kept value, initially the startup display. Neither starts a timer.
+For example, after keeping Borderless, the game can switch back to Windowed
+and keep that instead. Only Windowed survives.
+
+The first scene uses the startup profile. After it presents, the shell
+applies the final change once, without replaying intermediate edits.
+A kept value is confirmed. An unkept change starts the usual game trial.
+The normal rules for unavailable monitors and rejected quality changes apply.
+
+`Settings::save` writes the supplied settings immediately, including the
+display in a saved clone, and returns errors directly. The shell's
+`save_settings` request uses the last kept display. On close, the game
+receives `CloseRequested` before `allow_close`. A veto leaves saves in
+that order. Closing before the first scene leaves direct saves on disk.
+
+1. Load a font in your startup function. Use the desktop UI's default
+   `UiScale::Reference` policy. Load the page once and store it on your game.
+
+   ```rust,ignore
+   use amper_client::video::{Video, THEME};
+
+   let video = Video::load(cx, THEME)?;
+   ```
+
+2. Give your game a `video_open: bool` field. Set it to true when the player
+   chooses Video. Call `show` before dispatching other menus in `Game::ui`.
+   Keep calling it every frame during confirmation so the player can see
+   the countdown and choose Keep or Revert. Back returns false.
+
+   ```rust,ignore
+   if self.video_open {
+       self.video_open = self.video.show(cx);
+       return;
+   }
+   ```
+
+3. Bind the menu directions, `ui_accept` and `ui_back` to keys and pad buttons
+   as described in [UI](ui.md). Bind Tab to `ui_tab_next` and Shift+Tab to
+   `ui_tab_prev`. Move to a value and select it to cycle. The custom cap
+   buttons adjust the limit by one frame per second, from 1 to 1,000 FPS.
+   From uncapped, minus selects 59 FPS and plus selects 61 FPS.
+
+4. On desktop, pick Exclusive fullscreen to choose a listed refresh rate.
+   Borderless uses the desktop mode. Windowed offers sizes that fit the
+   desktop when the platform lists modes. On Wayland there are no listed
+   window sizes to choose from. The window system controls placement and
+   may restrict fullscreen modes. On Steam Deck, the page checks the compositor's output and mode
+   list. Native phones and tablets omit the window, monitor and resolution
+   rows. Browsers also omit VSync, frame latency and the unfocused cap.
+   Both still offer frame caps and graphics options.
+
+5. Select Apply to try changes. Keep becomes available after the new frame
+   presents and any window resize settles. Revert or Back cancels a trial
+   started on this page. During a game trial, Keep and Revert are disabled.
+   Back closes the page without changing the game trial.
+   The 15-second countdown starts after the renderer rebuild and display
+   change finish.
+   The first settled frame can restart a running countdown.
+   If no frame appears or the window keeps resizing, the original deadline
+   still applies. A late frame cannot restart an expired countdown.
+   Reset stages the platform defaults while preserving the startup backend,
+   game-managed particle budget and system-managed window choices. Apply to preview the reset.
+   On a software renderer, Reset does not bring back the Low preset that a first launch
+   picks there; choose Low yourself.
+   If the latest output list lacks the trial monitor for a full second,
+   the shell cancels the trial. A list containing it resets the timer.
+   Moving the window updates Auto's output without cancelling the trial.
+   The shell does not poll for monitors. If a disconnect produces no event,
+   the countdown still reverts an unkept trial.
+   If restoring the window fails, the shell tries a default window on the
+   primary display. This can also fail. Select Retry restore or Reset to
+   try again. If the previous monitor is gone and the fallback succeeds,
+   use that window to start another trial.
+   If the renderer fails to rebuild, the previous renderer
+   keeps drawing. Select Retry restore or Reset to try restoring both again.
+   Neither failure replaces your confirmed settings. If your game requests
+   a display change during recovery, the shell tries to finish restoring
+   first. If that fails, the preview stays private and the game request is
+   rejected. The game can submit it again after recovery.
+   If a save fails, check storage and select Retry save.
+
+6. To restyle the page, copy `crates/amper_client/src/video-theme.json`.
+   Pass the contents of your copy as the second argument to `Video::load`.
+   Keep the style names. The page loads these styles separately from other menus.
+
+## Mixing Video with game controls
+
+Use the page for its built-in confirmation countdown. Only its Keep button
+accepts a Video trial. Loading the page alone changes no display behaviour.
+
+You can keep your own controls for any of the same fields. Edit the live
+`cx.settings.display` and use `cx.shell.confirm_display` for your own changes.
+A game edit first asks the shell to restore any active Video trial.
+After restoration the shell fits the game's request to the available outputs.
+A game confirmation alone cannot
+accept a Video preview or its fallback window.
+
+During a game trial, your menu reads its pending display in `cx.settings.display`.
+Calling `Settings::save()` writes that pending display too. Revert and expiry
+restore the live settings but usually leave the file alone. Use the shell's
+save request to save other preferences with the confirmed display.
+
+Game requests can retain the confirmed manual scale and range while changing
+other fields. Only Video can submit a new scale or range above 100%.
+Calling `set_preset` in game controls replaces a Video manual scale with Auto
+and the preset's range. Confirm to save the preset. Revert or let the trial
+expire to restore the previous manual scale and exact custom quality.
+Even when a custom profile matches another preset, rollback preserves
+its values and original preset name. This also applies to game menus
+that never load Video.
+If the system refuses a game rollback, the countdown ends and your menu
+sees the display still in use. You can make another request immediately.
+Changing presets on the Video page preserves manual scale.
+
+During initialization the renderer adopts the game's preset and quality.
+Calling `set_preset` here also returns a saved Video manual scale to Auto.
+Window and presentation changes still go through the normal game trial.
+
+## Saved settings
+
+During a Video trial or recovery, `cx.settings.display` in both `Game::ui`
+and `Game::shell_event` holds the last confirmed preferences. The preview
+and any fallback window stay private to the shell. Read `cx.display.applied`
+for the fitted monitor, mode and framebuffer. The monitor is the output
+chosen by the fitter. The window system may place the window elsewhere.
+You can save audio or input changes with `cx.settings.save(key)` during a trial. After Keep, the next
+callback sees the new confirmed preferences. Save the live settings your
+callback receives. Saving a copy kept from an earlier frame overwrites newer
+choices, including a display the player has since kept.
+
+Only keeping a change made on this page creates `"video": 1` inside `display`.
+An ordinary `Settings::save()` preserves an existing marker.
+Opening the page, cancelling a trial or saving unrelated settings does not
+opt a game in. Files without this marker keep the 0.3.1 preset rules.
+They ignore saved AO and SSGI overrides and scale values above 100%.
+Marked files can restore those overrides and the extended scale range.
+
+## Graphics
+
+The preset reads Custom when the quality details differ from the preset.
+The comparison ignores manual scale, the entire scale range and
+game-managed particles.
+Select the preset to restore its quality details.
+A game without a scene renderer gets disabled graphics rows. Bloom needs
+a scene bloom pass. HDR means internal scene rendering with 4x MSAA on
+a supported adapter. It does not switch the monitor to HDR.
+Editing scale overrides the preset limits used in 0.3.1. Manual scale runs
+from 50% to 200%. Supersampling stops at the device texture limit or
+16.4 million pixels. GL stops at 100%. Auto follows the preset.
+
+The default particle row reads Game managed. To enable it, call
+`.with_particle_budget()` on the loaded page. The normal desktop status line
+then says the particle budget is editable. Trials, errors and platform
+limitations can replace that message. Use
+`cx.settings.display.quality.particles` as the budget in your emitter logic.

@@ -1,0 +1,715 @@
+# Changelog
+
+All notable changes to Amper are recorded here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/). The engine does not
+follow semantic versioning yet: one release may rename a method, add a field or
+change a JSON key.
+
+## [0.3.5] - 2026-12-15
+
+Faster startup, data-driven tuning and smaller exports. Every new behaviour is
+opt-in: a game that changes nothing starts, saves and exports as on 0.3.4. The
+API only gains items, and nothing that existed changed on the wire or in a file
+format.
+
+### Added
+
+- `InitCx::menu_first()` lets desktop Vulkan, D3D12 and Metal games draw an
+  interactive menu while the scene renderer compiles. Check
+  `cx.render.pipelines_warm()` before entering play. The default startup
+  placeholder is unchanged. On a shared host running debug `practice` with
+  Intel Iris Xe, Vulkan and Weston, the median first UI marker moved from
+  19.323 s to 1.358 s cold and from 4.048 s to 0.875 s warm. See
+  [The frame](book/src/the-frame.md#show-a-menu-while-desktop-shaders-compile)
+  for the five-launch measurements and first-scene times. Display edits made
+  in the menu are visible to the game and saved at once; the final choice
+  applies after the first scene, when the Video confirmation controls unlock.
+
+- Tune unit stats in JSON and see valid edits before the next simulation step
+  after debounce. On the GPU test host, a warm debug rebuild of the tuning example took
+  890 ms. Saving damage took 130 ms to reach the running example (median
+  of five saves). Invalid edits keep the last good stats. Desktop and web
+  exports include `data/tuning/`.
+
+- `amper export` reports shipped bytes per asset kind, the largest files and
+  files nothing references. New opt-in options: `--compress-textures` (BC7/BC5
+  KTX2 with full mips, and a CPU fallback for GPUs without BC) cut one game's
+  asset tree from 1,300,217,696 to 1,219,038,632 bytes and its texture GPU
+  payload to about a third, or to 1,129,425,312 bytes with
+  `--recompress-textures`; `--recompress-packs` cut another from 312,731,318
+  to 288,396,997 bytes. Both recompression passes are lossless but decode about
+  three times slower, so they stay opt-in. Also `--strip-buffer-gaps`, and
+  Vorbis for WAV clips and selected music. A game that opts into nothing
+  exports the same bytes as before.
+
+### Changed
+
+- The pre-tag performance check now waits up to 5 minutes for quiet hardware instead of giving up immediately. Developers can compare 3 startup and frame CPU series when setting budgets, up from 1.
+- `scripts/integration-gate --full` runs the whole pre-tag gate (tests, clippy,
+  wasm, rustdoc, deny, notices, book, Windows builds, FXC, D3D12, game builds)
+  with bounded parallel stages, and skips stages that already passed on the
+  same clean tree and toolchain. On a busy GPU test host a cold run took 38 minutes
+  (17 of them queued) against 128 for the serial steps.
+
+## [0.3.4] - 2026-12-14
+
+A stock Video options page that games can load. The API only gains items, and
+nothing that existed changed on the wire or in a file format.
+
+### Added
+
+- Games can load a themed [Video options](book/src/video-options.md) page with monitor selection, borderless fullscreen, frame pacing, quality controls and timed display rollback.
+
+### Fixed
+
+- When monitors share a name, the client keeps the selected monitor index if its name still matches. A unique name still follows a monitor when its index changes.
+- Reverting a preset trial now restores custom quality values even when they match another preset. Previously the client could save the preset defaults instead.
+
+## [0.3.3] - 2026-12-14
+
+One friend list across every game, and two more of the engine costs the games
+measured on 0.3: UI texture memory and renderer startup. The API only gains
+items. The friends messages are new and opt-in, and nothing that existed
+changed on the wire or in a file format.
+
+### Added
+
+- Share account friends across games with exact name or code requests, blocking, game presence and local party joins. This feature is additive. Existing guest lobbies and Social screens keep their defaults. Upgrade the account service first, then the lobbies, then the clients; the book's Friends chapter has the steps.
+
+### Changed
+
+- UI textures now grow as you add text and images, cutting GPU memory from 32 MiB to 1.5 MiB on both ui-kit HUDs and from 16 MiB to 256 KiB for Expedition menu text while fitting the same content.
+- At native startup the renderer builds material shaders on its pipeline workers, and a material's debug views share the material's shader module. On an Apple M1 Max running Metal, a same-device rebuild of 96 pipelines fell from 166.9 ms with one worker to 44.9 ms with four (median of five alternating runs, no pipeline cache file). The browser's stepped warm-up is unchanged.
+
+### Fixed
+
+- `RigTrace::strike` clears when the layer that set it finishes fading out. It stayed set after the only striking layer stopped.
+- `amper_crash::Destination::new` rejects an upload URL with an empty host.
+- About 170 doc comments that described behaviour wrongly are corrected, and about 1,500 more public items have doc comments.
+
+Before a tag, `ci/perf-check.sh` now measures first present on Vulkan and D3D12, frame CPU, GPU memory and executable size on the release commit against budgets in `ci/perf-budgets.txt`.
+
+## [0.3.2] - 2026-12-14
+
+The first engine costs the games measured on 0.3: D3D12 startup, GPU memory
+and per-frame CPU. The API only gains items, and there are no wire or file
+format changes.
+
+### Added
+
+- `amper export windows --dxc DIR` and `AMPER_DXC_DIR` package the DXC libraries and their licence files beside the game.
+- `Headless::new_with_display` applies the windowed client’s quality settings, render scale and shadow size without a window or settings file.
+
+### Changed
+
+- Windows games that ship DXC use it for D3D12. On an RTX 3080, `practice` presented its first frame in 1.4 s with DXC and 13.5 s with FXC (medians of three launches each from a Windows folder on a quiet machine). On Vulkan, shipping the libraries does not change startup.
+- A scene whose materials use no stencil gets a depth target without a stencil plane. At 1920×1080 with 4× MSAA that is 33 MB of GPU memory instead of 66 MB. Scenes with screen outlines or stencil passes, and WebGL2, are unchanged.
+- Render Prep reuses job order and model lookups. On an M1 Max, a headless 1080p High scene with 300 draws and 5,000 instances went from 2.88 to 1.98 ms per frame (median of five alternating release runs).
+- The `shipping` Cargo profile in `amper new` projects uses fat LTO and one codegen unit where it used thin LTO. On one game that cut the Windows executable from 100 MB to 68 MB and CPU time per frame by 5 to 8 percent, for a longer build. The book's desktop export chapter has the TOML for an existing game.
+- `amper export --release` builds with the game workspace's `shipping` profile when it defines one, and with `release` otherwise, and prints the profile it used. A game that already has a `shipping` profile gets it on its next export.
+
+### Fixed
+
+- On D3D12 with FXC, the 120-second renderer startup limit restarts after each finished pipeline.
+- The desktop client prefers a hardware GPU across enabled backends and starts at Low on a software renderer unless the player has saved a quality choice.
+
+## [0.3.1] - 2026-12-14
+
+Bug fixes for 0.3.0, found by the games moving to 0.3. There are no API, wire
+or file format changes. Games pin the `v0.3.1` tag.
+
+### Fixed
+
+- A Windows client no longer sits on a blank window for minutes at startup.
+  wgpu keeps no pipeline cache on D3D12, so every launch compiled every shader
+  with FXC, and the lit material's fragment shader needed 94 s of FXC time, up
+  from 2 s in 0.2.0. On D3D12 it now reaches its indirect light, shadows and
+  lights through one call each and compiles in 10 to 17 s, with the same
+  pixels. The other backends keep the 0.3.0 call structure for the indirect
+  light, which renders faster there, and the same frame cost. See the Windows
+  backend change below.
+- D3D12 can create the MSAA nearest-colour resolve pipeline again. FXC failed
+  the 0.3.0 shader with an internal error, which stopped a D3D12 client on the
+  High preset with screen reflections.
+- Restored sun shadows and surface detail on High terrain materials that use nine extra textures.
+- Reliable events with custom 24-bit ages no longer overflow when they fit in a snapshot.
+- `amper_tools` builds for `wasm32-wasip1` again. The script editor's client
+  and clipboard crates are native-only, as they were in 0.2.
+- The golden test targets (`cargo test -p amper_tools --features golden`) and
+  `ci/windows-gpu-check.sh` compile again. Their debug views fixture still
+  listed two shadow cascades.
+
+### Changed
+
+- The automatic Windows backend is Vulkan, with D3D12 as the fallback for a
+  machine with no Vulkan driver for its GPU. Vulkan starts from the pipeline
+  cache. `WGPU_BACKEND=dx12`, or `"backend": "d3d12"` in the settings file,
+  selects D3D12. A game that worked around the slow start by forcing Vulkan
+  can remove the workaround.
+- `ci/fxc-check.sh` fails a shader that takes more than 30 s of FXC CPU time
+  and prints the five slowest, so D3D12 compile time is checked on every run.
+
+## [0.3.0] - 2026-12-13
+
+The 0.3 release aims at a complete, production-ready engine and editor. Read
+the [release notes](book/src/release-notes-0.3.md) for an overview and follow
+the [0.2 to 0.3 migration guide](book/src/migrating-0.2-to-0.3.md) before
+upgrading. Games pin the `v0.3.0` tag.
+
+### Release trains since 0.2
+
+| Train | Highlights |
+| ---: | --- |
+| 62 | Render area: colour and glow parity, spot and point shadows, mesh LOD, GPU particles, occlusion culling, depth of field, motion blur and TAA, sky and aerial perspective, and the WebGPU to WebGL2 browser launcher |
+| 63 | Foundation: incremental builds, async shader compile, live shader and asset reload, measured dev-loop budgets and contributor guides |
+| 64 | Platform: 2D sprites, cameras, lights and parallax, tilemaps and the TileSet editor, 2D physics with character bodies and one-way platforms, XR and mobile export work |
+| 65 | Render follow-ups: one Environment resource, skinned motion vectors, occlusion bakes, subsurface and coat lobes |
+| 66 | Editor: profiler and debugger panels, remote inspector, Rhai scripting with breakpoints, the visual shader editor |
+| 67 | Runtime: Rapier physics with a character controller and simulate-in-editor, hot-reloadable game code, audio effects, navigation crowds |
+| 68 | Reference scenes, editable PBR materials, a benchmark runner and the starter kits |
+| 69 | Editor performance at 10,000 entities and XY 2D authoring |
+| 70 | Security review and fuzzing: signed update manifests, validated prefab and texture paths, cargo-fuzz targets |
+| 71 | The 0.2 to 0.3 migration guide |
+| 72–75 | Whole-engine critic round 1 fixes: runtime, foundation, XY artwork, render, platform, XR, iOS and editor |
+| 76 | 32-bit network ticks (wire protocol 2) and single-voice audio crossfades |
+| 77–78 | Critic round 2 fixes: bounded 2D buffers, wrapped text carets, safe site packaging, render, editor and foundation |
+| 79–81 | Critic round 3 fixes: starters export and finish as authored, MultiMesh targets, browser text editing, nested cinematic audio, editor fixes, experimental parent-relative placement |
+| 82–83 | Critic round 4 fixes: multiplayer first arrival, skinned palettes, trimmed cinematic audio, editor shortcuts and overlays, browser edit delivery |
+| 84 | Final-round blocking fixes: starter panics, dedicated-server handoff, F4 script stepping, render-target instance transforms |
+
+### Added
+
+- A full 2D toolkit: sprites, Camera2D, 2D lights, parallax, nine-patch,
+  tilemaps with terrains, a TileSet editor and 2D physics.
+- Editor profiler, debugger, remote inspector, Rhai scripting with
+  breakpoints and stepping, and a visual shader editor.
+- Rapier 3D physics with a character controller and simulate-in-editor.
+- Hot reload of game code, shaders and assets.
+- Rendering: spot and point shadows, mesh LOD, GPU particles, occlusion
+  culling, depth of field, motion blur, TAA, sky and aerial perspective.
+- Reference scenes, editable PBR materials, starter kits and a benchmark runner.
+- Signed update manifests and fuzzing of every untrusted input format.
+
+### Experimental
+
+- Parent-relative placement (Local) for scene and prefab children is opt-in
+  and marked experimental in the editor and the book. Scenes that don't opt in
+  keep their 0.2 bytes. Remaining work is tracked in issue #216.
+
+### Breaking changes
+
+Follow the [0.2 to 0.3 migration guide](book/src/migrating-0.2-to-0.3.md)
+before repacking assets or publishing updates.
+
+- Add fields to full `Material`, `Model`, `PostProcess`, `DevOverlay` and
+  `Manifest` literals. Handle `DebugView::Lod` and `Dock::Workspace`.
+  Material texture arrays now have eight entries.
+- Use relative prefab links and project-relative material texture paths.
+  Instances now inherit missing source children. Exported branches can
+  retain links and omit unchanged descendants. Package their dependencies.
+- Ship new readers before writing APAK v3 packs. Clear generated LODs
+  before editing imported geometry.
+- Check reduced-tier bloom and the smaller fragment texture budget.
+  Select a browser backend explicitly. Keep authenticated lobby code native.
+- Review saved trigger overrides for conflicts between analog and digital inputs.
+- Network packets carry the full 32-bit world tick (wire protocol 2). Deploy
+  0.3 clients, spectators and servers together.
+- Dedicated-server worlds must implement `PartialEq`; handoff rejects lossy
+  checkpoints.
+
+### Rollout notes
+
+- If you used the development physics crate with bincode, regenerate
+  rollback checkpoints and hashes for Postcard.
+- Sign update manifests and verify them with embedded release keys.
+  Account tickets keep their wire format with ed25519-dalek 3.
+
+### Known issues
+
+- Non-blocking findings from the final whole-engine review are tracked in
+  issue #222. They include light and probe limits, render-path costs,
+  editor workflow gaps, starter coverage and export packaging.
+- Not yet validated on physical hardware: GPU frame times and pipeline-cache
+  savings, Android safe areas, XR headsets, and iOS builds on a Mac.
+
+## [0.2.0] - 2026-12-13
+
+The first public early-access release. The train numbers below follow the
+first-parent merges on the engine branch. See the API rename table below
+and the [migration guide](book/src/migrating-48-to-52.md) when upgrading.
+
+### Release trains since 0.1
+
+Before the numbered trains, Amper added the client shell, replication,
+transport, animation, UI, audio and rendering. Early merges added deferred
+asset loads, UI render targets, pose hooks, Vulkan pipeline caching,
+WebGL2 texture streaming and heap reports.
+
+| Train | Highlights |
+| ---: | --- |
+| 1 | Windows builds, render debug views and Steam friends |
+| 2 | Instancing counters, cosmetic variants and a Wasm shipping profile |
+| 3 | Steam Input, animation budgets and smaller native builds |
+| 4 | Updated engine guides |
+| 5 | Lower browser memory use for GL uploads, UI and texture streams |
+| 6 | Keyboard and wheel menu navigation and display modes |
+| 7 | Connection failure reasons and separate announcement and ping audio tracks |
+| 8 | Modifier chords and gamepad replay |
+| 9 | D3D12 shader checks with FXC |
+| 10 | Seat retention for stalled clients and server transport tests |
+| 11 | Display confirmation, device loss recovery, audio fixes and peak heap tracking |
+| 12 | Continued input during clock lag and bounded keepalives |
+| 13 | Text entry and fixes to rendering, loading and networking |
+| 14 | Shadow settings and deterministic render tests |
+| 15 | Touch input, stuck key fixes and grapheme editing |
+| 16 | Pinned CI image and stricter dependency and integration checks |
+| 17 | Browser checks and fixes for dependency advisories and CI failures |
+| 18 | Visibility culling and required browser and dependency checks |
+| 19 | Hidden tab handling, GPU checks and a debug view fix |
+| 20 | Per-snapshot size reporting for hosts |
+| 21 | Keyframe resend timing and regression coverage |
+| 22 | Submission timing, fewer redundant state changes and joint-sized palette uploads |
+| 23 | Static world culling before draw preparation and shared instances across views |
+| 24 | Browser worker keepalives and preservation of unreadable settings |
+| 25 | Bounded startup image decoding, GPU allocator reports and memory hints |
+| 26 | Parallel D3D12 pipeline creation |
+| 27 | Window sizing, headless UI input and stock mesh primitives |
+| 28 | World UI beyond 1,024 calls and key type re-exports |
+| 29 | Programmatic particles, billboards, tighter shadows and world UI depth |
+| 30 | Shared poses, crowd culling and painted UI skins |
+| 31 | Scene growth, GL atlas fixes, dual licensing, starter examples and public API renames |
+| 32 | Runtime static worlds, frozen poses, simpler joins and the skinned example |
+| 33 | Touch controls, safe areas, suspension, mobile quality, join compatibility and lazy WebGL2 pipelines |
+| 34 | Custom audio buses, shrinkable UI, ellipsis and prediction policies |
+| 35 | Correct control drop accounting for join prefaces |
+| 36 | Android NativeActivity starter and per-instance mesh part masks |
+| 37 | Rotation for UI nodes, images and text |
+| 38 | UI fills and more reliable WebTransport shutdown under load |
+| 39 | UI image masks and world label outlines and shadows |
+| 40 | iPhone client builds |
+| 41 | iOS starter verified on macOS in CI |
+| 42 | Caret placement, clipping and focus fixes for rotated controls |
+| 43 | UI prefabs, live editing, graph validation, art export and retargeting |
+| 44 | Art workflow, text quality, animation diagnostics and VFX improvements |
+| 45 | Character motion, UI widgets, camera effects, audio mixing, streaming and parties |
+| 46 | Asset hot reload, art watching, warm captures and animated nine-slice skins |
+| 47 | Optional lobby integration, incremental art baking, LOD export and feature tour |
+| 48 | Team tint for baked art and browser lobby support |
+| 49 | Lobby client recovery and build speed improvements |
+| 50 | Replay clips, game feel, animation events, abilities and status effects |
+| 51 | Cue tables, two-client online tests and animation event fixes |
+| 52 | Editor overlay, image pipeline, shadows and online recovery |
+| 53 | HUD editing, volumetric fog and build provenance |
+| 54 | Baked lighting, reflections, standalone editor and asset browser |
+| 55 | Physically based materials and ground-truth ambient occlusion |
+| 56 | Reorganized book and improved reading layout |
+| 57 | Scene tree and inspector in the editor |
+| 58 | Editor previews and animation tools, terrain, game-defined prediction and settings, APAK assets, self-hosted lobbies and accounts |
+| 59 | Live scene viewport, editor improvements, decals and engine independence from game projects |
+| 60 | Viewport gizmos, terrain editing and streaming, property animation, asset previews, self-hosting and crate packaging |
+| 61 | Resizable editor docks, keyboard navigation, snap settings, animation curves, material editing and browser terrain streaming |
+
+Between trains, browser fullscreen began requiring a user gesture,
+mesh slots began rejecting non-finite constants and ground shadows outside
+the representable range were skipped.
+
+### Platform, tooling and gameplay details
+
+When constructing an `amper_edit::Entity` by hand, set `detached` to `false` or use
+`..Default::default()`. Make Local sets this flag on detached prefab children.
+Older scene files load with the flag off.
+
+#### Tools
+
+- `amper art watch <unit-dir>` rebuilds and atomically replaces the unit pack on source edits.
+- Unix capture servers reuse a headless client across screenshots. `amper capture request` falls back to a cold render, and `amper capture status` lists active and queued work. Art gameview, portrait and golden renders share the machine limit set by `AMPER_CAPTURE_SLOTS`.
+
+#### Game changes
+
+- Stock and emissive materials use `Look::color` for per-instance team tint on masked `amper art` atlases. Re-export and repack old bakes to mark the coverage channel. Gameview and portraits use the same shader.
+
+- Use `amper_net::lobby::LobbyService` for friends, presence, parties, invitations and match tickets. Run `amper_lobby` to host a guest service.
+
+- Stock materials support per-model rim and Fresnel strengths. Scenes can draw soft ground shadows under units.
+- Graph look chains can ease toward and away from targets with an optional half_life.
+- Locomotion states can opt into terrain height queries with eased foot IK and pelvis adjustment.
+- A tested humanoid graph combines locomotion, a timed attack, additive hit reaction and death.
+- Graph states can opt into `root_motion`. Read each update’s displacement and turn with `LayerView::root_motion()`.
+- The graph guide shows how to keep direction and speed blends in phase across different stride lengths.
+- The retarget proof checks CPU and GPU silhouettes and measures shared clip memory.
+- A headless animation test renders two shared clips on two target rigs to an optional SVG contact sheet.
+- Load one humanoid clip set for several skeletons with `RetargetSet` and `Anim::register_retargeted`.
+- Screens and nodes can animate on push, pop and `Ui::replace`.
+- Widget styles can animate a `focused` look alongside hover, press, selection and disabled looks.
+- Menus can use wrapping grids, tab panels, momentum scrolling, a scrollbar and a bundled modal dialog.
+- Screens can flag small or truncated labels in dev builds and with `amper ui-check`.
+- The `ui_gallery` example shows a responsive player, queue and mixer with headless PNG capture.
+
+- Heap scopes now cover direct source reads, sidecars and palette storage. `Snapshot::unscoped()` exposes the existing `other` row.
+- After upload, `Assets::release_uploaded_to_path` can free an embedded model source when the same file is available externally.
+- With `heap-scopes`, log live bytes by subsystem with `amper_client_core::heap::report()`.
+- Themes, screens and widgets can play bank cues automatically on UI events.
+- Music supports beat and bar transitions, intensity-controlled stems and bus-driven ducking.
+- Sound and bus quotas support stealing policies. Cues can avoid repeats, use occlusion and inherit filtered mix snapshots.
+- Run `amper audio-check` to check banks, file formats, peak levels, estimated loudness and unused cues without an audio device.
+
+- Camera helpers add seeded shake, follow, edge scrolling and zoom smoothing.
+- Presentation layers can pause or slow animation, VFX and displayed simulation motion independently.
+- HUD JSON supports number pops, delayed bar drains and node shake.
+- Impact recipes add two-socket ribbons, expanding rings and capped fading decals.
+- Closed opaque character materials can add a depth-tested pixel-width rim with `MaterialModule::with_screen_outline`.
+- Image and icon nodes can use precomputed MSDF icons through `Ui::register_msdf`.
+- World UI can batch health bars and names with distance fading and screen HUD exclusion.
+
+- Call `RenderSetup::warm_pack_pipelines` to compile selected browser materials during loading.
+- Use `Assets::stream_pack` to defer distant models, textures and audio until a playable frame presents.
+- The browser fixture test compares KTX2 color encodings, pack sizes and CPU fallback pixels.
+- Enable `load-profile` to read browser load times with `amper_client::load_profile()`.
+- Image and nine-slice nodes can play sprite sheets with looping and ping-pong playback.
+
+- Native debug builds with `dev` can call `cx.watch_assets(dir)?` to reload models, textures,
+  clips, animation graphs and VFX recipes. Subscribe to tuning edits with `cx.assets.watch_data(path)?`.
+
+- UI text supports OpenType `features`, ordered theme `font_fallbacks` and a theme `number_style` for floating world numbers.
+- Screen text styles can set `text_glow`, `text_shadow.softness` and `text_gradient`.
+  The gradient runs from top to bottom on each line.
+- `amper art all --changed` skips verified steps and reuses the pack produced during validation.
+- Art check and gameview flag lost shader colour by material name. Atlas baking now supports mixed diffuse and emission shaders.
+- Art export can bake base colour, team coverage and emission into one atlas material.
+- The shared art exporter can generate mesh LODs from triangle targets.
+- VFX mesh slots can use `blend: "alpha_over"` to darken the scene. Set `emission_limit` per slot
+  to change the emission cap on HDR frames.
+- UI themes and styles can set `min_text_px` in logical pixels. Text styles can set `line_height`.
+  `Ui::text_metrics` reports the drawn font size, measured and available space, and whether the text was cut short.
+- Animation graphs reject a state whose blend tree expands to more than 65,536 points.
+  Repeated references count each time. The loader checks the size before allocating the tree.
+- `QualityPreset`, `render::Preset` and `DeviceClass` gained a variant each (`Mobile`, `Mobile`, `Touch`) and are now
+  `#[non_exhaustive]`, so later tiers and devices don't break games again. A `match` on one of them in a game needs
+  a wildcard arm. To stay warning-free on both the old and the new engine, replace one named arm with `_`. For
+  example, `Low => 0, High => 2, _ => 1` instead of listing `Medium`.
+
+#### Added
+
+- `RenderSetup::set_film_grain` adds optional film grain after grading on every preset.
+  UI and preview targets stay clean.
+- `RenderSetup::set_emissive_material` adds a model's packed emission after lighting.
+  `amper art gameview` uses it so artists can see glowing parts in the engine.
+- `amper art` can run several Blenders at once. Set `AMPER_ART_SLOTS` to choose how many.
+  The default load limit is 1.5 times the CPU thread count. `amper art status` shows the
+  slots, load and limit.
+- `amper art portrait` renders unit portraits and icons from a pack with the engine renderer.
+  List them in `art.json` to get PNGs, a labelled sheet and a file list without starting Blender.
+- `amper art` finds shared Blender kits on `AMPER_ART_KIT_ROOTS` and records build inputs in
+  `provenance.json`. Use `--profile FILE` to give one unit different budgets, colours and clip names.
+- `amper art` adds quick draft reviews, JSON summaries and a setup check with `doctor`.
+  Units can set a triangle minimum, limits for each detail level, a maximum texture edge
+  and a total clip duration limit.
+- Games can measure a join from dial through first draw with `client::JoinTiming`.
+- Hosts can opt into a first-step keyframe for joining and returning seats.
+- Opt-in join progress exposes retry countdowns, host and loading waits, and typed failures.
+- Party membership now survives matchmaking, timed ready checks, loading and reconnect. Joining with a short code is optional.
+
+- Added an opt-in online flow with room invites, ready checks and recovery advice.
+- Added a two-client loopback example with ordered flow assertions and a headless menu gallery.
+- Added themed online menus with ready states, code entry and loader progress.
+- Added a two-client loopback example with ordered flow assertions and a headless menu gallery.
+  Both players return to their party after the match.
+- Party membership survives matchmaking, timed ready checks, loading and reconnect.
+  Joining with a short code is optional.
+- Online menus include a party bar, invite toast, queue timer, team lobby, ready check,
+  player loading bars and reconnect controls.
+
+- `amper retarget` rewrites clips made for one humanoid rig for another, from automatic bone
+  mapping or a profile file, refuses a rig with left and right swapped or a bone it cannot tell
+  from another (`retarget map --write-profile` still writes the mapping to edit), warns when a
+  rig's sides cannot be checked and it faces the other way, and reports limb direction, hand
+  twist, foot slide and foot height for each clip. `amper pack --clips` merges the result into the
+  target's pack (`docs/retarget.md`).
+- Work on a HUD live in development builds: with `InitCx::watch_ui`, saving a screen, fragment, theme or strings
+  file rebuilds the screens that read it in place, keeping focus, scroll, text being typed and node references by
+  `id`, and a broken save, of a screen or of a theme the UI holds itself, keeps the last good tree and shows the
+  error until every file is good again. `Ui::set_inspector` outlines the node under the pointer as drawn and lists
+  its file and place in it, the `for` pass or fragment it came through, the screen's size class, rect, rotation,
+  clip, mask, resolved style, binds, actions and parents; while it is on, every click is the UI's. Both need the
+  `dev` feature.
+- Package the Hello, Amper starter for the arm64 iOS simulator or a device with `scripts/ios-app`.
+- Set UI letter spacing in reference units for labels and text inputs.
+- Repeat atlas images and skins at a configurable scale and composite them with multiply blending.
+
+- UI nodes support clockwise rotation around a configurable pivot, including nested skins, images, text, pointer hits and rotation tweens.
+
+- UI nodes and their descendants can be clipped by a registered image's alpha, including under rotation.
+- World UI label styles support SDF outlines and soft shadows in HUD documents and Rust.
+
+- Build debug-signed Android NativeActivity APKs for the `hello_window` starter
+  on arm64-v8a and x86_64 with `scripts/android-apk`.
+- Resolve named mesh parts at load time and select which parts each skinned or rigid instance
+  draws and casts shadows from, including socket attachments and render targets.
+- glTF mesh names, with node names as a fallback, remain available from packed models for
+  part selection across LODs.
+- Games can override prediction correction classification, snap distance and blend duration
+  through `Predicted::correction_policy`.
+- Animation graphs can supply a `lean_fallback` table for procedural lean presets.
+- Motion gate JSON accepts `required_units` for the required roster. Existing
+  `complete_heroes` configurations still load.
+- UI flex items can opt into `shrink` and use `min_size` and `max_size` to bound their size.
+- UI text can opt into `overflow: "clip"` or `overflow: "ellipsis"` to fit the laid-out box.
+- `amper art` runs a unit's Blender script through build, export, check, review sheet, critic
+  packet, pack and a headless engine render, from one `art.json` per unit
+  (`docs/art-pipeline.md`). It writes only into an output folder it made or found empty, runs
+  Blender one at a time per machine across users, and stops waiting for a busy machine or
+  another run's Blender after 30 minutes.
+- **UI prefabs and window-shape layouts.** Fragments take `params` and `args` that fill `{name}`
+  placeholders in ids, binds, actions, text and styles, and an instance overrides its root's
+  properties. A `for` block stamps nodes at load by a literal count or one the game names with
+  `ScreenAssets::set_count`. A screen's `size_classes` restyle or hide nodes per window shape
+  and follow resizes and rotations, so one HUD file replaces one per shape. A panel hidden, or
+  a screen popped, while the window changes size or class now comes back laid out for the new
+  window, its bound sizes and list heights included. In a screen with size classes, `Ui::node`
+  and `default_focus` take the copy the class shows of a node written twice; screens without
+  them keep the first node with the id. Theme styles can be variations
+  through `extends`, which is reserved in every object of a theme: an `extends` that is not a
+  `$token` anywhere in a theme now stops screens from loading. Bad arguments, placeholders,
+  token cycles and runaway expansion fail the load naming the file and the node (a theme
+  error names the screen being loaded), and `Ui::node_origin` reports where a node was
+  written.
+  Existing screens load unchanged.
+- Animation graph states can be `"empty": true`: the layer plays nothing and fades out, so a masked
+  layer can play a one-shot and step aside. A graph that uses it needs this engine or later. Load and
+  binding errors now name the graph, then the layer, state, transition, blend, mask or rig preset, and
+  the one rule that failed or the missing clip, marker or bone. `amper anim-graph` loads a graph against
+  a model, prints and binds it, binds the rig presets named with `--lean`, `--springs` and
+  `--foot-placement`, and steps a parameter script headless after checking every line. The format,
+  with the lean, spring and foot placement presets, is documented in `docs/specs/anim-graph.md`.
+- **Game-registered audio buses.** Register named buses with `BusSpec` in Rust or declare them
+  in a sound bank. Nested buses inherit their ancestors' gain, ducking and voice limits.
+  Existing `Bus` variants, bank names and settings sliders retain their behavior.
+
+- **Multi-touch input.** `Input` tracks every finger by its window id through
+  `touches`, `touches_started` and `touches_ended`, with physical and logical
+  positions, start position and start time. `gestures` reports taps, long
+  presses, drags and pinches each frame, measured in logical pixels against
+  `TAP_SLOP`, `DRAG_SLOP`, `TAP_MAX_SECONDS` and `LONG_PRESS_SECONDS`, so a game
+  can follow or recognize a touch without hand-rolling thresholds.
+- **On-screen touch controls.** `TouchControls` maps buttons, virtual sticks
+  (with a radius and dead zone) and drag pads (raw pull) onto existing actions,
+  so game code reads them like keys and gamepad sticks. Controls sit in logical
+  pixels, optionally anchored to a screen edge, capture the finger that lands in
+  them until it lifts, and publish only while their action's context is active.
+  `Input::set_touch_mouse_emulation(false)` turns off the first-finger mouse
+  emulation that keeps menu UIs working on a phone; a captured finger never
+  clicks or reports gestures.
+- **`DeviceClass::Touch`** reports the last input as a touch (a second finger, a
+  touch on a control, or any finger with mouse emulation off), so prompts can
+  switch. The finger that stands in for the mouse still reports `KeyboardMouse`.
+- **`Input::set_scale_factor`** keeps logical touch positions and control areas
+  current; `ScaleFactorChanged` events feed it, and a headless client sets it
+  itself.
+- **Safe areas, orientation and small-screen scaling.** `SafeArea { top, right, bottom, left }`
+  carries the insets of the usable screen in logical pixels, and every screen now lays out
+  inside the rectangle they leave; it is zero on a desktop window. The browser client reads
+  the page's CSS `env(safe-area-inset-*)` values when it starts and again on every resize
+  (which covers a rotation), and the shipped example pages ask for
+  `viewport-fit=cover` so those values exist. `Orientation::{Portrait, Landscape}` derives
+  the window's shape from its size, with `Ui::orientation_changed` true on the frame a
+  rotation lands. `UiScale::Auto` raises the layout scale on a small, high-density screen so
+  a unit is about one logical pixel wide and the layout is never narrower than
+  `AUTO_MIN_LOGICAL_WIDTH` (400 units); `MIN_TOUCH_TARGET` names the 44-logical-pixel edge a
+  touch control should keep. The default policy, `UiScale::Reference`, is the old behaviour,
+  so desktop layouts and goldens are unchanged. `UiCx::safe_area`, `PresentCx::safe_area` and
+  `PresentCx::orientation` expose the same values to the game hooks.
+- **Suspend and resume.** The window shell handles winit's background lifecycle:
+  it drops the window surface, silences the mixer and stops the frame clock, and
+  recreates all three on resume without re-running game initialization. A hidden
+  browser tab is not a suspend and behaves as before. Games get two additive hooks with empty
+  defaults, `Game::suspended(&mut self, cx: &mut ShellCx<'_>)` and
+  `Game::resumed(&mut self, cx: &mut ShellCx<'_>)`, to save and restore what the
+  host may reclaim. `Audio::set_suspended(bool)` and `Audio::is_suspended()` are
+  public for a game that drives the mixer itself; a suspend restores the volumes
+  the sliders and `Audio::set_muted` ask for, so a game's mute setting survives.
+- **Mobile backends.** The automatic graphics backend now selects Metal on iOS
+  and Vulkan with a GL fallback on Android. Desktop Linux, Windows and macOS pick
+  exactly what they picked before.
+- **A mobile quality tier.** `Preset::Mobile` is a phone and tablet tier with documented
+  values: 0.7 render scale, no MSAA, 8-bit colour, one 512-texel shadow cascade out to 20 m,
+  four point lights, a 60 m draw distance and a soft 2048-instance budget. A scene still grows
+  past the budget; the first submission over it logs once, and `SceneStats::budget`,
+  `Scene::set_instance_budget` and `RenderStatus::instance_budget` expose the number. A game
+  can select the tier itself, and the client selects it by default on a detected phone or
+  tablet: `mobile::is_mobile` decides from a browser's user agent,
+  `navigator.userAgentData.mobile`, touch points and screen size, and the native iOS and
+  Android targets answer directly. A desktop keeps its presets, uncapped frame rate and far
+  plane exactly as before. `RenderSetup::draw_distance` overrides the tier's cull distance,
+  `Preset::{is_high, reduced, fallback, draw_distance, instance_budget}` name the tier's
+  behaviour, and `RenderSetup::set_shadow_settings` now covers all three presets.
+- **A thermal-friendly frame cap.** A phone or tablet starts with a 30 fps cap in display
+  settings (`DisplaySettings::frame_cap`, `mobile::MOBILE_FRAME_CAP`), and a desktop still
+  starts uncapped. On the web the cap skips `requestAnimationFrame` callbacks (`FramePacer`)
+  rather than sleeping, so the page and its input stay responsive; the native shell uses the
+  existing limiter.
+
+#### Fixed
+
+- Web builds now start on iPhone Safari even without the Fullscreen API. The canvas waits for
+  a user gesture before requesting fullscreen and stays windowed if the browser refuses (#169).
+
+### Starter examples and API details
+
+#### Added
+
+- **Server status and join compatibility.** Servers can publish JSON at
+  `/status` over WebTransport and HTTPS, and require an opt-in join preface
+  with a protocol number and SHA-256 fingerprint of game rules and data.
+
+- **Lighting and materials.** `Lighting::sun_toward` aims the sun from a direction
+  pointing toward it. Custom material fragments can encode linear RGB with the
+  shared WGSL `linear_to_display` helper. `primitives::lit_material_shadowed`
+  lets stock lit primitives cast shadows.
+
+- **Dual licence.** Amper is now licensed under MIT OR Apache-2.0, with both
+  licence files shipped in the repository and in every crate package.
+- **Examples.** `hello_window` opens a window and draws a line of text in under
+  60 lines. `lit_scene` draws shapes under a shadowing sun and a point light with
+  an orbiting camera. `net_game` runs a dedicated server and two clients over the
+  real transport. `skinned_character` loads a skinned glTF and blends idle and wave clips.
+  Pass `--procedural` to build a figure in Rust. The examples build for the browser too, with an `index.html`
+  for the WebGPU and WebGL2 paths.
+- **Documentation.** Every crate has a front page describing what it is, where it
+  sits in the engine, its main types and its platform notes, and the key types in
+  `amper_core`, `amper_net`, `amper_render` and `amper_client` are documented for
+  outside readers. The Amper Book (`book/`) covers getting started, a walk
+  through `lit_scene`, the frame hooks, deterministic rules and netcode, UI, the
+  browser build, a crate reference and the current status.
+- **Scene growth.** `Scene::with_capacity` is now a starting reservation:
+  `instance()` and `attach_mesh()` grow the scene past it up to a 4M-instance
+  safety maximum. `Scene::stats` reports `SceneStats { peak, reserved, dropped }`,
+  and the client logs once when a scene first outgrows its reservation.
+- **Static worlds after init.** `PresentCx::worlds` (and `Headless`) can `build`,
+  `replace` and `drop` static worlds while a game runs. The renderer resolves
+  each world once — sorting, per-primitive bounds and one instance upload — and
+  each frame only culls it. Worlds keep their ids across a replace, never count
+  against the scene's instance capacity, and a dropped id draws nothing and logs
+  once.
+- **Retained VFX effects.** `spawn_retained` holds an effect on screen until
+  `release_retained` or `stop_retained`, surviving pool pressure: an evicted
+  retained effect respawns on the first frame with a free slot.
+  `update_retained` moves it and updates live parameters, and
+  `VfxStats::retained_respawns` counts respawns.
+- **VFX handle status.** `Vfx::keep` returns `HandleStatus` (`Live`, `Stale` or
+  `Unknown`, generation-checked) instead of silently ignoring an evicted handle.
+- **Input action handoff.** Actions declare a handoff policy: `release` (the
+  default) or `carry`, where a hold drives the new owner at once across a context
+  switch, a rebind or a new platform action set, with no press edge.
+- **`amper_update`.** A self-update crate: hash manifest, verified download,
+  rename-aside swap with rollback, cleanup and relaunch. `amper_net` serves plain
+  HTTPS file routes on the WSS port when configured, using the same certificate
+  pin as a match.
+- **`amper_accounts`.** Username policy, password authentication with bounded
+  hashing work, and remembered sign-in sessions stored in private per-server
+  files, shared by clients and servers.
+- **Module texture sources.** A module texture with a `TextureSource` drops its
+  decoded pixels after its first upload, and `RenderSetup::retained_textures`
+  lists the pixels the setup still holds.
+- **One-call skinned models.** `InitCx::register_skinned_model` registers a
+  code-built skinned model with the animation runtime and the renderer under one
+  id, and rejects a model without a skin before either side keeps a copy.
+- **Single-clip animation graphs.** `Anim::single_clip_graph` builds a one-state
+  graph that loops a clip on the base layer, with no JSON or data file.
+- **Rig seek.** `RigMut::set_time` samples every animation layer at a clip time
+  on the next update instead of advancing the clock, then lets playback
+  continue, so a tool or screenshot can pose a rig at an exact moment.
+- **Skinned vertex constructors.** `Vertex::new` packs a position, normal, UV,
+  joint indices and weights exactly as the glTF importer does, and
+  `Vertex::with_tangent` adds an explicit tangent with bitangent handedness.
+- **Derived inverse binds.** `Skin::inverse_binds_from_bones` builds each joint's
+  inverse bind matrix from the bones' rest pose, walking the parent chain in
+  parent-before-child order.
+- **Joint from a bind pose.** `Joint::from_bind_pose` makes one joint whose
+  inverse bind inverts a bone's model-space bind transform.
+- **Spheres at any radius.** `primitives::sphere_radius` builds a smooth sphere
+  of a given radius, resting on the ground; `primitives::sphere` is the same mesh
+  at radius 0.5.
+- **Join ergonomics.** `amper_net::client::Join` runs a host-assigned seat over
+  the reliable control stream (`Join`, `Welcome { seat }`, `Ready`) and hands
+  the connection to the session with everything that arrived in between, aged;
+  `MatchLink::join` does the same for a windowed client in one call.
+  `amper_net::server::SeatHost` answers those joins: it holds a free seat per
+  connection, queues the `Welcome` for after the transport poll, closes the
+  ones it refuses or replaces, and names the seat a close frees.
+  `ServerMatch::free_seat` is the engine's free-seat query. A game with no
+  effects, events, presses or requests names `()` for them: `Wire`, `Delta`,
+  `EventWire` and `Entity` are implemented for the unit type.
+  `ConnectConfig::with_dev_certificate` reads a dev server's `/cert-hash` pin,
+  and `ControlPolicy::without_chat` builds a policy for a game with no chat.
+
+#### Changed
+
+- **Public API renames.** Old names keep deprecated aliases where the release
+  could do so; the wire formats and recipe strings still accept the old values.
+
+  | Old | New |
+  | --- | --- |
+  | `MaterialModule::textures: Vec<Texture>` | `Vec<ModuleTexture>` (`texture.into()`) |
+  | `Look.team` | `Look.color` |
+  | `Bar.shield` | `Bar.overlay` |
+  | `PlateLayout` | `BarLayout` (deprecated alias kept) |
+  | `Priority::Cast` | `Priority::Minor` (deprecated const kept) |
+  | `Priority::Contact` | `Priority::Major` (deprecated const kept) |
+  | `Priority::Ultimate` | `Priority::Critical` (deprecated const kept) |
+  | `Order::Signature` | `Order::Default` (deprecated const kept) |
+  | `Order::GameplayTelegraph` | `Order::Overlay` (deprecated const kept) |
+  | `Anchor::Unit` | `Anchor::RigBody` |
+  | `SpawnParams.team` | `SpawnParams.tint` |
+  | recipe colour `team` | recipe colour `tint` |
+  | `CursorReticle::CanCast` | `CursorReticle::Active` (deprecated const kept) |
+  | `CursorReticle::OutOfRange` | `CursorReticle::Disabled` (deprecated const kept) |
+  | `CursorImages { can_cast, out_of_range }` | `CursorImages { active, disabled }` |
+  | feature `practice-window-only` | feature `example-window-only` |
+  | `Z_CLIENT_SCREENSHOTS` | `AMPER_CLIENT_SCREENSHOTS` (old name a deprecated fallback) |
+
+- **Neutral engine vocabulary.** Names that came from one game are gone from the
+  engine: `amper_accounts` reserves no brand by default (`NamePolicy` lets a game
+  add its own reserved names), `amper_update` region docs and tests are generic,
+  and the built-in UI marker style is a pin (`DEFAULT_MARKER`; "ping" still finds
+  it). `DEFAULT_BAR_SIZE` is public.
+- **Browser warm-up is batched.** The WebGL renderer creates and warms material
+  pipelines in steps behind the warm gate and draws them in one submission, so a
+  software GPU no longer blocks the page's main thread for tens of seconds. The
+  canvas reports progress through `data-amper-progress`.
+- **Faster sRGB mip downsampling.** Mip generation looks up sRGB-to-linear for
+  8-bit samples instead of calling `powf` per channel; output is bit-identical.
+- **Zero-speed pose holds.** A `Play` with `speed: 0.0` (including `-0.0`) now
+  holds its clip at `start` instead of playing it: the layer keeps sampling that
+  pose and never advances, finishes or emits a later marker, so a game can freeze
+  a pose without a near-zero speed. Negative and non-finite speeds still play at
+  1x.
+
+- **Crates.** `amper_tools` (the verification kit and `amper` CLI) reads fixtures
+  from this repository and is not published; use it from a checkout.
+
+#### Fixed
+
+- Keep the IME candidate window at the caret in rotated UI text fields.
+- Allow UI controls rotated into the viewport to receive focus.
+- Reject non-finite pixel lengths in HUD box dimensions.
+- Clip rotated UI text and selection highlights at the turned text box edges.
+
+- Native WebTransport clients preserve server close codes when the session close
+  arrives late after a stream failure.
+- Native match clients preserve server close codes during compatibility refusal
+  and shutdown, with bounded close exchanges on WebTransport and WebSocket.
+- **GL UI images.** On the GL backend a UI image atlas with one page sampled
+  whatever array was bound on its texture unit (often the glyph atlas). The
+  image atlas now allocates at least two layers on GL, with no change to the
+  logical page count.
+- **Held surface texture at shutdown.** The held `SurfaceTexture` is released
+  before the surface, so closing a window no longer panics inside wgpu-hal.
+- **Browser WebTransport keyframe streams.** Both clients share the same
+  `KEYFRAME_STREAMS` cap and hold back further streams instead of closing the
+  session with code 3 when a stalled or hidden tab falls behind.
+- **Updater file permissions.** A replaced file keeps its permissions, so an
+  executable stays executable after an update.
+
+## [0.1.0]
+
+Internal releases; not published.

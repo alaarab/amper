@@ -1,0 +1,13 @@
+{
+  "shading": "Pbr",
+  "base_color": [
+    0.045,
+    0.32,
+    0.67,
+    1
+  ],
+  "roughness": 0.88,
+  "metallic": 0,
+  "base_color_texture": "finishes/linen.png",
+  "normal_texture": "finishes/linen-n.png"
+}

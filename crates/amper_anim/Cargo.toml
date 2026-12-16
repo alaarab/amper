@@ -1,0 +1,27 @@
+[package]
+name = "amper_anim"
+description = "Allocation-free skeletal animation: clips, layers, state machines, inertialization, IK and foot locking."
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+readme.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+keywords = ["gamedev", "game-engine", "animation", "rendering"]
+categories = ["game-engines", "game-development"]
+
+[features]
+dev = []
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+amper_client_core.workspace = true
+amper_assets.workspace = true
+amper_physics = { path = "../amper_physics" }
+glam.workspace = true
+web-time.workspace = true
+
+[lints]
+workspace = true

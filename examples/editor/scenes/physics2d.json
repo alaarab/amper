@@ -1,0 +1,7 @@
+{
+  "nodes": [
+    {"name":"Ball","transform":{"position":[-70,-110]},"physics":{"body":"RigidBody2D","collider":{"shape":{"Circle":0.42},"layer":1,"mask":4294967295,"one_way":false}}},
+    {"name":"Ramp","transform":{"position":[-40,30],"rotation":0.23},"physics":{"body":"StaticBody2D","collider":{"shape":{"Rectangle":[1.9,0.13]},"layer":1,"mask":4294967295,"one_way":false}}},
+    {"name":"Landing","transform":{"position":[95,132]},"physics":{"body":"StaticBody2D","collider":{"shape":{"Rectangle":[1.6,0.18]},"layer":1,"mask":4294967295,"one_way":true}}}
+  ]
+}

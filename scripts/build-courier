@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+set -eu
+read -r -a queue <<< "${AMPER_HEAVY:-}"
+if (( ${#queue[@]} )); then queue+=(--); fi
+mkdir -p .scratch
+"${queue[@]}" nice /usr/bin/blender -b -t 2 --factory-startup --python-exit-code 1 -P templates/third-person/assets/build.py -- "${1:-motion}"

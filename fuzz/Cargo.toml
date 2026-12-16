@@ -1,0 +1,82 @@
+[package]
+name = "amper-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[package.metadata]
+cargo-fuzz = true
+
+# Its own workspace: the fuzzers need nightly, and the engine builds on stable.
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+amper_accounts = { path = "../crates/amper_accounts" }
+amper_assets = { path = "../crates/amper_assets" }
+amper_edit = { path = "../crates/amper_edit" }
+amper_net = { path = "../crates/amper_net" }
+amper_save = { path = "../crates/amper_save" }
+amper_update = { path = "../crates/amper_update" }
+tempfile = "3"
+serde_json = "1"
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "net"
+path = "fuzz_targets/net.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ticket"
+path = "fuzz_targets/ticket.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "save"
+path = "fuzz_targets/save.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "texture"
+path = "fuzz_targets/texture.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "model"
+path = "fuzz_targets/model.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "asset_json"
+path = "fuzz_targets/asset_json.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "scene"
+path = "fuzz_targets/scene.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "update"
+path = "fuzz_targets/update.rs"
+test = false
+doc = false
+bench = false

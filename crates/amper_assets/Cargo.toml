@@ -1,0 +1,49 @@
+[package]
+name = "amper_assets"
+description = "Asset import, packing and asynchronous loading for glTF models, KTX2 textures, zstd compression and .zpak packs."
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+readme = "README.md"
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+keywords = ["gamedev", "game-engine", "assets", "rendering", "wasm"]
+categories = ["game-development", "game-engines"]
+
+[features]
+heap-scopes = ["amper_client_core/heap-scopes"]
+load-profile = []
+dev = ["dep:notify"]
+
+[dependencies]
+amper_edit.workspace = true
+amper_nav = { path = "../amper_nav", version = "0.3.5" }
+half = "2.7"
+fdsm = "0.8"
+nalgebra = "0.34"
+image = { version = "0.25", default-features = false }
+skrifa = "0.44"
+meshopt-pure = { version = "1.3.0", default-features = false }
+amper_client_core.workspace = true
+gltf.workspace = true
+bytemuck.workspace = true
+ktx2.workspace = true
+ruzstd.workspace = true
+png.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_path_to_error = "0.1"
+sha2.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+notify = { workspace = true, optional = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen.workspace = true
+wasm-bindgen-futures.workspace = true
+js-sys.workspace = true
+web-sys = { workspace = true, features = ["AbortController", "AbortSignal", "RequestInit", "Headers", "IdleDeadline", "IdleRequestOptions", "Response", "ReadableStream", "ReadableStreamDefaultReader", "Url"] }
+
+[lints]
+workspace = true

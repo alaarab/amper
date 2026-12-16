@@ -1,0 +1,18 @@
+[package]
+name = "amper_core"
+description = "Deterministic rules kernel: fixed tick, glibc-exact f32 math, seeded RNG, state hashing and rollback-friendly prediction."
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+readme = "../../docs/third-party-math.md"
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+keywords = ["gamedev", "game-engine", "deterministic", "netcode"]
+categories = ["game-engines", "game-development"]
+
+[dependencies]
+libm.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,139 @@
+//! Standard button ordering and snapshot replay for polled controllers.
+
+use super::{Input, PadControl, Vec2, select_pad};
+
+/// The Gamepad API's standard button order.
+const BUTTONS: [PadControl; 17] = [
+    PadControl::South,
+    PadControl::East,
+    PadControl::West,
+    PadControl::North,
+    PadControl::LeftTrigger,
+    PadControl::RightTrigger,
+    PadControl::LeftTrigger2,
+    PadControl::RightTrigger2,
+    PadControl::Select,
+    PadControl::Start,
+    PadControl::LeftThumb,
+    PadControl::RightThumb,
+    PadControl::DPadUp,
+    PadControl::DPadDown,
+    PadControl::DPadLeft,
+    PadControl::DPadRight,
+    PadControl::Mode,
+];
+
+/// One standard-mapped pad as a browser's Gamepad API reports it in a poll.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PadSnapshot {
+    /// Pressed flags in standard order: South, East, West, North, LeftTrigger,
+    /// RightTrigger, LeftTrigger2, RightTrigger2, Select, Start, LeftThumb, RightThumb,
+    /// DPadUp, DPadDown, DPadLeft, DPadRight, Mode.
+    pub buttons: [bool; 17],
+    /// Left and right trigger travel from 0 to 1.
+    pub triggers: [f32; 2],
+    /// Stick positions with x right and y down, as browsers report them.
+    pub left_stick: Vec2,
+    /// Right stick deflection on each axis from −1 to 1, positive right and down.
+    pub right_stick: Vec2,
+}
+
+/// Pad selection and control mapping for snapshot-polled pads.
+#[derive(Default)]
+pub(crate) struct SnapshotPads {
+    pub(super) pad: Option<usize>,
+    previous: PadSnapshot,
+    pad_buttons: Vec<[bool; BUTTONS.len()]>,
+}
+
+impl SnapshotPads {
+    /// Apply one poll. Slots are browser pad indices; `None` is an empty slot or a pad
+    /// without the standard mapping.
+    pub(crate) fn poll(&mut self, pads: &[Option<PadSnapshot>], input: &mut Input) {
+        self.pad_buttons.resize(pads.len(), [false; BUTTONS.len()]);
+        let mut first = None;
+        let mut current = None;
+        let mut pressed = None;
+        for (index, (previous, pad)) in self.pad_buttons.iter_mut().zip(pads).enumerate() {
+            let Some(pad) = pad else {
+                *previous = [false; BUTTONS.len()];
+                continue;
+            };
+            let pressed_now = pad
+                .buttons
+                .iter()
+                .zip(*previous)
+                .any(|(&held, was)| held && !was);
+            let candidate = (index, *previous, pad);
+            *previous = pad.buttons;
+            if input.accepting_input() && pressed_now {
+                pressed = Some(candidate);
+            }
+            if self.pad == Some(index) {
+                current = Some(candidate);
+            }
+            first.get_or_insert(candidate);
+        }
+        let chosen = pressed.or(current).or(first);
+        if select_pad(&mut self.pad, chosen.map(|(index, ..)| index), input) {
+            self.previous = PadSnapshot::default();
+            if let Some((_, previous, _)) = chosen {
+                self.previous.buttons = previous;
+            }
+        }
+        let Some((_, _, &snapshot)) = chosen else {
+            return;
+        };
+        for (index, control) in BUTTONS.into_iter().enumerate() {
+            if snapshot.buttons[index] != self.previous.buttons[index] {
+                control.feed(
+                    input,
+                    if snapshot.buttons[index] {
+                        Vec2::X
+                    } else {
+                        Vec2::ZERO
+                    },
+                );
+            }
+        }
+        for (control, current, previous) in [
+            (
+                PadControl::LeftStick,
+                snapshot.left_stick,
+                self.previous.left_stick,
+            ),
+            (
+                PadControl::RightStick,
+                snapshot.right_stick,
+                self.previous.right_stick,
+            ),
+            (
+                PadControl::LeftTriggerAxis,
+                Vec2::X * snapshot.triggers[0],
+                Vec2::X * self.previous.triggers[0],
+            ),
+            (
+                PadControl::RightTriggerAxis,
+                Vec2::X * snapshot.triggers[1],
+                Vec2::X * self.previous.triggers[1],
+            ),
+        ] {
+            if current != previous {
+                control.feed(input, current);
+            }
+        }
+        self.previous = snapshot;
+    }
+}
+
+impl PadSnapshot {
+    /// Fresh physical presses in standard order, useful for join and remapping.
+    pub fn pressed_since(&self, previous: &Self) -> impl Iterator<Item = PadControl> {
+        BUTTONS
+            .into_iter()
+            .enumerate()
+            .filter_map(move |(i, button)| {
+                (self.buttons[i] && !previous.buttons[i]).then_some(button)
+            })
+    }
+}

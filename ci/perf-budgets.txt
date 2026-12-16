@@ -1,0 +1,22 @@
+# Metric, upper limit, margin above the quiet median. Calibrated at e81be560.
+# Three quiet series on an i7-12700K with RTX 3080 (load about 0.14 per core, no other heavy jobs).
+# Limit = median of three series medians + margin; margin = max(range of
+# medians, median within-series range, floor). Floors: 64 KiB GPU, 16 KiB PE.
+cold.cache-init.ms           203.742     40.298  # 2026-12-15 RTX 3080
+cold.renderer.ms             456.525     50.389  # 2026-12-15 RTX 3080
+cold.first-present.ms        480.327     54.432  # 2026-12-15 RTX 3080
+warm.cache-init.ms           172.192     18.674  # 2026-12-15 RTX 3080
+warm.renderer.ms             384.326     22.955  # 2026-12-15 RTX 3080
+warm.first-present.ms        403.129     22.268  # 2026-12-15 RTX 3080
+dxc.cache-init.ms            240.041     10.599  # 2026-12-15 RTX 3080
+dxc.renderer.ms              1258.94     28.055  # 2026-12-15 RTX 3080
+dxc.first-present.ms         1292.16     31.248  # 2026-12-15 RTX 3080
+fxc.cache-init.ms             257.21      24.96  # 2026-12-15 RTX 3080
+fxc.renderer.ms              13435.5    276.865  # 2026-12-15 RTX 3080
+fxc.first-present.ms         13478.3    276.488  # 2026-12-15 RTX 3080
+menu.first-present.ms        353.533     18.479  # 2026-12-15 RTX 3080
+menu.first-scene.ms          631.989     84.808  # 2026-12-15 RTX 3080
+Prep.ms                     0.663131   0.020393  # 2026-12-15 i7-12700K Lavapipe
+Finish.ms                   0.389405   0.007103  # 2026-12-15 i7-12700K Lavapipe
+gpu.bytes                  162748568      65536  # 2026-12-15 i7-12700K Lavapipe
+practice.bytes              22912512      16384  # 2026-12-15 i7-12700K Win64

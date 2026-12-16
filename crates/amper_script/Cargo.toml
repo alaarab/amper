@@ -1,0 +1,29 @@
+[package]
+name = "amper_script"
+description = "Bounded scene scripts for Amper"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+readme.workspace = true
+
+[features]
+client = ["dep:amper_client"]
+
+[dependencies]
+glam.workspace = true
+amper_physics = { path = "../amper_physics" }
+rhai = { version = "1.27", features = ["debugging", "no_time", "sync"] }
+amper_client = { workspace = true, optional = true }
+amper_edit.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+rhai = { version = "1.27", features = ["wasm-bindgen"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

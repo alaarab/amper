@@ -1,0 +1,26 @@
+
+[profile.dev]
+split-debuginfo = "unpacked"
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.dev-fast]
+inherits = "dev"
+debug = false
+
+# Use cargo build --profile shipping for smaller, optimized game binaries.
+# Fat LTO and one codegen unit increase build time.
+[profile.shipping]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+
+[profile.wasm-shipping]
+inherits = "release"
+opt-level = "s"
+panic = "abort"
+lto = "fat"
+codegen-units = 1

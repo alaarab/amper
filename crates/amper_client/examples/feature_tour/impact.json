@@ -1,0 +1,19 @@
+[
+  {"recipe":"pulse","anchor":"event","life":0.48,"clock":"world","priority":"major",
+   "layers":[
+     {"decal":{"shape":"ring","size":[[0,0.35],[1,2.6]],"color":[1,0.52,0.1]}},
+     {"mesh":{"scale_over_life":[0.85,1.45],"fade_over_life":true,
+       "materials":{
+         "smoke":{"blend":"alpha_over","color":[0.03,0.06,0.15],"opacity":0.5},
+         "spark":{"blend":"additive","color":[1,0.45,0.07],"emission":4,"emission_limit":2}
+       },
+       "boxes":[
+         {"material":"smoke","center":[-0.38,0,0.22],"size":[0.22,0.22,0.22]},
+         {"material":"smoke","center":[0.45,0,0.28],"size":[0.18,0.18,0.18]},
+         {"material":"spark","center":[-0.56,0,0.44],"size":[0.08,0.08,0.18]},
+         {"material":"spark","center":[0.32,0,0.58],"size":[0.08,0.08,0.18]}
+       ]}}
+   ]},
+  {"recipe":"ripple","anchor":"event","life":0.48,"clock":"world","priority":"major",
+   "layers":[{"decal":{"shape":"ring","blend":"alpha","size":[[0,0.35],[1,2.0]],"color":[0.36,0.22,0.1]}}]}
+]

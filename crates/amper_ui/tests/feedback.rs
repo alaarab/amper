@@ -1,0 +1,113 @@
+#![allow(unsafe_code)]
+
+use std::{
+    alloc::{GlobalAlloc, Layout, System},
+    cell::Cell,
+};
+
+thread_local! {
+    static ALLOCATIONS: Cell<u64> = const { Cell::new(0) };
+}
+
+struct Counting;
+
+// SAFETY: every call is forwarded to System with the caller's layout; the counter is a
+// const-initialised thread local, which needs no allocation.
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let _ = ALLOCATIONS.try_with(|count| count.set(count.get() + 1));
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        let _ = ALLOCATIONS.try_with(|count| count.set(count.get() + 1));
+        unsafe { System.realloc(ptr, layout, size) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: Counting = Counting;
+
+fn allocations() -> u64 {
+    ALLOCATIONS.with(Cell::get)
+}
+
+use amper_client_core::{DataPath, FrameTime, RigId, SocketId, Sockets};
+use amper_ui::{Kind, Ui};
+use glam::{Affine3A, Mat4};
+
+struct Empty;
+impl Sockets for Empty {
+    fn root(&self, _: RigId) -> Option<Affine3A> {
+        None
+    }
+    fn socket(&self, _: RigId, _: SocketId) -> Option<Affine3A> {
+        None
+    }
+}
+#[test]
+fn changing_hud_values_allocate_nothing_after_warmup() {
+    let mut ui = Ui::default();
+    ui.load_font(&DataPath::new(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/golden/ui-kit/fonts/Inter-Regular.ttf"),
+    ))
+    .unwrap();
+    let score = ui.model().declare("score", Kind::Int);
+    let hp = ui.model().declare("hp", Kind::Float);
+    let json=br#"{"screen":"hud","layer":"hud","root":{"box":{"style":{"size":[1000,600],"align":"center","justify":"center"},"children":[
+ {"text":{"bind":"score","pop":{"scale":1.3,"flash":[1,0,0,1],"seconds":0.2}}},
+ {"bar":{"bind":"hp","drain":{"delay":0.1,"seconds":0.3,"colour":[1,1,0,1]},"shake":{"pixels":6,"seconds":0.2}}}
+ ]}}}"#;
+    let screen = ui
+        .load_screen(&DataPath::from_bytes("hud.json", &json[..], 0))
+        .unwrap();
+    ui.push(screen);
+    let mut frame = |i: u64| {
+        ui.model().set_i64(score, 100 + (i % 10) as i64);
+        ui.model().set_f32(hp, 1. - (i % 10) as f32 * 0.1);
+        ui.update(
+            FrameTime {
+                index: i,
+                now: i as f64 / 60.,
+                ..Default::default()
+            },
+            &Empty,
+            Mat4::IDENTITY,
+        );
+        ui.compose([2560, 1440], Mat4::IDENTITY);
+    };
+    for i in 0..40 {
+        frame(i);
+    }
+    let start = allocations();
+    for i in 40..160 {
+        frame(i);
+    }
+    assert_eq!(allocations() - start, 0);
+}
+
+#[test]
+fn tabbing_inside_a_scroll_view_reuses_storage() {
+    let mut ui = Ui::default();
+    let json = br#"{"screen":"menu","layer":"menu","root":{"scroll":{
+        "style":{"size":[200,100]},"children":[
+            {"button":{"style":{"size":[100,60]}}},
+            {"button":{"style":{"size":[100,60]}}}
+        ]}}}"#;
+    let screen = ui
+        .load_screen(&DataPath::from_bytes("menu.json", &json[..], 0))
+        .unwrap();
+    ui.push(screen);
+    ui.compose([2560, 1440], Mat4::IDENTITY);
+    let mut next = || ui.input(amper_ui::UiInput::Tab { backwards: false });
+    assert!(next());
+    assert!(next());
+    let start = allocations();
+    assert!(next());
+    assert_eq!(allocations(), start);
+}

@@ -1,0 +1,67 @@
+{
+  "screen": "ui-kit-hud",
+  "layer": "hud",
+  "fragments": ["hud"],
+  "default_focus": "buy",
+  "root": {"box": {"style": {"size": ["100%", "100%"]}, "children": [
+    {"box": {"style": {"anchor": "top_center", "top": 38, "padding": 17, "gap": 4, "align": "center",
+      "background": "$colours.ink", "radius": 12, "border": "$colours.edge", "border_width": 2}, "children": [
+      {"text": {"text": "@match.phase", "style": "$type.label"}},
+      {"text": {"bind": "hud.score", "style": "$type.heading"}},
+      {"text": {"bind": "hud.clock", "style": "$type.numeric"}}
+    ]}},
+    {"box": {"style": {"anchor": "top_left", "top": 40, "left": 34, "flex": "row", "gap": 16}, "children": [
+      {"text": {"bind": "hud.fps", "style": "$type.label"}},
+      {"text": {"bind": "hud.ping", "style": "$type.label"}}
+    ]}},
+    {"box": {"style": {"anchor": "top_right", "top": 40, "right": 34, "gap": 6, "padding": 15,
+      "background": "$colours.ink", "radius": 10}, "children": [
+      {"repeat": {"list": "hud.feed", "item": {"box": {"style": {"flex": "row", "gap": 12}, "children": [
+        {"text": {"bind": "name", "colour": "$colours.gold"}},
+        {"text": {"bind": "detail"}}
+      ]}}}}
+    ]}},
+    {"box": {"visible": "hud.shop", "style": {"anchor": "right", "right": 34, "size": [364, "auto"], "padding": 18,
+      "gap": 12, "background": "$colours.ink", "radius": 12, "border": "$colours.edge", "border_width": 2}, "children": [
+      {"text": {"text": "@shop.title", "style": "$type.heading"}},
+      {"text": {"text": "Outfit your next push with gear bought using match gold.", "style": {"wrap": true, "size": [324, "auto"], "colour": "$colours.muted"}}},
+      {"box": {"style": {"columns": ["1fr", "auto"], "size": ["100%", "auto"], "gap": 10, "align": "center"}, "children": [
+        {"text": {"text": "Ironwood Talisman"}},
+        {"button": {"id": "buy", "label": "@shop.buy", "on": {"activate": "shop.buy"}}},
+        {"text": {"text": "Stormglass"}},
+        {"button": {"label": "@shop.buy", "enabled": false, "on": {"activate": "shop.buy"}}}
+      ]}},
+      {"slider": {"bind": "hud.scale", "style": {"size": [324, 24]}, "on": {"change": "shop.scale"}}},
+      {"toggle": {"bind": "hud.pin", "label": "Pin shop", "on": {"change": "shop.pin"}}}
+    ]}},
+    {"box": {"style": {"anchor": "bottom_left", "left": 34, "bottom": 32, "gap": 8, "padding": 8,
+      "background": "$colours.ink", "radius": 10, "border": "$colours.edge", "border_width": 2}, "children": [
+      {"custom": {"widget": "minimap"}},
+      {"text": {"text": "East ridge", "style": "$type.label"}}
+    ]}},
+    {"box": {"style": {"anchor": "bottom_center", "bottom": 28, "align": "center", "gap": 10, "padding": 18,
+      "background": "$colours.ink", "radius": 12, "border": "$colours.edge", "border_width": 2}, "children": [
+      {"box": {"style": {"flex": "row", "gap": 10}, "children": [
+        {"repeat": {"list": "hud.slots", "item": {"box": {"style": "$hud.slot", "children": [
+          {"icon": {"bind": "icon", "style": {"size": [44, 44]}}},
+          {"progress": {"bind": "sweep", "visible": "cooling", "shape": "radial", "colour": "$colours.cooldown",
+            "style": {"position": "absolute", "anchor": "top_center", "top": 6, "size": [44, 44]}}},
+          {"text": {"bind": "key", "style": "$type.label"}},
+          {"tooltip": {"bind": "name"}}
+        ]}}}}
+      ]}},
+      {"box": {"style": "$hud.meter", "children": [
+        {"bar": {"bind": "hud.health", "colour": "$colours.health", "style": {"size": [280, 15]}}},
+        {"text": {"bind": "hud.health_text", "style": "$type.label"}}
+      ]}},
+      {"box": {"style": "$hud.meter", "children": [
+        {"bar": {"bind": "hud.energy", "colour": "$colours.energy", "style": {"size": [280, 10]}}},
+        {"text": {"bind": "hud.energy_text", "style": "$type.label"}}
+      ]}},
+      {"box": {"style": "$hud.meter", "children": [
+        {"bar": {"bind": "hud.stamina", "threshold_bind": "hud.dodge_cost", "colour": "$colours.stamina", "style": {"size": [280, 9]}}},
+        {"text": {"bind": "hud.gold", "style": "$type.numeric"}}
+      ]}}
+    ]}}
+  ]}}
+}

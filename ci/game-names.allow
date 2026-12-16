@@ -1,0 +1,158 @@
+# Each exception applies only to these tokens in this file.
+# Hand means a joint, input device or ordinary prose. Lane means a stream,
+# test row, timeline track or CI job. Deck is the hardware platform.
+# Hole is a gap in geometry or data. Par is the Rayon prefix.
+# Tower is the HTTP dependency or the editor sample model.
+# Team colour is supplied by the caller. Other entries preserve old
+# spellings in compatibility readers, their tests and migration tables.
+.gitboy.yml hand lane lanes
+CHANGELOG.md hand hands heroes ultimate zclientscreenshots
+book/src/abilities.md hole teamcolour
+book/src/animated-characters.md hand hands hole
+book/src/animation-events.md hand
+book/src/cues.md hand
+book/src/deterministic-rules-and-netcode.md hand hands
+book/src/editor.md tower
+book/src/migrating-48-to-52.md teamcolour
+book/src/migrating-57-to-58.md announcer combat creep hero heroes teampalette lockcursorinmatch
+book/src/migrating-58-to-59.md deathmarker killsting lasthit locktoken ward muzzle thrust projectiletrail surge hammer
+book/src/prefab-preview.md tower towers
+book/src/status.md hand ultimate zclientscreenshots
+book/src/the-frame.md hand
+book/src/tree-selection.md tower
+book/src/ui.md hands
+book/src/video-options.md deck
+crates/amper_accounts/Cargo.toml tower
+crates/amper_accounts/src/main.rs tower
+crates/amper_anim/examples/anim_bench.rs hand
+crates/amper_anim/examples/swing.rs hand
+crates/amper_anim/src/feet.rs hands
+crates/amper_anim/src/lib.rs hand hands
+crates/amper_anim/src/pool.rs hands
+crates/amper_anim/tests/crowd.rs lane
+crates/amper_anim/tests/graph.rs hands
+crates/amper_anim/tests/retarget.rs hand
+crates/amper_anim/tests/runtime.rs hand
+crates/amper_assets/src/loader/mod.rs hand
+crates/amper_assets/src/loader/native.rs hands
+crates/amper_assets/src/model.rs hand
+crates/amper_assets/src/pack/version_tests.rs hand
+crates/amper_assets/src/retarget/profile.rs hand hands
+crates/amper_audio/README.md lanes
+crates/amper_audio/src/bank.rs hands
+crates/amper_audio/src/lib.rs lane lanes
+crates/amper_audio/src/output.rs hand hands lane lanes
+crates/amper_audio/src/web_music.rs lane lanes
+crates/amper_client/examples/net_game/main.rs hand hands
+crates/amper_client/examples/skinned_character/main.rs hands
+crates/amper_client/examples/ui_live.rs hands
+=crates/amper_client/src/headless.rs zclientscreenshots // `Z_CLIENT_SCREENSHOTS` is the deprecated pre-rename name; keep reading it for one
+=crates/amper_client/src/headless.rs zclientscreenshots .or_else(|| std::env::var_os("Z_CLIENT_SCREENSHOTS"))
+crates/amper_client/src/headless.rs hand
+crates/amper_client/src/lib.rs hands
+crates/amper_client/src/net.rs hands
+crates/amper_client/src/settings.rs deck
+crates/amper_client/src/shell/gpu.rs hands
+crates/amper_client/src/shell/window.rs hand hands
+crates/amper_client/src/video.rs deck
+crates/amper_core/src/ability.rs hole
+# Controller model names in the upstream SDL database.
+crates/amper_input/gamecontrollerdb.txt deck hammer hand ultimate
+crates/amper_input/src/lib.rs hands
+crates/amper_input/tests/input.rs hand hands
+crates/amper_net/src/client/join.rs hand hands
+crates/amper_net/src/server/join.rs hand
+crates/amper_net/src/server/mod.rs hand
+crates/amper_net/src/server/spectator.rs hands
+crates/amper_net/src/tests/host.rs hand
+crates/amper_net/src/transport/handshake.rs hands
+crates/amper_net/src/transport/mod.rs hand
+crates/amper_net/src/transport/native/cert.rs hands
+crates/amper_net/src/transport/native/limits.rs hands
+crates/amper_net/src/transport/native/queue.rs lane lanes
+crates/amper_net/src/transport/native/server/tests.rs hands
+crates/amper_net/src/transport/native/ws.rs lanes
+crates/amper_net/src/transport/native/wt.rs lane lanes
+crates/amper_net/src/transport/web.rs hand hands lane
+crates/amper_physics/src/scene.rs hole
+crates/amper_platform/src/lib.rs deck
+crates/amper_platform/src/steam.rs deck
+crates/amper_render/shaders/default_material.wgsl lanes
+crates/amper_render/src/fxc.rs hand
+crates/amper_render/src/geometry.rs hands
+crates/amper_render/src/lib.rs teamcolour
+crates/amper_render/src/pipeline_stats.rs hands
+crates/amper_render/src/primitives.rs hole holes
+crates/amper_render/tests/d3d12_fxc.rs lane
+crates/amper_render/tests/scene_pixels.rs holes teamcolour
+crates/amper_render/tests/shader_permutations.rs hole
+crates/amper_tools/src/art/blender.rs hand
+crates/amper_tools/src/art/critique.rs holes
+crates/amper_tools/src/bake.rs par
+crates/amper_tools/src/editor.rs tower
+crates/amper_tools/src/editor/anim/panel.rs lane
+crates/amper_tools/src/editor/viewport.rs holes
+=crates/amper_tools/src/motion/measure.rs heroes #[serde(default, alias = "complete_heroes")]
+crates/amper_tools/src/netsim/demo.rs lane
+crates/amper_tools/src/retarget/mod.rs hand
+crates/amper_tools/src/retarget/quality.rs hand hands
+crates/amper_tools/src/retarget/tests.rs hand hands
+=crates/amper_tools/tests/gates.rs heroes for key in ["complete_heroes", "required_units"] {
+crates/amper_ui/src/input.rs hand
+crates/amper_ui/src/mobile.rs hand
+crates/amper_update/src/regions.rs hands
+=crates/amper_vfx/src/recipe.rs ultimate #[serde(alias = "ultimate")]
+=crates/amper_vfx/src/recipe.rs ultimate pub const Ultimate: Self = Self::Critical;
+=crates/amper_vfx/src/recipe.rs ultimate assert_eq!(priority("ultimate"), Priority::Critical);
+docs/architecture.md deck
+docs/art-pipeline.md teamcolours
+docs/ci-quarantine.md hand
+docs/ci.md hand lane
+docs/render-debug-views.md lane
+docs/retarget.md hand hands
+docs/specs/anim-graph.md hands
+docs/specs/client.md deck hand hands holes lane teamcolour
+docs/specs/game_actions_APPID.vdf deck
+docs/specs/netcode.md hands
+docs/specs/pipeline-cache.md deck
+docs/specs/pipeline-startup.md holes
+docs/specs/steam-input.md deck
+docs/specs/vfx-layers.md ultimate
+docs/third-party-crates.md tower
+examples/editor/scenes/studio.json tower
+examples/editor/tower.prefab.json tower
+tests/motion/README.md heroes
+tests/retarget/proof.rs hand
+tests/retarget/rigs.rs hand
+=crates/amper_input/src/lib.rs lockcursorinmatch /// Tell the cursor whether a match is being played. The "lock cursor in match"
+
+# Terrain cutouts and animation timeline rows.
+book/src/animation-viewer.md lane lanes
+book/src/property-tracks.md lane lanes
+book/src/terrain-editor.md holes
+book/src/terrain-stream.md hole holes
+crates/amper_assets/src/terrain.rs hole holes
+crates/amper_assets/src/terrain/stream.rs hole holes
+crates/amper_render/src/terrain.rs hole holes
+crates/amper_render/src/terrain/stream.rs holes
+crates/amper_tools/src/editor/anim.rs lane
+crates/amper_tools/src/editor/anim/controls.rs lane lanes
+crates/amper_tools/src/editor/terrain.rs hole
+crates/amper_tools/src/editor/terrain/draw.rs hole holes
+crates/amper_tools/src/editor/terrain/viewport.rs hole
+
+# Coverage lists existing terrain geometry, transport streams and hardware APIs.
+crates/amper_tools/undocumented.txt hole holes lane lanes deck
+
+# The release ownership map describes manual conflict resolution.
+docs/ownership-0.3.md hand
+# Navigation polygon cutouts and parallel streams of doorway traffic.
+book/src/navigation.md holes lane lanes
+crates/amper_2d/src/navigation.rs hole holes
+crates/amper_nav/examples/doorway.rs lane
+# XR device paths, controller poses and tracked joints.
+book/src/xr.md hand
+crates/amper_xr/examples/grab.rs hand
+crates/amper_xr/src/lib.rs hand
+crates/amper_xr/src/native.rs hand hands
+crates/amper_xr/webxr.mjs hand

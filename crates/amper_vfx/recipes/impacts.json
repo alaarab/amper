@@ -1,0 +1,10 @@
+[
+  {"recipe":"sweep","anchor":"socket","tip_socket":1,"life":0.25,"clock":"source","priority":"major",
+   "layers":[{"trail":{"color":[0.2,0.7,1.0]}}]},
+  {"recipe":"shockwave","anchor":"event","life":0.4,"clock":"world","priority":"major",
+   "layers":[{"decal":{"shape":"ring","size":[[0,0.2],[1,2.4]],"color":[1,0.65,0.1]}}]},
+  {"recipe":"scorch","anchor":"event","life":1.5,"clock":"world","priority":"ambient","decal_limit":12,
+   "layers":[{"decal":{"shape":"dust","blend":"alpha","size":1.4,"color":[0.04,0.02,0.01]}}]},
+  {"recipe":"blood","anchor":"event","life":1.0,"clock":"world","priority":"ambient","decal_limit":16,
+   "layers":[{"decal":{"shape":"dust","blend":"alpha","size":0.9,"color":[0.55,0.01,0.02]}}]}
+]

@@ -1,0 +1,12 @@
+{
+  "components": {
+    "Light": {
+      "power": { "kind": "f32", "value": { "Number": 0.8 }, "range": null, "doc": null }
+    }
+  },
+  "transform": {
+    "rotation": [0.0, 0.0, 0.0, 1.0],
+    "scale": [1.0, 2.0, 1.0],
+    "translation": [0.0, 0.0, 0.0]
+  }
+}

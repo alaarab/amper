@@ -1,0 +1,143 @@
+{
+  "center": {
+    "components": {
+      "Finish": {
+        "shape": {
+          "kind": "Shape",
+          "range": null,
+          "value": {
+            "Choice": {
+              "selected": "Block",
+              "variants": [
+                "Block",
+                "Orb"
+              ]
+            }
+          }
+        },
+        "warmth": {
+          "kind": "f32",
+          "range": [
+            0.0,
+            1.0
+          ],
+          "value": {
+            "Number": 0.05
+          }
+        }
+      }
+    },
+    "transform": {
+      "rotation": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "scale": [
+        1.5,
+        1.5,
+        1.5
+      ],
+      "translation": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    }
+  },
+  "sides/left": {
+    "components": {
+      "Finish": {
+        "shape": {
+          "kind": "Shape",
+          "range": null,
+          "value": {
+            "Choice": {
+              "selected": "Orb",
+              "variants": [
+                "Block",
+                "Orb"
+              ]
+            }
+          }
+        },
+        "warmth": {
+          "kind": "f32",
+          "range": [
+            0.0,
+            1.0
+          ],
+          "value": {
+            "Number": 0.95
+          }
+        }
+      }
+    },
+    "transform": {
+      "rotation": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "scale": [
+        1.5,
+        1.5,
+        1.5
+      ],
+      "translation": [
+        -2.4,
+        0.0,
+        0.4
+      ]
+    }
+  },
+  "sides/right": {
+    "components": {
+      "Finish": {
+        "shape": {
+          "kind": "Shape",
+          "range": null,
+          "value": {
+            "Choice": {
+              "selected": "Block",
+              "variants": [
+                "Block",
+                "Orb"
+              ]
+            }
+          }
+        },
+        "warmth": {
+          "kind": "f32",
+          "range": [
+            0.0,
+            1.0
+          ],
+          "value": {
+            "Number": 0.7
+          }
+        }
+      }
+    },
+    "transform": {
+      "rotation": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "scale": [
+        1.5,
+        1.5,
+        1.5
+      ],
+      "translation": [
+        2.2,
+        0.0,
+        -0.7
+      ]
+    }
+  }
+}

@@ -1,0 +1,42 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Online flow</title>
+<style>
+  body { background:#101822; color:#e5edf4; font:18px system-ui; margin:5vh auto; max-width:760px }
+  canvas { position:absolute; width:320px; height:180px; z-index:-1 }
+  main { background:#182638; padding:24px 36px; border-radius:16px }
+  header, small { color:#82ddd1 }
+  h1 { margin:8px 0 20px }
+  pre { line-height:1.65; font-size:16px }
+  button { padding:10px 24px; background:#82ddd1; border:none; border-radius:6px; font:inherit }
+  input { padding:10px; font:inherit; width:90%; margin:12px 0 }
+</style>
+<canvas id="amper" tabindex="0"></canvas>
+<main>
+  <header>AMPER / LOCAL LOBBY</header>
+  <h1>Kai</h1>
+  <pre id="panel"></pre>
+  <button id="accept">Accept</button>
+  <button id="decline">Decline</button>
+  <button id="restart">Start over</button>
+</main>
+<script type="module">
+  import init, { Guest } from "./online_flow.js";
+  await init();
+  const player = Guest.connect();
+  function render() {
+    const state = JSON.parse(player.snapshot());
+    const friends = state.friends.map(f => f.name + (f.online ? " · online" : " · offline"));
+    const party = state.party?.members.map(([name]) => name).join(", ") ?? "None";
+    const invite = state.invites.length ? "Rin invited you to a party." : "";
+    document.querySelector("#panel").textContent =
+      ["Friends   " + friends.join(", "), "Party     " + party, invite].join("\n");
+    for (const id of ["accept", "decline"]) {
+      const button = document.getElementById(id);
+      button.hidden = !invite;
+      button.onclick = () => { player.respond(id === "accept"); render(); };
+    }
+  }
+  document.querySelector("#restart").onclick = () => location.reload();
+  render();
+</script>

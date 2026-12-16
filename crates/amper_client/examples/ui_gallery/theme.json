@@ -1,0 +1,70 @@
+{
+  "min_font_size": 10,
+  "card": {
+    "background": [
+      23,
+      31,
+      48
+    ],
+    "border": [
+      45,
+      57,
+      78
+    ],
+    "border_width": 1,
+    "radius": 20
+  },
+  "control": {
+    "background": [
+      40,
+      51,
+      72
+    ],
+    "radius": 10,
+    "colour": [
+      244,
+      247,
+      255
+    ],
+    "font_size": 15,
+    "states": {
+      "hover": {
+        "background": [
+          62,
+          79,
+          107
+        ]
+      },
+      "pressed": {
+        "background": [
+          89,
+          75,
+          140
+        ]
+      },
+      "selected": {
+        "background": [
+          53,
+          74,
+          87
+        ],
+        "colour": [
+          108,
+          247,
+          201
+        ]
+      },
+      "disabled": {
+        "colour": [
+          162,
+          179,
+          203
+        ]
+      }
+    },
+    "transition": {
+      "seconds": 0.16,
+      "ease": "ease_out"
+    }
+  }
+}

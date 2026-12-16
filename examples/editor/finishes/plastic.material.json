@@ -1,0 +1,11 @@
+{
+  "shading": "Pbr",
+  "base_color": [
+    1,
+    0.43,
+    0.023,
+    1
+  ],
+  "roughness": 0.34,
+  "metallic": 0
+}

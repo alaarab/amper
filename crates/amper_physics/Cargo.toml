@@ -1,0 +1,28 @@
+[package]
+name = "amper_physics"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+amper_assets.workspace = true
+# Physics uses tile data. The client selects the browser rendering backend.
+amper_2d = { version = "0.3.5", path = "../amper_2d", default-features = false }
+amper_core.workspace = true
+amper_edit.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+rapier2d = { version = "0.22", features = ["enhanced-determinism", "serde-serialize"] }
+rapier3d = { version = "0.22", features = ["enhanced-determinism", "serde-serialize", "debug-render"] }
+postcard = { version = "1.2", default-features = false, features = ["alloc"] }
+
+[lints]
+workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+amper_render.workspace = true
+winit.workspace = true
+wgpu.workspace = true
+pollster.workspace = true
+png.workspace = true

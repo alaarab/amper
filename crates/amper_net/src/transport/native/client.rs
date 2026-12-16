@@ -1,0 +1,449 @@
+use super::{
+    queue::{GameLink, IoLink, pair},
+    *,
+};
+use rustls::{
+    CertificateError, DigitallySignedStruct, SignatureScheme,
+    client::{
+        danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
+        verify_server_name,
+    },
+    crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature},
+    pki_types::{CertificateDer, ServerName, UnixTime},
+    server::ParsedCertificate,
+};
+use std::{
+    collections::BTreeMap,
+    str::FromStr,
+    sync::{Arc, LazyLock, Mutex, OnceLock},
+    thread,
+};
+use tokio::{
+    net::{TcpStream, lookup_host},
+    time::{self, timeout},
+};
+use tokio_tungstenite::{
+    Connector, MaybeTlsStream, WebSocketStream, client_async_tls_with_config,
+    tungstenite::{Error as WsError, client::IntoClientRequest},
+};
+use web_transport_quinn::{
+    Client, ClientBuilder, ClientError, CongestionControl, RecvStream, SendStream, Session,
+};
+
+type WebSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+type Choices = BTreeMap<String, (TransportKind, Instant)>;
+static CHOICES: LazyLock<Mutex<Choices>> = LazyLock::new(Mutex::default);
+
+/// A native match client. Use the convenience functions to select a protocol.
+/// Its IO thread starts immediately and publishes readiness through `is_open`.
+pub struct NativeClient(GameLink, Arc<OnceLock<ConnectReport>>);
+
+pub fn connect(config: &ConnectConfig) -> Box<dyn Transport> {
+    Box::new(start(config, None))
+}
+
+pub fn connect_webtransport(config: &ConnectConfig) -> NativeClient {
+    start(config, Some(TransportKind::WebTransport))
+}
+
+pub fn connect_websocket(config: &ConnectConfig) -> NativeClient {
+    start(config, Some(TransportKind::WebSocket))
+}
+
+fn start(config: &ConnectConfig, forced: Option<TransportKind>) -> NativeClient {
+    let preferred = forced.unwrap_or_else(|| preferred(&config.authority));
+    let (game, io) = pair(preferred, false);
+    let config = config.clone();
+    let report = Arc::new(OnceLock::new());
+    let io_report = report.clone();
+    // IoLink reports a terminal close if thread creation or runtime setup fails.
+    let _ = thread::Builder::new()
+        .name("z-net-client-io".into())
+        .spawn(move || {
+            if let Ok(rt) = runtime() {
+                rt.block_on(run(config, preferred, forced.is_none(), io, &io_report));
+            }
+        });
+    NativeClient(game, report)
+}
+
+pub(super) fn preferred(authority: &str) -> TransportKind {
+    let now = Instant::now();
+    let mut choices = CHOICES.lock().expect("transport cache poisoned");
+    choices.retain(|_, (_, expires)| *expires > now);
+    choices
+        .get(authority)
+        .map_or(TransportKind::WebTransport, |&(kind, _)| kind)
+}
+
+pub(super) fn remember(authority: &str, kind: TransportKind) {
+    CHOICES
+        .lock()
+        .expect("transport cache poisoned")
+        .insert(authority.to_owned(), (kind, Instant::now() + CHOICE_TTL));
+}
+
+async fn run(
+    config: ConnectConfig,
+    preferred: TransportKind,
+    fallback: bool,
+    io: IoLink,
+    published: &OnceLock<ConnectReport>,
+) {
+    let mut report = ConnectReport {
+        cached_websocket: fallback && preferred == TransportKind::WebSocket,
+        ..ConnectReport::default()
+    };
+    if !valid_authority(&config.authority) {
+        report.record(preferred, DialFailure::InvalidAuthority);
+        let _ = published.set(report);
+        io.finish(Close::CONNECTION_LOST);
+        return;
+    }
+    let alternate = match preferred {
+        TransportKind::WebTransport => TransportKind::WebSocket,
+        _ => TransportKind::WebTransport,
+    };
+    for kind in [preferred, alternate]
+        .into_iter()
+        .take(if fallback { 2 } else { 1 })
+    {
+        let failure = if kind == TransportKind::WebTransport {
+            let result = tokio::select! {
+                close = io.shared.closing() => { io.finish(close.close); return; }
+                result = timeout(CONNECT_TIMEOUT, dial_wt(&config)) => result,
+            };
+            match result {
+                Ok(Ok((_client, session, streams))) => {
+                    report.selected = Some(kind);
+                    let _ = published.set(report);
+                    let opened = Instant::now();
+                    io.shared.publish(kind, datagram_limit(&session));
+                    if fallback {
+                        remember(&config.authority, kind);
+                    }
+                    wt::run(session, streams, io, None, opened).await;
+                    return;
+                }
+                Ok(Err(error)) => {
+                    if let Some(error) = error.downcast_ref::<web_transport_quinn::SessionError>() {
+                        let close = session_close(error.clone());
+                        if close != Close::CONNECTION_LOST {
+                            report.selected = Some(kind);
+                            let _ = published.set(report);
+                            io.finish(close);
+                            return;
+                        }
+                    }
+                    wt_failure(error.as_ref(), config.cert_hash.is_some())
+                }
+                Err(_) => DialFailure::TimedOut,
+            }
+        } else {
+            let result = tokio::select! {
+                close = io.shared.closing() => { io.finish(close.close); return; }
+                result = timeout(HANDSHAKE_TIMEOUT, dial_ws(&config)) => result,
+            };
+            match result {
+                Ok(Ok(socket)) => {
+                    report.selected = Some(kind);
+                    let _ = published.set(report);
+                    io.shared.publish(kind, MAX_DATAGRAM);
+                    if fallback {
+                        remember(&config.authority, kind);
+                    }
+                    ws::run(socket, io, None, time::Instant::now()).await;
+                    return;
+                }
+                Ok(Err(failure)) => failure,
+                Err(_) => DialFailure::TimedOut,
+            }
+        };
+        report.record(kind, failure);
+    }
+    let _ = published.set(report);
+    io.finish(Close::CONNECTION_LOST);
+}
+
+pub(super) fn wt_failure(error: &(dyn std::error::Error + 'static), pinned: bool) -> DialFailure {
+    match error.downcast_ref::<ClientError>() {
+        Some(ClientError::InvalidDnsName(_)) => DialFailure::Dns,
+        Some(ClientError::Connection(quinn::ConnectionError::ConnectionClosed(close)))
+            if u64::from(close.error_code) == 0x02 =>
+        {
+            DialFailure::Refused
+        }
+        Some(ClientError::Connection(quinn::ConnectionError::TimedOut)) => DialFailure::TimedOut,
+        Some(ClientError::Connection(quinn::ConnectionError::TransportError(error))) => {
+            use rustls::AlertDescription::*;
+            // Only local transport errors can identify rejection of the server's certificate.
+            match u64::from(error.code) {
+                code @ 0x100..=0x1ff => {
+                    match rustls::AlertDescription::from((code - 0x100) as u8) {
+                        UnknownCA if pinned => DialFailure::CertificateHashMismatch,
+                        UnknownCA => DialFailure::UntrustedCertificate,
+                        CertificateExpired => DialFailure::CertificateValidity,
+                        BadCertificate
+                        | UnsupportedCertificate
+                        | CertificateRevoked
+                        | CertificateUnknown
+                        | BadCertificateStatusResponse => DialFailure::CertificateRejected,
+                        _ => DialFailure::Other,
+                    }
+                }
+                _ => DialFailure::Other,
+            }
+        }
+        _ => DialFailure::Other,
+    }
+}
+
+fn ws_failure(error: WsError, pinned: bool) -> DialFailure {
+    use tokio_tungstenite::tungstenite::error::TlsError;
+
+    let tls = match &error {
+        WsError::Tls(TlsError::Rustls(error)) => Some(error.as_ref()),
+        WsError::Io(error) => error.get_ref().and_then(|error| error.downcast_ref()),
+        _ => None,
+    };
+    if let Some(rustls::Error::InvalidCertificate(error)) = tls {
+        return match error {
+            CertificateError::UnknownIssuer if pinned => DialFailure::CertificateHashMismatch,
+            CertificateError::UnknownIssuer => DialFailure::UntrustedCertificate,
+            CertificateError::Expired
+            | CertificateError::ExpiredContext { .. }
+            | CertificateError::NotValidYet
+            | CertificateError::NotValidYetContext { .. } => DialFailure::CertificateValidity,
+            _ => DialFailure::CertificateRejected,
+        };
+    }
+    match error {
+        WsError::Io(error) if error.kind() == io::ErrorKind::ConnectionRefused => {
+            DialFailure::Refused
+        }
+        WsError::Io(error) if error.kind() == io::ErrorKind::TimedOut => DialFailure::TimedOut,
+        _ => DialFailure::Other,
+    }
+}
+
+async fn dial_wt(
+    config: &ConnectConfig,
+) -> Result<(Client, Session, (SendStream, RecvStream)), Error> {
+    let client = wt_client(config.cert_hash)?;
+    let url = format!("https://{}{MATCH_PATH}", config.authority);
+    let url = parse_url(&url, |request| request.url)?;
+    let session = client.connect(url).await?;
+    let streams = session.open_bi().await.map_err(|error| {
+        // A peer can close a WebTransport session before the control stream opens.
+        session.close_reason().unwrap_or(error)
+    })?;
+    Ok((client, session, streams))
+}
+
+/// A WebTransport client that trusts only the certificate with this hash, or the system roots
+/// when there is none.
+pub(super) fn wt_client(cert_hash: Option<[u8; 32]>) -> Result<Client, Error> {
+    super::install_ring_provider();
+    // WebTransport builder negotiates HTTP/3 and connects after the TLS
+    // handshake. It never requests Quinn's early-data path here.
+    Ok(if let Some(hash) = cert_hash {
+        // Our own pin verifier, so a hash mismatch reports as UnknownIssuer like the WSS path.
+        let mut tls = dev_pin_tls(hash, false)?;
+        tls.alpn_protocols = vec![web_transport_quinn::ALPN.as_bytes().to_vec()];
+        let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls)?;
+        let mut transport = quic_config();
+        // The same controller as `CongestionControl::LowLatency` on the system-roots path.
+        transport.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
+        let mut quic = quinn::ClientConfig::new(Arc::new(crypto));
+        quic.transport_config(Arc::new(transport));
+        Client::from(quic)
+    } else {
+        ClientBuilder::new()
+            .with_transport_config(quic_config())
+            .with_congestion_control(CongestionControl::LowLatency)
+            .with_system_roots()?
+    })
+}
+
+// The WebTransport crate exposes its URL type through the request field.
+pub(super) fn parse_url<U: FromStr>(
+    url: &str,
+    _: fn(web_transport_quinn::proto::ConnectRequest) -> U,
+) -> Result<U, U::Err> {
+    url.parse()
+}
+
+pub(super) fn dev_pin_tls(
+    hash: [u8; 32],
+    check_hostname: bool,
+) -> Result<rustls::ClientConfig, rustls::Error> {
+    let provider = CryptoProvider::get_default()
+        .cloned()
+        .unwrap_or_else(|| Arc::new(rustls::crypto::ring::default_provider()));
+    Ok(
+        rustls::ClientConfig::builder_with_provider(provider.clone())
+            .with_protocol_versions(&[&rustls::version::TLS13])?
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(DevCertificatePin {
+                hash,
+                provider,
+                check_hostname,
+            }))
+            .with_no_client_auth(),
+    )
+}
+
+async fn dial_ws(config: &ConnectConfig) -> Result<WebSocket, DialFailure> {
+    let pinned = config.websocket_tls.is_none() && config.cert_hash.is_some();
+    let connector = if let Some(tls) = &config.websocket_tls {
+        Some(Connector::Rustls(tls.clone()))
+    } else if let Some(hash) = config.cert_hash {
+        let tls = dev_pin_tls(hash, true).map_err(|_| DialFailure::Other)?;
+        Some(Connector::Rustls(Arc::new(tls)))
+    } else {
+        None
+    };
+    if connector.is_none() {
+        super::install_ring_provider();
+    }
+    let request = format!("wss://{}{WS_PATH}", config.authority)
+        .into_client_request()
+        .map_err(|_| DialFailure::InvalidAuthority)?;
+    let host = request.uri().host().ok_or(DialFailure::InvalidAuthority)?;
+    let host = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host);
+    let port = request.uri().port_u16().unwrap_or(443);
+    let addresses: Vec<_> = lookup_host((host, port))
+        .await
+        .map_err(|_| DialFailure::Dns)?
+        .collect();
+    if addresses.is_empty() {
+        return Err(DialFailure::Dns);
+    }
+    let socket = TcpStream::connect(addresses.as_slice())
+        .await
+        .map_err(|error| ws_failure(WsError::Io(error), pinned))?;
+    socket.set_nodelay(true).map_err(|_| DialFailure::Other)?;
+    let (socket, _) = client_async_tls_with_config(request, socket, Some(ws::config()), connector)
+        .await
+        .map_err(|error| ws_failure(error, pinned))?;
+    Ok(socket)
+}
+
+#[derive(Debug)]
+struct DevCertificatePin {
+    hash: [u8; 32],
+    provider: Arc<CryptoProvider>,
+    check_hostname: bool,
+}
+
+impl ServerCertVerifier for DevCertificatePin {
+    fn verify_server_cert(
+        &self,
+        leaf: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        let hash = web_transport_quinn::crypto::sha256(&self.provider, leaf)?;
+        if hash.as_ref() != self.hash {
+            return Err(CertificateError::UnknownIssuer.into());
+        }
+        if self.check_hostname {
+            verify_server_name(&ParsedCertificate::try_from(leaf)?, name)?;
+        }
+        let (_, cert) =
+            x509_parser::parse_x509_certificate(leaf).map_err(|_| CertificateError::BadEncoding)?;
+        let validity = cert.validity();
+        let now = i64::try_from(now.as_secs()).unwrap_or(i64::MAX);
+        if now < validity.not_before.timestamp() {
+            return Err(CertificateError::NotValidYet.into());
+        }
+        if now > validity.not_after.timestamp() {
+            return Err(CertificateError::Expired.into());
+        }
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+impl Transport for NativeClient {
+    fn kind(&self) -> TransportKind {
+        self.0.kind()
+    }
+    fn connect_report(&self) -> Option<ConnectReport> {
+        self.1.get().copied()
+    }
+    fn is_open(&self) -> bool {
+        self.0.is_open()
+    }
+    fn max_datagram(&self) -> usize {
+        self.0.max_datagram()
+    }
+    fn send_datagram(&mut self, payload: &[u8]) -> Result<(), SendError> {
+        self.0.send_datagram(payload)
+    }
+    fn send_frame(&mut self, channel: Channel, payload: &[u8]) -> Result<(), SendError> {
+        if channel == Channel::Keyframe {
+            return Err(SendError::InvalidChannel);
+        }
+        self.0.send_frame(channel, payload)
+    }
+    fn poll(&mut self, sink: &mut dyn FnMut(Received<'_>)) {
+        self.0.poll(sink);
+    }
+    fn poll_timed(&mut self, sink: &mut dyn FnMut(Received<'_>, Duration)) {
+        self.0.poll_timed(sink);
+    }
+    fn stats(&self) -> TransportStats {
+        self.0.stats()
+    }
+    fn close(&mut self, code: u16, reason: &str) {
+        self.0.close(code, reason);
+    }
+    fn set_keepalive(&mut self, payload: &[u8]) {
+        self.0.set_keepalive(payload);
+    }
+    fn set_keepalive_limit(&mut self, limit: Duration) {
+        self.0.set_keepalive_limit(limit);
+    }
+    fn set_keepalive_interval(&mut self, interval: Duration) {
+        self.0.set_keepalive_interval(interval);
+    }
+}

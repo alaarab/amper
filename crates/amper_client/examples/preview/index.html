@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Amper Preview</title>
+  <style>
+    :root { color-scheme: dark; font: 16px system-ui, sans-serif; background: #101820; color: #e3edf4; }
+    body { margin: 0 auto; padding: 2rem 1rem; max-width: 70rem; }
+    h1 { margin: 0 0 0.8rem; font-size: clamp(1.5rem, 4vw, 2.25rem); }
+    p { margin: 0.75rem 0; color: #beced9; }
+    canvas { display: block; box-sizing: border-box; width: 100%; aspect-ratio: 16 / 9;
+      background: #091218; border: 1px solid #365060; border-radius: 0.5rem; touch-action: none; }
+    canvas:focus-visible { outline: 2px solid #54dfc6; outline-offset: 3px; }
+  </style>
+</head>
+<body>
+  <h1>Amper Preview</h1>
+  <canvas id="amper" tabindex="0" aria-label="Render-target preview"></canvas>
+  <p>A rotating mesh is rendered into a texture and shown by a UI image. The panel resizes after a second;
+    the transparent parts of the panel show the main view behind it.</p>
+  <p id="status" role="status">Starting the preview…</p>
+  <script type="module">
+    import init from './preview.js';
+    const status = document.querySelector('#status');
+    const canvas = document.querySelector('canvas');
+    const fail = (message) => {
+      status.textContent = message;
+      status.hidden = false;
+      canvas.hidden = true;
+    };
+    const apply = (value) => {
+      if (value === 'presenting' || value === 'unchecked') {
+        // WebGL2 cannot be read back, so 'unchecked' still counts as running.
+        status.textContent = 'Preview ready.';
+        status.hidden = true;
+      } else if (value === 'failed') {
+        const detail = canvas.getAttribute('data-amper-error');
+        fail(`Could not start the preview${detail ? `: ${detail}` : ''}. It needs WebGPU or WebGL2.`);
+      } else if (value === 'not-presenting') {
+        fail('The preview renders but the browser never presents it. Use a browser with WebGPU or WebGL2.');
+      } else {
+        status.textContent = 'Starting the preview…';
+        status.hidden = false;
+      }
+    };
+    canvas.addEventListener('amper-status', (event) => apply(event.detail));
+    // The shell may have set the status before this module started listening.
+    apply(canvas.getAttribute('data-amper-status') ?? 'starting');
+    try {
+      await init();
+    } catch (error) {
+      fail('Could not load the preview. It needs a browser with WebGPU or WebGL2.');
+      console.error(error);
+    }
+  </script>
+</body>
+</html>

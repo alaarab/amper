@@ -1,0 +1,36 @@
+{
+  "contexts": {
+    "practice": {
+      "actions": {
+        "move": {
+          "kind": "axis2",
+          "bindings": [
+            {"device": "keyboard_mouse", "control": "KeyW:-y"},
+            {"device": "keyboard_mouse", "control": "KeyA:-x"},
+            {"device": "keyboard_mouse", "control": "KeyS:+y"},
+            {"device": "keyboard_mouse", "control": "KeyD:+x"},
+            {"device": "gamepad", "control": "LeftStick"}
+          ]
+        },
+        "aim": {
+          "kind": "axis2",
+          "bindings": [{"device": "gamepad", "control": "RightStick"}]
+        },
+        "ability": {
+          "kind": "button",
+          "bindings": [
+            {"device": "keyboard_mouse", "control": "MouseLeft"},
+            {"device": "gamepad", "control": "RightTrigger2"}
+          ]
+        },
+        "dodge": {
+          "kind": "button",
+          "bindings": [
+            {"device": "keyboard_mouse", "control": "Space"},
+            {"device": "gamepad", "control": "South"}
+          ]
+        }
+      }
+    }
+  }
+}

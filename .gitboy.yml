@@ -1,0 +1,82 @@
+workflow:
+  rules:
+    - if: '$AMPER_HEAVY_CI == "true" && ($GITBOY_PIPELINE_SOURCE == "api" || $GITBOY_PIPELINE_SOURCE == "manual")'
+    - when: never
+
+default:
+  tags: [gpu, linux]
+  timeout: 60 minutes
+
+variables:
+  AMPER_CI_IMAGE: amper-ci:1.100.0-mesa25.2.8-5888b6a9b093
+  CARGO_INCREMENTAL: "0"
+  LP_NUM_THREADS: "4"
+
+stages: [start, gate, hardware, downstream, report]
+
+.github-status:
+  checkout: none
+  timeout: 3 minutes
+  script:
+    - |
+      set -eu
+      : "${GITHUB_STATUS_TOKEN:?Missing GitHub status token}"
+      printf 'Authorization: Bearer %s\n' "$GITHUB_STATUS_TOKEN" |
+        curl -fsS --max-time 30 --retry 2 -o /dev/null -H @- \
+          -H 'Content-Type: application/json' \
+          --data "{\"context\":\"gitboy/heavy\",\"state\":\"$STATE\"}" \
+          "https://api.github.com/repos/alaarab/amper/statuses/$GITBOY_SHA"
+
+github-status-pending:
+  extends: .github-status
+  stage: start
+  variables: {STATE: pending}
+
+full-gate:
+  stage: gate
+  tags: [windows-gpu]
+  timeout: 150 minutes
+  script:
+    - scripts/integration-gate --full
+
+gpu:
+  stage: hardware
+  script:
+    - |
+      bash ci/docker-gates.sh bash -se <<'CI'
+      cargo test --locked -p amper_client --lib lavapipe_
+      cargo test --locked -p amper_client --lib cosmetic_variants_golden
+      cargo test --locked -p amper_tools --features golden
+      CI
+
+windows-gpu:
+  stage: hardware
+  tags: [windows-gpu]
+  script:
+    - bash ci/windows-build.sh
+    - bash ci/windows-gpu-check.sh
+    - bash ci/browser-check.sh --backend all --hardware
+
+fxc:
+  stage: hardware
+  tags: [windows-gpu]
+  script:
+    - bash ci/fxc-check.sh
+    - cargo test --locked -p amper_render --features fxc --test d3d12_fxc
+
+game:
+  stage: downstream
+  script:
+    - bash ci/game-check.sh
+
+github-status-success:
+  extends: .github-status
+  stage: report
+  when: on_success
+  variables: {STATE: success}
+
+github-status-failure:
+  extends: .github-status
+  stage: report
+  when: on_failure
+  variables: {STATE: failure}

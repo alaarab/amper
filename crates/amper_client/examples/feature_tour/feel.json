@@ -1,0 +1,8 @@
+{
+  "budget": {"limit":4, "window":0.15, "radius":0.5, "reserve_at":0.75},
+  "basic":           {"stop_ms":  0, "kick":0.00, "size":0.8, "volume":0.30, "effect":"ripple", "soft_effect":"ripple", "cue":"ping"},
+  "heavy":           {"stop_ms": 80, "kick":0.70, "size":1.2, "volume":0.80, "effect":"pulse",  "soft_effect":"ripple", "cue":"ping"},
+  "medium":          {"stop_ms": 60, "kick":0.45, "size":1.0, "volume":0.65, "effect":"pulse",  "soft_effect":"ripple", "cue":"ping"},
+  "accent":          {"scope":"layer", "stop_ms":100, "kick":0.85, "size":1.3, "volume":0.90, "effect":"pulse",  "soft_effect":"ripple", "cue":"ping"},
+  "structure_break": {"scope":"layer", "stop_ms":120, "kick":1.00, "size":1.6, "volume":1.00, "effect":"pulse",  "soft_effect":"ripple", "cue":"ping"}
+}

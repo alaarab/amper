@@ -1,0 +1,107 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+die() {
+  printf '%s\n' "$*" >&2
+  exit 1
+}
+
+usage='Usage: scripts/android-apk hello_window [--abi arm64-v8a|x86_64] [--release]'
+example=${1:-}
+[[ "$example" != --help && "$example" != -h ]] || { printf '%s\n' "$usage"; exit 0; }
+[[ "$example" == hello_window ]] || die "$usage"
+shift
+
+abi=arm64-v8a
+profile=debug
+cargo_profile=()
+while (( $# )); do
+  case "$1" in
+    --abi)
+      (( $# >= 2 )) || die "$usage"
+      abi=$2
+      shift 2
+      ;;
+    --release)
+      profile=release
+      cargo_profile=(--release)
+      shift
+      ;;
+    *) die "$usage" ;;
+  esac
+done
+case "$abi" in
+  arm64-v8a) rust_target=aarch64-linux-android ;;
+  x86_64) rust_target=x86_64-linux-android ;;
+  *) die "$usage" ;;
+esac
+
+cd "$(dirname "$0")/.."
+
+: "${JAVA_HOME:?Set JAVA_HOME to the installed JDK}"
+: "${ANDROID_HOME:?Set ANDROID_HOME to the installed Android SDK}"
+: "${ANDROID_NDK_HOME:?Set ANDROID_NDK_HOME to the installed Android NDK}"
+export PATH="$JAVA_HOME/bin:$PATH"
+tools="$ANDROID_HOME/build-tools/35.0.0"
+android_jar="$ANDROID_HOME/platforms/android-35/android.jar"
+for tool in "$JAVA_HOME/bin/java" "$JAVA_HOME/bin/keytool" \
+  "$tools/aapt2" "$tools/zipalign" "$tools/apksigner"; do
+  [[ -x "$tool" ]] || die "Missing executable: $tool"
+done
+[[ -f "$android_jar" ]] || die "Missing Android SDK platform 35: $android_jar"
+[[ -f "$ANDROID_NDK_HOME/source.properties" ]] || die "Missing Android NDK: $ANDROID_NDK_HOME"
+for command in cargo rustc zip; do
+  command -v "$command" >/dev/null || die "Missing command: $command"
+done
+cargo ndk --version >/dev/null 2>&1 || die "Missing cargo-ndk"
+target_lib=$(rustc --print target-libdir --target "$rust_target")
+[[ -d "$target_lib" ]] || die "Missing Rust target: $rust_target"
+
+out="$PWD/target/android"
+mkdir -p "$out"
+work=$(mktemp -d "$out/.apk.XXXXXXXX")
+trap 'rm -rf "$work"' EXIT
+
+library="${example}_android"
+min_sdk=26
+scripts/with-sccache cargo ndk -P "$min_sdk" -t "$abi" -o "$work/lib" \
+  rustc --locked -p amper_client --example "$library" "${cargo_profile[@]}" \
+  -- -C link-arg=-Wl,-z,max-page-size=16384
+[[ -f "$work/lib/$abi/lib$library.so" ]] || die "Missing built library for $abi"
+
+cat > "$work/AndroidManifest.xml" <<MANIFEST
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="dev.amper.hello_window" android:versionCode="1" android:versionName="0.1">
+  <uses-sdk android:minSdkVersion="$min_sdk" android:targetSdkVersion="34" />
+  <application android:label="Hello, Amper" android:hasCode="false"
+      android:extractNativeLibs="false" android:debuggable="true">
+    <activity android:name="android.app.NativeActivity" android:exported="true"
+        android:configChanges="orientation|keyboardHidden|screenSize">
+      <meta-data android:name="android.app.lib_name" android:value="$library" />
+      <intent-filter>
+        <action android:name="android.intent.action.MAIN" />
+        <category android:name="android.intent.category.LAUNCHER" />
+      </intent-filter>
+    </activity>
+  </application>
+</manifest>
+MANIFEST
+
+"$tools/aapt2" link -I "$android_jar" --manifest "$work/AndroidManifest.xml" -o "$work/unsigned.apk"
+(cd "$work" && zip -q -0 unsigned.apk "lib/$abi/lib$library.so")
+"$tools/zipalign" -P 16 -f 4 "$work/unsigned.apk" "$work/aligned.apk"
+
+keystore="$out/debug.keystore"
+if [[ ! -f "$keystore" ]]; then
+  "$JAVA_HOME/bin/keytool" -genkeypair -keystore "$work/debug.keystore" -alias androiddebugkey \
+    -storepass android -keypass android -keyalg RSA -keysize 2048 -validity 10000 \
+    -dname "CN=Android Debug,O=Android,C=US"
+  ln "$work/debug.keystore" "$keystore" 2>/dev/null || [[ -f "$keystore" ]]
+fi
+"$tools/apksigner" sign --ks "$keystore" --ks-key-alias androiddebugkey \
+  --ks-pass pass:android --v4-signing-enabled false --out "$work/signed.apk" "$work/aligned.apk"
+"$tools/apksigner" verify "$work/signed.apk"
+
+apk="$out/$example-$abi-$profile.apk"
+mv -f "$work/signed.apk" "$apk"
+printf '%s\n' "$apk"

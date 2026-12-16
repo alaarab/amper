@@ -1,0 +1,1304 @@
+#![cfg(target_os = "linux")]
+//! Instances outside a view are left out of that view's passes, and only there.
+
+use std::sync::Arc;
+
+use amper_assets::{AssetEvent, Assets, Bounds, Indices, Mesh, Model, Primitive, Vertex};
+use amper_client_core::{Error, PaletteArena};
+use amper_render::{
+    FrameGpu, GpuCx, InstanceFilter, Lighting, Look, MaterialModule, MaterialPass, MaterialPhase,
+    ModelId, Preset, RenderSetup, Renderer, Scene, SceneOverlays, StaticWorldDesc, StaticWorldId,
+    wgpu::*,
+};
+use glam::{Affine3A, Mat4, Vec3, camera::rh};
+use pollster::block_on;
+
+const SIDE: u32 = 256;
+const FORMAT: TextureFormat = TextureFormat::Rgba8Unorm;
+/// Half the width of the square the camera sees, centred on the origin.
+const VIEW: f32 = 0.8;
+const GROUND: ModelId = ModelId(0xff20);
+const SLAB: ModelId = ModelId(0xff21);
+
+fn device() -> Result<(Device, Queue), Error> {
+    let mut descriptor = InstanceDescriptor::new_without_display_handle_from_env();
+    descriptor.backends = Backends::VULKAN;
+    let instance = Instance::new(descriptor);
+    let adapter = block_on(instance.request_adapter(&RequestAdapterOptions {
+        force_fallback_adapter: true,
+        ..Default::default()
+    }))?;
+    Ok(block_on(adapter.request_device(&DeviceDescriptor {
+        required_limits: Limits::downlevel_defaults(),
+        ..Default::default()
+    }))?)
+}
+
+/// A horizontal square centred on the model origin.
+fn square(half: f32) -> Model {
+    let vertices = [[-half, -half], [half, -half], [half, half], [-half, half]]
+        .into_iter()
+        .map(|[x, z]| Vertex {
+            position: [x, 0.0, z],
+            normal: [0, 32767],
+            tangent: [32766, 0],
+            uv: [0; 2],
+            joints: [0; 4],
+            weights: [255, 0, 0, 0],
+        })
+        .collect();
+    Model {
+        meshes: vec![Mesh {
+            name: "square".into(),
+            lod: 0,
+            transform: Mat4::IDENTITY,
+            skinned: false,
+            primitives: vec![Primitive {
+                material: None,
+                bounds: Bounds {
+                    min: Vec3::new(-half, 0.0, -half),
+                    max: Vec3::new(half, 0.0, half),
+                },
+                vertices,
+                indices: Indices::U16(vec![0, 1, 2, 0, 2, 3]),
+                uv_scale: [1.0; 2],
+                uv_offset: [0.0; 2],
+                uv1: None,
+                colors: vec![],
+            }],
+        }],
+        ..Default::default()
+    }
+}
+
+const SOURCE: &str = r#"
+    @fragment fn lit(v: Fragment) -> @location(0) vec4<f32> {
+        return vec4(vec3(shadow_visibility(v.world)), 1.0);
+    }
+    @fragment fn tint(v: Fragment) -> @location(0) vec4<f32> {
+        return vec4(v.payload_a.rgb, 0.5);
+    }
+    @fragment fn black(v: Fragment) -> @location(0) vec4<f32> {
+        return vec4(0.0, 0.0, 0.0, 1.0);
+    }
+    @vertex fn two_metres_east(v: Vertex) -> Fragment {
+        var out = world_vertex(v);
+        out.world.x += 2.0;
+        out.clip = frame.view_projection * vec4(out.world, 1.0);
+        return out;
+    }
+"#;
+
+fn module(label: &str, passes: Vec<MaterialPass>) -> MaterialModule {
+    MaterialModule {
+        label: label.into(),
+        source: SOURCE.into(),
+        passes: passes
+            .into_iter()
+            .map(|pass| MaterialPass { cull: None, ..pass })
+            .collect(),
+        textures: vec![],
+    }
+}
+
+/// White where the sun reaches the ground, dark in shadow.
+fn ground() -> MaterialModule {
+    module(
+        "culling ground",
+        vec![MaterialPass::new(
+            MaterialPhase::Opaque,
+            "mesh_vertex",
+            Some("lit"),
+        )],
+    )
+}
+
+struct Frame {
+    image: Vec<u8>,
+    draws: usize,
+    prep_ms: f64,
+    /// State calls the recorders made, and how many of them reached wgpu.
+    state_calls: (usize, usize),
+    instance_bytes: usize,
+    jobs: usize,
+    static_resolved: usize,
+    view_projection: Mat4,
+}
+
+impl Frame {
+    /// Mean red value over the pixels whose ground position lies within `half` of `x` on both axes.
+    fn brightness(&self, x: f32, half: f32) -> f32 {
+        let inverse = self.view_projection.inverse();
+        let (mut sum, mut count) = (0.0, 0);
+        for py in 0..SIDE {
+            for px in 0..SIDE {
+                let world = inverse.project_point3(Vec3::new(
+                    (px as f32 + 0.5) / SIDE as f32 * 2.0 - 1.0,
+                    1.0 - (py as f32 + 0.5) / SIDE as f32 * 2.0,
+                    0.5,
+                ));
+                if (world.x - x).abs() <= half && world.z.abs() <= half {
+                    sum += f32::from(self.image[((py * SIDE + px) * 4) as usize]);
+                    count += 1;
+                }
+            }
+        }
+        sum / count as f32
+    }
+}
+
+/// One renderer and the frames it draws, each read back.
+struct Stage {
+    device: Device,
+    queue: Queue,
+    renderer: Renderer,
+}
+
+impl Stage {
+    fn new(setup: &RenderSetup) -> Result<Self, Error> {
+        let (device, queue) = device()?;
+        let renderer = Renderer::new(&GpuCx::new(&device, &queue), FORMAT, Preset::High, setup)?;
+        Ok(Self {
+            device,
+            queue,
+            renderer,
+        })
+    }
+
+    /// Draws the scene from straight above `centre`.
+    fn shoot(&mut self, scene: &Scene, centre: Vec3) -> Result<Frame, Error> {
+        self.shoot_pose(scene, centre, &PaletteArena::new(0, 0))
+    }
+    fn shoot_pose(
+        &mut self,
+        scene: &Scene,
+        centre: Vec3,
+        palettes: &PaletteArena,
+    ) -> Result<Frame, Error> {
+        let (device, queue) = (&self.device, &self.queue);
+        let gpu = GpuCx::new(device, queue);
+        let eye = centre + Vec3::new(0.0, 5.0, 0.0);
+        let view = rh::view::look_at_mat4(eye, centre, Vec3::Z);
+        let view_projection =
+            rh::proj::directx::orthographic(-VIEW, VIEW, -VIEW, VIEW, 4.2, 5.2) * view;
+        let size = Extent3d {
+            width: SIDE,
+            height: SIDE,
+            depth_or_array_layers: 1,
+        };
+        let target = device.create_texture(&TextureDescriptor {
+            label: Some("culling readback"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: FORMAT,
+            usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let buffer = device.create_buffer(&BufferDescriptor {
+            label: Some("culling readback"),
+            size: (SIDE * SIDE * 4).into(),
+            usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor::default());
+        self.renderer.encode(
+            &gpu,
+            &mut encoder,
+            &target.create_view(&TextureViewDescriptor::default()),
+            &FrameGpu {
+                time: Default::default(),
+                size: [SIDE; 2],
+                scene,
+                palettes,
+                view_projection,
+                view: Some(view),
+                eye: Some(eye),
+                render_scale: 1.0,
+            },
+            &Assets::default(),
+            SceneOverlays::default(),
+        )?;
+        encoder.copy_texture_to_buffer(
+            target.as_image_copy(),
+            TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(SIDE * 4),
+                    rows_per_image: Some(SIDE),
+                },
+            },
+            size,
+        );
+        let submit = queue.submit([encoder.finish()]);
+        let slice = buffer.slice(..);
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        slice.map_async(MapMode::Read, move |result| tx.send(result).unwrap());
+        device.poll(PollType::Wait {
+            submission_index: Some(submit),
+            timeout: Some(std::time::Duration::from_secs(30)),
+        })?;
+        rx.recv_timeout(std::time::Duration::from_secs(30))??;
+        let stats = self.renderer.frame_stats();
+        Ok(Frame {
+            image: slice.get_mapped_range()?.to_vec(),
+            draws: stats.draws,
+            prep_ms: stats.cpu_ms(amper_render::pipeline_stats::FrameStage::Prep),
+            state_calls: (stats.state_calls, stats.state_calls_forwarded),
+            instance_bytes: stats.uploads.instance_bytes,
+            jobs: stats.jobs,
+            static_resolved: stats.static_resolved,
+            view_projection,
+        })
+    }
+
+    /// A streamed model's geometry arrives, as the asset loader reports it.
+    fn stream(&mut self, id: ModelId, revision: u64, model: Model) -> Result<(), Error> {
+        self.renderer.asset_event(
+            &GpuCx::new(&self.device, &self.queue),
+            AssetEvent::GeometryReady {
+                id,
+                revision,
+                model: Arc::new(model),
+            },
+        )
+    }
+}
+
+/// The lighting and the ground model the scenes share: a low sun from the west, so a slab
+/// 0.2 m up throws its shadow 2 m east.
+fn setup() -> RenderSetup {
+    let mut setup = RenderSetup::default();
+    setup.preset = Preset::High;
+    setup.post.ssao = None;
+    setup.set_lighting(&Lighting {
+        sun_direction: Vec3::new(1.0, -0.1, 0.0).normalize(),
+        ..Lighting::default()
+    });
+    setup.register_model(GROUND, square(4.0));
+    setup.set_material_module(GROUND, ground());
+    setup
+}
+
+/// Renders the ground, plus the slab at `slab` when given, from straight above the origin.
+fn render(slab_module: &MaterialModule, slab: Option<Vec3>) -> Result<Frame, Error> {
+    let mut setup = setup();
+    setup.register_model(SLAB, square(0.3));
+    setup.set_material_module(SLAB, slab_module.clone());
+    let mut scene = Scene::default();
+    scene.mesh(GROUND, Affine3A::IDENTITY, &Look::default());
+    if let Some(at) = slab {
+        scene.mesh(SLAB, Affine3A::from_translation(at), &Look::default());
+    }
+    Stage::new(&setup)?.shoot(&scene, Vec3::ZERO)
+}
+
+/// A black slab that casts a shadow.
+fn caster() -> MaterialModule {
+    module(
+        "culling caster",
+        vec![
+            MaterialPass::new(MaterialPhase::Shadow, "shadow_vertex", None),
+            MaterialPass::new(MaterialPhase::Opaque, "mesh_vertex", Some("black")),
+        ],
+    )
+}
+
+/// A slab in the instance's own colour, drawn only at full opacity.
+fn tinted() -> MaterialModule {
+    module(
+        "culling tinted",
+        vec![MaterialPass {
+            instance_filter: Some(InstanceFilter::AtLeast {
+                row: 0,
+                component: 3,
+                threshold: 1,
+            }),
+            ..MaterialPass::new(MaterialPhase::Opaque, "mesh_vertex", Some("tint"))
+        }],
+    )
+}
+
+fn look(color: [f32; 3]) -> Look {
+    Look {
+        color,
+        ..Look::default()
+    }
+}
+
+fn at(x: f32, z: f32) -> Affine3A {
+    Affine3A::from_translation(Vec3::new(x, 0.2, z))
+}
+
+/// The ground and `slabs`, as one static world.
+fn world(slabs: impl IntoIterator<Item = (Affine3A, Look)>) -> StaticWorldDesc {
+    let ground = (GROUND, Affine3A::IDENTITY, Look::default());
+    StaticWorldDesc {
+        meshes: std::iter::once(ground)
+            .chain(slabs.into_iter().map(|(xf, look)| (SLAB, xf, look)))
+            .collect(),
+    }
+}
+
+fn scene_of(world: StaticWorldId) -> Scene {
+    let mut scene = Scene::default();
+    scene.set_world(world);
+    scene
+}
+
+/// Slabs a hundred metres and more from the origin, outside the view and both cascades.
+fn far_slabs(count: usize) -> impl Iterator<Item = (Affine3A, Look)> {
+    (0..count).map(|i| (at(100.0 + i as f32, 100.0), Look::default()))
+}
+
+#[test]
+fn a_draw_distance_culls_a_visible_slab_but_keeps_its_shadow_draw() -> Result<(), Error> {
+    // The ground and a slab above its middle. It is within the view, but farther from the eye
+    // (4.8 m) than a 4.3 m draw distance. The ground's bounding sphere reaches back inside.
+    let slab = |at: Option<Vec3>, distance: Option<f32>| -> Result<Frame, Error> {
+        let mut setup = setup();
+        setup.register_model(SLAB, square(0.3));
+        setup.set_material_module(SLAB, caster());
+        setup.draw_distance = distance;
+        let mut scene = Scene::default();
+        scene.mesh(GROUND, Affine3A::IDENTITY, &Look::default());
+        if let Some(at) = at {
+            scene.mesh(SLAB, Affine3A::from_translation(at), &Look::default());
+        }
+        Stage::new(&setup)?.shoot(&scene, Vec3::ZERO)
+    };
+    let middle = Some(Vec3::new(0.0, 0.2, 0.0));
+    let drawn = slab(middle, None)?;
+    let culled = slab(middle, Some(4.3))?;
+    let bare = slab(None, Some(4.3))?;
+
+    assert!(
+        drawn.brightness(0.0, 0.15) < 16.0,
+        "without a draw distance the black slab covers the middle"
+    );
+    assert!(
+        culled.brightness(0.0, 0.15) > 240.0,
+        "past the draw distance the ground is drawn and the slab is not: {}",
+        culled.brightness(0.0, 0.15)
+    );
+    assert_eq!(
+        culled.image, bare.image,
+        "the culled slab leaves no colour behind"
+    );
+    assert!(
+        bare.draws < culled.draws && culled.draws < drawn.draws,
+        "the slab keeps its shadow draws only: {} bare, {} culled, {} drawn",
+        bare.draws,
+        culled.draws,
+        drawn.draws
+    );
+    Ok(())
+}
+
+#[test]
+fn an_off_screen_caster_keeps_its_shadow_and_loses_only_its_colour_draw() -> Result<(), Error> {
+    let caster = caster();
+    let empty = render(&caster, None)?;
+    let on_screen = render(&caster, Some(Vec3::new(0.0, 0.2, 0.0)))?;
+    // West of the view, between the sun and the ground the camera sees.
+    let off_screen = render(&caster, Some(Vec3::new(-2.0, 0.2, 0.0)))?;
+    let nowhere = render(&caster, Some(Vec3::new(0.0, 0.2, 60.0)))?;
+
+    assert!(
+        empty.brightness(0.0, 0.15) > 240.0,
+        "the bare ground is lit: {}",
+        empty.brightness(0.0, 0.15)
+    );
+    assert!(
+        off_screen.brightness(0.0, 0.15) < 0.6 * empty.brightness(0.0, 0.15),
+        "the off-screen slab still shadows the middle of the view: {} against {}",
+        off_screen.brightness(0.0, 0.15),
+        empty.brightness(0.0, 0.15)
+    );
+    assert!(
+        empty.draws < off_screen.draws && off_screen.draws < on_screen.draws,
+        "off screen the slab is drawn into the shadow map only: \
+         {} without it, {} off screen, {} on screen",
+        empty.draws,
+        off_screen.draws,
+        on_screen.draws
+    );
+    assert_eq!(
+        (nowhere.draws, nowhere.instance_bytes),
+        (empty.draws, empty.instance_bytes),
+        "a slab outside the view and every cascade costs no draw and no instance upload"
+    );
+    assert_eq!(nowhere.image, empty.image);
+    let (calls, forwarded) = on_screen.state_calls;
+    assert!(
+        forwarded < calls,
+        "draws sharing state forward it once per pass: {forwarded} of {calls} calls"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_custom_vertex_stage_is_skipped_only_within_the_slack_it_declares() -> Result<(), Error> {
+    // The slab's bounds are 2 m west of the view; its vertex stage draws it in the middle.
+    let west = Some(Vec3::new(-2.0, 0.2, 0.0));
+    let pass = MaterialPass::new(MaterialPhase::Opaque, "two_metres_east", Some("black"));
+    assert_eq!(pass.vertex_slack, f32::INFINITY);
+    let middle = |slack| -> Result<f32, Error> {
+        let pass = MaterialPass {
+            vertex_slack: slack,
+            ..pass.clone()
+        };
+        Ok(render(&module("culling shifted", vec![pass]), west)?.brightness(0.0, 0.15))
+    };
+
+    assert!(middle(f32::INFINITY)? < 16.0, "undeclared: always drawn");
+    assert!(middle(2.0)? < 16.0, "the declared slack reaches the view");
+    assert!(
+        middle(0.5)? > 240.0,
+        "a slack that stops short of the view leaves the slab out"
+    );
+    Ok(())
+}
+
+#[test]
+fn world_meshes_no_view_can_see_are_never_built() -> Result<(), Error> {
+    let seen = [at(-0.4, 0.0), at(0.3, 0.3), at(-2.0, 0.0)];
+    let seen = || seen.into_iter().map(|xf| (xf, Look::default()));
+    let mut setup = setup();
+    setup.register_model(SLAB, square(0.1));
+    setup.set_material_module(SLAB, caster());
+    let crowded = setup.build_static_world(&world(seen().chain(far_slabs(500))));
+    let bare = setup.build_static_world(&world(seen()));
+
+    let mut stage = Stage::new(&setup)?;
+    let first = stage.shoot(&scene_of(crowded), Vec3::ZERO)?;
+    let again = stage.shoot(&scene_of(crowded), Vec3::ZERO)?;
+    let reference = Stage::new(&setup)?.shoot(&scene_of(bare), Vec3::ZERO)?;
+
+    assert_eq!(first.static_resolved, 504, "the ground and every slab");
+    assert_eq!(again.static_resolved, 0, "the resolved world is kept");
+    assert_eq!(first.jobs, 4, "the ground and the three slabs a view sees");
+    let instance = reference.instance_bytes / 4;
+    assert_eq!(
+        first.instance_bytes,
+        504 * instance,
+        "the first frame uploads the whole world once"
+    );
+    assert_eq!(
+        again.instance_bytes, 0,
+        "later frames only cull the uploaded world"
+    );
+    for frame in [&first, &again] {
+        assert_eq!(
+            (frame.jobs, frame.draws),
+            (reference.jobs, reference.draws),
+            "the far slabs cost what a world without them costs"
+        );
+        assert!(frame.image == reference.image);
+    }
+
+    // A pass that does not say how far its vertex stage reaches is never skipped.
+    let shifted = MaterialPass::new(MaterialPhase::Opaque, "two_metres_east", Some("black"));
+    setup.set_material_module(SLAB, module("culling shifted", vec![shifted]));
+    let undeclared = Stage::new(&setup)?.shoot(&scene_of(crowded), Vec3::ZERO)?;
+    assert_eq!(undeclared.jobs, 504);
+    Ok(())
+}
+
+#[test]
+fn a_kept_world_follows_the_camera_the_looks_and_the_world_in_use() -> Result<(), Error> {
+    let red = look([1.0, 0.0, 0.0]);
+    let hidden = Look {
+        opacity: 0.0,
+        ..red
+    };
+    let slabs = |look| {
+        [(at(-0.4, 0.0), look), (at(3.0, 0.0), red)]
+            .into_iter()
+            .chain(far_slabs(50))
+    };
+    let mut setup = setup();
+    setup.register_model(SLAB, square(0.1));
+    setup.set_material_module(SLAB, tinted());
+    let plain = setup.build_static_world(&world(slabs(red)));
+    let overridden = setup.build_static_world(&world(slabs(hidden)));
+    let east = Vec3::new(3.0, 0.0, 0.0);
+    let fresh = |world, centre| -> Result<Frame, Error> {
+        Stage::new(&setup)?.shoot(&scene_of(world), centre)
+    };
+
+    let mut stage = Stage::new(&setup)?;
+    let first = stage.shoot(&scene_of(plain), Vec3::ZERO)?;
+    assert!(first.static_resolved > 0);
+
+    // The camera moves: the same kept jobs are tested against the new view.
+    let moved = stage.shoot(&scene_of(plain), east)?;
+    assert_eq!(moved.static_resolved, 0);
+    assert!(moved.image != first.image);
+    assert!(moved.image == fresh(plain, east)?.image);
+
+    // A look override is applied to the kept job each frame, and gone the frame after.
+    let mut scene = scene_of(plain);
+    scene.set_world_look(1, hidden);
+    let looked = stage.shoot(&scene, Vec3::ZERO)?;
+    assert_eq!(looked.static_resolved, 0);
+    assert!(
+        looked.draws < first.draws,
+        "the filtered pass drops the slab"
+    );
+    assert!(looked.image == fresh(overridden, Vec3::ZERO)?.image);
+    let restored = stage.shoot(&scene_of(plain), Vec3::ZERO)?;
+    assert_eq!(restored.static_resolved, 0);
+    assert!(restored.image == first.image);
+
+    // Another world replaces the kept jobs, and so does coming back.
+    let swapped = stage.shoot(&scene_of(overridden), Vec3::ZERO)?;
+    assert!(swapped.static_resolved > 0);
+    assert!(swapped.image == looked.image);
+    let back = stage.shoot(&scene_of(plain), Vec3::ZERO)?;
+    assert!(back.static_resolved > 0);
+    assert!(back.image == first.image);
+    Ok(())
+}
+
+#[test]
+fn a_kept_world_is_resolved_again_when_a_model_arrives_or_is_replaced() -> Result<(), Error> {
+    let mut setup = setup();
+    setup.set_material_module(SLAB, caster());
+    let slabs = [at(0.0, 0.0), at(0.4, 0.4)].map(|xf| (xf, Look::default()));
+    let world = setup.build_static_world(&world(slabs.into_iter().chain(far_slabs(50))));
+    let scene = scene_of(world);
+    // What a renderer that only ever saw this revision of the slab draws.
+    let fresh = |revision, half| -> Result<Frame, Error> {
+        let mut stage = Stage::new(&setup)?;
+        stage.stream(SLAB, revision, square(half))?;
+        stage.shoot(&scene, Vec3::ZERO)
+    };
+
+    let mut stage = Stage::new(&setup)?;
+    let missing = stage.shoot(&scene, Vec3::ZERO)?;
+    assert_eq!(
+        (missing.static_resolved, missing.jobs),
+        (1, 1),
+        "the ground"
+    );
+
+    stage.stream(SLAB, 1, square(0.1))?;
+    let small = stage.shoot(&scene, Vec3::ZERO)?;
+    assert_eq!((small.static_resolved, small.jobs), (53, 3));
+    assert!(small.image != missing.image);
+    assert!(small.image == fresh(1, 0.1)?.image);
+    assert_eq!(stage.shoot(&scene, Vec3::ZERO)?.static_resolved, 0);
+
+    // The replacement is three times the size.
+    stage.stream(SLAB, 2, square(0.3))?;
+    let large = stage.shoot(&scene, Vec3::ZERO)?;
+    assert_eq!((large.static_resolved, large.jobs), (53, 3));
+    assert!(large.image != small.image);
+    assert!(large.image == fresh(2, 0.3)?.image);
+    Ok(())
+}
+
+#[test]
+fn world_and_frame_instances_blend_in_the_order_they_were_submitted() -> Result<(), Error> {
+    let blended = MaterialPass {
+        blend: Some(BlendState::ALPHA_BLENDING),
+        ..MaterialPass::new(MaterialPhase::Transparent, "mesh_vertex", Some("tint"))
+    };
+    let mut setup = setup();
+    setup.register_model(SLAB, square(0.3));
+    setup.set_material_module(SLAB, module("culling blended", vec![blended]));
+    let [red, green, blue] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]].map(look);
+    // Three slabs in one place: equal depth, so only submission order decides the blend.
+    let here = at(0.0, 0.0);
+    let ground_only = setup.build_static_world(&world([]));
+    let with_slabs = setup.build_static_world(&world([(here, green), (here, blue)]));
+    let shoot = |world, looks: &[Look]| -> Result<Frame, Error> {
+        let mut scene = scene_of(world);
+        for look in looks {
+            scene.mesh(SLAB, here, look);
+        }
+        Stage::new(&setup)?.shoot(&scene, Vec3::ZERO)
+    };
+
+    let mixed = shoot(with_slabs, &[red])?;
+    let submitted = shoot(ground_only, &[red, green, blue])?;
+    let reversed = shoot(ground_only, &[blue, green, red])?;
+    assert!(submitted.image != reversed.image, "the order shows");
+    assert!(mixed.image == submitted.image);
+    assert_eq!(mixed.draws, submitted.draws);
+    Ok(())
+}
+
+/// The same passes with no declared slack, so nothing is ever left out of any view.
+fn unculled(module: &MaterialModule) -> MaterialModule {
+    let mut module = module.clone();
+    for pass in &mut module.passes {
+        pass.vertex_slack = f32::INFINITY;
+    }
+    module
+}
+
+/// Draws one world of slabs with `module`, culled and unculled, then the culled frame again.
+fn culled_and_not(
+    module: MaterialModule,
+    slabs: impl IntoIterator<Item = (Affine3A, Look)>,
+) -> Result<[Frame; 3], Error> {
+    let mut setup = setup();
+    setup.register_model(SLAB, square(0.1));
+    let world = setup.build_static_world(&world(slabs));
+    setup.set_material_module(SLAB, unculled(&module));
+    let all = Stage::new(&setup)?.shoot(&scene_of(world), Vec3::ZERO)?;
+    setup.set_material_module(SLAB, module);
+    let mut stage = Stage::new(&setup)?;
+    let culled = stage.shoot(&scene_of(world), Vec3::ZERO)?;
+    let again = stage.shoot(&scene_of(world), Vec3::ZERO)?;
+    Ok([culled, all, again])
+}
+
+#[test]
+fn a_world_batch_the_views_see_differently_is_uploaded_once() -> Result<(), Error> {
+    // West of the view, where only the shadow pass draws it; in the view; out of every view.
+    let slabs = [at(-2.0, 0.0), at(0.3, 0.3), at(-0.3, -0.3)].map(|xf| (xf, Look::default()));
+    let [culled, all, again] = culled_and_not(caster(), slabs.into_iter().chain(far_slabs(20)))?;
+    let instance = all.instance_bytes / 24;
+    assert_eq!(
+        all.instance_bytes,
+        24 * instance,
+        "the world's ground and 23 slabs upload once"
+    );
+    assert_eq!(
+        culled.instance_bytes,
+        24 * instance,
+        "culling changes what is drawn, not the world's one upload"
+    );
+    assert_eq!(
+        again.instance_bytes, 0,
+        "a frame that reuses the resolved world uploads no instance data"
+    );
+    assert_eq!(culled.jobs, 4);
+    assert_eq!(culled.draws, all.draws);
+    assert!(culled.image == all.image);
+    assert!(again.image == culled.image);
+    Ok(())
+}
+
+#[test]
+fn a_view_that_splits_what_the_ordered_passes_draw_keeps_its_own_copy() -> Result<(), Error> {
+    let casts = MaterialPass {
+        instance_filter: Some(InstanceFilter::AtLeast {
+            row: 0,
+            component: 3,
+            threshold: 1,
+        }),
+        ..MaterialPass::new(MaterialPhase::Shadow, "shadow_vertex", None)
+    };
+    let colour = MaterialPass::new(MaterialPhase::Opaque, "mesh_vertex", Some("black"));
+    let ghost = Look {
+        opacity: 0.0,
+        ..Look::default()
+    };
+    let slabs = [
+        (at(-2.0, 0.0), Look::default()),
+        (at(0.3, 0.3), ghost),
+        (at(-0.3, -0.3), Look::default()),
+    ];
+    let [culled, all, again] = culled_and_not(
+        module("culling ghost", vec![casts, colour]),
+        slabs.into_iter().chain(far_slabs(20)),
+    )?;
+    // The unculled frame uploads the world's 24 primitives once and copies the 22 casters
+    // the ghost splits out of each cascade's shadow selector.
+    let instance = all.instance_bytes / (24 + 2 * 22);
+    assert_eq!(all.instance_bytes, (24 + 2 * 22) * instance);
+    assert_eq!(culled.instance_bytes, (24 + 2 * 2) * instance);
+    assert_eq!(
+        again.instance_bytes,
+        2 * 2 * instance,
+        "the split caster run is copied each frame; the world itself is not"
+    );
+    assert!(culled.image == all.image);
+    assert!(again.image == culled.image);
+    Ok(())
+}
+
+#[test]
+fn overflowing_shadow_diameter_does_not_consume_an_instance() {
+    let mut scene = Scene::default();
+    scene.ground_shadow(ModelId(1), Vec3::ZERO, f32::MAX, 1.);
+    assert_eq!(scene.instance_count(), 0);
+}
+
+#[test]
+fn outline_skips_instances_excluded_from_the_opaque_pass() {
+    let material = tinted().with_screen_outline(2., [0.; 3]);
+    let outline = material
+        .passes
+        .iter()
+        .find(|pass| pass.phase == MaterialPhase::Outline)
+        .unwrap();
+    assert_eq!(outline.instance_filter, material.passes[0].instance_filter);
+}
+
+#[test]
+fn outline_covers_each_distinct_opaque_filter_once() {
+    let mut material = tinted();
+    let mut second = material.passes[0].clone();
+    material.passes.push(second.clone());
+    second.instance_filter = Some(InstanceFilter::LessThan {
+        row: 0,
+        component: 3,
+        threshold: 1,
+    });
+    material.passes.push(second);
+    let filters = |module: MaterialModule| {
+        module
+            .with_screen_outline(2., [0.; 3])
+            .passes
+            .into_iter()
+            .filter(|pass| pass.phase == MaterialPhase::Outline)
+            .map(|pass| pass.instance_filter)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        filters(material.clone()),
+        [
+            material.passes[0].instance_filter,
+            material.passes[2].instance_filter
+        ]
+    );
+    material.passes[0].instance_filter = None;
+    assert_eq!(filters(material), [None]);
+}
+
+#[test]
+fn doorway_occlusion_matches_unculled_frames() -> Result<(), Error> {
+    let mut setup = setup();
+    setup.register_model(GROUND, square(0.4));
+    setup.register_model(SLAB, square(0.035));
+    setup.set_material_module(SLAB, caster());
+    let mut stage = Stage::new(&setup)?;
+    let mut saved = 0;
+    let (mut before, mut after) = (0., 0.);
+    for step in -10..=10 {
+        let mut scene = Scene::default();
+        let mut walls = amper_assets::occlusion::Occluders::default();
+        for x in [-0.52, 0.52] {
+            let pos = Vec3::new(x, 0.5, 0.);
+            scene.mesh(GROUND, Affine3A::from_translation(pos), &Look::default());
+            walls.quad(Mat4::from_scale_rotation_translation(
+                Vec3::splat(0.8),
+                glam::Quat::from_rotation_x(std::f32::consts::FRAC_PI_2),
+                pos,
+            ));
+        }
+        let x = step as f32 * 0.05;
+        scene.mesh(SLAB, at(x, 0.), &Look::default());
+        let camera = Vec3::X * x * 0.5;
+        let reference = stage.shoot(&scene, camera)?;
+        scene.occluders = walls;
+        let frame = stage.shoot(&scene, camera)?;
+        assert!(frame.image == reference.image, "popping at {step}");
+        assert!(frame.instance_bytes <= reference.instance_bytes);
+        before += reference.prep_ms;
+        after += frame.prep_ms;
+        saved += reference.draws - frame.draws;
+    }
+    eprintln!(
+        "21 doorway pairs, prep {before:.3} ms unculled, {after:.3} ms culled, saved {saved} draws"
+    );
+    assert!(saved >= 8);
+    Ok(())
+}
+
+#[test]
+fn conservative_depth_and_static_bake() {
+    use amper_assets::occlusion::Occluders;
+    use amper_render::occlusion::DepthBuffer;
+    let mut depth = DepthBuffer::default();
+    let mut mesh = Occluders::default();
+    let mut model = square(0.5);
+    model.meshes[0].skinned = true;
+    let t =
+        Mat4::from_translation(Vec3::Z * 0.4) * Mat4::from_rotation_x(-std::f32::consts::FRAC_PI_2);
+    mesh.bake(&model, t);
+    assert!(mesh.faces().is_empty());
+    model.meshes[0].skinned = false;
+    mesh.bake(&model, t);
+    assert_eq!(mesh.faces().len(), 2);
+    depth.rasterize(&mesh, Mat4::IDENTITY, Preset::High);
+    assert!(depth.hidden(Vec3::new(0.25, 0., 0.7), 0.02));
+    mesh.clear();
+    mesh.cuboid(Mat4::from_translation(Vec3::Z * 0.5) * Mat4::from_scale(Vec3::splat(0.6)));
+    for preset in [Preset::High, Preset::Medium, Preset::Mobile] {
+        depth.rasterize(&mesh, Mat4::IDENTITY, preset);
+        assert!(depth.hidden(Vec3::Z * 0.7, 0.03));
+        for p in [
+            Vec3::Z * 0.2,
+            Vec3::NAN,
+            Vec3::ZERO,
+            Vec3::new(0.3, 0., 0.7),
+            Vec3::Z,
+        ] {
+            assert!(!depth.hidden(p, 0.03));
+        }
+        let (w, h, data) = depth.debug_view();
+        assert_eq!(data.len(), w * h);
+        assert!(data.len() <= 160 * 90);
+        assert!(data[w * (h / 2) + w / 2] > 0);
+    }
+    mesh.clear();
+    depth.rasterize(&mesh, Mat4::IDENTITY, Preset::High);
+    assert!(!depth.hidden(Vec3::Z * 0.7, 0.03));
+}
+
+#[test]
+fn authored_proxy_tracks_runtime_visibility() {
+    use amper_assets::occlusion::Occluders;
+    let bytes=br#"{"room/wall":{"transform":{"translation":[1,2,3],"rotation":[0,0,0,1],"scale":[1,2,1]},"components":{"OccluderQuad":{"enabled":{"value":{"Bool":true}},"size":{"value":{"Vec3":[1,1,1]}},"offset":{"value":{"Vec3":[0,0.5,0]}}}}}}"#;
+    let mesh = Occluders::from_scene_json(bytes, |_| true).unwrap();
+    assert_eq!(mesh.faces()[0].vertices()[0], Vec3::new(0.5, 2., 3.));
+    assert!(
+        Occluders::from_scene_json(bytes, |_| false)
+            .unwrap()
+            .faces()
+            .is_empty()
+    );
+}
+
+#[test]
+fn through_wall_pass_survives_occlusion() -> Result<(), Error> {
+    for override_depth in [false, true] {
+        let mut setup = setup();
+        setup.register_model(SLAB, square(0.03));
+        let mut material = tinted();
+        if override_depth {
+            material.source = r#"
+            struct DepthResult {
+                @location(0) color: vec4<f32>,
+                @builtin(frag_depth) depth: f32,
+            }
+            @fragment fn tint(v: Fragment) -> DepthResult {
+                return DepthResult(vec4(v.payload_a.rgb, 1.0), 0.01);
+            }
+        "#
+            .into();
+        } else {
+            material.passes[0].depth_compare = CompareFunction::Always;
+        }
+        setup.set_material_module(SLAB, material);
+        let mut stage = Stage::new(&setup)?;
+        let mut scene = Scene::default();
+        scene.mesh(SLAB, at(0., 0.), &Look::default());
+        let reference = stage.shoot(&scene, Vec3::ZERO)?;
+        scene
+            .occluders
+            .cuboid(Mat4::from_scale_rotation_translation(
+                Vec3::new(1., 0.1, 1.),
+                glam::Quat::IDENTITY,
+                Vec3::Y * 0.6,
+            ));
+        let frame = stage.shoot(&scene, Vec3::ZERO)?;
+        assert_eq!(frame.draws, reference.draws);
+        assert!(reference.draws > 0 && frame.image == reference.image);
+    }
+    Ok(())
+}
+
+#[test]
+fn dense_room_occlusion_cost() -> Result<(), Error> {
+    let mut setup = setup();
+    setup.register_model(GROUND, square(0.76));
+    setup.register_model(SLAB, square(0.012));
+    setup.set_material_module(SLAB, tinted());
+    let mut stage = Stage::new(&setup)?;
+    for count in [4096, 20_000] {
+        let mut scene = Scene::default();
+        scene.mesh(
+            GROUND,
+            Affine3A::from_translation(Vec3::Y * 0.6),
+            &Look::default(),
+        );
+        for i in 0..count {
+            scene.mesh(
+                SLAB,
+                at(
+                    (i % 64) as f32 * 0.02 - 0.63,
+                    (i / 64 % 64) as f32 * 0.02 - 0.63,
+                ),
+                &Look::default(),
+            );
+        }
+        let mut times = [Vec::new(), Vec::new()];
+        let mut bytes = [0; 2];
+        for _ in 0..5 {
+            scene.occluders.clear();
+            let reference = stage.shoot(&scene, Vec3::ZERO)?;
+            scene.occluders.quad(Mat4::from_scale_rotation_translation(
+                Vec3::splat(1.52),
+                glam::Quat::from_rotation_x(std::f32::consts::FRAC_PI_2),
+                Vec3::Y * 0.6,
+            ));
+            let frame = stage.shoot(&scene, Vec3::ZERO)?;
+            assert!(reference.image == frame.image);
+            assert!(frame.jobs < reference.jobs);
+            bytes = [reference.instance_bytes, frame.instance_bytes];
+            times[0].push(reference.prep_ms);
+            times[1].push(frame.prep_ms);
+        }
+        let median = times.map(|mut values| {
+            values.sort_by(f64::total_cmp);
+            values[2]
+        });
+        eprintln!(
+            "{count} props median preparation ms {median:?}, instance bytes {bytes:?} [unculled, culled]"
+        );
+        assert!(bytes[1] < bytes[0]);
+    }
+    Ok(())
+}
+
+#[test]
+fn bake_filters_materials_lods_and_placements() {
+    use amper_assets::{AlphaMode, Material};
+    let mut model = square(0.4);
+    model.meshes[0].primitives[0].material = Some(0);
+    model.materials.push(Material::default());
+    let desc = world([
+        (at(0., 0.), Look::default()),
+        (
+            at(1., 0.),
+            Look {
+                opacity: 0.5,
+                ..Look::default()
+            },
+        ),
+    ]);
+    let bake = |model: &Model| desc.bake_occluders(|i, _| (i > 0).then_some(model));
+    assert_eq!(bake(&model).faces().len(), 2);
+    for alpha in [AlphaMode::Mask(0.5), AlphaMode::Blend] {
+        model.materials[0].alpha = alpha;
+        assert!(bake(&model).faces().is_empty());
+    }
+    model.materials[0].alpha = AlphaMode::Opaque;
+    model.meshes[0].lod = 1;
+    assert!(bake(&model).faces().is_empty());
+}
+
+#[test]
+fn perspective_doorway_never_rejects_a_visible_sample() {
+    use amper_render::occlusion::DepthBuffer;
+    let mut walls = amper_assets::occlusion::Occluders::default();
+    for x in [-1.1, 1.1] {
+        walls.quad(
+            Mat4::from_translation(Vec3::new(x, 0., -2.)) * Mat4::from_scale(Vec3::splat(2.)),
+        );
+    }
+    let mut depth = DepthBuffer::default();
+    let camera = rh::proj::directx::perspective(0.8, 1., 0.02, 5000.);
+    depth.rasterize(&walls, camera, Preset::High);
+    assert!(depth.hidden(Vec3::new(1., 0., -4.), 0.3));
+    assert!(!depth.hidden(Vec3::new(1., 0., -4.), 0.95));
+    for preset in [Preset::High, Preset::Medium, Preset::Mobile] {
+        let mut hidden = 0;
+        for i in -50..=50 {
+            let eye = i as f32 * 0.02;
+            let clip = rh::proj::directx::perspective(1., 1., 0.1, 50.)
+                * Mat4::from_translation(Vec3::X * -eye);
+            depth.rasterize(&walls, clip, preset);
+            // At z=-2 the ray to the centre is halfway from the eye to the prop.
+            if depth.hidden(Vec3::Z * -4., 0.05) {
+                assert!(eye.abs() * 0.5 > 0.1);
+                hidden += 1;
+            }
+            assert!(!depth.hidden(Vec3::new(eye, 0., -0.1), 0.1));
+        }
+        assert!(hidden > 20);
+    }
+}
+
+#[test]
+fn lod_debug_draws_different_index_ranges_for_two_instances() -> Result<(), Error> {
+    let mut setup = setup();
+    let mut slab = square(0.24);
+    // Stock materials cull the underside. Face the camera above the square.
+    slab.meshes[0].primitives[0].indices = Indices::U16(vec![0, 2, 1, 0, 3, 2]);
+    slab.lods.insert(
+        (0, 0),
+        vec![amper_assets::MeshLod {
+            error: 0.008,
+            indices: vec![0, 2, 1],
+        }],
+    );
+    setup.register_model(SLAB, slab);
+    let mut scene = Scene::default();
+    scene.set_debug_view(amper_render::DebugView::Lod);
+    let meshes = [(-0.36, 1.), (0.36, 0.5)].map(|(x, scale)| {
+        (
+            SLAB,
+            Affine3A::from_scale_rotation_translation(
+                Vec3::splat(scale),
+                glam::Quat::IDENTITY,
+                Vec3::X * x,
+            ),
+            Look::default(),
+        )
+    });
+    for (id, xf, look) in &meshes {
+        scene.mesh(*id, *xf, look);
+    }
+    let mut cached = scene_of(setup.build_static_world(&StaticWorldDesc {
+        meshes: meshes.to_vec(),
+    }));
+    cached.set_debug_view(amper_render::DebugView::Lod);
+    let mut stage = Stage::new(&setup)?;
+    let frame = stage.shoot(&scene, Vec3::ZERO)?;
+    assert!(stage.shoot(&cached, Vec3::ZERO)?.image == frame.image);
+    cached.set_debug_view(amper_render::DebugView::Off);
+    let warm = stage.shoot(&cached, Vec3::ZERO)?;
+    assert_eq!(warm.instance_bytes, 0);
+    assert_eq!(warm.static_resolved, 0);
+    let prep = stage
+        .renderer
+        .frame_stats()
+        .cpu_ms(amper_render::pipeline_stats::FrameStage::Prep);
+    assert!(prep.is_finite());
+    if let Ok(path) = std::env::var("AMPER_LOD_CAPTURE") {
+        eprintln!(
+            "Warm static LOD prep {prep:.4} ms, {} instance bytes uploaded",
+            warm.instance_bytes
+        );
+        let mut png = png::Encoder::new(std::fs::File::create(path)?, SIDE, SIDE);
+        png.set_color(png::ColorType::Rgba);
+        png.write_header()?.write_image_data(&frame.image)?;
+    }
+    let pixels = || frame.image.as_chunks::<4>().0.iter();
+    let green = pixels()
+        .filter(|p| p[1] > p[2] && p[1] > p[0] && p[1] > 150)
+        .count();
+    let blue = pixels()
+        .filter(|p| p[2] > p[1] && p[2] > p[0] && p[2] > 200)
+        .count();
+    assert!(
+        green > 5000 && (620..850).contains(&blue),
+        "{green} green and {blue} blue"
+    );
+    Ok(())
+}
+
+#[test]
+fn imported_grid_keeps_its_border_across_zoom_levels() -> Result<(), Error> {
+    // Undulating height field with a square silhouette from overhead.
+    let wave = [1., 0.7, 0., -0.7, -1., -0.7, 0., 0.7];
+    let mut bytes = Vec::new();
+    for j in 0..=16 {
+        for i in 0..=16 {
+            let x = i as f32 / 16. - 0.5;
+            let z = j as f32 / 16. - 0.5;
+            bytes.extend_from_slice(bytemuck::bytes_of(&[x, 0.1 * wave[i % 8] * wave[j % 8], z]));
+        }
+    }
+    let offset = bytes.len();
+    for j in 0..16u16 {
+        for i in 0..16 {
+            let a = j * 17 + i;
+            bytes.extend_from_slice(bytemuck::bytes_of(&[
+                a,
+                a + 17,
+                a + 1,
+                a + 1,
+                a + 17,
+                a + 18,
+            ]));
+        }
+    }
+    let gltf = serde_json::json!({
+        "asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0]}],"nodes":[{"mesh":0}],
+        "meshes":[{"primitives":[{"attributes":{"POSITION":0},"indices":1}]}],
+        "buffers":[{"uri":"waves.bin","byteLength":bytes.len()}],
+        "bufferViews":[{"buffer":0,"byteLength":offset},{"buffer":0,"byteOffset":offset,"byteLength":bytes.len()-offset}],
+        "accessors":[{"bufferView":0,"componentType":5126,"count":289,"type":"VEC3","min":[-0.5,-0.1,-0.5],"max":[0.5,0.1,0.5]},
+        {"bufferView":1,"componentType":5123,"count":1536,"type":"SCALAR"}]
+    });
+    let model = amper_assets::import(gltf.to_string().as_bytes(), None, |_| Ok(bytes.clone()))?;
+    let error = model.lods[&(0, 0)][0].error;
+    let mut setup = setup();
+    setup.register_model(SLAB, model);
+    let mut stage = Stage::new(&setup)?;
+    // A fixed orthographic view gives 160 pixels per unit. Cross the
+    // coarsening and refining thresholds, hovering in the band in between.
+    for (pixels, full) in [
+        (1.05, true),
+        (0.9, true),
+        (0.75, false),
+        (0.9, false),
+        (1.05, true),
+    ] {
+        let scale = pixels / (160. * error);
+        let mut scene = Scene::default();
+        scene.set_debug_view(amper_render::DebugView::Lod);
+        scene.mesh(
+            SLAB,
+            Affine3A::from_scale(Vec3::splat(scale)),
+            &Look::default(),
+        );
+        let frame = stage.shoot(&scene, Vec3::ZERO)?;
+        let center = &frame.image[((SIDE + 1) * SIDE * 2) as usize..];
+        assert_eq!(center[1] > center[0] && center[1] > center[2], full);
+        let filled = frame
+            .image
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|p| p[..3] != [0, 0, 0])
+            .count() as f32;
+        let side = ((160. * scale + 0.5) as u32).min(SIDE) as f32;
+        assert!(
+            (filled.sqrt() - side).abs() < 2.,
+            "{filled} pixels, expected a side of {side}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn occlusion_modes_apply_to_world_and_submitted_meshes() -> Result<(), Error> {
+    use amper_render::OcclusionMode;
+    let mut setup = setup();
+    setup.register_model(SLAB, square(0.012));
+    setup.set_material_module(SLAB, tinted());
+    let world = setup.build_static_world(&world([(at(0., 0.), Look::default())]));
+    let mut stage = Stage::new(&setup)?;
+    for baked in [false, true] {
+        let mut scene = Scene::default();
+        if baked {
+            scene.set_world(world);
+            scene.set_world_occlusion(0, OcclusionMode::OccluderOnly);
+        } else {
+            scene.mesh(SLAB, at(0., 0.), &Look::default());
+        }
+        scene.occluders.quad(Mat4::from_scale_rotation_translation(
+            Vec3::splat(1.52),
+            glam::Quat::from_rotation_x(std::f32::consts::FRAC_PI_2),
+            Vec3::Y * 0.6,
+        ));
+        let hidden = stage.shoot(&scene, Vec3::ZERO)?.jobs;
+        for mode in [OcclusionMode::Ignore, OcclusionMode::OccluderOnly] {
+            if baked {
+                scene.set_world_occlusion(1, mode)
+            } else {
+                scene.set_last_occlusion(mode)
+            }
+            let jobs = stage.shoot(&scene, Vec3::ZERO)?.jobs;
+            if mode == OcclusionMode::Ignore {
+                assert!(jobs > hidden)
+            } else {
+                assert_eq!(jobs, 0)
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn regression_sheared_edges() -> Result<(), Error> {
+    let stretch = Affine3A::from_scale(Vec3::new(2., 1., 1.))
+        * Affine3A::from_rotation_y(std::f32::consts::FRAC_PI_4);
+    let [culled, all, _] = culled_and_not(
+        tinted(),
+        (0..4).map(|i| {
+            (
+                Affine3A::from_rotation_y(i as f32 * std::f32::consts::FRAC_PI_2)
+                    * at(VIEW + 0.24, 0.)
+                    * stretch,
+                look([0., 1., 0.]),
+            )
+        }),
+    )?;
+    assert!(all.image.as_chunks::<4>().0.iter().any(|p| p[1] > p[0]));
+    assert!(culled.image == all.image);
+    Ok(())
+}
+
+#[test]
+fn regression_graph_mask_shadow() -> Result<(), Error> {
+    use amper_render::shader_graph::{Graph, Node, Op};
+    let graph = Graph {
+        version: 1,
+        nodes: [(1, Node::new(Op::Pbr, [0; 2]))].into(),
+    };
+    let mut scene = Scene::default();
+    scene.mesh(GROUND, Affine3A::IDENTITY, &Look::default());
+    scene.mesh(SLAB, at(-2., 0.), &Look::default());
+    for alpha in [0., 1.] {
+        let mut model = square(0.3);
+        // See the masked face from the front and the solid face from the back.
+        if alpha == 0. {
+            model.meshes[0].primitives[0].indices = Indices::U16(vec![2, 1, 0, 3, 2, 0]);
+        }
+        model.meshes[0].primitives[0].material = Some(0);
+        model.materials.push(amper_assets::Material {
+            alpha: amper_assets::AlphaMode::Mask(0.5),
+            double_sided: true,
+            base_color: [1., 1., 1., alpha],
+            ..Default::default()
+        });
+        let mut setup = setup();
+        setup.register_model(SLAB, model);
+        setup.set_material_module(SLAB, graph.material()?);
+        let frame = Stage::new(&setup)?.shoot(&scene, Vec3::ZERO)?;
+        let light = frame.brightness(0., 0.15);
+        assert!(
+            if alpha == 0. {
+                light > 240.
+            } else {
+                light < 150.
+            },
+            "alpha {alpha} light {light}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn regression_sheared_joint() -> Result<(), Error> {
+    let mut setup = setup();
+    // Two small patches keep the combined bind bound close to the diagonal.
+    let mut model = square(0.01);
+    let mesh = &mut model.meshes[0];
+    mesh.primitives.push(mesh.primitives[0].clone());
+    for (primitive, d) in mesh.primitives.iter_mut().zip([-0.1, 0.1]) {
+        let offset = Vec3::new(d, 0., d);
+        primitive.bounds.min += offset;
+        primitive.bounds.max += offset;
+        for v in &mut primitive.vertices {
+            v.position = (Vec3::from_array(v.position) + offset).to_array();
+        }
+    }
+    model.meshes[0].skinned = true;
+    setup.register_model(SLAB, model);
+    let rig = amper_client_core::RigId(1);
+    let mut palettes = PaletteArena::new(1, 1);
+    palettes.begin_frame();
+    palettes.rig_mut(rig).unwrap()[0] = Mat4::from_scale(Vec3::new(2., 1., 1.))
+        * Mat4::from_rotation_y(std::f32::consts::FRAC_PI_4);
+    let mut scene = Scene::default();
+    let color = look([0., 1., 0.]);
+    scene.skinned_at(
+        SLAB,
+        amper_render::Lod::Lod0,
+        rig,
+        at(VIEW + 0.27, 0.),
+        &color,
+        color.payload(),
+    );
+    setup.set_material_module(SLAB, unculled(&tinted()));
+    let all = Stage::new(&setup)?.shoot_pose(&scene, Vec3::ZERO, &palettes)?;
+    setup.set_material_module(SLAB, tinted());
+    let culled = Stage::new(&setup)?.shoot_pose(&scene, Vec3::ZERO, &palettes)?;
+    assert!(all.image.as_chunks::<4>().0.iter().any(|p| p[1] > p[0]));
+    assert!(culled.image == all.image);
+    Ok(())
+}

@@ -1,0 +1,20 @@
+{
+  "lavapipe": {
+    "hud-1280x800": {
+      "frame": {
+        "flip_mean": 0.0,
+        "flip_p99": 0.0,
+        "ssim": 1.0
+      },
+      "masks": {}
+    },
+    "hud-1920x1080": {
+      "frame": {
+        "flip_mean": 0.0,
+        "flip_p99": 0.0,
+        "ssim": 1.0
+      },
+      "masks": {}
+    }
+  }
+}

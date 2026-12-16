@@ -1,0 +1,172 @@
+use super::*;
+use amper_render::wgpu as w;
+
+// Native wgpu adapter and device requests complete synchronously.
+fn ready<T>(future: impl Future<Output = T>) -> T {
+    use std::task::{Context, Poll, Waker};
+    let Poll::Ready(value) = std::pin::pin!(future).poll(&mut Context::from_waker(Waker::noop()))
+    else {
+        panic!("pending native wgpu request");
+    };
+    value
+}
+
+fn readback(ui: &Ui, gpu: &GpuCx<'_>) -> Vec<u8> {
+    let size = w::Extent3d {
+        width: 128,
+        height: 128,
+        depth_or_array_layers: 1,
+    };
+    let target = gpu.device.create_texture(&w::TextureDescriptor {
+        label: None,
+        size,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: w::TextureDimension::D2,
+        format: w::TextureFormat::Rgba8Unorm,
+        usage: w::TextureUsages::RENDER_ATTACHMENT | w::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let buffer = gpu.device.create_buffer(&w::BufferDescriptor {
+        label: None,
+        size: 128 * 128 * 4,
+        usage: w::BufferUsages::COPY_DST | w::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut encoder = gpu.device.create_command_encoder(&Default::default());
+    {
+        let mut pass = encoder.begin_render_pass(&w::RenderPassDescriptor {
+            color_attachments: &[Some(w::RenderPassColorAttachment {
+                view: &target.create_view(&Default::default()),
+                depth_slice: None,
+                resolve_target: None,
+                ops: w::Operations {
+                    load: w::LoadOp::Clear(w::Color::TRANSPARENT),
+                    store: w::StoreOp::Store,
+                },
+            })],
+            ..Default::default()
+        });
+        ui.draw(PassId::Ui, &mut pass);
+    }
+    encoder.copy_texture_to_buffer(
+        target.as_image_copy(),
+        w::TexelCopyBufferInfo {
+            buffer: &buffer,
+            layout: w::TexelCopyBufferLayout {
+                bytes_per_row: Some(512),
+                ..Default::default()
+            },
+        },
+        size,
+    );
+    let submission = gpu.queue.submit([encoder.finish()]);
+    buffer
+        .slice(..)
+        .map_async(w::MapMode::Read, |result| result.unwrap());
+    gpu.device
+        .poll(w::PollType::Wait {
+            submission_index: Some(submission),
+            timeout: Some(std::time::Duration::from_secs(30)),
+        })
+        .unwrap();
+    buffer.slice(..).get_mapped_range().unwrap().to_vec()
+}
+
+#[test]
+fn atlas_texels_match_sources_at_every_height() {
+    let instance = w::Instance::default();
+    let adapter = ready(instance.request_adapter(&Default::default())).unwrap();
+    let (device, queue) = ready(adapter.request_device(&Default::default())).unwrap();
+    let gpu = GpuCx::new(&device, &queue);
+    let mut ui = Ui::default();
+    ui.set_target_format(w::TextureFormat::Rgba8Unorm);
+    ui.set_text_quality(amper_render::Preset::Mobile);
+    ui.load_font(&crate::test_font("Inter-Regular.ttf"))
+        .unwrap();
+    let screen = ui
+        .load_screen(&DataPath::from_bytes(
+            "glyph.screen.json",
+            &br#"{"screen":"glyph","layer":"hud","root":{"text":{
+            "text":"A","style":{"font_size":32,"colour":[1,1,1],"size":[96,64]}
+        }}}"#[..],
+            0,
+        ))
+        .unwrap();
+    ui.push(screen);
+    ui.compose([1920, 1080], Mat4::IDENTITY);
+    let glyph = &ui.paint.instances[0];
+    let [left, top, right, bottom] = glyph.bounds();
+    let coverage = glyph.glyph_pixels(&ui.text.atlas_pixels().collect::<Vec<_>>());
+    assert_eq!([left.fract(), top.fract()], [0., 0.]);
+    assert_eq!(right - left, coverage[0].len() as f32);
+    assert_eq!(bottom - top, coverage.len() as f32);
+    assert!(coverage.first().unwrap().iter().any(|&a| a > 0.));
+    assert!(coverage.last().unwrap().iter().any(|&a| a > 0.));
+
+    // Keep the composed glyph and draw four unscaled quads in a small crop.
+    ui.viewport = [128, 128];
+    let mut sources = Vec::new();
+    for (i, name) in ["rows", "columns", "rows2", "columns2"]
+        .into_iter()
+        .enumerate()
+    {
+        let pixels: [[[u8; 4]; 8]; 8] = std::array::from_fn(|y| {
+            std::array::from_fn(|x| {
+                let stripe = if i % 2 == 0 { y } else { x };
+                [16 + stripe as u8 * 30, 40 + i as u8 * 50, 128, 255]
+            })
+        });
+        let rgba = bytemuck::bytes_of(&pixels);
+        if i < 2 {
+            ui.register_image(name, [8, 8], rgba).unwrap();
+        } else {
+            ui.images.register_second_page(name, rgba);
+        }
+        ui.images.draw(
+            name,
+            Rect::new(Vec2::new((16 * i) as f32, 96.), Vec2::splat(8.)),
+            Default::default(),
+            [1.; 4],
+            &mut ui.paint,
+        );
+        sources.push(pixels);
+    }
+    ui.ui_range = 0..ui.paint.instances.len() as u32;
+    for height in [128, 256, 512, 1024, 2048] {
+        if height > 128 {
+            // Leave all probes clean. Only the filler is newly registered.
+            ui.register_image(
+                &format!("fill{height}"),
+                [1, height - 2],
+                &vec![0; (height as usize - 2) * 4],
+            )
+            .unwrap();
+            ui.text.grow_coverage_page(height);
+        }
+        ui.upload(&gpu);
+        ui.renderer.as_ref().unwrap().assert_atlas_heights(height);
+        let frame = readback(&ui, &gpu);
+        let pixels = frame.as_chunks::<4>().0;
+        for (i, source) in sources.iter().enumerate() {
+            for (y, row) in source.iter().enumerate() {
+                let start = (96 + y) * 128 + 16 * i;
+                assert_eq!(
+                    &pixels[start..start + 8],
+                    row,
+                    "height {height}, image {i}, row {y}"
+                );
+            }
+        }
+        for (y, row) in coverage.iter().enumerate() {
+            for (x, &alpha) in row.iter().enumerate() {
+                let pixel = pixels[(top as usize + y) * 128 + left as usize + x];
+                assert_eq!(
+                    pixel[3],
+                    (alpha * 255.).round() as u8,
+                    "height {height}, glyph A ({x},{y})"
+                );
+            }
+        }
+    }
+}

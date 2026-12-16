@@ -1,0 +1,23 @@
+{
+  "screen":"video","layer":"modal","default_focus":"cap","on_back":"video.back",
+  "root":{"box":{"style":"$stage","children":[
+    {"box":{"style":{"size":[2180,1320],"gap":20},"children":[
+      {"text":{"text":"Video","style":"$title"}},
+      {"box":{"style":{"size":["100%",962],"flex":"row","gap":60},"children":[
+        {"box":{"style":{"size":[1060,962],"gap":13},"children":[
+          {"text":{"text":"DISPLAY  /  FRAME PACING","style":"$section"}}
+        ]}},
+        {"box":{"style":{"size":[1060,962],"gap":13},"children":[
+          {"text":{"text":"GRAPHICS","style":"$section"}}
+        ]}}
+      ]}},
+      {"text":{"bind":"video.status","style":"$line"}},
+      {"box":{"style":{"size":["100%",92],"gap":28,"flex":"row"},"children":[
+        {"button":{"id":"apply","bind":"video.apply","enabled":"video.ready","style":"$primary","on":{"activate":"video.apply"}}},
+        {"button":{"id":"revert","label":"Revert","enabled":"video.can_revert","style":"$action","on":{"activate":"video.revert"}}},
+        {"button":{"id":"reset","label":"Reset to defaults","enabled":"video.edit","style":"$action","on":{"activate":"video.reset"}}},
+        {"button":{"id":"back","label":"Back","style":"$action","on":{"activate":"video.back"}}}
+      ]}}
+    ]}}
+  ]}}
+}

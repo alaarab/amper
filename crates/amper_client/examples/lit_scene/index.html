@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Amper Lit Scene</title>
+  <style>
+    :root { color-scheme: dark; font: 16px system-ui, sans-serif; background: #0b1218; color: #e3edf4; }
+    body { margin: 0 auto; padding: 2rem 1rem; max-width: 70rem; }
+    h1 { margin: 0 0 0.8rem; font-size: clamp(1.5rem, 4vw, 2.25rem); }
+    p { margin: 0.75rem 0; color: #beced9; }
+    canvas { display: block; box-sizing: border-box; width: 100%; aspect-ratio: 16 / 9;
+      background: #081018; border: 1px solid #365060; border-radius: 0.5rem; touch-action: none; }
+    canvas:focus-visible { outline: 2px solid #54dfc6; outline-offset: 3px; }
+  </style>
+</head>
+<body>
+  <h1>Amper Lit Scene</h1>
+  <canvas id="amper" tabindex="0" aria-label="A lit 3D scene with an orbiting camera"></canvas>
+  <p>The camera orbits a ground plane, a cube, a sphere and a capsule under a sun and a point light.</p>
+  <p id="status" role="status">Loading the scene…</p>
+  <script type="module">
+    import init from './lit_scene.js';
+    const status = document.querySelector('#status');
+    document.querySelector('#amper').addEventListener('amper-status', ({detail}) => {
+      if (detail === 'presenting' || detail === 'unchecked') status.remove();
+    });
+    try {
+      await init();
+    } catch (error) {
+      status.textContent = 'Could not start the scene. Check that your browser supports WebGPU or WebGL2.';
+      console.error(error);
+    }
+  </script>
+</body>
+</html>

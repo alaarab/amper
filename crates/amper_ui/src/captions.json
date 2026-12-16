@@ -1,0 +1,6 @@
+{
+  "screen":"captions", "layer":"toast",
+  "root":{"box":{"style":{"size":["100%","100%"],"align":"center","justify":"end","padding":48},"children":[
+    {"text":{"id":"subtitles","bind":"caption_text","visible":"caption_visible","style":{"size":["88%","auto"],"wrap":true,"font_size":30,"colour":[255,255,255],"background":[0,0,0,0.92],"padding":12}}}
+  ]}}
+}

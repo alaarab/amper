@@ -1,0 +1,16 @@
+{
+ "clips": {
+  "idle": {
+   "events": [
+    {
+     "frame": 18.0,
+     "name": "bob_low"
+    }
+   ],
+   "frames": 24,
+   "loop": true
+  }
+ },
+ "fps": 30,
+ "version": 1
+}

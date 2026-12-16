@@ -1,0 +1,961 @@
+//! Directional lighting and shadow cascade fitting.
+
+use glam::{Mat4, Vec3, Vec4};
+use serde::{Deserialize, Deserializer, de::Error};
+
+use crate::Preset;
+
+/// Distant light with parallel rays across the scene.
+#[derive(Clone, Copy, Debug, Deserialize)]
+pub struct DirectionalLight {
+    /// World-space direction toward the light, opposite the direction light travels.
+    pub direction: Vec3,
+    /// Linear RGB radiance including light intensity.
+    pub color: Vec3,
+}
+
+impl Default for DirectionalLight {
+    fn default() -> Self {
+        Self {
+            direction: Vec3::Y,
+            color: Vec3::ZERO,
+        }
+    }
+}
+
+/// Directional lights and spherical harmonic ambient lighting for one view.
+#[derive(Clone, Copy, Debug, Default, Deserialize)]
+pub struct LightingFrame {
+    /// Primary directional light used to fit shadow cascades.
+    pub sun: DirectionalLight,
+    /// Up to four fill lights, with zero colour for unused slots.
+    #[serde(default, deserialize_with = "bounded_array")]
+    pub additional: [DirectionalLight; 4],
+    /// RGB coefficients for [1, y, z, x, xy, yz, 3z²−1, xz, x²−y²].
+    pub sh: [Vec3; 9],
+}
+
+impl LightingFrame {
+    /// Expands the packed polynomial into the renderer basis, reflecting the source Z axis.
+    pub fn unity_sh(a: [[f32; 4]; 3], b: [[f32; 4]; 3], c: [f32; 3]) -> [Vec3; 9] {
+        std::array::from_fn(|term| {
+            Vec3::from_array(std::array::from_fn(|channel| {
+                let a = a[channel];
+                let b = b[channel];
+                let c = c[channel];
+                match term {
+                    0 => a[3] + b[2] / 3.0,
+                    1 => a[1],
+                    2 => -a[2],
+                    3 => a[0],
+                    4 => b[0],
+                    5 => -b[1],
+                    6 => b[2] / 3.0,
+                    7 => -b[3],
+                    _ => c,
+                }
+            }))
+        })
+    }
+}
+
+/// Controls how directional shadows cover the view and fade with distance.
+#[derive(Clone, Copy, Debug)]
+pub struct ShadowSettings {
+    /// Number of view splits, clamped to 1 through 4. A fixed world box uses one.
+    pub count: usize,
+    /// Requested atlas edge length in pixels.
+    pub atlas_size: u32,
+    /// Maximum view distance for shadows in metres when fitting to the camera.
+    pub distance: f32,
+    /// Ratio between successive split distances from the near plane.
+    pub split: f32,
+    /// Fraction of each split sphere used to cross-fade to the next tile.
+    pub blend: f32,
+    /// Fraction of the shadow distance used for the final fade, clamped to 0 through 1.
+    pub border: f32,
+    /// Shadow contribution from 0 (disabled) to 1 (full).
+    pub strength: f32,
+    /// Caster offset along the light axis scaled by cascade texel size and filtering.
+    pub depth_bias: f32,
+    /// Caster offset along the surface normal scaled by cascade texel size and filtering.
+    pub normal_bias: f32,
+    /// Constant rasterizer depth bias for shadow casters, in depth-buffer units,
+    /// matching URP's shadow caster pass.
+    pub raster_depth_bias: i32,
+    /// Slope-scaled rasterizer depth bias for shadow casters, matching URP's shadow caster pass.
+    pub raster_slope_bias: f32,
+    /// Filter the atlas. Independent of screen-space contacts.
+    pub soft: bool,
+    /// Tangent of the sun's angular radius. Zero selects fixed-width PCF.
+    pub sun_radius: f32,
+    /// Length in metres of the screen-space ray towards the sun. Zero disables it.
+    pub contact_length: f32,
+    /// Opposite corners of a world box to fit the shadow map to, instead of to the view out
+    /// to `distance`. For a camera that always shows the same ground (a fixed, top-down or
+    /// orthographic one): give the box of everything that casts or receives, and the whole
+    /// atlas covers it in one cascade however far the camera stands. `count`, `distance`,
+    /// `split` and `border` are then unused, and shadows do not fade with distance.
+    pub world_box: Option<[Vec3; 2]>,
+}
+
+impl ShadowSettings {
+    /// Builds the tier’s default atlas, cascade splits, filtering and bias settings.
+    pub fn for_preset(preset: Preset) -> Self {
+        Self {
+            count: match preset {
+                Preset::High => 2,
+                Preset::Medium | Preset::Mobile => 1,
+            },
+            atlas_size: match preset {
+                Preset::High => 2048,
+                Preset::Medium => 1024,
+                Preset::Mobile => 512,
+            },
+            distance: match preset {
+                Preset::High => 38.0,
+                Preset::Medium => 28.0,
+                Preset::Mobile => 20.0,
+            },
+            split: 0.68,
+            blend: 0.12,
+            border: 0.2,
+            strength: 0.8,
+            depth_bias: 0.42,
+            normal_bias: 0.34,
+            raster_depth_bias: 1,
+            raster_slope_bias: 2.5,
+            soft: preset != Preset::Mobile,
+            sun_radius: 0.0,
+            contact_length: 0.0,
+            world_box: None,
+        }
+    }
+
+    /// Brings every value into the range the atlas, the fit and the shader can use.
+    pub(crate) fn clamped(mut self, preset: Preset, max_texture_dimension: u32) -> Self {
+        let or = |value: f32, fallback: f32| if value.is_finite() { value } else { fallback };
+        let preset = Self::for_preset(if preset == Preset::Mobile {
+            Preset::Mobile
+        } else {
+            Preset::Medium
+        });
+        // A box that is not one is no box: fit to the view as usual.
+        self.world_box = self.world_box.filter(|[a, b]| {
+            let size = (*b - *a).abs();
+            a.is_finite() && b.is_finite() && size.max_element() > 0.0
+        });
+        // A box takes the whole atlas as one cascade.
+        self.count = if self.world_box.is_some() {
+            1
+        } else {
+            self.count.clamp(1, 4)
+        };
+        let count = self.count as u32;
+        // The fit pads each tile by two texels, so a tile needs more than that.
+        self.atlas_size = (self.atlas_size.min(max_texture_dimension) / count).max(4) * count;
+        self.sun_radius = or(self.sun_radius, 0.0).clamp(0.0, 0.25);
+        self.contact_length = or(self.contact_length, 0.0).clamp(0.0, 1.0);
+        self.distance = or(self.distance, preset.distance).max(0.01);
+        self.split = or(self.split, preset.split).clamp(0.01, 0.99);
+        self.blend = or(self.blend, preset.blend).clamp(0.0, 0.5);
+        self.border = or(self.border, preset.border).clamp(0.0, 1.0);
+        self.strength = or(self.strength, preset.strength).clamp(0.0, 1.0);
+        self.depth_bias = or(self.depth_bias, preset.depth_bias);
+        self.normal_bias = or(self.normal_bias, preset.normal_bias);
+        self.raster_slope_bias = or(self.raster_slope_bias, preset.raster_slope_bias);
+        self
+    }
+
+    pub(crate) fn select_filter(&mut self, preset: Preset, webgl: bool) {
+        if webgl || preset == Preset::Mobile {
+            self.contact_length = 0.0;
+            self.sun_radius = 0.0;
+        }
+        if !self.soft {
+            self.sun_radius = 0.0;
+        }
+    }
+
+    fn blend_start_squared(self) -> f32 {
+        (1.0 - self.blend).powi(2)
+    }
+
+    pub(crate) fn filter_parameters(self) -> [f32; 4] {
+        [self.blend_start_squared(), 0.0, 0.0, 0.0]
+    }
+
+    pub(crate) fn shader_parameters(self) -> [f32; 4] {
+        if self.world_box.is_some() {
+            // The box bounds the shadows, wherever the eye is: no fade with distance.
+            return [self.strength, f32::from(self.soft), 0.0, 0.0];
+        }
+        // URP applies the cascade border to the squared shadow distance.
+        let end = self.distance * self.distance;
+        let start = (1.0 - self.border).powi(2) * end;
+        let range = (end - start).max(0.001);
+        [
+            self.strength,
+            f32::from(self.soft),
+            range.recip(),
+            -start / range,
+        ]
+    }
+
+    pub(crate) fn tile(self) -> u32 {
+        self.atlas_size / self.count as u32
+    }
+
+    /// Atlas width and height in texels: the cascades sit side by side in one row of
+    /// square tiles, so the atlas is `atlas_size` wide and one tile high.
+    pub(crate) fn atlas_extent(self) -> [u32; 2] {
+        [self.atlas_size, self.tile()]
+    }
+}
+
+/// One fitted region of a directional shadow atlas.
+#[derive(Clone, Copy, Debug, Deserialize)]
+pub struct Cascade {
+    /// World to wgpu clip coordinates for this atlas tile, including the depth convention.
+    pub clip: Mat4,
+    /// World-space bounding sphere with centre in XYZ and radius in W.
+    pub sphere: Vec4,
+    /// World distance covered by one texel in this cascade.
+    pub texel_size: f32,
+}
+
+impl Cascade {
+    /// Converts the source world-to-shadow (atlas UV) transform into tile clip coordinates.
+    /// World axes must match those of the sidecar.
+    pub fn from_unity_atlas(
+        world_to_shadow: Mat4,
+        sphere: Vec4,
+        texel_size: f32,
+        tile: [u32; 2],
+        tile_size: u32,
+        atlas_size: u32,
+        reversed_depth: bool,
+    ) -> Self {
+        let scale = 2.0 * atlas_size as f32 / tile_size as f32;
+        let mut uv_to_clip = Mat4::from_scale(Vec3::new(scale, scale, 1.0));
+        uv_to_clip.w_axis.x = -1.0 - 2.0 * tile[0] as f32;
+        // Source shadow atlas UVs have their origin on the lower edge.
+        uv_to_clip.w_axis.y = -1.0 - 2.0 * tile[1] as f32;
+        if reversed_depth {
+            uv_to_clip.z_axis.z = -1.0;
+            uv_to_clip.w_axis.z = 1.0;
+        }
+        Self {
+            clip: uv_to_clip * world_to_shadow,
+            sphere,
+            texel_size,
+        }
+    }
+}
+
+impl Default for Cascade {
+    fn default() -> Self {
+        Self {
+            clip: Mat4::IDENTITY,
+            sphere: Vec4::ZERO,
+            texel_size: 0.0,
+        }
+    }
+}
+
+/// Shadow fits supplied together for a single view.
+#[derive(Clone, Copy, Debug, Default, Deserialize)]
+pub struct ShadowFrame {
+    /// Up to four atlas tiles in cascade order.
+    #[serde(deserialize_with = "bounded_array")]
+    pub cascades: [Cascade; 4],
+}
+
+impl ShadowFrame {
+    /// Cascades with a split sphere, counted from the first.
+    pub(crate) fn count(&self) -> usize {
+        self.cascades
+            .iter()
+            .take_while(|cascade| cascade.sphere.w > 0.0)
+            .count()
+    }
+
+    /// Fits one cascade to the world box with opposite corners `a` and `b`: the light's view
+    /// of the box fills the tile, each way across it scaled on its own, so a long box wastes
+    /// none of the map. Casters up to 12 m outside the box on the sun's side still shadow it.
+    /// The renderer does this itself when [`ShadowSettings::world_box`] is set; call it to move
+    /// the box frame by frame through [`FrameInputs::shadows`](crate::FrameInputs::shadows).
+    /// A box with no size, or one that is not finite, gives no shadows.
+    pub fn fit_box(a: Vec3, b: Vec3, toward_sun: Vec3, settings: ShadowSettings) -> Self {
+        let (min, max) = (a.min(b), a.max(b));
+        let mut result = Self::default();
+        if !(min.is_finite() && max.is_finite() && (max - min).max_element() > 0.0) {
+            return result;
+        }
+        let light_view = light_view(toward_sun);
+        let mut low = Vec3::splat(f32::INFINITY);
+        let mut high = Vec3::splat(f32::NEG_INFINITY);
+        for corner in 0..8 {
+            let pick = |bit: usize, axis: usize| {
+                if corner >> bit & 1 == 0 {
+                    min[axis]
+                } else {
+                    max[axis]
+                }
+            };
+            let local = light_view.transform_point3(Vec3::new(pick(0, 0), pick(1, 1), pick(2, 2)));
+            low = low.min(local);
+            high = high.max(local);
+        }
+        let center = (low + high) * 0.5;
+        // Two texels of margin, as the view fit leaves, so the filter never reads past a tile.
+        let tile = settings.tile() as f32;
+        let half = ((high - low).truncate() * 0.5).max(glam::Vec2::splat(1e-3)) * tile
+            / (tile - 2.0).max(1.0);
+        let caster_margin = 12.0;
+        let near = -high.z - caster_margin;
+        // A little past the far side, so the box's own far corner is inside the depth range.
+        let range = (high.z - low.z) * 1.01 + 0.1 + caster_margin;
+        let clip = Mat4::from_scale_rotation_translation(
+            Vec3::new(half.x.recip(), half.y.recip(), -range.recip()),
+            glam::Quat::IDENTITY,
+            Vec3::new(-center.x / half.x, -center.y / half.y, -near / range),
+        ) * light_view;
+        let middle = (min + max) * 0.5;
+        result.cascades[0] = Cascade {
+            clip,
+            // The shader samples a cascade inside its sphere and then inside its clip box.
+            sphere: middle.extend(middle.distance(max) * 1.001 + 1e-3),
+            texel_size: 2.0 * half.max_element() / tile,
+        };
+        result
+    }
+
+    /// Fits cascades to the view. Pass the renderer's own settings
+    /// ([`Renderer::shadow_settings`](crate::Renderer::shadow_settings)), or leave
+    /// [`FrameInputs::shadows`](crate::FrameInputs::shadows) unset and the renderer fits them.
+    pub fn fit(
+        view_projection: Mat4,
+        view: Mat4,
+        toward_sun: Vec3,
+        settings: ShadowSettings,
+    ) -> Self {
+        let inverse = view_projection.inverse();
+        let light_view = light_view(toward_sun);
+        let corners: [(Vec3, Vec3); 4] = std::array::from_fn(|i| {
+            let x = [-1.0, 1.0][i % 2];
+            let y = [-1.0, 1.0][i / 2];
+            (
+                inverse.project_point3(Vec3::new(x, y, 0.0)),
+                inverse.project_point3(Vec3::new(x, y, 1.0)),
+            )
+        });
+        let near = -view.transform_point3(corners[0].0).z;
+        let far = -view.transform_point3(corners[0].1).z;
+        let end = far.min(settings.distance);
+        if !inverse.is_finite() || !(end > near && far > near) {
+            return Self::default();
+        }
+        let mut result = Self::default();
+        let mut start = near;
+        for (index, cascade) in result.cascades.iter_mut().take(settings.count).enumerate() {
+            let stop = if index + 1 == settings.count {
+                end
+            } else {
+                near + (end - near) * settings.split.powi((settings.count - index - 1) as i32)
+            };
+            let points: [Vec3; 8] = std::array::from_fn(|i| {
+                let (a, b) = corners[i % 4];
+                let depth = if i < 4 { start } else { stop };
+                a.lerp(b, (depth - near) / (far - near))
+            });
+            // Find the smallest sphere centered on the frustum axis that contains both slice planes.
+            let front = points[..4].iter().sum::<Vec3>() * 0.25;
+            let back = points[4..].iter().sum::<Vec3>() * 0.25;
+            let length = front.distance(back);
+            let front_radius2 = front.distance_squared(points[0]);
+            let back_radius2 = back.distance_squared(points[4]);
+            let fraction = (0.5
+                + (back_radius2 - front_radius2) / (2.0 * length * length).max(1e-12))
+            .clamp(0.0, 1.0);
+            let center = front.lerp(back, fraction);
+            let radius = points
+                .iter()
+                .map(|point| center.distance(*point))
+                .fold(0.0, f32::max);
+            // Quantize before snapping so inverse-projection noise cannot move the grid.
+            let radius = (radius * 4096.0).ceil().max(1.0) / 4096.0;
+            let radius = radius * settings.tile() as f32 / (settings.tile() - 2) as f32;
+            let texel = 2.0 * radius / settings.tile() as f32;
+            let local = light_view.transform_point3(center);
+            let x = (local.x / texel).round() * texel;
+            let y = (local.y / texel).round() * texel;
+            let caster_margin = 12.0;
+            let light_near = -local.z - radius - caster_margin;
+            let range = 2.0 * radius + caster_margin;
+            let clip = Mat4::from_scale_rotation_translation(
+                Vec3::new(radius.recip(), radius.recip(), -range.recip()),
+                glam::Quat::IDENTITY,
+                Vec3::new(-x / radius, -y / radius, -light_near / range),
+            ) * light_view;
+            *cascade = Cascade {
+                clip,
+                sphere: center.extend(radius),
+                texel_size: texel,
+            };
+            // Include receivers on both sides of the split in the next map.
+            start = (stop - radius * settings.blend).max(near);
+        }
+        result
+    }
+}
+
+/// World to the light's space: X and Y across the light, Z towards the sun.
+fn light_view(toward_sun: Vec3) -> Mat4 {
+    let light = toward_sun.try_normalize().unwrap_or(Vec3::Y);
+    let up = if light.y.abs() > 0.98 {
+        Vec3::Z
+    } else {
+        Vec3::Y
+    };
+    let right = up.cross(light).normalize();
+    Mat4::from_rows(
+        right.extend(0.0),
+        light.cross(right).extend(0.0),
+        light.extend(0.0),
+        Vec4::W,
+    )
+}
+
+fn bounded_array<'de, D, T, const N: usize>(deserializer: D) -> Result<[T; N], D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de> + Default,
+{
+    let values = Vec::<T>::deserialize(deserializer)?;
+    if values.len() > N {
+        return Err(D::Error::invalid_length(
+            values.len(),
+            &"an array within the renderer limit",
+        ));
+    }
+    let mut values = values.into_iter();
+    Ok(std::array::from_fn(|_| values.next().unwrap_or_default()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A shadow sample's place in the tile, as the shader finds it: `None` where the
+    /// shader leaves the point lit.
+    fn sampled(frame: &ShadowFrame, world: Vec3) -> Option<Vec3> {
+        let cascade = frame.cascades[0];
+        let inside = world.distance(cascade.sphere.truncate()) < cascade.sphere.w;
+        let clip = cascade.clip.project_point3(world);
+        (inside && clip.x.abs() <= 1.0 && clip.y.abs() <= 1.0 && (0.0..=1.0).contains(&clip.z))
+            .then_some(clip)
+    }
+
+    #[test]
+    fn a_box_fit_covers_the_box_from_any_camera_and_wastes_little_of_the_map() {
+        let (min, max) = (Vec3::new(-14.0, -1.0, -40.0), Vec3::new(14.0, 6.0, 8.0));
+        let sun = Vec3::new(0.4, 0.8, 0.3);
+        let settings = ShadowSettings {
+            atlas_size: 2048,
+            world_box: Some([min, max]),
+            ..ShadowSettings::for_preset(Preset::High)
+        }
+        .clamped(Preset::High, 8192);
+        // The whole atlas is one tile, and nothing fades with distance from the eye.
+        assert_eq!((settings.count, settings.tile()), (1, 2048));
+        assert_eq!(settings.shader_parameters()[2..], [0.0, 0.0]);
+
+        let frame = ShadowFrame::fit_box(max, min, sun, settings);
+        assert_eq!(frame.count(), 1);
+        let mut low = Vec3::splat(f32::INFINITY);
+        let mut high = Vec3::splat(f32::NEG_INFINITY);
+        for corner in 0..8 {
+            let at = Vec3::select(
+                glam::BVec3::new(corner & 1 == 0, corner & 2 == 0, corner & 4 == 0),
+                min,
+                max,
+            );
+            let clip = sampled(&frame, at).unwrap_or_else(|| panic!("{at} is left lit"));
+            low = low.min(clip);
+            high = high.max(clip);
+        }
+        // The box reaches the tile's edges both ways, less the two-texel margin.
+        let margin = 1.0 - 2046.0 / 2048.0;
+        for extent in [low.x, low.y, -high.x, -high.y] {
+            assert!((extent + 1.0 - margin).abs() < 1e-4, "{low} to {high}");
+        }
+        // The box ends just short of the far plane; a caster 10 m sunward of it is in range.
+        assert!((0.98..1.0).contains(&high.z), "{high}");
+        let above = frame.cascades[0]
+            .clip
+            .project_point3(Vec3::new(0.0, 6.0, 0.0) + sun.normalize() * 10.0);
+        assert!((0.0..1.0).contains(&above.z));
+        // A point outside the box is not shadowed by a stray sample.
+        assert_eq!(sampled(&frame, Vec3::new(60.0, 0.0, 0.0)), None);
+        // No texel is wider than the box's longest side spread over the tile.
+        let texel = frame.cascades[0].texel_size;
+        assert!(texel > 0.0 && texel < 56.0 / 2046.0, "{texel}");
+    }
+
+    #[test]
+    fn a_box_with_no_size_falls_back_to_the_view_fit() {
+        let flat = ShadowSettings {
+            world_box: Some([Vec3::ONE, Vec3::ONE]),
+            count: 2,
+            ..ShadowSettings::for_preset(Preset::High)
+        }
+        .clamped(Preset::High, 8192);
+        assert_eq!((flat.world_box, flat.count), (None, 2));
+        assert!(flat.shader_parameters()[2] > 0.0);
+        let unset = ShadowSettings::for_preset(Preset::High);
+        assert_eq!(
+            ShadowFrame::fit_box(Vec3::ONE, Vec3::ONE, Vec3::Y, unset).count(),
+            0
+        );
+        assert_eq!(
+            ShadowFrame::fit_box(Vec3::NAN, Vec3::ONE, Vec3::Y, unset).count(),
+            0
+        );
+    }
+
+    #[test]
+    fn atlas_is_one_row_of_cascade_tiles() {
+        assert_eq!(
+            ShadowSettings::for_preset(Preset::High).atlas_extent(),
+            [2048, 1024]
+        );
+        assert_eq!(
+            ShadowSettings::for_preset(Preset::Medium).atlas_extent(),
+            [1024, 1024]
+        );
+        let mobile = ShadowSettings::for_preset(Preset::Mobile);
+        assert_eq!(mobile.atlas_extent(), [512, 512]);
+        assert_eq!(
+            (mobile.count, mobile.distance, mobile.soft),
+            (1, 20.0, false)
+        );
+    }
+
+    #[test]
+    fn four_slices_cover_the_frustum_and_overlap_at_each_split() {
+        let settings = ShadowSettings {
+            count: usize::MAX,
+            atlas_size: 4097,
+            blend: 0.2,
+            split: 0.5,
+            distance: 32.1,
+            ..ShadowSettings::for_preset(Preset::High)
+        }
+        .clamped(Preset::High, 4096);
+        assert_eq!((settings.count, settings.tile()), (4, 1024));
+        let projection = glam::camera::rh::proj::directx::perspective(0.8, 1.5, 0.1, 64.0);
+        let fit = ShadowFrame::fit(projection, Mat4::IDENTITY, Vec3::Y, settings);
+        assert_eq!(fit.count(), 4);
+        for (i, cascade) in fit.cascades.iter().enumerate() {
+            let depth = 0.1 + (4 << i) as f32;
+            let corner = Vec3::new(1.5 * 0.4_f32.tan(), 0.4_f32.tan(), -1.) * depth;
+            let r2 = |c: Cascade| corner.distance_squared(c.sphere.truncate()) / c.sphere.w.powi(2);
+            assert!((settings.filter_parameters()[0]..1.).contains(&r2(*cascade)));
+            if i < 3 {
+                assert!(r2(fit.cascades[i + 1]) < 1.);
+            }
+            let clip = cascade.clip.project_point3(corner);
+            assert!(clip.truncate().abs().max_element() <= 1. && (0.0..=1.0).contains(&clip.z));
+        }
+    }
+
+    #[test]
+    fn snapped_projection_stays_fixed_for_sub_texel_translation() {
+        let settings = ShadowSettings::for_preset(Preset::High);
+        let projection = glam::camera::rh::proj::directx::orthographic(-2., 2., -2., 2., 0.1, 60.);
+        let fit = |x| {
+            let view = Mat4::from_translation(Vec3::X * x);
+            ShadowFrame::fit(projection * view, view, Vec3::Y, settings).cascades[0]
+        };
+        let a = fit(0.);
+        assert_eq!(a.clip, fit(a.texel_size * 0.4).clip);
+        let step = (fit(a.texel_size * 0.6).clip.w_axis.x - a.clip.w_axis.x).abs();
+        assert!((step - 2. / settings.tile() as f32).abs() < 1e-6);
+    }
+
+    #[test]
+    fn blend_band_clamps_and_can_be_disabled() {
+        for (blend, start) in [(-1., 1.), (2., 0.25), (f32::NAN, 0.88 * 0.88)] {
+            let settings = ShadowSettings {
+                blend,
+                ..ShadowSettings::for_preset(Preset::High)
+            }
+            .clamped(Preset::High, 4096);
+            assert!((settings.filter_parameters()[0] - start).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn blocker_search_and_contacts_are_opt_in_on_every_preset() {
+        for preset in [Preset::High, Preset::Medium, Preset::Mobile] {
+            let settings = ShadowSettings::for_preset(preset);
+            assert_eq!((settings.sun_radius, settings.contact_length), (0.0, 0.0));
+        }
+        assert_eq!(ShadowSettings::for_preset(Preset::High).count, 2);
+    }
+
+    #[test]
+    fn filter_selection_respects_backend_and_low_budget() {
+        let mut settings = ShadowSettings {
+            sun_radius: 1.0,
+            contact_length: 10.0,
+            ..ShadowSettings::for_preset(Preset::High)
+        }
+        .clamped(Preset::High, 4096);
+        settings.select_filter(Preset::High, false);
+        assert_eq!((settings.sun_radius, settings.contact_length), (0.25, 1.0));
+        for (preset, gl) in [(Preset::Medium, true), (Preset::Mobile, false)] {
+            let mut fallback = settings;
+            fallback.select_filter(preset, gl);
+            assert_eq!((fallback.sun_radius, fallback.contact_length), (0.0, 0.0));
+        }
+        let medium = ShadowSettings::for_preset(Preset::Medium);
+        assert!(medium.soft && medium.sun_radius == 0.0);
+        settings.soft = false;
+        settings.select_filter(Preset::High, false);
+        assert_eq!(settings.sun_radius, 0.0);
+    }
+}
+
+// Leave room for challengers even at the High cap of 32.
+pub(crate) const CANDIDATES: usize = 64;
+
+pub(crate) fn rank_lights(
+    scene: &crate::Scene,
+    camera: Mat4,
+    owners: &[Option<(u64, usize)>],
+) -> [(usize, f32); CANDIDATES] {
+    // Keep an incumbent through small intensity oscillations. Only spheres
+    // intersecting the camera frustum can illuminate a visible receiver.
+    let planes = frustum(camera);
+    // Rank the candidates before truncating to the preset. Otherwise
+    // two near-tied lights can evict one another at the last list slot.
+    let mut ranking = [(0usize, 0f32); CANDIDATES];
+
+    for (i, l) in scene.lights.iter().enumerate() {
+        let visible = planes
+            .iter()
+            .all(|p| p.dot(l.position.extend(1.)) >= -l.radius);
+        let resident = scene.shadow_ids[i].is_some_and(|id| owners.contains(&Some((id, 0))));
+        ranking[i] = (
+            i,
+            if !visible {
+                0.
+            } else if resident {
+                l.intensity
+            } else {
+                l.intensity / 1.1
+            },
+        );
+    }
+    ranking[..scene.lights.len()].sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+    ranking
+}
+
+/// Four columns, at most three rows. Reserve all six faces together so a
+/// point never exposes half an update. Every resident tile refreshes each frame.
+pub(crate) struct LocalAtlas {
+    pub tile: u32,
+    pub budget: usize,
+    pub owners: [Option<(u64, usize)>; 12],
+    pub clips: [Mat4; 12],
+    pub slots: [u32; CANDIDATES],
+    pub selected: [usize; 32],
+}
+impl LocalAtlas {
+    /// Sets tile size and light budget by tier, disabling local shadow tiles on GL and Mobile.
+    pub fn new(preset: Preset, gl: bool) -> Self {
+        let (tile, budget) = match (preset, gl) {
+            (_, true) | (Preset::Mobile, _) => (0, 0),
+            (Preset::Medium, false) => (256, 6),
+            (Preset::High, false) => (512, 12),
+        };
+        Self {
+            tile,
+            budget,
+            owners: [None; 12],
+            clips: [Mat4::IDENTITY; 12],
+            slots: [0; CANDIDATES],
+            selected: std::array::from_fn(|i| i),
+        }
+    }
+    /// Atlas width and height in pixels, at least one pixel per axis even when disabled.
+    pub fn extent(&self) -> [u32; 2] {
+        [
+            (4 * self.tile).max(1),
+            (self.tile * (self.budget as u32).div_ceil(4)).max(1),
+        ]
+    }
+    /// Ranks visible lights and assigns shadow tiles while favouring previous owners.
+    pub fn update(&mut self, scene: &crate::Scene, limit: usize, camera: Mat4) {
+        use glam::camera::rh;
+        self.slots.fill(0);
+        // Even without shadow tiles, surfaces and particles need visible lights first.
+        let mut chosen = [None; 12];
+        let mut count = 0;
+        let ranking = rank_lights(scene, camera, &self.owners);
+        for (dst, &(i, priority)) in ranking
+            .iter()
+            .take(limit.min(scene.lights.len()))
+            .enumerate()
+        {
+            self.selected[dst] = i;
+            let Some(id) = scene.shadow_ids[i] else {
+                continue;
+            };
+            if priority == 0. {
+                continue;
+            }
+            let faces = if scene.cones[i] == [0.; 4] || scene.cones[i][3] < 0.01 {
+                6
+            } else {
+                1
+            };
+            if count + faces > self.budget
+                || chosen[..count]
+                    .iter()
+                    .flatten()
+                    .any(|&(_, key, _)| key == id)
+            {
+                continue;
+            }
+            for face in 0..faces {
+                chosen[count] = Some((i, id, face));
+                count += 1;
+            }
+        }
+        for owner in &mut self.owners {
+            if !chosen
+                .iter()
+                .flatten()
+                .any(|&(_, id, f)| *owner == Some((id, f)))
+            {
+                *owner = None
+            }
+        }
+        for &(i, id, f) in chosen.iter().flatten() {
+            let key = Some((id, f));
+            let slot = self
+                .owners
+                .iter()
+                .position(|&v| v == key)
+                .or_else(|| self.owners.iter().position(Option::is_none))
+                .unwrap();
+            self.owners[slot] = key;
+            // Six one-based nibbles fit exactly into the unused float channel.
+            self.slots[i] |= (slot as u32 + 1) << (4 * f);
+            let light = scene.lights[i];
+            let cone = scene.cones[i];
+            let (axis, angle) = if cone[3] < 0.01 {
+                (
+                    [
+                        Vec3::X,
+                        Vec3::NEG_X,
+                        Vec3::Y,
+                        Vec3::NEG_Y,
+                        Vec3::Z,
+                        Vec3::NEG_Z,
+                    ][f],
+                    std::f32::consts::FRAC_PI_2,
+                )
+            } else {
+                (Vec3::from_slice(&cone), 2. * cone[3].acos().max(0.005))
+            };
+            let up = if axis.y.abs() > 0.99 {
+                Vec3::Z
+            } else {
+                Vec3::Y
+            };
+            let projection =
+                rh::proj::directx::perspective(angle, 1., light.radius * 0.002, light.radius);
+            self.clips[slot] = projection
+                * rh::view::look_at_mat4(Vec3::ZERO, axis, up)
+                * Mat4::from_translation(-light.position);
+        }
+    }
+}
+
+#[cfg(test)]
+mod local_tests {
+    use super::*;
+    use crate::{PointLight, Scene};
+    fn lamp(x: f32) -> PointLight {
+        PointLight {
+            position: Vec3::X * x,
+            radius: 4.,
+            color: [1.; 3],
+            intensity: 1.,
+        }
+    }
+    #[test]
+    fn crossing_points_keep_all_faces() {
+        let mut scene = Scene::default();
+        let mut atlas = LocalAtlas::new(Preset::High, false);
+        scene.shadowed_point_light(1, lamp(-1.));
+        scene.shadowed_point_light(2, lamp(1.));
+        atlas.update(&scene, 32, Mat4::IDENTITY);
+        let first = atlas.slots[0];
+        assert_eq!(first, 0x654321);
+        let owners = atlas.owners;
+        scene.clear();
+        scene.shadowed_point_light(
+            2,
+            PointLight {
+                intensity: 2.,
+                ..lamp(-1.)
+            },
+        );
+        scene.shadowed_point_light(1, lamp(1.));
+        atlas.update(&scene, 32, Mat4::IDENTITY);
+        assert_eq!(atlas.owners, owners);
+        assert_eq!(atlas.slots[1], first);
+        for (i, axis) in [
+            Vec3::X,
+            Vec3::NEG_X,
+            Vec3::Y,
+            Vec3::NEG_Y,
+            Vec3::Z,
+            Vec3::NEG_Z,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let p = atlas.clips[i].project_point3(Vec3::X + axis);
+            assert!(p.truncate().length() < 1e-5 && (0.0..1.).contains(&p.z));
+        }
+    }
+    #[test]
+    fn eviction_preserves_other_tiles() {
+        let mut atlas = LocalAtlas::new(Preset::Medium, false);
+        for start in [1, 0] {
+            let mut scene = Scene::default();
+            for id in (start..8).rev() {
+                scene.shadowed_spot_light(
+                    id,
+                    PointLight {
+                        intensity: if id == 0 { 2. } else { 1. },
+                        ..lamp(0.)
+                    },
+                    -Vec3::Y,
+                    0.6,
+                );
+            }
+            atlas.update(&scene, 32, Mat4::IDENTITY);
+            assert_eq!(atlas.owners[5], Some((if start == 1 { 6 } else { 0 }, 0)));
+            for (i, &owner) in atlas.owners.iter().take(5).enumerate() {
+                assert_eq!(owner, Some((i as u64 + 1, 0)))
+            }
+            assert_eq!(atlas.owners.iter().flatten().count(), 6);
+        }
+    }
+    #[test]
+    fn near_ties_and_offscreen_lights_do_not_displace_the_resident() {
+        let mut atlas = LocalAtlas::new(Preset::Medium, false);
+        for intensity in [0.95, 1.05, 0.98, 1.08, 1.2] {
+            let mut scene = Scene::default();
+            scene.shadowed_point_light(1, lamp(0.));
+            scene.shadowed_point_light(
+                2,
+                PointLight {
+                    intensity,
+                    ..lamp(0.)
+                },
+            );
+            scene.shadowed_point_light(
+                3,
+                PointLight {
+                    intensity: 10.,
+                    ..lamp(100.)
+                },
+            );
+            atlas.update(&scene, 8, Mat4::IDENTITY);
+            assert_eq!(
+                atlas.owners[0],
+                Some((if intensity > 1.1 { 2 } else { 1 }, 0))
+            );
+        }
+    }
+    #[test]
+    fn residency_survives_the_last_preset_slot() {
+        for preset in [Preset::Medium, Preset::High] {
+            let mut atlas = LocalAtlas::new(preset, false);
+            let cap = preset.point_light_budget();
+            for intensity in [0.99, 1.01, 0.99, 1.01, 1.2] {
+                let mut scene = Scene::default();
+                for _ in 1..cap {
+                    scene.light(PointLight {
+                        intensity: 2.,
+                        ..lamp(0.)
+                    });
+                }
+                scene.shadowed_point_light(1, lamp(0.));
+                scene.shadowed_point_light(
+                    2,
+                    PointLight {
+                        intensity,
+                        ..lamp(0.)
+                    },
+                );
+                atlas.update(&scene, cap, Mat4::IDENTITY);
+                let expected = if intensity > 1.1 { 2 } else { 1 };
+                let index = atlas.selected[cap - 1];
+                assert_eq!(scene.shadow_ids[index], Some(expected));
+                assert_eq!(atlas.slots[index], 0x654321);
+                assert_eq!(atlas.owners[0], Some((expected, 0)));
+            }
+        }
+    }
+    #[test]
+    fn gl_keeps_cones_without_shadow_views() {
+        let mut scene = Scene::default();
+        scene.shadowed_spot_light(1, lamp(0.), Vec3::X, 0.4);
+        scene.light(PointLight {
+            intensity: 10.,
+            ..lamp(30.)
+        });
+        for mut atlas in [
+            LocalAtlas::new(Preset::High, true),
+            LocalAtlas::new(Preset::Mobile, false),
+        ] {
+            atlas.update(&scene, 1, Mat4::IDENTITY);
+            assert_eq!(atlas.extent(), [1; 2]);
+            assert_eq!(atlas.slots, [0; CANDIDATES]);
+            assert_eq!(scene.cones[atlas.selected[0]][0], 1.);
+        }
+    }
+    #[test]
+    fn local_frame_budget() {
+        for (preset, faces, bytes) in [(Preset::Medium, 6, 2 << 20), (Preset::High, 12, 12 << 20)] {
+            let mut atlas = LocalAtlas::new(preset, false);
+            let [w, h] = atlas.extent();
+            assert_eq!(w * h * 4, bytes);
+            let mut scene = Scene::default();
+            for i in 0..32 {
+                scene.shadowed_point_light(i, lamp(i as f32));
+            }
+            for _ in 0..100 {
+                atlas.update(&scene, 32, Mat4::IDENTITY);
+            }
+            assert_eq!(atlas.owners.iter().flatten().count(), faces);
+        }
+    }
+}
+
+pub(crate) fn frustum(clip: Mat4) -> [Vec4; 6] {
+    let (x, y, z, w) = (clip.row(0), clip.row(1), clip.row(2), clip.row(3));
+    [w + x, w - x, w + y, w - y, z, w - z].map(|p| {
+        let len = p.truncate().length();
+        if len > 1e-8 { p / len } else { Vec4::W }
+    })
+}

@@ -1,0 +1,11 @@
+{
+  "screen":"contact", "layer":"toast",
+  "enter":{"fade":true,"slide":"bottom","duration":0.12,"easing":"ease_out"},
+  "exit":{"fade":true,"duration":0.2},
+  "root":{"box":{"style":{"size":["100%","100%"]},"children":[
+    {"box":{"style":{"anchor":"bottom_center","bottom":76,"padding":18,"radius":16,
+      "background":[0.02,0.04,0.1,0.93]},"children":[
+      {"text":{"text":"CONTACT","style":{"font":"Inter","font_size":38,"colour":[1,0.7,0.26,1]}}}
+    ]}}
+  ]}}
+}

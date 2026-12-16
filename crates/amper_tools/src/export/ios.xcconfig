@@ -1,0 +1,9 @@
+// This file survives re-export. Keep signing credentials in Xcode.
+AMPER_BUNDLE_ID = org.example.amper
+AMPER_DISPLAY_NAME = Amper
+AMPER_DEVICE_FAMILY = 1,2
+// DEVELOPMENT_TEAM = ABCDE12345
+// Override project defaults here. Use one space between orientations.
+// MARKETING_VERSION = 1.1
+// CURRENT_PROJECT_VERSION = 2
+// INFOPLIST_KEY_UISupportedInterfaceOrientations = UIInterfaceOrientationPortrait

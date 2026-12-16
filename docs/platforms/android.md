@@ -1,0 +1,56 @@
+# Android
+
+For APK and AAB export from a game, see the book chapter **Export an Android game**.
+The instructions below cover the older standalone starter script.
+
+The Android starter packages the same **Hello, Amper** UI as the desktop
+`hello_window` example. The `hello_window_android` Cargo target builds the
+shared library for NativeActivity. The package uses no Gradle or Java source.
+
+## Build
+
+Install JDK, Android SDK platform 35 and build-tools 35.0.0, Android NDK
+27.2.12479018, cargo-ndk 4.1.2, and `zip`. Add the
+`aarch64-linux-android` and `x86_64-linux-android` targets to the repository's
+Rust toolchain. With the tools installed under `~/Android`, run:
+
+```sh
+export JAVA_HOME="$HOME/Android/jdk"
+export ANDROID_HOME="$HOME/Android/Sdk"
+export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.2.12479018"
+scripts/android-apk hello_window --abi arm64-v8a
+scripts/android-apk hello_window --abi x86_64
+```
+
+Each invocation writes one APK under `target/android/`. The default ABI is
+`arm64-v8a`. Pass `--release` for an optimized Rust build of the same
+debug-signed app. The script creates and reuses `target/android/debug.keystore`.
+Android 8.0 (API 26) is the minimum, matching the AAudio API used by CPAL.
+The manifest targets API 34 to keep the platform's default window insets for
+this starter.
+
+Use `aapt2 dump badging APK` to inspect the package and ABI,
+`aapt2 dump xmltree --file AndroidManifest.xml APK` to inspect the activity's
+`android.app.lib_name`, and `unzip -l APK` to list the packaged library.
+
+## Game entry point
+
+Build the game as a `cdylib`. Export
+`#[unsafe(no_mangle)] pub fn android_main(activity: amper_client::app::AndroidApp)`
+with Rust ABI and call `app::run_android(activity, config, make)` inside it.
+Set the manifest's `android.app.lib_name` to the shared library basename
+without the `lib` prefix or `.so` suffix. The shell supplies the activity to
+winit, reuses its mobile Vulkan selection with a GL fallback, and drops and
+recreates the surface across suspend and resume. Audio uses the native Kira
+and CPAL path. Settings and the pipeline cache use the activity's private files
+directory.
+
+The starter embeds its data with `include_bytes!` and
+`DataPath::from_bytes`. APK assets are not mapped into `DataRoot` in this
+version. Games can embed startup data the same way or provide their own
+ordinary files in a readable directory. Clipboard operations stay within
+the app. The proof covers building, packaging and signing for both ABIs.
+Rendering, audio and lifecycle behavior on an emulator or device still need
+runtime verification. Winit permits one event loop per Android process, so
+relaunch after full activity destruction in a surviving process is a known
+limitation.

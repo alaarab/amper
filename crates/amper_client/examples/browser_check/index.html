@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Amper Browser Check</title>
+  <style>
+    html, body { margin: 0; background: #000; }
+    canvas { display: block; width: 960px; height: 540px; }
+  </style>
+</head>
+<body>
+  <canvas id="amper" tabindex="0"></canvas>
+  <script type="module">
+    import init from './browser_check.js';
+    try {
+      await init();
+    } catch (error) {
+      document.querySelector('#amper').setAttribute('data-load-error', String(error));
+      console.error(error);
+    }
+  </script>
+</body>
+</html>

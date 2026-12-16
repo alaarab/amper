@@ -1,0 +1,16 @@
+{
+  "shading": "Pbr",
+  "base_color": [
+    0.79,
+    0.82,
+    0.86,
+    1
+  ],
+  "roughness": 0.39,
+  "metallic": 1,
+  "lobes": {
+    "anisotropy": 0.94
+  },
+  "base_color_texture": "finishes/brushed.png",
+  "normal_texture": "finishes/brushed-n.png"
+}

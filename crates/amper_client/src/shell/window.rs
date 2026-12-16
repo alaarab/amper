@@ -1,0 +1,3002 @@
+//! Event loop and window lifecycle for interactive game sessions.
+#[cfg(target_arch = "wasm32")]
+use super::SurfaceStatus;
+#[cfg(target_arch = "wasm32")]
+use super::present_check::{PresentOutcome, PresentResult, PresentStatus};
+use super::{
+    DisplayApplied, DisplayStatus, ShellEvent,
+    confirm::{DisplayConfirm, DisplayHost},
+    display::{self, Acquired, SurfaceGpu},
+    gpu::Renderer,
+    lifecycle::{Lifecycle, LifecycleTarget},
+    outputs, warn,
+};
+#[cfg(target_arch = "wasm32")]
+use crate::ui::SafeArea;
+use crate::{
+    Error,
+    app::{AppConfig, FrameOptions, Game, InitCx, Runtime},
+    capture::trace::Traces,
+    clock::{Clock, Instant},
+    input::CursorPresenter,
+    platform::Platform,
+    settings::{DisplaySettings, Settings},
+};
+use std::{cell::RefCell, rc::Rc, sync::Arc};
+#[cfg(target_arch = "wasm32")]
+use winit::event_loop::EventLoopProxy;
+use winit::{
+    application::ApplicationHandler,
+    event::WindowEvent,
+    event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopBuilder},
+    window::{Window, WindowAttributes, WindowId},
+};
+
+#[cfg(not(target_os = "android"))]
+/// Start the window event loop and report startup failures, exiting with status one on native
+/// hosts.
+pub fn run<G: Game>(
+    config: AppConfig,
+    make: impl FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static,
+) {
+    if let Err(error) = start(EventLoop::with_user_event(), config, make) {
+        report(&error);
+        // A native client that cannot start (no display, no GPU adapter, missing data) must not exit 0: launchers and
+        // the Steam package check the status. The browser has no process to exit.
+        #[cfg(not(target_arch = "wasm32"))]
+        std::process::exit(1);
+    }
+}
+
+#[cfg(target_os = "android")]
+/// Bind the Android application and start its event loop using internal storage when available.
+///
+/// # Errors
+///
+/// Reports event loop errors and failures during startup or the running game.
+pub fn run_android<G: Game>(
+    app: crate::app::AndroidApp,
+    config: AppConfig,
+    make: impl FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static,
+) -> Result<(), Error> {
+    use winit::platform::android::EventLoopBuilderExtAndroid;
+
+    if let Some(path) = app.internal_data_path() {
+        let _ = crate::app::ANDROID_FILES_DIR.set(path);
+    }
+    let mut builder = EventLoop::with_user_event();
+    builder.with_android_app(app);
+    start(builder, config, make)
+}
+
+fn start<G: Game, F>(
+    mut builder: EventLoopBuilder<Wake>,
+    config: AppConfig,
+    make: F,
+) -> Result<(), Error>
+where
+    F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static,
+{
+    #[cfg(target_arch = "wasm32")]
+    super::marks::mark("amper:start");
+    #[cfg(all(target_arch = "wasm32", feature = "load-profile"))]
+    crate::assets::load_profile::start();
+    #[cfg(not(target_arch = "wasm32"))]
+    super::timing::reset();
+    // `None`: Steam is relaunching the game through the client, so this process exits quietly.
+    let Some(platform) = crate::platform::default_platform(config.steam_app_id) else {
+        return Ok(());
+    };
+    let event_loop = builder.build()?;
+    #[cfg(target_arch = "wasm32")]
+    let visibility = VisibilityWake::new(event_loop.create_proxy())?;
+    #[cfg(target_arch = "wasm32")]
+    let present_proxy = event_loop.create_proxy();
+    let (settings, saved_display) =
+        match Settings::load_for_window(config.settings_key, G::migrate_settings) {
+            Ok(settings) => settings,
+            Err(error) => {
+                warn(&format!("could not load settings: {error}"));
+                (Settings::default(), false)
+            }
+        };
+    #[cfg(target_arch = "wasm32")]
+    let settings = {
+        let mut settings = settings;
+        if let Some(view) = search_params().and_then(|query| query.get("view")) {
+            match view.parse() {
+                Ok(view) => settings.debug_view = view,
+                Err(error) => warn(&error),
+            }
+        }
+        settings
+    };
+    let trace_capacity = trace_capacity();
+    let traces =
+        amper_client_core::heap_scope!(Render, Rc::new(RefCell::new(Traces::new(trace_capacity))));
+    #[cfg(target_arch = "wasm32")]
+    if trace_capacity > 0 {
+        export_trace(&traces)?;
+    }
+    #[cfg(all(target_arch = "wasm32", feature = "heap-scopes"))]
+    export_heap_scopes()?;
+    #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
+    let mut app = App {
+        #[cfg(target_os = "android")]
+        insets: Default::default(),
+        config,
+        platform: Some(platform),
+        #[cfg(target_arch = "wasm32")]
+        _visibility: visibility,
+        #[cfg(target_arch = "wasm32")]
+        present_proxy,
+        settings: Some(settings),
+        saved_display,
+        #[cfg(target_arch = "wasm32")]
+        fullscreen: Rc::default(),
+        display_status: None,
+        make: Some(make),
+        accessibility: None,
+        window: None,
+        pending: Rc::default(),
+        surface_requested: false,
+        lifecycle: Lifecycle::default(),
+        #[cfg(not(target_arch = "wasm32"))]
+        compiling: None,
+        started: None,
+        live: None,
+        focused: true,
+        occluded: false,
+        #[cfg(not(target_arch = "wasm32"))]
+        window_status: WindowStatus::default(),
+        #[cfg(not(target_arch = "wasm32"))]
+        window_size: display::WindowSize::default(),
+        error: None,
+        traces,
+        #[cfg(not(target_arch = "wasm32"))]
+        limiter: super::limiter::Limiter::default(),
+        #[cfg(target_arch = "wasm32")]
+        pacer: super::frame_pacer::FramePacer::default(),
+        #[cfg(target_arch = "wasm32")]
+        pacer_epoch: Instant::now(),
+        #[cfg(target_os = "windows")]
+        hidden_since: None,
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        event_loop.run_app(&mut app)?;
+        if let Some(error) = app.error {
+            return Err(error);
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        use winit::platform::web::EventLoopExtWebSys;
+        event_loop.spawn_app(app);
+    }
+    Ok(())
+}
+
+/// Once the browser has presented, use a little of each later frame to build unused materials.
+#[cfg(target_arch = "wasm32")]
+const BACKGROUND_PIPELINES_PER_FRAME: usize = 4;
+#[cfg(target_arch = "wasm32")]
+const BACKGROUND_PIPELINE_BUDGET: std::time::Duration = std::time::Duration::from_millis(2);
+
+/// Waits for the eager WebGPU scene warm-up to complete.
+#[cfg(target_arch = "wasm32")]
+struct WarmGate(Arc<std::sync::OnceLock<std::time::Duration>>);
+
+#[cfg(target_arch = "wasm32")]
+impl WarmGate {
+    fn new(gpu: &super::gpu::GpuDevice) -> Self {
+        let started = web_time::Instant::now();
+        let elapsed = Arc::new(std::sync::OnceLock::new());
+        let complete = Arc::clone(&elapsed);
+        gpu.queue.on_submitted_work_done(move || {
+            let _ = complete.set(started.elapsed());
+        });
+        amper_client_core::heap_scope!(Wgpu, gpu.queue.submit([]));
+        Self(elapsed)
+    }
+
+    fn elapsed(&self) -> Option<std::time::Duration> {
+        self.0.get().copied()
+    }
+}
+
+struct Live<G> {
+    runtime: Runtime<G>,
+    surface: SurfaceGpu,
+    renderer: Renderer,
+    /// The window the live surface is for. Android hands back a new one after a suspend; the
+    /// resume replaces this before recreating the surface.
+    window: Arc<Window>,
+    startup: super::startup::StartupState,
+    #[cfg(target_arch = "wasm32")]
+    warm_gate: Option<WarmGate>,
+    #[cfg(target_arch = "wasm32")]
+    reported_tier: Option<&'static str>,
+    #[cfg(target_arch = "wasm32")]
+    reported_pipelines: Option<crate::render::pipeline_stats::PipelineStartupStats>,
+    #[cfg(target_arch = "wasm32")]
+    gestures: WebGestures,
+    /// Holds the keyboard while a text field is edited; `None` if the page refused it.
+    #[cfg(target_arch = "wasm32")]
+    ime: Option<crate::ui::WebIme>,
+    #[cfg(target_arch = "wasm32")]
+    surface_status: Option<SurfaceStatus>,
+    #[cfg(target_arch = "wasm32")]
+    pending_resize: Option<[u32; 2]>,
+    /// The page's `env(safe-area-inset-*)` values, refreshed on every resize. Native desktop
+    /// has none; the native mobile shells will set this from the platform's insets.
+    #[cfg(target_arch = "wasm32")]
+    safe_area: SafeArea,
+    clock: Clock,
+    confirm: DisplayConfirm,
+    #[cfg(not(target_arch = "wasm32"))]
+    rollback: Option<display::WindowSnapshot>,
+    /// Sends `ShellEvent::SettingsApplied` once the applied settings present a frame.
+    notify_applied: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    window_size: display::WindowSize,
+    acquired: Option<Acquired>,
+    #[cfg(not(target_arch = "wasm32"))]
+    menu: Option<FirstSceneDeadline>,
+    #[cfg(not(target_arch = "wasm32"))]
+    warmup: MenuWarmup,
+    #[cfg(not(target_arch = "wasm32"))]
+    first_present_marked: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    first_scene_marked: bool,
+    cursor: CursorPresenter,
+}
+
+/// A FIFO window holds the next frame's surface texture between frames. Release it before
+/// the surface: tearing down a swapchain with a texture still out panics in wgpu, and the
+/// texture's own drop then finds its surface gone.
+impl<G> Drop for Live<G> {
+    fn drop(&mut self) {
+        self.acquired = None;
+    }
+}
+
+/// Suspending and resuming act on the live game: its surface, its mixer, its clock and the
+/// game's hooks. Everything that survives a suspend (device, pipelines, assets, game state) is
+/// left alone, so a resume does not re-run initialization.
+impl<G: Game> LifecycleTarget for Live<G> {
+    fn release(&mut self, release_surface: bool) {
+        self.acquired = None;
+        if release_surface {
+            self.surface.suspend();
+        }
+    }
+
+    fn restore(&mut self) -> Result<(), Error> {
+        let window = Arc::clone(&self.window);
+        self.surface.restore(&window)
+    }
+
+    fn pause_audio(&mut self, paused: bool) {
+        self.runtime.set_audio_suspended(paused);
+    }
+
+    fn pause_clock(&mut self, paused: bool) {
+        self.clock.set_paused(paused);
+    }
+
+    fn game_suspended(&mut self) {
+        self.runtime.game_suspended();
+    }
+
+    fn game_resumed(&mut self) {
+        self.runtime.game_resumed();
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+struct MenuWarmup {
+    pending: Option<Arc<std::sync::OnceLock<()>>>,
+    vfx_submitted: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl MenuWarmup {
+    // Submit at most one batch per event-loop turn, including a final VFX draw even
+    // when the game requested no material prewarm.
+    fn step<G: Game>(
+        &mut self,
+        surface: &SurfaceGpu,
+        runtime: &mut Runtime<G>,
+        renderer: &mut Renderer,
+        deadline: Option<&mut FirstSceneDeadline>,
+    ) -> Result<bool, Error> {
+        let gpu = &surface.gpu;
+        if let Some(done) = &self.pending {
+            gpu.device.poll(crate::render::wgpu::PollType::Poll)?;
+            if done.get().is_none() {
+                return Ok(false);
+            }
+            self.pending = None;
+        }
+        if self.vfx_submitted {
+            return Ok(true);
+        }
+        if !renderer.submit_startup_batch(gpu)? {
+            self.vfx_submitted = true;
+            if !runtime.submit_startup_vfx(gpu, renderer)? {
+                return Ok(true);
+            }
+        }
+        if gpu.compiler == super::gpu::Compiler::Fxc
+            && let Some(timer) = deadline
+        {
+            timer.progress(super::startup::StartupStage::Warming)?;
+        }
+        let done = Arc::new(std::sync::OnceLock::new());
+        self.pending = Some(done.clone());
+        gpu.queue.on_submitted_work_done(move || {
+            let _ = done.set(());
+        });
+        Ok(false)
+    }
+}
+
+// Native loaders publish whole models, so Ready has no stream to finish.
+// When enabled, batched model warm-up draws every registered material program
+// in main and preview views. Optional diffusion and diagnostic variants may
+// still compile on first use. Repeating the same dummy draw for a replacement
+// would block the event loop. Deferred prewarm or the first draw calls prepare_model,
+// which uploads the published revision independently of Ready.
+#[cfg(not(target_arch = "wasm32"))]
+fn redundant_menu_ready(
+    startup: &super::startup::StartupState,
+    event: &crate::assets::AssetEvent,
+) -> bool {
+    startup.staged()
+        && startup.stage() == super::startup::StartupStage::Warm
+        && matches!(event, crate::assets::AssetEvent::Ready { .. })
+}
+
+struct StageBHandoff<'a, G> {
+    runtime: &'a mut Runtime<G>,
+    surface: &'a SurfaceGpu,
+    renderer: &'a mut Renderer,
+    startup: &'a mut super::startup::StartupState,
+}
+
+impl<G: Game> super::startup::StageBHandoff for StageBHandoff<'_, G> {
+    fn prepare(&mut self) -> Result<(), Error> {
+        #[cfg(not(target_arch = "wasm32"))]
+        return self
+            .runtime
+            .prewarm_renderer_models(&self.surface.gpu, self.renderer);
+        #[cfg(target_arch = "wasm32")]
+        self.runtime
+            .prepare_renderer(&self.surface.gpu, self.renderer)
+    }
+
+    fn replay(&mut self) -> Result<(), Error> {
+        let events = self.startup.take_events();
+        let assets = self.runtime.assets();
+        super::startup::replay_events(
+            events,
+            |id| assets.revision(id),
+            |id| assets.requested_revision(id),
+            |event| {
+                #[cfg(not(target_arch = "wasm32"))]
+                if redundant_menu_ready(self.startup, &event) {
+                    return;
+                }
+                self.renderer.asset_event(&self.surface.gpu, event);
+            },
+        );
+        Ok(())
+    }
+
+    fn install(&mut self) {}
+}
+
+impl<G: Game> Live<G> {
+    fn install_scene(&mut self, mut renderer: Renderer) -> Result<(), Error> {
+        // Prepare published models first, then replay buffered GPU work in order. The
+        // buffer survives a failed candidate so a retry still has the geometry and mips.
+        {
+            let mut handoff = StageBHandoff {
+                runtime: &mut self.runtime,
+                surface: &self.surface,
+                renderer: &mut renderer,
+                startup: &mut self.startup,
+            };
+            super::startup::run_stage_b_handoff(&mut handoff)?;
+        }
+        #[cfg(target_arch = "wasm32")]
+        super::marks::mark("amper:renderer");
+        self.renderer = renderer;
+        self.startup.stage_b_submitted();
+        Ok(())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn drawable(&self, obscured: bool) -> bool {
+        #[cfg(all(test, target_os = "linux"))]
+        if menu_tests::hidden_until_present() {
+            return false;
+        }
+        !obscured && !self.surface.size.contains(&0) && self.window.is_visible() != Some(false)
+    }
+
+    fn discard_hidden_image(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.menu.is_some() && self.acquired.take().is_some() {
+            self.surface.configure(&self.window);
+        }
+        self.acquired = None;
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn menu_visibility(&mut self, obscured: bool) {
+        if self.menu.is_none() {
+            return;
+        }
+        let drawable = self.drawable(obscured);
+        if let Some(timer) = &mut self.menu {
+            timer.visibility(drawable, menu_now());
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn take_menu_setup(&mut self) -> crate::render::RenderSetup {
+        let current = self.runtime.setup_for_startup();
+        let mut setup = std::mem::take(current);
+        // The worker needs a snapshot. Frame callbacks keep editing the live worlds.
+        *current.worlds_mut() = setup.worlds_mut().clone();
+        // Video reads scene capabilities while either worker owns the setup.
+        current.post = setup.post.clone();
+        setup
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn restore_menu_setup(&mut self, mut setup: crate::render::RenderSetup) {
+        // Keep the world's id allocator and every command issued during compilation.
+        let current = self.runtime.setup_for_startup();
+        std::mem::swap(current.worlds_mut(), setup.worlds_mut());
+        *current = setup;
+    }
+
+    fn prewarm_deferred(&mut self) {
+        let prewarm = self.startup.take_prewarm();
+        if !prewarm.is_empty()
+            && let Err(error) =
+                self.renderer
+                    .prewarm_models(&self.surface.gpu, self.runtime.assets(), &prewarm)
+        {
+            warn(&error.to_string());
+        }
+    }
+
+    /// Installs the scene renderer. Pack compilation can span later UI frames.
+    #[cfg(target_arch = "wasm32")]
+    fn build_stage_b(&mut self) -> Result<(), Error> {
+        if !self.startup.begin_stage_b() {
+            return Ok(());
+        }
+        let collector = self.renderer.pipeline_collector().clone();
+        let renderer = Renderer::new_with_collector(
+            &self.surface.gpu,
+            self.surface.format(),
+            self.runtime.render_setup(),
+            Some(self.confirm.applied()),
+            collector,
+            crate::render::Warmup::Now,
+        )?;
+        self.install_scene(renderer)?;
+        if !self.runtime.render_setup().has_pack_pipelines() {
+            self.warm_gate = Some(WarmGate::new(&self.surface.gpu));
+        }
+        Ok(())
+    }
+
+    /// Opens the scene gate for the renderer that completed warmup and records the marks.
+    #[cfg(target_arch = "wasm32")]
+    fn open_warm_gate(&mut self) {
+        let counts = self.renderer.pipeline_collector().counts();
+        super::marks::mark_counts("amper:pipelines-ready", counts);
+        super::marks::mark_counts("amper:pipelines-warm", counts);
+        self.startup.stage_b_warm();
+    }
+
+    fn apply_requests(&mut self, window: &Window, traces: &mut Traces, key: &str) -> bool {
+        let requests = self.runtime.shell_requests();
+        let quit = requests.quit;
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(menu) = &self.runtime.menu_display {
+            if requests.save_settings {
+                self.save_display(key, menu.kept.clone());
+            }
+            self.prewarm_requests(requests.prewarm_models);
+            return quit;
+        }
+        let now = Instant::now();
+        #[cfg(not(target_arch = "wasm32"))]
+        let given = self.refused_size(window, now);
+        #[cfg(target_arch = "wasm32")]
+        let given = None;
+        let (request, refused) = self.confirm.prepare(&mut self.runtime, &requests, given);
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.runtime.video_pending.is_some()
+            && self.rollback.is_none()
+            && *self.runtime.requested_display() != *self.confirm.applied()
+        {
+            self.rollback = Some(display::WindowSnapshot::capture(window));
+        }
+        let mut host = DisplayApplier {
+            runtime: &mut self.runtime,
+            surface: &mut self.surface,
+            renderer: &mut self.renderer,
+            startup: &mut self.startup,
+            acquired: &mut self.acquired,
+            notify_applied: &mut self.notify_applied,
+            #[cfg(not(target_arch = "wasm32"))]
+            window_size: &mut self.window_size,
+            #[cfg(not(target_arch = "wasm32"))]
+            snapshot: self.rollback.as_ref(),
+            reverting: false,
+            #[cfg(target_arch = "wasm32")]
+            fullscreen: &self.gestures.fullscreen,
+            window,
+            traces,
+        };
+        let changed = self.confirm.dispatch(&mut host, request, now);
+        self.confirm
+            .publish(host.runtime, changed && !host.reverting);
+        #[cfg(not(target_arch = "wasm32"))]
+        if !self.runtime.video_owned()
+            || (self.confirm.remaining(now).is_none() && !self.confirm.recovering())
+        {
+            self.rollback = None;
+        }
+        self.runtime.applied_scale = self.confirm.applied().render_scale;
+        self.runtime.video_caps.recovering = self.confirm.recovering();
+        self.prewarm_requests(requests.prewarm_models);
+        self.runtime.display_mut().confirm_remaining = self.confirm.remaining(now);
+        let changed = changed || refused;
+        if requests.save_settings || changed {
+            self.save_settings(key);
+        }
+        quit
+    }
+
+    fn prewarm_requests(&mut self, prewarm: Vec<crate::render::ModelId>) {
+        if !prewarm.is_empty() {
+            if self.startup.rebuild_allowed() {
+                if let Err(error) =
+                    self.renderer
+                        .prewarm_models(&self.surface.gpu, self.runtime.assets(), &prewarm)
+                {
+                    warn(&error.to_string());
+                }
+            } else {
+                self.startup.defer_prewarm(prewarm);
+            }
+        }
+    }
+
+    /// Collect the OS response before routing this frame’s requests.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn refused_size(&mut self, window: &Window, now: Instant) -> Option<[u32; 2]> {
+        // The surface follows every resize, so no frame asks the window system for the size.
+        if !self.window_size.waiting() {
+            return None;
+        }
+        let given = self
+            .window_size
+            .refused(self.surface.size, window.scale_factor(), now)?;
+        let asked = self.confirm.applied().resolution;
+        warn(&format!(
+            "the window system gave a {}x{} window, not the {asked:?} asked for",
+            given[0], given[1]
+        ));
+        if let Some(applied) = &mut self.runtime.display_mut().applied {
+            applied.fallback = Some(super::DisplayFallback::WindowSizeRefused);
+        }
+        self.notify_applied = true;
+        Some(given)
+    }
+
+    /// Saves the settings with the display the player kept.
+    fn save_settings(&mut self, key: &str) {
+        self.save_display(key, self.confirm.confirmed().clone());
+    }
+
+    fn save_display(&mut self, key: &str, display: DisplaySettings) {
+        self.runtime.video_save_failed = false;
+        if let Err(error) = self.runtime.save_settings(key, display) {
+            self.runtime.video_save_failed = true;
+            warn(&format!("could not save settings: {error}"));
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    /// Applies the display change that waited for the renderer. Returns false when it was rejected.
+    fn apply_deferred(
+        &mut self,
+        window: &Window,
+        traces: &mut Traces,
+        display: DisplaySettings,
+        key: &str,
+    ) -> bool {
+        let now = Instant::now();
+        let mut host = DisplayApplier {
+            runtime: &mut self.runtime,
+            surface: &mut self.surface,
+            renderer: &mut self.renderer,
+            startup: &mut self.startup,
+            acquired: &mut self.acquired,
+            notify_applied: &mut self.notify_applied,
+            #[cfg(not(target_arch = "wasm32"))]
+            window_size: &mut self.window_size,
+            #[cfg(not(target_arch = "wasm32"))]
+            snapshot: self.rollback.as_ref(),
+            reverting: false,
+            #[cfg(target_arch = "wasm32")]
+            fullscreen: &self.gestures.fullscreen,
+            window,
+            traces,
+        };
+        let applied = self.confirm.apply(&mut host, display, now);
+        self.confirm.publish(&mut self.runtime, false);
+        self.runtime.applied_scale = self.confirm.applied().render_scale;
+        self.runtime.display_mut().confirm_remaining = self.confirm.remaining(now);
+        if applied.save {
+            self.save_settings(key);
+        }
+        applied.ok
+    }
+
+    /// Records a presented frame for the applied settings.
+    fn presented(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        let resizing = self.window_size.waiting();
+        #[cfg(target_arch = "wasm32")]
+        let resizing = false;
+        let first = self
+            .runtime
+            .display_mut()
+            .applied
+            .as_ref()
+            .is_some_and(|a| !a.presented);
+        if !self.runtime.video_caps.starting
+            && !self.confirm.accept_frame(
+                self.runtime.video_pending.is_some(),
+                resizing,
+                first,
+                Instant::now(),
+            )
+        {
+            return;
+        }
+        if let Some(applied) = &mut self.runtime.display_mut().applied {
+            applied.presented = true;
+            applied.framebuffer = self.surface.size;
+        }
+        if std::mem::take(&mut self.notify_applied) {
+            self.runtime.shell_event(ShellEvent::SettingsApplied);
+        }
+    }
+}
+
+/// The window, surface and renderer a display change is applied to.
+struct DisplayApplier<'a, G> {
+    runtime: &'a mut Runtime<G>,
+    surface: &'a mut SurfaceGpu,
+    renderer: &'a mut Renderer,
+    startup: &'a mut super::startup::StartupState,
+    acquired: &'a mut Option<Acquired>,
+    notify_applied: &'a mut bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    window_size: &'a mut display::WindowSize,
+    #[cfg(not(target_arch = "wasm32"))]
+    snapshot: Option<&'a display::WindowSnapshot>,
+    reverting: bool,
+    #[cfg(target_arch = "wasm32")]
+    fullscreen: &'a Rc<super::fullscreen::Fullscreen>,
+    window: &'a Window,
+    traces: &'a mut Traces,
+}
+
+impl<G: Game> DisplayApplier<'_, G> {
+    fn quality_renderer(&mut self, display: &DisplaySettings) -> Result<Renderer, Error> {
+        let collector = self.renderer.pipeline_collector().clone();
+        let mut renderer = Renderer::new_with_collector(
+            &self.surface.gpu,
+            self.surface.format(),
+            self.runtime.render_setup(),
+            Some(display),
+            collector,
+            crate::render::Warmup::Now,
+        )?;
+        // The VFX warmup is the fallible half. Do it before moving models so a failure keeps the old
+        // renderer whole, then hand over the uploads and prewarm models that were not resident yet.
+        self.runtime
+            .warmup_renderer_vfx(&self.surface.gpu, &mut renderer)?;
+        Ok(renderer)
+    }
+}
+
+impl<G: Game> DisplayHost for DisplayApplier<'_, G> {
+    fn preview_ready_at(&self, _started: Instant) -> Instant {
+        Instant::now()
+    }
+
+    fn video_submission(&self, display: &DisplaySettings) -> bool {
+        self.runtime.video_pending.as_ref() == Some(display)
+    }
+
+    fn begin_revert(&mut self) -> bool {
+        self.reverting = self.runtime.video_owned();
+        self.reverting
+    }
+    fn release_video(&mut self) {
+        self.runtime.release_video();
+        self.reverting = false;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.snapshot = None;
+        }
+    }
+    fn requested(&mut self) -> &mut DisplaySettings {
+        self.runtime.requested_display()
+    }
+
+    fn rebuild_allowed(&self) -> bool {
+        self.startup.rebuild_allowed()
+    }
+
+    fn defer(&mut self, display: DisplaySettings) {
+        self.runtime.video_caps.deferred = true;
+        self.startup.defer_display(display);
+    }
+
+    fn clear_deferred(&mut self) {
+        self.runtime.video_caps.deferred = false;
+        self.startup.clear_display();
+    }
+
+    fn rejected(&mut self, message: String) {
+        warn(&message);
+        self.runtime.display_mut().error = Some(message);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn fitted_output(&mut self) -> Option<(usize, &[super::DisplayOutput])> {
+        let status = self.runtime.display_mut();
+        Some((status.applied.as_ref()?.monitor?, &status.outputs))
+    }
+
+    fn primary(&mut self) -> (Option<usize>, bool) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(snapshot) = self.snapshot.take() {
+            return snapshot.fallback(self.window);
+        }
+        (None, false)
+    }
+
+    fn rebuild(
+        &mut self,
+        display: &DisplaySettings,
+        applied: &DisplaySettings,
+    ) -> Result<(), Error> {
+        if display.render_profile() != applied.render_profile() {
+            let mut renderer = self.quality_renderer(display)?;
+            renderer.take_models(&self.surface.gpu, self.renderer);
+            if let Err(error) = self
+                .runtime
+                .prewarm_renderer_models(&self.surface.gpu, &mut renderer)
+            {
+                self.renderer.take_models(&self.surface.gpu, &mut renderer);
+                return Err(error);
+            }
+            *self.renderer = renderer;
+        }
+        if self.reverting
+            && let Some(status) = self.runtime.display_mut().applied.as_mut()
+        {
+            status.render_scale = display.render_scale();
+        }
+        Ok(())
+    }
+
+    fn window(
+        &mut self,
+        mut display: DisplaySettings,
+        applied: &DisplaySettings,
+    ) -> Result<DisplaySettings, Error> {
+        if !self.reverting {
+            outputs::forget_stale_name(&mut display, applied);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let (fitted, restored_size) = display::apply_with_snapshot(
+            self.window,
+            &display,
+            self.runtime.display_mut(),
+            if self.reverting { self.snapshot } else { None },
+        );
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.reverting && self.snapshot.is_some() && restored_size.is_none() {
+            return Err("original window is unavailable".into());
+        }
+        #[cfg(target_arch = "wasm32")]
+        let fitted = display::apply_window_mode(
+            self.window,
+            &display,
+            self.runtime.display_mut(),
+            self.fullscreen,
+        );
+        let display = fitted.display.clone();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.window_size.request(&display, Instant::now());
+            if self.reverting {
+                self.window_size.restored(restored_size);
+            }
+        }
+        *self.acquired = None;
+        self.surface.apply(&display, self.window);
+        self.runtime.video_caps = self.surface.video_caps();
+        self.traces.set_present(
+            format!("{:?}", display.present_mode),
+            format!("{:?}", self.surface.present_mode()),
+        );
+        let status = self.runtime.display_mut();
+        status.applied = Some(DisplayApplied::new(
+            &fitted,
+            display::present_setting(self.surface.present_mode()),
+            self.surface.size,
+        ));
+        status.error = None;
+        // Keep the fitted result in the same place as the request until Keep.
+        self.runtime.requested_display().clone_from(&display);
+        *self.notify_applied = true;
+        Ok(display)
+    }
+}
+
+type Pending = Rc<RefCell<Option<Result<SurfaceGpu, Error>>>>;
+
+/// A game whose runtime exists but whose renderer is not built yet.
+struct Started<G> {
+    surface: SurfaceGpu,
+    runtime: Runtime<G>,
+    startup: super::startup::StartupState,
+    confirmed: crate::settings::DisplaySettings,
+    stage_a: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct StartupDeadline {
+    last: std::time::Instant,
+    finished: Option<usize>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl StartupDeadline {
+    fn expired(&mut self, now: std::time::Instant, finished: usize) -> bool {
+        if let Some(previous) = &mut self.finished
+            && finished > *previous
+        {
+            *previous = finished;
+            self.last = now;
+        }
+        now.duration_since(self.last) > std::time::Duration::from_secs(120)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn menu_now() -> std::time::Instant {
+    #[cfg(all(test, target_os = "linux"))]
+    if let Some(now) = menu_tests::NOW.get() {
+        return now;
+    }
+    std::time::Instant::now()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct FirstSceneDeadline {
+    start: std::time::Instant,
+    last: std::time::Instant,
+    paused: Option<std::time::Instant>,
+    finished: usize,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl FirstSceneDeadline {
+    // Cold FXC took 16.6 s on the RTX 3080. Allow the old 120 s budget
+    // twice for compilation, warm-up and acquisition of the first scene.
+    const CEILING: std::time::Duration = std::time::Duration::from_secs(240);
+
+    fn new(drawable: bool) -> Self {
+        let now = menu_now();
+        Self {
+            start: now,
+            last: now,
+            paused: (!drawable).then_some(now),
+            finished: 0,
+        }
+    }
+
+    fn visibility(&mut self, drawable: bool, now: std::time::Instant) {
+        if !drawable {
+            self.paused.get_or_insert(now);
+        } else if let Some(start) = self.paused.take() {
+            let hidden = now.duration_since(start);
+            self.start += hidden;
+            self.last += hidden;
+        }
+    }
+
+    fn check(&self, stage: super::startup::StartupStage) -> Result<(), Error> {
+        let now = self.paused.unwrap_or_else(menu_now);
+        if now.duration_since(self.start) >= Self::CEILING
+            || now.duration_since(self.last) > std::time::Duration::from_secs(120)
+        {
+            return Err(format!("renderer startup timed out (stage {stage:?})").into());
+        }
+        Ok(())
+    }
+
+    fn progress(&mut self, stage: super::startup::StartupStage) -> Result<(), Error> {
+        self.check(stage)?;
+        self.last = self.paused.unwrap_or_else(menu_now);
+        Ok(())
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct Compiling {
+    // Only the placeholder path owns a compile-only deadline.
+    deadline: Option<StartupDeadline>,
+    collector: crate::render::pipeline_stats::PipelineCollector,
+    since: std::time::Instant,
+    ready: std::sync::mpsc::Receiver<Result<(crate::render::RenderSetup, Renderer), String>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Compiling {
+    fn supported(surface: &SurfaceGpu) -> bool {
+        !cfg!(any(target_os = "android", target_os = "ios"))
+            && surface.gpu.adapter.get_info().backend != crate::render::wgpu::Backend::Gl
+    }
+
+    fn start(
+        surface: &SurfaceGpu,
+        warmup: crate::render::Warmup,
+        take_setup: impl FnOnce() -> crate::render::RenderSetup,
+        confirmed: &DisplaySettings,
+    ) -> Result<Self, Error> {
+        let since = std::time::Instant::now();
+        let gpu = surface.gpu.clone();
+        let collector = crate::render::pipeline_stats::PipelineCollector::default();
+        let fxc = gpu.compiler == super::gpu::Compiler::Fxc;
+        let deadline = (warmup == crate::render::Warmup::Now).then_some(StartupDeadline {
+            last: since,
+            finished: fxc.then_some(0),
+        });
+        let progress = collector.clone();
+        let format = surface.format();
+        let setup = take_setup();
+        let settings = confirmed.clone();
+        let (send, ready) = std::sync::mpsc::sync_channel(1);
+        // As on the placeholder path, detach. Exiting drops the receiver so a late
+        // result is discarded without making winit join a driver compilation.
+        std::thread::Builder::new()
+            .name("renderer startup".into())
+            .spawn(move || {
+                let result = Renderer::new_with_collector(
+                    &gpu,
+                    format,
+                    &setup,
+                    Some(&settings),
+                    collector,
+                    warmup,
+                )
+                .map(|mut renderer| {
+                    if warmup == crate::render::Warmup::Batched {
+                        renderer.prepare_startup(&gpu);
+                    }
+                    (setup, renderer)
+                })
+                .map_err(|error| error.to_string());
+                let _ = send.send(result);
+            })?;
+        Ok(Self {
+            since,
+            ready,
+            deadline,
+            collector: progress,
+        })
+    }
+
+    fn poll(
+        &mut self,
+        now: impl FnOnce() -> std::time::Instant,
+    ) -> Result<Option<(crate::render::RenderSetup, Renderer)>, Error> {
+        use std::sync::mpsc::TryRecvError;
+        match self.ready.try_recv() {
+            Ok(result) => Ok(Some(result?)),
+            Err(TryRecvError::Disconnected) => Err("renderer worker stopped".into()),
+            Err(TryRecvError::Empty) => {
+                if let Some(deadline) = &mut self.deadline
+                    && deadline.expired(now(), self.collector.counts().total())
+                {
+                    return Err("renderer startup timed out".into());
+                }
+                Ok(None)
+            }
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn mark_renderer(
+    renderer: &Renderer,
+    confirmed: &DisplaySettings,
+    renderer_started: std::time::Instant,
+) {
+    let counts = renderer.pipeline_collector().counts();
+    let (assemble_ms, modules_ms) = renderer.pipeline_collector().shader_times_ms();
+    super::timing::mark(
+        "renderer",
+        &format!(
+            "settings_preset={:?} render_preset={:?} render_ms={:.3} assemble_ms={assemble_ms:.3} modules_ms={modules_ms:.3} pipelines={} render={} compute={} shaders={} materials={} post={} vfx={} ui={} shell={}",
+            confirmed.preset,
+            renderer.preset(),
+            renderer_started.elapsed().as_secs_f64() * 1000.0,
+            counts.total(),
+            counts.render,
+            counts.compute,
+            counts.shader_modules,
+            counts.materials,
+            counts.post,
+            counts.vfx,
+            counts.ui,
+            counts.shell,
+        ),
+    );
+}
+
+struct App<G, F> {
+    #[cfg(target_os = "android")]
+    insets: amper_platform::android::InsetsCache,
+    config: AppConfig,
+    platform: Option<Box<dyn Platform>>,
+    #[cfg(target_arch = "wasm32")]
+    _visibility: VisibilityWake,
+    #[cfg(target_arch = "wasm32")]
+    present_proxy: EventLoopProxy<Wake>,
+    settings: Option<Settings>,
+    saved_display: bool,
+    #[cfg(target_arch = "wasm32")]
+    fullscreen: Rc<super::fullscreen::Fullscreen>,
+    /// Outputs and the fitted startup mode, handed to the runtime when it starts.
+    display_status: Option<DisplayStatus>,
+    make: Option<F>,
+    accessibility: Option<crate::ui::accessibility::Bridge>,
+    window: Option<Arc<Window>>,
+    pending: Pending,
+    /// Whether a surface was ever requested for the current window. A suspend before the game
+    /// started drops that request, and the resume asks for it again.
+    surface_requested: bool,
+    /// Whether the app is running or suspended, and the state machine both winit and the browser
+    /// visibility handler drive.
+    lifecycle: Lifecycle,
+    #[cfg(not(target_arch = "wasm32"))]
+    compiling: Option<Compiling>,
+    started: Option<Started<G>>,
+    live: Option<Live<G>>,
+    focused: bool,
+    occluded: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    window_status: WindowStatus,
+    /// The windowed size asked for before the surface exists. `Live` takes it over.
+    #[cfg(not(target_arch = "wasm32"))]
+    window_size: display::WindowSize,
+    error: Option<Error>,
+    traces: Rc<RefCell<Traces>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    limiter: super::limiter::Limiter,
+    /// Skips animation-frame callbacks on a capped browser page.
+    #[cfg(target_arch = "wasm32")]
+    pacer: super::frame_pacer::FramePacer,
+    /// The instant `pacer` times callbacks from.
+    #[cfg(target_arch = "wasm32")]
+    pacer_epoch: Instant,
+    /// When the window opened hidden; cleared once `reveal` has shown it.
+    #[cfg(target_os = "windows")]
+    hidden_since: Option<Instant>,
+}
+
+impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F> {
+    fn fail(&mut self, event_loop: &ActiveEventLoop, error: Error) {
+        #[cfg(target_arch = "wasm32")]
+        {
+            report(&error);
+            if let Some(window) = &self.window {
+                super::status::set_window_failed(window, &error.to_string());
+            }
+        }
+        if let Some(live) = &mut self.live {
+            #[cfg(not(target_arch = "wasm32"))]
+            if live.startup.scene_suppressed() {
+                live.startup.stage_b_failed(&error, true);
+            }
+            live.runtime.shell_failed(&error);
+        }
+        self.error = Some(error);
+        event_loop.exit();
+    }
+
+    /// Sizes the surface and creates the game runtime: the first half of `activate`.
+    fn start_game(
+        &mut self,
+        mut surface: SurfaceGpu,
+        window: &Window,
+    ) -> Result<Started<G>, Error> {
+        surface.resize(display::drawable_size(window), window);
+        let settings = self.settings.take().expect("initial settings");
+        let confirmed = settings.display.clone();
+        let make = self.make.take().expect("game factory");
+        let platform = self.platform.take().expect("initial platform");
+        let stage_a = cfg!(target_arch = "wasm32")
+            && surface.gpu.adapter.get_info().backend
+                == crate::render::wgpu::Backend::BrowserWebGpu;
+        let mut startup = super::startup::StartupState::new(stage_a);
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut menu_first = false;
+        let mut runtime = Runtime::new_with_status(
+            &self.config,
+            settings,
+            platform,
+            None,
+            true,
+            Some(startup.status()),
+            #[cfg(target_arch = "wasm32")]
+            make,
+            #[cfg(not(target_arch = "wasm32"))]
+            |cx| {
+                let game = make(cx)?;
+                menu_first = cx.menu_first;
+                Ok(game)
+            },
+        )?;
+        #[cfg(target_arch = "wasm32")]
+        let staged = runtime.render_setup().has_pack_pipelines();
+        #[cfg(not(target_arch = "wasm32"))]
+        let staged = menu_first && Compiling::supported(&surface);
+        // Only desktop menu-first leaves constructor edits pending. The
+        // initial renderer uses the adapter's negotiated startup profile.
+        let confirmed = if staged && !cfg!(target_arch = "wasm32") {
+            confirmed
+        } else {
+            DisplayConfirm::initial(confirmed, &runtime.settings_mut().display)
+        };
+        if staged {
+            startup.enable_staging();
+        }
+        let stage_a = startup.scene_suppressed();
+        Ok(Started {
+            surface,
+            runtime,
+            startup,
+            confirmed,
+            stage_a,
+        })
+    }
+
+    fn activate(&mut self, window: &Arc<Window>) -> Result<(), Error> {
+        let started = self.started.take();
+        let Started {
+            mut surface,
+            mut runtime,
+            startup,
+            confirmed,
+            stage_a,
+        } = match started {
+            Some(started) => started,
+            None => {
+                let Some(ready) = self.pending.borrow_mut().take() else {
+                    return Ok(());
+                };
+                let started = self.start_game(ready?, window)?;
+                // The browser builds the renderer on the next frame: each is seconds of work
+                // on a slow machine, and the page draws and answers input in between.
+                #[cfg(target_arch = "wasm32")]
+                {
+                    self.started = Some(started);
+                    window.request_redraw();
+                    return Ok(());
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                started
+            }
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        let menu = stage_a.then(|| {
+            FirstSceneDeadline::new(
+                !self.occluded
+                    && !self.window_status.minimized
+                    && !surface.size.contains(&0)
+                    && window.is_visible() != Some(false),
+            )
+        });
+        #[cfg(not(target_arch = "wasm32"))]
+        let compiled = if let Some(mut job) = self.compiling.take() {
+            if let Some((setup, renderer)) = job.poll(std::time::Instant::now)? {
+                *runtime.setup_for_startup() = setup;
+                Some((job.since, renderer))
+            } else {
+                self.compiling = Some(job);
+                self.started = Some(Started {
+                    surface,
+                    runtime,
+                    startup,
+                    confirmed,
+                    stage_a,
+                });
+                return Ok(());
+            }
+        } else if !stage_a && Compiling::supported(&surface) {
+            let job = Compiling::start(
+                &surface,
+                crate::render::Warmup::Now,
+                || std::mem::take(runtime.setup_for_startup()),
+                &confirmed,
+            )?;
+            surface.startup_placeholder(window)?;
+            self.compiling = Some(job);
+            self.started = Some(Started {
+                surface,
+                runtime,
+                startup,
+                confirmed,
+                stage_a,
+            });
+
+            return Ok(());
+        } else {
+            None
+        };
+        // A resize between the two halves found no live game to tell.
+        surface.resize(display::drawable_size(window), window);
+        let collector = crate::render::pipeline_stats::PipelineCollector::default();
+        #[cfg(not(target_arch = "wasm32"))]
+        let renderer_started = compiled
+            .as_ref()
+            .map_or_else(std::time::Instant::now, |(since, _)| *since);
+        let renderer = if stage_a {
+            Renderer::ui_only(
+                &surface.gpu,
+                surface.format(),
+                runtime.render_setup(),
+                collector,
+            )
+        } else {
+            let build = || {
+                Renderer::new_with_collector(
+                    &surface.gpu,
+                    surface.format(),
+                    runtime.render_setup(),
+                    Some(&confirmed),
+                    collector,
+                    crate::render::Warmup::Now,
+                )
+            };
+            #[cfg(target_arch = "wasm32")]
+            let mut renderer = build()?;
+            #[cfg(not(target_arch = "wasm32"))]
+            let mut renderer = match compiled {
+                Some((_, renderer)) => renderer,
+                None => build()?,
+            };
+            runtime.prepare_renderer(&surface.gpu, &mut renderer)?;
+            #[cfg(target_arch = "wasm32")]
+            super::marks::mark("amper:renderer");
+            renderer
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if stage_a {
+                startup
+                    .status()
+                    .set_pipelines(renderer.pipeline_collector());
+            } else {
+                mark_renderer(&renderer, &confirmed, renderer_started);
+            }
+        }
+        let mut status = self.display_status.take().unwrap_or_default();
+        if let Some(applied) = &mut status.applied {
+            applied.present_mode = display::present_setting(surface.present_mode());
+            applied.framebuffer = surface.size;
+        }
+        *runtime.display_mut() = status;
+        runtime.video_caps = surface.video_caps();
+        #[cfg(not(target_arch = "wasm32"))]
+        if startup.staged() {
+            runtime.start_menu_display(&confirmed);
+        }
+        let info = surface.gpu.adapter.get_info();
+        let compiler = surface.gpu.compiler.status();
+        if cfg!(target_os = "android") || !compiler.is_empty() {
+            eprintln!("Amper adapter {:?} {}{compiler}", info.backend, info.name);
+        }
+        {
+            let mut traces = self.traces.borrow_mut();
+            traces.set_adapter(
+                format!("{:?}", info.backend),
+                format!("{}{compiler}", info.name),
+            );
+            traces.set_present(
+                format!("{:?}", confirmed.present_mode),
+                format!("{:?}", surface.present_mode()),
+            );
+        }
+        #[cfg(target_arch = "wasm32")]
+        if stage_a {
+            startup
+                .status()
+                .set_pipelines(renderer.pipeline_collector());
+        } else {
+            let stats = renderer.pipeline_collector().startup_stats();
+            super::status::set_window_progress(
+                window,
+                Some(&format!("Preparing first frame ({stats})")),
+            );
+        }
+        #[cfg(target_arch = "wasm32")]
+        let mut gestures = WebGestures::new(
+            window,
+            runtime.audio_for_gestures(),
+            Rc::clone(&self.fullscreen),
+        )?;
+        #[cfg(target_arch = "wasm32")]
+        let ime = {
+            use winit::platform::web::WindowExtWebSys;
+            let canvas = window.canvas().ok_or("missing application canvas")?;
+            crate::ui::WebIme::new(canvas)
+                .inspect_err(|error| warn(&format!("text input is unavailable: {error:?}")))
+                .ok()
+        };
+        #[cfg(target_arch = "wasm32")]
+        if let Some(ime) = &ime {
+            gestures.listen_to_text_input(ime.element())?;
+        }
+        let mut live = Live {
+            #[cfg(not(target_arch = "wasm32"))]
+            window_size: std::mem::take(&mut self.window_size),
+            runtime,
+            surface,
+            renderer,
+            window: Arc::clone(window),
+            startup,
+            #[cfg(target_arch = "wasm32")]
+            warm_gate: None,
+            #[cfg(target_arch = "wasm32")]
+            reported_tier: None,
+            #[cfg(target_arch = "wasm32")]
+            reported_pipelines: None,
+            #[cfg(target_arch = "wasm32")]
+            gestures,
+            #[cfg(target_arch = "wasm32")]
+            ime,
+            #[cfg(target_arch = "wasm32")]
+            surface_status: None,
+            #[cfg(target_arch = "wasm32")]
+            pending_resize: None,
+            #[cfg(target_arch = "wasm32")]
+            safe_area: {
+                let area = page_safe_area(window);
+                if !area.is_zero() {
+                    super::marks::mark("amper:safe-area");
+                }
+                area
+            },
+            clock: frame_clock(&self.config),
+            confirm: DisplayConfirm::new(confirmed),
+            #[cfg(not(target_arch = "wasm32"))]
+            rollback: None,
+            notify_applied: false,
+            acquired: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            menu,
+            #[cfg(not(target_arch = "wasm32"))]
+            warmup: MenuWarmup::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            first_present_marked: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            first_scene_marked: false,
+            cursor: CursorPresenter::default(),
+        };
+        live.runtime.shell_event(ShellEvent::Focused(self.focused));
+        self.live = Some(live);
+        Ok(())
+    }
+
+    fn frame(&mut self, event_loop: &ActiveEventLoop, window: &Arc<Window>) -> Result<(), Error> {
+        // A backgrounded app draws nothing until `resumed` rebuilds its surface.
+        if self.lifecycle.is_suspended() {
+            return Ok(());
+        }
+        #[cfg(target_os = "windows")]
+        if self
+            .hidden_since
+            .is_some_and(|since| since.elapsed() >= REVEAL_WITHOUT_FRAME)
+        {
+            reveal(&mut self.hidden_since, window);
+        }
+        self.activate(window)?;
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.compiling.is_some() && self.live.is_none() {
+            event_loop.set_control_flow(ControlFlow::WaitUntil(
+                std::time::Instant::now() + std::time::Duration::from_millis(4),
+            ));
+            return Ok(());
+        }
+        let Some(live) = &mut self.live else {
+            return Ok(());
+        };
+        // A lost device draws nothing and cannot be revived. Stop with its message.
+        live.surface.gpu.health.check()?;
+        #[cfg(not(target_arch = "wasm32"))]
+        live.menu_visibility(self.occluded || self.window_status.minimized);
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(timer) = &mut live.menu {
+            timer.check(live.startup.stage())?;
+            // Only the unconditional stage B job can report live FXC progress.
+            if live.surface.gpu.compiler == super::gpu::Compiler::Fxc
+                && let Some(job) = &self.compiling
+            {
+                let finished = job.collector.counts().total();
+                if finished > timer.finished {
+                    timer.finished = finished;
+                    timer.progress(live.startup.stage())?;
+                }
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(job) = &mut self.compiling
+            && let Some((setup, renderer)) = job.poll(std::time::Instant::now)?
+        {
+            let since = job.since;
+            self.compiling = None;
+            live.restore_menu_setup(setup);
+            live.install_scene(renderer)?;
+            mark_renderer(&live.renderer, live.confirm.applied(), since);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if live.startup.stage() == super::startup::StartupStage::Warming
+            && live.warmup.step(
+                &live.surface,
+                &mut live.runtime,
+                &mut live.renderer,
+                live.menu.as_mut(),
+            )?
+        {
+            live.menu.as_ref().unwrap().check(live.startup.stage())?;
+            live.startup.stage_b_warm();
+            super::startup::StageBHandoff::replay(&mut StageBHandoff {
+                runtime: &mut live.runtime,
+                surface: &live.surface,
+                renderer: &mut live.renderer,
+                startup: &mut live.startup,
+            })?;
+            live.prewarm_deferred();
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            use super::startup::StartupStage;
+
+            if live.startup.stage() == StartupStage::B
+                && let Err(error) = live.build_stage_b()
+            {
+                let permanent = super::startup::startup_error_is_permanent(&error);
+                if live.startup.stage_b_failed(&error, permanent) {
+                    warn(&format!("renderer startup will retry: {error}"));
+                    return Ok(());
+                }
+                return Err(error);
+            }
+            if live.startup.stage() == StartupStage::Warming
+                && live.warm_gate.is_none()
+                && live.renderer.prepare_pack_pipelines(
+                    BACKGROUND_PIPELINES_PER_FRAME,
+                    BACKGROUND_PIPELINE_BUDGET,
+                )
+            {
+                super::marks::mark_counts(
+                    "amper:pack-compiled",
+                    live.renderer.pipeline_collector().counts(),
+                );
+                live.warm_gate = Some(WarmGate::new(&live.surface.gpu));
+            }
+            if live.startup.stage() == StartupStage::Warming
+                && let Some(elapsed) = live.warm_gate.as_ref().and_then(WarmGate::elapsed)
+            {
+                live.renderer
+                    .pipeline_collector()
+                    .record_warmup_wait(elapsed);
+                live.warm_gate = None;
+                if let Some(display) = live.startup.take_display() {
+                    // A deferred profile change rebuilds the renderer that will draw the
+                    // first normal frame. Keep the gate shut until that renderer warms.
+                    if live.apply_deferred(
+                        window,
+                        &mut self.traces.borrow_mut(),
+                        display,
+                        self.config.settings_key,
+                    ) {
+                        if !live.runtime.render_setup().has_pack_pipelines() {
+                            live.warm_gate = Some(WarmGate::new(&live.surface.gpu));
+                        }
+                    } else {
+                        live.open_warm_gate();
+                    }
+                } else {
+                    live.open_warm_gate();
+                }
+                if live.startup.stage() == StartupStage::Warm {
+                    live.prewarm_deferred();
+                }
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        if live.warm_gate.is_none()
+            && let Some(size) = live.pending_resize.take()
+        {
+            live.acquired = None;
+            live.surface.resize(size, window);
+        }
+        let scene_suppressed = live.startup.scene_suppressed();
+        let minimized = self.occluded || live.surface.size.contains(&0);
+        #[cfg(not(target_arch = "wasm32"))]
+        let minimized = minimized || self.window_status.minimized;
+        if minimized {
+            live.discard_hidden_image();
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let display = live.confirm.applied();
+            let background = minimized || !self.focused && display.cap_unfocused;
+            let refresh = self.window_status.refresh;
+            let cap = frame_cap(
+                display.frame_cap,
+                background,
+                live.surface.waits_for_display(),
+                refresh,
+            );
+            self.limiter.set_cap(cap);
+            if let Some(hz) = cap.map(f64::from).or(refresh) {
+                self.traces.borrow_mut().set_target_hz(hz);
+            }
+            if let Some(wake) = self.limiter.coarse_wake() {
+                // Warm-up runs before the limiter. Poll pending submissions between
+                // capped menu draws without advancing simulation or presentation.
+                let pending = live.warmup.pending.is_some();
+                let wake = if pending && !minimized {
+                    wake.min(Instant::now() + std::time::Duration::from_millis(2))
+                } else {
+                    wake
+                };
+                event_loop.set_control_flow(ControlFlow::WaitUntil(wake));
+                return Ok(());
+            }
+        }
+
+        let deferred_acquire =
+            cfg!(not(target_arch = "wasm32")) && live.surface.waits_for_display();
+        #[cfg(all(test, target_os = "linux"))]
+        let deferred_acquire = deferred_acquire && !menu_tests::acquire_in_frame();
+        #[cfg(not(target_arch = "wasm32"))]
+        let phase_start = Instant::now();
+        #[cfg(target_arch = "wasm32")]
+        let previously_presented = live
+            .reported_pipelines
+            .is_some_and(|stats| stats.first_presented);
+        let mut presented = false;
+        let startup = &mut live.startup;
+        if live.runtime.debug_held() {
+            let _ = live
+                .surface
+                .gpu
+                .device
+                .poll(crate::render::wgpu::PollType::Poll);
+        }
+        // Commit the DOM snapshots before sampling keys or dispatching a click
+        // that can move focus away from the field they were typed into.
+        #[cfg(target_arch = "wasm32")]
+        if let Some(ime) = &mut live.ime {
+            live.runtime.begin_web_input(ime);
+        }
+        live.runtime.frame(
+            &mut live.clock,
+            &mut self.traces.borrow_mut(),
+            FrameOptions {
+                script: None,
+                recorder: None,
+                ui_format: live.surface.format(),
+                minimized,
+                focused: self.focused,
+                size: live.surface.size,
+                scale_factor: window.scale_factor() as f32,
+                #[cfg(target_arch = "wasm32")]
+                safe_area: live.safe_area,
+                #[cfg(target_os = "ios")]
+                safe_area: {
+                    let [top, right, bottom, left] = amper_platform::ios::safe_area(&window);
+                    crate::ui::SafeArea {
+                        top,
+                        right,
+                        bottom,
+                        left,
+                    }
+                },
+                #[cfg(target_os = "android")]
+                safe_area: {
+                    use winit::platform::android::ActiveEventLoopExtAndroid;
+                    let [top, right, bottom, left] = self
+                        .insets
+                        .safe_area(event_loop.android_app(), window.scale_factor() as f32);
+                    crate::ui::SafeArea {
+                        top,
+                        right,
+                        bottom,
+                        left,
+                    }
+                },
+                #[cfg(not(any(
+                    target_arch = "wasm32",
+                    target_os = "ios",
+                    target_os = "android"
+                )))]
+                safe_area: crate::ui::SafeArea::ZERO,
+                draw_ui: true,
+                native_resolution: false,
+            },
+            &mut (&mut live.surface, &mut live.renderer),
+            |(surface, renderer), event| {
+                // Asset polling can publish another replacement before acquisition
+                // succeeds on the first warm frame.
+                #[cfg(not(target_arch = "wasm32"))]
+                if !live.first_scene_marked && redundant_menu_ready(startup, &event) {
+                    return;
+                }
+                super::startup::route_asset_event(startup, event, |event| {
+                    renderer.asset_event(&surface.gpu, event)
+                });
+            },
+            |(surface, renderer), frame| {
+                let texture = if deferred_acquire {
+                    live.acquired.take()
+                } else {
+                    surface.acquire(window)?
+                };
+                match texture {
+                    Some(texture) => {
+                        let sample = if scene_suppressed {
+                            surface.draw_first_frame(window, renderer, texture, frame)
+                        } else {
+                            #[cfg(not(target_arch = "wasm32"))]
+                            if let Some(timer) = &live.menu {
+                                timer.check(super::startup::StartupStage::Warm)?;
+                            }
+                            surface.draw(
+                                window,
+                                renderer,
+                                texture,
+                                frame,
+                                #[cfg(not(target_arch = "wasm32"))]
+                                || {
+                                    if let Some(timer) = &live.menu {
+                                        #[cfg(all(test, target_os = "linux"))]
+                                        menu_tests::after_encode();
+                                        timer.check(super::startup::StartupStage::Warm)?;
+                                    }
+                                    Ok(())
+                                },
+                            )
+                        };
+                        if let Ok(sample) = &sample {
+                            presented = sample.presented;
+                        }
+                        sample
+                    }
+                    None => Ok(Default::default()),
+                }
+            },
+        )?;
+        if let Some(a) = &mut self.accessibility {
+            a.sync(&mut live.runtime.ui);
+        }
+        // Stage A can present a loading frame before the scene renderer exists.
+        #[cfg(target_arch = "wasm32")]
+        if presented && !scene_suppressed {
+            use crate::render::Preset;
+            let tier = match live.renderer.preset() {
+                Some(Preset::High) => "High",
+                Some(Preset::Medium) => "Medium",
+                Some(Preset::Mobile) => "Mobile",
+                _ => "ui",
+            };
+            if live.reported_tier != Some(tier) {
+                live.reported_tier = Some(tier);
+                super::gpu::amper_graphics(tier);
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        live.runtime.sync_ime(window);
+        #[cfg(target_arch = "wasm32")]
+        if let Some(ime) = &mut live.ime {
+            live.runtime.sync_web_ime(ime);
+            if let Some(focused) = ime.take_page_focus() {
+                self.focused = focused;
+                live.runtime.window_event(&WindowEvent::Focused(focused));
+                live.runtime.shell_event(ShellEvent::Focused(focused));
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let first_present = presented && !live.first_present_marked;
+        #[cfg(target_os = "windows")]
+        if first_present {
+            reveal(&mut self.hidden_since, window);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if first_present {
+            live.first_present_marked = true;
+            let counts = live.renderer.pipeline_collector().counts();
+            super::timing::mark(
+                "first-present",
+                &format!(
+                    "pipelines={} render={} compute={} shaders={} materials={} post={} vfx={} ui={} shell={}",
+                    counts.total(),
+                    counts.render,
+                    counts.compute,
+                    counts.shader_modules,
+                    counts.materials,
+                    counts.post,
+                    counts.vfx,
+                    counts.ui,
+                    counts.shell,
+                ),
+            );
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if first_present {
+            mark_gpu_memory("first-present", &live.surface.gpu);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if presented && !scene_suppressed && !live.first_scene_marked {
+            live.menu = None;
+            live.first_scene_marked = true;
+            if live.startup.staged() {
+                // Use the ordinary end-of-frame dispatch exactly once.
+                live.runtime.finish_menu_display();
+                // Save once at exit, including pipelines created after the first scene.
+                super::timing::mark("first-scene", "");
+            } else {
+                let started = Instant::now();
+                match live.surface.gpu.save_pipeline_cache() {
+                    Ok(Some(bytes)) => super::timing::mark(
+                        "cache-save",
+                        &format!(
+                            "phase=first-present bytes={bytes} save_ms={:.3}",
+                            started.elapsed().as_secs_f64() * 1000.0
+                        ),
+                    ),
+                    Ok(None) => {}
+                    Err(error) => warn(&format!("could not save pipeline cache: {error}")),
+                }
+            }
+        }
+        if presented {
+            live.presented();
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            if presented && previously_presented && !scene_suppressed {
+                live.renderer.prepare_background_pipelines(
+                    BACKGROUND_PIPELINES_PER_FRAME,
+                    BACKGROUND_PIPELINE_BUDGET,
+                );
+            }
+            let stats = live.renderer.pipeline_collector().startup_stats();
+            #[cfg(feature = "load-profile")]
+            if presented && (!previously_presented || live.reported_pipelines != Some(stats)) {
+                crate::assets::load_profile::present(stats.creation_ms);
+                #[cfg(feature = "dev")]
+                if !previously_presented {
+                    web_sys::console::log_1(
+                        &format!("Amper load {:?}", crate::load_profile()).into(),
+                    );
+                }
+            }
+            if live.reported_pipelines != Some(stats) {
+                live.reported_pipelines = Some(stats);
+                super::status::set_window_pipeline_stats(window, stats);
+            }
+            if presented && !previously_presented && !scene_suppressed {
+                super::status::set_window_progress(window, None);
+            }
+        }
+        if live.startup.finish_ui_frame(presented) {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                live.startup.begin_stage_b();
+                let setup = live.take_menu_setup();
+                let job = Compiling::start(
+                    &live.surface,
+                    crate::render::Warmup::Batched,
+                    || setup,
+                    live.confirm.applied(),
+                )?;
+                self.compiling = Some(job);
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.limiter.record(phase_start, Instant::now());
+            if live.runtime.debug_held() {
+                event_loop.set_control_flow(ControlFlow::WaitUntil(
+                    Instant::now() + std::time::Duration::from_millis(16),
+                ));
+            } else {
+                event_loop.set_control_flow(ControlFlow::Poll);
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(status) = live.surface.take_status() {
+            live.runtime.shell_event(ShellEvent::Surface(status));
+        }
+
+        live.runtime
+            .sync_model_pixels(&mut live.renderer, self.config.keep_model_pixels);
+
+        let quit = live.apply_requests(
+            window,
+            &mut self.traces.borrow_mut(),
+            self.config.settings_key,
+        );
+        if quit {
+            event_loop.exit();
+            return Ok(());
+        }
+        if let Err(error) = live.cursor.apply(
+            window,
+            &live.runtime.cursor_images,
+            live.runtime
+                .cursor_state(live.confirm.applied().window_mode != super::WindowMode::Windowed),
+        ) {
+            log::debug!("cursor presentation: {error}");
+        }
+        // FIFO can block here. The event loop dispatches input queued during that wait
+        // before the next invocation samples input and draws into the held texture.
+        if deferred_acquire
+            && live.acquired.is_none()
+            && live.surface.waits_for_display()
+            && !minimized
+        {
+            live.acquired = live.surface.acquire(window)?;
+        }
+        Ok(())
+    }
+
+    /// Creates a window from the config, with the title and canvas the shell knows.
+    fn create_window(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        requested: &DisplaySettings,
+    ) -> Result<Arc<Window>, Error> {
+        let window = Arc::new(event_loop.create_window(attributes(&self.config, requested)?)?);
+        #[cfg(target_arch = "wasm32")]
+        super::status::set_window_status(&window, "starting");
+        self.accessibility = Some(crate::ui::accessibility::Bridge::new(event_loop, &window));
+        #[cfg(not(any(target_os = "windows", target_arch = "wasm32")))]
+        window.set_visible(true);
+        Ok(window)
+    }
+
+    /// Builds the surface for `window`; [`App::frame`] activates the game once it is ready.
+    fn start_surface(&mut self, event_loop: &ActiveEventLoop, window: Arc<Window>) {
+        let Some(settings) = self.settings.as_mut() else {
+            return;
+        };
+        let saved_display = self.saved_display;
+        #[cfg(not(target_arch = "wasm32"))]
+        let cache_policy = (!settings.disable_pipeline_cache)
+            .then(|| super::gpu::CachePolicy::new(self.config.settings_key));
+        #[cfg(target_arch = "wasm32")]
+        let cache_policy = None;
+        // Browser startup outlives this borrow. Native startup runs inline and
+        // applies the adapter's preset directly to the settings passed to the game.
+        #[cfg(target_arch = "wasm32")]
+        let mut settings = settings.display.clone();
+        #[cfg(not(target_arch = "wasm32"))]
+        let settings = &mut settings.display;
+        let descriptor = display::descriptor(event_loop, settings.backend);
+        self.window = Some(Arc::clone(&window));
+        self.surface_requested = true;
+        #[cfg(target_arch = "wasm32")]
+        let proxy = self.present_proxy.clone();
+        let pending = Rc::clone(&self.pending);
+        let init = async move {
+            #[cfg(target_arch = "wasm32")]
+            let settings = &mut settings;
+            let surface =
+                amper_client_core::heap_scope!(async Wgpu, SurfaceGpu::new(descriptor, Arc::clone(&window), settings, saved_display, cache_policy)).await;
+            #[cfg(target_arch = "wasm32")]
+            let surface = {
+                let mut surface = surface;
+                if let Ok(surface) = &mut surface {
+                    surface.set_present_notifier(proxy);
+                }
+                surface
+            };
+            *pending.borrow_mut() = Some(surface);
+            window.request_redraw();
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        pollster::block_on(init);
+        #[cfg(target_arch = "wasm32")]
+        {
+            event_loop.set_control_flow(ControlFlow::Wait);
+            // Detached startup cannot return a panic to the JS module initializer.
+            // Keep the application's diagnostics and install at most once per module.
+            static HOOK: std::sync::Once = std::sync::Once::new();
+            HOOK.call_once(|| {
+                let previous = std::panic::take_hook();
+                std::panic::set_hook(Box::new(move |info| {
+                    super::gpu::amper_graphics("startup-panic");
+                    previous(info);
+                }));
+            });
+            wasm_bindgen_futures::spawn_local(init);
+        }
+    }
+
+    /// Resumes the live game after a suspend without re-running initialization: makes a window
+    /// where the platform took the old one, recreates the surface, restores audio and the frame
+    /// clock, then calls the game's resume hook.
+    fn resume_live(&mut self, event_loop: &ActiveEventLoop) {
+        if self.live.is_none() {
+            return;
+        }
+        if self.window.is_none() {
+            let requested = self
+                .live
+                .as_mut()
+                .expect("live")
+                .runtime
+                .settings_mut()
+                .display
+                .clone();
+            let window = match self.create_window(event_loop, &requested) {
+                Ok(window) => window,
+                Err(error) => {
+                    self.fail(event_loop, error);
+                    return;
+                }
+            };
+            // A fresh window is not fullscreen or at the saved size until the mode is applied.
+            let fitted = {
+                let live = self.live.as_mut().expect("live");
+                display::apply_window_mode(
+                    &window,
+                    &requested,
+                    live.runtime.display_mut(),
+                    #[cfg(target_arch = "wasm32")]
+                    &self.fullscreen,
+                )
+            };
+            if fitted.display != requested {
+                self.live
+                    .as_mut()
+                    .expect("live")
+                    .runtime
+                    .settings_mut()
+                    .display = fitted.display;
+            }
+            self.window = Some(window);
+        }
+        let Some(window) = self.window.clone() else {
+            return;
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        self.window_status.update(&window);
+        let resumed = {
+            let live = self.live.as_mut().expect("live");
+            live.window = Arc::clone(&window);
+            #[cfg(target_os = "ios")]
+            live.runtime.window_event(&WindowEvent::Focused(true));
+            self.lifecycle.resume(live)
+        };
+        match resumed {
+            Ok(_) => {
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(live) = &mut self.live {
+                    live.menu_visibility(self.occluded || self.window_status.minimized);
+                }
+                window.request_redraw();
+            }
+            Err(error) => self.fail(event_loop, error),
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn deliver_present(&mut self, result: PresentResult) {
+        let window = self.window.clone();
+        let Some(live) = &mut self.live else {
+            return;
+        };
+        if !live.surface.accept_present(&result) {
+            return;
+        }
+        let status = match result.outcome {
+            PresentOutcome::Decided(PresentStatus::Presenting) => SurfaceStatus::Presenting,
+            PresentOutcome::Decided(PresentStatus::NotPresenting) => SurfaceStatus::NotPresenting,
+            PresentOutcome::Unchecked => SurfaceStatus::Unchecked,
+            PresentOutcome::Failed(message) => {
+                log::warn!("client shell: present check skipped: {message}");
+                SurfaceStatus::Unchecked
+            }
+        };
+        let changed = live.surface_status != Some(status);
+        live.surface_status = Some(status);
+        if let Some(window) = &window {
+            super::status::set_window_status(window, status.attribute());
+        }
+        if status == SurfaceStatus::NotPresenting {
+            let message = "client shell: the canvas renders but the browser never presents it; \
+                           in headless Chrome pass --enable-unsafe-webgpu \
+                           --enable-features=Vulkan --use-vulkan=swiftshader --use-angle=swiftshader";
+            log::error!("{message}");
+            warn(message);
+        }
+        if changed {
+            live.runtime.shell_event(ShellEvent::Surface(status));
+        }
+    }
+}
+
+impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> ApplicationHandler<Wake>
+    for App<G, F>
+{
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        // A resume after a suspend rebuilds the surface and never re-runs game init.
+        if self.lifecycle.is_suspended() {
+            self.resume_live(event_loop);
+            return;
+        }
+        // Winit may resume again without a suspend, and a browser page can be restored from the
+        // back/forward cache while it still runs. Neither needs anything.
+        if self.live.is_some() {
+            return;
+        }
+        if let Some(window) = self.window.clone() {
+            // A suspend before the game started dropped the surface request; make it again for
+            // the window that is here now.
+            if !self.surface_requested {
+                self.start_surface(event_loop, window);
+            }
+            return;
+        }
+        let Some(requested) = self
+            .settings
+            .as_ref()
+            .map(|settings| settings.display.clone())
+        else {
+            return;
+        };
+        let window = match self.create_window(event_loop, &requested) {
+            Ok(window) => window,
+            Err(error) => {
+                self.fail(event_loop, error);
+                return;
+            }
+        };
+        #[cfg(target_os = "windows")]
+        {
+            self.hidden_since = Some(Instant::now());
+        }
+        // Fit the saved mode to the live outputs before the surface exists.
+        let mut status = DisplayStatus::default();
+        let fitted = display::apply_window_mode(
+            &window,
+            &requested,
+            &mut status,
+            #[cfg(target_arch = "wasm32")]
+            &self.fullscreen,
+        );
+        let save_fitted = fitted.display != requested;
+        if save_fitted {
+            self.settings.as_mut().expect("initial settings").display = fitted.display.clone();
+        }
+        let settings = fitted.display.clone();
+        #[cfg(not(target_arch = "wasm32"))]
+        self.window_size.request(&settings, Instant::now());
+        status.applied = Some(DisplayApplied::new(
+            &fitted,
+            settings.present_mode,
+            display::drawable_size(&window),
+        ));
+        self.display_status = Some(status);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.window_status.update(&window);
+        self.start_surface(event_loop, window);
+        // A first-run window correction must not persist High before the native
+        // adapter has selected the initial quality.
+        if save_fitted
+            && let Some(settings) = &self.settings
+            && let Err(error) = settings.save(self.config.settings_key)
+        {
+            warn(&format!("could not save settings: {error}"));
+        }
+    }
+
+    fn suspended(&mut self, event_loop: &ActiveEventLoop) {
+        if let Some(live) = &mut self.live {
+            #[cfg(not(target_arch = "wasm32"))]
+            live.menu_visibility(true);
+            // UIKit can interrupt a gesture without delivering its final touch.
+            #[cfg(target_os = "ios")]
+            live.runtime.window_event(&WindowEvent::Focused(false));
+            // The surface goes on every native suspend: iOS resigns active and Android destroys
+            // the surface. A page entering the back/forward cache keeps its canvas.
+            let release_surface = !cfg!(target_arch = "wasm32");
+            if !self.lifecycle.suspend(live, release_surface) {
+                return;
+            }
+            #[cfg(target_os = "android")]
+            {
+                // The surface is gone with the window; the resume creates a new one.
+                self.window = None;
+            }
+        } else {
+            // Startup has not built the game yet. A native platform that takes the window away
+            // never lets the half-made surface be used, so drop the request and make it again
+            // for the window that comes back. The browser's canvas survives, so its pending
+            // surface is left alone.
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                *self.pending.borrow_mut() = None;
+                self.surface_requested = false;
+                #[cfg(target_os = "android")]
+                {
+                    self.window = None;
+                }
+            }
+        }
+        // Nothing wakes the loop until the platform resumes the app.
+        event_loop.set_control_flow(ControlFlow::Wait);
+    }
+
+    #[cfg(feature = "dev")]
+    fn device_event(
+        &mut self,
+        _: &ActiveEventLoop,
+        _: winit::event::DeviceId,
+        event: winit::event::DeviceEvent,
+    ) {
+        if let winit::event::DeviceEvent::MouseMotion { delta } = event
+            && let Some(live) = &mut self.live
+            && live.runtime.game.dev_freelook()
+            && self
+                .window
+                .as_ref()
+                .is_some_and(|window| window.has_focus())
+        {
+            live.runtime
+                .game
+                .dev_motion(glam::Vec2::new(delta.0 as f32, delta.1 as f32));
+        }
+    }
+    fn window_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        id: WindowId,
+        #[cfg_attr(target_arch = "wasm32", allow(unused_mut))] mut event: WindowEvent,
+    ) {
+        let Some(window) = self
+            .window
+            .as_ref()
+            .filter(|window| window.id() == id)
+            .cloned()
+        else {
+            return;
+        };
+        if let Some(a) = &mut self.accessibility {
+            a.event(&window, &event);
+        }
+        // A backgrounded app has no surface to resize or draw into; the resume reads the window
+        // size back. A close asked for while suspended still ends the app.
+        if self.lifecycle.is_suspended() && !matches!(event, WindowEvent::CloseRequested) {
+            return;
+        }
+        // The canvas blurs when the text input takes the keyboard; the page keeps focus.
+        #[cfg(target_arch = "wasm32")]
+        if matches!(event, WindowEvent::Focused(false))
+            && self
+                .live
+                .as_ref()
+                .and_then(|live| live.ime.as_ref())
+                .is_some_and(crate::ui::WebIme::has_focus)
+        {
+            return;
+        }
+        if let Some(live) = &mut self.live {
+            if matches!(event, WindowEvent::Touch(_)) {
+                live.runtime.set_touch_scale(window.scale_factor() as f32);
+            }
+            live.runtime.window_event(&event);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if matches!(
+            event,
+            WindowEvent::Moved(_)
+                | WindowEvent::Resized(_)
+                | WindowEvent::ScaleFactorChanged { .. }
+                | WindowEvent::Focused(_)
+                | WindowEvent::Occluded(_)
+        ) {
+            self.window_status.update(&window);
+        }
+        // Outputs can change while the game is in the background. The mode lists are kept
+        // while the outputs are the same ones.
+        #[cfg(not(target_arch = "wasm32"))]
+        if matches!(
+            event,
+            WindowEvent::Focused(true) | WindowEvent::ScaleFactorChanged { .. }
+        ) && let Some(live) = &mut self.live
+        {
+            display::refresh_outputs(&window, live.runtime.display_mut());
+            if live.rollback.is_some() {
+                live.confirm
+                    .outputs_refreshed(&live.runtime.display_mut().outputs, Instant::now());
+            }
+        }
+        // Placement only identifies Auto's current output. A move never proves loss.
+        #[cfg(not(target_arch = "wasm32"))]
+        if matches!(
+            event,
+            WindowEvent::Moved(_)
+                | WindowEvent::Focused(true)
+                | WindowEvent::ScaleFactorChanged { .. }
+        ) && let Some(live) = &mut self.live
+            && live.rollback.is_some()
+            && let Some(current) = window.current_monitor()
+        {
+            let outputs = &live.runtime.display_mut().outputs;
+            let pos = current.position();
+            let name = current.name();
+            if let Some(index) = outputs
+                .iter()
+                .position(|o| o.position == [pos.x, pos.y] && o.name == name)
+            {
+                live.confirm.moved_to(index, outputs);
+            }
+        }
+        // A windowed resolution is physical pixels: keep them when the scale factor changes.
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let window_size = match &mut self.live {
+                Some(live) => &mut live.window_size,
+                None => &mut self.window_size,
+            };
+            match &mut event {
+                WindowEvent::ScaleFactorChanged {
+                    inner_size_writer, ..
+                } => {
+                    if let Some([width, height]) = window_size.scale_changed(Instant::now())
+                        && let Err(error) = inner_size_writer
+                            .request_inner_size(winit::dpi::PhysicalSize::new(width, height))
+                    {
+                        warn(&format!("could not keep the window size: {error}"));
+                    }
+                }
+                WindowEvent::Resized(size) => window_size.resized((*size).into()),
+                _ => {}
+            }
+        }
+        match event {
+            WindowEvent::CloseRequested => {
+                if let Some(live) = &mut self.live {
+                    live.runtime.shell_event(ShellEvent::CloseRequested);
+                    if !live.runtime.game.allow_close() {
+                        window.request_redraw();
+                        return;
+                    }
+                    live.apply_requests(
+                        &window,
+                        &mut self.traces.borrow_mut(),
+                        self.config.settings_key,
+                    );
+                }
+                event_loop.exit();
+            }
+            WindowEvent::Focused(focused) => {
+                self.focused = focused;
+                if let Some(live) = &mut self.live {
+                    live.runtime.shell_event(ShellEvent::Focused(focused));
+                }
+            }
+            WindowEvent::Occluded(occluded) => {
+                self.occluded = occluded;
+                if occluded && let Some(live) = &mut self.live {
+                    live.discard_hidden_image();
+                }
+            }
+            WindowEvent::Resized(size) => {
+                if let Some(live) = &mut self.live {
+                    // Repeatedly discarding FIFO images without reconfiguring can
+                    // exhaust the swapchain before the first scene on Wayland.
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if live.startup.staged()
+                        && !live.first_scene_marked
+                        && live.surface.size == [size.width, size.height]
+                        && live.acquired.take().is_some()
+                    {
+                        live.surface.configure(&window);
+                    }
+                    live.acquired = None;
+                    // A rotation arrives as a resize with the dimensions swapped, and the
+                    // browser's insets usually change with it.
+                    #[cfg(target_arch = "wasm32")]
+                    {
+                        live.safe_area = page_safe_area(&window);
+                    }
+                    #[cfg(target_arch = "wasm32")]
+                    if live.warm_gate.is_some() {
+                        live.pending_resize = Some(size.into());
+                        return;
+                    }
+                    live.surface.resize(size.into(), &window);
+                }
+            }
+            #[cfg(target_arch = "wasm32")]
+            WindowEvent::RedrawRequested => {
+                if let Some(live) = &self.live {
+                    self.pacer.set_cap(live.confirm.applied().frame_cap);
+                }
+                let now = self.pacer_epoch.elapsed();
+                if !self.pacer.due(now) {
+                    // This refresh is not due: skip the draw and ask for the next one. A
+                    // browser frame cap skips callbacks; it never blocks the page.
+                    window.request_redraw();
+                    return;
+                }
+                match self.frame(event_loop, &window) {
+                    Ok(()) if self.live.is_some() => {
+                        self.pacer.drew(now);
+                        window.request_redraw();
+                    }
+                    Ok(()) => {}
+                    Err(error) => self.fail(event_loop, error),
+                }
+            }
+            _ => {}
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(live) = &mut self.live {
+            live.menu_visibility(
+                self.lifecycle.is_suspended() || self.occluded || self.window_status.minimized,
+            );
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: Wake) {
+        match event {
+            Wake::Visibility => {
+                if let Some(live) = &mut self.live {
+                    live.runtime.poll_platform(&mut live.clock);
+                }
+                if let Some(window) = &self.window {
+                    window.request_redraw();
+                }
+            }
+            Wake::Present(result) => self.deliver_present(result),
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if self.lifecycle.is_suspended() {
+            event_loop.set_control_flow(ControlFlow::Wait);
+            return;
+        }
+        if !event_loop.exiting()
+            && let Some(window) = self.window.clone()
+            && let Err(error) = self.frame(event_loop, &window)
+        {
+            self.fail(event_loop, error);
+        }
+        #[cfg(all(test, target_os = "linux"))]
+        if self.live.is_some() && !event_loop.exiting() {
+            menu_tests::drive(self, event_loop);
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        if let Some(live) = &self.live
+            && live.runtime.debug_connected()
+        {
+            let _ = live
+                .surface
+                .gpu
+                .device
+                .poll(crate::render::wgpu::PollType::Wait {
+                    submission_index: None,
+                    timeout: Some(std::time::Duration::from_millis(250)),
+                });
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.error.is_none()
+            && let Some(live) = &self.live
+            && live.startup.rebuild_allowed()
+        {
+            #[cfg(all(test, target_os = "linux"))]
+            menu_tests::CACHE_EXPORTS.set(menu_tests::CACHE_EXPORTS.get() + 1);
+            let started = Instant::now();
+            match live.surface.gpu.save_pipeline_cache() {
+                Ok(Some(bytes)) => super::timing::mark(
+                    "cache-save",
+                    &format!(
+                        "phase=exit bytes={bytes} save_ms={:.3}",
+                        started.elapsed().as_secs_f64() * 1000.0
+                    ),
+                ),
+                Ok(None) => {}
+                Err(error) => warn(&format!("could not save pipeline cache: {error}")),
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(live) = &self.live {
+            let memory = mark_gpu_memory("exit", &live.surface.gpu);
+            self.traces.borrow_mut().set_gpu_memory(memory);
+        }
+        let traces = self.traces.borrow();
+        if !traces.rows().is_empty()
+            && let Err(error) = traces.save(std::path::Path::new(".scratch/frame-trace"))
+        {
+            warn(&format!("could not save frame trace: {error}"));
+        }
+    }
+}
+
+/// How many of the largest blocks and resources a GPU memory line names.
+#[cfg(not(target_arch = "wasm32"))]
+const GPU_MEMORY_TOP: usize = 8;
+
+/// Prints what the GPU allocator holds as an `amper:gpu-memory` line, where the backend reports it.
+#[cfg(not(target_arch = "wasm32"))]
+fn mark_gpu_memory(
+    phase: &str,
+    gpu: &super::gpu::GpuDevice,
+) -> Option<crate::gpu_memory::GpuMemory> {
+    let memory = crate::gpu_memory::GpuMemory::read(&gpu.device, GPU_MEMORY_TOP)?;
+    super::timing::mark("gpu-memory", &format!("phase={phase} {}", memory.line()));
+    Some(memory)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+struct WindowStatus {
+    minimized: bool,
+    refresh: Option<f64>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl WindowStatus {
+    fn update(&mut self, window: &Window) {
+        self.minimized = window.is_minimized().unwrap_or(false);
+        self.refresh = window
+            .current_monitor()
+            .and_then(|monitor| monitor.refresh_rate_millihertz())
+            .map(|rate| f64::from(rate) / 1_000.0);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn frame_cap(cap: Option<u32>, background: bool, fifo: bool, refresh: Option<f64>) -> Option<u32> {
+    if background {
+        Some(cap.unwrap_or(30).min(30))
+    } else {
+        cap.filter(|&cap| !fifo || refresh.is_none_or(|hz| f64::from(cap) + 0.5 < hz))
+    }
+}
+
+pub(crate) enum Wake {
+    #[cfg(target_arch = "wasm32")]
+    Visibility,
+    #[cfg(target_arch = "wasm32")]
+    Present(PresentResult),
+}
+
+#[cfg(target_arch = "wasm32")]
+struct VisibilityWake {
+    document: web_sys::Document,
+    callback: wasm_bindgen::closure::Closure<dyn FnMut()>,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl VisibilityWake {
+    fn new(proxy: winit::event_loop::EventLoopProxy<Wake>) -> Result<Self, Error> {
+        use wasm_bindgen::{JsCast, closure::Closure};
+        let document = web_sys::window()
+            .and_then(|window| window.document())
+            .ok_or("missing document")?;
+        let callback = Closure::new(move || {
+            let _ = proxy.send_event(Wake::Visibility);
+        });
+        document
+            .add_event_listener_with_callback("visibilitychange", callback.as_ref().unchecked_ref())
+            .map_err(|error| format!("registering visibility listener: {error:?}"))?;
+        Ok(Self { document, callback })
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+impl Drop for VisibilityWake {
+    fn drop(&mut self) {
+        use wasm_bindgen::JsCast;
+        let _ = self.document.remove_event_listener_with_callback(
+            "visibilitychange",
+            self.callback.as_ref().unchecked_ref(),
+        );
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+struct WebGestures {
+    fullscreen: Rc<super::fullscreen::Fullscreen>,
+    /// Each element the callback listens on, with the event name.
+    listening: Vec<(web_sys::EventTarget, &'static str)>,
+    callback: wasm_bindgen::closure::Closure<dyn FnMut(web_sys::Event)>,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl WebGestures {
+    // Winit cancels pointerdown, which suppresses the compatibility mousedown event.
+    const EVENTS: [&str; 3] = ["keydown", "pointerdown", "pointerup"];
+
+    fn new(
+        window: &Window,
+        audio: std::rc::Weak<RefCell<crate::audio::Audio>>,
+        fullscreen: Rc<super::fullscreen::Fullscreen>,
+    ) -> Result<Self, Error> {
+        use wasm_bindgen::{JsCast, closure::Closure};
+        use winit::platform::web::WindowExtWebSys;
+
+        let canvas = window.canvas().ok_or("missing application canvas")?;
+        let target = canvas.clone();
+        let pending = Rc::clone(&fullscreen);
+        let mut marked = false;
+        let callback = Closure::new(move |event: web_sys::Event| {
+            if !event.is_trusted() {
+                return;
+            }
+            // Mouse activation starts on press. Touch and pen activation start on release.
+            let activates = match event.type_().as_str() {
+                // Escape is trusted but does not grant transient user activation.
+                // Keep the one-shot fullscreen request for the next real gesture.
+                "keydown" => event.unchecked_ref::<web_sys::KeyboardEvent>().key() != "Escape",
+                "pointerdown" => {
+                    event
+                        .unchecked_ref::<web_sys::PointerEvent>()
+                        .pointer_type()
+                        == "mouse"
+                }
+                "pointerup" => {
+                    event
+                        .unchecked_ref::<web_sys::PointerEvent>()
+                        .pointer_type()
+                        != "mouse"
+                }
+                _ => false,
+            };
+            if !activates {
+                return;
+            }
+            pending.activate(&target);
+            if let Some(audio) = audio.upgrade()
+                && let Ok(mut audio) = audio.try_borrow_mut()
+            {
+                match audio.unlock() {
+                    Ok(()) if !marked => {
+                        super::marks::mark("amper:audio-unlock");
+                        marked = true;
+                    }
+                    Ok(()) => {}
+                    Err(error) => warn(&format!("could not unlock audio: {error}")),
+                }
+            }
+        });
+        let mut gestures = Self {
+            fullscreen,
+            listening: Vec::new(),
+            callback,
+        };
+        for event in Self::EVENTS {
+            gestures.listen(&canvas, event)?;
+        }
+        Ok(gestures)
+    }
+
+    /// Keys typed into the engine's hidden text input are gestures too: while a field is edited the
+    /// canvas sees no key, and a context the browser suspended would otherwise wait for a click.
+    fn listen_to_text_input(&mut self, input: &web_sys::EventTarget) -> Result<(), Error> {
+        self.listen(input, "keydown")
+    }
+
+    fn listen(&mut self, target: &web_sys::EventTarget, event: &'static str) -> Result<(), Error> {
+        use wasm_bindgen::JsCast;
+        target
+            .add_event_listener_with_callback_and_bool(
+                event,
+                self.callback.as_ref().unchecked_ref(),
+                true,
+            )
+            .map_err(|error| format!("registering browser gesture listener: {error:?}"))?;
+        self.listening.push((target.clone(), event));
+        Ok(())
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+impl Drop for WebGestures {
+    fn drop(&mut self) {
+        use wasm_bindgen::JsCast;
+        for (target, event) in &self.listening {
+            let _ = target.remove_event_listener_with_callback_and_bool(
+                event,
+                self.callback.as_ref().unchecked_ref(),
+                true,
+            );
+        }
+    }
+}
+
+/// The clock the window shell drives. `AppConfig::clock` lets a game hold the frame to a fixed or
+/// scripted step; `None` follows real time.
+fn frame_clock(config: &AppConfig) -> Clock {
+    config.clock.clone().unwrap_or_else(Clock::real)
+}
+
+/// How long a window that has presented nothing stays hidden before it is shown anyway, so a slow
+/// or failing start still puts something on screen.
+#[cfg(target_os = "windows")]
+const REVEAL_WITHOUT_FRAME: std::time::Duration = std::time::Duration::from_secs(4);
+
+/// Shows a window that opened hidden (`attributes`) and gives it the keyboard.
+#[cfg(target_os = "windows")]
+fn reveal(hidden_since: &mut Option<Instant>, window: &Window) {
+    if hidden_since.take().is_some() {
+        window.set_visible(true);
+        window.focus_window();
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn attributes(config: &AppConfig, display: &DisplaySettings) -> Result<WindowAttributes, Error> {
+    let attributes = Window::default_attributes().with_title(config.title);
+    #[cfg(target_os = "ios")]
+    {
+        let _ = display;
+        return Ok(attributes);
+    }
+    // Windows paints a new window white until something is drawn on it. The window opens hidden
+    // and `reveal` shows it with its first frame already presented.
+    let attributes = attributes.with_visible(false);
+    // A windowed resolution is physical pixels. Opening at that size keeps a compositor that
+    // announces its scale later from resizing a window that opened at a logical size.
+    #[cfg(not(target_os = "ios"))]
+    Ok(match display.resolution {
+        Some(mode) if display.window_mode == super::WindowMode::Windowed => {
+            attributes.with_inner_size(winit::dpi::PhysicalSize::new(mode.width, mode.height))
+        }
+        _ => attributes.with_inner_size(winit::dpi::LogicalSize::new(1280, 720)),
+    })
+}
+
+#[cfg(target_arch = "wasm32")]
+fn attributes(config: &AppConfig, _display: &DisplaySettings) -> Result<WindowAttributes, Error> {
+    use wasm_bindgen::JsCast;
+    use winit::platform::web::WindowAttributesExtWebSys;
+    let document = web_sys::window()
+        .and_then(|window| window.document())
+        .ok_or("missing document")?;
+    let element = if let Some(id) = config.canvas_id {
+        document.get_element_by_id(id)
+    } else {
+        document
+            .query_selector("canvas")
+            .map_err(|error| format!("looking up canvas: {error:?}"))?
+    };
+    let canvas = element
+        .and_then(|element| element.dyn_into::<web_sys::HtmlCanvasElement>().ok())
+        .ok_or("missing application canvas")?;
+    Ok(Window::default_attributes()
+        .with_title(config.title)
+        .with_canvas(Some(canvas)))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn trace_capacity() -> usize {
+    const CAPACITY: usize = 32_768;
+    if cfg!(feature = "dev") || std::env::args_os().any(|arg| arg == "--trace") {
+        CAPACITY
+    } else {
+        0
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn search_params() -> Option<web_sys::UrlSearchParams> {
+    web_sys::window()
+        .and_then(|window| window.location().search().ok())
+        .and_then(|query| web_sys::UrlSearchParams::new_with_str(&query).ok())
+}
+
+#[cfg(target_arch = "wasm32")]
+fn trace_capacity() -> usize {
+    let trace = search_params().is_some_and(|query| query.has("trace"));
+    if cfg!(feature = "dev") || trace {
+        32_768
+    } else {
+        0
+    }
+}
+
+/// Exposes the buffered trace as `window.amperTraceCsv()` for a headless-Chrome bench.
+#[cfg(target_arch = "wasm32")]
+fn export_trace(traces: &Rc<RefCell<Traces>>) -> Result<(), Error> {
+    use wasm_bindgen::{JsCast, JsValue, closure::Closure};
+
+    let window = web_sys::window().ok_or("missing window")?;
+    let traces = Rc::clone(traces);
+    let callback = Closure::<dyn Fn() -> String>::new(move || {
+        traces
+            .borrow()
+            .csv()
+            .unwrap_or_else(|error| format!("trace export failed: {error}"))
+    });
+    let function: &js_sys::Function = callback.as_ref().unchecked_ref();
+    js_sys::Reflect::set(&window, &JsValue::from_str("amperTraceCsv"), function)
+        .map_err(|_| "could not register window.amperTraceCsv")?;
+    callback.forget();
+    Ok(())
+}
+
+#[cfg(all(target_arch = "wasm32", feature = "heap-scopes"))]
+fn export_heap_scopes() -> Result<(), Error> {
+    use wasm_bindgen::{JsValue, closure::Closure};
+
+    let window = web_sys::window().ok_or("missing window")?;
+    let callback = Closure::<dyn Fn() -> JsValue>::new(|| {
+        let snapshot = amper_client_core::heap::snapshot();
+        serde_json::to_string(&snapshot)
+            .ok()
+            .and_then(|json| js_sys::JSON::parse(&json).ok())
+            .unwrap_or(JsValue::NULL)
+    });
+    js_sys::Reflect::set(
+        &window,
+        &JsValue::from_str("amperHeapScopes"),
+        callback.as_ref(),
+    )
+    .map_err(|_| "could not register window.amperHeapScopes")?;
+    callback.forget();
+    Ok(())
+}
+
+/// The page's CSS `env(safe-area-inset-*)` values, clipped to the canvas, in logical
+/// (CSS) pixels.
+///
+/// A hidden element borrows the four `env()` values as padding, the browser resolves them
+/// to pixels, and the element is removed again. The insets describe the whole viewport, so
+/// only the part that overlaps the canvas applies to the drawn UI: a canvas below a heading
+/// is not under the notch. A page whose viewport meta has no `viewport-fit=cover`, or a
+/// browser without `env()`, reads back zero. The shell calls this once the canvas exists and
+/// again after every resize, which covers a rotation.
+#[cfg(target_arch = "wasm32")]
+fn page_safe_area(window: &Window) -> SafeArea {
+    use wasm_bindgen::JsCast;
+    use winit::platform::web::WindowExtWebSys;
+
+    let Some(page) = web_sys::window() else {
+        return SafeArea::ZERO;
+    };
+    let Some(document) = page.document() else {
+        return SafeArea::ZERO;
+    };
+    let Some(body) = document.body() else {
+        return SafeArea::ZERO;
+    };
+    let Ok(probe) = document.create_element("div") else {
+        return SafeArea::ZERO;
+    };
+    let Ok(probe) = probe.dyn_into::<web_sys::HtmlElement>() else {
+        return SafeArea::ZERO;
+    };
+    let style = "position:fixed;visibility:hidden;pointer-events:none;padding-top:env(safe-area-inset-top);padding-right:env(safe-area-inset-right);padding-bottom:env(safe-area-inset-bottom);padding-left:env(safe-area-inset-left);";
+    if probe.set_attribute("style", style).is_err() || body.append_child(&probe).is_err() {
+        return SafeArea::ZERO;
+    }
+    let computed = page.get_computed_style(&probe).ok().flatten();
+    let read = |property: &str| {
+        computed
+            .as_ref()
+            .and_then(|style| style.get_property_value(property).ok())
+            .and_then(|value| value.trim().strip_suffix("px")?.trim().parse::<f32>().ok())
+            .filter(|value| value.is_finite())
+            .unwrap_or(0.0)
+    };
+    let viewport = SafeArea {
+        top: read("padding-top"),
+        right: read("padding-right"),
+        bottom: read("padding-bottom"),
+        left: read("padding-left"),
+    }
+    .sanitized();
+    let _ = body.remove_child(&probe);
+    if viewport.is_zero() {
+        return SafeArea::ZERO;
+    }
+    let Ok(width) = page.inner_width() else {
+        return SafeArea::ZERO;
+    };
+    let Ok(height) = page.inner_height() else {
+        return SafeArea::ZERO;
+    };
+    let Some(canvas) = window.canvas() else {
+        return SafeArea::ZERO;
+    };
+    let (Some(width), Some(height)) = (width.as_f64(), height.as_f64()) else {
+        return SafeArea::ZERO;
+    };
+    let (width, height) = (width as f32, height as f32);
+    let rect = canvas.get_bounding_client_rect();
+    let left = rect.left().max(0.0) as f32;
+    let top = rect.top().max(0.0) as f32;
+    let right = (rect.right() as f32).min(width);
+    let bottom = (rect.bottom() as f32).min(height);
+    SafeArea {
+        top: (viewport.top - top).max(0.0),
+        right: (right - (width - viewport.right)).max(0.0),
+        bottom: (bottom - (height - viewport.bottom)).max(0.0),
+        left: (viewport.left - left).max(0.0),
+    }
+    .sanitized()
+}
+
+#[cfg(not(target_os = "android"))]
+fn report(error: &Error) {
+    let message = error.to_string();
+    let message = message.lines().map(str::trim).collect::<Vec<_>>().join(" ");
+    log::error!("client shell: {message}");
+    warn(&format!("client shell: {message}"));
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn worker_poll_distinguishes_pending_error_disconnect_and_fxc_stall() {
+        let (sender, ready) = std::sync::mpsc::sync_channel(1);
+        // wall-clock: epoch for simulated worker polls.
+        let since = std::time::Instant::now();
+        let mut job = Compiling {
+            deadline: Some(StartupDeadline {
+                last: since,
+                finished: Some(0),
+            }),
+            collector: Default::default(),
+            since,
+            ready,
+        };
+        assert!(job.poll(|| since).unwrap().is_none());
+        let stalled = since + std::time::Duration::from_secs(121);
+        assert_eq!(
+            job.poll(|| stalled).err().unwrap().to_string(),
+            "renderer startup timed out"
+        );
+        sender.send(Err("build failed".into())).unwrap();
+        assert_eq!(
+            job.poll(|| since).err().unwrap().to_string(),
+            "build failed"
+        );
+        drop(sender);
+        assert_eq!(
+            job.poll(|| since).err().unwrap().to_string(),
+            "renderer worker stopped"
+        );
+    }
+
+    #[test]
+    fn renderer_startup_deadline() {
+        use std::time::{Duration, Instant};
+        // wall-clock: epoch for the simulated pipeline completion times below.
+        let start = Instant::now();
+        let mut fixed = StartupDeadline {
+            last: start,
+            finished: None,
+        };
+        assert!(!fixed.expired(start + Duration::from_secs(120), 1));
+        assert!(fixed.expired(start + Duration::from_secs(121), 2));
+        let mut idle = StartupDeadline {
+            last: start,
+            finished: Some(0),
+        };
+        assert!(!idle.expired(start + Duration::from_secs(110), 1));
+        assert!(!idle.expired(start + Duration::from_secs(220), 2));
+        assert!(!idle.expired(start + Duration::from_secs(340), 2));
+        assert!(idle.expired(start + Duration::from_secs(341), 2));
+    }
+
+    #[test]
+    fn shell_clock_honours_the_app_config() {
+        let mut config = AppConfig::default();
+        assert!(!frame_clock(&config).begin().fixed);
+
+        config.clock = Some(Clock::fixed(0.25));
+        let mut clock = frame_clock(&config);
+        let first = clock.begin();
+        assert!(first.fixed);
+        assert_eq!(first.now, 0.0);
+        let second = clock.begin();
+        assert!(second.fixed);
+        assert_eq!(second.now, 0.25);
+    }
+
+    #[test]
+    fn fifo_does_not_compete_with_the_monitor_at_its_refresh_rate() {
+        assert_eq!(frame_cap(Some(60), false, true, Some(59.94)), None);
+        assert_eq!(frame_cap(Some(60), false, true, Some(60.0)), None);
+        assert_eq!(frame_cap(Some(60), false, true, Some(144.0)), Some(60));
+        assert_eq!(frame_cap(Some(60), false, false, Some(60.0)), Some(60));
+        assert_eq!(frame_cap(None, true, true, Some(60.0)), Some(30));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_windowed_resolution_opens_the_window_at_that_size_in_physical_pixels() {
+        use crate::settings::Resolution;
+        use winit::dpi::{LogicalSize, PhysicalSize, Size};
+        let config = AppConfig::default();
+        let mut display = DisplaySettings {
+            window_mode: crate::shell::WindowMode::Windowed,
+            resolution: Some(Resolution {
+                width: 1600,
+                height: 900,
+                refresh_millihz: None,
+            }),
+            ..Default::default()
+        };
+        let size = |display: &DisplaySettings| attributes(&config, display).unwrap().inner_size;
+        assert_eq!(
+            size(&display),
+            Some(Size::Physical(PhysicalSize::new(1600, 900)))
+        );
+        // Fullscreen modes and a window without a resolution open as before.
+        let default = Some(Size::Logical(LogicalSize::new(1280.0, 720.0)));
+        display.window_mode = crate::shell::WindowMode::Borderless;
+        assert_eq!(size(&display), default);
+        display.window_mode = crate::shell::WindowMode::Windowed;
+        display.resolution = None;
+        assert_eq!(size(&display), default);
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(super) mod menu_tests;

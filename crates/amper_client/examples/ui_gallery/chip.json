@@ -1,0 +1,20 @@
+{
+  "params": {
+    "title": null,
+    "key": null
+  },
+  "root": {
+    "toggle": {
+      "label": "{title}",
+      "bind": "{key}",
+      "state_bind": "{key}",
+      "style": {
+        "extends": "$control",
+        "size": [
+          94,
+          38
+        ]
+      }
+    }
+  }
+}

@@ -1,0 +1,2383 @@
+//! The game's phase hooks and shared frame driver.
+
+pub use crate::shell::{DisplayStatus, ShellEvent, ShellRequests};
+pub use crate::{Capacities, DataRoot};
+use crate::{
+    Error,
+    anim::{Anim, PoseHooks},
+    assets::{AssetEvent, Assets, Model as AssetModel, ModelId},
+    audio::{Audio, BusVolumes},
+    camera::Camera,
+    capture::trace::{FrameRow, Traces, phase},
+    clock::Clock,
+    core::{AnimEvent, FrameTime, PaletteArena, Sockets, Timelines},
+    headless::ScriptedInput,
+    input::{BindingWarning, CursorImages, CursorState, Input},
+    platform::{Platform, PlatformEvent},
+    render::{RenderSetup, Scene, SceneStats, StaticWorlds, TargetId, TargetView},
+    render_status::RenderStatus,
+    settings::{DisplaySettings, Settings},
+    shell::gpu::{GpuDevice, Renderer},
+    testing::Recorder,
+    ui::{KeyStroke, NativeIme, Ui, WorldUi},
+    vfx::Vfx,
+};
+
+use std::collections::{BTreeMap, btree_map::Entry};
+#[cfg(target_os = "android")]
+pub use winit::platform::android::activity::AndroidApp;
+
+#[cfg(target_os = "android")]
+pub(crate) static ANDROID_FILES_DIR: std::sync::OnceLock<std::path::PathBuf> =
+    std::sync::OnceLock::new();
+
+/// Everything the shell needs before the window exists: a title, the content roots, a settings
+/// key, an optional Steam app id and canvas id, an optional fixed clock and capacities.
+#[derive(Clone, Debug)]
+pub struct AppConfig {
+    /// Initial window caption.
+    pub title: &'static str,
+    /// Game data root, defaulting to `data`.
+    pub data: DataRoot,
+    /// Root used by the asset loader, defaulting to `assets`.
+    pub assets: DataRoot,
+    /// Nonempty preferences key made of ASCII letters, digits, hyphens and underscores.
+    pub settings_key: &'static str,
+    /// Steam application ID for platform integration.
+    pub steam_app_id: Option<u32>,
+    /// DOM identifier for the browser canvas. Without one the shell uses the first canvas.
+    pub canvas_id: Option<&'static str>,
+    /// The window shell's frame clock; `None` follows real time. A game that replays a recorded match
+    /// (a browser benchmark) sets a fixed or scripted clock so animation, VFX and camera stay on the
+    /// replay's integer ticks. The frame trace keeps the real redraw time (`start_ms`) next to the
+    /// logical time (`time_s`) in `frames.csv`.
+    pub clock: Option<Clock>,
+    /// Initial reservations for rigs, scene instances and other subsystems.
+    pub capacities: Capacities,
+    /// Keeps CPU texture pixels and mesh buffers after upload for games that read them.
+    /// With `Headless`'s `Gpu::None`, the CPU upload data is always available.
+    pub keep_model_pixels: bool,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            title: "Client",
+            data: DataRoot::new("data"),
+            assets: DataRoot::new("assets"),
+            settings_key: "amper_client",
+            steam_app_id: None,
+            canvas_id: None,
+            clock: None,
+            capacities: Capacities::default(),
+            keep_model_pixels: false,
+        }
+    }
+}
+
+/// Create the window, graphics device and shell, then run `game` until the window closes.
+/// On native this blocks; in a browser it returns after installing the frame callback.
+#[cfg(not(target_os = "android"))]
+pub fn run<G: Game>(
+    config: AppConfig,
+    make: impl FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static,
+) {
+    crate::shell::run(config, make);
+}
+
+/// Runs the game on the NativeActivity's Rust thread until the event loop stops.
+/// Call this from the game's exported `android_main` with the activity passed to it.
+#[cfg(target_os = "android")]
+pub fn run_android<G: Game>(
+    app: AndroidApp,
+    config: AppConfig,
+    make: impl FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static,
+) -> Result<(), Error> {
+    crate::shell::run_android(app, config, make)
+}
+
+/// The game hooks the shell calls each frame. Only `simulate`, `present` and `ui` are
+/// required; the others default to no-ops.
+pub trait Game: 'static {
+    /// Supply stable game entity IDs and JSON components. None uses the draw list.
+    fn debug_tree(&self) -> Option<Vec<amper_debug::Node>> {
+        None
+    }
+    /// Supply script stack frames, innermost first, with name, source and locals.
+    fn debug_stack(&self) -> Vec<serde_json::Value> {
+        Vec::new()
+    }
+    /// Optional cheap per-frame count between snapshots.
+    fn debug_entity_count(&self) -> Option<usize> {
+        None
+    }
+    /// Validate a remote edit and apply it to the live game.
+    fn debug_edit(&mut self, _edit: amper_debug::Edit) -> Result<(), String> {
+        Err("read only".into())
+    }
+
+    /// Return false to defer a native close request until the game requests quit.
+    fn allow_close(&mut self) -> bool {
+        true
+    }
+    /// Import old game preferences before initialization. Existing files can contain
+    /// unknown fields from earlier saves. Prefer current keys when both exist.
+    fn migrate_settings(_raw: &serde_json::Value, _settings: &mut Settings)
+    where
+        Self: Sized,
+    {
+    }
+
+    /// Request windowed cursor confinement while Input::set_in_match is active.
+    fn lock_cursor(&self, _settings: &Settings) -> bool {
+        false
+    }
+
+    /// Developer shortcuts and inspector text entry before normal keyboard handling.
+    #[cfg(feature = "dev")]
+    fn dev_key(&mut self, _key: &KeyStroke) -> bool {
+        false
+    }
+
+    /// Raw motion for developer cameras that need continuous turns.
+    #[cfg(feature = "dev")]
+    fn dev_motion(&mut self, _delta: glam::Vec2) {}
+
+    #[cfg(feature = "dev")]
+    /// Request a hidden, confined cursor for developer camera control.
+    fn dev_freelook(&self) -> bool {
+        false
+    }
+
+    /// Return Editor::active to reserve frame and tick actions for the overlay.
+    #[cfg(feature = "dev")]
+    fn dev_capture(&self) -> bool {
+        false
+    }
+
+    /// Advance the simulation for this frame. In a networked game this is where a
+    /// `net::MatchLink` polls snapshots and predicts.
+    fn simulate(&mut self, cx: &mut SimCx<'_>);
+    /// Submit the scene, camera and animation changes after simulation and before pose
+    /// evaluation.
+    fn present(&mut self, cx: &mut PresentCx<'_>);
+    /// Borrows optional animation hooks for the frame after `present` and before
+    /// `after_anim`. The latter observes the resulting poses through its sockets.
+    fn pose_hooks(&mut self) -> Option<&mut dyn PoseHooks> {
+        None
+    }
+    /// React to animation events and socket transforms before drawing.
+    fn after_anim(&mut self, _cx: &mut AfterAnimCx<'_>) {}
+    /// Compose the interface after animation callbacks.
+    fn ui(&mut self, cx: &mut UiCx<'_>);
+    /// A subscribed data file changed. Validate into a temporary before replacing live state.
+    #[cfg(all(debug_assertions, feature = "dev", not(target_arch = "wasm32")))]
+    fn reload_data(&mut self, _path: &std::path::Path, _bytes: &[u8]) -> Result<(), Error> {
+        Ok(())
+    }
+    /// Handle a host event and queue requests through [`ShellCx`].
+    fn shell_event(&mut self, _ev: &ShellEvent, _cx: &mut ShellCx<'_>) {}
+    /// The shell is stopping on an error it cannot recover from, such as a lost graphics
+    /// device. Nothing more is drawn, so show `error` outside the window or record it.
+    /// A native process then exits with a failure status; a browser page keeps the message.
+    fn shell_failed(&mut self, _error: &Error) {}
+    /// The host is sending the app to the background: a phone returning to its home screen, a
+    /// page entering the back/forward cache. A hidden browser tab is not a suspend. The shell has already stopped
+    /// the frame loop, dropped the window surface where the platform takes it away, and silenced
+    /// audio. Pause your game's network session, save its state, and release anything the host
+    /// may reclaim here. No frame runs until
+    /// [`Game::resumed`], and a redundant background event calls this once. Default: nothing.
+    fn suspended(&mut self, _cx: &mut ShellCx<'_>) {}
+    /// The app is in the foreground again: the surface has been recreated where it was dropped,
+    /// audio and the frame clock are running, and the next frame follows this call. The game was
+    /// not re-initialised, so its state is the one it saved in [`Game::suspended`]. Default:
+    /// nothing.
+    fn resumed(&mut self, _cx: &mut ShellCx<'_>) {}
+}
+
+/// The startup context: register models, load screens and banks, and read the settings and
+/// platform chosen for this run. It is handed to the constructor once, before the first frame.
+pub struct InitCx<'a> {
+    pub(crate) menu_first: bool,
+    cues: &'a mut crate::cues::Cues,
+    feel: &'a mut crate::feel::Feel,
+    /// Load content relative to the configured asset root.
+    pub assets: &'a mut Assets,
+    /// Register rigs and clips for animated instances.
+    pub anim: &'a mut Anim,
+    /// Register effects for gameplay to spawn.
+    pub vfx: &'a mut Vfx,
+    /// Set up sounds before the first frame.
+    pub audio: &'a mut Audio,
+    /// Prepare fonts and interface resources.
+    pub ui: &'a mut Ui,
+    /// Configure gameplay actions and bindings.
+    pub input: &'a mut Input,
+    /// Register models and rendering resources.
+    pub render: &'a mut RenderSetup,
+    /// Inspect or adjust startup preferences.
+    pub settings: &'a mut Settings,
+    /// Access host services during startup.
+    pub platform: &'a mut dyn Platform,
+    /// Register images for custom pointers.
+    pub cursor_images: &'a mut CursorImages,
+}
+
+impl InitCx<'_> {
+    /// Show the game's UI while the desktop Vulkan, Metal or D3D12 renderer builds.
+    ///
+    /// Off by default. Other backends, mobile and headless runs keep their startup policy.
+    /// Simulation, input, audio and asset loading run from the first frame. Until
+    /// [`RenderStatus::pipelines_warm`] returns true, drawing includes the clear, any
+    /// diagnostic triangle and both UI layers. Scene targets are unavailable to UI.
+    /// Submit the scene and targets anew on the first warm frame.
+    pub fn menu_first(&mut self) {
+        self.menu_first = true;
+    }
+
+    /// Load JSON cue variants after registering the VFX recipes and sound bank.
+    pub fn load_cues(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        self.cues.load(bytes, self.vfx, self.audio, self.feel)
+    }
+
+    /// Load and follow a cue file under the directory passed to watch_assets.
+    #[cfg(all(debug_assertions, feature = "dev", not(target_arch = "wasm32")))]
+    pub fn watch_cues(&mut self, path: impl AsRef<std::path::Path>) -> Result<(), Error> {
+        let path = std::path::absolute(path)?;
+        self.assets.watch_data(&path)?;
+        self.load_cues(&std::fs::read(&path)?)?;
+        self.cues.watched = Some(path);
+        Ok(())
+    }
+
+    /// Load JSON impact presets after registering the VFX recipes and sound bank.
+    pub fn load_feel(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        self.feel.load(bytes, self.vfx, self.audio, self.cues)
+    }
+
+    /// Load and follow a preset file under the directory passed to watch_assets.
+    #[cfg(all(debug_assertions, feature = "dev", not(target_arch = "wasm32")))]
+    pub fn watch_feel(&mut self, path: impl AsRef<std::path::Path>) -> Result<(), Error> {
+        let path = std::path::absolute(path)?;
+        self.assets.watch_data(&path)?;
+        self.load_feel(&std::fs::read(&path)?)?;
+        self.feel.watched = Some(path);
+        Ok(())
+    }
+
+    /// Registers a code-built skinned model with both the animation runtime and the
+    /// renderer, which keep separate copies under the same id. Use this instead of calling
+    /// [`Anim::register_model`] and [`RenderSetup::register_model`] separately, so a model
+    /// cannot end up known to only one side. A model without a skin is rejected here.
+    pub fn register_skinned_model(&mut self, id: ModelId, model: AssetModel) -> Result<(), Error> {
+        self.anim.register_model(id, &model)?;
+        self.render.register_model(id, model);
+        Ok(())
+    }
+
+    /// Enable recursive hot reload in native debug builds with `dev`. The watcher
+    /// waits for 100 ms of quiet per path. UI screens use [Self::watch_ui] separately.
+    /// Watches models, their dependencies, graphs and recipes. Subscribe to
+    /// additional tuning files with `cx.assets.watch_data(path)?`.
+    #[cfg(all(debug_assertions, feature = "dev", not(target_arch = "wasm32")))]
+    pub fn watch_assets(&mut self, dir: impl AsRef<std::path::Path>) -> Result<(), Error> {
+        self.assets.watch_assets(dir)
+    }
+
+    /// Rebuilds screens in place when their files are saved: turns on
+    /// [`Ui::set_live_reload`] and watches `dir` with the asset watcher. Each frame the shell
+    /// reloads the screens whose screen, fragment, theme or strings files changed and have
+    /// been quiet for [`RELOAD_QUIET`](crate::ui::RELOAD_QUIET) seconds, and logs what it
+    /// did. Call it before loading the screens, from the directory they are loaded from.
+    /// `dev` feature, native only.
+    #[cfg(all(feature = "dev", not(target_arch = "wasm32")))]
+    pub fn watch_ui(&mut self, dir: impl AsRef<std::path::Path>) -> Result<(), Error> {
+        self.ui.set_live_reload(true);
+        self.assets.watch(dir)
+    }
+}
+
+/// The simulation context: frame time, input, the platform and the previous frame's trace
+/// row. Built by the engine; a [`Game`] that wraps another starts from [`SimCx::reborrow`].
+#[non_exhaustive]
+pub struct SimCx<'a> {
+    /// Clock sample for this update, including elapsed time and frame index.
+    pub time: FrameTime,
+    /// Consume actions sampled for this update.
+    pub input: &'a mut Input,
+    /// Read host services during simulation.
+    pub platform: &'a dyn Platform,
+    /// Startup pipeline readiness. Read-only and never blocks.
+    pub render: &'a RenderStatus,
+    /// The previous frame's trace row (per-phase CPU time, draws, instances) while frame tracing is on: the
+    /// window shell's `--trace` or `?trace`, or a headless `trace_capacity`. `None` when tracing is off.
+    pub previous: Option<&'a FrameRow>,
+}
+
+#[cfg(feature = "dev")]
+pub(crate) struct EditorInput {
+    pub actions: crate::input::ActionState,
+    pub wheel: f32,
+    pub cursor: Option<glam::Vec2>,
+}
+
+/// The presentation context: submit the scene, render targets, VFX, UI and camera for this
+/// frame. Assets are polled by the shell, not while presenting.
+pub struct PresentCx<'a> {
+    /// Current accessibility preference for presentation effects.
+    pub reduce_motion: bool,
+    /// Fire named effects or associate cues with animation markers.
+    pub cues: &'a mut crate::cues::Cues,
+    /// Submit impacts for coordinated feedback.
+    pub feel: &'a mut crate::feel::Feel,
+    /// Clock sample shared with simulation.
+    pub time: FrameTime,
+    /// Frame width and height in physical pixels.
+    pub size: [u32; 2],
+    /// Startup pipeline readiness. Read-only and never blocks.
+    pub render: &'a RenderStatus,
+    /// Starts reserved models and requests plain files (`Assets::reserve_path`, `Assets::load`,
+    /// `Assets::request_file`) when the game needs them. Asset polling belongs to the runtime:
+    /// `Assets::poll` is ignored while presenting.
+    pub assets: &'a mut Assets,
+    /// Update rig playback before pose evaluation.
+    pub anim: &'a mut Anim,
+    /// Spawn effects in the scene.
+    pub vfx: &'a mut Vfx,
+    /// Schedule sounds for the current game state.
+    pub audio: &'a mut Audio,
+    /// Set the main view and apply camera impulses.
+    pub camera: &'a mut Camera,
+    /// Submit visible instances for the main view.
+    pub scene: &'a mut Scene,
+    /// Builds, replaces and drops static worlds for the next draw.
+    pub worlds: &'a mut StaticWorlds,
+    /// Control playback rates and hit stop.
+    pub timelines: &'a mut Timelines,
+    /// Submit interface elements anchored in the world.
+    pub world_ui: &'a mut WorldUi,
+    /// Inspect input sampled for simulation.
+    pub input: &'a Input,
+    #[cfg(feature = "dev")]
+    pub(crate) editor_input: Option<EditorInput>,
+    #[cfg(feature = "dev")]
+    pub(crate) clipboard: &'a mut dyn crate::ui::Clipboard,
+    /// Queue operations for the host window.
+    pub shell: &'a mut ShellRequests,
+    safe_area: crate::ui::SafeArea,
+    scale_factor: f32,
+    targets: &'a mut BTreeMap<TargetId, TargetSubmission>,
+    target_generation: &'a mut u64,
+    scene_capacity: usize,
+    /// The quality tier's soft instance budget, copied into every scene this frame touches.
+    scene_budget: Option<usize>,
+}
+
+impl PresentCx<'_> {
+    /// Physical pixels per logical display unit.
+    pub fn display_scale(&self) -> f32 {
+        self.scale_factor
+    }
+    /// Insets of the usable screen, in logical pixels; zero on a desktop window.
+    pub fn safe_area(&self) -> crate::ui::SafeArea {
+        self.safe_area
+    }
+
+    /// The rectangle the UI lays out in: the window less the safe area, in physical pixels.
+    /// Use [`SafeArea::rect`](crate::ui::SafeArea::rect) for a render target of another size.
+    pub fn safe_rect(&self) -> crate::ui::Rect {
+        let size = crate::glam::Vec2::new(self.size[0] as f32, self.size[1] as f32);
+        self.safe_area.physical(self.scale_factor).rect(size)
+    }
+
+    /// Which way round the window is, from its pixel size.
+    pub fn orientation(&self) -> crate::ui::Orientation {
+        crate::ui::Orientation::of(self.size)
+    }
+
+    /// Selects the diagnostic for this frame, overriding the session setting.
+    pub fn set_debug_view(&mut self, view: amper_render::DebugView) {
+        self.scene.set_debug_view(view);
+    }
+
+    /// Submits a view at the requested pixel size and returns its scene for this frame.
+    pub fn render_target(&mut self, id: TargetId, size: [u32; 2], view: TargetView) -> &mut Scene {
+        amper_client_core::heap_scope!(Render);
+        let target = match self.targets.entry(id) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                *self.target_generation = self.target_generation.wrapping_add(1);
+                entry.insert(TargetSubmission {
+                    pending: None,
+                    generation: *self.target_generation,
+                    scene: Scene::with_capacity(self.scene_capacity),
+                })
+            }
+        };
+        target.scene.set_instance_budget(self.scene_budget);
+        target.pending = Some((size, view));
+        &mut target.scene
+    }
+
+    /// Removes the target and releases its retained image.
+    pub fn remove_render_target(&mut self, id: TargetId) {
+        if self.targets.remove(&id).is_some() {
+            *self.target_generation = self.target_generation.wrapping_add(1);
+        }
+    }
+}
+
+pub(crate) struct TargetSubmission {
+    pub pending: Option<([u32; 2], TargetView)>,
+    // Distinguishes this target lifetime from an earlier one with the same ID.
+    pub generation: u64,
+    pub scene: Scene,
+}
+
+/// The post-animation context: final sockets, animation events and mutable VFX, audio, camera
+/// and timelines. Use it to place effects and sounds on the pose that will be drawn.
+pub struct AfterAnimCx<'a> {
+    /// Frame interval shared with simulation.
+    pub time: FrameTime,
+    /// Markers and contacts emitted during this animation update.
+    pub events: &'a [AnimEvent],
+    /// Look up attachment transforms on the final pose.
+    pub sockets: &'a dyn Sockets,
+    /// Spawn effects at newly evaluated sockets.
+    pub vfx: &'a mut Vfx,
+    /// Play sounds synchronized with the pose.
+    pub audio: &'a mut Audio,
+    /// Adjust playback or request hit stop in response to pose events.
+    pub timelines: &'a mut Timelines,
+    /// Apply camera impulses triggered by animation events.
+    pub camera: &'a mut Camera,
+}
+
+/// The UI context: the screen runtime, input, settings, display status and platform. Built by
+/// the engine; a [`Game`] that wraps another starts from [`UiCx::reborrow`].
+#[non_exhaustive]
+pub struct UiCx<'a> {
+    /// Clock sample for timing interface interactions.
+    pub time: FrameTime,
+    /// Compose the interface over the scene.
+    pub ui: &'a mut Ui,
+    /// Startup pipeline readiness. Read-only and never blocks.
+    pub render: &'a RenderStatus,
+    /// Consume input while handling interface interactions.
+    pub input: &'a mut Input,
+    /// Edit live preferences from controls such as volume sliders.
+    pub settings: &'a mut Settings,
+    /// Live outputs and the result of the latest display change.
+    pub display: &'a DisplayStatus,
+    /// Use host services from interface callbacks.
+    pub platform: &'a mut dyn Platform,
+    /// Play interface feedback sounds.
+    pub audio: &'a mut Audio,
+    /// Queue display changes requested by controls.
+    pub shell: &'a mut ShellRequests,
+    /// Saved bindings rejected at startup, available to the settings screen.
+    pub binding_warnings: &'a [BindingWarning],
+    pub(crate) video_requests: &'a mut ShellRequests,
+    pub(crate) video_live: &'a mut Option<DisplaySettings>,
+    pub(crate) video_pending: &'a mut Option<DisplaySettings>,
+    pub(crate) video_save_failed: bool,
+    pub(crate) video_bloom: bool,
+    pub(crate) video_caps: &'a crate::video::Capabilities,
+}
+
+/// The shell-event context: settings, live display outputs and requests to the window shell.
+/// Built by the engine; a test that calls [`Game::shell_event`] itself uses
+/// [`ShellCx::detached`].
+#[non_exhaustive]
+pub struct ShellCx<'a> {
+    /// Live preferences available during host events.
+    pub settings: &'a mut Settings,
+    /// Live outputs and the result of the latest display change.
+    pub display: &'a DisplayStatus,
+    /// Queue host operations in response to the event.
+    pub shell: &'a mut ShellRequests,
+}
+
+// A game that builds a context itself (a test, or a `Game` that wraps another) uses these
+// instead of a struct literal, which stops compiling when a context gains a field.
+
+impl SimCx<'_> {
+    /// This context, borrowed for a shorter time. A `Game` that wraps another replaces the
+    /// fields it means to (`cx.render = &status`) and passes the rest on.
+    pub fn reborrow(&mut self) -> SimCx<'_> {
+        SimCx {
+            time: self.time,
+            input: &mut *self.input,
+            platform: self.platform,
+            render: self.render,
+            previous: self.previous,
+        }
+    }
+}
+
+impl UiCx<'_> {
+    /// Insets of the usable screen, in logical pixels; zero on a desktop window. The same
+    /// value [`Ui::safe_area`] reports and the UI lays out inside.
+    pub fn safe_area(&self) -> crate::ui::SafeArea {
+        self.ui.safe_area()
+    }
+
+    /// Which way round the window is, from the size the shell recorded this frame.
+    pub fn orientation(&self) -> crate::ui::Orientation {
+        self.ui.orientation()
+    }
+
+    /// True on the frame the window rotated, so a layout can switch between its portrait and
+    /// landscape arrangement.
+    pub fn orientation_changed(&self) -> bool {
+        self.ui.orientation_changed()
+    }
+
+    /// This context, borrowed for a shorter time. A `Game` that wraps another replaces the
+    /// fields it means to (`cx.render = &status`) and passes the rest on.
+    pub fn reborrow(&mut self) -> UiCx<'_> {
+        UiCx {
+            time: self.time,
+            ui: &mut *self.ui,
+            render: self.render,
+            input: &mut *self.input,
+            settings: &mut *self.settings,
+            display: self.display,
+            platform: &mut *self.platform,
+            audio: &mut *self.audio,
+            shell: &mut *self.shell,
+            binding_warnings: self.binding_warnings,
+            video_bloom: self.video_bloom,
+            video_requests: &mut *self.video_requests,
+            video_live: &mut *self.video_live,
+            video_pending: &mut *self.video_pending,
+            video_save_failed: self.video_save_failed,
+            video_caps: self.video_caps,
+        }
+    }
+}
+
+impl<'a> ShellCx<'a> {
+    /// A context with no shell behind it, for a test that calls `Game::shell_event` itself.
+    /// `display` is what a headless run sees: no outputs and no display change.
+    pub fn detached(settings: &'a mut Settings, shell: &'a mut ShellRequests) -> Self {
+        static NO_DISPLAY: DisplayStatus = DisplayStatus {
+            outputs: Vec::new(),
+            exclusive: false,
+            placement: false,
+            applied: None,
+            error: None,
+            confirm_remaining: None,
+        };
+        Self {
+            settings,
+            display: &NO_DISPLAY,
+            shell,
+        }
+    }
+
+    /// This context, borrowed for a shorter time.
+    pub fn reborrow(&mut self) -> ShellCx<'_> {
+        ShellCx {
+            settings: &mut *self.settings,
+            display: self.display,
+            shell: &mut *self.shell,
+        }
+    }
+}
+
+pub(crate) struct FrameOptions<'a> {
+    pub script: Option<&'a ScriptedInput>,
+    pub recorder: Option<&'a Recorder>,
+    pub ui_format: crate::render::wgpu::TextureFormat,
+    pub minimized: bool,
+    pub focused: bool,
+    pub size: [u32; 2],
+    /// Physical pixels per logical pixel, as the window reports them.
+    pub scale_factor: f32,
+    /// Insets of the usable screen, in logical pixels; zero on a desktop window.
+    pub safe_area: crate::ui::SafeArea,
+    pub draw_ui: bool,
+    pub native_resolution: bool,
+}
+
+pub(crate) struct FrameRender<'a> {
+    pub time: FrameTime,
+    pub scene: &'a Scene,
+    /// World changes the frame made, applied by the renderer before it draws.
+    pub worlds: &'a mut StaticWorlds,
+    pub targets: &'a BTreeMap<TargetId, TargetSubmission>,
+    pub assets: &'a Assets,
+    pub palettes: &'a PaletteArena,
+    pub view_projection: crate::glam::Mat4,
+    pub view: Option<crate::glam::Mat4>,
+    pub eye: Option<crate::glam::Vec3>,
+    pub render_scale: f32,
+    pub manual_scale: Option<f32>,
+    pub vfx: &'a mut Vfx,
+    pub ui: Option<&'a mut Ui>,
+}
+
+#[derive(Default)]
+pub(crate) struct RenderSample {
+    pub render: crate::render::pipeline_stats::FrameStats,
+    pub presented: bool,
+    pub palette_bytes: usize,
+    pub model_uploads: usize,
+}
+
+/// The public settings are the pending value. Keep only the renderer's
+/// startup profile and the target of an early game Revert.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct MenuDisplay {
+    initial: DisplaySettings,
+    pub(crate) kept: DisplaySettings,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl MenuDisplay {
+    fn update(&mut self, pending: &mut DisplaySettings, requests: &mut ShellRequests) {
+        if let Some(mode) = requests.window_mode.take() {
+            pending.window_mode = mode;
+        }
+        if let Some(mode) = requests.present_mode.take() {
+            pending.present_mode = mode;
+        }
+        let keep = std::mem::take(&mut requests.confirm_display);
+        if std::mem::take(&mut requests.revert_display) {
+            pending.clone_from(&self.kept);
+        } else if keep {
+            self.kept.clone_from(pending);
+        }
+    }
+}
+
+pub(crate) struct Runtime<G> {
+    pub game: Box<G>,
+    debug: Option<amper_debug::Session>,
+    debug_draws: Vec<amper_debug::Node>,
+    debug_entities: Option<usize>,
+    held: bool,
+    assets: Assets,
+    anim: Anim,
+    vfx: Vfx,
+    #[cfg(not(target_arch = "wasm32"))]
+    audio: Audio,
+    #[cfg(target_arch = "wasm32")]
+    audio: std::rc::Rc<std::cell::RefCell<Audio>>,
+    audio_volumes: BusVolumes,
+    pub(crate) ui: Ui,
+    /// Routes window keys and IME events to the field being edited, ahead of `input`.
+    text: NativeIme,
+    clipboard: crate::clipboard::HostClipboard,
+    input: Input,
+    binding_warnings: Vec<BindingWarning>,
+    render: RenderSetup,
+    settings: Settings,
+    display: DisplayStatus,
+    pub(crate) video_requests: ShellRequests,
+    // The shell can fit a preview or recover to a different window. Never
+    // lend those preferences to game callbacks, even for the Apply frame.
+    video_live: Option<DisplaySettings>,
+    pub(crate) video_pending: Option<DisplaySettings>,
+    pub(crate) video_kept: bool,
+    pub(crate) applied_scale: Option<f32>,
+    pub(crate) video_save_failed: bool,
+    pub(crate) video_caps: crate::video::Capabilities,
+    platform: Box<dyn Platform>,
+    pub cursor_images: CursorImages,
+    visible: bool,
+    platform_events: Vec<PlatformEvent>,
+    scene: Scene,
+    targets: BTreeMap<TargetId, TargetSubmission>,
+    target_generation: u64,
+    scene_capacity: usize,
+    cues: crate::cues::Cues,
+    feel: crate::feel::Feel,
+    timelines: Timelines,
+    palettes: PaletteArena,
+    external_palettes: Option<PaletteArena>,
+    camera: Camera,
+    shell: ShellRequests,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) menu_display: Option<Box<MenuDisplay>>,
+    render_status: RenderStatus,
+    /// What the renderer recorded for the latest frame; zero for a frame that drew nothing.
+    last_render: crate::render::pipeline_stats::FrameStats,
+    /// Set when the scene first grew past `scene_capacity`, so the log line is printed once.
+    scene_growth_reported: bool,
+    /// The UI reload failures last logged, so the same failure is not logged on every retry.
+    #[cfg(all(feature = "dev", not(target_arch = "wasm32")))]
+    ui_failures: Vec<(String, String)>,
+}
+
+// Keep the game factory's by-value result out of the runtime constructor's frame.
+fn boxed_game<G>(
+    make: impl FnOnce(&mut InitCx<'_>) -> Result<G, Error>,
+    cx: &mut InitCx<'_>,
+) -> Result<Box<G>, Error> {
+    amper_client_core::heap_scope!(Game, make(cx).map(Box::new))
+}
+
+impl<G: Game> Runtime<G> {
+    /// Initialize client subsystems and construct the game through `make`. Interactive mode
+    /// attempts to enable audio output.
+    ///
+    /// # Errors
+    ///
+    /// Propagates game initialization failures.
+    pub fn new(
+        config: &AppConfig,
+        settings: Settings,
+        platform: Box<dyn Platform>,
+        recorder: Option<&Recorder>,
+        interactive: bool,
+        make: impl FnOnce(&mut InitCx<'_>) -> Result<G, Error>,
+    ) -> Result<Self, Error> {
+        Self::new_with_status(
+            config,
+            settings,
+            platform,
+            recorder,
+            interactive,
+            None,
+            make,
+        )
+    }
+
+    pub(crate) fn new_with_status(
+        config: &AppConfig,
+        mut settings: Settings,
+        mut platform: Box<dyn Platform>,
+        recorder: Option<&Recorder>,
+        interactive: bool,
+        render_status: Option<RenderStatus>,
+        make: impl FnOnce(&mut InitCx<'_>) -> Result<G, Error>,
+    ) -> Result<Self, Error> {
+        let c = config.capacities;
+        let mut assets = Assets::new(config.assets.clone());
+        #[cfg(target_arch = "wasm32")]
+        if render_status.is_some() && !config.keep_model_pixels {
+            assets.discard_stream_pixels();
+        }
+        let mut anim = Anim::with_capacity(c.rigs);
+        let mut vfx = Vfx::with_capacity(c.vfx_instances);
+        let mut audio = Audio::with_capacity(c.voices);
+        let mut audio_volumes = settings.audio.volumes();
+        audio.set_bus_volumes(audio_volumes);
+        if interactive && let Err(error) = audio.enable_output() {
+            log::warn!("could not enable audio output: {error}");
+        }
+        let mut ui = Ui::default();
+        let mut input = Input::with_capacity(c.actions);
+        let mut render = RenderSetup::default();
+        let mut cursor_images = CursorImages::default();
+        let mut camera = Camera::default();
+        let mut scene = Scene::with_capacity(c.scene_instances);
+        scene.set_instance_budget(settings.display.render_profile().0.instance_budget());
+        let mut timelines = Timelines::new(c.rigs);
+
+        if let Some(rec) = recorder {
+            anim.observer = rec.observer();
+            vfx.observer = rec.observer();
+            audio.observer = rec.observer();
+            ui.world().observer = rec.observer();
+            camera.observer = rec.observer();
+            scene.observer = rec.observer();
+            timelines.observer = rec.observer();
+        }
+        let mut cues = crate::cues::Cues::default();
+        let mut feel = crate::feel::Feel::default();
+        let applied_scale = settings.display.render_scale;
+        let game = boxed_game(
+            make,
+            &mut InitCx {
+                menu_first: false,
+                cues: &mut cues,
+                feel: &mut feel,
+                assets: &mut assets,
+                anim: &mut anim,
+                vfx: &mut vfx,
+                audio: &mut audio,
+                ui: &mut ui,
+                input: &mut input,
+                render: &mut render,
+                settings: &mut settings,
+                platform: &mut *platform,
+                cursor_images: &mut cursor_images,
+            },
+        )?;
+        let binding_warnings = settings.input.apply(&mut input);
+        apply_audio_volumes(&mut audio, &mut audio_volumes, settings.audio.volumes());
+        #[cfg(target_arch = "wasm32")]
+        let audio = std::rc::Rc::new(std::cell::RefCell::new(audio));
+        let max_uniform = crate::render::wgpu::Limits::default().max_uniform_buffer_binding_size;
+        scene.reserve_game_uniform(render.game_uniform_size.min(max_uniform) as usize);
+        Ok(Self {
+            debug: amper_debug::Session::connect(),
+            debug_draws: vec![],
+            debug_entities: None,
+            held: false,
+            game,
+            assets,
+            anim,
+            vfx,
+            audio,
+            audio_volumes,
+            ui,
+            text: NativeIme::default(),
+            // Scripted runtimes keep their own clipboard and never touch the system's.
+            clipboard: if interactive {
+                crate::clipboard::HostClipboard::window()
+            } else {
+                crate::clipboard::HostClipboard::Memory(None)
+            },
+            input,
+            binding_warnings,
+            render,
+            settings,
+            display: DisplayStatus::default(),
+            video_requests: ShellRequests::default(),
+            video_live: None,
+            video_pending: None,
+            video_kept: false,
+            applied_scale,
+            video_save_failed: false,
+            video_caps: Default::default(),
+            platform,
+            cursor_images,
+            visible: true,
+            camera,
+            cues,
+            feel,
+            scene,
+            targets: BTreeMap::new(),
+            target_generation: 0,
+            scene_capacity: c.scene_instances,
+            timelines,
+            platform_events: Vec::with_capacity(16),
+            palettes: amper_client_core::heap_scope!(
+                Anim,
+                PaletteArena::new(c.rigs, c.joints_per_rig)
+            ),
+            external_palettes: None,
+            shell: ShellRequests::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            menu_display: None,
+            render_status: render_status.unwrap_or_default(),
+            last_render: Default::default(),
+            scene_growth_reported: false,
+            #[cfg(all(feature = "dev", not(target_arch = "wasm32")))]
+            ui_failures: Vec::new(),
+        })
+    }
+
+    /// Drive one frame through rendering, forwarding asset events to the target.
+    ///
+    /// # Errors
+    ///
+    /// Propagates frame processing and render callback failures.
+    pub fn frame<T>(
+        &mut self,
+        clock: &mut Clock,
+        traces: &mut Traces,
+        options: FrameOptions<'_>,
+        target: &mut T,
+        mut on_asset: impl FnMut(&mut T, AssetEvent),
+        render: impl FnOnce(&mut T, FrameRender<'_>) -> Result<RenderSample, Error>,
+    ) -> Result<(), Error> {
+        let mut stepping = false;
+        if let Some(debug) = &mut self.debug {
+            let action = debug.begin(|edit| self.game.debug_edit(edit));
+            debug.diagnostics(||serde_json::json!({"stack":self.game.debug_stack(),"memory":self.render_status.gpu_memory(64)}));
+            if action == amper_debug::Action::Hold {
+                clock.set_paused(true);
+                self.held = true;
+                if debug.refresh() {
+                    let tree = self.game.debug_tree();
+                    debug.finish(
+                        tree.as_deref().unwrap_or(&self.debug_draws),
+                        Default::default(),
+                    );
+                }
+                return Ok(());
+            }
+            if self.held {
+                clock.set_paused(false);
+                self.held = false;
+            }
+            stepping = action == amper_debug::Action::Step;
+            if !debug.connected() {
+                self.debug = None;
+                self.debug_draws.clear();
+            }
+        }
+        let mut span = traces.start();
+        self.poll_platform(clock);
+        let time = if stepping {
+            clock.debug_step()
+        } else {
+            clock.begin()
+        };
+        let minimized = options.minimized || !self.visible;
+        // The game's UI pass reads the window before it lays anything out, so a rotation,
+        // a change of device pixel ratio or a new safe area is current on the frame it
+        // happens.
+        self.ui.set_viewport(options.size);
+        self.ui.set_scale_factor(options.scale_factor);
+        self.input.set_scale_factor(options.scale_factor);
+        self.ui.set_safe_area(options.safe_area);
+        if let Some(span) = &mut span {
+            span.row.frame = time.index;
+            span.row.time_s = time.now;
+        }
+        if let Some(recorder) = options.recorder {
+            recorder.begin_frame(time.index);
+        }
+
+        #[cfg(all(debug_assertions, feature = "dev", not(target_arch = "wasm32")))]
+        let watching = self.assets.watching_assets();
+        #[cfg(all(debug_assertions, feature = "dev", not(target_arch = "wasm32")))]
+        let mut changed = Vec::new();
+        let forward = |event: AssetEvent| {
+            #[cfg(all(debug_assertions, feature = "dev", not(target_arch = "wasm32")))]
+            match &event {
+                AssetEvent::FileChanged(path) if watching => {
+                    changed.push(path.clone());
+                }
+                AssetEvent::DataChanged(path) => {
+                    let result = std::fs::read(path).map_err(Error::from).and_then(|bytes| {
+                        if self.cues.watched.as_ref() == Some(path) {
+                            self.cues.load(&bytes, &self.vfx, &self.audio, &self.feel)
+                        } else if self.feel.watched.as_ref() == Some(path) {
+                            self.feel.load(&bytes, &self.vfx, &self.audio, &self.cues)
+                        } else {
+                            self.game.reload_data(path, &bytes)
+                        }
+                    });
+                    if let Err(error) = result {
+                        log::warn!("data {}: {error}", path.display());
+                    }
+                }
+                AssetEvent::WatchError(error) => log::warn!("asset watcher: {error}"),
+                _ => {}
+            }
+            #[cfg(all(feature = "dev", not(target_arch = "wasm32")))]
+            if let AssetEvent::FileChanged(path) = &event {
+                self.ui.file_changed(path, time.now);
+                // The renderer also watches file-backed material textures.
+                #[cfg(debug_assertions)]
+                if !watching {
+                    return;
+                }
+            }
+            if let AssetEvent::Failed { id, error } = &event {
+                log::warn!("asset {}: {error}", id.0);
+            }
+            on_asset(target, event);
+        };
+        #[cfg(not(all(debug_assertions, feature = "dev", not(target_arch = "wasm32"))))]
+        self.assets.poll(forward);
+        #[cfg(all(debug_assertions, feature = "dev", not(target_arch = "wasm32")))]
+        {
+            self.assets.poll_checked(forward, |id, old, next| {
+                if watching && (old.skin.is_some() || next.skin.is_some()) {
+                    self.anim.register_model(id, next)?;
+                }
+                Ok(())
+            });
+            for path in &changed {
+                if let Err(error) = self.anim.reload_graphs(path) {
+                    log::warn!("graph {}: {error}", path.display());
+                }
+                if let Err(error) = self.vfx.reload_recipes(path) {
+                    log::warn!("recipes {}: {error}", path.display());
+                }
+            }
+        }
+        self.anim.sync_assets(&self.assets, |id, error| {
+            log::warn!("animation model {}: {error}", id.0);
+        });
+        #[cfg(all(feature = "dev", not(target_arch = "wasm32")))]
+        self.reload_ui(time.now);
+        self.timelines.begin_at(time.now);
+        phase(&mut span, 1);
+        if options.script.is_none() {
+            self.input
+                .poll_gamepads_with(options.focused, |set, frame| {
+                    self.platform.poll_gamepad_actions(set, frame)
+                });
+        }
+        self.input.sample(time);
+        if self.platform.overlay_active() {
+            // Window events received before the overlay notification may have
+            // queued a press. Publish a neutral frame and tick snapshot.
+            self.input.tick_latch().consume();
+            self.input.sample(time);
+        } else if let Some(script) = options.script {
+            script.apply(time.index, &mut self.input, |pixels| {
+                self.camera.screen_to_ground(pixels, options.size)
+            });
+        } else {
+            let ground = self
+                .input
+                .cursor_pixels()
+                .and_then(|p| self.camera.screen_to_ground(p, options.size));
+            self.input.set_cursor_ground(ground);
+        }
+        #[cfg(feature = "dev")]
+        let editor_input = self.game.dev_capture().then(|| EditorInput {
+            wheel: self.input.wheel_pixels(),
+            cursor: self.input.cursor_pixels(),
+            actions: self.input.capture_actions(),
+        });
+        if let Some(span) = &mut span {
+            span.input();
+        }
+        let scene_budget = self.scene_budget();
+        #[cfg(not(target_arch = "wasm32"))]
+        let audio = &mut self.audio;
+        #[cfg(target_arch = "wasm32")]
+        let audio = &mut *self.audio.borrow_mut();
+        apply_audio_volumes(
+            audio,
+            &mut self.audio_volumes,
+            self.settings.audio.volumes(),
+        );
+        audio.set_muted(!options.focused && self.settings.audio.mute_unfocused);
+        phase(&mut span, 2);
+        let simulate = amper_debug::scope("simulate");
+        amper_client_core::heap_scope!(
+            Game,
+            self.game.simulate(&mut SimCx {
+                time,
+                input: &mut self.input,
+                platform: &*self.platform,
+                render: &self.render_status,
+                previous: traces
+                    .rows()
+                    .last()
+                    .filter(|row| row.frame + 1 == time.index),
+            })
+        );
+        drop(simulate);
+        phase(&mut span, 3);
+        let present = amper_debug::scope("present");
+        audio.begin_frame(time);
+        self.scene.set_debug_view(self.settings.debug_view);
+        self.scene.set_instance_budget(scene_budget);
+        self.cues.begin(time.now);
+        self.feel.begin(time.now);
+        self.assets.set_presenting(true);
+        amper_client_core::heap_scope!(
+            Game,
+            self.game.present(&mut PresentCx {
+                reduce_motion: self.settings.accessibility.reduce_motion,
+                cues: &mut self.cues,
+                feel: &mut self.feel,
+                time,
+                size: options.size,
+                render: &self.render_status,
+                assets: &mut self.assets,
+                anim: &mut self.anim,
+                vfx: &mut self.vfx,
+                audio,
+                camera: &mut self.camera,
+                scene: &mut self.scene,
+                worlds: self.render.worlds_mut(),
+                targets: &mut self.targets,
+                target_generation: &mut self.target_generation,
+                scene_capacity: self.scene_capacity,
+                scene_budget,
+                timelines: &mut self.timelines,
+                world_ui: self.ui.world(),
+                input: &self.input,
+                #[cfg(feature = "dev")]
+                editor_input,
+                #[cfg(feature = "dev")]
+                clipboard: &mut self.clipboard,
+                shell: &mut self.shell,
+                safe_area: options.safe_area,
+                scale_factor: options.scale_factor,
+            })
+        );
+        drop(present);
+        // UI in this frame must see requests made in present.
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(menu) = &mut self.menu_display {
+            menu.update(&mut self.settings.display, &mut self.shell);
+        }
+        self.feel.play(
+            &self.settings.accessibility,
+            &mut self.timelines,
+            &mut self.camera,
+            &mut self.vfx,
+            audio,
+        );
+        self.assets.set_presenting(false);
+        if self.assets.take_blocked_poll() {
+            const MESSAGE: &str =
+                "Assets::poll was called while presenting; asset polling belongs to the runtime";
+            log::warn!("{MESSAGE}");
+            #[cfg(target_arch = "wasm32")]
+            crate::shell::warn(MESSAGE);
+        }
+        phase(&mut span, 4);
+
+        if !minimized {
+            let hooks = amper_client_core::heap_scope!(Game, self.game.pose_hooks());
+            if let Some(span) = &mut span {
+                span.row.anim =
+                    self.anim
+                        .update_profiled(time, &self.timelines, &mut self.palettes, hooks);
+            } else {
+                self.anim
+                    .update_with_hooks(time, &self.timelines, &mut self.palettes, hooks);
+            }
+            self.cues.markers(&self.anim);
+        }
+        self.cues.play(
+            &self.anim,
+            &self.settings.accessibility,
+            &mut self.vfx,
+            audio,
+            &mut self.feel,
+        );
+        self.feel.after_pose(
+            &self.settings.accessibility,
+            &mut self.camera,
+            &mut self.vfx,
+            audio,
+        );
+        let result = if minimized {
+            self.vfx.update(time, &self.timelines, &self.anim);
+            self.vfx.discard_immediate();
+            Ok(RenderSample::default())
+        } else {
+            self.anim.report_clipped_skins(|id, error| {
+                log::warn!("animation model {}: {error}", id.0);
+            });
+            self.anim.report_refused_rigs(|error| log::warn!("{error}"));
+            let stats = self.scene.stats();
+            if stats.peak > stats.reserved && !self.scene_growth_reported {
+                self.scene_growth_reported = true;
+                log::info!(
+                    "the scene held {} instances, past its {} reservation; \
+                     raise Capacities::scene_instances to at least {} to avoid the reallocation",
+                    stats.peak,
+                    stats.reserved,
+                    stats.peak,
+                );
+            }
+            self.scene.resolve_sockets(&self.anim);
+            for target in self
+                .targets
+                .values_mut()
+                .filter(|target| target.pending.is_some())
+            {
+                target.scene.resolve_sockets(&self.anim);
+            }
+            phase(&mut span, 5);
+            amper_client_core::heap_scope!(
+                Game,
+                self.game.after_anim(&mut AfterAnimCx {
+                    time,
+                    events: self.anim.events(),
+                    sockets: &self.anim,
+                    vfx: &mut self.vfx,
+                    audio,
+                    timelines: &mut self.timelines,
+                    camera: &mut self.camera,
+                })
+            );
+            phase(&mut span, 6);
+            self.camera.update(time, &self.timelines);
+            self.vfx.update(time, &self.timelines, &self.anim);
+            self.vfx.submit_scene(&mut self.scene);
+            audio.update_spatial(
+                time,
+                self.camera.listener().into(),
+                &self.anim,
+                self.anim.events(),
+            );
+            amper_client_core::heap_scope!(
+                Game,
+                self.game.ui(&mut UiCx {
+                    time,
+                    ui: &mut self.ui,
+                    render: &self.render_status,
+                    input: &mut self.input,
+                    settings: &mut self.settings,
+                    display: &self.display,
+                    platform: &mut *self.platform,
+                    audio,
+                    shell: &mut self.shell,
+                    binding_warnings: &self.binding_warnings,
+                    video_bloom: self.render.post.bloom.is_some(),
+                    video_requests: &mut self.video_requests,
+                    video_live: &mut self.video_live,
+                    video_pending: &mut self.video_pending,
+                    video_save_failed: self.video_save_failed,
+                    video_caps: &self.video_caps,
+                })
+            );
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(menu) = &mut self.menu_display {
+                menu.update(&mut self.settings.display, &mut self.shell);
+            }
+            self.ui.drain_sounds(time.now, |name, volume, pitch, seed| {
+                if let Some(sound) = audio.sound(name) {
+                    audio.play(
+                        sound,
+                        amper_audio::Emit::Ui,
+                        &amper_audio::PlayParams {
+                            volume,
+                            pitch,
+                            seed,
+                        },
+                    );
+                }
+            });
+            self.text.take_keyboard(&self.ui, &mut self.input);
+            apply_audio_volumes(
+                audio,
+                &mut self.audio_volumes,
+                self.settings.audio.volumes(),
+            );
+            self.ui
+                .update(time, &self.anim, self.camera.view_projection());
+            if options.draw_ui {
+                self.ui.set_target_format(options.ui_format);
+                self.ui.set_scale(self.settings.ui.scale);
+                self.ui
+                    .set_reduce_motion(self.settings.accessibility.reduce_motion);
+                self.ui.compose(options.size, self.camera.view_projection());
+            } else {
+                // Nothing draws, but node rects and hit-testing still follow the frame size.
+                self.ui.set_scale(self.settings.ui.scale);
+                self.ui.layout(options.size);
+            }
+            if let Some(span) = &mut span {
+                span.row.vfx_instances = self.vfx.active_count();
+                span.row.ui_quads = if options.draw_ui {
+                    self.ui.stats().quads
+                } else {
+                    0
+                };
+            }
+            phase(&mut span, 7);
+            let visible = self.video_live.as_ref().unwrap_or(&self.settings.display);
+            #[cfg(not(target_arch = "wasm32"))]
+            let visible = self
+                .menu_display
+                .as_ref()
+                .map_or(visible, |menu| &menu.initial);
+            let manual_scale = visible
+                .render_scale
+                .filter(|scale| {
+                    Some(*scale) == self.applied_scale
+                        && visible.quality.scale_range[1] > 1.
+                        && !options.native_resolution
+                        && scale.is_finite()
+                })
+                .map(|scale| scale.clamp(0.5, self.video_caps.scale_limit(options.size)));
+            let render_scale = if let Some(scale) = manual_scale {
+                scale
+            } else if options.native_resolution {
+                1.0
+            } else {
+                visible.legacy_scale()
+            };
+            let _render = amper_debug::scope("render");
+            let result = render(
+                target,
+                FrameRender {
+                    time,
+                    scene: &self.scene,
+                    worlds: self.render.worlds_mut(),
+                    targets: &self.targets,
+                    assets: &self.assets,
+                    palettes: self.external_palettes.as_ref().unwrap_or(&self.palettes),
+                    view_projection: self.camera.view_projection(),
+                    view: self.camera.view(),
+                    eye: self.camera.eye(),
+                    render_scale,
+                    manual_scale,
+                    vfx: &mut self.vfx,
+                    ui: options.draw_ui.then_some(&mut self.ui),
+                },
+            );
+            if let (Some(span), Ok(sample)) = (&mut span, &result) {
+                span.row.render = sample.render;
+                span.row.draws = sample.render.draws;
+                span.row.palette_bytes = sample.palette_bytes;
+                span.row.model_uploads = sample.model_uploads;
+                span.row.instances = self.scene.instance_count();
+                span.row.render_scale = render_scale;
+                if sample.presented {
+                    span.presented();
+                }
+            }
+            phase(&mut span, 8);
+            result
+        };
+        self.assets.finish_stream_frame(
+            self.render_status.pipelines_warm()
+                && result.as_ref().is_ok_and(|sample| sample.presented),
+        );
+        self.last_render = result
+            .as_ref()
+            .map_or_else(|_| Default::default(), |sample| sample.render);
+
+        if let Some(debug) = &mut self.debug {
+            let tree = if debug.refresh() {
+                let nodes = self.game.debug_tree();
+                self.debug_entities = nodes.as_ref().map(Vec::len);
+                self.debug_draws = nodes.unwrap_or_else(|| self.scene.debug_nodes());
+                Some(self.debug_draws.as_slice())
+            } else {
+                None
+            };
+            let entities = self
+                .game
+                .debug_entity_count()
+                .or(self.debug_entities)
+                .unwrap_or_else(|| self.scene.instance_count());
+            #[cfg(feature = "heap-scopes")]
+            let memory = {
+                let bytes = amper_client_core::heap::snapshot().total;
+                (
+                    Some(bytes.live_bytes),
+                    Some(bytes.peak_bytes),
+                    Some(amper_client_core::heap::allocations()),
+                )
+            };
+            #[cfg(not(feature = "heap-scopes"))]
+            let memory = (None, None, None);
+            debug.sample(
+                tree,
+                amper_debug::Monitors {
+                    draws: self.last_render.draws,
+                    entities,
+                    live_bytes: memory.0,
+                    allocations: memory.2,
+                    peak_bytes: memory.1,
+                    ..Default::default()
+                },
+            );
+        }
+        self.scene.clear();
+        for target in self.targets.values_mut() {
+            if target.pending.take().is_some() {
+                target.scene.clear();
+                target.scene.clear_world();
+            }
+        }
+        self.timelines.end_frame();
+        // Rigs can be removed by the game via Anim; retire their hit-stop histories too.
+        self.timelines
+            .retain_rigs(|rig| self.anim.root(rig).is_some());
+        if let Some(mut span) = span {
+            span.phase(9);
+            traces.finish(span);
+        }
+        result.map(|_| ())
+    }
+
+    /// Rebuilds the screens whose files changed and settled, and logs the outcome: a failure
+    /// again only when its text changed, since a broken screen is tried on every save.
+    #[cfg(all(feature = "dev", not(target_arch = "wasm32")))]
+    fn reload_ui(&mut self, now: f64) {
+        let report = self.ui.reload_settled(now);
+        // A UI file that reads cleanly again can mend with nothing reported.
+        if report.is_empty() && self.ui_failures.is_empty() {
+            return;
+        }
+        for (_, screen) in &report.reloaded {
+            log::info!("reloaded UI screen {screen}");
+        }
+        let errors = self.ui.reload_errors();
+        for (screen, error) in unlogged_failures(&mut self.ui_failures, &report.failed, errors) {
+            log::warn!("UI screen {screen} did not reload: {error}");
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn debug_connected(&self) -> bool {
+        self.debug.is_some()
+    }
+    pub(crate) fn debug_held(&self) -> bool {
+        self.held
+    }
+    pub(crate) fn poll_platform(&mut self, clock: &mut Clock) {
+        self.platform_events.clear();
+        self.platform.poll(&mut self.platform_events);
+        self.input
+            .set_gameplay_suspended(self.platform.overlay_active());
+        for index in 0..self.platform_events.len() {
+            let event = match self.platform_events[index] {
+                PlatformEvent::Overlay(open) => ShellEvent::Overlay(open),
+                PlatformEvent::Visibility(visible) => {
+                    self.visible = visible;
+                    clock.set_paused(!visible);
+                    ShellEvent::Visibility(visible)
+                }
+                PlatformEvent::JoinRequested => continue,
+            };
+            self.shell_event(event);
+        }
+    }
+
+    pub(crate) fn cursor_state(&self, fullscreen: bool) -> CursorState {
+        #[cfg(feature = "dev")]
+        if self.game.dev_freelook() {
+            return CursorState {
+                confined: true,
+                visible: false,
+                ..Default::default()
+            };
+        }
+        self.input
+            .cursor_state(fullscreen, self.game.lock_cursor(&self.settings))
+    }
+
+    pub(crate) fn save_settings(&self, key: &str, display: DisplaySettings) -> Result<(), Error> {
+        let mut settings = self.settings.clone();
+        settings.display = display;
+        self.input.save_settings(|bindings| {
+            settings.input.overrides = Some(bindings.clone());
+            settings.save_confirmed(key, self.video_kept)
+        })
+    }
+
+    pub(crate) fn shell_failed(&mut self, error: &Error) {
+        amper_client_core::heap_scope!(Game, self.game.shell_failed(error));
+    }
+
+    /// Silences the mixer without touching the game's mute setting, or restores it.
+    pub(crate) fn set_audio_suspended(&mut self, suspended: bool) {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.audio.set_suspended(suspended);
+        #[cfg(target_arch = "wasm32")]
+        self.audio.borrow_mut().set_suspended(suspended);
+    }
+
+    /// Tells the game the app is going to the background. The shell has already released the
+    /// surface and stopped the clock, so this must not expect to draw.
+    pub(crate) fn game_suspended(&mut self) {
+        self.shell_callback(|game, cx| game.suspended(cx));
+    }
+
+    /// Tells the game the app is in the foreground again, after the surface and audio came back.
+    pub(crate) fn game_resumed(&mut self) {
+        self.shell_callback(|game, cx| game.resumed(cx));
+    }
+
+    /// Deliver a host event to the game with access to settings and pending requests.
+    pub fn shell_event(&mut self, event: ShellEvent) {
+        self.shell_callback(|game, cx| game.shell_event(&event, cx));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn start_menu_display(&mut self, initial: &DisplaySettings) {
+        self.video_caps.starting = true;
+        self.menu_display = Some(Box::new(MenuDisplay {
+            initial: initial.clone(),
+            kept: initial.clone(),
+        }));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn finish_menu_display(&mut self) {
+        let Some(menu) = self.menu_display.take() else {
+            return;
+        };
+        self.video_caps.starting = false;
+        self.shell.confirm_display =
+            self.settings.display != menu.initial && self.settings.display == menu.kept;
+    }
+
+    pub(crate) fn shell_callback(&mut self, callback: impl FnOnce(&mut G, &mut ShellCx<'_>)) {
+        amper_client_core::heap_scope!(
+            Game,
+            callback(
+                &mut self.game,
+                &mut ShellCx {
+                    settings: &mut self.settings,
+                    display: &self.display,
+                    shell: &mut self.shell,
+                },
+            )
+        );
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(menu) = &mut self.menu_display {
+            menu.update(&mut self.settings.display, &mut self.shell);
+        }
+    }
+
+    #[cfg(all(feature = "capture", not(target_arch = "wasm32")))]
+    pub(crate) fn set_capture_camera(
+        &mut self,
+        camera: Option<(crate::glam::Mat4, crate::glam::Mat4)>,
+    ) {
+        self.camera.capture_camera = camera;
+    }
+    pub(crate) fn video_owned(&self) -> bool {
+        self.video_live.is_some()
+    }
+
+    pub(crate) fn release_video(&mut self) {
+        self.video_live = None;
+        self.video_pending = None;
+        self.video_caps.recovering = false;
+    }
+
+    pub(crate) fn requested_display(&mut self) -> &mut DisplaySettings {
+        self.video_live
+            .as_mut()
+            .unwrap_or(&mut self.settings.display)
+    }
+
+    pub(crate) fn publish_confirmed(
+        &mut self,
+        confirmed: &DisplaySettings,
+        fallback: Option<&DisplaySettings>,
+        retain_preview: bool,
+    ) {
+        if self.video_live.is_none() {
+            self.video_live = fallback.cloned();
+        }
+        if let Some(visible) = &self.video_live {
+            if &self.settings.display != confirmed {
+                self.settings.display.clone_from(confirmed);
+            }
+            if !retain_preview && visible == confirmed {
+                self.video_live = None;
+            }
+        }
+    }
+
+    /// Edit live preferences shared with the game.
+    pub fn settings_mut(&mut self) -> &mut Settings {
+        &mut self.settings
+    }
+    pub(crate) fn display_mut(&mut self) -> &mut DisplayStatus {
+        &mut self.display
+    }
+    /// Drain pending host operations, leaving an empty request set.
+    pub fn shell_requests(&mut self) -> ShellRequests {
+        std::mem::take(&mut self.shell)
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn audio_for_gestures(&self) -> std::rc::Weak<std::cell::RefCell<Audio>> {
+        std::rc::Rc::downgrade(&self.audio)
+    }
+
+    pub(crate) fn set_touch_scale(&mut self, scale: f32) {
+        self.input.set_scale_factor(scale);
+    }
+
+    /// Text entry sees each window event first; a key it types into the field being edited
+    /// does not reach the game's actions.
+    pub fn window_event(&mut self, event: &winit::event::WindowEvent) {
+        #[cfg(feature = "dev")]
+        if let winit::event::WindowEvent::KeyboardInput { event, .. } = event
+            && self.game.dev_key(&KeyStroke::from_event(event))
+            && event.state.is_pressed()
+        {
+            return;
+        }
+        if !self
+            .ui
+            .host_input(|ui| self.text.event(ui, event, &mut self.clipboard))
+        {
+            self.input.queue_window_event(event);
+        }
+    }
+
+    /// A scripted key, routed as `window_event` routes a window's key.
+    pub(crate) fn key(&mut self, key: &KeyStroke) {
+        #[cfg(feature = "dev")]
+        if self.game.dev_key(key) && key.pressed {
+            return;
+        }
+        if !self
+            .ui
+            .host_input(|ui| self.text.key(ui, key, &mut self.clipboard))
+            && !key.repeat
+            && let winit::keyboard::PhysicalKey::Code(code) = key.physical
+        {
+            self.input.queue_key(code, key.pressed);
+        }
+    }
+
+    /// The scripted clipboard's text, set by a test or copied from a field.
+    pub(crate) fn clipboard_text(&self) -> Option<&str> {
+        match &self.clipboard {
+            crate::clipboard::HostClipboard::Memory(text) => text.as_deref(),
+            #[cfg(any(
+                target_arch = "wasm32",
+                target_os = "windows",
+                target_os = "macos",
+                target_os = "linux"
+            ))]
+            _ => None,
+        }
+    }
+
+    pub(crate) fn set_clipboard_text(&mut self, text: &str) {
+        self.clipboard = crate::clipboard::HostClipboard::Memory(Some(text.to_owned()));
+    }
+
+    /// Allows the window's IME while a field is edited and places it at the caret.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn sync_ime(&mut self, window: &winit::window::Window) {
+        self.text.sync(window, &self.ui);
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn begin_web_input(&mut self, ime: &mut crate::ui::WebIme) {
+        ime.begin_frame(&mut self.ui, &mut self.input);
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn sync_web_ime(&mut self, ime: &mut crate::ui::WebIme) {
+        if let Err(error) = ime.sync(&mut self.ui, &mut self.input) {
+            log::debug!("web text input: {error:?}");
+        }
+    }
+
+    /// Use these skinning matrices instead of the animation system’s palettes when rendering.
+    pub fn set_external_palettes(&mut self, palettes: PaletteArena) {
+        self.external_palettes = Some(palettes);
+    }
+
+    /// Inspect the asset store shared with game callbacks.
+    pub fn assets(&self) -> &Assets {
+        &self.assets
+    }
+
+    /// The main scene's high-water mark, starting reservation and refusals.
+    pub(crate) fn scene_stats(&self) -> SceneStats {
+        self.scene.stats()
+    }
+
+    /// The soft instance budget of the preset the renderer runs, or of the display profile
+    /// before a renderer exists. A scene still grows past it.
+    fn scene_budget(&self) -> Option<usize> {
+        self.render_status.preset().map_or_else(
+            || self.settings.display.render_profile().0.instance_budget(),
+            |preset| preset.instance_budget(),
+        )
+    }
+
+    /// The main scene as the game last submitted it, read-only.
+    pub(crate) fn scene(&self) -> &Scene {
+        &self.scene
+    }
+
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+    pub(crate) fn assets_mut(&mut self) -> &mut Assets {
+        &mut self.assets
+    }
+
+    /// Prewarm models and visual effects on the selected device.
+    ///
+    /// # Errors
+    ///
+    /// Propagates model or effect preparation failures.
+    pub fn prepare_renderer(
+        &mut self,
+        gpu: &GpuDevice,
+        renderer: &mut Renderer,
+    ) -> Result<(), Error> {
+        self.prewarm_renderer_models(gpu, renderer)?;
+        self.warmup_renderer_vfx(gpu, renderer)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn submit_startup_vfx(
+        &mut self,
+        gpu: &GpuDevice,
+        renderer: &mut Renderer,
+    ) -> Result<bool, Error> {
+        renderer.submit_startup_vfx(gpu, &mut self.vfx)
+    }
+
+    /// Runs the VFX warmup, the fallible half of preparing a rebuilt renderer.
+    pub(crate) fn warmup_renderer_vfx(
+        &mut self,
+        gpu: &GpuDevice,
+        renderer: &mut Renderer,
+    ) -> Result<(), Error> {
+        renderer.warmup_vfx(gpu, &mut self.vfx)
+    }
+
+    /// Uploads the asset models a rebuilt renderer needs before its first frame.
+    pub(crate) fn prewarm_renderer_models(
+        &self,
+        gpu: &GpuDevice,
+        renderer: &mut Renderer,
+    ) -> Result<(), Error> {
+        renderer.prewarm_models(gpu, &self.assets, self.render.models_to_prewarm())?;
+        // Every renderer passes here before it draws, so the game reads what this one runs.
+        self.render_status.set_scene(renderer.scene_settings());
+        self.render_status
+            .set_pipelines(renderer.pipeline_collector());
+        self.render_status
+            .set_retained_textures(self.render.retained_textures());
+        #[cfg(not(target_arch = "wasm32"))]
+        self.render_status.set_device(&gpu.device);
+        Ok(())
+    }
+
+    pub(crate) fn sync_model_pixels(&mut self, renderer: &mut Renderer, keep_pixels: bool) {
+        for id in renderer.take_reload_requests() {
+            if let Err(error) = self.assets.reload_released(id) {
+                log::warn!("could not restore upload data for model {}: {error}", id.0);
+                renderer.reload_failed(id);
+            }
+        }
+        for (id, revision) in renderer.take_uploads() {
+            if !keep_pixels {
+                self.assets.release_uploaded(id, revision);
+            }
+        }
+    }
+
+    pub(crate) fn last_render(&self) -> crate::render::pipeline_stats::FrameStats {
+        self.last_render
+    }
+
+    /// Inspect resources registered for rendering during startup.
+    pub fn render_setup(&self) -> &RenderSetup {
+        &self.render
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn setup_for_startup(&mut self) -> &mut RenderSetup {
+        &mut self.render
+    }
+
+    pub(crate) fn worlds_mut(&mut self) -> &mut StaticWorlds {
+        self.render.worlds_mut()
+    }
+
+    /// Test hook: overrides startup pipeline readiness for a run with no startup stage.
+    pub(crate) fn set_pipelines_warm(&mut self, warm: bool) {
+        self.render_status.set_warm(warm);
+    }
+}
+
+fn apply_audio_volumes(audio: &mut Audio, applied: &mut BusVolumes, next: BusVolumes) {
+    if *applied != next {
+        audio.set_bus_volumes(next);
+        *applied = next;
+    }
+}
+
+/// The failures of a reload to log: those not logged before with the same text. `logged` holds
+/// what was logged, and keeps only what is still broken after the reload (`standing`, from
+/// `Ui::reload_errors`): a screen that mended, or whose file now names another screen, logs
+/// its next failure again.
+#[cfg(any(test, all(feature = "dev", not(target_arch = "wasm32"))))]
+fn unlogged_failures(
+    logged: &mut Vec<(String, String)>,
+    failed: &[(String, String)],
+    standing: &[(String, String)],
+) -> Vec<(String, String)> {
+    let fresh: Vec<(String, String)> = failed
+        .iter()
+        .filter(|failure| !logged.contains(failure))
+        .cloned()
+        .collect();
+    logged.extend(fresh.iter().cloned());
+    logged.retain(|failure| standing.contains(failure));
+    fresh
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        DataPath,
+        core::Handle,
+        glam::Vec3,
+        input::{ActionId, ActionValue},
+        platform::PlatformKind,
+        vfx::{Anchor, RecipeId, SpawnParams},
+    };
+
+    #[test]
+    fn a_ui_failure_is_logged_once_until_its_screen_mends_or_its_file_names_another() {
+        let failure = |text: &str| vec![("menu".to_owned(), format!("menu.json: {text}"))];
+        let mut logged = Vec::new();
+        // Each step: what the reload failed and what stays broken after it.
+        let mut step = |failed: &[(String, String)], standing: &[(String, String)]| {
+            unlogged_failures(&mut logged, failed, standing)
+        };
+        let broken = failure("line 1");
+        assert_eq!(step(&broken, &broken), broken, "it fails");
+        assert!(step(&broken, &broken).is_empty(), "the same text again");
+        let other = failure("line 2");
+        assert_eq!(step(&other, &other), other, "another text");
+        assert!(step(&[], &[]).is_empty(), "it mends");
+        assert_eq!(step(&broken, &broken), broken, "it fails again");
+        // Mended and renamed in one save: the report names only the new screen, and nothing
+        // stands under the old name.
+        assert!(step(&[], &[]).is_empty(), "renamed away");
+        assert_eq!(step(&broken, &broken), broken, "named back, broken again");
+    }
+
+    struct PlatformEvents {
+        frame: usize,
+        overlay: bool,
+    }
+
+    impl Platform for PlatformEvents {
+        fn kind(&self) -> PlatformKind {
+            PlatformKind::Desktop
+        }
+
+        fn poll(&mut self, events: &mut Vec<PlatformEvent>) {
+            self.frame += 1;
+            match self.frame {
+                2 | 3 => {
+                    self.overlay = self.frame == 2;
+                    events.push(PlatformEvent::Overlay(self.overlay));
+                }
+                4 | 5 => events.push(PlatformEvent::Visibility(self.frame == 5)),
+                _ => (),
+            }
+        }
+
+        fn overlay_active(&self) -> bool {
+            self.overlay
+        }
+    }
+
+    #[derive(Default)]
+    struct TestGame {
+        action: ActionId,
+        frame: ActionValue,
+        tick: ActionValue,
+        last_event: Option<ShellEvent>,
+        spawn_failures: usize,
+        suspended: u32,
+        resumed: u32,
+    }
+
+    impl Game for TestGame {
+        fn lock_cursor(&self, settings: &Settings) -> bool {
+            settings
+                .game
+                .get("confine")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false)
+        }
+
+        fn simulate(&mut self, cx: &mut SimCx<'_>) {
+            self.frame = cx.input.state().get(self.action);
+            self.tick = cx.input.tick_latch().consume().state().get(self.action);
+        }
+
+        fn present(&mut self, cx: &mut PresentCx<'_>) {
+            if cx.vfx.spawn(
+                RecipeId(0),
+                Anchor::Point(Vec3::ZERO),
+                &SpawnParams::default(),
+            ) == Handle::INVALID
+            {
+                self.spawn_failures += 1;
+            }
+        }
+
+        fn ui(&mut self, _: &mut UiCx<'_>) {}
+
+        fn shell_event(&mut self, event: &ShellEvent, _: &mut ShellCx<'_>) {
+            self.last_event = Some(*event);
+        }
+
+        fn suspended(&mut self, _: &mut ShellCx<'_>) {
+            self.suspended += 1;
+        }
+
+        fn resumed(&mut self, _: &mut ShellCx<'_>) {
+            self.resumed += 1;
+        }
+    }
+
+    fn frame_options(minimized: bool) -> FrameOptions<'static> {
+        FrameOptions {
+            script: None,
+            recorder: None,
+            ui_format: crate::render::wgpu::TextureFormat::Rgba8UnormSrgb,
+            minimized,
+            focused: true,
+            size: [128, 96],
+            scale_factor: 1.0,
+            safe_area: crate::ui::SafeArea::ZERO,
+            draw_ui: false,
+            native_resolution: true,
+        }
+    }
+
+    #[test]
+    fn live_debug_runtime() -> Result<(), Error> {
+        use amper_debug::{Edit, Node};
+        use serde_json::{Value, json};
+        use std::{
+            io::{BufRead, BufReader, Write},
+            net::TcpListener,
+            time::Duration,
+        };
+        struct Counter(u64);
+        impl Game for Counter {
+            fn simulate(&mut self, _: &mut SimCx<'_>) {
+                self.0 += 1;
+                let _outer = amper_debug::scope("outer");
+                let _inner = amper_debug::scope("inner");
+            }
+            fn present(&mut self, _: &mut PresentCx<'_>) {}
+            fn ui(&mut self, _: &mut UiCx<'_>) {}
+            fn debug_tree(&self) -> Option<Vec<Node>> {
+                Some(vec![Node {
+                    id: "a".into(),
+                    name: "Counter".into(),
+                    parent: None,
+                    components: json!({"x":self.0}),
+                }])
+            }
+            fn debug_edit(&mut self, e: Edit) -> Result<(), String> {
+                if e.id != "a" || e.path != "/x" {
+                    return Err("unknown".into());
+                }
+                self.0 = e.value.as_u64().ok_or("expected integer")?;
+                Ok(())
+            }
+        }
+        let mut runtime = Runtime::new(
+            &AppConfig::default(),
+            Settings::default(),
+            Box::new(crate::platform::Desktop),
+            None,
+            false,
+            |_| Ok(Counter(0)),
+        )?;
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        listener.set_nonblocking(true)?;
+        runtime.debug = amper_debug::Session::connect_to(listener.local_addr()?.port());
+        let panel = std::thread::spawn(move || {
+            let mut socket = (0..2000)
+                .find_map(|_| {
+                    let result = listener.accept().ok();
+                    if result.is_none() {
+                        // wall-clock: poll backoff until the game connects.
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    result
+                })
+                .expect("accept timeout")
+                .0;
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            socket
+                .set_write_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut lines = BufReader::new(socket.try_clone().unwrap()).lines();
+            let mut read = |kind: &str| -> Value {
+                for _ in 0..500 {
+                    let line = lines.next().unwrap().unwrap();
+                    let p: Value = serde_json::from_str(&line).unwrap();
+                    if p["type"] == kind {
+                        eprintln!("{line}");
+                        return p;
+                    }
+                }
+                panic!("missing {kind}");
+            };
+            let f = read("frame");
+            assert_eq!(f["tree"][0]["id"], "a");
+            assert!(
+                f["data"]["scopes"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|s| s["name"] == "inner")
+            );
+            for (command, fail) in [
+                (json!({"op":"pause"}), false),
+                (json!({"op":"edit","id":"bad","path":"/x","value":20}), true),
+                (json!({"op":"edit","id":"a","path":"/x","value":20}), false),
+            ] {
+                writeln!(socket, "{command}").unwrap();
+                assert_eq!(read("reply")["error"].is_string(), fail);
+                let tree = read("scene");
+                assert_eq!(tree["tree"][0]["id"], "a");
+            }
+            writeln!(socket, "{{\"op\":\"step\"}}").unwrap();
+            let step = read("frame");
+            assert_eq!(step["paused"], true);
+            assert_eq!(step["tree"][0]["components"]["x"], 21);
+            writeln!(socket, "{{\"op\":\"resume\"}}").unwrap();
+            let next = read("frame");
+            assert_eq!(next["paused"], false);
+            assert_eq!(next["tree"][0]["components"]["x"], 22);
+        });
+        let mut clock = Clock::fixed(0.016);
+        let mut traces = Traces::default();
+        for _ in 0..10000 {
+            if panel.is_finished() {
+                break;
+            }
+            runtime.frame(
+                &mut clock,
+                &mut traces,
+                frame_options(false),
+                &mut (),
+                |(), _| (),
+                |(), _| Ok(RenderSample::default()),
+            )?;
+            // wall-clock: poll backoff for the loopback panel.
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(panel.is_finished(), "panel timeout");
+        panel.join().unwrap();
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_successful_playable_scene_dispatches_secondary_files() -> Result<(), Error> {
+        use crate::assets::{FileId, FileState, StreamPack};
+        struct Streaming(StreamPack, FileId);
+
+        impl Game for Streaming {
+            fn simulate(&mut self, _: &mut SimCx<'_>) {}
+            fn present(&mut self, cx: &mut PresentCx<'_>) {
+                assert!(cx.assets.mark_playable(self.0));
+            }
+            fn ui(&mut self, _: &mut UiCx<'_>) {}
+        }
+
+        let mut runtime = Runtime::new(
+            &AppConfig::default(),
+            Settings::default(),
+            Box::new(crate::platform::Desktop),
+            None,
+            false,
+            |cx| {
+                let first = cx
+                    .assets
+                    .request_file(DataPath::from_bytes("first", &b"first"[..], 0));
+                let pack = cx.assets.stream_pack(&[], &[first]);
+                let audio =
+                    cx.assets
+                        .defer_file(pack, DataPath::from_bytes("audio", &b"cue"[..], 0), 1)?;
+                Ok(Streaming(pack, audio))
+            },
+        )?;
+        let mut clock = Clock::fixed(0.016);
+        let mut traces = Traces::default();
+        let audio = runtime.game.1;
+        for (warm, presented) in [(false, true), (true, false), (true, true)] {
+            runtime.render_status.set_warm(warm);
+            runtime.frame(
+                &mut clock,
+                &mut traces,
+                frame_options(false),
+                &mut (),
+                |(), _| (),
+                |(), frame| {
+                    assert!(matches!(frame.assets.file(audio), FileState::Loading));
+                    Ok(RenderSample {
+                        presented,
+                        ..Default::default()
+                    })
+                },
+            )?;
+            assert_eq!(
+                matches!(runtime.assets.file(audio), FileState::Ready(_)),
+                warm && presented
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_suspend_silences_the_mixer_and_reaches_the_game_hooks() -> Result<(), Error> {
+        let mut runtime = Runtime::new(
+            &AppConfig::default(),
+            Settings::default(),
+            Box::new(crate::platform::Desktop),
+            None,
+            false,
+            |_cx| Ok(TestGame::default()),
+        )?;
+        let mixer = |runtime: &Runtime<TestGame>| {
+            #[cfg(target_arch = "wasm32")]
+            let audio = runtime.audio.borrow();
+            #[cfg(not(target_arch = "wasm32"))]
+            let audio = &runtime.audio;
+            (
+                audio.is_suspended(),
+                audio.bus_volume(amper_audio::Bus::Master),
+            )
+        };
+        // The shell drives the mixer and the hooks; the game only sees the two hooks.
+        runtime.set_audio_suspended(true);
+        runtime.game_suspended();
+        assert_eq!(mixer(&runtime), (true, 0.0));
+        assert_eq!((runtime.game.suspended, runtime.game.resumed), (1, 0));
+
+        runtime.set_audio_suspended(false);
+        runtime.game_resumed();
+        assert_eq!(mixer(&runtime), (false, 1.0));
+        assert_eq!((runtime.game.suspended, runtime.game.resumed), (1, 1));
+        Ok(())
+    }
+
+    #[test]
+    fn settings_screen_receives_rejected_input_bindings() -> Result<(), Error> {
+        use crate::input::{Binding, BindingSettings, Conflict, DeviceClass};
+
+        struct SettingsScreen(bool);
+
+        impl Game for SettingsScreen {
+            fn simulate(&mut self, _: &mut SimCx<'_>) {}
+            fn present(&mut self, _: &mut PresentCx<'_>) {}
+
+            fn ui(&mut self, cx: &mut UiCx<'_>) {
+                let [warning] = cx.binding_warnings else {
+                    panic!("expected one rejected saved binding");
+                };
+                assert_eq!(warning.action, "cast");
+                assert_eq!(warning.binding.control, "KeyB");
+                assert_eq!(
+                    warning.conflict,
+                    Conflict::AlreadyBound(cx.input.action("dash"))
+                );
+                let bindings = cx.input.bindings(cx.input.action("cast")).unwrap();
+                assert_eq!(bindings.len(), 1);
+                assert_eq!(bindings[0].control, "KeyC");
+                self.0 = true;
+            }
+        }
+
+        let mut client = crate::headless::Headless::new(Default::default(), |cx| {
+            cx.input.load_actions(&DataPath::from_bytes(
+                "actions.json",
+                &br#"{"contexts":{"match":{"actions":{
+                    "cast":{"kind":"button","bindings":[{"device":"keyboard_mouse","control":"KeyA"}]},
+                    "dash":{"kind":"button","bindings":[{"device":"keyboard_mouse","control":"KeyB"}]}
+                }}}}"#[..],
+                0,
+            ))?;
+            let key = |control: &str| Binding {
+                device: DeviceClass::KeyboardMouse,
+                control: control.into(),
+            };
+            cx.settings.input.overrides = Some(BindingSettings {
+                bindings: [("cast".into(), vec![key("KeyB"), key("KeyC")])].into(),
+                deadzones: None,
+            });
+            Ok(SettingsScreen(false))
+        })?;
+        client.try_step()?;
+        assert!(client.game().0);
+        Ok(())
+    }
+
+    #[test]
+    fn platform_overlay_suspends_commands_before_sampling_and_keeps_rendering() -> Result<(), Error>
+    {
+        use winit::keyboard::KeyCode;
+        let platform = PlatformEvents {
+            frame: 0,
+            overlay: false,
+        };
+        let mut runtime = Runtime::new(
+            &AppConfig::default(),
+            Settings::default(),
+            Box::new(platform),
+            None,
+            false,
+            |cx| {
+                cx.input.load_actions(&DataPath::from_bytes(
+                    "actions.json",
+                    &br#"{"contexts":{"match":{"actions":{"cast":{"kind":"button","bindings":[
+                    {"device":"keyboard_mouse","control":"KeyA"}
+                ]}}}}}"#[..],
+                    0,
+                ))?;
+                Ok(TestGame {
+                    action: cx.input.action("cast"),
+                    ..Default::default()
+                })
+            },
+        )?;
+        let mut clock = Clock::fixed(0.016);
+        let mut traces = Traces::default();
+        for frame in 0..3 {
+            runtime.input.queue_key(KeyCode::KeyA, true);
+            let mut drawn = false;
+            runtime.frame(
+                &mut clock,
+                &mut traces,
+                frame_options(false),
+                &mut (),
+                |(), _| (),
+                |(), _| {
+                    drawn = true;
+                    Ok(RenderSample::default())
+                },
+            )?;
+            assert!(drawn);
+            if frame == 1 {
+                assert_eq!(runtime.game.last_event, Some(ShellEvent::Overlay(true)));
+                assert_eq!(runtime.game.frame, ActionValue::default());
+                assert_eq!(runtime.game.tick, ActionValue::default());
+                let cursor = runtime.cursor_state(true);
+                assert!(cursor.visible && !cursor.confined);
+            } else {
+                runtime.input.queue_key(KeyCode::KeyA, false);
+            }
+            if frame == 0 {
+                assert!(runtime.game.frame.held && runtime.game.tick.held);
+            }
+        }
+
+        // A browser event can dispatch visibility while the frame loop is idle.
+        runtime.poll_platform(&mut clock);
+        assert_eq!(runtime.game.last_event, Some(ShellEvent::Visibility(false)));
+        runtime.poll_platform(&mut clock);
+        assert_eq!(runtime.game.last_event, Some(ShellEvent::Visibility(true)));
+        assert!(runtime.cursor_state(true).confined);
+        runtime.input.set_in_match(true);
+        assert!(!runtime.cursor_state(false).confined);
+        runtime.settings.game.insert("confine".into(), true.into());
+        assert!(runtime.cursor_state(false).confined);
+        runtime.input.set_in_match(false);
+        assert!(!runtime.cursor_state(false).confined);
+        Ok(())
+    }
+
+    #[test]
+    fn minimized_frames_age_vfx_and_keep_capacity_available() -> Result<(), Error> {
+        let mut runtime = Runtime::new(
+            &AppConfig {
+                capacities: Capacities {
+                    vfx_instances: 4,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            Settings::default(),
+            Box::new(crate::platform::Desktop),
+            None,
+            false,
+            |cx| {
+                cx.vfx.load_recipes(&DataPath::from_bytes("short.json",
+                &br#"{"recipe":"short","anchor":"event","clock":"world","life":0.01,"priority":"minor","layers":[{"quad":{"shape":"glow"}}]}"#[..], 0))?;
+                Ok(TestGame::default())
+            },
+        )?;
+        let mut clock = Clock::fixed(1.0 / 60.0);
+        let mut traces = Traces::default();
+        for _ in 0..20 {
+            runtime.frame(
+                &mut clock,
+                &mut traces,
+                frame_options(true),
+                &mut (),
+                |(), _| (),
+                |(), _| panic!("minimized frame drew"),
+            )?;
+        }
+        runtime.frame(
+            &mut clock,
+            &mut traces,
+            frame_options(false),
+            &mut (),
+            |(), _| (),
+            |(), frame| {
+                assert!(frame.vfx.active_count() <= 2);
+                Ok(RenderSample::default())
+            },
+        )?;
+        assert_eq!(runtime.game.spawn_failures, 0);
+        Ok(())
+    }
+
+    /// What a game's wrapper `Game` does: pass its inner game the context with one field of its own.
+    fn inner_contexts<'a>(
+        sim: &'a mut SimCx<'_>,
+        ui: &'a mut UiCx<'_>,
+        status: &'a RenderStatus,
+    ) -> (SimCx<'a>, UiCx<'a>) {
+        let (mut sim, mut ui) = (sim.reborrow(), ui.reborrow());
+        sim.render = status;
+        ui.render = status;
+        (sim, ui)
+    }
+
+    #[test]
+    fn a_game_builds_contexts_without_naming_their_fields() {
+        // The wrapper compiles; nothing in a unit test owns a whole `SimCx` or `UiCx` to call it with.
+        let _ = inner_contexts;
+
+        let mut settings = Settings::default();
+        let mut requests = ShellRequests::default();
+        let mut cx = ShellCx::detached(&mut settings, &mut requests);
+        assert_eq!(cx.display, &DisplayStatus::default());
+        let inner = cx.reborrow();
+        inner.shell.quit = true;
+        cx.settings.display = DisplaySettings::default();
+        assert!(requests.quit);
+    }
+
+    #[test]
+    fn registering_a_skinned_model_reaches_the_animation_runtime() -> Result<(), Error> {
+        use crate::assets::{Bone, Joint, Skin, Trs};
+
+        let id = ModelId(0x8000_0000);
+        let _runtime = Runtime::new(
+            &AppConfig::default(),
+            Settings::default(),
+            Box::new(crate::platform::Desktop),
+            None,
+            false,
+            |cx| {
+                let rest = Trs {
+                    translation: Vec3::ZERO,
+                    rotation: crate::glam::Quat::IDENTITY,
+                    scale: Vec3::ONE,
+                };
+                let skinned = AssetModel {
+                    skin: Some(Skin {
+                        bones: vec![Bone {
+                            name: "root".into(),
+                            parent: None,
+                            rest,
+                        }],
+                        joints: vec![Joint {
+                            bone: 0,
+                            inverse_bind: crate::glam::Mat4::IDENTITY,
+                        }],
+                        sockets: Vec::new(),
+                    }),
+                    ..Default::default()
+                };
+                cx.register_skinned_model(id, skinned)?;
+                assert_eq!(cx.anim.bone_name(id, 0), Some("root"));
+
+                // A model with no skin is rejected before either side keeps a copy.
+                let unskinned = AssetModel::default();
+                assert!(cx.register_skinned_model(id, unskinned).is_err());
+                Ok(TestGame::default())
+            },
+        )?;
+        Ok(())
+    }
+}

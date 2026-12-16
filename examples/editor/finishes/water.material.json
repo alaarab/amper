@@ -1,0 +1,14 @@
+{
+  "shading": "Pbr",
+  "base_color": [
+    0.038,
+    0.36,
+    0.46,
+    0.78
+  ],
+  "roughness": 0.15,
+  "metallic": 0.12,
+  "alpha": "Blend",
+  "base_color_texture": "finishes/water.png",
+  "normal_texture": "finishes/water-n.png"
+}

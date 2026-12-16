@@ -1,0 +1,26 @@
+[package]
+name = "editable-dynamic"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[[bin]]
+name = "editable-dynamic"
+path = "../amper_client/examples/editable.rs"
+required-features = ["dynamic"]
+
+[features]
+dynamic = ["amper_client/dev"]
+
+[dependencies]
+amper_client = { package = "amper_dylib", path = "../amper_dylib" }
+amper_edit.workspace = true
+amper_core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+winit.workspace = true

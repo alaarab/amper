@@ -1,0 +1,50 @@
+#!/usr/bin/env python3
+"""Collect candidate notices from Cargo's JSON build output for manual review."""
+import json
+from pathlib import Path
+import sys
+import tomllib
+
+root = Path(__file__).resolve().parents[1]
+manifests = {}
+finished = False
+for line in sys.stdin:
+    message = json.loads(line)
+    if message["reason"] == "compiler-artifact":
+        manifests[message["package_id"]] = Path(message["manifest_path"])
+    elif message["reason"] == "build-finished":
+        finished = message["success"]
+if not finished or not manifests:
+    sys.exit("Expected a successful cargo build --message-format=json stream")
+
+print((root / "docs/third-party-math.md").read_text())
+missing = []
+for identifier, manifest in sorted(manifests.items()):
+    package = tomllib.loads(manifest.read_text())["package"]
+    folder = manifest.parent
+    version = package["version"]
+    if isinstance(version, dict):
+        # Cargo's package ID ends in #version or #name@version.
+        version = identifier.rsplit("#", 1)[-1].rsplit("@", 1)[-1]
+    label = f'{package["name"]} {version}'
+    print(f"\n## {label}\n")
+    files = {path for path in folder.iterdir()
+             if path.is_file() and path.name.upper().startswith(
+                 ("LICENSE", "LICENCE", "COPYING", "NOTICE", "COPYRIGHT"))}
+    for directory in ("LICENSES", "licenses", "LICENSE", "license"):
+        nested = folder / directory
+        if nested.is_dir():
+            files.update(path for path in nested.rglob("*") if path.is_file())
+    if "license-file" in package:
+        files.add(folder / package["license-file"])
+    if not files:
+        missing.append(label)
+    for path in sorted(files):
+        print(f"### {path.name}\n")
+        try:
+            print(path.read_text(encoding="utf-8"))
+        except (UnicodeDecodeError, OSError):
+            missing.append(f"{label} ({path.name})")
+
+if missing:
+    sys.exit("Find and add missing notices for " + ", ".join(missing))

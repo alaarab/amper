@@ -1,0 +1,57 @@
+"Action Manifest"
+{
+    "configurations"
+    {
+        "controller_neptune"
+        {
+            "0" { "path" "layouts/deck.vdf" }
+        }
+        "controller_xboxone"
+        {
+            "0" { "path" "layouts/xbox.vdf" }
+        }
+    }
+    "actions"
+    {
+        "match"
+        {
+            "title" "#Set_Match"
+            "Button"
+            {
+                "fire" "#Action_Fire"
+            }
+            "AnalogTrigger"
+            {
+                "throttle" "#Action_Throttle"
+            }
+            "StickPadGyro"
+            {
+                "move"
+                {
+                    "title" "#Action_Move"
+                    "input_mode" "joystick_move"
+                }
+            }
+        }
+        "menu"
+        {
+            "title" "#Set_Menu"
+            "Button"
+            {
+                "confirm" "#Action_Confirm"
+            }
+        }
+    }
+    "localization"
+    {
+        "english"
+        {
+            "Set_Match" "Match"
+            "Set_Menu" "Menu"
+            "Action_Fire" "Fire"
+            "Action_Throttle" "Throttle"
+            "Action_Move" "Move"
+            "Action_Confirm" "Confirm"
+        }
+    }
+}

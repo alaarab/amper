@@ -1,0 +1,19 @@
+# Edit single-line text
+
+1. Declare a text slot with `ui.model().declare("name", Kind::Text)`.
+   Bind a `text_input` to `name`. Give it a fixed width and leave wrapping off.
+2. Focus the field. Try pasting a name with an emoji in the middle.
+   The field holds 1024 UTF-8 bytes. An edit uses the space left after
+   removing the selection. Any part that does not fit stays out of the field.
+   Check `ui.take_edit_rejected()` to tell the player when an insertion was cut short.
+   On desktop, hold Ctrl (Option on Mac) and press Left or Right to move by word.
+3. Load a value with line breaks. Each separator appears as a space.
+   A carriage return followed by a newline takes two spaces.
+   Edit the next word in a browser. The model keeps the original separators.
+4. For a list, declare `ui.declare_item_field("items", "name", Kind::Text)`.
+   Declare and fill the slot on each row. Bind the row's input to that field.
+   Give each row a unique key with `set_key` before you reorder the rows.
+5. Edit a row and tab to the next one. Read the new name from
+   `ui.model().item(items, index).text(name_slot)`. Scroll away and back.
+   The name stays with its row. Use `replace_text` to change a focused field
+   from game code.

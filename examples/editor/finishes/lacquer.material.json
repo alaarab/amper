@@ -1,0 +1,15 @@
+{
+  "shading": "Pbr",
+  "base_color": [
+    0.61,
+    0.013,
+    0.043,
+    1
+  ],
+  "roughness": 0.33,
+  "metallic": 0.44,
+  "lobes": {
+    "clearcoat": 1,
+    "coat_roughness": 0.095
+  }
+}

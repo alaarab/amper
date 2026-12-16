@@ -1,0 +1,1976 @@
+pub mod locale;
+mod rich;
+use crate::{
+    LabelEffects, Rgba,
+    data::{FontStyle, TextOverflow},
+    draw::{Blit, Brush, GLYPH_PAGES, GLYPH_SIDE, Paint, Rect, Renderer, Shelf, alpha},
+    world::TextEffect,
+};
+use amper_client_core::{DataPath, Error, IdMap, map_entry_bytes, vec_bytes};
+use amper_render::wgpu::Queue;
+use cosmic_text::{
+    Attrs, Buffer, CacheKey, Family, FontSystem, Metrics, Shaping, SwashCache, SwashContent, Wrap,
+    fontdb,
+};
+use glam::Vec2;
+pub use rich::RichText;
+use unicode_segmentation::UnicodeSegmentation;
+
+const FAST: &[u8] = b"0123456789 .,/:+-%kmsx";
+const SDF: &[u8] = b"0123456789+-%k";
+const SPREAD: u32 = 8;
+/// ASCII glyphs rasterised per frame for sizes first laid out after load.
+const WARM_PER_FRAME: usize = 48;
+/// Sizes waiting to be warmed. A resize or a UI-scale drag passes through many sizes; the
+/// oldest are dropped, and whatever is drawn at them is rasterised on demand anyway.
+const WARM_QUEUE: usize = 64;
+
+/// The printable ASCII glyphs of one font at one size still to be rasterised, from `next`.
+struct Warming {
+    style: FontStyle,
+    pixels: TextSize,
+    next: u8,
+}
+
+#[derive(Clone, Copy)]
+struct Glyph {
+    key: CacheKey,
+    at: Vec2,
+    cluster: usize,
+    end: usize,
+    edges: [f32; 2],
+    line_top: f32,
+}
+
+#[derive(Clone, Copy)]
+struct Tile {
+    channels: u8,
+    scale: f32,
+    page: u32,
+    layer: u32,
+    region: Blit,
+    offset: Vec2,
+}
+
+#[derive(Default)]
+struct Page {
+    layer: Option<u32>,
+    pixels: Vec<u8>,
+    shelf: Shelf,
+    used: u64,
+    dirty: Option<Blit>,
+}
+
+impl Page {
+    fn allocate(&mut self, width: u32, height: u32) -> Option<Blit> {
+        let [x, y] = self.shelf.place(width, height, GLYPH_SIDE)?;
+        // Keep the atlas stride for batched uploads, allocating only as glyph rows are used.
+        let len = ((y + height + 1) * GLYPH_SIDE) as usize;
+        if len > self.pixels.capacity() {
+            let capacity = (self.pixels.capacity() * 2)
+                .max(len)
+                .min((GLYPH_SIDE * GLYPH_SIDE) as usize);
+            self.pixels.reserve_exact(capacity - self.pixels.len());
+        }
+        if len > self.pixels.len() {
+            self.pixels.resize(len, 0);
+        }
+        Some(Blit {
+            x,
+            y,
+            w: width,
+            h: height,
+        })
+    }
+
+    fn write(&mut self, area: Blit, source: &[u8]) {
+        for row in 0..area.h {
+            let dst = ((area.y + row) * GLYPH_SIDE + area.x) as usize;
+            let src = (row * area.w) as usize;
+            self.pixels[dst..dst + area.w as usize]
+                .copy_from_slice(&source[src..src + area.w as usize]);
+        }
+        self.dirty = Some(self.dirty.map_or(area, |previous| previous.union(area)));
+    }
+
+    fn reset(&mut self) {
+        self.dirty = self.bounds();
+        self.shelf = Shelf::default();
+        self.pixels.fill(0);
+    }
+
+    fn bounds(&self) -> Option<Blit> {
+        let [w, h] = self.shelf.occupied();
+        (w > 0).then_some(Blit { x: 0, y: 0, w, h })
+    }
+}
+
+#[derive(Default)]
+struct Atlas {
+    pages: [Page; GLYPH_PAGES as usize],
+    layers: u32,
+    glyphs: IdMap<(CacheKey, u32), Option<Tile>>,
+    frame: u64,
+}
+
+impl Atlas {
+    fn add(
+        &mut self,
+        width: u32,
+        height: u32,
+        offset: Vec2,
+        data: &[u8],
+        sdf: bool,
+    ) -> Option<Tile> {
+        if width == 0 || height == 0 || width > GLYPH_SIDE - 2 || height > GLYPH_SIDE - 2 {
+            return None;
+        }
+        // Reserve the last layer for stable SDF UVs. Coverage pages may be evicted
+        // after their last frame of use, so current geometry always sees its glyphs.
+        let last = self.pages.len() - 1;
+        let range = if sdf { last..last + 1 } else { 0..last };
+        let place = range
+            .clone()
+            .find_map(|i| self.pages[i].allocate(width, height).map(|area| (i, area)));
+        let (i, region) = match place {
+            Some(place) => place,
+            None if !sdf => {
+                let i = range
+                    .filter(|&i| self.pages[i].used != self.frame)
+                    .min_by_key(|&i| self.pages[i].used)?;
+                self.glyphs
+                    .retain(|_, tile| tile.is_some_and(|tile| tile.page as usize != i));
+                self.pages[i].reset();
+                (i, self.pages[i].allocate(width, height)?)
+            }
+            None => return None,
+        };
+        // Keep logical page indices stable, including the last page for numbers.
+        // Only GPU layers are numbered in order of first use.
+        let layer = *self.pages[i].layer.get_or_insert_with(|| {
+            self.layers += 1;
+            self.layers - 1
+        });
+        self.pages[i].used = self.frame;
+        self.pages[i].write(region, data);
+        Some(Tile {
+            channels: 1,
+            scale: 1.,
+            page: i as u32,
+            layer,
+            region,
+            offset,
+        })
+    }
+
+    // Pack planes with transparent gutters in one allocation. Eviction and
+    // upload remain atomic and the R8 GPU budget stays constant.
+    fn planes(&mut self, w: u32, h: u32, offset: Vec2, bytes: &[u8], channels: u8) -> Option<Tile> {
+        let stride = (h + 2) * w;
+        let mut packed = vec![0; stride as usize * channels as usize];
+        for (i, pixel) in bytes.chunks_exact(channels as usize).enumerate() {
+            for (j, &v) in pixel.iter().enumerate() {
+                packed[j * stride as usize + i] = v;
+            }
+        }
+        let mut tile = self.add(w, (h + 2) * u32::from(channels), offset, &packed, false)?;
+        tile.region.h = h;
+        tile.channels = channels;
+        Some(tile)
+    }
+
+    fn take_uploads(&mut self, renderer: &Renderer, queue: &Queue, new: bool) {
+        for page in &mut self.pages {
+            let dirty = page.dirty.take();
+            let region = if new { page.bounds() } else { dirty };
+            if let Some(region) = region {
+                renderer.upload_glyphs(queue, page.layer.unwrap(), &page.pixels, region);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct Digit {
+    glyph: Option<Glyph>,
+    advance: f32,
+}
+
+struct FastRun {
+    digits: [Digit; FAST.len()],
+    line_height: f32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct TextSize {
+    font: u16,
+    line: u16,
+}
+
+impl TextSize {
+    fn new(font: u16, multiple: f32) -> Self {
+        Self {
+            font,
+            line: (f32::from(font) * multiple).ceil() as u16,
+        }
+    }
+}
+
+type RunFormat = (usize, TextSize, Option<u32>, u64, u32);
+
+/// Text as composed in the last frame, in logical display pixels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TextMetrics {
+    /// Font size after scaling and rounding.
+    pub font_size: f32,
+    /// Width and height of the final run, including any ellipsis, before clipping.
+    pub measured: Vec2,
+    /// Width and height of the text box.
+    pub available: Vec2,
+    /// The box clipped the run or an ellipsis replaced part of the text.
+    pub truncated: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct Run {
+    truncated: bool,
+    glyphs: Vec<Glyph>,
+    pub(crate) text: String,
+    format: Option<RunFormat>,
+    pub(crate) size: Vec2,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) struct Fit {
+    pub(crate) wrap: bool,
+    pub(crate) overflow: TextOverflow,
+    pub(crate) bounds: Vec2,
+}
+
+#[derive(Default)]
+pub(crate) struct FittedRun {
+    run: Run,
+    source_format: Option<RunFormat>,
+    fit: Option<Fit>,
+}
+
+impl FittedRun {
+    pub(crate) fn cpu_bytes(&self) -> usize {
+        self.run.cpu_bytes()
+    }
+}
+
+fn caret_edges(x: f32, width: f32, rtl: bool) -> [f32; 2] {
+    if rtl { [x + width, x] } else { [x, x + width] }
+}
+
+impl Run {
+    #[cfg(all(feature = "dev", not(target_arch = "wasm32")))]
+    pub(crate) fn line_caret(&self, top: f32, byte: usize) -> f32 {
+        self.glyphs
+            .iter()
+            .find(|g| (g.line_top - top).abs() < 1. && g.cluster == byte)
+            .map_or(0., |g| g.edges[0])
+    }
+
+    pub(crate) fn baseline(&self) -> f32 {
+        self.glyphs.first().map_or(0., |glyph| glyph.at.y)
+    }
+
+    pub(crate) fn metrics(
+        &self,
+        motion: f32,
+        available: Vec2,
+        factor: f32,
+        clip: bool,
+    ) -> Option<TextMetrics> {
+        let (_, size, _, revision, _) = self.format?;
+        if revision == 0 {
+            return None;
+        }
+        let measured = self.size * motion;
+        Some(TextMetrics {
+            font_size: f32::from(size.font) * motion / factor,
+            measured: measured / factor,
+            available: available / factor,
+            truncated: self.truncated || (clip && measured.cmpgt(available).any()),
+        })
+    }
+
+    pub(crate) fn cpu_bytes(&self) -> usize {
+        vec_bytes(&self.glyphs) + self.text.capacity()
+    }
+
+    /// Return the fraction of a shaped cluster before a grapheme boundary.
+    /// Fonts without ligature caret positions get equal grapheme advances.
+    fn cluster_fraction(&self, g: &Glyph, byte: usize) -> f32 {
+        use unicode_segmentation::UnicodeSegmentation;
+        if byte <= g.cluster {
+            return 0.;
+        }
+        if byte >= g.end {
+            return 1.;
+        }
+        let Some(cluster) = self.text.get(g.cluster..g.end) else {
+            return 0.;
+        };
+        let mut before = 0;
+        let mut total = 0;
+        for (i, grapheme) in cluster.grapheme_indices(true) {
+            total += 1;
+            if g.cluster + i + grapheme.len() <= byte {
+                before += 1;
+            }
+        }
+        before as f32 / total as f32
+    }
+
+    /// Map a logical byte range to the visual intervals of a single-line edit.
+    /// The glyph list can run in either direction within each bidi run.
+    pub(crate) fn selection_spans(&self, range: std::ops::Range<usize>) -> Vec<[f32; 2]> {
+        let mut spans: Vec<_> = self
+            .glyphs
+            .iter()
+            .filter(|g| g.cluster < range.end && range.start < g.end)
+            .map(|g| {
+                let x =
+                    |byte| g.edges[0] + (g.edges[1] - g.edges[0]) * self.cluster_fraction(g, byte);
+                let (a, b) = (x(range.start), x(range.end));
+                [a.min(b), a.max(b)]
+            })
+            .collect();
+        spans.sort_unstable_by(|a, b| a[0].total_cmp(&b[0]));
+        let mut count = 0;
+        for i in 0..spans.len() {
+            let [left, right] = spans[i];
+            if count > 0 && left <= spans[count - 1][1] + 0.01 {
+                spans[count - 1][1] = spans[count - 1][1].max(right);
+            } else {
+                spans[count] = [left, right];
+                count += 1;
+            }
+        }
+        spans.truncate(count);
+        spans
+    }
+
+    /// The caret's x before the text byte `byte`. A byte inside a shaped cluster (between a
+    /// letter and its accent) gives the start of that cluster's glyph, not the line's end.
+    pub(crate) fn caret(&self, byte: usize) -> f32 {
+        let end = byte >= self.text.len();
+        let Some(last) = self
+            .glyphs
+            .iter()
+            .filter(|g| g.cluster <= byte)
+            .max_by_key(|g| g.cluster)
+        else {
+            return 0.;
+        };
+        if byte > last.cluster && byte < last.end {
+            let fraction = self.cluster_fraction(last, byte);
+            if fraction > 0. {
+                return last.edges[0] + (last.edges[1] - last.edges[0]) * fraction;
+            }
+        }
+        let rtl = last.edges[0] > last.edges[1];
+        let extreme = if rtl == end { f32::min } else { f32::max };
+        let edge = usize::from(end);
+        self.glyphs
+            .iter()
+            .filter(|g| g.cluster == last.cluster)
+            .fold(last.edges[edge], |x, g| extreme(x, g.edges[edge]))
+    }
+}
+
+pub(crate) struct Text {
+    owner: std::sync::Arc<()>,
+    rich: Vec<rich::Command>,
+    imports: IdMap<(fontdb::ID, u16), amper_assets::font::FontAtlas>,
+    pub(crate) scale_factor: f32,
+    pub(crate) quality: amper_render::Preset,
+    fonts: FontSystem,
+    font_file_bytes: usize,
+    swash: SwashCache,
+    shaping: Buffer,
+    atlas: Atlas,
+    fast: IdMap<(usize, TextSize), FastRun>,
+    warming: std::collections::VecDeque<Warming>,
+    sdf: [(Option<Tile>, f32); SDF.len()],
+    sdf_family: Option<String>,
+    /// Names a game gave its fonts, each with the face that file holds.
+    aliases: IdMap<String, Face>,
+    revision: u64,
+}
+
+/// One face of a loaded font file, as a style selects it.
+#[derive(Clone)]
+struct Face {
+    id: fontdb::ID,
+    family: String,
+    weight: fontdb::Weight,
+    style: fontdb::Style,
+}
+
+impl Default for Text {
+    fn default() -> Self {
+        Self {
+            scale_factor: 1.0,
+            quality: amper_render::Preset::Mobile,
+            owner: Default::default(),
+            rich: Vec::new(),
+            imports: IdMap::new(),
+            fonts: FontSystem::new_with_locale_and_db("en-US".into(), fontdb::Database::new()),
+            font_file_bytes: 0,
+            swash: SwashCache::new(),
+            shaping: Buffer::new_empty(Metrics::new(22.0, 27.5)),
+            atlas: Atlas::default(),
+            fast: IdMap::new(),
+            warming: std::collections::VecDeque::with_capacity(WARM_QUEUE),
+            sdf: [(None, 0.0); SDF.len()],
+            sdf_family: None,
+            aliases: IdMap::new(),
+            revision: 0,
+        }
+    }
+}
+
+/// What a style's `font` selects: a name the game registered, a loaded family (with a
+/// ` Semibold` or ` Bold` suffix for its weight), or the default face for no name. A name
+/// that matches nothing falls back to the default face in shaping.
+fn attributes<'a>(aliases: &'a IdMap<String, Face>, family: &'a str) -> Attrs<'a> {
+    if let Some(face) = aliases.get(family) {
+        Attrs::new()
+            .family(Family::Name(&face.family))
+            .weight(face.weight)
+            .style(face.style)
+    } else if let Some(family) = family.strip_suffix(" Semibold") {
+        Attrs::new()
+            .family(Family::Name(family))
+            .weight(fontdb::Weight::SEMIBOLD)
+    } else if let Some(family) = family.strip_suffix(" Bold") {
+        Attrs::new()
+            .family(Family::Name(family))
+            .weight(fontdb::Weight::BOLD)
+    } else if !family.is_empty() {
+        Attrs::new().family(Family::Name(family))
+    } else {
+        Attrs::new().family(Family::SansSerif)
+    }
+}
+
+fn fallback_spans<'a, 't>(
+    fonts: &mut FontSystem,
+    aliases: &IdMap<String, Face>,
+    text: &'t str,
+    family: &'a str,
+    fallbacks: &'a [String],
+    attrs: impl Fn(&'a str) -> Attrs<'a>,
+    spans: &mut Vec<(&'t str, Attrs<'a>)>,
+) {
+    if fallbacks.is_empty() {
+        spans.push((text, attrs(family)));
+        return;
+    }
+    // Keep combining sequences together and coalesce adjacent clusters so
+    // ligatures, joining and kerning see the complete run in each face.
+    let faces = std::iter::once(family)
+        .chain(fallbacks.iter().map(String::as_str))
+        .filter_map(|name| {
+            let face = aliases.get(name)?;
+            Some((name, fonts.get_font(face.id, face.weight)?))
+        })
+        .collect::<Vec<_>>();
+
+    let mut current = family;
+    let mut start = 0;
+    for (i, cluster) in text.grapheme_indices(true) {
+        let selected = faces
+            .iter()
+            .find(|(_, font)| {
+                let map = font.as_swash().charmap();
+                cluster
+                    .chars()
+                    .all(|c| matches!(c, '\u{200d}' | '\u{fe0e}' | '\u{fe0f}') || map.map(c) != 0)
+            })
+            .map_or(family, |(name, _)| *name);
+        if current != selected {
+            if start < i {
+                spans.push((&text[start..i], attrs(current)));
+            }
+            start = i;
+            current = selected;
+        }
+    }
+    spans.push((&text[start..], attrs(current)));
+}
+
+impl Text {
+    pub(crate) fn atlas_height(&self) -> u32 {
+        self.atlas
+            .pages
+            .iter()
+            .map(|page| page.shelf.resident_height())
+            .max()
+            .unwrap()
+    }
+
+    pub(crate) fn atlas_layers(&self) -> u32 {
+        self.atlas.layers
+    }
+
+    #[cfg(feature = "dev")]
+    pub(crate) fn occupied(&self) -> Vec<[u32; 2]> {
+        let mut bounds = vec![[0; 2]; self.atlas.layers as usize];
+        for page in &self.atlas.pages {
+            if let Some(layer) = page.layer {
+                bounds[layer as usize] = page.shelf.occupied();
+            }
+        }
+        bounds
+    }
+
+    #[cfg(test)]
+    pub(crate) fn atlas_pixels(&self) -> impl Iterator<Item = &[u8]> {
+        self.atlas.pages.iter().map(|page| page.pixels.as_slice())
+    }
+
+    pub(crate) fn cpu_atlas_bytes(&self) -> usize {
+        self.atlas
+            .pages
+            .iter()
+            .map(|page| page.pixels.capacity())
+            .sum::<usize>()
+            + map_entry_bytes(&self.atlas.glyphs)
+    }
+
+    pub(crate) fn cpu_font_bytes(&self) -> usize {
+        let shaping = self
+            .shaping
+            .lines
+            .iter()
+            .map(|line| {
+                let shape = line.shape_opt().map_or(0, |shape| {
+                    vec_bytes(&shape.spans)
+                        + shape
+                            .spans
+                            .iter()
+                            .map(|span| {
+                                vec_bytes(&span.words)
+                                    + vec_bytes(&span.decoration_spans)
+                                    + span
+                                        .words
+                                        .iter()
+                                        .map(|word| vec_bytes(&word.glyphs))
+                                        .sum::<usize>()
+                            })
+                            .sum::<usize>()
+                });
+                let layout = line.layout_opt().map_or(0, |layout| {
+                    vec_bytes(layout)
+                        + layout
+                            .iter()
+                            .map(|row| vec_bytes(&row.glyphs) + vec_bytes(&row.decorations))
+                            .sum::<usize>()
+                });
+                line.text().len() + shape + layout
+            })
+            .sum::<usize>();
+        self.font_file_bytes
+            + self
+                .imports
+                .values()
+                .map(|v| v.pixel_bytes())
+                .sum::<usize>()
+            + vec_bytes(&self.shaping.lines)
+            + shaping
+            + map_entry_bytes(&self.fast)
+            + self.warming.capacity() * size_of::<Warming>()
+            + self
+                .warming
+                .iter()
+                .map(|job| job.style.family.capacity())
+                .sum::<usize>()
+            + self.sdf_family.as_ref().map_or(0, String::capacity)
+    }
+
+    /// Loads a font file and names its first face, so a style's `font` can ask for a role
+    /// (`display`, `body`) whatever family the file holds. Naming a role again repoints it.
+    pub(crate) fn load_font_as(&mut self, name: &str, path: &DataPath) -> Result<(), Error> {
+        if name.is_empty() {
+            return Err(path.error("a font needs a name"));
+        }
+        let face = self.load_face(path)?;
+        self.aliases.insert(name.to_owned(), face);
+        Ok(())
+    }
+
+    pub(crate) fn load_font(&mut self, path: &DataPath) -> Result<(), Error> {
+        self.load_face(path).map(|_| ())
+    }
+
+    pub(crate) fn has_alias(&self, name: &str) -> bool {
+        self.aliases.contains_key(name)
+    }
+
+    pub(crate) fn alias_names(&self) -> Vec<String> {
+        self.aliases.keys().cloned().collect()
+    }
+
+    fn load_face(&mut self, path: &DataPath) -> Result<Face, Error> {
+        let bytes = path.read()?.into_owned();
+        let capacity = bytes.capacity();
+        let ids = self
+            .fonts
+            .db_mut()
+            .load_font_source(fontdb::Source::Binary(std::sync::Arc::new(bytes)));
+        let db = self.fonts.db_mut();
+        let [first, ..] = ids.as_slice() else {
+            return Err(path.error("font has no usable faces"));
+        };
+        let Some(face) = db.face(*first).and_then(|face| {
+            Some(Face {
+                id: *first,
+                family: face.families.first()?.0.clone(),
+                weight: face.weight,
+                style: face.style,
+            })
+        }) else {
+            return Err(path.error("font face has no family name"));
+        };
+        self.font_file_bytes += capacity;
+        if self.revision == 0 {
+            // The first font loaded is the default face and the fallback for unknown names.
+            db.set_sans_serif_family(face.family.clone());
+        }
+        self.fast.clear();
+        self.warming.clear();
+        self.revision += 1;
+        self.sdf_family = None;
+        Ok(face)
+    }
+
+    #[cfg(feature = "dev")]
+    pub(crate) fn prepare_code_font(&mut self) {
+        const FONT: &[u8] = include_bytes!("../fonts/DejaVuSansMono.ttf");
+        if self
+            .fonts
+            .db()
+            .faces()
+            .any(|f| f.post_script_name == "DejaVuSansMono")
+        {
+            return;
+        }
+        self.fonts.db_mut().load_font_data(FONT.to_vec());
+        self.font_file_bytes += FONT.len();
+        self.revision += 1;
+    }
+
+    pub(crate) fn begin(&mut self) {
+        self.atlas.frame = self.atlas.frame.wrapping_add(1);
+        self.warm_glyphs(WARM_PER_FRAME);
+    }
+
+    fn shape(
+        &mut self,
+        text: &str,
+        style: &FontStyle,
+        pixels: TextSize,
+        width: Option<f32>,
+        spacing: f32,
+    ) {
+        let size = f32::from(pixels.font);
+        self.shaping
+            .set_metrics(Metrics::new(size, f32::from(pixels.line)));
+        self.shaping
+            .set_size(width.map(|w| (w + spacing).max(0.0)), None);
+        self.shaping.set_wrap(if width.is_some() {
+            Wrap::WordOrGlyph
+        } else {
+            Wrap::None
+        });
+        let attrs = |name| {
+            let mut face = attributes(&self.aliases, name);
+            if let Some(weight) = style.weight {
+                face.weight = fontdb::Weight(weight);
+            }
+            face.letter_spacing(spacing / size)
+                .font_features(style.features.clone())
+        };
+        let primary = attrs(&style.family);
+        if style.fallbacks.is_empty() {
+            self.shaping
+                .set_text(text, &primary, Shaping::Advanced, None);
+        } else {
+            let mut spans = Vec::new();
+            fallback_spans(
+                &mut self.fonts,
+                &self.aliases,
+                text,
+                &style.family,
+                &style.fallbacks,
+                attrs,
+                &mut spans,
+            );
+            self.shaping
+                .set_rich_text(spans, &primary, Shaping::Advanced, None);
+        }
+        self.shaping.shape_until_scroll(&mut self.fonts, false);
+    }
+
+    /// Shapes one ASCII character alone: its glyph, if it has one, and its advance.
+    fn ascii(&mut self, c: u8, style: &FontStyle, pixels: TextSize) -> Option<Digit> {
+        let bytes = [c];
+        self.shape(
+            std::str::from_utf8(&bytes).unwrap(),
+            style,
+            pixels,
+            None,
+            0.0,
+        );
+        let run = self.shaping.layout_runs().next()?;
+        let glyph = run.glyphs.first().map(|glyph| {
+            let p = glyph.physical((0.0, run.line_y), 1.0);
+            Glyph {
+                key: p.cache_key,
+                at: Vec2::new(p.x as f32, p.y as f32),
+                cluster: 0,
+                end: 1,
+                edges: [glyph.x, glyph.x + glyph.w],
+                line_top: 0.0,
+            }
+        });
+        Some(Digit {
+            glyph,
+            advance: run.line_w.ceil(),
+        })
+    }
+
+    /// Prepares a font at a pixel size the first time it is laid out: the metrics of the
+    /// fast number run now, and the printable ASCII glyphs in the atlas so that new text
+    /// does not rasterise mid-frame. During the first frame (load) the glyphs are
+    /// rasterised here; a size first seen later, as on a resize or while the UI scale is
+    /// dragged, is rasterised a few glyphs per frame instead of all in that frame.
+    fn warm(&mut self, index: usize, style: &FontStyle, pixels: TextSize) {
+        if self.fast.contains_key(&(index, pixels)) {
+            return;
+        }
+        let mut fast = FastRun {
+            digits: [Digit::default(); FAST.len()],
+            line_height: f32::from(pixels.line),
+        };
+        for (digit, &c) in fast.digits.iter_mut().zip(FAST) {
+            if let Some(shaped) = self.ascii(c, style, pixels) {
+                *digit = shaped;
+            }
+        }
+        let width = fast.digits[..10]
+            .iter()
+            .map(|digit| digit.advance)
+            .fold(0.0, f32::max);
+        for digit in &mut fast.digits[..10] {
+            if let Some(glyph) = &mut digit.glyph {
+                glyph.at.x += ((width - digit.advance) * 0.5).round();
+            }
+            digit.advance = width;
+        }
+        self.fast.insert((index, pixels), fast);
+        if !matches!(self.quality, amper_render::Preset::Mobile) {
+            return;
+        }
+        if self.warming.len() == WARM_QUEUE {
+            self.warming.pop_front();
+        }
+        self.warming.push_back(Warming {
+            style: style.clone(),
+            pixels,
+            next: b' ',
+        });
+        if self.atlas.frame == 0 {
+            self.warm_glyphs(usize::MAX);
+        }
+    }
+
+    /// Rasterises up to `budget` queued ASCII glyphs, newest size first: that is the size
+    /// on screen once a resize settles.
+    fn warm_glyphs(&mut self, mut budget: usize) {
+        while budget > 0
+            && let Some(mut job) = self.warming.pop_back()
+        {
+            while budget > 0 && job.next <= b'~' {
+                if let Some(Digit {
+                    glyph: Some(glyph), ..
+                }) = self.ascii(job.next, &job.style, job.pixels)
+                {
+                    self.tile(glyph.key);
+                }
+                job.next += 1;
+                budget -= 1;
+            }
+            if job.next <= b'~' {
+                self.warming.push_back(job);
+            }
+        }
+    }
+
+    pub(crate) fn layout(
+        &mut self,
+        index: usize,
+        style: &FontStyle,
+        scale: f32,
+        width: Option<f32>,
+        text: &str,
+        run: &mut Run,
+    ) {
+        let base = (f32::from(style.size) * scale).round().clamp(1.0, 512.0);
+        let floor = (f32::from_bits(style.min_text_px_bits) * self.scale_factor).ceil();
+        let px = TextSize::new(
+            base.max(floor) as u16,
+            f32::from_bits(style.line_height_bits),
+        );
+        let width = width.map(|w| w.round().max(1.0));
+        let spacing = f32::from_bits(style.spacing_bits) * scale;
+        let key = (
+            index,
+            px,
+            width.map(f32::to_bits),
+            self.revision,
+            spacing.to_bits(),
+        );
+        if run.format == Some(key) && run.text == text {
+            return;
+        }
+        run.format = Some(key);
+        run.text.clear();
+        run.text.push_str(text);
+        run.glyphs.clear();
+        run.size = Vec2::ZERO;
+        if self.revision == 0 {
+            return;
+        }
+        let fast_digits = style.features.features.is_empty();
+        if fast_digits || style.tabular {
+            self.warm(index, style, px);
+        }
+        if width.is_none()
+            && fast_digits
+            && text.bytes().any(|c| c.is_ascii_digit())
+            && text.bytes().all(|b| FAST.contains(&b))
+        {
+            let fast = &self.fast[&(index, px)];
+            let mut x = 0.0;
+            for (cluster, byte) in text.bytes().enumerate() {
+                let index = FAST.iter().position(|&b| b == byte).unwrap();
+                let digit = fast.digits[index];
+                if let Some(mut glyph) = digit.glyph {
+                    glyph.at.x += x;
+                    glyph.edges = [x, x + digit.advance];
+                    glyph.cluster = cluster;
+                    glyph.end = cluster + 1;
+                    run.glyphs.push(glyph);
+                }
+                x += digit.advance + spacing;
+            }
+            run.size = Vec2::new(x - spacing, fast.line_height);
+            return;
+        }
+        self.shape(text, style, px, width, spacing);
+        // Tabular digits in running text take the number run's digit width, each centred in
+        // it, and push the rest of their line along. Wrapped text keeps its shaped widths:
+        // the lines were broken with them.
+        let digit =
+            (style.tabular && width.is_none()).then(|| self.fast[&(index, px)].digits[0].advance);
+        for line in self.shaping.layout_runs() {
+            let mut pushed = 0.0;
+            // Accumulate extra width from the left edge. RTL glyphs arrive rightmost first.
+            let reverse = line.rtl && digit.is_some();
+            let first = run.glyphs.len();
+            for i in 0..line.glyphs.len() {
+                let glyph = &line.glyphs[if reverse {
+                    line.glyphs.len() - 1 - i
+                } else {
+                    i
+                }];
+                let mut shift = pushed;
+                if let Some(digit) = digit
+                    && glyph.end == glyph.start + 1
+                    && line.text.as_bytes()[glyph.start].is_ascii_digit()
+                {
+                    shift += (digit + spacing - glyph.w) * 0.5;
+                    pushed += digit + spacing - glyph.w;
+                }
+                let physical = glyph.physical((shift, line.line_y), 1.0);
+                run.glyphs.push(Glyph {
+                    key: physical.cache_key,
+                    at: Vec2::new(physical.x as f32, physical.y as f32),
+                    cluster: glyph.start,
+                    end: glyph.end,
+                    edges: caret_edges(glyph.x + shift, glyph.w, glyph.level.is_rtl()),
+                    line_top: line.line_top,
+                });
+            }
+            if reverse {
+                run.glyphs[first..].reverse();
+            }
+            run.size.x = run.size.x.max((line.line_w + pushed - spacing).ceil());
+            run.size.y = run.size.y.max(line.line_top + line.line_height);
+        }
+    }
+
+    /// Reflow against the final box, keeping the intrinsic run available for layout.
+    pub(crate) fn fit<'a>(
+        &mut self,
+        source: &'a Run,
+        style: &FontStyle,
+        fit: Fit,
+        cache: &'a mut FittedRun,
+    ) -> &'a Run {
+        let Fit {
+            wrap,
+            overflow,
+            bounds,
+        } = fit;
+        if !wrap
+            && (overflow == TextOverflow::Clip
+                || (source.size.x <= bounds.x && !source.text.contains(['\n', '\r'])))
+        {
+            return source;
+        }
+        if cache.source_format == source.format
+            && cache.fit == Some(fit)
+            && cache.run.text == source.text
+        {
+            return &cache.run;
+        }
+        cache.source_format = source.format;
+        cache.fit = Some(fit);
+        let run = &mut cache.run;
+        run.format = source.format;
+        run.truncated = false;
+        run.text.clone_from(&source.text);
+        run.glyphs.clear();
+        run.size = Vec2::ZERO;
+        let Some((_, px, _, revision, spacing)) = source.format else {
+            return run;
+        };
+        if revision == 0 || bounds.x <= 0.0 || bounds.y <= 0.0 {
+            run.truncated = !source.text.is_empty();
+            return run;
+        }
+        let spacing = f32::from_bits(spacing);
+        self.shape(&source.text, style, px, wrap.then_some(bounds.x), spacing);
+
+        let mut lines = self.shaping.layout_runs().peekable();
+        let mut last = None;
+        while let Some(line) = lines.next() {
+            if overflow == TextOverflow::Ellipsis {
+                let bottom = line.line_top + line.line_height;
+                if wrap && bottom > bounds.y {
+                    run.truncated = true;
+                    break;
+                }
+                if line.line_w - spacing > bounds.x
+                    || lines
+                        .peek()
+                        .is_some_and(|next| !wrap || next.line_top + next.line_height > bounds.y)
+                {
+                    let start = line.glyphs.iter().map(|g| g.start).min().unwrap_or(0);
+                    let end = line.glyphs.iter().map(|g| g.end).max().unwrap_or(start);
+                    let mut boundaries = line
+                        .text
+                        .grapheme_indices(true)
+                        .map(|(start, _)| start)
+                        .chain([line.text.len()])
+                        .skip_while(|&boundary| boundary < start);
+                    let start = boundaries.next().unwrap_or(end).min(end);
+                    let end = boundaries
+                        .take_while(|&boundary| boundary <= end)
+                        .last()
+                        .unwrap_or(start);
+                    last = Some((&line.text[start..end], line.line_top));
+                    break;
+                }
+            }
+            Self::append_line(run, line, 0.0, spacing);
+        }
+        if let Some((text, top)) = last {
+            run.truncated = true;
+            // The line borrows the shaping buffer, which is reused for the candidates.
+            let text = text.trim_end().to_owned();
+            self.append_ellipsis(run, &text, style, (px, spacing), bounds.x, top);
+        }
+        run
+    }
+
+    fn append_ellipsis(
+        &mut self,
+        run: &mut Run,
+        text: &str,
+        style: &FontStyle,
+        metrics: (TextSize, f32),
+        width: f32,
+        top: f32,
+    ) {
+        let (px, spacing) = metrics;
+        self.shape("…", style, px, None, spacing);
+        let marker = if self
+            .shaping
+            .layout_runs()
+            .any(|line| line.glyphs.iter().any(|g| g.glyph_id != 0))
+        {
+            "…"
+        } else {
+            "..."
+        };
+
+        // Search grapheme prefixes and measure the complete candidate, including
+        // kerning and any shaping changes at the new end of the line.
+        let ends: Vec<_> = text
+            .grapheme_indices(true)
+            .map(|(start, _)| start)
+            .chain([text.len()])
+            .collect();
+        let mut candidate = String::new();
+        let fitting = ends.partition_point(|&end| {
+            candidate.clear();
+            candidate.push_str(text[..end].trim_end());
+            candidate.push_str(marker);
+            self.shape(&candidate, style, px, None, spacing);
+            self.shaping
+                .layout_runs()
+                .all(|line| line.line_w - spacing <= width)
+        });
+        if let Some(&end) = fitting.checked_sub(1).and_then(|i| ends.get(i)) {
+            candidate.clear();
+            candidate.push_str(text[..end].trim_end());
+            candidate.push_str(marker);
+            self.shape(&candidate, style, px, None, spacing);
+            for line in self.shaping.layout_runs() {
+                Self::append_line(run, line, top, spacing);
+            }
+        }
+    }
+
+    fn append_line(run: &mut Run, line: cosmic_text::LayoutRun<'_>, top: f32, spacing: f32) {
+        run.glyphs.extend(line.glyphs.iter().map(|glyph| {
+            let physical = glyph.physical((0.0, top + line.line_y), 1.0);
+            Glyph {
+                key: physical.cache_key,
+                at: Vec2::new(physical.x as f32, physical.y as f32),
+                cluster: glyph.start,
+                end: glyph.end,
+                edges: caret_edges(glyph.x, glyph.w, glyph.level.is_rtl()),
+                line_top: top + line.line_top,
+            }
+        }));
+        run.size.x = run.size.x.max((line.line_w - spacing).ceil());
+        run.size.y = run.size.y.max(top + line.line_top + line.line_height);
+    }
+
+    fn tile(&mut self, key: CacheKey) -> Option<Tile> {
+        if !cfg!(feature = "webgl2") && key.flags.is_empty() {
+            let em = match self.quality {
+                amper_render::Preset::High => 48,
+                amper_render::Preset::Medium => 32,
+                _ => 0,
+            };
+            if em != 0
+                && let Some(tile) = self.msdf(key, em)
+            {
+                return Some(tile);
+            }
+        }
+        self.tile_with_field(key, 0)
+    }
+
+    #[cfg(all(feature = "dev", not(target_arch = "wasm32")))]
+    pub(crate) fn editor_fonts(&mut self) {
+        self.fonts.db_mut().load_system_fonts();
+        self.revision += 1;
+    }
+    pub(crate) fn bake_atlas(
+        &mut self,
+        name: &str,
+        em: u16,
+        samples: &[&str],
+    ) -> Result<amper_assets::font::FontAtlas, Error> {
+        let face = self.aliases.get(name).ok_or("unknown font alias")?.id;
+        let style = FontStyle {
+            family: name.to_owned(),
+            ..Default::default()
+        };
+        let mut ids = std::collections::BTreeSet::new();
+        for sample in samples {
+            self.shape(sample, &style, TextSize::new(32, 1.25), None, 0.);
+            for line in self.shaping.layout_runs() {
+                ids.extend(
+                    line.glyphs
+                        .iter()
+                        .filter(|g| g.font_id == face)
+                        .map(|g| g.glyph_id),
+                );
+            }
+        }
+        self.fonts
+            .db()
+            .with_face_data(face, |data, index| {
+                amper_assets::font::FontAtlas::bake(data, index, em, ids)
+            })
+            .flatten()
+            .ok_or_else(|| "invalid font or em size".into())
+    }
+
+    pub(crate) fn install_atlas(
+        &mut self,
+        name: &str,
+        atlas: amper_assets::font::FontAtlas,
+    ) -> Result<(), Error> {
+        let face = self.aliases.get(name).ok_or("unknown font alias")?;
+        if self
+            .fonts
+            .db()
+            .with_face_data(face.id, |bytes, index| atlas.matches(bytes, index))
+            != Some(true)
+        {
+            return Err("stale or invalid font atlas".into());
+        }
+        self.imports.insert((face.id, atlas.em()), atlas);
+        Ok(())
+    }
+
+    fn msdf(&mut self, mut key: CacheKey, em: u16) -> Option<Tile> {
+        let scale = f32::from_bits(key.font_size_bits) / f32::from(em);
+        key.font_size_bits = f32::from(em).to_bits();
+        key.x_bin = cosmic_text::SubpixelBin::Zero;
+        key.y_bin = cosmic_text::SubpixelBin::Zero;
+        let cache = (key, u32::MAX);
+        let tile = if let Some(cached) = self.atlas.glyphs.get(&cache) {
+            (*cached)?
+        } else {
+            let tile = if let Some(([w, h], offset, rgb)) = self
+                .imports
+                .get(&(key.font_id, em))
+                .and_then(|v| v.get(key.glyph_id))
+            {
+                self.atlas.planes(w, h, offset.into(), rgb, 3)?
+            } else {
+                let Some(field) = self
+                    .fonts
+                    .db()
+                    .with_face_data(key.font_id, |data, index| {
+                        amper_assets::font::import_msdf(data, index, key.glyph_id, em)
+                    })
+                    .flatten()
+                else {
+                    self.atlas.glyphs.insert(cache, None);
+                    return None;
+                };
+                let (w, h) = field.pixels.dimensions();
+                self.atlas
+                    .planes(w, h, field.offset.into(), &field.pixels, 3)?
+            };
+            self.atlas.glyphs.insert(cache, Some(tile));
+            tile
+        };
+        self.atlas.pages[tile.page as usize].used = self.atlas.frame;
+        Some(Tile { scale, ..tile })
+    }
+
+    fn tile_with_field(&mut self, key: CacheKey, spread: u32) -> Option<Tile> {
+        let cache = (key, spread);
+        if let Some(tile) = self.atlas.glyphs.get(&cache).copied() {
+            let tile = tile?;
+            self.atlas.pages[tile.page as usize].used = self.atlas.frame;
+            return Some(tile);
+        }
+        let image = self.swash.get_image_uncached(&mut self.fonts, key);
+        let Some(image) = image else {
+            self.atlas.glyphs.insert(cache, None);
+            return None;
+        };
+        let p = image.placement;
+        if p.width == 0 || p.height == 0 {
+            self.atlas.glyphs.insert(cache, None);
+            return None;
+        }
+        let offset = Vec2::new(p.left as f32, -p.top as f32);
+        if spread == 0 && image.content == SwashContent::Color {
+            let tile = self
+                .atlas
+                .planes(p.width, p.height, offset, &image.data, 4)?;
+            self.atlas.glyphs.insert(cache, Some(tile));
+            return Some(tile);
+        }
+        let coverage;
+        let data = if image.content == SwashContent::Mask {
+            &image.data
+        } else {
+            coverage = image
+                .data
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|rgba| rgba[3])
+                .collect::<Vec<_>>();
+            &coverage
+        };
+        let width = p.width + 2 * spread;
+        let height = p.height + 2 * spread;
+        let field;
+        let data = if spread == 0 {
+            data
+        } else {
+            field = distance_field(data, p.width, p.height, spread);
+            &field
+        };
+        // World label glyphs share the evictable pages with coverage glyphs.
+        let tile = self.atlas.add(
+            width,
+            height,
+            offset - Vec2::splat(spread as f32),
+            data,
+            false,
+        )?;
+        self.atlas.glyphs.insert(cache, Some(tile));
+        Some(tile)
+    }
+
+    pub(crate) fn draw(
+        &mut self,
+        run: &Run,
+        origin: Vec2,
+        scale: f32,
+        colour: Rgba,
+        paint: &mut Paint,
+    ) {
+        for glyph in &run.glyphs {
+            if let Some(tile) = self.tile(glyph.key) {
+                draw_tile(paint, tile, origin + glyph.at * scale, scale, colour, false);
+            }
+        }
+    }
+
+    pub(crate) fn draw_gradient(
+        &mut self,
+        run: &Run,
+        origin: Vec2,
+        scale: f32,
+        colour: Rgba,
+        gradient: [Rgba; 2],
+        paint: &mut Paint,
+    ) {
+        let ends = gradient.map(|ink| std::array::from_fn(|i| ink[i] * colour[i]));
+        for line in run.glyphs.chunk_by(|a, b| a.line_top == b.line_top) {
+            // Include clipped glyphs in the line bounds so scrolling cannot shift the colours.
+            let start = paint.instances.len();
+            let mut first = f32::INFINITY;
+            let mut last = f32::NEG_INFINITY;
+            for glyph in line {
+                if let Some(tile) = self.tile_with_field(glyph.key, 0) {
+                    let at = origin + glyph.at * scale;
+                    let y = at.y + tile.offset.y * scale;
+                    first = first.min(y + 0.5 * scale);
+                    last = last.max(y + (tile.region.h as f32 - 0.5) * scale);
+                    draw_tile(paint, tile, at, scale, colour, false);
+                }
+            }
+            for quad in &mut paint.instances[start..] {
+                quad.text_gradient(ends, first, (last - first).max(0.0001));
+            }
+        }
+    }
+
+    /// The field lives at the font's raster scale. Motion scales its quad with the face.
+    pub(crate) fn draw_soft_layers(
+        &mut self,
+        run: &Run,
+        layers: [Option<(Vec2, Rgba, f32)>; 2],
+        scale: f32,
+        motion: f32,
+        paint: &mut Paint,
+    ) {
+        let layers = layers
+            .into_iter()
+            .flatten()
+            .filter(|(_, ink, _)| ink[3] > 0.0);
+        let reach = layers
+            .clone()
+            .map(|(_, _, radius)| radius)
+            .fold(0.0, f32::max)
+            * scale;
+        let spread = field_spread(reach);
+        for (origin, ink, radius) in layers {
+            let radius = (radius * scale).min(spread as f32 - 2.0) / (2.0 * spread as f32);
+            for glyph in &run.glyphs {
+                if let Some(tile) = self.tile_with_field(glyph.key, spread) {
+                    let size = Vec2::new(tile.region.w as f32, tile.region.h as f32);
+                    paint.add(
+                        Rect::new(origin + (glyph.at + tile.offset) * motion, size * motion),
+                        ink,
+                        Brush::SoftGlyph {
+                            uv: tile.region.uv(GLYPH_SIDE),
+                            page: tile.layer,
+                            radius,
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    pub(crate) fn draw_label_effects(
+        &mut self,
+        run: &Run,
+        origin: Vec2,
+        scale: f32,
+        colour: Rgba,
+        effects: LabelEffects,
+        paint: &mut Paint,
+    ) {
+        let effects = effects.layers();
+        if effects.clone().next().is_none() {
+            self.draw(run, origin, 1.0, colour, paint);
+            return;
+        }
+        let reach = effects
+            .clone()
+            .map(|layer| match layer {
+                TextEffect::Outline(outline) => outline.width,
+                TextEffect::Shadow(shadow) => shadow.softness,
+            })
+            .fold(0.0, f32::max)
+            * scale;
+        let spread = field_spread(reach);
+        let normalize = |pixels: f32| pixels.min(spread as f32 - 2.0) / (2.0 * spread as f32);
+        let layers = effects
+            .map(|layer| match layer {
+                TextEffect::Shadow(shadow) => (
+                    Vec2::from(shadow.offset) * scale,
+                    alpha(shadow.colour, colour[3]),
+                    [0.0, normalize(shadow.softness * scale)],
+                    false,
+                ),
+                TextEffect::Outline(outline) => (
+                    Vec2::ZERO,
+                    alpha(outline.colour, colour[3]),
+                    [normalize(outline.width * scale), 0.0],
+                    false,
+                ),
+            })
+            .chain(std::iter::once((Vec2::ZERO, colour, [0.0; 2], true)));
+        for (offset, colour, edge, face) in layers {
+            for glyph in &run.glyphs {
+                let at = origin + glyph.at + offset;
+                if face
+                    && let Some(tile) = self.tile(glyph.key)
+                    && tile.channels > 1
+                {
+                    draw_tile(paint, tile, at, 1., colour, false);
+                } else if let Some(tile) = self.tile_with_field(glyph.key, spread) {
+                    draw_glyph(paint, tile, at, 1.0, colour, Some(edge));
+                } else if face && let Some(tile) = self.tile(glyph.key) {
+                    draw_tile(paint, tile, at, 1.0, colour, false);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn prepare_number_font(&mut self, family: &str) {
+        if self.revision == 0 || self.sdf_family.as_deref() == Some(family) {
+            return;
+        }
+        self.sdf_family = Some(family.to_owned());
+        self.atlas.pages[GLYPH_PAGES as usize - 1].reset();
+        self.sdf.fill((None, 0.0));
+        let style = FontStyle {
+            family: family.to_owned(),
+            ..Default::default()
+        };
+        for (index, &byte) in SDF.iter().enumerate() {
+            let bytes = [byte];
+            self.shape(
+                std::str::from_utf8(&bytes).unwrap(),
+                &style,
+                TextSize::new(64, crate::data::DEFAULT_LINE_HEIGHT),
+                None,
+                0.0,
+            );
+            let Some(run) = self.shaping.layout_runs().next() else {
+                continue;
+            };
+            let Some(glyph) = run.glyphs.first() else {
+                continue;
+            };
+            let g = glyph.physical((0.0, 0.0), 1.0);
+            let advance = run.line_w.ceil();
+            let Some(image) = self.swash.get_image_uncached(&mut self.fonts, g.cache_key) else {
+                continue;
+            };
+            let p = image.placement;
+            if image.content != SwashContent::Mask || p.width == 0 || p.height == 0 {
+                continue;
+            }
+            let width = p.width + 2 * SPREAD;
+            let height = p.height + 2 * SPREAD;
+            let sdf = distance_field(&image.data, p.width, p.height, SPREAD);
+            let offset = Vec2::new(
+                (g.x + p.left) as f32 - SPREAD as f32,
+                (g.y - p.top) as f32 - SPREAD as f32,
+            );
+            self.sdf[index] = (self.atlas.add(width, height, offset, &sdf, true), advance);
+        }
+    }
+
+    pub(crate) fn number(
+        &self,
+        text: &str,
+        anchor: Vec2,
+        px: f32,
+        colour: Rgba,
+        paint: &mut Paint,
+    ) {
+        let entries = text
+            .bytes()
+            .filter_map(|byte| SDF.iter().position(|&digit| digit == byte))
+            .map(|i| self.sdf[i]);
+        let scale = px / 64.0;
+        let width = entries.clone().map(|(_, advance)| advance).sum::<f32>() * scale;
+        let mut at = anchor - Vec2::new(width * 0.5, 0.0);
+        for (tile, advance) in entries {
+            if let Some(tile) = tile {
+                draw_tile(paint, tile, at, scale, colour, true);
+            }
+            at.x += advance * scale;
+        }
+    }
+
+    pub(crate) fn upload(&mut self, renderer: &Renderer, queue: &Queue, new: bool) {
+        self.atlas.take_uploads(renderer, queue, new);
+    }
+}
+
+fn draw_tile(paint: &mut Paint, tile: Tile, at: Vec2, scale: f32, colour: Rgba, sdf: bool) {
+    draw_glyph(paint, tile, at, scale, colour, sdf.then_some([0.0; 2]));
+}
+
+fn draw_glyph(
+    paint: &mut Paint,
+    tile: Tile,
+    at: Vec2,
+    scale: f32,
+    colour: Rgba,
+    edge: Option<[f32; 2]>,
+) {
+    let start = paint.instances.len();
+    let scale = scale * tile.scale;
+    let rect = Rect::new(
+        at + tile.offset * scale,
+        Vec2::new(tile.region.w as f32, tile.region.h as f32) * scale,
+    );
+    paint.add(
+        rect,
+        colour,
+        Brush::Glyph {
+            uv: tile.region.uv(GLYPH_SIDE),
+            page: tile.layer,
+            sdf: edge.is_some(),
+            sdf_edge: edge.unwrap_or_default(),
+        },
+    );
+    if tile.channels > 1
+        && let Some(quad) = paint.instances.get_mut(start)
+    {
+        quad.glyph_planes(
+            tile.channels,
+            (tile.region.h + 2) as f32 / GLYPH_SIDE as f32,
+            scale * amper_assets::font::RANGE,
+        );
+    }
+}
+
+fn field_spread(reach: f32) -> u32 {
+    ((reach.ceil() as u32).min(126) + 2)
+        .next_power_of_two()
+        .max(SPREAD)
+}
+
+fn distance_field(source: &[u8], width: u32, height: u32, spread: u32) -> Vec<u8> {
+    let stride = (width + 2 * spread) as usize;
+    let rows = (height + 2 * spread) as usize;
+    let pad = spread as usize;
+    let radius = spread as i32;
+    let mut signs = vec![0; stride * rows];
+    for (src, row) in source
+        .chunks_exact(width as usize)
+        .zip(signs.chunks_exact_mut(stride).skip(pad))
+    {
+        for (value, sign) in src.iter().zip(&mut row[pad..]) {
+            *sign = usize::from(*value >= 128);
+        }
+    }
+
+    // Find the nearest inside and outside pixels on each row. The vertical pass
+    // combines those horizontal distances with the row offset for Euclidean distance.
+    let mut horizontal = vec![[0; 2]; signs.len()];
+    for (signs, distances) in signs
+        .chunks_exact(stride)
+        .zip(horizontal.chunks_exact_mut(stride))
+    {
+        let mut nearest = [radius; 2];
+        for (&sign, distance) in signs.iter().zip(distances.iter_mut()) {
+            nearest[sign] = 0;
+            *distance = nearest;
+            nearest = nearest.map(|d| (d + 1).min(radius));
+        }
+        nearest = [radius; 2];
+        for (&sign, distance) in signs.iter().zip(distances.iter_mut()).rev() {
+            nearest[sign] = 0;
+            for class in 0..2 {
+                distance[class] = distance[class].min(nearest[class]);
+            }
+            nearest = nearest.map(|d| (d + 1).min(radius));
+        }
+    }
+
+    let mut result = Vec::with_capacity(signs.len());
+    for (index, &sign) in signs.iter().enumerate() {
+        let target = 1 - sign;
+        let mut squared = horizontal[index][target].pow(2);
+        for dy in 1..radius {
+            let vertical = dy * dy;
+            if vertical >= squared {
+                break;
+            }
+            let offset = dy as usize * stride;
+            for neighbor in [index.checked_sub(offset), Some(index + offset)] {
+                if let Some(distance) = neighbor.and_then(|i| horizontal.get(i)) {
+                    squared = squared.min(vertical + distance[target].pow(2));
+                }
+            }
+        }
+        let d = ((squared as f32).sqrt() - 0.5) / spread as f32;
+        result.push(((0.5 + if sign == 1 { d * 0.5 } else { -d * 0.5 }) * 255.0).round() as u8);
+    }
+    result
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+impl Text {
+    pub(crate) fn grow_coverage_page(&mut self, height: u32) {
+        self.atlas.pages[0].allocate(1, height - 2).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn script_goldens() {
+        let mut text = inter();
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        for (font, path, sample) in [
+            ("display", "", "office AV"),
+            (
+                "ar",
+                "../../tests/golden/ui-kit/fonts/NotoSansArabic.ttf",
+                "سلام",
+            ),
+            ("he", "src/text/fixtures/notosanshebrew.ttf", "אבג"),
+            ("zh", "src/text/fixtures/notosanssc.ttf", "中文。日本語"),
+            ("emoji", "src/text/fixtures/notoemoji.ttf", "😀"),
+        ] {
+            if !path.is_empty() {
+                text.load_font_as(font, &DataPath::new(root.join(path)))
+                    .unwrap();
+            }
+            text.shape(
+                sample,
+                &FontStyle {
+                    family: font.into(),
+                    ..Default::default()
+                },
+                TextSize::new(20, 1.25),
+                (font == "zh").then_some(61.),
+                0.,
+            );
+            let rows = text
+                .shaping
+                .layout_runs()
+                .map(|l| {
+                    l.glyphs
+                        .iter()
+                        .map(|g| (g.glyph_id, g.x.round() as i32))
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>();
+            let expected = match font {
+                "display" => vec![vec![
+                    (775, 0),
+                    (645, 12),
+                    (645, 19),
+                    (679, 26),
+                    (582, 31),
+                    (612, 42),
+                    (1681, 54),
+                    (2, 60),
+                    (453, 72),
+                ]],
+                "ar" => vec![vec![(1070, 22), (700, 10), (764, 0)]],
+                "he" => vec![vec![(1, 18), (2, 7), (3, 0)]],
+                "zh" => vec![
+                    vec![(2, 0), (3, 20), (1, 40)],
+                    vec![(4, 0), (5, 20), (6, 40)],
+                ],
+                "emoji" => vec![vec![(1, 0)]],
+                _ => unreachable!(),
+            };
+            assert_eq!(rows, expected, "{font}");
+        }
+        let key = text.shaping.layout_runs().next().unwrap().glyphs[0]
+            .physical((0., 0.), 1.)
+            .cache_key;
+        assert_eq!(text.tile(key).unwrap().channels, 4);
+        let tile = text.tile(key).unwrap();
+        let page = &text.atlas.pages[tile.page as usize];
+        let stride = ((tile.region.h + 2) * GLYPH_SIDE) as usize;
+        let start = (tile.region.y * GLYPH_SIDE + tile.region.x) as usize;
+        assert!(
+            (start..start + (tile.region.h * GLYPH_SIDE) as usize)
+                .any(|i| page.pixels[i] > page.pixels[i + stride]
+                    && page.pixels[i + stride] > page.pixels[i + 2 * stride]
+                    && page.pixels[i + 3 * stride] > 128)
+        );
+    }
+
+    #[test]
+    fn glyph_placements_match_032() {
+        let pixels = vec![0; (GLYPH_SIDE * GLYPH_SIDE) as usize];
+        // Reuse CPU backing storage across independent single-frame workloads.
+        let mut atlas = Atlas::default();
+        for seed in 1..=1024 {
+            atlas.frame += 1;
+            for page in &mut atlas.pages {
+                page.shelf = Shelf::default();
+            }
+            crate::draw::compare_placements(seed, GLYPH_SIDE, GLYPH_PAGES, true, |w, h, sdf| {
+                atlas
+                    .add(w, h, Vec2::ZERO, &pixels, sdf)
+                    .map(|t| (t.page, [t.region.x, t.region.y]))
+            });
+        }
+    }
+
+    #[test]
+    fn coverage_layers_fill_at_full_width() {
+        let mut atlas = Atlas {
+            frame: 1,
+            ..Default::default()
+        };
+        let pixels = vec![255; 510 * 510];
+        let per_layer = (GLYPH_SIDE / 512).pow(2);
+        for i in 0..per_layer * (GLYPH_PAGES - 1) {
+            let tile = atlas.add(510, 510, Vec2::ZERO, &pixels, false).unwrap();
+            assert_eq!(tile.page, i / per_layer);
+        }
+        assert!(atlas.add(510, 510, Vec2::ZERO, &pixels, false).is_none());
+    }
+
+    #[test]
+    fn all_four_glyph_layers_work_with_early_or_late_numbers() {
+        let side = GLYPH_SIDE - 2;
+        let pixels = vec![255; (side * side) as usize];
+        for numbers in 0..GLYPH_PAGES {
+            let mut text = Text::default();
+            text.atlas.frame += 1;
+            for page in 0..GLYPH_PAGES {
+                let tile = text
+                    .atlas
+                    .add(side, side, Vec2::ZERO, &pixels, page == numbers)
+                    .unwrap();
+                let logical = if page == numbers {
+                    GLYPH_PAGES - 1
+                } else {
+                    page - u32::from(page > numbers)
+                };
+                assert_eq!(tile.page, logical);
+                assert_eq!(tile.layer, page);
+                assert_eq!(text.atlas_layers(), page + 1);
+            }
+            assert!(text.atlas.add(1, 1, Vec2::ZERO, &[1], false).is_none());
+            text.atlas.frame += 1;
+            let reused = text.atlas.add(1, 1, Vec2::ZERO, &[1], false).unwrap();
+            assert_ne!(reused.layer, numbers);
+        }
+    }
+
+    #[test]
+    fn scalable_atlas_reuses_the_same_outline() {
+        let mut text = inter();
+        let mut key = text
+            .ascii(b'A', &FontStyle::default(), TextSize::new(20, 1.25))
+            .unwrap()
+            .glyph
+            .unwrap()
+            .key;
+        let first = text.msdf(key, 32).unwrap();
+        key.font_size_bits = 80f32.to_bits();
+        let next = text.msdf(key, 32).unwrap();
+        assert_eq!(first.scale * 4., next.scale);
+        assert_eq!(text.atlas.glyphs.len(), 1);
+        assert!(text.cpu_atlas_bytes() < (GLYPH_SIDE * GLYPH_SIDE) as usize);
+    }
+    use super::*;
+
+    pub(super) fn inter() -> Text {
+        let mut text = Text::default();
+        text.load_font_as(
+            "display",
+            &DataPath::new(
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../tests/golden/ui-kit/fonts/Inter-Regular.ttf"),
+            ),
+        )
+        .unwrap();
+        text
+    }
+
+    #[test]
+    fn tabular_digits_use_their_own_line_after_a_break() {
+        let mut text = inter();
+        let style = FontStyle {
+            family: "display".into(),
+            size: 40,
+            tabular: true,
+            ..Default::default()
+        };
+        let mut run = Run::default();
+        text.layout(0, &style, 1., None, "a\n1111", &mut run);
+        let ones = run.size.x;
+        text.layout(0, &style, 1., None, "a\n8888", &mut run);
+        assert_eq!(ones, run.size.x);
+    }
+
+    #[test]
+    fn numeric_defaults_keep_cached_digits_and_tnum_selects_alternates() {
+        let mut text = inter();
+        let mut style = FontStyle {
+            family: "display".into(),
+            size: 40,
+            ..Default::default()
+        };
+        let mut run = Run::default();
+        text.layout(0, &style, 1., None, "11", &mut run);
+        assert_eq!(run.size, Vec2::new(52., 48.));
+        assert_eq!(
+            run.glyphs
+                .iter()
+                .map(|g| (g.key.glyph_id, g.at.x))
+                .collect::<Vec<_>>(),
+            [(1295, 4.), (1295, 30.)]
+        );
+        assert_eq!(text.fast.len(), 1);
+        style.features = crate::data::font_features(Some(&serde_json::json!({"tnum":1}))).unwrap();
+        text.layout(1, &style, 1., None, "11", &mut run);
+        assert_ne!(run.glyphs[0].key.glyph_id, 1295);
+        assert_eq!(text.fast.len(), 1);
+    }
+
+    #[test]
+    fn selection_inside_a_ligature_agrees_with_the_caret() {
+        let mut text = inter();
+        let mut run = Run::default();
+        let style = FontStyle {
+            family: "display".into(),
+            size: 40,
+            ..Default::default()
+        };
+        text.layout(0, &style, 1., None, "fi", &mut run);
+        // Keep this independent of which optional ligatures the test font enables.
+        run.glyphs.truncate(1);
+        run.glyphs[0].end = 2;
+        run.glyphs[0].edges = [0., 20.];
+        assert_eq!(run.caret(1), 10.);
+        assert_eq!(run.selection_spans(1..2), [[10., 20.]]);
+        run.glyphs[0].edges = [20., 0.];
+        assert_eq!(run.selection_spans(1..2), [[0., 10.]]);
+    }
+
+    #[test]
+    fn rtl_tabular_digits_keep_the_rightmost_letter_in_place() {
+        let mut text = inter();
+        text.load_font_as("body", &crate::test_font("NotoSansArabic.ttf"))
+            .unwrap();
+        let style = FontStyle {
+            family: "display".into(),
+            fallbacks: vec!["body".into()],
+            size: 40,
+            tabular: true,
+            ..Default::default()
+        };
+        let mut run = Run::default();
+        let mut letter = |value| {
+            text.layout(0, &style, 1., None, value, &mut run);
+            run.glyphs.iter().find(|g| g.cluster == 0).unwrap().at.x
+        };
+        assert_eq!(letter("ع 1111"), letter("ع 8888"));
+        text.layout(0, &style, 1., None, "عرب", &mut run);
+        assert!(run.caret(0) > run.caret("ع".len()));
+        assert!(run.caret("ع".len()) > run.caret("عرب".len()));
+        assert!(run.caret("عرب".len()).abs() < 0.01);
+    }
+
+    #[test]
+    fn ordered_fallback_precedes_automatic_selection() {
+        let mut text = inter();
+        let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/golden/ui-kit/fonts/NotoSansArabic.ttf");
+        text.load_font_as("body", &DataPath::new(&file)).unwrap();
+        // Give a second copy a distinct family so both candidates cover the
+        // same Arabic character without depending on installed system fonts.
+        let mut data = std::fs::read(file).unwrap();
+        for i in 0..data.len() - 8 {
+            if &data[i..i + 8] == b"\0N\0o\0t\0o" {
+                data[i + 1] = b'Z';
+            }
+        }
+        text.load_font_as("symbols", &DataPath::from_bytes("copy.ttf", data, 0))
+            .unwrap();
+        let mut style = FontStyle {
+            family: "display".into(),
+            ..Default::default()
+        };
+        let mut run = Run::default();
+        for (i, (chain, expected)) in [
+            (vec![], "body"),
+            (vec!["symbols", "body"], "symbols"),
+            (vec!["body", "symbols"], "body"),
+            (vec![], "body"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            style.fallbacks = chain.into_iter().map(String::from).collect();
+            text.layout(i, &style, 1., None, "ع", &mut run);
+            assert_eq!(
+                run.glyphs[0].key.font_id, text.aliases[expected].id,
+                "case {i}"
+            );
+        }
+    }
+
+    #[test]
+    fn kern_zero_widens_inter_av() {
+        let mut text = inter();
+        let mut style = FontStyle {
+            size: 40,
+            ..Default::default()
+        };
+        let mut run = Run::default();
+        text.layout(0, &style, 1., None, "AV", &mut run);
+        assert_eq!(run.size.x, 52.);
+        style.features = crate::data::font_features(Some(&serde_json::json!({"kern":0}))).unwrap();
+        text.layout(1, &style, 1., None, "AV", &mut run);
+        assert!(run.size.x > 52., "{}", run.size.x);
+    }
+
+    #[test]
+    fn floating_numbers_use_the_style_font_after_a_change() {
+        let mut text = Text::default();
+        text.load_font(&crate::test_font("Inter-Regular.ttf"))
+            .unwrap();
+        text.load_font(&crate::test_font("NotoSansArabic.ttf"))
+            .unwrap();
+        text.prepare_number_font("Inter");
+        let inter = text
+            .sdf
+            .map(|(tile, advance)| (tile.unwrap().region.w, advance));
+        text.prepare_number_font("Noto Sans Arabic");
+        let noto = text
+            .sdf
+            .map(|(tile, advance)| (tile.unwrap().region.w, advance));
+        assert_ne!(inter, noto);
+        text.prepare_number_font("Inter");
+        assert_eq!(
+            text.sdf
+                .map(|(tile, advance)| (tile.unwrap().region.w, advance)),
+            inter
+        );
+    }
+
+    #[test]
+    fn wrapped_baselines_and_numbers_follow_line_height() {
+        let mut text = Text::default();
+        text.load_font(&DataPath::new(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../tests/golden/ui-kit/fonts/Inter-Regular.ttf"),
+        ))
+        .unwrap();
+        let mut run = Run::default();
+        let mut style = FontStyle {
+            size: 30,
+            ..Default::default()
+        };
+        for (multiple, step) in [(1.2_f32, 36.), (1., 30.), (1.5, 45.), (1.2, 36.)] {
+            style.line_height_bits = multiple.to_bits();
+            text.layout(0, &style, 1., Some(35.), "WWW", &mut run);
+            let y = run.glyphs.iter().map(|g| g.at.y).collect::<Vec<_>>();
+            assert_eq!(y, [y[0], y[0] + step, y[0] + 2. * step]);
+            assert_eq!(run.size.y, 3. * step);
+            text.layout(0, &style, 1., None, "123", &mut run);
+            assert_eq!(run.size.y, step);
+        }
+    }
+
+    #[test]
+    fn spacing_changes_the_wrap_boundary() {
+        let mut text = Text::default();
+        text.load_font(&crate::test_font("Inter-Regular.ttf"))
+            .unwrap();
+        let mut run = Run::default();
+        let mut style = FontStyle::default();
+        text.layout(0, &style, 1.0, None, "IIII", &mut run);
+        let width = run.size.x + 12.0;
+        let height = run.size.y;
+        style.spacing_bits = 4.0f32.to_bits();
+        text.layout(1, &style, 1.0, Some(width), "IIII", &mut run);
+        assert_eq!(run.size.y, height);
+        text.layout(1, &style, 1.0, Some(width - 2.0), "IIII", &mut run);
+        assert_eq!(run.size.y, height * 2.0);
+    }
+
+    #[test]
+    fn a_size_first_seen_after_load_is_warmed_a_few_glyphs_per_frame() {
+        let mut text = Text::default();
+        text.load_font(&crate::test_font("Inter-Regular.ttf"))
+            .unwrap();
+        let style = FontStyle {
+            family: "Inter".into(),
+            size: 20,
+            ..Default::default()
+        };
+        let mut run = Run::default();
+        // At load, the first layout of a size rasterises its printable ASCII glyphs.
+        text.layout(0, &style, 1.0, None, "Play", &mut run);
+        let loaded = text.atlas.glyphs.len();
+        assert!(loaded >= 90, "{loaded} glyphs warmed at load");
+
+        // Once frames run, a new size (a resize, a UI-scale step) rasterises nothing in
+        // the frame that first lays it out, and its number run is ready at once.
+        text.begin();
+        text.layout(0, &style, 1.5, None, "Play", &mut run);
+        text.layout(0, &style, 1.5, None, "12:30", &mut run);
+        assert_eq!((run.glyphs.len(), run.size.x > 0.0), (5, true));
+        assert_eq!(
+            text.atlas.glyphs.len(),
+            loaded,
+            "the new size was rasterised in the frame that first laid it out"
+        );
+        // The glyphs arrive over the next frames, a bounded number in each.
+        let mut frames = 0;
+        while text.atlas.glyphs.len() < loaded * 2 {
+            let before = text.atlas.glyphs.len();
+            text.begin();
+            assert!(text.atlas.glyphs.len() - before <= WARM_PER_FRAME);
+            frames += 1;
+            assert!(frames <= 3, "warming did not finish");
+        }
+    }
+}

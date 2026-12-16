@@ -1,0 +1,35 @@
+[package]
+name = "amper_vfx"
+description = "VFX recipes and presenter-facing quad batches: particles, flipbooks, trails, beams, decals and telegraphs."
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+readme.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+keywords = ["gamedev", "game-engine", "rendering"]
+categories = ["game-development", "rendering"]
+
+[features]
+dev = []
+webgpu = ["amper_render/webgpu"]
+webgl2 = ["amper_render/webgl2"]
+
+[dependencies]
+amper_core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+amper_client_core.workspace = true
+amper_assets.workspace = true
+amper_render.workspace = true
+glam.workspace = true
+bytemuck.workspace = true
+# WGSL validation of registered VFX shaders. Direct, not wgpu's re-export: the WebGPU browser build has no wgpu-core.
+naga = { version = "30.0.2", features = ["wgsl-in"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+pollster.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,25 @@
+{
+  "screen": "live",
+  "layer": "hud",
+  "no_truncation": true,
+  "fragments": ["gold", "heading"],
+  "root": {"box": {"style": {"size": ["100%", "100%"]}, "children": [
+    {"box": {"id": "status", "style": {"anchor": "top_left", "left": 64, "top": 64, "size": [760, "auto"],
+      "padding": 32, "gap": 20, "background": "$colours.panel", "radius": 16, "border": "$colours.edge",
+      "border_width": 3}, "children": [
+      {"fragment": "heading", "style": {"size": [240, 80]}},
+      {"text": {"id": "hint", "text": "F2 opens the inspector. Pin the title, click size and enter [696,80]. Press Enter to preview.",
+        "style": {"wrap": true, "size": [696, "auto"], "font_size": 30, "colour": "$colours.muted"}}},
+      {"bar": {"id": "health", "bind": "health", "colour": "$colours.health", "style": {"size": [696, 24]}}},
+      {"fragment": "gold"}
+    ]}},
+    {"box": {"id": "card", "style": {"anchor": "bottom_center", "bottom": 200, "size": [600, 220], "padding": 32,
+      "gap": 12, "rotate": -8, "background": "$colours.card", "radius": 20, "border": "$colours.accent",
+      "border_width": 4}, "children": [
+      {"text": {"id": "card_title", "text": "Quest", "style": {"font_size": 50, "colour": "$colours.text"}}},
+      {"text": {"id": "card_body", "bind": "quest", "style": {"font_size": 32, "colour": "$colours.muted"}}}
+    ]}},
+    {"button": {"id": "play", "label": "Play", "on": {"activate": "play"},
+      "style": {"anchor": "bottom_left", "left": 64, "bottom": 64, "size": [320, 96]}}}
+  ]}}
+}

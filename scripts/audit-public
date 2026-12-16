@@ -1,0 +1,115 @@
+#!/usr/bin/env python3
+"""Audit an export or the tracked working tree without echoing matching text."""
+import argparse
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tempfile
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("directory", type=Path, nargs="?")
+args = parser.parse_args()
+repo = Path(__file__).resolve().parents[1]
+root = (args.directory or repo).resolve(strict=True)
+if not root.is_dir():
+    parser.error("expected a directory")
+
+# Character classes keep this rule from matching its own definition.
+engine = re.compile(
+    r"\b(?:g[o]dot(?:engine|[0-9]+)?|g[d]script|u[n]ity(?:3d)?|u[n]real(?:engine)?|"
+    r"b[e]vy|f[y]rox|c[r]yengine|g[a]memaker|d[e]fold|c[o]cos(?:2d(?:-x)?)?|"
+    r"s[t]ride|o[3]de|f[l]ax|l[o]ve2d|l[ö]ve|p[h]aser|b[a]bylon(?:js)?|"
+    r"p[l]aycanvas|r[p]g\s+maker|i[d]\s+tech|f[r]ostbite|m[o]nogame|"
+    r"l[i]bgdx|g[a]medevelop|g[d]evelop|r[a]ylib)\b|\.g[d]\b", re.I)
+address = re.compile(r"(?<!\w)(?:\d{1,3}\.){3}\d{1,3}(?!\w)")
+extra = os.getenv("AMPER_PRIVATE_PATTERNS")
+private = [re.compile(row, re.I) for row in Path(extra).read_text().splitlines()
+           if row.strip() and not row.startswith("#")] if extra else []
+
+
+def forbidden_ip(match):
+    octets = tuple(map(int, match.split(".")))
+    return (max(octets) <= 255 and octets[0] != 127 and octets != (0, 0, 0, 0)
+            and octets[:3] not in {(192, 0, 2), (198, 51, 100), (203, 0, 113)})
+
+
+def technical_use(path, line, word):
+    # Existing audio effects, clip names, buffer pitches and serialized fields
+    # share spellings with products. Keep source and wire compatibility.
+    if word == "s" + "tride":
+        if path.endswith((".rs", ".py", ".mjs", ".wgsl")) and path.startswith(
+                ("crates/", "ci/", "templates/")) and not line.lstrip().startswith(("//", "#")):
+            return bool(re.search(r'[=+*/:,(.<>\[\]-]', line))
+        if path == "tests/motion/stand-in.json":
+            return '"clip": "' + word + '"' in line
+        return bool(re.search(
+            r"\b(?:different|moving|forward|right|atlas|row|one|byte|tick's) s[t]ride\b|"
+            r"\bs[t]ride(?: lengths?| around| heading| ratio| scaling| \(the clip| with a |, step| clip)|"
+            r'foot locking, s[t]ride$|[`"]s[t]ride[`"]', line))
+    if word.lower() == "p" + "haser" and ("{" in line or "chorus" in line.lower()):
+        return path in {"crates/amper_audio/src/fx.rs", "crates/amper_tools/src/editor/audio.rs"}
+    if word == "u" + "nity":
+        return path in {"crates/amper_client/src/cues.rs", "crates/amper_render/src/bringup.rs"} and (
+            line.lstrip().startswith(('#[serde(default = "', "fn ", "pub ")) or ".time." in line)
+    return False
+
+
+def violations(path, line):
+    if any(not technical_use(path, line, m[0]) for m in engine.finditer(line)):
+        yield "engine"
+    for match in address.finditer(line):
+        if (path == "crates/amper_client/src/mobile.rs"
+                and line.strip().startswith("Chrome/" + match[0] + " Mobile Safari/")):
+            continue
+        if forbidden_ip(match[0]):
+            yield "IPv4"
+    if any(pattern.search(line) for pattern in private):
+        yield "private pattern"
+
+
+def files():
+    if args.directory is None and (repo / ".git").exists():
+        paths = subprocess.check_output(["git", "ls-files", "-z"], cwd=root)
+        return [root / os.fsdecode(name) for name in paths.split(b"\0") if name]
+    return sorted(root.rglob("*"))
+
+
+def audit():
+    errors = texts = large = 0
+    leaks = shutil.which("gitleaks")
+    with tempfile.TemporaryDirectory() as temp:
+        source = root if args.directory else Path(temp)
+        for file in files():
+            if file.is_symlink() or not file.is_file():
+                continue
+            name = file.relative_to(root).as_posix()
+            if leaks and not args.directory:
+                dest = source / name
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(file, dest)
+            with file.open("rb") as stream:
+                if b"\0" in stream.read(8192):
+                    if file.stat().st_size > 5_000_000:
+                        print(f"large binary: {name} ({file.stat().st_size} bytes)")
+                        large += 1
+                    continue
+                texts += 1
+                stream.seek(0)
+                for number, raw in enumerate(stream, 1):
+                    for reason in violations(name, raw.decode(errors="replace")):
+                        print(f"{name}:{number}: {reason}")
+                        errors += 1
+        if leaks:
+            result = subprocess.run([leaks, "detect", "--no-git", "--source", source, "--redact"],
+                                    timeout=300, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            print(f"gitleaks exit {result.returncode}")
+            errors += int(result.returncode != 0)
+        else:
+            print("gitleaks not installed, skipping secret detection")
+    print(f"{texts} text files, {large} large binaries, {errors} violations")
+    return int(bool(errors))
+
+
+raise SystemExit(audit())

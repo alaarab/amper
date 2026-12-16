@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+# Build a disposable downstream checkout against this engine, leaving the source alone.
+set -euo pipefail
+root=$PWD
+if [[ -z ${AMPER_GAME_CLIENT:-} || -z ${AMPER_GAME_SOURCE:-} ]]; then
+    selection=$(python3 ci/game-client.py "$HOME/Projects")
+    AMPER_GAME_SOURCE=${selection%/*}
+    AMPER_GAME_CLIENT=${selection##*/}
+fi
+src=${AMPER_GAME_SOURCE:?set AMPER_GAME_SOURCE}
+client=${AMPER_GAME_CLIENT:?set AMPER_GAME_CLIENT}
+work=$(mktemp -d "$PWD/.scratch/downstream.XXXXXX")
+trap 'rm -rf "$work"' EXIT
+ln -s "$root" "$work/amper"
+GIT_LFS_SKIP_SMUDGE=1 git clone -q --shared --no-checkout "$src" "$work/game"
+cd "$work/game"
+git -c advice.detachedHead=false checkout -q --detach "${AMPER_GAME_REF:-HEAD}"
+git rev-parse HEAD
+# A downstream without a root workspace keeps its client manifest in a subdirectory.
+cd "${AMPER_GAME_DIR:-.}"
+python3 - "$root" <<'PY'
+from pathlib import Path
+import sys, tomllib, json
+root = Path(sys.argv[1])
+manifest = tomllib.loads(Path('Cargo.toml').read_text())
+deps = {}
+tables = [manifest.get('workspace', {}), manifest, *manifest.get('target', {}).values()]
+for table in tables:
+    for key in ('dependencies', 'dev-dependencies', 'build-dependencies'):
+        deps.update(table.get(key, {}))
+with open('Cargo.toml','a') as out:
+    for url in sorted({d['git'] for n,d in deps.items() if n.startswith('amper_') and isinstance(d,dict) and 'git' in d}):
+        print(f'\n[patch.{json.dumps(url)}]', file=out)
+        for crate in sorted((root/'crates').iterdir()):
+            if (crate/'Cargo.toml').exists():
+                print(crate.name, '= { path =', json.dumps(str(crate)), '}', file=out)
+PY
+cargo metadata --format-version 1 > "$work/meta"
+python3 - "$root" "$work/meta" <<'PY'
+import json, sys
+from pathlib import Path
+root = Path(sys.argv[1])/'crates'
+paths = [Path(p['manifest_path']).resolve() for p in json.load(open(sys.argv[2]))['packages'] if (root/p['name']/'Cargo.toml').exists()]
+if not paths or any(root not in path.parents for path in paths):
+    sys.exit("downstream did not resolve the local engine")
+PY
+status=0
+cargo check --keep-going --workspace --all-targets || status=1
+# Only clients that declare heap-scopes get the extra profiling build.
+if python3 - "$work/meta" "$client" <<'PY'
+import json, sys
+packages = json.load(open(sys.argv[1]))['packages']
+sys.exit(0 if any(p['name'] == sys.argv[2] and 'heap-scopes' in p['features'] for p in packages) else 1)
+PY
+then
+    cargo check --keep-going -p "$client" --features heap-scopes --all-targets || status=1
+fi
+exit "$status"

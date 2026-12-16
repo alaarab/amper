@@ -1,0 +1,98 @@
+[package]
+name = "amper_tools"
+description = "Verification kit: scenarios, replay, fuzzing, parity checks, benchmarks and native-versus-WASM comparison."
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+readme.workspace = true
+# The verification kit compiles in fixtures from this repository (tests/motion), so it is used from a
+# checkout and never published.
+publish = false
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+keywords = ["gamedev", "game-engine", "deterministic", "wasm"]
+categories = ["game-development"]
+
+[[bin]]
+name = "amper"
+path = "src/main.rs"
+
+[[test]]
+name = "golden"
+path = "tests/golden.rs"
+harness = false
+required-features = ["golden"]
+
+[[test]]
+name = "debug_views"
+path = "tests/debug_views.rs"
+harness = false
+required-features = ["golden"]
+
+[features]
+default = []
+golden = ["amper_client/capture", "dep:gltf"]
+
+[dependencies]
+toml_edit = { version = "0.25", default-features = false, features = ["parse"] }
+amper_nav = { path = "../amper_nav", version = "0.3.5" }
+amper_2d.workspace = true
+tungstenite = "0.30"
+amper_debug.workspace = true
+amper_blockout = { path = "../amper_blockout" }
+amper_edit.workspace = true
+amper_core.workspace = true
+amper_net.workspace = true
+amper_derive.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+arboard.workspace = true
+amper_script = { path = "../amper_script", features = ["client"] }
+tempfile = "3"
+amper_plugin = { path = "../amper_plugin" }
+eframe = { version = "0.32", default-features = false, features = ["glow", "x11", "wayland"] }
+amper_physics = { path = "../amper_physics" }
+amper_render.workspace = true
+glam.workspace = true
+rayon = "1.12"
+amper_provenance.workspace = true
+winit.workspace = true
+amper_ui.workspace = true
+amper_anim.workspace = true
+amper_assets.workspace = true
+amper_audio.workspace = true
+amper_client_core.workspace = true
+amper_client = { workspace = true, features = ["dev"] }
+png.workspace = true
+zune-jpeg = "0.5"
+zune-core = "0.5"
+kira = { workspace = true, features = ["ogg","vorbis","wav","pcm"] }
+vorbis_rs = { version = "0.5.5", default-features = false }
+zstd = { version = "0.13", default-features = false }
+half = "2"
+gltf = { workspace = true, optional = true }
+
+[target.'cfg(any(target_os = "linux", target_vendor = "apple"))'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
+[target.'cfg(unix)'.dependencies]
+gif = { version = "0.14", default-features = false, features = ["std", "raii_no_panic"] }
+
+[lints]
+workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies.amper_hot]
+path = "../amper_dylib/hot"
+version = "0.3.5"
+
+[build-dependencies]
+syn.workspace = true
+quote.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(not(any(target_arch = "wasm32", target_os = "android")))'.dev-dependencies]
+pollster.workspace = true

@@ -1,0 +1,22 @@
+{
+  "contexts": {
+    "play": {
+      "actions": {
+        "dash": {
+          "kind": "button",
+          "bindings": [{"device": "keyboard_mouse", "control": "Space"}, {"device": "gamepad", "control": "South"}]
+        },
+        "move": {
+          "kind": "axis2",
+          "bindings": [
+            {"device": "keyboard_mouse", "control": "KeyA:-x"},
+            {"device": "keyboard_mouse", "control": "KeyD:+x"},
+            {"device": "keyboard_mouse", "control": "KeyS:+y"},
+            {"device": "keyboard_mouse", "control": "KeyW:-y"},
+            {"device": "gamepad", "control": "LeftStick"}
+          ]
+        }
+      }
+    }
+  }
+}

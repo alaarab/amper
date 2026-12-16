@@ -1,0 +1,165 @@
+use amper_crash::{Destination, Inbox, consent::Choice};
+use std::{fs, path::PathBuf, process::Command, time::Duration};
+
+fn setup(name: &str) -> (PathBuf, Inbox) {
+    let dir = std::env::temp_dir().join(format!("amper-{}-{name}", std::process::id()));
+    assert!(!dir.exists());
+    let inbox = Inbox::open(&dir, &"a".repeat(64)).unwrap();
+    (dir, inbox)
+}
+#[inline(never)]
+fn forced_failure() {
+    panic!("forced playtest failure")
+}
+#[test]
+fn forced_crash() {
+    if let Some(dir) = std::env::var_os("AMPER_TEST_PANIC") {
+        Inbox::open(dir.as_ref(), &"a".repeat(64))
+            .unwrap()
+            .install();
+        forced_failure();
+    }
+    let (dir, inbox) = setup("panic");
+    let result = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "forced_crash"])
+        .env("AMPER_TEST_PANIC", &dir)
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    let report = fs::read_to_string(&inbox.pending().unwrap()[0]).unwrap();
+    assert!(report.contains("reports::forced_failure"), "{report}");
+    fs::remove_dir_all(dir).unwrap();
+}
+#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+#[test]
+fn native_abort() {
+    if let Some(dir) = std::env::var_os("AMPER_TEST_ABORT") {
+        let inbox = Inbox::open(dir.as_ref(), &"a".repeat(64)).unwrap();
+        let _guard =
+            amper_crash::native::attach(&inbox, env!("CARGO_BIN_EXE_amper-monitor").as_ref())
+                .unwrap();
+        std::process::abort();
+    }
+    let (dir, inbox) = setup("abort");
+    let result = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "native_abort"])
+        .env("AMPER_TEST_ABORT", &dir)
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    let files = inbox.pending().unwrap();
+    assert_eq!(files.len(), 1, "{result:?}");
+    assert!(fs::read(&files[0]).unwrap().starts_with(b"MDMP"));
+    if std::env::var_os("AMPER_CHECK_SYMBOLS").is_some() {
+        let exe = std::env::current_exe().unwrap();
+        let archive = dir.join("symbols");
+        let build = archive.join("a".repeat(64));
+        fs::create_dir_all(&build).unwrap();
+        let binary = build.join(exe.file_name().unwrap());
+        fs::copy(&exe, &binary).unwrap();
+        for path in [&binary, &files[0]] {
+            assert!(
+                Command::new("python3")
+                    .arg("../../examples/crash-collector/symbolicate.py")
+                    .arg(&archive)
+                    .arg(path)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        let trace = fs::read_to_string(files[0].with_extension("trace")).unwrap();
+        assert!(trace.contains("reports::native_abort"), "{trace}");
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+#[test]
+fn private_until_approved() {
+    let (dir, inbox) = setup("private");
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let dest = Destination::new(&format!("http://{}/reports", server.server_addr())).unwrap();
+    let path = dir.join(format!("{}-1-2-3.panic", "a".repeat(64)));
+    fs::write(&path, "local").unwrap();
+    inbox.decide(&path, Choice::Later, None).unwrap();
+    dest.telemetry(&inbox, false, Some("launch")).unwrap();
+    dest.telemetry(&inbox, true, Some("level")).unwrap();
+    assert_eq!(dest.flush(&inbox, false).unwrap(), 0);
+    assert!(
+        server
+            .recv_timeout(Duration::from_millis(50))
+            .unwrap()
+            .is_none()
+    );
+    inbox.decide(&path, Choice::Delete, None).unwrap();
+    assert!(!path.exists());
+    fs::remove_dir_all(dir).unwrap();
+}
+#[test]
+fn retry_after_restart() {
+    let (dir, inbox) = setup("retry");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+    let dest = Destination::new(&format!("http://{addr}/reports")).unwrap();
+    let path = dir.join(format!("{}-1-2-3.panic", "a".repeat(64)));
+    fs::write(&path, "trace").unwrap();
+    inbox.decide(&path, Choice::Send, Some(&dest)).unwrap();
+    assert!(dest.flush(&inbox, false).is_err());
+    let reopened = Inbox::open(&dir, &"b".repeat(64)).unwrap();
+    let server = tiny_http::Server::http(addr).unwrap();
+    let worker = std::thread::spawn(move || {
+        let mut req = server
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        let mut body = String::new();
+        req.as_reader().read_to_string(&mut body).unwrap();
+        assert_eq!(body, "trace");
+        req.respond(tiny_http::Response::empty(201)).unwrap();
+    });
+    assert_eq!(dest.flush(&reopened, false).unwrap(), 1);
+    worker.join().unwrap();
+    assert_eq!(dest.flush(&reopened, false).unwrap(), 0);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn withdrawal_covers_previous_endpoints() {
+    let (dir, inbox) = setup("withdraw");
+    let old = Destination::new("https://one.invalid/reports").unwrap();
+    let new = Destination::new("https://two.invalid/reports").unwrap();
+    old.telemetry(&inbox, true, Some("opened")).unwrap();
+    new.telemetry(&inbox, false, None).unwrap();
+    let path = dir.join(format!("{}-1-2-3.dmp", "a".repeat(64)));
+    fs::write(&path, "private").unwrap();
+    fs::write(path.with_extension("trace"), "derived").unwrap();
+    inbox.decide(&path, Choice::Send, Some(&old)).unwrap();
+    assert!(!path.with_extension("trace").exists());
+    assert_eq!(inbox.withdraw().unwrap(), 1);
+    assert_eq!(old.flush(&inbox, true).unwrap(), 0);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn replacement_after_approval_is_not_sent() {
+    let (dir, inbox) = setup("replace");
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let destination =
+        Destination::new(&format!("http://{}/reports", server.server_addr())).unwrap();
+    let path = dir.join(format!("{}-1-2-3.panic", "a".repeat(64)));
+    fs::write(&path, "approved").unwrap();
+    inbox
+        .decide(&path, Choice::Send, Some(&destination))
+        .unwrap();
+    let queue = fs::read_dir(&dir).unwrap().next().unwrap().unwrap().path();
+    let queued = fs::read_dir(queue).unwrap().next().unwrap().unwrap().path();
+    fs::write(queued, "replaced").unwrap();
+    assert!(destination.flush(&inbox, false).is_err());
+    assert!(
+        server
+            .recv_timeout(Duration::from_millis(50))
+            .unwrap()
+            .is_none()
+    );
+    fs::remove_dir_all(dir).unwrap();
+}

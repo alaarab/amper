@@ -1,0 +1,12 @@
+/target
+book/build/
+.scratch/
+**/.scratch/
+tools/csharp-ref/bin/
+tools/csharp-ref/obj/
+node_modules/
+spikes/target/
+spikes/assets/
+.cargo-home/
+tests/art/*/out/
+.amper-cache/

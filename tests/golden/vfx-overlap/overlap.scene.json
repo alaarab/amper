@@ -1,0 +1,83 @@
+{
+  "id": "overlap",
+  "journal": "journal.json",
+  "tick": 0,
+  "subtick": 0,
+  "camera": {
+    "view": [
+      [
+        0.888803167408494,
+        0.0,
+        -0.45828913319500464,
+        -0.0
+      ],
+      [
+        -0.25782748980249,
+        0.8267381166517691,
+        -0.5000290711321018,
+        -0.24802143499553075
+      ],
+      [
+        0.3788850948596099,
+        0.5625869590339663,
+        0.7348074566974253,
+        -8.87854072287686
+      ],
+      [
+        0,
+        0,
+        0,
+        1
+      ]
+    ],
+    "projection": [
+      [
+        0.4166666666666667,
+        0,
+        0,
+        0
+      ],
+      [
+        0,
+        0.4166666666666667,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        -0.033444816053511704,
+        -0.003344481605351171
+      ],
+      [
+        0,
+        0,
+        0,
+        1
+      ]
+    ],
+    "clip_depth": "wgpu"
+  },
+  "resolution": [
+    320,
+    320
+  ],
+  "ui": "off",
+  "seed": 17,
+  "notes": "Immediate cyan and recipe green warnings overlap an orange emissive mesh and red signature quad.",
+  "thresholds": {
+    "flip_mean": 0.008,
+    "flip_p99": 0.05,
+    "ssim": 0.995
+  },
+  "masks": {
+    "crossings": {
+      "png": "crossings.png",
+      "thresholds": {
+        "flip_mean": 0.018,
+        "flip_p99": 0.15,
+        "ssim": 0.975
+      }
+    }
+  }
+}

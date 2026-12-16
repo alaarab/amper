@@ -1,0 +1,66 @@
+[package]
+name = "amper_render"
+description = "wgpu scene renderer: passes, materials, skinning, shadows, post-processing and a WebGL2 fallback."
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+readme.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+keywords = ["gamedev", "game-engine", "rendering", "wgpu"]
+categories = ["rendering::engine", "rendering", "game-development"]
+
+[features]
+dev = ["amper_assets/dev", "dep:naga"]
+default = []
+load-profile = ["amper_assets/load-profile"]
+webgpu = ["wgpu/webgpu"]
+webgl2 = ["wgpu/webgl"]
+# `amper_render::fxc`: the D3D12 HLSL a Windows player's FXC compiles, for offline checks (ci/fxc-check.sh).
+fxc = ["dep:naga"]
+
+[dependencies]
+amper_debug.workspace = true
+pollster.workspace = true
+amper_client_core.workspace = true
+amper_assets.workspace = true
+wgpu.workspace = true
+glam.workspace = true
+half = "2.7"
+image = { version = "0.25.10", default-features = false, features = ["hdr"] }
+bytemuck.workspace = true
+log.workspace = true
+web-time.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+naga = { version = "30.0.2", features = ["wgsl-in", "hlsl-out"], optional = true }
+
+[dev-dependencies]
+amper_anim.workspace = true
+pollster.workspace = true
+png.workspace = true
+naga = { version = "30.0.2", features = ["wgsl-in", "glsl-out", "spv-out", "hlsl-out", "msl-out"] }
+
+[[test]]
+name = "d3d12_fxc"
+required-features = ["fxc"]
+
+[[example]]
+name = "wgpu_heap"
+required-features = ["amper_client_core/heap-scopes"]
+
+[lints]
+workspace = true
+
+[[example]]
+name = "stream_heap"
+required-features = ["amper_client_core/heap-scopes"]
+
+[dependencies.flate2]
+version = "1"
+
+[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+wasm-bindgen.workspace = true
+wasm-bindgen-futures.workspace = true
+web-sys.workspace = true

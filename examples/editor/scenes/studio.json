@@ -1,0 +1,70 @@
+{
+  "stage": {
+    "components": {
+      "Environment": {
+        "ambient": { "kind": "Color", "value": { "Color": [0.42, 0.45, 0.52, 1.0] }, "range": null },
+        "fog_density": { "kind": "f32", "value": { "Number": 0.004 }, "range": [0.0, 0.2] },
+        "sky": { "kind": "Color", "value": { "Color": [0.055, 0.08, 0.12, 1.0] }, "range": null }
+      },
+      "Mesh": {
+        "tint": { "kind": "Color", "value": { "Color": [0.18, 0.26, 0.36, 1.0] }, "range": null }
+      }
+    },
+    "transform": {
+      "rotation": [0.0, 0.0, 0.0, 1.0],
+      "scale": [5.0, 0.2, 3.0],
+      "translation": [0.0, -0.16, 0.0]
+    }
+  },
+  "stage/key": {
+    "components": {
+      "Light": {
+        "color": { "kind": "Color", "value": { "Color": [1.0, 0.84, 0.6, 1.0] }, "range": null },
+        "kind": { "kind": "String", "value": { "Text": "point" }, "range": null },
+        "power": { "kind": "f32", "value": { "Number": 1.2 }, "range": [0.0, 100.0] },
+        "range": { "kind": "f32", "value": { "Number": 6.0 }, "range": [0.0, 1000.0] }
+      }
+    },
+    "transform": {
+      "rotation": [0.0, 0.0, 0.0, 1.0],
+      "scale": [1.0, 1.0, 1.0],
+      "translation": [-2.35, 1.6, 0.6]
+    }
+  },
+  "stage/mini": {
+    "components": {
+      "Mesh": {
+        "asset": { "kind": "String", "value": { "Asset": { "path": "bobbin.glb", "extensions": ["glb", "gltf", "zpak"] } }, "range": null }
+      }
+    },
+    "transform": {
+      "rotation": [0.0, 0.0, 0.0, 1.0],
+      "scale": [1.6, 1.6, 1.6],
+      "translation": [-0.1, -0.08, 1.0]
+    }
+  },
+  "stage/upright": {
+    "components": {
+      "Mesh": {
+        "asset": { "kind": "String", "value": { "Asset": { "path": "bobbin.glb", "extensions": ["glb", "gltf", "zpak"] } }, "range": null }
+      }
+    },
+    "transform": {
+      "rotation": [0.0, 0.0, 0.0, 1.0],
+      "scale": [4.0, 4.0, 4.0],
+      "translation": [-1.0, -0.26, 0.0]
+    }
+  },
+  "stage/block": {
+    "components": {
+      "Mesh": {
+        "asset": { "kind": "String", "value": { "Asset": { "path": "bobbin.glb", "extensions": ["glb", "gltf", "zpak"] } }, "range": null }
+      }
+    },
+    "transform": {
+      "rotation": [0.0, 0.0, 0.0, 1.0],
+      "scale": [3.0, 3.0, 3.0],
+      "translation": [1.0, -0.185, 0.0]
+    }
+  }
+}

@@ -1,0 +1,5 @@
+{
+  "scene_roots": ["scenes"],
+  "asset_roots": [".", "../../tests/art/bobbin/export"],
+  "prefab_dirs": []
+}

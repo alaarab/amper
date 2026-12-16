@@ -1,0 +1,179 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/amper_core",
+    "crates/amper_debug",
+    "crates/amper_physics",
+    "crates/amper_nav",
+    "crates/amper_blockout",
+    "crates/amper_derive",
+    "crates/amper_edit",
+    "crates/amper_script",
+    "crates/amper_net",
+    "crates/amper_server",
+    "crates/amper_lobby",
+    "crates/amper_client_core",
+    "crates/amper_assets",
+    "crates/amper_anim",
+    "crates/amper_render",
+    "crates/amper_2d",
+    "crates/amper_vfx",
+    "crates/amper_ui",
+    "crates/amper_audio",
+    "crates/amper_video",
+    "crates/amper_input",
+    "crates/amper_xr",
+    "crates/amper_platform",
+    "crates/amper_save",
+    "crates/amper_client",
+    "crates/amper_dylib",
+    "crates/amper_dylib/hot",
+    "crates/editable-dynamic",
+    "crates/amper_update",
+    "crates/amper_accounts",
+
+    "crates/amper_provenance",
+    "crates/amper_crash",
+    "crates/amper_plugin",
+    "crates/amper_tools",
+]
+
+[workspace.package]
+edition = "2024"
+version = "0.3.5"
+license = "MIT OR Apache-2.0"
+authors = ["The Amper Authors"]
+repository = "https://github.com/alaarab/amper"
+readme = "README.md"
+rust-version = "1.100"
+
+[workspace.dependencies]
+amper_debug = { version = "0.3.5", path = "crates/amper_debug" }
+amper_provenance = { version = "0.3.5", path = "crates/amper_provenance" }
+amper_core = { version = "0.3.5", path = "crates/amper_core" }
+libm = "0.2.16"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1.0.157", features = ["float_roundtrip"] }
+sha2 = "0.11"
+amper_derive = { version = "0.3.5", path = "crates/amper_derive" }
+amper_edit = { version = "0.3.5", path = "crates/amper_edit" }
+amper_net = { version = "0.3.5", path = "crates/amper_net" }
+# M2 client (docs/specs/client.md)
+amper_client_core = { version = "0.3.5", path = "crates/amper_client_core" }
+amper_assets = { version = "0.3.5", path = "crates/amper_assets" }
+amper_anim = { version = "0.3.5", path = "crates/amper_anim" }
+amper_render = { version = "0.3.5", path = "crates/amper_render" }
+amper_2d = { version = "0.3.5", path = "crates/amper_2d" }
+amper_vfx = { version = "0.3.5", path = "crates/amper_vfx" }
+amper_ui = { version = "0.3.5", path = "crates/amper_ui" }
+amper_audio = { version = "0.3.5", path = "crates/amper_audio" }
+amper_input = { version = "0.3.5", path = "crates/amper_input" }
+amper_platform = { version = "0.3.5", path = "crates/amper_platform" }
+amper_client = { version = "0.3.5", path = "crates/amper_client" }
+glam = { version = "0.34", features = ["bytemuck", "serde"] }
+bytemuck = { version = "1", features = ["derive"] }
+indexmap = "2"
+gltf = { version = "1.4", features = ["KHR_materials_emissive_strength", "extras", "names"] }
+ktx2 = "0.5"
+ruzstd = "0.9"
+png = "0.18"
+notify = "9"
+# Keep wgpu's native defaults. amper_render selects exactly one browser backend
+# so even a blocked navigator.gpu getter cannot prevent the GL bundle starting.
+wgpu = { version = "30.0.2", default-features = false, features = ["std", "parking_lot", "dx12", "metal", "gles", "vulkan", "wgsl"] }
+winit = "0.30.13"
+taffy = "0.16"
+cosmic-text = "0.19"
+unicode-segmentation = "1.13"
+kira = { version = "0.12", default-features = false }
+gilrs = "0.11"
+steamworks = "0.13.1"
+pollster = "1"
+dirs = "6"
+# Text-field paste and copy on native. No image support; Wayland through data-control.
+arboard = { version = "3.7", default-features = false, features = ["wayland-data-control"] }
+log = "0.4"
+web-time = "1"
+# M2 netcode (docs/specs/netcode.md)
+web-transport-quinn = { version = "0.14", default-features = false }
+web-transport-wasm = "0.8"
+web-transport-trait = "0.5"
+quinn = { version = "0.11", default-features = false, features = ["rustls-ring", "runtime-tokio", "bloom", "log", "platform-verifier"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rustls-acme = { version = "0.15", default-features = false, features = ["ring", "tls12", "webpki-roots"] }
+rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
+tokio = { version = "1", features = ["full"] }
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "rustls-tls-native-roots", "rustls-tls-webpki-roots"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["tls12", "logging"] }
+futures-util = { version = "0.3", features = ["sink"] }
+socket2 = "0.6"
+bytes = "1"
+rtrb = "0.4"
+crossbeam-queue = "0.3"
+arrayvec = "0.7"
+syn = { version = "3", features = ["full"] }
+quote = "1"
+proc-macro2 = "1"
+proptest = "1"
+wasm-bindgen = "=0.2.130"
+wasm-bindgen-futures = "0.4"
+web-sys = { version = "0.3", features = ["Window", "Document", "Element", "HtmlCanvasElement", "HtmlInputElement", "Storage", "Performance", "PerformanceMark", "PerformanceMarkOptions", "Location", "UrlSearchParams", "console", "KeyboardEvent", "MouseEvent", "Navigator", "Gamepad", "VisibilityState", "ImageBitmap", "OffscreenCanvas", "OffscreenCanvasRenderingContext2d", "ImageData", "CustomEvent", "CustomEventInit", "EventTarget"] }
+js-sys = "0.3"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+disallowed_methods = "deny"
+disallowed_types = "deny"
+
+# Line tables only in dev builds too: backtraces keep file and line, and the shared build directory stays small
+# (full debug info was most of the ~45 GB the workers' builds reached).
+[profile.dev]
+split-debuginfo = "unpacked"
+debug = "line-tables-only"
+
+# Third-party dependencies carry no debug info in dev and test builds: they were most of each build directory, and we
+# never step through wgpu or quinn. Our own crates keep line tables for backtraces.
+[profile.dev.package."*"]
+debug = false
+
+[profile.release]
+debug = "line-tables-only"
+
+[profile.shipping]
+inherits = "release"
+debug = false
+strip = "symbols"
+lto = "thin"
+# Native asset loading catches decoder panics and returns an asset error.
+panic = "unwind"
+
+# Rules must behave the same in debug and release; overflow checks stay on in tests.
+[profile.test]
+overflow-checks = true
+
+[profile.wasm-shipping]
+inherits = "release"
+opt-level = "s"
+panic = "abort"
+lto = "fat"
+codegen-units = 1
+
+# Local edit runs. Keep assertions and incremental compilation, skip line tables.
+[profile.dev-fast]
+inherits = "dev"
+debug = false
+
+# Optimize shader translation and content hashing without optimizing the GPU stack.
+[profile.dev-fast.package.naga]
+opt-level = 1
+
+[profile.dev-fast.package.sha2]
+opt-level = 2
+
+[profile.dev-fast.package.amper_tools]
+codegen-units = 256
+
+[profile.dev-fast.package.editable-dynamic]
+codegen-units = 256

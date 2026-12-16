@@ -1,0 +1,260 @@
+{
+  "bg": [
+    1.0,
+    0.957,
+    0.839
+  ],
+  "end": [
+    0.945,
+    0.761,
+    0.62
+  ],
+  "ink": [
+    0.22,
+    0.118,
+    0.129
+  ],
+  "muted": [
+    0.439,
+    0.243,
+    0.208
+  ],
+  "accent": [
+    0.671,
+    0.196,
+    0.11
+  ],
+  "face": [
+    1.0,
+    0.957,
+    0.859
+  ],
+  "secondary": [
+    1.0,
+    0.933,
+    0.824
+  ],
+  "min_font_size": 16,
+  "stage": {
+    "size": [
+      "100%",
+      "100%"
+    ],
+    "gradient": {
+      "from": "$bg",
+      "to": "$end",
+      "angle": 120
+    },
+    "align": "center",
+    "justify": "center",
+    "flex": "row",
+    "gap": 85
+  },
+  "mark": {
+    "size": [
+      23,
+      52
+    ],
+    "radius": 3,
+    "rotate": 32,
+    "background": "$accent"
+  },
+  "echo": {
+    "extends": "$mark",
+    "background": "$ink"
+  },
+  "tag": {
+    "size": [
+      "100%",
+      28
+    ],
+    "colour": "$accent",
+    "font_size": 17,
+    "letter_spacing": 3
+  },
+  "title": {
+    "size": [
+      "100%",
+      80
+    ],
+    "font_size": 54,
+    "colour": "$ink",
+    "letter_spacing": -1
+  },
+  "body": {
+    "size": [
+      "100%",
+      80
+    ],
+    "font_size": 22,
+    "colour": "$muted",
+    "wrap": true,
+    "overflow": "ellipsis"
+  },
+  "line": {
+    "size": [
+      "100%",
+      35
+    ],
+    "font_size": 22,
+    "colour": "$ink",
+    "overflow": "ellipsis"
+  },
+  "code": {
+    "size": [
+      "100%",
+      68
+    ],
+    "font_size": 46,
+    "letter_spacing": 5,
+    "colour": "$accent"
+  },
+  "button": {
+    "size": [
+      "100%",
+      64
+    ],
+    "radius": 3,
+    "background": "$secondary",
+    "colour": "$ink",
+    "focus_ring": "$ink",
+    "font_size": 23,
+    "states": {
+      "hover": {
+        "background": "$ink",
+        "colour": "$bg"
+      },
+      "pressed": {
+        "background": "$muted",
+        "colour": "$bg"
+      }
+    }
+  },
+  "primary": {
+    "extends": "$button",
+    "background": "$accent",
+    "colour": "$face"
+  },
+  "field": {
+    "extends": "$button",
+    "border": "$muted",
+    "border_width": 2
+  },
+  "meter": {
+    "size": [
+      "100%",
+      12
+    ],
+    "colour": "$accent"
+  },
+  "orbit": {
+    "anchor": "bottom_right",
+    "size": [
+      480,
+      480
+    ],
+    "right": -200,
+    "bottom": -240,
+    "radius": 4,
+    "border": "$accent",
+    "border_width": 48,
+    "opacity": 0.1,
+    "rotate": 32
+  },
+  "crest": {
+    "extends": "$orbit",
+    "anchor": "top_left",
+    "left": -310,
+    "top": -285,
+    "right": null,
+    "bottom": null,
+    "border_width": 22
+  },
+  "dot": {
+    "anchor": "top_left",
+    "size": [
+      10,
+      10
+    ],
+    "radius": 1,
+    "background": "$accent"
+  },
+  "small": {
+    "extends": "$button",
+    "size": [
+      "48%",
+      50
+    ],
+    "font_size": 19
+  },
+  "small_primary": {
+    "extends": "$small",
+    "background": "$accent",
+    "colour": "$face",
+    "states": {
+      "disabled": {
+        "background": "$secondary",
+        "colour": "$muted",
+        "border": "$muted"
+      }
+    }
+  },
+  "cell": {
+    "extends": "$button",
+    "font_size": 17,
+    "overflow": "ellipsis"
+  },
+  "seat": {
+    "extends": "$field",
+    "size": [
+      "100%",
+      52
+    ],
+    "font_size": 18,
+    "overflow": "ellipsis"
+  },
+  "timer": {
+    "extends": "$line",
+    "size": [
+      "100%",
+      62
+    ],
+    "font_size": 36,
+    "colour": "$accent",
+    "tabular": true
+  },
+  "pill": {
+    "size": [
+      "100%",
+      72
+    ],
+    "flex": "row",
+    "justify": "space_between",
+    "align": "center",
+    "padding": 12,
+    "radius": 36,
+    "background": "$secondary"
+  },
+  "cancel": {
+    "extends": "$primary",
+    "size": [
+      "37%",
+      48
+    ],
+    "font_size": 18,
+    "radius": 24
+  },
+  "toast": {
+    "size": [
+      340,
+      184
+    ],
+    "padding": 16,
+    "flex": "column",
+    "gap": 9,
+    "background": "$bg",
+    "border": "$accent",
+    "border_width": 2,
+    "radius": 4
+  }
+}

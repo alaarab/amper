@@ -1,0 +1,15 @@
+{
+  "required_units": ["dummy"],
+  "slip_p90_percent": 25.0,
+  "bone_over_28_per_10s": 2.0,
+  "bone_over_60_per_10s": 0.0,
+  "hip_over_6cm_per_10s": 2.0,
+  "pivot_hip_metres": 0.06,
+  "dash_exit_degrees": 28.0,
+  "dash_speed_ratio": 1.01,
+  "root_freezes": 0,
+  "catch_up_ratio": 1.2,
+  "world_jumps": 0,
+  "drawn_tick_rate": 1.0,
+  "contact_step_pairs": 0
+}

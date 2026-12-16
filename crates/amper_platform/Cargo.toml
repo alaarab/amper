@@ -1,0 +1,39 @@
+[package]
+name = "amper_platform"
+description = "Platform services for the Amper client: Steam, web and desktop."
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+readme = "README.md"
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+keywords = ["gamedev", "game-engine", "wasm"]
+categories = ["game-development"]
+
+[features]
+steam = ["dep:amper_save", "dep:log", "dep:steamworks", "steamworks/raw-bindings"]
+
+[dependencies]
+amper_input.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+log = { workspace = true, optional = true }
+amper_save = { path = "../amper_save", version = "0.3.5", optional = true }
+steamworks = { workspace = true, optional = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen.workspace = true
+web-sys.workspace = true
+
+[target.'cfg(target_os = "android")'.dependencies]
+android-activity = { version = "0.6", features = ["native-activity"] }
+jni = "0.22"
+[target.'cfg(target_os = "ios")'.dependencies]
+winit.workspace = true
+
+[dev-dependencies]
+amper_client_core.workspace = true
+
+[lints]
+workspace = true

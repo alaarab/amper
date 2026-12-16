@@ -1,0 +1,14 @@
+{
+    "screen": "rows", "layer": "menu",
+    "root": {"box": {"children": [
+        {"list": {
+            "id": "rows", "bind": "items", "row_height": 50,
+            "style": {"size": [300, 100], "anchor": "top_left"},
+            "item": {"box": {"children": [
+                {"text_input": {"id": "label", "bind": "label",
+                    "on": {"change": "rename"}, "style": {"size": [300, 50]}}}
+            ]}}
+        }},
+        {"button": {"id": "save", "on": {"activate": "save"}, "style": {"size": [120, 44]}}}
+    ]}}
+}

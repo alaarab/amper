@@ -1,0 +1,634 @@
+use super::*;
+use crate::{Anchor, Anchored, DataPath, SpawnParams, Vfx};
+use amper_assets::Assets;
+use amper_client_core::{Error, PaletteArena};
+use amper_render::{FrameGpu, RenderSetup, Renderer, Scene, SceneOverlays};
+use glam::Mat4;
+use std::time::{Duration, Instant};
+
+fn effect(n: u32, alpha: bool) -> Result<Vfx, Error> {
+    let mut fx = Vfx::with_capacity(1);
+    let blend = if alpha { "alpha" } else { "additive" };
+    let json = serde_json::json!({
+ "recipe":"mist","life":2,"anchor":"point","priority":"ambient","clock":"world",
+ "layers":[{"burst":{"count":n,"size":[[0,0.012],[1,0.001]],"blend":blend,"speed":[0.1,0.4],
+ "gpu":{"emission":{"sphere":0.3},"trail":0.02,"turbulence":0.05,"collision":true}}}]});
+    fx.load_recipes(&DataPath::from_bytes(
+        "mist.json",
+        serde_json::to_vec(&json)?,
+        0,
+    ))?;
+    let pos = Vec3::Z * 0.5;
+    let handle = fx.spawn(
+        fx.recipe("mist").unwrap(),
+        Anchor::Point(pos),
+        &SpawnParams {
+            seed: 123,
+            ..Default::default()
+        },
+    );
+    let i = fx.instances.get_mut(handle).unwrap();
+    i.resolved = Some(Anchored::point(pos));
+    i.layer_ages.fill(0.4);
+    Ok(fx)
+}
+
+#[test]
+fn shader_and_budget() -> Result<(), Error> {
+    crate::validate_wgsl("GPU particles", include_str!("../gpu.wgsl"))?;
+    assert_eq!(budgets(Preset::Mobile), (32768, 0));
+    assert_eq!(budgets(Preset::Medium), (262144, 4096));
+    assert_eq!(budgets(Preset::High), (1048576, 16384));
+    Ok(())
+}
+
+#[test]
+fn fallback_and_priority() -> Result<(), Error> {
+    let mut fx = effect(100000, false)?;
+    let view = crate::batch::View::new(Mat4::IDENTITY, None);
+    fx.build_quads(&view, Preset::High);
+    assert_eq!(fx.batch.placed().count(), 64);
+    fx.compute.enabled = true;
+    fx.compute.remaining = 100000;
+    fx.build_quads(&view, Preset::High);
+    assert_eq!(fx.batch.placed().count(), 0);
+    assert_eq!(fx.gpu_particle_slots(), 100000);
+    for (priority, bound, style) in [
+        ("major", false, "{}"),
+        ("critical", false, "{}"),
+        ("ambient", true, "{}"),
+        ("minor", false, r#"{"queue":3024}"#),
+        ("minor", false, r#"{"shape":"spark"}"#),
+        ("ambient", false, r#"{"motion":"swirl"}"#),
+        ("ambient", false, r#"{"motion":"pulse"}"#),
+    ] {
+        let mut layer: serde_json::Value = serde_json::from_str(style)?;
+        layer["count"] = 100.into();
+        layer["gpu"] = serde_json::json!({});
+        let source = serde_json::json!({
+            "recipe":"mist", "life":2, "anchor":"point", "clock":"world",
+            "priority":priority, "state_bound":bound, "layers":[{"burst":layer}]
+        });
+        fx.load_recipes(&DataPath::from_bytes(
+            "mist.json",
+            serde_json::to_vec(&source)?,
+            0,
+        ))?;
+        fx.compute.reset(Preset::High);
+        fx.build_quads(&view, Preset::High);
+        assert_eq!(fx.gpu_particle_slots(), 0, "{source}");
+        assert_eq!(fx.batch.placed().count(), 64, "{source}");
+    }
+    Ok(())
+}
+
+#[test]
+fn sorted_particles() -> Result<(), Error> {
+    render(&[3, 257, 2049], true, 2)
+}
+
+#[test]
+#[ignore = "benchmark completed frames on the local adapter"]
+fn benchmark() -> Result<(), Error> {
+    render(&[100000, 1000000], false, 6)?;
+    render(&[100000, 1000000], true, 3)
+}
+
+fn render(counts: &[u32], alpha: bool, frames: u32) -> Result<(), Error> {
+    let instance = Instance::default();
+    let Ok(adapter) =
+        pollster::block_on(instance.request_adapter(&RequestAdapterOptions::default()))
+    else {
+        assert!(std::env::var_os("CI").is_none());
+        return Ok(());
+    };
+    eprintln!("{:?}", adapter.get_info());
+    let (device, queue) = pollster::block_on(adapter.request_device(&DeviceDescriptor {
+        required_limits: Limits::downlevel_defaults(),
+        ..Default::default()
+    }))?;
+    let gpu = GpuCx::new(&device, &queue);
+    let format = TextureFormat::Rgba8UnormSrgb;
+    let mut renderer = Renderer::new(&gpu, format, Preset::High, &RenderSetup::default())?;
+    let output = device
+        .create_texture(&TextureDescriptor {
+            label: Some("particle benchmark"),
+            size: Extent3d {
+                width: 640,
+                height: 360,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format,
+            usage: TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        })
+        .create_view(&Default::default());
+    let scene = Scene::default();
+    let palettes = PaletteArena::new(1, 1);
+    let frame = FrameGpu {
+        time: Default::default(),
+        size: [640, 360],
+        scene: &scene,
+        palettes: &palettes,
+        view_projection: Mat4::IDENTITY,
+        view: None,
+        eye: None,
+        render_scale: 1.,
+    };
+    let assets = Assets::default();
+    for &count in counts {
+        let mut fx = effect(count, alpha)?;
+        let mut total = Duration::ZERO;
+        let mut previous = None;
+        let bench = frames > 2;
+        for iteration in 0..=frames {
+            // wall-clock: real time for the ignored completed-frame benchmark only.
+            let start = bench.then(Instant::now);
+            if bench {
+                fx.instances
+                    .get_mut(fx.active[0])
+                    .unwrap()
+                    .layer_ages
+                    .fill(0.4 + iteration as f32 / 60.);
+            }
+            let mut encoder = device.create_command_encoder(&Default::default());
+            renderer.encode(
+                &gpu,
+                &mut encoder,
+                &output,
+                &frame,
+                &assets,
+                SceneOverlays {
+                    vfx: Some(&mut fx),
+                    ui: None,
+                },
+            )?;
+            assert_eq!(fx.gpu_particle_slots(), count);
+            assert!(fx.gpu_particle_bytes() < 56 * count.next_power_of_two() as u64 + 8192);
+            let readback = (!bench).then(|| {
+                let keys = &fx.compute.resources.as_ref().unwrap().slots[0].keys;
+                let buffer = device.create_buffer(&BufferDescriptor {
+                    label: None,
+                    size: keys.size(),
+                    usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+                    mapped_at_creation: false,
+                });
+                encoder.copy_buffer_to_buffer(keys, 0, &buffer, 0, keys.size());
+                buffer
+            });
+            let submission = queue.submit([encoder.finish()]);
+            if let Some(buffer) = &readback {
+                buffer.slice(..).map_async(MapMode::Read, |r| r.unwrap());
+            }
+            device.poll(PollType::Wait {
+                submission_index: Some(submission),
+                timeout: Some(Duration::from_secs(30)),
+            })?;
+            if iteration > 0
+                && let Some(start) = start
+            {
+                total += start.elapsed();
+            }
+            if let Some(buffer) = readback {
+                let bytes = buffer.slice(..).get_mapped_range()?.to_vec();
+                let values: Vec<f32> = bytes
+                    .as_chunks::<8>()
+                    .0
+                    .iter()
+                    .map(|b| f32::from_ne_bytes(b[..4].try_into().unwrap()))
+                    .collect();
+                assert!(values.windows(2).all(|v| v[0] >= v[1]));
+                assert!(values[0] > values[count as usize - 1] && values[count as usize - 1] > -1.);
+                if let Some(old) = previous.replace(bytes.clone()) {
+                    assert_eq!(old, bytes);
+                }
+            }
+        }
+        if bench {
+            eprintln!(
+                "{count} particles (alpha={alpha}): {:?}/frame, {} resident bytes",
+                total / frames,
+                fx.gpu_particle_bytes()
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn rejects_bad_shapes_and_gradients() {
+    for json in [
+        r#"{"emission":{"mesh":[]}}"#,
+        r#"{"emission":{"mesh":[[[0,0,0],[1,0,0],[2,0,0]]]}}"#,
+        r#"{"emission":{"ring":[2,1]}}"#,
+        r#"{"colors":[[0.5,1,1,1,1],[0.4,1,1,1,1]]}"#,
+        r#"{"death":{"count":17,"life":1,"speed":2,"size":1,"color":[1,1,1,1]}}"#,
+    ] {
+        assert!(
+            serde_json::from_str::<Options>(json)
+                .unwrap()
+                .validate()
+                .is_err(),
+            "{json}"
+        );
+    }
+}
+
+#[test]
+fn mesh_gradient_and_death_on_device() -> Result<(), Error> {
+    let instance = Instance::default();
+    let Ok(adapter) =
+        pollster::block_on(instance.request_adapter(&RequestAdapterOptions::default()))
+    else {
+        assert!(std::env::var_os("CI").is_none());
+        return Ok(());
+    };
+    let (device, queue) = pollster::block_on(adapter.request_device(&DeviceDescriptor::default()))?;
+    let gpu = GpuCx::new(&device, &queue);
+    // Match the renderer's resolved depth encoding on both multisampled
+    // and single-sample presets. 0xbfffff / 0xffffff is just below 0.75.
+    for (preset, format, texel) in [
+        (Preset::High, TextureFormat::R32Float, 0.75f32.to_ne_bytes()),
+        (
+            Preset::Medium,
+            TextureFormat::R32Float,
+            0.75f32.to_ne_bytes(),
+        ),
+        (
+            Preset::Medium,
+            TextureFormat::Rgba8Unorm,
+            [191, 255, 255, 255],
+        ),
+    ] {
+        let depth = device.create_texture(&TextureDescriptor {
+            label: None,
+            size: Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format,
+            usage: TextureUsages::COPY_DST | TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            depth.as_image_copy(),
+            &texel,
+            TexelCopyBufferLayout::default(),
+            depth.size(),
+        );
+        let scene = SceneGpu {
+            sun: Default::default(),
+            points: &[],
+            cones: &[],
+            preset,
+            depth_format: TextureFormat::Depth32Float,
+            scene_depth: &depth.create_view(&Default::default()),
+            vfx_capture_depth: None,
+            size: [1, 1],
+            view: None,
+        };
+        let mut fx = effect(1, false)?;
+        let source =
+            br#"{"recipe":"mist","life":2,"anchor":"point","priority":"minor","clock":"world",
+ "layers":[{"burst":{"count":100,"size":[[0,1],[1,0]],"life":[1,1],"speed":[0,0],"velocity":[0,0,1],
+ "gpu":{"emission":{"mesh":[[[0,0,0],[0.1,0,0],[0,0.1,0]],[[0.2,0,0],[0.8,0,0],[0.2,0.6,0]]]},
+ "trail":0.1,"collision":true,"colors":[[0,1,0,0,1],[1,0,1,0,1]],
+ "death":{"count":1,"speed":0,"life":0.5,"size":1,"color":[0,0,1,1]}}}}]}"#;
+        fx.load_recipes(&DataPath::from_bytes("mist.json", &source[..], 0))?;
+        let view = crate::batch::View::new(Mat4::IDENTITY, None);
+        let buffer = device.create_buffer(&BufferDescriptor {
+            label: None,
+            size: 200 * 48,
+            usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut first = vec![];
+        for (step, age) in [0.2, 0.5, 1., 1.5, 0.2, 0.9].into_iter().enumerate() {
+            fx.instances
+                .get_mut(fx.active[0])
+                .unwrap()
+                .layer_ages
+                .fill(age);
+            fx.compute.begin(&device, scene.preset);
+            fx.build_quads(&view, scene.preset);
+            assert_eq!(fx.gpu_particle_slots(), 200);
+            let bytes = fx.compute.upload(&gpu, &scene, &[]);
+            assert_eq!(bytes, (148 + if step == 0 { 6 } else { 0 }) * 16);
+            let mut encoder = device.create_command_encoder(&Default::default());
+            fx.compute.encode(&mut encoder);
+            let particles = &fx.compute.resources.as_ref().unwrap().slots[0].particles;
+            encoder.copy_buffer_to_buffer(particles, 0, &buffer, 0, buffer.size());
+            queue.submit([encoder.finish()]);
+            buffer
+                .slice(..)
+                .map_async(MapMode::Read, |result| result.unwrap());
+            device.poll(PollType::Wait {
+                submission_index: None,
+                timeout: Some(Duration::from_secs(30)),
+            })?;
+            let mapped = buffer.slice(..).get_mapped_range()?;
+            let rows: &[[f32; 12]] = bytemuck::cast_slice(&mapped);
+            match step {
+                0 => {
+                    first = mapped.to_vec();
+                    assert!(rows.iter().step_by(2).filter(|p| p[0] >= 0.2).count() > 80);
+                    assert!((rows[0][2] - 0.7).abs() < 0.001 && (rows[0][6] - 0.6).abs() < 0.001);
+                    assert!((rows[0][3] - 0.8).abs() < 0.001 && (rows[0][9] - 0.2).abs() < 0.001);
+                    assert_eq!(rows[1][11], 0.);
+                }
+                1 => assert!((0.68..=0.75).contains(&rows[0][2])),
+                2 => {
+                    assert_eq!(rows[0][11], 0.);
+                    assert_eq!(rows[1][10], 1.);
+                    assert!(rows[1][2] <= 0.75);
+                }
+                4 => assert_eq!(first, mapped.to_vec()),
+                5 => assert!((rows[0][2] - 0.75).abs() < 0.001),
+                _ => assert!(rows.iter().all(|p| p[11] == 0.)),
+            }
+            drop(mapped);
+            buffer.unmap();
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn moving_camera_with_scatter_and_particles() -> Result<(), Error> {
+    use amper_render::{
+        CameraEffects, Look, ModelId, PointLight, Reflections, gi,
+        multimesh::{MultiMesh, Placement},
+        primitives, sky,
+    };
+    use glam::{Affine3A, Quat};
+    let instance = Instance::default();
+    let Ok(adapter) =
+        pollster::block_on(instance.request_adapter(&RequestAdapterOptions::default()))
+    else {
+        assert!(std::env::var_os("CI").is_none());
+        return Ok(());
+    };
+    let size = Extent3d {
+        width: 320,
+        height: 192,
+        depth_or_array_layers: 1,
+    };
+    let format = TextureFormat::Rgba8UnormSrgb;
+    let sky = sky::Sky::default().load(|_| unreachable!())?;
+    let model = ModelId(920);
+    let mut sphere = primitives::sphere(24, 16);
+    sphere.meshes[0].primitives[0].material = Some(0);
+    sphere.materials.push(amper_assets::Material {
+        shading: amper_assets::Shading::Pbr,
+        base_color: [0.8, 0.24, 0.08, 1.],
+        roughness: 0.32,
+        metallic: 0.1,
+        lobes: amper_assets::Lobes {
+            clearcoat: 1.,
+            coat_roughness: 0.15,
+            scattering: 0.5,
+            transmittance: 0.65,
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let group = Arc::new(MultiMesh::new(
+        (-5..=5).map(|i| {
+            Placement::new(
+                Affine3A::from_scale_rotation_translation(
+                    Vec3::splat(0.22),
+                    Quat::IDENTITY,
+                    Vec3::new(i as f32 * 0.32, -0.67, 0.),
+                ),
+                [1.; 4],
+                [0.; 4],
+            )
+        }),
+        1.,
+        1.2,
+        0.,
+    ));
+    for preset in [Preset::Mobile, Preset::Medium, Preset::High] {
+        let (device, queue) = pollster::block_on(adapter.request_device(&DeviceDescriptor {
+            required_limits: Limits::downlevel_defaults(),
+            ..Default::default()
+        }))?;
+        let gpu = GpuCx::new(&device, &queue);
+        let mut setup = RenderSetup::default();
+        setup.register_model(model, sphere.clone());
+        setup.post.bloom = Some(Default::default());
+        let reflections = Reflections {
+            screen_space: true,
+            ..Default::default()
+        };
+        setup.stock_material = reflections.stock_material(&device);
+        setup.reflections = Some(reflections);
+        let mut renderer = Renderer::new(&gpu, format, preset, &setup)?;
+        renderer.set_camera_effects(CameraEffects {
+            taa: true,
+            shutter_angle: 90.,
+            dof: Some(Default::default()),
+            sharpening: 0.2,
+            spatial_upscale: false,
+        });
+        let target = device.create_texture(&TextureDescriptor {
+            label: Some("combined scene"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format,
+            usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let output = target.create_view(&Default::default());
+        let buffer = device.create_buffer(&BufferDescriptor {
+            label: None,
+            size: 320 * 192 * 4,
+            usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut scene = Scene::default();
+        let hidden = Arc::new(MultiMesh::new(
+            [Placement::new(
+                Affine3A::from_scale_rotation_translation(
+                    Vec3::splat(0.6),
+                    Quat::IDENTITY,
+                    Vec3::new(0.95, -0.2, 0.),
+                ),
+                [1.; 4],
+                [0.; 4],
+            )],
+            1.,
+            1.2,
+            0.,
+        ));
+        let mut fx = effect(512, false)?;
+        let assets = Assets::default();
+        let palettes = PaletteArena::new(1, 1);
+        let mut first = None;
+        let mut samples = Vec::new();
+        for i in 0..16 {
+            let eye = Vec3::new((i as f32 - 7.) * 0.08, 0.35, 3.);
+            let view = glam::camera::rh::view::look_at_mat4(eye, Vec3::ZERO, Vec3::Y);
+            let view_projection =
+                glam::camera::rh::proj::directx::perspective(0.8, 320. / 192., 0.1, 30.) * view;
+            scene.clear();
+            scene.set_sky(&sky);
+            scene.gi_volume = Some((gi::Volume::default(), gi::DebugView::Off));
+            scene.gi_solids.push(gi::Solid {
+                center: Vec3::new(0., -0.8, 0.),
+                half_extent: Vec3::new(2., 0.1, 2.),
+                albedo: Vec3::new(0.3, 0.8, 0.4),
+            });
+            let lamp = PointLight {
+                position: Vec3::new(-1., 1., -1.),
+                color: [1.; 3],
+                intensity: 6.,
+                radius: 5.,
+            };
+            scene.light(lamp);
+            scene.shadowed_spot_light(
+                2,
+                PointLight {
+                    position: Vec3::new(0., 2., 1.),
+                    ..lamp
+                },
+                -Vec3::Y,
+                0.8,
+            );
+            scene.mesh(
+                model,
+                Affine3A::from_translation(Vec3::new(-0.46, -0.4, 0.)),
+                &Look::default(),
+            );
+            group.submit(&mut scene, model, [0.; 3], None);
+            // The second group is behind a fully covered tile. A jittered
+            // camera comparison would expose it above the visible row.
+            hidden.submit(
+                &mut scene,
+                model,
+                [0.; 3],
+                Some(&amper_render::multimesh::Occlusion {
+                    size: [1, 1],
+                    farthest: &[0.2],
+                    view_projection,
+                }),
+            );
+            let frame = FrameGpu {
+                time: Default::default(),
+                size: [320, 192],
+                scene: &scene,
+                palettes: &palettes,
+                view_projection,
+                view: Some(view),
+                eye: Some(eye),
+                render_scale: 1.,
+            };
+            fx.instances
+                .get_mut(fx.active[0])
+                .unwrap()
+                .layer_ages
+                .fill(0.4 + i as f32 / 60.);
+            // wall-clock: completed frame time including submission and GPU work.
+            let start = Instant::now();
+            let mut encoder = device.create_command_encoder(&Default::default());
+            renderer.encode(
+                &gpu,
+                &mut encoder,
+                &output,
+                &frame,
+                &assets,
+                SceneOverlays {
+                    vfx: Some(&mut fx),
+                    ui: None,
+                },
+            )?;
+            let capture = i == 6 || i == 15;
+            if capture {
+                encoder.copy_texture_to_buffer(
+                    target.as_image_copy(),
+                    TexelCopyBufferInfo {
+                        buffer: &buffer,
+                        layout: TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(320 * 4),
+                            rows_per_image: None,
+                        },
+                    },
+                    size,
+                );
+            }
+            let submission = queue.submit([encoder.finish()]);
+            if capture {
+                buffer.slice(..).map_async(MapMode::Read, |r| r.unwrap());
+            }
+            device.poll(PollType::Wait {
+                submission_index: Some(submission),
+                timeout: Some(Duration::from_secs(30)),
+            })?;
+            if capture {
+                let pixels = buffer.slice(..).get_mapped_range()?.to_vec();
+                buffer.unmap();
+                if let Some(dir) = std::env::var_os("AMPER_COMBINED_CAPTURE") {
+                    std::fs::write(
+                        std::path::PathBuf::from(dir).join(format!("combined-{preset:?}-{i}.rgba")),
+                        &pixels,
+                    )?;
+                }
+                // Both the large sphere and the separate row of instanced
+                // spheres must survive post processing and camera motion.
+                let copper = |rows: std::ops::Range<usize>| {
+                    pixels[rows.start * 1280..rows.end * 1280]
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .filter(|p| p[0].saturating_sub(p[2]) > 24)
+                        .count()
+                };
+                assert!(copper(60..110) > 1500, "{preset:?} lost the sphere");
+                assert!(copper(126..152) > 1000, "{preset:?} lost the scatter row");
+                let exposed = (76..106)
+                    .flat_map(|y| (213..249).map(move |x| (320 * y + x) * 4))
+                    .filter(|&p| pixels[p].saturating_sub(pixels[p + 2]) > 30)
+                    .count();
+                assert!(exposed < 80, "{preset:?} exposed {exposed} hidden pixels");
+                if device.adapter_info().backend != Backend::Gl {
+                    assert!(fx.gpu_particle_slots() > 0);
+                }
+                if let Some(old) = first.replace(pixels.clone()) {
+                    assert!(old != pixels);
+                }
+            } else if i > 6 {
+                samples.push(start.elapsed());
+            }
+        }
+        // Eight completed frames between the two readbacks.
+        samples.sort();
+        let median = (samples[3] + samples[4]) / 2;
+        let bytes = device
+            .generate_allocator_report()
+            .map(|report| report.allocations.iter().map(|a| a.size).sum::<u64>());
+        eprintln!(
+            "combined {preset:?} median {:?}, allocated GPU bytes {bytes:?}",
+            median
+        );
+        assert!(median < Duration::from_millis(500));
+        if let Some(bytes) = bytes {
+            let mib = match preset {
+                Preset::Mobile => 32,
+                Preset::Medium => 64,
+                _ => 128,
+            };
+            assert!(bytes > 0 && bytes < mib * 1024 * 1024);
+        }
+    }
+    Ok(())
+}

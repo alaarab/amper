@@ -1,0 +1,32 @@
+# Share a starter
+
+1. Create a project with the manager or `amper new`. Run `cargo check`
+   in the new folder. Commit the project, including `Cargo.lock`.
+   Leave the ignored `.amper` directory link out of Git.
+2. Record the engine revision with `git rev-parse HEAD` in the engine checkout.
+   Give your teammate that revision along with the project.
+3. On the second machine, check out the same engine revision and build the
+   editor. Set `AMPER_ENGINE` to the checkout folder if you moved it after
+   building the editor. To switch checkouts, remove the old `.amper` link first.
+   On Windows, enable Developer Mode to allow directory symlinks.
+4. Import the project and open it in the manager. It creates the local
+   `.amper` link to the checkout. Run `cargo run` from the project folder.
+5. On a CI worker without the manager, set `AMPER_ENGINE` to the absolute
+   checkout path. Run `amper new --link .` from the project. Without the CLI, run `ln -s "$AMPER_ENGINE" .amper` in the project.
+   On Windows use `cmd /c mklink /J .amper "%AMPER_ENGINE%"` from Command Prompt.
+   Run `cargo check --locked`.
+
+## Check edits in the workspace
+
+1. Key a property in F8. Close the timeline and rename its entity or a
+   parent folder in the tree. Reopen F8 to see the new path. Undo the rename
+   in the scene to restore both paths. Save the scene after the change.
+2. Look for a question mark beside any track that cannot find its target.
+   Other tracks still play. Restore the missing entity or field and reopen
+   F8 to reconnect the track.
+3. In the script editor, place the cursor on a word or select text.
+   Press Ctrl+F for the next match or Ctrl+Shift+F for the previous one.
+   Insert a line above a breakpoint. Undo and redo to check its condition
+   follows the statement.
+4. In XY, drag a point and return to the starting pixel. Release to keep
+   its original position, even if it started between grid lines.

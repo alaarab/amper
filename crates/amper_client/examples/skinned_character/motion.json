@@ -1,0 +1,17 @@
+{
+  "graph": "greeting",
+  "params": { "wave_weight": "f32" },
+  "layers": [{
+    "name": "base",
+    "timeline": "world",
+    "states": {
+      "greet": {
+        "loop": true,
+        "blend1d": {
+          "param": "wave_weight",
+          "points": [[0, "idle"], [1, "wave"]]
+        }
+      }
+    }
+  }]
+}

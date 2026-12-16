@@ -1,0 +1,28 @@
+[package]
+name = "amper_dylib"
+description = "Dylib re-export of amper_client for fast iterative native linking."
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+readme.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+keywords = ["gamedev", "game-engine"]
+categories = ["game-development"]
+
+[features]
+dev = ["amper_client/dev"]
+
+[lib]
+crate-type = ["dylib"]
+
+[dependencies]
+amper_client.workspace = true
+
+[lints]
+workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies.amper_hot]
+path = "../amper_dylib/hot"
+version = "0.3.5"

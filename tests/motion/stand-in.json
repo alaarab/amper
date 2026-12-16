@@ -1,0 +1,27 @@
+{
+  "graph": "stand_in_course",
+  "params": {
+    "speed": "f32",
+    "accel": "f32",
+    "move_angle": "f32",
+    "turn_angle": "f32",
+    "dashing": "bool",
+    "stopping": "bool",
+    "slide_lead": "foot"
+  },
+  "layers": [
+    {
+      "name": "base",
+      "timeline": "world",
+      "states": {
+        "idle": { "clip": "breathe", "loop": true },
+        "move": { "clip": "stride", "loop": true }
+      },
+      "transitions": [
+        { "from": "idle", "to": "move", "when": "speed > 0.3", "blend": 0.12 },
+        { "from": "move", "to": "idle", "when": "speed <= 0.3", "blend": 0.12 }
+      ]
+    },
+    { "name": "upper", "timeline": "rig", "driven": true }
+  ]
+}

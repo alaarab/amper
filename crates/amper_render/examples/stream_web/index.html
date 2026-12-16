@@ -1,0 +1,12 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Stream a four kilometre landscape</title>
+<link rel="icon" href="data:,">
+<style>body{margin:0;background:#192631}canvas{display:block;width:min(100vw,100vh);margin:auto}</style>
+<div id="status" style="position:fixed;left:12px;bottom:12px;padding:8px 14px;background:#13251bdb;color:white;font:14px system-ui;pointer-events:none">Loading terrain…</div>
+<canvas id="scene" width="768" height="768"></canvas>
+<script type="module">
+import init from "./stream_web.js";
+const wasm = await init();
+window.terrainMemory = () => wasm.memory.buffer.byteLength;
+</script>

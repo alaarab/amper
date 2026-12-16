@@ -1,0 +1,1721 @@
+//! Device creation and rendering shared by window and offscreen targets.
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen::prelude::wasm_bindgen(inline_js = "
+export function amper_graphics(event) { window.amper?.graphics?.(event); }
+")]
+extern "C" {
+    pub(super) fn amper_graphics(event: &str);
+}
+
+use crate::{
+    Error,
+    app::{FrameRender, RenderSample},
+    clock::Instant,
+    render::{
+        FrameGpu, GpuCx, MainView, PassContributor, PassId, Preset, RenderSetup, RenderTarget,
+        SceneOverlays, TargetBatchItem, TargetId,
+        pipeline_stats::{FrameStage, FrameStats, FrameUploads},
+        validate_target_size, wgpu,
+    },
+};
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
+use wgpu::*;
+
+#[cfg(not(target_arch = "wasm32"))]
+/// Offscreen format with eight-bit normalized RGBA channels and sRGB-encoded color.
+pub const OFFSCREEN_FORMAT: TextureFormat = TextureFormat::Rgba8UnormSrgb;
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use crate::pipeline_cache::Policy as CachePolicy;
+
+/// Native builds use the store's policy; browser builds never persist.
+#[cfg(target_arch = "wasm32")]
+pub(crate) struct CachePolicy;
+
+/// What a device's error callbacks reported.
+///
+/// wgpu can run the callbacks on any thread, so they only set flags and store one message.
+/// The frame loop reads a flag; the lock is taken when a callback fires and when the error
+/// is reported, never while a frame is drawn.
+#[derive(Clone, Default)]
+pub struct DeviceHealth(std::sync::Arc<HealthState>);
+
+#[derive(Default)]
+struct HealthState {
+    lost: std::sync::atomic::AtomicBool,
+    failed: std::sync::atomic::AtomicBool,
+    message: std::sync::Mutex<Option<String>>,
+}
+
+impl HealthState {
+    /// Keeps the first message. Later ones are consequences of it.
+    fn fail(&self, message: String) {
+        use std::sync::atomic::Ordering;
+
+        let mut first = self
+            .message
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if first.is_none() {
+            log::error!("{message}");
+            *first = Some(message);
+        }
+        drop(first);
+        self.failed.store(true, Ordering::Release);
+    }
+}
+
+impl DeviceHealth {
+    /// Replaces wgpu's handlers on `device`. The default uncaptured-error handler panics.
+    fn watch(device: &Device) -> Self {
+        use std::sync::atomic::Ordering;
+
+        let health = Self::default();
+        let state = std::sync::Arc::clone(&health.0);
+        device.set_device_lost_callback(move |reason, message| {
+            // Dropping or destroying a device also ends here. That is not a failure
+            // unless someone keeps drawing with it, and then the frame loop reports it.
+            #[cfg(all(target_arch = "wasm32", feature = "webgpu"))]
+            amper_graphics("device-lost");
+            state.lost.store(true, Ordering::Release);
+            let message = message.trim();
+            let cause = match reason {
+                DeviceLostReason::Destroyed => "it was destroyed",
+                DeviceLostReason::Unknown if message.is_empty() => "the driver stopped it",
+                DeviceLostReason::Unknown => message,
+            };
+            let action = if cfg!(target_arch = "wasm32") {
+                "Reload the page."
+            } else {
+                "Restart the game."
+            };
+            let mut first = state
+                .message
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // The loss explains any error recorded just before it.
+            *first = Some(format!("the graphics device was lost: {cause}. {action}"));
+        });
+        let state = std::sync::Arc::clone(&health.0);
+        device.on_uncaptured_error(std::sync::Arc::new(move |error: wgpu::Error| {
+            if state.lost.load(Ordering::Acquire) {
+                // Work sent to a lost device fails. The loss is already reported.
+                log::debug!("wgpu error after device loss: {error}");
+                return;
+            }
+            match error {
+                // The browser logs these and carries on. Keep that.
+                _ if cfg!(target_arch = "wasm32") => log::error!("wgpu error: {error}"),
+                // A validation error is a bug in the engine or the game. Stay loud.
+                wgpu::Error::Validation { .. } => panic!("wgpu error: {error}\n"),
+                // Out of memory and driver failures usually come with a device loss.
+                error => state.fail(format!("the graphics device failed: {error}")),
+            }
+        }));
+        health
+    }
+
+    /// The device's first unrecoverable error, if it has one. Costs two atomic loads while healthy.
+    pub fn check(&self) -> Result<(), Error> {
+        use std::sync::atomic::Ordering;
+
+        if !self.0.lost.load(Ordering::Acquire) && !self.0.failed.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let message = self
+            .0
+            .message
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        Err(message
+            .unwrap_or_else(|| "the graphics device was lost".into())
+            .into())
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Compiler {
+    Other,
+    Dxc,
+    Fxc,
+}
+
+impl Compiler {
+    pub(crate) fn status(self) -> &'static str {
+        match self {
+            Self::Other => "",
+            Self::Dxc => " dx12_compiler=dxc",
+            Self::Fxc => " dx12_compiler=fxc",
+        }
+    }
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), derive(Clone))]
+/// Graphics context shared by windowed and offscreen renderers.
+pub struct GpuDevice {
+    /// D3D12 shader compiler field for diagnostics, empty on other backends.
+    pub(crate) compiler: Compiler,
+    /// Adapter selected for this rendering context.
+    pub adapter: Adapter,
+    /// Logical device used to allocate graphics resources.
+    pub device: Device,
+    /// Submission queue for uploads and rendering commands.
+    pub queue: Queue,
+    /// Identifies this device to uploads a `RenderSetup` keeps between renderers.
+    pub token: crate::render::DeviceToken,
+    /// Device loss and errors wgpu reported outside an error scope.
+    pub health: DeviceHealth,
+    /// Persistent pipeline cache owned by this device.
+    pub cache: Option<PipelineCache>,
+    #[cfg(not(target_arch = "wasm32"))]
+    /// Persistence policy for the optional pipeline cache.
+    pub cache_policy: Option<CachePolicy>,
+    #[cfg(not(target_arch = "wasm32"))]
+    /// Graphics instance retained for the device lifetime.
+    pub instance: Instance,
+}
+
+#[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+fn first_hardware(types: impl IntoIterator<Item = DeviceType>) -> Option<usize> {
+    types.into_iter().position(|kind| kind != DeviceType::Cpu)
+}
+
+#[cfg(all(
+    test,
+    not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
+))]
+#[test]
+fn hardware_precedes_software_across_backends() {
+    use Backend::{Dx12, Vulkan};
+    use DeviceType::{Cpu, DiscreteGpu, IntegratedGpu};
+    let pick = |devices: &[(Backend, DeviceType)]| {
+        first_hardware(devices.iter().map(|&(_, kind)| kind)).map(|index| devices[index])
+    };
+    assert_eq!(
+        pick(&[(Vulkan, Cpu), (Dx12, IntegratedGpu)]),
+        Some((Dx12, IntegratedGpu))
+    );
+    assert_eq!(
+        pick(&[(Vulkan, DiscreteGpu), (Dx12, DiscreteGpu)]),
+        Some((Vulkan, DiscreteGpu))
+    );
+    assert_eq!(pick(&[(Vulkan, Cpu), (Dx12, Cpu)]), None);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn startup_preset(
+    saved: bool,
+    device: DeviceType,
+    current: crate::settings::QualityPreset,
+) -> (crate::settings::QualityPreset, &'static str) {
+    use crate::settings::QualityPreset::{High, Low};
+    // Only the desktop defaults to High. Preserve the other platform profiles.
+    if saved {
+        (current, "saved")
+    } else if device == DeviceType::Cpu && current == High {
+        (Low, "software")
+    } else {
+        (current, "default")
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn software_changes_only_the_unsaved_desktop_default() {
+    use crate::settings::QualityPreset::{High, Low, Medium, Mobile};
+    use DeviceType::{Cpu, DiscreteGpu, IntegratedGpu, Other, VirtualGpu};
+    assert_eq!(startup_preset(false, Cpu, High), (Low, "software"));
+    for preset in [High, Medium, Low, Mobile] {
+        assert_eq!(startup_preset(true, Cpu, preset), (preset, "saved"));
+    }
+    for preset in [Medium, Low, Mobile] {
+        assert_eq!(startup_preset(false, Cpu, preset), (preset, "default"));
+    }
+    for device in [DiscreteGpu, IntegratedGpu, VirtualGpu, Other] {
+        assert_eq!(startup_preset(false, device, High), (High, "default"));
+    }
+}
+
+impl GpuDevice {
+    /// Request a device compatible with the optional surface, optionally forcing a fallback
+    /// adapter.
+    ///
+    /// # Errors
+    ///
+    /// Reports adapter selection or device creation failures.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub async fn new(
+        instance: &Instance,
+        surface: Option<&Surface<'_>>,
+        fallback: bool,
+    ) -> Result<Self, Error> {
+        Self::new_with_cache(instance, surface, fallback, None).await
+    }
+
+    /// Native entry point that can enable persistent pipeline-cache storage.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub async fn new_with_cache(
+        instance: &Instance,
+        surface: Option<&Surface<'_>>,
+        fallback: bool,
+        policy: Option<CachePolicy>,
+    ) -> Result<Self, Error> {
+        let adapter = Self::select(instance, surface, fallback).await?;
+        Self::create(instance, adapter, policy, None, false).await
+    }
+
+    pub(crate) async fn select(
+        instance: &Instance,
+        surface: Option<&Surface<'_>>,
+        fallback: bool,
+    ) -> Result<Adapter, Error> {
+        #[cfg(target_arch = "wasm32")]
+        amper_graphics("requesting-device");
+        let power_preference =
+            PowerPreference::from_env().unwrap_or(PowerPreference::HighPerformance);
+        let adapter = instance
+            .request_adapter(&RequestAdapterOptions {
+                power_preference,
+                force_fallback_adapter: fallback,
+                compatible_surface: surface,
+                ..Default::default()
+            })
+            .await
+            .inspect_err(|_| {
+                #[cfg(target_arch = "wasm32")]
+                amper_graphics("adapter-failed");
+            })?;
+        #[cfg(target_arch = "wasm32")]
+        super::marks::mark("amper:adapter");
+        // wgpu ranks CPUs last across all backends except with WGPU_POWER_PREF=none.
+        // In that case preserve enumeration order among surface-compatible GPUs.
+        #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+        let adapter = if let Some(surface) = surface
+            && !fallback
+            && power_preference == PowerPreference::None
+            && adapter.get_info().device_type == DeviceType::Cpu
+        {
+            let mut candidates = instance.enumerate_adapters(Backends::all()).await;
+            candidates.retain(|candidate| candidate.is_surface_supported(surface));
+            first_hardware(
+                candidates
+                    .iter()
+                    .map(|candidate| candidate.get_info().device_type),
+            )
+            .map_or(adapter, |index| candidates.swap_remove(index))
+        } else {
+            adapter
+        };
+        Ok(adapter)
+    }
+
+    pub(crate) async fn create(
+        instance: &Instance,
+        adapter: Adapter,
+        policy: Option<CachePolicy>,
+        window: Option<(&mut crate::settings::DisplaySettings, bool)>,
+        dxc: bool,
+    ) -> Result<Self, Error> {
+        #[cfg(target_arch = "wasm32")]
+        let _ = (window, instance);
+        let info = adapter.get_info();
+        let compiler = match (info.backend, dxc) {
+            (Backend::Dx12, true) => Compiler::Dxc,
+            (Backend::Dx12, false) => Compiler::Fxc,
+            _ => Compiler::Other,
+        };
+        let required_limits = if info.backend == Backend::Gl {
+            Limits::downlevel_webgl2_defaults()
+        } else {
+            Limits::downlevel_defaults().using_resolution(adapter.limits())
+        };
+        let mut optional = Features::TEXTURE_COMPRESSION_BC;
+        if info.backend != Backend::Gl {
+            optional |= Features::TIMESTAMP_QUERY | Features::DEPTH32FLOAT_STENCIL8;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let cache_requested = policy.is_some();
+        #[cfg(not(target_arch = "wasm32"))]
+        let cache_policy = policy.filter(|policy| {
+            cache_backend_supported(info.backend)
+                && adapter.features().contains(Features::PIPELINE_CACHE)
+                && policy.path(&info).is_ok()
+        });
+        #[cfg(not(target_arch = "wasm32"))]
+        if cache_policy.is_some() {
+            optional |= Features::PIPELINE_CACHE;
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = policy;
+        // Disk reads and envelope validation can overlap device initialization.
+        #[cfg(not(target_arch = "wasm32"))]
+        let pending_seed = cache_policy.as_ref().and_then(|policy| {
+            let policy = policy.clone();
+            let info = info.clone();
+            let (send, recv) = std::sync::mpsc::sync_channel(1);
+            std::thread::Builder::new()
+                .name("pipeline cache".into())
+                .spawn(move || {
+                    let _ = send.send(policy.load(&info));
+                })
+                .ok()
+                .map(|_| recv)
+        });
+        let required_features = adapter.features() & optional;
+        let (device, queue) = adapter
+            .request_device(&DeviceDescriptor {
+                required_features,
+                required_limits,
+                memory_hints: memory_hints(),
+                ..Default::default()
+            })
+            .await
+            .inspect_err(|_| {
+                #[cfg(target_arch = "wasm32")]
+                amper_graphics("device-failed");
+            })?;
+        #[cfg(target_arch = "wasm32")]
+        amper_graphics("device-ready");
+        let health = DeviceHealth::watch(&device);
+        #[cfg(target_arch = "wasm32")]
+        super::marks::mark("amper:device");
+        #[cfg(not(target_arch = "wasm32"))]
+        let cache_started = std::time::Instant::now();
+        #[cfg(not(target_arch = "wasm32"))]
+        let (cache, outcome, seed_bytes) = match &cache_policy {
+            Some(policy) if device.features().contains(Features::PIPELINE_CACHE) => {
+                let seed = match pending_seed {
+                    Some(recv) => recv
+                        .recv_timeout(std::time::Duration::from_millis(100))
+                        .map_err(Error::from)
+                        .and_then(|result| result),
+                    None => policy.load(&info),
+                };
+                initialize_cache(&device, seed).await
+            }
+            Some(_) => (None, CacheOutcome::Unsupported, 0),
+            None if cache_requested => (None, CacheOutcome::Unsupported, 0),
+            None => (None, CacheOutcome::Disabled, 0),
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let mut detail = format!(
+                "outcome={} seed_bytes={} init_ms={:.3} adapter=\"{}\" vendor={:#06x} device={:#06x} driver=\"{}\" driver_info=\"{}\"{}",
+                outcome.label(),
+                seed_bytes,
+                cache_started.elapsed().as_secs_f64() * 1000.0,
+                info.name,
+                info.vendor,
+                info.device,
+                info.driver,
+                info.driver_info,
+                compiler.status(),
+            );
+            if let Some((display, saved)) = window {
+                use std::fmt::Write;
+                let (preset, source) = startup_preset(saved, info.device_type, display.preset);
+                if preset != display.preset {
+                    display.set_preset(preset);
+                }
+                let _ = write!(
+                    detail,
+                    " adapter_type={:?} preset={preset:?} preset_source={source}",
+                    info.device_type
+                );
+            }
+            super::timing::mark("cache-init", &detail);
+        }
+        #[cfg(target_arch = "wasm32")]
+        let cache = None;
+        Ok(Self {
+            compiler,
+            adapter,
+            device,
+            queue,
+            token: crate::render::DeviceToken::new(),
+            health,
+            cache,
+            #[cfg(not(target_arch = "wasm32"))]
+            cache_policy,
+            #[cfg(not(target_arch = "wasm32"))]
+            instance: instance.clone(),
+        })
+    }
+
+    /// Exports and stores the current cache snapshot. Returns the byte count when it wrote one.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn save_pipeline_cache(&self) -> Result<Option<usize>, Error> {
+        let Some(policy) = &self.cache_policy else {
+            return Ok(None);
+        };
+        let Some(cache) = &self.cache else {
+            return Ok(None);
+        };
+        let Some(data) = cache.get_data() else {
+            return Ok(None);
+        };
+        if data.is_empty() {
+            return Ok(None);
+        }
+        policy.save(&self.adapter.get_info(), &data)?;
+        Ok(Some(data.len()))
+    }
+}
+
+/// How wgpu sizes the memory blocks it places buffers and textures in.
+///
+/// Native devices ask for small blocks. A game uploads a few hundred megabytes once and little
+/// after, and on D3D12 every bind group with a sampler keeps a 64 KiB buffer in an upload-heap
+/// block, so each block the load's staging buffers opened stays reserved for the life of the
+/// models. wgpu's default opens 64 to 128 MiB upload blocks and 128 to 256 MiB GPU blocks;
+/// `MemoryUsage` opens 4 to 32 MiB and 8 to 64 MiB, and gives a larger resource a block of its
+/// own that is returned when the resource is. The browser ignores the hint.
+fn memory_hints() -> MemoryHints {
+    if cfg!(target_arch = "wasm32") {
+        MemoryHints::default()
+    } else {
+        MemoryHints::MemoryUsage
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CacheOutcome {
+    Disabled,
+    Unsupported,
+    Empty,
+    Seeded,
+    Rejected,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl CacheOutcome {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Disabled => "disabled",
+            Self::Unsupported => "unsupported",
+            Self::Empty => "empty",
+            Self::Seeded => "seed-supplied",
+            Self::Rejected => "rejected",
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn cache_backend_supported(backend: Backend) -> bool {
+    backend == Backend::Vulkan
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn initialize_cache(
+    device: &Device,
+    seed: Result<Option<Vec<u8>>, Error>,
+) -> (Option<PipelineCache>, CacheOutcome, usize) {
+    let (seed, seed_bytes, load_rejected) = match seed {
+        Ok(Some(data)) => {
+            let bytes = data.len();
+            (Some(data), bytes, false)
+        }
+        Ok(None) => (None, 0, false),
+        Err(error) => {
+            log::warn!("pipeline cache ignored: {error}");
+            (None, 0, true)
+        }
+    };
+    let (cache, outcome) = seed_then_empty(seed.map(std::sync::Arc::new), |data| {
+        Box::pin(async move {
+            create_cache_scoped(device, data.as_ref().map(|data| data.as_slice())).await
+        })
+    })
+    .await;
+    let outcome = if outcome == CacheOutcome::Empty && (load_rejected || seed_bytes > 0) {
+        CacheOutcome::Rejected
+    } else {
+        outcome
+    };
+    (cache, outcome, seed_bytes)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+type CacheCreateFuture<'a, T> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<T, String>> + 'a>>;
+
+/// Tries the seed once, then retries exactly once with no data.
+#[cfg(not(target_arch = "wasm32"))]
+async fn seed_then_empty<'a, T, F>(
+    seed: Option<std::sync::Arc<Vec<u8>>>,
+    mut create: F,
+) -> (Option<T>, CacheOutcome)
+where
+    F: FnMut(Option<std::sync::Arc<Vec<u8>>>) -> CacheCreateFuture<'a, T>,
+{
+    if let Some(data) = seed.clone() {
+        match create(Some(data)).await {
+            Ok(cache) => return (Some(cache), CacheOutcome::Seeded),
+            Err(error) => log::warn!("pipeline cache seed was rejected: {error}"),
+        }
+    }
+    match create(None).await {
+        Ok(cache) => (Some(cache), CacheOutcome::Empty),
+        Err(error) => {
+            log::warn!("pipeline cache unavailable, continuing without it: {error}");
+            (None, CacheOutcome::Rejected)
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[allow(unsafe_code)] // The single wgpu disk-persistence trust boundary; see the safety comment.
+async fn create_cache_scoped(
+    device: &Device,
+    data: Option<&[u8]>,
+) -> Result<PipelineCache, String> {
+    let validation = device.push_error_scope(ErrorFilter::Validation);
+    let internal = device.push_error_scope(ErrorFilter::Internal);
+    let out_of_memory = device.push_error_scope(ErrorFilter::OutOfMemory);
+    // SAFETY: `data` is either `None` or the unchanged bytes returned by
+    // `PipelineCache::get_data` for this adapter. The writer is the sole
+    // producer. The store's trust boundary is the user's own account, exactly
+    // like `settings.json` and save files: anyone who can plant files or links
+    // in the user's local data directory can already write a valid-looking
+    // envelope. On Unix the per-settings and pipeline-cache directories are
+    // created with mode 0700 from the outset, and the loader opens the final
+    // file and accepts only an opened regular-file handle. The envelope checks
+    // magic, version, game key, adapter key, driver fields, length and SHA-256
+    // digest to catch accidental substitution and corruption. wgpu applies its
+    // own validation key, and `fallback: true` lets it discard a mismatched
+    // seed instead of trusting it. A rejected descriptor can only raise an
+    // error, which the enclosing scopes capture; the handle is discarded on any
+    // error.
+    let cache = unsafe {
+        device.create_pipeline_cache(&PipelineCacheDescriptor {
+            label: Some("amper pipeline cache"),
+            data,
+            fallback: true,
+        })
+    };
+    let out_of_memory = out_of_memory.pop().await;
+    let internal = internal.pop().await;
+    let validation = validation.pop().await;
+    if let Some(error) = out_of_memory.or(internal).or(validation) {
+        return Err(error.to_string());
+    }
+    Ok(cache)
+}
+
+/// Coordinates scene and interface drawing for a target format.
+pub struct Renderer {
+    triangle: Option<DiagnosticTriangle>,
+    clear: Color,
+    scene: Option<crate::render::Renderer>,
+    targets: BTreeMap<TargetId, TargetImage>,
+    // Targets whose invalid submission was logged, so a collapsed panel warns once.
+    invalid_sizes: BTreeSet<TargetId>,
+    // Incremented per drawn frame; TargetImage::encoded compares against it.
+    frame_stamp: u64,
+    output: TextureFormat,
+    collector: crate::render::pipeline_stats::PipelineCollector,
+}
+
+struct TargetImage {
+    target: RenderTarget,
+    // Which lifetime of the ID owns this cached target.
+    generation: u64,
+    // Frame stamp of the last successful encode. The UI uses the current attachment
+    // only for targets stamped this frame and the retained image for every other.
+    encoded: Option<u64>,
+    // A resize can be encoded before a later view fails. Keep the last submitted view.
+    rendered: Option<TextureView>,
+}
+
+impl Renderer {
+    #[cfg(all(feature = "dev", not(target_arch = "wasm32")))]
+    pub(crate) fn preview_layers(
+        &mut self,
+        gpu: &GpuDevice,
+        id: crate::render::ModelId,
+        m: &amper_assets::Material,
+    ) {
+        if let Some(scene) = &mut self.scene {
+            scene.preview_layers(&gpu.queue, id, m);
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    /// Prepare a renderer for the supplied device, target format and game setup.
+    ///
+    /// # Errors
+    ///
+    /// Reports renderer resource and pipeline setup failures.
+    pub fn new(gpu: &GpuDevice, format: TextureFormat, setup: &RenderSetup) -> Result<Self, Error> {
+        Self::new_with_collector(
+            gpu,
+            format,
+            setup,
+            None,
+            crate::render::pipeline_stats::PipelineCollector::default(),
+            crate::render::Warmup::Now,
+        )
+    }
+
+    pub(crate) fn new_with_collector(
+        gpu: &GpuDevice,
+        format: TextureFormat,
+        setup: &RenderSetup,
+        display: Option<&crate::settings::DisplaySettings>,
+        collector: crate::render::pipeline_stats::PipelineCollector,
+        warmup: crate::render::Warmup,
+    ) -> Result<Self, Error> {
+        let [r, g, b, a] = setup.clear_color();
+        let triangle = setup
+            .diagnostic_triangle()
+            .then(|| DiagnosticTriangle::new(&gpu.device, format, &collector, gpu.cache.as_ref()));
+        let scene = if triangle.is_some() {
+            None
+        } else {
+            let profile = display.map(crate::settings::DisplaySettings::render_profile);
+            let (preset, quality) = profile.map_or((setup.preset, None), |(preset, quality)| {
+                (preset, Some(quality))
+            });
+            let preset = if gpu.adapter.get_info().backend == Backend::Gl {
+                preset.fallback()
+            } else {
+                preset
+            };
+            let cx = GpuCx {
+                device: &gpu.device,
+                queue: &gpu.queue,
+                collector: collector.clone(),
+                cache: gpu.cache.as_ref(),
+                token: Some(&gpu.token),
+            };
+            Some(crate::render::Renderer::new_with_warmup(
+                &cx,
+                format,
+                preset,
+                setup,
+                quality,
+                collector.clone(),
+                warmup,
+            )?)
+        };
+        Ok(Self {
+            triangle,
+            clear: Color { r, g, b, a },
+            scene,
+            targets: BTreeMap::new(),
+            invalid_sizes: BTreeSet::new(),
+            frame_stamp: 0,
+            output: format,
+            collector,
+        })
+    }
+
+    /// A shell renderer that can present a clear + UI frame without a scene renderer.
+    pub(crate) fn ui_only(
+        gpu: &GpuDevice,
+        format: TextureFormat,
+        setup: &RenderSetup,
+        collector: crate::render::pipeline_stats::PipelineCollector,
+    ) -> Self {
+        let [r, g, b, a] = setup.clear_color();
+        let triangle = setup
+            .diagnostic_triangle()
+            .then(|| DiagnosticTriangle::new(&gpu.device, format, &collector, gpu.cache.as_ref()));
+        Self {
+            triangle,
+            clear: Color { r, g, b, a },
+            scene: None,
+            targets: BTreeMap::new(),
+            invalid_sizes: BTreeSet::new(),
+            frame_stamp: 0,
+            output: format,
+            collector,
+        }
+    }
+
+    // Desktop worker. Resolve all deferred program pipelines without drawing.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn prepare_startup(&mut self, gpu: &GpuDevice) {
+        if let Some(scene) = &mut self.scene {
+            let cx = GpuCx {
+                device: &gpu.device,
+                queue: &gpu.queue,
+                collector: self.collector.clone(),
+                cache: gpu.cache.as_ref(),
+                token: Some(&gpu.token),
+            };
+            scene.prepare_step(&cx, usize::MAX);
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn submit_startup_batch(&mut self, gpu: &GpuDevice) -> Result<bool, Error> {
+        let Some(scene) = &mut self.scene else {
+            return Ok(false);
+        };
+        let cx = GpuCx {
+            device: &gpu.device,
+            queue: &gpu.queue,
+            collector: self.collector.clone(),
+            cache: gpu.cache.as_ref(),
+            token: Some(&gpu.token),
+        };
+        scene.submit_warm_step(&cx, 4)
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn prepare_pack_pipelines(
+        &mut self,
+        limit: usize,
+        budget: std::time::Duration,
+    ) -> bool {
+        self.scene
+            .as_mut()
+            .is_none_or(|scene| scene.prepare_pack_pipelines(limit, budget))
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn prepare_background_pipelines(
+        &mut self,
+        max_pipelines: usize,
+        budget: std::time::Duration,
+    ) {
+        if let Some(scene) = &mut self.scene {
+            scene.prepare_background_pipelines(max_pipelines, budget);
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn submit_startup_vfx(
+        &mut self,
+        gpu: &GpuDevice,
+        vfx: &mut crate::vfx::Vfx,
+    ) -> Result<bool, Error> {
+        let Some(scene) = &mut self.scene else {
+            return Ok(false);
+        };
+        let cx = GpuCx {
+            device: &gpu.device,
+            queue: &gpu.queue,
+            collector: self.collector.clone(),
+            cache: gpu.cache.as_ref(),
+            token: Some(&gpu.token),
+        };
+        vfx.submit_warmup(&cx, scene, self.output)?;
+        Ok(true)
+    }
+
+    /// Warm up visual effects when a scene renderer is available, except on browser GL.
+    ///
+    /// # Errors
+    ///
+    /// Reports warmup rendering errors and, on native platforms, device polling failures.
+    pub fn warmup_vfx(&mut self, gpu: &GpuDevice, vfx: &mut crate::vfx::Vfx) -> Result<(), Error> {
+        if !(cfg!(target_arch = "wasm32") && gpu.device.adapter_info().backend == Backend::Gl)
+            && let Some(scene) = &mut self.scene
+        {
+            vfx.warmup(
+                &GpuCx {
+                    device: &gpu.device,
+                    queue: &gpu.queue,
+                    collector: self.collector.clone(),
+                    cache: gpu.cache.as_ref(),
+                    token: Some(&gpu.token),
+                },
+                scene,
+                self.output,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Forward a content change to the renderer’s resource cache.
+    pub fn asset_event(&mut self, gpu: &GpuDevice, event: crate::assets::AssetEvent) {
+        if let Some(scene) = &mut self.scene
+            && let Err(error) = scene.asset_event(
+                &GpuCx {
+                    device: &gpu.device,
+                    queue: &gpu.queue,
+                    collector: self.collector.clone(),
+                    cache: gpu.cache.as_ref(),
+                    token: Some(&gpu.token),
+                },
+                event,
+            )
+        {
+            log::warn!("could not upload streamed asset: {error}");
+        }
+    }
+
+    // Only the lavapipe tests call this.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn set_stream_decode_budget(&mut self, bytes: usize) {
+        if let Some(scene) = &mut self.scene {
+            scene.set_stream_decode_budget(bytes);
+        }
+    }
+
+    // Only the lavapipe tests call this.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn deferred_stream_events(&self) -> usize {
+        self.scene
+            .as_ref()
+            .map_or(0, |scene| scene.deferred_stream_events())
+    }
+
+    /// Moves model uploads from the previous renderer on this device.
+    pub fn take_models(&mut self, gpu: &GpuDevice, previous: &mut Self) {
+        if let (Some(scene), Some(previous)) = (&mut self.scene, &mut previous.scene) {
+            scene.take_models(
+                &GpuCx {
+                    device: &gpu.device,
+                    queue: &gpu.queue,
+                    collector: self.collector.clone(),
+                    cache: gpu.cache.as_ref(),
+                    token: Some(&gpu.token),
+                },
+                previous,
+            );
+        }
+    }
+
+    /// Models that finished uploading since the last call, with their revisions.
+    pub fn take_uploads(&mut self) -> impl Iterator<Item = (crate::render::ModelId, u64)> + '_ {
+        self.scene
+            .as_mut()
+            .into_iter()
+            .flat_map(|scene| scene.take_uploads())
+    }
+
+    /// Released models this renderer could not upload. The host reloads each one.
+    pub fn take_reload_requests(&mut self) -> Vec<crate::render::ModelId> {
+        self.scene
+            .as_mut()
+            .map_or_else(Vec::new, |scene| scene.take_reload_requests())
+    }
+
+    /// Clears a reload request that failed so the released model is asked for again.
+    pub fn reload_failed(&mut self, id: crate::render::ModelId) {
+        if let Some(scene) = &mut self.scene {
+            scene.reload_failed(id);
+        }
+    }
+
+    /// Try to prepare the selected models when a scene renderer is available. Success does not
+    /// guarantee residency because unavailable models are skipped, reloads may be queued and
+    /// upload failures are logged.
+    pub fn prewarm_models(
+        &mut self,
+        gpu: &GpuDevice,
+        assets: &crate::assets::Assets,
+        models: &[crate::render::ModelId],
+    ) -> Result<(), Error> {
+        if let Some(scene) = &mut self.scene {
+            let cx = GpuCx {
+                device: &gpu.device,
+                queue: &gpu.queue,
+                collector: self.collector.clone(),
+                cache: gpu.cache.as_ref(),
+                token: Some(&gpu.token),
+            };
+            for &model in models {
+                scene.prepare_model(&cx, assets, model)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    /// Number of warmup draws and elapsed scene warmup time, if recorded.
+    pub fn pipeline_warmup(&self) -> Option<(usize, std::time::Duration)> {
+        self.scene.as_ref()?.pipeline_warmup()
+    }
+
+    /// The scene renderer's effective preset after quality and adapter limits.
+    pub fn preset(&self) -> Option<Preset> {
+        self.scene.as_ref().map(crate::render::Renderer::preset)
+    }
+
+    /// The scene renderer's preset and shadow settings, as it runs them.
+    pub(crate) fn scene_settings(&self) -> Option<(Preset, crate::render::ShadowSettings)> {
+        self.scene
+            .as_ref()
+            .map(|scene| (scene.preset(), scene.shadow_settings()))
+    }
+
+    pub(crate) fn pipeline_collector(&self) -> &crate::render::pipeline_stats::PipelineCollector {
+        &self.collector
+    }
+
+    // Only the lavapipe tests call this.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn pipeline_counts_for_test(&self) -> crate::render::pipeline_stats::PipelineCounts {
+        self.collector.counts()
+    }
+
+    /// Encode and submit a frame into the supplied target view at the given pixel size.
+    ///
+    /// # Errors
+    ///
+    /// Reports render target creation, resize and scene encoding failures. Check device health
+    /// separately for asynchronous errors.
+    pub fn draw(
+        &mut self,
+        gpu: &GpuDevice,
+        view: &TextureView,
+        size: [u32; 2],
+        mut frame: FrameRender<'_>,
+    ) -> Result<RenderSample, Error> {
+        amper_client_core::heap_scope!(Render);
+        let desc = FrameGpu {
+            time: frame.time,
+            size,
+            scene: frame.scene,
+            palettes: frame.palettes,
+            view_projection: frame.view_projection,
+            view: frame.view,
+            eye: frame.eye,
+            render_scale: frame.render_scale,
+        };
+        let cx = GpuCx {
+            device: &gpu.device,
+            queue: &gpu.queue,
+            collector: self.collector.clone(),
+            cache: gpu.cache.as_ref(),
+            token: Some(&gpu.token),
+        };
+        let mut stats = FrameStats::default();
+        if let Some(triangle) = &self.triangle {
+            stats.uploads.uniform_bytes += size_of::<[f32; 16]>();
+            amper_client_core::heap_scope!(
+                Wgpu,
+                gpu.queue.write_buffer(
+                    &triangle.camera,
+                    0,
+                    bytemuck::bytes_of(&frame.view_projection.to_cols_array()),
+                )
+            );
+        }
+        let mut commands = amper_client_core::heap_scope!(
+            Wgpu,
+            gpu.device
+                .create_command_encoder(&CommandEncoderDescriptor {
+                    label: Some("client frame"),
+                })
+        );
+        if let Some(scene) = &mut self.scene {
+            scene.set_main_view_scale(frame.manual_scale);
+            scene.apply_worlds(frame.worlds);
+            let mut sample = RenderSample::default();
+            self.frame_stamp = self.frame_stamp.wrapping_add(1);
+            let stamp = self.frame_stamp;
+            self.targets.retain(|id, image| {
+                frame
+                    .targets
+                    .get(id)
+                    .is_some_and(|submission| submission.generation == image.generation)
+            });
+            self.invalid_sizes
+                .retain(|id| frame.targets.contains_key(id));
+            // Create GPU targets for new, valid submissions before preparing the batch.
+            for (&id, submission) in frame.targets {
+                let Some((size, _)) = submission.pending else {
+                    continue;
+                };
+                // A panel can collapse for a frame. Skip only this submission and keep the
+                // target's last valid image so the rest of the frame still draws.
+                if let Err(error) = validate_target_size(&gpu.device, size) {
+                    if self.invalid_sizes.insert(id) {
+                        log::warn!("skipping render target {} at size {size:?}: {error}", id.0);
+                    }
+                    continue;
+                }
+                if let Entry::Vacant(entry) = self.targets.entry(id) {
+                    entry.insert(TargetImage {
+                        target: scene.create_target(&cx, size)?,
+                        generation: submission.generation,
+                        encoded: None,
+                        rendered: None,
+                    });
+                }
+            }
+            // Resize and stamp valid submissions. The encode below walks this map directly,
+            // so an idle frame does not allocate a batch list.
+            for (id, image) in self.targets.iter_mut() {
+                let Some(submission) = frame.targets.get(id) else {
+                    continue;
+                };
+                let Some((size, _)) = submission.pending else {
+                    continue;
+                };
+                if validate_target_size(&gpu.device, size).is_err() {
+                    continue;
+                }
+                scene.resize_target(&cx, &mut image.target, size)?;
+                image.encoded = Some(stamp);
+            }
+            let (ui_upload, ui_elapsed) = if let Some(ui) = &mut frame.ui {
+                let started = Instant::now();
+                let uploads = ui.upload_counted(&cx, |id| {
+                    let image = self.targets.get(&id)?;
+                    if image.encoded == Some(stamp) {
+                        Some(image.target.color())
+                    } else {
+                        image.rendered.as_ref()
+                    }
+                });
+                (uploads, started.elapsed())
+            } else {
+                (FrameUploads::default(), std::time::Duration::ZERO)
+            };
+            let targets = self.targets.iter_mut().filter_map(|(id, image)| {
+                if image.encoded != Some(stamp) {
+                    return None;
+                }
+                let submission = frame.targets.get(id)?;
+                let (_, mut view) = submission.pending?;
+                view.lighting = view.lighting.or_else(|| frame.scene.lighting_override());
+                Some(TargetBatchItem {
+                    target: &mut image.target,
+                    view,
+                    scene: &submission.scene,
+                })
+            });
+            scene.encode_with_targets(
+                &cx,
+                &mut commands,
+                MainView {
+                    output: view,
+                    frame: &desc,
+                    assets: frame.assets,
+                    overlays: SceneOverlays {
+                        vfx: Some(frame.vfx),
+                        ui: frame.ui.map(|ui| &*ui as &dyn PassContributor),
+                    },
+                },
+                targets,
+            )?;
+            sample.render = scene.frame_stats();
+            sample.render.record_cpu(FrameStage::Ui, ui_elapsed);
+            sample.render.record_uploads(ui_upload);
+            sample.render.record_uploads(stats.uploads);
+            sample.palette_bytes += scene.palette_upload_bytes();
+            sample.model_uploads += scene.model_uploads();
+            submit(gpu, commands, &mut sample.render);
+            if amper_debug::active() {
+                scene.profile_submitted(&cx);
+            }
+            for image in self.targets.values_mut() {
+                if image.encoded == Some(stamp) {
+                    let color = image.target.color();
+                    if image.rendered.as_ref() != Some(color) {
+                        image.rendered = Some(color.clone());
+                    }
+                }
+            }
+            return Ok(sample);
+        }
+        if let Some(ui) = &mut frame.ui {
+            let started = Instant::now();
+            stats.record_uploads(ui.upload_counted(&cx, |_| None));
+            stats.record_cpu(FrameStage::Ui, started.elapsed());
+        }
+        {
+            let desc = RenderPassDescriptor {
+                label: Some("client color"),
+                color_attachments: &[Some(RenderPassColorAttachment {
+                    view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: Operations {
+                        load: LoadOp::Clear(self.clear),
+                        store: StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            };
+            let mut pass = stats.begin_pass(&mut commands, &desc, FrameStage::Opaque);
+            if let Some(triangle) = &self.triangle {
+                pass.set_pipeline(&triangle.pipeline);
+                pass.set_bind_group(0, &triangle.bind_group, &[]);
+                pass.draw(0..3, 0..1);
+            }
+            pass.stage(FrameStage::Vfx);
+            frame.vfx.draw_counted(PassId::Ground, &mut pass);
+            frame.vfx.draw_counted(PassId::Vfx, &mut pass);
+            if let Some(ui) = frame.ui {
+                pass.stage(FrameStage::Ui);
+                ui.draw_counted(PassId::WorldUi, &mut pass);
+                ui.draw_counted(PassId::Ui, &mut pass);
+            }
+        }
+        submit(gpu, commands, &mut stats);
+        Ok(RenderSample {
+            render: stats,
+            ..Default::default()
+        })
+    }
+
+    /// Encodes a clear + UI frame without a scene renderer or VFX overlays.
+    pub(crate) fn draw_first_frame(
+        &mut self,
+        gpu: &GpuDevice,
+        view: &TextureView,
+        _size: [u32; 2],
+        mut frame: FrameRender<'_>,
+    ) -> Result<RenderSample, Error> {
+        amper_client_core::heap_scope!(Render);
+        let cx = GpuCx {
+            device: &gpu.device,
+            queue: &gpu.queue,
+            collector: self.collector.clone(),
+            cache: gpu.cache.as_ref(),
+            token: Some(&gpu.token),
+        };
+        let mut stats = FrameStats::default();
+        if let Some(triangle) = &self.triangle {
+            stats.uploads.uniform_bytes += size_of::<[f32; 16]>();
+            amper_client_core::heap_scope!(
+                Wgpu,
+                gpu.queue.write_buffer(
+                    &triangle.camera,
+                    0,
+                    bytemuck::bytes_of(&frame.view_projection.to_cols_array()),
+                )
+            );
+        }
+        let mut commands = amper_client_core::heap_scope!(
+            Wgpu,
+            gpu.device
+                .create_command_encoder(&CommandEncoderDescriptor {
+                    label: Some("client first frame"),
+                })
+        );
+        if let Some(ui) = &mut frame.ui {
+            let started = Instant::now();
+            stats.record_uploads(ui.upload_counted(&cx, |_| None));
+            stats.record_cpu(FrameStage::Ui, started.elapsed());
+        }
+        {
+            let desc = RenderPassDescriptor {
+                label: Some("client first frame color"),
+                color_attachments: &[Some(RenderPassColorAttachment {
+                    view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: Operations {
+                        load: LoadOp::Clear(self.clear),
+                        store: StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            };
+            let mut pass = stats.begin_pass(&mut commands, &desc, FrameStage::Opaque);
+            if let Some(triangle) = &self.triangle {
+                pass.set_pipeline(&triangle.pipeline);
+                pass.set_bind_group(0, &triangle.bind_group, &[]);
+                pass.draw(0..3, 0..1);
+            }
+            if let Some(ui) = frame.ui {
+                pass.stage(FrameStage::Ui);
+                ui.draw_counted(PassId::WorldUi, &mut pass);
+                ui.draw_counted(PassId::Ui, &mut pass);
+            }
+        }
+        submit(gpu, commands, &mut stats);
+        Ok(RenderSample {
+            render: stats,
+            ..Default::default()
+        })
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    /// Borrow the scene capture mask texture when available.
+    pub fn capture_mask(&self) -> Option<&Texture> {
+        self.scene.as_ref()?.capture_mask()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    /// Read scene GPU pass durations in milliseconds or an empty list when unavailable.
+    ///
+    /// # Errors
+    ///
+    /// Propagates timing readback errors.
+    pub fn read_timings(&self, gpu: &GpuDevice) -> Result<Vec<(&'static str, f64)>, Error> {
+        let cx = GpuCx {
+            device: &gpu.device,
+            queue: &gpu.queue,
+            collector: self.collector.clone(),
+            cache: gpu.cache.as_ref(),
+            token: Some(&gpu.token),
+        };
+        self.scene
+            .as_ref()
+            .map_or_else(|| Ok(Vec::new()), |scene| scene.read_timings(&cx))
+    }
+}
+/// Closes the frame's encoder and hands it to the queue, timing each as its own render stage.
+fn submit(gpu: &GpuDevice, commands: CommandEncoder, stats: &mut FrameStats) {
+    let started = Instant::now();
+    let buffer = amper_client_core::heap_scope!(Wgpu, commands.finish());
+    let finished = Instant::now();
+    stats.record_cpu(FrameStage::Finish, finished - started);
+    amper_client_core::heap_scope!(Wgpu, gpu.queue.submit([buffer]));
+    stats.record_cpu(FrameStage::Submit, finished.elapsed());
+}
+
+struct DiagnosticTriangle {
+    pipeline: RenderPipeline,
+    camera: Buffer,
+    bind_group: BindGroup,
+}
+
+impl DiagnosticTriangle {
+    fn new(
+        device: &Device,
+        format: TextureFormat,
+        collector: &crate::render::pipeline_stats::PipelineCollector,
+        cache: Option<&PipelineCache>,
+    ) -> Self {
+        let shader = collector.create_shader_module(
+            device,
+            ShaderModuleDescriptor {
+                label: Some("diagnostic triangle"),
+                source: ShaderSource::Wgsl(include_str!("triangle.wgsl").into()),
+            },
+        );
+        let pipeline = collector.create_render_pipeline(
+            device,
+            crate::render::pipeline_stats::PipelineOrigin::Shell,
+            &RenderPipelineDescriptor {
+                label: Some("diagnostic triangle"),
+                layout: None,
+                vertex: VertexState {
+                    module: &shader,
+                    entry_point: Some("vertex"),
+                    buffers: &[],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(FragmentState {
+                    module: &shader,
+                    entry_point: Some("fragment"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(ColorTargetState {
+                        format,
+                        blend: None,
+                        write_mask: ColorWrites::ALL,
+                    })],
+                }),
+                primitive: PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: MultisampleState::default(),
+                multiview_mask: None,
+                cache,
+            },
+        );
+        let camera = amper_client_core::heap_scope!(
+            Wgpu,
+            device.create_buffer(&BufferDescriptor {
+                label: Some("diagnostic camera"),
+                size: size_of::<[f32; 16]>() as u64,
+                usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        );
+        let bind_group = device.create_bind_group(&BindGroupDescriptor {
+            label: Some("diagnostic camera"),
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &[BindGroupEntry {
+                binding: 0,
+                resource: camera.as_entire_binding(),
+            }],
+        });
+        Self {
+            pipeline,
+            camera,
+            bind_group,
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+/// Convert width and height in pixels to a single-layer texture extent.
+pub fn extent([width, height]: [u32; 2]) -> Extent3d {
+    Extent3d {
+        width,
+        height,
+        depth_or_array_layers: 1,
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use crate::pipeline_cache::Policy;
+    use std::{fs, path::PathBuf};
+
+    /// A machine without the GPU feature a test needs skips it. CI has lavapipe, so a skip there means a broken
+    /// image, and the test fails instead.
+    fn skip(reason: &str) {
+        let ci = std::env::var("CI").is_ok_and(|value| {
+            !value.is_empty() && value != "0" && !value.eq_ignore_ascii_case("false")
+        });
+        assert!(!ci, "{reason}: CI must run this test");
+        eprintln!("skipping: {reason}");
+    }
+
+    fn vulkan_instance() -> Instance {
+        let mut descriptor = InstanceDescriptor::new_without_display_handle_from_env();
+        descriptor.backends = Backends::VULKAN;
+        Instance::new(descriptor)
+    }
+
+    fn lavapipe_supports_pipeline_cache(instance: &Instance) -> bool {
+        let Ok(adapter) = pollster::block_on(instance.request_adapter(&RequestAdapterOptions {
+            force_fallback_adapter: true,
+            ..Default::default()
+        })) else {
+            return false;
+        };
+        adapter.features().contains(Features::PIPELINE_CACHE)
+    }
+
+    fn temp_root(name: &str) -> PathBuf {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "amper-pipeline-cache-{name}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("test root");
+        root
+    }
+
+    fn create_triangle_pipeline(device: &Device, cache: Option<&PipelineCache>) {
+        let shader = device.create_shader_module(ShaderModuleDescriptor {
+            label: Some("cache test triangle"),
+            source: ShaderSource::Wgsl(include_str!("triangle.wgsl").into()),
+        });
+        let layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+            label: Some("cache test camera"),
+            entries: &[BindGroupLayoutEntry {
+                binding: 0,
+                visibility: ShaderStages::VERTEX,
+                ty: BindingType::Buffer {
+                    ty: BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
+            label: Some("cache test triangle"),
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
+        let _ = device.create_render_pipeline(&RenderPipelineDescriptor {
+            label: Some("cache test triangle"),
+            layout: Some(&pipeline_layout),
+            vertex: VertexState {
+                module: &shader,
+                entry_point: Some("vertex"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(FragmentState {
+                module: &shader,
+                entry_point: Some("fragment"),
+                targets: &[Some(ColorTargetState {
+                    format: TextureFormat::Rgba8Unorm,
+                    blend: None,
+                    write_mask: ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: MultisampleState::default(),
+            multiview_mask: None,
+            cache,
+        });
+    }
+
+    /// Compare identical pipeline descriptors on independent devices. Disable
+    /// Mesa's implicit disk cache to isolate bytes saved by the engine.
+    #[test]
+    #[ignore = "Vulkan pipeline creation timing"]
+    fn persistent_pipeline_timing() -> Result<(), Error> {
+        if !lavapipe_supports_pipeline_cache(&vulkan_instance()) {
+            skip("lavapipe has no pipeline-cache feature");
+            return Ok(());
+        }
+        let mut samples = [Vec::new(), Vec::new()];
+        for _ in 0..11 {
+            let root = temp_root("timing");
+            let policy = Policy::with_root("timing", root.clone());
+            for (index, times) in samples.iter_mut().enumerate() {
+                let gpu = pollster::block_on(GpuDevice::new_with_cache(
+                    &vulkan_instance(),
+                    None,
+                    true,
+                    Some(policy.clone()),
+                ))?;
+                let cache = gpu.cache.as_ref().expect("lavapipe cache");
+                let before = cache.get_data().map(|data| data.len());
+                let mut cx = GpuCx::new(&gpu.device, &gpu.queue);
+                cx.cache = Some(cache);
+                let renderer = crate::render::Renderer::new(
+                    &cx,
+                    OFFSCREEN_FORMAT,
+                    Preset::High,
+                    &RenderSetup::default(),
+                )?;
+                let stats = renderer.pipeline_collector().startup_stats();
+                assert!(stats.before_first_present.total() > 0);
+                eprintln!("startup {index} {stats}");
+                times.push(std::time::Duration::from_secs_f64(
+                    stats.creation_ms / 1000.,
+                ));
+                if index == 0 {
+                    let bytes = gpu.save_pipeline_cache()?.expect("export");
+                    eprintln!("empty {before:?}, saved {bytes} bytes");
+                }
+            }
+            fs::remove_dir_all(root)?;
+        }
+        for (name, mut times) in ["cold", "warm"].into_iter().zip(samples) {
+            times.sort();
+            eprintln!("{name} median {:?}, samples {times:?}", times[5]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unsupported_backends_do_not_enable_pipeline_persistence() {
+        for backend in [
+            Backend::Dx12,
+            Backend::Metal,
+            Backend::Gl,
+            Backend::BrowserWebGpu,
+        ] {
+            assert!(!cache_backend_supported(backend), "{backend:?}");
+        }
+        assert!(cache_backend_supported(Backend::Vulkan));
+    }
+
+    #[test]
+    fn lavapipe_cold_export_save_and_fresh_device_reload() -> Result<(), Error> {
+        let instance = vulkan_instance();
+        if !lavapipe_supports_pipeline_cache(&instance) {
+            skip("lavapipe has no pipeline-cache feature");
+            return Ok(());
+        }
+        let root = temp_root("round-trip");
+        let policy = Policy::with_root("round-trip", root.clone());
+        let gpu = pollster::block_on(GpuDevice::new_with_cache(
+            &instance,
+            None,
+            true,
+            Some(policy.clone()),
+        ))?;
+        let cache = gpu.cache.as_ref().expect("lavapipe cache");
+        create_triangle_pipeline(&gpu.device, Some(cache));
+        if gpu.save_pipeline_cache()?.is_none() {
+            skip("lavapipe exported no pipeline-cache bytes");
+            let _ = fs::remove_dir_all(&root);
+            return Ok(());
+        }
+        let path = policy.path(&gpu.adapter.get_info())?;
+        assert!(fs::metadata(&path)?.len() > 0);
+        let adapter = gpu.adapter.get_info();
+        drop(gpu);
+
+        let fresh_instance = vulkan_instance();
+        let fresh = pollster::block_on(GpuDevice::new_with_cache(
+            &fresh_instance,
+            None,
+            true,
+            Some(policy.clone()),
+        ))?;
+        assert_eq!(fresh.adapter.get_info().vendor, adapter.vendor);
+        assert!(fresh.cache.is_some());
+        assert!(fresh.cache_policy.is_some());
+        drop(fresh);
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn headless_device_entry_point_stays_cache_free() -> Result<(), Error> {
+        let instance = vulkan_instance();
+        let Ok(gpu) = pollster::block_on(GpuDevice::new(&instance, None, true)) else {
+            skip("no adapter for the headless pipeline-cache test");
+            return Ok(());
+        };
+        assert!(gpu.cache.is_none());
+        assert!(gpu.cache_policy.is_none());
+        assert!(gpu.save_pipeline_cache()?.is_none());
+        Ok(())
+    }
+
+    fn triangle_model() -> crate::assets::Model {
+        use crate::assets::{Bounds, Indices, Mesh, Model, Primitive, Vertex};
+
+        let vertices = [[-1.0, -1.0, 0.0], [1.0, -1.0, 0.0], [0.0, 1.0, 0.0]]
+            .into_iter()
+            .map(|position| Vertex {
+                position,
+                normal: [0, 32767],
+                tangent: [32766, 0],
+                uv: [0; 2],
+                joints: [0; 4],
+                weights: [255, 0, 0, 0],
+            })
+            .collect();
+        Model {
+            meshes: vec![Mesh {
+                name: "triangle".into(),
+                lod: 0,
+                transform: glam::Mat4::IDENTITY,
+                skinned: false,
+                primitives: vec![Primitive {
+                    material: None,
+                    bounds: Bounds {
+                        min: glam::Vec3::new(-1.0, -1.0, 0.0),
+                        max: glam::Vec3::new(1.0, 1.0, 0.0),
+                    },
+                    vertices,
+                    indices: Indices::U16(vec![0, 1, 2]),
+                    uv_scale: [1.0; 2],
+                    uv_offset: [0.0; 2],
+                    uv1: None,
+                    colors: vec![],
+                }],
+            }],
+            ..Default::default()
+        }
+    }
+
+    fn register_static_triangle(setup: &mut RenderSetup) {
+        use crate::render::{MaterialModule, MaterialPass, MaterialPhase, ModelId};
+
+        let module = MaterialModule {
+            label: "flat".into(),
+            source: "@fragment fn shade(v: Fragment) -> @location(0) vec4<f32> { \
+                     return vec4<f32>(v.uv, 0.0, 1.0); }"
+                .into(),
+            passes: vec![MaterialPass::new(
+                MaterialPhase::Opaque,
+                "mesh_vertex",
+                Some("shade"),
+            )],
+            textures: vec![],
+        };
+        setup.register_static_model(ModelId(0xff90), triangle_model(), module, Vec::new());
+    }
+
+    #[test]
+    fn a_lost_device_is_reported_and_a_fresh_device_rebuilds_the_renderer() -> Result<(), Error> {
+        use std::sync::atomic::Ordering;
+
+        let instance = vulkan_instance();
+        let Ok(gpu) = pollster::block_on(GpuDevice::new(&instance, None, true)) else {
+            skip("no lavapipe adapter for the device loss test");
+            return Ok(());
+        };
+        let mut setup = RenderSetup::default();
+        register_static_triangle(&mut setup);
+        setup.set_static_model_reload(|setup| {
+            register_static_triangle(setup);
+            Ok(())
+        });
+        let renderer = Renderer::new(&gpu, OFFSCREEN_FORMAT, &setup)?;
+        gpu.health.check()?;
+
+        // The nearest thing to a driver reset this machine can do.
+        gpu.device.destroy();
+        for _ in 0..1_000 {
+            if gpu.health.0.lost.load(Ordering::Acquire) {
+                break;
+            }
+            let _ = gpu.device.poll(PollType::Poll);
+            std::thread::yield_now();
+        }
+        assert!(
+            gpu.health.0.lost.load(Ordering::Acquire),
+            "the lost callback ran"
+        );
+        let error = gpu.health.check().expect_err("a lost device is an error");
+        assert!(
+            error.to_string().contains("graphics device was lost"),
+            "{error}"
+        );
+        // A frame already in flight keeps calling the dead device. None of it may reach
+        // wgpu's default handler, which panics.
+        let buffer = gpu.device.create_buffer(&BufferDescriptor {
+            label: Some("after loss"),
+            size: 64,
+            usage: BufferUsages::VERTEX | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        gpu.queue.write_buffer(&buffer, 0, &[0; 64]);
+        let encoder = gpu
+            .device
+            .create_command_encoder(&CommandEncoderDescriptor::default());
+        gpu.queue.submit([encoder.finish()]);
+        drop(renderer);
+
+        // The restart path: a new instance and device, the same setup.
+        let fresh_instance = vulkan_instance();
+        let fresh = pollster::block_on(GpuDevice::new(&fresh_instance, None, true))?;
+        assert!(
+            Renderer::new(&fresh, OFFSCREEN_FORMAT, &setup).is_err(),
+            "the static model's source was dropped after its first upload"
+        );
+        assert!(setup.reload_static_models()?);
+        let _rebuilt = Renderer::new(&fresh, OFFSCREEN_FORMAT, &setup)?;
+        fresh.health.check()?;
+        Ok(())
+    }
+
+    #[test]
+    fn the_first_device_failure_is_the_one_reported() {
+        let health = DeviceHealth::default();
+        assert!(health.check().is_ok());
+        health
+            .0
+            .fail("the graphics device failed: out of memory".into());
+        health.0.fail("a later consequence".into());
+        let error = health.check().expect_err("a failed device is an error");
+        assert_eq!(
+            error.to_string(),
+            "the graphics device failed: out of memory"
+        );
+    }
+
+    #[test]
+    fn rejected_seed_retries_with_no_data() {
+        let seed = vec![7; 32];
+        let mut attempts = Vec::new();
+        let (recovered, outcome) = pollster::block_on(seed_then_empty(
+            Some(std::sync::Arc::new(seed.clone())),
+            |data| {
+                attempts.push(data.map(|data| (*data).clone()));
+                let result = if attempts.len() == 1 {
+                    Err("injected scoped-creation error".to_string())
+                } else {
+                    Ok(())
+                };
+                Box::pin(async move { result })
+            },
+        ));
+        assert_eq!(attempts, [Some(seed), None]);
+        assert_eq!(outcome, CacheOutcome::Empty);
+        assert_eq!(recovered, Some(()));
+    }
+}

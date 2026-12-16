@@ -1,0 +1,33 @@
+# Ship signed updates
+
+`amper_update` lets a packaged desktop game update itself. The server offers a manifest that lists every file with its size and SHA-256, and the client downloads only the files that changed. Each file is checked against its hash, but the hash only proves the file matches the manifest. The signature proves the manifest came from you. Without it, anyone who takes over the update server, or its certificate, could ship a program to every player.
+
+Your release key signs the version and the file list. The server can still fill in its certificate pins and region list when it serves the manifest, without holding the key.
+
+1. Make a release key once, and keep its 32-byte seed off the update server, for example in your release machine's password store:
+
+   ```rust
+   let mut seed = [0u8; 32];
+   getrandom::fill(&mut seed)?;
+   let public = amper_update::Manifest::public_key(&seed);
+   ```
+
+2. Build the public key into the game as a constant, `const RELEASE_KEYS: &[[u8; 32]] = &[...]`. List the next key as well before you rotate to it, so older builds accept releases signed with either.
+
+3. When you publish a build, copy it into the release directory's `files/` folder, which is where the server reads each file from. Then scan that folder, sign the manifest and write it at the top of the release directory:
+
+   ```rust
+   let mut manifest = amper_update::Manifest::scan(&release_dir.join("files"), "1.4.0", |_| false)?;
+   manifest.sign(&seed);
+   std::fs::write(release_dir.join("manifest.json"), manifest.to_json())?;
+   ```
+
+4. On the server, serve the release directory with `amper_update::Release` as before. It keeps the signature when it adds pins and regions.
+
+5. In the game, parse what the server sent with `Manifest::parse_signed(&body, RELEASE_KEYS)` instead of `Manifest::parse`. It refuses a manifest that is unsigned, signed by another key, or changed after signing. Pass the result to `amper_update::plan` and `download` as before.
+
+6. Use a separate release key for each game and each platform. The signature covers the version and the files, not which game or platform the build is for, so a key shared between platforms would let the server give one platform's signed build to another.
+
+7. Keep the version moving forward yourself. An older release that you signed still verifies, so a server can offer it again. If that matters for your game, compare the signed `version` with the running build's before you call `plan` and refuse anything older. `version` is a string, so parse it as a semantic version first: compared as text, `1.10.0` sorts before `1.9.0`.
+
+8. Test it: publish a build, edit one file hash in the served `manifest.json` and check that the game refuses the update.

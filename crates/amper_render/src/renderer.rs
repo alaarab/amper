@@ -1,0 +1,7467 @@
+//! View preparation, resource management and draw pass encoding.
+
+mod scatter;
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    sync::{Arc, Mutex},
+};
+
+use amper_assets::{AssetEvent, Assets};
+use amper_client_core::{Error, FrameTime, PaletteArena, PaletteSpace};
+use bytemuck::{Pod, Zeroable};
+use glam::{Mat4, Vec3};
+use web_time::Instant;
+use wgpu::*;
+
+use crate::{
+    DebugView, FrameGpu, GpuCx, LightingFrame, MaterialVariant, MaterialVariantId, ModelId,
+    PassContributor, PassId, Preset, RenderQuality, RenderSetup, Scene, SceneGpu, ShadowFrame,
+    ShadowSettings, SsaoNormals, SsaoSettings, StaticWorldDesc, StaticWorlds, WorldUiDepth,
+    bloom::{Bloom, BloomTargets},
+    debug_view::{DebugPresent, ShadowDebug},
+    geometry::{
+        AssetDefaults, AssetUploadBudget, AssetUploads, GeometryFormat, GpuModel, GpuPrimitive,
+        Instance, InstanceFilter, Layouts, LazyPipeline, MaterialBuild, MaterialModule,
+        MaterialPass, MaterialPhase, ModelStyle, Program, ProgramCache, cull_slack, upload_view,
+        view_entry,
+    },
+    module_texture::{OwnedTexture, RetainedTexture, TextureHold},
+    pipeline_stats::{FramePass, FrameStage, FrameStats, FrameUploads, PipelineCtx},
+    post::{DepthCopy, Multiply, Post, SceneMultiplyPass},
+    ssao::{Ssao, SsaoTargets},
+};
+
+#[cfg(all(debug_assertions, feature = "dev", not(target_arch = "wasm32")))]
+pub(crate) mod live;
+
+#[path = "velocity.rs"]
+mod velocity;
+fn prepare_batch(
+    queue: &mut VecDeque<LazyPipeline>,
+    max_pipelines: usize,
+    budget: std::time::Duration,
+) {
+    amper_client_core::heap_scope!(Render);
+    let started = Instant::now();
+    let mut built = 0;
+    while built < max_pipelines && started.elapsed() < budget {
+        let Some(pipeline) = queue.pop_front() else {
+            break;
+        };
+        if !pipeline.is_ready() {
+            pipeline.get();
+            built += 1;
+        }
+    }
+}
+
+// The pack can still be downloading. Use the same program offsets as GpuModel::upload_meshes.
+fn pack_programs(
+    ids: &[ModelId],
+    custom: &BTreeMap<u32, ModelStyle>,
+    stock: usize,
+    variants: impl Fn(usize) -> bool,
+) -> BTreeSet<usize> {
+    ids.iter()
+        .flat_map(|id| model_programs(custom.get(&id.0), stock, &variants))
+        .collect()
+}
+
+// Shading strengths alone still select the stock permutations.
+fn model_programs(
+    style: Option<&ModelStyle>,
+    stock: usize,
+    variants: impl Fn(usize) -> bool,
+) -> std::ops::Range<usize> {
+    match style.and_then(|style| style.program) {
+        None => 0..stock,
+        Some(i) if variants(i) => i..i + stock,
+        Some(i) => i..i + 1,
+    }
+}
+
+/// A posed bound: (model, LOD, palette base) and the sphere that holds every skinned vertex.
+type PoseSphere = ((u32, u8, usize), (Vec3, f32));
+
+/// Camera and shader overrides used alongside scene submissions.
+#[derive(Clone, Debug, Default)]
+pub struct FrameInputs {
+    /// World-to-camera matrix before projection.
+    pub view: Option<Mat4>,
+    /// World-space camera position for view-dependent shading.
+    pub eye: Option<Vec3>,
+    /// Overrides the shader and VFX clocks in seconds; the split clock follows the first.
+    /// Unset, both follow presentation time wrapped at [`SHADER_CLOCK_PERIOD`].
+    pub clocks: Option<[f32; 2]>,
+    /// Directional lights and ambient coefficients overriding setup lighting.
+    pub lighting: Option<LightingFrame>,
+    /// Cascades fitted by the caller. Unset, the renderer fits them from the view and its
+    /// own [`Renderer::shadow_settings`]. Cascades fitted for more tiles than the renderer
+    /// draws are refitted the same way.
+    pub shadows: Option<ShadowFrame>,
+    /// Game-defined uniform bytes, in multiples of four up to the configured buffer size.
+    pub game_uniform: Vec<u8>,
+}
+
+/// Game-chosen ID for a render target used in the UI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct TargetId(
+    /// Game-assigned key used to find the target image.
+    pub u32,
+);
+
+/// Camera, straight linear clear colour, and optional lighting for a target.
+#[derive(Clone, Copy, Debug)]
+pub struct TargetView {
+    /// Transforms world coordinates to view space.
+    pub view: Mat4,
+    /// Projects view space into wgpu clip space.
+    pub projection: Mat4,
+    /// Camera position in world space.
+    pub eye: Vec3,
+    /// Straight linear RGBA used to clear the target.
+    pub clear: Color,
+    /// Directional and ambient light override. The client inherits the main scene when omitted.
+    pub lighting: Option<LightingFrame>,
+}
+
+/// The scene and published poses to render with the target's camera.
+pub struct TargetFrame<'a> {
+    /// Camera, clear colour and lighting for this draw.
+    pub view: TargetView,
+    /// Time available to the material shaders for this draw.
+    pub time: FrameTime,
+    /// Geometry and point lights submitted to this target.
+    pub scene: &'a Scene,
+    /// Published poses used by skinned models in this target.
+    pub palettes: &'a PaletteArena,
+}
+
+/// One target in a shared-palette batch.
+pub struct TargetBatchItem<'a> {
+    /// Target receiving this view.
+    pub target: &'a mut RenderTarget,
+    /// Camera, clear colour and lighting for this view.
+    pub view: TargetView,
+    /// Geometry and point lights submitted to this target.
+    pub scene: &'a Scene,
+}
+
+/// The main view encoded after a shared-palette target batch.
+pub struct MainView<'a> {
+    /// Colour attachment for the main view.
+    pub output: &'a TextureView,
+    /// Main view camera, size, scene and clock.
+    pub frame: &'a FrameGpu<'a>,
+    /// Uploaded assets available to the material shaders.
+    pub assets: &'a Assets,
+    /// VFX and UI overlays drawn with the main view.
+    pub overlays: SceneOverlays<'a>,
+}
+
+/// GPU attachments and frame buffers for a preview. Create it with its owning renderer.
+pub struct RenderTarget {
+    owner: TextureView,
+    attachments: PreviewAttachments,
+    uniforms: FrameUniforms,
+    // Built on first use: private palette groups, or the owning renderer's shared ones.
+    groups: Option<[BindGroup; FrameUniforms::FRAME_RANGES]>,
+    // Generation of the shared palette bound by `groups`; None when they bind `palette`.
+    shared_epoch: Option<u64>,
+    sky: Option<(TextureView, crate::sky::Pass)>,
+    // Allocated only for a standalone encode_target.
+    palette: Option<Palette>,
+    instances: Buffer,
+    world_jobs: WorldJobs,
+    world_instances: Buffer,
+    scatter: Vec<scatter::Cached>,
+}
+
+impl RenderTarget {
+    // Resolution and upload must always use the same cache and backing buffer.
+    fn swap_streams(&mut self, renderer: &mut Renderer) {
+        std::mem::swap(&mut self.scatter, &mut renderer.scatter);
+        std::mem::swap(&mut self.world_jobs, &mut renderer.world_jobs);
+        std::mem::swap(&mut self.world_instances, &mut renderer.world_instances);
+    }
+
+    /// Returns the width and height in physical pixels.
+    pub fn size(&self) -> [u32; 2] {
+        self.attachments.size
+    }
+
+    /// Returns the target's current colour attachment.
+    ///
+    /// It holds the output of the last [`Renderer::encode_target`] call, or the
+    /// corresponding [`Renderer::encode_with_targets`] item, recorded for this target, and
+    /// passes ordered after that render in the same command stream may sample it.
+    /// Creation and resize install a fresh attachment that holds nothing useful until a
+    /// render succeeds; keep presenting the previous view until then. The view identity
+    /// changes whenever the attachment is replaced, so consumers that cache bind groups
+    /// must rebuild them when this returns a different view (the UI does).
+    pub fn color(&self) -> &TextureView {
+        &self.attachments.color
+    }
+}
+
+struct TargetPass {
+    shadow: TextureView,
+    samples: BindGroup,
+    post: RenderPipeline,
+}
+
+/// Reload attempts made for a model whose released pixels could not be restored.
+const MAX_RELOAD_ATTEMPTS: u32 = 3;
+
+/// CPU-decoded streamed texture bytes a main view may upload per submission.
+///
+/// One 1024x1024 RGBA8 mip. The first event of a frame always goes through, so streaming
+/// always progresses and a submission can overshoot by at most one mip.
+pub const STREAM_DECODE_BUDGET: usize = 4 << 20;
+
+/// Total streamed texture bytes a main view may upload per submission.
+const STREAM_UPLOAD_BUDGET: usize = 4 << 20;
+
+/// Fixed-pass scene renderer. Browser WebGL2 creates material pipelines as the scene uses them.
+pub struct Renderer {
+    manual_scale: Option<f32>,
+    gi: [Option<crate::gi::Gi>; 2],
+    #[cfg(all(debug_assertions, feature = "dev", not(target_arch = "wasm32")))]
+    live_textures: Vec<(std::path::PathBuf, crate::TextureSource, TextureView)>,
+    format: GeometryFormat,
+    settings: ShadowSettings,
+    /// Main-view distance past which instances are culled, or `None` for the camera's far plane.
+    draw_distance: Option<f32>,
+    shadow_parameters: [f32; 4],
+    shadow_offsets: [[f32; 4]; 2],
+    lighting: LightingFrame,
+    inputs: FrameInputs,
+    clear: Color,
+    worlds: Vec<Option<StaticWorldDesc>>,
+    /// Bumped when a world is built, replaced or dropped, so the kept jobs resolve again.
+    world_revisions: Vec<u64>,
+    /// Worlds whose id a scene set but which are dropped or were never built, logged once.
+    warned_worlds: BTreeSet<u32>,
+    layouts: Layouts,
+    uniforms: FrameUniforms,
+    frame_groups: [BindGroup; FrameUniforms::FRAME_RANGES],
+    palette: Palette,
+    instances: Buffer,
+    /// The active world's instance data, uploaded once when it resolves.
+    world_instances: Buffer,
+    defaults: AssetDefaults,
+    sky: Option<crate::sky::Pass>,
+    asset_upload_budget: AssetUploadBudget,
+    #[cfg(all(debug_assertions, feature = "dev", not(target_arch = "wasm32")))]
+    live_shaders: Vec<live::Shader>,
+    programs: Vec<Program>,
+    pending_programs: Vec<crate::geometry::PendingProgram>,
+    custom: BTreeMap<u32, ModelStyle>,
+    models: Models,
+    variants: Vec<MaterialVariant>,
+    variant_bindings: BTreeMap<(u32, MaterialVariantId), VariantBindings>,
+    asset_unload_epoch: u64,
+    failed_models: BTreeMap<u32, u64>,
+    /// Released revisions this renderer asked to reload, cleared when the reload ends.
+    requested_reloads: BTreeMap<u32, u64>,
+    /// Failed reload attempts per model, so a broken asset stops being retried.
+    reload_attempts: BTreeMap<u32, (u64, u32)>,
+    reload_requests: Vec<ModelId>,
+    /// Models that reached a finished upload or streamed in, for the host to release.
+    uploads: Vec<(ModelId, u64)>,
+    /// Streamed events held for a later frame because this one used its decode budget.
+    stream_deferred: VecDeque<AssetEvent>,
+    /// CPU-decoded bytes written since the last main-view encode.
+    stream_decoded: usize,
+    stream_uploaded: usize,
+    stream_decode_budget: usize,
+    frame_stats: FrameStats,
+    palette_upload_bytes: usize,
+    // Bumped when the main palette storage is reallocated; targets rebind their groups.
+    palette_epoch: u64,
+    model_uploads: usize,
+    point_lights: usize,
+    capture_classes: BTreeMap<u32, [u8; 3]>,
+    /// Dynamic jobs in submission order, indexed by `dynamic_order` for the sorted merge.
+    dynamic_jobs: Vec<Job>,
+    dynamic_order: Vec<usize>,
+    // Main-camera history in submission order, independent of sorting and visibility.
+    lod_history: Vec<Option<(DrawKey, u8)>>,
+    world_lod_history: Vec<Option<(DrawKey, u8)>>,
+    /// Scratch for grouping a key's dynamic and static jobs without allocating per frame.
+    job_scratch: Vec<Job>,
+    /// This frame's posed bounds by (model, LOD, palette base), sorted by that key.
+    pose_spheres: Vec<PoseSphere>,
+    occlusion: crate::occlusion::DepthBuffer,
+    world_jobs: WorldJobs,
+    scatter: Vec<scatter::Cached>,
+    jobs: Vec<Job>,
+    selectors: Vec<Selector>,
+    picks: Vec<Pick>,
+    /// One past the last order a job of this frame was given, drawn or not.
+    job_orders: usize,
+    instance_data: Vec<Instance>,
+    draws: Vec<Draw>,
+    transparent: Vec<TransparentJob>,
+    shadow: TextureView,
+    local_depth: TextureView,
+    local: crate::shadows::LocalAtlas,
+    shadow_sampler: Sampler,
+    depth_copy: Option<DepthCopy>,
+    world_ui_depth_layout: BindGroupLayout,
+    camera_effects: crate::CameraEffects,
+    post: Post,
+    output: TextureFormat,
+    debug_present: Option<DebugPresent>,
+    shadow_debug: Option<ShadowDebug>,
+    target_pass: Option<TargetPass>,
+    reflections: Option<crate::reflections::Pass>,
+    fog: Option<crate::fog::Fog>,
+    bloom: Option<Bloom>,
+    ssao: Option<Ssao>,
+    ssao_settings: Option<SsaoSettings>,
+    ao_previous: (Mat4, Mat4, u32),
+    ssao_normals: SsaoNormals,
+    multiply: Multiply,
+    scene_multiply: SceneMultiplyPass,
+    targets: Option<Targets>,
+    timings: Option<Timings>,
+    explicit_timings: bool,
+    warmup: Option<(usize, std::time::Duration)>,
+    /// A batched warm-up still in progress: see [`Renderer::warm_step`].
+    pending_warmup: Option<PendingWarmup>,
+    stock_programs: usize,
+    staged_models: Vec<ModelId>,
+    startup_materials: VecDeque<LazyPipeline>,
+    deferred_materials: VecDeque<LazyPipeline>,
+    warming: bool,
+    collector: crate::pipeline_stats::PipelineCollector,
+}
+
+/// A material module the setup builds into every renderer: its own textures bind first, then
+/// the shared ones.
+pub(crate) struct ModuleEntry {
+    pub id: ModelId,
+    pub module: MaterialModule,
+    pub owned: Vec<OwnedTexture<ModuleUpload>>,
+    pub shared: Vec<Arc<amper_assets::Texture>>,
+}
+
+/// A module texture's GPU texture and the device that made it.
+#[derive(Clone)]
+pub(crate) struct ModuleUpload {
+    device: Device,
+    token: Option<crate::DeviceToken>,
+    view: TextureView,
+}
+
+impl crate::RenderSetup {
+    /// The current device's module-owned texture, for streaming updates after renderer creation.
+    /// Index zero is group 1 binding 6. Reacquire when rebuilding on another device.
+    pub fn material_texture(
+        &self,
+        device: &Device,
+        model: ModelId,
+        index: usize,
+    ) -> Option<TextureView> {
+        let entry = self.modules.iter().find(|entry| entry.id == model)?;
+        let upload = entry.owned.get(index)?.uploaded()?;
+        (upload.device == *device).then_some(upload.view)
+    }
+}
+
+impl ModuleEntry {
+    pub(crate) fn cpu_bytes(
+        &self,
+        count_textures: impl FnOnce(&[Arc<amper_assets::Texture>]) -> usize,
+    ) -> usize {
+        use amper_client_core::vec_bytes;
+
+        self.module.cpu_bytes()
+            + vec_bytes(&self.owned)
+            + self
+                .owned
+                .iter()
+                .map(OwnedTexture::cpu_bytes)
+                .sum::<usize>()
+            + vec_bytes(&self.shared)
+            + count_textures(&self.shared)
+    }
+
+    /// Adds the pixels this module holds to `retained`; `seen` lists shared textures already
+    /// counted.
+    pub(crate) fn retained(
+        &self,
+        seen: &mut std::collections::BTreeSet<*const amper_assets::Texture>,
+        retained: &mut Vec<RetainedTexture>,
+    ) {
+        retained.extend(self.owned.iter().filter_map(OwnedTexture::retained));
+        retained.extend(
+            self.shared
+                .iter()
+                .filter(|texture| seen.insert(Arc::as_ptr(texture)))
+                .map(|texture| shared_retained(texture, TextureHold::ForRebuilds)),
+        );
+    }
+
+    /// The views this module binds on `uploads`' device, uploading what that device lacks.
+    fn views(
+        &self,
+        uploads: &AssetUploads<'_>,
+        cache: &mut ProgramCache,
+    ) -> Result<Vec<TextureView>, Error> {
+        let gpu = uploads.gpu;
+        let mut views = self
+            .owned
+            .iter()
+            .map(|texture| {
+                texture
+                    .upload(
+                        |made| same_device(&made.device, made.token.as_ref(), gpu),
+                        |pixels| {
+                            Ok(ModuleUpload {
+                                device: gpu.device.clone(),
+                                token: gpu.token.cloned(),
+                                view: upload_view(uploads, pixels)?,
+                            })
+                        },
+                    )
+                    .map(|made| made.view)
+            })
+            .collect::<Result<Vec<_>, Error>>()?;
+        views.extend(cache.shared_textures(uploads, &self.shared)?);
+        Ok(views)
+    }
+}
+
+fn shared_retained(texture: &amper_assets::Texture, hold: TextureHold) -> RetainedTexture {
+    RetainedTexture {
+        name: texture.name.clone(),
+        bytes: size_of_val(texture) + texture.heap_bytes(),
+        hold,
+    }
+}
+
+pub(crate) struct StaticModel {
+    pub id: ModelId,
+    module: MaterialModule,
+    data: Mutex<StaticModelData>,
+}
+
+enum StaticModelData {
+    Pending(Box<amper_assets::Model>, Vec<Arc<amper_assets::Texture>>),
+    Uploaded {
+        device: Device,
+        /// The uploading device's identity, when its context named one.
+        token: Option<crate::DeviceToken>,
+        model: GpuModel,
+        extra: Vec<TextureView>,
+        /// Identity of each extra texture's source, so a same-device rebuild can seed a
+        /// new renderer's cache before its modules upload the same `Arc`s again.
+        sources: Vec<std::sync::Weak<amper_assets::Texture>>,
+    },
+}
+
+/// Whether `gpu` is the device that made an upload. Tokens decide when both sides have one.
+/// wgpu's comparison is the fallback, and it is only reliable within one `wgpu::Instance`.
+fn same_device(device: &Device, token: Option<&crate::DeviceToken>, gpu: &GpuCx<'_>) -> bool {
+    match (token, gpu.token) {
+        (Some(uploaded), Some(current)) => uploaded == current,
+        _ => device == gpu.device,
+    }
+}
+
+impl StaticModel {
+    /// Packages a model, shader module and shared textures under an existing model ID.
+    pub fn new(
+        id: ModelId,
+        model: amper_assets::Model,
+        module: MaterialModule,
+        textures: Vec<Arc<amper_assets::Texture>>,
+    ) -> Self {
+        Self {
+            id,
+            module,
+            data: Mutex::new(StaticModelData::Pending(Box::new(model), textures)),
+        }
+    }
+
+    pub(crate) fn cpu_bytes(
+        &self,
+        mut count_textures: impl FnMut(&[Arc<amper_assets::Texture>]) -> usize,
+    ) -> usize {
+        use amper_client_core::vec_bytes;
+
+        let data = self
+            .data
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.module.cpu_bytes()
+            + match &*data {
+                StaticModelData::Pending(model, textures) => {
+                    size_of_val(model.as_ref())
+                        + model.heap_bytes()
+                        + vec_bytes(textures)
+                        + count_textures(textures)
+                }
+                StaticModelData::Uploaded {
+                    model,
+                    extra,
+                    sources,
+                    ..
+                } => model.cpu_draw_bytes() + vec_bytes(extra) + vec_bytes(sources),
+            }
+    }
+
+    /// Adds the textures this model holds until its upload to `retained`, skipping the ones
+    /// in `seen`.
+    pub(crate) fn retained(
+        &self,
+        seen: &mut std::collections::BTreeSet<*const amper_assets::Texture>,
+        retained: &mut Vec<RetainedTexture>,
+    ) {
+        let data = self
+            .data
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let StaticModelData::Pending(_, textures) = &*data {
+            retained.extend(
+                textures
+                    .iter()
+                    .filter(|texture| seen.insert(Arc::as_ptr(texture)))
+                    .map(|texture| shared_retained(texture, TextureHold::UntilUpload)),
+            );
+        }
+    }
+
+    /// Reuses this model's already uploaded views in a new renderer's cache, when it runs on
+    /// the same device. Call before compiling modules so shared `Arc`s keep one GPU texture.
+    fn seed_cache(&self, gpu: &GpuCx<'_>, cache: &mut ProgramCache) -> Result<(), Error> {
+        let data = self
+            .data
+            .lock()
+            .map_err(|_| "static model upload did not finish")?;
+        let StaticModelData::Uploaded {
+            device,
+            token,
+            extra,
+            sources,
+            ..
+        } = &*data
+        else {
+            return Ok(());
+        };
+        if same_device(device, token.as_ref(), gpu) {
+            for (source, view) in sources.iter().zip(extra) {
+                cache.reuse_texture(source, view);
+            }
+        }
+        Ok(())
+    }
+
+    fn upload(
+        &self,
+        uploads: &AssetUploads<'_>,
+        layouts: &Layouts,
+        format: &GeometryFormat,
+        programs: &mut Vec<Program>,
+        defaults: &AssetDefaults,
+        cache: &mut ProgramCache,
+    ) -> Result<GpuModel, Error> {
+        let gpu = uploads.gpu;
+        let mut data = self
+            .data
+            .lock()
+            .map_err(|_| "static model upload did not finish")?;
+        let extra = match &*data {
+            StaticModelData::Pending(_, textures) => cache.shared_textures(uploads, textures)?,
+            StaticModelData::Uploaded {
+                device,
+                token,
+                extra,
+                ..
+            } if same_device(device, token.as_ref(), gpu) => extra.clone(),
+            StaticModelData::Uploaded { .. } => {
+                return Err(format!(
+                    "static model {} belongs to another GPU device and its source data was \
+                     dropped after upload; call RenderSetup::reload_static_models first",
+                    self.id.0
+                )
+                .into());
+            }
+        };
+        let index = programs.len();
+        programs.push(Program::checked(
+            gpu,
+            layouts,
+            format,
+            &self.module,
+            extra.clone(),
+            cache,
+            index,
+            &self.module.fallback(),
+        )?);
+        match &*data {
+            StaticModelData::Pending(model, textures) => {
+                let sources = textures.iter().map(Arc::downgrade).collect();
+                let model = GpuModel::upload(
+                    uploads,
+                    model,
+                    ModelStyle {
+                        program: Some(index),
+                        ..Default::default()
+                    },
+                    programs,
+                    defaults,
+                )?;
+                *data = StaticModelData::Uploaded {
+                    device: gpu.device.clone(),
+                    token: gpu.token.cloned(),
+                    model: model.clone(),
+                    extra,
+                    sources,
+                };
+                Ok(model)
+            }
+            StaticModelData::Uploaded { model, .. } => {
+                let mut model = model.clone();
+                model.rebind_static(gpu, index, programs, defaults);
+                Ok(model)
+            }
+        }
+    }
+}
+
+/// When a [`RenderSetup::prewarm`] renderer draws each of its pipelines once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Warmup {
+    /// Inside the constructor, in one submission on eager backends.
+    Now,
+    /// Through [`Renderer::prepare_step`] and [`Renderer::warm_step`].
+    /// Browser WebGL2 creates material pipelines on demand and prepares unused ones after present.
+    Batched,
+}
+
+/// How far a batched warm-up has drawn: `done` of `total` material programs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WarmupProgress {
+    /// Material programs processed so far in this warmup stage.
+    pub done: usize,
+    /// Number of programs to process before the stage completes.
+    pub total: usize,
+}
+
+struct PendingWarmup {
+    /// Programs whose pipelines [`Renderer::prepare_step`] has created.
+    prepared: usize,
+    next: usize,
+    draws: usize,
+    started: Instant,
+}
+
+impl Renderer {
+    /// GPU texture bytes reserved for screen-space reflections, excluding shared
+    /// color, depth, probe cubemaps and driver padding.
+    pub fn ssr_texture_bytes(&self) -> u64 {
+        self.targets
+            .as_ref()
+            .and_then(|t| t.reflections.as_ref())
+            .map_or(0, crate::reflections::Inputs::texture_bytes)
+    }
+
+    /// Builds a renderer for the supplied output format and preset using setup defaults.
+    /// # Errors
+    /// Fails if required resources or fallback programs cannot be initialized. Invalid custom
+    /// programs may use stock materials, and failed ordinary model uploads are logged and skipped.
+    pub fn new(
+        gpu: &GpuCx<'_>,
+        output: TextureFormat,
+        preset: Preset,
+        setup: &RenderSetup,
+    ) -> Result<Self, Error> {
+        Self::new_with_quality(gpu, output, preset, setup, None)
+    }
+
+    /// Builds a renderer with optional host quality overrides and immediate pipeline warmup when
+    /// enabled.
+    /// # Errors
+    /// Fails if setup data is invalid or required GPU resources cannot be prepared.
+    pub fn new_with_quality(
+        gpu: &GpuCx<'_>,
+        output: TextureFormat,
+        preset: Preset,
+        setup: &RenderSetup,
+        quality: Option<RenderQuality>,
+    ) -> Result<Self, Error> {
+        Self::new_with_quality_and_collector(
+            gpu,
+            output,
+            preset,
+            setup,
+            quality,
+            crate::pipeline_stats::PipelineCollector::default(),
+        )
+    }
+
+    /// Builds a renderer whose pipeline counts are shared with the caller's UI, VFX
+    /// and shell paths.
+    pub fn new_with_quality_and_collector(
+        gpu: &GpuCx<'_>,
+        output: TextureFormat,
+        preset: Preset,
+        setup: &RenderSetup,
+        quality: Option<RenderQuality>,
+        collector: crate::pipeline_stats::PipelineCollector,
+    ) -> Result<Self, Error> {
+        Self::new_with_warmup(gpu, output, preset, setup, quality, collector, Warmup::Now)
+    }
+
+    /// [`new_with_quality_and_collector`](Self::new_with_quality_and_collector), choosing
+    /// when a [`RenderSetup::prewarm`] renderer draws its pipelines once.
+    pub fn new_with_warmup(
+        gpu: &GpuCx<'_>,
+        output: TextureFormat,
+        mut preset: Preset,
+        setup: &RenderSetup,
+        quality: Option<RenderQuality>,
+        collector: crate::pipeline_stats::PipelineCollector,
+        warmup: Warmup,
+    ) -> Result<Self, Error> {
+        amper_client_core::heap_scope!(Render);
+        // Every constructor below reads the collector through the context, so the
+        // renderer and its callers always count into the same collector.
+        let gpu = &GpuCx {
+            device: gpu.device,
+            queue: gpu.queue,
+            collector: collector.clone(),
+            cache: gpu.cache,
+            token: gpu.token,
+        };
+        let device = gpu.device;
+        let staged = cfg!(target_arch = "wasm32") && setup.has_pack_pipelines();
+        let on_demand = staged
+            || setup.pipelines_on_demand.unwrap_or(
+                cfg!(target_arch = "wasm32") && device.adapter_info().backend == wgpu::Backend::Gl,
+            );
+        let warmup_started = (setup.warm_pipelines && !on_demand).then(Instant::now);
+        let features = device.features();
+        let texture_palette = device.limits().max_storage_buffers_per_shader_stage == 0;
+        if texture_palette {
+            preset = preset.fallback();
+        }
+        let fallback = texture_palette || device.adapter_info().backend == Backend::Gl;
+        let (ssao_settings, normals, horizon) =
+            crate::ssao::resolve(setup, quality, preset, fallback);
+        // Chosen after the adapter may have forced Medium, so the game's Medium values apply.
+        let mut settings = setup
+            .shadow_settings(preset)
+            .clamped(preset, device.limits().max_texture_dimension_2d);
+        if let Some((constant, slope_scale)) = setup.shadow_raster_bias {
+            settings.raster_depth_bias = constant;
+            settings.raster_slope_bias = slope_scale;
+        }
+        if let Some(quality) = quality {
+            let count = settings.count as u32;
+            let adapter_limit = device.limits().max_texture_dimension_2d;
+            settings.atlas_size = (quality.shadow_size.min(adapter_limit) / count).max(4) * count;
+            settings.soft = quality.soft_shadows;
+            // Medium client quality can retain HDR and MSAA. Keep its smaller
+            // shadow budget on fixed PCF without a screen-space pass.
+            if !quality.soft_shadows || quality.shadow_size < 2048 {
+                settings.sun_radius = 0.0;
+                settings.contact_length = 0.0;
+            }
+        }
+        if let Some(shadows) = setup.frame_inputs.shadows {
+            let count = shadows.count();
+            if count > 0 {
+                settings.count = count;
+                let tile = setup
+                    .captured_shadows
+                    .map_or(1024, |capture| capture.tile_size);
+                if tile == 0 || tile > device.limits().max_texture_dimension_2d / count as u32 {
+                    return Err(
+                        "captured shadow atlas exceeds this adapter's texture limits".into(),
+                    );
+                }
+                settings.atlas_size = tile * count as u32;
+            }
+        }
+        let shadow_parameters = setup.captured_shadows.map_or_else(
+            || settings.shader_parameters(),
+            |capture| capture.parameters,
+        );
+        settings.soft = shadow_parameters[1] > 0.0;
+        settings.select_filter(preset, fallback);
+        let local = crate::shadows::LocalAtlas::new(preset, fallback);
+        if setup.captured_shadows.is_some() {
+            settings.sun_radius = 0.0;
+            settings.contact_length = 0.0;
+            settings.blend = 0.0;
+        }
+        // Contacts share the half-resolution estimate and bilateral upsample.
+        // With AO off, reconstruct from opaque depth and skip the AO sample loop.
+        let ssao_normals = if ssao_settings.is_none() && settings.contact_length > 0.0 {
+            SsaoNormals::DepthLow
+        } else {
+            normals
+        };
+        let screen_occlusion = ssao_settings.is_some() || settings.contact_length > 0.0;
+        // A draw distance only culls: the scene still submits, and shadow cascades still see
+        // casters outside it within their own shadow distance.
+        let draw_distance = setup
+            .draw_distance
+            .or_else(|| preset.draw_distance())
+            .filter(|distance| *distance > 0.0);
+        let half_texel = 0.5 / settings.atlas_size as f32;
+        let shadow_offsets = setup
+            .captured_shadows
+            .and_then(|capture| capture.filter_offsets)
+            .unwrap_or([
+                [-half_texel, -half_texel, half_texel, -half_texel],
+                [-half_texel, half_texel, half_texel, half_texel],
+            ]);
+        let [r, g, b, a] = setup.clear_color();
+        let mut fallback = LightingFrame::default();
+        fallback.sun.direction = -setup.lighting.sun_direction;
+        fallback.sun.color =
+            Vec3::from_array(setup.lighting.sun_color) * setup.lighting.sun_intensity;
+        fallback.sh[0] = Vec3::from_array(setup.lighting.ambient);
+        let lighting = setup.frame_inputs.lighting.unwrap_or(fallback);
+        let workers = crate::pipeline_stats::pipeline_threads(device);
+        let build_ssao = || {
+            screen_occlusion.then(|| {
+                Ssao::new(
+                    device,
+                    ssao_normals,
+                    horizon,
+                    preset.color_format(),
+                    preset.samples(),
+                    &collector,
+                    gpu.cache,
+                )
+            })
+        };
+        let ssao = (workers < 2).then(build_ssao).flatten();
+        let layouts = Layouts::new(device, texture_palette);
+        let game_size = setup.game_uniform_size;
+        if game_size == 0
+            || !game_size.is_multiple_of(16)
+            || game_size > device.limits().max_uniform_buffer_binding_size
+            || setup.frame_inputs.game_uniform.len() as u64 > game_size
+            || !setup.frame_inputs.game_uniform.len().is_multiple_of(4)
+        {
+            return Err("invalid game uniform size or alignment".into());
+        }
+        let uniforms = FrameUniforms::new(
+            device,
+            game_size,
+            setup.decal_layers.iter().map(|t| t.usage).collect(),
+        );
+        let palette = Palette::new(device, texture_palette, 256);
+        let frame_groups = palette.bind(device, &layouts, &uniforms);
+        let instances = buffer(
+            device,
+            "instances",
+            1024 * size_of::<Instance>() as u64,
+            BufferUsages::VERTEX,
+        );
+        let world_instances = buffer(
+            device,
+            "world instances",
+            1024 * size_of::<Instance>() as u64,
+            BufferUsages::VERTEX,
+        );
+        let mut defaults = AssetDefaults::new(gpu, if texture_palette { 1 } else { 16 }, setup)?;
+        defaults.init_sky(gpu, preset);
+        // One constructor at a time per setup: a second one must see the first one's static
+        // uploads when seeding, instead of both seeing `Pending` and uploading a shared
+        // texture twice.
+        let static_uploads = setup
+            .static_uploads
+            .lock()
+            .map_err(|_| "static model upload did not finish")?;
+        // One cache for every material program in the renderer: the default permutations,
+        // each module and each static model. Identical shader sources and pass states
+        // reuse their compiled shader and pipelines, and shared texture `Arc`s upload once.
+        let mut cache = ProgramCache::default();
+        cache.batched = warmup == Warmup::Batched && warmup_started.is_some();
+        cache.defer = on_demand || cache.batched;
+        let asset_upload_budget = AssetUploadBudget::new(device);
+        let uploads = AssetUploads::new(gpu, &asset_upload_budget);
+        // Same-device rebuilds and retries reuse the textures static models already uploaded,
+        // so modules sharing those `Arc`s find them before doing their own uploads.
+        for model in &setup.static_models {
+            model.seed_cache(gpu, &mut cache)?;
+        }
+        let mut default_modules: Vec<MaterialModule> = [
+            amper_assets::AlphaMode::Opaque,
+            amper_assets::AlphaMode::Mask(0.0),
+            amper_assets::AlphaMode::Blend,
+        ]
+        .into_iter()
+        .flat_map(|alpha| [false, true].map(|sided| Program::default_module(sided, alpha)))
+        .collect();
+        // Keep the same alpha/sidedness order in both sets of built-in programs.
+        let mut emissive_modules: Vec<_> = default_modules
+            .iter()
+            .filter(|_| !setup.emissive_models.is_empty())
+            .map(Program::emissive_module)
+            .collect();
+        let tag = setup
+            .reflections
+            .as_ref()
+            .and_then(|r| r.stock_material(device));
+        if let Some(tag) = tag {
+            for module in default_modules.iter_mut().chain(&mut emissive_modules) {
+                *module = tag(module.clone());
+            }
+        }
+        // Evaluate the stock hook once per permutation. Live shader edits replace
+        // WGSL only, so these pass states hold for the lifetime of the renderer.
+        let customized = setup.stock_material.map(|customize| {
+            default_modules
+                .iter()
+                .chain(&emissive_modules)
+                .cloned()
+                .map(customize)
+                .collect::<Vec<_>>()
+        });
+        let needs_stencil = default_modules
+            .iter()
+            .chain(&emissive_modules)
+            .chain(customized.iter().flatten())
+            .chain(setup.modules.iter().map(|entry| &entry.module))
+            .chain(setup.static_models.iter().map(|model| &model.module))
+            .flat_map(|module| &module.passes)
+            .any(|pass| pass.stencil.is_enabled());
+        let format = GeometryFormat {
+            preset,
+            // WebGL2 keeps its stencil format: no browser run has covered a sampled
+            // `Depth32Float` scene depth there yet.
+            depth: if !needs_stencil && device.adapter_info().backend != Backend::Gl {
+                TextureFormat::Depth32Float
+            } else if features.contains(Features::DEPTH32FLOAT_STENCIL8) {
+                TextureFormat::Depth32FloatStencil8
+            } else {
+                TextureFormat::Depth24PlusStencil8
+            },
+            shadow: if texture_palette {
+                TextureFormat::Depth24Plus
+            } else {
+                TextureFormat::Depth32Float
+            },
+            shadow_bias: DepthBiasState {
+                constant: settings.raster_depth_bias,
+                slope_scale: settings.raster_slope_bias,
+                clamp: 0.0,
+            },
+            texture_palette,
+            depth_normals: ssao_settings.is_some() && normals == SsaoNormals::Prepass,
+            capture_mask: setup.capture_vfx || !setup.capture_classes.is_empty(),
+            capture_vfx: setup.capture_vfx,
+        };
+        // Pipeline preparation and final assembly must see the same revision.
+        #[cfg(all(debug_assertions, feature = "dev", not(target_arch = "wasm32")))]
+        let published: BTreeMap<_, _> = setup
+            .modules
+            .iter()
+            .filter_map(|entry| {
+                let watched = setup.shader_paths.get(&entry.id.0)?;
+                Some((entry.id.0, watched.snapshot(&entry.module)?))
+            })
+            .collect();
+        let module_for = |index: usize| {
+            let entry = &setup.modules[index];
+            #[cfg(all(debug_assertions, feature = "dev", not(target_arch = "wasm32")))]
+            if let Some(module) = published.get(&entry.id.0) {
+                return module;
+            }
+            &entry.module
+        };
+        // The fullscreen passes share nothing with the materials. With threads, theirs builds
+        // them while the material pipelines compile; without, they are built further down.
+        let build_effects = || -> Result<_, Error> {
+            let depth_copy = preset
+                .is_high()
+                .then(|| DepthCopy::new(device, &collector, gpu.cache));
+            let bloom = setup
+                .post
+                .bloom
+                .filter(|_| preset != Preset::Mobile && quality.is_none_or(|q| q.bloom))
+                .map(|settings| {
+                    Bloom::new(
+                        device,
+                        settings,
+                        device.adapter_info().backend == Backend::Gl || preset.reduced(),
+                        setup.post.input,
+                        &collector,
+                        gpu.cache,
+                    )
+                });
+            let post = Post::new(
+                gpu,
+                preset,
+                output,
+                &setup.post,
+                setup.film_grain,
+                bloom.is_some(),
+            )?;
+            let multiply = Multiply::new(
+                gpu,
+                output,
+                uniforms.effects_binding(),
+                &setup.multiply_masks,
+            )?;
+            let scene_multiply = SceneMultiplyPass::new(
+                device,
+                &format,
+                uniforms.effects_binding(),
+                &collector,
+                gpu.cache,
+            );
+            Ok((depth_copy, bloom, post, multiply, scene_multiply))
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        let ahead = std::thread::scope(|scope| {
+            let effects = (workers > 1).then(|| {
+                scope.spawn(|| {
+                    amper_client_core::heap_scope!(Render);
+                    (build_ssao(), build_effects())
+                })
+            });
+            // Stock passes can be planned individually. Game materials
+            // need validation scopes around a whole program below.
+            cache.precompile(
+                gpu,
+                &layouts,
+                &format,
+                default_modules
+                    .iter()
+                    .chain(&emissive_modules)
+                    .map(|module| (module, 0)),
+                workers,
+            );
+            effects.map(|effects| {
+                effects
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            })
+        });
+        let mut programs = Vec::new();
+        let mut stock = |module: &MaterialModule, index| {
+            if let Some(modules) = &customized {
+                Program::checked(
+                    gpu,
+                    &layouts,
+                    &format,
+                    &modules[index],
+                    Vec::new(),
+                    &mut cache,
+                    index,
+                    module,
+                )
+            } else {
+                Program::with_textures(gpu, &layouts, &format, module, Vec::new(), &mut cache)
+            }
+        };
+        for module in &default_modules {
+            programs.push(stock(module, programs.len())?);
+        }
+        let mut custom = BTreeMap::<u32, ModelStyle>::new();
+        for &(id, edge) in &setup.character_shading {
+            custom.entry(id.0).or_default().edge = edge;
+        }
+        for id in &setup.emissive_models {
+            custom.entry(id.0).or_default().program = Some(programs.len());
+        }
+        for module in &emissive_modules {
+            let mut program = stock(module, programs.len())?;
+            program.emissive = true;
+            program.variants = true;
+            programs.push(program);
+        }
+        #[cfg(all(debug_assertions, feature = "dev", not(target_arch = "wasm32")))]
+        let mut live_textures = Vec::new();
+        #[cfg(all(debug_assertions, feature = "dev", not(target_arch = "wasm32")))]
+        let mut live_shaders = Vec::new();
+        let mut jobs = Vec::new();
+        for (index, entry) in setup.modules.iter().enumerate() {
+            let first = programs.len() + jobs.len();
+            custom.entry(entry.id.0).or_default().program = Some(first);
+            let extra = entry.views(&uploads, &mut cache)?;
+            #[cfg(all(debug_assertions, feature = "dev", not(target_arch = "wasm32")))]
+            for (texture, view) in entry.owned.iter().zip(&extra) {
+                if let Some((path, source)) = texture.file_source() {
+                    live_textures.push((path.to_owned(), source.clone(), view.clone()));
+                }
+            }
+            let module = module_for(index);
+            let graph = module
+                .passes
+                .iter()
+                .any(|pass| pass.debug_terms == Some(crate::shader_graph::DEBUG_TERMS));
+            let count = if graph { default_modules.len() } else { 1 };
+            for stock in default_modules.iter().take(count) {
+                let (material, fallback) = if graph {
+                    let variant = module.graph_variant(stock);
+                    let variant = match tag {
+                        Some(tag) => tag(variant),
+                        None => variant,
+                    };
+                    (Cow::Owned(variant), Cow::Borrowed(stock))
+                } else {
+                    (Cow::Borrowed(module), Cow::Owned(module.fallback()))
+                };
+                #[cfg(all(debug_assertions, feature = "dev", not(target_arch = "wasm32")))]
+                if let Some(watched) = setup.shader_paths.get(&entry.id.0)
+                    && device.adapter_info().backend != Backend::Gl
+                {
+                    live_shaders.push(live::Shader::new(
+                        programs.len() + jobs.len(),
+                        first..first + count,
+                        watched.clone(),
+                        material.as_ref().clone(),
+                        extra.clone(),
+                    ));
+                }
+                jobs.push(MaterialBuild {
+                    module: material,
+                    fallback,
+                    extra: extra.clone(),
+                    variants: graph,
+                });
+            }
+        }
+        cache.build_materials(gpu, &layouts, &format, &mut programs, &jobs, workers)?;
+        drop(jobs);
+        let mut models = BTreeMap::new();
+        for (id, model) in &setup.models {
+            match GpuModel::upload(
+                &uploads,
+                model,
+                custom.get(&id.0).copied().unwrap_or_default(),
+                &programs,
+                &defaults,
+            ) {
+                Ok(data) => {
+                    models.insert(id.0, (u64::MAX, data));
+                }
+                Err(error) => log::warn!("model {}: {error}", id.0),
+            }
+        }
+        for model in &setup.static_models {
+            custom.entry(model.id.0).or_default().program = Some(programs.len());
+            let data = model.upload(
+                &uploads,
+                &layouts,
+                &format,
+                &mut programs,
+                &defaults,
+                &mut cache,
+            )?;
+            models.insert(model.id.0, (u64::MAX, data));
+        }
+        drop(static_uploads);
+        let pending_programs = std::mem::take(&mut cache.pending);
+        drop(cache);
+        let shadow = target(
+            device,
+            "shadow atlas",
+            settings.atlas_extent(),
+            format.shadow,
+            1,
+            TextureUsages::TEXTURE_BINDING,
+        );
+        let shadow_sampler = device.create_sampler(&SamplerDescriptor {
+            compare: Some(CompareFunction::LessEqual),
+            min_filter: FilterMode::Linear,
+            mag_filter: FilterMode::Linear,
+            ..Default::default()
+        });
+        #[cfg(not(target_arch = "wasm32"))]
+        let (ssao, effects) = ahead.unwrap_or_else(|| (ssao, build_effects()));
+        #[cfg(target_arch = "wasm32")]
+        let effects = build_effects();
+        let (depth_copy, bloom, post, multiply, scene_multiply) = effects?;
+        let bloom_enabled = bloom.is_some();
+        let depth_normals = format.depth_normals;
+        let capture_mask = format.capture_mask;
+        let mut renderer = Self {
+            manual_scale: None,
+            local_depth: target(
+                device,
+                "local shadows",
+                local.extent(),
+                format.shadow,
+                1,
+                TextureUsages::TEXTURE_BINDING,
+            ),
+            reflections: setup
+                .reflections
+                .as_ref()
+                .map(|r| crate::reflections::Pass::new(gpu, preset, r)),
+            fog: setup.fog.as_ref().map(|fog| {
+                crate::fog::Fog::new(
+                    PipelineCtx::with_cache(device, &collector, gpu.cache),
+                    preset,
+                    fog,
+                    setup.volumetric_fog,
+                )
+            }),
+            format,
+            settings,
+            draw_distance,
+            shadow_parameters,
+            shadow_offsets,
+            lighting,
+            inputs: setup.frame_inputs.clone(),
+            clear: Color { r, g, b, a },
+            worlds: setup.worlds.descs.clone(),
+            world_revisions: vec![0; setup.worlds.descs.len()],
+            warned_worlds: BTreeSet::new(),
+            layouts,
+            gi: [None, None],
+            uniforms,
+            frame_groups,
+            palette,
+            instances,
+            world_instances,
+            defaults,
+            sky: None,
+            asset_upload_budget,
+            stock_programs: default_modules.len(),
+            staged_models: if staged {
+                setup.pack_pipelines.clone()
+            } else {
+                Vec::new()
+            },
+            startup_materials: if staged {
+                pack_programs(&setup.pack_pipelines, &custom, default_modules.len(), |i| {
+                    programs[i].variants
+                })
+                .into_iter()
+                .flat_map(|i| &programs[i].pipelines)
+                .map(|pipeline| pipeline.gpu.clone())
+                .collect()
+            } else {
+                Default::default()
+            },
+            #[cfg(all(debug_assertions, feature = "dev", not(target_arch = "wasm32")))]
+            live_textures,
+            #[cfg(all(debug_assertions, feature = "dev", not(target_arch = "wasm32")))]
+            live_shaders,
+            deferred_materials: if on_demand {
+                programs
+                    .iter()
+                    .flat_map(|program| &program.pipelines)
+                    .map(|pipeline| pipeline.gpu.clone())
+                    .collect()
+            } else {
+                Default::default()
+            },
+            programs,
+            pending_programs,
+            custom,
+            models: Models::new(models),
+            variants: setup.variants.clone(),
+            variant_bindings: BTreeMap::new(),
+            asset_unload_epoch: 0,
+            failed_models: BTreeMap::new(),
+            requested_reloads: BTreeMap::new(),
+            reload_attempts: BTreeMap::new(),
+            reload_requests: Vec::new(),
+            uploads: Vec::new(),
+            stream_deferred: VecDeque::new(),
+            stream_decoded: 0,
+            stream_uploaded: 0,
+            stream_decode_budget: STREAM_DECODE_BUDGET,
+            frame_stats: FrameStats::default(),
+            palette_upload_bytes: 0,
+            palette_epoch: 0,
+            model_uploads: 0,
+            point_lights: quality.map_or(preset.point_light_budget(), |q| q.point_lights.min(32)),
+            capture_classes: setup
+                .capture_classes
+                .iter()
+                .map(|&(id, [r, g, b])| (id.0, [r, if setup.capture_vfx { 0 } else { g }, b]))
+                .collect(),
+            dynamic_jobs: Vec::with_capacity(1024),
+            dynamic_order: Vec::new(),
+            lod_history: Vec::new(),
+            world_lod_history: Vec::new(),
+            job_scratch: Vec::new(),
+            pose_spheres: Vec::with_capacity(256),
+            occlusion: Default::default(),
+            world_jobs: WorldJobs::default(),
+            scatter: Vec::new(),
+            jobs: Vec::with_capacity(4096),
+            selectors: Vec::with_capacity(16),
+            picks: Vec::with_capacity(4096),
+            job_orders: 0,
+            instance_data: Vec::with_capacity(4096),
+            draws: Vec::with_capacity(256),
+            transparent: Vec::with_capacity(128),
+            shadow,
+            local,
+            shadow_sampler,
+            depth_copy,
+            world_ui_depth_layout: WorldUiDepth::layout(device),
+            camera_effects: Default::default(),
+            post,
+            output,
+            debug_present: None,
+            shadow_debug: None,
+            target_pass: None,
+            bloom,
+            ssao,
+            ssao_settings,
+            ao_previous: (Mat4::IDENTITY, Mat4::IDENTITY, 0),
+            ssao_normals,
+            multiply,
+            scene_multiply,
+            targets: None,
+            explicit_timings: setup.profile_passes,
+            timings: setup
+                .profile_passes
+                .then(|| {
+                    Timings::new(
+                        device,
+                        bloom_enabled,
+                        screen_occlusion,
+                        depth_normals,
+                        capture_mask,
+                    )
+                })
+                .flatten(),
+            warmup: None,
+            pending_warmup: None,
+            warming: false,
+            collector: collector.clone(),
+        };
+        if let Some(started) = warmup_started {
+            renderer.pending_warmup = Some(PendingWarmup {
+                prepared: 0,
+                next: 0,
+                draws: 0,
+                started,
+            });
+            if warmup == Warmup::Now {
+                while renderer.warm_step(gpu, usize::MAX)?.is_some() {}
+            }
+        }
+        Ok(renderer)
+    }
+
+    /// Creates the pipelines of the next `programs` material programs of a [`Warmup::Batched`]
+    /// renderer, with their preview-target variants, without drawing anything. Returns how many
+    /// programs are prepared, or `None` when no warm-up is pending. Creating needs the GPU to
+    /// answer each compile; drawing is what waits for a driver to finish the pipelines, so a
+    /// browser prepares every program in short steps and then draws them all with
+    /// [`warm_step`](Self::warm_step) in one submission it can wait for without blocking.
+    pub fn prepare_step(&mut self, gpu: &GpuCx<'_>, programs: usize) -> Option<WarmupProgress> {
+        amper_client_core::heap_scope!(Render);
+        let pending = self.pending_warmup.as_mut()?;
+        let total = self.programs.len();
+        let end = pending.prepared.saturating_add(programs).min(total);
+        let range = pending.prepared..end;
+        pending.prepared = end;
+        self.resolve_programs(gpu, range.clone());
+        for program in &self.programs[range] {
+            for pipeline in &program.pipelines {
+                pipeline.gpu.get();
+                pipeline.target(gpu.device, &self.format, &self.collector, gpu.cache);
+            }
+        }
+        Some(WarmupProgress { done: end, total })
+    }
+
+    /// Draws the next `programs` material programs of a [`Warmup::Batched`] renderer once,
+    /// with the built-in passes, in one submission. Returns the progress after this batch,
+    /// or `None` once every program has been drawn (the call that finishes records
+    /// [`pipeline_warmup`](Self::pipeline_warmup)). A caller waits for each submission
+    /// before the next batch, so a software GPU compiles a bounded number at a time.
+    pub fn warm_step(
+        &mut self,
+        gpu: &GpuCx<'_>,
+        programs: usize,
+    ) -> Result<Option<WarmupProgress>, Error> {
+        self.warm_batch(gpu, programs, true)
+    }
+
+    /// Submits up to `programs` warm-up draws without waiting for the GPU.
+    /// Returns true for every submission, including the last. Wait for queue
+    /// completion before calling again. False means no work remains.
+    ///
+    /// # Errors
+    /// Returns a rendering error if the batch could not be encoded.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn submit_warm_step(&mut self, gpu: &GpuCx<'_>, programs: usize) -> Result<bool, Error> {
+        if self.pending_warmup.is_none() {
+            return Ok(false);
+        }
+        self.warm_batch(gpu, programs, false)?;
+        Ok(true)
+    }
+
+    fn warm_batch(
+        &mut self,
+        gpu: &GpuCx<'_>,
+        programs: usize,
+        wait: bool,
+    ) -> Result<Option<WarmupProgress>, Error> {
+        amper_client_core::heap_scope!(Render);
+        let Some(pending) = &self.pending_warmup else {
+            return Ok(None);
+        };
+        let total = self.programs.len();
+        let range = pending.next..pending.next.saturating_add(programs.max(1)).min(total);
+        self.resolve_programs(gpu, range.clone());
+        let draws = self.draw_warm_batch(gpu, self.output, range.clone(), wait)?;
+        let pending = self.pending_warmup.as_mut().expect("pending warmup");
+        pending.next = range.end;
+        pending.draws += draws;
+        if range.end < total {
+            return Ok(Some(WarmupProgress {
+                done: range.end,
+                total,
+            }));
+        }
+        let pending = self.pending_warmup.take().expect("pending warmup");
+        self.warmup = Some((pending.draws, pending.started.elapsed()));
+        Ok(None)
+    }
+
+    /// Compile a bounded batch on the browser thread. True when the declared
+    /// main-view pipelines are all ready. Each individual call can exceed budget.
+    pub fn prepare_pack_pipelines(&mut self, limit: usize, budget: std::time::Duration) -> bool {
+        prepare_batch(&mut self.startup_materials, limit, budget);
+        self.startup_materials.is_empty()
+    }
+
+    /// Builds up to `max_pipelines` unused main-view material pipelines after the first
+    /// present. Stops starting new builds when the CPU budget expires. One pipeline can
+    /// exceed the budget by itself. Preview and diagnostic variants are built on demand.
+    pub fn prepare_background_pipelines(
+        &mut self,
+        max_pipelines: usize,
+        budget: std::time::Duration,
+    ) {
+        if self.deferred_materials.is_empty() || !self.collector.startup_stats().first_presented {
+            return;
+        }
+        prepare_batch(&mut self.deferred_materials, max_pipelines, budget);
+    }
+
+    /// Override main-view resolution independently of the preset. Pass None to restore
+    /// the normal frame and preset limits. The caller must respect device texture limits.
+    pub fn set_main_view_scale(&mut self, scale: Option<f32>) {
+        self.manual_scale = scale.filter(|v| (0.5..=2.0).contains(v));
+    }
+
+    fn view_scale(&self, frame: &FrameGpu<'_>) -> f32 {
+        self.manual_scale.unwrap_or_else(|| {
+            frame
+                .render_scale
+                .min(self.format.preset.scale())
+                .clamp(0.5, 1.0)
+        })
+    }
+
+    /// Number of distinct built-in/material pipelines drawn and elapsed warmup time.
+    pub fn pipeline_warmup(&self) -> Option<(usize, std::time::Duration)> {
+        self.warmup
+    }
+
+    /// Pipeline and shader module creations attributed to this renderer's collector.
+    pub fn pipeline_counts(&self) -> crate::pipeline_stats::PipelineCounts {
+        self.collector.counts()
+    }
+
+    /// This renderer's collector, shared with the UI, VFX and shell paths that create
+    /// its pipelines.
+    pub fn pipeline_collector(&self) -> &crate::pipeline_stats::PipelineCollector {
+        &self.collector
+    }
+
+    fn warm_loaded_pipelines(
+        &mut self,
+        gpu: &GpuCx<'_>,
+        output: TextureFormat,
+        programs: std::ops::Range<usize>,
+    ) -> Result<usize, Error> {
+        self.draw_warm_batch(gpu, output, programs, true)
+    }
+
+    fn draw_warm_batch(
+        &mut self,
+        gpu: &GpuCx<'_>,
+        output: TextureFormat,
+        programs: std::ops::Range<usize>,
+        wait: bool,
+    ) -> Result<usize, Error> {
+        let output = target(
+            gpu.device,
+            "pipeline warmup",
+            [64; 2],
+            output,
+            1,
+            TextureUsages::empty(),
+        );
+        let dummy = warmup_triangle();
+        let mut scene = crate::Scene::default();
+        let mut poses = amper_client_core::PaletteArena::new(1, 1);
+        poses
+            .rig_mut(amper_client_core::RigId(0))
+            .expect("warmup pose");
+        let mut available_ids = (0..=u32::MAX)
+            .rev()
+            .filter(|id| !self.models.contains_key(id));
+        let ids: Vec<_> = available_ids.by_ref().take(programs.len()).collect();
+        let uploads = AssetUploads::new(gpu, &self.asset_upload_budget);
+        for (program, &id) in programs.zip(&ids) {
+            let model = GpuModel::upload(
+                &uploads,
+                &dummy,
+                ModelStyle {
+                    program: Some(program),
+                    ..Default::default()
+                },
+                &self.programs,
+                &self.defaults,
+            )?;
+            self.models.edit().insert(id, (u64::MAX, model));
+            let look = crate::Look::default();
+            scene.skinned_at(
+                ModelId(id),
+                crate::Lod::Lod0,
+                amper_client_core::RigId(0),
+                glam::Affine3A::IDENTITY,
+                &look,
+                [[1.0; 4], [1.0, 0.0, 0.0, 0.0]],
+            );
+        }
+        let frame = FrameGpu {
+            time: Default::default(),
+            size: [if self.format.preset.reduced() { 75 } else { 64 }; 2],
+            scene: &scene,
+            palettes: &poses,
+            view_projection: Mat4::IDENTITY,
+            view: None,
+            eye: None,
+            render_scale: 1.0,
+        };
+        let mut encoder = amper_client_core::heap_scope!(
+            Wgpu,
+            gpu.device
+                .create_command_encoder(&CommandEncoderDescriptor {
+                    label: Some("pipeline warmup"),
+                })
+        );
+        self.warming = true;
+        let draws = self.encode(
+            gpu,
+            &mut encoder,
+            &output,
+            &frame,
+            &Assets::default(),
+            SceneOverlays::default(),
+        );
+        // Preview targets use their own opaque variants and post pipeline. Draw the same
+        // scene into a small target in this submission so the first preview compiles nothing.
+        let target_draws = draws.is_ok().then(|| {
+            let mut preview = self.create_target(gpu, [64; 2])?;
+            self.encode_target_view(
+                gpu,
+                &mut encoder,
+                &mut preview,
+                (
+                    &TargetFrame {
+                        view: TargetView {
+                            view: Mat4::IDENTITY,
+                            projection: Mat4::IDENTITY,
+                            eye: Vec3::ZERO,
+                            clear: Color::TRANSPARENT,
+                            lighting: None,
+                        },
+                        time: frame.time,
+                        scene: &scene,
+                        palettes: &poses,
+                    },
+                    &Assets::default(),
+                ),
+                true,
+                &mut FrameStats::default(),
+            )
+        });
+        self.warming = false;
+        for id in ids {
+            self.models.edit().remove(&id);
+        }
+        self.targets = None;
+        let draws = draws?;
+        target_draws.transpose()?;
+        // The warmup uses exactly two bloom levels, which exercise both pipelines once.
+        let count = draws;
+        let submission = amper_client_core::heap_scope!(Wgpu, gpu.queue.submit([encoder.finish()]));
+        #[cfg(not(target_arch = "wasm32"))]
+        if wait {
+            let wait = Instant::now();
+            gpu.device.poll(PollType::Wait {
+                submission_index: Some(submission),
+                timeout: None,
+            })?;
+            self.collector.record_warmup_wait(wait.elapsed());
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = (submission, wait);
+        Ok(count)
+    }
+
+    /// Last camera's CPU occlusion buffer as width, height and grayscale pixels.
+    pub fn occlusion_view(&self) -> (usize, usize, Vec<u8>) {
+        self.occlusion.debug_view()
+    }
+
+    /// Last completed GI compute pass, when GPU timestamps are enabled.
+    pub fn gi_update_ns(&self) -> Option<u32> {
+        self.gi
+            .iter()
+            .flatten()
+            .filter_map(crate::gi::Gi::last_update_ns)
+            .reduce(u32::saturating_add)
+    }
+
+    /// The preset this renderer runs at. It is Medium on an adapter without storage
+    /// buffers (WebGL2 and GL fallbacks) whatever was asked for.
+    pub fn preset(&self) -> Preset {
+        self.format.preset
+    }
+
+    /// The shadow settings in use: the game's for [`preset`](Self::preset), or the preset
+    /// defaults, after the adapter clamp, the window quality and any captured reference.
+    /// The renderer fits, fades and samples with exactly these.
+    pub fn shadow_settings(&self) -> ShadowSettings {
+        self.settings
+    }
+
+    /// The main-view distance past which instances are culled, or `None` to draw to the
+    /// camera's far plane: the game's [`RenderSetup::draw_distance`] override, or the preset's.
+    pub fn draw_distance(&self) -> Option<f32> {
+        self.draw_distance
+    }
+
+    /// Replace a High preset LUT in place. A different edge requires a new setup.
+    pub fn update_grade_lut(&self, queue: &Queue, lut: &crate::GradeLut) -> Result<(), Error> {
+        self.post.update_lut(queue, lut)
+    }
+
+    /// Replaces the renderer’s frame overrides after checking the game uniform.
+    /// # Errors
+    /// Rejects byte counts exceeding the allocated size or not divisible by four, leaving previous
+    /// inputs intact.
+    pub fn set_frame_inputs(&mut self, inputs: FrameInputs) -> Result<(), Error> {
+        amper_client_core::heap_scope!(Render);
+        if inputs.game_uniform.len() > self.uniforms.game_size
+            || !inputs.game_uniform.len().is_multiple_of(4)
+        {
+            return Err("invalid game uniform update size or alignment".into());
+        }
+        self.inputs = inputs;
+        Ok(())
+    }
+
+    /// Applies the worlds a frame built, replaced or dropped. The runtime calls this before
+    /// encoding, so a world a frame sets in its present hook draws that same frame. A caller
+    /// driving a [`Renderer`] directly does the same before [`encode`](Self::encode).
+    pub fn apply_worlds(&mut self, worlds: &mut StaticWorlds) {
+        amper_client_core::heap_scope!(Render);
+        if worlds.commands.is_empty() {
+            return;
+        }
+        let commands = core::mem::take(&mut worlds.commands);
+        for command in commands {
+            let id = match command {
+                crate::WorldCommand::Build(id)
+                | crate::WorldCommand::Replace(id)
+                | crate::WorldCommand::Drop(id) => id,
+            };
+            let index = id.0 as usize;
+            if self.worlds.len() <= index {
+                self.worlds.resize_with(index + 1, || None);
+                self.world_revisions.resize(index + 1, 0);
+            }
+            match command {
+                crate::WorldCommand::Build(_) | crate::WorldCommand::Replace(_) => {
+                    if let Some(desc) = worlds.descs.get(index).and_then(Option::as_ref) {
+                        self.worlds[index] = Some(desc.clone());
+                        self.world_revisions[index] = self.world_revisions[index].wrapping_add(1);
+                    }
+                }
+                crate::WorldCommand::Drop(_) => {
+                    self.worlds[index] = None;
+                    self.world_revisions[index] = self.world_revisions[index].wrapping_add(1);
+                }
+            }
+        }
+    }
+
+    /// Uploads models during loading. Asset revisions are also picked up at frame boundaries.
+    /// Prepares a drawable model and queues a reload request if its pixels were released.
+    /// Model ids and revisions are only meaningful for the same `Assets` store that produced them.
+    pub fn prepare_model(
+        &mut self,
+        gpu: &GpuCx<'_>,
+        assets: &Assets,
+        id: ModelId,
+    ) -> Result<bool, Error> {
+        amper_client_core::heap_scope!(Render);
+        let revision = assets.revision(id);
+        if self.models.current(assets, id, revision).is_some() {
+            return Ok(true);
+        }
+        let Some((revision, model)) = revision.zip(assets.model(id)) else {
+            return Ok(false);
+        };
+        if !assets.model_complete(id) || self.failed_models.get(&id.0) == Some(&revision) {
+            return Ok(false);
+        }
+        if assets.pixels_released(id) {
+            // One request per released revision; a failure clears it so the model is retried.
+            if self.requested_reloads.get(&id.0) == Some(&revision) {
+                return Ok(false);
+            }
+            let attempts = self.reload_attempts.entry(id.0).or_insert((revision, 0));
+            if attempts.0 != revision {
+                *attempts = (revision, 0);
+            }
+            if attempts.1 >= MAX_RELOAD_ATTEMPTS {
+                return Ok(false);
+            }
+            attempts.1 += 1;
+            self.requested_reloads.insert(id.0, revision);
+            self.reload_requests.push(id);
+            return Ok(false);
+        }
+        let model = GpuModel::upload(
+            &AssetUploads::new(gpu, &self.asset_upload_budget),
+            model,
+            self.custom.get(&id.0).copied().unwrap_or_default(),
+            &self.programs,
+            &self.defaults,
+        );
+        match model {
+            Ok(model) => {
+                self.failed_models.remove(&id.0);
+                self.requested_reloads.remove(&id.0);
+                self.reload_attempts.remove(&id.0);
+                self.models.edit().insert(id.0, (revision, model));
+                self.model_uploads += 1;
+                self.uploads.push((id, revision));
+                Ok(true)
+            }
+            Err(error) => {
+                log::warn!("model {} revision {revision}: {error}", id.0);
+                self.failed_models.insert(id.0, revision);
+                self.models.edit().remove(&id.0);
+                Ok(false)
+            }
+        }
+    }
+
+    /// Updates material layers on every primitive of a resident model, ignoring unknown IDs.
+    #[doc(hidden)]
+    pub fn preview_layers(&mut self, queue: &Queue, id: ModelId, m: &amper_assets::Material) {
+        if let Some((_, model)) = self.models.map.get_mut(&id.0) {
+            for mesh in &mut model.meshes {
+                for part in &mut mesh.primitives {
+                    part.preview_layers(queue, m);
+                }
+            }
+        }
+    }
+
+    /// Consumes streamed data at the asset boundary. An existing complete model
+    /// stays visible while its replacement downloads.
+    ///
+    /// Events wait in order while a frame's upload or decode budget is spent; [`encode`](Self::encode)
+    /// and [`encode_with_targets`](Self::encode_with_targets) pump the queue.
+    pub fn asset_event(&mut self, gpu: &GpuCx<'_>, event: AssetEvent) -> Result<(), Error> {
+        amper_client_core::heap_scope!(TextureStream);
+        if !self.stream_deferred.is_empty() {
+            self.stream_deferred.push_back(event);
+            return Ok(());
+        }
+        if matches!(event, AssetEvent::MipReady { .. }) && self.stream_budget_spent() {
+            self.stream_deferred.push_back(event);
+            return Ok(());
+        }
+        self.apply_asset_event(gpu, event)
+    }
+
+    fn stream_budget_spent(&self) -> bool {
+        self.stream_decoded >= self.stream_decode_budget
+            || self.stream_uploaded >= STREAM_UPLOAD_BUDGET
+    }
+
+    fn apply_asset_event(&mut self, gpu: &GpuCx<'_>, event: AssetEvent) -> Result<(), Error> {
+        amper_client_core::heap_scope!(TextureStream);
+        match event {
+            AssetEvent::GeometryReady {
+                id,
+                revision,
+                model,
+            } => {
+                if self
+                    .models
+                    .get(&id.0)
+                    .is_some_and(|(old, model)| *old >= revision || !model.is_streaming())
+                {
+                    return Ok(());
+                }
+                let model = GpuModel::begin_stream(
+                    &AssetUploads::new(gpu, &self.asset_upload_budget),
+                    &model,
+                    self.custom.get(&id.0).copied().unwrap_or_default(),
+                    &self.programs,
+                    &self.defaults,
+                );
+                self.models.edit().insert(id.0, (revision, model));
+            }
+            AssetEvent::MipReady {
+                id,
+                revision,
+                texture,
+                level,
+                layout,
+                mip,
+                lease: _lease,
+            } => {
+                let Some((_, model)) = self
+                    .models
+                    .edit()
+                    .get_mut(&id.0)
+                    .filter(|(rev, _)| *rev == revision)
+                else {
+                    return Ok(());
+                };
+                match model.upload_mip(
+                    &AssetUploads::new(gpu, &self.asset_upload_budget),
+                    texture,
+                    level,
+                    layout,
+                    mip,
+                ) {
+                    Ok(Some((uploaded, decoded))) => {
+                        model.rebind(gpu, &self.programs, &self.defaults, Some(texture));
+                        self.stream_uploaded += uploaded;
+                        self.stream_decoded += decoded;
+                    }
+                    Ok(None) => (),
+                    Err(error) => {
+                        self.models.edit().remove(&id.0);
+                        return Err(format!(
+                            "model {} texture {texture} level {level}: {error}",
+                            id.0
+                        )
+                        .into());
+                    }
+                }
+            }
+            AssetEvent::Ready { id, revision } => {
+                // Warm before drawing the replacement. prepare_model can run mid-encode,
+                // when a nested warm-up draw would overwrite the frame's shared inputs.
+                if self
+                    .models
+                    .get(&id.0)
+                    .is_some_and(|(old, _)| *old < revision)
+                {
+                    let programs =
+                        model_programs(self.custom.get(&id.0), self.stock_programs, |i| {
+                            self.programs[i].variants
+                        });
+                    if self.warmup.is_some() {
+                        self.warm_loaded_pipelines(gpu, self.output, programs)?;
+                    } else if self.staged_models.contains(&id) {
+                        // Startup polling has finished by the time a pack is replaced.
+                        for program in &self.programs[programs] {
+                            for pipeline in &program.pipelines {
+                                pipeline.gpu.get();
+                            }
+                        }
+                    }
+                }
+                if let Some((_, model)) = self
+                    .models
+                    .edit()
+                    .get_mut(&id.0)
+                    .filter(|(rev, _)| *rev == revision)
+                {
+                    model.finish_stream();
+                    self.requested_reloads.remove(&id.0);
+                    self.reload_attempts.remove(&id.0);
+                    self.uploads.push((id, revision));
+                }
+            }
+            AssetEvent::Failed { id, .. } => {
+                // A failed reload (including one already in flight) must not keep the model hidden.
+                self.reload_failed(id);
+                if let std::collections::btree_map::Entry::Occupied(entry) =
+                    self.models.edit().entry(id.0)
+                    && entry.get().1.is_streaming()
+                {
+                    entry.remove();
+                }
+            }
+            #[cfg(all(debug_assertions, feature = "dev", not(target_arch = "wasm32")))]
+            AssetEvent::FileChanged(path) => {
+                self.shader_changed(&path);
+                for (file, source, view) in &self.live_textures {
+                    if file == &path {
+                        crate::geometry::refresh_view(
+                            &AssetUploads::new(gpu, &self.asset_upload_budget),
+                            &source.decode()?,
+                            view,
+                        )?;
+                    }
+                }
+            }
+            // Asset watcher events exist only when amper_assets/dev is unified.
+            #[allow(unreachable_patterns)]
+            _ => (),
+        }
+        Ok(())
+    }
+
+    fn resolve_programs(&mut self, gpu: &GpuCx<'_>, range: std::ops::Range<usize>) {
+        if !self.pending_programs.is_empty() {
+            use std::task::{Context, Poll, Waker};
+            let gpu = &GpuCx {
+                collector: self.collector.clone(),
+                device: gpu.device,
+                queue: gpu.queue,
+                cache: gpu.cache,
+                token: gpu.token,
+            };
+            let mut changed = false;
+            self.pending_programs.retain_mut(|pending| {
+                if !range.contains(&pending.index) {
+                    return true;
+                }
+                pending.prepare(gpu, &self.format);
+                match pending
+                    .check
+                    .get_mut()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                {
+                    Poll::Pending => return true,
+                    Poll::Ready(Some(error)) => log::warn!(
+                        "material {} ({:?}): {error}, keeping stock material",
+                        pending.label,
+                        self.format.preset
+                    ),
+                    Poll::Ready(None) => {
+                        pending.program.variants = self.programs[pending.index].variants;
+                        pending.program.emissive = self.programs[pending.index].emissive;
+                        std::mem::swap(&mut self.programs[pending.index], &mut pending.program);
+                        changed = true;
+                    }
+                }
+                false
+            });
+            if changed {
+                self.variant_bindings.clear();
+                for (_, model) in self.models.edit().values_mut() {
+                    model.rebind(gpu, &self.programs, &self.defaults, None);
+                }
+            }
+        }
+    }
+
+    /// Applies queued streamed events until the frame's upload or decode budget is spent.
+    /// The next mip can cross the budget, which lets large authored mips make progress.
+    fn pump_stream(&mut self, gpu: &GpuCx<'_>) {
+        self.resolve_programs(gpu, 0..self.programs.len());
+        #[cfg(all(debug_assertions, feature = "dev", not(target_arch = "wasm32")))]
+        self.poll_shaders(gpu);
+        while let Some(event) = self.stream_deferred.front() {
+            if matches!(event, AssetEvent::MipReady { .. }) && self.stream_budget_spent() {
+                break;
+            }
+            let event = self
+                .stream_deferred
+                .pop_front()
+                .expect("the front event was just checked");
+            if let Err(error) = self.apply_asset_event(gpu, event) {
+                log::warn!("could not upload streamed asset: {error}");
+            }
+        }
+    }
+
+    /// Sets the CPU-decoded streamed texture bytes allowed per main-view submission.
+    pub fn set_stream_decode_budget(&mut self, bytes: usize) {
+        self.stream_decode_budget = bytes;
+    }
+
+    /// Number of streamed asset events waiting for a later frame.
+    pub fn deferred_stream_events(&self) -> usize {
+        self.stream_deferred.len()
+    }
+
+    /// Moves all asset uploads from a renderer built on the same device and setup.
+    /// The revisions and texture views carry over, and materials bind to the new layouts.
+    /// Both renderers must serve the same `Assets` store, because uploads key only by model id.
+    pub fn take_models(&mut self, gpu: &GpuCx<'_>, previous: &mut Self) {
+        // The same setup assigns custom programs the same indices in both renderers.
+        for (id, (revision, mut model)) in previous
+            .models
+            .edit()
+            .extract_if(.., |_, (revision, _)| *revision != u64::MAX)
+        {
+            let streaming = model.is_streaming();
+            model.rebind(gpu, &self.programs, &self.defaults, None);
+            self.models.edit().insert(id, (revision, model));
+            // The rebuilt renderer holds this upload too; streaming models report their own Ready.
+            if !streaming {
+                self.uploads.push((ModelId(id), revision));
+            }
+        }
+        self.failed_models.append(&mut previous.failed_models);
+        self.reload_requests.append(&mut previous.reload_requests);
+        self.requested_reloads
+            .append(&mut previous.requested_reloads);
+        self.reload_attempts.append(&mut previous.reload_attempts);
+        self.uploads.append(&mut previous.uploads);
+        // Queued events keep their order; the revision filters drop any that are now stale.
+        for event in previous.stream_deferred.drain(..).rev() {
+            self.stream_deferred.push_front(event);
+        }
+    }
+
+    fn discard_unloaded(&mut self, assets: &Assets) {
+        let epoch = assets.unload_epoch();
+        if self.asset_unload_epoch == epoch {
+            return;
+        }
+        self.asset_unload_epoch = epoch;
+        let unloaded = |id, revision| assets.revision_unloaded(ModelId(id), revision);
+        self.models
+            .edit()
+            .retain(|&id, (revision, _)| !unloaded(id, *revision));
+        self.variant_bindings.retain(|&(model, variant), bindings| {
+            !unloaded(model, bindings.revisions.0)
+                && self.variants[variant.index()]
+                    .textures
+                    .zip(bindings.revisions.1)
+                    .is_none_or(|(id, revision)| !unloaded(id.0, revision))
+        });
+        self.failed_models
+            .retain(|&id, revision| !unloaded(id, *revision));
+        self.reload_attempts
+            .retain(|&id, (revision, _)| !unloaded(id, *revision));
+        self.requested_reloads
+            .retain(|&id, revision| !unloaded(id, *revision));
+        self.reload_requests
+            .retain(|id| self.requested_reloads.contains_key(&id.0));
+        self.stream_deferred.retain(|event| match event {
+            AssetEvent::GeometryReady { id, revision, .. }
+            | AssetEvent::MipReady { id, revision, .. }
+            | AssetEvent::Ready { id, revision } => !unloaded(id.0, *revision),
+            _ => true,
+        });
+    }
+
+    fn prepare_variant(
+        &mut self,
+        gpu: &GpuCx<'_>,
+        assets: &Assets,
+        model: ModelId,
+        id: MaterialVariantId,
+    ) -> Result<Option<MaterialVariantId>, Error> {
+        let Some(variant) = self.variants.get(id.index()) else {
+            return Ok(None);
+        };
+        let source_id = variant.textures;
+        let (revision, base) = &self.models[&model.0];
+        if base.is_streaming() {
+            return Ok(None);
+        }
+        let revision = *revision;
+        let source = if let Some(asset) = source_id {
+            let Some(metadata) = assets.model(asset).filter(|model| model.meshes.is_empty()) else {
+                return Ok(None);
+            };
+            if !assets.model_complete(asset) || !self.prepare_model(gpu, assets, asset)? {
+                return Ok(None);
+            }
+            let (revision, data) = &self.models[&asset.0];
+            if data.is_streaming() {
+                return Ok(None);
+            }
+            Some((*revision, data, metadata))
+        } else {
+            None
+        };
+        let revisions = (revision, source.map(|(revision, _, _)| revision));
+        let key = (model.0, id);
+        if self
+            .variant_bindings
+            .get(&key)
+            .is_none_or(|bindings| bindings.revisions != revisions)
+        {
+            let groups = self.models[&model.0].1.variant_bindings(
+                gpu,
+                &self.programs,
+                &self.defaults,
+                &self.variants[id.index()],
+                source.map(|(_, data, metadata)| (data, metadata)),
+            );
+            self.variant_bindings
+                .insert(key, VariantBindings { revisions, groups });
+        }
+        Ok(Some(id))
+    }
+
+    /// Clears a reload request that failed so the released model is asked for again.
+    /// After a few failures the model stays hidden instead of reloading forever.
+    pub fn reload_failed(&mut self, id: ModelId) {
+        if self.requested_reloads.remove(&id.0).is_none() {
+            return;
+        }
+        if self
+            .reload_attempts
+            .get(&id.0)
+            .is_some_and(|(_, attempts)| *attempts >= MAX_RELOAD_ATTEMPTS)
+        {
+            log::warn!(
+                "model {}: released texture pixels could not be restored after {MAX_RELOAD_ATTEMPTS} attempts",
+                id.0
+            );
+        }
+    }
+
+    /// Models that reached a finished upload or streamed in since the last call, with their revisions.
+    /// Drained in place so the queue keeps its capacity between frames.
+    pub fn take_uploads(&mut self) -> std::vec::Drain<'_, (ModelId, u64)> {
+        self.uploads.drain(..)
+    }
+
+    /// Released models this renderer could not upload, collected while preparing
+    /// frames. The host answers each request with `Assets::reload_released`.
+    pub fn take_reload_requests(&mut self) -> Vec<ModelId> {
+        let mut requests = std::mem::take(&mut self.reload_requests);
+        // A startup replay can finish the streamed upload after prewarm requested recovery.
+        requests.retain(|id| self.requested_reloads.contains_key(&id.0));
+        requests
+    }
+
+    /// Creates a target at the requested physical size using the renderer's preset.
+    /// Its attachment is uninitialised until the first [`encode_target`](Self::encode_target).
+    pub fn create_target(
+        &mut self,
+        gpu: &GpuCx<'_>,
+        size: [u32; 2],
+    ) -> Result<RenderTarget, Error> {
+        amper_client_core::heap_scope!(Render);
+        validate_target_size(gpu.device, size)?;
+        let pass = self.target_pass.get_or_insert_with(|| {
+            let shadow = target(
+                gpu.device,
+                "preview shadow placeholder",
+                [1; 2],
+                self.format.shadow,
+                1,
+                TextureUsages::TEXTURE_BINDING,
+            );
+            let samples = gpu.device.create_bind_group(&BindGroupDescriptor {
+                label: Some("preview sample inputs"),
+                layout: &self.layouts.samples,
+                entries: &[
+                    view_entry(3, &shadow),
+                    view_entry(0, &shadow),
+                    BindGroupEntry {
+                        binding: 1,
+                        resource: BindingResource::Sampler(&self.shadow_sampler),
+                    },
+                ][usize::from(self.format.texture_palette)..],
+            });
+            TargetPass {
+                shadow,
+                samples,
+                post: self
+                    .post
+                    .target_pipeline(gpu.device, &self.collector, gpu.cache),
+            }
+        });
+        let uniforms = FrameUniforms::new(
+            gpu.device,
+            self.uniforms.game_size as u64,
+            self.uniforms.grid.usages.clone(),
+        );
+        Ok(RenderTarget {
+            owner: pass.shadow.clone(),
+            attachments: PreviewAttachments::new(gpu.device, self, size),
+            uniforms,
+            groups: None,
+            shared_epoch: None,
+            sky: None,
+            palette: None,
+            world_jobs: WorldJobs::default(),
+            world_instances: buffer(
+                gpu.device,
+                "preview world instances",
+                size_of::<Instance>() as u64,
+                BufferUsages::VERTEX,
+            ),
+            scatter: Vec::new(),
+            instances: buffer(
+                gpu.device,
+                "preview instances",
+                64 * size_of::<Instance>() as u64,
+                BufferUsages::VERTEX,
+            ),
+        })
+    }
+
+    /// Replaces the attachments when the target's physical size changes.
+    ///
+    /// The new attachment becomes sampleable only after the next
+    /// [`encode_target`](Self::encode_target); [`color`](RenderTarget::color) returns a
+    /// different view from then on.
+    pub fn resize_target(
+        &mut self,
+        gpu: &GpuCx<'_>,
+        target: &mut RenderTarget,
+        size: [u32; 2],
+    ) -> Result<(), Error> {
+        amper_client_core::heap_scope!(Render);
+        self.target_pass(target)?;
+        validate_target_size(gpu.device, size)?;
+        if target.size() != size {
+            target.attachments = PreviewAttachments::new(gpu.device, self, size);
+        }
+        Ok(())
+    }
+
+    /// Encodes opaque and masked draws and grades the result for sampling.
+    ///
+    /// The call is self-contained: it uploads the palettes this view needs and can be
+    /// submitted without the main view. Encode each target at most once per queue
+    /// submission. Use [`encode_with_targets`](Self::encode_with_targets) to share one upload
+    /// between several targets.
+    pub fn encode_target(
+        &mut self,
+        gpu: &GpuCx<'_>,
+        encoder: &mut CommandEncoder,
+        target: &mut RenderTarget,
+        frame: &TargetFrame<'_>,
+        assets: &Assets,
+    ) -> Result<usize, Error> {
+        amper_client_core::heap_scope!(Render);
+        self.model_uploads = 0;
+        self.discard_unloaded(assets);
+        let mut stats = FrameStats::default();
+        let result =
+            self.encode_target_view(gpu, encoder, target, (frame, assets), false, &mut stats);
+        self.frame_stats = stats;
+        result
+    }
+
+    /// Encodes a shared-palette batch and the main view into one command stream.
+    ///
+    /// The targets and the main view all use `frame.palettes`, so the palette storage is
+    /// sized and uploaded once. Independently encoded targets use [`encode_target`](Self::encode_target)
+    /// and their own palette storage.
+    ///
+    /// A renderer encodes at most one main view per queue submission: calling this again
+    /// before submitting overwrites shared GPU inputs such as frame uniforms and palettes.
+    pub fn encode_with_targets<'a>(
+        &mut self,
+        gpu: &GpuCx<'_>,
+        encoder: &mut CommandEncoder,
+        main: MainView<'_>,
+        targets: impl IntoIterator<Item = TargetBatchItem<'a>>,
+    ) -> Result<usize, Error> {
+        amper_client_core::heap_scope!(Render);
+        self.model_uploads = 0;
+        let mut stats = FrameStats::default();
+        let prep = Instant::now();
+        if !self.warming {
+            self.discard_unloaded(main.assets);
+            self.pump_stream(gpu);
+        }
+        self.palette_upload_bytes = self.upload_shared_palette(gpu, main.frame.palettes);
+        stats.record_cpu(FrameStage::Prep, prep.elapsed());
+        let result: Result<usize, Error> = (|| {
+            let mut draws = 0;
+            for item in targets {
+                draws += self.encode_target_view(
+                    gpu,
+                    encoder,
+                    item.target,
+                    (
+                        &TargetFrame {
+                            view: item.view,
+                            time: main.frame.time,
+                            scene: item.scene,
+                            palettes: main.frame.palettes,
+                        },
+                        main.assets,
+                    ),
+                    true,
+                    &mut stats,
+                )?;
+            }
+            draws += self.encode_main(
+                gpu,
+                encoder,
+                (main.output, main.frame, main.assets),
+                main.overlays,
+                &mut stats,
+            )?;
+            Ok(draws)
+        })();
+        self.frame_stats = stats;
+        if !self.warming {
+            self.stream_decoded = 0;
+            self.stream_uploaded = 0;
+        }
+        result
+    }
+
+    fn encode_target_view(
+        &mut self,
+        gpu: &GpuCx<'_>,
+        encoder: &mut CommandEncoder,
+        target: &mut RenderTarget,
+        (frame, assets): (&TargetFrame<'_>, &Assets),
+        shared_palette: bool,
+        stats: &mut FrameStats,
+    ) -> Result<usize, Error> {
+        let prep = Instant::now();
+        self.target_pass(target)?;
+        let view = &frame.view;
+        let frame = FrameGpu {
+            time: frame.time,
+            size: target.size(),
+            scene: frame.scene,
+            palettes: frame.palettes,
+            view_projection: view.projection * view.view,
+            view: Some(view.view),
+            eye: Some(view.eye),
+            render_scale: 1.0,
+        };
+        let game = Self::game_uniform(&self.inputs, self.uniforms.game_size, frame.scene)?;
+        let resized = target
+            .uniforms
+            .grid
+            .upload_parameters(gpu, &frame.scene.graph_values)?;
+        if target.uniforms.sync_bake(gpu, frame.scene) || resized {
+            target.groups = None;
+        }
+        target.uniforms.set_game(game);
+        let (mut uniform, _) = self.frame_uniform(&frame, frame.size, Some(view));
+        if let Some(source) = &frame.scene.sky {
+            let preset = self.preset();
+            let (cube, sky) = target.sky.get_or_insert_with(|| {
+                let cube = crate::sky::cube(gpu, preset);
+                let pass = crate::sky::Pass::new(gpu, preset, self.format.depth, &cube);
+                (cube, pass)
+            });
+            sky.target = true;
+            sky.update(
+                gpu,
+                cube,
+                source,
+                view.lighting
+                    .or(frame.scene.frame_inputs.lighting)
+                    .unwrap_or(self.lighting)
+                    .sun,
+                frame.view_projection.inverse(),
+            );
+            let energy = frame.scene.environment.unwrap_or_default().ambient_energy;
+            uniform.sh = sky.sh.map(|v| (v * energy).extend(0.).to_array());
+        }
+        if frame
+            .scene
+            .environment
+            .is_some_and(|effects| !effects.reflected_light)
+        {
+            uniform.sh[0][3] = -1.;
+        }
+        target.uniforms.grid.upload(
+            gpu.queue,
+            &frame.scene.decals,
+            frame.view_projection,
+            self.preset(),
+            Vec3::from_slice(&uniform.eye),
+        );
+        target.uniforms.set_frame(0, &uniform);
+        amper_client_core::heap_scope!(Wgpu, target.uniforms.upload(gpu.queue));
+
+        if shared_palette {
+            if target.shared_epoch != Some(self.palette_epoch) || target.groups.is_none() {
+                target.groups = Some(frame_groups(
+                    gpu.device,
+                    &self.layouts,
+                    &target.uniforms,
+                    &self.palette,
+                ));
+                target.shared_epoch = Some(self.palette_epoch);
+            }
+        } else {
+            // Standalone views own their palette so they never depend on the main view's
+            // upload. Allocate it and its bind groups on first use.
+            let palette = target
+                .palette
+                .get_or_insert_with(|| Palette::new(gpu.device, self.format.texture_palette, 256));
+            // A bake or graph resize can drop the groups before this mode switch.
+            let was_shared = target.shared_epoch.take().is_some();
+            if target.groups.is_none() || was_shared {
+                target.groups = Some(palette.bind(gpu.device, &self.layouts, &target.uniforms));
+            }
+            self.palette_upload_bytes = palette.upload_frame(
+                gpu,
+                &self.layouts,
+                &target.uniforms,
+                target.groups.as_mut().expect("target bind groups"),
+                frame.palettes,
+            );
+        }
+        // Keep persistent streams with their view. Restore the main cache even
+        // when preparing a target fails.
+        target.swap_streams(self);
+        let prepared = self.prepare_instances(
+            gpu,
+            &frame,
+            assets,
+            Some(view),
+            stats,
+            frame.view_projection,
+        );
+        target.swap_streams(self);
+        prepared?;
+        stats.record_uploads(FrameUploads {
+            uniform_bytes: target.uniforms.uploaded,
+            instance_bytes: upload_instances(gpu, &mut target.instances, &self.instance_data),
+        });
+        stats.record_cpu(FrameStage::Prep, prep.elapsed());
+        let pass = self.target_pass(target)?;
+        let attachments = &target.attachments;
+        let clear = view.clear;
+        let alpha = clear.a.clamp(0.0, 1.0);
+        let clear = Color {
+            r: clear.r * alpha,
+            g: clear.g * alpha,
+            b: clear.b * alpha,
+            a: 1.0 - alpha,
+        };
+        let groups = target.groups.as_ref().expect("target bind groups");
+        let draws = {
+            let desc = RenderPassDescriptor {
+                label: Some("target opaque"),
+                color_attachments: &[attachment(
+                    attachments
+                        .msaa
+                        .as_ref()
+                        .unwrap_or(&attachments.scene_color),
+                    attachments.msaa.as_ref().map(|_| &attachments.scene_color),
+                    LoadOp::Clear(clear),
+                )],
+                depth_stencil_attachment: Some(RenderPassDepthStencilAttachment {
+                    view: &attachments.depth,
+                    depth_ops: Some(Operations {
+                        load: LoadOp::Clear(1.0),
+                        store: StoreOp::Discard,
+                    }),
+                    stencil_ops: self
+                        .format
+                        .depth
+                        .has_stencil_aspect()
+                        .then_some(Operations {
+                            load: LoadOp::Clear(0),
+                            store: StoreOp::Discard,
+                        }),
+                }),
+                ..Default::default()
+            };
+            let mut render = stats.begin_pass(encoder, &desc, FrameStage::Opaque);
+            if frame.scene.sky.is_some()
+                && let Some((_, sky)) = &target.sky
+            {
+                sky.draw(&mut render);
+            }
+            render.set_bind_group(0, &groups[0], &[]);
+            render.set_bind_group(2, &pass.samples, &[]);
+            self.draw_view(
+                &mut render,
+                MaterialPhase::Opaque,
+                &target.instances,
+                DrawView::Target(gpu.device, target),
+                gpu.cache,
+            )
+        };
+        self.post
+            .target_environment(gpu.queue, &attachments.post_params, frame.scene.environment);
+        blit(
+            encoder,
+            "target post",
+            &attachments.color,
+            &pass.post,
+            &attachments.post,
+            None,
+            (stats, FrameStage::Post),
+        );
+        Ok(draws + 1 + usize::from(frame.scene.sky.is_some()))
+    }
+
+    fn target_pass(&self, target: &RenderTarget) -> Result<&TargetPass, Error> {
+        self.target_pass
+            .as_ref()
+            .filter(|pass| pass.shadow == target.owner)
+            .ok_or_else(|| "render target belongs to another renderer".into())
+    }
+
+    /// Grows the shared palette when the frame publishes more joints than it can hold.
+    /// Callers do this before recording, so bind groups never point at stale storage.
+    fn prepare_shared_palette(&mut self, device: &Device, palettes: &PaletteArena) {
+        if self.palette.ensure_capacity(device, palettes) {
+            self.palette_epoch = self.palette_epoch.wrapping_add(1);
+            self.frame_groups = self.palette.bind(device, &self.layouts, &self.uniforms);
+        }
+    }
+
+    /// Uploads the frame's published palettes once; every view binds this copy read-only.
+    fn upload_shared_palette(&mut self, gpu: &GpuCx<'_>, palettes: &PaletteArena) -> usize {
+        self.prepare_shared_palette(gpu.device, palettes);
+        self.palette.upload_ranges(gpu.queue, palettes)
+    }
+
+    /// Encodes the complete scene and final overlay. The caller submits the encoder.
+    ///
+    /// A renderer encodes at most one main view per queue submission: calling this again
+    /// before submitting overwrites shared GPU inputs such as frame uniforms and palettes.
+    pub fn encode(
+        &mut self,
+        gpu: &GpuCx<'_>,
+        encoder: &mut CommandEncoder,
+        output: &TextureView,
+        frame: &FrameGpu<'_>,
+        assets: &Assets,
+        overlays: SceneOverlays<'_>,
+    ) -> Result<usize, Error> {
+        amper_client_core::heap_scope!(Render);
+        self.model_uploads = 0;
+        let mut stats = FrameStats::default();
+        let prep = Instant::now();
+        if !self.warming {
+            self.discard_unloaded(assets);
+            self.pump_stream(gpu);
+        }
+        self.palette_upload_bytes = self.upload_shared_palette(gpu, frame.palettes);
+        stats.record_cpu(FrameStage::Prep, prep.elapsed());
+        let result = self.encode_main(gpu, encoder, (output, frame, assets), overlays, &mut stats);
+        self.frame_stats = stats;
+        if !self.warming {
+            self.stream_decoded = 0;
+            self.stream_uploaded = 0;
+        }
+        result
+    }
+
+    fn encode_main(
+        &mut self,
+        gpu: &GpuCx<'_>,
+        encoder: &mut CommandEncoder,
+        (output, frame, assets): (&TextureView, &FrameGpu<'_>, &Assets),
+        overlays: SceneOverlays<'_>,
+        stats: &mut FrameStats,
+    ) -> Result<usize, Error> {
+        let prep = Instant::now();
+        let resized = self
+            .uniforms
+            .grid
+            .upload_parameters(gpu, &frame.scene.graph_values)?;
+        if self.uniforms.sync_bake(gpu, frame.scene) || resized {
+            self.frame_groups = self.palette.bind(gpu.device, &self.layouts, &self.uniforms);
+        }
+        let SceneOverlays { mut vfx, ui } = overlays;
+        let debug = frame.scene.debug_view;
+        let normal_frame = debug == DebugView::Off;
+        let cascade = debug.cascade();
+        let multiply = frame.scene.multiply;
+        if normal_frame {
+            self.multiply.validate(multiply)?;
+        }
+        let preset = self.format.preset;
+        let scale = self.view_scale(frame);
+        let size = frame
+            .size
+            .map(|edge| (edge as f32 * scale).round().max(1.0) as u32);
+        if cascade.is_none()
+            && self
+                .targets
+                .as_ref()
+                .is_none_or(|targets| targets.size != size)
+        {
+            if let Some(fog) = &mut self.fog {
+                fog.reset();
+            }
+            self.targets = Some(Targets::new(gpu.device, self, size));
+            self.ao_previous.2 = 0;
+        }
+
+        self.local.update(
+            frame.scene,
+            if self.warming { 0 } else { self.point_lights },
+            frame.view_projection,
+        );
+        let effects = self.camera_effects.effective();
+        let active = normal_frame && !self.warming && effects != Default::default();
+        let jitter = if active && effects.taa && !velocity::GL {
+            let targets = self.targets.as_ref().unwrap();
+            velocity::jitter(
+                targets.lens.lock().unwrap().as_ref().map_or(0, |l| l.index),
+                size,
+            )
+        } else {
+            Mat4::IDENTITY
+        };
+        let stable_projection = frame.view_projection;
+        let adjusted;
+        let frame = if active && effects.taa && !velocity::GL {
+            adjusted = FrameGpu {
+                view_projection: jitter * frame.view_projection,
+                ..*frame
+            };
+            &adjusted
+        } else {
+            frame
+        };
+        self.prepare_instances(gpu, frame, assets, None, stats, stable_projection)?;
+        let mut vfx_prep = std::time::Duration::ZERO;
+        if normal_frame {
+            let targets = self.targets.as_ref().expect("targets allocated above");
+            if let Some(vfx) = vfx.as_deref_mut() {
+                let start = Instant::now();
+                let mut lights = [crate::PointLight {
+                    position: Vec3::ZERO,
+                    color: [0.; 3],
+                    intensity: 0.,
+                    radius: 1.,
+                }; 32];
+                let points = &mut lights[..self.point_lights.min(frame.scene.lights.len())];
+                let mut cones = [([0.; 4], 0.); 32];
+                for (i, &source) in self.local.selected.iter().take(points.len()).enumerate() {
+                    points[i] = frame.scene.lights[source];
+                    cones[i] = (frame.scene.cones[source], frame.scene.cone_widths[source]);
+                }
+                let uploads = vfx.prepare_scene_counted(
+                    gpu,
+                    frame,
+                    &SceneGpu {
+                        sun: frame
+                            .scene
+                            .frame_inputs
+                            .lighting
+                            .unwrap_or(self.lighting)
+                            .sun,
+                        points,
+                        cones: &cones[..points.len()],
+                        preset,
+                        depth_format: self.format.depth,
+                        scene_depth: &targets.scene_depth,
+                        vfx_capture_depth: self.format.capture_vfx.then_some(self.format.shadow),
+                        size,
+                        view: self.frame_view(frame),
+                    },
+                );
+                vfx_prep = start.elapsed();
+                stats.record_uploads(uploads);
+                stats.record_cpu(FrameStage::Vfx, vfx_prep);
+            }
+            self.prepare_transparents(
+                vfx.as_deref(),
+                frame
+                    .scene
+                    .scene_multiply
+                    .filter(|effect| effect.strength > 0.0)
+                    .map(|effect| effect.queue),
+            );
+        }
+        let vfx = vfx.as_deref();
+        if !normal_frame || self.warming {
+            self.ao_previous.2 = 0;
+        }
+        if let Some(source) = &frame.scene.sky {
+            let cube = self.defaults.sky();
+            let sky = self
+                .sky
+                .get_or_insert_with(|| crate::sky::Pass::new(gpu, preset, self.format.depth, cube));
+            sky.update(
+                gpu,
+                cube,
+                source,
+                frame
+                    .scene
+                    .frame_inputs
+                    .lighting
+                    .unwrap_or(self.lighting)
+                    .sun,
+                frame.view_projection.inverse(),
+            );
+        }
+        let gi_view = self.write_uniforms(gpu.queue, frame, size)?;
+        stats.record_uploads(FrameUploads {
+            uniform_bytes: self.uniforms.uploaded,
+            instance_bytes: upload_instances(gpu, &mut self.instances, &self.instance_data),
+        });
+        let preset = self.preset();
+        if (preset == Preset::Mobile || cfg!(all(target_arch = "wasm32", feature = "webgl2")))
+            && let Some(bake) = &frame.scene.gi_bake
+        {
+            bake.upload(
+                gpu.queue,
+                &self.uniforms.buffer,
+                (self.uniforms.frame_offset(0) + std::mem::offset_of!(Uniforms, gi)) as u64,
+            );
+        }
+        for (slot, settings) in crate::gi::grids(frame.scene).into_iter().enumerate() {
+            if let Some((volume, debug)) = settings.filter(|(v, _)| v.budget_us > 0) {
+                let high_gi = preset == Preset::High;
+                if self.gi[slot].is_none() {
+                    self.gi[slot] =
+                        crate::gi::Gi::new(gpu, preset, volume, &frame.scene.gi_solids)?;
+                }
+                if let Some(gi) = &mut self.gi[slot] {
+                    volume.validate()?;
+                    gi.secondary = slot == 1;
+                    gi.far = slot == 1 && frame.scene.gi_secondary.is_none();
+                    gi.volume = volume;
+                    // Explicit bakes cover every slot even at the smallest live budget.
+                    if slot == 0 && frame.scene.gi_capture.is_some() {
+                        gi.volume.budget_us = u32::MAX;
+                    }
+                    gi.sky = frame.scene.gi_sky;
+                    gi.rays = match frame.scene.gi_rays {
+                        0 if high_gi => 64,
+                        0 => 32,
+                        r => r,
+                    };
+                    gi.set_solids(&frame.scene.gi_solids)?;
+                    gi.debug = debug;
+                    gi.sync(frame.scene, assets, gi_view.eye, gpu.queue);
+                    // Match the selected order of the cone and penumbra uniforms.
+                    let count = self.point_lights.min(frame.scene.lights.len()).min(8);
+                    let mut lights = [crate::PointLight {
+                        position: Vec3::ZERO,
+                        color: [0.; 3],
+                        intensity: 0.,
+                        radius: 1.,
+                    }; 8];
+                    for (light, &source) in lights[..count].iter_mut().zip(&self.local.selected) {
+                        *light = frame.scene.lights[source];
+                    }
+                    gi.encode(
+                        gpu.queue,
+                        encoder,
+                        &gi_view,
+                        &lights[..count],
+                        &self.uniforms.buffer,
+                        (self.uniforms.frame_offset(0)
+                            + std::mem::offset_of!(Uniforms, gi)
+                            + slot * crate::gi::WORDS * 16) as u64,
+                    );
+                    if slot == 0
+                        && let Some(request) = &frame.scene.gi_capture
+                    {
+                        gi.capture(gpu.device, encoder, request.clone());
+                    }
+                } else if slot == 0
+                    && let Some(request) = &frame.scene.gi_capture
+                {
+                    let _ = request.set(Err("Bake on a compute-capable preview".into()));
+                }
+            } else {
+                if slot == 0
+                    && let Some(request) = &frame.scene.gi_capture
+                {
+                    let _ = request.set(Err("Enable GI updates before baking".into()));
+                }
+                self.gi[slot] = None;
+            }
+        }
+        stats.record_cpu(FrameStage::Prep, prep.elapsed().saturating_sub(vfx_prep));
+
+        let recording = amper_debug::active() && normal_frame && !self.warming;
+        if !recording && !self.explicit_timings {
+            self.timings = None;
+        }
+        if recording && self.timings.is_none() {
+            self.timings = Timings::new(gpu.device, false, false, false, false);
+        }
+        if let Some(t) = &mut self.timings {
+            t.limit = match preset {
+                Preset::Mobile => 2,
+                Preset::Medium => 3,
+                Preset::High => 4,
+            };
+            t.live = recording;
+        }
+        // CPU encoding and GPU execution measure different work. Record both when available.
+        let labels = recording.then(|| self.pass_labels());
+        let last = std::cell::Cell::new(None::<(usize, Instant)>);
+        let mark = |next: Option<usize>| {
+            if let Some(labels) = &labels
+                && let Some((index, start)) = last.replace(next.map(|i| (i, Instant::now())))
+            {
+                amper_debug::pass(
+                    amper_debug::frame_id(),
+                    labels[index],
+                    start.elapsed().as_secs_f64() * 1000.,
+                    false,
+                );
+            }
+        };
+        let timing = |index| {
+            mark(Some(index as usize));
+            self.timings
+                .as_ref()
+                .filter(|_| normal_frame)
+                .map(|timing| timing.pass(index))
+        };
+        let mut total_draws = 0;
+        {
+            let desc = RenderPassDescriptor {
+                label: Some("shadow"),
+                depth_stencil_attachment: Some(RenderPassDepthStencilAttachment {
+                    view: &self.shadow,
+                    depth_ops: Some(Operations {
+                        load: LoadOp::Clear(1.0),
+                        store: StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: timing(0),
+                ..Default::default()
+            };
+            let mut pass = stats.begin_pass(encoder, &desc, FrameStage::Shadow);
+            let tile = self.settings.tile();
+            let cascades = if self.warming { 1 } else { self.settings.count };
+            for i in 0..cascades {
+                pass.set_viewport(
+                    (i as u32 * tile) as f32,
+                    0.0,
+                    tile as f32,
+                    tile as f32,
+                    0.0,
+                    1.0,
+                );
+                pass.set_scissor_rect(i as u32 * tile, 0, tile, tile);
+                pass.set_bind_group(0, &self.frame_groups[i + 1], &[]);
+                total_draws += self.draw_cascade(gpu.cache, &mut pass, i);
+            }
+        }
+        let ctx = PipelineCtx::with_cache(gpu.device, &self.collector, gpu.cache);
+        if self.local.owners.iter().any(Option::is_some) {
+            let desc = RenderPassDescriptor {
+                label: Some("local shadow atlas"),
+                depth_stencil_attachment: Some(RenderPassDepthStencilAttachment {
+                    view: &self.local_depth,
+                    depth_ops: Some(Operations {
+                        load: LoadOp::Clear(1.),
+                        store: StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                ..Default::default()
+            };
+            let mut pass = stats.begin_pass(encoder, &desc, FrameStage::Shadow);
+            let tile = self.local.tile;
+            let mut view = self.settings.count;
+            for (i, key) in self.local.owners.iter().enumerate() {
+                if key.is_none() {
+                    continue;
+                }
+                let x = i as u32 % 4 * tile;
+                let y = i as u32 / 4 * tile;
+                pass.set_viewport(x as f32, y as f32, tile as f32, tile as f32, 0., 1.);
+                pass.set_scissor_rect(x, y, tile, tile);
+                pass.set_bind_group(0, &self.frame_groups[5 + i], &[]);
+                total_draws += self.draw_cascade(gpu.cache, &mut pass, view);
+                view += 1;
+            }
+        }
+        if let Some(cascade) = cascade {
+            let desc = RenderPassDescriptor {
+                label: Some("shadow debug view"),
+                color_attachments: &[attachment(output, None, LoadOp::Clear(Color::BLACK))],
+                ..Default::default()
+            };
+            let mut pass = stats.begin_pass(encoder, &desc, FrameStage::Post);
+            if cascade < self.settings.count {
+                let shadow_debug = self.shadow_debug.get_or_insert_with(|| {
+                    ShadowDebug::new(ctx, self.output, &self.shadow, self.settings)
+                });
+                let [width, height] = frame.size.map(|edge| edge as f32);
+                let edge = width.min(height);
+                pass.set_viewport(
+                    (width - edge) * 0.5,
+                    (height - edge) * 0.5,
+                    edge,
+                    edge,
+                    0.0,
+                    1.0,
+                );
+                pass.set_pipeline(&shadow_debug.pipeline);
+                pass.set_bind_group(0, &shadow_debug.cascades[cascade], &[]);
+                pass.draw(0..3, 0..1);
+                total_draws += 1;
+            }
+            return Ok(total_draws);
+        }
+        let clip_scene = |pass: &mut crate::pipeline_stats::FramePass<'_, '_>, [w, h]: [u32; 2]| {
+            if let Some([l, t, r, b]) = frame.scene.viewport_clip {
+                let edge = |v: f32, n: u32| (v.clamp(0., 1.) * n as f32).round() as u32;
+                let (x, y) = (edge(l, w), edge(t, h));
+                pass.set_scissor_rect(
+                    x,
+                    y,
+                    edge(r, w).saturating_sub(x),
+                    edge(b, h).saturating_sub(y),
+                );
+            }
+        };
+        // Reuse MSAA colour and depth before the opaque clear. Only the resolved
+        // diffuse lighting and linear depth need to survive until presentation.
+        let diffuse = normal_frame
+            && self.format.preset.is_high()
+            && !self.format.texture_palette
+            && self.draws.iter().any(|draw| {
+                if draw.phase != MaterialPhase::Opaque {
+                    return false;
+                }
+                let (id, mesh, index, _, _) = draw.key;
+                let part = &self.models[&id].1.meshes[mesh].primitives[index];
+                part.scatters()
+            });
+        let targets = self.targets.as_mut().expect("targets allocated above");
+        if diffuse && targets.diffusion.is_none() {
+            let color = targets
+                .ssao
+                .as_ref()
+                .and_then(Ssao::resolve)
+                .unwrap_or(&targets.color);
+            targets.diffusion = Some(crate::post::Diffusion::new(
+                ctx,
+                size,
+                color,
+                targets.draw_color(),
+                &targets.depth.texture().create_view(&TextureViewDescriptor {
+                    aspect: TextureAspect::DepthOnly,
+                    ..Default::default()
+                }),
+                self.uniforms
+                    .bind(self.uniforms.frame_offset(0), size_of::<Uniforms>()),
+                self.reflections.as_ref().is_some_and(|r| r.samples_msaa()),
+            ));
+        }
+        if !normal_frame && targets.debug.is_none() {
+            let present = self
+                .debug_present
+                .get_or_insert_with(|| DebugPresent::new(ctx, self.output));
+            targets.debug = Some(present.bind(gpu.device, &targets.color));
+        }
+        let targets = self.targets.as_ref().expect("targets allocated above");
+        let diffusion = targets.diffusion.as_ref().filter(|_| diffuse);
+        if let Some(sss) = diffusion {
+            let desc = RenderPassDescriptor {
+                label: Some("subsurface diffuse"),
+                color_attachments: &[attachment(
+                    targets.draw_color(),
+                    Some(&sss.view),
+                    LoadOp::Clear(Color::TRANSPARENT),
+                )],
+                depth_stencil_attachment: Some(targets.depth(true)),
+                ..Default::default()
+            };
+            let mut pass = stats.begin_pass(encoder, &desc, FrameStage::Opaque);
+            clip_scene(&mut pass, size);
+            pass.set_bind_group(0, &self.frame_groups[0], &[]);
+            pass.set_bind_group(2, &targets.samples, &[]);
+            total_draws += self.draw_view(
+                &mut pass,
+                MaterialPhase::Opaque,
+                &self.instances,
+                DrawView::Diffusion(gpu.device),
+                gpu.cache,
+            );
+        }
+        let ao = self
+            .ssao
+            .as_ref()
+            .zip(targets.ssao.as_ref())
+            .filter(|_| normal_frame || debug == DebugView::Ao);
+        if let Some(prepass) = ao.and_then(|(_, targets)| targets.prepass.as_ref()) {
+            let desc = RenderPassDescriptor {
+                label: Some("depth normals"),
+                color_attachments: &[attachment(
+                    &prepass.normals,
+                    None,
+                    LoadOp::Clear(Color::BLACK),
+                )],
+                depth_stencil_attachment: Some(RenderPassDepthStencilAttachment {
+                    view: &prepass.depth,
+                    depth_ops: Some(Operations {
+                        load: LoadOp::Clear(1.0),
+                        store: StoreOp::Discard,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: timing(8),
+                ..Default::default()
+            };
+            let mut pass = stats.begin_pass(encoder, &desc, FrameStage::Opaque);
+            clip_scene(&mut pass, size);
+            pass.set_bind_group(0, &self.frame_groups[0], &[]);
+            total_draws += self.draw(gpu.cache, &mut pass, MaterialPhase::DepthNormals);
+        }
+        {
+            let desc = RenderPassDescriptor {
+                label: Some("opaque"),
+                color_attachments: &[attachment(
+                    targets.draw_color(),
+                    targets
+                        .msaa
+                        .as_ref()
+                        .and_then(|_| ao.and_then(|(_, t)| Ssao::resolve(t)))
+                        .or_else(|| diffusion.map(|_| &targets.color)),
+                    LoadOp::Clear(if normal_frame {
+                        frame.scene.clear_override.unwrap_or(self.clear)
+                    } else {
+                        Color::BLACK
+                    }),
+                )],
+                depth_stencil_attachment: Some(targets.depth(true)),
+                timestamp_writes: timing(1),
+                ..Default::default()
+            };
+            let mut pass = stats.begin_pass(encoder, &desc, FrameStage::Opaque);
+            clip_scene(&mut pass, size);
+            if normal_frame
+                && frame.scene.sky.is_some()
+                && let Some(sky) = &self.sky
+            {
+                sky.draw(&mut pass);
+                total_draws += 1;
+            }
+            pass.set_bind_group(0, &self.frame_groups[0], &[]);
+            pass.set_bind_group(2, &targets.samples, &[]);
+            total_draws += self.draw_view(
+                &mut pass,
+                MaterialPhase::Opaque,
+                &self.instances,
+                if normal_frame {
+                    DrawView::Main
+                } else {
+                    DrawView::Debug(gpu.device)
+                },
+                gpu.cache,
+            );
+        }
+        if let Some(sss) = diffusion {
+            {
+                let desc = RenderPassDescriptor {
+                    label: Some("horizontal scattering"),
+                    color_attachments: &[attachment(
+                        &sss.temp,
+                        None,
+                        LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    )],
+                    ..Default::default()
+                };
+                let mut pass = stats.begin_pass(encoder, &desc, FrameStage::Opaque);
+                clip_scene(&mut pass, size);
+                pass.set_pipeline(&sss.horizontal);
+                pass.set_bind_group(0, &sss.bind, &[]);
+                pass.draw(0..3, 0..1);
+                total_draws += 1;
+            }
+            let desc = RenderPassDescriptor {
+                label: Some("diffuse scattering"),
+                color_attachments: &[attachment(targets.draw_color(), None, LoadOp::Load)],
+                ..Default::default()
+            };
+            let mut pass = stats.begin_pass(encoder, &desc, FrameStage::Opaque);
+            clip_scene(&mut pass, size);
+            pass.set_pipeline(&sss.pipeline);
+            pass.set_bind_group(0, &sss.vertical_bind, &[]);
+            pass.draw(0..3, 0..1);
+            total_draws += 1;
+        }
+        if normal_frame || ao.is_some() {
+            if let Some((copy, bind)) = self.depth_copy.as_ref().zip(targets.depth_copy.as_ref()) {
+                blit(
+                    encoder,
+                    "scene depth copy",
+                    &targets.scene_depth,
+                    &copy.pipeline,
+                    bind,
+                    timing(2),
+                    (stats, FrameStage::Opaque),
+                );
+                total_draws += 1;
+            } else {
+                let desc = RenderPassDescriptor {
+                    label: Some("scene depth encoding"),
+                    color_attachments: &[attachment(
+                        &targets.scene_depth,
+                        None,
+                        LoadOp::Clear(Color::WHITE),
+                    )],
+                    depth_stencil_attachment: Some(targets.depth(false)),
+                    timestamp_writes: timing(2),
+                    ..Default::default()
+                };
+                let mut pass = stats.begin_pass(encoder, &desc, FrameStage::Opaque);
+                clip_scene(&mut pass, size);
+                pass.set_bind_group(0, &self.frame_groups[0], &[]);
+                total_draws += self.draw(gpu.cache, &mut pass, MaterialPhase::SceneDepth);
+            }
+            if normal_frame
+                && let Some((r, inputs)) =
+                    self.reflections.as_ref().zip(targets.reflections.as_ref())
+            {
+                total_draws += r.draw(encoder, inputs, targets.draw_color(), stats);
+            }
+            if let Some((ssao, ao_targets)) = ao {
+                ssao.estimate(encoder, ao_targets, targets.draw_color(), timing(9), stats);
+                if normal_frame && !self.warming && ssao.horizon.is_some() {
+                    self.ao_previous = (
+                        frame.view_projection,
+                        frame.view_projection.inverse(),
+                        self.ao_previous.2.wrapping_add(1),
+                    );
+                }
+                ssao.composite(encoder, ao_targets, targets.draw_color(), timing(10), stats);
+                total_draws += 2;
+            }
+        }
+        if !normal_frame {
+            if let Some(resolve) = targets.resolve() {
+                stats.begin_pass(
+                    encoder,
+                    &RenderPassDescriptor {
+                        label: Some("debug view resolve"),
+                        color_attachments: &[attachment(
+                            targets.draw_color(),
+                            Some(resolve),
+                            LoadOp::Load,
+                        )],
+                        ..Default::default()
+                    },
+                    FrameStage::Post,
+                );
+            }
+            blit(
+                encoder,
+                "debug view present",
+                output,
+                &self
+                    .debug_present
+                    .as_ref()
+                    .expect("debug pipeline prepared")
+                    .pipeline,
+                targets.debug.as_ref().expect("debug inputs prepared"),
+                None,
+                (stats, FrameStage::Post),
+            );
+            return Ok(total_draws + 1);
+        }
+        {
+            let desc = RenderPassDescriptor {
+                label: Some("outline and silhouette"),
+                color_attachments: &[attachment(targets.draw_color(), None, LoadOp::Load)],
+                depth_stencil_attachment: Some(targets.depth(false)),
+                timestamp_writes: timing(3),
+                ..Default::default()
+            };
+            let mut pass = stats.begin_pass(encoder, &desc, FrameStage::Opaque);
+            clip_scene(&mut pass, size);
+            pass.set_bind_group(0, &self.frame_groups[0], &[]);
+            pass.set_bind_group(2, &targets.samples, &[]);
+            total_draws += self.draw(gpu.cache, &mut pass, MaterialPhase::Outline);
+            total_draws += self.draw(gpu.cache, &mut pass, MaterialPhase::Silhouette);
+        }
+        if !self.warming
+            && !frame.scene.skip_fog
+            && let Some((fog, inputs)) = self.fog.as_mut().zip(targets.fog.as_ref())
+        {
+            let previous = frame
+                .scene
+                .fog_override
+                .or_else(|| frame.scene.sky.as_ref().map(|_| fog.medium()))
+                .map(|(density, ambient)| {
+                    if frame.scene.sky.is_some()
+                        && let Some(sky) = &self.sky
+                    {
+                        let air = 0.003;
+                        let color = (Vec3::from(ambient) * density + sky.sh[0] * air)
+                            / (density + air).max(1e-6);
+                        fog.swap_medium((density + air, color.to_array()))
+                    } else {
+                        fog.swap_medium((density, ambient))
+                    }
+                });
+            fog.encode(
+                gpu.queue,
+                encoder,
+                inputs,
+                targets.draw_color(),
+                frame.view_projection,
+                stats,
+            );
+            if let Some(medium) = previous {
+                fog.swap_medium(medium);
+            }
+            total_draws += 1;
+        }
+        if normal_frame && let Some(snapshot) = vfx.and_then(|v| v.opaque_snapshot()) {
+            if let Some(msaa) = targets.msaa.as_ref() {
+                drop(encoder.begin_render_pass(&RenderPassDescriptor {
+                    label: Some("resolve opaque colour for refraction"),
+                    color_attachments: &[attachment(msaa, Some(snapshot), LoadOp::Load)],
+                    ..Default::default()
+                }));
+            } else {
+                encoder.copy_texture_to_texture(
+                    targets.color.texture().as_image_copy(),
+                    snapshot.texture().as_image_copy(),
+                    Extent3d {
+                        width: size[0],
+                        height: size[1],
+                        depth_or_array_layers: 1,
+                    },
+                );
+            }
+        }
+        if let Some(contributor) = vfx {
+            contributor.before_transparents(encoder);
+        }
+        {
+            let desc = RenderPassDescriptor {
+                label: Some("transparents and resolve"),
+                color_attachments: &[attachment(
+                    targets.draw_color(),
+                    targets.resolve(),
+                    LoadOp::Load,
+                )],
+                depth_stencil_attachment: Some(targets.depth(false)),
+                timestamp_writes: timing(4),
+                ..Default::default()
+            };
+            let mut pass = stats.begin_pass(encoder, &desc, FrameStage::Transparent);
+            clip_scene(&mut pass, size);
+            for job in &self.transparent {
+                pass.stage(match job.source {
+                    TransparentSource::Contributor(_) => FrameStage::Vfx,
+                    _ => FrameStage::Transparent,
+                });
+                match job.source {
+                    TransparentSource::SceneMultiply => self.scene_multiply.draw(&mut pass),
+                    TransparentSource::Material(index) => {
+                        pass.set_bind_group(0, &self.frame_groups[0], &[]);
+                        pass.set_bind_group(2, &targets.transparent_samples, &[]);
+                        self.encode_draw(
+                            &mut pass,
+                            &self.draws[index],
+                            &self.instances,
+                            DrawView::Main,
+                            gpu.cache,
+                        );
+                    }
+                    TransparentSource::Contributor(index) => {
+                        if let Some(vfx) = vfx {
+                            vfx.draw_transparent_counted(index, &mut pass);
+                        }
+                    }
+                }
+                total_draws += 1;
+            }
+        }
+        if let Some((bloom, targets)) = self.bloom.as_ref().zip(targets.bloom.as_ref()) {
+            total_draws += bloom.encode(encoder, targets, timing(7), stats);
+        }
+        if !self.warming
+            && let Some((meter, inputs)) = self.post.exposure.as_mut().zip(targets.meter.as_ref())
+        {
+            total_draws += meter.encode(encoder, gpu.queue, inputs, frame.time.now, stats);
+        }
+        let mut lens = targets.lens.lock().unwrap();
+        let camera_post = if active {
+            if lens.as_ref().is_none_or(|l| l.output != frame.size) {
+                *lens = Some(velocity::Lens::new(self, gpu, targets, frame.size, effects));
+            }
+            let (group, draws) = lens
+                .as_mut()
+                .unwrap()
+                .encode(self, gpu, encoder, targets, frame, stats);
+            total_draws += draws;
+            Some(group)
+        } else {
+            None
+        };
+        self.post.environment(gpu.queue, frame.scene.environment);
+        self.post.update_grain(gpu.queue, frame.time.now);
+        blit(
+            encoder,
+            "post",
+            output,
+            &self.post.pipeline,
+            camera_post.as_ref().unwrap_or(&targets.post),
+            timing(5).map(|mut stamp| {
+                if active {
+                    stamp.beginning_of_pass_write_index = None;
+                }
+                stamp
+            }),
+            (stats, FrameStage::Post),
+        );
+        {
+            let desc = RenderPassDescriptor {
+                label: Some("overlays"),
+                color_attachments: &[attachment(output, None, LoadOp::Load)],
+                timestamp_writes: timing(6),
+                ..Default::default()
+            };
+            let mut pass = stats.begin_pass(encoder, &desc, FrameStage::Vfx);
+            clip_scene(&mut pass, frame.size);
+            if let Some(vfx) = vfx {
+                vfx.draw_counted(PassId::Ground, &mut pass);
+                vfx.draw_counted(PassId::Vfx, &mut pass);
+            }
+            if multiply.alpha > 0.0 {
+                pass.stage(FrameStage::Post);
+                let [width, height] = frame.size;
+                pass.set_viewport(0.0, 0.0, width as f32, height as f32, 0.0, 1.0);
+                pass.set_scissor_rect(0, 0, width, height);
+                self.multiply.draw(&mut pass, multiply.mask);
+                total_draws += 1;
+            }
+            if let Some(ui) = ui {
+                pass.stage(FrameStage::Ui);
+                if frame.scene.viewport_clip.is_some() {
+                    pass.set_scissor_rect(0, 0, frame.size[0], frame.size[1]);
+                }
+                ui.draw_world_ui_counted(&mut pass, &targets.world_ui_depth);
+                ui.draw_counted(PassId::Ui, &mut pass);
+            }
+        }
+        if let Some(mask) = &targets.mask {
+            let desc = RenderPassDescriptor {
+                label: Some("capture classes"),
+                color_attachments: &[attachment(&mask.view, None, LoadOp::Clear(Color::BLACK))],
+                depth_stencil_attachment: Some(RenderPassDepthStencilAttachment {
+                    view: &mask.depth,
+                    depth_ops: Some(Operations {
+                        load: LoadOp::Clear(1.0),
+                        store: StoreOp::Discard,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: timing(11),
+                ..Default::default()
+            };
+            let mut pass = stats.begin_pass(encoder, &desc, FrameStage::Opaque);
+            pass.set_bind_group(0, &self.frame_groups[0], &[]);
+            total_draws += self.draw(gpu.cache, &mut pass, MaterialPhase::CaptureMask);
+            if self.format.capture_vfx {
+                pass.set_bind_group(2, &targets.transparent_samples, &[]);
+                pass.stage(FrameStage::Vfx);
+                total_draws += self.draw(gpu.cache, &mut pass, MaterialPhase::VfxCoverage);
+                if let Some(vfx) = vfx {
+                    vfx.draw_counted(PassId::Capture, &mut pass);
+                }
+            }
+        }
+        mark(None);
+        if let Some(timings) = &self.timings {
+            timings.resolve(encoder);
+        }
+        Ok(total_draws + 1)
+    }
+
+    fn game_uniform<'a>(
+        setup: &'a FrameInputs,
+        size: usize,
+        scene: &'a Scene,
+    ) -> Result<&'a [u8], Error> {
+        let game_uniform = if scene.has_game_uniform {
+            &scene.frame_inputs.game_uniform
+        } else {
+            &setup.game_uniform
+        };
+        if game_uniform.len() > size || !game_uniform.len().is_multiple_of(4) {
+            return Err("invalid game uniform update size or alignment".into());
+        }
+        Ok(game_uniform)
+    }
+
+    fn frame_uniform(
+        &self,
+        frame: &FrameGpu<'_>,
+        size: [u32; 2],
+        target: Option<&TargetView>,
+    ) -> (Uniforms, ShadowFrame) {
+        let inputs = &frame.scene.frame_inputs;
+        let view = target
+            .map(|target| target.view)
+            .or_else(|| self.frame_view(frame))
+            .unwrap_or(Mat4::IDENTITY);
+        let eye = target
+            .map(|target| target.eye)
+            .or(inputs.eye)
+            .or_else(|| {
+                if inputs.view.is_some() {
+                    None
+                } else {
+                    frame.eye
+                }
+            })
+            .or_else(|| {
+                if inputs.view.is_some() || frame.view.is_some() {
+                    None
+                } else {
+                    self.inputs.eye
+                }
+            })
+            .unwrap_or_else(|| view.inverse().w_axis.truncate());
+        let (shader_time, vfx_clock, split) = match inputs.clocks.or(self.inputs.clocks) {
+            Some([shader, vfx]) => (shader, vfx, split_clock(f64::from(shader))),
+            None => {
+                let now = shader_seconds(frame.time.now);
+                (now, now, split_clock(frame.time.now))
+            }
+        };
+        let lighting = target
+            .and_then(|target| target.lighting)
+            .or(inputs.lighting)
+            .unwrap_or(self.lighting);
+        let light = lighting.sun.direction.try_normalize().unwrap_or(Vec3::Y);
+        let shadow = if target.is_some() {
+            ShadowFrame::default()
+        } else {
+            // Cascades fitted for more tiles than this renderer draws (a High fit on a
+            // renderer forced to Medium) would leave the far ones unsampled, so refit.
+            inputs
+                .shadows
+                .or(self.inputs.shadows)
+                .filter(|shadows| shadows.count() <= self.settings.count)
+                .unwrap_or_else(|| match self.settings.world_box {
+                    Some([a, b]) => ShadowFrame::fit_box(a, b, light, self.settings),
+                    None => ShadowFrame::fit(frame.view_projection, view, light, self.settings),
+                })
+        };
+        let settings = self.settings;
+        let mut uniform = Uniforms {
+            view_projection: frame.view_projection,
+            inverse_view_projection: frame.view_projection.inverse(),
+            view,
+            eye: eye.extend(1.0).to_array(),
+            size_time: [size[0] as f32, size[1] as f32, shader_time, vfx_clock],
+            sun_direction: light.extend(0.0).to_array(),
+            sun_color: lighting.sun.color.extend(0.0).to_array(),
+            extra_direction: lighting
+                .additional
+                .map(|light| light.direction.extend(0.0).to_array()),
+            extra_color: lighting
+                .additional
+                .map(|light| light.color.extend(0.0).to_array()),
+            sh: lighting
+                .sh
+                .map(|coefficient| coefficient.extend(0.0).to_array()),
+            shadow_clip: shadow.cascades.map(|cascade| cascade.clip),
+            shadow_spheres: shadow.cascades.map(|cascade| cascade.sphere.to_array()),
+            shadow_filter: settings.filter_parameters(),
+            penumbra_scale: shadow.cascades.map(|cascade| {
+                // Depth units per world metre times metres per tile texel.
+                let dz = cascade.clip.row(2).truncate().length() * cascade.texel_size;
+                if dz > 0.0 {
+                    settings.sun_radius / dz
+                } else {
+                    0.0
+                }
+            }),
+            shadow_settings: if target.is_some() {
+                [0.0; 4]
+            } else {
+                [
+                    self.shadow_parameters[0],
+                    self.shadow_parameters[2],
+                    self.shadow_parameters[3],
+                    settings.count as f32,
+                ]
+            },
+            point_meta: [0, frame.scene.debug_view as u32, split[0], split[1]],
+            point_geometry: [[0.0; 4]; 32],
+            point_color: [[0.0; 4]; 32],
+            cones: [[0.; 4]; 32],
+            local_clip: self.local.clips,
+            cone_widths: [0.; 32],
+            caster_bias: [
+                0.0,
+                0.0,
+                1.0 / settings.atlas_size as f32,
+                f32::from(settings.soft),
+            ],
+            shadow_offsets: self.shadow_offsets,
+            gi: [[0.; 4]; 12],
+            gi_tail: [[[0.; 4]; 32]; 23],
+            gi_end: [[0.; 4]; 20],
+            decals: [
+                frame.scene.decals.len() as u32,
+                u32::from(cfg!(all(target_arch = "wasm32", feature = "webgl2"))),
+                0,
+                0,
+            ],
+        };
+        let budget = self.point_lights;
+        // Previews have their own frustum and no resident shadow tiles.
+        let ranked;
+        let selected = if target.is_some() && frame.scene.lights.len() > budget {
+            ranked = crate::shadows::rank_lights(frame.scene, frame.view_projection, &[]);
+            Some(&ranked)
+        } else {
+            None
+        };
+        for index in 0..budget.min(frame.scene.lights.len()) {
+            let source = if target.is_some() {
+                selected.map_or(index, |lights| lights[index].0)
+            } else {
+                self.local.selected[index]
+            };
+            let light = frame.scene.lights[source];
+            uniform.cones[index] = frame.scene.cones[source];
+            uniform.cone_widths[index] = frame.scene.cone_widths[source];
+            uniform.point_meta[0] += 1;
+            uniform.point_geometry[index] = light.position.extend(light.radius).to_array();
+            uniform.point_color[index] = (Vec3::from_array(light.color) * light.intensity)
+                .extend(if target.is_some() {
+                    0.
+                } else {
+                    self.local.slots[source] as f32
+                })
+                .to_array();
+        }
+        (uniform, shadow)
+    }
+
+    fn write_uniforms(
+        &mut self,
+        queue: &Queue,
+        frame: &FrameGpu<'_>,
+        size: [u32; 2],
+    ) -> Result<crate::gi::View, Error> {
+        let game = Self::game_uniform(&self.inputs, self.uniforms.game_size, frame.scene)?;
+        self.uniforms.set_game(game);
+        let (mut uniform, shadow) = self.frame_uniform(frame, size, None);
+        if frame.scene.sky.is_some()
+            && let Some(sky) = &self.sky
+        {
+            let effects = frame.scene.environment.unwrap_or_default();
+            uniform.sh = sky
+                .sh
+                .map(|v| (v * effects.ambient_energy).extend(0.).to_array());
+            if effects.reflected_light && self.defaults.sky_slot() {
+                uniform.sh[0][3] = sky.lod;
+            }
+        }
+        if frame
+            .scene
+            .environment
+            .is_some_and(|effects| !effects.reflected_light)
+        {
+            uniform.sh[0][3] = -1.;
+        }
+        let settings = self.settings;
+        self.uniforms.grid.upload(
+            queue,
+            &frame.scene.decals,
+            frame.view_projection,
+            self.preset(),
+            Vec3::from_slice(&uniform.eye),
+        );
+        self.uniforms.set_frame(0, &uniform);
+        for (i, key) in self.local.owners.iter().enumerate() {
+            if key.is_some() {
+                uniform.view_projection = self.local.clips[i];
+                self.uniforms.set_frame(5 + i, &uniform);
+            }
+        }
+        let soft = if settings.soft { 2.5 } else { 1.0 };
+        for (index, cascade) in shadow.cascades.iter().take(settings.count).enumerate() {
+            uniform.view_projection = cascade.clip;
+            uniform.caster_bias[0] = -settings.depth_bias * soft * cascade.texel_size;
+            uniform.caster_bias[1] = -settings.normal_bias * soft * cascade.texel_size;
+            self.uniforms.set_frame(index + 1, &uniform);
+        }
+        let ssao =
+            self.ssao_settings
+                .map_or([settings.contact_length, 0.0, 0.0, 0.0], |settings| {
+                    [
+                        settings.radius.max(0.001),
+                        settings.intensity,
+                        settings.falloff.max(0.001),
+                        settings.samples.clamp(1, 32) as f32,
+                    ]
+                });
+        let multiply = frame.scene.multiply;
+        let mut scene_focus_rim = [0.0; 4];
+        let mut scene_tint_strength = [0.0; 4];
+        let mut scene_multiply_params = [0.0; 4];
+        if let Some(effect) = frame.scene.scene_multiply {
+            let [x, y] = effect.focus;
+            let inner = effect.rim[0].max(0.0);
+            scene_focus_rim = [x, y, inner, effect.rim[1].max(inner + f32::EPSILON)];
+            let [r, g, b] = effect.tint;
+            scene_tint_strength = [r, g, b, effect.strength.clamp(0.0, 1.0)];
+            scene_multiply_params = [
+                effect.center_weight.clamp(0.0, 1.0),
+                size[0] as f32 / size[1] as f32,
+                0.0,
+                0.0,
+            ];
+        }
+        self.uniforms.set_effects(&EffectUniforms {
+            view_projection: frame.view_projection,
+            inverse_view_projection: uniform.inverse_view_projection,
+            eye: uniform.eye,
+            ssao,
+            contact: [
+                uniform.sun_direction[0],
+                uniform.sun_direction[1],
+                uniform.sun_direction[2],
+                if uniform.sun_color[..3].iter().any(|&c| c > 0.0) {
+                    settings.contact_length
+                } else {
+                    0.0
+                },
+            ],
+            contact_fade: [
+                self.shadow_parameters[0],
+                self.shadow_parameters[2],
+                self.shadow_parameters[3],
+                0.0,
+            ],
+            ao_flags: [
+                self.ssao_normals.quality(),
+                u32::from(self.format.preset.reduced()),
+                self.ao_previous.2,
+                u32::from(
+                    frame.scene.debug_view == DebugView::Off
+                        && self
+                            .ssao
+                            .as_ref()
+                            .and_then(|ao| ao.horizon)
+                            .is_some_and(|h| h.ssgi),
+                ),
+            ],
+            multiply: [
+                multiply.color[0],
+                multiply.color[1],
+                multiply.color[2],
+                multiply.alpha,
+            ],
+            mask_uv: multiply.mask_uv,
+            scene_focus_rim,
+            scene_tint_strength,
+            scene_multiply_params,
+            previous_vp: self.ao_previous.0,
+            previous_inverse: self.ao_previous.1,
+        });
+        amper_client_core::heap_scope!(Wgpu, self.uniforms.upload(queue));
+        Ok(crate::gi::View {
+            eye: Vec3::from_slice(&uniform.eye),
+            sun_direction: uniform.sun_direction,
+            sun_color: uniform.sun_color,
+            cones: std::array::from_fn(|i| uniform.cones[i]),
+            widths: std::array::from_fn(|i| uniform.cone_widths[i]),
+        })
+    }
+
+    fn frame_view(&self, frame: &FrameGpu<'_>) -> Option<Mat4> {
+        frame
+            .scene
+            .frame_inputs
+            .view
+            .or(frame.view)
+            .or(self.inputs.view)
+    }
+
+    /// CPU copies of draw and instance data, model draw metadata, and deferred asset events.
+    pub fn presentation_copy_bytes(&self) -> usize {
+        use amper_client_core::vec_bytes;
+
+        vec_bytes(&self.worlds)
+            + self
+                .worlds
+                .iter()
+                .flatten()
+                .map(|world| vec_bytes(&world.meshes))
+                .sum::<usize>()
+            + self
+                .models
+                .values()
+                .map(|(_, model)| model.cpu_draw_bytes())
+                .sum::<usize>()
+            + vec_bytes(&self.inputs.game_uniform)
+            + vec_bytes(&self.variants)
+            + self
+                .variants
+                .iter()
+                .map(|variant| vec_bytes(&variant.extra_textures))
+                .sum::<usize>()
+            + self
+                .variant_bindings
+                .values()
+                .map(|variant| {
+                    vec_bytes(&variant.groups) + variant.groups.iter().map(vec_bytes).sum::<usize>()
+                })
+                .sum::<usize>()
+            + vec_bytes(&self.uniforms.bytes)
+            + vec_bytes(&self.dynamic_jobs)
+            + vec_bytes(&self.dynamic_order)
+            + vec_bytes(&self.lod_history)
+            + vec_bytes(&self.world_lod_history)
+            + vec_bytes(&self.job_scratch)
+            + vec_bytes(&self.pose_spheres)
+            + vec_bytes(&self.world_jobs.models)
+            + vec_bytes(&self.world_jobs.slots)
+            + vec_bytes(&self.world_jobs.jobs)
+            + vec_bytes(&self.world_jobs.instances)
+            + vec_bytes(&self.jobs)
+            + vec_bytes(&self.selectors)
+            + vec_bytes(&self.picks)
+            + vec_bytes(&self.instance_data)
+            + vec_bytes(&self.draws)
+            + vec_bytes(&self.transparent)
+            + self.stream_deferred.capacity() * size_of::<AssetEvent>()
+            + self
+                .stream_deferred
+                .iter()
+                .map(|event| match event {
+                    AssetEvent::GeometryReady { model, .. } => {
+                        size_of_val(model.as_ref()) + model.heap_bytes()
+                    }
+                    AssetEvent::MipReady { mip, .. } => mip.bytes.capacity(),
+                    AssetEvent::Failed { error, .. } => error.capacity(),
+                    _ => 0,
+                })
+                .sum::<usize>()
+    }
+
+    /// Joint matrix bytes written by the last encoded frame.
+    pub fn frame_stats(&self) -> FrameStats {
+        self.frame_stats
+    }
+
+    /// Bytes of published skin matrices uploaded in the last encode.
+    pub fn palette_upload_bytes(&self) -> usize {
+        self.palette_upload_bytes
+    }
+
+    /// Asset models uploaded while encoding the last frame.
+    pub fn model_uploads(&self) -> usize {
+        self.model_uploads
+    }
+
+    fn prepare_instances(
+        &mut self,
+        gpu: &GpuCx<'_>,
+        frame: &FrameGpu<'_>,
+        assets: &Assets,
+        target: Option<&TargetView>,
+        stats: &mut FrameStats,
+        stable_projection: Mat4,
+    ) -> Result<(), Error> {
+        self.dynamic_jobs.clear();
+        self.pose_spheres.clear();
+        let view = target
+            .map(|target| target.view)
+            .or_else(|| self.frame_view(frame));
+        // A preview target has its own camera and no shadows, and warmup draws every pipeline.
+        let mut visibility = (!self.warming).then(|| {
+            self.occlusion
+                .rasterize(&frame.scene.occluders, frame.view_projection, self.preset());
+            if target.is_some() {
+                let mut settings = self.settings;
+                settings.count = 0;
+                return Visibility::new(
+                    frame.view_projection,
+                    &ShadowFrame::default(),
+                    settings,
+                    frame.eye,
+                    None,
+                );
+            }
+            let (_, shadow) = self.frame_uniform(frame, frame.size, None);
+            Visibility::new(
+                frame.view_projection,
+                &shadow,
+                self.settings,
+                frame.eye,
+                self.draw_distance,
+            )
+        });
+        let mut cascades = if target.is_some() {
+            0
+        } else {
+            self.settings.count
+        };
+        if target.is_none()
+            && let Some(v) = &mut visibility
+        {
+            for (slot, key) in self.local.owners.iter().enumerate() {
+                if key.is_some() {
+                    v.local[v.faces] = crate::shadows::frustum(self.local.clips[slot]);
+                    v.faces += 1;
+                }
+            }
+            cascades += v.faces;
+        }
+        let depth_of = |center: Vec3| {
+            view.map_or_else(
+                || (frame.view_projection * center.extend(1.0)).w,
+                |view| -view.transform_point3(center).z,
+            )
+        };
+        // Billboards turn to the camera of the view being prepared: a preview target's own.
+        let camera = crate::CameraFrame::new(frame.view_projection, view);
+        // Every job takes the next order, built or not, so an order never depends on the view.
+        let mut orders = 0;
+        for (submission_slot, &submission) in frame.scene.instances.iter().enumerate() {
+            if submission.occlusion == crate::OcclusionMode::OccluderOnly {
+                continue;
+            }
+            // Reuse the residency lookup for mesh access. Preparing a variant can
+            // mutate the model map, so take a fresh reference in that case.
+            let resident = submission
+                .variant
+                .is_none()
+                .then(|| {
+                    self.models
+                        .current(assets, submission.model, assets.revision(submission.model))
+                })
+                .flatten();
+            let (model, variant) = match resident {
+                Some(model) => (model, None),
+                None => {
+                    if !self.prepare_model(gpu, assets, submission.model)? {
+                        continue;
+                    }
+                    let variant = match submission.variant {
+                        Some(id) => self.prepare_variant(gpu, assets, submission.model, id)?,
+                        None => None,
+                    };
+                    (&self.models[&submission.model.0].1, variant)
+                }
+            };
+            let root = match submission.billboard {
+                Some(mode) => camera.place(mode, submission.root),
+                None => submission.root,
+            };
+            let Some(lod) = nearest_lod(model, submission.lod) else {
+                continue;
+            };
+            // Where this instance's skinned meshes can be once posed, found on first need.
+            let mut posed = None;
+            let (mut skinned_primitives, mut skinned_kept) = (0, 0);
+            for (mesh_index, mesh) in model
+                .meshes
+                .iter()
+                .enumerate()
+                .filter(|(_, mesh)| mesh.lod == lod)
+            {
+                if !submission.parts.includes(mesh.part) {
+                    continue;
+                }
+                let rig = submission.rig.filter(|_| mesh.skinned);
+                let joints = rig.and_then(|rig| frame.palettes.published_joints(rig));
+                if rig.is_some() && joints.is_none() {
+                    continue;
+                }
+                let palette = joints.map(|(base, _, space)| (base, space));
+                let transform = match palette {
+                    Some((_, PaletteSpace::World)) => Mat4::IDENTITY,
+                    Some((_, PaletteSpace::Model)) => Mat4::from(root),
+                    None => Mat4::from(root) * mesh.transform,
+                };
+                let joint = palette.map(|(base, _)| frame.palettes.matrices()[base]);
+                if let (Some((base, joints, _)), None) = (joints, posed)
+                    && (visibility.is_some()
+                        || mesh.primitives.iter().any(|p| !p.levels.is_empty()))
+                {
+                    // Instances that share a pose share its sphere; each places it.
+                    let key = (submission.model.0, lod, base);
+                    let at = self
+                        .pose_spheres
+                        .binary_search_by_key(&key, |&(key, _)| key);
+                    let sphere = match at {
+                        Ok(at) => self.pose_spheres[at].1,
+                        Err(at) => {
+                            let sphere = posed_sphere(joints, bind_sphere(model, lod));
+                            self.pose_spheres.insert(at, (key, sphere));
+                            sphere
+                        }
+                    };
+                    posed = Some(placed(transform, sphere));
+                }
+                // Defer payload packing and GI sampling until a primitive reaches a view.
+                let mut packed = None;
+                for (primitive_index, primitive) in mesh.primitives.iter().enumerate() {
+                    let order = orders;
+                    orders += 1;
+                    let program = &self.programs[primitive.program];
+                    skinned_primitives += usize::from(rig.is_some());
+                    // A posed mesh leaves its bind bounds: a skinned primitive is tested
+                    // with the sphere its joints can carry the LOD's bounds to.
+                    let clearance = match &visibility {
+                        Some(visibility) => {
+                            let (center, radius) = match (rig, posed) {
+                                (Some(_), Some(posed)) => posed,
+                                _ => placed_sphere(transform, primitive),
+                            };
+                            let mut clearance = visibility.clearance(center, radius);
+                            if rig.is_none()
+                                && submission.occlusion != crate::OcclusionMode::Ignore
+                                && program.can_occlude
+                                && clearance[0] >= 0.
+                                && self
+                                    .occlusion
+                                    .hides_instance(center, radius, program.reach[0])
+                            {
+                                clearance[0] = f32::NEG_INFINITY;
+                            }
+                            if !reaches_a_view(&clearance, program.reach, cascades) {
+                                continue;
+                            }
+                            clearance
+                        }
+                        None => [f32::INFINITY; VIEWS],
+                    };
+                    let instance = *packed.get_or_insert_with(|| {
+                        let rgb = self
+                            .capture_classes
+                            .get(&submission.model.0)
+                            .copied()
+                            .unwrap_or([0; 3]);
+                        let mut instance = Instance::new(
+                            transform,
+                            palette.map(|(base, _)| base),
+                            submission.payload,
+                            rgb,
+                        );
+                        instance.capture_class[3] = submission.decal_mask;
+                        if let Some(gi) = &frame.scene.baked_gi {
+                            if submission.lightmapped && gi.layout().side > 0 {
+                                instance.lightmapped = 1;
+                            } else {
+                                let p = joint.map_or(Vec3::ZERO, |j| {
+                                    j.transform_point3(model.first_bind_position)
+                                });
+                                instance.sh = gi.packed_sample(transform.transform_point3(p));
+                            }
+                        }
+                        instance
+                    });
+                    skinned_kept += usize::from(rig.is_some());
+                    let depth = if target.is_none() && program.has_transparent {
+                        depth_of(
+                            joint
+                                .map_or(transform, |joint| transform * joint)
+                                .transform_point3(primitive.center),
+                        )
+                    } else {
+                        0.0
+                    };
+                    self.dynamic_jobs.push(Job {
+                        submission_slot,
+                        key: (submission.model.0, mesh_index, primitive_index, variant, 0),
+                        instance,
+                        lod_pose: rig.and(posed),
+                        static_index: Job::DYNAMIC,
+                        depth,
+                        clearance,
+                        order,
+                    });
+                }
+            }
+            stats.culled_skinned += usize::from(skinned_primitives > 0 && skinned_kept == 0);
+        }
+        // Sort indices so the merge copies each large Job only once. The previous
+        // permutation is still valid at equal length if it orders this frame's keys.
+        // Jobs were pushed in strictly increasing submission order, even after culling.
+        let indices = &mut self.dynamic_order;
+        if indices.len() != self.dynamic_jobs.len() {
+            indices.clear();
+            indices.extend(0..self.dynamic_jobs.len());
+        }
+        let key = |&i: &usize| (self.dynamic_jobs[i].key, i);
+        if !indices.is_sorted_by_key(key) {
+            indices.sort_unstable_by_key(key);
+        }
+
+        // The world's jobs are kept in batch order: merging the survivors leaves `jobs` sorted.
+        self.jobs.clear();
+        let world = frame.scene.world.map(|id| id.0 as usize);
+        let world = match world {
+            Some(world) if self.worlds.get(world).is_some_and(Option::is_some) => Some(world),
+            Some(world) => {
+                if self.warned_worlds.insert(world as u32) {
+                    if world < self.worlds.len() {
+                        log::warn!(
+                            "the scene uses static world {world}, which was dropped; nothing is drawn"
+                        );
+                    } else {
+                        log::warn!(
+                            "the scene uses static world {world}, which was never built; nothing is drawn"
+                        );
+                    }
+                }
+                None
+            }
+            None => None,
+        };
+        if let Some(world) = world {
+            self.resolve_world(gpu, assets, world, stats)?;
+        }
+        let mut dynamic = self
+            .dynamic_order
+            .iter()
+            .map(|&i| &self.dynamic_jobs[i])
+            .peekable();
+        if world.is_some() {
+            let looks = &frame.scene.world_looks;
+            for (index, job) in self.world_jobs.jobs.iter().enumerate() {
+                let mode = frame
+                    .scene
+                    .world_modes
+                    .get(job.mesh)
+                    .copied()
+                    .unwrap_or_default();
+                if mode == crate::OcclusionMode::OccluderOnly {
+                    continue;
+                }
+                let clearance = match &visibility {
+                    Some(visibility) => {
+                        let mut clearance = visibility.clearance(job.center, job.radius);
+                        if mode != crate::OcclusionMode::Ignore
+                            && job.can_occlude
+                            && clearance[0] >= 0.
+                            && self
+                                .occlusion
+                                .hides_instance(job.center, job.radius, job.reach[0])
+                        {
+                            clearance[0] = f32::NEG_INFINITY;
+                        }
+                        if !reaches_a_view(&clearance, job.reach, cascades) {
+                            continue;
+                        }
+                        clearance
+                    }
+                    None => [f32::INFINITY; VIEWS],
+                };
+                // The frame's own instances were submitted first, so they lead an equal key.
+                while let Some(dynamic) = dynamic.next_if(|dynamic| dynamic.key <= job.key) {
+                    self.jobs.push(*dynamic);
+                }
+                let mut instance = job.instance;
+                let mut static_index = index as u32;
+                if let Some(&mask) = frame.scene.world_decal_masks.get(&job.mesh) {
+                    instance.capture_class[3] = mask;
+                    static_index = Job::DYNAMIC;
+                }
+                if !looks.is_empty()
+                    && let Ok(at) = looks.binary_search_by_key(&job.mesh, |&(mesh, _)| mesh)
+                {
+                    instance.payload = looks[at].1.payload();
+                    // A per-frame look is the one instance the uploaded world cannot carry.
+                    static_index = Job::DYNAMIC;
+                }
+                self.jobs.push(Job {
+                    submission_slot: usize::MAX,
+                    key: job.key,
+                    instance,
+                    lod_pose: None,
+                    static_index,
+                    depth: if target.is_none() && job.transparent {
+                        depth_of(job.center)
+                    } else {
+                        0.0
+                    },
+                    clearance,
+                    order: orders + job.order,
+                });
+            }
+            orders += self.world_jobs.jobs.len();
+        }
+        self.jobs.extend(dynamic);
+        // Only split batches with different index ranges. Keep the uploaded
+        // static instance buffer for runs that remain contiguous.
+        let scale = if target.is_some() {
+            1.
+        } else {
+            self.view_scale(frame)
+        };
+        let size = frame
+            .size
+            .map(|edge| (edge as f32 * scale).round().max(1.) as u32);
+        let lod_view = crate::lod::View::new(frame.view_projection, size, self.format.preset);
+        let world_count = world.map_or(0, |_| self.world_jobs.jobs.len());
+        let dynamic_count = orders - world_count;
+        let remember = target.is_none() && !self.warming;
+        if remember {
+            self.lod_history.resize(dynamic_count, None);
+            self.world_lod_history.resize(world_count, None);
+        }
+        for group in self.jobs.chunk_by_mut(|a, b| a.key == b.key) {
+            let (id, mesh, primitive, _, _) = group[0].key;
+            let mesh = &self.models[&id].1.meshes[mesh];
+            let part = &mesh.primitives[primitive];
+            if part.levels.is_empty() && frame.scene.debug_view != DebugView::Lod {
+                continue;
+            }
+            for job in group.iter_mut() {
+                if !part.levels.is_empty() {
+                    let history = remember.then(|| {
+                        if job.order < dynamic_count {
+                            &mut self.lod_history[job.order]
+                        } else {
+                            &mut self.world_lod_history[job.order - dynamic_count]
+                        }
+                    });
+                    let previous = history
+                        .as_deref()
+                        .copied()
+                        .flatten()
+                        .filter(|(key, _)| *key == job.key)
+                        .map_or(0, |(_, level)| level);
+                    // World palettes have an identity instance transform. Use the
+                    // same posed bound as culling, including shared model poses.
+                    let (transform, center, half) = match job.lod_pose {
+                        Some((position, radius)) if part.radius > 0. => (
+                            Mat4::from_translation(position)
+                                * Mat4::from_scale(Vec3::splat(radius / part.radius)),
+                            Vec3::ZERO,
+                            Vec3::splat(part.radius),
+                        ),
+                        _ => (job.instance.transform(), part.center, part.half_extents),
+                    };
+                    let level = lod_view.select(transform, center, half, &part.levels, previous);
+                    if let Some(slot) = history {
+                        *slot = Some((job.key, level));
+                    }
+                    job.key.4 = level;
+                }
+                if frame.scene.debug_view == DebugView::Lod {
+                    job.instance.capture_class[..3]
+                        .copy_from_slice(&crate::lod::color(mesh.lod.max(job.key.4)));
+                    job.static_index = Job::DYNAMIC;
+                }
+            }
+            if !group.is_sorted_by_key(|job| job.key.4) {
+                group.sort_unstable_by_key(|job| (job.key.4, job.order));
+            }
+        }
+        // A frame's look override makes one world job dynamic. Keep each key's jobs in one
+        // batch: group the dynamic ones first, preserving their order, which `order` carries.
+        let mixed = self
+            .jobs
+            .windows(2)
+            .any(|pair| pair[0].key == pair[1].key && pair[0].is_static() != pair[1].is_static());
+        if mixed {
+            self.group_jobs_by_source();
+        }
+        self.job_orders = orders;
+        stats.jobs += self.jobs.len();
+        self.instance_data.clear();
+        self.draws.clear();
+        let mut warmed = Vec::new();
+        for jobs in self
+            .jobs
+            .chunk_by(|a, b| a.key == b.key && a.is_static() == b.is_static())
+        {
+            let key = jobs[0].key;
+            let static_batch = jobs[0].is_static();
+            let (model, mesh, primitive, _, _) = key;
+            let primitive = &self.models[&model].1.meshes[mesh].primitives[primitive];
+            let pipelines = &self.programs[primitive.program].pipelines;
+            let drawn = pipelines.iter().enumerate().filter(|(_, pipeline)| {
+                target.is_none() || pipeline.state.phase == MaterialPhase::Opaque
+            });
+            let draw = |pipeline: usize, state: &MaterialPass| Draw {
+                key,
+                pipeline,
+                phase: state.phase,
+                queue: state.queue,
+                depth: jobs[0].depth,
+                scatter: None,
+                instance: 0,
+                count: 0,
+                static_instance: false,
+                order: jobs[0].order,
+                view: u8::from(state.phase == MaterialPhase::Shadow),
+            };
+            if self.warming {
+                let mut first = None;
+                for (pipeline, program) in drawn {
+                    // Passes that share a main pipeline can still own separate target variants.
+                    if target.is_some() || !warmed.contains(&&program.gpu) {
+                        warmed.push(&program.gpu);
+                        let instance = *first.get_or_insert_with(|| {
+                            self.instance_data.push(jobs[0].instance);
+                            self.instance_data.len() as u32 - 1
+                        });
+                        self.draws.push(Draw {
+                            instance,
+                            count: 1,
+                            ..draw(pipeline, &program.state)
+                        });
+                    }
+                }
+                continue;
+            }
+
+            // The distinct selections the batch's passes make, and which jobs each one takes.
+            self.selectors.clear();
+            for (_, program) in drawn.clone() {
+                for view in pass_views(&program.state, cascades) {
+                    let selector = Selector::new(view, &program.state);
+                    if !self.selectors.iter().any(|known| known.same(&selector)) {
+                        self.selectors.push(selector);
+                    }
+                }
+            }
+            self.picks.clear();
+            for job in jobs {
+                let mut mask = 0;
+                for (index, selector) in self.selectors.iter_mut().enumerate() {
+                    if selector.selects(job) {
+                        selector.count += 1;
+                        mask |= Selector::bit(index);
+                    }
+                }
+                self.picks.push(Pick { mask, group: 0 });
+            }
+
+            // A blended pass draws each instance by its place in the batch, so the batch is
+            // written whole and in submission order. So is one whose passes each take all of it.
+            let all = jobs.len() as u32;
+            let each = self
+                .selectors
+                .iter()
+                .any(|selector| selector.reads == Reads::Each && selector.count > 0);
+            if static_batch && !each {
+                // The world's instances are already uploaded: a selector that takes a
+                // contiguous run of them draws that run, and only a view that leaves gaps
+                // copies its survivors into the frame's data.
+                for index in 0..self.selectors.len() {
+                    let selector = self.selectors[index];
+                    let (start, static_instance) = place_world_selector(
+                        &mut self.instance_data,
+                        jobs,
+                        &self.picks,
+                        index,
+                        &selector,
+                    );
+                    self.selectors[index].start = start;
+                    self.selectors[index].static_instance = static_instance;
+                }
+            } else {
+                let flat = each
+                    || self
+                        .selectors
+                        .iter()
+                        .all(|selector| selector.count == 0 || selector.count == all);
+                let mut sizes = [0; GROUPS];
+                if flat {
+                    sizes[0] = all;
+                    for selector in &mut self.selectors {
+                        selector.groups[0] = selector.count;
+                    }
+                } else {
+                    lay_out(&mut self.selectors, &mut self.picks, &mut sizes);
+                }
+                let mut written = [each, false, false, false];
+                for selector in &mut self.selectors {
+                    selector.span = selector.span(&sizes);
+                    if let Some((first, last)) = selector.span {
+                        written[first..=last].fill(true);
+                    }
+                }
+                let mut starts = [0; GROUPS - 1];
+                for (group, start) in starts.iter_mut().enumerate() {
+                    *start = self.instance_data.len() as u32;
+                    if written[group] && sizes[group] > 0 {
+                        self.instance_data.extend(
+                            jobs.iter()
+                                .zip(&self.picks)
+                                .filter(|(_, pick)| usize::from(pick.group) == group)
+                                .map(|(job, _)| job.instance),
+                        );
+                    }
+                }
+                for index in 0..self.selectors.len() {
+                    let selector = &mut self.selectors[index];
+                    selector.start = match selector.span {
+                        Some((first, _)) => starts[first],
+                        None if selector.reads == Reads::Each => starts[0],
+                        // No shared run holds exactly these instances: they get their own copy.
+                        None => {
+                            let start = self.instance_data.len() as u32;
+                            if selector.count > 0 {
+                                let selector = *selector;
+                                self.instance_data.extend(
+                                    jobs.iter()
+                                        .zip(&self.picks)
+                                        .filter(|(job, pick)| selector.picked(index, pick, job))
+                                        .map(|(job, _)| job.instance),
+                                );
+                            }
+                            start
+                        }
+                    };
+                }
+            }
+
+            for (pipeline, program) in drawn {
+                let state = &program.state;
+                for view in pass_views(state, cascades) {
+                    let wanted = Selector::new(view, state);
+                    let index = self
+                        .selectors
+                        .iter()
+                        .position(|known| known.same(&wanted))
+                        .expect("every pass's selector was collected");
+                    let selector = self.selectors[index];
+                    if selector.count == 0 {
+                        continue;
+                    }
+                    let draw = Draw {
+                        view: view as u8,
+                        instance: selector.start,
+                        count: selector.count,
+                        static_instance: selector.static_instance,
+                        ..draw(pipeline, state)
+                    };
+                    if selector.reads == Reads::Each {
+                        let picked = jobs.iter().zip(&self.picks).enumerate();
+                        self.draws.extend(picked.filter_map(|(i, (job, pick))| {
+                            selector.picked(index, pick, job).then_some(Draw {
+                                instance: selector.start + i as u32,
+                                count: 1,
+                                depth: job.depth,
+                                order: job.order,
+                                ..draw
+                            })
+                        }));
+                    } else {
+                        self.draws.push(draw);
+                    }
+                }
+            }
+        }
+        if !self.warming {
+            // Depth tiles were built before temporal jitter. Keep their exact
+            // camera check while still drawing with the jittered frame uniforms.
+            let stable = FrameGpu {
+                view_projection: stable_projection,
+                ..*frame
+            };
+            self.prepare_scatter(
+                gpu,
+                &stable,
+                assets,
+                stats,
+                visibility.as_ref().filter(|_| target.is_none()),
+            )?;
+        }
+        self.draws.sort_unstable_by_key(|draw| {
+            (
+                draw.phase,
+                draw.key,
+                draw.pipeline,
+                draw.view,
+                draw.instance,
+            )
+        });
+        Ok(())
+    }
+
+    /// Brings the kept world jobs up to date with the world, the uploaded models and the assets.
+    fn resolve_world(
+        &mut self,
+        gpu: &GpuCx<'_>,
+        assets: &Assets,
+        world: usize,
+        stats: &mut FrameStats,
+    ) -> Result<(), Error> {
+        let Some(revision) = self.world_revisions.get(world).copied() else {
+            return Ok(());
+        };
+        if self.worlds.get(world).is_none_or(Option::is_none) {
+            return Ok(());
+        }
+        let kept = &mut self.world_jobs;
+        let mut stale = !kept.resolved;
+        kept.resolved = false;
+        if kept.world != Some(world) || kept.revision != revision {
+            kept.world = Some(world);
+            kept.revision = revision;
+            kept.models.clear();
+            kept.slots.clear();
+            if let Some(desc) = self.worlds[world].as_ref() {
+                for (model, ..) in &desc.meshes {
+                    let slot = kept
+                        .models
+                        .iter()
+                        .position(|(known, _)| known == model)
+                        .unwrap_or_else(|| {
+                            kept.models.push((*model, false));
+                            kept.models.len() - 1
+                        });
+                    kept.slots.push(slot as u32);
+                }
+            }
+            stale = true;
+        }
+        // Each model is prepared once, in the order the meshes first name it.
+        for slot in 0..self.world_jobs.models.len() {
+            let (model, drawable) = self.world_jobs.models[slot];
+            let now = self.prepare_model(gpu, assets, model)?;
+            stale |= now != drawable;
+            self.world_jobs.models[slot].1 = now;
+        }
+        if stale || self.world_jobs.generation != self.models.generation {
+            let Some(desc) = self.worlds[world].as_ref() else {
+                return Ok(());
+            };
+            let kept = &mut self.world_jobs;
+            kept.jobs.clear();
+            let meshes = desc.meshes.iter().zip(&kept.slots);
+            for (at, ((id, root, look), &slot)) in meshes.enumerate() {
+                if !kept.models[slot as usize].1 {
+                    continue;
+                }
+                let model = &self.models[&id.0].1;
+                let Some(lod) = nearest_lod(model, crate::Lod::Lod0) else {
+                    continue;
+                };
+                let rgb = self.capture_classes.get(&id.0).copied().unwrap_or([0; 3]);
+                for (mesh_index, mesh) in model
+                    .meshes
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, mesh)| mesh.lod == lod)
+                {
+                    let transform = Mat4::from(*root) * mesh.transform;
+                    let instance = Instance::new(transform, None, look.payload(), rgb);
+                    for (primitive_index, primitive) in mesh.primitives.iter().enumerate() {
+                        let (center, radius) = placed_sphere(transform, primitive);
+                        let program = &self.programs[primitive.program];
+                        kept.jobs.push(WorldJob {
+                            key: (id.0, mesh_index, primitive_index, None, 0),
+                            instance,
+                            mesh: at,
+                            center,
+                            radius,
+                            reach: program.reach,
+                            can_occlude: program.can_occlude,
+                            transparent: program.has_transparent,
+                            order: kept.jobs.len(),
+                        });
+                    }
+                }
+            }
+            kept.jobs.sort_unstable_by_key(|job| (job.key, job.order));
+            kept.instances.clear();
+            kept.instances
+                .extend(kept.jobs.iter().map(|job| job.instance));
+            let uploaded = upload_instances(gpu, &mut self.world_instances, &kept.instances);
+            stats.record_uploads(FrameUploads {
+                instance_bytes: uploaded,
+                ..FrameUploads::default()
+            });
+            kept.generation = self.models.generation;
+            stats.static_resolved += kept.jobs.len();
+        }
+        self.world_jobs.resolved = true;
+        Ok(())
+    }
+
+    /// Groups each key's dynamic jobs before its static ones, preserving the order within
+    /// each group. A look override makes one world job dynamic, and a batch is one slice of
+    /// `jobs`; this keeps the two kinds in one batch without allocating per frame.
+    fn group_jobs_by_source(&mut self) {
+        let mut start = 0;
+        while start < self.jobs.len() {
+            let key = self.jobs[start].key;
+            let mut end = start + 1;
+            while end < self.jobs.len() && self.jobs[end].key == key {
+                end += 1;
+            }
+            let run = &mut self.jobs[start..end];
+            if run
+                .windows(2)
+                .any(|pair| pair[0].is_static() != pair[1].is_static())
+            {
+                self.job_scratch.clear();
+                self.job_scratch
+                    .extend(run.iter().filter(|job| !job.is_static()));
+                self.job_scratch
+                    .extend(run.iter().filter(|job| job.is_static()));
+                run.copy_from_slice(&self.job_scratch);
+            }
+            start = end;
+        }
+    }
+
+    fn prepare_transparents(
+        &mut self,
+        contributor: Option<&dyn PassContributor>,
+        multiply_queue: Option<i32>,
+    ) {
+        self.transparent.clear();
+        if let Some(queue) = multiply_queue {
+            self.transparent.push(TransparentJob {
+                queue,
+                depth: f32::INFINITY,
+                order: 0,
+                source: TransparentSource::SceneMultiply,
+            });
+        }
+        let start = self
+            .draws
+            .partition_point(|draw| draw.phase < MaterialPhase::Transparent);
+        for (i, draw) in self.draws.iter().enumerate().skip(start) {
+            self.transparent.push(TransparentJob {
+                queue: draw.queue,
+                depth: draw.depth,
+                order: draw.order,
+                source: TransparentSource::Material(i),
+            });
+        }
+        if let Some(contributor) = contributor {
+            let base_order = self.job_orders;
+            for (index, draw) in contributor.transparent_draws().iter().enumerate() {
+                self.transparent.push(TransparentJob {
+                    queue: draw.queue,
+                    depth: draw.depth,
+                    order: base_order + index,
+                    source: TransparentSource::Contributor(index),
+                });
+            }
+        }
+        self.transparent.sort_unstable_by(|a, b| {
+            a.queue
+                .cmp(&b.queue)
+                .then_with(|| b.depth.total_cmp(&a.depth))
+                .then_with(|| a.order.cmp(&b.order))
+                .then_with(|| a.source.cmp(&b.source))
+        });
+
+        // Blend in the established draw order. Only neighbors in that order can
+        // share an instanced draw, including when their instances must be repacked.
+        let mut next = 0;
+        let mut kept = 0;
+        while next < self.transparent.len() {
+            let first = self.transparent[next];
+            let start = next;
+            next += 1;
+            if let TransparentSource::Material(index) = first.source {
+                let draw = &self.draws[index];
+                while let Some(job) = self.transparent.get(next) {
+                    let TransparentSource::Material(other) = job.source else {
+                        break;
+                    };
+                    let other = &self.draws[other];
+                    // Persistent placements cannot be repacked in instance_data.
+                    // Transparent scatter emits one placement per sorted job.
+                    if other.key != draw.key
+                        || other.pipeline != draw.pipeline
+                        || other.scatter != draw.scatter
+                        || (draw.scatter.is_some()
+                            && other.instance != draw.instance + (next - start) as u32)
+                    {
+                        break;
+                    }
+                    next += 1;
+                }
+                if next > start + 1 {
+                    let selected = self.transparent[start..next]
+                        .iter()
+                        .filter_map(|job| match job.source {
+                            TransparentSource::Material(index) => {
+                                Some(self.draws[index].instance as usize)
+                            }
+                            _ => None,
+                        });
+                    let (instance, count) = batch_filtered(&mut self.instance_data, selected)
+                        .expect("transparent batch is nonempty");
+                    self.draws[index].instance = instance as u32;
+                    self.draws[index].count = count as u32;
+                }
+            }
+            self.transparent[kept] = first;
+            kept += 1;
+        }
+        self.transparent.truncate(kept);
+    }
+
+    fn draw(
+        &self,
+        cache: Option<&PipelineCache>,
+        pass: &mut FramePass<'_, '_>,
+        phase: MaterialPhase,
+    ) -> usize {
+        self.draw_view(pass, phase, &self.instances, DrawView::Main, cache)
+    }
+
+    /// Shadow draws carry the cascade whose bounds their instances passed.
+    fn draw_cascade(
+        &self,
+        cache: Option<&PipelineCache>,
+        pass: &mut FramePass<'_, '_>,
+        cascade: usize,
+    ) -> usize {
+        let phase = MaterialPhase::Shadow;
+        let start = self.draws.partition_point(|draw| draw.phase < phase);
+        let stop = self.draws.partition_point(|draw| draw.phase <= phase);
+        self.draws[start..stop]
+            .iter()
+            .filter(|draw| usize::from(draw.view) == 1 + cascade)
+            .filter(|draw| self.encode_draw(pass, draw, &self.instances, DrawView::Main, cache))
+            .count()
+    }
+
+    fn draw_view(
+        &self,
+        pass: &mut FramePass<'_, '_>,
+        phase: MaterialPhase,
+        instances: &Buffer,
+        view: DrawView<'_>,
+        cache: Option<&PipelineCache>,
+    ) -> usize {
+        let start = self.draws.partition_point(|draw| draw.phase < phase);
+        let stop = self.draws.partition_point(|draw| draw.phase <= phase);
+        self.draws[start..stop]
+            .iter()
+            .filter(|draw| self.encode_draw(pass, draw, instances, view, cache))
+            .count()
+    }
+
+    fn encode_draw(
+        &self,
+        pass: &mut FramePass<'_, '_>,
+        draw: &Draw,
+        instances: &Buffer,
+        view: DrawView<'_>,
+        cache: Option<&PipelineCache>,
+    ) -> bool {
+        let instances = if let Some(slot) = draw.scatter {
+            let streams = match view {
+                DrawView::Target(_, target) => &target.scatter,
+                _ => &self.scatter,
+            };
+            &streams[slot].buffer
+        } else if draw.static_instance {
+            match view {
+                DrawView::Target(_, target) => &target.world_instances,
+                _ => &self.world_instances,
+            }
+        } else {
+            instances
+        };
+        let (model, mesh, primitive, variant, level) = draw.key;
+        let part = &self.models[&model].1.meshes[mesh].primitives[primitive];
+        let pipeline = &self.programs[part.program].pipelines[draw.pipeline];
+        let offset = u64::from(draw.instance) * size_of::<Instance>() as u64;
+        let gpu = match view {
+            DrawView::Main => pipeline.gpu.get(),
+            DrawView::Diffusion(device) => {
+                if !part.scatters() && pipeline.state.fragment != Some("studio_forward") {
+                    return false;
+                }
+                let Some(gpu) = pipeline.diffusion(
+                    PipelineCtx::with_cache(device, &self.collector, cache),
+                    &self.format,
+                ) else {
+                    return false;
+                };
+                gpu
+            }
+            DrawView::Debug(device) => pipeline.debug(
+                PipelineCtx::with_cache(device, &self.collector, cache),
+                &self.format,
+            ),
+            DrawView::Target(device, _) => {
+                let Some(gpu) = pipeline.target(device, &self.format, &self.collector, cache)
+                else {
+                    return false;
+                };
+                gpu
+            }
+        };
+        pass.set_pipeline(gpu);
+        if self.format.depth.has_stencil_aspect()
+            && !matches!(
+                draw.phase,
+                MaterialPhase::Shadow | MaterialPhase::DepthNormals
+            )
+        {
+            pass.set_stencil_reference(pipeline.state.stencil_reference);
+        }
+        let material = variant.map_or(&part.material, |id| {
+            &self.variant_bindings[&(model, id)].groups[mesh][primitive]
+        });
+        pass.set_bind_group(1, material, &[]);
+        pass.set_vertex_buffer(0, part.vertices.slice(..));
+        pass.set_vertex_buffer(1, instances.slice(offset..));
+        pass.set_vertex_buffer(2, part.normals.slice(..));
+        pass.set_index_buffer(part.indices.slice(..), part.index_format);
+        let indices = if level == 0 {
+            0..part.count
+        } else {
+            part.levels[level as usize - 1].indices.clone()
+        };
+        pass.draw_indexed(indices, 0, 0..draw.count);
+        true
+    }
+
+    /// Class mask for the last submitted frame, at internal scene resolution.
+    pub fn capture_mask(&self) -> Option<&Texture> {
+        self.targets.as_ref()?.mask.as_ref().map(|mask| &mask.image)
+    }
+
+    fn pass_labels(&self) -> [&'static str; 12] {
+        let mut labels = PASS_NAMES;
+        if self.ssao.as_ref().is_some_and(|ao| ao.horizon.is_some()) {
+            labels[9] = "GTAO estimate";
+            labels[10] = "GTAO composite";
+        }
+        labels
+    }
+
+    /// Call once after submission. A busy readback pool drops samples instead of waiting.
+    pub fn profile_submitted(&mut self, gpu: &GpuCx<'_>) {
+        let labels = self.pass_labels();
+        let Some(t) = self.timings.as_mut() else {
+            return;
+        };
+        let frame = amper_debug::frame_id();
+        if frame == 0 || !std::mem::take(&mut t.live) {
+            return;
+        }
+        let spare = t.pool.lock().unwrap().pop();
+        let next = match spare {
+            Some(b) => b,
+            None if t.allocated < t.limit => {
+                t.allocated += 1;
+                buffer(
+                    gpu.device,
+                    "live timestamps",
+                    u64::from(t.count) * 8,
+                    BufferUsages::MAP_READ,
+                )
+            }
+            None => return,
+        };
+        let staging = std::mem::replace(&mut t.staging, next);
+        let mapped = staging.clone();
+        let pool = t.pool.clone();
+        let period = f64::from(gpu.queue.get_timestamp_period());
+        staging.slice(..).map_async(MapMode::Read, move |result| {
+            if result.is_ok() {
+                if let Ok(data) = mapped.slice(..).get_mapped_range() {
+                    for (name, pair) in labels
+                        .into_iter()
+                        .zip(bytemuck::cast_slice::<_, u64>(&data).as_chunks::<2>().0)
+                    {
+                        if pair[1] != 0 && pair[0] != 0 {
+                            amper_debug::pass(
+                                frame,
+                                name,
+                                pair[1].saturating_sub(pair[0]) as f64 * period / 1e6,
+                                true,
+                            );
+                        }
+                    }
+                }
+                mapped.unmap();
+            }
+            pool.lock().unwrap().push(mapped);
+        });
+    }
+
+    /// Reads the last submitted GPU timestamps, in milliseconds. GL has no timestamp queries.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn read_timings(&self, gpu: &GpuCx<'_>) -> Result<Vec<(&'static str, f64)>, Error> {
+        self.timings.as_ref().map_or_else(
+            || Ok(Vec::new()),
+            |timings| {
+                timings.read(
+                    gpu,
+                    self.ssao.as_ref().is_some_and(|ao| ao.horizon.is_some()),
+                )
+            },
+        )
+    }
+}
+
+/// Optional contributors drawn alongside the scene.
+#[derive(Default)]
+pub struct SceneOverlays<'a> {
+    /// Mutable effects contributor prepared for the current view.
+    pub vfx: Option<&'a mut dyn PassContributor>,
+    /// Interface contributor for world and screen UI.
+    pub ui: Option<&'a dyn PassContributor>,
+}
+
+/// Seconds before `frame.size_time.z` returns to zero: 4 h 33 min 4 s.
+///
+/// An f32 cannot hold an unbounded clock, and no single wrap is continuous for
+/// `fract(time * rate)` or `sin(time * k)` at arbitrary rates. This period is the longest
+/// whose f32 step stays under a millisecond (0.49 ms below 8192 s, 0.98 ms above), so a
+/// three-hour session never wraps. Shaders that must never jump use `frame_phase` and
+/// `frame_angle` from the material prelude, which read the split clock instead.
+pub const SHADER_CLOCK_PERIOD: f64 = 16384.0;
+
+fn shader_seconds(seconds: f64) -> f32 {
+    seconds.rem_euclid(SHADER_CLOCK_PERIOD) as f32
+}
+
+/// Whole seconds, wrapping at 2^32, and the fraction of the second in units of 2^-24 s.
+/// `frame_phase` multiplies the whole part in exact integer arithmetic.
+fn split_clock(seconds: f64) -> [u32; 2] {
+    let whole = seconds.floor();
+    [
+        whole.rem_euclid(4_294_967_296.0) as u32,
+        ((seconds - whole) * 16_777_216.0) as u32,
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FRAME: f64 = 1.0 / 240.0;
+
+    /// `frame_phase` from the material prelude, in the same f32 and u32 operations.
+    fn frame_phase(seconds: f64, rate: f32) -> f32 {
+        let [whole, fraction] = split_clock(seconds);
+        let steps = (rate.abs() * 65536.0 + 0.5) as u32;
+        let whole = (whole.wrapping_mul(steps) & 0xffff) as f32 / 65536.0;
+        let phase = (whole + fraction as f32 / 16_777_216.0 * (steps as f32 / 65536.0)).fract();
+        if rate < 0.0 {
+            (1.0 - phase).fract()
+        } else {
+            phase
+        }
+    }
+
+    /// Largest change of a wrapping phase between consecutive 240 Hz frames around `at`.
+    fn largest_step(at: f64, phase: impl Fn(f64) -> f32) -> f32 {
+        (-480..480)
+            .map(|frame| {
+                let now = at + f64::from(frame) * FRAME;
+                let step = (phase(now + FRAME) - phase(now)).rem_euclid(1.0);
+                step.min(1.0 - step)
+            })
+            .fold(0.0, f32::max)
+    }
+
+    #[test]
+    fn a_posed_sphere_holds_every_vertex_its_joints_can_blend_to() {
+        // A repeatable 0..1 value.
+        let noise = |index: u32| (index.wrapping_mul(0x9E37_79B1) >> 8) as f32 / 16_777_216.0;
+        let signed = |index: u32| noise(index) * 2.0 - 1.0;
+        let bind = (Vec3::new(0.2, 0.9, -0.1), 1.1);
+        // Joints turned, moved and scaled apart, as a stretched and thrown pose has them.
+        let joints: Vec<Mat4> = (0..24)
+            .map(|joint| {
+                let seed = joint * 16;
+                Mat4::from_scale_rotation_translation(
+                    Vec3::splat(0.7 + noise(seed)),
+                    glam::Quat::from_euler(
+                        glam::EulerRot::XYZ,
+                        signed(seed + 1) * 3.0,
+                        signed(seed + 2) * 3.0,
+                        signed(seed + 3) * 3.0,
+                    ),
+                    Vec3::new(signed(seed + 4), signed(seed + 5), signed(seed + 6)) * 4.0,
+                )
+            })
+            .collect();
+        let (center, radius) = posed_sphere(&joints, bind);
+        for vertex in 0..2000_u32 {
+            let seed = 1000 + vertex * 16;
+            let offset = Vec3::new(signed(seed), signed(seed + 1), signed(seed + 2));
+            let position = bind.0 + offset.normalize_or_zero() * bind.1 * noise(seed + 3);
+            // Four joints with weights that sum to one, as the vertex stage blends them.
+            let picks: [usize; 4] = std::array::from_fn(|i| (seed as usize + i * 7) % 24);
+            let weights: [f32; 4] = std::array::from_fn(|i| noise(seed + 4 + i as u32) + 0.01);
+            let total: f32 = weights.iter().sum();
+            let skinned: Vec3 = (0..4)
+                .map(|i| joints[picks[i]].transform_point3(position) * (weights[i] / total))
+                .sum();
+            assert!(
+                skinned.distance(center) <= radius * 1.0001,
+                "vertex {vertex} at {skinned} leaves {center} ± {radius}"
+            );
+        }
+        // One sphere placed by an instance's root is the sphere of that instance.
+        let root = Mat4::from_scale_rotation_translation(
+            Vec3::splat(2.0),
+            glam::Quat::from_rotation_y(1.0),
+            Vec3::new(10.0, 0.0, -3.0),
+        );
+        let (moved, grown) = placed(root, (center, radius));
+        assert_eq!(moved, root.transform_point3(center));
+        assert!((grown - radius * 2.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn clearance_is_the_distance_a_sphere_has_left_inside_each_view() {
+        use glam::camera::rh::proj::directx::orthographic;
+
+        // The camera looks down -Z from the origin at a 2 m wide box, 10 m deep. The cascade is
+        // 4 m wide along the same axis.
+        let mut shadow = ShadowFrame::default();
+        shadow.cascades[0].clip = orthographic(-2.0, 2.0, -2.0, 2.0, 0.0, 10.0);
+        shadow.cascades[0].texel_size = 0.01;
+        let settings = ShadowSettings::for_preset(Preset::High);
+        let visibility = Visibility::new(
+            orthographic(-1.0, 1.0, -1.0, 1.0, 0.0, 10.0),
+            &shadow,
+            settings,
+            None,
+            None,
+        );
+        let bias = (settings.depth_bias + settings.normal_bias) * 2.5 * 0.01;
+        let close = |a: f32, b: f32| (a - b).abs() < 1e-4;
+
+        let [main, cascade, ..] = visibility.clearance(Vec3::new(0.0, 0.0, -5.0), 0.5);
+        assert!(
+            close(main, 1.5) && close(cascade, 2.5 + bias),
+            "{main} {cascade}"
+        );
+
+        // Two metres past the right edge of the view, one past the cascade's.
+        let [main, cascade, ..] = visibility.clearance(Vec3::new(3.0, 0.0, -5.0), 0.5);
+        assert!(
+            close(main, -1.5) && close(cascade, -0.5 + bias),
+            "{main} {cascade}"
+        );
+
+        // Behind the camera, and for the cascade between the light and its volume: only the view drops it.
+        let [main, cascade, ..] = visibility.clearance(Vec3::new(0.0, 0.0, 50.0), 0.5);
+        assert!(
+            close(main, -49.5) && close(cascade, 2.5 + bias),
+            "{main} {cascade}"
+        );
+
+        assert_eq!(
+            visibility.clearance(Vec3::NAN, 0.5),
+            [f32::INFINITY; VIEWS],
+            "a bound that is not a number is drawn"
+        );
+    }
+
+    #[test]
+    fn a_draw_distance_empties_the_main_view_and_keeps_the_shadows() {
+        use glam::camera::rh::proj::directx::orthographic;
+
+        let mut shadow = ShadowFrame::default();
+        shadow.cascades[0].clip = orthographic(-4.0, 4.0, -4.0, 4.0, 0.0, 20.0);
+        shadow.cascades[0].texel_size = 0.01;
+        let settings = ShadowSettings::for_preset(Preset::High);
+        // The eye sits at the origin, looking down -Z, with a frustum 20 m deep.
+        let view = orthographic(-2.0, 2.0, -2.0, 2.0, 0.0, 20.0);
+        let inside =
+            |distance| Visibility::new(view, &shadow, settings, Some(Vec3::ZERO), Some(distance));
+
+        let near = inside(10.0).clearance(Vec3::new(0.0, 0.0, -5.0), 0.5);
+        assert!(near[0] >= 0.0, "5 m from the eye is inside a 10 m distance");
+        let far = inside(10.0).clearance(Vec3::new(0.0, 0.0, -15.0), 0.5);
+        assert!(
+            far[0] < 0.0,
+            "15 m from the eye is outside a 10 m distance: {far:?}"
+        );
+        assert!(
+            far[1] >= 0.0,
+            "the cascade still sees a caster past the draw distance: {far:?}"
+        );
+        // An instance whose radius reaches back inside the distance is drawn.
+        let radius = inside(10.0).clearance(Vec3::new(0.0, 0.0, -12.0), 3.0);
+        assert!(radius[0] >= 0.0, "a 3 m sphere at 12 m reaches 10 m");
+        // No distance or no eye leaves the far plane in charge.
+        assert!(
+            Visibility::new(view, &shadow, settings, Some(Vec3::ZERO), None)
+                .clearance(Vec3::new(0.0, 0.0, -15.0), 0.5)[0]
+                >= 0.0
+        );
+        assert!(
+            Visibility::new(view, &shadow, settings, None, Some(1.0))
+                .clearance(Vec3::new(0.0, 0.0, -15.0), 0.5)[0]
+                >= 0.0
+        );
+    }
+
+    /// Lays out a batch with two jobs for every mask in `present`, for one ordered selector
+    /// and `free` order-free ones.
+    fn laid_out(free: usize, present: &[u32]) -> (Vec<Selector>, Vec<Pick>, [u32; GROUPS]) {
+        let ordered = MaterialPass::new(MaterialPhase::Opaque, "mesh_vertex", None);
+        let shadow = MaterialPass::new(MaterialPhase::Shadow, "shadow_vertex", None);
+        let mut selectors = vec![Selector::new(0, &ordered)];
+        selectors.extend((0..free).map(|view| Selector::new(1 + view, &shadow)));
+        let mut picks = Vec::new();
+        for &mask in present {
+            picks.extend([Pick { mask, group: 0 }; 2]);
+            for (index, selector) in selectors.iter_mut().enumerate() {
+                selector.count += 2 * (mask >> index & 1);
+            }
+        }
+        let mut sizes = [0; GROUPS];
+        lay_out(&mut selectors, &mut picks, &mut sizes);
+        (selectors, picks, sizes)
+    }
+
+    #[test]
+    fn a_layout_gives_every_selector_it_can_one_run_of_exactly_its_instances() {
+        for free in 2..=3 {
+            let masks = 1u32 << (1 + free);
+            // Every way of having, or not having, instances with each combination of selectors.
+            for present in 1u32..1 << (masks - 1) {
+                let present: Vec<u32> = (1..masks)
+                    .filter(|mask| present >> (mask - 1) & 1 == 1)
+                    .collect();
+                let (selectors, picks, sizes) = laid_out(free, &present);
+                let in_order = present.iter().filter(|&&mask| mask & 1 == 1).count() as u32;
+                for (index, selector) in selectors.iter().enumerate() {
+                    let bit = 1 << index;
+                    let span = selector.span(&sizes);
+                    if let Some((first, last)) = span {
+                        for pick in &picks {
+                            let inside = (first..=last).contains(&usize::from(pick.group));
+                            assert_eq!(inside, pick.mask & bit != 0, "{present:?} {index}");
+                        }
+                    }
+                    let with_ordered = present
+                        .iter()
+                        .filter(|&&mask| mask & 1 == 1 && mask & bit != 0)
+                        .count() as u32;
+                    let splits = with_ordered != 0 && with_ordered != in_order;
+                    let whole = selector.count == picks.len() as u32;
+                    if selector.count == 0 || splits {
+                        assert!(span.is_none(), "{present:?} {index}");
+                    } else if index == 0 || whole || free == 2 {
+                        assert!(span.is_some(), "{present:?} {index}");
+                    }
+                }
+                // The ordered passes read their instances in the order they were submitted.
+                assert!(
+                    picks
+                        .iter()
+                        .filter(|pick| pick.mask & 1 == 1)
+                        .all(|pick| pick.group
+                            == picks.iter().find(|pick| pick.mask & 1 == 1).unwrap().group)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn only_a_depth_only_pass_that_keeps_the_nearer_sample_may_reorder_its_instances() {
+        let shadow = MaterialPass::new(MaterialPhase::Shadow, "shadow_vertex", None);
+        assert!(Reads::of(&shadow) == Reads::AnyOrder);
+        let last_wins = MaterialPass {
+            depth_compare: CompareFunction::Always,
+            ..shadow.clone()
+        };
+        assert!(Reads::of(&last_wins) == Reads::InOrder);
+        let stencilled = MaterialPass {
+            stencil: StencilState {
+                front: StencilFaceState {
+                    pass_op: StencilOperation::IncrementClamp,
+                    ..StencilFaceState::IGNORE
+                },
+                write_mask: 0xff,
+                ..StencilState::default()
+            },
+            ..shadow
+        };
+        assert!(Reads::of(&stencilled) == Reads::InOrder);
+        for phase in [MaterialPhase::DepthNormals, MaterialPhase::Opaque] {
+            let pass = MaterialPass::new(phase, "mesh_vertex", None);
+            assert!(Reads::of(&pass) == Reads::InOrder);
+        }
+        let blended = MaterialPass::new(MaterialPhase::Transparent, "mesh_vertex", None);
+        assert!(Reads::of(&blended) == Reads::Each);
+    }
+
+    #[test]
+    fn shader_clock_keeps_millisecond_steps_for_three_hours() {
+        for now in [1_000.0, 3_600.0, 10_800.0] {
+            let step = shader_seconds(now + 0.001) - shader_seconds(now);
+            assert!((step - 0.001).abs() <= 0.0005, "{now} s: {step}");
+        }
+    }
+
+    /// The game's shaders read the raw clock: a mote's life is `fract(time * rate + seed)`
+    /// and wind is `sin(time * 0.85)`. Neither may jump at the old 1024 s wrap or anywhere
+    /// else in a three-hour session.
+    #[test]
+    fn raw_shader_clock_is_continuous_across_the_old_wrap() {
+        for at in [1_024.0, 2_048.0, 8_192.0, 10_800.0] {
+            for rate in [
+                0.14_f32,
+                0.29,
+                0.85 / std::f32::consts::TAU,
+                11.1 / std::f32::consts::TAU,
+            ] {
+                let step = largest_step(at, |now| (shader_seconds(now) * rate).fract());
+                let expected = rate * FRAME as f32;
+                assert!(
+                    step < 2.0 * expected + 0.004,
+                    "{rate} Hz jumped {step} cycles in one frame at {at} s"
+                );
+            }
+        }
+    }
+
+    /// The split clock has no wrap to cross, including the raw clock's own at 16384 s
+    /// and the whole-second counter's at 2^32 s.
+    #[test]
+    fn frame_phase_never_jumps_and_agrees_with_the_raw_clock() {
+        for at in [1_024.0, SHADER_CLOCK_PERIOD, 65_536.0, 4_294_967_296.0] {
+            for rate in [0.14_f32, 0.29, -0.85, 5.1, 11.1] {
+                let step = largest_step(at, |now| frame_phase(now, rate));
+                let expected = rate.abs() * FRAME as f32;
+                assert!(
+                    (step - expected).abs() < 1e-4,
+                    "{rate} Hz stepped {step} cycles in one frame at {at} s, expected {expected}"
+                );
+            }
+        }
+        // Early in a session, where f32 `time * rate` is still exact enough to compare.
+        for rate in [0.14_f32, 0.29, 5.1] {
+            let now = 100.25;
+            let raw = (now as f32 * rate).fract();
+            let error = (frame_phase(now, rate) - raw).rem_euclid(1.0);
+            assert!(error.min(1.0 - error) < 0.002, "{rate} Hz: {error}");
+        }
+    }
+}
+
+fn warmup_triangle() -> amper_assets::Model {
+    use amper_assets::{Bounds, Indices, Mesh, Model, Primitive, Vertex};
+    let positions = [[-0.7, -0.7, 0.5], [0.7, -0.7, 0.5], [0.0, 0.7, 0.5]];
+    let vertices = positions
+        .into_iter()
+        .zip([[0, 0], [65535, 0], [0, 65535]])
+        .map(|(position, uv)| Vertex {
+            position,
+            normal: [0, 0],
+            tangent: [32766, 0],
+            uv,
+            joints: [0; 4],
+            weights: [255, 0, 0, 0],
+        })
+        .collect();
+    Model {
+        meshes: vec![Mesh {
+            name: "pipeline warmup".into(),
+            lod: 0,
+            transform: Mat4::IDENTITY,
+            skinned: true,
+            primitives: vec![Primitive {
+                material: None,
+                bounds: Bounds {
+                    min: Vec3::new(-0.7, -0.7, 0.5),
+                    max: Vec3::new(0.7, 0.7, 0.5),
+                },
+                vertices,
+                indices: Indices::U16(vec![0, 1, 2, 2, 1, 0]),
+                uv_scale: [1.0; 2],
+                uv_offset: [0.0; 2],
+                uv1: None,
+                colors: vec![],
+            }],
+        }],
+        ..Default::default()
+    }
+}
+
+struct VariantBindings {
+    revisions: (u64, Option<u64>),
+    groups: Vec<Vec<BindGroup>>,
+}
+
+type DrawKey = (u32, usize, usize, Option<MaterialVariantId>, u8);
+
+/// Uploaded models by id. Every mutable access moves `generation`, so whatever was resolved
+/// from the map can tell that it is out of date.
+struct Models {
+    map: BTreeMap<u32, (u64, GpuModel)>,
+    generation: u64,
+}
+
+impl Models {
+    fn current(&self, assets: &Assets, id: ModelId, revision: Option<u64>) -> Option<&GpuModel> {
+        let (uploaded, model) = self.get(&id.0)?;
+        (*uploaded == u64::MAX
+            || Some(*uploaded) == revision
+            || model.is_streaming()
+                && revision.is_none()
+                && !assets.revision_unloaded(id, *uploaded))
+        .then_some(model)
+    }
+
+    fn new(map: BTreeMap<u32, (u64, GpuModel)>) -> Self {
+        Self { map, generation: 0 }
+    }
+
+    fn edit(&mut self) -> &mut BTreeMap<u32, (u64, GpuModel)> {
+        self.generation += 1;
+        &mut self.map
+    }
+}
+
+impl std::ops::Deref for Models {
+    type Target = BTreeMap<u32, (u64, GpuModel)>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.map
+    }
+}
+
+/// The static world's primitives, resolved once and kept in batch order. A frame tests each
+/// one's bounds and appends the ones a view can see.
+#[derive(Default)]
+struct WorldJobs {
+    /// What `jobs` was resolved from: the world, the model generation and, per model the
+    /// world uses, whether it could be drawn. Unset while a resolve is unfinished.
+    resolved: bool,
+    world: Option<usize>,
+    /// The world's revision when `jobs` was resolved.
+    revision: u64,
+    generation: u64,
+    models: Vec<(ModelId, bool)>,
+    /// The index into `models` of each world mesh.
+    slots: Vec<u32>,
+    jobs: Vec<WorldJob>,
+    /// `jobs`' instance data, in the same order, uploaded once when the world resolves.
+    instances: Vec<Instance>,
+}
+
+struct WorldJob {
+    key: DrawKey,
+    /// Carries the look the world was built with.
+    instance: Instance,
+    /// The world mesh, which a frame's look override names.
+    mesh: usize,
+    /// The primitive's bounding sphere in the world.
+    center: Vec3,
+    radius: f32,
+    /// See [`Program::reach`].
+    reach: [f32; 2],
+    can_occlude: bool,
+    transparent: bool,
+    /// Position in the order the world's meshes expand in.
+    order: usize,
+}
+
+/// The LOD a model has that is nearest the one asked for, the finer on a tie.
+fn nearest_lod(model: &GpuModel, lod: crate::Lod) -> Option<u8> {
+    let requested = lod as u8;
+    model
+        .meshes
+        .iter()
+        .map(|mesh| mesh.lod)
+        .min_by_key(|lod| (lod.abs_diff(requested), *lod))
+}
+
+/// A sphere holding the bind-pose bounds of every skinned primitive of one LOD of a model.
+fn bind_sphere(model: &GpuModel, lod: u8) -> (Vec3, f32) {
+    let mut low = Vec3::splat(f32::INFINITY);
+    let mut high = Vec3::splat(f32::NEG_INFINITY);
+    let skinned = model
+        .meshes
+        .iter()
+        .filter(|mesh| mesh.skinned && mesh.lod == lod);
+    for primitive in skinned.flat_map(|mesh| &mesh.primitives) {
+        low = low.min(primitive.center - primitive.radius);
+        high = high.max(primitive.center + primitive.radius);
+    }
+    ((low + high) * 0.5, low.distance(high) * 0.5)
+}
+
+/// A sphere that holds a skinned mesh wherever its pose puts it. A skinned vertex is a
+/// weighted mean of the places each joint would carry it to, so it lies within the spheres
+/// the joints carry the bind bounds to; this is one sphere around all of those. `transform`
+/// The sphere is in the palette's space: the world, or the model for a shared pose.
+fn posed_sphere(joints: &[Mat4], bind: (Vec3, f32)) -> (Vec3, f32) {
+    let mut low = Vec3::splat(f32::INFINITY);
+    let mut high = Vec3::splat(f32::NEG_INFINITY);
+    let mut scale = 0.0_f32;
+    for joint in joints {
+        let center = joint.transform_point3(bind.0);
+        low = low.min(center);
+        high = high.max(center);
+        scale = scale.max(stretch_squared(joint));
+    }
+    (
+        (low + high) * 0.5,
+        low.distance(high) * 0.5 + bind.1 * scale.sqrt(),
+    )
+}
+
+/// Bound squared stretch by the largest absolute row sum of AᵀA.
+/// This includes shear and is exact for orthogonal columns.
+pub(crate) fn stretch_squared(matrix: &Mat4) -> f32 {
+    let x = matrix.x_axis.truncate();
+    let y = matrix.y_axis.truncate();
+    let z = matrix.z_axis.truncate();
+    let xy = x.dot(y).abs();
+    let xz = x.dot(z).abs();
+    let yz = y.dot(z).abs();
+    (x.length_squared() + xy + xz)
+        .max(y.length_squared() + xy + yz)
+        .max(z.length_squared() + xz + yz)
+}
+
+/// A sphere once `transform` places it.
+fn placed(transform: Mat4, (center, radius): (Vec3, f32)) -> (Vec3, f32) {
+    (
+        transform.transform_point3(center),
+        radius * stretch_squared(&transform).sqrt(),
+    )
+}
+
+/// The sphere around a rigid primitive's bounds once `transform` places it.
+fn placed_sphere(transform: Mat4, primitive: &GpuPrimitive) -> (Vec3, f32) {
+    placed(transform, (primitive.center, primitive.radius))
+}
+
+/// Whether any pass of a program with this reach draws a sphere with this clearance.
+fn reaches_a_view(clearance: &[f32; VIEWS], reach: [f32; 2], cascades: usize) -> bool {
+    clearance[0] + reach[0] >= 0.0
+        || clearance[1..=cascades]
+            .iter()
+            .any(|clearance| clearance + reach[1] >= 0.0)
+}
+
+#[derive(Clone, Copy)]
+struct Job {
+    lod_pose: Option<(Vec3, f32)>,
+    // Stable when earlier submissions change LOD, parts or availability.
+    submission_slot: usize,
+    key: DrawKey,
+    instance: Instance,
+    /// Index in the active world's uploaded instance data, or [`Job::DYNAMIC`] when this
+    /// instance must be written into the frame's own instance buffer.
+    static_index: u32,
+    depth: f32,
+    /// See [`Visibility::clearance`].
+    clearance: [f32; VIEWS],
+    order: usize,
+}
+
+impl Job {
+    /// A job the frame's own instance data holds.
+    const DYNAMIC: u32 = u32::MAX;
+
+    fn is_static(&self) -> bool {
+        self.static_index != Self::DYNAMIC
+    }
+}
+
+/// The main view, then one view per shadow cascade.
+const VIEWS: usize = 1 + 4 + 12; // Camera, sun cascades and local faces.
+
+#[test]
+fn decal_gpu_uniform_budget() {
+    // Include dynamic-offset padding and every cascade copy in the GPU cost.
+    let bytes = size_of::<Uniforms>();
+    assert_eq!(size_of::<[u32; 4]>(), 16);
+    let original = bytes - size_of::<[u32; 4]>();
+    let stride = |n: usize| n.next_multiple_of(256);
+    let delta = (stride(bytes) - stride(original)) * FrameUniforms::FRAME_RANGES;
+    assert!(delta <= 12 * 1024, "{delta} added bytes per camera");
+    assert!(bytes <= 16 * 1024, "WebGL2 uniform block limit");
+}
+
+/// Bounding planes of the frame's views, normals pointing inward and of unit length.
+struct Visibility {
+    main: [glam::Vec4; 6],
+    /// The sides of each cascade. A caster between the light and the cascade still shadows it,
+    /// and the caster pass clamps it onto the near plane, so depth is not tested.
+    cascades: [[glam::Vec4; 4]; 4],
+    count: usize,
+    /// The shadow vertex stage moves casters by its bias: at most this far, per cascade.
+    cascade_slack: [f32; 4],
+    local: [[glam::Vec4; 6]; 12],
+    faces: usize,
+    /// The main view's eye, for the draw-distance test.
+    eye: Option<Vec3>,
+    /// The main view's draw distance in metres, or `None` to draw to the far plane.
+    draw_distance: Option<f32>,
+}
+
+impl Visibility {
+    fn new(
+        view_projection: Mat4,
+        shadow: &ShadowFrame,
+        settings: ShadowSettings,
+        eye: Option<Vec3>,
+        draw_distance: Option<f32>,
+    ) -> Self {
+        let sides = |clip: Mat4| {
+            let (x, y, w) = (clip.row(0), clip.row(1), clip.row(3));
+            [w + x, w - x, w + y, w - y].map(unit_plane)
+        };
+        let [left, right, bottom, top] = sides(view_projection);
+        let (z, w) = (view_projection.row(2), view_projection.row(3));
+        // An infinite far plane has no direction. Leave out a depth plane too weak to trust.
+        let floor = 1e-4 * (w + view_projection.row(0)).truncate().length();
+        let depth = |plane: glam::Vec4| {
+            if plane.truncate().length() > floor {
+                unit_plane(plane)
+            } else {
+                ALWAYS_INSIDE
+            }
+        };
+        Self {
+            main: [left, right, bottom, top, depth(z), depth(w - z)],
+            count: settings.count,
+            local: [[glam::Vec4::ZERO; 6]; 12],
+            faces: 0,
+            cascades: std::array::from_fn(|i| sides(shadow.cascades[i].clip)),
+            cascade_slack: std::array::from_fn(|i| {
+                // The larger of the two caster bias factors `write_uniforms` can apply.
+                (settings.depth_bias.abs() + settings.normal_bias.abs())
+                    * 2.5
+                    * shadow.cascades[i].texel_size.abs()
+            }),
+            eye: eye.filter(|eye| eye.is_finite()),
+            draw_distance,
+        }
+    }
+
+    /// How far a sphere is from leaving each view: negative when it lies wholly outside,
+    /// by that distance. A pass draws the instance when its slack covers the shortfall.
+    fn clearance(&self, center: Vec3, radius: f32) -> [f32; VIEWS] {
+        let view_center = center.extend(1.0);
+        let inside = |planes: &[glam::Vec4]| {
+            planes
+                .iter()
+                .map(|plane| plane.dot(view_center))
+                .fold(f32::INFINITY, f32::min)
+        };
+        // A sphere past the draw distance leaves the main view even inside its frustum.
+        let main = match (self.eye, self.draw_distance) {
+            (Some(eye), Some(distance)) => {
+                (inside(&self.main) + radius).min(distance - (center.distance(eye) - radius))
+            }
+            _ => inside(&self.main) + radius,
+        };
+        let mut clearance = [main; VIEWS];
+        for (i, value) in clearance[1..].iter_mut().take(self.count).enumerate() {
+            *value = inside(&self.cascades[i]) + radius + self.cascade_slack[i];
+        }
+        for (i, planes) in self.local[..self.faces].iter().enumerate() {
+            clearance[self.count + 1 + i] = inside(planes) + radius;
+        }
+        // A bound that is not a number must never hide anything.
+        clearance.map(|value| if value.is_nan() { f32::INFINITY } else { value })
+    }
+}
+
+const ALWAYS_INSIDE: glam::Vec4 = glam::Vec4::new(0.0, 0.0, 0.0, f32::MAX);
+
+fn unit_plane(plane: glam::Vec4) -> glam::Vec4 {
+    let length = plane.truncate().length();
+    if length > 0.0 && length.is_finite() {
+        plane / length
+    } else {
+        ALWAYS_INSIDE
+    }
+}
+
+/// How a pass reads the instances it selects from a batch.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reads {
+    /// One draw whose result does not depend on the order of its instances.
+    AnyOrder,
+    /// One draw that must see its instances in submission order.
+    InOrder,
+    /// One draw per instance, found by its place in the batch.
+    Each,
+}
+
+impl Reads {
+    /// A shadow pass has no colour target, and a depth test that keeps the nearer sample, or
+    /// the farther, ends on the same depth in any order. Every other pass can show the order
+    /// where two instances tie in depth, blend or write stencil.
+    fn of(state: &MaterialPass) -> Self {
+        use CompareFunction::{Greater, GreaterEqual, Less, LessEqual};
+        let settles = !state.depth_write
+            || matches!(
+                state.depth_compare,
+                Less | LessEqual | Greater | GreaterEqual
+            );
+        match state.phase {
+            MaterialPhase::Transparent => Self::Each,
+            MaterialPhase::Shadow if settles && !state.stencil.is_enabled() => Self::AnyOrder,
+            _ => Self::InOrder,
+        }
+    }
+}
+
+/// A shadow pass draws once per cascade; every other pass draws the main view.
+fn pass_views(state: &MaterialPass, cascades: usize) -> std::ops::Range<usize> {
+    if state.phase == MaterialPhase::Shadow {
+        1..1 + cascades
+    } else {
+        0..1
+    }
+}
+
+/// The groups a batch's instances are written in, then the group of the ones no shared run holds.
+const GROUPS: usize = 5;
+const UNPLACED: usize = GROUPS - 1;
+
+/// The selectors that take a job, and the group the job is written in.
+#[derive(Clone, Copy)]
+struct Pick {
+    mask: u32,
+    group: u8,
+}
+
+/// The instances of a batch that its passes draw in one view with one filter and one slack.
+#[derive(Clone, Copy)]
+struct Selector {
+    view: usize,
+    filter: Option<InstanceFilter>,
+    slack: f32,
+    reads: Reads,
+    count: u32,
+    /// How many of its instances each group holds.
+    groups: [u32; GROUPS],
+    /// The written groups that hold exactly its instances, first and last.
+    span: Option<(usize, usize)>,
+    /// Where its instances start in the frame's instance data.
+    start: u32,
+    /// Whether `start` indexes the uploaded world instances instead of the frame's data.
+    static_instance: bool,
+}
+
+impl Selector {
+    fn new(view: usize, state: &MaterialPass) -> Self {
+        Self {
+            view,
+            filter: state.instance_filter,
+            slack: cull_slack(state.vertex_slack),
+            reads: Reads::of(state),
+            count: 0,
+            groups: [0; GROUPS],
+            span: None,
+            start: 0,
+            static_instance: false,
+        }
+    }
+
+    fn same(&self, other: &Self) -> bool {
+        self.view == other.view
+            && self.filter == other.filter
+            && self.slack.to_bits() == other.slack.to_bits()
+            && self.reads == other.reads
+    }
+
+    fn selects(&self, job: &Job) -> bool {
+        self.filter
+            .is_none_or(|filter| filter.matches(job.instance.payload))
+            && job.clearance[self.view] + self.slack >= 0.0
+    }
+
+    /// The selector's bit in a pick. A batch with more selectors than bits tests the rest again.
+    fn bit(index: usize) -> u32 {
+        1u32.checked_shl(index as u32).unwrap_or(0)
+    }
+
+    fn picked(&self, index: usize, pick: &Pick, job: &Job) -> bool {
+        match Self::bit(index) {
+            0 => self.selects(job),
+            bit => pick.mask & bit != 0,
+        }
+    }
+
+    /// The groups this selector's instances fill, when they fill whole groups with nothing
+    /// else between them.
+    fn span(&self, sizes: &[u32; GROUPS]) -> Option<(usize, usize)> {
+        let held: u32 = self.groups[..UNPLACED].iter().sum();
+        if self.count == 0 || held != self.count {
+            return None;
+        }
+        let first = self.groups.iter().position(|&held| held > 0)?;
+        let last = self.groups[..UNPLACED].iter().rposition(|&held| held > 0)?;
+        (first..=last)
+            .all(|group| self.groups[group] == sizes[group])
+            .then_some((first, last))
+    }
+}
+
+/// Groups a batch so that the instances of as many selectors as possible lie in one run each,
+/// and are uploaded once. The instances the ordered passes draw form one group, kept in
+/// submission order. Up to two order-free selectors that take all of that group or none of it
+/// have their other instances placed beside it or apart from it.
+fn lay_out(selectors: &mut [Selector], picks: &mut [Pick], sizes: &mut [u32; GROUPS]) {
+    let bits = |reads| {
+        let selectors = selectors.iter().enumerate();
+        selectors
+            .filter(|(_, selector)| selector.reads == reads)
+            .fold(0, |bits, (index, _)| bits | Selector::bit(index))
+    };
+    let (ordered, free) = (bits(Reads::InOrder), bits(Reads::AnyOrder));
+    let mut middle = 0;
+    let mut inside = [0u32; 32];
+    for pick in picks.iter().filter(|pick| pick.mask & ordered != 0) {
+        middle += 1;
+        let mut mask = pick.mask & free;
+        while mask != 0 {
+            inside[mask.trailing_zeros() as usize] += 1;
+            mask &= mask - 1;
+        }
+    }
+    // The two largest are placed, so a selector that takes the whole batch always is.
+    let mut placed = [(0u32, false, 0u32); 2];
+    for (index, selector) in selectors.iter().enumerate().take(32) {
+        let attached = middle > 0 && inside[index] == middle;
+        if free & Selector::bit(index) == 0 || inside[index] != 0 && !attached {
+            continue;
+        }
+        let mut entry = (Selector::bit(index), attached, selector.count);
+        for slot in &mut placed {
+            if entry.2 > slot.2 {
+                std::mem::swap(&mut entry, slot);
+            }
+        }
+    }
+    let [(a, a_attached, _), (b, b_attached, _)] = placed;
+    // Group of: only the first selector, both, only the second, the ordered passes.
+    let [a_only, both, b_only, ordered_group] = match (a_attached, b_attached) {
+        (true, true) => [0, 1, 3, 2],
+        (true, false) => [2, 1, 0, 3],
+        (false, true) => [0, 1, 2, 3],
+        (false, false) => [1, 2, 3, 0],
+    };
+    for pick in picks.iter_mut() {
+        pick.group = if pick.mask & ordered != 0 {
+            ordered_group
+        } else {
+            match (pick.mask & a != 0, pick.mask & b != 0) {
+                (true, false) => a_only,
+                (true, true) => both,
+                (false, true) => b_only,
+                (false, false) => UNPLACED as u8,
+            }
+        };
+        let group = usize::from(pick.group);
+        sizes[group] += 1;
+        let mut mask = pick.mask;
+        while mask != 0 {
+            selectors[mask.trailing_zeros() as usize].groups[group] += 1;
+            mask &= mask - 1;
+        }
+    }
+}
+
+/// Places one selector's instances for a static world batch: the uploaded run when the jobs
+/// it picks are contiguous there, and a copy in the frame's own instance data otherwise.
+fn place_world_selector(
+    instance_data: &mut Vec<Instance>,
+    jobs: &[Job],
+    picks: &[Pick],
+    index: usize,
+    selector: &Selector,
+) -> (u32, bool) {
+    if selector.count == 0 {
+        return (0, true);
+    }
+    let mut first = None;
+    let mut next = 0;
+    let mut contiguous = true;
+    for (job, pick) in jobs.iter().zip(picks) {
+        if !selector.picked(index, pick, job) {
+            continue;
+        }
+        match first {
+            None => first = Some(job.static_index),
+            Some(_) if job.static_index != next => contiguous = false,
+            Some(_) => {}
+        }
+        next = job.static_index.wrapping_add(1);
+    }
+    let first = first.expect("a selector's count matches the jobs it picks");
+    if contiguous {
+        (first, true)
+    } else {
+        let start = instance_data.len() as u32;
+        instance_data.extend(
+            jobs.iter()
+                .zip(picks)
+                .filter(|(job, pick)| selector.picked(index, pick, job))
+                .map(|(job, _)| job.instance),
+        );
+        (start, false)
+    }
+}
+
+struct Draw {
+    scatter: Option<usize>,
+    key: DrawKey,
+    pipeline: usize,
+    phase: MaterialPhase,
+    queue: i32,
+    depth: f32,
+    instance: u32,
+    count: u32,
+    /// Whether `instance` indexes the uploaded world instances instead of the frame's data.
+    static_instance: bool,
+    order: usize,
+    /// Index into a job's clearance: the main view, or one plus the shadow cascade.
+    view: u8,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum TransparentSource {
+    SceneMultiply,
+    Material(usize),
+    Contributor(usize),
+}
+
+#[derive(Clone, Copy)]
+struct TransparentJob {
+    queue: i32,
+    depth: f32,
+    order: usize,
+    source: TransparentSource,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct Uniforms {
+    view_projection: Mat4,
+    inverse_view_projection: Mat4,
+    view: Mat4,
+    eye: [f32; 4],
+    size_time: [f32; 4],
+    sun_direction: [f32; 4],
+    sun_color: [f32; 4],
+    extra_direction: [[f32; 4]; 4],
+    extra_color: [[f32; 4]; 4],
+    sh: [[f32; 4]; 9],
+    shadow_clip: [Mat4; 4],
+    shadow_spheres: [[f32; 4]; 4],
+    shadow_filter: [f32; 4],
+    penumbra_scale: [f32; 4],
+    shadow_settings: [f32; 4],
+    caster_bias: [f32; 4],
+    point_meta: [u32; 4],
+    point_geometry: [[f32; 4]; 32],
+    point_color: [[f32; 4]; 32],
+    cones: [[f32; 4]; 32],
+    shadow_offsets: [[f32; 4]; 2],
+    decals: [u32; 4],
+    local_clip: [Mat4; 12],
+    cone_widths: [f32; 32],
+    gi: [[f32; 4]; 12],
+    gi_tail: [[[f32; 4]; 32]; 23],
+    gi_end: [[f32; 4]; 20],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct EffectUniforms {
+    view_projection: Mat4,
+    inverse_view_projection: Mat4,
+    eye: [f32; 4],
+    ssao: [f32; 4],
+    contact: [f32; 4],
+    contact_fade: [f32; 4],
+    ao_flags: [u32; 4],
+    multiply: [f32; 4],
+    mask_uv: [f32; 4],
+    scene_focus_rim: [f32; 4],
+    scene_tint_strength: [f32; 4],
+    scene_multiply_params: [f32; 4],
+    previous_vp: Mat4,
+    previous_inverse: Mat4,
+}
+
+/// Frame, shadow cascade, and game uniforms share one buffer. Each bind
+/// group still sees an independently aligned frame range and the same game range.
+struct FrameUniforms {
+    grid: crate::decal::Grid,
+    bake: Option<std::sync::Weak<amper_assets::bake::BakedGi>>,
+    atlas: TextureView,
+    buffer: Buffer,
+    bytes: Vec<u8>,
+    stride: usize,
+    game_size: usize,
+    effects_offset: usize,
+    pending_shadows: u32,
+    uploaded: usize,
+}
+
+impl FrameUniforms {
+    const FRAME_RANGES: usize = 5 + 12;
+
+    fn atlas(device: &Device, side: u32) -> Texture {
+        device.create_texture(&TextureDescriptor {
+            label: Some("RGBM diffuse atlas"),
+            size: Extent3d {
+                width: side,
+                height: side,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
+            view_formats: &[],
+        })
+    }
+
+    fn sync_bake(&mut self, gpu: &GpuCx<'_>, scene: &Scene) -> bool {
+        let next = scene.baked_gi.as_ref().filter(|gi| gi.layout().side > 0);
+        match (&self.bake, next) {
+            (None, None) => return false,
+            (Some(old), Some(current)) if old.as_ptr() == Arc::as_ptr(current) => return false,
+            _ => {}
+        }
+        let side = next.map_or(1, |gi| gi.layout().side as u32);
+        let texture = Self::atlas(gpu.device, side);
+        if let Some(gi) = next {
+            gpu.queue.write_texture(
+                texture.as_image_copy(),
+                gi.atlas(),
+                TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(side * 4),
+                    rows_per_image: None,
+                },
+                texture.size(),
+            );
+        }
+        self.bake = next.map(Arc::downgrade);
+        self.atlas = texture.create_view(&Default::default());
+        true
+    }
+
+    fn new(device: &Device, game_size: u64, usages: Vec<amper_assets::TextureUsage>) -> Self {
+        let alignment = device.limits().min_uniform_buffer_offset_alignment as usize;
+        let stride = size_of::<Uniforms>().div_ceil(alignment) * alignment;
+        let effects_offset =
+            Self::FRAME_RANGES * stride + (game_size as usize).div_ceil(alignment) * alignment;
+        let total = effects_offset + size_of::<EffectUniforms>();
+        Self {
+            grid: crate::decal::Grid::new(device, usages),
+            bake: None,
+            atlas: Self::atlas(device, 1).create_view(&Default::default()),
+            buffer: buffer(
+                device,
+                "scene uniforms",
+                total as u64,
+                BufferUsages::UNIFORM,
+            ),
+            bytes: vec![0; total],
+            stride,
+            game_size: game_size as usize,
+            effects_offset,
+            pending_shadows: 0,
+            uploaded: 0,
+        }
+    }
+
+    // Pack the main view next to game and effect data for one contiguous write.
+    fn frame_offset(&self, index: usize) -> usize {
+        (Self::FRAME_RANGES - 1 - index) * self.stride
+    }
+
+    fn upload(&mut self, queue: &Queue) {
+        // A single queue write avoids per-face staging allocations for
+        // small shadow sets. Split only when padding would exceed budget.
+        let last = (u32::BITS - self.pending_shadows.leading_zeros()).saturating_sub(1);
+        let start = self.frame_offset(last as usize);
+        if self.bytes.len() - start < 128 * 1024 {
+            queue.write_buffer(&self.buffer, start as u64, &self.bytes[start..]);
+            self.uploaded = self.bytes.len() - start;
+            self.pending_shadows = 0;
+            return;
+        }
+        let main = self.frame_offset(0);
+        queue.write_buffer(&self.buffer, main as u64, &self.bytes[main..]);
+        self.uploaded = self.bytes.len() - main;
+        // Each shadow binding reserves a complete frame, but its probe
+        // storage stays zero. Skip inactive faces and the large GI tail.
+        let len = std::mem::offset_of!(Uniforms, gi_tail);
+        for index in 1..Self::FRAME_RANGES {
+            if self.pending_shadows & (1 << index) != 0 {
+                let start = self.frame_offset(index);
+                queue.write_buffer(&self.buffer, start as u64, &self.bytes[start..start + len]);
+                self.uploaded += len;
+            }
+        }
+        self.pending_shadows = 0;
+    }
+
+    fn set_frame(&mut self, index: usize, uniform: &Uniforms) {
+        let start = self.frame_offset(index);
+        if index != 0 {
+            self.pending_shadows |= 1 << index;
+        }
+        // The GPU fills the probe array after this upload.
+        let len = std::mem::offset_of!(Uniforms, gi_tail);
+        self.bytes[start..start + len].copy_from_slice(&bytemuck::bytes_of(uniform)[..len]);
+    }
+
+    fn set_game(&mut self, bytes: &[u8]) {
+        let start = Self::FRAME_RANGES * self.stride;
+        self.bytes[start..start + bytes.len()].copy_from_slice(bytes);
+        self.bytes[start + bytes.len()..start + self.game_size].fill(0);
+    }
+
+    fn set_effects(&mut self, effects: &EffectUniforms) {
+        self.bytes[self.effects_offset..].copy_from_slice(bytemuck::bytes_of(effects));
+    }
+
+    fn effects_binding(&self) -> BindingResource<'_> {
+        self.bind(self.effects_offset, size_of::<EffectUniforms>())
+    }
+
+    fn bind(&self, offset: usize, size: usize) -> BindingResource<'_> {
+        BindingResource::Buffer(BufferBinding {
+            buffer: &self.buffer,
+            offset: offset as u64,
+            size: BufferSize::new(size as u64),
+        })
+    }
+}
+
+enum Palette {
+    Buffer(Buffer),
+    Texture(Texture, TextureView),
+}
+
+impl Palette {
+    fn new(device: &Device, texture: bool, capacity: usize) -> Self {
+        if texture {
+            let palette = amper_client_core::heap_scope!(
+                Wgpu,
+                device.create_texture(&TextureDescriptor {
+                    label: Some("joint palette"),
+                    size: extent([1024, capacity.div_ceil(256) as u32]),
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: TextureDimension::D2,
+                    format: TextureFormat::Rgba32Float,
+                    usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
+                    view_formats: &[],
+                })
+            );
+            let view = palette.create_view(&Default::default());
+            Self::Texture(palette, view)
+        } else {
+            Self::Buffer(buffer(
+                device,
+                "joint palette",
+                (capacity * size_of::<Mat4>()) as u64,
+                BufferUsages::STORAGE,
+            ))
+        }
+    }
+
+    fn capacity(&self) -> usize {
+        match self {
+            Self::Buffer(buffer) => buffer.size() as usize / size_of::<Mat4>(),
+            Self::Texture(texture, _) => texture.height() as usize * 256,
+        }
+    }
+
+    fn bind(
+        &self,
+        device: &Device,
+        layouts: &Layouts,
+        uniforms: &FrameUniforms,
+    ) -> [BindGroup; FrameUniforms::FRAME_RANGES] {
+        frame_groups(device, layouts, uniforms, self)
+    }
+
+    /// Grows the palette when the frame publishes more joints than it can hold.
+    fn ensure_capacity(&mut self, device: &Device, palettes: &PaletteArena) -> bool {
+        let end = published_end(palettes);
+        if end <= self.capacity() {
+            return false;
+        }
+        let texture = matches!(self, Self::Texture(..));
+        let capacity = grown_palette_capacity(self.capacity(), end, palettes.matrices().len());
+        *self = Self::new(device, texture, capacity);
+        true
+    }
+
+    fn upload_frame(
+        &mut self,
+        gpu: &GpuCx<'_>,
+        layouts: &Layouts,
+        uniforms: &FrameUniforms,
+        groups: &mut [BindGroup; FrameUniforms::FRAME_RANGES],
+        palettes: &PaletteArena,
+    ) -> usize {
+        if self.ensure_capacity(gpu.device, palettes) {
+            *groups = self.bind(gpu.device, layouts, uniforms);
+        }
+        self.upload_ranges(gpu.queue, palettes)
+    }
+
+    fn upload_ranges(&self, queue: &Queue, palettes: &PaletteArena) -> usize {
+        palettes
+            .published_ranges()
+            .map(|(base, joints)| {
+                self.upload(queue, base, joints);
+                size_of_val(joints)
+            })
+            .sum()
+    }
+
+    fn upload(&self, queue: &Queue, mut base: usize, mut matrices: &[Mat4]) {
+        match self {
+            Self::Buffer(buffer) => amper_client_core::heap_scope!(
+                Wgpu,
+                queue.write_buffer(
+                    buffer,
+                    (base * size_of::<Mat4>()) as u64,
+                    bytemuck::cast_slice(matrices),
+                )
+            ),
+            Self::Texture(image, _) => {
+                while !matrices.is_empty() {
+                    let column = base % 256;
+                    let count = if column == 0 && matrices.len() >= 256 {
+                        matrices.len() / 256 * 256
+                    } else {
+                        matrices.len().min(256 - column)
+                    };
+                    let width = count.min(256) as u32 * 4;
+                    let height = count.div_ceil(256) as u32;
+                    amper_client_core::heap_scope!(
+                        Wgpu,
+                        queue.write_texture(
+                            TexelCopyTextureInfo {
+                                texture: image,
+                                mip_level: 0,
+                                origin: Origin3d {
+                                    x: column as u32 * 4,
+                                    y: (base / 256) as u32,
+                                    z: 0,
+                                },
+                                aspect: TextureAspect::All,
+                            },
+                            bytemuck::cast_slice(&matrices[..count]),
+                            TexelCopyBufferLayout {
+                                offset: 0,
+                                bytes_per_row: Some(width * 16),
+                                rows_per_image: Some(height),
+                            },
+                            extent([width, height]),
+                        )
+                    );
+                    base += count;
+                    matrices = &matrices[count..];
+                }
+            }
+        }
+    }
+}
+
+/// The joint capacity for a palette that must hold `end` joints. Units publish into higher
+/// arena slots one at a time as a match fills, and every growth recreates the palette and
+/// the bind groups that read it. Doubling bounds that to a few times per arena; the arena's
+/// own size is the most a palette can ever need.
+fn grown_palette_capacity(current: usize, end: usize, arena: usize) -> usize {
+    end.max(current.saturating_mul(2).min(arena))
+}
+
+#[cfg(test)]
+#[test]
+fn the_joint_palette_grows_a_few_times_as_an_arena_fills() {
+    // 512 rigs of 64 joints, published one rig at a time.
+    let arena = 512 * 64;
+    let mut capacity = 256;
+    let mut growths = 0;
+    for rigs in 1..=512 {
+        let end = rigs * 64;
+        if end > capacity {
+            capacity = grown_palette_capacity(capacity, end, arena);
+            growths += 1;
+            assert!(capacity >= end);
+            assert!(capacity <= arena);
+        }
+    }
+    assert_eq!(capacity, arena);
+    assert!(growths <= 8, "{growths} growths");
+    // A frame that jumps past double gets what it needs, even past a stale arena size.
+    assert_eq!(grown_palette_capacity(256, 4096, 32_768), 4096);
+    assert_eq!(grown_palette_capacity(256, 600, 512), 600);
+}
+
+fn published_end(palettes: &PaletteArena) -> usize {
+    palettes
+        .published_ranges()
+        .map(|(base, joints)| base + joints.len())
+        .last()
+        .unwrap_or(0)
+}
+
+/// Builds the per-view frame bind groups with `palette` as the read-only joint storage.
+fn frame_groups(
+    device: &Device,
+    layouts: &Layouts,
+    uniforms: &FrameUniforms,
+    palette: &Palette,
+) -> [BindGroup; FrameUniforms::FRAME_RANGES] {
+    std::array::from_fn(|index| {
+        device.create_bind_group(&BindGroupDescriptor {
+            label: Some("frame inputs"),
+            layout: &layouts.frame,
+            entries: &[
+                BindGroupEntry {
+                    binding: 0,
+                    resource: uniforms.bind(uniforms.frame_offset(index), size_of::<Uniforms>()),
+                },
+                view_entry(3, &uniforms.atlas),
+                view_entry(4, &uniforms.grid.view),
+                match palette {
+                    Palette::Buffer(buf) => BindGroupEntry {
+                        binding: 1,
+                        resource: buf.as_entire_binding(),
+                    },
+                    Palette::Texture(_, view) => view_entry(1, view),
+                },
+                BindGroupEntry {
+                    binding: 2,
+                    resource: uniforms.bind(
+                        FrameUniforms::FRAME_RANGES * uniforms.stride,
+                        uniforms.game_size,
+                    ),
+                },
+            ],
+        })
+    })
+}
+
+struct PreviewAttachments {
+    size: [u32; 2],
+    scene_color: TextureView,
+    msaa: Option<TextureView>,
+    depth: TextureView,
+    color: TextureView,
+    post: BindGroup,
+    post_params: Buffer,
+}
+
+impl PreviewAttachments {
+    fn new(device: &Device, renderer: &Renderer, size: [u32; 2]) -> Self {
+        let preset = renderer.format.preset;
+        let scene_color = target(
+            device,
+            "preview scene colour",
+            size,
+            preset.color_format(),
+            1,
+            TextureUsages::TEXTURE_BINDING,
+        );
+        let msaa = (preset.samples() > 1).then(|| {
+            target(
+                device,
+                "preview MSAA colour",
+                size,
+                preset.color_format(),
+                preset.samples(),
+                TextureUsages::empty(),
+            )
+        });
+        let depth = target(
+            device,
+            "preview depth",
+            size,
+            renderer.format.depth,
+            preset.samples(),
+            TextureUsages::empty(),
+        );
+        let color = target(
+            device,
+            "preview output",
+            size,
+            TextureFormat::Rgba8UnormSrgb,
+            1,
+            TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_SRC,
+        );
+        let (post, post_params) = renderer.post.bind_target(device, &scene_color);
+        Self {
+            size,
+            scene_color,
+            msaa,
+            depth,
+            color,
+            post,
+            post_params,
+        }
+    }
+}
+
+/// Checks that a target size is representable by the device's textures.
+pub fn validate_target_size(device: &Device, size: [u32; 2]) -> Result<(), Error> {
+    let limit = device.limits().max_texture_dimension_2d;
+    if !size.into_iter().all(|edge| (1..=limit).contains(&edge)) {
+        return Err(
+            format!("render target size {size:?} must be within 1..={limit} pixels").into(),
+        );
+    }
+    Ok(())
+}
+
+// A contiguous selection already has vertex storage. On the first gap, copy the
+// selected prefix and pack the remaining instances in their original order.
+fn batch_filtered(
+    data: &mut Vec<Instance>,
+    mut selected: impl Iterator<Item = usize>,
+) -> Option<(usize, usize)> {
+    let first = selected.next()?;
+    let mut end = first + 1;
+    for index in selected.by_ref() {
+        if index != end {
+            let packed = data.len();
+            data.extend_from_within(first..end);
+            data.push(data[index]);
+            for index in selected {
+                data.push(data[index]);
+            }
+            return Some((packed, data.len() - packed));
+        }
+        end += 1;
+    }
+    Some((first, end - first))
+}
+
+fn upload_instances(gpu: &GpuCx<'_>, instances: &mut Buffer, data: &[Instance]) -> usize {
+    let bytes = bytemuck::cast_slice(data);
+    if bytes.len() as u64 > instances.size() {
+        *instances = buffer(
+            gpu.device,
+            "instances",
+            (bytes.len() as u64).next_power_of_two(),
+            BufferUsages::VERTEX,
+        );
+    }
+    if !bytes.is_empty() {
+        amper_client_core::heap_scope!(Wgpu, gpu.queue.write_buffer(instances, 0, bytes));
+    }
+    bytes.len()
+}
+
+#[derive(Clone, Copy)]
+enum DrawView<'a> {
+    Main,
+    Debug(&'a Device),
+    Diffusion(&'a Device),
+    Target(&'a Device, &'a RenderTarget),
+}
+
+struct Targets {
+    lens: Mutex<Option<velocity::Lens>>,
+    reflections: Option<crate::reflections::Inputs>,
+    fog: Option<crate::fog::Inputs>,
+    size: [u32; 2],
+    color: TextureView,
+    msaa: Option<TextureView>,
+    depth: TextureView,
+    diffusion: Option<crate::post::Diffusion>,
+    scene_depth: TextureView,
+    world_ui_depth: WorldUiDepth,
+    samples: BindGroup,
+    transparent_samples: BindGroup,
+    depth_copy: Option<BindGroup>,
+    post: BindGroup,
+    debug: Option<BindGroup>,
+    bloom: Option<BloomTargets>,
+    meter: Option<crate::exposure::MeterInputs>,
+    ssao: Option<SsaoTargets>,
+    mask: Option<MaskTarget>,
+}
+
+struct MaskTarget {
+    image: Texture,
+    view: TextureView,
+    depth: TextureView,
+}
+
+impl MaskTarget {
+    fn new(device: &Device, size: [u32; 2], depth: TextureFormat) -> Self {
+        let image = amper_client_core::heap_scope!(
+            Wgpu,
+            device.create_texture(&TextureDescriptor {
+                label: Some("capture classes"),
+                size: extent(size),
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: TextureDimension::D2,
+                format: TextureFormat::Rgba8Unorm,
+                usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+                view_formats: &[],
+            })
+        );
+        Self {
+            view: image.create_view(&Default::default()),
+            depth: target(device, "mask depth", size, depth, 1, TextureUsages::empty()),
+            image,
+        }
+    }
+}
+
+impl Targets {
+    fn new(device: &Device, renderer: &Renderer, size: [u32; 2]) -> Self {
+        let preset = renderer.format.preset;
+        let samples = preset.samples();
+        let color = target(
+            device,
+            "scene color",
+            size,
+            preset.color_format(),
+            1,
+            TextureUsages::COPY_SRC | TextureUsages::TEXTURE_BINDING,
+        );
+        let msaa = (samples > 1).then(|| {
+            target(
+                device,
+                "MSAA color",
+                size,
+                preset.color_format(),
+                samples,
+                if preset.is_high()
+                    || renderer
+                        .reflections
+                        .as_ref()
+                        .is_some_and(|r| r.samples_msaa())
+                {
+                    TextureUsages::TEXTURE_BINDING
+                } else {
+                    TextureUsages::empty()
+                },
+            )
+        });
+        let depth = amper_client_core::heap_scope!(
+            Wgpu,
+            device.create_texture(&TextureDescriptor {
+                label: Some("depth stencil"),
+                size: extent(size),
+                mip_level_count: 1,
+                sample_count: samples,
+                dimension: TextureDimension::D2,
+                format: renderer.format.depth,
+                usage: TextureUsages::RENDER_ATTACHMENT
+                    | if samples > 1 {
+                        TextureUsages::TEXTURE_BINDING
+                    } else {
+                        TextureUsages::empty()
+                    },
+                view_formats: &[],
+            })
+        );
+        let depth_format = if samples > 1 {
+            TextureFormat::R32Float
+        } else {
+            TextureFormat::Rgba8Unorm
+        };
+        let scene_depth = target(
+            device,
+            "resolved scene depth",
+            size,
+            depth_format,
+            1,
+            TextureUsages::COPY_SRC | TextureUsages::TEXTURE_BINDING,
+        );
+        let entries = [
+            view_entry(3, &renderer.local_depth),
+            view_entry(0, &renderer.shadow),
+            BindGroupEntry {
+                binding: 1,
+                resource: BindingResource::Sampler(&renderer.shadow_sampler),
+            },
+            view_entry(2, &scene_depth),
+        ];
+        let sample_group = |layout, entries| {
+            device.create_bind_group(&BindGroupDescriptor {
+                label: Some("scene sample inputs"),
+                layout,
+                entries,
+            })
+        };
+        let first = usize::from(renderer.format.texture_palette);
+        let samples = sample_group(&renderer.layouts.samples, &entries[first..3]);
+        let transparent_samples =
+            sample_group(&renderer.layouts.transparent_samples, &entries[first..]);
+        let depth_copy = renderer.depth_copy.as_ref().map(|copy| {
+            copy.bind(
+                device,
+                &depth.create_view(&TextureViewDescriptor {
+                    aspect: TextureAspect::DepthOnly,
+                    ..Default::default()
+                }),
+            )
+        });
+        let bloom = renderer
+            .bloom
+            .as_ref()
+            .map(|bloom| bloom.targets(device, &color, size, renderer.warming));
+        let ssao = renderer.ssao.as_ref().map(|ssao| {
+            ssao.targets(
+                device,
+                size,
+                &scene_depth,
+                &color,
+                renderer.format.shadow,
+                renderer.uniforms.effects_binding(),
+            )
+        });
+        let post = renderer
+            .post
+            .bind(device, &color, bloom.as_ref().map(|bloom| &bloom.result));
+        Self {
+            size,
+            lens: Default::default(),
+            reflections: renderer.reflections.as_ref().map(|r| {
+                r.bind(
+                    device,
+                    size,
+                    &scene_depth,
+                    &depth,
+                    msaa.as_ref(),
+                    renderer.uniforms.effects_binding(),
+                )
+            }),
+            fog: renderer.fog.as_ref().map(|fog| {
+                fog.bind(
+                    device,
+                    size,
+                    renderer
+                        .uniforms
+                        .bind(renderer.uniforms.frame_offset(0), size_of::<Uniforms>()),
+                    &scene_depth,
+                    &renderer.shadow,
+                    &renderer.shadow_sampler,
+                )
+            }),
+            meter: renderer
+                .post
+                .exposure
+                .as_ref()
+                .map(|e| e.bind(device, &color)),
+            color,
+            msaa,
+            depth: depth.create_view(&Default::default()),
+            world_ui_depth: WorldUiDepth::new(
+                device,
+                &renderer.world_ui_depth_layout,
+                &scene_depth,
+            ),
+            diffusion: None,
+            scene_depth,
+            samples,
+            transparent_samples,
+            depth_copy,
+            post,
+            debug: None,
+            bloom,
+            ssao,
+            mask: renderer
+                .format
+                .capture_mask
+                .then(|| MaskTarget::new(device, size, renderer.format.shadow)),
+        }
+    }
+
+    fn draw_color(&self) -> &TextureView {
+        self.msaa.as_ref().unwrap_or(&self.color)
+    }
+
+    fn resolve(&self) -> Option<&TextureView> {
+        self.msaa.as_ref().map(|_| &self.color)
+    }
+
+    fn depth(&self, clear: bool) -> RenderPassDepthStencilAttachment<'_> {
+        RenderPassDepthStencilAttachment {
+            view: &self.depth,
+            depth_ops: Some(Operations {
+                load: if clear {
+                    LoadOp::Clear(1.0)
+                } else {
+                    LoadOp::Load
+                },
+                store: StoreOp::Store,
+            }),
+            stencil_ops: self
+                .depth
+                .texture()
+                .format()
+                .has_stencil_aspect()
+                .then_some(Operations {
+                    load: if clear {
+                        LoadOp::Clear(0)
+                    } else {
+                        LoadOp::Load
+                    },
+                    store: StoreOp::Store,
+                }),
+        }
+    }
+}
+
+pub(crate) fn extent([width, height]: [u32; 2]) -> Extent3d {
+    Extent3d {
+        width,
+        height,
+        depth_or_array_layers: 1,
+    }
+}
+
+pub(crate) fn target(
+    device: &Device,
+    label: &str,
+    size: [u32; 2],
+    format: TextureFormat,
+    samples: u32,
+    usage: TextureUsages,
+) -> TextureView {
+    amper_client_core::heap_scope!(
+        Wgpu,
+        device.create_texture(&TextureDescriptor {
+            label: Some(label),
+            size: extent(size),
+            mip_level_count: 1,
+            sample_count: samples,
+            dimension: TextureDimension::D2,
+            format,
+            usage: usage | TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        })
+    )
+    .create_view(&Default::default())
+}
+
+fn buffer(device: &Device, label: &str, size: u64, usage: BufferUsages) -> Buffer {
+    amper_client_core::heap_scope!(
+        Wgpu,
+        device.create_buffer(&BufferDescriptor {
+            label: Some(label),
+            size,
+            usage: usage | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })
+    )
+}
+
+pub(crate) fn attachment<'a>(
+    view: &'a TextureView,
+    resolve_target: Option<&'a TextureView>,
+    load: LoadOp<Color>,
+) -> Option<RenderPassColorAttachment<'a>> {
+    Some(RenderPassColorAttachment {
+        view,
+        depth_slice: None,
+        resolve_target,
+        ops: Operations {
+            load,
+            store: StoreOp::Store,
+        },
+    })
+}
+
+pub(crate) fn blit(
+    encoder: &mut CommandEncoder,
+    label: &str,
+    output: &TextureView,
+    pipeline: &RenderPipeline,
+    group: &BindGroup,
+    timestamp_writes: Option<RenderPassTimestampWrites<'_>>,
+    (stats, stage): (&mut FrameStats, FrameStage),
+) {
+    let mut pass = stats.begin_pass(
+        encoder,
+        &RenderPassDescriptor {
+            label: Some(label),
+            color_attachments: &[attachment(output, None, LoadOp::Clear(Color::BLACK))],
+            timestamp_writes,
+            ..Default::default()
+        },
+        stage,
+    );
+    pass.set_pipeline(pipeline);
+    pass.set_bind_group(0, group, &[]);
+    pass.draw(0..3, 0..1);
+}
+
+const PASS_NAMES: [&str; 12] = [
+    "Shadow",
+    "Opaque",
+    "Scene depth",
+    "Outline/silhouette",
+    "Transparent/resolve",
+    "Post",
+    "UI",
+    "Bloom",
+    "Depth normals",
+    "SSAO estimate",
+    "SSAO composite",
+    "Capture mask",
+];
+
+struct Timings {
+    pool: Arc<Mutex<Vec<Buffer>>>,
+    allocated: usize,
+    limit: usize,
+    live: bool,
+    query: QuerySet,
+    buffer: Buffer,
+    staging: Buffer,
+    count: u32,
+    #[cfg(not(target_arch = "wasm32"))]
+    active: [bool; 12],
+}
+
+impl Timings {
+    fn new(
+        device: &Device,
+        _bloom: bool,
+        _ssao: bool,
+        _depth_normals: bool,
+        _mask: bool,
+    ) -> Option<Self> {
+        let count = 2 * PASS_NAMES.len() as u32;
+        #[cfg(not(target_arch = "wasm32"))]
+        let active = [
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            _bloom,
+            _depth_normals,
+            _ssao,
+            _ssao,
+            _mask,
+        ];
+        let bytes = u64::from(count) * 8;
+        device
+            .features()
+            .contains(Features::TIMESTAMP_QUERY)
+            .then(|| Self {
+                pool: Default::default(),
+                allocated: 1,
+                limit: 4,
+                live: false,
+                query: device.create_query_set(&QuerySetDescriptor {
+                    label: Some("scene pass timestamps"),
+                    ty: QueryType::Timestamp,
+                    count,
+                }),
+                buffer: buffer(
+                    device,
+                    "resolved timestamps",
+                    bytes,
+                    BufferUsages::QUERY_RESOLVE | BufferUsages::COPY_SRC,
+                ),
+                staging: buffer(device, "timestamp staging", bytes, BufferUsages::MAP_READ),
+                count,
+                #[cfg(not(target_arch = "wasm32"))]
+                active,
+            })
+    }
+
+    fn pass(&self, index: u32) -> RenderPassTimestampWrites<'_> {
+        RenderPassTimestampWrites {
+            query_set: &self.query,
+            beginning_of_pass_write_index: Some(index * 2),
+            end_of_pass_write_index: Some(index * 2 + 1),
+        }
+    }
+
+    fn resolve(&self, encoder: &mut CommandEncoder) {
+        // Inactive slots read back as zero; the active flags keep them out of the report.
+        encoder.resolve_query_set(&self.query, 0..self.count, &self.buffer, 0);
+        encoder.copy_buffer_to_buffer(&self.buffer, 0, &self.staging, 0, u64::from(self.count) * 8);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn read(&self, gpu: &GpuCx<'_>, gtao: bool) -> Result<Vec<(&'static str, f64)>, Error> {
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        let slice = self.staging.slice(..);
+        slice.map_async(MapMode::Read, move |result| {
+            let _ = sender.send(result);
+        });
+        gpu.device.poll(PollType::wait_indefinitely())?;
+        receiver.recv()??;
+        let mapped = slice.get_mapped_range()?;
+        let query: &[u64] = bytemuck::cast_slice(&mapped);
+        let period = f64::from(gpu.queue.get_timestamp_period());
+        let mut names = PASS_NAMES;
+        if gtao {
+            names[9] = "GTAO estimate";
+            names[10] = "GTAO composite";
+        }
+        let result = names
+            .into_iter()
+            .zip(query.as_chunks::<2>().0)
+            .zip(self.active)
+            .filter(|(_, enabled)| *enabled)
+            .map(|((label, times), _)| {
+                (
+                    label,
+                    times[1].saturating_sub(times[0]) as f64 * period / 1_000_000.0,
+                )
+            })
+            .collect();
+        drop(mapped);
+        self.staging.unmap();
+        Ok(result)
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod shared_texture_tests {
+    use std::sync::Arc;
+
+    use amper_client_core::Error;
+
+    use super::*;
+    use crate::{
+        MaterialModule, MaterialPass, MaterialPhase, ModelId, Preset, RenderSetup, wgpu,
+        wgpu::TextureView,
+    };
+
+    pub(super) fn device() -> Result<(wgpu::Device, wgpu::Queue), Error> {
+        let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
+        descriptor.backends = wgpu::Backends::VULKAN;
+        let instance = wgpu::Instance::new(descriptor);
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            force_fallback_adapter: true,
+            ..Default::default()
+        }))?;
+        Ok(pollster::block_on(adapter.request_device(
+            &wgpu::DeviceDescriptor {
+                required_limits: wgpu::Limits::downlevel_defaults(),
+                ..Default::default()
+            },
+        ))?)
+    }
+
+    #[test]
+    fn invalid_materials_still_draw_across_presets() -> Result<(), Error> {
+        let (device, queue) = device()?;
+        let gpu = GpuCx::new(&device, &queue);
+        let output = TextureFormat::Rgba8Unorm;
+        for preset in [Preset::Mobile, Preset::Medium, Preset::High] {
+            let mut setup = RenderSetup::default();
+            let mut syntax = MaterialModule::stock_opaque();
+            syntax.source = "invalid WGSL".into();
+            setup.set_material_module(ModelId(6), syntax);
+            let mut missing = crate::primitives::unlit_material([1.; 3]);
+            missing.passes[0].fragment = Some("missing_entry");
+            setup.register_static_model(ModelId(7), warmup_triangle(), missing, Vec::new());
+            let mut renderer = Renderer::new(&gpu, output, preset, &setup)?;
+            for id in [6, 7] {
+                let index = renderer.custom[&id].program.unwrap();
+                assert!(
+                    renderer.programs[index]
+                        .pipelines
+                        .iter()
+                        .any(|p| p.state.phase == MaterialPhase::Opaque
+                            && p.state.fragment == Some("forward"))
+                );
+                assert!(renderer.warm_loaded_pipelines(&gpu, output, index..index + 1)? > 0);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn pack_warms_the_static_models_outline_program() -> Result<(), Error> {
+        let (device, queue) = device()?;
+        let gpu = GpuCx::new(&device, &queue);
+        let id = ModelId(7);
+        let mut setup = RenderSetup::default();
+        setup.register_static_model(
+            id,
+            crate::primitives::sphere(8, 4),
+            MaterialModule::stock_opaque().with_screen_outline(2., [0.; 3]),
+            Vec::new(),
+        );
+        setup.warm_pack_pipelines(&[id]);
+        let renderer = Renderer::new(
+            &gpu,
+            wgpu::TextureFormat::Rgba8Unorm,
+            Preset::Medium,
+            &setup,
+        )?;
+        let drawn = renderer.models[&id.0].1.meshes[0].primitives[0].program;
+        let selected = pack_programs(
+            &setup.pack_pipelines,
+            &renderer.custom,
+            renderer.stock_programs,
+            |i| renderer.programs[i].variants,
+        );
+        assert_eq!(selected, BTreeSet::from([drawn]));
+        Ok(())
+    }
+
+    #[test]
+    fn reloaded_model_keeps_character_shading_and_outline() -> Result<(), Error> {
+        use amper_assets::{RustBlockEncoder, write_zpak};
+        use amper_client_core::DataPath;
+        let (device, queue) = device()?;
+        let gpu = GpuCx::new(&device, &queue);
+        let mut assets = Assets::default();
+        let bytes = write_zpak(&crate::primitives::sphere(8, 4), 4, &RustBlockEncoder)?;
+        let id = assets.request_path(DataPath::from_bytes("actor.zpak", bytes, 0), None, false)?;
+        let mut setup = RenderSetup::default();
+        setup.set_character_shading(id, 0.25, 0.75);
+        setup.set_material_module(
+            id,
+            crate::primitives::unlit_material([1.; 3]).with_screen_outline(3., [0., 1., 0.]),
+        );
+        setup.prewarm(&[]);
+        let mut renderer = Renderer::new(
+            &gpu,
+            wgpu::TextureFormat::Rgba8Unorm,
+            Preset::Medium,
+            &setup,
+        )?;
+        let program = renderer.custom[&id.0].program.unwrap();
+        for revision in 1..=2 {
+            if revision == 2 {
+                assets.reload(id)?;
+            }
+            // wall-clock: hang guard for the asynchronous decoder.
+            let start = Instant::now();
+            while assets.revision(id) != Some(revision) {
+                assets.poll(|event| renderer.asset_event(&gpu, event).unwrap());
+                assert_eq!(assets.error(id), None);
+                assert!(start.elapsed().as_secs() < 60);
+                std::thread::yield_now();
+            }
+            assert!(renderer.prepare_model(&gpu, &assets, id)?);
+            let (uploaded, model) = &renderer.models[&id.0];
+            assert_eq!(*uploaded, revision);
+            let primitive = &model.meshes[0].primitives[0];
+            assert_eq!(primitive.program, program);
+            assert_eq!(primitive.edge_strengths(), [0.25, 0.75]);
+            assert!(
+                renderer.programs[primitive.program]
+                    .pipelines
+                    .iter()
+                    .any(|pass| pass.state.phase == MaterialPhase::Outline)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn setup_presentation_copy_bytes_deduplicate_shared_textures() {
+        let mut setup = RenderSetup::default();
+        let before = setup.presentation_copy_bytes();
+        let mut pixels = texture();
+        pixels.mips[0].bytes.reserve_exact(64 * 1024);
+        let shared = Arc::new(pixels);
+        setup.set_material_module_with_textures(
+            ModelId(1),
+            sampled_module(),
+            vec![Arc::clone(&shared)],
+        );
+        let first = setup.presentation_copy_bytes();
+        assert!(first >= before + 64 * 1024);
+        setup.register_static_model(ModelId(2), quad(), sampled_module(), vec![shared]);
+        let second = setup.presentation_copy_bytes();
+        assert!(second > first);
+        assert!(second < first + 64 * 1024);
+    }
+
+    #[test]
+    fn presentation_copy_bytes_include_deferred_stream_backing() -> Result<(), Error> {
+        let (device, queue) = device()?;
+        let gpu = GpuCx {
+            device: &device,
+            queue: &queue,
+            collector: Default::default(),
+            cache: None,
+            token: None,
+        };
+        let mut renderer = Renderer::new(
+            &gpu,
+            TextureFormat::Rgba8Unorm,
+            Preset::Medium,
+            &RenderSetup::default(),
+        )?;
+        renderer.set_stream_decode_budget(0);
+        let before = renderer.presentation_copy_bytes();
+        let mut bytes = Vec::with_capacity(8192);
+        bytes.resize(4, 255);
+        renderer.asset_event(
+            &gpu,
+            AssetEvent::MipReady {
+                id: ModelId(0),
+                revision: 1,
+                texture: 0,
+                level: 0,
+                layout: amper_assets::TextureLayout {
+                    width: 1,
+                    height: 1,
+                    levels: 1,
+                    format: amper_assets::TextureFormat::Rgba8,
+                },
+                mip: amper_assets::Mip {
+                    width: 1,
+                    height: 1,
+                    bytes,
+                },
+                lease: None,
+            },
+        )?;
+        assert!(renderer.presentation_copy_bytes() >= before + 8192);
+        Ok(())
+    }
+
+    fn texture() -> amper_assets::Texture {
+        amper_assets::Texture {
+            name: "shared".into(),
+            usage: amper_assets::TextureUsage::Color,
+            format: amper_assets::TextureFormat::Rgba8,
+            mips: vec![amper_assets::Mip {
+                width: 2,
+                height: 2,
+                bytes: vec![255; 2 * 2 * 4],
+            }],
+        }
+    }
+
+    fn quad() -> amper_assets::Model {
+        use amper_assets::{Bounds, Indices, Mesh, Model, Primitive, Vertex};
+        let vertices = [
+            [-1.0, -1.0, 0.0],
+            [1.0, -1.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [-1.0, 1.0, 0.0],
+        ]
+        .into_iter()
+        .map(|position| Vertex {
+            position,
+            normal: [0, 32767],
+            tangent: [32766, 0],
+            uv: [0; 2],
+            joints: [0; 4],
+            weights: [255, 0, 0, 0],
+        })
+        .collect();
+        Model {
+            meshes: vec![Mesh {
+                name: "quad".into(),
+                lod: 0,
+                transform: glam::Mat4::IDENTITY,
+                skinned: false,
+                primitives: vec![Primitive {
+                    material: None,
+                    bounds: Bounds {
+                        min: glam::Vec3::new(-1.0, -1.0, 0.0),
+                        max: glam::Vec3::new(1.0, 1.0, 0.0),
+                    },
+                    vertices,
+                    indices: Indices::U16(vec![0, 1, 2, 0, 2, 3]),
+                    uv_scale: [1.0; 2],
+                    uv_offset: [0.0; 2],
+                    uv1: None,
+                    colors: vec![],
+                }],
+            }],
+            ..Default::default()
+        }
+    }
+
+    fn sampled_module() -> MaterialModule {
+        MaterialModule {
+            label: "shared sampler".into(),
+            source: r#"
+                @group(1) @binding(6) var shared_map: texture_2d<f32>;
+                @fragment fn shade(v: Fragment) -> @location(0) vec4<f32> {
+                    return textureSample(shared_map, surface_sampler, v.uv);
+                }
+            "#
+            .into(),
+            passes: vec![MaterialPass::new(
+                MaterialPhase::Opaque,
+                "mesh_vertex",
+                Some("shade"),
+            )],
+            textures: vec![],
+        }
+    }
+
+    /// Every program with extra textures, in creation order: two modules then the static model.
+    fn extra_views(renderer: &Renderer) -> Vec<TextureView> {
+        renderer
+            .programs
+            .iter()
+            .filter_map(|program| program.extra().first().cloned())
+            .collect()
+    }
+
+    #[cfg(all(debug_assertions, feature = "dev", not(target_arch = "wasm32")))]
+    #[test]
+    fn saved_module_texture_updates_the_bound_gpu_image_and_keeps_it_on_error() -> Result<(), Error>
+    {
+        use crate::{ModuleTexture, TextureSource};
+        use amper_assets::TextureUsage;
+        use amper_client_core::DataPath;
+        // A 4×4 RGBA PNG whose every byte is 9.
+        const PNG: [u8; 72] = [
+            137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 4, 0, 0, 0, 4,
+            8, 6, 0, 0, 0, 169, 241, 158, 126, 0, 0, 0, 15, 73, 68, 65, 84, 120, 218, 99, 224, 68,
+            3, 12, 164, 11, 0, 0, 76, 196, 2, 65, 73, 195, 61, 116, 0, 0, 0, 0, 73, 69, 78, 68,
+            174, 66, 96, 130,
+        ];
+        let path = std::env::temp_dir().join(format!("module-{}.png", std::process::id()));
+        std::fs::write(&path, PNG)?;
+        let source = TextureSource::file(DataPath::new(&path), TextureUsage::Data);
+        let mut initial = source.decode()?;
+        initial.mips[0].bytes.fill(77);
+        let mut setup = RenderSetup::default();
+        setup.register_model(ModelId(10), quad());
+        setup.set_material_module(
+            ModelId(10),
+            MaterialModule {
+                textures: vec![ModuleTexture::with_source(initial, source)],
+                ..sampled_module()
+            },
+        );
+        let (device, queue) = device()?;
+        let gpu = GpuCx::new(&device, &queue);
+        let mut renderer =
+            Renderer::new(&gpu, wgpu::TextureFormat::Rgba8Unorm, Preset::High, &setup)?;
+        let view = extra_views(&renderer).remove(0);
+        let pixel = || -> Result<u8, Error> {
+            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size: 4,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let mut encoder = device.create_command_encoder(&Default::default());
+            encoder.copy_texture_to_buffer(
+                view.texture().as_image_copy(),
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &buffer,
+                    layout: Default::default(),
+                },
+                extent([1, 1]),
+            );
+            queue.submit([encoder.finish()]);
+            let (tx, rx) = std::sync::mpsc::channel();
+            let slice = buffer.slice(..);
+            slice.map_async(wgpu::MapMode::Read, move |result| {
+                let _ = tx.send(result);
+            });
+            device.poll(wgpu::PollType::wait_indefinitely())?;
+            rx.recv()??;
+            Ok(slice.get_mapped_range()?[0])
+        };
+        assert_eq!(pixel()?, 77);
+        renderer.asset_event(&gpu, AssetEvent::FileChanged(path.clone()))?;
+        assert_eq!(pixel()?, 9);
+        std::fs::write(&path, b"broken")?;
+        assert!(
+            renderer
+                .asset_event(&gpu, AssetEvent::FileChanged(path.clone()))
+                .is_err()
+        );
+        assert_eq!(pixel()?, 9);
+        std::fs::remove_file(path)?;
+        Ok(())
+    }
+
+    #[test]
+    fn shared_textures_upload_once_and_survive_a_rebuild() -> Result<(), Error> {
+        let (device, queue) = device()?;
+        let gpu = GpuCx::new(&device, &queue);
+        let shared = Arc::new(texture());
+
+        let mut setup = RenderSetup {
+            preset: Preset::High,
+            post: crate::PostProcess {
+                ssao: None,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        setup.register_model(ModelId(0xff61), quad());
+        setup.register_model(ModelId(0xff62), quad());
+        setup.set_material_module_with_textures(
+            ModelId(0xff61),
+            sampled_module(),
+            vec![Arc::clone(&shared)],
+        );
+        setup.set_material_module_with_textures(
+            ModelId(0xff62),
+            sampled_module(),
+            vec![Arc::clone(&shared)],
+        );
+        setup.register_static_model(
+            ModelId(0xff63),
+            quad(),
+            sampled_module(),
+            vec![Arc::clone(&shared)],
+        );
+
+        let first = Renderer::new(&gpu, wgpu::TextureFormat::Rgba8Unorm, Preset::High, &setup)?;
+        let first_views = extra_views(&first);
+        assert_eq!(
+            first_views.len(),
+            3,
+            "two modules and one static model each bind the shared texture"
+        );
+        assert_eq!(
+            first_views[1], first_views[0],
+            "the modules share one upload"
+        );
+        assert_eq!(
+            first_views[2], first_views[0],
+            "the static model reuses the same GPU texture on the first build"
+        );
+
+        let rebuilt = Renderer::new(&gpu, wgpu::TextureFormat::Rgba8Unorm, Preset::High, &setup)?;
+        let rebuilt_views = extra_views(&rebuilt);
+        assert_eq!(
+            rebuilt_views, first_views,
+            "a same-device rebuild reuses the uploads instead of cloning the texture"
+        );
+        Ok(())
+    }
+
+    /// Two constructors on one setup must not both see a pending static model and upload
+    /// separate copies of a shared texture.
+    #[test]
+    fn concurrent_builds_share_one_upload() -> Result<(), Error> {
+        let (device, queue) = device()?;
+        let shared = Arc::new(texture());
+
+        let mut setup = RenderSetup {
+            preset: Preset::High,
+            post: crate::PostProcess {
+                ssao: None,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        setup.register_model(ModelId(0xff71), quad());
+        setup.register_model(ModelId(0xff72), quad());
+        setup.set_material_module_with_textures(
+            ModelId(0xff71),
+            sampled_module(),
+            vec![Arc::clone(&shared)],
+        );
+        setup.set_material_module_with_textures(
+            ModelId(0xff72),
+            sampled_module(),
+            vec![Arc::clone(&shared)],
+        );
+        setup.register_static_model(
+            ModelId(0xff73),
+            quad(),
+            sampled_module(),
+            vec![Arc::clone(&shared)],
+        );
+
+        let barrier = std::sync::Barrier::new(2);
+        let device = &device;
+        let queue = &queue;
+        let setup = &setup;
+        let builds: Vec<Result<Vec<TextureView>, Error>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..2)
+                .map(|_| {
+                    let barrier = &barrier;
+                    scope.spawn(move || {
+                        barrier.wait();
+                        let gpu = GpuCx::new(device, queue);
+                        let renderer = Renderer::new(
+                            &gpu,
+                            wgpu::TextureFormat::Rgba8Unorm,
+                            Preset::High,
+                            setup,
+                        )?;
+                        Ok(extra_views(&renderer))
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().expect("renderer build thread"))
+                .collect()
+        });
+
+        let first = builds[0].as_ref().expect("first renderer");
+        let second = builds[1].as_ref().expect("second renderer");
+        assert_eq!(
+            first, second,
+            "two constructors on one setup share one GPU texture per shared Arc"
+        );
+        Ok(())
+    }
+
+    /// A lost device is replaced by one from a fresh instance, whose wgpu id can repeat.
+    #[test]
+    fn static_models_rebuild_on_a_fresh_device_after_a_reload() -> Result<(), Error> {
+        fn register(setup: &mut RenderSetup) {
+            let shared = Arc::new(texture());
+            setup.set_material_module_with_textures(
+                ModelId(0xff81),
+                sampled_module(),
+                vec![Arc::clone(&shared)],
+            );
+            setup.register_static_model(ModelId(0xff82), quad(), sampled_module(), vec![shared]);
+        }
+
+        let mut setup = RenderSetup {
+            preset: Preset::High,
+            post: crate::PostProcess {
+                ssao: None,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        setup.register_model(ModelId(0xff81), quad());
+        register(&mut setup);
+
+        let (device, queue) = device()?;
+        let token = crate::DeviceToken::new();
+        let gpu = GpuCx::new(&device, &queue).with_token(&token);
+        let first = Renderer::new(&gpu, wgpu::TextureFormat::Rgba8Unorm, Preset::High, &setup)?;
+        let first_views = extra_views(&first);
+        assert_eq!(first_views.len(), 2);
+        // The same token is the same device: a rebuild reuses the uploads.
+        let again = Renderer::new(&gpu, wgpu::TextureFormat::Rgba8Unorm, Preset::High, &setup)?;
+        assert_eq!(extra_views(&again), first_views);
+        drop((first, again));
+        device.destroy();
+
+        let (fresh_device, fresh_queue) = self::device()?;
+        let fresh_token = crate::DeviceToken::new();
+        let fresh = GpuCx::new(&fresh_device, &fresh_queue).with_token(&fresh_token);
+        // The CPU data is gone, so the setup cannot serve the new device yet. It says so
+        // instead of binding the dead device's views, whatever ids wgpu gave the devices.
+        let error = Renderer::new(
+            &fresh,
+            wgpu::TextureFormat::Rgba8Unorm,
+            Preset::High,
+            &setup,
+        )
+        .err()
+        .expect("stale static model is refused");
+        assert!(
+            error.to_string().contains("reload_static_models"),
+            "{error}"
+        );
+        assert!(!setup.reload_static_models()?, "no hook is set yet");
+
+        setup.set_static_model_reload(|setup| {
+            register(setup);
+            Ok(())
+        });
+        assert!(setup.reload_static_models()?);
+        let rebuilt = Renderer::new(
+            &fresh,
+            wgpu::TextureFormat::Rgba8Unorm,
+            Preset::High,
+            &setup,
+        )?;
+        let rebuilt_views = extra_views(&rebuilt);
+        assert_eq!(rebuilt_views.len(), 2);
+        assert_eq!(
+            rebuilt_views[1], rebuilt_views[0],
+            "the reloaded module and static model still share one upload"
+        );
+        // The hook stays set for the next loss.
+        assert!(setup.reload_static_models()?);
+        Ok(())
+    }
+
+    /// A module texture with a source leaves RAM at its first upload. A same-device rebuild binds
+    /// that upload again; a renderer on a replacement device gets its pixels from the source.
+    /// A texture without a source stays in RAM and in the report.
+    #[test]
+    fn module_textures_with_a_source_survive_rebuilds_and_a_lost_device() -> Result<(), Error> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use crate::{ModuleTexture, TextureHold, TextureSource};
+
+        let decoded = Arc::new(AtomicUsize::new(0));
+        let source = {
+            let decoded = Arc::clone(&decoded);
+            TextureSource::new(move || {
+                decoded.fetch_add(1, Ordering::Relaxed);
+                Ok(texture())
+            })
+        };
+        let mut mask = texture();
+        mask.name = "structure mask".into();
+        mask.mips[0].bytes.reserve_exact(64 * 1024);
+        let mut kept = texture();
+        kept.name = "raw pixels".into();
+        let mut setup = RenderSetup {
+            preset: Preset::High,
+            post: crate::PostProcess {
+                ssao: None,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        setup.register_model(ModelId(0xff91), quad());
+        setup.register_model(ModelId(0xff92), quad());
+        setup.set_material_module(
+            ModelId(0xff91),
+            MaterialModule {
+                textures: vec![ModuleTexture::with_source(mask, source)],
+                ..sampled_module()
+            },
+        );
+        setup.set_material_module(
+            ModelId(0xff92),
+            MaterialModule {
+                textures: vec![kept.into()],
+                ..sampled_module()
+            },
+        );
+        let holds = |setup: &RenderSetup| {
+            setup
+                .retained_textures()
+                .into_iter()
+                .map(|texture| (texture.name, texture.hold))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            holds(&setup),
+            [
+                ("structure mask".to_string(), TextureHold::UntilUpload),
+                ("raw pixels".to_string(), TextureHold::ForRebuilds),
+            ]
+        );
+        let registered = setup.presentation_copy_bytes();
+
+        let (device, queue) = device()?;
+        let token = crate::DeviceToken::new();
+        let gpu = GpuCx::new(&device, &queue).with_token(&token);
+        let first = Renderer::new(&gpu, wgpu::TextureFormat::Rgba8Unorm, Preset::High, &setup)?;
+        let first_views = extra_views(&first);
+        assert_eq!(first_views.len(), 2);
+        assert_eq!(
+            holds(&setup),
+            [("raw pixels".to_string(), TextureHold::ForRebuilds)],
+            "the upload released the mask's pixels"
+        );
+        assert!(setup.presentation_copy_bytes() + 64 * 1024 <= registered);
+
+        let again = Renderer::new(
+            &gpu,
+            wgpu::TextureFormat::Rgba8Unorm,
+            Preset::Medium,
+            &setup,
+        )?;
+        assert_eq!(
+            extra_views(&again),
+            first_views,
+            "a same-device rebuild, at another preset, binds the first uploads"
+        );
+        assert_eq!(decoded.load(Ordering::Relaxed), 0);
+        drop((first, again));
+        device.destroy();
+
+        let (fresh_device, fresh_queue) = self::device()?;
+        let fresh_token = crate::DeviceToken::new();
+        let fresh = GpuCx::new(&fresh_device, &fresh_queue).with_token(&fresh_token);
+        let rebuilt = Renderer::new(
+            &fresh,
+            wgpu::TextureFormat::Rgba8Unorm,
+            Preset::High,
+            &setup,
+        )?;
+        let rebuilt_views = extra_views(&rebuilt);
+        // wgpu ids repeat across instances, so the views cannot be compared with the dead
+        // device's; the source call shows the mask was uploaded again.
+        assert_eq!(rebuilt_views.len(), 2);
+        assert_eq!(decoded.load(Ordering::Relaxed), 1, "the source ran once");
+        assert_eq!(
+            holds(&setup),
+            [("raw pixels".to_string(), TextureHold::ForRebuilds)],
+            "the decoded pixels were dropped after the new upload"
+        );
+        let next = Renderer::new(
+            &fresh,
+            wgpu::TextureFormat::Rgba8Unorm,
+            Preset::High,
+            &setup,
+        )?;
+        assert_eq!(extra_views(&next), rebuilt_views);
+        assert_eq!(decoded.load(Ordering::Relaxed), 1);
+        Ok(())
+    }
+}
+
+#[test]
+fn pack_programs_cover_stock_emissive_and_custom_without_duplicates() {
+    let program = |i| ModelStyle {
+        program: Some(i),
+        edge: [0.0; 2],
+    };
+    let custom = BTreeMap::from([
+        (2, program(6)),
+        (3, program(12)),
+        (4, program(13)),
+        (
+            5,
+            ModelStyle {
+                program: None,
+                edge: [0.5, 0.0],
+            },
+        ),
+    ]);
+    let select = |ids: &[ModelId]| pack_programs(ids, &custom, 6, |index| index == 6);
+    assert!(select(&[]).is_empty());
+    assert_eq!(select(&[ModelId(3), ModelId(3)]), BTreeSet::from([12]));
+    assert_eq!(
+        select(&[ModelId(1), ModelId(2), ModelId(3)]),
+        (0..13).collect()
+    );
+    assert_eq!(select(&[ModelId(5)]), (0..6).collect());
+}

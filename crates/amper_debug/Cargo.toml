@@ -1,0 +1,19 @@
+[package]
+name = "amper_debug"
+description = "Live runtime profiling and scene inspection"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+web-time.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen.workspace = true
+web-sys = { workspace = true, features = ["MessageEvent", "WebSocket"] }
+
+[lints]
+workspace = true

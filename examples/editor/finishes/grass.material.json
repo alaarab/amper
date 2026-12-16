@@ -1,0 +1,13 @@
+{
+  "shading": "Pbr",
+  "base_color": [
+    0.21,
+    0.45,
+    0.075,
+    1
+  ],
+  "roughness": 0.86,
+  "metallic": 0,
+  "base_color_texture": "finishes/grass.png",
+  "normal_texture": "finishes/grass-n.png"
+}

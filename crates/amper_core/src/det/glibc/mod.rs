@@ -1,0 +1,15 @@
+pub(super) mod acos;
+mod acos_data;
+pub(super) mod atan;
+pub(super) mod atan2;
+mod atan_data;
+pub(super) mod cos;
+pub(super) mod exp;
+mod exp_data;
+pub(super) mod ln;
+mod log_data;
+pub(super) mod sin;
+mod sincos;
+mod sincos_data;
+pub(super) mod tan;
+mod tan_data;

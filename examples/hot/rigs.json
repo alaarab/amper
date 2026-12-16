@@ -1,0 +1,7 @@
+{
+  "stage/mini": {
+    "model": "../../tests/art/bobbin/export/bobbin.glb",
+    "graph": "../editor/bobbin.graph.json",
+    "layer": "base"
+  }
+}

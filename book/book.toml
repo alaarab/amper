@@ -1,0 +1,13 @@
+[book]
+title = "The Amper Book"
+authors = ["The Amper Authors"]
+language = "en"
+src = "src"
+
+[build]
+build-dir = "build"
+
+[output.html]
+default-theme = "navy"
+git-repository-url = "https://github.com/alaarab/amper"
+additional-css = ["theme/reading.css"]

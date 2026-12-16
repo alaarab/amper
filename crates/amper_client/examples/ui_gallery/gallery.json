@@ -1,0 +1,861 @@
+{
+  "screen": "gallery",
+  "layer": "menu",
+  "size_classes": [
+    {
+      "name": "compact",
+      "max_width": 1149
+    },
+    {
+      "name": "wide"
+    }
+  ],
+  "enter": {
+    "fade": true,
+    "slide": "bottom",
+    "duration": 0.34,
+    "easing": "ease_out"
+  },
+  "exit": {
+    "scale": 0.94,
+    "fade": true,
+    "duration": 0.2
+  },
+  "root": {
+    "box": {
+      "style": {
+        "size": ["100%", "100%"],
+        "background": [12, 17, 29],
+        "align": "center",
+        "justify": "center"
+      },
+      "children": [
+        {
+          "box": {
+            "id": "stage",
+            "children": [
+              {
+                "icon": {
+                  "image": "mark",
+                  "size_classes": {
+                    "compact": {
+                      "style": {
+                        "anchor": "top_left",
+                        "left": 0,
+                        "top": 6,
+                        "size": [30, 30]
+                      }
+                    }
+                  },
+                  "style": {
+                    "anchor": "top_left",
+                    "left": 0,
+                    "top": 8,
+                    "size": [36, 36]
+                  }
+                }
+              },
+              {
+                "text": {
+                  "text": "Resonance",
+                  "size_classes": {
+                    "compact": {
+                      "style": {
+                        "left": 40,
+                        "top": 5,
+                        "font_size": 24
+                      }
+                    }
+                  },
+                  "style": {
+                    "anchor": "top_left",
+                    "left": 48,
+                    "top": 5,
+                    "font_size": 32,
+                    "colour": [244, 247, 255],
+                    "letter_spacing": -0.6
+                  }
+                }
+              },
+              {
+                "text": {
+                  "text": "UI   /   INSTRUMENTS",
+                  "style": {
+                    "anchor": "top_left",
+                    "left": 272,
+                    "top": 20,
+                    "font_size": 13,
+                    "colour": [162, 179, 203],
+                    "letter_spacing": 2
+                  },
+                  "size_classes": {
+                    "compact": {
+                      "visible": false
+                    }
+                  }
+                }
+              },
+              {
+                "button": {
+                  "label": "Replay motion",
+                  "on": {
+                    "activate": "replay"
+                  },
+                  "id": "replay",
+                  "children": [
+                    {
+                      "tooltip": {
+                        "text": "Replay the entrance",
+                        "style": {
+                          "font_size": 14
+                        }
+                      }
+                    }
+                  ],
+                  "size_classes": {
+                    "compact": {
+                      "style": {
+                        "anchor": "top_left",
+                        "left": 242,
+                        "top": 0,
+                        "size": [126, 42]
+                      }
+                    }
+                  },
+                  "style": {
+                    "anchor": "top_left",
+                    "left": 952,
+                    "top": 2,
+                    "size": [168, 46],
+                    "extends": "$control"
+                  }
+                }
+              },
+              {
+                "box": {
+                  "id": "player",
+                  "children": [
+                    {
+                      "image": {
+                        "image": "art",
+                        "size_classes": {
+                          "compact": {
+                            "style": {
+                              "anchor": "top_left",
+                              "left": 16,
+                              "top": 16,
+                              "size": [98, 98]
+                            }
+                          }
+                        },
+                        "style": {
+                          "anchor": "top_left",
+                          "left": 24,
+                          "top": 24,
+                          "size": [196, 196]
+                        }
+                      }
+                    },
+                    {
+                      "text": {
+                        "text": "NOW PLAYING",
+                        "size_classes": {
+                          "compact": {
+                            "style": {
+                              "left": 130,
+                              "top": 16,
+                              "font_size": 11
+                            }
+                          }
+                        },
+                        "style": {
+                          "anchor": "top_left",
+                          "left": 254,
+                          "top": 29,
+                          "font_size": 13,
+                          "colour": [108, 247, 201],
+                          "letter_spacing": 2,
+                          "text_glow": {
+                            "colour": [0.1, 0.7, 0.5, 0.45],
+                            "radius": 5
+                          }
+                        }
+                      }
+                    },
+                    {
+                      "text": {
+                        "text": "Afterglow",
+                        "size_classes": {
+                          "compact": {
+                            "style": {
+                              "left": 128,
+                              "top": 35,
+                              "font_size": 30
+                            }
+                          }
+                        },
+                        "style": {
+                          "anchor": "top_left",
+                          "left": 252,
+                          "top": 51,
+                          "font_size": 46,
+                          "colour": [244, 247, 255],
+                          "text_gradient": {
+                            "top": [244, 247, 255],
+                            "bottom": [163, 195, 254]
+                          },
+                          "text_shadow": {
+                            "colour": [0, 0, 0, 0.6],
+                            "offset": [0, 3],
+                            "softness": 3
+                          }
+                        }
+                      }
+                    },
+                    {
+                      "text": {
+                        "text": "Northline   /   Signal Studies",
+                        "size_classes": {
+                          "compact": {
+                            "style": {
+                              "left": 130,
+                              "top": 80,
+                              "font_size": 14
+                            }
+                          }
+                        },
+                        "style": {
+                          "anchor": "top_left",
+                          "left": 255,
+                          "top": 111,
+                          "font_size": 18,
+                          "colour": [162, 179, 203]
+                        }
+                      }
+                    },
+                    {
+                      "custom": {
+                        "widget": "wave",
+                        "size_classes": {
+                          "compact": {
+                            "style": {
+                              "anchor": "top_left",
+                              "left": 16,
+                              "top": 128,
+                              "size": [336, 40]
+                            }
+                          }
+                        },
+                        "style": {
+                          "anchor": "top_left",
+                          "left": 255,
+                          "top": 155,
+                          "size": [826, 46]
+                        }
+                      }
+                    },
+                    {
+                      "progress": {
+                        "bind": "level",
+                        "size_classes": {
+                          "compact": {
+                            "style": {
+                              "anchor": "top_left",
+                              "left": 16,
+                              "top": 175,
+                              "size": [336, 3]
+                            }
+                          }
+                        },
+                        "style": {
+                          "anchor": "top_left",
+                          "left": 255,
+                          "top": 212,
+                          "size": [826, 3],
+                          "colour": [108, 247, 201]
+                        }
+                      }
+                    },
+                    {
+                      "text": {
+                        "text": "02:18   /   03:42",
+                        "size_classes": {
+                          "compact": {
+                            "style": {
+                              "left": 16,
+                              "top": 186,
+                              "font_size": 13
+                            }
+                          }
+                        },
+                        "style": {
+                          "anchor": "top_left",
+                          "left": 934,
+                          "top": 96,
+                          "font_size": 17,
+                          "colour": [162, 179, 203],
+                          "tabular": true
+                        }
+                      }
+                    },
+                    {
+                      "button": {
+                        "label": "Shuffle",
+                        "on": {
+                          "activate": "shuffle"
+                        },
+                        "size_classes": {
+                          "compact": {
+                            "style": {
+                              "anchor": "top_left",
+                              "left": 234,
+                              "top": 180,
+                              "size": [118, 26]
+                            }
+                          }
+                        },
+                        "style": {
+                          "anchor": "top_left",
+                          "left": 931,
+                          "top": 32,
+                          "size": [150, 46],
+                          "extends": "$control",
+                          "background": [108, 247, 201],
+                          "colour": [12, 20, 30],
+                          "states": {
+                            "hover": {
+                              "background": [244, 247, 255]
+                            }
+                          }
+                        }
+                      }
+                    }
+                  ],
+                  "size_classes": {
+                    "compact": {
+                      "style": {
+                        "anchor": "top_left",
+                        "left": 0,
+                        "top": 56,
+                        "size": [368, 212]
+                      }
+                    }
+                  },
+                  "style": {
+                    "extends": "$card",
+                    "anchor": "top_left",
+                    "left": 0,
+                    "top": 80,
+                    "size": [1120, 244],
+                    "gradient": {
+                      "angle": 110,
+                      "from": [34, 52, 73],
+                      "to": [31, 28, 56]
+                    }
+                  }
+                }
+              },
+              {
+                "box": {
+                  "id": "queue",
+                  "children": [
+                    {
+                      "text": {
+                        "text": "Up next",
+                        "size_classes": {
+                          "compact": {
+                            "style": {
+                              "left": 16,
+                              "top": 15,
+                              "font_size": 20
+                            }
+                          }
+                        },
+                        "style": {
+                          "anchor": "top_left",
+                          "left": 24,
+                          "top": 20,
+                          "font_size": 24,
+                          "colour": [244, 247, 255]
+                        }
+                      }
+                    },
+                    {
+                      "text_input": {
+                        "bind": "name",
+                        "size_classes": {
+                          "compact": {
+                            "style": {
+                              "anchor": "top_left",
+                              "left": 166,
+                              "top": 10,
+                              "size": [186, 36]
+                            }
+                          }
+                        },
+                        "style": {
+                          "anchor": "top_left",
+                          "left": 298,
+                          "top": 15,
+                          "size": [216, 40],
+                          "background": [12, 20, 30],
+                          "radius": 10,
+                          "colour": [162, 179, 203],
+                          "font_size": 15
+                        }
+                      }
+                    },
+                    {
+                      "list": {
+                        "id": "tracks",
+                        "bind": "tracks",
+                        "row_height": 54,
+                        "item": {
+                          "box": {
+                            "interactive": true,
+                            "style": {
+                              "size": ["100%", 54],
+                              "align": "center",
+                              "flex": "row",
+                              "gap": 14,
+                              "radius": 8,
+                              "states": {
+                                "hover": {
+                                  "background": [40, 51, 72]
+                                }
+                              },
+                              "transition": {
+                                "seconds": 0.15
+                              }
+                            },
+                            "children": [
+                              {
+                                "icon": {
+                                  "bind": "cover",
+                                  "style": {
+                                    "size": [40, 40]
+                                  }
+                                }
+                              },
+                              {
+                                "text": {
+                                  "bind": "track",
+                                  "style": {
+                                    "font_size": 16,
+                                    "colour": [244, 247, 255],
+                                    "grow": 1
+                                  }
+                                }
+                              },
+                              {
+                                "text": {
+                                  "bind": "time",
+                                  "style": {
+                                    "font_size": 14,
+                                    "colour": [162, 179, 203],
+                                    "tabular": true
+                                  }
+                                }
+                              }
+                            ]
+                          }
+                        },
+                        "size_classes": {
+                          "compact": {
+                            "style": {
+                              "anchor": "top_left",
+                              "left": 16,
+                              "top": 56,
+                              "size": [336, 162]
+                            }
+                          }
+                        },
+                        "style": {
+                          "anchor": "top_left",
+                          "left": 24,
+                          "top": 76,
+                          "size": [490, 168]
+                        }
+                      }
+                    }
+                  ],
+                  "size_classes": {
+                    "compact": {
+                      "style": {
+                        "anchor": "top_left",
+                        "left": 0,
+                        "top": 282,
+                        "size": [368, 234]
+                      }
+                    }
+                  },
+                  "style": {
+                    "extends": "$card",
+                    "anchor": "top_left",
+                    "left": 0,
+                    "top": 344,
+                    "size": [538, 268]
+                  }
+                }
+              },
+              {
+                "box": {
+                  "id": "mixer",
+                  "children": [
+                    {
+                      "text": {
+                        "text": "Mixer",
+                        "size_classes": {
+                          "compact": {
+                            "style": {
+                              "left": 16,
+                              "top": 16,
+                              "font_size": 20
+                            }
+                          }
+                        },
+                        "style": {
+                          "anchor": "top_left",
+                          "left": 24,
+                          "top": 20,
+                          "font_size": 24,
+                          "colour": [244, 247, 255]
+                        }
+                      }
+                    },
+                    {
+                      "select": {
+                        "bind": "mode",
+                        "options": ["Stereo", "Mono", "Spatial"],
+                        "size_classes": {
+                          "compact": {
+                            "style": {
+                              "anchor": "top_left",
+                              "left": 204,
+                              "top": 10,
+                              "size": [148, 36]
+                            }
+                          }
+                        },
+                        "style": {
+                          "anchor": "top_left",
+                          "left": 368,
+                          "top": 15,
+                          "size": [170, 40],
+                          "extends": "$control"
+                        }
+                      }
+                    },
+                    {
+                      "text": {
+                        "text": "Output",
+                        "size_classes": {
+                          "compact": {
+                            "style": {
+                              "left": 16,
+                              "top": 68,
+                              "font_size": 15
+                            }
+                          }
+                        },
+                        "style": {
+                          "anchor": "top_left",
+                          "left": 24,
+                          "top": 78,
+                          "font_size": 16,
+                          "colour": [244, 247, 255]
+                        }
+                      }
+                    },
+                    {
+                      "slider": {
+                        "bind": "level",
+                        "size_classes": {
+                          "compact": {
+                            "style": {
+                              "anchor": "top_left",
+                              "left": 88,
+                              "top": 62,
+                              "size": [198, 30]
+                            }
+                          }
+                        },
+                        "style": {
+                          "anchor": "top_left",
+                          "left": 108,
+                          "top": 74,
+                          "size": [364, 30],
+                          "colour": [183, 166, 255]
+                        }
+                      }
+                    },
+                    {
+                      "radial": {
+                        "bind": "level",
+                        "size_classes": {
+                          "compact": {
+                            "style": {
+                              "anchor": "top_left",
+                              "left": 310,
+                              "top": 58,
+                              "size": [36, 36]
+                            }
+                          }
+                        },
+                        "style": {
+                          "anchor": "top_left",
+                          "left": 498,
+                          "top": 68,
+                          "size": [40, 40],
+                          "colour": [183, 166, 255]
+                        }
+                      }
+                    },
+                    {
+                      "scroll": {
+                        "id": "effects",
+                        "children": [
+                          {
+                            "fragment": "chip",
+                            "args": {
+                              "title": "Echo",
+                              "key": "echo"
+                            },
+                            "size_classes": {
+                              "compact": {
+                                "style": {
+                                  "size": [62, 38],
+                                  "font_size": 13
+                                }
+                              }
+                            }
+                          },
+                          {
+                            "fragment": "chip",
+                            "args": {
+                              "title": "Reverb",
+                              "key": "verb"
+                            },
+                            "size_classes": {
+                              "compact": {
+                                "style": {
+                                  "size": [62, 38],
+                                  "font_size": 13
+                                }
+                              }
+                            }
+                          },
+                          {
+                            "fragment": "chip",
+                            "args": {
+                              "title": "Bass",
+                              "key": "bass"
+                            },
+                            "size_classes": {
+                              "compact": {
+                                "style": {
+                                  "size": [62, 38],
+                                  "font_size": 13
+                                }
+                              }
+                            }
+                          },
+                          {
+                            "fragment": "chip",
+                            "args": {
+                              "title": "Delay",
+                              "key": "delay"
+                            },
+                            "size_classes": {
+                              "compact": {
+                                "style": {
+                                  "size": [62, 38],
+                                  "font_size": 13
+                                }
+                              }
+                            }
+                          },
+                          {
+                            "fragment": "chip",
+                            "args": {
+                              "title": "Air",
+                              "key": "air"
+                            },
+                            "size_classes": {
+                              "compact": {
+                                "style": {
+                                  "size": [62, 38],
+                                  "font_size": 13
+                                }
+                              }
+                            }
+                          }
+                        ],
+                        "size_classes": {
+                          "compact": {
+                            "style": {
+                              "anchor": "top_left",
+                              "left": 16,
+                              "top": 112,
+                              "size": [336, 44],
+                              "gap": 6
+                            }
+                          }
+                        },
+                        "style": {
+                          "anchor": "top_left",
+                          "left": 24,
+                          "top": 126,
+                          "size": [514, 44],
+                          "flex": "row",
+                          "gap": 10
+                        }
+                      }
+                    },
+                    {
+                      "text": {
+                        "text": "LEVELS",
+                        "size_classes": {
+                          "compact": {
+                            "style": {
+                              "left": 16,
+                              "top": 176,
+                              "font_size": 12
+                            }
+                          }
+                        },
+                        "style": {
+                          "anchor": "top_left",
+                          "left": 24,
+                          "top": 191,
+                          "font_size": 12,
+                          "colour": [162, 179, 203],
+                          "letter_spacing": 2
+                        }
+                      }
+                    },
+                    {
+                      "repeat": {
+                        "list": "meters",
+                        "item": {
+                          "bar": {
+                            "bind": "value",
+                            "style": {
+                              "size": [304, 9],
+                              "colour": [108, 247, 201]
+                            },
+                            "size_classes": {
+                              "compact": {
+                                "style": {
+                                  "size": [172, 9]
+                                }
+                              }
+                            }
+                          }
+                        },
+                        "size_classes": {
+                          "compact": {
+                            "style": {
+                              "anchor": "top_left",
+                              "left": 16,
+                              "top": 202,
+                              "size": [174, 26]
+                            }
+                          }
+                        },
+                        "style": {
+                          "anchor": "top_left",
+                          "left": 24,
+                          "top": 214,
+                          "size": [310, 26],
+                          "flex": "column",
+                          "gap": 4
+                        }
+                      }
+                    },
+                    {
+                      "nine": {
+                        "image": "frame",
+                        "size_classes": {
+                          "compact": {
+                            "style": {
+                              "anchor": "top_left",
+                              "left": 220,
+                              "top": 186,
+                              "size": [132, 48]
+                            }
+                          }
+                        },
+                        "style": {
+                          "anchor": "top_left",
+                          "left": 384,
+                          "top": 192,
+                          "size": [154, 48],
+                          "slice": 5,
+                          "tint": [0.15, 0.15, 0.26]
+                        }
+                      }
+                    },
+                    {
+                      "text": {
+                        "text": "24 BIT",
+                        "size_classes": {
+                          "compact": {
+                            "style": {
+                              "left": 245,
+                              "top": 198,
+                              "font_size": 18
+                            }
+                          }
+                        },
+                        "style": {
+                          "anchor": "top_left",
+                          "left": 413,
+                          "top": 202,
+                          "font_size": 20,
+                          "colour": [205, 196, 255],
+                          "letter_spacing": 3,
+                          "text_outline": {
+                            "width": 1,
+                            "colour": [20, 15, 44]
+                          }
+                        }
+                      }
+                    }
+                  ],
+                  "size_classes": {
+                    "compact": {
+                      "style": {
+                        "anchor": "top_left",
+                        "left": 0,
+                        "top": 530,
+                        "size": [368, 266]
+                      }
+                    }
+                  },
+                  "style": {
+                    "extends": "$card",
+                    "anchor": "top_left",
+                    "left": 558,
+                    "top": 344,
+                    "size": [562, 268]
+                  }
+                }
+              }
+            ],
+            "size_classes": {
+              "compact": {
+                "style": {
+                  "size": [368, 796]
+                }
+              }
+            },
+            "style": {
+              "size": [1120, 612]
+            }
+          }
+        }
+      ]
+    }
+  }
+}

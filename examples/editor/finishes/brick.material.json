@@ -1,0 +1,13 @@
+{
+  "shading": "Pbr",
+  "base_color": [
+    0.71,
+    0.18,
+    0.085,
+    1
+  ],
+  "roughness": 0.84,
+  "metallic": 0,
+  "base_color_texture": "finishes/brick.png",
+  "normal_texture": "finishes/brick-n.png"
+}

@@ -1,0 +1,685 @@
+//! Camera motion, depth of field and temporal image reconstruction.
+
+use super::*;
+use crate::{
+    CameraEffects,
+    geometry::{entry, texture, uniform},
+};
+use wgpu::util::DeviceExt;
+
+impl crate::Scene {
+    /// Associate dynamic draws with a persistent entity. Keep draw order within
+    /// the entity stable and use each ID once per frame.
+    pub fn with_motion_id(&mut self, id: u64, submit: impl FnOnce(&mut Self)) {
+        let first = self.instances.len();
+        submit(self);
+        for slot in first..self.instances.len() {
+            self.motion_ids.insert(slot, (id, slot - first));
+        }
+    }
+}
+
+struct Pose {
+    root: Mat4,
+    base: u32,
+    vertices: Buffer,
+    revision: u64,
+}
+
+#[derive(Clone, Copy, Pod, Zeroable)]
+#[repr(C)]
+struct Transform {
+    current: Mat4,
+    previous: Mat4,
+    bases: [u32; 4],
+}
+
+impl Renderer {
+    /// Replace a primitive with a blended pose before skinning. Keep topology,
+    /// joint indices, weights and conservative animation bounds unchanged.
+    /// All draws of this model share the blend. Returns false on a size or ID mismatch.
+    pub fn set_morph_vertices(
+        &mut self,
+        device: &Device,
+        model: ModelId,
+        mesh: usize,
+        primitive: usize,
+        vertices: &[amper_assets::Vertex],
+    ) -> bool {
+        let Some(part) = self
+            .models
+            .edit()
+            .get_mut(&model.0)
+            .and_then(|(_, m)| m.meshes.get_mut(mesh))
+            .and_then(|m| m.primitives.get_mut(primitive))
+        else {
+            return false;
+        };
+        if size_of_val(vertices) as u64 != part.vertices.size() || vertices.is_empty() {
+            return false;
+        }
+        part.vertices = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("morph pose"),
+            contents: bytemuck::cast_slice(vertices),
+            usage: BufferUsages::VERTEX,
+        });
+        true
+    }
+
+    /// Animate focus or exposure duration without rebuilding the pass graph.
+    pub fn set_camera_effects(&mut self, effects: CameraEffects) {
+        let old = self.camera_effects.effective();
+        self.camera_effects = effects;
+        let new = effects.effective();
+        if let Some(t) = &mut self.targets {
+            let lens = t.lens.get_mut().unwrap();
+            if new == Default::default()
+                || old.taa != new.taa
+                || old.spatial_upscale != new.spatial_upscale
+                || (old.shutter_angle > 0.) != (new.shutter_angle > 0.)
+            {
+                *lens = None;
+            } else if let Some(lens) = lens {
+                lens.effects = new;
+            }
+        }
+    }
+    /// Call on camera cuts or changes to untagged submission order.
+    pub fn reset_camera_history(&mut self) {
+        if let Some(t) = &mut self.targets
+            && let Some(lens) = t.lens.get_mut().unwrap()
+        {
+            lens.index = 0;
+            lens.roots.clear();
+            lens.joints.clear();
+        }
+    }
+    /// Bytes tracked for camera effect textures and palettes, zero before allocation.
+    /// # Panics
+    /// Panics if a prior failure poisoned the camera resource lock.
+    pub fn camera_texture_bytes(&self) -> u64 {
+        self.targets
+            .as_ref()
+            .and_then(|t| {
+                t.lens
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .map(|l| l.bytes + l.palette_bytes)
+            })
+            .unwrap_or(0)
+    }
+}
+
+impl CameraEffects {
+    pub(super) fn effective(mut self) -> Self {
+        if cfg!(all(target_arch = "wasm32", feature = "webgl2")) {
+            self.shutter_angle = 0.;
+            if let Some(d) = &mut self.dof {
+                d.bokeh_quality = Preset::Mobile;
+            }
+        }
+        if !self.taa && !self.spatial_upscale {
+            self.sharpening = 0.;
+        }
+        self
+    }
+}
+
+pub(super) fn jitter(index: usize, [w, h]: [u32; 2]) -> Mat4 {
+    // Eight samples of a centred Halton sequence.
+    let [x, y] = [
+        [0., -3.],
+        [-4., 3.],
+        [4., -7.],
+        [-6., -1.],
+        [2., 5.],
+        [-2., -5.],
+        [6., 1.],
+        [-7., 7.],
+    ][index % 8];
+    Mat4::from_translation(Vec3::new(
+        (x + 0.875) / 8. / w as f32,
+        y / 9. / h as f32,
+        0.,
+    ))
+}
+
+#[derive(Clone, Copy, Pod, Zeroable)]
+#[repr(C)]
+struct Params {
+    inverse: Mat4,
+    previous: Mat4,
+    view: Mat4,
+    lens: [f32; 4],
+    flags: [f32; 4],
+    extra: [f32; 4],
+    jitter_uv: [f32; 4],
+    earlier: Mat4,
+}
+
+pub(super) struct Lens {
+    pub index: usize,
+    pub output: [u32; 2],
+    bytes: u64,
+    effects: CameraEffects,
+    previous: Mat4,
+    earlier: Mat4,
+    last_shift: [f32; 2],
+    tiles: Option<(RenderPipeline, TextureView)>,
+    roots: BTreeMap<(DrawKey, Option<u64>, usize), Pose>,
+    joints: Vec<Mat4>,
+    palette_bytes: u64,
+    vectors: Option<RenderPipeline>,
+    velocity: TextureView,
+    prior_velocity: TextureView,
+    history: [TextureView; 2],
+    resolved: TextureView,
+    scaled: Option<TextureView>,
+    params: Buffer,
+    layout: BindGroupLayout,
+    sampler: Sampler,
+    temporal: Option<RenderPipeline>,
+    gather: RenderPipeline,
+    spatial: Option<RenderPipeline>,
+}
+
+pub(super) const GL: bool = cfg!(all(target_arch = "wasm32", feature = "webgl2"));
+fn samples(p: Preset) -> f32 {
+    match p {
+        Preset::Mobile => 6.,
+        Preset::Medium => 12.,
+        Preset::High => 24.,
+    }
+}
+
+impl Lens {
+    /// Allocates camera effect resources for the selected view and output dimensions.
+    pub fn new(
+        r: &Renderer,
+        gpu: &GpuCx<'_>,
+        t: &Targets,
+        output: [u32; 2],
+        effects: CameraEffects,
+    ) -> Self {
+        let d = gpu.device;
+        let ctx = PipelineCtx::with_cache(d, &r.collector, gpu.cache);
+        let preset = r.format.preset;
+        let fmt = preset.color_format();
+        let taa = effects.taa && !GL;
+        let motion = taa || effects.shutter_angle > 0.;
+        let mut bytes = 0;
+        let mut alloc = |name: &str, size: [u32; 2], format: TextureFormat| {
+            bytes += u64::from(size[0])
+                * u64::from(size[1])
+                * if format == TextureFormat::Rgba16Float {
+                    8
+                } else {
+                    4
+                };
+            target(d, name, size, format, 1, TextureUsages::TEXTURE_BINDING)
+        };
+        let velocity = if motion {
+            alloc("motion vectors", t.size, TextureFormat::Rgba16Float)
+        } else {
+            alloc("unused motion", [1; 2], fmt)
+        };
+        let prior_velocity = if taa {
+            alloc("prior motion", t.size, TextureFormat::Rgba16Float)
+        } else {
+            t.color.clone()
+        };
+        let history = std::array::from_fn(|_| {
+            if taa {
+                alloc("temporal history", t.size, TextureFormat::Rgba16Float)
+            } else {
+                velocity.clone()
+            }
+        });
+        let resolved = alloc("lens", t.size, fmt);
+        let scaled = (effects.spatial_upscale && output != t.size)
+            .then(|| alloc("spatial reconstruction", output, fmt));
+        let float = |binding| texture(binding, TextureSampleType::Float { filterable: true });
+        let layout = d.create_bind_group_layout(&BindGroupLayoutDescriptor {
+            label: Some("lens"),
+            entries: &[
+                uniform(0, ShaderStages::FRAGMENT),
+                float(1),
+                texture(2, TextureSampleType::Float { filterable: false }),
+                float(3),
+                float(4),
+                float(6),
+                entry(
+                    5,
+                    ShaderStages::FRAGMENT,
+                    BindingType::Sampler(SamplerBindingType::Filtering),
+                ),
+            ],
+        });
+        let source = concat!(
+            include_str!("../shaders/fullscreen.wgsl"),
+            include_str!("../shaders/lens.wgsl")
+        );
+        let pipeline =
+            |name, format| crate::post::fullscreen(ctx, name, source, name, &layout, format);
+        let temporal = taa.then(|| pipeline("temporal", TextureFormat::Rgba16Float));
+        let spatial = scaled.as_ref().map(|_| pipeline("spatial", fmt));
+        let gather = pipeline("gather_lens", fmt);
+        let tiles = (effects.shutter_angle > 0.).then(|| {
+            (
+                pipeline("motion_tiles", TextureFormat::Rgba16Float),
+                alloc(
+                    "shutter tiles",
+                    t.size.map(|v| v.div_ceil(16)),
+                    TextureFormat::Rgba16Float,
+                ),
+            )
+        });
+        let vectors = motion.then(|| {
+            let attributes = vertex_attr_array![
+                1=>Float32x4, 2=>Float32x4, 3=>Float32x4, 4=>Float32x4,
+                5=>Float32x4, 6=>Float32x4, 7=>Float32x4, 8=>Float32x4, 9=>Uint32x2
+            ];
+            let module = ctx.create_shader_module(ShaderModuleDescriptor {
+                label: Some("object velocity"),
+                source: ShaderSource::Wgsl(include_str!("../shaders/velocity.wgsl").into()),
+            });
+            ctx.create_render_pipeline(
+                crate::pipeline_stats::PipelineOrigin::Post,
+                &RenderPipelineDescriptor {
+                    label: Some("object velocity"),
+                    layout: Some(&d.create_pipeline_layout(&PipelineLayoutDescriptor {
+                        label: None,
+                        bind_group_layouts: &[
+                            Some(&layout),
+                            Some(&d.create_bind_group_layout(&BindGroupLayoutDescriptor {
+                                label: Some("velocity joints"),
+                                entries: &[BindGroupLayoutEntry {
+                                    visibility: ShaderStages::VERTEX,
+                                    ..texture(0, TextureSampleType::Float { filterable: false })
+                                }],
+                            })),
+                        ],
+                        immediate_size: 0,
+                    })),
+                    vertex: VertexState {
+                        module: &module,
+                        entry_point: Some("project"),
+                        compilation_options: Default::default(),
+                        buffers: &[
+                            Some(VertexBufferLayout {
+                                array_stride: size_of::<amper_assets::Vertex>() as u64,
+                                step_mode: VertexStepMode::Vertex,
+                                attributes: &[
+                                    vertex_attr_array![0=>Float32x3][0],
+                                    VertexAttribute {
+                                        shader_location: 10,
+                                        offset: 24,
+                                        format: VertexFormat::Uint8x4,
+                                    },
+                                    VertexAttribute {
+                                        shader_location: 11,
+                                        offset: 28,
+                                        format: VertexFormat::Unorm8x4,
+                                    },
+                                ],
+                            }),
+                            Some(VertexBufferLayout {
+                                array_stride: size_of::<Transform>() as u64,
+                                step_mode: VertexStepMode::Instance,
+                                attributes: &attributes,
+                            }),
+                            Some(VertexBufferLayout {
+                                array_stride: size_of::<amper_assets::Vertex>() as u64,
+                                step_mode: VertexStepMode::Vertex,
+                                attributes: &vertex_attr_array![12=>Float32x3],
+                            }),
+                        ],
+                    },
+                    fragment: Some(FragmentState {
+                        module: &module,
+                        entry_point: Some("velocity"),
+                        compilation_options: Default::default(),
+                        targets: &[Some(TextureFormat::Rgba16Float.into())],
+                    }),
+                    primitive: Default::default(),
+                    depth_stencil: None,
+                    multisample: Default::default(),
+                    multiview_mask: None,
+                    cache: gpu.cache,
+                },
+            )
+        });
+        Self {
+            index: 0,
+            output,
+            bytes,
+            effects,
+            previous: Mat4::IDENTITY,
+            earlier: Mat4::IDENTITY,
+            last_shift: [0.; 2],
+            tiles,
+            roots: Default::default(),
+            joints: Vec::new(),
+            palette_bytes: 0,
+            vectors,
+            velocity,
+            prior_velocity,
+            history,
+            resolved,
+            scaled,
+            params: d.create_buffer(&BufferDescriptor {
+                label: Some("camera settings"),
+                size: size_of::<Params>() as u64,
+                usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+            layout,
+            sampler: d.create_sampler(&SamplerDescriptor {
+                mag_filter: FilterMode::Linear,
+                min_filter: FilterMode::Linear,
+                ..Default::default()
+            }),
+            temporal,
+            gather,
+            spatial,
+        }
+    }
+
+    /// Encodes the enabled camera effects and supplies the resulting binding for presentation.
+    pub fn encode(
+        &mut self,
+        r: &Renderer,
+        gpu: &GpuCx<'_>,
+        encoder: &mut CommandEncoder,
+        t: &Targets,
+        f: &FrameGpu<'_>,
+        stats: &mut FrameStats,
+    ) -> (BindGroup, usize) {
+        let e = self.effects;
+        let p = r.format.preset;
+        let lens = e.dof.unwrap_or_default();
+        let focal = lens.focal_length_mm.clamp(1., 500.) * 0.001;
+        let focus = lens.focus_distance.max(focal + 0.001);
+        let radius = if e.dof.is_some() {
+            focal * focal * t.size[1] as f32
+                / (0.048 * lens.aperture_f_number.max(0.1) * (focus - focal))
+        } else {
+            0.
+        };
+        let vp = f.view_projection;
+        let prev = if self.index == 0 { vp } else { self.previous };
+        // Remove sampling jitter from the physical shutter path only.
+        let shift = if self.temporal.is_some() && self.index > 0 {
+            (jitter(self.index - 1, t.size).w_axis - jitter(self.index, t.size).w_axis) * 0.5
+        } else {
+            glam::Vec4::ZERO
+        };
+        let jitter_uv = jitter(self.index, t.size).w_axis * 0.5;
+        let params = Params {
+            earlier: if self.index < 2 { prev } else { self.earlier },
+            jitter_uv: [
+                jitter_uv.x,
+                -jitter_uv.y,
+                self.last_shift[0],
+                self.last_shift[1],
+            ],
+            inverse: vp.inverse(),
+            previous: prev,
+            view: r.frame_view(f).unwrap_or(Mat4::IDENTITY),
+            lens: [
+                focus,
+                radius,
+                samples(p).min(samples(lens.bokeh_quality)),
+                e.shutter_angle.clamp(0., 360.) / 360.,
+            ],
+            flags: [
+                (p != Preset::High) as u8 as f32,
+                (self.index != 0) as u8 as f32,
+                e.sharpening.clamp(0., 1.),
+                (GL && e.taa) as u8 as f32,
+            ],
+            extra: [
+                (self.temporal.is_some() && self.scaled.is_none()) as u8 as f32,
+                samples(p),
+                shift.x,
+                -shift.y,
+            ],
+        };
+        gpu.queue
+            .write_buffer(&self.params, 0, bytemuck::bytes_of(&params));
+        let d = gpu.device;
+        let bind = |src, vel, history| {
+            d.create_bind_group(&BindGroupDescriptor {
+                label: Some("camera inputs"),
+                layout: &self.layout,
+                entries: &[
+                    BindGroupEntry {
+                        binding: 0,
+                        resource: self.params.as_entire_binding(),
+                    },
+                    view_entry(1, src),
+                    view_entry(2, &t.scene_depth),
+                    view_entry(3, vel),
+                    view_entry(4, history),
+                    view_entry(6, &self.prior_velocity),
+                    BindGroupEntry {
+                        binding: 5,
+                        resource: BindingResource::Sampler(&self.sampler),
+                    },
+                ],
+            })
+        };
+        let mut draws = 0;
+        let mut begin = r.timings.as_ref().map(|t| {
+            let mut stamp = t.pass(5);
+            stamp.end_of_pass_write_index = None;
+            stamp
+        });
+        if let Some(pipe) = &self.vectors {
+            let mut roots = BTreeMap::new();
+            let mut matrices = Vec::new();
+            let mut batches = Vec::new();
+            // Publication order can change. Remember the base alongside each
+            // draw and keep one copy of shared joints, independent of arena capacity.
+            let current = f
+                .palettes
+                .published_ranges()
+                .next()
+                .map_or(&[][..], |(_, m)| m);
+            for j in &r.dynamic_jobs {
+                if j.clearance[0] < 0. {
+                    continue;
+                }
+                let (root, base) = j.instance.motion_transform();
+                let (id, slot) = f
+                    .scene
+                    .motion_ids
+                    .get(&j.submission_slot)
+                    .map_or((None, j.submission_slot), |&(id, slot)| (Some(id), slot));
+                let key = (j.key, id, slot);
+                let (model, mesh, primitive, _, _) = j.key;
+                let (revision, m) = &r.models[&model];
+                let vertices = &m.meshes[mesh].primitives[primitive].vertices;
+                roots.insert(
+                    key,
+                    Pose {
+                        root,
+                        base,
+                        vertices: vertices.clone(),
+                        revision: *revision,
+                    },
+                );
+                let Some(old) = self.roots.get(&key) else {
+                    continue;
+                };
+                let rigid = base == u32::MAX;
+                if old.revision != *revision
+                    || rigid != (old.base == u32::MAX)
+                    || vertices.size() != old.vertices.size()
+                    || (rigid && root == old.root && *vertices == old.vertices)
+                {
+                    continue;
+                }
+                matrices.push(Transform {
+                    current: vp * root,
+                    previous: prev * old.root,
+                    bases: [base, old.base, 0, 0],
+                });
+                match batches.last_mut() {
+                    Some((key, buffer, count)) if *key == j.key && *buffer == old.vertices => {
+                        *count += 1
+                    }
+                    _ => batches.push((j.key, old.vertices.clone(), 1u32)),
+                }
+            }
+            self.roots = roots;
+            let offset = self.joints.len() as u32;
+            if matrices.iter().any(|m| m.bases[0] != u32::MAX) {
+                for m in &mut matrices {
+                    if m.bases[0] != u32::MAX {
+                        m.bases[0] += offset;
+                    }
+                }
+                self.joints.extend_from_slice(current);
+            } else {
+                self.joints.clear();
+            }
+            self.palette_bytes = 0;
+            let mut pass = stats.begin_pass(
+                encoder,
+                &RenderPassDescriptor {
+                    label: Some("object velocity"),
+                    timestamp_writes: begin.take(),
+                    color_attachments: &[attachment(
+                        &self.velocity,
+                        None,
+                        LoadOp::Clear(Color::TRANSPARENT),
+                    )],
+                    ..Default::default()
+                },
+                FrameStage::Post,
+            );
+            if !matrices.is_empty() {
+                let buffer = d.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("motion transforms"),
+                    contents: bytemuck::cast_slice(&matrices),
+                    usage: BufferUsages::VERTEX,
+                });
+                // Four adjacent RGBA texels per matrix. Texture loads work
+                // on adapters with no vertex storage buffers.
+                let width = self.joints.len().clamp(1, 256);
+                let height = self.joints.len().max(1).div_ceil(width);
+                self.joints.resize(width * height, Mat4::IDENTITY);
+                self.palette_bytes = (width * height * 64) as u64;
+                let atlas = d.create_texture_with_data(
+                    gpu.queue,
+                    &TextureDescriptor {
+                        label: Some("velocity poses"),
+                        size: Extent3d {
+                            width: width as u32 * 4,
+                            height: height as u32,
+                            depth_or_array_layers: 1,
+                        },
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: TextureDimension::D2,
+                        format: TextureFormat::Rgba32Float,
+                        usage: TextureUsages::TEXTURE_BINDING,
+                        view_formats: &[],
+                    },
+                    wgpu::util::TextureDataOrder::default(),
+                    bytemuck::cast_slice(&self.joints),
+                );
+                let poses = d.create_bind_group(&BindGroupDescriptor {
+                    label: None,
+                    layout: &pipe.get_bind_group_layout(1),
+                    entries: &[view_entry(0, &atlas.create_view(&Default::default()))],
+                });
+                pass.set_pipeline(pipe);
+                pass.set_bind_group(1, &poses, &[]);
+                pass.set_bind_group(0, &bind(&t.color, &t.color, &t.color), &[]);
+                let mut first = 0;
+                for ((model, mesh, primitive, _, level), old, count) in batches {
+                    let part = &r.models[&model].1.meshes[mesh].primitives[primitive];
+                    pass.set_vertex_buffer(0, part.vertices.slice(..));
+                    pass.set_vertex_buffer(
+                        1,
+                        buffer.slice(first * size_of::<Transform>() as u64..),
+                    );
+                    pass.set_vertex_buffer(2, old.slice(..));
+                    pass.set_index_buffer(part.indices.slice(..), part.index_format);
+                    let indices = if level == 0 {
+                        0..part.count
+                    } else {
+                        part.levels[level as usize - 1].indices.clone()
+                    };
+                    pass.draw_indexed(indices, 0, 0..count);
+                    first += u64::from(count);
+                    draws += 1;
+                }
+            }
+            self.joints.clear();
+            if self.roots.values().any(|pose| pose.base != u32::MAX) {
+                self.joints.extend_from_slice(current);
+            }
+        }
+        // A uniform image translation has no relative foreground motion.
+        let reprojection = prev * vp.inverse();
+        let uniform_pan = reprojection.x_axis.abs_diff_eq(glam::Vec4::X, 1e-5)
+            && reprojection.y_axis.abs_diff_eq(glam::Vec4::Y, 1e-5)
+            && reprojection.z_axis.abs_diff_eq(glam::Vec4::Z, 1e-5)
+            && (reprojection.w_axis.w - 1.).abs() < 1e-5;
+        let need_tiles = draws > 0 || !uniform_pan;
+        let mut run = |name, pipe, out, src, hist| {
+            blit(
+                encoder,
+                name,
+                out,
+                pipe,
+                &bind(src, &self.velocity, hist),
+                begin.take(),
+                (stats, FrameStage::Post),
+            );
+            draws += 1;
+        };
+        let mut src = &t.color;
+        if let Some(pipe) = &self.temporal {
+            let i = self.index % 2;
+            run(
+                "temporal",
+                pipe,
+                &self.history[i],
+                src,
+                &self.history[1 - i],
+            );
+            src = &self.history[i];
+        }
+        let mut coverage = &t.color;
+        if let Some((pipe, tiles)) = &self.tiles
+            && need_tiles
+        {
+            run("shutter tiles", pipe, tiles, src, &t.color);
+            coverage = tiles;
+        }
+        run("camera lens", &self.gather, &self.resolved, src, coverage);
+        if let Some((pipe, out)) = self.spatial.as_ref().zip(self.scaled.as_ref()) {
+            run("spatial", pipe, out, &self.resolved, &t.color);
+        }
+        if self.temporal.is_some() {
+            std::mem::swap(&mut self.velocity, &mut self.prior_velocity);
+        }
+        self.index += 1;
+        self.earlier = prev;
+        self.last_shift = [shift.x, -shift.y];
+        self.previous = vp;
+        (
+            r.post.bind(
+                d,
+                self.scaled.as_ref().unwrap_or(&self.resolved),
+                t.bloom.as_ref().map(|b| &b.result),
+            ),
+            draws,
+        )
+    }
+}

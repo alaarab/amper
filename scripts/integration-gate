@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+# Run from a dedicated worktree. Each pair selects a package and a test
+# filter, including callers. Add --release for the release-only checks.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+if [[ ${1:-} == --full ]]; then
+    (( $# == 1 )) || exit 2
+    export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-"$HOME/.cache/amper-build/amper"}
+    mkdir -p .scratch
+    exec python3 scripts/full-gate.py
+fi
+release=0
+if [[ ${1:-} == --release ]]; then release=1; shift; fi
+if (( $# == 0 || $# % 2 )); then
+    echo "usage: bash scripts/integration-gate --full | [--release] PACKAGE FILTER [CALLER FILTER ...]" >&2
+    exit 2
+fi
+export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-"$HOME/.cache/amper-build/amper"}
+lock=()
+if [[ -n ${AMPER_LOCK_RUNNER:-} ]]; then
+    lock=("$AMPER_LOCK_RUNNER" lock test --)
+fi
+heavy() {
+    timeout -k 10 1800 "${lock[@]}" scripts/with-sccache cargo "$@"
+}
+
+# Cargo reuses artifacts. Always rerun tests. Keep the heavy steps serialized.
+# Start independent source checks while waiting for the first build slot.
+packages=()
+pairs=("$@")
+while (( $# )); do
+    packages+=(-p "$1")
+    shift 2
+done
+git rev-parse HEAD
+AMPER_FORMAT_CACHE="$CARGO_TARGET_DIR/.format-checks" timeout -k 10 900 scripts/precheck &
+source_checks=$!
+status=0
+heavy check --locked "${packages[@]}" || status=$?
+wait "$source_checks" || status=$?
+(( status == 0 )) || exit "$status"
+
+set -- "${pairs[@]}"
+while (( $# )); do
+    heavy test --locked -p "$1" "$2" | awk '
+        { print }
+        /^test result: ok\. [0-9]+ passed/ { passed += $4 }
+        END { if (!passed) { print "No passing tests for filter" > "/dev/stderr"; exit 1 } }
+    '
+    shift 2
+done
+if (( release )); then
+    timeout -k 10 300 mdbook build book &
+    book=$!
+    heavy deny --exclude-dev check advisories licenses sources || status=$?
+    wait "$book" || status=$?
+    (( status == 0 )) || exit "$status"
+    heavy run --locked -p amper_tools --bin amper -- third-party --check
+    export RUSTDOCFLAGS="-D rustdoc::broken_intra_doc_links -D rustdoc::private_intra_doc_links"
+    heavy doc --locked --workspace --no-deps
+fi

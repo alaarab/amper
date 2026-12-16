@@ -1,0 +1,7 @@
+{
+  "root": {"box": {"id": "gold", "style": {"flex": "row", "gap": 14, "align": "center", "padding": 14,
+    "background": "$colours.chip", "radius": 10}, "children": [
+    {"text": {"text": "Gold", "style": {"font_size": 30, "colour": "$colours.muted"}}},
+    {"text": {"id": "gold_value", "bind": "gold", "style": {"font_size": 30, "colour": "$colours.accent"}}}
+  ]}}
+}

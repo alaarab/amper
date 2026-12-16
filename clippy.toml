@@ -1,0 +1,35 @@
+# Determinism rules (docs/architecture.md 4.1). Rules code must go through amper_core::det.
+# Crates that are not rules (client, net) may allow these lints locally.
+disallowed-methods = [
+    { path = "f32::sin", reason = "use amper_core::det::sin (same bits native and wasm)" },
+    { path = "f32::cos", reason = "use amper_core::det::cos" },
+    { path = "f32::tan", reason = "use amper_core::det::tan" },
+    { path = "f32::asin", reason = "use amper_core::det::asin" },
+    { path = "f32::acos", reason = "use amper_core::det::acos" },
+    { path = "f32::atan", reason = "use amper_core::det::atan" },
+    { path = "f32::atan2", reason = "use amper_core::det::atan2" },
+    { path = "f32::sin_cos", reason = "use amper_core::det::sin and det::cos" },
+    { path = "f32::exp", reason = "use amper_core::det::exp" },
+    { path = "f32::ln", reason = "use amper_core::det::ln" },
+    { path = "f32::log", reason = "use amper_core::det" },
+    { path = "f32::log2", reason = "use amper_core::det" },
+    { path = "f32::log10", reason = "use amper_core::det" },
+    { path = "f32::powf", reason = "use amper_core::det::pow" },
+    { path = "f32::powi", reason = "use amper_core::det::pow or explicit multiplies" },
+    { path = "f32::hypot", reason = "use amper_core::det" },
+    { path = "f32::mul_add", reason = "C# never fuses; FMA changes bits" },
+    { path = "f32::min", reason = "use amper_core::det::min (.NET semantics: -0 < +0, NaN propagates)" },
+    { path = "f32::max", reason = "use amper_core::det::max (.NET semantics)" },
+    { path = "f32::clamp", reason = "use amper_core::det::clamp (.NET Math.Clamp semantics)" },
+    { path = "f32::round", reason = "C# MathF.Round is ties-to-even: use amper_core::det::round" },
+    { path = "f64::sin", reason = "use amper_core::det" },
+    { path = "f64::cos", reason = "use amper_core::det" },
+    { path = "f64::atan2", reason = "use amper_core::det" },
+    { path = "f64::mul_add", reason = "no FMA in rules" },
+    { path = "std::time::Instant::now", reason = "no wall clock in rules" },
+    { path = "std::time::SystemTime::now", reason = "no wall clock in rules" },
+]
+disallowed-types = [
+    { path = "std::collections::HashMap", reason = "iteration order is part of the result: use Vec, BTreeMap or amper_core::OrderedMap" },
+    { path = "std::collections::HashSet", reason = "iteration order is part of the result: use Vec or BTreeSet" },
+]

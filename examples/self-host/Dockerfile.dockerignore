@@ -1,0 +1,9 @@
+**
+!Cargo.toml
+!Cargo.lock
+!LICENSE-APACHE
+!LICENSE-MIT
+!README.md
+!crates/
+!crates/**
+!examples/self-host/check-server.sh

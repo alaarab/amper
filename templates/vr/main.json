@@ -1,0 +1,71 @@
+{
+  "ball": {
+    "components": {
+      "Mesh": {}
+    },
+    "transform": {
+      "translation": [
+        0,
+        1.25,
+        -0.6
+      ],
+      "scale": [
+        0.21,
+        0.21,
+        0.21
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ]
+    }
+  },
+  "mint": {
+    "components": {
+      "Mesh": {}
+    },
+    "transform": {
+      "translation": [
+        -0.34,
+        1.18,
+        -0.65
+      ],
+      "scale": [
+        0.21,
+        0.21,
+        0.21
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ]
+    }
+  },
+  "berry": {
+    "components": {
+      "Mesh": {}
+    },
+    "transform": {
+      "translation": [
+        0.34,
+        1.18,
+        -0.65
+      ],
+      "scale": [
+        0.21,
+        0.21,
+        0.21
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ]
+    }
+  }
+}

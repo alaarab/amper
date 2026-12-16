@@ -1,0 +1,17 @@
+{
+  "name": "script_tools",
+  "version": "1.0.0",
+  "engine": ">=0.2, <0.4",
+  "api": 1,
+  "extensions": {
+    "docks": [{"title":"Placement","side":"Bottom","text":"{selected}","buttons":["Lift"]}],
+    "widgets": [
+      {"name":"counter","side":"Right","extent":160,"property":["Appearance","copies"],
+       "script":"fn process(dt) {\n    let value = actor.get(\"Appearance\", \"copies\");\n    if input(\"pressed\") > 0 && actor.set(\"Appearance\", \"copies\", value + 1) {\n        value += 1;\n        emit(\"apply\");\n    }\n    emit(\"text|12|2|Add copy\");\n    emit(\"text|124|2|\" + value);\n}"}
+    ],
+    "tools": [
+      {"label":"Lift","shortcut":"F10","action":{"Script":"export let Placement__step = 250;\nfn ready() { translate(Vec3(0.0, Placement__step / 1000.0, 0.0)); }"}},
+      {"label":"Double","property":["Placement","step"],"action":{"Script":"fn ready() { actor.set(\"Placement\", \"step\", actor.get(\"Placement\", \"step\") * 2); }"}}
+    ]
+  }
+}

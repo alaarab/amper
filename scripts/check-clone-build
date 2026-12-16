@@ -1,0 +1,88 @@
+#!/usr/bin/env python3
+"""Check committed HEAD with Cargo restricted to the crates.io sparse registry."""
+import argparse
+import http.server
+import os
+from pathlib import Path
+import select
+import socket
+import subprocess
+import tempfile
+import threading
+import time
+import tomllib
+
+
+class RegistryProxy(http.server.BaseHTTPRequestHandler):
+    def do_CONNECT(self):
+        if self.path not in {"index.crates.io:443", "static.crates.io:443"}:
+            self.send_error(403)
+            return
+        with socket.create_connection((self.path.split(":")[0], 443), timeout=30) as remote:
+            self.send_response_only(200)
+            self.end_headers()
+            peers = {remote: self.connection, self.connection: remote}
+            self.connection.settimeout(30)
+            deadline = time.monotonic() + 600
+            for _ in range(1000000):
+                ready, _, _ = select.select(list(peers), [], [], 60)
+                if not ready or time.monotonic() >= deadline:
+                    raise TimeoutError("registry connection timed out")
+                for source in ready:
+                    data = source.recv(65536)
+                    if not data:
+                        return
+                    peers[source].sendall(data)
+
+
+def check(repo, port, options):
+    lock = tomllib.loads((repo / "Cargo.lock").read_text())
+    for package in lock["package"]:
+        source = package.get("source")
+        if source and source != "registry+https://github.com/rust-lang/crates.io-index":
+            raise SystemExit(f"non-crates.io source for {package['name']}: {source}")
+    for path in repo.rglob("Cargo.toml"):
+        reject_git(tomllib.loads(path.read_text()), path)
+    env = dict(os.environ)
+    for key in list(env):
+        if key.lower().endswith("_proxy") or key.startswith("CARGO_REGISTRIES_"):
+            del env[key]
+    env.pop("CARGO_BUILD_TARGET_DIR", None)
+    env.update(CARGO_NET_OFFLINE="false", CARGO_REGISTRIES_CRATES_IO_PROTOCOL="sparse",
+               CARGO_HTTP_PROXY=f"http://127.0.0.1:{port}", CARGO_HTTP_MULTIPLEXING="false")
+    # Ignore personal source replacements and cached private dependencies.
+    env["CARGO_HOME"] = str(repo.parent / "cargo-home")
+    env["CARGO_TARGET_DIR"] = str(repo.parent / "target")
+    for command in options.step or ("build", "test"):
+        packages = options.package
+        if command == "test" and not packages:
+            packages = ["amper_core", "amper_client_core", "amper_provenance"]
+        scope = [arg for package in packages for arg in ("-p", package)]
+        subprocess.run(["scripts/with-sccache", "cargo", command, "--locked", *scope], cwd=repo,
+                       env=env, check=True, timeout=3600)
+
+
+def reject_git(value, path):
+    if isinstance(value, dict):
+        if isinstance(value.get("git"), str):
+            raise SystemExit(f"git dependency in {path}")
+        for child in value.values():
+            reject_git(child, path)
+    elif isinstance(value, list):
+        for child in value:
+            reject_git(child, path)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("-p", "--package", action="append", default=[])
+    parser.add_argument("--step", choices=["build", "test"], action="append")
+    options = parser.parse_args()
+    root = Path(__file__).resolve().parents[1]
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = Path(tmp) / "engine"
+        subprocess.run(["git", "clone", "--quiet", "--no-local", "--depth=1",
+                        str(root), str(repo)], check=True, timeout=180)
+        with http.server.ThreadingHTTPServer(("127.0.0.1", 0), RegistryProxy) as proxy:
+            threading.Thread(target=proxy.serve_forever, daemon=True).start()
+            check(repo, proxy.server_port, options)

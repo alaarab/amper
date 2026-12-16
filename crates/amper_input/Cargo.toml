@@ -1,0 +1,30 @@
+[package]
+name = "amper_input"
+description = "Data-driven action maps, bindings, keyboard/mouse/gamepad input and frame-to-tick latching."
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+readme = "README.md"
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+keywords = ["gamedev", "game-engine", "input"]
+categories = ["game-development"]
+
+[dependencies]
+serde.workspace = true
+amper_client_core.workspace = true
+arrayvec.workspace = true
+winit = { workspace = true, features = ["serde"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+gilrs.workspace = true
+sdl2 = { version = "0.38", optional = true, features = ["bundled", "static-link", "hidapi"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen.workspace = true
+js-sys.workspace = true
+web-sys = { workspace = true, features = ["GamepadButton", "GamepadMappingType", "GamepadEvent", "EventTarget"] }
+
+[lints]
+workspace = true

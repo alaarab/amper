@@ -1,0 +1,23 @@
+{
+  "screen":"controls","layer":"modal","default_focus":"change","on_back":"controls.back",
+  "root":{"box":{"style":{"size":["100%","100%"],"align":"center","justify":"center","background":[0,0,0,0.65]},"children":[
+    {"box":{"id":"panel","style":{"size":[600,680],"padding":24,"gap":12,"background":[25,33,49],"radius":16},"children":[
+      {"text":{"id":"heading","bind":"controls.heading","style":{"size":[552,44],"font_size":32}}},
+      {"text":{"id":"action","bind":"controls.action","style":{"size":[552,40],"font_size":26}}},
+      {"text":{"id":"status","bind":"controls.status","style":{"size":[552,62],"font_size":26}}},
+      {"button":{"id":"change","label":"Change binding","on":{"activate":"controls.change"},"style":{"size":[552,54],"background":[21,111,99],"radius":10,"font_size":26}}},
+      {"box":{"style":{"size":[552,54],"flex":"row","gap":12},"children":[
+      {"button":{"id":"previous","label":"Previous","on":{"activate":"controls.previous"},"style":{"size":[270,54],"background":[49,65,90],"radius":10,"font_size":26}}},
+      {"button":{"id":"next","label":"Next action","on":{"activate":"controls.next"},"style":{"size":[270,54],"background":[49,65,90],"radius":10,"font_size":26}}}
+      ]}},
+      {"button":{"id":"slot","label":"Next binding / Add","on":{"activate":"controls.slot"},"style":{"size":[552,54],"background":[49,65,90],"radius":10,"font_size":26}}},
+      {"button":{"id":"direction","label":"Axis direction","on":{"activate":"controls.direction"},"style":{"size":[552,54],"background":[49,65,90],"radius":10,"font_size":26}}},
+      {"button":{"id":"clear","label":"Clear binding","on":{"activate":"controls.clear"},"style":{"size":[552,54],"background":[49,65,90],"radius":10,"font_size":26}}},
+      {"button":{"id":"reset","label":"Restore defaults","on":{"activate":"controls.reset"},"style":{"size":[552,54],"background":[49,65,90],"radius":10,"font_size":26}}},
+      {"box":{"style":{"size":[552,54],"flex":"row","gap":12},"children":[
+      {"button":{"id":"back","label":"Discard","on":{"activate":"controls.back"},"style":{"size":[270,54],"background":[49,65,90],"radius":10,"font_size":26}}},
+      {"button":{"id":"done","label":"Save and close","on":{"activate":"controls.done"},"style":{"size":[270,54],"background":[21,111,99],"radius":10,"font_size":26}}}
+      ]}}
+    ]}}
+  ]}}
+}

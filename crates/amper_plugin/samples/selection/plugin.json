@@ -1,0 +1,16 @@
+{
+  "name": "selection",
+  "version": "1.0.0",
+  "engine": ">=0.2, <0.4",
+  "api": 1,
+  "extensions": {
+    "docks": [{"side":"Bottom","title":"Selection","text":"{selected}","buttons":["Raise"]}],
+    "tools": [
+      {"label":"Raise","shortcut":"F10","action":{"Translate":[0,0.25,0]}},
+      {"label":"Brighter","property":["Light","power"],"action":{"Step":0.25}}
+    ],
+    "components": {
+      "Beacon":{"icon":"Light","fields":{"radius":{"kind":"f32","range":[0,100],"value":{"Number":2}}}}
+    }
+  }
+}

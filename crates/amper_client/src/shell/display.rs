@@ -1,0 +1,1145 @@
+//! Window surface configuration, acquisition and presentation.
+#[cfg(not(target_arch = "wasm32"))]
+use super::DisplayOutput;
+#[cfg(not(target_arch = "wasm32"))]
+use super::SurfaceStatus;
+#[cfg(target_arch = "wasm32")]
+use super::present_check::{
+    PresentCheck, PresentOutcome, PresentResult, PresentStatus, present_status,
+};
+#[cfg(target_arch = "wasm32")]
+use super::window::Wake;
+use super::{
+    DisplayStatus, PresentMode, WindowMode,
+    gpu::{GpuDevice, Renderer},
+    outputs::{self, Fitted},
+};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::settings::Resolution;
+use crate::{
+    Error,
+    app::{FrameRender, RenderSample},
+    render::wgpu,
+    settings::{Backend, DisplaySettings},
+};
+use std::sync::Arc;
+use wgpu::{
+    Backends, CurrentSurfaceTexture, Instance, InstanceDescriptor, PresentMode as WgpuMode,
+    Surface, SurfaceConfiguration, SurfaceTexture, TextureViewDescriptor,
+};
+#[cfg(target_arch = "wasm32")]
+use winit::event_loop::EventLoopProxy;
+use winit::{dpi::PhysicalSize, event_loop::ActiveEventLoop, window::Window};
+#[cfg(not(target_arch = "wasm32"))]
+use winit::{
+    monitor::{MonitorHandle, VideoModeHandle},
+    window::Fullscreen,
+};
+
+/// Concrete geometry behind automatic display choices at the start of a trial.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) struct WindowSnapshot {
+    monitor: Option<MonitorHandle>,
+    fullscreen: Option<Fullscreen>,
+    position: Option<winit::dpi::PhysicalPosition<i32>>,
+    size: PhysicalSize<u32>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl WindowSnapshot {
+    pub(super) fn capture(window: &Window) -> Self {
+        Self {
+            monitor: window.current_monitor(),
+            fullscreen: window.fullscreen(),
+            position: window.outer_position().ok(),
+            size: window.inner_size(),
+        }
+    }
+
+    /// Resolve both outputs from the same enumeration. A snapshot without a known
+    /// monitor is not evidence that an output was disconnected.
+    pub(super) fn fallback(&self, window: &Window) -> (Option<usize>, bool) {
+        let primary = window.primary_monitor();
+        let mut index = None;
+        let mut missing = self.monitor.is_some();
+        for (i, monitor) in window.available_monitors().enumerate() {
+            if primary.as_ref() == Some(&monitor) {
+                index = Some(i);
+            }
+            if self.monitor.as_ref() == Some(&monitor) {
+                missing = false;
+            }
+        }
+        (index, missing)
+    }
+
+    fn target(&self, monitors: &Monitors) -> Option<RollbackTarget> {
+        let index = monitors
+            .iter()
+            .position(|(monitor, _)| Some(monitor) == self.monitor.as_ref())?;
+        let mode = match &self.fullscreen {
+            Some(Fullscreen::Exclusive(m)) => Some(Resolution {
+                width: m.size().width,
+                height: m.size().height,
+                refresh_millihz: Some(m.refresh_rate_millihertz()).filter(|hz| *hz > 0),
+            }),
+            _ => None,
+        };
+        Some(RollbackTarget {
+            index,
+            size: self.size.into(),
+            mode,
+        })
+    }
+}
+
+/// Physical choices for this rollback only. Never replace automatic preferences with them.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy)]
+pub(super) struct RollbackTarget {
+    pub index: usize,
+    pub size: [u32; 2],
+    pub mode: Option<Resolution>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl RollbackTarget {
+    pub(super) fn fit(self, confirmed: &DisplaySettings, status: &DisplayStatus) -> Fitted {
+        let mut request = confirmed.clone();
+        request.monitor = None;
+        request.monitor_name = None;
+        if confirmed.window_mode == WindowMode::Exclusive && self.mode.is_some() {
+            request.resolution = self.mode;
+        }
+        let mut fitted = outputs::fit(
+            &request,
+            &status.outputs,
+            Some(self.index),
+            status.exclusive,
+        );
+        if fitted.fallback.is_none() || confirmed.window_mode == WindowMode::Windowed {
+            fitted.display = confirmed.clone();
+        }
+        fitted
+    }
+
+    pub(super) fn window_size(self) -> Option<Resolution> {
+        (!self.size.contains(&0)).then_some(Resolution {
+            width: self.size[0],
+            height: self.size[1],
+            refresh_millihz: None,
+        })
+    }
+}
+
+impl PresentMode {
+    /// Choose the first supported mode in the preference’s fallback order, defaulting to FIFO.
+    pub fn resolve(self, supported: &[WgpuMode]) -> WgpuMode {
+        use WgpuMode as W;
+        let choices: &[W] = match self {
+            Self::Fifo => &[W::Fifo],
+            Self::FifoRelaxed => &[W::FifoRelaxed, W::Fifo],
+            Self::Mailbox => &[W::Mailbox, W::Immediate, W::Fifo],
+            Self::Immediate => &[W::Immediate, W::Mailbox, W::Fifo],
+            Self::AutoVsync => &[W::FifoRelaxed, W::Fifo],
+            Self::AutoNoVsync => &[W::Immediate, W::Mailbox, W::Fifo],
+        };
+        choices
+            .iter()
+            .find(|mode| supported.contains(mode))
+            .copied()
+            .unwrap_or(W::Fifo)
+    }
+}
+
+/// The surface present mode as the setting that names it.
+pub fn present_setting(mode: WgpuMode) -> PresentMode {
+    match mode {
+        WgpuMode::Fifo => PresentMode::Fifo,
+        WgpuMode::FifoRelaxed => PresentMode::FifoRelaxed,
+        WgpuMode::Mailbox => PresentMode::Mailbox,
+        WgpuMode::Immediate => PresentMode::Immediate,
+        WgpuMode::AutoVsync => PresentMode::AutoVsync,
+        WgpuMode::AutoNoVsync => PresentMode::AutoNoVsync,
+    }
+}
+
+/// Live monitors with their exclusive modes, in `DisplayStatus::outputs` order.
+#[cfg(not(target_arch = "wasm32"))]
+type Monitors = Vec<(MonitorHandle, Vec<VideoModeHandle>)>;
+
+/// One output's position, size, refresh rate and scale, without its mode list. Each is a single
+/// query of the window system; the modes are one query per mode on Windows.
+#[cfg(not(target_arch = "wasm32"))]
+fn describe(monitor: &MonitorHandle) -> DisplayOutput {
+    DisplayOutput {
+        name: monitor.name(),
+        position: monitor.position().into(),
+        size: monitor.size().into(),
+        refresh_millihz: monitor.refresh_rate_millihertz(),
+        scale: monitor.scale_factor(),
+        modes: Vec::new(),
+    }
+}
+
+/// Relists the outputs if they differ from the ones in `status`, for events that fire often
+/// (focus, scale). winit 0.30 has no monitor-change event, so this compares each live output's
+/// name, position, size, refresh rate and scale with the listed one and enumerates the modes
+/// only on a difference. A driver that changes an output's mode list and nothing else is seen at
+/// the next display change, which always lists afresh ([apply_window_mode]).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn refresh_outputs(window: &Window, status: &mut DisplayStatus) {
+    let live: Vec<DisplayOutput> = window
+        .available_monitors()
+        .map(|monitor| describe(&monitor))
+        .collect();
+    if !outputs::same_monitors(&status.outputs, &live) {
+        list_outputs(window, status);
+    }
+}
+
+/// Lists the outputs into `status` and returns their handles and the output holding the window.
+#[cfg(not(target_arch = "wasm32"))]
+fn list_outputs(window: &Window, status: &mut DisplayStatus) -> (Monitors, Option<usize>) {
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    // Wayland ignores exclusive fullscreen and window positions.
+    let wayland = matches!(
+        window.window_handle().map(|handle| handle.as_raw()),
+        Ok(RawWindowHandle::Wayland(_))
+    );
+    status.exclusive = !wayland;
+    status.placement = !wayland;
+    let monitors: Monitors = window
+        .available_monitors()
+        .map(|monitor| {
+            let modes = if wayland {
+                Vec::new()
+            } else {
+                monitor.video_modes().collect()
+            };
+            (monitor, modes)
+        })
+        .collect();
+    let current = window
+        .current_monitor()
+        .and_then(|current| monitors.iter().position(|(monitor, _)| *monitor == current));
+    status.outputs = monitors
+        .iter()
+        .map(|(monitor, modes)| {
+            let mut modes: Vec<Resolution> = modes
+                .iter()
+                .map(|mode| Resolution {
+                    width: mode.size().width,
+                    height: mode.size().height,
+                    refresh_millihz: Some(mode.refresh_rate_millihertz()).filter(|&hz| hz > 0),
+                })
+                .collect();
+            modes.sort_by_key(|mode| {
+                std::cmp::Reverse((mode.width, mode.height, mode.refresh_millihz))
+            });
+            modes.dedup();
+            DisplayOutput {
+                modes,
+                ..describe(monitor)
+            }
+        })
+        .collect();
+    (monitors, current)
+}
+
+/// How long the window system has to give a windowed size before the shell reports another one.
+#[cfg(any(test, not(target_arch = "wasm32")))]
+const WINDOW_SIZE_SETTLE: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// The size, in physical pixels, a windowed mode with a resolution asked for. It holds that size
+/// across a scale-factor change and finds a window that ended at another one.
+#[cfg(any(test, not(target_arch = "wasm32")))]
+#[derive(Debug, Default)]
+pub(crate) struct WindowSize {
+    /// The size to keep while the mode is windowed with a resolution.
+    held: Option<[u32; 2]>,
+    /// When the latest request for `held` was made, until it is answered.
+    asked: Option<crate::clock::Instant>,
+}
+
+#[cfg(any(test, not(target_arch = "wasm32")))]
+impl WindowSize {
+    /// Records what `display` asks of the window. Only a windowed mode with a resolution has a size.
+    pub fn request(&mut self, display: &DisplaySettings, now: crate::clock::Instant) {
+        self.held = (display.window_mode == WindowMode::Windowed)
+            .then_some(display.resolution)
+            .flatten()
+            .map(|mode| [mode.width, mode.height]);
+        self.asked = self.held.map(|_| now);
+    }
+
+    /// Neither an exact rollback nor a primary fallback is a new player resize request.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn restored(&mut self, captured: Option<Resolution>) {
+        self.asked = None;
+        if let Some(size) = captured {
+            self.resized([size.width, size.height]);
+        }
+    }
+
+    /// True while a request waits for [refused](Self::refused) to answer it.
+    pub fn waiting(&self) -> bool {
+        self.asked.is_some()
+    }
+
+    /// The physical size to write back when the scale factor changes, so the window keeps its pixels.
+    pub fn scale_changed(&mut self, now: crate::clock::Instant) -> Option<[u32; 2]> {
+        self.asked = self.held.map(|_| now);
+        self.held
+    }
+
+    /// A size the player dragged the window to. It is held from then on and is not a refusal.
+    pub fn resized(&mut self, actual: [u32; 2]) {
+        if self.asked.is_none() && self.held.is_some() && !actual.contains(&0) {
+            self.held = Some(actual);
+        }
+    }
+
+    /// Call once a frame, while [waiting](Self::waiting), with the window's inner size. Returns that size once the window system has
+    /// had [WINDOW_SIZE_SETTLE] to answer a request and the window is still at another size.
+    /// A size within one logical pixel of the request counts as given: a fractional scale rounds.
+    pub fn refused(
+        &mut self,
+        actual: [u32; 2],
+        scale: f64,
+        now: crate::clock::Instant,
+    ) -> Option<[u32; 2]> {
+        let (wanted, asked) = self.held.zip(self.asked)?;
+        if actual.contains(&0) {
+            return None;
+        }
+        let slack = scale.max(1.0).ceil() as u32;
+        if wanted[0].abs_diff(actual[0]) <= slack && wanted[1].abs_diff(actual[1]) <= slack {
+            self.asked = None;
+            return None;
+        }
+        if now.saturating_duration_since(asked) < WINDOW_SIZE_SETTLE {
+            return None;
+        }
+        self.asked = None;
+        self.held = Some(actual);
+        Some(actual)
+    }
+}
+
+/// Fits `display` to the live outputs, applies it to the window, and returns what it applied.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn apply_window_mode(
+    window: &Window,
+    display: &DisplaySettings,
+    status: &mut DisplayStatus,
+) -> Fitted {
+    apply_with_snapshot(window, display, status, None).0
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn apply_with_snapshot(
+    window: &Window,
+    display: &DisplaySettings,
+    status: &mut DisplayStatus,
+    snapshot: Option<&WindowSnapshot>,
+) -> (Fitted, Option<Resolution>) {
+    let (monitors, current) = list_outputs(window, status);
+    let target = snapshot.and_then(|saved| saved.target(&monitors));
+    let fitted = target.map_or_else(
+        || outputs::fit(display, &status.outputs, current, status.exclusive),
+        |saved| saved.fit(display, status),
+    );
+    let restored_size = target.and_then(RollbackTarget::window_size);
+    if snapshot.is_some()
+        && (restored_size.is_none()
+            || fitted.display.window_mode != display.window_mode
+            || target
+                .and_then(|t| t.mode)
+                .is_some_and(|m| Some(m) != fitted.mode))
+    {
+        return (fitted, None);
+    }
+    let monitor = fitted.monitor.map(|index| monitors[index].0.clone());
+    let fullscreen = match fitted.display.window_mode {
+        WindowMode::Windowed => None,
+        WindowMode::Borderless => Some(Fullscreen::Borderless(monitor)),
+        WindowMode::Exclusive => {
+            let mode = fitted.mode.zip(fitted.monitor).and_then(|(mode, index)| {
+                monitors[index]
+                    .1
+                    .iter()
+                    .filter(|handle| {
+                        // Unknown refresh rates (0) are listed as `None`, as in `list_outputs`.
+                        handle.size() == PhysicalSize::new(mode.width, mode.height)
+                            && Some(handle.refresh_rate_millihertz()).filter(|&hz| hz > 0)
+                                == mode.refresh_millihz
+                    })
+                    .max_by_key(|handle| handle.bit_depth())
+                    .cloned()
+            });
+            Some(mode.map_or(Fullscreen::Borderless(monitor), Fullscreen::Exclusive))
+        }
+    };
+    // Retain the exact bit depth as well as the refresh rate when the mode still exists.
+    let fullscreen = match (target, snapshot.and_then(|s| s.fullscreen.as_ref())) {
+        (Some(saved), Some(Fullscreen::Exclusive(mode)))
+            if fitted.mode == saved.mode && monitors[saved.index].1.contains(mode) =>
+        {
+            Some(Fullscreen::Exclusive(mode.clone()))
+        }
+        _ => fullscreen,
+    };
+    if window.fullscreen() != fullscreen {
+        window.set_fullscreen(fullscreen);
+    }
+    if fitted.display.window_mode == WindowMode::Windowed {
+        let size = match restored_size.or(fitted.display.resolution) {
+            Some(mode) => {
+                // The window system may answer later or with another size; [WindowSize] checks it.
+                let _ = window.request_inner_size(PhysicalSize::new(mode.width, mode.height));
+                [mode.width, mode.height]
+            }
+            None => window.outer_size().into(),
+        };
+        // Move the window only when the game chose an output other than the one holding it.
+        if status.placement
+            && target.is_some()
+            && let Some(position) = snapshot.and_then(|s| s.position)
+        {
+            window.set_outer_position(position);
+        } else if status.placement
+            && let Some(index) = fitted.display.monitor
+            && Some(index) != current
+        {
+            let [x, y] = outputs::centered(&status.outputs[index], size);
+            window.set_outer_position(winit::dpi::PhysicalPosition::new(x, y));
+        }
+    }
+    (fitted, restored_size)
+}
+
+/// Applies `display` to the canvas. The browser has no exclusive fullscreen or output list.
+#[cfg(target_arch = "wasm32")]
+pub fn apply_window_mode(
+    window: &Window,
+    display: &DisplaySettings,
+    _status: &mut DisplayStatus,
+    fullscreen: &std::rc::Rc<super::fullscreen::Fullscreen>,
+) -> Fitted {
+    use winit::platform::web::WindowExtWebSys;
+
+    let fitted = outputs::fit(display, &[], None, false);
+    if let Some(canvas) = window.canvas() {
+        fullscreen.apply(&canvas, fitted.display.window_mode != WindowMode::Windowed);
+    }
+    if fitted.display.window_mode == WindowMode::Windowed
+        && let Some(mode) = fitted.display.resolution
+    {
+        let _ = window.request_inner_size(PhysicalSize::new(mode.width, mode.height));
+    }
+    fitted
+}
+
+pub(super) fn drawable_size(window: &Window) -> [u32; 2] {
+    // On UIKit the Metal layer and touch coordinates span the whole view.
+    #[cfg(target_os = "ios")]
+    let size = window.outer_size();
+    #[cfg(not(target_os = "ios"))]
+    let size = window.inner_size();
+    size.into()
+}
+
+/// The backends an auto selection tries on this platform: Vulkan on desktop Linux, Metal on macOS
+/// and iOS, Vulkan with a GL fallback on Android, where Vulkan exists but a driver may not, and
+/// Vulkan with a D3D12 fallback on Windows.
+///
+/// Windows starts on Vulkan because D3D12 has no pipeline cache in wgpu: every launch compiles
+/// every shader again with FXC, and FXC needs seconds for one lit material shader where the
+/// Vulkan driver needs milliseconds and keeps the result. wgpu takes the first hardware adapter
+/// in backend order, so D3D12 is used when the machine has no Vulkan driver for its GPU.
+/// `WGPU_BACKEND=dx12` or [`Backend::D3d12`] in the settings still selects D3D12.
+fn auto_backends() -> Backends {
+    if cfg!(target_arch = "wasm32") {
+        if cfg!(feature = "webgl2") {
+            Backends::GL
+        } else {
+            Backends::BROWSER_WEBGPU
+        }
+    } else if cfg!(target_os = "windows") {
+        Backends::VULKAN | Backends::DX12
+    } else if cfg!(any(target_os = "macos", target_os = "ios")) {
+        Backends::METAL
+    } else if cfg!(target_os = "android") {
+        Backends::VULKAN | Backends::GL
+    } else {
+        Backends::VULKAN
+    }
+}
+
+/// Return a factory for instance descriptors using the event loop's display handle and chosen backend.
+pub fn descriptor(
+    event_loop: &ActiveEventLoop,
+    backend: Backend,
+) -> impl Fn() -> InstanceDescriptor + use<> {
+    let handle = event_loop.owned_display_handle();
+    move || {
+        amper_client_core::heap_scope!(Wgpu);
+        let mut desc =
+            InstanceDescriptor::new_with_display_handle_from_env(Box::new(handle.clone()));
+        // The x86_64 emulator Vulkan driver crashes in vkSetDebugUtilsObjectNameEXT
+        // when naming a descriptor layout. Keep validation and Vulkan itself enabled.
+        #[cfg(all(target_os = "android", target_arch = "x86_64"))]
+        desc.flags.remove(wgpu::InstanceFlags::DEBUG);
+        let auto = auto_backends();
+        desc.backends = match backend {
+            _ if cfg!(target_arch = "wasm32") => auto,
+            Backend::Auto => Backends::from_env().unwrap_or(auto),
+            Backend::D3d12 => Backends::DX12,
+            Backend::Vulkan => Backends::VULKAN,
+        };
+        #[cfg(all(target_arch = "wasm32", feature = "webgl2"))]
+        {
+            // WebGL copies upload slices during submit. Retire their Rust allocations
+            // as soon as those calls return. The startup gate uses a real GL fence.
+            desc.backend_options.gl.fence_behavior = wgpu::GlFenceBehavior::AutoFinish;
+        }
+        desc
+    }
+}
+
+/// How many times in a row a lost surface is recreated before the loss is an error. A native
+/// mode switch can lose the surface on consecutive frames; the browser gets one attempt.
+const SURFACE_RECREATIONS: u8 = if cfg!(target_arch = "wasm32") { 1 } else { 3 };
+
+/// Window surface, graphics device and active presentation configuration.
+pub struct SurfaceGpu {
+    instance: Instance,
+    /// The window surface. `None` while the app is suspended on a platform that takes the window
+    /// away (Android, iOS); the device, pipelines and assets stay for [`SurfaceGpu::restore`].
+    surface: Option<Surface<'static>>,
+    config: SurfaceConfiguration,
+    supported: Vec<WgpuMode>,
+    /// Device and queue used to render this window.
+    pub gpu: GpuDevice,
+    /// Current physical width and height, with zero dimensions suppressing acquisition.
+    pub size: [u32; 2],
+    /// Surface recreations since the last presented frame.
+    recreated: u8,
+    #[cfg(any(target_arch = "wasm32", target_os = "android"))]
+    first_present_marked: bool,
+    #[cfg(target_arch = "wasm32")]
+    check: PresentCheck,
+    #[cfg(target_arch = "wasm32")]
+    notify: Option<EventLoopProxy<Wake>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    status_sent: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    pending_status: Option<SurfaceStatus>,
+}
+
+/// Surface texture ready for drawing, carrying any request to reconfigure after presentation.
+pub struct Acquired {
+    texture: SurfaceTexture,
+    reconfigure: bool,
+}
+
+impl SurfaceGpu {
+    /// Initialize a surface and compatible device for the window.
+    ///
+    /// # Errors
+    ///
+    /// Reports surface, adapter, device or configuration setup failures.
+    pub async fn new(
+        descriptor: impl Fn() -> InstanceDescriptor,
+        window: Arc<Window>,
+        display: &mut DisplaySettings,
+        saved_display: bool,
+        cache_policy: Option<super::gpu::CachePolicy>,
+    ) -> Result<Self, Error> {
+        let crate::render::instance::Selected {
+            instance,
+            adapter,
+            target: surface,
+            dxc,
+        } = crate::render::instance::create(descriptor, async |instance| {
+            let surface = instance.create_surface(Arc::clone(&window))?;
+            let adapter = GpuDevice::select(instance, Some(&surface), false).await?;
+            Ok::<_, Error>((adapter, surface))
+        })
+        .await?;
+        let gpu = GpuDevice::create(
+            &instance,
+            adapter,
+            cache_policy,
+            Some((display, saved_display)),
+            dxc,
+        )
+        .await?;
+        let supported = surface.get_capabilities(&gpu.adapter).present_modes;
+        let size: [u32; 2] = drawable_size(&window);
+        let mut config = surface
+            .get_default_config(&gpu.adapter, size[0].max(1), size[1].max(1))
+            .ok_or("adapter has no compatible surface configuration")?;
+        config.present_mode = display.present_mode.resolve(&supported);
+        config.desired_maximum_frame_latency = display.frame_latency.clamp(1, 2);
+        if !config.format.is_srgb() {
+            config.view_formats.push(config.format.add_srgb_suffix());
+        }
+        surface.configure(&gpu.device, &config);
+        #[cfg(target_arch = "wasm32")]
+        super::marks::mark("amper:surface");
+        Ok(Self {
+            instance,
+            surface: Some(surface),
+            config,
+            supported,
+            gpu,
+            size,
+            recreated: 0,
+            #[cfg(any(target_arch = "wasm32", target_os = "android"))]
+            first_present_marked: false,
+            #[cfg(target_arch = "wasm32")]
+            check: PresentCheck::default(),
+            #[cfg(target_arch = "wasm32")]
+            notify: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            status_sent: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            pending_status: None,
+        })
+    }
+
+    /// Takes the native surface status waiting to be delivered to the game.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn take_status(&mut self) -> Option<SurfaceStatus> {
+        self.pending_status.take()
+    }
+
+    /// Sets the proxy that delivers a validated browser readback to the event loop.
+    #[cfg(target_arch = "wasm32")]
+    pub fn set_present_notifier(&mut self, proxy: EventLoopProxy<Wake>) {
+        self.notify = Some(proxy);
+    }
+
+    /// Accepts a readback result only while its surface generation is still current.
+    #[cfg(target_arch = "wasm32")]
+    pub fn accept_present(&mut self, result: &PresentResult) -> bool {
+        self.check.accept(result)
+    }
+
+    /// Texture view format used to render into the surface.
+    pub fn format(&self) -> wgpu::TextureFormat {
+        self.config.format.add_srgb_suffix()
+    }
+    pub(super) fn video_caps(&self) -> crate::video::Capabilities {
+        // Match the colour target and depth attachment chosen by the High renderer.
+        use wgpu::{TextureFormat as F, TextureFormatFeatureFlags as Flags, TextureUsages};
+        let depth = if self
+            .gpu
+            .device
+            .features()
+            .contains(wgpu::Features::DEPTH32FLOAT_STENCIL8)
+        {
+            F::Depth32FloatStencil8
+        } else {
+            F::Depth24PlusStencil8
+        };
+        let supports = |format, flags| {
+            let features = self.gpu.adapter.get_texture_format_features(format);
+            features
+                .allowed_usages
+                .contains(TextureUsages::RENDER_ATTACHMENT)
+                && features.flags.contains(flags)
+        };
+        let hdr_msaa = supports(
+            F::Rgba16Float,
+            Flags::MULTISAMPLE_X4 | Flags::MULTISAMPLE_RESOLVE,
+        ) && supports(depth, Flags::MULTISAMPLE_X4);
+        crate::video::Capabilities {
+            hdr_msaa,
+            recovering: false,
+            deferred: false,
+            starting: false,
+            edge: self.gpu.device.limits().max_texture_dimension_2d,
+            gl: self.gpu.adapter.get_info().backend == wgpu::Backend::Gl,
+            modes: self
+                .supported
+                .iter()
+                .copied()
+                .map(present_setting)
+                .collect(),
+        }
+    }
+
+    /// Resolved presentation mode used by the surface.
+    pub fn present_mode(&self) -> WgpuMode {
+        self.config.present_mode
+    }
+    /// Whether the configured FIFO mode paces presentation against display refresh.
+    pub fn waits_for_display(&self) -> bool {
+        matches!(
+            self.config.present_mode,
+            WgpuMode::Fifo | WgpuMode::FifoRelaxed
+        )
+    }
+
+    /// Releases the surface while the app is in the background. The device, queue, pipelines and
+    /// assets stay; [`Self::restore`] makes a surface for the next window and configures it. The
+    /// caller releases the frame's surface texture first.
+    pub fn suspend(&mut self) {
+        self.surface = None;
+    }
+
+    /// Creates the surface again for `window` (the same one on iOS and in the browser, a new one
+    /// on Android) and configures it. The GPU device is reused, so a game does not re-initialise.
+    pub fn restore(&mut self, window: &Arc<Window>) -> Result<(), Error> {
+        self.size = drawable_size(window);
+        if let Some(surface) = &self.surface {
+            // A browser tab kept its surface; it only needs the size and present mode again.
+            self.configure_window(surface, window);
+            return Ok(());
+        }
+        let surface = self.instance.create_surface(Arc::clone(window))?;
+        let capabilities = surface.get_capabilities(&self.gpu.adapter);
+        // The renderer's pipelines were built for this format. A new window on the same adapter
+        // reports it again; a different one would need a renderer rebuild, which is an error here
+        // rather than a silently wrong draw.
+        if !capabilities.formats.contains(&self.config.format) {
+            return Err(format!(
+                "the new window's surface does not support the renderer's {:?} format",
+                self.config.format
+            )
+            .into());
+        }
+        self.supported = capabilities.present_modes;
+        self.config.present_mode =
+            present_setting(self.config.present_mode).resolve(&self.supported);
+        #[cfg(target_os = "android")]
+        {
+            self.first_present_marked = false;
+        }
+        self.surface = Some(surface);
+        if let Some(surface) = &self.surface {
+            self.configure_window(surface, window);
+        }
+        Ok(())
+    }
+
+    /// Resolve the presentation mode and clamp queued frame latency to one or two before
+    /// reconfiguring.
+    pub fn apply(&mut self, display: &DisplaySettings, window: &Window) {
+        let mode = display.present_mode.resolve(&self.supported);
+        let latency = display.frame_latency.clamp(1, 2);
+        if self.config.present_mode != mode || self.config.desired_maximum_frame_latency != latency
+        {
+            self.config.present_mode = mode;
+            self.config.desired_maximum_frame_latency = latency;
+            self.configure(window);
+        }
+    }
+
+    /// On a size change, update the pixel extent and reconfigure a live surface if both dimensions are nonzero.
+    pub fn resize(&mut self, size: [u32; 2], window: &Window) {
+        if self.size != size {
+            self.size = size;
+            self.configure(window);
+        }
+    }
+
+    pub(super) fn configure(&mut self, window: &Window) {
+        if let Some(surface) = &self.surface {
+            self.configure_window(surface, window);
+        }
+        #[cfg(target_arch = "wasm32")]
+        if self.check.reconfigure() {
+            super::status::set_window_status(window, "starting");
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let _ = window;
+    }
+
+    fn configure_window(&self, surface: &Surface<'_>, _window: &Window) {
+        if !self.size.contains(&0) {
+            let mut config = self.config.clone();
+            config.width = self.size[0];
+            config.height = self.size[1];
+            amper_client_core::heap_scope!(Wgpu, surface.configure(&self.gpu.device, &config));
+        }
+    }
+
+    /// Acquire the next surface texture, yielding `None` when drawing should be skipped.
+    ///
+    /// # Errors
+    ///
+    /// Reports unrecoverable surface or device failures.
+    pub fn acquire(&mut self, window: &Arc<Window>) -> Result<Option<Acquired>, Error> {
+        if self.size.contains(&0) {
+            return Ok(None);
+        }
+        let Some(surface) = self.surface.as_ref() else {
+            return Ok(None);
+        };
+        let acquire = || amper_client_core::heap_scope!(Wgpu, surface.get_current_texture());
+        #[cfg(all(test, target_os = "linux"))]
+        let current = super::window::menu_tests::ACQUIRE
+            .take()
+            .unwrap_or_else(acquire);
+        #[cfg(not(all(test, target_os = "linux")))]
+        let current = acquire();
+        let (texture, reconfigure) = match current {
+            CurrentSurfaceTexture::Success(texture) => (texture, false),
+            CurrentSurfaceTexture::Suboptimal(texture) => (texture, true),
+            CurrentSurfaceTexture::Timeout | CurrentSurfaceTexture::Occluded => {
+                return Ok(None);
+            }
+            CurrentSurfaceTexture::Outdated => {
+                self.configure(window);
+                return Ok(None);
+            }
+            CurrentSurfaceTexture::Lost => {
+                // A lost device loses its surface too, and a new surface cannot fix that.
+                self.gpu.health.check()?;
+                if self.recreated >= SURFACE_RECREATIONS {
+                    return Err("surface lost again before presenting".into());
+                }
+                self.recreated += 1;
+                let surface = self.instance.create_surface(Arc::clone(window))?;
+                self.surface = Some(surface);
+                #[cfg(target_arch = "wasm32")]
+                self.check.recreate();
+                self.configure(window);
+                return Ok(None);
+            }
+            CurrentSurfaceTexture::Validation => return Err("surface validation failed".into()),
+        };
+        Ok(Some(Acquired {
+            texture,
+            reconfigure,
+        }))
+    }
+
+    // A clear needs no shaders. Keep this out of scene timing and presentation counts.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn startup_placeholder(&mut self, window: &Arc<Window>) -> Result<(), Error> {
+        let Some(frame) = self.acquire(window)? else {
+            return Ok(());
+        };
+        let view = frame.texture.texture.create_view(&Default::default());
+        let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
+        drop(encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color {
+                        r: 0.018,
+                        g: 0.022,
+                        b: 0.03,
+                        a: 1.0,
+                    }),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            ..Default::default()
+        }));
+        self.gpu.queue.submit([encoder.finish()]);
+        window.pre_present_notify();
+        self.gpu.queue.present(frame.texture);
+        if frame.reconfigure {
+            self.configure(window);
+        }
+        Ok(())
+    }
+
+    /// Draw and present the startup frame through the initial renderer path.
+    ///
+    /// # Errors
+    ///
+    /// Submission currently returns success. Check device health separately for asynchronous failures.
+    pub fn draw_first_frame(
+        &mut self,
+        window: &Window,
+        renderer: &mut Renderer,
+        acquired: Acquired,
+        frame: FrameRender<'_>,
+    ) -> Result<RenderSample, Error> {
+        let view = acquired
+            .texture
+            .texture
+            .create_view(&TextureViewDescriptor {
+                format: Some(self.format()),
+                ..Default::default()
+            });
+        let sample = renderer.draw_first_frame(&self.gpu, &view, self.size, frame)?;
+        Ok(self.finish_present(window, acquired, sample, renderer))
+    }
+
+    /// Draw and present the acquired frame, collecting render measurements.
+    ///
+    /// # Errors
+    ///
+    /// Propagates drawing failures.
+    pub fn draw(
+        &mut self,
+        window: &Window,
+        renderer: &mut Renderer,
+        acquired: Acquired,
+        frame: FrameRender<'_>,
+        #[cfg(not(target_arch = "wasm32"))] before_present: impl FnOnce() -> Result<(), Error>,
+    ) -> Result<RenderSample, Error> {
+        let view = acquired
+            .texture
+            .texture
+            .create_view(&TextureViewDescriptor {
+                format: Some(self.format()),
+                ..Default::default()
+            });
+        let sample = renderer.draw(&self.gpu, &view, self.size, frame)?;
+        #[cfg(not(target_arch = "wasm32"))]
+        before_present()?;
+        #[cfg(target_arch = "wasm32")]
+        if !self.first_present_marked {
+            // GL submits the first scene here. Browser WebGPU first presents in stage A.
+            let counts = renderer.pipeline_collector().counts();
+            super::marks::mark_counts("amper:pipelines-ready", counts);
+            super::marks::mark_counts("amper:pipelines-warm", counts);
+        }
+        Ok(self.finish_present(window, acquired, sample, renderer))
+    }
+
+    fn finish_present(
+        &mut self,
+        window: &Window,
+        acquired: Acquired,
+        mut sample: RenderSample,
+        renderer: &Renderer,
+    ) -> RenderSample {
+        window.pre_present_notify();
+        amper_client_core::heap_scope!(Wgpu, self.gpu.queue.present(acquired.texture));
+        let collector = renderer.pipeline_collector();
+        collector.mark_presented();
+        #[cfg(any(target_arch = "wasm32", target_os = "android"))]
+        if !self.first_present_marked {
+            self.first_present_marked = true;
+            #[cfg(target_os = "android")]
+            eprintln!("Amper presented on new surface");
+            #[cfg(target_arch = "wasm32")]
+            super::marks::mark_counts(
+                "amper:first-present",
+                collector.startup_stats().before_first_present,
+            );
+        }
+        self.recreated = 0;
+        sample.presented = true;
+        #[cfg(target_arch = "wasm32")]
+        self.check_presented(window);
+        #[cfg(not(target_arch = "wasm32"))]
+        if !self.status_sent {
+            self.status_sent = true;
+            self.pending_status = Some(SurfaceStatus::Presenting);
+        }
+        if acquired.reconfigure {
+            self.configure(window);
+        }
+        sample
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+impl SurfaceGpu {
+    /// Starts one canvas readback after a few presented frames.
+    fn check_presented(&mut self, window: &Window) {
+        use winit::platform::web::WindowExtWebSys;
+
+        if !self.check.presented() {
+            return;
+        }
+        let generation = self.check.generation();
+        if self.gpu.adapter.get_info().backend != wgpu::Backend::BrowserWebGpu {
+            self.send_result(PresentResult::new(generation, PresentOutcome::Unchecked));
+            return;
+        }
+        let Some(canvas) = window.canvas() else {
+            self.send_result(PresentResult::new(
+                generation,
+                PresentOutcome::Failed("missing application canvas".into()),
+            ));
+            return;
+        };
+        let (promise, sw, sh) = match bitmap_request(&canvas) {
+            Ok(request) => request,
+            Err(error) => {
+                self.send_result(PresentResult::new(
+                    generation,
+                    PresentOutcome::Failed(error),
+                ));
+                return;
+            }
+        };
+        let notify = self.notify.clone();
+        wasm_bindgen_futures::spawn_local(async move {
+            let outcome = read_bitmap(promise, sw, sh).await;
+            if let Some(notify) = notify {
+                let _ = notify.send_event(Wake::Present(PresentResult::new(generation, outcome)));
+            }
+        });
+    }
+
+    fn send_result(&self, result: PresentResult) {
+        let Some(notify) = &self.notify else {
+            log::warn!("client shell: present check result dropped: no event loop proxy");
+            return;
+        };
+        if notify.send_event(Wake::Present(result)).is_err() {
+            log::warn!("client shell: present check result dropped: event loop closed");
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn bitmap_request(
+    canvas: &web_sys::HtmlCanvasElement,
+) -> Result<(js_sys::Promise, i32, i32), String> {
+    let window = web_sys::window().ok_or("missing window")?;
+    let width = canvas.width() as i32;
+    let height = canvas.height() as i32;
+    let sw = width.min(16);
+    let sh = height.min(16);
+    if sw < 1 || sh < 1 {
+        return Err("canvas has no drawable size".into());
+    }
+    let sx = ((width - sw) / 2).max(0);
+    let sy = ((height - sh) / 2).max(0);
+    let promise = window
+        .create_image_bitmap_with_html_canvas_element_and_a_sx_and_a_sy_and_a_sw_and_a_sh(
+            canvas, sx, sy, sw, sh,
+        )
+        .map_err(|error| format!("requesting a canvas bitmap: {error:?}"))?;
+    Ok((promise, sw, sh))
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn read_bitmap(promise: js_sys::Promise, sw: i32, sh: i32) -> PresentOutcome {
+    use wasm_bindgen::{JsCast, JsValue};
+    use wasm_bindgen_futures::JsFuture;
+
+    let bitmap = match JsFuture::from(promise).await {
+        Ok(value) => match value.dyn_into::<web_sys::ImageBitmap>() {
+            Ok(bitmap) => bitmap,
+            Err(error) => {
+                return PresentOutcome::Failed(format!("reading a canvas bitmap: {error:?}"));
+            }
+        },
+        Err(error) => return PresentOutcome::Failed(format!("reading a canvas bitmap: {error:?}")),
+    };
+    let sampled = (|| -> Result<PresentStatus, JsValue> {
+        let offscreen = web_sys::OffscreenCanvas::new(16, 16)?;
+        let context = offscreen
+            .get_context("2d")?
+            .ok_or_else(|| JsValue::from_str("offscreen 2d context unavailable"))?
+            .dyn_into::<web_sys::OffscreenCanvasRenderingContext2d>()?;
+        context.draw_image_with_image_bitmap(&bitmap, 0.0, 0.0)?;
+        let image = context.get_image_data(0, 0, sw, sh)?;
+        Ok(present_status(&image.data().to_vec()))
+    })();
+    match sampled {
+        Ok(status) => PresentOutcome::Decided(status),
+        Err(error) => PresentOutcome::Failed(format!("sampling a canvas bitmap: {error:?}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{clock::Instant, settings::Resolution};
+    use std::time::Duration;
+
+    fn windowed(width: u32, height: u32) -> DisplaySettings {
+        DisplaySettings {
+            window_mode: WindowMode::Windowed,
+            resolution: Some(Resolution {
+                width,
+                height,
+                refresh_millihz: None,
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn the_auto_backend_matches_the_platform() {
+        // The host is Linux, so this guards the desktop default and the wasm choice; the Windows,
+        // iOS and Android masks are compiled where they run.
+        let expected = if cfg!(target_arch = "wasm32") {
+            if cfg!(feature = "webgl2") {
+                Backends::GL
+            } else {
+                Backends::BROWSER_WEBGPU
+            }
+        } else if cfg!(target_os = "windows") {
+            Backends::VULKAN | Backends::DX12
+        } else if cfg!(any(target_os = "macos", target_os = "ios")) {
+            Backends::METAL
+        } else if cfg!(target_os = "android") {
+            Backends::VULKAN | Backends::GL
+        } else {
+            Backends::VULKAN
+        };
+        assert_eq!(auto_backends(), expected);
+    }
+
+    #[test]
+    fn a_scale_change_keeps_the_windowed_size_in_physical_pixels() {
+        // wall-clock: epoch, the base the test adds its own times to
+        let now = Instant::now();
+        let mut size = WindowSize::default();
+        size.request(&windowed(1600, 900), now);
+        assert!(size.waiting());
+        // The compositor announces scale 2: the shell writes the same pixels back.
+        assert_eq!(size.scale_changed(now), Some([1600, 900]));
+        assert_eq!(size.refused([1600, 900], 2.0, now), None);
+        // A size the player dragged to is the one a later scale change keeps.
+        size.resized([1000, 700]);
+        assert_eq!(size.scale_changed(now), Some([1000, 700]));
+        // Borderless and a window without a resolution have no size to keep.
+        size.request(&DisplaySettings::default(), now);
+        assert_eq!(size.scale_changed(now), None);
+        let mut free = windowed(1, 1);
+        free.resolution = None;
+        size.request(&free, now);
+        assert_eq!(size.scale_changed(now), None);
+    }
+
+    #[test]
+    fn a_window_that_ends_at_another_size_is_reported_once() {
+        // wall-clock: epoch, the base the test adds its own times to
+        let now = Instant::now();
+        let late = now + WINDOW_SIZE_SETTLE;
+        let mut size = WindowSize::default();
+        size.request(&windowed(1600, 900), now);
+        // The window system has time to answer, and a minimized window says nothing.
+        assert_eq!(size.refused([3840, 1500], 2.0, now), None);
+        assert_eq!(size.refused([0, 0], 2.0, late), None);
+        assert_eq!(size.refused([3840, 1500], 2.0, late), Some([3840, 1500]));
+        assert_eq!(
+            size.refused([3840, 1500], 2.0, late + Duration::from_secs(1)),
+            None
+        );
+        // The size it gave is the one held from then on.
+        assert_eq!(size.scale_changed(late), Some([3840, 1500]));
+
+        // A fractional scale rounds to the logical pixel: that is not a refusal.
+        size.request(&windowed(1600, 900), now);
+        assert_eq!(size.refused([1601, 900], 1.5, late), None);
+        assert!(!size.waiting());
+        // An answered request stays answered when the player resizes the window later.
+        size.resized([800, 600]);
+        assert_eq!(
+            size.refused([800, 600], 1.5, late + Duration::from_secs(1)),
+            None
+        );
+    }
+}

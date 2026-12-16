@@ -1,0 +1,13 @@
+{
+  "shading": "Pbr",
+  "base_color": [
+    0.51,
+    0.48,
+    0.43,
+    1
+  ],
+  "roughness": 0.85,
+  "metallic": 0,
+  "base_color_texture": "finishes/concrete.png",
+  "normal_texture": "finishes/concrete-n.png"
+}

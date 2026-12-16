@@ -1,0 +1,16 @@
+[package]
+name = "amper_blockout"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+amper_core.workspace = true
+amper_physics = { path = "../amper_physics" }
+glam.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

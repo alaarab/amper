@@ -1,0 +1,20 @@
+{
+  "screen": "expedition",
+  "layer": "menu",
+  "size_classes": [
+    {"name":"phone","max_width":600},
+    {"name":"tablet","max_width":1000},
+    {"name":"4k","min_width":3000},
+    {"name":"desktop"}
+  ],
+  "root":{"box":{"style":{"size":["100%","100%"],"background":[15,27,44],"align":"center","justify":"center"},"children":[
+    {"box":{"id":"card","style":{"size":[960,660],"gap":32,"padding":52,"background":[32,53,77],"radius":32},
+      "size_classes":{"phone":{"style":{"size":[360,450],"gap":20,"padding":24}},"tablet":{"style":{"size":[710,560]}},"desktop":{"style":{"size":[1344,810]}},"4k":{"style":{"size":[1792,1080],"padding":76,"gap":48}}},
+      "children":[
+        {"text":{"id":"heading","text":"Expedition","style":{"font_size":84,"colour":[128,245,209]},"size_classes":{"phone":{"style":{"font_size":48}},"desktop":{"style":{"font_size":112}},"4k":{"style":{"font_size":148}}}}},
+        {"text":{"id":"location","text":"Northern ridge base camp","style":{"font_size":54},"size_classes":{"phone":{"style":{"font_size":22,"size":[306,40]}},"desktop":{"style":{"font_size":68}},"4k":{"style":{"font_size":90}}}}},
+        {"button":{"id":"resume","label":"Resume","style":{"size":["100%",108],"background":[28,133,119],"font_size":44,"radius":14},"size_classes":{"desktop":{"style":{"size":["100%",134],"font_size":58}},"4k":{"style":{"size":["100%",178],"font_size":76}}}}},
+        {"button":{"id":"settings","label":"Settings","style":{"size":["100%",108],"background":[54,83,117],"font_size":44,"radius":14},"size_classes":{"desktop":{"style":{"size":["100%",134],"font_size":58}},"4k":{"style":{"size":["100%",178],"font_size":76}}}}}
+      ]}}
+  ]}}
+}

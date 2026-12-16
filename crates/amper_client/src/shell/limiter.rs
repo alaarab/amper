@@ -1,0 +1,84 @@
+//! Native frame scheduling with a rolling estimate of draw time.
+use crate::clock::Instant;
+use std::time::Duration;
+
+const HISTORY: usize = 120;
+const MARGIN: Duration = Duration::from_micros(300);
+const SPIN: Duration = Duration::from_micros(500);
+
+/// Frame cap scheduler that estimates rendering time from recent samples.
+pub struct Limiter {
+    samples: [Duration; HISTORY],
+    cursor: usize,
+    observed: usize,
+    interval: Option<Duration>,
+    deadline: Option<Instant>,
+}
+
+impl Default for Limiter {
+    fn default() -> Self {
+        Self {
+            samples: [Duration::ZERO; HISTORY],
+            cursor: 0,
+            observed: 0,
+            interval: None,
+            deadline: None,
+        }
+    }
+}
+
+impl Limiter {
+    /// Change the target in frames per second, disabling the cap for zero or `None`.
+    pub fn set_cap(&mut self, hz: Option<u32>) {
+        let interval = hz
+            .filter(|hz| *hz > 0)
+            .map(|hz| Duration::from_secs_f64(1.0 / f64::from(hz)));
+        if interval != self.interval {
+            self.interval = interval;
+            self.deadline = None;
+        }
+    }
+
+    fn predicted(&self) -> Duration {
+        if self.observed == 0 {
+            return MARGIN;
+        }
+        let mut samples = self.samples;
+        let index = (self.observed * 9).div_ceil(10) - 1;
+        *samples[..self.observed].select_nth_unstable(index).1 + MARGIN
+    }
+
+    /// Returns a winit wake time while there's a coarse wait remaining.
+    /// Once it elapses, finishes the last half millisecond here.
+    pub fn coarse_wake(&self) -> Option<Instant> {
+        let desired = self.deadline?.checked_sub(self.predicted())?;
+        let now = Instant::now();
+        if let Some(coarse) = desired.checked_sub(SPIN)
+            && now < coarse
+        {
+            return Some(coarse);
+        }
+        while Instant::now() < desired {
+            std::hint::spin_loop();
+        }
+        None
+    }
+
+    /// Add a frame duration to the rolling history and update the next capped deadline.
+    pub fn record(&mut self, start: Instant, end: Instant) {
+        self.samples[self.cursor] = end.duration_since(start);
+        self.cursor = (self.cursor + 1) % HISTORY;
+        self.observed = (self.observed + 1).min(HISTORY);
+        if let Some(interval) = self.interval {
+            self.deadline = Some(
+                self.deadline.map_or(end, |deadline| {
+                    if end.saturating_duration_since(deadline) >= interval {
+                        end
+                    } else {
+                        deadline
+                    }
+                }) + interval,
+            );
+        }
+    }
+}

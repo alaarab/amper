@@ -1,0 +1,17 @@
+{
+  "shading": "Pbr",
+  "base_color": [
+    0.79,
+    0.36,
+    0.23,
+    1
+  ],
+  "roughness": 0.52,
+  "metallic": 0,
+  "lobes": {
+    "scattering": 0.82,
+    "transmittance": 0.35
+  },
+  "base_color_texture": "finishes/skin.png",
+  "normal_texture": "finishes/skin-n.png"
+}

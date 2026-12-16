@@ -1,0 +1,150 @@
+// Exported as <example>.js so pages can also load a standalone bindgen build.
+const file = new URL(import.meta.url).pathname.split("/").pop();
+const amper = window.amper ??= {};
+const url = new URL(location.href);
+const retryKey = "amper-retry";
+const failures = ["adapter-failed", "device-failed", "device-lost", "render-failed", "device-timeout"];
+let restarting = false;
+
+// Report capability limits, independent of which effects the scene requests.
+function report(backend, tier, reasons) {
+    const disabled = {};
+    if (tier === "medium" || tier === "low") {
+        disabled.gradingLut = disabled.volumetricFog = "requires-high";
+    }
+    if (backend === "webgl2") {
+        disabled.gpuParticles = disabled.localShadows = disabled.particleCollision = disabled.terrainDetail = "webgl2";
+        disabled.contactShadows = disabled.pcss = disabled.ssr = "webgl2";
+        disabled.realtimeGi = disabled.taa = disabled.motionBlur = "webgl2";
+        disabled.materialLobes = disabled.probeRefresh = "webgl2";
+        disabled.gtao = "uses-ssao";
+        disabled.ssgi = "requires-gtao";
+    }
+    if (tier === "low") {
+        disabled.realtimeGi = disabled.materialLobes = "low";
+        disabled.bloom = disabled.localShadows = disabled.particleCollision = disabled.terrainDetail = "low";
+        disabled.autoExposure = disabled.contactShadows = disabled.gtao = disabled.pcss = disabled.ssao = "low";
+        disabled.ssgi = "requires-gtao";
+    }
+    const disabledEffects = Object.fromEntries(Object.keys(disabled).sort().map(k => [k, disabled[k]]));
+    const capabilities = { backend, disabledEffects, reasons: [...reasons].sort(), tier };
+    if (JSON.stringify(capabilities) !== JSON.stringify(amper.capabilities)) {
+        amper.capabilities = capabilities;
+        console.info(JSON.stringify(capabilities));
+    }
+}
+
+function stop(message, reasons) {
+    restarting = true;
+    document.getElementById("status")?.remove();
+    report("none", "none", reasons);
+    const error = document.createElement("p");
+    error.setAttribute("role", "alert");
+    error.style.cssText = "position:fixed;inset:1rem 1rem auto;z-index:2147483647;background:#142332;color:white;padding:1rem;font:16px/1.5 system-ui;margin:0 auto;max-width:36rem;max-height:75vh;overflow:auto;border:2px solid #ffc670";
+    error.textContent = message;
+    document.body.prepend(error);
+    return new Error(message);
+}
+
+async function probe() {
+    let timer;
+    try {
+        const gpu = navigator.gpu;
+        if (!gpu) return "webgpu-unavailable";
+        const adapter = await Promise.race([
+            gpu.requestAdapter({powerPreference: "high-performance"}),
+            new Promise(resolve => { timer = setTimeout(() => resolve(false), 5000); }),
+        ]);
+        if (adapter === false) return "adapter-timeout";
+        if (file === "reference.js" && adapter?.info) {
+            const {vendor, architecture, device, description} = adapter.info;
+            amper.probeAdapter = {vendor, architecture, device, description};
+        }
+        return adapter ? null : "adapter-unavailable";
+    } catch {
+        return "adapter-failed";
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
+// online_flow uses the live binding after awaiting init().
+export let Guest;
+export default async function init() {
+    if (typeof fetch !== "function" || typeof WebAssembly !== "object") {
+        const missing = [];
+        if (typeof fetch !== "function") missing.push("fetch-unavailable");
+        if (typeof WebAssembly !== "object") missing.push("wasm-unavailable");
+        const names = missing.map(key => key === "fetch-unavailable" ? "Fetch" : "WebAssembly");
+        throw stop(`Enable ${names.join(" and ")} or update your browser.`, missing);
+    }
+    let reason = url.searchParams.get(retryKey);
+    if (failures.includes(reason)) {
+        url.searchParams.delete(retryKey);
+        history.replaceState(history.state, "", url);
+    } else {
+        reason = url.searchParams.get("amper-backend") === "webgl2" ? "forced-webgl2" : await probe();
+    }
+    const backend = reason ? "webgl2" : "webgpu";
+    const reasons = reason ? [reason] : [];
+    if (reason) {
+        try {
+            const gl = document.createElement("canvas").getContext("webgl2");
+            if (!gl) throw new Error("No WebGL2 context");
+            gl.getExtension("WEBGL_lose_context")?.loseContext();
+        } catch {
+            throw stop("Enable WebGL2 or use a WebGPU browser.", [...reasons, "webgl2-unavailable"]);
+        }
+    }
+
+    let timer;
+    amper.graphics = event => {
+        if (restarting) return;
+        if (event === "startup-panic") {
+            if (amper.capabilities) return;
+            event = "render-failed";
+        }
+        clearTimeout(timer);
+        if (event === "device-ready") return;
+        if (event === "requesting-device") {
+            timer = setTimeout(() => amper.graphics("device-timeout"), 30000);
+        } else if (event === "world-failed") {
+            stop("Could not load terrain. Check the exported world directory.", [...reasons, event]);
+        } else if (!failures.includes(event)) {
+            report(backend, event === "Mobile" ? "low" : event.toLowerCase(), reasons);
+        } else if (backend === "webgpu") {
+            // A canvas cannot change context type. Tear down the old wasm event loop too.
+            restarting = true;
+            const next = new URL(location.href);
+            next.searchParams.set(retryKey, event);
+            location.replace(next);
+        } else {
+            const detail = canvas?.getAttribute("data-amper-error");
+            stop(detail || "WebGL2 failed. Check hardware acceleration and reload.", [...reasons, event]);
+        }
+    };
+    const canvas = document.querySelector("canvas");
+    canvas?.addEventListener("amper-status", ({detail}) => {
+        if (detail === "failed" || detail === "not-presenting") amper.graphics("render-failed");
+    });
+    if (backend === "webgl2") {
+        canvas?.addEventListener("webglcontextlost", () => amper.graphics("device-lost"));
+    }
+    const loading = setTimeout(() => {
+        if (!restarting) stop("Game download timed out. Check your connection and reload.", [...reasons, "bundle-timeout"]);
+    }, 120000);
+    try {
+        const module = await import(`./${backend}/${file}`);
+        if (restarting) throw new Error("Launch cancelled");
+        Guest = module.Guest;
+        return await module.default();
+    } catch (error) {
+        if (!restarting) {
+            clearTimeout(timer);
+            stop("Could not load the game. Check the exported JavaScript and wasm files.", [...reasons, "bundle-failed"]);
+        }
+        throw error;
+    } finally {
+        clearTimeout(loading);
+    }
+}

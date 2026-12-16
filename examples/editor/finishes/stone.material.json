@@ -1,0 +1,13 @@
+{
+  "shading": "Pbr",
+  "base_color": [
+    0.69,
+    0.74,
+    0.8,
+    1
+  ],
+  "roughness": 0.58,
+  "metallic": 0,
+  "base_color_texture": "finishes/stone.png",
+  "normal_texture": "finishes/stone-n.png"
+}

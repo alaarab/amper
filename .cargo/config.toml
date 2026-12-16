@@ -1,0 +1,9 @@
+# web-transport-wasm needs web-sys's unstable WebTransport bindings (docs/specs/netcode.md 2). Wasm targets only.
+[target.wasm32-unknown-unknown]
+rustflags = ["--cfg=web_sys_unstable_apis"]
+
+# Keep rustc's bundled LLD selection and automatic system-linker retry on
+# x86_64-unknown-linux-gnu. Other targets keep their platform linker.
+[alias]
+fast-game = "build --profile dev-fast -p editable-dynamic --features dynamic"
+fast-editor = "build --profile dev-fast -p amper_tools --bin amper"

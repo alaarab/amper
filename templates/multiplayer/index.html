@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Saffron Station • Lobby race</title>
+<style>
+body{background:#12203e;color:#fff3ce;text-align:center;font:18px system-ui}
+canvas{width:min(78vh,95vw);display:block;margin:auto}
+strong{color:#ffc53d}
+</style>
+<p><span style="color:#42e0e1">Rin · WASD</span>　 <strong id="goal">Race to the star</strong>　 <span style="color:#ff747c">Kai · IJKL</span></p>
+<canvas width="760" height="760"></canvas>
+<script type="module">
+// Two local seats in the browser. The native starter also hosts a QUIC lobby.
+const load = path => fetch(path).then(r=>r.json());
+const palette = await load("assets/court.json");
+const theme = await load("assets/station.theme.json");
+const scene = await load("scenes/main.json");
+const clamp = v => Math.max(-8, Math.min(8,v));
+const cell = v => Math.round(clamp(Math.fround(v)));
+const goal = document.querySelector("#goal");
+const position = scene?.finish?.transform?.translation;
+const invalid = ["water","island","field","stripe","rin","kai"].find(name=>{
+  const c=palette?.[name];
+  return !Array.isArray(c) || c.length!==3 || !c.every(v=>Number.isInteger(v) && v>=0 && v<=255);
+});
+if (!Array.isArray(position) || position.length!==3 || !position.every(v=>Number.isFinite(Math.fround(v)) && typeof v==="number")) {
+  goal.textContent="scenes/main.json needs a translation for finish";
+} else if (invalid) {
+  goal.textContent="assets/court.json needs an RGB colour for "+invalid;
+} else {
+  play(position);
+}
+function play(position) {
+const [gx,,gy] = position.map(cell);
+const ctx = document.querySelector("canvas").getContext("2d");
+const keys = new Set();
+const rgb = a => "rgb("+a.join(",")+")";
+let players, winner, last, pending, ticks;
+function reset(){
+  players = [[-2,0,"wasd","rin"],[2,0,"ijkl","kai"]];
+  winner = null;
+  last = undefined;
+  pending = ticks = 0;
+  goal.textContent = "Race to the star";
+}
+reset();
+onkeydown = e => {
+  keys.add(e.key.toLowerCase());
+  if (winner && e.key==="Enter") reset();
+};
+onkeyup = e => keys.delete(e.key.toLowerCase());
+onblur = () => keys.clear();
+const axis = (a,b) => Number(keys.has(a))-Number(keys.has(b));
+function step(){
+  const arrivals=[];
+  for(const p of players){
+    const [up,left,down,right]=p[2];
+    // Native full-speed input moves 4 fixed-point units out of 128 per metre.
+    p[0]=clamp(p[0]+axis(right,left)/32);
+    p[1]=clamp(p[1]+axis(down,up)/32);
+    if(cell(p[0])===gx && cell(p[1])===gy) arrivals.push(p[3]);
+  }
+  ticks++;
+  if(arrivals.length){
+    winner=arrivals.length===2?"draw":arrivals[0];
+    goal.textContent=(winner==="draw"?"Draw":winner==="rin"?"Rin wins":"Kai wins")+" · Enter to replay";
+    new Audio("assets/pickup.wav").play().catch(()=>{});
+  }else if(ticks===3600){
+    winner="timeout";
+    goal.textContent="Time up! Enter to replay";
+  }
+}
+function draw(now){
+  // Accumulate milliseconds scaled by 60 so one tick costs exactly 1000.
+  pending+=Math.min(1000,now-(last??now))*60;
+  last=now;
+  for(let i=0;i<4 && pending>=1000 && !winner;i++){
+    pending-=1000;
+    step();
+  }
+  for(let y=0;y<19;y++) for(let x=0;x<19;x++){
+    ctx.fillStyle = rgb(palette[x*y===0||x===18||y===18?"stripe":(x+y)%2?"field":"island"]);
+    ctx.fillRect(x*40,y*40,40,40);
+  }
+  ctx.fillStyle = rgb(theme.colours.accent);
+  ctx.font="46px system-ui";
+  ctx.textAlign="center";
+  ctx.fillText("★",380+40*gx,395+40*gy);
+  for(const p of players){
+    const x=380+40*p[0], y=380+40*p[1];
+    ctx.beginPath();
+    ctx.arc(x,y,20,0,Math.PI*2);
+    ctx.fillStyle=rgb(palette[p[3]]);
+    ctx.fill();
+    ctx.lineWidth=4;
+    ctx.strokeStyle=rgb(palette.water);
+    ctx.stroke();
+    ctx.fillStyle=ctx.strokeStyle;
+    for(const dx of [-7,3])ctx.fillRect(x+dx,y-6,5,11);
+  }
+  requestAnimationFrame(draw);
+}
+requestAnimationFrame(draw);
+}
+</script>
+</html>

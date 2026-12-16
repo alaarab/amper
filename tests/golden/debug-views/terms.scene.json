@@ -1,0 +1,15 @@
+{
+  "id": "terms",
+  "journal": "terms.scene.json",
+  "tick": 0,
+  "subtick": 0.0,
+  "camera": {
+    "view": [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]],
+    "projection": [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]],
+    "clip_depth": "wgpu"
+  },
+  "resolution": [32, 32],
+  "ui": "off",
+  "seed": 0,
+  "thresholds": {"flip_mean": 0.0, "flip_p99": 0.0, "ssim": 1.0}
+}

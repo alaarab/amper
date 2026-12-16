@@ -1,0 +1,1559 @@
+//! The display change rules: apply, defer while the renderer warms, keep, and revert on timeout.
+
+use crate::{Error, clock::Instant, settings::DisplaySettings};
+use std::time::Duration;
+
+/// How long an applied display change waits for the player to keep it.
+pub(crate) const DISPLAY_CONFIRMATION: Duration = Duration::from_secs(15);
+
+/// What the display rules need from the shell that owns the window and renderer.
+pub(crate) trait DisplayHost {
+    /// Only the exact draft submitted by Video may use its extended scale range.
+    fn video_submission(&self, display: &DisplaySettings) -> bool;
+    /// Read the clock after both renderer and window application completed.
+    fn preview_ready_at(&self, started: Instant) -> Instant {
+        started
+    }
+    /// Called only when the state machine chose rollback. True for an exact snapshot.
+    fn begin_revert(&mut self) -> bool {
+        false
+    }
+    /// Switch back to the public settings after unwinding a private trial.
+    fn release_video(&mut self);
+    /// The current owner's requested settings.
+    fn requested(&mut self) -> &mut DisplaySettings;
+    /// False while the renderer warms. A change waits until this turns true.
+    fn rebuild_allowed(&self) -> bool;
+    /// Change only the window and presentation settings, without touching the renderer.
+    fn window(
+        &mut self,
+        display: DisplaySettings,
+        applied: &DisplaySettings,
+    ) -> Result<DisplaySettings, Error>;
+    /// Concrete output from the fit, even when the stored preference is Auto.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn fitted_output(&mut self) -> Option<(usize, &[super::DisplayOutput])>;
+    /// Select the primary output and report whether the snapshot's monitor disappeared.
+    fn primary(&mut self) -> (Option<usize>, bool);
+    /// On failure the previous renderer remains usable.
+    fn rebuild(
+        &mut self,
+        display: &DisplaySettings,
+        applied: &DisplaySettings,
+    ) -> Result<(), Error>;
+    /// Holds `display` until the renderer can rebuild.
+    fn defer(&mut self, display: DisplaySettings);
+    fn clear_deferred(&mut self);
+    /// Tells the game why a change was rejected. The requested settings are already restored.
+    fn rejected(&mut self, message: String);
+}
+
+/// A page action and a public confirmation are independent even on the same frame.
+pub(super) enum DisplayRequest {
+    Video {
+        keep: bool,
+        revert: bool,
+    },
+    Game {
+        keep: bool,
+        revert: bool,
+        takeover: bool,
+    },
+}
+
+/// The result of one apply attempt.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Applied {
+    /// The display changed.
+    pub ok: bool,
+    /// The confirmed display changed and must be saved.
+    pub save: bool,
+}
+
+/// Which display is on screen, which one the player kept, and when an unkept one reverts.
+#[derive(Debug, Default)]
+pub(crate) struct DisplayConfirm {
+    applied: DisplaySettings,
+    confirmed: DisplaySettings,
+    until: Option<Instant>,
+    /// The player kept `confirmed` while it was still deferred, so it has not been applied.
+    kept_deferred: bool,
+    /// A deferred change the player has not kept yet. Its deadline starts when it applies.
+    waiting: bool,
+    recovering: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    trial_output: Option<(usize, Option<String>)>,
+    missing_since: Option<Instant>,
+    /// A replacement window can be the next rollback target without being a disk preference.
+    fallback: Option<DisplaySettings>,
+}
+
+impl DisplayConfirm {
+    pub(super) fn initial(
+        mut confirmed: DisplaySettings,
+        initial: &DisplaySettings,
+    ) -> DisplaySettings {
+        // Only a loaded Video profile may carry an extended scale into the
+        // baseline. Leave a new extended request for normal game validation.
+        if (initial.quality.scale_range[1] > 1. || initial.render_scale.is_some_and(|v| v > 1.))
+            && !initial.same_scale(&confirmed)
+        {
+            return confirmed;
+        }
+        // 0.3.2 starts a trial for a scale-only edit. A Video preset reset
+        // also replaces the stored manual scale when adopting its new range.
+        if confirmed.quality.scale_range[1] > 1. {
+            confirmed.render_scale = initial.render_scale;
+        }
+        confirmed.preset = initial.preset;
+        confirmed.quality = initial.quality;
+        confirmed
+    }
+
+    /// Start with the supplied display configuration both applied and confirmed.
+    pub fn new(display: DisplaySettings) -> Self {
+        Self {
+            applied: display.clone(),
+            confirmed: display,
+            ..Default::default()
+        }
+    }
+
+    /// Give a newly visible trial its full interval. The original deadline protects
+    /// against a surface that never presents.
+    pub(super) fn presented(&mut self, now: Instant) {
+        if self.until.is_some_and(|deadline| now < deadline) {
+            self.until = Some(now + DISPLAY_CONFIRMATION);
+        }
+    }
+
+    /// A game-owned deadline starts at apply, even while a resize is outstanding.
+    pub(super) fn accept_frame(
+        &mut self,
+        page: bool,
+        resizing: bool,
+        first: bool,
+        now: Instant,
+    ) -> bool {
+        if page && resizing {
+            return false;
+        }
+        if page && first {
+            self.presented(now);
+        }
+        true
+    }
+
+    /// The display on screen.
+    pub fn applied(&self) -> &DisplaySettings {
+        &self.applied
+    }
+
+    /// The display the player kept. This is the one saved to disk.
+    pub fn confirmed(&self) -> &DisplaySettings {
+        &self.confirmed
+    }
+
+    /// Time left to keep the pending change. A deferred change holds the full time until it applies.
+    pub fn remaining(&self, now: Instant) -> Option<Duration> {
+        match self.until {
+            Some(deadline) => Some(
+                deadline
+                    .saturating_duration_since(now)
+                    .min(DISPLAY_CONFIRMATION),
+            ),
+            None => self.waiting.then_some(DISPLAY_CONFIRMATION),
+        }
+    }
+
+    pub(super) fn recovering(&self) -> bool {
+        self.recovering
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn track(&mut self, index: usize, outputs: &[super::DisplayOutput]) {
+        // Fall back to the fitted index for unnamed and duplicate-name outputs.
+        let name = outputs[index].name.as_ref().filter(|name| {
+            outputs
+                .iter()
+                .filter(|o| o.name.as_ref() == Some(*name))
+                .count()
+                == 1
+        });
+        self.trial_output = Some((index, name.cloned()));
+        self.missing_since = None;
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn outputs_refreshed(&mut self, outputs: &[super::DisplayOutput], now: Instant) {
+        let Some((index, name)) = &self.trial_output else {
+            return;
+        };
+        let missing = name.as_ref().map_or_else(
+            || *index >= outputs.len(),
+            |name| !outputs.iter().any(|o| o.name.as_ref() == Some(name)),
+        );
+        if missing {
+            self.missing_since.get_or_insert(now);
+        } else {
+            self.missing_since = None;
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn moved_to(&mut self, index: usize, outputs: &[super::DisplayOutput]) {
+        if self.until.is_some()
+            && self.trial_output.is_some()
+            && self.applied.monitor.is_none()
+            && self.applied.monitor_name.is_none()
+            && index < outputs.len()
+        {
+            self.track(index, outputs);
+        }
+    }
+
+    pub(super) fn prepare<G: crate::app::Game>(
+        &mut self,
+        runtime: &mut crate::app::Runtime<G>,
+        game: &super::ShellRequests,
+        given: Option<[u32; 2]>,
+    ) -> (DisplayRequest, bool) {
+        // A same-frame mode edit must protect the requested geometry from a late refusal.
+        let request = self.request(runtime, game);
+        #[cfg(not(target_arch = "wasm32"))]
+        let save = given.is_some_and(|size| self.size_refused(runtime.requested_display(), size));
+        #[cfg(target_arch = "wasm32")]
+        let save = {
+            let _ = given;
+            false
+        };
+        (request, save)
+    }
+
+    pub(super) fn request<G: crate::app::Game>(
+        &self,
+        runtime: &mut crate::app::Runtime<G>,
+        game: &super::ShellRequests,
+    ) -> DisplayRequest {
+        let page = std::mem::take(&mut runtime.video_requests);
+        let private = runtime.video_owned();
+        let public = &mut runtime.settings_mut().display;
+        if let Some(mode) = game.window_mode {
+            public.window_mode = mode;
+        }
+        if let Some(mode) = game.present_mode {
+            public.present_mode = mode;
+        }
+        if private
+            && *public == self.confirmed
+            && game.window_mode.is_none()
+            && game.present_mode.is_none()
+        {
+            return DisplayRequest::Video {
+                keep: page.confirm_display,
+                revert: page.revert_display,
+            };
+        }
+        DisplayRequest::Game {
+            keep: game.confirm_display,
+            revert: game.revert_display,
+            takeover: private,
+        }
+    }
+
+    pub(super) fn dispatch(
+        &mut self,
+        host: &mut impl DisplayHost,
+        request: DisplayRequest,
+        now: Instant,
+    ) -> bool {
+        if matches!(request, DisplayRequest::Game { takeover: true, .. }) {
+            // Restore privately before releasing the game's pending edit.
+            if self.until.is_some() || self.waiting || self.recovering {
+                self.advance(
+                    host,
+                    DisplayRequest::Video {
+                        keep: false,
+                        revert: true,
+                    },
+                    now,
+                );
+            }
+            // Recovery still owns the applied profile. Publishing will return
+            // confirmed settings to the game without accepting its Keep.
+            if self.recovering {
+                return false;
+            }
+            host.release_video();
+            self.missing_since = None;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let game = matches!(request, DisplayRequest::Game { .. });
+        let save = self.advance(host, request, now);
+        #[cfg(not(target_arch = "wasm32"))]
+        if game {
+            self.trial_output = None;
+        }
+        save
+    }
+
+    pub(super) fn publish<G: crate::app::Game>(
+        &self,
+        runtime: &mut crate::app::Runtime<G>,
+        kept: bool,
+    ) {
+        if self.until.is_none() && !self.waiting && runtime.video_pending.take().is_some() && kept {
+            runtime.video_kept = true;
+        }
+        runtime.publish_confirmed(
+            &self.confirmed,
+            self.fallback.as_ref(),
+            self.recovering || self.fallback.is_some() || self.until.is_some() || self.waiting,
+        );
+    }
+
+    fn baseline(&self) -> &DisplaySettings {
+        self.fallback.as_ref().unwrap_or(&self.confirmed)
+    }
+
+    // Put the window back before any fallible GPU work. A partial rollback has no
+    // deadline and never changes confirmed preferences, even on a later save.
+    fn restore(&mut self, host: &mut impl DisplayHost) {
+        self.until = None;
+        self.waiting = false;
+        host.clear_deferred();
+        let mut visible = self.baseline().clone();
+        visible.preset = self.applied.preset;
+        visible.quality = self.applied.quality;
+        visible.render_scale = self.applied.render_scale;
+        let result = host.window(visible.clone(), &self.applied);
+        let fallback = result.is_err();
+        let mut missing = false;
+        let result = result.or_else(|_| {
+            visible.window_mode = super::WindowMode::Windowed;
+            (visible.monitor, missing) = host.primary();
+            visible.monitor_name = None;
+            visible.resolution = Some(Default::default());
+            host.window(visible, &self.applied)
+        });
+        self.recovering = true;
+        let Ok(mut visible) = result else {
+            host.rejected("Window restore failed. Select Apply to retry.".into());
+            return;
+        };
+        let mut restored = visible.clone();
+        restored.preset = self.confirmed.preset;
+        restored.quality = self.confirmed.quality;
+        restored.render_scale = self.confirmed.render_scale;
+        let result = host.rebuild(&restored, &visible);
+        if result.is_ok() {
+            visible = restored;
+            self.recovering = fallback && !missing;
+            if missing {
+                self.fallback = Some(visible.clone());
+            }
+        }
+        self.applied = visible;
+        host.requested().clone_from(&self.applied);
+        if let Err(error) = result {
+            let prefix = if fallback {
+                "Using a default window on the primary display. "
+            } else {
+                ""
+            };
+            host.rejected(format!(
+                "{prefix}Renderer restore failed. Apply or Reset to retry. {error}"
+            ));
+        } else if missing {
+            host.rejected(
+                "Previous display unavailable. Using a window on the primary display.".into(),
+            );
+        } else if fallback {
+            host.rejected("Window restore failed. Using a default window on the primary display. Apply or Reset to retry.".into());
+        }
+    }
+
+    #[cfg(test)]
+    fn step(
+        &mut self,
+        host: &mut impl DisplayHost,
+        confirm: bool,
+        revert: bool,
+        now: Instant,
+    ) -> bool {
+        self.advance(
+            host,
+            DisplayRequest::Game {
+                keep: confirm,
+                revert,
+                takeover: false,
+            },
+            now,
+        )
+    }
+
+    /// Returns true when the shell should save the confirmed display.
+    fn advance(
+        &mut self,
+        host: &mut impl DisplayHost,
+        request: DisplayRequest,
+        now: Instant,
+    ) -> bool {
+        let game = matches!(request, DisplayRequest::Game { .. });
+        let (confirm, revert, previous_fallback) = match request {
+            DisplayRequest::Video { keep, revert } => (keep, revert, None),
+            DisplayRequest::Game {
+                keep,
+                revert,
+                takeover,
+            } => (
+                keep,
+                revert,
+                if takeover { self.fallback.take() } else { None },
+            ),
+        };
+        let expired = self.until.is_some_and(|deadline| now >= deadline);
+        let lost = self.until.is_some()
+            && self.missing_since.is_some_and(|since| {
+                now.saturating_duration_since(since) >= Duration::from_secs(1)
+            });
+        let reverting = revert || expired || lost;
+        let exact = reverting && host.begin_revert();
+        if exact && (self.until.is_some() || self.recovering) {
+            self.restore(host);
+            return false;
+        }
+        if self.recovering {
+            host.requested().clone_from(&self.applied);
+            return false;
+        }
+        let requested = host.requested();
+        if reverting {
+            requested.clone_from(self.baseline());
+        }
+        // Only a game edit may mean “select this preset” by name alone.
+        // A rollback or page draft already contains the exact quality to use.
+        if game
+            && !reverting
+            && requested.preset != self.applied.preset
+            && requested.quality == self.applied.quality
+        {
+            requested.set_preset(requested.preset);
+        }
+        let mut save = false;
+        let mut deferred = false;
+        self.waiting = false;
+        if *requested == self.applied {
+            // A change reverted before handoff must not be applied later.
+            host.clear_deferred();
+        } else {
+            let display = requested.clone();
+            if host.rebuild_allowed() {
+                let applied = self.apply(host, display, now);
+                if !applied.ok && previous_fallback.is_some() {
+                    // A rejected takeover leaves the private window on screen.
+                    // Never interpret the game's Keep as accepting that window.
+                    self.fallback = previous_fallback;
+                    return false;
+                }
+                save = applied.save;
+                // The rollback target was fitted to the current outputs. Keep that as confirmed.
+                if applied.ok
+                    && reverting
+                    && self.fallback.is_none()
+                    && self.applied != self.confirmed
+                {
+                    self.confirmed.clone_from(&self.applied);
+                    save = true;
+                }
+            } else if confirm
+                && !reverting
+                && let Err(error) = display.validate_submission(
+                    host.video_submission(&display) || display.same_scale(&self.confirmed),
+                )
+            {
+                // A deferred change is checked when the player keeps it, not 15 s later.
+                host.clear_deferred();
+                self.reject(host, &error);
+            } else {
+                if confirm && !reverting {
+                    // The player kept a change that is still waiting for the renderer.
+                    self.confirmed.clone_from(&display);
+                    self.kept_deferred = true;
+                }
+                self.waiting = display != *self.baseline();
+                deferred = true;
+                host.defer(display);
+            }
+        }
+        if confirm && !reverting {
+            self.fallback = None;
+            if !deferred {
+                self.confirmed.clone_from(&self.applied);
+                self.kept_deferred = false;
+            }
+            self.until = None;
+            save = true;
+        }
+        if reverting {
+            self.until = None;
+        }
+        save
+    }
+
+    /// Validates and applies `display`, then starts the deadline unless the player already kept it.
+    pub fn apply(
+        &mut self,
+        host: &mut impl DisplayHost,
+        display: DisplaySettings,
+        now: Instant,
+    ) -> Applied {
+        let kept = self.kept_deferred && display == self.confirmed;
+        let video = host.video_submission(&display);
+        let fitted = display
+            .validate_submission(video || display.same_scale(&self.confirmed))
+            .and_then(|()| host.rebuild(&display, &self.applied))
+            .and_then(|()| host.window(display, &self.applied));
+        match fitted {
+            Ok(fitted) => {
+                let mut save = false;
+                if kept {
+                    // The player kept this display before it applied. A fallback the outputs
+                    // forced is part of what they kept.
+                    self.kept_deferred = false;
+                    if fitted != self.confirmed {
+                        self.confirmed.clone_from(&fitted);
+                        save = true;
+                    }
+                }
+                self.missing_since = None;
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    self.trial_output = None;
+                    if let Some((index, outputs)) = host.fitted_output()
+                        && index < outputs.len()
+                    {
+                        self.track(index, outputs);
+                    }
+                }
+                self.until = (fitted != *self.baseline()).then(|| {
+                    let start = if video {
+                        host.preview_ready_at(now)
+                    } else {
+                        now
+                    };
+                    start + DISPLAY_CONFIRMATION
+                });
+                self.applied = fitted;
+                Applied { ok: true, save }
+            }
+            Err(error) => {
+                self.reject(host, &error);
+                // A kept display that cannot be applied is not the confirmed one any more.
+                if kept {
+                    self.kept_deferred = false;
+                    self.confirmed.clone_from(&self.applied);
+                }
+                Applied {
+                    ok: false,
+                    save: kept,
+                }
+            }
+        }
+    }
+
+    /// Records that the window system gave the applied windowed mode the size `given` instead of
+    /// its resolution. The game's settings follow unless it has edited them since. Returns true
+    /// when the confirmed display changed and must be saved.
+    #[cfg(any(test, not(target_arch = "wasm32")))]
+    pub fn size_refused(&mut self, requested: &mut DisplaySettings, given: [u32; 2]) -> bool {
+        let mut fitted = self.applied.clone();
+        let refresh_millihz = fitted.resolution.and_then(|mode| mode.refresh_millihz);
+        fitted.resolution = Some(crate::settings::Resolution {
+            width: given[0],
+            height: given[1],
+            refresh_millihz,
+        });
+        if *requested == self.applied {
+            requested.clone_from(&fitted);
+        }
+        // A fallback can coincide with the saved resolution. Its resize is still
+        // recovery geometry, even after a disconnected snapshot was released.
+        let save = !self.recovering
+            && self.fallback.is_none()
+            && self.until.is_none()
+            && self.confirmed == self.applied;
+        if !self.recovering
+            && self.until.is_none()
+            && let Some(fallback) = &mut self.fallback
+        {
+            fallback.clone_from(&fitted);
+        }
+        if save {
+            self.confirmed.clone_from(&fitted);
+        }
+        self.applied = fitted;
+        save
+    }
+
+    /// Keeps the applied settings after a rejected change and tells the game why.
+    fn reject(&mut self, host: &mut impl DisplayHost, error: &Error) {
+        host.requested().clone_from(&self.applied);
+        host.rejected(error.to_string());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shell::{
+        DisplayOutput, WindowMode,
+        outputs::{self, fit},
+    };
+
+    /// A shell with no window: it fits to `outputs` and defers while `warm` is false.
+    struct Host {
+        requested: DisplaySettings,
+        current: usize,
+        target: Option<super::super::display::RollbackTarget>,
+        restored: Option<crate::settings::Resolution>,
+        reverting: bool,
+        submitted: Option<DisplaySettings>,
+        failures: u32,
+        persistent_failure: bool,
+        window_failure: bool,
+        reject_game_rebuild: bool,
+        rebuilds: u32,
+        rebuild_time: Duration,
+        warm: bool,
+        outputs: Vec<DisplayOutput>,
+        deferred: Option<DisplaySettings>,
+        applies: u32,
+        error: Option<String>,
+    }
+
+    impl DisplayHost for Host {
+        fn preview_ready_at(&self, started: Instant) -> Instant {
+            started + self.rebuild_time
+        }
+        fn video_submission(&self, display: &DisplaySettings) -> bool {
+            self.submitted.as_ref() == Some(display)
+        }
+        fn begin_revert(&mut self) -> bool {
+            self.reverting = true;
+            self.target.is_some()
+        }
+        fn release_video(&mut self) {
+            self.submitted = None;
+            self.target = None;
+            self.reverting = false;
+        }
+        fn requested(&mut self) -> &mut DisplaySettings {
+            &mut self.requested
+        }
+        fn rebuild_allowed(&self) -> bool {
+            self.warm
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        fn fitted_output(&mut self) -> Option<(usize, &[DisplayOutput])> {
+            Some((self.current, &self.outputs))
+        }
+        fn primary(&mut self) -> (Option<usize>, bool) {
+            self.reverting = false;
+            (
+                Some(0),
+                self.target.is_some_and(|t| t.index >= self.outputs.len()),
+            )
+        }
+        fn rebuild(
+            &mut self,
+            display: &DisplaySettings,
+            applied: &DisplaySettings,
+        ) -> Result<(), Error> {
+            if display.render_profile() != applied.render_profile() {
+                self.rebuilds += 1;
+                if self.persistent_failure {
+                    return Err("persistent renderer failure".into());
+                }
+                if self.failures > 0 {
+                    self.failures -= 1;
+                    return Err("GPU unavailable".into());
+                }
+            }
+            Ok(())
+        }
+        fn window(
+            &mut self,
+            mut display: DisplaySettings,
+            applied: &DisplaySettings,
+        ) -> Result<DisplaySettings, Error> {
+            if self.reverting
+                && (self.window_failure
+                    || self.target.is_some_and(|t| t.index >= self.outputs.len()))
+            {
+                return Err("output lost".into());
+            }
+            outputs::forget_stale_name(&mut display, applied);
+            let fitted = if self.reverting
+                && let Some(target) = self.target
+            {
+                self.restored = target.window_size();
+                target.fit(
+                    &display,
+                    &crate::shell::DisplayStatus {
+                        outputs: self.outputs.clone(),
+                        exclusive: true,
+                        ..Default::default()
+                    },
+                )
+            } else {
+                fit(&display, &self.outputs, Some(self.current), true)
+            };
+            self.current = fitted.monitor.unwrap_or(0);
+            let fitted = fitted.display;
+            self.applies += 1;
+            self.error = None;
+            self.requested = fitted.clone();
+            Ok(fitted)
+        }
+        fn defer(&mut self, display: DisplaySettings) {
+            self.deferred = Some(display);
+        }
+        fn clear_deferred(&mut self) {
+            self.deferred = None;
+        }
+        fn rejected(&mut self, message: String) {
+            self.error = Some(message);
+        }
+    }
+
+    fn output(name: &str, x: i32) -> DisplayOutput {
+        DisplayOutput {
+            name: Some(name.into()),
+            position: [x, 0],
+            size: [1920, 1080],
+            refresh_millihz: Some(60_000),
+            scale: 1.0,
+            modes: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn video_rollback_fits_original_monitor_before_saving_even_on_expired_keep() {
+        use crate::settings::{Resolution, Settings};
+        let original = Resolution {
+            width: 1920,
+            height: 1080,
+            refresh_millihz: Some(144000),
+        };
+        let smaller = Resolution {
+            width: 1280,
+            height: 720,
+            refresh_millihz: Some(60000),
+        };
+        for mode in [WindowMode::Windowed, WindowMode::Exclusive] {
+            for expired_keep in [false, true] {
+                let (_, mut host, now) = start(true);
+                host.outputs[0].modes.push(original);
+                host.outputs.push(DisplayOutput {
+                    size: [1280, 720],
+                    modes: vec![smaller],
+                    ..output("B", 1920)
+                });
+                let confirmed = DisplaySettings {
+                    window_mode: mode,
+                    resolution: Some(original),
+                    ..Default::default()
+                };
+                let bytes = |display: &DisplaySettings| {
+                    serde_json::to_vec_pretty(&Settings {
+                        display: display.clone(),
+                        ..Default::default()
+                    })
+                    .unwrap()
+                };
+                let before = bytes(&confirmed);
+                let mut state = DisplayConfirm::new(confirmed.clone());
+                host.target = Some(super::super::display::RollbackTarget {
+                    index: 0,
+                    size: [1800, 990],
+                    mode: (mode == WindowMode::Exclusive).then_some(original),
+                });
+                host.requested = DisplaySettings {
+                    monitor: Some(1),
+                    resolution: Some(smaller),
+                    ..confirmed
+                };
+                assert!(!state.step(&mut host, false, false, now));
+                assert_eq!(host.current, 1);
+                let time = if expired_keep {
+                    now + DISPLAY_CONFIRMATION
+                } else {
+                    now
+                };
+                assert!(!state.step(&mut host, expired_keep, !expired_keep, time));
+                assert_eq!(host.current, 0);
+                assert_eq!(state.applied(), state.confirmed());
+                assert_eq!(bytes(state.confirmed()), before);
+                if mode == WindowMode::Windowed {
+                    let size = host.restored.unwrap();
+                    assert_eq!([size.width, size.height], [1800, 990]);
+                }
+            }
+        }
+    }
+
+    fn failed_restore(failures: u32, window_failure: bool) -> (DisplayConfirm, Host, Instant) {
+        let (mut state, mut host, now) = start(true);
+        host.outputs.push(output("trial", 1920));
+        host.requested.monitor = Some(1);
+        host.requested.quality.bloom = !host.requested.quality.bloom;
+        let trial = host.requested.render_profile();
+        state.step(&mut host, false, false, now);
+        assert_eq!(host.current, 1);
+        host.target = Some(super::super::display::RollbackTarget {
+            index: 0,
+            size: [1600, 900],
+            mode: None,
+        });
+        host.failures = failures;
+        host.window_failure = window_failure;
+        assert!(!state.step(&mut host, false, true, now));
+        assert!(state.recovering());
+        assert_eq!(state.remaining(now), None);
+        assert_eq!(host.current, 0);
+        assert_eq!(state.confirmed(), &DisplaySettings::default());
+        if failures > 0 {
+            assert_eq!(state.applied().render_profile(), trial);
+            assert_eq!(state.applied().window_mode, state.confirmed().window_mode);
+            assert!(host.error.as_ref().unwrap().contains("GPU unavailable"));
+        }
+        let attempts = (host.applies, host.rebuilds);
+        assert!(!state.step(&mut host, false, false, now + SECOND));
+        assert_eq!((host.applies, host.rebuilds), attempts);
+        (state, host, now)
+    }
+
+    #[test]
+    fn game_scale_is_rejected_but_the_video_draft_can_be_kept() {
+        let (mut state, mut host, now) = start(true);
+        let before = state.confirmed().clone();
+        host.requested.render_scale = Some(1.5);
+        assert!(!state.step(&mut host, false, false, now));
+        assert_eq!(host.error.as_deref(), Some("invalid display settings"));
+        assert_eq!(state.remaining(now), None);
+        assert_eq!(host.requested, before);
+        assert_eq!(state.confirmed(), &before);
+        host.requested.quality.scale_range = [0.5, 2.];
+        host.requested.render_scale = Some(1.5);
+        host.submitted = Some(host.requested.clone());
+        assert!(!state.step(&mut host, false, false, now));
+        assert!(host.error.is_none());
+        assert_eq!(state.remaining(now), Some(DISPLAY_CONFIRMATION));
+        assert!(state.step(&mut host, true, false, now));
+        assert_eq!(state.confirmed().render_scale(), 1.5);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    mod direct_saves;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn check_recovery_saves(
+        state: &mut DisplayConfirm,
+        host: &mut Host,
+        now: Instant,
+        saved: &DisplaySettings,
+    ) {
+        use crate::{
+            app::{AppConfig, Game, PresentCx, Runtime, ShellCx, SimCx, UiCx},
+            settings::{Settings, TEST_CONFIG},
+            shell::ShellEvent,
+        };
+        use std::fs;
+        struct SaveGame;
+        impl Game for SaveGame {
+            fn simulate(&mut self, _: &mut SimCx<'_>) {}
+            fn present(&mut self, _: &mut PresentCx<'_>) {}
+            fn ui(&mut self, _: &mut UiCx<'_>) {}
+            fn shell_event(&mut self, event: &ShellEvent, cx: &mut ShellCx<'_>) {
+                if matches!(
+                    event,
+                    ShellEvent::Focused(false) | ShellEvent::CloseRequested
+                ) {
+                    cx.shell.save_settings = true;
+                }
+            }
+        }
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.scratch")
+            .join(format!(
+                "video-recovery-{}-{}",
+                std::process::id(),
+                state.recovering()
+            ));
+        let previous = TEST_CONFIG.replace(Some(dir.clone()));
+        let key = "preferences";
+        let path = dir.join(key).join("settings.json");
+        let mut runtime = Runtime::new(
+            &AppConfig::default(),
+            Settings::default(),
+            Box::new(crate::platform::Desktop),
+            None,
+            false,
+            |_| Ok(SaveGame),
+        )
+        .unwrap();
+        runtime.save_settings(key, saved.clone()).unwrap();
+        let before = fs::read(&path).unwrap();
+        runtime.settings_mut().display.clone_from(&host.requested);
+        for (frame, event) in [
+            (0, ShellEvent::Focused(false)),
+            (1, ShellEvent::CloseRequested),
+        ] {
+            runtime.shell_event(event);
+            let requests = runtime.shell_requests();
+            assert!(requests.save_settings);
+            host.requested.clone_from(&runtime.settings_mut().display);
+            assert!(!state.step(
+                host,
+                requests.confirm_display,
+                requests.revert_display,
+                now + frame * SECOND
+            ));
+            runtime
+                .save_settings(key, state.confirmed().clone())
+                .unwrap();
+            assert_eq!(fs::read(&path).unwrap(), before);
+            assert_eq!(Settings::load(key).unwrap().display, *saved);
+        }
+        TEST_CONFIG.set(previous);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn video_missing_snapshot_releases_controls_and_reverts_the_next_trial_to_the_fallback() {
+        let (_, mut host, now) = start(true);
+        host.outputs.push(output("removed", 1920));
+        host.current = 1;
+        let saved = DisplaySettings {
+            monitor: Some(1),
+            monitor_name: Some("removed".into()),
+            ..Default::default()
+        };
+        let mut state = DisplayConfirm::new(saved.clone());
+        host.requested.monitor = Some(0);
+        state.step(&mut host, false, false, now);
+        host.target = Some(super::super::display::RollbackTarget {
+            index: 1,
+            size: [1920, 1080],
+            mode: None,
+        });
+        host.outputs.pop();
+        assert!(!state.step(&mut host, false, true, now));
+        let fallback = state.applied().clone();
+        assert!(!state.recovering());
+        assert_eq!(fallback.window_mode, WindowMode::Windowed);
+        assert_eq!(host.current, 0);
+        assert!(host.error.take().unwrap().contains("unavailable"));
+        for frame in 1..=3 {
+            assert!(!state.step(&mut host, false, false, now + frame * SECOND));
+            assert!(host.error.is_none());
+            assert_eq!(state.confirmed(), &saved);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        check_recovery_saves(&mut state, &mut host, now + 3 * SECOND, &saved);
+        host.requested.frame_cap = Some(60);
+        assert!(!state.step(&mut host, false, false, now + 4 * SECOND));
+        assert!(state.remaining(now + 4 * SECOND).is_some());
+        host.target = Some(super::super::display::RollbackTarget {
+            index: 0,
+            size: [1280, 720],
+            mode: None,
+        });
+        assert!(!state.step(&mut host, false, true, now + 5 * SECOND));
+        assert_eq!(state.applied(), &fallback);
+        assert_eq!(state.confirmed(), &saved);
+        host.reverting = false;
+        host.requested.frame_cap = Some(120);
+        state.step(&mut host, false, false, now + 6 * SECOND);
+        assert!(state.step(&mut host, true, false, now + 7 * SECOND));
+        assert_eq!(state.confirmed().frame_cap, Some(120));
+        assert!(state.fallback.is_none());
+    }
+
+    #[test]
+    fn video_refused_fallback_never_overwrites_an_identical_confirmed_window() {
+        use crate::shell::display::{RollbackTarget, WindowSize};
+        let (_, mut host, now) = start(true);
+        let saved = DisplaySettings {
+            monitor: Some(0),
+            monitor_name: Some("DP-1".into()),
+            resolution: Some(Default::default()),
+            ..windowed()
+        };
+        let mut state = DisplayConfirm::new(saved.clone());
+        host.requested = saved.clone();
+        host.requested.frame_cap = Some(60);
+        state.step(&mut host, false, false, now);
+        host.target = Some(RollbackTarget {
+            index: 0,
+            size: [1280, 720],
+            mode: None,
+        });
+        host.window_failure = true;
+        assert!(!state.step(&mut host, false, true, now + SECOND));
+        assert!(state.recovering());
+        assert_eq!(state.applied(), &saved);
+        let mut tracker = WindowSize::default();
+        tracker.request(state.applied(), now + SECOND);
+        tracker.restored(None);
+        assert!(!tracker.waiting());
+        assert_eq!(tracker.refused([960, 540], 1., now + 2 * SECOND), None);
+        // A later scale-factor event can independently rearm the size tracker.
+        tracker.scale_changed(now + 3 * SECOND);
+        let given = tracker.refused([960, 540], 1., now + 4 * SECOND).unwrap();
+        assert!(!state.size_refused(&mut host.requested, given));
+        assert_eq!(state.applied().resolution.unwrap().width, 960);
+        for frame in 5..=7 {
+            assert!(!state.step(&mut host, false, false, now + frame * SECOND));
+            assert_eq!(state.confirmed(), &saved);
+            assert!(state.recovering());
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        check_recovery_saves(&mut state, &mut host, now + 8 * SECOND, &saved);
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn missing_output_requires_one_continuous_second_and_beats_keep() {
+        for reset in [false, true] {
+            let (mut state, mut host, now) = start(true);
+            host.outputs.push(output("trial", 1920));
+            host.requested.monitor = Some(1);
+            state.step(&mut host, false, false, now);
+            host.target = Some(super::super::display::RollbackTarget {
+                index: 0,
+                size: [1280, 720],
+                mode: None,
+            });
+            state.outputs_refreshed(&host.outputs[..1], now);
+            state.outputs_refreshed(&host.outputs[..1], now + SECOND / 10);
+            let mut since = now;
+            if reset {
+                state.outputs_refreshed(&host.outputs, now + SECOND / 2);
+                assert!(!state.step(&mut host, false, false, now + SECOND));
+                assert_eq!(host.current, 1);
+                since += SECOND;
+                state.outputs_refreshed(&host.outputs[..1], since);
+            }
+            assert!(!state.step(&mut host, false, false, since + Duration::from_millis(999)));
+            assert_eq!(host.current, 1);
+            assert!(!state.step(&mut host, true, false, since + SECOND));
+            assert_eq!(host.current, 0);
+            assert_eq!(state.applied(), state.confirmed());
+        }
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn placement_reports_never_cancel_a_trial() {
+        let (mut state, mut host, now) = start(true);
+        host.outputs.push(output("target", 1920));
+        host.requested.monitor = Some(1);
+        state.step(&mut host, false, false, now);
+        for frame in 1..=4 {
+            state.moved_to(0, &host.outputs);
+            state.step(&mut host, false, false, now + frame * SECOND);
+            assert_eq!(state.applied().monitor, Some(1));
+        }
+        state.step(&mut host, false, false, now + DISPLAY_CONFIRMATION);
+        assert_eq!(state.applied(), state.confirmed());
+        assert_eq!(state.applied().monitor, None);
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn auto_follows_placement_without_changing_preferences() {
+        let (mut state, mut host, now) = start(true);
+        host.outputs.push(output("automatic", 1920));
+        host.current = 1;
+        host.requested.frame_cap = Some(60);
+        state.step(&mut host, false, false, now);
+        assert_eq!(state.trial_output, Some((1, Some("automatic".into()))));
+        state.moved_to(0, &host.outputs);
+        state.outputs_refreshed(&host.outputs[..1], now);
+        state.step(&mut host, false, false, now + SECOND);
+        assert_eq!(state.applied().frame_cap, Some(60));
+        assert_eq!(state.applied().monitor, None);
+        state.outputs_refreshed(&[], now + SECOND);
+        state.step(&mut host, false, false, now + 2 * SECOND);
+        assert_eq!(state.applied(), state.confirmed());
+        assert_eq!(state.confirmed().monitor, None);
+    }
+
+    #[test]
+    fn slow_rebuild_gives_only_video_a_full_interval_and_expires_without_presentation() {
+        for video in [true, false] {
+            let (mut state, mut host, start) = start(true);
+            host.requested
+                .set_preset(crate::settings::QualityPreset::Low);
+            let request = if video {
+                host.submitted = Some(host.requested.clone());
+                DisplayRequest::Video {
+                    keep: false,
+                    revert: false,
+                }
+            } else {
+                DisplayRequest::Game {
+                    keep: false,
+                    revert: false,
+                    takeover: false,
+                }
+            };
+            host.rebuild_time = 20 * SECOND;
+            state.dispatch(&mut host, request, start);
+            assert_eq!(host.rebuilds, 1);
+            assert_eq!(state.remaining(start), Some(DISPLAY_CONFIRMATION));
+            let visible = start + host.rebuild_time;
+            assert_eq!(
+                state.remaining(visible),
+                Some(if video {
+                    DISPLAY_CONFIRMATION
+                } else {
+                    Duration::ZERO
+                })
+            );
+            let pending = if video {
+                DisplayRequest::Video {
+                    keep: false,
+                    revert: false,
+                }
+            } else {
+                DisplayRequest::Game {
+                    keep: false,
+                    revert: false,
+                    takeover: false,
+                }
+            };
+            state.dispatch(&mut host, pending, visible + DISPLAY_CONFIRMATION);
+            assert_eq!(state.applied(), &DisplaySettings::default());
+            assert_eq!(state.remaining(visible + DISPLAY_CONFIRMATION), None);
+        }
+    }
+
+    #[test]
+    fn a_late_first_frame_cannot_revive_an_expired_preview() {
+        for delay in [DISPLAY_CONFIRMATION, DISPLAY_CONFIRMATION + SECOND] {
+            let (mut state, mut host, now) = start(true);
+            host.requested.frame_cap = Some(60);
+            state.step(&mut host, false, false, now);
+            state.accept_frame(true, false, true, now + delay);
+            assert!(!state.step(&mut host, true, false, now + delay));
+            assert_eq!(state.applied(), &DisplaySettings::default());
+        }
+    }
+
+    #[test]
+    fn video_retries_failed_renderer_only_on_request() {
+        let (mut state, mut host, now) = failed_restore(1, false);
+        assert!(!state.step(&mut host, false, true, now + SECOND));
+        assert!(!state.recovering());
+        assert_eq!(state.applied(), state.confirmed());
+        assert!(host.error.is_none());
+    }
+
+    #[test]
+    fn video_permanent_renderer_failure_never_confirms_the_trial() {
+        let (mut state, mut host, now) = failed_restore(u32::MAX, false);
+        assert!(!state.step(&mut host, false, true, now + SECOND));
+        assert!(state.recovering());
+        assert_ne!(
+            state.applied().render_profile(),
+            state.confirmed().render_profile()
+        );
+        assert_eq!(state.confirmed(), &DisplaySettings::default());
+    }
+
+    #[test]
+    fn video_failed_window_uses_primary_at_default_size() {
+        let (mut state, mut host, now) = failed_restore(0, true);
+        assert_eq!(state.applied().window_mode, WindowMode::Windowed);
+        assert_eq!(state.applied().resolution, Some(Default::default()));
+        assert!(host.error.as_ref().unwrap().contains("primary"));
+        host.window_failure = false;
+        assert!(!state.step(&mut host, false, true, now + SECOND));
+        assert_eq!(state.applied(), state.confirmed());
+        assert!(!state.recovering());
+    }
+
+    #[test]
+    fn video_trial_counts_from_first_present() {
+        let (mut confirm, mut host, now) = start(true);
+        host.requested.window_mode = WindowMode::Windowed;
+        confirm.step(&mut host, false, false, now);
+        let visible = now + Duration::from_secs(10);
+        confirm.presented(visible);
+        assert_eq!(confirm.remaining(visible), Some(DISPLAY_CONFIRMATION));
+        confirm.step(&mut host, false, false, visible + DISPLAY_CONFIRMATION);
+        assert_eq!(confirm.applied(), confirm.confirmed());
+    }
+
+    #[test]
+    fn video_page_applies_keeps_and_reverts_window_modes() -> Result<(), Error> {
+        use crate::{
+            settings::Resolution,
+            shell::{DisplayApplied, DisplayStatus, PresentMode, ShellRequests},
+            ui::{Ui, UiInput},
+            video::{THEME, Video},
+        };
+        use WindowMode::*;
+        let (_, mut host, now) = start(true);
+        host.outputs[0].modes.push(Resolution {
+            width: 1920,
+            height: 1080,
+            refresh_millihz: Some(59940),
+        });
+        host.requested.window_mode = Windowed;
+        let mut confirm = DisplayConfirm::new(host.requested.clone());
+        let mut status = DisplayStatus {
+            outputs: host.outputs.clone(),
+            exclusive: true,
+            placement: true,
+            ..Default::default()
+        };
+        let mut ui = Ui::default();
+        let mut page = Video::build(&mut ui, THEME, false, false)?;
+        let mut requests = ShellRequests::default();
+        page.frame(&mut ui, &mut host.requested, &status, &mut requests);
+        for (target, keep) in [
+            (Borderless, true),
+            (Exclusive, false),
+            (Exclusive, true),
+            (Windowed, false),
+            (Windowed, true),
+        ] {
+            let before = confirm.confirmed().clone();
+            for key in ["window", "apply", if keep { "apply" } else { "revert" }] {
+                ui.layout([1280, 720]);
+                let id = ui.top(crate::ui::LayerName::Modal).unwrap();
+                ui.focus(ui.node(id, key).unwrap());
+                ui.input(UiInput::Accept);
+                assert_eq!(
+                    ui.action_name(ui.actions()[0].name),
+                    Some(format!("video.{key}").as_str())
+                );
+                page.frame(&mut ui, &mut host.requested, &status, &mut requests);
+                ui.clear_actions();
+                let saved = confirm.step(
+                    &mut host,
+                    requests.confirm_display,
+                    requests.revert_display,
+                    now,
+                );
+                if requests.confirm_display || requests.revert_display {
+                    assert_eq!(saved, keep);
+                }
+                requests = ShellRequests::default();
+                status.confirm_remaining = confirm.remaining(now);
+                let fitted = fit(confirm.applied(), &host.outputs, Some(0), true);
+                let mut applied = DisplayApplied::new(&fitted, PresentMode::Fifo, [1920, 1080]);
+                applied.presented = true;
+                status.applied = Some(applied);
+                if status.confirm_remaining.is_some() {
+                    assert_eq!(confirm.applied().window_mode, target);
+                }
+                page.frame(&mut ui, &mut host.requested, &status, &mut requests);
+            }
+            assert_eq!(
+                confirm.applied().window_mode,
+                if keep { target } else { before.window_mode }
+            );
+            assert_eq!(confirm.confirmed(), confirm.applied());
+        }
+        Ok(())
+    }
+    fn start(warm: bool) -> (DisplayConfirm, Host, Instant) {
+        let display = DisplaySettings::default();
+        let host = Host {
+            requested: display.clone(),
+            current: 0,
+            target: None,
+            restored: None,
+            reverting: false,
+            submitted: None,
+            failures: 0,
+            persistent_failure: false,
+            window_failure: false,
+            reject_game_rebuild: false,
+            rebuilds: 0,
+            rebuild_time: Duration::ZERO,
+            warm,
+            outputs: vec![output("DP-1", 0)],
+            deferred: None,
+            applies: 0,
+            error: None,
+        };
+        // wall-clock: epoch, the base the tests add their own times to
+        (DisplayConfirm::new(display), host, Instant::now())
+    }
+
+    /// A display that differs from the default one, which is borderless.
+    fn windowed() -> DisplaySettings {
+        DisplaySettings {
+            window_mode: WindowMode::Windowed,
+            ..Default::default()
+        }
+    }
+
+    const SECOND: Duration = Duration::from_secs(1);
+
+    #[test]
+    fn a_change_applies_and_waits_for_the_player_to_keep_it() {
+        let (mut confirm, mut host, now) = start(true);
+        assert_eq!(confirm.remaining(now), None);
+
+        host.requested = windowed();
+        assert!(!confirm.step(&mut host, false, false, now));
+        assert_eq!(host.applies, 1);
+        assert_eq!(confirm.applied(), &windowed());
+        assert_eq!(confirm.confirmed(), &DisplaySettings::default());
+        assert_eq!(confirm.remaining(now), Some(DISPLAY_CONFIRMATION));
+        assert_eq!(confirm.remaining(now + 4 * SECOND), Some(11 * SECOND));
+
+        // An unchanged request does not apply again or move the deadline.
+        assert!(!confirm.step(&mut host, false, false, now + 4 * SECOND));
+        assert_eq!(host.applies, 1);
+        assert_eq!(confirm.remaining(now + 4 * SECOND), Some(11 * SECOND));
+    }
+
+    #[test]
+    fn keeping_a_change_saves_it_and_ends_the_countdown() {
+        let (mut confirm, mut host, now) = start(true);
+        host.requested = windowed();
+        confirm.step(&mut host, false, false, now);
+
+        assert!(confirm.step(&mut host, true, false, now + SECOND));
+        assert_eq!(confirm.confirmed(), &windowed());
+        assert_eq!(confirm.remaining(now + SECOND), None);
+
+        // Nothing reverts once the old deadline passes.
+        assert!(!confirm.step(&mut host, false, false, now + 20 * SECOND));
+        assert_eq!(confirm.applied(), &windowed());
+        assert_eq!(host.requested, windowed());
+        assert_eq!(host.applies, 1);
+    }
+
+    #[test]
+    fn an_unkept_change_reverts_when_the_time_runs_out() {
+        let (mut confirm, mut host, now) = start(true);
+        host.requested = windowed();
+        confirm.step(&mut host, false, false, now);
+
+        assert!(!confirm.step(&mut host, false, false, now + 14 * SECOND));
+        assert_eq!(confirm.applied(), &windowed());
+
+        assert!(!confirm.step(&mut host, false, false, now + 15 * SECOND));
+        assert_eq!(confirm.applied(), &DisplaySettings::default());
+        assert_eq!(host.requested, DisplaySettings::default());
+        assert_eq!(confirm.remaining(now + 15 * SECOND), None);
+        assert_eq!(host.applies, 2);
+    }
+
+    #[test]
+    fn the_game_can_revert_before_the_time_runs_out() {
+        let (mut confirm, mut host, now) = start(true);
+        host.requested = windowed();
+        confirm.step(&mut host, false, false, now);
+
+        // A revert wins over a keep sent in the same frame.
+        assert!(!confirm.step(&mut host, true, true, now + SECOND));
+        assert_eq!(confirm.applied(), &DisplaySettings::default());
+        assert_eq!(confirm.confirmed(), &DisplaySettings::default());
+        assert_eq!(confirm.remaining(now + SECOND), None);
+    }
+
+    #[test]
+    fn a_rollback_is_fitted_to_the_outputs_that_remain() {
+        let (mut confirm, mut host, now) = start(true);
+        host.outputs = vec![output("DP-1", 0), output("DP-2", 1920)];
+        host.requested.monitor = Some(1);
+        confirm.step(&mut host, false, false, now);
+        confirm.step(&mut host, true, false, now);
+        assert_eq!(confirm.confirmed().monitor_name.as_deref(), Some("DP-2"));
+
+        host.requested = DisplaySettings {
+            monitor: Some(0),
+            ..windowed()
+        };
+        confirm.step(&mut host, false, false, now + SECOND);
+        assert_eq!(confirm.applied().monitor_name.as_deref(), Some("DP-1"));
+
+        // DP-2 is unplugged during the preview. The rollback lands on the output that is
+        // left, and that fitted display becomes the confirmed one and is saved.
+        host.outputs.truncate(1);
+        assert!(confirm.step(&mut host, false, true, now + 2 * SECOND));
+        assert_eq!(confirm.applied().monitor, None);
+        assert_eq!(confirm.applied().window_mode, WindowMode::Borderless);
+        assert_eq!(confirm.confirmed(), confirm.applied());
+        assert_eq!(confirm.remaining(now + 2 * SECOND), None);
+    }
+
+    #[test]
+    fn an_invalid_change_is_rejected_and_the_settings_go_back() {
+        let (mut confirm, mut host, now) = start(true);
+        host.requested.frame_latency = 9;
+        assert!(!confirm.step(&mut host, false, false, now));
+        assert_eq!(host.applies, 0);
+        assert!(host.error.is_some());
+        assert_eq!(host.requested, DisplaySettings::default());
+        assert_eq!(confirm.remaining(now), None);
+    }
+
+    #[test]
+    fn a_change_waits_while_the_renderer_warms() {
+        let (mut confirm, mut host, now) = start(false);
+        host.requested = windowed();
+        assert!(!confirm.step(&mut host, false, false, now));
+        assert_eq!(host.applies, 0);
+        assert_eq!(host.deferred, Some(windowed()));
+        // The countdown has not started, but the change still needs the player's answer.
+        assert_eq!(
+            confirm.remaining(now + 30 * SECOND),
+            Some(DISPLAY_CONFIRMATION)
+        );
+
+        // Changing back before the renderer is ready drops the deferred change.
+        host.requested = DisplaySettings::default();
+        confirm.step(&mut host, false, false, now + SECOND);
+        assert_eq!(host.deferred, None);
+        assert_eq!(confirm.remaining(now + SECOND), None);
+
+        // A deferred change that applies unkept starts its countdown then.
+        host.requested = windowed();
+        confirm.step(&mut host, false, false, now + 2 * SECOND);
+        let display = host.deferred.take().expect("deferred display");
+        host.warm = true;
+        let applied = confirm.apply(&mut host, display, now + 40 * SECOND);
+        assert_eq!(
+            applied,
+            Applied {
+                ok: true,
+                save: false
+            }
+        );
+        assert_eq!(
+            confirm.remaining(now + 41 * SECOND),
+            Some(DISPLAY_CONFIRMATION - SECOND)
+        );
+    }
+
+    #[test]
+    fn keeping_a_deferred_change_keeps_it_after_it_applies() {
+        let (mut confirm, mut host, now) = start(false);
+        host.requested = windowed();
+        confirm.step(&mut host, false, false, now);
+
+        // The player keeps the change before the renderer is ready. The kept display is
+        // the deferred one, and that is what gets saved.
+        assert!(confirm.step(&mut host, true, false, now + SECOND));
+        assert_eq!(confirm.confirmed(), &windowed());
+        assert_eq!(confirm.applied(), &DisplaySettings::default());
+        assert_eq!(confirm.remaining(now + SECOND), None);
+        assert_eq!(host.deferred, Some(windowed()));
+
+        // Later frames keep deferring without asking again.
+        assert!(!confirm.step(&mut host, false, false, now + 2 * SECOND));
+        assert_eq!(confirm.remaining(now + 2 * SECOND), None);
+
+        // The renderer warms and the shell applies the deferred display. No deadline starts.
+        let display = host.deferred.take().expect("deferred display");
+        host.warm = true;
+        let applied = confirm.apply(&mut host, display, now + 3 * SECOND);
+        assert_eq!(
+            applied,
+            Applied {
+                ok: true,
+                save: false
+            }
+        );
+        assert_eq!(confirm.remaining(now + 3 * SECOND), None);
+
+        // Well past 15 s, the kept display is still on screen and nothing was reverted.
+        assert!(!confirm.step(&mut host, false, false, now + 60 * SECOND));
+        assert_eq!(confirm.applied(), &windowed());
+        assert_eq!(confirm.confirmed(), &windowed());
+        assert_eq!(host.requested, windowed());
+        assert_eq!(host.applies, 1);
+    }
+
+    #[test]
+    fn a_kept_deferred_change_saves_the_fallback_the_outputs_forced() {
+        let (mut confirm, mut host, now) = start(false);
+        host.requested.monitor = Some(4);
+        confirm.step(&mut host, true, false, now);
+        assert_eq!(confirm.confirmed().monitor, Some(4));
+
+        // Output 4 does not exist, so the shell applies the visible output instead. The
+        // player kept the change, so the fitted display is confirmed and saved again.
+        let display = host.deferred.take().expect("deferred display");
+        host.warm = true;
+        let applied = confirm.apply(&mut host, display, now + SECOND);
+        assert_eq!(
+            applied,
+            Applied {
+                ok: true,
+                save: true
+            }
+        );
+        assert_eq!(confirm.confirmed().monitor, None);
+        assert_eq!(confirm.confirmed(), confirm.applied());
+        assert_eq!(confirm.remaining(now + SECOND), None);
+    }
+
+    #[test]
+    fn an_invalid_deferred_change_is_rejected_when_the_player_keeps_it() {
+        let (mut confirm, mut host, now) = start(false);
+        host.requested.frame_latency = 9;
+        confirm.step(&mut host, false, false, now);
+        assert!(host.deferred.is_some());
+
+        assert!(confirm.step(&mut host, true, false, now + SECOND));
+        assert!(host.error.is_some());
+        assert_eq!(host.deferred, None);
+        assert_eq!(host.requested, DisplaySettings::default());
+        assert_eq!(confirm.confirmed(), &DisplaySettings::default());
+        assert_eq!(confirm.remaining(now + SECOND), None);
+    }
+
+    #[test]
+    fn a_refused_window_size_becomes_the_resolution_the_game_sees() {
+        let (mut confirm, mut host, now) = start(true);
+        let resolution = |width, height| crate::settings::Resolution {
+            width,
+            height,
+            refresh_millihz: None,
+        };
+        host.requested = windowed();
+        host.requested.resolution = Some(resolution(1600, 900));
+        confirm.step(&mut host, true, false, now);
+        assert_eq!(confirm.confirmed().resolution, Some(resolution(1600, 900)));
+
+        // Kept and on screen: the size the window system gave replaces it and is saved.
+        assert!(confirm.size_refused(&mut host.requested, [1500, 800]));
+        assert_eq!(host.requested.resolution, Some(resolution(1500, 800)));
+        assert_eq!(confirm.applied(), &host.requested);
+        assert_eq!(confirm.confirmed(), &host.requested);
+        // The game's settings match what is applied, so nothing is applied again.
+        let applies = host.applies;
+        assert!(!confirm.step(&mut host, false, false, now + SECOND));
+        assert_eq!(host.applies, applies);
+
+        // A change still waiting to be kept: the kept display stays the rollback target.
+        host.requested.resolution = Some(resolution(1280, 720));
+        confirm.step(&mut host, false, false, now + SECOND);
+        assert!(!confirm.size_refused(&mut host.requested, [1200, 700]));
+        assert_eq!(confirm.applied().resolution, Some(resolution(1200, 700)));
+        assert_eq!(confirm.confirmed().resolution, Some(resolution(1500, 800)));
+        assert!(confirm.remaining(now + SECOND).is_some());
+    }
+}

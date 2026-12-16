@@ -1,0 +1,44 @@
+{
+  "graph": "humanoid",
+  "params": { "speed": "f32", "attack": "bool", "hit": "bool", "dead": "bool" },
+  "layers": [
+    {
+      "name": "base",
+      "timeline": "world",
+      "states": {
+        "idle": { "clip": "idle", "loop": true },
+        "move": {
+          "loop": true,
+          "root_motion": true,
+          "blend1d": { "param": "speed", "points": [[2, "walk"], [4, "run"]] }
+        },
+        "attack": {
+          "clip": "attack",
+          "loop": false,
+          "exits": [{ "to": "move", "when": "speed > 0.1" }, { "to": "idle" }]
+        },
+        "death": { "clip": "death", "loop": false, "hold_last": true }
+      },
+      "transitions": [
+        { "from": "*", "to": "death", "when": "dead", "blend": 0.1 },
+        { "from": "idle", "to": "attack", "when": "attack", "blend": 0.1 },
+        { "from": "move", "to": "attack", "when": "attack", "blend": 0.1 },
+        { "from": "idle", "to": "move", "when": "speed > 0.1", "blend": 0.1 },
+        { "from": "move", "to": "idle", "when": "speed <= 0.1", "blend": 0.1 }
+      ]
+    },
+    {
+      "name": "reaction",
+      "timeline": "rig",
+      "additive": true,
+      "states": {
+        "none": { "empty": true },
+        "hit": { "clip": "hit", "loop": false, "exits": [{ "to": "none" }] }
+      },
+      "transitions": [
+        { "from": "none", "to": "hit", "when": "hit && !dead", "blend": 0.1 },
+        { "from": "hit", "to": "none", "when": "dead", "blend": 0.1 }
+      ]
+    }
+  ]
+}

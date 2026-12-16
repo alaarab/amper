@@ -1,0 +1,37 @@
+# Launch a browser build
+
+1. Install the target and matching CLI from [Browser](browser.md). From the repository root, run
+   `bash scripts/web lit_scene .scratch/site`. Choose a fresh directory for each example.
+   You can also build `feature_tour`, `reference`, `online_flow`, `practice`, `preview`, `browser_check`,
+   `terrain_web` or `stream_web`. The last one generates its world too.
+2. Run `python3 -m http.server 8000 --bind 127.0.0.1 --directory .scratch/site`.
+   Open <http://localhost:8000/>. Publish the whole directory over HTTPS.
+   Keep both backend directories and serve wasm as `application/wasm`.
+3. Read `window.amper.capabilities` after the first frame. The console prints the same
+   sorted JSON. `backend` names the selected bundle. `tier` is the renderer's effective
+   preset (high, medium or low), ui for a page without a scene, or none on failure.
+   `disabledEffects` maps unavailable effects to their limits. A scene may leave other
+   effects off. `reasons` records why the launcher fell back.
+   Medium and WebGL2 support reduced bloom. Low skips bloom. WebGL2 uses CPU particles.
+   Low and WebGL2 skip local shadows, particle collision, terrain detail maps,
+   real-time GI and material lobes.
+   Hide controls flagged by `realtimeGi`, `taa`, `motionBlur`,
+   `materialLobes` and `probeRefresh` in `disabledEffects`.
+4. Open <http://localhost:8000/?amper-backend=webgl2> to test GL. Normally the page
+   probes for a WebGPU adapter before downloading wasm. If device creation fails or
+   the device is lost, the page starts over once on GL. Unsaved game state is lost.
+   Reload manually to try WebGPU again.
+5. To check the snapshots, export `terrain_web` to `.scratch/valley`.
+   Install `playwright-core` under `.scratch` with npm. Set `AMPER_CHROME` to a Chromium
+   executable with SwiftShader. Run
+   `NODE_PATH="$PWD/.scratch/node_modules" node ci/browser/launcher.cjs .scratch/valley .scratch/site` to check both terrain and the lit scene.
+
+## Troubleshoot a launch
+
+1. For `bundle-failed`, check the browser Network panel for missing files, redirects
+   and MIME types. Copy the complete export, including generated snippets.
+2. For `fetch-unavailable` or `wasm-unavailable`, check browser restrictions.
+   For `webgl2-unavailable`, check hardware acceleration. Use HTTPS for WebGPU.
+3. An adapter probe times out after five seconds. Once the renderer requests a
+   device, it has 30 seconds to acquire it. Bundle loading has a two-minute deadline. A failed second attempt leaves a visible
+   error. Check the console for the original cause before reloading.

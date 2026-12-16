@@ -1,0 +1,16 @@
+{
+  "shading": "Pbr",
+  "base_color": [
+    0.45,
+    0.16,
+    0.058,
+    1
+  ],
+  "roughness": 0.24,
+  "metallic": 0,
+  "lobes": {
+    "clearcoat": 0.55
+  },
+  "base_color_texture": "finishes/walnut.png",
+  "normal_texture": "finishes/walnut-n.png"
+}

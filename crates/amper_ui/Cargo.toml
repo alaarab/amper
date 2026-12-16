@@ -1,0 +1,52 @@
+[package]
+name = "amper_ui"
+description = "Retained screen and world UI: data-driven screens, taffy layout, cosmic-text shaping and widgets."
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+readme = "README.md"
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+keywords = ["gamedev", "game-engine", "ui", "rendering"]
+categories = ["gui", "game-development"]
+
+[dependencies]
+accesskit = "0.24.1"
+amper_core.workspace = true
+amper_assets.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+winit.workspace = true
+amper_input.workspace = true
+arrayvec.workspace = true
+amper_client_core.workspace = true
+amper_render.workspace = true
+taffy.workspace = true
+cosmic-text = { workspace = true, features = ["wasm-web"] }
+unicode-segmentation.workspace = true
+glam.workspace = true
+bytemuck.workspace = true
+
+[features]
+webgpu = ["amper_render/webgpu"]
+webgl2 = ["amper_render/webgl2"]
+# Live reload of screens from their files (native) and the UI inspector. Off in shipping builds.
+dev = ["dep:amper_edit"]
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+accesskit_winit = "0.33.2"
+amper_edit = { workspace = true, optional = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen.workspace = true
+web-sys = { workspace = true, features = ["CompositionEvent", "InputEvent", "ClipboardEvent", "DataTransfer", "CssStyleDeclaration", "HtmlElement", "DomRect", "Event", "EventTarget", "Node", "Document", "Element", "FocusEvent", "HtmlCanvasElement", "HtmlInputElement", "KeyboardEvent", "Window"] }
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+# Validates ui.wgsl in a unit test. The version wgpu already builds.
+naga = { version = "30.0.2", features = ["wgsl-in"] }
+# Runs the `dev` tests in workspace test builds while keeping the feature opt-in for games.
+amper_ui_dev = { package = "amper_ui", path = ".", features = ["dev"] }

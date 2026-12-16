@@ -1,0 +1,36 @@
+[package]
+name = "amper_audio"
+description = "Game audio buses, sound banks and bounded spatial voice playback built on kira."
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+readme = "README.md"
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+keywords = ["gamedev", "game-engine", "audio"]
+categories = ["game-development", "multimedia::audio"]
+
+[dependencies]
+serde.workspace = true
+amper_client_core.workspace = true
+log.workspace = true
+# kira's own decoder crate (same version and features): bank loading reuses decoders across clips.
+symphonia = { version = "0.6", default-features = false }
+
+[lints]
+workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+kira = { workspace = true, default-features = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+# Browser audio banks use Ogg Vorbis, with PCM WAV for uncompressed clips.
+kira = { workspace = true, features = ["cpal", "ogg", "vorbis", "wav", "pcm"] }
+cpal = { version = "0.18", features = ["wasm-bindgen"] }
+rtrb.workspace = true
+wasm-bindgen.workspace = true
+web-sys = { workspace = true, features = ["AudioContext", "AudioContextState", "Window"] }
+
+[dev-dependencies]
+rtrb.workspace = true

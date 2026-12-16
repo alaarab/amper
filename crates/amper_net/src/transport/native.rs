@@ -1,0 +1,66 @@
+use super::{framing::*, *};
+use bytes::Bytes;
+use std::io;
+use tokio::time::Instant;
+
+mod queue;
+mod wt;
+
+#[cfg(feature = "server")]
+mod cert;
+#[cfg(feature = "client-native")]
+mod client;
+#[cfg(feature = "client-native")]
+mod fetch;
+#[cfg(feature = "server")]
+mod server;
+mod ws;
+
+#[cfg(feature = "server")]
+pub use cert::{CertificateConfig, pem_cert_hash};
+#[cfg(feature = "client-native")]
+pub use client::{NativeClient, connect, connect_websocket, connect_webtransport};
+#[cfg(feature = "client-native")]
+pub use fetch::{FetchError, fetch, fetch_status, https_get, webtransport_get};
+#[cfg(feature = "server")]
+pub use server::{FileReply, FileRoutes, QuicServer, ServerConfig};
+
+type Error = Box<dyn std::error::Error + Send + Sync>;
+
+#[cfg(feature = "client-native")]
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn install_ring_provider() {
+    if rustls::crypto::CryptoProvider::get_default().is_none() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    }
+}
+
+fn quic_config() -> quinn::TransportConfig {
+    let mut config = quinn::TransportConfig::default();
+    config
+        // HTTP/3 needs its own streams in addition to the match streams.
+        .max_concurrent_bidi_streams(8u32.into())
+        .max_concurrent_uni_streams(16u32.into())
+        .max_idle_timeout(Some(
+            quinn::IdleTimeout::try_from(Duration::from_secs(10)).unwrap(),
+        ))
+        .keep_alive_interval(Some(Duration::from_secs(2)))
+        .datagram_receive_buffer_size(Some(DATAGRAM_QUEUE * MAX_DATAGRAM))
+        .datagram_send_buffer_size(DATAGRAM_QUEUE * MAX_DATAGRAM)
+        .congestion_controller_factory(
+            std::sync::Arc::new(quinn::congestion::BbrConfig::default()),
+        );
+    config
+}
+
+fn runtime() -> io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+}
+
+mod limits;
+
+#[cfg(all(test, feature = "server", feature = "client-native"))]
+mod tests;

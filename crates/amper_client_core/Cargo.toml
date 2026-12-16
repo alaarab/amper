@@ -1,0 +1,29 @@
+[package]
+name = "amper_client_core"
+description = "Shared presentation types and fixed-capacity storage used by the Amper client crates."
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+readme.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+keywords = ["gamedev", "game-engine", "rendering"]
+categories = ["game-development"]
+
+[features]
+heap-scopes = []
+
+[dependencies]
+glam.workspace = true
+bytemuck.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+indexmap = { workspace = true, features = ["serde"] }
+
+[lints]
+workspace = true
+
+[[example]]
+name = "heap_overhead"
+required-features = ["heap-scopes"]

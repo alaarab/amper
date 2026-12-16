@@ -1,0 +1,494 @@
+#![cfg(target_os = "linux")]
+
+use std::sync::Arc;
+
+use amper_assets::{
+    Assets, Bounds, Indices, Mesh, Model, Primitive, Texture, TextureFormat as AssetTextureFormat,
+    TextureUsage, Vertex,
+};
+use amper_client_core::{Error, PaletteArena};
+use amper_render::{
+    FrameGpu, GpuCx, Look, MaterialModule, MaterialPass, MaterialPhase, ModelId, Preset,
+    RenderSetup, Renderer, Scene, SceneOverlays, pipeline_stats::PipelineCollector, wgpu::*,
+};
+use glam::{Affine3A, Mat4, Vec3, camera::rh};
+use pollster::block_on;
+
+const SIDE: u32 = 64;
+const FORMAT: TextureFormat = TextureFormat::Rgba8Unorm;
+
+fn device() -> Result<(Device, Queue), Error> {
+    let mut descriptor = InstanceDescriptor::new_without_display_handle_from_env();
+    descriptor.backends = Backends::VULKAN;
+    let instance = Instance::new(descriptor);
+    let adapter = block_on(instance.request_adapter(&RequestAdapterOptions {
+        force_fallback_adapter: true,
+        ..Default::default()
+    }))?;
+    Ok(block_on(adapter.request_device(&DeviceDescriptor {
+        required_limits: Limits::downlevel_defaults(),
+        ..Default::default()
+    }))?)
+}
+
+fn quad_primitive(x: f32) -> Primitive {
+    let vertices = [
+        [x - 1.0, -1.0, 0.0],
+        [x + 1.0, -1.0, 0.0],
+        [x + 1.0, 1.0, 0.0],
+        [x - 1.0, 1.0, 0.0],
+    ]
+    .into_iter()
+    .map(|position| Vertex {
+        position,
+        normal: [0, 32767],
+        tangent: [32766, 0],
+        uv: [0; 2],
+        joints: [0; 4],
+        weights: [255, 0, 0, 0],
+    })
+    .collect();
+    Primitive {
+        material: None,
+        bounds: Bounds {
+            min: Vec3::new(x - 1.0, -1.0, 0.0),
+            max: Vec3::new(x + 1.0, 1.0, 0.0),
+        },
+        vertices,
+        indices: Indices::U16(vec![0, 1, 2, 0, 2, 3]),
+        uv_scale: [1.0; 2],
+        uv_offset: [0.0; 2],
+        uv1: None,
+        colors: vec![],
+    }
+}
+
+fn quad() -> Model {
+    Model {
+        meshes: vec![Mesh {
+            name: "quad".into(),
+            lod: 0,
+            transform: Mat4::IDENTITY,
+            skinned: false,
+            primitives: vec![quad_primitive(0.0)],
+        }],
+        ..Default::default()
+    }
+}
+
+/// One mesh with two visible primitives, far enough apart to read back separately.
+fn quad_pair() -> Model {
+    Model {
+        meshes: vec![Mesh {
+            name: "quad pair".into(),
+            lod: 0,
+            transform: Mat4::IDENTITY,
+            skinned: false,
+            primitives: vec![quad_primitive(-1.2), quad_primitive(1.2)],
+        }],
+        ..Default::default()
+    }
+}
+
+fn texture(rgb: [u8; 3]) -> Texture {
+    let mut bytes = Vec::with_capacity(2 * 2 * 4);
+    for _ in 0..4 {
+        bytes.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+    }
+    Texture {
+        name: "texture".into(),
+        usage: TextureUsage::Color,
+        format: AssetTextureFormat::Rgba8,
+        mips: vec![amper_assets::Mip {
+            width: 2,
+            height: 2,
+            bytes,
+        }],
+    }
+}
+
+fn sampled_module() -> MaterialModule {
+    MaterialModule {
+        label: "shared sampler".into(),
+        source: r#"
+            @group(1) @binding(6) var shared_map: texture_2d<f32>;
+            @fragment fn shade(v: Fragment) -> @location(0) vec4<f32> {
+                return textureSample(shared_map, surface_sampler, v.uv);
+            }
+        "#
+        .into(),
+        passes: vec![MaterialPass::new(
+            MaterialPhase::Opaque,
+            "mesh_vertex",
+            Some("shade"),
+        )],
+        textures: vec![],
+    }
+}
+
+fn colored_module(rgb: [f32; 3]) -> MaterialModule {
+    let source = format!(
+        "@fragment fn shade(v: Fragment) -> @location(0) vec4<f32> {{ \
+         return vec4({}, {}, {}, 1.0); }}",
+        rgb[0], rgb[1], rgb[2]
+    );
+    MaterialModule {
+        label: "constant color".into(),
+        source: source.into(),
+        passes: vec![MaterialPass::new(
+            MaterialPhase::Opaque,
+            "mesh_vertex",
+            Some("shade"),
+        )],
+        textures: vec![],
+    }
+}
+
+/// The shader reads a red owned map at binding 6 and a green shared map at binding 7, so the
+/// two passes can only both be yellow when owned textures bind first.
+fn owned_then_shared_module(owned: Texture) -> MaterialModule {
+    MaterialModule {
+        label: "owned then shared".into(),
+        source: r#"
+            @group(1) @binding(6) var owned_map: texture_2d<f32>;
+            @group(1) @binding(7) var shared_map: texture_2d<f32>;
+            @fragment fn shade(v: Fragment) -> @location(0) vec4<f32> {
+                return vec4(textureSample(owned_map, surface_sampler, v.uv).r,
+                    textureSample(shared_map, surface_sampler, v.uv).g, 0.0, 1.0);
+            }
+        "#
+        .into(),
+        passes: vec![MaterialPass::new(
+            MaterialPhase::Opaque,
+            "mesh_vertex",
+            Some("shade"),
+        )],
+        textures: vec![owned.into()],
+    }
+}
+
+/// A module with the source and states of the built-in opaque asset permutation.
+fn builtin_module() -> MaterialModule {
+    MaterialModule {
+        label: "asset material".into(),
+        source: include_str!("../shaders/default_material.wgsl").into(),
+        passes: vec![
+            MaterialPass::new(MaterialPhase::Shadow, "shadow_vertex", None),
+            MaterialPass::new(MaterialPhase::Opaque, "mesh_vertex", Some("forward")),
+        ],
+        textures: vec![],
+    }
+}
+
+fn base_setup() -> RenderSetup {
+    let mut setup = RenderSetup::default();
+    setup.preset = Preset::High;
+    setup.post.ssao = None;
+    setup
+}
+
+fn counts(
+    gpu: &GpuCx<'_>,
+    setup: &RenderSetup,
+) -> Result<(amper_render::pipeline_stats::PipelineCounts, Renderer), Error> {
+    let collector = PipelineCollector::default();
+    let renderer = Renderer::new_with_quality_and_collector(
+        gpu,
+        FORMAT,
+        Preset::High,
+        setup,
+        None,
+        collector.clone(),
+    )?;
+    Ok((collector.counts(), renderer))
+}
+
+fn capture(gpu: &GpuCx<'_>, renderer: &mut Renderer, scene: &Scene) -> Result<Vec<u8>, Error> {
+    let size = Extent3d {
+        width: SIDE,
+        height: SIDE,
+        depth_or_array_layers: 1,
+    };
+    let image = gpu.device.create_texture(&TextureDescriptor {
+        label: Some("shared modules readback"),
+        size,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: TextureDimension::D2,
+        format: FORMAT,
+        usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let buffer = gpu.device.create_buffer(&BufferDescriptor {
+        label: Some("shared modules readback"),
+        size: (SIDE * SIDE * 4).into(),
+        usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let mut encoder = gpu
+        .device
+        .create_command_encoder(&CommandEncoderDescriptor::default());
+    let eye = Vec3::new(0.0, 0.0, 4.0);
+    let view = rh::view::look_at_mat4(eye, Vec3::ZERO, Vec3::Y);
+    let projection = rh::proj::directx::orthographic(-2.0, 2.0, -2.0, 2.0, 0.1, 10.0);
+    renderer.encode(
+        gpu,
+        &mut encoder,
+        &image.create_view(&TextureViewDescriptor::default()),
+        &FrameGpu {
+            time: Default::default(),
+            size: [SIDE; 2],
+            scene,
+            palettes: &PaletteArena::new(0, 0),
+            view_projection: projection * view,
+            view: Some(view),
+            eye: Some(eye),
+            render_scale: 1.0,
+        },
+        &Assets::default(),
+        SceneOverlays::default(),
+    )?;
+    encoder.copy_texture_to_buffer(
+        image.as_image_copy(),
+        TexelCopyBufferInfo {
+            buffer: &buffer,
+            layout: TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(SIDE * 4),
+                rows_per_image: Some(SIDE),
+            },
+        },
+        size,
+    );
+    let submit = gpu.queue.submit([encoder.finish()]);
+    let slice = buffer.slice(..);
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    slice.map_async(MapMode::Read, move |result| tx.send(result).unwrap());
+    gpu.device.poll(PollType::Wait {
+        submission_index: Some(submit),
+        timeout: None,
+    })?;
+    rx.recv()??;
+    Ok(slice.get_mapped_range()?.to_vec())
+}
+
+fn pixel(image: &[u8], x: u32, y: u32) -> [u8; 4] {
+    let i = ((y * SIDE + x) * 4) as usize;
+    image[i..i + 4].try_into().unwrap()
+}
+
+/// Two modules and a static model with the same source and the same shared texture `Arc`
+/// compile one program's pipelines, not three.
+#[test]
+fn shared_sources_and_textures_compile_one_program() -> Result<(), Error> {
+    let (device, queue) = device()?;
+    let gpu = GpuCx::new(&device, &queue);
+    let texture = Arc::new(texture([255; 3]));
+
+    let mut shared = base_setup();
+    shared.register_model(ModelId(0xff20), quad());
+    shared.register_model(ModelId(0xff21), quad());
+    shared.set_material_module_with_textures(
+        ModelId(0xff20),
+        sampled_module(),
+        vec![Arc::clone(&texture)],
+    );
+    shared.set_material_module_with_textures(
+        ModelId(0xff21),
+        sampled_module(),
+        vec![Arc::clone(&texture)],
+    );
+    shared.register_static_model(
+        ModelId(0xff22),
+        quad(),
+        sampled_module(),
+        vec![Arc::clone(&texture)],
+    );
+
+    let mut reference = base_setup();
+    reference.register_model(ModelId(0xff20), quad());
+    reference.set_material_module_with_textures(
+        ModelId(0xff20),
+        sampled_module(),
+        vec![Arc::clone(&texture)],
+    );
+
+    let (shared_counts, _shared) = counts(&gpu, &shared)?;
+    let (reference_counts, _reference) = counts(&gpu, &reference)?;
+
+    assert_eq!(
+        shared_counts.materials, reference_counts.materials,
+        "two modules and a static model with one source should reuse one program's pipelines"
+    );
+    assert_eq!(
+        shared_counts.shader_modules, reference_counts.shader_modules,
+        "one shared source should compile one shader module"
+    );
+    Ok(())
+}
+
+/// A module with the built-in asset source and states shares the default permutations'
+/// shader and pipelines instead of adding another copy.
+#[test]
+fn module_with_the_builtin_source_reuses_the_default_programs() -> Result<(), Error> {
+    let (device, queue) = device()?;
+    let gpu = GpuCx::new(&device, &queue);
+
+    let defaults = base_setup();
+
+    let mut with_module = base_setup();
+    with_module.register_model(ModelId(0xff50), quad());
+    with_module.set_material_module(ModelId(0xff50), builtin_module());
+
+    let (default_counts, _) = counts(&gpu, &defaults)?;
+    let (module_counts, _) = counts(&gpu, &with_module)?;
+
+    assert_eq!(
+        module_counts.shader_modules, default_counts.shader_modules,
+        "the built-in source should not compile another shader module"
+    );
+    assert_eq!(
+        module_counts.materials, default_counts.materials,
+        "the built-in source and states should not build another material pipeline"
+    );
+    Ok(())
+}
+
+/// Modules with different sources stay distinct and render their own colour.
+#[test]
+fn distinct_sources_get_distinct_programs_and_render() -> Result<(), Error> {
+    let (device, queue) = device()?;
+    let gpu = GpuCx::new(&device, &queue);
+
+    let mut setup = base_setup();
+    let left = ModelId(0xff30);
+    let right = ModelId(0xff31);
+    setup.register_model(left, quad());
+    setup.set_material_module(left, colored_module([1.0, 0.0, 0.0]));
+    setup.register_model(right, quad());
+    setup.set_material_module(right, colored_module([0.0, 0.0, 1.0]));
+
+    let (two_counts, mut renderer) = counts(&gpu, &setup)?;
+
+    let mut one = base_setup();
+    one.register_model(left, quad());
+    one.set_material_module(left, colored_module([1.0, 0.0, 0.0]));
+    let (one_counts, _) = counts(&gpu, &one)?;
+
+    assert!(
+        two_counts.materials > one_counts.materials,
+        "a second source needs its own pipelines"
+    );
+
+    let mut scene = Scene::default();
+    scene.mesh(
+        left,
+        Affine3A::from_translation(Vec3::new(-1.2, 0.0, 0.0)),
+        &Look::default(),
+    );
+    scene.mesh(
+        right,
+        Affine3A::from_translation(Vec3::new(1.2, 0.0, 0.0)),
+        &Look::default(),
+    );
+    let image = capture(&gpu, &mut renderer, &scene)?;
+    assert_eq!(
+        pixel(&image, 16, 32),
+        [255, 0, 0, 255],
+        "left module is red"
+    );
+    assert_eq!(
+        pixel(&image, 48, 32),
+        [0, 0, 255, 255],
+        "right module is blue"
+    );
+    Ok(())
+}
+
+/// Owned module textures bind before shared ones, on every primitive of a model.
+#[test]
+fn owned_textures_bind_before_shared_textures_on_every_primitive() -> Result<(), Error> {
+    let (device, queue) = device()?;
+    let gpu = GpuCx::new(&device, &queue);
+    let id = ModelId(0xff60);
+    let shared = Arc::new(texture([0, 255, 0]));
+
+    let mut setup = base_setup();
+    setup.register_model(id, quad_pair());
+    setup.set_material_module_with_textures(
+        id,
+        owned_then_shared_module(texture([255, 0, 0])),
+        vec![Arc::clone(&shared)],
+    );
+
+    let (_, mut renderer) = counts(&gpu, &setup)?;
+    let mut scene = Scene::default();
+    scene.mesh(id, Affine3A::IDENTITY, &Look::default());
+    let image = capture(&gpu, &mut renderer, &scene)?;
+
+    assert_eq!(
+        pixel(&image, 16, 32),
+        [255, 255, 0, 255],
+        "first primitive reads the owned red map at 6 and the shared green map at 7"
+    );
+    assert_eq!(
+        pixel(&image, 48, 32),
+        [255, 255, 0, 255],
+        "second primitive uses the same custom program and binding order"
+    );
+    Ok(())
+}
+
+/// `set_material_module` still uploads owned textures and behaves like the sharing variant
+/// with no shared textures, for every primitive of a model.
+#[test]
+fn module_without_shared_textures_renders_as_before() -> Result<(), Error> {
+    let (device, queue) = device()?;
+    let gpu = GpuCx::new(&device, &queue);
+    let id = ModelId(0xff40);
+
+    let owned_module = || MaterialModule {
+        label: "owned red".into(),
+        source: r#"
+            @group(1) @binding(6) var owned_map: texture_2d<f32>;
+            @fragment fn shade(v: Fragment) -> @location(0) vec4<f32> {
+                return vec4(textureSample(owned_map, surface_sampler, v.uv).rgb, 1.0);
+            }
+        "#
+        .into(),
+        passes: vec![MaterialPass::new(
+            MaterialPhase::Opaque,
+            "mesh_vertex",
+            Some("shade"),
+        )],
+        textures: vec![texture([255, 0, 0]).into()],
+    };
+
+    let mut plain = base_setup();
+    plain.register_model(id, quad_pair());
+    plain.set_material_module(id, owned_module());
+
+    let mut explicit = base_setup();
+    explicit.register_model(id, quad_pair());
+    explicit.set_material_module_with_textures(id, owned_module(), Vec::new());
+
+    let (plain_counts, mut plain_renderer) = counts(&gpu, &plain)?;
+    let (explicit_counts, _explicit_renderer) = counts(&gpu, &explicit)?;
+    assert_eq!(plain_counts.materials, explicit_counts.materials);
+    assert_eq!(plain_counts.shader_modules, explicit_counts.shader_modules);
+
+    let mut scene = Scene::default();
+    scene.mesh(id, Affine3A::IDENTITY, &Look::default());
+    let image = capture(&gpu, &mut plain_renderer, &scene)?;
+    assert_eq!(
+        pixel(&image, 16, 32),
+        [255, 0, 0, 255],
+        "first primitive reads its owned texture"
+    );
+    assert_eq!(
+        pixel(&image, 48, 32),
+        [255, 0, 0, 255],
+        "second primitive reads its owned texture"
+    );
+    Ok(())
+}

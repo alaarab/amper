@@ -1,0 +1,233 @@
+{
+  "stage": {
+    "components": {
+      "Environment": {
+        "ambient": {
+          "kind": "Color",
+          "value": {
+            "Color": [
+              0.42,
+              0.45,
+              0.52,
+              1.0
+            ]
+          },
+          "range": null
+        },
+        "fog_density": {
+          "kind": "f32",
+          "value": {
+            "Number": 0.004
+          },
+          "range": [
+            0.0,
+            0.2
+          ]
+        },
+        "sky": {
+          "kind": "Color",
+          "value": {
+            "Color": [
+              0.055,
+              0.08,
+              0.12,
+              1.0
+            ]
+          },
+          "range": null
+        }
+      },
+      "Mesh": {
+        "tint": {
+          "kind": "Color",
+          "value": {
+            "Color": [
+              0.08,
+              0.19,
+              0.27,
+              1.0
+            ]
+          },
+          "range": null
+        }
+      }
+    },
+    "transform": {
+      "rotation": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "scale": [
+        5.0,
+        0.2,
+        3.0
+      ],
+      "translation": [
+        0.0,
+        -0.16,
+        0.0
+      ]
+    }
+  },
+  "stage/key": {
+    "components": {
+      "Light": {
+        "color": {
+          "kind": "Color",
+          "value": {
+            "Color": [
+              1.0,
+              0.84,
+              0.6,
+              1.0
+            ]
+          },
+          "range": null
+        },
+        "kind": {
+          "kind": "String",
+          "value": {
+            "Text": "point"
+          },
+          "range": null
+        },
+        "power": {
+          "kind": "f32",
+          "value": {
+            "Number": 1.2
+          },
+          "range": [
+            0.0,
+            100.0
+          ]
+        },
+        "range": {
+          "kind": "f32",
+          "value": {
+            "Number": 6.0
+          },
+          "range": [
+            0.0,
+            1000.0
+          ]
+        }
+      }
+    },
+    "transform": {
+      "rotation": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "scale": [
+        1.0,
+        1.0,
+        1.0
+      ],
+      "translation": [
+        -2.35,
+        1.6,
+        0.6
+      ]
+    }
+  },
+  "stage/mini": {
+    "components": {
+      "Mesh": {
+        "asset": {
+          "kind": "String",
+          "value": {
+            "Asset": {
+              "path": "bobbin.glb",
+              "extensions": [
+                "glb",
+                "gltf",
+                "zpak"
+              ]
+            }
+          },
+          "range": null
+        }
+      }
+    },
+    "transform": {
+      "rotation": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "scale": [
+        1.4,
+        1.4,
+        1.4
+      ],
+      "translation": [
+        -0.1,
+        -0.08,
+        1.0
+      ]
+    }
+  },
+  "stage/bounds": {
+    "hidden": true,
+    "components": {
+      "RigidBody": {
+        "version": {"kind": "u32", "value": {"Number": 1}, "range": null},
+        "body": {"kind": "String", "value": {"Text": "Static"}, "range": null}
+      },
+      "Collider": {
+        "version": {"kind": "u32", "value": {"Number": 1}, "range": null},
+        "shape": {"kind": "String", "value": {"Text": "{\"Box\": [2.6, 1, 0.05]}"}, "range": null},
+        "offset": {"kind": "Vec3", "value": {"Vec3": [0, 0, -1.55]}, "range": null},
+        "rotation": {"kind": "Vec3", "value": {"Vec3": [0, 0, 0]}, "range": null},
+        "layer": {"kind": "u32", "value": {"Number": 1}, "range": null},
+        "mask": {"kind": "u32", "value": {"Number": 4294967295}, "range": null},
+        "trigger": {"kind": "bool", "value": {"Bool": false}, "range": null},
+        "density": {"kind": "f32", "value": {"Number": 1}, "range": null},
+        "friction": {"kind": "f32", "value": {"Number": 0.5}, "range": null},
+        "restitution": {"kind": "f32", "value": {"Number": 0}, "range": null}
+      },
+      "Collider:1": {
+        "version": {"kind": "u32", "value": {"Number": 1}, "range": null},
+        "shape": {"kind": "String", "value": {"Text": "{\"Box\": [2.6, 1, 0.05]}"}, "range": null},
+        "offset": {"kind": "Vec3", "value": {"Vec3": [0, 0, 1.55]}, "range": null},
+        "rotation": {"kind": "Vec3", "value": {"Vec3": [0, 0, 0]}, "range": null},
+        "layer": {"kind": "u32", "value": {"Number": 1}, "range": null},
+        "mask": {"kind": "u32", "value": {"Number": 4294967295}, "range": null},
+        "trigger": {"kind": "bool", "value": {"Bool": false}, "range": null},
+        "density": {"kind": "f32", "value": {"Number": 1}, "range": null},
+        "friction": {"kind": "f32", "value": {"Number": 0.5}, "range": null},
+        "restitution": {"kind": "f32", "value": {"Number": 0}, "range": null}
+      },
+      "Collider:2": {
+        "version": {"kind": "u32", "value": {"Number": 1}, "range": null},
+        "shape": {"kind": "String", "value": {"Text": "{\"Box\": [0.05, 1, 1.6]}"}, "range": null},
+        "offset": {"kind": "Vec3", "value": {"Vec3": [-2.55, 0, 0]}, "range": null},
+        "rotation": {"kind": "Vec3", "value": {"Vec3": [0, 0, 0]}, "range": null},
+        "layer": {"kind": "u32", "value": {"Number": 1}, "range": null},
+        "mask": {"kind": "u32", "value": {"Number": 4294967295}, "range": null},
+        "trigger": {"kind": "bool", "value": {"Bool": false}, "range": null},
+        "density": {"kind": "f32", "value": {"Number": 1}, "range": null},
+        "friction": {"kind": "f32", "value": {"Number": 0.5}, "range": null},
+        "restitution": {"kind": "f32", "value": {"Number": 0}, "range": null}
+      },
+      "Collider:3": {
+        "version": {"kind": "u32", "value": {"Number": 1}, "range": null},
+        "shape": {"kind": "String", "value": {"Text": "{\"Box\": [0.05, 1, 1.6]}"}, "range": null},
+        "offset": {"kind": "Vec3", "value": {"Vec3": [2.55, 0, 0]}, "range": null},
+        "rotation": {"kind": "Vec3", "value": {"Vec3": [0, 0, 0]}, "range": null},
+        "layer": {"kind": "u32", "value": {"Number": 1}, "range": null},
+        "mask": {"kind": "u32", "value": {"Number": 4294967295}, "range": null},
+        "trigger": {"kind": "bool", "value": {"Bool": false}, "range": null},
+        "density": {"kind": "f32", "value": {"Number": 1}, "range": null},
+        "friction": {"kind": "f32", "value": {"Number": 0.5}, "range": null},
+        "restitution": {"kind": "f32", "value": {"Number": 0}, "range": null}
+      }
+    },
+    "transform": {"translation": [0, 0, 0], "rotation": [0, 0, 0, 1], "scale": [1, 1, 1]}
+  }
+}

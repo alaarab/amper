@@ -1,0 +1,128 @@
+[package]
+name = "amper_client"
+description = "Game-agnostic client shell and presentation facade tying the render, animation, UI, audio and input crates together."
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+readme = "README.md"
+# These examples embed assets from other crates and the workspace test suite.
+exclude = ["examples/browser_check/", "examples/feature_tour/", "examples/reference/"]
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+keywords = ["gamedev", "game-engine", "wgpu", "rendering", "wasm"]
+categories = ["game-engines", "game-development"]
+
+[features]
+default = []
+heap-scopes = ["amper_client_core/heap-scopes", "amper_net?/heap-scopes"]
+net = ["dep:amper_net", "dep:amper_core"]
+# The loopback match server of the browser_check example (ci/browser-check.sh).
+net-server = ["net", "amper_net/server"]
+load-profile = ["amper_assets/load-profile", "amper_render/load-profile", "web-sys/console"]
+dev = ["dep:amper_edit", "load-profile", "amper_render/dev", "amper_anim/dev", "amper_vfx/dev", "amper_assets/dev", "amper_ui/dev"]
+capture = []
+dynamic = []
+steam = ["amper_platform/steam"]
+webgpu = ["amper_render/webgpu"]
+webgl2 = ["amper_render/webgl2", "web-sys/WebGl2RenderingContext", "web-sys/WebGlSync"]
+# Build the native practice example without its benchmark and screenshot CLI, for
+# shipping-size checks of the example's window only.
+example-window-only = []
+
+[dependencies]
+amper_debug.workspace = true
+amper_edit = { workspace = true, optional = true }
+serde.workspace = true
+serde_json.workspace = true
+serde_path_to_error = "0.1"
+web-time.workspace = true
+amper_client_core.workspace = true
+amper_assets.workspace = true
+amper_anim.workspace = true
+amper_render.workspace = true
+amper_vfx.workspace = true
+amper_ui.workspace = true
+amper_audio.workspace = true
+amper_input.workspace = true
+amper_platform.workspace = true
+amper_core = { workspace = true, optional = true }
+winit.workspace = true
+glam.workspace = true
+bytemuck.workspace = true
+log.workspace = true
+png.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+sha2.workspace = true
+pollster.workspace = true
+amper_net = { workspace = true, optional = true, features = ["client-native"] }
+
+[target.'cfg(not(any(target_arch = "wasm32", target_os = "android")))'.dependencies]
+dirs.workspace = true
+
+[target.'cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))'.dependencies]
+arboard.workspace = true
+
+[target.'cfg(target_os = "android")'.dependencies]
+winit = { workspace = true, features = ["android-native-activity"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+amper_net = { workspace = true, optional = true, features = ["client-web"] }
+wasm-bindgen.workspace = true
+wasm-bindgen-futures.workspace = true
+web-sys = { workspace = true, features = ["KeyboardEvent", "PointerEvent", "CssStyleDeclaration", "DomRect", "HtmlElement", "Navigator", "Screen"] }
+js-sys.workspace = true
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+amper_lobby = { version = "0.3.5", path = "../amper_lobby" }
+amper_core.workspace = true
+amper_derive.workspace = true
+# Run the practice example in workspace tests while keeping net opt-in for library users.
+amper_client_practice = { package = "amper_client", path = ".", features = ["net"] }
+# The UI inspector in the headless UI tests, without the rest of `dev`.
+amper_ui = { workspace = true, features = ["dev"] }
+
+[[example]]
+name = "hello_window_android"
+path = "examples/hello_window_android/main.rs"
+crate-type = ["cdylib"]
+
+[[example]]
+name = "practice"
+path = "examples/practice/main.rs"
+required-features = ["net"]
+test = true
+
+[[example]]
+name = "ui_live"
+path = "examples/ui_live.rs"
+required-features = ["dev"]
+
+[[example]]
+name = "net_game"
+path = "examples/net_game/main.rs"
+required-features = ["net-server"]
+
+[[example]]
+name = "online_flow"
+path = "examples/online_flow/main.rs"
+required-features = ["net"]
+test = true
+
+[[example]]
+name = "status_effects"
+required-features = ["net"]
+test = true
+
+[[example]]
+name = "editable"
+test = true
+required-features = ["dev"]
+
+[target.'cfg(target_arch = "wasm32")'.dev-dependencies.getrandom]
+version = "0.4"
+features = ["wasm_js"]

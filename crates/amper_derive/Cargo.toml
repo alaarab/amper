@@ -1,0 +1,28 @@
+[package]
+name = "amper_derive"
+description = "Derive macros for Amper's compact and delta wire encoding."
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+readme.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+keywords = ["gamedev", "netcode", "networking", "proc-macro"]
+categories = ["development-tools::procedural-macro-helpers", "game-development"]
+
+[lib]
+proc-macro = true
+
+[dependencies]
+syn.workspace = true
+quote.workspace = true
+proc-macro2.workspace = true
+
+[dev-dependencies]
+arrayvec.workspace = true
+proptest.workspace = true
+amper_core.workspace = true
+
+[lints]
+workspace = true

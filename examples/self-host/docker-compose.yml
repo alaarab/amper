@@ -1,0 +1,59 @@
+x-server: &server
+  build:
+    context: ../..
+    dockerfile: examples/self-host/Dockerfile
+  user: "${HOST_UID:?}:${HOST_GID:?}"
+  read_only: true
+  cap_drop: [ALL]
+
+services:
+  accounts:
+    <<: *server
+    ports: ["127.0.0.1:9443:9443"]
+    environment:
+      ACCOUNT_BIND: 0.0.0.0:9443
+      ACCOUNT_DB: /data/accounts.sqlite
+      ACCOUNT_CERT: /tls/cert.pem
+      ACCOUNT_TLS_KEY: /tls/key.pem
+      ACCOUNT_SEED: /signing/seed
+      ACCOUNT_KID: ${ACCOUNT_KID:?}
+    volumes:
+      - ${STACK_DIR:?}/data:/data
+      - ${STACK_DIR:?}/tls:/tls:ro
+      - ${STACK_DIR:?}/signing:/signing:ro
+  lobby:
+    <<: *server
+    command: ["amper_lobby", "--accounts"]
+    ports:
+      - "127.0.0.1:9444:9444/tcp"
+      - "127.0.0.1:9444:9444/udp"
+    environment:
+      LOBBY_BIND: 0.0.0.0:9444
+      LOBBY_CERT: /tls/cert.pem
+      LOBBY_TLS_KEY: /tls/key.pem
+      LOBBY_KEYS: /public/keys.json
+      LOBBY_GAME: ${LOBBY_GAME:?}
+    volumes:
+      - ${STACK_DIR:?}/tls:/tls:ro
+      - ${STACK_DIR:?}/public:/public:ro
+  match:
+    profiles: ["match"]
+    <<: *server
+    command: ["amper_server"]
+    stop_grace_period: 20s
+    ports:
+      - "127.0.0.1:9445:9445/tcp"
+      - "127.0.0.1:9445:9445/udp"
+      - "127.0.0.1:9090:9090"
+    environment:
+      SERVER_BIND: 0.0.0.0:9445
+      SERVER_ADMIN: 0.0.0.0:9090
+      SERVER_CERT: /tls/cert.pem
+      SERVER_KEY: /tls/key.pem
+      SERVER_KEYS: /public/keys.json
+      SERVER_GAME: ${LOBBY_GAME:?}
+      SERVER_HANDOFF: /match/world.json
+    volumes:
+      - ${STACK_DIR:?}/tls:/tls:ro
+      - ${STACK_DIR:?}/public:/public:ro
+      - ${STACK_DIR:?}/match:/match

@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+# The integration runner opts into a shared, content-keyed format stamp.
+# A plain precheck always runs rustfmt.
+if [[ -n ${AMPER_FORMAT_CACHE:-} ]]; then
+  key=$(python3 scripts/format-key.py)
+  if [[ -f "$AMPER_FORMAT_CACHE/$key" ]]; then
+    echo "cargo fmt: cached $key"
+  else
+    cargo fmt --all -- --check
+    [[ $key == "$(python3 scripts/format-key.py)" ]] || { echo "format inputs changed" >&2; exit 1; }
+    mkdir -p "$AMPER_FORMAT_CACHE"
+    touch "$AMPER_FORMAT_CACHE/$key"
+  fi
+else
+  cargo fmt --all -- --check
+fi
+bash ci/test-clock.sh
+bash ci/game-names.sh
+while IFS= read -r -d '' script; do
+  bash -n "$script"
+done < <(git ls-files -z -- '*.sh' scripts/precheck)
+bash -n scripts/android-apk
+bash -n scripts/ios-app
+
+# Keep the remaining checks useful before the first registry release.
+semver_status=0
+if command -v cargo-semver-checks >/dev/null; then
+  python3 - <<'PYTHON' || semver_status=$?
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+
+
+def run(command, seconds, **options):
+    with subprocess.Popen(command, start_new_session=True, **options) as process:
+        try:
+            output, _ = process.communicate(timeout=seconds)
+        except subprocess.TimeoutExpired:
+            os.killpg(process.pid, signal.SIGKILL)
+            sys.exit(f"{command[1]} timed out after {seconds} seconds")
+        return process.returncode, output
+
+
+status, metadata = run(["cargo", "metadata", "--format-version", "1", "--no-deps"],
+               30, stdout=subprocess.PIPE)
+if status:
+    sys.exit(status)
+deadline = time.monotonic() + 600
+failed = False
+for package in json.loads(metadata)["packages"]:
+    if package["publish"] == []:
+        continue
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        sys.exit("API comparison timed out after 600 seconds")
+    code, _ = run(["cargo", "semver-checks", "check-release", "-p", package["name"]],
+                  remaining)
+    if code:
+        print(f"API comparison failed for {package['name']}", file=sys.stderr)
+        failed = True
+sys.exit(int(failed))
+PYTHON
+else
+  echo 'Install cargo-semver-checks with cargo install cargo-semver-checks --locked' >&2
+  semver_status=1
+fi
+if (( semver_status )); then
+  if awk '/^\[/ {pkg = ($0 == "[workspace.package]")} pkg && /^[[:space:]]*version[[:space:]]*=[[:space:]]*["\047]0\./ {found=1} END {exit !found}' Cargo.toml; then
+    echo 'warning: API comparison failed or unavailable (advisory before 1.0)' >&2
+  else
+    exit "$semver_status"
+  fi
+fi

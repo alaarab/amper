@@ -1,0 +1,4 @@
+{
+  "root": {"text": {"id": "title", "text": "Expedition status",
+    "style": {"font_size": 60, "colour": "$colours.accent", "overflow": "ellipsis"}}}
+}

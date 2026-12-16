@@ -1,0 +1,883 @@
+amper_anim::sequence::Clip	One timed segment on a sequence track.
+amper_anim::sequence::Clip::content	Action or media played by this segment.
+amper_anim::sequence::Clip::end	Exclusive end tick.
+amper_anim::sequence::Clip::length	Number of ticks on the timeline.
+amper_anim::sequence::Clip::offset	Ticks skipped at the start of the source.
+amper_anim::sequence::Clip::start	First tick on the timeline.
+amper_anim::sequence::Content::Activation	Set an entity active or inactive.
+amper_anim::sequence::Content::Activation::0	Target entity identifier.
+amper_anim::sequence::Content::Activation::1	Requested active state.
+amper_anim::sequence::Content::Animation	Play a named animation on an entity.
+amper_anim::sequence::Content::Animation::clip	Animation clip identifier.
+amper_anim::sequence::Content::Animation::entity	Entity whose rig receives the animation.
+amper_anim::sequence::Content::Audio	Play a sound on the timeline.
+amper_anim::sequence::Content::Audio::0	Sound asset identifier.
+amper_anim::sequence::Content::Camera	Interpolate between two camera poses.
+amper_anim::sequence::Content::Camera::from	Initial orbit pose.
+amper_anim::sequence::Content::Camera::span	Interpolation duration in ticks.
+amper_anim::sequence::Content::Camera::to	Final orbit pose.
+amper_anim::sequence::Content::Event	Emit a timeline event.
+amper_anim::sequence::Content::Event::0	Event name.
+amper_anim::sequence::Content::Nested	Evaluate a child sequence at the parent tick rate.
+amper_anim::sequence::Content::Nested::0	Embedded sequence.
+amper_anim::sequence::Content::Property	Animate a target field.
+amper_anim::sequence::Content::Property::0	Track of values for the field.
+amper_anim::sequence::Content::Signal	Dispatch a named signal.
+amper_anim::sequence::Content::Signal::0	Signal name.
+amper_anim::sequence::Content::Subtitle	Display text during this clip.
+amper_anim::sequence::Content::Subtitle::0	Caption text.
+amper_anim::sequence::Frame	Evaluated timeline state for one tick.
+amper_anim::sequence::Frame::active	Activation overrides by entity.
+amper_anim::sequence::Frame::camera	Current camera orbit pose.
+amper_anim::sequence::Frame::cues	Events and signals crossed during playback.
+amper_anim::sequence::Frame::media	Media active at the sampled tick.
+amper_anim::sequence::Frame::properties	Interpolated values by target.
+amper_anim::sequence::Frame::subtitles	Captions visible at this tick.
+amper_anim::sequence::Media	Active media sample with blending information.
+amper_anim::sequence::Media::content	Source clip contents.
+amper_anim::sequence::Media::tick	Local playback tick.
+amper_anim::sequence::Media::weight	Contribution to the blended result.
+amper_anim::sequence::Player	Playback clock for a sequence.
+amper_anim::sequence::Player::advance	Move playback forward and collect crossed cues.
+amper_anim::sequence::Player::pause	Suspend the playback clock.
+amper_anim::sequence::Player::play	Start or resume playback.
+amper_anim::sequence::Player::playing	Check whether the clock is advancing.
+amper_anim::sequence::Player::seek	Jump to a timeline tick.
+amper_anim::sequence::Player::tick	Current playback position in ticks.
+amper_anim::sequence::Sequence::duration	Length in timeline ticks.
+amper_anim::sequence::Sequence::fps	Number of ticks per second.
+amper_anim::sequence::Sequence::tracks	Ordered tracks containing clips.
+amper_anim::sequence::Sequence::validate	Check timing and clip constraints before playback.
+amper_anim::sequence::SequencePose::apply	Write the evaluated pose to its targets.
+amper_anim::sequence::SequencePose::sample	Evaluate the pose at a timeline position.
+amper_anim::sequence::SoundStart	Audio cue triggered while advancing the sequence.
+amper_anim::sequence::SoundStart::clip	Source audio segment.
+amper_anim::sequence::SoundStart::duration	Playback length in ticks.
+amper_anim::sequence::SoundStart::fade_in	Ticks spent fading in.
+amper_anim::sequence::SoundStart::fade_out	Ticks spent fading out.
+amper_anim::sequence::SoundStart::tick	Timeline tick of the trigger.
+amper_audio::CueWindow::duration	Playback length in seconds.
+amper_audio::CueWindow::fade_in	Seconds to reach full gain.
+amper_audio::CueWindow::fade_out	Seconds to fade to silence.
+amper_audio::CueWindow::offset	Seconds skipped in the source.
+amper_audio::mixer::CueMixerHandle::start_at	Start a mixer cue with a playback window.
+amper_audio::output::Output::start_at	Start an output cue with a playback window.
+amper_blockout::Blockout::closed	Close the path into a loop.
+amper_blockout::Blockout::collision_world	Build a physics world from the level.
+amper_blockout::Blockout::collisions	Bake collision surfaces for export.
+amper_blockout::Blockout::follower	Object positioned along the path.
+amper_blockout::Blockout::grid	Painted tile placements.
+amper_blockout::Blockout::library	Reusable tile geometry.
+amper_blockout::Blockout::path	Editable curve for the level.
+amper_blockout::Blockout::pipe	Pipe geometry along the route.
+amper_blockout::Blockout::road	Road surface along the route.
+amper_blockout::Blockout::root	Top of the solid operation tree.
+amper_blockout::Blockout::route	Resolve the route for sampling.
+amper_blockout::Blockout::sweep	Extrude a profile along the route.
+amper_blockout::Cell	Integer location on the painting grid.
+amper_blockout::CollisionScene::0	Static surfaces in this export.
+amper_blockout::CollisionScene::world	Instantiate the exported collision geometry.
+amper_blockout::CollisionSurface	Triangle mesh with collision filters.
+amper_blockout::CollisionSurface::layer	Membership bits for the surface.
+amper_blockout::CollisionSurface::mask	Layers that may contact this surface.
+amper_blockout::CollisionSurface::triangles	Index triples defining faces.
+amper_blockout::CollisionSurface::vertices	Positions referenced by the faces.
+amper_blockout::GridMap	Sparse grid of placed tiles.
+amper_blockout::GridMap::cells	Occupied cells and their orientations.
+amper_blockout::GridMap::chunks	Group geometry into spatial chunks.
+amper_blockout::Mesh	Baked indexed blockout geometry.
+amper_blockout::Mesh::append	Combine geometry while remapping indices.
+amper_blockout::Mesh::collision	Create a physics surface from the mesh.
+amper_blockout::Mesh::corners	Per-face vertex attributes.
+amper_blockout::Mesh::resources	Material resources referenced by the mesh.
+amper_blockout::Mesh::triangles	Vertex indices for each face.
+amper_blockout::Mesh::valid	Check mesh data before use.
+amper_blockout::Mesh::vertices	Positions used by the indexed faces.
+amper_blockout::MeshLibrary	Palette of reusable tile meshes.
+amper_blockout::MeshLibrary::0	Meshes indexed by palette name.
+amper_blockout::MeshLibrary::from_scene	Import named geometry from a scene.
+amper_blockout::Tile	One oriented mesh placement.
+amper_blockout::Tile::face	Plane facing used for placement.
+amper_blockout::Tile::item	Reference to the palette mesh.
+amper_blockout::Tile::quarter_turns	Rotation around the plane normal in 90 degree steps.
+amper_blockout::path::BakedPath	Sampled curve with distances for traversal.
+amper_blockout::path::BakedPath::length	Total distance along the baked curve.
+amper_blockout::path::BakedPath::sample	Evaluate the curve by distance.
+amper_blockout::path::Curve3D	Editable three-dimensional curve.
+amper_blockout::path::Curve3D::0	Ordered curve control points.
+amper_blockout::path::Path3D	Curve placed in the level.
+amper_blockout::path::Path3D::bake	Prepare the curve for distance sampling.
+amper_blockout::path::Path3D::curve	Control points relative to the path origin.
+amper_blockout::path::Path3D::origin	Placement of the curve in the level.
+amper_blockout::path::PathFollow	Pose controller for an object on a route.
+amper_blockout::path::PathFollow::distance	Distance travelled along the route.
+amper_blockout::path::PathFollow::looping	Wrap at the end of the route.
+amper_blockout::path::PathFollow::pose	Evaluate the follower transform.
+amper_blockout::path::Point	Curve anchor with tangent handles.
+amper_blockout::path::Point::incoming	Handle for the preceding segment.
+amper_blockout::path::Point::outgoing	Handle for the following segment.
+amper_blockout::path::Point::position	Location of the anchor.
+amper_blockout::solid::Operation	How to combine a child solid with its parent.
+amper_blockout::solid::Operation::Intersect	Keep only the shared volume.
+amper_blockout::solid::Operation::Subtract	Cut the child volume out of the parent.
+amper_blockout::solid::Operation::Union	Combine both volumes.
+amper_blockout::solid::Shape	Geometry used by a solid operand.
+amper_blockout::solid::Shape::Box	Axis-aligned rectangular volume before rotation.
+amper_blockout::solid::Shape::Box::0	Dimensions of the box.
+amper_blockout::solid::Shape::Cylinder	Circular solid along the vertical axis.
+amper_blockout::solid::Shape::Cylinder::height	Distance between end caps.
+amper_blockout::solid::Shape::Cylinder::radius	Distance from the axis to the rim.
+amper_blockout::solid::Shape::Mesh	Use imported geometry as an operand.
+amper_blockout::solid::Shape::Mesh::0	Source mesh for the operation.
+amper_blockout::solid::Shape::Polygon	Extruded planar outline.
+amper_blockout::solid::Shape::Polygon::depth	Length of the extrusion.
+amper_blockout::solid::Shape::Polygon::profile	Ordered vertices of the outline.
+amper_blockout::solid::Shape::Sphere	Round solid centered at the origin.
+amper_blockout::solid::Shape::Sphere::0	Distance from the center to the surface.
+amper_blockout::solid::Shape::Sweep	Extrude a profile along a curve.
+amper_blockout::solid::Shape::Sweep::path	Curve followed by the extrusion.
+amper_blockout::solid::Shape::Sweep::profile	Cross section of the extrusion.
+amper_blockout::solid::Shape::Sweep::steps	Subdivision count along the curve.
+amper_blockout::solid::Shape::Torus	Ring with a circular cross section.
+amper_blockout::solid::Shape::Torus::major	Distance to the tube centerline.
+amper_blockout::solid::Shape::Torus::minor	Radius of the tube.
+amper_blockout::solid::Solid	Positioned operand with ordered child operations.
+amper_blockout::solid::Solid::bake	Evaluate the operation tree into a mesh.
+amper_blockout::solid::Solid::children	Nested operations in evaluation order.
+amper_blockout::solid::Solid::material	Surface identifier for this operand.
+amper_blockout::solid::Solid::new	Create a solid from a primitive.
+amper_blockout::solid::Solid::position	Translation of this operand.
+amper_blockout::solid::Solid::rotation	Orientation of this operand.
+amper_blockout::solid::Solid::shape	Base geometry before child operations.
+amper_blockout::surface::Corner	Attributes for one face vertex.
+amper_blockout::surface::Corner::normal	Shading direction at the vertex.
+amper_blockout::surface::Corner::uv	Texture coordinates at the vertex.
+amper_blockout::surface::MaterialRef	Surface appearance for baked geometry.
+amper_blockout::surface::MaterialRef::color	Display tint for the surface.
+amper_blockout::surface::MaterialRef::index	Material identifier used by faces.
+amper_blockout::surface::Source::new	Create a source for surface attributes.
+amper_client::editor::Editor::browser_file	Access the current asset path.
+amper_client::editor::Editor::browser_filter	Filter assets by search text.
+amper_client::editor::Editor::browser_refresh	Refresh the asset listing after disk changes.
+amper_client::editor::Editor::browser_request	Read the pending asset browser operation.
+amper_client::editor::Editor::command_key	Route a keyboard command to the active editor.
+amper_client::editor::Editor::edit_selection	Edit selected entities as one operation.
+amper_client::editor::Editor::finish_plugin_edit	Complete the plugin change for undo history.
+amper_client::editor::Editor::plugin_gizmo	Register a viewport overlay for plugin components.
+amper_client::editor::Editor::plugin_icons	Configure hierarchy icons for plugin components.
+amper_client::editor::Editor::property_tools	Configure plugin actions beside inspector fields.
+amper_client::editor::Editor::register_component	Add a component template to the editor.
+amper_client::editor::Editor::release_keys	Clear held keys when another surface takes focus.
+amper_client::editor::Editor::unregister_plugin_component	Remove a component template when its plugin unloads.
+amper_client::editor::PropertyEdit	Callback for a plugin property change.
+amper_client::editor::PropertyTool	Inspector action attached to a property.
+amper_client::editor::PropertyTool::decrease	Optional reverse action for stepping down.
+amper_client::editor::PropertyTool::edit	Callback invoked by the inspector.
+amper_client::editor::PropertyTool::label	Caption for the property action.
+amper_client::editor::browser::AssetBrowser::derivative	Access the generated asset for a source file.
+amper_client::editor::browser::AssetBrowser::imported	Track the result of importing a source asset.
+amper_client::editor::shortcuts::commands	List actions available for key binding.
+amper_debug::Action	Simulation decision at the frame boundary.
+amper_debug::Action::Hold	Keep processing commands while paused.
+amper_debug::Action::Run	Advance the simulation normally.
+amper_debug::Action::Step	Advance one frame and pause again.
+amper_debug::Edit	Property change requested by the remote inspector.
+amper_debug::Edit::id	Target node identifier.
+amper_debug::Edit::path	Component field to change.
+amper_debug::Edit::value	Replacement JSON value.
+amper_debug::Frame	Timing and counter sample for one frame.
+amper_debug::Frame::frame	Recorder sequence number.
+amper_debug::Frame::interval_ns	Time between frames in nanoseconds.
+amper_debug::Frame::monitors	Runtime counters sampled with the frame.
+amper_debug::Frame::ns	Measured frame duration in nanoseconds.
+amper_debug::Monitors	Runtime counters sent to the profiler.
+amper_debug::Monitors::allocations	Allocation count when heap tracking is enabled.
+amper_debug::Monitors::draws	Draw calls submitted for this frame.
+amper_debug::Monitors::entities	Number of entities being monitored.
+amper_debug::Monitors::live_bytes	Bytes currently allocated.
+amper_debug::Monitors::peak_bytes	High water mark of allocated bytes.
+amper_debug::Monitors::received	Cumulative incoming bytes.
+amper_debug::Monitors::sent	Cumulative outgoing bytes.
+amper_debug::Node	Remote scene tree entry.
+amper_debug::Node::components	Inspectable component data as JSON.
+amper_debug::Node::id	Stable key used by remote edits.
+amper_debug::Node::name	Label displayed in the remote tree.
+amper_debug::Node::parent	Parent key, absent for a root.
+amper_debug::Scope	Finish timing a CPU region by dropping this guard.
+amper_debug::Session	Process recorder and debugger command channel.
+amper_debug::Session::begin	Handle pending commands and decide whether to simulate.
+amper_debug::Session::connect	Use the debugger endpoint configured at launch.
+amper_debug::Session::connect_to	Connect to a specified debugger port.
+amper_debug::Session::connected	Check the state of the command channel.
+amper_debug::Session::finish	Submit the scene tree and counters after simulation.
+amper_debug::Session::refresh	Check whether a fresh tree is requested.
+amper_debug::Session::sample	Record counters with an optional scene snapshot.
+amper_debug::Session::set_capacity	Limit the number of retained samples.
+amper_debug::active	Check whether recording is enabled.
+amper_debug::browser::Bridge::connect	Open the configured debugger connection.
+amper_debug::browser::Bridge::dropped	Count packets lost under backpressure.
+amper_debug::browser::Bridge::poll	Receive pending debugger commands.
+amper_debug::browser::Bridge::ready	Check whether the channel can accept data.
+amper_debug::browser::Bridge::send	Submit a serialized debugger packet.
+amper_debug::frame_id	Read the current recorder frame number.
+amper_debug::native::Bridge::connect	Open the configured debugger connection.
+amper_debug::native::Bridge::dial	Open a connection to the requested local port.
+amper_debug::native::Bridge::dropped	Count packets lost under backpressure.
+amper_debug::native::Bridge::poll	Receive pending debugger commands.
+amper_debug::native::Bridge::ready	Check whether the channel can accept data.
+amper_debug::native::Bridge::send	Submit a serialized debugger packet.
+amper_debug::network	Record bytes sent and received.
+amper_debug::pass	Attach a render pass duration to its submission frame.
+amper_debug::scope	Begin a named CPU timing region when recording.
+amper_edit::packages::API	Supported plugin interface version.
+amper_edit::packages::Action	Change performed by an editor tool.
+amper_edit::packages::Action::Native	Invoke a native command by name.
+amper_edit::packages::Action::Native::0	Command exported by the native plugin.
+amper_edit::packages::Action::Set	Replace the target field.
+amper_edit::packages::Action::Set::0	New typed property value.
+amper_edit::packages::Action::Step	Adjust a numeric property.
+amper_edit::packages::Action::Step::0	Signed change applied per invocation.
+amper_edit::packages::Action::Translate	Move the target entity.
+amper_edit::packages::Action::Translate::0	Displacement on the three scene axes.
+amper_edit::packages::Dock	Panel contributed by an extension.
+amper_edit::packages::Dock::buttons	Tool labels shown as actions.
+amper_edit::packages::Dock::on_selection	Request selection updates for this panel.
+amper_edit::packages::Dock::side	Preferred docking region.
+amper_edit::packages::Dock::text	Body displayed inside the panel.
+amper_edit::packages::Dock::title	Tab caption.
+amper_edit::packages::Extensions	Editor contributions declared in the manifest.
+amper_edit::packages::Extensions::components	Named templates for custom components.
+amper_edit::packages::Extensions::docks	Panels added to the workspace.
+amper_edit::packages::Extensions::gizmos	Viewport overlays for matching entities.
+amper_edit::packages::Extensions::imports	Recognized import extensions.
+amper_edit::packages::Extensions::tools	Actions available to the editor.
+amper_edit::packages::Gizmo	Line overlay in the scene viewport.
+amper_edit::packages::Gizmo::click	Optional action on a pointer hit.
+amper_edit::packages::Gizmo::color	Red, green, blue and alpha channels.
+amper_edit::packages::Gizmo::component	Restrict the overlay to this component.
+amper_edit::packages::Gizmo::lines	Pairs of endpoints in three dimensions.
+amper_edit::packages::Icon	Hierarchy symbol for a component.
+amper_edit::packages::Icon::Entity	Generic scene node symbol.
+amper_edit::packages::Icon::Light	Light source symbol.
+amper_edit::packages::Icon::Mesh	Geometry symbol.
+amper_edit::packages::Icon::Prefab	Reusable scene symbol.
+amper_edit::packages::Manifest	Plugin identity and compatibility requirements.
+amper_edit::packages::Manifest::api	Required plugin interface version.
+amper_edit::packages::Manifest::engine	Compatible engine version.
+amper_edit::packages::Manifest::extensions	Optional declarative editor contributions.
+amper_edit::packages::Manifest::library	Optional native library path.
+amper_edit::packages::Manifest::name	Plugin identifier used in settings.
+amper_edit::packages::Manifest::version	Release version of this plugin.
+amper_edit::packages::Package	Reusable project content and its metadata.
+amper_edit::packages::Package::assets	Assets supplied by this package.
+amper_edit::packages::Package::cargo_manifest	Path to the package build manifest.
+amper_edit::packages::Package::library	Library supplied by this package.
+amper_edit::packages::Package::prefabs	Reusable scene definitions.
+amper_edit::packages::Package::root	Base directory for package paths.
+amper_edit::packages::Package::version	Installed package release.
+amper_edit::packages::Side	Placement of a plugin panel.
+amper_edit::packages::Side::Bottom	Dock below the viewport.
+amper_edit::packages::Side::Left	Dock beside the left edge.
+amper_edit::packages::Side::Right	Dock beside the right edge.
+amper_edit::packages::Template	Initial state of a custom component.
+amper_edit::packages::Template::fields	Default values for new instances.
+amper_edit::packages::Template::icon	Symbol shown in the scene tree.
+amper_edit::packages::Tool	Editor command contributed by a plugin.
+amper_edit::packages::Tool::action	Operation to perform on invocation.
+amper_edit::packages::Tool::label	Name shown in the editor.
+amper_edit::packages::Tool::property	Component and field targeted by the command.
+amper_edit::packages::Tool::shortcut	Optional keyboard binding.
+amper_edit::panels::EditorPanel::plugin_panel	Identify a panel contributed by an extension.
+amper_edit::prefab::ComponentPreset::apply	Restore saved values to a compatible component.
+amper_edit::prefab::ComponentPreset::capture	Save current component values as a preset.
+amper_edit::prefab::ComponentPreset::fields	Property values stored in the preset.
+amper_edit::prefab::ComponentPreset::name	Preset identifier.
+amper_physics::Snapshot::hash	Digest the saved physics state.
+amper_physics::World	Simulation state for rigid bodies and contacts.
+amper_physics::World::attach	Attach collision geometry to a body.
+amper_physics::World::bodies	Rigid bodies in the simulation.
+amper_physics::World::colliders	Registered collision geometry.
+amper_physics::World::gravity	Acceleration applied to dynamic bodies.
+amper_physics::World::joints	Constraints linking bodies.
+amper_physics::World::new	Initialize the simulation.
+amper_physics::World::overlap	Query geometry intersecting a shape.
+amper_physics::World::raycast	Find a hit along a ray.
+amper_physics::World::remove_collider	Detach a collider from the simulation.
+amper_physics::World::restore	Resume from a saved state.
+amper_physics::World::snapshot	Capture the simulation for later restoration.
+amper_physics::World::tick	Advance one simulation step.
+amper_physics::scene::BodyMap	Map scene identifiers to physics bodies.
+amper_physics::scene::Collider	Contact geometry and material parameters.
+amper_physics::scene::Collider::builder	Construct a physics collider from scene data.
+amper_physics::scene::Collider::density	Mass per unit volume.
+amper_physics::scene::Collider::friction	Resistance to sliding at contacts.
+amper_physics::scene::Collider::layer	Membership bits used by collision filtering.
+amper_physics::scene::Collider::mask	Layers that may collide with this shape.
+amper_physics::scene::Collider::new	Create collider settings for a shape.
+amper_physics::scene::Collider::offset	Local displacement from the body.
+amper_physics::scene::Collider::restitution	Bounce coefficient at contact.
+amper_physics::scene::Collider::rotation	Orientation relative to the body.
+amper_physics::scene::Collider::shape	Geometry used for contact tests.
+amper_physics::scene::Collider::trigger	Report overlap without a solid contact response.
+amper_physics::scene::Constraint	Motion allowed between connected bodies.
+amper_physics::scene::Constraint::Ball	Allow rotation about a common anchor.
+amper_physics::scene::Constraint::Fixed	Keep the relative pose fixed.
+amper_physics::scene::Constraint::Hinge	Allow rotation around one axis.
+amper_physics::scene::Constraint::Hinge::0	Axis of rotation.
+amper_physics::scene::Constraint::Slider	Allow translation on one axis.
+amper_physics::scene::Constraint::Slider::0	Axis of travel.
+amper_physics::scene::Constraint::Spring	Connect anchors with an elastic constraint.
+amper_physics::scene::Constraint::Spring::damping	Resistance to relative velocity.
+amper_physics::scene::Constraint::Spring::length	Rest distance between anchors.
+amper_physics::scene::Constraint::Spring::stiffness	Restoring force per unit displacement.
+amper_physics::scene::Joint	Scene link between two physics bodies.
+amper_physics::scene::Joint::build	Resolve scene anchors into a joint.
+amper_physics::scene::Joint::constraint	Rule governing relative motion.
+amper_physics::scene::Joint::local	Anchor on this body.
+amper_physics::scene::Joint::remote	Anchor on the target body.
+amper_physics::scene::Joint::target	Scene identifier of the other body.
+amper_physics::scene::PhysicsComponent::NAME	Component identifier stored in the scene.
+amper_physics::scene::PhysicsComponent::fields	Serialize settings into scene fields.
+amper_physics::scene::PhysicsComponent::read	Read physics settings from scene fields.
+amper_physics::scene::RigidBody	How a body moves during simulation.
+amper_physics::scene::RigidBody::Dynamic	Integrate motion under forces.
+amper_physics::scene::RigidBody::Kinematic	Drive motion from application code.
+amper_physics::scene::RigidBody::Static	Keep the body stationary.
+amper_physics::scene::RigidBody::builder	Construct a body with the selected motion mode.
+amper_physics::scene::Shape	Collision geometry stored in the scene.
+amper_physics::scene::Shape::Box	Rectangular solid collider.
+amper_physics::scene::Shape::Box::0	Box dimensions.
+amper_physics::scene::Shape::Capsule	Cylinder with rounded ends.
+amper_physics::scene::Shape::Capsule::half_height	Half the length between cap centers.
+amper_physics::scene::Shape::Capsule::radius	Radius of the rounded ends.
+amper_physics::scene::Shape::ConvexHull	Enclose a point cloud in a convex surface.
+amper_physics::scene::Shape::ConvexHull::0	Input points for the hull.
+amper_physics::scene::Shape::Cylinder	Cylinder with flat ends.
+amper_physics::scene::Shape::Cylinder::half_height	Half the distance between caps.
+amper_physics::scene::Shape::Cylinder::radius	Radius of the circular caps.
+amper_physics::scene::Shape::Heightfield	Terrain sampled on a regular grid.
+amper_physics::scene::Shape::Heightfield::removed_cells	Cells excluded from collision detection.
+amper_physics::scene::Shape::Heightfield::rows	Height samples grouped by row.
+amper_physics::scene::Shape::Heightfield::spacing	Distance between adjacent samples.
+amper_physics::scene::Shape::Sphere	Spherical collider.
+amper_physics::scene::Shape::Sphere::0	Radius of the sphere.
+amper_physics::scene::Shape::Trimesh	Indexed surface collider.
+amper_physics::scene::Shape::Trimesh::indices	Vertex indices grouped into triangles.
+amper_physics::scene::Shape::Trimesh::vertices	Positions referenced by the index buffer.
+amper_physics::scene::Shape::builder	Prepare collision geometry for the physics backend.
+amper_physics::scene::Shape::terrain	Build a collision shape from terrain data.
+amper_plugin::API	Supported plugin interface version.
+amper_plugin::Action	Change performed by an editor tool.
+amper_plugin::Action::Bound	Dispatch through a loaded plugin snapshot.
+amper_plugin::Action::Bound::0	Native command name.
+amper_plugin::Action::Bound::1	Snapshot keeping the command available.
+amper_plugin::Action::Native	Invoke a native command by name.
+amper_plugin::Action::Native::0	Command exported by the native plugin.
+amper_plugin::Action::Set	Replace the target field.
+amper_plugin::Action::Set::0	New typed property value.
+amper_plugin::Action::Step	Adjust a numeric property.
+amper_plugin::Action::Step::0	Signed change applied per invocation.
+amper_plugin::Action::Translate	Move the target entity.
+amper_plugin::Action::Translate::0	Displacement on the three scene axes.
+amper_plugin::Dock	Panel contributed by an extension.
+amper_plugin::Dock::buttons	Tool labels shown as actions.
+amper_plugin::Dock::on_selection	Request selection updates for this panel.
+amper_plugin::Dock::side	Preferred docking region.
+amper_plugin::Dock::text	Body displayed inside the panel.
+amper_plugin::Dock::title	Tab caption.
+amper_plugin::Extensions	Editor contributions declared in the manifest.
+amper_plugin::Extensions::components	Named templates for custom components.
+amper_plugin::Extensions::docks	Panels added to the workspace.
+amper_plugin::Extensions::gizmos	Viewport overlays for matching entities.
+amper_plugin::Extensions::imports	Recognized import extensions.
+amper_plugin::Extensions::tools	Actions available to the editor.
+amper_plugin::Gizmo	Line overlay in the scene viewport.
+amper_plugin::Gizmo::click	Optional action on a pointer hit.
+amper_plugin::Gizmo::color	Red, green, blue and alpha channels.
+amper_plugin::Gizmo::component	Restrict the overlay to this component.
+amper_plugin::Gizmo::lines	Pairs of endpoints in three dimensions.
+amper_plugin::Icon	Hierarchy symbol for a component.
+amper_plugin::Icon::Entity	Generic scene node symbol.
+amper_plugin::Icon::Light	Light source symbol.
+amper_plugin::Icon::Mesh	Geometry symbol.
+amper_plugin::Icon::Prefab	Reusable scene symbol.
+amper_plugin::Manifest	Plugin identity and compatibility requirements.
+amper_plugin::Manifest::api	Required plugin interface version.
+amper_plugin::Manifest::engine	Compatible engine version.
+amper_plugin::Manifest::extensions	Optional declarative editor contributions.
+amper_plugin::Manifest::library	Optional native library path.
+amper_plugin::Manifest::name	Plugin identifier used in settings.
+amper_plugin::Manifest::version	Release version of this plugin.
+amper_plugin::Registry	Collection of active plugin sessions.
+amper_plugin::Registry::active	Loaded plugins by name.
+amper_plugin::Registry::reload	Load a replacement plugin from disk.
+amper_plugin::Registry::reload_checked	Validate reserved names before replacing a plugin.
+amper_plugin::Registry::session	Get the current snapshot for a named plugin.
+amper_plugin::Registry::unload	Release a plugin registration.
+amper_plugin::Side	Placement of a plugin panel.
+amper_plugin::Side::Bottom	Dock below the viewport.
+amper_plugin::Side::Left	Dock beside the left edge.
+amper_plugin::Side::Right	Dock beside the right edge.
+amper_plugin::Snapshot::selection	Notify the plugin of a selection change.
+amper_plugin::Template	Initial state of a custom component.
+amper_plugin::Template::fields	Default values for new instances.
+amper_plugin::Template::icon	Symbol shown in the scene tree.
+amper_plugin::Tool	Editor command contributed by a plugin.
+amper_plugin::Tool::action	Operation to perform on invocation.
+amper_plugin::Tool::apply	Run a tool against the scene.
+amper_plugin::Tool::edit	Apply the action to one entity.
+amper_plugin::Tool::edit_node	Apply the action with an explicit node identifier.
+amper_plugin::Tool::label	Name shown in the editor.
+amper_plugin::Tool::property	Component and field targeted by the command.
+amper_plugin::Tool::shortcut	Optional keyboard binding.
+amper_plugin::command	Handle plugin command line arguments.
+amper_plugin::enable	Update the enabled set in project settings.
+amper_plugin::install	Copy a plugin into the project.
+amper_plugin::installed	List plugins present on disk.
+amper_plugin::native	Check whether a plugin declares native code.
+amper_plugin::settings	Read the enabled plugins for a project.
+amper_render::shader_graph::Graph	Editable visual shader document.
+amper_render::shader_graph::Graph::nodes	Operations that make up the shader.
+amper_render::shader_graph::Graph::version	Graph file format revision.
+amper_render::shader_graph::Graph::wgsl	Generate shader source from connected nodes.
+amper_render::shader_graph::Node	One operation on the shader canvas.
+amper_render::shader_graph::Node::inputs	Connections supplying the operation.
+amper_render::shader_graph::Node::name	Node identifier used by links.
+amper_render::shader_graph::Node::new	Create an operation with default inputs.
+amper_render::shader_graph::Node::op	Shader operation to evaluate.
+amper_render::shader_graph::Node::position	Location on the graph canvas.
+amper_render::shader_graph::Node::value	Constant supplied by the node.
+amper_script::API	Command signatures used by completion and offline help.
+amper_script::Effect	Request from a script to its host.
+amper_script::Effect::Animate	Start a named animation.
+amper_script::Effect::Animate::0	Animation identifier.
+amper_script::Effect::Audio	Request sound playback.
+amper_script::Effect::Audio::0	Sound identifier.
+amper_script::Effect::Impulse	Apply an impulse on one axis.
+amper_script::Effect::Impulse::0	Axis index.
+amper_script::Effect::Impulse::1	Signed impulse magnitude.
+amper_script::Effect::Signal	Queue a signal for scripts.
+amper_script::Effect::Signal::0	Signal identifier.
+amper_script::Error	Script diagnostic with source location.
+amper_script::Error::line	Source line that triggered the diagnostic.
+amper_script::Error::message	Description of the problem.
+amper_script::Host::effect	Handle an effect from a scripted entity.
+amper_script::Host::input	Read the value of a named input action.
+amper_script::LIMIT	Maximum script size in bytes.
+amper_script::Program	Compiled script and exported fields.
+amper_script::Program::compile	Validate source text and compile instructions.
+amper_script::Runtime	Execution state for a loaded script.
+amper_script::Runtime::poll	Check for changes to the source file.
+amper_script::Runtime::program	Access the active compiled script.
+amper_script::Runtime::reload	Replace the script after successful compilation.
+amper_script::Runtime::signal	Queue a named signal.
+amper_script::Runtime::tick	Run one simulation tick.
+amper_script::SAMPLE	Example race script used for new files.
+amper_script::client::Bindings::actions	Map script actions to input bindings.
+amper_script::client::Bindings::animations	Resolve animation identifiers.
+amper_script::client::Bindings::runtime	Script execution state for the client.
+amper_script::client::Bindings::sounds	Resolve sound identifiers.
+amper_tools::editor::anim::properties::sequencer::Sequencer::inset	Check the inset camera preview state.
+amper_tools::editor::anim::properties::sequencer::Sequencer::open	Open the timeline for editing.
+amper_tools::editor::debugger::Debugger	Runtime inspection and profiling panel.
+amper_tools::editor::debugger::Debugger::new	Create the panel for a project and scene.
+amper_tools::editor::debugger::Debugger::sample	Populate the panel with a deterministic capture fixture.
+amper_tools::editor::debugger::wire::Capture	Bounded recording of a debugger session.
+amper_tools::editor::debugger::wire::Capture::apply	Incorporate a packet into the recording.
+amper_tools::editor::debugger::wire::Capture::ended	Whether the session has ended.
+amper_tools::editor::debugger::wire::Capture::errors	Error messages from the session.
+amper_tools::editor::debugger::wire::Capture::evicted	Frames removed to enforce history limits.
+amper_tools::editor::debugger::wire::Capture::frames	Retained profiler samples in playback order.
+amper_tools::editor::debugger::wire::Capture::load	Read a newline-delimited recording.
+amper_tools::editor::debugger::wire::Capture::log	Append a line from the game process.
+amper_tools::editor::debugger::wire::Capture::logs	Recent process output.
+amper_tools::editor::debugger::wire::Capture::lost	Samples lost during recording.
+amper_tools::editor::debugger::wire::Capture::nodes	Most recent remote scene snapshot.
+amper_tools::editor::debugger::wire::Capture::paused	Whether simulation is suspended.
+amper_tools::editor::debugger::wire::Capture::rejection	Reason the last command was refused.
+amper_tools::editor::debugger::wire::Capture::stopped	Whether frame collection is frozen.
+amper_tools::editor::debugger::wire::DebugSession	Game process and debugger connection.
+amper_tools::editor::debugger::wire::DebugSession::command	Send a JSON command to the game.
+amper_tools::editor::debugger::wire::DebugSession::disconnect	Close the debugger connection.
+amper_tools::editor::debugger::wire::DebugSession::launch	Start a game with a debugger endpoint.
+amper_tools::editor::debugger::wire::DebugSession::overdue	Check for a delayed command reply.
+amper_tools::editor::debugger::wire::DebugSession::poll	Drain pending messages into a capture.
+amper_tools::editor::debugger::wire::DebugSession::ready	Check whether a command can be sent.
+amper_tools::editor::debugger::wire::DebugSession::status	Display connection and pause state.
+amper_tools::editor::debugger::wire::Event	Message from the debugger reader.
+amper_tools::editor::debugger::wire::Event::Closed	The reader has stopped.
+amper_tools::editor::debugger::wire::Event::Closed::0	Reason for closing the channel.
+amper_tools::editor::debugger::wire::Event::Packet	A sample arrived from the game.
+amper_tools::editor::debugger::wire::Event::Packet::0	Decoded debugger message.
+amper_tools::editor::debugger::wire::Frame	Recorded timing sample.
+amper_tools::editor::debugger::wire::Frame::dropped	Samples discarded by the recorder.
+amper_tools::editor::debugger::wire::Frame::frame	Recorder sequence number.
+amper_tools::editor::debugger::wire::Frame::gap	Break in the sequence of recorded frames.
+amper_tools::editor::debugger::wire::Frame::interval_ns	Time between frames in nanoseconds.
+amper_tools::editor::debugger::wire::Frame::monitors	Runtime counters sampled with the frame.
+amper_tools::editor::debugger::wire::Frame::ns	Measured frame duration in nanoseconds.
+amper_tools::editor::debugger::wire::Frame::passes	Render timings for this submission.
+amper_tools::editor::debugger::wire::Frame::scopes	CPU regions recorded during the frame.
+amper_tools::editor::debugger::wire::Packet	Wire representation of a runtime update.
+amper_tools::editor::debugger::wire::Pass	Timing of a single render stage.
+amper_tools::editor::debugger::wire::Pass::frame	Submission frame for this measurement.
+amper_tools::editor::debugger::wire::Pass::ms	Elapsed milliseconds.
+amper_tools::editor::debugger::wire::Pass::name	Render stage label.
+amper_tools::editor::debugger::wire::Pass::source	Clock used for the measurement.
+amper_tools::editor::debugger::wire::Span	CPU timing region on one thread.
+amper_tools::editor::debugger::wire::Span::depth	Nesting level on this thread.
+amper_tools::editor::debugger::wire::Span::name	Instrumented region label.
+amper_tools::editor::debugger::wire::Span::ns	Elapsed nanoseconds.
+amper_tools::editor::debugger::wire::Span::start_ns	Start offset in nanoseconds.
+amper_tools::editor::debugger::wire::Span::thread	Thread that recorded the region.
+amper_tools::editor::script::PreviewState	Trial poses shared with the viewport.
+amper_tools::editor::script::PreviewState::get	Check whether the script panel is visible.
+amper_tools::editor::script::PreviewState::set	Show the panel or clear poses when hiding it.
+amper_tools::editor::script::PreviewState::transform	Look up the trial transform of an entity.
+amper_tools::editor::script::Script	Scene script editor and trial controls.
+amper_tools::editor::script::Script::new	Create the script panel for a scene.
+amper_tools::editor::script::Toggle	Shared handle to trial visibility and poses.
+amper_tools::editor::shader::sphere::Preview::new	Prepare the sphere preview renderer.
+amper_tools::editor::shader::sphere::Preview::request	Queue a new shader preview.
+amper_tools::editor::shader::sphere::Preview::take	Retrieve a completed preview.
+amper_tools::editor::viewport::monitor::Film::draw	Draw the camera monitor.
+amper_tools::editor::viewport::monitor::Film::new	Create a monitor image.
+amper_tools::editor::viewport::monitor::Film::triangle	Rasterize one projected triangle.
+amper_tools::editor::workspace::window::Canvas::button	Draw a workspace action and test for activation.
+amper_tools::editor::workspace::window::Canvas::fill	Paint a rectangular background.
+amper_tools::editor::workspace::window::Canvas::text	Draw a workspace label.
+amper_tools::profile::run	Launch a game and collect a profiling trace.
+amper_tools::project_manager::create::TEMPLATES	Available starting projects.
+amper_tools::project_manager::create::TIERS	Available project quality levels.
+amper_tools::project_manager::create::cli	Create a project from command line options.
+amper_tools::project_manager::thumbnail::Thumbnails::draw	Display the cached project preview.
+amper_tools::project_manager::ui::run	Open the project selection window.
+amper_client::editor::Editor::property_caption	Draw a property name beside its editor.
+amper_client::editor::Editor::property_hsv	Read the current hue, saturation and value.
+amper_client::editor::Editor::property_picker	Open the colour editor for this property.
+amper_client::editor::Editor::property_swatch	Show a sample of the current colour.
+amper_client::editor::Editor::property_well	Draw the clickable colour field.
+amper_client::editor::Editor::viewport_editable	Check whether the viewport accepts editing gestures.
+amper_client::editor::Editor::viewport_lines	Draw editor guides in the viewport.
+amper_client::editor::Editor::viewport_pressed	Check for a new viewport press.
+amper_client::editor::picker_rgba	Convert the picker selection to RGBA.
+amper_edit::panels::Dock::Workspace	Use the full editor work area for a panel.
+amper_physics::character::Character	Configure a character that slides along obstacles.
+amper_physics::character::Character::min_tread	Minimum horizontal landing space required for a step.
+amper_physics::character::Character::push_mass	Mass used when pushing dynamic bodies.
+amper_physics::character::Character::snap	Distance to follow a descending floor.
+amper_physics::character::Character::step_height	Maximum rise the character can climb.
+amper_physics::character::Motion	Result of moving a character through the world.
+amper_physics::character::Motion::ceiling	True after hitting an overhead surface.
+amper_physics::character::Motion::floor	True when standing on a walkable surface.
+amper_physics::character::Motion::translation	Actual displacement after collision response.
+amper_physics::character::Motion::wall	True after touching a steep surface.
+amper_physics::scene::Collider::validate_body	Check that a collider can attach to this body.
+amper_physics::scene::Joint::inspector	Build editable fields for a joint.
+amper_render::decal::Grid::upload_parameters	Upload spatial grid settings for decal lookup.
+amper_render::shader_graph::Node::parameter	Name of the exposed shader parameter.
+amper_render::shader_graph::Op::is_light_input	Check for inputs supplied by a light.
+amper_render::shader_graph::Op::is_output	Check for a terminal shader node.
+amper_render::shader_graph::Op::is_parameter	Check whether the node exposes a material value.
+amper_render::shader_graph::ParameterValue::Bool	Switch a material feature on or off.
+amper_render::shader_graph::ParameterValue::Bool::0	Enabled state.
+amper_render::shader_graph::ParameterValue::Color	Supply a material colour.
+amper_render::shader_graph::ParameterValue::Color::0	Colour channel values.
+amper_render::shader_graph::ParameterValue::Scalar	Supply one numeric material value.
+amper_render::shader_graph::ParameterValue::Scalar::0	Scalar value.
+amper_render::shader_graph::ParameterValue::Vector	Supply a material vector.
+amper_render::shader_graph::ParameterValue::Vector::0	Vector components.
+amper_script::ENEMY	Example script for a second actor.
+amper_script::Effect::Blend	Crossfade to an animation.
+amper_script::Effect::Blend::0	Destination clip name.
+amper_script::Effect::Blend::1	Blend duration in seconds.
+amper_script::Effect::Scene	Request a scene change.
+amper_script::Effect::Scene::0	Destination scene path.
+amper_script::Effect::Spatial	Play a sound at a position.
+amper_script::Effect::Spatial::0	Sound name.
+amper_script::Effect::Spatial::1	World position of the sound.
+amper_script::Effect::Stop	Stop a playing sound.
+amper_script::Effect::Stop::0	Name of the sound to stop.
+amper_script::Error::column	Column where the parser reported the problem.
+amper_script::Error::module	Imported resource that produced the error.
+amper_script::Host	Provide game input and receive committed script effects.
+amper_script::Host::actions	List action names available to scripts.
+amper_script::Probe::condition	Evaluate a Boolean expression against a paused scope.
+amper_script::Probe::watch	Read an expression without modifying game state.
+amper_script::Program::attach	Add the compiled script and its exports to an entity.
+amper_script::Program::attached	Check whether an entity uses this resource.
+amper_script::Program::modules	Imported sources used during compilation.
+amper_script::Program::preserves	Check that existing exported values survive a reload.
+amper_script::Runtime::current	Compare source and imports with the active program.
+amper_script::Runtime::debugger	Install or remove a statement callback.
+amper_script::Runtime::install	Make a compiled program active and migrate matching values.
+amper_script::Runtime::physics	Connect character and ray queries to a physics world.
+amper_script::Runtime::probe	Create a read-only evaluator for debugging.
+amper_script::Runtime::seed	Seed for repeatable random values.
+amper_script::Runtime::warnings	Read migration warnings after a reload.
+amper_script::api::API	Signatures used by completion and offline help.
+amper_script::api::DebugHook	Inspect an entity, statement location and variable scope.
+amper_script::api::Frame	State shared by bindings during a script tick.
+amper_script::api::Frame::checkpoint	Physics snapshot used to roll back failed ticks.
+amper_script::api::Frame::connections	Signal handlers registered by each entity.
+amper_script::api::Frame::debug	Callback invoked before a statement runs.
+amper_script::api::Frame::effects	Effects awaiting a successful tick.
+amper_script::api::Frame::entities	Entities visible to the script.
+amper_script::api::Frame::id	Entity running the current callback.
+amper_script::api::Frame::input	Action values sampled for this tick.
+amper_script::api::Frame::operations	Operation count shared by script callbacks.
+amper_script::api::Frame::physics	Optional world for physics queries.
+amper_script::api::Frame::seed	Current random generator state.
+amper_script::api::Frame::serial	Sequence number for deterministic timer ordering.
+amper_script::api::Frame::tick	Current simulation tick.
+amper_script::api::Frame::timers	Scheduled signals ordered by deadline.
+amper_script::api::Handle	Script reference to an entity.
+amper_script::api::Handle::0	Scene entity identifier.
+amper_script::api::Location	Location of a paused script statement.
+amper_script::api::Location::line	One-based source line.
+amper_script::api::Location::module	Imported module containing the statement.
+amper_script::api::Location::stack	Function names in call order.
+amper_script::api::Physics	Physics state shared by scene scripts.
+amper_script::api::Physics::characters	Character colliders indexed by entity.
+amper_script::api::Physics::world	World used for ray casts and movement.
+amper_script::api::engine	Create the bounded Rhai engine and register host functions.
+amper_script::load_modules	Read local imports relative to a script.
+amper_tools::editor::debugger::wire::Capture::diagnostics	Latest stack and memory snapshot from the running game.
+amper_tools::editor::debugger::wire::DebugSession::browser	Listen for a local browser debugging session.
+amper_tools::editor::script::PreviewState::dt	Time elapsed between editor presentations.
+amper_tools::editor::shader::sphere::Preview::request_nodes	Schedule previews for visible shader nodes.
+amper_tools::editor::shader::sphere::Preview::take_nodes	Retrieve completed shader node previews.
+amper_client::editor::Editor::add_widget	Add a linked widget to an editor dock.
+amper_client::editor::Editor::clear_package_widgets	Remove widgets owned by the previous plugin registry.
+amper_client::editor::Editor::package_widget	Register a widget under its package name.
+amper_client::editor::Editor::plugin_handle	Active plugin gizmo handle under the pointer.
+amper_client::editor::Editor::property_widget	Replace a property row with a linked widget.
+amper_client::editor::Editor::stop_plugin_gestures	End pending interactions before unloading a package.
+amper_client::editor::Editor::widget_theme	Read the current widget colours and scale.
+amper_client::editor::widgets::EditorWidget	Implement input and painting for a linked editor control.
+amper_client::editor::widgets::EditorWidget::paint	Draw the widget inside the assigned bounds.
+amper_client::editor::widgets::Theme	Shared colours and metrics for editor controls.
+amper_client::editor::widgets::Theme::accent	Highlight colour for active controls.
+amper_client::editor::widgets::Theme::axes	Colours for the three coordinate axes.
+amper_client::editor::widgets::Theme::ink	Foreground colour for labels.
+amper_client::editor::widgets::Theme::row_height	Height of a standard property row.
+amper_client::editor::widgets::Theme::scale	Physical pixels per logical unit.
+amper_edit::History::close_plugin_gesture	Complete the current plugin edit before a new operation.
+amper_edit::History::finish_plugin_gesture	Commit or cancel the gesture with the matching key.
+amper_plugin::Action::Scene	Run a plugin action against a scene snapshot.
+amper_plugin::Action::Scene::0	Tool identifier sent to the package.
+amper_plugin::Action::Scene::1	Approved plugin snapshot.
+amper_plugin::Action::Script	Run a Rhai tool on a temporary entity.
+amper_plugin::Action::Script::0	Source of the tool program.
+amper_plugin::Action::Transaction	Request an undoable batch of scene edits.
+amper_plugin::Action::Transaction::0	Transaction callback name.
+amper_plugin::Extensions::import_options	Import settings exposed by this plugin.
+amper_plugin::Extensions::options	Options available for a package.
+amper_plugin::Extensions::widgets	Controls contributed to docks and inspector rows.
+amper_plugin::Gizmo::handle	Property controlled by the line gizmo.
+amper_plugin::Gizmo::handles	Individual controls for line segments.
+amper_plugin::Handle	Drag a segment endpoint to change a property.
+amper_plugin::Handle::id	Stable name of the control.
+amper_plugin::Handle::property	Component and field changed by dragging.
+amper_plugin::Handle::secondary	Use the opposite endpoint of the segment.
+amper_plugin::Handle::segment	Index of the line segment.
+amper_plugin::Registry::scan	Discover and validate installed packages.
+amper_plugin::Snapshot::request	Send a bounded request to the package helper.
+amper_plugin::Snapshot::transaction	Request a batch of operations for the current scene.
+amper_plugin::Tool::widget_edit	Apply a widget callback to the selection.
+amper_plugin::WidgetSpec	Describe a plugin control and where it appears.
+amper_plugin::WidgetSpec::action	Tool invoked when the control activates.
+amper_plugin::WidgetSpec::extent	Requested size along the dock axis.
+amper_plugin::WidgetSpec::name	Stable identifier used to preserve state.
+amper_plugin::WidgetSpec::property	Optional component and field replaced by this widget.
+amper_plugin::WidgetSpec::script	Rhai program run for the control.
+amper_plugin::WidgetSpec::side	Dock that hosts the widget.
+amper_plugin::imports::Asset	Source tracked by the import monitor.
+amper_plugin::imports::Asset::options	Supported importer settings.
+amper_plugin::imports::Asset::path	Path to the source asset.
+amper_plugin::imports::Asset::relative	Project-relative source name.
+amper_plugin::imports::Asset::scale	Scale applied on import.
+amper_plugin::imports::Asset::settings	Saved import choices.
+amper_plugin::imports::Asset::status	Most recent import result.
+amper_plugin::imports::Cancellation	Signal that a pending import should stop.
+amper_plugin::imports::Cancellation::cancel	Request cancellation of the active import.
+amper_plugin::imports::watch	Observe source and dependency changes.
+amper_plugin::transaction::Operation	One step in an undoable scene transaction.
+amper_plugin::transaction::Operation::Cancel	Restore the pre-gesture state.
+amper_plugin::transaction::Operation::Cancel::0	Key of the gesture to cancel.
+amper_plugin::transaction::Operation::Create	Insert a new scene node.
+amper_plugin::transaction::Operation::Create::0	Unused scene path.
+amper_plugin::transaction::Operation::Create::1	Initial entity contents.
+amper_plugin::transaction::Operation::Delete	Remove a scene branch.
+amper_plugin::transaction::Operation::Delete::0	Root path of the branch to delete.
+amper_plugin::transaction::Operation::Finish	Commit a gesture to undo history.
+amper_plugin::transaction::Operation::Finish::0	Key of the gesture to complete.
+amper_plugin::transaction::Operation::Reparent	Move a branch under another node.
+amper_plugin::transaction::Operation::Reparent::0	Path of the branch to move.
+amper_plugin::transaction::Operation::Reparent::1	New parent or no parent for the scene root.
+amper_plugin::transaction::Operation::Sample	Merge this edit into a continuous gesture.
+amper_plugin::transaction::Operation::Sample::0	Stable key shared across samples.
+amper_plugin::transaction::Operation::Set	Change one component field.
+amper_plugin::transaction::Operation::Set::0	Target entity path.
+amper_plugin::transaction::Operation::Set::1	Component name.
+amper_plugin::transaction::Operation::Set::2	Field name.
+amper_plugin::transaction::Operation::Set::3	Replacement value.
+amper_plugin::transaction::Transaction	Apply a group of scene changes atomically.
+amper_plugin::transaction::Transaction::apply	Validate edits and record one undo step.
+amper_plugin::transaction::Transaction::drag	Merge consecutive samples for the same targets.
+amper_plugin::transaction::Transaction::operations	Ordered list of changes.
+amper_plugin::transaction::snapshot_scene	Read a complete document for a plugin operation.
+amper_assets::lod::MeshLod	A simplified index set for a mesh.
+amper_assets::lod::MeshLod::indices	Triangle indices into the original vertex buffer.
+amper_assets::model::Lobes::active	Check whether additional material lobes contribute.
+amper_assets::model::Lobes::anisotropy	Strength of direction-dependent highlights.
+amper_assets::model::Lobes::anisotropy_enabled	Check whether the surface uses directional reflections.
+amper_assets::model::Lobes::clearcoat	Strength of the clear top layer.
+amper_assets::model::Lobes::coat_roughness	Roughness of reflections on the coating.
+amper_assets::model::Lobes::coat_x	Horizontal perturbation of the coating normal.
+amper_assets::model::Lobes::coat_y	Vertical perturbation of the coating normal.
+amper_assets::model::Lobes::flow_degrees	Orientation of the brushed direction in degrees.
+amper_assets::model::Lobes::mask_albedo_alpha	Use the base texture alpha to mask scattering.
+amper_assets::model::Lobes::scattering	Amount of subsurface light spread.
+amper_assets::model::Lobes::scattering_enabled	Check whether subsurface scattering contributes.
+amper_assets::model::Lobes::transmission_depth	Thickness used when shading transmitted light.
+amper_assets::model::Lobes::transmittance	Colour or strength of light passing through the surface.
+amper_assets::model::Material::lobes	Additional coating, grain and scattering settings.
+amper_assets::model::Model::lods	Simplified levels available for the model.
+amper_assets::occlusion::Face	Triangle used to block visibility.
+amper_assets::occlusion::Face::double_sided	Allow either side to occlude the scene.
+amper_assets::occlusion::Face::vertices	Positions of the triangle corners.
+amper_assets::occlusion::Occluders	Collection of geometry used for visibility tests.
+amper_assets::occlusion::Occluders::append	Add occluder geometry to the collection.
+amper_assets::occlusion::Occluders::clear	Remove all recorded occluders.
+amper_assets::occlusion::Occluders::faces	Triangles used during visibility rasterization.
+amper_edit::scatter::Brush	Settings for painting repeated model instances.
+amper_edit::scatter::Brush::align	Orient instances to the surface normal.
+amper_edit::scatter::Brush::collision	Control collision for painted instances.
+amper_edit::scatter::Brush::erase	Remove placements inside the brush.
+amper_edit::scatter::Brush::erase_where	Remove matching placements under the brush.
+amper_edit::scatter::Brush::paint	Place instances across the hit surface.
+amper_edit::scatter::Brush::radius	Extent of a stroke around the pointer.
+amper_edit::scatter::Brush::scale	Range of randomly selected instance sizes.
+amper_edit::scatter::Brush::seed	Seed for repeatable placement.
+amper_edit::scatter::Brush::yaw	Range of rotation around the up axis.
+amper_edit::scatter::Hit	Surface sampled by the placement brush.
+amper_edit::scatter::Hit::normal	Direction away from the hit surface.
+amper_edit::scatter::Hit::position	World position under the pointer.
+amper_edit::scatter::Hit::terrain	Terrain information at the hit point.
+amper_render::Scene::gi_solids	Geometry contributing to indirect light.
+amper_render::debug_view::DebugView::Lod	Colour the view by selected level of detail.
+amper_render::geometry::GpuPrimitive::scatters	Check whether the primitive uses light diffusion.
+amper_render::geometry::Pipeline::diffusion	Pipeline used for subsurface diffusion.
+amper_render::gi::DebugView	Visualize the indirect lighting volume.
+amper_render::gi::DebugView::Irradiance	Show the incident light estimate.
+amper_render::gi::DebugView::Off	Disable the indirect lighting overlay.
+amper_render::gi::DebugView::Probes	Display sample positions inside the volume.
+amper_render::gi::Gi::buffer_bytes	Bytes allocated for lighting buffers.
+amper_render::gi::Gi::debug	Select the indirect light diagnostic display.
+amper_render::gi::Gi::last_update_ns	Duration of the last lighting update in nanoseconds.
+amper_render::gi::Gi::new	Create an indirect lighting solver.
+amper_render::gi::Gi::set_solids	Replace the geometry used to estimate bounced light.
+amper_render::gi::MAX_SOLIDS	Maximum number of solids accepted by the solver.
+amper_render::gi::Solid	Box used to approximate an indirect light source or blocker.
+amper_render::gi::Solid::albedo	Diffuse colour used for reflected light.
+amper_render::gi::Solid::center	World centre of the box.
+amper_render::gi::Solid::half_extent	Distance from the centre to each face.
+amper_render::gi::Volume	Region sampled for indirect lighting.
+amper_render::gi::Volume::budget_us	Target update time in microseconds.
+amper_render::gi::Volume::center	World centre of the lighting region.
+amper_render::gi::Volume::gain	Scale applied to the indirect contribution.
+amper_render::gi::Volume::half_extent	Half dimensions of the lighting region.
+amper_render::gi::Volume::spacing	Distance between adjacent lighting samples.
+amper_render::gi::Volume::validate	Check volume bounds and sampling settings.
+amper_render::gi::timing::Timer::elapsed_ns	Read a completed GPU interval in nanoseconds.
+amper_render::gi::timing::Timer::finish	Resolve timing queries after recording work.
+amper_render::gi::timing::Timer::new	Create a GPU timing query set.
+amper_render::gi::timing::Timer::ready	Check whether a timing result is available.
+amper_render::gi::timing::Timer::writes	Timestamp writes for the beginning and end of a pass.
+amper_render::lod::View::new	Prepare camera information for mesh simplification.
+amper_render::lod::View::select	Choose a mesh level from its projected error.
+amper_render::multimesh::Batch::draw	Issue the visible instance draws.
+amper_render::multimesh::Chunk	Spatial group of repeated mesh instances.
+amper_render::multimesh::Chunk::max	Upper bound of the instance group.
+amper_render::multimesh::Chunk::min	Lower bound of the instance group.
+amper_render::multimesh::DepthTiles::grid	Depth cells used for visibility tests.
+amper_render::multimesh::DepthTiles::new	Create a depth grid for instance culling.
+amper_render::multimesh::DepthTiles::triangle	Rasterize a projected occluder triangle.
+amper_render::multimesh::Environment	Camera and lighting parameters for repeated meshes.
+amper_render::multimesh::Environment::view_projection	Matrix from world coordinates to clip space.
+amper_render::multimesh::Level	Simplified geometry for distant instances.
+amper_render::multimesh::Level::error	Deviation from the original surface.
+amper_render::multimesh::Level::indices	Indices for this simplified level.
+amper_render::multimesh::MultiMesh	Draw many placements of shared geometry.
+amper_render::multimesh::MultiMesh::bake	Prepare spatial batches for repeated geometry.
+amper_render::multimesh::MultiMesh::gpu_bytes	Estimate device memory occupied by the mesh.
+amper_render::multimesh::MultiMesh::upload	Create device buffers for the prepared batches.
+amper_render::multimesh::Occlusion::farthest	Return the farthest occluder depth in a region.
+amper_render::multimesh::Occlusion::hidden	Test whether a projected region is fully blocked.
+amper_render::multimesh::Occlusion::size	Viewport dimensions of the depth grid.
+amper_render::multimesh::Occlusion::view_projection	Projection used to compare bounds with occluders.
+amper_render::multimesh::Placement	Transform and per-instance attributes for a repeated mesh.
+amper_render::multimesh::Placement::colour	Tint applied to this placement.
+amper_render::multimesh::Placement::custom	Extra values supplied to the placement shader.
+amper_render::multimesh::Placement::new	Create an instance at a given transform.
+amper_render::multimesh::SHADER	Shader source for repeated geometry.
+amper_render::multimesh::SceneBatch::new	Build a renderable group of placed instances.
+amper_render::multimesh::SceneBatch::wind	Set motion parameters for wind animation.
+amper_render::multimesh::Surface	Surface behaviour shared by a batch.
+amper_render::multimesh::Surface::Solid	Draw static solid geometry.
+amper_render::multimesh::Surface::Water	Animate the surface as water.
+amper_render::multimesh::Surface::Wind	Bend the surface with the wind.
+amper_render::multimesh::pipeline	Prepare the render pipeline for a batch.
+amper_render::occlusion::DepthBuffer	Reduced depth image for conservative occlusion tests.
+amper_render::occlusion::DepthBuffer::rasterize	Project blocking geometry into the depth image.
+amper_render::post::CameraEffects::dof	Optional camera focus and aperture settings.
+amper_render::post::CameraEffects::spatial_upscale	Reconstruct the view at display resolution.
+amper_render::post::CameraEffects::taa	Accumulate successive frames to reduce aliasing.
+amper_render::post::DepthOfField::aperture_f_number	Aperture ratio controlling the amount of defocus.
+amper_render::post::DepthOfField::focal_length_mm	Camera focal length in millimetres.
+amper_render::post::DepthOfField::focus_distance	Distance from the camera to the focal plane.
+amper_render::post::Diffusion::new	Allocate resources for subsurface diffusion.
+amper_render::post::PostProcess::input	Read the surface passed into post-processing.
+amper_render::renderer::Renderer::camera_texture_bytes	Bytes used by camera effect textures.
+amper_render::shadows::LocalAtlas::extent	Resolution of the local shadow atlas.
+amper_render::shadows::LocalAtlas::new	Allocate shadow storage for local lights.
+amper_render::shadows::LocalAtlas::update	Refresh the selected local shadow maps.
+amper_render::sky::Pass::draw	Render geometry into the shadow map.
+amper_render::sky::Pass::new	Create the shadow drawing pipeline.
+amper_render::sky::Pass::update	Update matrices used by the shadow pass.
+amper_render::sky::Sky	Select a sky lighting model.
+amper_render::sky::Sky::Panorama	Use an environment image.
+amper_render::sky::Sky::Panorama::path	Project path of the panorama.
+amper_render::sky::Sky::Physical	Compute the sky from atmospheric scattering.
+amper_render::sky::Sky::Physical::mie	Strength of scattering by suspended particles.
+amper_render::sky::Sky::Physical::rayleigh	Strength of scattering by air molecules.
+amper_render::sky::Sky::Procedural	Generate a sky from colours and a sun disc.
+amper_render::sky::Sky::Procedural::ground	Colour below the horizon.
+amper_render::sky::Sky::Procedural::horizon	Colour near the horizon.
+amper_render::sky::Sky::Procedural::radius_degrees	Angular radius of the sun disc.
+amper_render::sky::Sky::Procedural::zenith	Colour at the top of the sky.
+amper_render::sky::Sky::gradient	Build a sky from a colour gradient.
+amper_render::sky::SkyAsset::apply_hour	Set the sun direction for a time of day.
+amper_render::sky::SkyAsset::hour	Time of day used for sky lighting.
+amper_render::sky::SkyAsset::sky	Sky parameters stored in the asset.
+amper_render::sky::Source	Sky data used to generate an environment.
+amper_render::sky::sun	Compute the sun direction for a time of day.
+amper_render::velocity::Lens::encode	Record the camera velocity effect.
+amper_render::velocity::Lens::new	Create camera velocity resources.
+amper_tools::editor::scatter::Stroke::active	Check whether the scatter brush owns pointer input.
+amper_tools::editor::scatter::Stroke::adjust	Adjust brush settings from keyboard input.
+amper_tools::editor::scatter::Stroke::hint	Describe available brush controls.
+amper_tools::editor::scatter::Stroke::update	Update the current stroke from pointer motion.
+amper_tools::editor::viewport::environment::Environment::open	Open the viewport environment panel.
+amper_tools::editor::viewport::environment::Environment::preview	Apply a sky preview to the editor camera.
+amper_tools::export::run	Export a project for the requested platform.
+amper_vfx::gpu::Emitters::begin	Begin collecting GPU particle draws for a frame.
+amper_vfx::gpu::Emitters::collect	Gather visible particle emitters.
+amper_vfx::gpu::Emitters::draw	Render the prepared particle instances.
+amper_vfx::gpu::Emitters::draws	Read the number of prepared draws.
+amper_vfx::gpu::Emitters::encode	Record simulation work for the current frame.
+amper_vfx::gpu::Emitters::has_layer	Check for emitters on the requested layer.
+amper_vfx::gpu::Emitters::reset	Clear particle simulation state.
+amper_vfx::gpu::Emitters::upload	Transfer emitter settings to device buffers.
+amper_vfx::gpu::Options::validate	Validate particle simulation and capacity limits.

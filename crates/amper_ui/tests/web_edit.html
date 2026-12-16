@@ -1,0 +1,17 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Browser text editing</title>
+<pre id="results"></pre>
+<script type="module">
+  import init, { check_edit } from "./web_edit.js";
+  await init();
+  const results = document.querySelector("#results");
+  for (const name of ["insert", "replace", "queued", "space", "separator", "breaks", "click", "composition", "change"]) {
+    try {
+      check_edit(name);
+      results.textContent += name + " PASS\n";
+    } catch (error) {
+      results.textContent += name + " FAIL " + error + "\n";
+    }
+  }
+</script>

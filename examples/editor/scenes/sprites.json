@@ -1,0 +1,138 @@
+{
+  "Brick": {
+    "components": {
+      "Sprite2D": {
+        "flip_h": {
+          "kind": "bool",
+          "range": null,
+          "value": {
+            "Bool": false
+          }
+        },
+        "flip_v": {
+          "kind": "bool",
+          "range": null,
+          "value": {
+            "Bool": false
+          }
+        },
+        "modulate": {
+          "kind": "[f32; 4]",
+          "range": null,
+          "value": {
+            "Color": [
+              1.0,
+              1.0,
+              1.0,
+              1.0
+            ]
+          }
+        },
+        "pivot": {
+          "kind": "Vec2",
+          "range": null,
+          "value": {
+            "Vec2": [
+              0.5,
+              0.5
+            ]
+          }
+        },
+        "region_origin": {
+          "kind": "Vec2",
+          "range": null,
+          "value": {
+            "Vec2": [
+              0.0,
+              0.0
+            ]
+          }
+        },
+        "region_size": {
+          "doc": "Leave both values at zero to use the whole PNG.",
+          "kind": "Vec2",
+          "range": null,
+          "value": {
+            "Vec2": [
+              0.0,
+              0.0
+            ]
+          }
+        },
+        "size": {
+          "kind": "Vec2",
+          "range": null,
+          "value": {
+            "Vec2": [
+              2.0,
+              2.0
+            ]
+          }
+        },
+        "texture": {
+          "kind": "String",
+          "range": null,
+          "value": {
+            "Asset": {
+              "path": "finishes/brick.png",
+              "extensions": [
+                "png"
+              ]
+            }
+          }
+        },
+        "tint": {
+          "kind": "[f32; 4]",
+          "range": null,
+          "value": {
+            "Color": [
+              1.0,
+              1.0,
+              1.0,
+              1.0
+            ]
+          }
+        },
+        "visible": {
+          "kind": "bool",
+          "range": null,
+          "value": {
+            "Bool": true
+          }
+        },
+        "y_sort": {
+          "kind": "bool",
+          "range": null,
+          "value": {
+            "Bool": false
+          }
+        },
+        "z_index": {
+          "kind": "i32",
+          "range": null,
+          "value": {
+            "Number": 0.0
+          }
+        }
+      }
+    },
+    "transform": {
+      "rotation": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "scale": [
+        1.0,
+        1.0,
+        1.0
+      ],
+      "translation": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    }
+  }
+}

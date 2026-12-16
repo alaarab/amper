@@ -1,0 +1,15 @@
+[package]
+name = "amper_hot"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+amper_physics = { path = "../../amper_physics" }
+amper_edit.workspace = true
+serde_json.workspace = true
+libloading = "0.8.9"
+tempfile = "3"
+
+[lints]
+workspace = true

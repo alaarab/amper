@@ -1,0 +1,15 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Amper Feature Tour</title>
+<style>
+  body { margin: 0; display: grid; place-items: center; min-height: 100dvh; background: #060b1e; }
+  canvas { width: min(100vw, 177.78dvh); aspect-ratio: 16 / 9; display: block; }
+</style>
+<canvas tabindex="0" aria-label="A robot tracks a bouncing orb on a stepped platform"></canvas>
+<script type="module">
+  import init from './feature_tour.js';
+  await init();
+</script>
+</html>

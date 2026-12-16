@@ -1,0 +1,376 @@
+//! Reads a file from a game server by the roads its match takes, trusting the same certificate
+//! pin: a WebTransport session on the UDP port, or a plain HTTPS GET on the TCP port. The
+//! updater uses it to read a release from the server it plays on.
+
+use super::{
+    TransportKind,
+    client::{dev_pin_tls, parse_url, preferred, remember, wt_client, wt_failure},
+};
+use crate::{
+    status::{STATUS_LIMIT, STATUS_PATH, ServerStatus},
+    transport::DialFailure,
+};
+use rustls::{CertificateError, pki_types::ServerName};
+use std::{fmt, io, sync::Arc};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpStream,
+    time::{Duration, timeout},
+};
+use tokio_rustls::TlsConnector;
+use web_transport_quinn::{ClientError, ConnectError, Session};
+
+const CONNECT: Duration = Duration::from_secs(5);
+/// The longest a response may go without a byte arriving.
+const STALL: Duration = Duration::from_secs(20);
+const MAX_HEAD: usize = 16 * 1024;
+/// How often and how many times [fetch] asks a server that answers 503 again.
+const BUSY_WAIT: Duration = Duration::from_secs(2);
+const BUSY_TRIES: u32 = 300;
+/// How long a finished download waits for the server to close its session.
+const CLOSE_GRACE: Duration = Duration::from_millis(350);
+
+/// Why [https_get] failed.
+#[derive(Debug)]
+pub enum FetchError {
+    /// The server's certificate is not the pinned one, or it has expired.
+    Pin,
+    /// The server answered with this status instead of 200.
+    Status(u16),
+    Io(io::Error),
+}
+
+impl fmt::Display for FetchError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Pin => f.write_str("the server's certificate does not match its pin"),
+            Self::Status(404) => f.write_str("the server offers no such file"),
+            Self::Status(code) => write!(f, "the server answered HTTP {code}"),
+            Self::Io(error) => write!(f, "{error}"),
+        }
+    }
+}
+
+impl std::error::Error for FetchError {}
+
+impl From<io::Error> for FetchError {
+    fn from(error: io::Error) -> Self {
+        let pin = error
+            .get_ref()
+            .and_then(|inner| inner.downcast_ref::<rustls::Error>())
+            .is_some_and(|tls| {
+                matches!(
+                    tls,
+                    rustls::Error::InvalidCertificate(
+                        CertificateError::UnknownIssuer
+                            | CertificateError::Expired
+                            | CertificateError::NotValidYet
+                    )
+                )
+            });
+        if pin { Self::Pin } else { Self::Io(error) }
+    }
+}
+
+/// `GET path` from `authority` (`host:port`) by whichever road a match there takes: UDP
+/// first ([webtransport_get]), then TCP ([https_get]) when the first gave no answer. The road
+/// that worked is tried first for the next few minutes, as it is for a match connection. A
+/// status or a certificate mismatch is the server's answer and is final, and so is a failure
+/// after part of the body reached `sink`. The one status that is not final is 503, a server
+/// already sending as many files as it allows: that is asked again every two seconds, for up
+/// to ten minutes.
+pub fn fetch(
+    authority: &str,
+    pin: [u8; 32],
+    path: &str,
+    limit: u64,
+    sink: &mut dyn io::Write,
+) -> Result<u64, FetchError> {
+    let first = preferred(authority);
+    let second = match first {
+        TransportKind::WebTransport => TransportKind::WebSocket,
+        _ => TransportKind::WebTransport,
+    };
+    let mut sink = Counted { sink, written: 0 };
+    let mut unanswered = None;
+    let mut busy = 0;
+    let mut roads = vec![first, second];
+    while let Some(&kind) = roads.first() {
+        let result = match kind {
+            TransportKind::WebTransport => webtransport_get(authority, pin, path, limit, &mut sink),
+            _ => https_get(authority, pin, path, limit, &mut sink),
+        };
+        match result {
+            Ok(length) => {
+                remember(authority, kind);
+                return Ok(length);
+            }
+            Err(FetchError::Status(503)) if sink.written == 0 && busy < BUSY_TRIES => {
+                busy += 1;
+                std::thread::sleep(BUSY_WAIT);
+            }
+            Err(FetchError::Io(error)) if sink.written == 0 => {
+                unanswered = Some(error);
+                roads.remove(0);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Err(FetchError::Io(unanswered.expect("both roads were tried")))
+}
+
+/// Fetches and decodes `/status` using the pinned file transport.
+pub fn fetch_status(authority: &str, pin: [u8; 32]) -> Result<ServerStatus, FetchError> {
+    let mut body = Vec::new();
+    fetch(authority, pin, STATUS_PATH, STATUS_LIMIT as u64, &mut body)?;
+    serde_json::from_slice(&body)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error).into())
+}
+
+struct Counted<'a> {
+    sink: &'a mut dyn io::Write,
+    written: u64,
+}
+
+impl io::Write for Counted<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let count = self.sink.write(buf)?;
+        self.written += count as u64;
+        Ok(count)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.sink.flush()
+    }
+}
+
+/// `GET path` from `authority` (`host:port`) on the match's UDP port: a WebTransport session
+/// to `path`, trusting only the certificate whose SHA-256 is `pin`. The server answers with the
+/// body's length and the body on one stream, or refuses the session with a status. Blocks the
+/// calling thread and writes the body to `sink`; the limits are [https_get]'s.
+pub fn webtransport_get(
+    authority: &str,
+    pin: [u8; 32],
+    path: &str,
+    limit: u64,
+    sink: &mut dyn io::Write,
+) -> Result<u64, FetchError> {
+    check_path(path)?;
+    super::runtime()?.block_on(async {
+        let client = wt_client(Some(pin)).map_err(|error| io::Error::other(error.to_string()))?;
+        let url = parse_url(&format!("https://{authority}{path}"), |request| request.url)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "bad server address"))?;
+        let session = timeout(CONNECT, client.connect(url))
+            .await
+            .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
+            .map_err(session_refused)?;
+        let result = read_stream(&session, limit, sink).await;
+        if result.is_ok() {
+            // The last bytes are acknowledged while this waits; the server then closes.
+            let _ = timeout(CLOSE_GRACE, session.closed()).await;
+        }
+        session.close(u32::from(result.is_err()), b"");
+        result
+    })
+}
+
+async fn read_stream(
+    session: &Session,
+    limit: u64,
+    sink: &mut dyn io::Write,
+) -> Result<u64, FetchError> {
+    let mut stream =
+        stalled(async { session.accept_uni().await.map_err(io::Error::other) }).await?;
+    let mut length = [0; 8];
+    stalled(async {
+        stream
+            .read_exact(&mut length)
+            .await
+            .map_err(io::Error::other)
+    })
+    .await?;
+    let length = u64::from_be_bytes(length);
+    if length > limit {
+        return Err(bad("response larger than allowed").into());
+    }
+    let mut chunk = vec![0; 64 * 1024];
+    let mut left = length;
+    while left > 0 {
+        let want = chunk.len().min(usize::try_from(left).unwrap_or(usize::MAX));
+        let read = stalled(async {
+            stream
+                .read(&mut chunk[..want])
+                .await
+                .map_err(io::Error::other)
+        });
+        let Some(count) = read.await? else {
+            return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
+        };
+        sink.write_all(&chunk[..count])?;
+        left -= count as u64;
+    }
+    Ok(length)
+}
+
+/// Why a WebTransport session did not open: the server's status, its certificate, or no answer.
+fn session_refused(error: ClientError) -> FetchError {
+    if let ClientError::HttpError(ConnectError::ErrorStatus(response)) = &error {
+        return FetchError::Status(response.status.as_u16());
+    }
+    match wt_failure(&error, true) {
+        DialFailure::CertificateHashMismatch | DialFailure::CertificateValidity => FetchError::Pin,
+        DialFailure::TimedOut => FetchError::Io(io::ErrorKind::TimedOut.into()),
+        _ => FetchError::Io(io::Error::other(error.to_string())),
+    }
+}
+
+fn check_path(path: &str) -> io::Result<()> {
+    if !path.starts_with('/')
+        || path
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "bad request path",
+        ));
+    }
+    Ok(())
+}
+
+/// `GET path` from `authority` (`host:port`) over TLS 1.3, trusting only the certificate whose
+/// SHA-256 is `pin`, and writes the body to `sink`. Blocks the calling thread. The response
+/// must carry a `Content-Length` of at most `limit`; returns that length once every byte has
+/// arrived. A connection takes at most 5 s and the response may stall at most 20 s at a time.
+pub fn https_get(
+    authority: &str,
+    pin: [u8; 32],
+    path: &str,
+    limit: u64,
+    sink: &mut dyn io::Write,
+) -> Result<u64, FetchError> {
+    check_path(path)?;
+    super::runtime()?.block_on(get(authority, pin, path, limit, sink))
+}
+
+async fn get(
+    authority: &str,
+    pin: [u8; 32],
+    path: &str,
+    limit: u64,
+    sink: &mut dyn io::Write,
+) -> Result<u64, FetchError> {
+    super::install_ring_provider();
+    let tls = dev_pin_tls(pin, false).map_err(io::Error::other)?;
+    let host = authority
+        .rsplit_once(':')
+        .map_or(authority, |(host, _)| host)
+        .trim_start_matches('[')
+        .trim_end_matches(']');
+    let name = ServerName::try_from(host.to_owned())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "bad server address"))?;
+    let connect = async {
+        let tcp = TcpStream::connect(authority).await?;
+        tcp.set_nodelay(true)?;
+        TlsConnector::from(Arc::new(tls)).connect(name, tcp).await
+    };
+    let mut stream = timeout(CONNECT, connect)
+        .await
+        .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
+    let request = format!(
+        "GET {path} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\nUser-Agent: amper\r\n\r\n"
+    );
+    stalled(stream.write_all(request.as_bytes())).await?;
+
+    let mut head = Vec::with_capacity(1024);
+    let mut chunk = vec![0; 64 * 1024];
+    let end = loop {
+        let count = stalled(stream.read(&mut chunk)).await?;
+        if count == 0 {
+            return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
+        }
+        head.extend_from_slice(&chunk[..count]);
+        if let Some(end) = head.windows(4).position(|w| w == b"\r\n\r\n") {
+            break end + 4;
+        }
+        if head.len() > MAX_HEAD {
+            return Err(bad("response head too large").into());
+        }
+    };
+    let (status, length) = parse_head(&head[..end])?;
+    if status != 200 {
+        return Err(FetchError::Status(status));
+    }
+    let length = length.ok_or_else(|| bad("response without Content-Length"))?;
+    if length > limit {
+        return Err(bad("response larger than allowed").into());
+    }
+    let mut left = length;
+    let early = &head[end..];
+    let take = early.len().min(usize::try_from(left).unwrap_or(usize::MAX));
+    sink.write_all(&early[..take])?;
+    left -= take as u64;
+    while left > 0 {
+        let want = chunk.len().min(usize::try_from(left).unwrap_or(usize::MAX));
+        let count = stalled(stream.read(&mut chunk[..want])).await?;
+        if count == 0 {
+            return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
+        }
+        sink.write_all(&chunk[..count])?;
+        left -= count as u64;
+    }
+    Ok(length)
+}
+
+async fn stalled<T>(io: impl Future<Output = io::Result<T>>) -> io::Result<T> {
+    timeout(STALL, io)
+        .await
+        .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
+}
+
+/// The status and `Content-Length` of an HTTP/1.x response head.
+fn parse_head(head: &[u8]) -> io::Result<(u16, Option<u64>)> {
+    let text = std::str::from_utf8(head).map_err(|_| bad("response head is not text"))?;
+    let mut lines = text.split("\r\n");
+    let status = lines
+        .next()
+        .and_then(|line| line.strip_prefix("HTTP/1."))
+        .and_then(|rest| rest.get(2..5))
+        .and_then(|code| code.parse().ok())
+        .ok_or_else(|| bad("bad response status line"))?;
+    let mut length = None;
+    for line in lines {
+        if let Some((name, value)) = line.split_once(':')
+            && name.trim().eq_ignore_ascii_case("content-length")
+        {
+            length = Some(
+                value
+                    .trim()
+                    .parse()
+                    .map_err(|_| bad("bad Content-Length"))?,
+            );
+        }
+    }
+    Ok((status, length))
+}
+
+fn bad(message: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_head;
+
+    #[test]
+    fn response_heads_parse_status_and_length() {
+        let head = b"HTTP/1.1 200 OK\r\ncontent-length: 12\r\nX: y\r\n\r\n";
+        assert_eq!(parse_head(head).unwrap(), (200, Some(12)));
+        assert_eq!(
+            parse_head(b"HTTP/1.0 404 Not Found\r\n\r\n").unwrap(),
+            (404, None)
+        );
+        assert!(parse_head(b"HTTP/1.1 200 OK\r\nContent-Length: -1\r\n\r\n").is_err());
+        assert!(parse_head(b"SSH-2.0\r\n\r\n").is_err());
+    }
+}

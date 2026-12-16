@@ -1,0 +1,16 @@
+// Hold right to race.
+export let speed = 100.0; // range 1 500
+export let distance = 0;
+export let right = 0;
+fn process(dt) {
+    right = input("right");
+    if distance < 1000 && right > 0 {
+        translate(Vec3(speed * 0.001, 0.0, 0.0));
+        distance += speed.to_int();
+        play("run");
+        if distance >= 1000 {
+            emit("finish");
+            audio("victory");
+        }
+    }
+}

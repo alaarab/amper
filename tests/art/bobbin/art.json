@@ -1,0 +1,20 @@
+{
+  "name": "bobbin",
+  "budgets": {
+    "triangles": 1500,
+    "bones": 8,
+    "texture_bytes": 65536,
+    "packed_bytes": 200000
+  },
+  "clips": [
+    {"name": "idle", "loop": true}
+  ],
+  "skeleton": {
+    "required_bones": ["root", "body"],
+    "sockets": ["socket_head"]
+  },
+  "pack": {"max_texture_size": 256},
+  "references": ["reference.png"],
+  "style": "A small round beetle-like creature, friendly rather than menacing.\nA glossy rust-red shell with amber stripes over a dark brown belly and stub legs.\nBig pale eyes with black pupils at the front; two thin antennae with red ball tips.\nSimple rounded forms, flat colours, no surface detail.",
+  "review": {"turntable": 8, "poses": 4, "tile": 256, "samples": 16}
+}

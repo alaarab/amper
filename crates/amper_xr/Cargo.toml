@@ -1,0 +1,21 @@
+[package]
+name = "amper_xr"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+amper_input.workspace = true
+glam.workspace = true
+wgpu.workspace = true
+bytemuck.workspace = true
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+openxr = "0.23"
+ash = "0.38"
+
+[dev-dependencies]
+pollster.workspace = true
+amper_physics = { path = "../amper_physics" }
+
+[lints]
+workspace = true

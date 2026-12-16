@@ -1,0 +1,28 @@
+{
+  "sounds": {
+    "jump": {
+      "files": [
+        "jump.wav"
+      ],
+      "bus": "sfx"
+    },
+    "pickup": {
+      "files": [
+        "pickup.wav"
+      ],
+      "bus": "sfx"
+    },
+    "footstep": {
+      "files": [
+        "footstep.wav"
+      ],
+      "bus": "sfx"
+    },
+    "click": {
+      "files": [
+        "click.wav"
+      ],
+      "bus": "ui"
+    }
+  }
+}

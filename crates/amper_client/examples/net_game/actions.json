@@ -1,0 +1,21 @@
+{
+  "contexts": {
+    "game": {
+      "actions": {
+        "move": {
+          "kind": "axis2",
+          "bindings": [
+            {"device": "keyboard_mouse", "control": "KeyW:-y"},
+            {"device": "keyboard_mouse", "control": "KeyA:-x"},
+            {"device": "keyboard_mouse", "control": "KeyS:+y"},
+            {"device": "keyboard_mouse", "control": "KeyD:+x"},
+            {"device": "keyboard_mouse", "control": "ArrowUp:-y"},
+            {"device": "keyboard_mouse", "control": "ArrowLeft:-x"},
+            {"device": "keyboard_mouse", "control": "ArrowDown:+y"},
+            {"device": "keyboard_mouse", "control": "ArrowRight:+x"}
+          ]
+        }
+      }
+    }
+  }
+}

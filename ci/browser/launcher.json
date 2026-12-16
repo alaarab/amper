@@ -1,0 +1,296 @@
+{
+  "adapter": {
+    "backend": "webgl2",
+    "disabledEffects": {
+      "contactShadows": "webgl2",
+      "gpuParticles": "webgl2",
+      "gradingLut": "requires-high",
+      "gtao": "uses-ssao",
+      "localShadows": "webgl2",
+      "materialLobes": "webgl2",
+      "motionBlur": "webgl2",
+      "particleCollision": "webgl2",
+      "pcss": "webgl2",
+      "probeRefresh": "webgl2",
+      "realtimeGi": "webgl2",
+      "ssgi": "requires-gtao",
+      "ssr": "webgl2",
+      "taa": "webgl2",
+      "terrainDetail": "webgl2",
+      "volumetricFog": "requires-high"
+    },
+    "reasons": [
+      "adapter-failed"
+    ],
+    "tier": "medium"
+  },
+  "bundle": {
+    "backend": "none",
+    "disabledEffects": {},
+    "reasons": [
+      "bundle-failed"
+    ],
+    "tier": "none"
+  },
+  "fetch": {
+    "backend": "none",
+    "disabledEffects": {},
+    "reasons": [
+      "fetch-unavailable"
+    ],
+    "tier": "none"
+  },
+  "forced": {
+    "backend": "webgl2",
+    "disabledEffects": {
+      "contactShadows": "webgl2",
+      "gpuParticles": "webgl2",
+      "gradingLut": "requires-high",
+      "gtao": "uses-ssao",
+      "localShadows": "webgl2",
+      "materialLobes": "webgl2",
+      "motionBlur": "webgl2",
+      "particleCollision": "webgl2",
+      "pcss": "webgl2",
+      "probeRefresh": "webgl2",
+      "realtimeGi": "webgl2",
+      "ssgi": "requires-gtao",
+      "ssr": "webgl2",
+      "taa": "webgl2",
+      "terrainDetail": "webgl2",
+      "volumetricFog": "requires-high"
+    },
+    "reasons": [
+      "forced-webgl2"
+    ],
+    "tier": "medium"
+  },
+  "getter": {
+    "backend": "webgl2",
+    "disabledEffects": {
+      "contactShadows": "webgl2",
+      "gpuParticles": "webgl2",
+      "gradingLut": "requires-high",
+      "gtao": "uses-ssao",
+      "localShadows": "webgl2",
+      "materialLobes": "webgl2",
+      "motionBlur": "webgl2",
+      "particleCollision": "webgl2",
+      "pcss": "webgl2",
+      "probeRefresh": "webgl2",
+      "realtimeGi": "webgl2",
+      "ssgi": "requires-gtao",
+      "ssr": "webgl2",
+      "taa": "webgl2",
+      "terrainDetail": "webgl2",
+      "volumetricFog": "requires-high"
+    },
+    "reasons": [
+      "adapter-failed"
+    ],
+    "tier": "medium"
+  },
+  "high": {
+    "backend": "webgpu",
+    "disabledEffects": {},
+    "reasons": [],
+    "tier": "high"
+  },
+  "lost": {
+    "backend": "webgl2",
+    "disabledEffects": {
+      "contactShadows": "webgl2",
+      "gpuParticles": "webgl2",
+      "gradingLut": "requires-high",
+      "gtao": "uses-ssao",
+      "localShadows": "webgl2",
+      "materialLobes": "webgl2",
+      "motionBlur": "webgl2",
+      "particleCollision": "webgl2",
+      "pcss": "webgl2",
+      "probeRefresh": "webgl2",
+      "realtimeGi": "webgl2",
+      "ssgi": "requires-gtao",
+      "ssr": "webgl2",
+      "taa": "webgl2",
+      "terrainDetail": "webgl2",
+      "volumetricFog": "requires-high"
+    },
+    "reasons": [
+      "device-lost"
+    ],
+    "tier": "medium"
+  },
+  "missing": {
+    "backend": "webgl2",
+    "disabledEffects": {
+      "contactShadows": "webgl2",
+      "gpuParticles": "webgl2",
+      "gradingLut": "requires-high",
+      "gtao": "uses-ssao",
+      "localShadows": "webgl2",
+      "materialLobes": "webgl2",
+      "motionBlur": "webgl2",
+      "particleCollision": "webgl2",
+      "pcss": "webgl2",
+      "probeRefresh": "webgl2",
+      "realtimeGi": "webgl2",
+      "ssgi": "requires-gtao",
+      "ssr": "webgl2",
+      "taa": "webgl2",
+      "terrainDetail": "webgl2",
+      "volumetricFog": "requires-high"
+    },
+    "reasons": [
+      "webgpu-unavailable"
+    ],
+    "tier": "medium"
+  },
+  "mobile": {
+    "backend": "webgpu",
+    "disabledEffects": {
+      "autoExposure": "low",
+      "bloom": "low",
+      "contactShadows": "low",
+      "gradingLut": "requires-high",
+      "gtao": "low",
+      "localShadows": "low",
+      "materialLobes": "low",
+      "particleCollision": "low",
+      "pcss": "low",
+      "realtimeGi": "low",
+      "ssao": "low",
+      "ssgi": "requires-gtao",
+      "terrainDetail": "low",
+      "volumetricFog": "requires-high"
+    },
+    "reasons": [],
+    "tier": "low"
+  },
+  "none": {
+    "backend": "none",
+    "disabledEffects": {},
+    "reasons": [
+      "webgl2-unavailable",
+      "webgpu-unavailable"
+    ],
+    "tier": "none"
+  },
+  "reject": {
+    "backend": "webgl2",
+    "disabledEffects": {
+      "contactShadows": "webgl2",
+      "gpuParticles": "webgl2",
+      "gradingLut": "requires-high",
+      "gtao": "uses-ssao",
+      "localShadows": "webgl2",
+      "materialLobes": "webgl2",
+      "motionBlur": "webgl2",
+      "particleCollision": "webgl2",
+      "pcss": "webgl2",
+      "probeRefresh": "webgl2",
+      "realtimeGi": "webgl2",
+      "ssgi": "requires-gtao",
+      "ssr": "webgl2",
+      "taa": "webgl2",
+      "terrainDetail": "webgl2",
+      "volumetricFog": "requires-high"
+    },
+    "reasons": [
+      "device-failed"
+    ],
+    "tier": "medium"
+  },
+  "render": {
+    "backend": "webgl2",
+    "disabledEffects": {
+      "contactShadows": "webgl2",
+      "gpuParticles": "webgl2",
+      "gradingLut": "requires-high",
+      "gtao": "uses-ssao",
+      "localShadows": "webgl2",
+      "materialLobes": "webgl2",
+      "motionBlur": "webgl2",
+      "particleCollision": "webgl2",
+      "pcss": "webgl2",
+      "probeRefresh": "webgl2",
+      "realtimeGi": "webgl2",
+      "ssgi": "requires-gtao",
+      "ssr": "webgl2",
+      "taa": "webgl2",
+      "terrainDetail": "webgl2",
+      "volumetricFog": "requires-high"
+    },
+    "reasons": [
+      "render-failed"
+    ],
+    "tier": "medium"
+  },
+  "shell": {
+    "backend": "webgl2",
+    "disabledEffects": {
+      "contactShadows": "webgl2",
+      "gpuParticles": "webgl2",
+      "gradingLut": "requires-high",
+      "gtao": "uses-ssao",
+      "localShadows": "webgl2",
+      "materialLobes": "webgl2",
+      "motionBlur": "webgl2",
+      "particleCollision": "webgl2",
+      "pcss": "webgl2",
+      "probeRefresh": "webgl2",
+      "realtimeGi": "webgl2",
+      "ssgi": "requires-gtao",
+      "ssr": "webgl2",
+      "taa": "webgl2",
+      "terrainDetail": "webgl2",
+      "volumetricFog": "requires-high"
+    },
+    "reasons": [
+      "render-failed"
+    ],
+    "tier": "medium"
+  },
+  "throwing": {
+    "backend": "none",
+    "disabledEffects": {},
+    "reasons": [
+      "webgl2-unavailable",
+      "webgpu-unavailable"
+    ],
+    "tier": "none"
+  },
+  "timeout": {
+    "backend": "webgl2",
+    "disabledEffects": {
+      "contactShadows": "webgl2",
+      "gpuParticles": "webgl2",
+      "gradingLut": "requires-high",
+      "gtao": "uses-ssao",
+      "localShadows": "webgl2",
+      "materialLobes": "webgl2",
+      "motionBlur": "webgl2",
+      "particleCollision": "webgl2",
+      "pcss": "webgl2",
+      "probeRefresh": "webgl2",
+      "realtimeGi": "webgl2",
+      "ssgi": "requires-gtao",
+      "ssr": "webgl2",
+      "taa": "webgl2",
+      "terrainDetail": "webgl2",
+      "volumetricFog": "requires-high"
+    },
+    "reasons": [
+      "adapter-timeout"
+    ],
+    "tier": "medium"
+  },
+  "wasm": {
+    "backend": "none",
+    "disabledEffects": {},
+    "reasons": [
+      "wasm-unavailable"
+    ],
+    "tier": "none"
+  }
+}

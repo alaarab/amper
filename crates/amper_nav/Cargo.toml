@@ -1,0 +1,14 @@
+[package]
+name = "amper_nav"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Deterministic tiled surface navigation and reciprocal avoidance"
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true

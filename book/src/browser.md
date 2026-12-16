@@ -1,0 +1,171 @@
+# Building for the browser
+
+A browser build is the same Rust client compiled to `wasm32-unknown-unknown`. The shell renders to a canvas and
+uses the backend the build selected, WebGPU or WebGL2. The rules and most presentation code do not change; only
+the IO backends and a few resource limits do.
+
+## One target, two graphics backends
+
+The workspace pins `wasm-bindgen` to 0.2.130. Your `wasm-bindgen` command-line tool must be the same version as the
+crate in `Cargo.lock`, or the generated glue will not match the module.
+
+Install the target once:
+
+```sh
+rustup target add wasm32-unknown-unknown
+cargo install wasm-bindgen-cli --version 0.2.130 --locked
+```
+
+The target is already installed on the machine that built this book, so the command was not run here; the build
+below used it.
+
+The workspace's `.cargo/config.toml` adds one required flag for this target:
+
+```toml
+[target.wasm32-unknown-unknown]
+rustflags = ["--cfg=web_sys_unstable_apis"]
+```
+
+A game outside the workspace must repeat that in its own `.cargo/config.toml`, because the WebTransport bindings
+the netcode needs are still marked unstable in `web-sys`.
+
+The renderer has two browser features and they are mutually exclusive:
+
+- `webgpu` selects wgpu's browser WebGPU backend. This is the normal build and the one with the full feature set.
+- `webgl2` selects the WebGL2 backend and its downlevel paths. Select exactly one; enabling both is a compile error.
+
+WebGL2 has no compute, no storage buffers, 2048-pixel textures, 16 KB uniform buffers and no float render targets
+without an extension. In practice that means stateful particles simulate on the CPU, the skinning palette lives in
+a float texture, atlases stay at or below 2048, and Medium uses reduced bloom. Low skips bloom. Content is authored to the same limits on
+every backend so a game does not need a separate WebGL2 asset set.
+
+## Build and serve the lit scene
+
+1. Run `bash scripts/web lit_scene .scratch/lit_scene-web`.
+2. Serve it with `python3 -m http.server 8000 --bind 127.0.0.1 --directory .scratch/lit_scene-web`.
+3. Open <http://localhost:8000/>. See [Launch a browser build](web-launcher.md) to
+   inspect the selected backend or force WebGL2.
+
+## The page
+
+The example page is deliberately small: one `<canvas>` and a module script that imports the launcher and calls its
+default export. The shell looks up the first `<canvas>` on the page unless `AppConfig` names one with `canvas_id`.
+That is the only DOM element the renderer needs.
+
+```html
+<canvas id="amper" tabindex="0" aria-label="A lit 3D scene with an orbiting camera"></canvas>
+<script type="module">
+  import init from './lit_scene.js';
+  await init();
+</script>
+```
+
+A game can add its own HTML around the canvas, a loading indicator, a title and a status line. Keep the canvas
+focusable if the game uses the keyboard. Pointer and gamepad input arrive through the shell; touch drives the same
+pointer path as a mouse.
+
+## What differs from native
+
+- **One thread.** The frame, input, asset decoding and game logic all run on the main thread. Large texture decodes
+  are spread across frames with a budget rather than handed to a worker pool.
+- **Fetching instead of files.** The browser has no filesystem. Assets are fetched, `.zpak` names are content-hashed
+  and served immutable, and settings go to `localStorage`.
+- **Audio waits for a gesture.** A page may not start audio until the user interacts with it. Call
+  `Audio::unlock` from a click or key press. Before unlock, one-shots are skipped and loops and music wait.
+- **Text input uses one hidden element.** When a text field is focused, the client positions a hidden `<input>` over
+  the caret so the browser's IME and clipboard work. The canvas gets the keyboard back when editing stops.
+- **Smaller budgets.** Particle and quad capacities default lower on wasm32. A release build with the
+  `wasm-shipping` profile strips symbols and optimises for size; the engine's own budget is 6 MB compressed for the
+  game build.
+
+## Sizing a release build
+
+The workspace defines a `wasm-shipping` profile that inherits release, uses `opt-level = "s"`, `panic = "abort"`,
+fat LTO and one codegen unit. `ci/wasm-size-budget.sh` checks the compressed size of a build. For a first test, a
+plain release build is easier to debug even though it is larger.
+
+The `browser_check` example and `ci/browser-check.sh` drive a headless Chrome page through asset streaming, audio,
+text entry and networking. They are the closest thing to an integration test for the browser path, and they need
+the Chrome and Node versions pinned in `ci/Dockerfile`.
+
+## Pack material startup
+
+In the game constructor, after requesting the scene packs, call
+`cx.render.warm_pack_pipelines(&[model]);` with the returned model IDs.
+Calls accumulate. An empty list leaves the existing startup policy intact.
+On WebGL2 and WebGPU this selects staged startup and overrides eager material
+warmup. Wait for both asset readiness and `cx.render.pipelines_warm()` to play.
+
+The shell shows UI while it creates up to four main-view material pipelines per
+turn. It stops starting calls after 2 ms. One synchronous driver call can take
+longer. The renderer resolves custom programs by ID and includes all alpha and
+sidedness combinations for stock or emissive programs, even during download.
+The scene opens after compilation and the queue completion gate. Other materials
+can still compile on first use. Offscreen and diagnostic variants are outside
+the selected set. The driver may defer work until a draw.
+
+For a comparison, add `data-warm-pack` to the browser_check canvas before
+startup. Compare the page marks `amper:first-present`, `amper:renderer`,
+`amper:pack-compiled` and `amper:pipelines-warm`. The first present may be UI only.
+## Secondary downloads after play begins
+
+Publish each LOD at a separate URL. In the packer call
+`write_zpak_lod(&model, level, max_edge, &encoder)?` for level zero and each
+authored higher level. Each file includes the textures referenced by that level.
+Shared textures may be duplicated. Existing single-file packs keep their layout
+and request behavior.
+
+Declare the first frame and reserve secondary IDs during initialization.
+
+```rust,ignore
+let near = cx.assets.request_path(DataPath::new("near.zpak"), None, true)?;
+let pack = cx.assets.stream_pack(&[near], &[]);
+let far = cx.assets.defer_model(pack, DataPath::new("lod1.zpak"), 10)?;
+let music = cx.assets.defer_file(pack, DataPath::new("music.ogg"), 2)?;
+```
+
+Keep the IDs. The second slice to `stream_pack` lists required file IDs.
+In `Game::present`, call `cx.assets.mark_playable(pack)` on playable frames.
+It returns false while required models or files are missing. The runtime starts
+downloads only after successful scene presentation with pipelines warm.
+Skipped frames and loading UI cannot open the queue. Each pack opens once.
+
+The queue starts one request per presented scene frame with up to two active.
+Larger priorities go first across eligible packs. Equal priorities follow
+declaration order. Use the near ID until `model_complete(far)`, then select
+the far ID when appropriate. Register custom materials for both IDs. Standalone
+textures and audio use `defer_file`. Read `FileState::Ready` via `assets.file`,
+pass bytes to the texture decoder or audio bank and release the file.
+Check `assets.error(far)` and `FileState::Failed` to keep a fallback on errors.
+## Choosing browser texture formats
+
+For RGBA input, `amper pack --color-encoding bc7` uses the default BC7 color
+encoding. Choose `legacy` for BC1 opaque color and BC3 with alpha, or `rgba8`
+for uncompressed color. The pack stores KTX2 mip levels with independent zstd
+frames. Compression is lossy. Check fine text and gradients on the target device.
+
+The client requests BC support if the adapter advertises it. Both streamed and
+whole textures use GPU blocks when the selected top level is block aligned.
+Without BC the loader decodes to half-resolution RGBA8. A BC-capable device
+with a misaligned top level decodes at full resolution. The same file serves
+both paths. No variant manifest is required.
+
+Run `cargo test --locked -p amper_client --example browser_check -- --nocapture`
+to compare the 256×256 test quad. Its BC7, opaque BC1 and RGBA8 packs measured
+67,213, 34,319 and 254,432 bytes respectively. The base mips take 65,536,
+32,768 and 262,144 bytes before driver allocation overhead.
+## Browser load timing
+
+Enable the client feature `load-profile` (included in `dev`) on wasm. Read
+`let times = amper_client::load_profile();` at the point your assets are ready.
+The dev console logs an initial snapshot at the first successful present.
+`first_frame_ms` measures from shell start, after wasm initialization. It stays
+`None` until presentation and includes the UI-only frame on staged startup.
+
+Times are cumulative milliseconds. `fetch_ms` sums completed response and body
+waits, which may overlap. `decompress_ms` counts zstd work. `decode_ms` covers
+pack steps and GLB parsing/import excluding nested zstd time. `upload_ms` measures
+mesh and texture upload calls including format fallback on the CPU.
+`pipeline_creation_ms` samples the renderer's pipeline API time at presentation.
+These are CPU timings, not GPU completion times. Streaming can continue after
+presentation, so the fields do not sum to first-frame latency.

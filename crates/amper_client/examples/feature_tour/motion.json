@@ -1,0 +1,15 @@
+{
+  "graph": "patrol",
+  "params": {"speed":"f32", "direction":"f32"},
+  "look": {"chain":["spine_01","head"], "shares":[1,3], "max_deg":55, "half_life":0.09},
+  "blends": {
+    "left":  {"param":"speed", "points":[[0,"rest"],[1,"left_step"]]},
+    "right": {"param":"speed", "points":[[0,"rest"],[1,"right_step"]]}
+  },
+  "layers": [{"name":"base", "timeline":"world", "states":{
+    "shuffle": {
+      "loop":true, "root_motion":true, "terrain":true, "idle":true,
+      "blend1d":{"param":"direction","points":[[-1,{"blend":"left"}],[1,{"blend":"right"}]]}
+    }
+  }}]
+}

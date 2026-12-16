@@ -1,0 +1,14 @@
+{
+  "type": {
+    "heading": { "size": 30, "colour": "$colours.gold" },
+    "label": { "size": 22, "colour": "$colours.muted" },
+    "numeric": { "size": 28, "colour": "$colours.ivory" }
+  },
+  "hud": {
+    "meter": { "flex": "row", "align": "center", "gap": 12 },
+    "slot": {
+      "size": [94, 94], "align": "center", "justify": "center", "gap": 3,
+      "radius": 9, "border_width": 2, "border": "$colours.edge", "background": "$colours.ink"
+    }
+  }
+}

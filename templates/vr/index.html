@@ -1,0 +1,170 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Saffron Station • Target practice</title>
+<style>
+body{background:#12203e;color:#fff3ce;margin:0;text-align:center;font:18px system-ui}
+button{color:#12203e;background:#ffc53d;border:0;border-radius:20px;padding:8px 20px}
+canvas{display:block;width:100vw;height:88vh}
+</style>
+<p><button>Enter VR</button>　 Grip and throw at the target · Drag to throw in the preview</p>
+<canvas width="1280" height="720"></canvas>
+<script type="module">
+import {enterVR} from "./webxr.mjs";
+const scene=await fetch("scenes/main.json").then(r=>r.json());
+const names=["ball","mint","berry"];
+const invalid=names.find(name=>{
+  const p=scene?.[name]?.transform?.translation;
+  return !Array.isArray(p) || p.length!==3 ||
+    !p.every(v=>typeof v==="number" && Number.isFinite(Math.fround(v)));
+});
+if(invalid){
+  document.querySelector("p").textContent="scenes/main.json needs a translation for "+invalid;
+}else{
+  await start();
+}
+async function start(){
+const balls=names.map(k=>({
+  home:scene[k].transform.translation,p:scene[k].transform.translation.slice(),v:[0,0,0],free:false
+}));
+const canvas=document.querySelector("canvas");
+const gl=canvas.getContext("webgl2",{xrCompatible:true});
+const program=gl.createProgram();
+function shader(type,source){
+  const s=gl.createShader(type);
+  gl.shaderSource(s,"#version 300 es\nprecision highp float;\n"+source);
+  gl.compileShader(s);
+  if(!gl.getShaderParameter(s,gl.COMPILE_STATUS))throw Error(gl.getShaderInfoLog(s));
+  gl.attachShader(program,s);
+}
+shader(gl.VERTEX_SHADER,`
+out vec2 uv;
+void main(){
+  uv=vec2(gl_VertexID==1?3.:-1.,gl_VertexID==2?3.:-1.);
+  gl_Position=vec4(uv,0,1);
+}`);
+shader(gl.FRAGMENT_SHADER,`
+in vec2 uv;
+uniform mat4 projection,view;
+uniform vec3 balls[3];
+uniform bool stereo;
+uniform float flash;
+out vec4 pixel;
+void main(){
+  vec3 eye=vec3(0,1.55,0);
+  vec3 d=normalize(vec3(uv.x*1.35,uv.y*.76-.4,-1.));
+  if(stereo){
+    mat4 world=inverse(view);
+    eye=world[3].xyz;
+    d=normalize(mat3(world)*(inverse(projection)*vec4(uv,0,1)).xyz);
+  }
+  vec3 wall=(mix(vec3(-2.5,0,-2.5),vec3(2.5,3.2,2.5),step(vec3(0),d))-eye)/d;
+  float t=min(wall.x,min(wall.y,wall.z));
+  vec3 p=eye+t*d;
+  vec3 c=vec3(.08,.19,.29);
+  vec3 teal=vec3(.12,.83,.76);
+  if(t==wall.y){
+    vec2 g=abs(fract(p.xz*2.+.5)-.5);
+    if(min(g.x,g.y)<.014)c=vec3(.16,.4,.44);
+    for(int i=0;i<3;i++)c*=.55+.45*smoothstep(.05,.23,distance(p.xz,balls[i].xz));
+    if(abs(length(p.xz)-1.55)<.025)c=teal;
+  }else{
+    float u=t==wall.z?p.x:p.z;
+    if(p.y>.85 && p.y<2.86 && abs(fract(u+.5)-.5)<.46)
+      c=p.y<1.2+.35*abs(sin(u*3.4))?vec3(.27,.64,.7):vec3(.63,.89,.96);
+    if(abs(p.y-.73)<.027)c=teal;
+    float r=length(p.xy-vec2(0,1.48));
+    if(p.z< -2.49 && r<.59)c=abs(r-.46)<.024||abs(r-.29)<.02||r<.11?mix(teal,vec3(1,.63,.1),flash):vec3(.05,.14,.24);
+  }
+  for(int i=0;i<3;i++){
+    vec3 o=eye-balls[i];
+    float b=dot(d,o), h=b*b-dot(o,o)+.105*.105;
+    if(h<0.)continue;
+    float hit=-b-sqrt(h);
+    if(hit<=0. || hit>=t)continue;
+    t=hit;
+    vec3 n=normalize(o+t*d);
+    c=i==0?vec3(1,.46,.08):i==1?teal:vec3(.69,.43,1);
+    c*=.63+.47*max(0.,dot(n,normalize(vec3(-.5,1,.5))));
+    if(abs(abs(n.y)-.22)<.045)c=vec3(1,.83,.43);
+    if(n.z>.84)c=vec3(.05,.13,.22);
+    if(n.z>.91 && abs(n.y)<.16 && abs(abs(n.x)-.17)<.055)c=vec3(1);
+  }
+  pixel=vec4(c,1);
+}`);
+gl.linkProgram(program);
+if(!gl.getProgramParameter(program,gl.LINK_STATUS))throw Error(gl.getProgramInfoLog(program));
+const uniform=name=>gl.getUniformLocation(program,name);
+function draw(gl,eye,projection,view){
+  gl.useProgram(program);
+  gl.uniform1f(uniform("flash"),flash);
+  gl.uniform1i(uniform("stereo"),Number(!!projection));
+  if(projection){
+    gl.uniformMatrix4fv(uniform("projection"),false,projection);
+    gl.uniformMatrix4fv(uniform("view"),false,view);
+  }
+  gl.uniform3fv(uniform("balls[0]"),balls.flatMap(b=>b.p));
+  gl.drawArrays(gl.TRIANGLES,0,3);
+}
+let last, held, gripIndex, immersive=false, pointer, flash=0;
+function update({time,controllers}){
+  const dt=Math.max(.001,Math.min(.04,((time??0)-(last??0))/1000));
+  last=time;
+  flash=Math.max(0,flash-dt);
+  const grips=controllers.map(c=>c?.grab&&c.grip?Array.from(c.grip.slice(12,15)):null);
+  if(held && !grips[gripIndex]){held.free=true;held.age=0;held=null;}
+  for(const b of balls){
+    if(!held){
+      const i=grips.findIndex(g=>g && Math.hypot(...g.map((v,k)=>v-b.p[k]))<.18);
+      if(i>=0){held=b;gripIndex=i;}
+    }
+    if(held===b){
+      const g=grips[gripIndex];
+      b.v=g.map((v,i)=>Math.max(-7,Math.min(7,(v-b.p[i])/dt)));
+      b.p=g;
+    }else if(b.free){
+      b.age+=dt;
+      if(b.age>2.5){
+        b.p=b.home.slice(); b.v=[0,0,0]; b.free=false;
+        continue;
+      }
+      b.v[1]-=9.81*dt;
+      b.p=b.p.map((v,i)=>{
+        const next=v+b.v[i]*dt;
+        const edge=Math.max(i===1?.105:-2.395,Math.min(i===1?3.095:2.395,next));
+        if(i===2 && next<=-2.395 && Math.hypot(b.p[0],b.p[1]-1.48)<.59){
+          flash=1;
+          new Audio("assets/pickup.wav").play().catch(()=>{});
+        }
+        if(edge!==next)b.v[i]*=-.55;
+        return edge;
+      });
+    }
+  }
+}
+function drag(e){
+  const x=e.offsetX/canvas.clientWidth*2-1, y=1-e.offsetY/canvas.clientHeight*2;
+  pointer={grab:true,grip:[...Array(12),x*.837,1.55+(y*.76-.4)*.62,-.62]};
+}
+canvas.onpointerdown=e=>{canvas.setPointerCapture(e.pointerId);drag(e)};
+canvas.onpointermove=e=>{if(pointer)drag(e)};
+canvas.onlostpointercapture=()=>{pointer=null;if(held){held.v[2]=-5;held.v[1]+=2.2}};
+function preview(time){
+  if(immersive)return;
+  update({time,controllers:[pointer]});
+  draw(gl);
+  requestAnimationFrame(preview);
+}
+preview(0);
+if(!navigator.xr || !await navigator.xr.isSessionSupported("immersive-vr").catch(()=>false)){
+  document.querySelector("button").hidden=true;
+}
+document.querySelector("button").onclick=async()=>{
+  immersive=true;
+  const resume=()=>{immersive=false;requestAnimationFrame(preview)};
+  try{await enterVR(canvas,{draw,update,onEnd:resume})}
+  catch(e){resume();document.querySelector("button").textContent=e.message}
+};
+}
+</script>
+</html>
