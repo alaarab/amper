@@ -4,7 +4,9 @@ Launch one Windows build once and measure its boot.
 Starts the exe with standard error captured and polls for its first visible window and the
 engine's `amper:first-present` mark (the first frame with the scene, not the placeholder), then
 keeps watching for $Settle seconds: a window that stops answering for 5 s is hung, which catches a
-game that freezes while it loads. Then it screenshots the window and closes it.
+game that freezes while it loads. With `AMPER_FRAME_HEARTBEAT` set, the engine prints a presented
+frame count every second; a count that stops for 5 s is a frozen picture, even while Windows still
+reports the window as responding. Then it screenshots the window and closes it.
 Prints one JSON object on standard output. The caller owns profile isolation.
 #>
 param(
@@ -66,6 +68,13 @@ function Shot([IntPtr] $h) {
     return $shot
 }
 
+function Frames {
+    if (-not (Test-Path $err)) { return $null }
+    $line = Select-String -Path $err -Pattern '^amper:frames [0-9.]+ms count=([0-9]+)' -ErrorAction SilentlyContinue | Select-Object -Last 1
+    if ($line) { return [long]$line.Matches[0].Groups[1].Value }
+    return $null
+}
+
 function Mark([string] $name) {
     if (-not (Test-Path $err)) { return $null }
     $line = Select-String -Path $err -Pattern "^amper:$name ([0-9.]+)ms" -ErrorAction SilentlyContinue | Select-Object -First 1
@@ -81,7 +90,7 @@ $p = Start-Process @startArgs
 
 $window = $null; $present = $null; $menu = $null; $exited = $false; $hung = $false
 $handle = [IntPtr]::Zero; $stuckSince = $null; $hangCpu = $null; $lastCpu = 0.0; $lastAt = 0.0
-$cpuCores = $null; $settled = $false
+$cpuCores = $null; $settled = $false; $frozen = $false; $frames = $null; $framesAt = $null
 while ($sw.Elapsed.TotalSeconds -lt $MaxWait) {
     Start-Sleep -Milliseconds 250
     $p.Refresh()
@@ -105,6 +114,15 @@ while ($sw.Elapsed.TotalSeconds -lt $MaxWait) {
         } else { $stuckSince = $null }
     }
     if ($present -and -not $menu) { $menu = $now }
+    if ($menu) {
+        # A presented frame count that stops for 5 s is a frozen picture. Builds without the
+        # heartbeat never print a count, and the check is skipped for them.
+        $count = Frames
+        if ($null -ne $count) {
+            if ($null -eq $frames -or $count -gt $frames) { $frames = $count; $framesAt = $now }
+            elseif ($now - $framesAt -ge 5) { $frozen = $true; $hangCpu = [math]::Round($cpuCores, 2); break }
+        }
+    }
     # Keep watching after the first scene frame: a game that freezes while it loads stops answering.
     if ($menu -and $now -ge $menu + $Settle -and $p.Responding) { $settled = $true; break }
     if ($now -ge $HangAfter -and -not $present) { $hung = $true; $hangCpu = [math]::Round($cpuCores, 2); break }
@@ -150,6 +168,8 @@ if (Test-Path $err) {
     first_scene_s = Mark 'first-scene'
     responding = $responding
     hung = $hung
+    frozen = $frozen
+    frames = $frames
     hang_cpu_cores = $hangCpu
     last_cpu_cores = if ($null -ne $cpuCores) { [math]::Round($cpuCores, 2) } else { $null }
     exited_early = $exited

@@ -40,12 +40,16 @@ The tool takes these steps:
 * It records the seconds to the first window and to the menu, the engine's
   first scene frame (`amper:first-present`). It then watches the window for 15
   more seconds, so a game that freezes on its loading screen is caught.
+* It sets `AMPER_FRAME_HEARTBEAT`, which makes the engine print its presented
+  frame count every second (`amper:frames`). A count that stops for 5 seconds
+  is a frozen picture, even while Windows still reports the window as
+  responding. `summary.txt` says when a build is too old to print the count.
 * It saves a screenshot and the standard error.
 * It closes the window, and force-stops the process after 10 seconds.
 
 A mode passes when the menu appears within 60 seconds cold and 20 seconds warm.
 A window that stops answering for 5 seconds is a hang, and so is no frame
-after 60 seconds. Hang results record how much CPU the process was using.
+after 60 seconds. A picture that stops changing for 5 seconds is a freeze. Hang results record how much CPU the process was using.
 Change the limits with `--cold-limit` and `--warm-limit`.
 
 Results go to `table.md`, `runs.jsonl` and `summary.txt` in `--out`, with

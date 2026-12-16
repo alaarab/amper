@@ -14,7 +14,8 @@
 # and the matrix stops if a run changes them.
 #
 # A run reaches the menu when the engine presents its first scene (`amper:first-present`) and the
-# window then keeps answering for 15 s. A mode passes when it reaches the menu within the cold
+# window then keeps answering and presenting new frames for 15 s (`amper:frames`, from
+# AMPER_FRAME_HEARTBEAT). A mode passes when it reaches the menu within the cold
 # limit with a fresh profile and within the warm limit on the next launch. A window that stops
 # answering for 5 s is a hang.
 # Exit status: 0 all pass, 1 a failure, 2 a usage or setup error, 3 a game is running.
@@ -124,6 +125,8 @@ if ! grep -qa AMPER_PROFILE_DIR "$exe_unix"; then
     echo "this build ignores AMPER_PROFILE_DIR and would write the player's own profile; rebuild it on Amper with the profile override" >&2
     exit 2
 fi
+heartbeat=yes
+grep -qa AMPER_FRAME_HEARTBEAT "$exe_unix" || heartbeat="no (built before the frame heartbeat; a frozen picture that still answers is not caught)"
 player_state() {
     for k in "${keys[@]}"; do
         for base in "$roaming" "$local_"; do
@@ -157,6 +160,7 @@ for smi in "$win/nvidia-smi.exe" /usr/lib/wsl/lib/nvidia-smi; do
     [ -x "$smi" ] && nv=$("$smi" --query-gpu=driver_version --format=csv,noheader 2>/dev/null | tr -d '\r') && break
 done
 echo "gpu: $gpu${nv:+ (NVIDIA $nv)}" > "$out/summary.txt"
+echo "frame heartbeat: $heartbeat" >> "$out/summary.txt"
 ps_out=$(wslpath -w "$out")
 ps_boot=$(wslpath -w "$work/boot.ps1")
 cp "$here/boot.ps1" "$work/boot.ps1"
@@ -171,18 +175,20 @@ for mode in "${mode_list[@]}"; do
         limit=$warm_limit; [ $run = cold ] && limit=$cold_limit
         tag="$name-$mode-$run"
         json=$(AMPER_PROFILE_DIR=$(wslpath -w "$profile") APPDATA=$(wslpath -w "$profile/config") \
-            LOCALAPPDATA=$(wslpath -w "$profile/local") WSLENV=AMPER_PROFILE_DIR:APPDATA:LOCALAPPDATA \
+            LOCALAPPDATA=$(wslpath -w "$profile/local") AMPER_FRAME_HEARTBEAT=1 \
+            WSLENV=AMPER_PROFILE_DIR:APPDATA:LOCALAPPDATA:AMPER_FRAME_HEARTBEAT \
             run_ps -NoProfile -ExecutionPolicy Bypass -File "$ps_boot" -Exe "$exe" -OutDir "$ps_out" -Name "$tag" \
                 -MaxWait $((cold_limit + 30)) -HangAfter "$cold_limit" ${game_args[@]+-GameArgs "${game_args[@]}"} | tr -d '\r' | tail -1)
         echo "$json" >> "$out/runs.jsonl"
-        read -r window menu hung exited stop resp < <(python3 -c '
+        read -r window menu hung exited stop resp frozen < <(python3 -c '
 import json,sys
 try: r=json.loads(sys.argv[1])
-except Exception: print("- - error - - -"); sys.exit()
+except Exception: print("- - error - - - -"); sys.exit()
 f=lambda v:"-" if v is None else str(v)
-print(f(r["window_s"]),f(r["menu_s"]),r["hung"],r["exited_early"],r["stop"],r["settled"])' "$json")
+print(f(r["window_s"]),f(r["menu_s"]),r["hung"],r["exited_early"],r["stop"],r["settled"],r.get("frozen",False))' "$json")
         result=pass
         if [ "$hung" = error ]; then result="RUNNER ERROR (see runs.jsonl)"
+        elif [ "$frozen" = True ]; then result="FROZEN (no new frame for 5 s after the menu)"
         elif [ "$hung" = True ]; then result="HANG (no menu after ${cold_limit}s)"
         elif [ "$exited" = True ]; then result="CRASH (exited before menu)"
         elif [ "$menu" = - ]; then result="NO FRAME (no first scene)"
