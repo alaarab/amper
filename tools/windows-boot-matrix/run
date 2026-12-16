@@ -82,11 +82,6 @@ temp_win=$(wincmd 'echo %TEMP%')
 roaming=$user_dir/AppData/Roaming
 local_=$user_dir/AppData/Local
 
-work=$(wslpath "$temp_win")/amper-boot-matrix-$$
-mkdir -p "$work"
-out=${out:-$work/out}
-mkdir -p "$out"
-
 # Refuse to start while the player runs a game: never take the machine from them. The keys,
 # --busy (a regular expression) and the patterns in the AMPER_GAME_NAMES file name the processes.
 busy=("${keys[@]}")
@@ -100,6 +95,11 @@ if [ -n "$running" ]; then
     echo "a game is running ($(echo "$running" | paste -sd, -)); try again when the player has stopped" >&2
     exit 3
 fi
+
+work=$(wslpath "$temp_win")/amper-boot-matrix-$$
+mkdir -p "$work"
+out=${out:-$work/out}
+mkdir -p "$out"
 
 if [ -n "$zip" ]; then
     [ -n "$exe_name" ] || { echo "--zip needs --exe-name" >&2; exit 2; }
