@@ -595,7 +595,7 @@ impl SurfaceGpu {
                 _ => "explicit setting",
             };
             super::warn(&format!(
-                "Amper: selected {:?} ({reason})",
+                "Amper: backend {:?} ({reason})",
                 adapter.get_info().backend
             ));
         }
