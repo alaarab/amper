@@ -32,8 +32,9 @@ backend in `settings.json`, as the settings menu does.
 
 The tool takes these steps:
 
-* It refuses to start while a game process is running. `AMPER_GAME_NAMES` can
-  name more processes.
+* It refuses to start while the game is running. `--busy` takes a regular
+  expression for more process names, and so does each line of the file that
+  `AMPER_GAME_NAMES` names.
 * It refuses a build that does not reference `AMPER_PROFILE_DIR`.
 * It stops if a run changes the player's own folders.
 * It records the seconds to the first window and to the menu, the engine's

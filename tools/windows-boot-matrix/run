@@ -4,7 +4,7 @@
 # Runs in WSL on the Windows test machine, or from another host with --host to run there over ssh.
 #
 #   tools/windows-boot-matrix/run --exe 'C:\path\Game.exe' --key game [--key other] \
-#       [--modes auto,d3d12,vulkan] [--out DIR] [--warm-limit 20] [--cold-limit 60]
+#       [--modes auto,d3d12,vulkan] [--out DIR] [--warm-limit 20] [--cold-limit 60] [--busy REGEX]
 #   tools/windows-boot-matrix/run --zip URL-or-path --exe-name Game.exe --key game ...
 #
 # Profile safety: every launch gets AMPER_PROFILE_DIR (and APPDATA, LOCALAPPDATA) pointing at a
@@ -25,7 +25,7 @@ modes=auto,d3d12,vulkan
 warm_limit=20
 cold_limit=60
 keys=()
-exe= zip= exe_name= out= host= label=
+exe= zip= exe_name= out= host= label= busy_extra=
 game_args=()
 while [ $# -gt 0 ]; do
     case $1 in
@@ -36,6 +36,7 @@ while [ $# -gt 0 ]; do
         --modes) modes=$2; shift 2 ;;
         --out) out=$2; shift 2 ;;
         --label) label=$2; shift 2 ;;
+        --busy) busy_extra=$2; shift 2 ;;
         --warm-limit) warm_limit=$2; shift 2 ;;
         --cold-limit) cold_limit=$2; shift 2 ;;
         --host) host=$2; shift 2 ;;
@@ -55,6 +56,7 @@ if [ -n "$host" ]; then
     [ -n "$zip" ] && args+=(--zip "$zip")
     [ -n "$exe_name" ] && args+=(--exe-name "$exe_name")
     [ -n "$label" ] && args+=(--label "$label")
+    [ -n "$busy_extra" ] && args+=(--busy "$busy_extra")
     # Results go on the Windows drive: the game writes its standard error there.
     remote_out=$(ssh "$host" 'd=$(wslpath "$(cd /mnt/c && /mnt/c/Windows/System32/cmd.exe /c "echo %TEMP%" | tr -d "\r")")/amper-boot-out-$$ && mkdir -p "$d" && echo "$d"')
     args+=(--modes "$modes" --warm-limit "$warm_limit" --cold-limit "$cold_limit" --out "$remote_out")
@@ -86,13 +88,14 @@ out=${out:-$work/out}
 mkdir -p "$out"
 
 # Refuse to start while the player runs a game: never take the machine from them. The keys,
-# plus the patterns in the AMPER_GAME_NAMES file when it is set, name the game processes.
+# --busy (a regular expression) and the patterns in the AMPER_GAME_NAMES file name the processes.
 busy=("${keys[@]}")
+[ -n "$busy_extra" ] && busy+=("$busy_extra")
 if [ -n "${AMPER_GAME_NAMES:-}" ] && [ -f "$AMPER_GAME_NAMES" ]; then
     while IFS= read -r line; do [ -n "$line" ] && busy+=("$line"); done < "$AMPER_GAME_NAMES"
 fi
 pattern=$(IFS='|'; echo "${busy[*]}")
-running=$("$win/tasklist.exe" /FO CSV /NH 2>/dev/null | tr -d '\r' | cut -d, -f1 | tr -d '"' | grep -iE "$pattern" || true)
+running=$("$win/tasklist.exe" /FO CSV /NH 2>/dev/null | tr -d '\r' | cut -d, -f1 | tr -d '"' | grep -iE "$pattern" | sort -u || true)
 if [ -n "$running" ]; then
     echo "a game is running ($(echo "$running" | paste -sd, -)); try again when the player has stopped" >&2
     exit 3
