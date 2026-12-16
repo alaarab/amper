@@ -194,4 +194,6 @@ and adding one `[patch.crates-io]` line for `wgpu-hal` to the root `Cargo.toml` 
   [the boot check](windows-boot-check.md). Games put their own player files under
   `amper_client::settings::config_dir()` and `data_local_dir()` so the check can run.
 - **Shake.** Video offers Off, Low and Full. Full stays the default.
+  `AccessibilitySettings::screen_shake` is now a `ScreenShake` instead of an `f32`: use
+  `f32::from(level)` for the old strength. Saved numbers load as the nearest level.
 
