@@ -18,6 +18,11 @@ change a JSON key.
   slow menu. `AMPER_FRAME_HEARTBEAT` makes a build print its presented frame
   count every second for it. See
   [Check that a Windows build boots in every graphics mode](book/src/windows-boot-check.md).
+- Video now offers Off, Low and Full for camera and UI shake. Full is the
+  default, as before, or Off with system reduced motion. Bursts last at most 150 ms
+  and never rotate the view.
+  For games: call `camera.enable_shake(Shake::default())` once.
+  Use `camera.kick(0.6)` on impact and `camera.set_matrices` for the view.
 
 ## [0.3.5] - 2026-12-15
 

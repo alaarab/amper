@@ -77,8 +77,8 @@ the previous presets in use.
 
 ## Accessibility and limits
 
-Set `settings.accessibility.screen_shake` to 0 for off, 0.5 for low or 1 for
-full displacement and roll. `reduce_motion` clears impact shake, quarters new
+Set `settings.accessibility.screen_shake` to `ScreenShake::Off`, `Low` or
+`Full` (see [Video options](video-options.md)). `reduce_motion` clears impact shake, quarters new
 holds and selects `soft_effect`. Author that recipe without bright flashes.
 The tour replaces additive sparks with an alpha-blended ring. A
 `flash_intensity` below 1 also selects the soft recipe.

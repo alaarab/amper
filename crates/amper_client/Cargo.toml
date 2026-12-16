@@ -61,6 +61,12 @@ amper_net = { workspace = true, optional = true, features = ["client-native"] }
 [target.'cfg(not(any(target_arch = "wasm32", target_os = "android")))'.dependencies]
 dirs.workspace = true
 
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSWorkspace","NSAccessibility"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging"] }
+
 [target.'cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))'.dependencies]
 arboard.workspace = true
 
@@ -71,7 +77,7 @@ winit = { workspace = true, features = ["android-native-activity"] }
 amper_net = { workspace = true, optional = true, features = ["client-web"] }
 wasm-bindgen.workspace = true
 wasm-bindgen-futures.workspace = true
-web-sys = { workspace = true, features = ["KeyboardEvent", "PointerEvent", "CssStyleDeclaration", "DomRect", "HtmlElement", "Navigator", "Screen"] }
+web-sys = { workspace = true, features = ["MediaQueryList", "KeyboardEvent", "PointerEvent", "CssStyleDeclaration", "DomRect", "HtmlElement", "Navigator", "Screen"] }
 js-sys.workspace = true
 
 [lints]
