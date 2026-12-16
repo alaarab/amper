@@ -4,7 +4,8 @@ permissions:
   contents: read
 jobs:
   quick:
-    runs-on: ubuntu-latest
+    # Headless frames and lavapipe tests are pinned to Ubuntu 24.04 with Mesa 25.2.8, the same pins as ci/Dockerfile.
+    runs-on: ubuntu-24.04
     timeout-minutes: 90
     env:
       CARGO_INCREMENTAL: "0"
@@ -23,8 +24,14 @@ jobs:
           key: cargo-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
       - name: Install Linux build dependencies and the repository toolchain
         run: |
+          # Mesa comes from the archive snapshot ci/Dockerfile pins, so lavapipe matches the reference image.
+          snapshot=$(sed -n 's/^ARG APT_SNAPSHOT=//p' ci/Dockerfile)
+          mesa=$(sed -n 's/^ARG MESA=//p' ci/Dockerfile)
+          echo "deb https://snapshot.ubuntu.com/ubuntu/$snapshot noble-updates main universe" | sudo tee /etc/apt/sources.list.d/mesa-snapshot.list
           sudo apt-get update
-          sudo apt-get install -y libwayland-dev libxkbcommon-dev libasound2-dev libudev-dev libdbus-1-dev mesa-vulkan-drivers libegl1 libgl1-mesa-dri
+          sudo apt-get install -y --allow-downgrades libwayland-dev libxkbcommon-dev libasound2-dev libudev-dev libdbus-1-dev libegl1 \
+            "mesa-vulkan-drivers=$mesa" "libgl1-mesa-dri=$mesa" "mesa-libgallium=$mesa" "libgbm1=$mesa" "libglx-mesa0=$mesa" "libegl-mesa0=$mesa"
+          dpkg-query -W mesa-vulkan-drivers libgl1-mesa-dri
           rustup show active-toolchain
           cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
