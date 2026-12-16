@@ -1,4 +1,5 @@
 [workspace]
+exclude = ["vendor/wgpu-hal"]
 resolver = "3"
 members = [
     "crates/amper_core",
@@ -177,3 +178,6 @@ codegen-units = 256
 
 [profile.dev-fast.package.editable-dynamic]
 codegen-units = 256
+
+[patch.crates-io]
+wgpu-hal = { path = "vendor/wgpu-hal" }
