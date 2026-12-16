@@ -54,7 +54,12 @@ Distribute `dxcompiler.dll`, `dxil.dll` and the accompanying `LICENSE-LLVM.txt`,
 `LICENSE-MIT.txt` and `LICENSE-MS.txt` beside `game.exe`. The exporter copies
 all five from the verified x64 release. If you supply your own directory, use
 matching DLLs from DXC v1.8.2502 or newer and include its licence files.
-Without DXC the game uses Windows FXC. Vulkan remains the default where available.
+Without DXC the game uses Windows FXC.
+
+On Windows, Auto tries Direct3D 12 first and uses Vulkan only if it finds no
+compatible Direct3D 12 adapter. Set `WGPU_BACKEND=vulkan` to override Auto for
+a launch. Save `"backend": "vulkan"` to keep using Vulkan. Explicit settings
+take precedence over `WGPU_BACKEND`.
 
 ## Shipping builds
 
