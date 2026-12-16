@@ -5,7 +5,7 @@ use crate::{
     camera::Camera,
     core::{HitStop, PresentationLayer, RigId, TimelineId, Timelines},
     glam::Vec3,
-    settings::AccessibilitySettings,
+    settings::{AccessibilitySettings, ScreenShake},
     vfx::{Anchor, RecipeId, SpawnParams, Vfx},
 };
 use serde::Deserialize;
@@ -299,9 +299,9 @@ impl Feel {
     ) {
         let reduced = settings.reduce_motion;
         let shake = if reduced {
-            0.
+            ScreenShake::Off
         } else {
-            settings.screen_shake.clamp(0., 1.)
+            settings.screen_shake
         };
         let mut kick = 0_f32;
         self.stop_until.retain(|&(_, end)| end > start);

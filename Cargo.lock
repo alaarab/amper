@@ -335,6 +335,7 @@ dependencies = [
  "glam 0.34.3",
  "js-sys",
  "log",
+ "objc2-app-kit 0.3.2",
  "png",
  "pollster",
  "serde",
@@ -345,6 +346,7 @@ dependencies = [
  "wasm-bindgen-futures",
  "web-sys",
  "web-time",
+ "windows-sys 0.61.2",
  "winit",
 ]
 

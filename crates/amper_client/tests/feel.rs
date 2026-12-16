@@ -120,7 +120,7 @@ struct Sample {
 
 fn sample(weight: f32, shake: f32, reduced: bool) -> Sample {
     let mut c = client(|cx| {
-        cx.settings.accessibility.screen_shake = shake;
+        cx.settings.accessibility.screen_shake = shake.into();
         cx.settings.accessibility.reduce_motion = reduced;
         Ok(())
     });

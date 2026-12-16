@@ -266,3 +266,40 @@ pub struct DevOverlay {
     pub code: Vec<(glam::Vec2, String, Rgba)>,
     pub labels: Vec<(glam::Vec2, String, Rgba)>,
 }
+
+/// Player limit for camera and element shake. Saved as a legacy strength.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(from = "f32", into = "f32")]
+pub enum ScreenShake {
+    /// Suppress shake.
+    Off,
+    /// Half the capped displacement.
+    #[default]
+    Low,
+    /// Allow the full capped displacement.
+    Full,
+}
+
+impl From<f32> for ScreenShake {
+    fn from(value: f32) -> Self {
+        if value <= 0. {
+            Self::Off
+        } else if value <= 0.5 {
+            Self::Low
+        } else {
+            Self::Full
+        }
+    }
+}
+impl From<ScreenShake> for f32 {
+    fn from(value: ScreenShake) -> Self {
+        match value {
+            ScreenShake::Off => 0.,
+            ScreenShake::Low => 0.5,
+            ScreenShake::Full => 1.,
+        }
+    }
+}
+
+/// Maximum duration of a burst, in seconds.
+pub const SHAKE_SECONDS: f32 = 0.15;
