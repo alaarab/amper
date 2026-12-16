@@ -4,16 +4,6 @@ Amper 0.3.0 was tagged `v0.3.0` on 2026-12-13. Its aim is a complete, production
 editor. Pin the tag, then follow the [migration guide](migrating-0.2-to-0.3.md) to move a 0.2 game.
 The [changelog](https://github.com/alaarab/amper/blob/engine/CHANGELOG.md) lists every train.
 
-## Unreleased
-
-On Windows, DirectX 12 saves compiled shader bytecode under
-`<settings_key>/shader-cache-dx12/` beside the pipeline cache. The first launch
-compiles shaders as needed. Later launches skip compilation for matching shaders.
-Missing or damaged files are rebuilt. The cache stops adding files at 128 MiB
-and skips files larger than 8 MiB. Set `"disable_pipeline_cache": true` and
-restart to disable both shader and pipeline persistence. The first-present log
-reports DX12 shader cache hits and misses.
-
 ## What's new
 
 - **2D.** Sprites, Camera2D, 2D lights, parallax and nine-patch, plus tilemaps with terrains, a
@@ -183,3 +173,25 @@ bump and behaves as before until it opts in.
   See [desktop export](export-desktop.md).
 - **Release checks.** The pre-tag performance check has budgets from three quiet series, including
   the first limits for the time to the first menu frame and to the first scene.
+
+## 0.3.6
+
+Tagged `v0.3.6` on 2026-12-16. A point release for Windows. Move from `v0.3.5` by changing the tag
+and adding one `[patch.crates-io]` line for `wgpu-hal` to the root `Cargo.toml` (see
+[Getting started](getting-started.md)); without it a Windows build does not compile.
+
+- **Direct3D 12 by default on Windows.** Auto asks for Direct3D 12 and tries Vulkan only when no
+  Direct3D 12 adapter fits the window. Vulkan stays selectable, and a saved `"backend": "vulkan"`
+  is kept. Players with that saved can hit the Vulkan driver stall in issue #7.
+- **Shaders kept between launches.** On Windows, Direct3D 12 saves compiled shader bytecode under
+  `<settings_key>/shader-cache-dx12/` beside the pipeline cache. The first launch compiles shaders
+  as needed. Later launches skip compilation for matching shaders. Missing or damaged files are
+  rebuilt. The cache stops adding files at 128 MiB and skips files larger than 8 MiB. Set
+  `"disable_pipeline_cache": true` and restart to disable both shader and pipeline persistence.
+  The first-present log reports DX12 shader cache hits and misses.
+- **Boot check.** `tools/windows-boot-matrix/run` boots a Windows build in Auto, Direct3D 12 and
+  Vulkan, cold and warm, under a throwaway `AMPER_PROFILE_DIR`. See
+  [the boot check](windows-boot-check.md). Games put their own player files under
+  `amper_client::settings::config_dir()` and `data_local_dir()` so the check can run.
+- **Shake.** Video offers Off, Low and Full. Full stays the default.
+

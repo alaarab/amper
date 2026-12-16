@@ -5,7 +5,11 @@ All notable changes to Amper are recorded here. The format follows
 follow semantic versioning yet: one release may rename a method, add a field or
 change a JSON key.
 
-## [Unreleased]
+## [0.3.6] - 2026-12-16
+
+Direct3D 12 by default on Windows, with shaders kept between launches, and a
+boot check for every graphics mode. Games add one `[patch.crates-io]` line for
+`wgpu-hal` (see Added). Shake and the profile folder are opt-in for games.
 
 ### Added
 
