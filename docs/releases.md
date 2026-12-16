@@ -13,10 +13,14 @@ Use `gh issue list` for planning. Replace `DATE` below with the active release d
    release head before merging. Check with `gh pr checks`. A successful trigger
    alone does not establish a passing status. Recheck after every change.
 4. After merging, fetch `engine`, verify the resulting commit and its checks,
-   and run the pre-tag checks below. Set the version and extract the matching
-   section of CHANGELOG.md into a notes file. Tag that exact commit on `engine`
-   with `git tag -a vX.Y.Z origin/engine -m vX.Y.Z`, push the tag and run
-   `gh release create vX.Y.Z --verify-tag --notes-file notes.md`.
+   and run the pre-tag checks below. Then the owner runs
+   `gh workflow run release.yml --ref engine -f version=X.Y.Z`. The Release
+   workflow checks that `[workspace.package] version` is X.Y.Z, that CHANGELOG.md
+   has a `## [X.Y.Z]` section and that the tag is new, and it requires a passing
+   CI run and a **gitboy/heavy** success on the `engine` head. It then makes the
+   annotated tag `vX.Y.Z` on that commit and runs the equivalent of
+   `gh release create vX.Y.Z --verify-tag` with the changelog section as notes.
+   Games pin the tag: `git = "https://github.com/alaarab/amper", tag = "vX.Y.Z"`.
 
 ## Heavy CI setup
 
@@ -224,8 +228,13 @@ class ReleaseDocs(unittest.TestCase):
             self.assertIn(term, ci)
         for name in ("docs/releases.md", "CONTRIBUTING.md"):
             page = Path(name).read_text().split("## Check the public")[0]
-            for term in ("gh pr create", "gitboy/heavy", "gh release create", "engine"):
+            for term in ("gh pr create", "gitboy/heavy", "release.yml", "engine"):
                 self.assertIn(term, page)
+        release = Path(".github/workflows/release.yml").read_text()
+        for term in ("workflow_dispatch", "github.repository_owner", "refs/heads/engine",
+                     "workspace.package", "CHANGELOG.md", "gitboy/heavy", "gh release create"):
+            self.assertIn(term, release)
+        self.assertNotIn("pull_request", release)
 
     def test_status(self):
         version = tomllib.loads(Path("Cargo.toml").read_text())["workspace"]["package"]["version"]
