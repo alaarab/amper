@@ -5,6 +5,35 @@ All notable changes to Amper are recorded here. The format follows
 follow semantic versioning yet: one release may rename a method, add a field or
 change a JSON key.
 
+## [Unreleased]
+
+### Added
+
+- Opt into base-sized sun contacts and short ambient occlusion. Where legacy
+  AO could remove 100% of lit colour, High caps combined darkening at 32%.
+  Existing games keep their previous settings.
+
+- Spell hits can light nearby surfaces. Opt in to move from zero curve-driven
+  lights to 16 on High, four on Medium or two on Mobile. Retiring hits fade
+  over four frames and share the existing local light limit.
+
+- Opt into stable arena highlights. Pin the default automatic exposure span
+  from 8 stops to 0, keep a 5:1.5 orange hit at its original channel ratio,
+  and exclude target lines from bloom. Eight coincident secondary neighbours
+  reduce cosmetic intensity from 100% to 36% on High while primary hits stay
+  at 100%, even with bloom off.
+
+- Compare a ten-second fight in `look_bench`. One capture command now saves
+  nine timed views across three hits instead of requiring nine manual shots.
+
+### Changed
+
+- Spell lighting skips surfaces outside the selected lights’ reach.
+  On Iris Xe at 720p, the median cost of 16 simultaneous hits above the
+  bench with effect lights off fell from 5.44 ms to 0.06 ms in the interleaved comparison.
+  Two additional runs measured 0.31 and 0.44 ms. The same hits and fades
+  remain visible.
+
 ## [0.3.5] - 2026-12-15
 
 Faster startup, data-driven tuning and smaller exports. Every new behaviour is

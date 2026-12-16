@@ -170,3 +170,81 @@ The ring uses a decal size curve in metres and requires opaque scene depth.
 A positive `decal_limit` on a transient decal-only recipe fades it to zero
 and replaces the oldest matching spawn at capacity. Retained spawns reject
 these recipes. Omit the limit for the original pool and fade behavior.
+
+## Light from a hit
+
+Set a top-level `light_curve` on a recipe. This example places a warm light
+half a metre above the anchor. It expands from one to three metres over
+0.6 seconds. Set `disable_light` to true to suppress both the curve and any
+legacy light layers on this recipe.
+
+```json
+{
+  "recipe": "impact_glow", "anchor": "point", "clock": "world",
+  "life": 0.6, "priority": "major", "layers": [],
+  "light_curve": {
+    "color": [1, 0.45, 0.1], "peak": 10, "height": 0.5,
+    "rise": 0.02, "hold": 0.08, "falloff": 0.5, "radius": [1, 3]
+  }
+}
+```
+
+RGB is linear. The three durations are nonnegative seconds on the instance
+clock. Height defaults to zero. Both radii must be positive. All values
+must be finite. A curve runs once and stops when its instance ends.
+Legacy light layers keep their original path.
+
+Enable the curve path in game initialization. Configure each tier the game
+can run, including adapter fallbacks.
+
+```rust
+for tier in [Preset::High, Preset::Medium, Preset::Mobile] {
+    let mut settings = tier.effect_lights();
+    settings.enabled = true;
+    settings.intensity_scale = 0.8;
+    cx.render.set_effect_light_settings(tier, settings);
+}
+```
+
+For a code-driven hit call
+`cx.vfx.effect_light(id, Priority::Major, point, age_seconds, curve)`
+in each presentation frame. Use a unique stable u64 per hit and a
+`LightCurve` with the same fields as the JSON. Standalone VFX users set
+`set_effect_light_settings` and `set_effect_light_view` before update.
+
+High, Medium and Mobile admit 16, four and two winners by default when
+enabled. Tune `budget` and `area_per_tile` independently. The latter sums
+projected bounding rectangle coverage in each tile of a 4 by 4 grid.
+Defaults allow four, two and one full overlaps per tile respectively.
+Priority weights of 1, 2, 4 and 8 multiply current intensity and visible
+area. A steady winner gets a 5% advantage. Nearby overflow of similar hue
+can contribute up to one extra winner's worth of light. Gains ramp over
+four frames. Steady lights survive one missed frame before fading, so
+retirement can temporarily exceed the admission budget. All samples still
+compete with lamps under the renderer's final point light limit.
+
+## Arena highlights
+
+All controls start disabled. To opt in, set `RenderSetup::highlights` to
+`Highlights::for_preset(preset)` and use `PostInput::Linear`. The preset pins
+the metered contribution to zero stops before manual EV compensation. Leave
+automatic exposure disabled for a fixed arena to avoid the metering pass.
+With metering enabled, call `scene.set_arena_ev(-0.25, 0.25)` each frame in
+an area that allows half a stop of variation. Scene clearing restores the
+setup bounds. A nonzero shoulder replaces the display curve with one RGB
+scale based on the peak channel. Strength 1 starts the rolloff at 0.6.
+Reduced tiers cannot recover colour already clipped in an 8-bit scene buffer.
+
+With linear bloom enabled, write the bloom weight in opaque material output
+alpha. Zero excludes a surface and one gives the full highlight. The resolved
+alpha includes coverage and any earlier transparent blending. Queue target
+lines and transparent warnings at `OVERLAY_QUEUE` or higher to draw them
+after extraction. UI already draws after grading. Mobile skips bloom.
+
+For recipe effects, call
+`vfx.set_overlap(Some((Overlap::for_preset(preset), projection * view)))`
+with the current camera before the effects update. Nearby projected anchors
+reduce ambient and minor RGB, including on Mobile. Major and critical recipes,
+telegraphs and overlay layers keep their tint. The radius is in normalized
+device coordinates. It estimates coverage from centers, so tune it to the
+typical effect size in the shot. Pass `None` to restore all tints.

@@ -31,6 +31,14 @@ fn coarse(uv: vec2<f32>) -> vec3<f32> {
 
 // Filter before averaging so a one-pixel highlight survives every tile phase.
 @fragment fn extract(v: Screen) -> @location(0) vec4<f32> {
+    return highlights(v, false);
+}
+
+@fragment fn extract_weighted(v: Screen) -> @location(0) vec4<f32> {
+    return highlights(v, true);
+}
+
+fn highlights(v: Screen, weighted: bool) -> vec4<f32> {
     let width = i32(bloom.y * 2.0);
     // Center partial tiles on the same normalized grid used for upsampling.
     let origin = vec2<i32>(floor(v.uv * vec2<f32>(textureDimensions(image)) - vec2(bloom.y) + 0.5));
@@ -40,10 +48,12 @@ fn coarse(uv: vec2<f32>) -> vec3<f32> {
         for (var x = 0; x < width; x++) {
             let pixel = origin + vec2(x, y);
             if any(pixel < vec2(0)) || any(pixel > last) { continue; }
-            let rgb = textureLoad(image, pixel, 0).rgb;
+            let sample_color = textureLoad(image, pixel, 0);
+            let rgb = sample_color.rgb;
+            let mask = select(1.0, saturate(sample_color.a), weighted);
             let peak = max(max(rgb.r, rgb.g), rgb.b);
             let weight = clamp(peak - 0.75, 0.0, bloom.w) / max(peak, 0.75);
-            sum += rgb * weight;
+            sum += rgb * weight * mask;
         }
     }
     return vec4(sum / f32(width * width), 1.0);

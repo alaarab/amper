@@ -4,7 +4,7 @@ struct FrameEffects {
     eye: vec4<f32>,
     ao_settings: vec4<f32>, // radius, intensity, falloff, samples
     contact: vec4<f32>, // towards the sun, ray length in metres
-    contact_fade: vec4<f32>, // shadow strength, fade scale and bias
+    contact_fade: vec4<f32>, // shadow strength, fade scale, bias, optional combined cap
     ao_flags: vec4<u32>, // reconstruction quality, packed scene depth
     multiply: vec4<f32>, // linear tint, alpha
     mask_uv: vec4<f32>, // scale, offset

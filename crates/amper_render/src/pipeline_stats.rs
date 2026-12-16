@@ -435,10 +435,22 @@ pub struct FrameStats {
     /// Skinned instances left out because their posed bounds lay outside the main view and
     /// every shadow cascade.
     pub culled_skinned: usize,
+    pub(crate) effect_lights: crate::effect_lights::EffectLightStats,
+    pub(crate) local_lights: u32,
     cpu_ms: [f64; 9],
 }
 
 impl FrameStats {
+    /// Admission and retirement counters from main-scene effect lights.
+    pub fn effect_lights(&self) -> crate::effect_lights::EffectLightStats {
+        self.effect_lights
+    }
+
+    /// Local lights written to the main view uniform after renderer selection.
+    pub fn local_lights(&self) -> u32 {
+        self.local_lights
+    }
+
     /// Accumulated CPU time in milliseconds for one stage of this frame.
     pub fn cpu_ms(&self, stage: FrameStage) -> f64 {
         self.cpu_ms[stage as usize]
