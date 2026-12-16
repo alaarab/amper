@@ -131,7 +131,10 @@ player_state() {
 player_before=$(player_state)
 profile=$work/profile
 clear_test_profile() { rm -rf "${profile:?}"; mkdir -p "$profile/config" "$profile/local"; }
-cleanup() { rm -rf "${profile:?}" "$work/build" "$work/build.zip"; }
+cleanup() {
+    rm -rf "${profile:?}" "$work/build" "$work/build.zip" "$work/boot.ps1"
+    rmdir "$work" 2>/dev/null || true
+}
 trap cleanup EXIT
 
 settings_for() {
