@@ -451,24 +451,16 @@ pub(super) fn drawable_size(window: &Window) -> [u32; 2] {
     size.into()
 }
 
-/// The backends an auto selection tries on this platform: Vulkan on desktop Linux, Metal on macOS
-/// and iOS, Vulkan with a GL fallback on Android, where Vulkan exists but a driver may not, and
-/// Vulkan with a D3D12 fallback on Windows.
-///
-/// Windows starts on Vulkan because D3D12 has no pipeline cache in wgpu: every launch compiles
-/// every shader again with FXC, and FXC needs seconds for one lit material shader where the
-/// Vulkan driver needs milliseconds and keeps the result. wgpu takes the first hardware adapter
-/// in backend order, so D3D12 is used when the machine has no Vulkan driver for its GPU.
-/// `WGPU_BACKEND=dx12` or [`Backend::D3d12`] in the settings still selects D3D12.
-fn auto_backends() -> Backends {
-    if cfg!(target_arch = "wasm32") {
+/// A combined mask lets wgpu choose Vulkan first, so Windows needs separate requests.
+fn auto_backends(windows: bool) -> Backends {
+    if windows {
+        Backends::DX12
+    } else if cfg!(target_arch = "wasm32") {
         if cfg!(feature = "webgl2") {
             Backends::GL
         } else {
             Backends::BROWSER_WEBGPU
         }
-    } else if cfg!(target_os = "windows") {
-        Backends::VULKAN | Backends::DX12
     } else if cfg!(any(target_os = "macos", target_os = "ios")) {
         Backends::METAL
     } else if cfg!(target_os = "android") {
@@ -478,13 +470,25 @@ fn auto_backends() -> Backends {
     }
 }
 
-/// Return a factory for instance descriptors using the event loop's display handle and chosen backend.
-pub fn descriptor(
-    event_loop: &ActiveEventLoop,
+fn backend_requests(
     backend: Backend,
-) -> impl Fn() -> InstanceDescriptor + use<> {
+    env: Option<Backends>,
+    windows: bool,
+) -> (Backends, Option<Backends>) {
+    match backend {
+        Backend::Auto => match env {
+            Some(mask) => (mask, None),
+            None => (auto_backends(windows), windows.then_some(Backends::VULKAN)),
+        },
+        Backend::D3d12 => (Backends::DX12, None),
+        Backend::Vulkan => (Backends::VULKAN, None),
+    }
+}
+
+/// Build a fresh descriptor for each backend or shader compiler attempt.
+pub fn descriptor(event_loop: &ActiveEventLoop) -> impl Fn(Backends) -> InstanceDescriptor + use<> {
     let handle = event_loop.owned_display_handle();
-    move || {
+    move |backends| {
         amper_client_core::heap_scope!(Wgpu);
         let mut desc =
             InstanceDescriptor::new_with_display_handle_from_env(Box::new(handle.clone()));
@@ -492,13 +496,7 @@ pub fn descriptor(
         // when naming a descriptor layout. Keep validation and Vulkan itself enabled.
         #[cfg(all(target_os = "android", target_arch = "x86_64"))]
         desc.flags.remove(wgpu::InstanceFlags::DEBUG);
-        let auto = auto_backends();
-        desc.backends = match backend {
-            _ if cfg!(target_arch = "wasm32") => auto,
-            Backend::Auto => Backends::from_env().unwrap_or(auto),
-            Backend::D3d12 => Backends::DX12,
-            Backend::Vulkan => Backends::VULKAN,
-        };
+        desc.backends = backends;
         #[cfg(all(target_arch = "wasm32", feature = "webgl2"))]
         {
             // WebGL copies upload slices during submit. Retire their Rust allocations
@@ -552,23 +550,55 @@ impl SurfaceGpu {
     ///
     /// Reports surface, adapter, device or configuration setup failures.
     pub async fn new(
-        descriptor: impl Fn() -> InstanceDescriptor,
+        descriptor: impl Fn(Backends) -> InstanceDescriptor,
         window: Arc<Window>,
         display: &mut DisplaySettings,
         saved_display: bool,
         cache_policy: Option<super::gpu::CachePolicy>,
     ) -> Result<Self, Error> {
+        let (primary, fallback) = if cfg!(target_arch = "wasm32") {
+            (auto_backends(false), None)
+        } else {
+            backend_requests(display.backend, Backends::from_env(), cfg!(windows))
+        };
+        let select = async |backends| {
+            crate::render::instance::create(
+                || descriptor(backends),
+                async |instance| {
+                    let surface = instance.create_surface(Arc::clone(&window))?;
+                    let adapter = GpuDevice::select(instance, Some(&surface), false).await?;
+                    Ok::<_, Error>((adapter, surface))
+                },
+            )
+            .await
+        };
+        // Exhaust the D3D12 compiler retries before switching APIs. Device creation
+        // and configuration failures below must still reach the caller.
         let crate::render::instance::Selected {
             instance,
             adapter,
             target: surface,
             dxc,
-        } = crate::render::instance::create(descriptor, async |instance| {
-            let surface = instance.create_surface(Arc::clone(&window))?;
-            let adapter = GpuDevice::select(instance, Some(&surface), false).await?;
-            Ok::<_, Error>((adapter, surface))
-        })
-        .await?;
+        } = match (select(primary).await, fallback) {
+            (Err(error), Some(next)) => {
+                super::warn(&format!(
+                    "Amper: Auto found no compatible Direct3D 12 adapter ({error}), trying Vulkan"
+                ));
+                select(next).await?
+            }
+            (result, _) => result?,
+        };
+        if cfg!(windows) {
+            let reason = match display.backend {
+                Backend::Auto if fallback.is_some() => "Windows Auto",
+                Backend::Auto => "WGPU_BACKEND",
+                _ => "explicit setting",
+            };
+            super::warn(&format!(
+                "Amper: selected {:?} ({reason})",
+                adapter.get_info().backend
+            ));
+        }
         let gpu = GpuDevice::create(
             &instance,
             adapter,
@@ -1070,9 +1100,28 @@ mod tests {
     }
 
     #[test]
+    fn windows_auto_starts_with_direct3d_only() {
+        assert_eq!(auto_backends(true), Backends::DX12);
+        assert_eq!(
+            backend_requests(Backend::Auto, None, true),
+            (Backends::DX12, Some(Backends::VULKAN))
+        );
+    }
+
+    #[test]
+    fn windows_overrides_do_not_enable_automatic_fallback() {
+        for (backend, env, expected) in [
+            (Backend::Auto, Backends::DX12, Backends::DX12),
+            (Backend::Auto, Backends::VULKAN, Backends::VULKAN),
+            (Backend::D3d12, Backends::VULKAN, Backends::DX12),
+            (Backend::Vulkan, Backends::DX12, Backends::VULKAN),
+        ] {
+            assert_eq!(backend_requests(backend, Some(env), true), (expected, None));
+        }
+    }
+
+    #[test]
     fn the_auto_backend_matches_the_platform() {
-        // The host is Linux, so this guards the desktop default and the wasm choice; the Windows,
-        // iOS and Android masks are compiled where they run.
         let expected = if cfg!(target_arch = "wasm32") {
             if cfg!(feature = "webgl2") {
                 Backends::GL
@@ -1080,7 +1129,7 @@ mod tests {
                 Backends::BROWSER_WEBGPU
             }
         } else if cfg!(target_os = "windows") {
-            Backends::VULKAN | Backends::DX12
+            Backends::DX12
         } else if cfg!(any(target_os = "macos", target_os = "ios")) {
             Backends::METAL
         } else if cfg!(target_os = "android") {
@@ -1088,7 +1137,7 @@ mod tests {
         } else {
             Backends::VULKAN
         };
-        assert_eq!(auto_backends(), expected);
+        assert_eq!(auto_backends(cfg!(windows)), expected);
     }
 
     #[test]

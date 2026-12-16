@@ -38,8 +38,9 @@ pub struct Settings {
 /// Graphics API preference for device creation.
 pub enum Backend {
     #[default]
-    /// Honor the native environment override before platform defaults. Browser builds use
-    /// the backend selected at compile time.
+    /// Honor `WGPU_BACKEND` before native platform defaults. Windows tries Direct3D 12
+    /// first and falls back to Vulkan if no compatible adapter is available.
+    /// Browser builds use the backend selected at compile time.
     Auto,
     /// Request Direct3D 12.
     D3d12,

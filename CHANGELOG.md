@@ -24,6 +24,12 @@ change a JSON key.
   For games: call `camera.enable_shake(Shake::default())` once.
   Use `camera.kick(0.6)` on impact and `camera.set_matrices` for the view.
 
+### Changed
+
+- Auto now uses Direct3D 12 on Windows and falls back to Vulkan only when no
+  Direct3D 12 adapter fits the window. Vulkan stays selectable, and a saved
+  `"backend": "vulkan"` is kept. See #7.
+
 ## [0.3.5] - 2026-12-15
 
 Faster startup, data-driven tuning and smaller exports. Every new behaviour is

@@ -1926,7 +1926,7 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
         let mut settings = settings.display.clone();
         #[cfg(not(target_arch = "wasm32"))]
         let settings = &mut settings.display;
-        let descriptor = display::descriptor(event_loop, settings.backend);
+        let descriptor = display::descriptor(event_loop);
         self.window = Some(Arc::clone(&window));
         self.surface_requested = true;
         #[cfg(target_arch = "wasm32")]

@@ -24,8 +24,9 @@ Add native-only `"disable_pipeline_cache": true` to the existing settings file a
 **Windows (lead decision, 27 Nov, revised 13 Dec for 0.3.1):** the Windows build first stayed on DX12, which gets
 no amper cache (wgpu 30.0.2 exports nothing there). The DX12 driver caches only its own compile of the bytecode;
 nothing caches FXC's compile of the HLSL, so every launch repeats it. With the 0.3 lit shaders that took minutes on
-an RTX 3080 where Vulkan started in two seconds from the cache, so the automatic Windows backend is now Vulkan
-with a DX12 fallback. Persistence covers Vulkan: Linux, Steam Deck and Windows.
+an RTX 3080 where Vulkan started in two seconds from the cache, so 0.3.1 preferred Vulkan.
+From 0.3.6, Windows Auto tries D3D12 first and falls back to Vulkan if no compatible D3D12 adapter is available.
+Vulkan persistence still covers Linux, Steam Deck and Windows.
 
 ## Ownership and creation sites
 
