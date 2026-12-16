@@ -182,7 +182,7 @@ and adding one `[patch.crates-io]` line for `wgpu-hal` to the root `Cargo.toml` 
 
 - **Direct3D 12 by default on Windows.** Auto asks for Direct3D 12 and tries Vulkan only when no
   Direct3D 12 adapter fits the window. Vulkan stays selectable, and a saved `"backend": "vulkan"`
-  is kept. Players with that saved can hit the Vulkan driver stall in issue #7.
+  is kept. Players with that saved could hit the Vulkan driver stall in issue #7, fixed in 0.3.7.
 - **Shaders kept between launches.** On Windows, Direct3D 12 saves compiled shader bytecode under
   `<settings_key>/shader-cache-dx12/` beside the pipeline cache. The first launch compiles shaders
   as needed. Later launches skip compilation for matching shaders. Missing or damaged files are
@@ -197,3 +197,13 @@ and adding one `[patch.crates-io]` line for `wgpu-hal` to the root `Cargo.toml` 
   `AccessibilitySettings::screen_shake` is now a `ScreenShake` instead of an `f32`: use
   `f32::from(level)` for the old strength. Saved numbers load as the nearest level.
 
+## 0.3.7
+
+Tagged `v0.3.7` on 2026-12-16. A fix for Vulkan on Windows. Move from `v0.3.6` by changing the tag,
+including the `wgpu-hal` line under `[patch.crates-io]`.
+
+- **Vulkan no longer freezes after the first frame on Windows.** With VSync on and a frame latency
+  of 1, an NVIDIA driver could keep a core busy and never present the second frame, while Windows
+  still reported the window as responding (issue #7). Vulkan on Windows now always queues two
+  frames under VSync. Other backends and platforms keep the frame latency setting. The boot check
+  passes in Auto, Direct3D 12 and Vulkan on the PC that showed the freeze.

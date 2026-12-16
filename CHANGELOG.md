@@ -5,7 +5,10 @@ All notable changes to Amper are recorded here. The format follows
 follow semantic versioning yet: one release may rename a method, add a field or
 change a JSON key.
 
-## [Unreleased]
+## [0.3.7] - 2026-12-16
+
+Vulkan on Windows no longer freezes after the first frame. Games move from
+`v0.3.6` by changing the tag, including the `wgpu-hal` patch line.
 
 ### Fixed
 
