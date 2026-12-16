@@ -424,14 +424,62 @@ impl super::Device {
             key.shader_model.to_str()
         );
 
-        let compiled_shader = self.compiler_container.compile(
-            self,
-            &key.source,
-            source_name,
-            &key.entry_point,
-            stage_bit,
-            &full_stage,
-        )?;
+        let cache = super::PERSISTENT_SHADER_CACHE.read().clone();
+        let persistent = cache.map(|cache| {
+            use shader_compilation::CompilerContainer;
+            let compiler = match &*self.compiler_container {
+                CompilerContainer::Fxc(_) => "fxc",
+                CompilerContainer::DynamicDxc(_) => "dynamic-dxc",
+                CompilerContainer::StaticDxc(_) => "static-dxc",
+            };
+            let debug = self
+                .shared
+                .private_caps
+                .instance_flags
+                .contains(wgt::InstanceFlags::DEBUG);
+            let mut bytes = Vec::with_capacity(key.source.len() + 192);
+            for field in [
+                "wgpu-hal-dx12-shader-v1",
+                env!("CARGO_PKG_VERSION"),
+                compiler,
+                &format!("{:?}", self.compiler_container.max_shader_model()),
+                if debug { "debug" } else { "release" },
+                key.shader_model.to_str(),
+                &format!("{:?}", key.stage),
+                &key.entry_point,
+                &full_stage,
+                &key.source,
+            ] {
+                bytes.extend_from_slice(&(field.len() as u64).to_le_bytes());
+                bytes.extend_from_slice(field.as_bytes());
+            }
+            (cache, bytes)
+        });
+        let compiled_shader = match persistent.as_ref().and_then(|(cache, k)| cache.load(k)) {
+            Some(bytes) => super::CompiledShader::Precompiled(bytes),
+            None => {
+                let shader = self.compiler_container.compile(
+                    self,
+                    &key.source,
+                    source_name,
+                    &key.entry_point,
+                    stage_bit,
+                    &full_stage,
+                )?;
+                if let Some((cache, k)) = persistent {
+                    let blob = shader.create_native_shader();
+                    // SAFETY: shader owns the compiled blob throughout the synchronous store.
+                    let bytes = unsafe {
+                        core::slice::from_raw_parts(
+                            blob.pShaderBytecode.cast(),
+                            blob.BytecodeLength,
+                        )
+                    };
+                    cache.store(&k, bytes);
+                }
+                shader
+            }
+        };
 
         {
             let mut shader_cache = self.shader_cache.lock();

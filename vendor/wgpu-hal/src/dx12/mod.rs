@@ -1324,6 +1324,23 @@ pub struct ShaderModule {
 
 impl crate::DynShaderModule for ShaderModule {}
 
+/// Optional storage for compiled HLSL across device and process lifetimes.
+pub trait PersistentShaderCache: Send + Sync {
+    /// Return only intact bytecode previously stored under this exact key.
+    fn load(&self, key: &[u8]) -> Option<Vec<u8>>;
+    /// Save a successful compilation.
+    fn store(&self, key: &[u8], bytecode: &[u8]);
+}
+
+static PERSISTENT_SHADER_CACHE: RwLock<Option<Arc<dyn PersistentShaderCache>>> =
+    RwLock::new(None);
+
+/// Replace the process-wide DX12 cache. In-flight compilations retain their cache.
+pub fn set_persistent_shader_cache(cache: Option<Arc<dyn PersistentShaderCache>>) {
+    let old = mem::replace(&mut *PERSISTENT_SHADER_CACHE.write(), cache);
+    drop(old);
+}
+
 #[derive(Default)]
 pub struct ShaderCache {
     nr_of_shaders_compiled: u32,
