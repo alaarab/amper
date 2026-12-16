@@ -9,8 +9,8 @@ change a JSON key.
 
 ### Added
 
-- Video now offers Off, Low and Full for camera and UI shake. Low is the
-  default, or Off with system reduced motion. Bursts last at most 150 ms
+- Video now offers Off, Low and Full for camera and UI shake. Full is the
+  default, as before, or Off with system reduced motion. Bursts last at most 150 ms
   and never rotate the view.
   For games: call `camera.enable_shake(Shake::default())` once.
   Use `camera.kick(0.6)` on impact and `camera.set_matrices` for the view.

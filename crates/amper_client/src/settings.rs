@@ -515,7 +515,7 @@ fn shake_default(reduced: bool) -> ScreenShake {
     if reduced {
         ScreenShake::Off
     } else {
-        ScreenShake::Low
+        ScreenShake::Full
     }
 }
 
@@ -583,7 +583,7 @@ fn reduced_motion() -> bool {
 fn shake_preferences() {
     use ScreenShake::*;
     assert_eq!(shake_default(true), Off);
-    assert_eq!(shake_default(false), Low);
+    assert_eq!(shake_default(false), Full);
     for (old, level, saved) in [
         (0., Off, 0.),
         (0.2, Low, 0.5),
