@@ -5,6 +5,18 @@ All notable changes to Amper are recorded here. The format follows
 follow semantic versioning yet: one release may rename a method, add a field or
 change a JSON key.
 
+## [Unreleased]
+
+### Added
+
+- `AMPER_PROFILE_DIR` moves settings and the pipeline cache into one folder, for
+  checks that must leave the player's own profile alone. Games can use
+  `amper_client::settings::config_dir()` and `data_local_dir()` to put their
+  own player files there too.
+- `tools/windows-boot-matrix/run` boots a Windows build in Auto, Direct3D 12 and
+  Vulkan, cold and warm, and fails on a hang, a crash or a slow menu. See
+  [Check that a Windows build boots in every graphics mode](book/src/windows-boot-check.md).
+
 ## [0.3.5] - 2026-12-15
 
 Faster startup, data-driven tuning and smaller exports. Every new behaviour is
