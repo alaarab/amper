@@ -5,6 +5,16 @@ All notable changes to Amper are recorded here. The format follows
 follow semantic versioning yet: one release may rename a method, add a field or
 change a JSON key.
 
+## [Unreleased]
+
+### Added
+
+- Video now offers Off, Low and Full for camera and UI shake. Low is the
+  default, or Off with system reduced motion. Bursts last at most 150 ms
+  and never rotate the view.
+  For games: call `camera.enable_shake(Shake::default())` once.
+  Use `camera.kick(0.6)` on impact and `camera.set_matrices` for the view.
+
 ## [0.3.5] - 2026-12-15
 
 Faster startup, data-driven tuning and smaller exports. Every new behaviour is

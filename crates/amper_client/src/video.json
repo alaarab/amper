@@ -4,10 +4,10 @@
     {"box":{"style":{"size":[2180,1320],"gap":20},"children":[
       {"text":{"text":"Video","style":"$title"}},
       {"box":{"style":{"size":["100%",962],"flex":"row","gap":60},"children":[
-        {"box":{"style":{"size":[1060,962],"gap":13},"children":[
+        {"box":{"style":{"size":[1060,962],"gap":5},"children":[
           {"text":{"text":"DISPLAY  /  FRAME PACING","style":"$section"}}
         ]}},
-        {"box":{"style":{"size":[1060,962],"gap":13},"children":[
+        {"box":{"style":{"size":[1060,962],"gap":5},"children":[
           {"text":{"text":"GRAPHICS","style":"$section"}}
         ]}}
       ]}},

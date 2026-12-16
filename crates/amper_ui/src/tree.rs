@@ -541,6 +541,7 @@ struct Feedback {
     previous: Option<u64>,
     changed: Option<f64>,
     shaken: Option<f64>,
+    last_shake_request: Option<f64>,
     peak: f32,
 }
 impl Feedback {
@@ -550,6 +551,15 @@ impl Feedback {
         };
         let t = (((now - start) as f32 - drain.delay) / drain.seconds).clamp(0., 1.);
         value + (self.peak - value).max(0.) * (1. - t)
+    }
+    fn shake(&mut self, now: f64) {
+        if self
+            .last_shake_request
+            .replace(now)
+            .is_none_or(|last| now - last >= f64::from(crate::SHAKE_SECONDS))
+        {
+            self.shaken = Some(now);
+        }
     }
     fn observe(&mut self, spec: &Node, value: &Value, old: f32, new: f32, now: f64) {
         let key = match value {
@@ -572,7 +582,7 @@ impl Feedback {
                 };
             }
             self.changed = Some(now);
-            self.shaken = Some(now);
+            self.shake(now);
         }
     }
     fn punch(&self, seconds: f32, now: f64) -> f32 {
@@ -1393,6 +1403,7 @@ struct Placed {
 }
 
 struct Placement<'a> {
+    shake: crate::ScreenShake,
     window: Vec2,
     reduce: bool,
     out: &'a mut Vec<Placed>,
@@ -1467,6 +1478,7 @@ impl Placement<'_> {
             min.y = y;
         }
         min += motion.offset * self.scale;
+        let mut shake_offset = Vec2::ZERO;
         let mut scale = parent.scale * motion.scale.max(0.0);
         if !self.reduce {
             if let Some(pop) = spec.pop {
@@ -1477,13 +1489,19 @@ impl Placement<'_> {
             }
             if let (Some(shake), Some(start)) = (spec.shake, instance.feedback.shaken) {
                 let age = (self.now - start).max(0.) as f32;
-                if age < shake.seconds {
-                    min += Vec2::new((age * 97.).cos(), (age * 127.).sin())
-                        * (shake.pixels * self.scale * (1. - age / shake.seconds));
+                let duration = shake.seconds.min(crate::SHAKE_SECONDS);
+                if age < duration {
+                    // Cap after UI scaling to keep even oversized widgets within two pixels.
+                    let pixels = (shake.pixels * self.scale).min(2.) * f32::from(self.shake);
+                    shake_offset = Vec2::new((age * 97.).cos(), (age * 127.).sin())
+                        .clamp_length_max(1.)
+                        * (pixels * (1. - age / duration));
                 }
             }
         }
-        let rect = Rect::new(min, size * scale).snapped();
+        let mut rect = Rect::new(min, size * scale).snapped();
+        // Snapping after translation can round both axes up past the radial limit.
+        rect.min += shake_offset;
         let (degrees, pivot) = instance
             .rotation_override
             .unwrap_or((spec.visual.rotate, spec.visual.pivot));
@@ -1583,6 +1601,7 @@ pub struct Ui {
     safe_area: SafeArea,
     orientation: Orientation,
     orientation_changed: bool,
+    shake: crate::ScreenShake,
     reduce_motion: bool,
     time: FrameTime,
     next_node: u32,
@@ -1646,6 +1665,7 @@ impl Default for Ui {
             palette: Default::default(),
             #[cfg(feature = "dev")]
             editor_access: Default::default(),
+            shake: Default::default(),
             reduce_motion: false,
             time: FrameTime::default(),
             next_node: 0,
@@ -2368,6 +2388,11 @@ impl Ui {
         self.orientation_changed
     }
 
+    /// Limit element shake independently of other feedback.
+    pub fn set_screen_shake(&mut self, shake: crate::ScreenShake) {
+        self.shake = shake;
+    }
+
     pub fn set_reduce_motion(&mut self, reduce: bool) {
         if reduce && !self.reduce_motion {
             for screen in self.screens.values_mut() {
@@ -2476,7 +2501,7 @@ impl Ui {
             if let Some(i) = screen.dom.instances.iter_mut().find(|i| i.id == node)
                 && screen.doc.nodes[i.def].shake.is_some()
             {
-                i.feedback.shaken = Some(self.time.now);
+                i.feedback.shake(self.time.now);
                 return true;
             }
         }
@@ -2651,6 +2676,7 @@ impl Ui {
             };
             Placement {
                 window: safe.size,
+                shake: self.shake,
                 reduce: self.reduce_motion,
                 out: &mut self.placed,
                 images: &self.images,
@@ -4716,7 +4742,7 @@ mod skin_tests {
         frame(&mut ui, 1.);
         assert_eq!(digit(&ui), [1., 0., 0., 1.]);
         assert_eq!(rect(&ui, screen, "score").size.x, 150.);
-        assert_eq!(rect(&ui, screen, "hp").min.x, base.min.x + 8.);
+        assert_eq!(rect(&ui, screen, "hp").min.x, base.min.x + 1.);
         assert_eq!(rect(&ui, screen, "plain").bounds(), plain.bounds());
         assert_eq!(ghost(&ui), Some(100.));
         frame(&mut ui, 1.25);
@@ -4733,7 +4759,13 @@ mod skin_tests {
         assert!(ui.shake(ui.node(screen, "hp").unwrap()));
         assert!(!ui.shake(ui.node(screen, "plain").unwrap()));
         frame(&mut ui, 2.5);
-        assert_eq!(rect(&ui, screen, "hp").min.x, base.min.x + 8.);
+        assert_eq!(rect(&ui, screen, "hp").min.x, base.min.x + 1.);
+        ui.set_screen_shake(crate::ScreenShake::Full);
+        frame(&mut ui, 2.5);
+        assert_eq!(rect(&ui, screen, "hp").min.x, base.min.x + 2.);
+        ui.set_screen_shake(crate::ScreenShake::Off);
+        frame(&mut ui, 2.51);
+        assert_eq!(rect(&ui, screen, "hp").min, base.min);
         ui.set_reduce_motion(true);
         ui.model().set_i64(score, 12);
         ui.model().set_f32(hp, 0.);

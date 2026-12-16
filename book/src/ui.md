@@ -671,7 +671,9 @@ value leaves a coloured segment behind. After the delay it shrinks linearly.
 Another decrease starts from its current edge. Healing clears the segment.
 
 Shake follows binding changes or an explicit `ui.shake(node)` call. It moves
-the node and its children in reference pixels. Times use the UI clock in seconds
+the node and its children by at most two screen pixels for up to 150 ms.
+[Screen shake](video-options.md) halves that distance on Low and removes it
+on Off. Times use the UI clock in seconds
 and colours are linear RGBA. Reduced motion suppresses all three effects.
 The feedback state is stored per instance. Warm the font and numeric glyphs
 before measuring allocations.

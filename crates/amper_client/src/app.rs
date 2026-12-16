@@ -1245,6 +1245,8 @@ impl<G: Game> Runtime<G> {
                 self.settings.audio.volumes(),
             );
             self.ui
+                .set_screen_shake(self.settings.accessibility.screen_shake);
+            self.ui
                 .update(time, &self.anim, self.camera.view_projection());
             if options.draw_ui {
                 self.ui.set_target_format(options.ui_format);
