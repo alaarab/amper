@@ -25,4 +25,4 @@ workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies.amper_hot]
 path = "../amper_dylib/hot"
-version = "0.3.6"
+version = "0.3.7"

@@ -5,6 +5,18 @@ All notable changes to Amper are recorded here. The format follows
 follow semantic versioning yet: one release may rename a method, add a field or
 change a JSON key.
 
+## [0.3.7] - 2026-12-16
+
+Vulkan on Windows no longer freezes after the first frame. Games move from
+`v0.3.6` by changing the tag, including the `wgpu-hal` patch line.
+
+### Fixed
+
+- Vulkan on Windows no longer freezes after the first frame with VSync on.
+  It now queues two frames under FIFO, whatever the frame latency setting
+  says; with one, an NVIDIA driver kept a core busy and never presented the
+  second frame (#7).
+
 ## [0.3.6] - 2026-12-16
 
 Direct3D 12 by default on Windows, with shaders kept between launches, and a
