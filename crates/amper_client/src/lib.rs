@@ -103,6 +103,8 @@ pub mod mobile;
 pub(crate) mod pipeline_cache;
 pub mod render_status;
 pub mod settings;
+#[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
+mod shader_cache;
 pub mod shell;
 pub mod status;
 pub mod testing;

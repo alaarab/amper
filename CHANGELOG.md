@@ -18,6 +18,11 @@ change a JSON key.
   slow menu. `AMPER_FRAME_HEARTBEAT` makes a build print its presented frame
   count every second for it. See
   [Check that a Windows build boots in every graphics mode](book/src/windows-boot-check.md).
+- On Windows, Direct3D 12 saves compiled shaders to disk and reuses them on
+  later launches, so only the first launch pays for shader compilation. Amper
+  carries a patched copy of `wgpu-hal` 30.0.2 for this. Games must add
+  `[patch.crates-io] wgpu-hal = { git = "https://github.com/alaarab/amper", tag = "v0.3.6" }`
+  to their root `Cargo.toml`. `disable_pipeline_cache` turns it off.
 
 ## [0.3.5] - 2026-12-15
 

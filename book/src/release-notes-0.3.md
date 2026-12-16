@@ -4,6 +4,16 @@ Amper 0.3.0 was tagged `v0.3.0` on 2026-12-13. Its aim is a complete, production
 editor. Pin the tag, then follow the [migration guide](migrating-0.2-to-0.3.md) to move a 0.2 game.
 The [changelog](https://github.com/alaarab/amper/blob/engine/CHANGELOG.md) lists every train.
 
+## Unreleased
+
+On Windows, DirectX 12 saves compiled shader bytecode under
+`<settings_key>/shader-cache-dx12/` beside the pipeline cache. The first launch
+compiles shaders as needed. Later launches skip compilation for matching shaders.
+Missing or damaged files are rebuilt. The cache stops adding files at 128 MiB
+and skips files larger than 8 MiB. Set `"disable_pipeline_cache": true` and
+restart to disable both shader and pipeline persistence. The first-present log
+reports DX12 shader cache hits and misses.
+
 ## What's new
 
 - **2D.** Sprites, Camera2D, 2D lights, parallax and nine-patch, plus tilemaps with terrains, a

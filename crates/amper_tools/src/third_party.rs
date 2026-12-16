@@ -63,8 +63,10 @@ fn render(metadata: &serde_json::Value) -> Result<String, String> {
     let mut rows = Vec::new();
     let mut licences = BTreeMap::<&str, usize>::new();
     for package in packages {
-        // Workspace members have no source.
-        let Some(source) = package["source"].as_str() else {
+        // Include the patched HAL alongside registry crates, skipping workspace members.
+        let Some(source) = package["source"].as_str().or_else(|| {
+            (package["name"] == "wgpu-hal").then_some("vendored and patched in `vendor/wgpu-hal`")
+        }) else {
             continue;
         };
         let text = |key: &str| package[key].as_str();

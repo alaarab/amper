@@ -28,7 +28,7 @@ pub struct Settings {
     pub accessibility: AccessibilitySettings,
     /// Game-owned JSON fields stored alongside engine preferences.
     pub game: serde_json::Map<String, serde_json::Value>,
-    /// Native only: disables the persistent Vulkan pipeline cache until restart.
+    /// Native only: disables the persistent Vulkan pipeline and DX12 shader caches until restart.
     #[cfg(not(target_arch = "wasm32"))]
     pub disable_pipeline_cache: bool,
 }

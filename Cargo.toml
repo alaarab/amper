@@ -82,6 +82,7 @@ notify = "9"
 # Keep wgpu's native defaults. amper_render selects exactly one browser backend
 # so even a blocked navigator.gpu getter cannot prevent the GL bundle starting.
 wgpu = { version = "30.0.2", default-features = false, features = ["std", "parking_lot", "dx12", "metal", "gles", "vulkan", "wgsl"] }
+wgpu-hal = { version = "30.0.2", features = ["dx12"] }
 winit = "0.30.13"
 taffy = "0.16"
 cosmic-text = "0.19"

@@ -795,7 +795,7 @@ source ports are in [third-party.md](third-party.md); the licence policy is `den
 | wgpu-core-deps-windows-linux-android | 25.0.0 | MIT OR Apache-2.0 | crates.io |
 | wgpu-core-deps-windows-linux-android | 30.0.2 | MIT OR Apache-2.0 | crates.io |
 | wgpu-hal | 25.0.2 | MIT OR Apache-2.0 | crates.io |
-| wgpu-hal | 30.0.2 | MIT OR Apache-2.0 | crates.io |
+| wgpu-hal | 30.0.2 | MIT OR Apache-2.0 | vendored and patched in `vendor/wgpu-hal` |
 | wgpu-naga-bridge | 30.0.2 | MIT OR Apache-2.0 | crates.io |
 | wgpu-types | 25.0.0 | MIT OR Apache-2.0 | crates.io |
 | wgpu-types | 30.0.2 | MIT OR Apache-2.0 | crates.io |

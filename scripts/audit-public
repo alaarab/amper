@@ -40,8 +40,11 @@ def technical_use(path, line, word):
     # share spellings with products. Keep source and wire compatibility.
     if word == "s" + "tride":
         if path.endswith((".rs", ".py", ".mjs", ".wgsl")) and path.startswith(
-                ("crates/", "ci/", "templates/")) and not line.lstrip().startswith(("//", "#")):
+                ("crates/", "ci/", "templates/", "vendor/wgpu-hal/src/")) and not line.lstrip().startswith(("//", "#")):
             return bool(re.search(r'[=+*/:,(.<>\[\]-]', line))
+        if path.startswith("vendor/wgpu-hal/src/") and line.lstrip().startswith("//") and re.search(
+                r"s[t]ride(?:, in bytes| when updating| being larger| to be the actual size)", line):
+            return True
         if path == "tests/motion/stand-in.json":
             return '"clip": "' + word + '"' in line
         return bool(re.search(
@@ -62,6 +65,9 @@ def violations(path, line):
     for match in address.finditer(line):
         if (path == "crates/amper_client/src/mobile.rs"
                 and line.strip().startswith("Chrome/" + match[0] + " Mobile Safari/")):
+            continue
+        if (path == "vendor/wgpu-hal/src/dx12/adapter.rs"
+                and "D3D11_3_FunctionalSpec.htm#" + match[0] + "%20Device" in line):
             continue
         if forbidden_ip(match[0]):
             yield "IPv4"
