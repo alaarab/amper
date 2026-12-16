@@ -3,7 +3,7 @@ use crate::{
     DataPath, Error,
     app::UiCx,
     render::Ao,
-    settings::{DisplaySettings, QualityPreset, Resolution},
+    settings::{DisplaySettings, QualityPreset, Resolution, ScreenShake},
     shell::{DisplayStatus, PresentMode, ShellRequests, WindowMode},
     ui::{Kind, LayerName, ScreenAssets, ScreenId, SlotId, Ui},
 };
@@ -22,6 +22,7 @@ const DISPLAY: &[&str] = &[
     "plus",
     "background",
     "latency",
+    "shake",
 ];
 const GRAPHICS: &[&str] = &[
     "preset",
@@ -73,6 +74,7 @@ pub struct Video {
     status: SlotId,
     ready: SlotId,
     can_revert: SlotId,
+    shake: ScreenShake,
     game_trial: bool,
     starting: bool,
     edit: SlotId,
@@ -182,7 +184,7 @@ impl Video {
         let mut rows = Vec::new();
         for (column, keys) in [DISPLAY, GRAPHICS].into_iter().enumerate() {
             for &key in keys {
-                if (browser && column == 0 && !matches!(key, "cap" | "plus" | "minus"))
+                if (browser && column == 0 && !matches!(key, "cap" | "plus" | "minus" | "shake"))
                     || (mobile && matches!(key, "window" | "monitor" | "resolution"))
                 {
                     continue;
@@ -229,6 +231,7 @@ impl Video {
             status,
             ready,
             can_revert,
+            shake: ScreenShake::default(),
             game_trial: false,
             starting: false,
             edit,
@@ -319,7 +322,12 @@ impl Video {
             self.last = None;
             self.max_scale = max;
         }
+        if self.shake != cx.settings.accessibility.screen_shake {
+            self.shake = cx.settings.accessibility.screen_shake;
+            self.last = None;
+        }
         let open = self.draw(cx.ui, live, cx.display, cx.video_requests);
+        cx.settings.accessibility.screen_shake = self.shake;
         cx.shell.save_settings |= std::mem::take(&mut cx.video_requests.save_settings);
         if cx.video_caps.starting {
             cx.ui
@@ -456,6 +464,13 @@ impl Video {
                     }
                     break;
                 }
+                "shake" if !trial => {
+                    cycle(
+                        &mut self.shake,
+                        &[ScreenShake::Off, ScreenShake::Low, ScreenShake::Full],
+                    );
+                    shell.save_settings = true;
+                }
                 _ if trial => continue,
                 "aa" if !self.hdr_msaa => continue,
                 "window" | "monitor" | "resolution" if managed => continue,
@@ -522,6 +537,14 @@ impl Video {
             },
         );
         for row in &self.rows {
+            if row.key == "shake" {
+                model.set_fmt(
+                    row.text,
+                    format_args!("Screen shake    /    {:?}", self.shake),
+                );
+                model.set_bool(row.enabled, !trial);
+                continue;
+            }
             let (mut label, enabled) = label(
                 row.key,
                 d,
@@ -1013,6 +1036,26 @@ mod tests {
             assert_eq!(d.quality.scale_range, [0.5, 2.]);
             assert!(d.validate_submission(true).is_ok());
         }
+    }
+
+    #[test]
+    fn shake_saves_without_trial() -> Result<(), Error> {
+        for browser in [false, true] {
+            let mut ui = Ui::default();
+            let mut page = Video::build(&mut ui, THEME, browser, false)?;
+            let mut live = DisplaySettings::default();
+            let mut shell = ShellRequests::default();
+            let status = DisplayStatus::default();
+            page.frame(&mut ui, &mut live, &status, &mut shell);
+            ui.layout([1280, 720]);
+            ui.focus(ui.node(page.screen, "shake").unwrap());
+            ui.input(crate::ui::UiInput::Accept);
+            page.frame(&mut ui, &mut live, &status, &mut shell);
+            assert_eq!(page.shake, ScreenShake::Full);
+            assert!(shell.save_settings && !shell.confirm_display);
+            assert_eq!(live, DisplaySettings::default());
+        }
+        Ok(())
     }
 
     #[test]

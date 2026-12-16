@@ -219,9 +219,9 @@ pub mod camera {
             let ground = near + t * ray;
             (t >= 0.0 && ground.is_finite()).then_some(Vec2::new(ground.x, ground.z))
         }
-        /// Advance camera shake by the camera timeline’s elapsed seconds.
-        pub fn update(&mut self, _time: FrameTime, timelines: &Timelines) {
-            self.advance_shake(timelines.dt(amper_client_core::TimelineId::Camera));
+        /// Advance camera shake in real time so slow motion cannot prolong it.
+        pub fn update(&mut self, time: FrameTime, _timelines: &Timelines) {
+            self.advance_shake(time.real_dt);
         }
     }
 }

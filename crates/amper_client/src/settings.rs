@@ -504,16 +504,107 @@ pub struct AccessibilitySettings {
     /// Request reduced movement in presentation effects.
     pub reduce_motion: bool,
     /// Camera shake strength from zero to one.
-    pub screen_shake: f32,
+    pub screen_shake: ScreenShake,
     /// Flash strength multiplier from zero to one.
     pub flash_intensity: f32,
+}
+
+pub use amper_ui::ScreenShake;
+
+fn shake_default(reduced: bool) -> ScreenShake {
+    if reduced {
+        ScreenShake::Off
+    } else {
+        ScreenShake::Full
+    }
+}
+
+fn reduced_motion() -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        web_sys::window()
+            .and_then(|w| {
+                w.match_media("(prefers-reduced-motion: reduce)")
+                    .ok()
+                    .flatten()
+            })
+            .is_some_and(|m| m.matches())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        objc2_app_kit::NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW,
+        };
+        let mut enabled = 1i32;
+        // SAFETY: the query writes one BOOL to this live, aligned buffer.
+        #[allow(unsafe_code)]
+        let ok = unsafe {
+            SystemParametersInfoW(
+                SPI_GETCLIENTAREAANIMATION,
+                0,
+                std::ptr::addr_of_mut!(enabled).cast(),
+                0,
+            )
+        };
+        ok != 0 && enabled == 0
+    }
+    #[cfg(target_os = "linux")]
+    {
+        static REDUCED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *REDUCED.get_or_init(|| {
+            std::process::Command::new("timeout")
+                .args([
+                    "0.3",
+                    "gsettings",
+                    "get",
+                    "org.gnome.desktop.interface",
+                    "enable-animations",
+                ])
+                .output()
+                .is_ok_and(|o| o.status.success() && o.stdout == b"false\n")
+        })
+    }
+    #[cfg(not(any(
+        target_arch = "wasm32",
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "windows"
+    )))]
+    {
+        false
+    }
+}
+
+#[test]
+fn shake_preferences() {
+    use ScreenShake::*;
+    assert_eq!(shake_default(true), Off);
+    assert_eq!(shake_default(false), Full);
+    for (old, level, saved) in [
+        (0., Off, 0.),
+        (0.2, Low, 0.5),
+        (0.5, Low, 0.5),
+        (0.6, Full, 1.),
+    ] {
+        let data = serde_json::json!({"accessibility":{"screen_shake":old}});
+        let s = Settings::parse(&data.to_string()).unwrap();
+        assert_eq!(s.accessibility.screen_shake, level);
+        assert_eq!(
+            serde_json::to_value(s).unwrap()["accessibility"]["screen_shake"],
+            saved
+        );
+    }
 }
 
 impl Default for AccessibilitySettings {
     fn default() -> Self {
         Self {
             reduce_motion: false,
-            screen_shake: 1.0,
+            screen_shake: shake_default(reduced_motion()),
             flash_intensity: 1.0,
         }
     }
@@ -704,7 +795,7 @@ impl Settings {
         let accessibility = &values["accessibility"];
         let target = &mut settings.accessibility;
         field!(accessibility, target, reduce_motion);
-        field!(accessibility, target, screen_shake, ratio);
+        field!(accessibility, target, screen_shake);
         field!(accessibility, target, flash_intensity, ratio);
         field!(values, settings, game);
         #[cfg(not(target_arch = "wasm32"))]
@@ -786,7 +877,6 @@ impl Settings {
             audio.sfx,
             audio.voice,
             audio.ui,
-            self.accessibility.screen_shake,
             self.accessibility.flash_intensity,
         ]
         .into_iter()

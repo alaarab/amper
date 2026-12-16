@@ -1,13 +1,14 @@
 use super::{Camera, Mat4, Vec2, Vec3};
+use amper_ui::ScreenShake;
 
-/// Camera shake driven by squared trauma. Negative distance, roll and decay act as zero.
+/// Camera shake driven by squared trauma. Distance and duration have hard upper bounds.
 #[derive(Clone, Copy)]
 pub struct Shake {
     /// Phase seed, default 1.
     pub seed: u32,
     /// Maximum displacement in view units, default 0.2.
     pub distance: f32,
-    /// Maximum roll in radians, default 0.04.
+    /// Ignored for compatibility. Shake never rotates the view.
     pub roll: f32,
     /// Trauma lost per second, default 2.
     pub decay: f32,
@@ -17,7 +18,7 @@ impl Default for Shake {
         Self {
             seed: 1,
             distance: 0.2,
-            roll: 0.04,
+            roll: 0.,
             decay: 2.,
         }
     }
@@ -36,10 +37,19 @@ pub(super) struct Motion {
     config: Option<Shake>,
     trauma: f64,
     impact: f64,
-    strength: f32,
+    strength: ScreenShake,
+    age: f64,
+    quiet: f64,
+    triggered: bool,
     phase: f64,
     pub(super) offset: Option<Mat4>,
 }
+// At unit depth and a 90-degree vertical field of view this is about two
+// pixels on a 1080p screen. Clamp before applying the player's multiplier.
+const MAX_DISTANCE: f32 = 0.0036;
+// Allow for rounding when summing f32 frame intervals at the boundary.
+const DURATION: f64 = amper_ui::SHAKE_SECONDS as f64 - f32::EPSILON as f64;
+
 impl Camera {
     /// Enable shake or replace its settings without clearing trauma. Shake starts disabled.
     pub fn enable_shake(&mut self, config: Shake) {
@@ -47,48 +57,68 @@ impl Camera {
     }
     /// Clear the shake offset, accumulated trauma, phase and settings.
     pub fn disable_shake(&mut self) {
-        self.motion = Motion::default();
+        let m = &mut self.motion;
+        m.config = None;
+        m.trauma = 0.;
+        m.impact = 0.;
+        m.phase = 0.;
+        m.offset = None;
     }
     pub(super) fn add_trauma(&mut self, value: f32) {
-        if self.motion.config.is_some() {
+        if self.motion.config.is_some() && value > 0. {
+            self.motion.triggered = true;
             self.motion.trauma = (self.motion.trauma + value.max(0.) as f64).min(1.);
         }
     }
     // Keep a single impact envelope independent of manually authored camera motion.
-    pub(crate) fn impact_shake(&mut self, kick: f32, strength: f32) {
-        self.motion.strength = strength;
+    pub(crate) fn impact_shake(&mut self, kick: f32, level: ScreenShake) {
+        self.motion.strength = level;
+        let strength = f32::from(level);
         self.motion.impact = if strength > 0. {
-            self.motion.impact.max(f64::from(kick))
+            self.motion.impact.max(f64::from(kick)).min(1.)
         } else {
             0.
         };
         if kick * strength > 0. {
+            self.motion.triggered = true;
             self.observer.emit(super::CameraCall::Kick(kick * strength));
         }
     }
     pub(super) fn advance_shake(&mut self, dt: f32) {
         let state = &mut self.motion;
-        if state.config.is_none() && state.impact == 0. {
+        let dt = f64::from(dt.max(0.));
+        // Only a quiet gap arms another burst. Hits can add strength but
+        // cannot move the deadline, even when a game kicks every frame.
+        if std::mem::take(&mut state.triggered) {
+            if state.quiet >= DURATION {
+                state.age = 0.;
+            }
+            state.quiet = 0.;
+        }
+        state.quiet += dt;
+        state.age += dt;
+        let strength = f32::from(state.strength);
+        if state.age >= DURATION || strength <= 0. {
             state.offset = None;
+            state.trauma = 0.;
+            state.impact = 0.;
             return;
         }
         let c = state.config.unwrap_or_default();
-        let dt = dt.max(0.) as f64;
         state.phase += dt;
         state.trauma = (state.trauma - dt * c.decay.max(0.) as f64).max(0.);
         state.impact = (state.impact - dt * f64::from(Shake::default().decay)).max(0.);
-        let amplitude =
-            (state.trauma.powi(2) as f32).max(state.impact.powi(2) as f32 * state.strength);
+        let envelope = (1. - state.age / DURATION).max(0.);
+        let amplitude = state.trauma.max(state.impact).min(envelope).powi(2) as f32 * strength;
         state.offset = (amplitude > 0.).then(|| {
             let wave = |freq: f64| {
                 (state.phase * freq + f64::from(c.seed.wrapping_mul(2654435761)) * 1e-8).sin()
                     as f32
             };
             let xy = Vec2::new(wave(83.), wave(107.)).clamp_length_max(1.)
-                * c.distance.max(0.)
+                * c.distance.clamp(0., MAX_DISTANCE)
                 * amplitude;
             Mat4::from_translation(xy.extend(0.))
-                * Mat4::from_rotation_z(wave(71.) * amplitude * c.roll.max(0.))
         });
     }
     /// Returns the smoothed target for the caller's view matrix.
@@ -145,7 +175,7 @@ mod tests {
                 dt,
             );
             zoom = Camera::smooth_zoom(zoom, 3., 5., dt);
-            c.advance_shake(dt);
+            c.advance_shake(dt * 0.5);
         }
         (c.listener(), zoom, c.view().unwrap())
     }
@@ -159,8 +189,48 @@ mod tests {
         assert!(
             m.w_axis.truncate().length() > 0.
                 && m.w_axis.truncate().length() <= 0.2
-                && m.x_axis.y != 0.
+                && m.x_axis.y == 0.
         );
+    }
+    #[test]
+    fn one_kick_expires_without_decay() {
+        let mut c = Camera::default();
+        c.enable_shake(Shake {
+            decay: 0.,
+            ..Default::default()
+        });
+        c.kick(f32::MAX);
+        c.advance_shake(0.01);
+        assert!(c.motion.offset.is_some());
+        c.advance_shake(0.14);
+        assert!(c.motion.offset.is_none());
+    }
+    #[test]
+    fn burst_deadline_and_cap() {
+        let mut c = Camera::default();
+        c.enable_shake(Shake {
+            distance: f32::MAX,
+            roll: f32::MAX,
+            decay: 0.,
+            seed: 7,
+        });
+        for i in 1..=60 {
+            c.kick(f32::MAX);
+            c.impact_shake(f32::MAX, ScreenShake::Full);
+            c.advance_shake(0.01);
+            if i < 15 {
+                let m = c.motion.offset.unwrap();
+                assert!(m.w_axis.truncate().length() <= MAX_DISTANCE);
+                assert_eq!(m, Mat4::from_translation(m.w_axis.truncate()));
+            } else {
+                assert!(c.motion.offset.is_none());
+            }
+        }
+        c.advance_shake(0.2);
+        c.kick(1.);
+        c.impact_shake(0., ScreenShake::Off);
+        c.advance_shake(0.01);
+        assert!(c.motion.offset.is_none());
     }
     #[test]
     fn dead_zone_and_edges() {

@@ -2,6 +2,13 @@
 
 Use the stock Video modal to edit the player's display settings.
 
+**Screen shake** cycles through Off, Low and Full. It takes effect and saves
+immediately, without a countdown. Low halves the movement. Full is the default
+unless the system requests reduced motion, in which case the default is Off.
+A saved choice takes priority. Even at Full, camera shake moves at most
+0.0036 view units and UI elements move at most two pixels. Neither rotates.
+A burst fades within 150 ms, even with repeated hits.
+
 With [menu-first startup](the-frame.md#show-a-menu-while-desktop-shaders-compile),
 you can edit the draft while shaders compile. Apply, Keep and Revert unlock
 after the first scene presents. No trial or rollback runs during startup.
