@@ -1,0 +1,51 @@
+name: CI
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  quick:
+    # Headless frames and lavapipe tests are pinned to Ubuntu 24.04 with Mesa 25.2.8, the same pins as ci/Dockerfile.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      LP_NUM_THREADS: "2"
+      RUST_TEST_THREADS: "2"
+    steps:
+      - uses: actions/checkout@v4
+      - run: scripts/audit-public
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: cargo-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+      - name: Install Linux build dependencies and the repository toolchain
+        run: |
+          # Mesa comes from the archive snapshot ci/Dockerfile pins, so lavapipe matches the reference image.
+          snapshot=$(sed -n 's/^ARG APT_SNAPSHOT=//p' ci/Dockerfile)
+          mesa=$(sed -n 's/^ARG MESA=//p' ci/Dockerfile)
+          echo "deb https://snapshot.ubuntu.com/ubuntu/$snapshot noble-updates main universe" | sudo tee /etc/apt/sources.list.d/mesa-snapshot.list
+          sudo apt-get update
+          sudo apt-get install -y --allow-downgrades libwayland-dev libxkbcommon-dev libasound2-dev libudev-dev libdbus-1-dev libegl1 ffmpeg \
+            "mesa-vulkan-drivers=$mesa" "libgl1-mesa-dri=$mesa" "mesa-libgallium=$mesa" "libgbm1=$mesa" "libglx-mesa0=$mesa" "libegl-mesa0=$mesa"
+          dpkg-query -W mesa-vulkan-drivers libgl1-mesa-dri
+          rustup show active-toolchain
+          cargo fmt --all -- --check
+      - name: Install the glTF validator the art pipeline runs
+        run: |
+          dir="$RUNNER_TEMP/gltf-validator"
+          mkdir -p "$dir/bin"
+          npm install --prefix "$dir" --no-audit --no-fund gltf-validator@2.0.0-dev.3.10
+          cp ci/gltf-validator.mjs "$dir/"
+          printf '#!/bin/sh\nexec node "%s/gltf-validator.mjs" "$@"\n' "$dir" > "$dir/bin/gltf_validator"
+          chmod +x "$dir/bin/gltf_validator"
+          echo "$dir/bin" >> "$GITHUB_PATH"
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      # Software Vulkan handles portable tests. Exact captures need the pinned Mesa image, and gi::tests::gameplay
+      # asserts frame-time budgets that a shared 4-core runner can't hold; the gitboy heavy pipeline runs all three.
+      - run: cargo test --workspace --no-fail-fast -- --skip lavapipe_ --skip cosmetic_variants_golden --skip debug_views --skip gi::tests::gameplay
+      - run: cargo build --locked -p amper_client --target wasm32-unknown-unknown --features net,webgpu
+      - run: cargo build --locked -p amper_client --target wasm32-unknown-unknown --features net,webgl2

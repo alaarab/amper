@@ -1,0 +1,56 @@
+name: Heavy CI
+on:
+  push:
+    branches: [engine, 'release/*']
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: Full commit SHA on a reviewed release or engine branch
+        required: true
+        type: string
+permissions: {}
+jobs:
+  trigger:
+    if: >-
+      github.repository == 'alaarab/amper' &&
+      github.actor == github.repository_owner &&
+      github.triggering_actor == github.repository_owner
+    runs-on: ubuntu-latest
+    timeout-minutes: 7
+    steps:
+      - name: Start heavy checks for this commit
+        env:
+          GITBOY_URL: ${{ secrets.GITBOY_URL }}
+          GITBOY_TRIGGER_TOKEN: ${{ secrets.GITBOY_TRIGGER_TOKEN }}
+          SHA: ${{ inputs.sha || github.sha }}
+        shell: bash
+        run: |
+          if [[ -z $GITBOY_URL || -z $GITBOY_TRIGGER_TOKEN ]]; then
+            echo "gitboy heavy CI not configured"
+            exit 0
+          fi
+          [[ $SHA =~ ^[0-9a-f]{40}$ ]] || { echo "Invalid commit SHA"; exit 1; }
+          api="${GITBOY_URL%/}/api/v1/repos/$GITHUB_REPOSITORY"
+          post() {
+            printf 'Authorization: Bearer %s\n' "$GITBOY_TRIGGER_TOKEN" |
+              curl --silent --max-time 15 -X POST -H @- "$@" 2>/dev/null
+          }
+          post -o /dev/null "$api/mirror/sync" || true
+          payload=$(jq -cn --arg sha "$SHA" '{ref:$sha,variables:{AMPER_HEAVY_CI:"true"}}')
+          reply=$(mktemp)
+          trap 'rm -f "$reply"' EXIT
+          for attempt in $(seq 1 12); do
+            code=$(post -o "$reply" -w '%{http_code}' -H 'Content-Type: application/json' --data "$payload" "$api/pipelines") ||
+              { echo "Could not reach gitboy"; exit 1; }
+            case "$code" in
+              2??)
+                jq -e --arg sha "$SHA" '.sha == $sha' "$reply" >/dev/null 2>&1 ||
+                  { echo "Could not verify pipeline commit"; exit 1; }
+                echo "Heavy CI started for $SHA"
+                exit 0 ;;
+              400) sleep 15 ;;
+              *) echo "Pipeline request failed (HTTP $code)"; exit 1 ;;
+            esac
+          done
+          echo "Timed out waiting for the pull mirror"
+          exit 1
