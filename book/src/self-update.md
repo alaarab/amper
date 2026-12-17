@@ -31,3 +31,7 @@ Your release key signs the version and the file list. The server can still fill 
 7. Keep the version moving forward yourself. An older release that you signed still verifies, so a server can offer it again. If that matters for your game, compare the signed `version` with the running build's before you call `plan` and refuse anything older. `version` is a string, so parse it as a semantic version first: compared as text, `1.10.0` sorts before `1.9.0`.
 
 8. Test it: publish a build, edit one file hash in the served `manifest.json` and check that the game refuses the update.
+
+## Turn updates off for a test
+
+Set `AMPER_NO_UPDATE=1` to keep the build that is running. `plan` then returns an empty plan, so the game reports its build as current, and `download` and `apply` fail without changing the install. An empty value or `0` leaves updates on. The [Windows boot check](windows-boot-check.md) sets the variable, so a staged build cannot update itself to the release the server still offers. A game that never calls `plan` needs its own check: read `amper_update::updates_off()`.

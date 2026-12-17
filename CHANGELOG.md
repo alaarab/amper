@@ -5,6 +5,17 @@ All notable changes to Amper are recorded here. The format follows
 follow semantic versioning yet: one release may rename a method, add a field or
 change a JSON key.
 
+## [Unreleased]
+
+### Added
+
+- `AMPER_NO_UPDATE` turns self-update off for a process: `amper_update::plan`
+  finds nothing to fetch, and `download` and `apply` refuse.
+  `amper_update::updates_off()` reports it (#17).
+- The Windows boot check sets `AMPER_NO_UPDATE=1` on every launch, so a staged
+  build cannot update itself mid-run. `--updates` leaves updates on, and
+  `--env NAME=VALUE` passes more variables to the game (#17).
+
 ## [0.3.7] - 2026-12-16
 
 Vulkan on Windows no longer freezes after the first frame. Games move from

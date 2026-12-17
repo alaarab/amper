@@ -1,7 +1,7 @@
 use crate::{
-    FileEntry, LOCAL_MANIFEST, Manifest, OLD_SUFFIX, STAGING_DIR, hash_file,
+    FileEntry, LOCAL_MANIFEST, Manifest, NO_UPDATE_ENV, OLD_SUFFIX, STAGING_DIR, hash_file,
     manifest::{hex, invalid},
-    safe_path,
+    safe_path, updates_off,
 };
 use sha2::{Digest, Sha256};
 use std::{
@@ -35,8 +35,17 @@ impl Plan {
 /// and either the last applied manifest ([LOCAL_MANIFEST]) lists the same hash for it or its
 /// contents hash the same, so only an install without that manifest reads every file. A file
 /// that manifest lists and `remote` does not is one an earlier release put there, and goes;
-/// anything else in the directory is not the updater's and stays.
+/// anything else in the directory is not the updater's and stays. With updates off
+/// ([updates_off]) the plan is empty.
 pub fn plan(dir: &Path, remote: &Manifest) -> io::Result<Plan> {
+    if updates_off() {
+        return Ok(Plan {
+            version: remote.version.clone(),
+            files: Vec::new(),
+            bytes: 0,
+            removed: Vec::new(),
+        });
+    }
     let local = fs::read(dir.join(LOCAL_MANIFEST))
         .ok()
         .and_then(|bytes| Manifest::parse(&bytes).ok());
@@ -80,13 +89,14 @@ pub fn plan(dir: &Path, remote: &Manifest) -> io::Result<Plan> {
 /// Downloads every planned file into [STAGING_DIR] under `dir`. `fetch` writes one file's body;
 /// each is checked against its listed size and hash as it arrives, so a short, long or altered
 /// body fails here and nothing in the install changes. `progress` receives byte counts as they
-/// are written.
+/// are written. Fails with updates off ([updates_off]).
 pub fn download(
     dir: &Path,
     plan: &Plan,
     fetch: &mut dyn FnMut(&FileEntry, &mut dyn Write) -> io::Result<()>,
     progress: &mut dyn FnMut(u64),
 ) -> io::Result<()> {
+    refuse_when_off()?;
     let staging = dir.join(STAGING_DIR);
     match fs::remove_dir_all(&staging) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
@@ -120,6 +130,13 @@ pub fn download(
     result
 }
 
+fn refuse_when_off() -> io::Result<()> {
+    if updates_off() {
+        return Err(io::Error::other(format!("updates are off ({NO_UPDATE_ENV} is set)")));
+    }
+    Ok(())
+}
+
 struct Checked<'a> {
     file: fs::File,
     hasher: Sha256,
@@ -149,8 +166,9 @@ impl Write for Checked<'_> {
 /// replaces is first renamed aside, which Windows allows for a running executable; on any
 /// failure every file already moved is put back and the install is as it was. Once the
 /// release is recorded, the files it no longer lists are deleted, with any directory that
-/// empties; one that cannot be deleted is left behind.
+/// empties; one that cannot be deleted is left behind. Fails with updates off ([updates_off]).
 pub fn apply(dir: &Path, remote: &Manifest, plan: &Plan) -> io::Result<()> {
+    refuse_when_off()?;
     let staging = dir.join(STAGING_DIR);
     let mut uses = BTreeMap::<&str, usize>::new();
     for entry in &plan.files {

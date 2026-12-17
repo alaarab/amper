@@ -4,7 +4,8 @@
 # Runs in WSL on the Windows test machine, or from another host with --host to run there over ssh.
 #
 #   tools/windows-boot-matrix/run --exe 'C:\path\Game.exe' --key game [--key other] \
-#       [--modes auto,d3d12,vulkan] [--out DIR] [--warm-limit 20] [--cold-limit 60] [--busy REGEX]
+#       [--modes auto,d3d12,vulkan] [--out DIR] [--warm-limit 20] [--cold-limit 60] [--busy REGEX] \
+#       [--env NAME=VALUE]... [--updates]
 #   tools/windows-boot-matrix/run --zip URL-or-path --exe-name Game.exe --key game ...
 #
 # Profile safety: every launch gets AMPER_PROFILE_DIR (and APPDATA, LOCALAPPDATA) pointing at a
@@ -12,6 +13,10 @@
 # so must the game's own files (amper_client::settings::config_dir and data_local_dir). The
 # player's Roaming\<key> and Local\<key> are only read: a build without the override is refused,
 # and the matrix stops if a run changes them.
+#
+# Every launch gets AMPER_NO_UPDATE=1, so a game on amper_update keeps the build under test even
+# when its server offers another; --updates leaves updates on. --env NAME=VALUE (repeatable) sets
+# more variables for the game, such as its own switch for updates.
 #
 # A run reaches the menu when the engine presents its first scene (`amper:first-present`) and the
 # window then keeps answering and presenting new frames for 15 s (`amper:frames`, from
@@ -28,6 +33,8 @@ cold_limit=60
 keys=()
 exe= zip= exe_name= out= host= label= busy_extra=
 game_args=()
+game_env=()
+updates=off
 while [ $# -gt 0 ]; do
     case $1 in
         --exe) exe=$2; shift 2 ;;
@@ -41,8 +48,12 @@ while [ $# -gt 0 ]; do
         --warm-limit) warm_limit=$2; shift 2 ;;
         --cold-limit) cold_limit=$2; shift 2 ;;
         --host) host=$2; shift 2 ;;
+        --env)
+            [[ $2 =~ ^[A-Za-z_][A-Za-z0-9_]*= ]] || { echo "--env takes NAME=VALUE: $2" >&2; exit 2; }
+            game_env+=("$2"); shift 2 ;;
+        --updates) updates=on; shift ;;
         --) shift; game_args=("$@"); break ;;
-        -h|--help) sed -n 2,20p "$0"; exit 0 ;;
+        -h|--help) sed -n 2,26p "$0"; exit 0 ;;
         *) echo "unknown argument: $1" >&2; exit 2 ;;
     esac
 done
@@ -58,6 +69,8 @@ if [ -n "$host" ]; then
     [ -n "$exe_name" ] && args+=(--exe-name "$exe_name")
     [ -n "$label" ] && args+=(--label "$label")
     [ -n "$busy_extra" ] && args+=(--busy "$busy_extra")
+    for kv in ${game_env[@]+"${game_env[@]}"}; do args+=(--env "$kv"); done
+    [ "$updates" = on ] && args+=(--updates)
     # Results go on the Windows drive: the game writes its standard error there.
     remote_out=$(ssh "$host" 'd=$(wslpath "$(cd /mnt/c && /mnt/c/Windows/System32/cmd.exe /c "echo %TEMP%" | tr -d "\r")")/amper-boot-out-$$ && mkdir -p "$d" && echo "$d"')
     args+=(--modes "$modes" --warm-limit "$warm_limit" --cold-limit "$cold_limit" --out "$remote_out")
@@ -161,6 +174,12 @@ for smi in "$win/nvidia-smi.exe" /usr/lib/wsl/lib/nvidia-smi; do
 done
 echo "gpu: $gpu${nv:+ (NVIDIA $nv)}" > "$out/summary.txt"
 echo "frame heartbeat: $heartbeat" >> "$out/summary.txt"
+[ "$updates" = off ] && game_env=(AMPER_NO_UPDATE=1 ${game_env[@]+"${game_env[@]}"})
+echo "updates: $updates" >> "$out/summary.txt"
+# Names only: a value may be private.
+env_names=AMPER_PROFILE_DIR:APPDATA:LOCALAPPDATA:AMPER_FRAME_HEARTBEAT
+for kv in ${game_env[@]+"${game_env[@]}"}; do env_names+=:${kv%%=*}; done
+echo "game environment: ${env_names//:/ }" >> "$out/summary.txt"
 ps_out=$(wslpath -w "$out")
 ps_boot=$(wslpath -w "$work/boot.ps1")
 cp "$here/boot.ps1" "$work/boot.ps1"
@@ -174,9 +193,9 @@ for mode in "${mode_list[@]}"; do
         settings_for "$mode"
         limit=$warm_limit; [ $run = cold ] && limit=$cold_limit
         tag="$name-$mode-$run"
-        json=$(AMPER_PROFILE_DIR=$(wslpath -w "$profile") APPDATA=$(wslpath -w "$profile/config") \
-            LOCALAPPDATA=$(wslpath -w "$profile/local") AMPER_FRAME_HEARTBEAT=1 \
-            WSLENV=AMPER_PROFILE_DIR:APPDATA:LOCALAPPDATA:AMPER_FRAME_HEARTBEAT \
+        json=$(for kv in ${game_env[@]+"${game_env[@]}"}; do export "$kv"; done
+            AMPER_PROFILE_DIR=$(wslpath -w "$profile") APPDATA=$(wslpath -w "$profile/config") \
+            LOCALAPPDATA=$(wslpath -w "$profile/local") AMPER_FRAME_HEARTBEAT=1 WSLENV=$env_names \
             run_ps -NoProfile -ExecutionPolicy Bypass -File "$ps_boot" -Exe "$exe" -OutDir "$ps_out" -Name "$tag" \
                 -MaxWait $((cold_limit + 30)) -HangAfter "$cold_limit" ${game_args[@]+-GameArgs "${game_args[@]}"} | tr -d '\r' | tail -1)
         echo "$json" >> "$out/runs.jsonl"
