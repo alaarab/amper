@@ -5,10 +5,19 @@ All notable changes to Amper are recorded here. The format follows
 follow semantic versioning yet: one release may rename a method, add a field or
 change a JSON key.
 
-## [Unreleased]
+## [0.3.8] - 2026-12-16
+
+Ogg Opus sound and music, and a switch that keeps a build from updating itself.
+Games move from `v0.3.7` by changing the tag, including the `wgpu-hal` patch
+line.
 
 ### Added
 
+- Ogg Opus clips (one mono or stereo stream) decode on the bank decode
+  threads, off the main thread with `load_bank_deferred`, so a game hands over
+  the file's bytes and decodes nothing itself. Streamed Opus music decodes one
+  packet at a time instead of being held as PCM. In the browser, Opus music
+  decodes whole (#18).
 - `AMPER_NO_UPDATE` turns self-update off for a process: `amper_update::plan`
   finds nothing to fetch, and `download` and `apply` refuse.
   `amper_update::updates_off()` reports it (#17).
