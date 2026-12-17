@@ -50,6 +50,7 @@ pub use routing::{BusMix, Occlusion, Steal};
 mod fx;
 mod layout;
 mod mixer;
+mod opus;
 pub use fx::{Effect, Insert, Tuning};
 pub use kira::Frame as StereoFrame;
 pub use layout::{BusLayout, BusRenderer, Room, Strip};

@@ -319,6 +319,17 @@ where
                 })?
             }
             #[cfg(not(target_arch = "wasm32"))]
+            Media::Stream { bytes, .. } if crate::opus::is_ogg_opus(bytes.as_ref()) => {
+                let source =
+                    StreamingSoundData::from_decoder(crate::opus::OpusStream::new(bytes.clone())?)
+                        .loop_region(..);
+                track.play(MusicData {
+                    source,
+                    ramp,
+                    charge: None,
+                })?
+            }
+            #[cfg(not(target_arch = "wasm32"))]
             Media::Stream { bytes, .. } => {
                 let source =
                     StreamingSoundData::from_cursor(Cursor::new(bytes.clone()))?.loop_region(..);
