@@ -53,6 +53,10 @@
 //! client asks for its own ([PLATFORM], [manifest_path], [file_path]).
 //!
 //! The transport is the caller's: [download] takes a fetch function that writes one file's body.
+//!
+//! Setting `AMPER_NO_UPDATE` ([NO_UPDATE_ENV]) turns updates off for the process: [plan] finds
+//! nothing to fetch, and [download] and [apply] refuse. A build under test then stays the build
+//! it is, even when the server offers another one.
 
 mod client;
 mod manifest;
@@ -85,6 +89,16 @@ pub fn manifest_path(platform: &str) -> String {
 /// The request for the file with this SHA-256 in `platform`'s release.
 pub fn file_path(platform: &str, sha256: &str) -> String {
     format!("/update/{platform}/files/{sha256}")
+}
+
+/// Set to any value except empty or `0` to turn updates off ([updates_off]).
+pub const NO_UPDATE_ENV: &str = "AMPER_NO_UPDATE";
+
+/// Whether [NO_UPDATE_ENV] turns updates off for this process. [plan] then returns an empty plan,
+/// so a game reports its build as current, and [download] and [apply] fail without touching the
+/// install.
+pub fn updates_off() -> bool {
+    std::env::var_os(NO_UPDATE_ENV).is_some_and(|value| !value.is_empty() && value != "0")
 }
 
 /// The manifest of the files in place, kept in the install directory.

@@ -589,3 +589,39 @@ fn clients_accept_only_manifests_signed_by_a_release_key() {
         );
     }
 }
+
+/// Runs in a child test process with `AMPER_NO_UPDATE=1`, since the variable is per process.
+#[test]
+fn amper_no_update_leaves_the_install_as_it_is() {
+    let name = "tests::amper_no_update_leaves_the_install_as_it_is";
+    if !updates_off() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--test-threads=1"])
+            .env(NO_UPDATE_ENV, "1")
+            .status()
+            .unwrap();
+        assert!(
+            status.success(),
+            "the child run with {NO_UPDATE_ENV}=1 failed"
+        );
+        return;
+    }
+    let (release_dir, remote) = release(&[("game.exe", "new build")], "2.0");
+    let install = Dir::new();
+    install.write("game.exe", "build under test");
+
+    let plan = plan(&install.0, &remote).unwrap();
+    assert!(plan.is_empty(), "a game must see its build as current");
+
+    let full = Plan {
+        version: remote.version.clone(),
+        bytes: remote.files[0].size,
+        files: remote.files.clone(),
+        removed: Vec::new(),
+    };
+    let release = Release::new(&release_dir.0);
+    assert!(download(&install.0, &full, &mut fetch_from(&release), &mut |_| {}).is_err());
+    assert!(apply(&install.0, &remote, &full).is_err());
+    assert_eq!(install.read("game.exe"), "build under test");
+    assert!(!install.0.join(STAGING_DIR).exists());
+}

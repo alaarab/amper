@@ -15,6 +15,17 @@ A game must put its own player files in the same place. Call
 `amper_client::settings::config_dir()` and `data_local_dir()` instead of the
 `dirs` crate for preferences, logs, replays and keys.
 
+## Keep the build under test
+
+A game that updates itself would replace a staged build with the release its
+server still offers, and the check would lose the process. Every launch sets
+`AMPER_NO_UPDATE=1`, which turns `amper_update` off; see
+[Ship signed updates](self-update.md). `--updates` leaves updates on.
+
+`--env NAME=VALUE` sets another variable for the game, and can be repeated, for
+example a game's own switch for updates. `summary.txt` lists the variable
+names, not their values.
+
 ## Run the check
 
 Run `tools/windows-boot-matrix/run` in WSL on the Windows machine, or from
