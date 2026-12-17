@@ -1,9 +1,11 @@
 //! Ogg Opus clips: symphonia reads the Ogg pages, and a pure-Rust decoder decodes the packets.
 //!
-//! Opus always decodes at 48 kHz. Each packet is trimmed by the encoder delay and end padding that
-//! the Ogg reader marks on it, so a clip has exactly the frames that were encoded.
+//! Opus always decodes at 48 kHz. The decoder drops the header's pre-skip (the encoder's delay) itself, because
+//! the Ogg reader leaves it in the first packets, and the end padding the reader trims from the last packet. A
+//! clip therefore has exactly the frames that were encoded.
 
 use amper_client_core::Error;
+use kira::Frame;
 use opus_decoder::OpusDecoder;
 use symphonia::core::{
     codecs::{audio::AudioCodecParameters, audio::well_known::CODEC_ID_OPUS},
@@ -12,7 +14,6 @@ use symphonia::core::{
 #[cfg(not(target_arch = "wasm32"))]
 use {
     crate::bank::ClipBytes,
-    kira::Frame,
     std::io::Cursor,
     symphonia::core::{
         codecs::CodecParameters,
@@ -40,39 +41,80 @@ pub(crate) fn is_opus(params: &AudioCodecParameters) -> bool {
     params.codec == CODEC_ID_OPUS
 }
 
-/// One Opus decoder, reusable across clips with the same channel count and gain after [`OpusTrack::reset`].
+/// What decoding needs from an Opus identification header.
+#[derive(Clone, Copy, PartialEq)]
+struct Header {
+    channels: usize,
+    /// Output gain in Q7.8 dB.
+    gain_q8: i16,
+    /// Frames the encoder put before the first real one.
+    pre_skip: usize,
+}
+
+impl Header {
+    fn read(params: &AudioCodecParameters) -> Result<Self, Error> {
+        let head = params
+            .extra_data
+            .as_deref()
+            .filter(|head| head.len() >= 19 && head.starts_with(b"OpusHead"))
+            .ok_or("Opus clip has no identification header")?;
+        let channels = usize::from(head[9]);
+        // Mapping family 0 is one mono or stereo stream; other families carry several streams.
+        if !(1..=2).contains(&channels) || head[18] != 0 {
+            return Err("Opus clips must be one mono or stereo stream".into());
+        }
+        Ok(Self {
+            channels,
+            gain_q8: i16::from_le_bytes([head[16], head[17]]),
+            pre_skip: usize::from(u16::from_le_bytes([head[10], head[11]])),
+        })
+    }
+}
+
+/// One Opus decoder, reused across clips with the same channel count and gain ([`OpusTrack::start`]).
 pub(crate) struct OpusTrack {
     decoder: OpusDecoder,
-    channels: usize,
-    gain_q8: i16,
+    header: Header,
+    /// Pre-skip frames still to drop.
+    skip: usize,
     pcm: Vec<f32>,
 }
 
 impl OpusTrack {
-    /// Reads the channel count and output gain from the Opus header in `params`.
     pub(crate) fn new(params: &AudioCodecParameters) -> Result<Self, Error> {
-        let (channels, gain_q8) = header(params)?;
-        let decoder = OpusDecoder::new(OPUS_RATE, channels).map_err(|error| error.to_string())?;
+        let header = Header::read(params)?;
+        let decoder =
+            OpusDecoder::new(OPUS_RATE, header.channels).map_err(|error| error.to_string())?;
         Ok(Self {
             decoder,
-            channels,
-            gain_q8,
-            pcm: vec![0.0; MAX_PACKET_FRAMES * channels],
+            header,
+            skip: header.pre_skip,
+            pcm: vec![0.0; MAX_PACKET_FRAMES * header.channels],
         })
     }
 
-    /// Whether this decoder can decode the track `params` describes once it is reset.
+    /// Whether this decoder can decode the track `params` describes after [`OpusTrack::start`].
     pub(crate) fn fits(&self, params: &AudioCodecParameters) -> bool {
-        header(params).is_ok_and(|header| header == (self.channels, self.gain_q8))
+        Header::read(params).is_ok_and(|header| {
+            (header.channels, header.gain_q8) == (self.header.channels, self.header.gain_q8)
+        })
+    }
+
+    /// Returns the decoder to a new decoder's state for the track `params` describes.
+    pub(crate) fn start(&mut self, params: &AudioCodecParameters) -> Result<(), Error> {
+        self.header = Header::read(params)?;
+        self.restart();
+        Ok(())
+    }
+
+    /// Returns the decoder to a new decoder's state for the same track, to decode it again from the start.
+    pub(crate) fn restart(&mut self) {
+        self.decoder.reset();
+        self.skip = self.header.pre_skip;
     }
 
     pub(crate) fn channels(&self) -> usize {
-        self.channels
-    }
-
-    /// Returns the decoder to a new decoder's state, for the next clip or after a seek.
-    pub(crate) fn reset(&mut self) {
-        self.decoder.reset();
+        self.header.channels
     }
 
     /// Decodes one packet and returns its kept samples, interleaved when stereo.
@@ -81,31 +123,29 @@ impl OpusTrack {
             .decoder
             .decode_float(&packet.data, &mut self.pcm, false)
             .map_err(|error| format!("Opus packet: {error}"))?;
-        let start = usize::try_from(packet.trim_start.get()).map_or(frames, |trim| trim.min(frames));
-        let end = usize::try_from(packet.trim_end.get())
-            .map_or(start, |trim| frames.saturating_sub(trim).max(start));
-        let kept = &mut self.pcm[start * self.channels..end * self.channels];
-        if self.gain_q8 != 0 {
-            let gain = 10f32.powf(f32::from(self.gain_q8) / (20.0 * 256.0));
+        let skipped = self.skip.min(frames);
+        self.skip -= skipped;
+        let trim_start = usize::try_from(packet.trim_start.get()).unwrap_or(frames);
+        let start = skipped.max(trim_start).min(frames);
+        let trim_end = usize::try_from(packet.trim_end.get()).unwrap_or(frames);
+        let end = frames.saturating_sub(trim_end).max(start);
+        let channels = self.header.channels;
+        let kept = &mut self.pcm[start * channels..end * channels];
+        if self.header.gain_q8 != 0 {
+            let gain = 10f32.powf(f32::from(self.header.gain_q8) / (20.0 * 256.0));
             kept.iter_mut().for_each(|sample| *sample *= gain);
         }
         Ok(kept)
     }
 }
 
-/// The channel count and output gain (Q7.8 dB) of an Opus identification header.
-fn header(params: &AudioCodecParameters) -> Result<(usize, i16), Error> {
-    let head = params
-        .extra_data
-        .as_deref()
-        .filter(|head| head.len() >= 19 && head.starts_with(b"OpusHead"))
-        .ok_or("Opus clip has no identification header")?;
-    let channels = usize::from(head[9]);
-    // Mapping family 0 is one mono or stereo stream; other families carry several streams.
-    if !(1..=2).contains(&channels) || head[18] != 0 {
-        return Err("Opus clips must be one mono or stereo stream".into());
-    }
-    Ok((channels, i16::from_le_bytes([head[16], head[17]])))
+/// Interleaved stereo samples as frames.
+pub(crate) fn stereo_frames(samples: &[f32]) -> impl Iterator<Item = Frame> + '_ {
+    samples
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&[left, right]| Frame::new(left, right))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -125,13 +165,18 @@ pub(crate) struct OpusStream {
 #[cfg(not(target_arch = "wasm32"))]
 impl OpusStream {
     pub(crate) fn new(bytes: ClipBytes) -> Result<Self, Error> {
-        let (reader, track_id, params, frames) = open(bytes.clone())?;
-        let frames = frames.ok_or("streamed Opus needs the clip's length from its last Ogg page")?;
+        let opened = Opened::new(bytes.clone())?;
+        let track = OpusTrack::new(&opened.params)?;
+        // The reader counts the pre-skip frames as part of the track.
+        let frames = opened
+            .frames
+            .ok_or("streamed Opus needs the clip's length from its last Ogg page")?
+            .saturating_sub(track.header.pre_skip);
         Ok(Self {
             bytes,
-            reader,
-            track_id,
-            track: OpusTrack::new(&params)?,
+            reader: opened.reader,
+            track_id: opened.track_id,
+            track,
             frames,
             position: 0,
             pending: None,
@@ -147,14 +192,12 @@ impl OpusStream {
             if packet.track_id != self.track_id {
                 continue;
             }
+            let mono = self.track.channels() == 1;
             let samples = self.track.decode(&packet)?;
-            let frames: Vec<Frame> = if self.track.channels() == 1 {
+            let frames: Vec<Frame> = if mono {
                 samples.iter().copied().map(Frame::from_mono).collect()
             } else {
-                samples
-                    .chunks_exact(2)
-                    .map(|pair| Frame::new(pair[0], pair[1]))
-                    .collect()
+                stereo_frames(samples).collect()
             };
             if !frames.is_empty() {
                 self.position += frames.len();
@@ -162,7 +205,10 @@ impl OpusStream {
             }
         }
         // Kira keeps decoding until it reaches the length it was given, so an early end is padded with silence.
-        let missing = self.frames.saturating_sub(self.position).min(MAX_PACKET_FRAMES);
+        let missing = self
+            .frames
+            .saturating_sub(self.position)
+            .min(MAX_PACKET_FRAMES);
         self.position += missing;
         Ok(vec![Frame::ZERO; missing])
     }
@@ -190,9 +236,8 @@ impl kira::sound::streaming::Decoder for OpusStream {
     /// Restarts from the beginning and decodes up to `index`: Opus needs the packets before a point to decode it
     /// cleanly, and music seeks are rare (a loop returns to the start).
     fn seek(&mut self, index: usize) -> Result<usize, Self::Error> {
-        let (reader, ..) = open(self.bytes.clone()).map_err(io_error)?;
-        self.reader = reader;
-        self.track.reset();
+        self.reader = Opened::new(self.bytes.clone()).map_err(io_error)?.reader;
+        self.track.restart();
         self.position = 0;
         self.pending = None;
         let target = index.min(self.frames);
@@ -214,29 +259,45 @@ impl kira::sound::streaming::Decoder for OpusStream {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-/// Opens an Ogg Opus clip: its reader, track, codec parameters and frame count (without delay and padding).
-fn open(
-    bytes: ClipBytes,
-) -> Result<(Box<dyn FormatReader>, u32, AudioCodecParameters, Option<usize>), Error> {
-    let stream = MediaSourceStream::new(Box::new(Cursor::new(bytes)), Default::default());
-    let reader = symphonia::default::get_probe().probe(
-        &Default::default(),
-        stream,
-        Default::default(),
-        Default::default(),
-    )?;
-    let track = reader
-        .default_track(TrackType::Audio)
-        .ok_or("audio clip has no default track")?;
-    let Some(CodecParameters::Audio(params)) = track.codec_params.as_ref() else {
-        return Err("audio clip has no default track".into());
-    };
-    if !is_opus(params) {
-        return Err("not an Opus clip".into());
+/// An Ogg Opus clip opened for reading.
+struct Opened {
+    reader: Box<dyn FormatReader>,
+    track_id: u32,
+    params: AudioCodecParameters,
+    /// The reader's frame count, which includes the pre-skip.
+    frames: Option<usize>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Opened {
+    fn new(bytes: ClipBytes) -> Result<Self, Error> {
+        let stream = MediaSourceStream::new(Box::new(Cursor::new(bytes)), Default::default());
+        let reader = symphonia::default::get_probe().probe(
+            &Default::default(),
+            stream,
+            Default::default(),
+            Default::default(),
+        )?;
+        let track = reader
+            .default_track(TrackType::Audio)
+            .ok_or("audio clip has no default track")?;
+        let Some(CodecParameters::Audio(params)) = track.codec_params.as_ref() else {
+            return Err("audio clip has no default track".into());
+        };
+        if !is_opus(params) {
+            return Err("not an Opus clip".into());
+        }
+        let frames = track
+            .num_frames
+            .and_then(|frames| usize::try_from(frames).ok());
+        let (track_id, params) = (track.id, params.clone());
+        Ok(Self {
+            reader,
+            track_id,
+            params,
+            frames,
+        })
     }
-    let frames = track.num_frames.and_then(|frames| usize::try_from(frames).ok());
-    let (id, params) = (track.id, params.clone());
-    Ok((reader, id, params, frames))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -320,14 +381,25 @@ mod tests {
     fn streamed_opus_matches_the_decoded_clip_and_seeks() {
         let clip = Decoders::default().decode(STEREO.into()).unwrap();
         let mut stream = OpusStream::new(ClipBytes::from(Arc::<[u8]>::from(STEREO))).unwrap();
-        assert_eq!((stream.sample_rate(), stream.num_frames()), (OPUS_RATE, 24_000));
+        assert_eq!(
+            (stream.sample_rate(), stream.num_frames()),
+            (OPUS_RATE, 24_000)
+        );
         let mut frames = Vec::new();
         while frames.len() < stream.num_frames() {
             frames.extend(stream.decode().unwrap());
         }
         assert_eq!(frames.len(), clip.len());
-        assert!(frames.iter().enumerate().all(|(index, &frame)| frame == clip.frame(index)));
-        assert!(stream.decode().unwrap().is_empty(), "nothing after the last frame");
+        assert!(
+            frames
+                .iter()
+                .enumerate()
+                .all(|(index, &frame)| frame == clip.frame(index))
+        );
+        assert!(
+            stream.decode().unwrap().is_empty(),
+            "nothing after the last frame"
+        );
 
         let start = stream.seek(10_000).unwrap();
         assert!(start <= 10_000);

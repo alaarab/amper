@@ -506,7 +506,7 @@ impl Decoders {
         if crate::opus::is_opus(params) {
             let index = match self.1.iter().position(|track| track.fits(params)) {
                 Some(index) => {
-                    self.1[index].reset();
+                    self.1[index].start(params)?;
                     index
                 }
                 None => {
@@ -525,11 +525,9 @@ impl Decoders {
                     let samples = track.decode(&packet)?;
                     match &mut frames {
                         DecodedFrames::Mono(mono) => mono.extend_from_slice(samples),
-                        DecodedFrames::Stereo(stereo) => stereo.extend(
-                            samples
-                                .chunks_exact(2)
-                                .map(|pair| Frame::new(pair[0], pair[1])),
-                        ),
+                        DecodedFrames::Stereo(stereo) => {
+                            stereo.extend(crate::opus::stereo_frames(samples));
+                        }
                     }
                 }
             }
