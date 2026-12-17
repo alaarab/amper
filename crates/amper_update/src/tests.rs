@@ -600,7 +600,10 @@ fn amper_no_update_leaves_the_install_as_it_is() {
             .env(NO_UPDATE_ENV, "1")
             .status()
             .unwrap();
-        assert!(status.success(), "the child run with {NO_UPDATE_ENV}=1 failed");
+        assert!(
+            status.success(),
+            "the child run with {NO_UPDATE_ENV}=1 failed"
+        );
         return;
     }
     let (release_dir, remote) = release(&[("game.exe", "new build")], "2.0");

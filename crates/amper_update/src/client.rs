@@ -132,7 +132,9 @@ pub fn download(
 
 fn refuse_when_off() -> io::Result<()> {
     if updates_off() {
-        return Err(io::Error::other(format!("updates are off ({NO_UPDATE_ENV} is set)")));
+        return Err(io::Error::other(format!(
+            "updates are off ({NO_UPDATE_ENV} is set)"
+        )));
     }
     Ok(())
 }
