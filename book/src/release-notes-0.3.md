@@ -197,6 +197,24 @@ and adding one `[patch.crates-io]` line for `wgpu-hal` to the root `Cargo.toml` 
   `AccessibilitySettings::screen_shake` is now a `ScreenShake` instead of an `f32`: use
   `f32::from(level)` for the old strength. Saved numbers load as the nearest level.
 
+## 0.3.8
+
+Tagged `v0.3.8` on 2026-12-16. Move from `v0.3.7` by changing the tag, including the `wgpu-hal` line
+under `[patch.crates-io]`.
+
+- **Ogg Opus clips decode in the engine.** A bank can list Ogg Opus files (one mono or stereo
+  stream) next to WAV and Ogg Vorbis. They decode on the bank's decode threads, up to four, and off
+  the main thread with `load_bank_deferred`, so a game no longer unpacks Opus in its read callback
+  (issue #18). Streamed music in Opus decodes one packet at a time on the music stream's thread,
+  so a long track is never held as decoded samples. In the browser, Opus music decodes whole when
+  its bank loads; use Ogg Vorbis for long browser music.
+- **`AMPER_NO_UPDATE` keeps the build that is running.** With it set, `amper_update::plan` finds
+  nothing to fetch, so the game reports its build as current, and `download` and `apply` refuse
+  (issue #17). See [Ship signed updates](self-update.md).
+- **The Windows boot check tests the build it was given.** Every launch sets `AMPER_NO_UPDATE=1`;
+  `--updates` leaves updates on, and `--env NAME=VALUE` passes more variables to the game. See
+  [Check that a Windows build boots](windows-boot-check.md).
+
 ## 0.3.7
 
 Tagged `v0.3.7` on 2026-12-16. A fix for Vulkan on Windows. Move from `v0.3.6` by changing the tag,
