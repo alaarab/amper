@@ -400,6 +400,10 @@ impl Media {
         #[cfg(not(target_arch = "wasm32"))]
         if stream {
             use kira::sound::streaming::StreamingSoundData;
+            if crate::opus::is_ogg_opus(bytes.as_ref()) {
+                let duration = crate::opus::OpusStream::new(bytes.clone())?.duration();
+                return Ok(Decoded::Media(Self::Stream { bytes, duration }));
+            }
             let duration = StreamingSoundData::from_cursor(Cursor::new(bytes.clone()))?
                 .duration()
                 .as_secs_f64();
@@ -449,7 +453,10 @@ impl Media {
 /// same setup: one shipped game's 394 effects use 3. A decoder is reused only for a byte-identical codec setup, after
 /// `reset`, which returns it to a new decoder's state, so the samples are those kira's own loader decodes.
 #[derive(Default)]
-pub(crate) struct Decoders(Vec<(DecoderKey, Box<dyn AudioDecoder>)>);
+pub(crate) struct Decoders(
+    Vec<(DecoderKey, Box<dyn AudioDecoder>)>,
+    Vec<crate::opus::OpusTrack>,
+);
 
 #[derive(PartialEq)]
 struct DecoderKey {
@@ -464,7 +471,7 @@ struct DecoderKey {
 impl Decoders {
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
-        self.0.len()
+        self.0.len() + self.1.len()
     }
 
     /// `StaticSoundData::from_cursor`, with the decoder taken from the cache.
@@ -495,6 +502,38 @@ impl Decoders {
             return Err("audio clip has no default track".into());
         };
         let sample_rate = params.sample_rate.ok_or("audio clip has no sample rate")?;
+        if crate::opus::is_opus(params) {
+            let index = match self.1.iter().position(|track| track.fits(params)) {
+                Some(index) => {
+                    self.1[index].reset();
+                    index
+                }
+                None => {
+                    self.1.push(crate::opus::OpusTrack::new(params)?);
+                    self.1.len() - 1
+                }
+            };
+            let track = &mut self.1[index];
+            let mut frames = if track.channels() == 1 {
+                DecodedFrames::Mono(Vec::with_capacity(capacity))
+            } else {
+                DecodedFrames::Stereo(Vec::with_capacity(capacity))
+            };
+            while let Some(packet) = reader.next_packet()? {
+                if packet.track_id == track_id {
+                    let samples = track.decode(&packet)?;
+                    match &mut frames {
+                        DecodedFrames::Mono(mono) => mono.extend_from_slice(samples),
+                        DecodedFrames::Stereo(stereo) => stereo.extend(
+                            samples
+                                .chunks_exact(2)
+                                .map(|pair| Frame::new(pair[0], pair[1])),
+                        ),
+                    }
+                }
+            }
+            return Ok((sample_rate, frames));
+        }
         let key = DecoderKey {
             codec: params.codec,
             sample_rate: params.sample_rate,
