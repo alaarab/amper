@@ -261,7 +261,9 @@ python3 ci/game-perf.py report <results dir> --no-record             # replay a 
   Frame percentiles are medians over all launches of a game.
 - **Linux.** One Xvfb server at 1920×1080, Lavapipe through `VK_ICD_FILENAMES` (`AMPER_LVP_ICD` names
   another ICD file), `LP_NUM_THREADS=4` and a null ALSA device. Results are labelled `Linux lavapipe` and
-  name the Mesa version; compare records from the same Mesa.
+  name the Mesa version; compare records from the same Mesa. Lavapipe frame times are CPU bound: two quiet
+  runs of the same commit on a shared 20-core host differed by up to 20% in p50 and more in p99, so rerun
+  a `FAIL` with `--runs 5` before treating it as a regression.
 - **Windows.** On a WSL host with interop, the game runs on the Windows desktop with D3D12 and DXC beside
   the executable, in a folder under the Windows `TEMP`. The run starts only when the desktop has had no input
   for `AMPER_GAME_PERF_IDLE` seconds (600) and no game is running: no process named after a listed binary
