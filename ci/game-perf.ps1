@@ -10,7 +10,7 @@ param(
     [string]$ProfileDir,
     [string]$Window = '2+10',
     [int]$Timeout = 240,
-    [string]$GameArgs = '[]'
+    [string]$GameArgs = 'W10='
 )
 $ErrorActionPreference = 'Stop'
 
@@ -43,7 +43,10 @@ if ($Mode -ne 'launch') { throw "Unknown mode $Mode" }
 $env:AMPER_PROFILE_DIR = $ProfileDir
 $env:AMPER_FRAME_STATS = $Window
 $env:AMPER_NO_UPDATE = '1'
-$argv = @(ConvertFrom-Json $GameArgs)
+# The game's arguments arrive as base64 of a JSON array, so no quoting is lost on the way from WSL.
+# Windows PowerShell returns an empty JSON array as one element; the pipeline unrolls it to none.
+$json = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($GameArgs))
+$argv = @(ConvertFrom-Json $json | ForEach-Object { $_ })
 $start = @{ FilePath = $Exe; WorkingDirectory = $WorkDir; PassThru = $true; RedirectStandardError = $Log }
 if ($argv.Count) { $start.ArgumentList = $argv }
 $p = Start-Process @start

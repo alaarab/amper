@@ -3,6 +3,7 @@
 Run without a game list for the usage. docs/ci.md "Game performance" describes the check.
 """
 import argparse
+import base64
 import json
 import os
 import re
@@ -182,7 +183,7 @@ def launch_windows(args, game):
     command = [args.powershell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File",
                args.script, "-Mode", "launch", "-Exe", args.exe, "-WorkDir", args.cwd, "-Log", args.log_windows,
                "-ProfileDir", args.profile, "-Window", args.window, "-Timeout", str(args.timeout),
-               "-GameArgs", json.dumps(game["args"])]
+               "-GameArgs", base64.b64encode(json.dumps(game["args"]).encode()).decode()]
     result = subprocess.run(command, timeout=args.timeout + 60)
     return result.returncode == 0, result.returncode
 
