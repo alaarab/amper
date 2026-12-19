@@ -176,19 +176,23 @@ class GamePerf(unittest.TestCase):
         (root / "beta" / "error").write_text("build failed")
         self.launches(root, "gamma")
         (root / "gamma" / "warm-1.log").write_text("amper:cache-init 1ms\n")
+        self.launches(root, "delta")
+        cold = root / "delta" / "cold-2.log"
+        cold.write_text(cold.read_text().replace("outcome=empty", "outcome=seed-supplied"))
         code, output = self.report(root)
         self.assertEqual(code, 2, output)
         self.assertIn("not Linux lavapipe: nothing to compare", output)
         games = json.loads((self.records / "0.3.10-linux.json").read_text())["games"]
         self.assertEqual(games["beta"], {"error": "build failed"})
         self.assertIn("warm-1.log", games["gamma"]["error"])
+        self.assertIn("cold launch found a pipeline cache", games["delta"]["error"])
 
         # A partial rerun keeps the other games of the same release.
         again = self.tmp / "again"
         self.launches(again, "beta")
         self.assertEqual(self.report(again)[0], 0)
         games = json.loads((self.records / "0.3.10-linux.json").read_text())["games"]
-        self.assertEqual(set(games), {"alpha", "beta", "gamma"})
+        self.assertEqual(set(games), {"alpha", "beta", "gamma", "delta"})
         self.assertNotIn("error", games["beta"])
 
     def test_platform_labels(self):

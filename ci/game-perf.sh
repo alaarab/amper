@@ -191,6 +191,8 @@ launch() {
   fi
   for attempt in $(seq "${AMPER_GAME_PERF_RETRIES:-3}"); do
     code=0
+    # A cold launch always starts from an empty profile, also when it is retried.
+    if [[ $mode == cold ]]; then rm -rf -- "$profile"; mkdir -p "$profile"; fi
     step capture "$label" "$(( ${AMPER_GAME_PERF_TIMEOUT:-240} + 90 ))" python3 "$helper" launch "${args[@]}" || code=$?
     (( code == 75 )) || break
     echo "$alias $mode-$i: host busy, retrying" >&2

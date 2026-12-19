@@ -233,6 +233,8 @@ def collect(game_dir):
             if driver := re.search(r'driver_info="([^"]*)"', init):
                 drivers.add(driver[1])
             if outcome := re.search(r"outcome=(\S+)", init):
+                if mode == "cold" and outcome[1] == "seed-supplied":
+                    raise ValueError(f"{path.name}: a cold launch found a pipeline cache")
                 outcomes.setdefault(mode, set()).add(outcome[1])
     result = {key: round(median(values), 3) for key, values in samples.items()}
     result["runs"] = len(samples["cold_first_present_ms"])
