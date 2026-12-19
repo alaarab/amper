@@ -221,6 +221,63 @@ Run it from a checkout on a Docker host: `AMPER_CI_IMAGE=<image in .gitboy.yml> 
 
 Game code that builds an engine context itself breaks on every field the engine adds. `SimCx`, `UiCx` and `ShellCx` have `reborrow()` for a `Game` that wraps another, and `ShellCx::detached(settings, requests)` for a test that calls `Game::shell_event`; use them instead of a struct literal.
 
+## Game performance
+
+`ci/game-perf.sh` measures each downstream game built against the engine commit under test: cold and warm
+startup (`amper:first-present`) and frame time (p50 and p99). It records the medians in
+`perf/games/<engine version>-<platform>.json` and compares them with the record of the newest earlier release on
+the same platform. A metric more than 10% worse prints `FAIL`. With no earlier record there is nothing to compare,
+which is not a failure.
+
+```sh
+AMPER_GAME_PERF_LIST=~/game-perf.txt ci/game-perf.sh                 # Linux, Xvfb and Lavapipe
+AMPER_GAME_PERF_LIST=~/game-perf.txt ci/game-perf.sh --windows       # Windows desktop, D3D12, from WSL
+ci/game-perf.sh --only alpha --runs 5 --no-record                    # one game, five pairs, no record
+python3 ci/game-perf.py report <results dir> --no-record             # replay a run's verdict
+```
+
+- **The game list.** `AMPER_GAME_PERF_LIST` names a local file outside Git, one game per line:
+  `ALIAS SOURCE PACKAGE [dir=DIR] [bin=BIN] [ref=REF] [ARGS...]`. The alias is the only part that reaches the
+  record, so pick a neutral one; the script refuses an alias that matches `AMPER_GAME_NAMES` or
+  `AMPER_PRIVATE_PATTERNS`. `SOURCE` is the host's clone, `DIR` the workspace inside it (default the root),
+  `BIN` the client's binary (default the package name), `REF` the commit (default `origin/main`) and `ARGS`
+  are passed to the game.
+- **How it is built.** A disposable `git clone --shared` of the source at `REF`, with LFS content from the
+  source's store, in `$CARGO_TARGET_DIR/game-perf-src`. The source clone is left alone. A `[patch]` in that
+  checkout's `.cargo/config.toml` points every engine source in the game's `Cargo.lock` at this checkout,
+  together with the engine's own `wgpu-hal` patch, so Cargo runs from the game's build scripts see it too.
+  `cargo update -p` then moves the locked engine packages to it, and the build is checked to contain no
+  engine crate from anywhere else. Linux builds use
+  `cargo build --release` with the engine's toolchain; Windows builds use the [Windows cross toolchain](#reproduce-the-windows-build).
+  Release builds drop debug info (`CARGO_PROFILE_RELEASE_DEBUG=false`) to save disk, and the checkouts are
+  removed at the end unless `AMPER_GAME_PERF_KEEP=1`. A game that does not build is recorded as an error and
+  the others go on.
+- **How it is measured.** Each run is a cold launch with an empty `AMPER_PROFILE_DIR`, then a warm launch
+  reusing the profile the cold launch left. `AMPER_FRAME_STATS=2+10` makes the engine ignore the first 2 s
+  after the first present, then print one `amper:frame-stats` line with the p50, p99 and maximum interval
+  between presented frames over the next 10 s (`AMPER_GAME_PERF_WINDOW` changes it). The game is stopped
+  once that line arrives, or after `AMPER_GAME_PERF_TIMEOUT` (240 s). Three runs by default; the record holds
+  the medians and every sample. Startup is cumulative from shell start, as in the [engine check](releases.md#performance-before-every-tag).
+  Frame percentiles are medians over all launches of a game.
+- **Linux.** One Xvfb server at 1920×1080, Lavapipe through `VK_ICD_FILENAMES` (`AMPER_LVP_ICD` names
+  another ICD file), `LP_NUM_THREADS=4` and a null ALSA device. Results are labelled `Linux lavapipe` and
+  name the Mesa version; compare records from the same Mesa.
+- **Windows.** On a WSL host with interop, the game runs on the Windows desktop with D3D12 and DXC beside
+  the executable, in a folder under the Windows `TEMP`. The run starts only when the desktop has had no input
+  for `AMPER_GAME_PERF_IDLE` seconds (600) and no game is running: no process named after a listed binary
+  or in `AMPER_GAME_PERF_PROCESSES` (comma separated, for installed builds). That is
+  checked before the builds and again before the first launch, never during the series, because a game
+  window resets the last-input time. Otherwise the script exits 75. The label names the adapter, for example
+  `Windows D3D12 RTX 3080`.
+- **Shared hosts.** Like `ci/perf-check.sh`, every launch waits for a quiet host (`ci/perf-step.py`) and
+  takes the capture lock of `AMPER_LOCK_RUNNER`. Builds go through `AMPER_HEAVY`. A launch that finds the
+  host busy is retried `AMPER_GAME_PERF_RETRIES` times (3), each after a wait of up to five minutes, before the script exits 75.
+
+The `game-perf` job runs it on a Linux GPU runner in the heavy pipeline when the pipeline has
+`AMPER_GAME_PERF=true` or runs on a `release/*` branch. The runner provides `AMPER_GAME_PERF_LIST`. The job keeps
+`perf/games` as its artifact; commit the new record with the release. Exit statuses: 0 passed, 1 a regression,
+2 a setup error or a game that could not be built or measured, 75 busy: retry later.
+
 ## D3D12 shaders and FXC
 
 On Windows, Auto tries D3D12 first and falls back to Vulkan if no compatible D3D12 adapter is available. `WGPU_BACKEND` overrides Auto. Players can select either backend explicitly. For D3D12, wgpu translates WGSL to HLSL with naga, and the client loads DXC only from beside its executable. It uses Windows FXC (`d3dcompiler_47.dll`) if DXC is absent or leaves no usable D3D12 adapter or surface. The GNU Windows target cannot link static DXC. Avoid wgpu's Auto mode because it can pick up an SDK from PATH.

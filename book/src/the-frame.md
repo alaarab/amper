@@ -110,6 +110,13 @@ measurement. The markers do not measure when pixels become visible.
 | Warm | Off | 4.048 | 4.048 |
 | Warm | On | 0.875 | 3.262 |
 
+For frame time, set `AMPER_FRAME_STATS=SECONDS` or `DELAY+SECONDS`. Counting from
+the first present, the shell ignores frames for `DELAY` seconds, records the
+interval before each presented frame for `SECONDS`, then prints one line:
+`amper:frame-stats <ms> p50=<ms> p99=<ms> max=<ms> n=<intervals>`. The
+percentiles are nearest-rank. Unset, it costs one cached check per frame.
+`ci/game-perf.sh` uses it with `2+10` (see the CI guide in `docs/ci.md`).
+
 ## The hooks
 
 ```rust,ignore

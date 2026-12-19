@@ -69,6 +69,20 @@ game:
   script:
     - bash ci/game-check.sh
 
+# Startup and frame time of each downstream game, against the last release (docs/ci.md "Game performance").
+# Requested with AMPER_GAME_PERF=true, or run on a release branch. The host provides AMPER_GAME_PERF_LIST.
+game-perf:
+  stage: downstream
+  timeout: 240 minutes
+  reuse: false
+  rules:
+    - if: '$AMPER_GAME_PERF == "true" || $GITBOY_REF_NAME =~ /^release\//'
+  script:
+    - bash ci/game-perf.sh
+  artifacts:
+    when: always
+    paths: [perf/games]
+
 github-status-success:
   extends: .github-status
   stage: report
