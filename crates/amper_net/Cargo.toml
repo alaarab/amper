@@ -27,7 +27,7 @@ client-web = [
 acme = ["dep:rustls-acme"]
 
 [dependencies]
-amper_accounts = { version = "0.3.8", path = "../amper_accounts" }
+amper_accounts = { version = "0.3.9", path = "../amper_accounts" }
 amper_core.workspace = true
 amper_client_core = { workspace = true, optional = true }
 bytes.workspace = true
@@ -62,7 +62,7 @@ amper_derive.workspace = true
 proptest.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
-amper_accounts = { version = "0.3.8", path = "../amper_accounts", features = ["server"] }
+amper_accounts = { version = "0.3.9", path = "../amper_accounts", features = ["server"] }
 rusqlite = "0.43"
 socket2.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
