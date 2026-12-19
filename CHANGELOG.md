@@ -5,6 +5,19 @@ All notable changes to Amper are recorded here. The format follows
 follow semantic versioning yet: one release may rename a method, add a field or
 change a JSON key.
 
+## [0.3.9] - 2026-12-18
+
+Faster startup for games with many VFX mesh slots. Games move from `v0.3.8`
+by changing the tag, including the `wgpu-hal` patch line.
+
+### Fixed
+
+- `Vfx::prepare_meshes` validates the mesh slot shader once per preset
+  instead of once per slot. Slots differ only in finite constants, so one check
+  covers them all. A game with about 250 slots reaches its first frame about
+  2.5 s sooner on a desktop GPU. The shader each slot compiles is unchanged
+  (#25).
+
 ## [0.3.8] - 2026-12-16
 
 Ogg Opus sound and music, and a switch that keeps a build from updating itself.

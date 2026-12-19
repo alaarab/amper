@@ -197,6 +197,17 @@ and adding one `[patch.crates-io]` line for `wgpu-hal` to the root `Cargo.toml` 
   `AccessibilitySettings::screen_shake` is now a `ScreenShake` instead of an `f32`: use
   `f32::from(level)` for the old strength. Saved numbers load as the nearest level.
 
+## 0.3.9
+
+Tagged `v0.3.9` on 2026-12-18. Move from `v0.3.8` by changing the tag, including the `wgpu-hal` line
+under `[patch.crates-io]`.
+
+- **VFX mesh slots no longer slow startup.** `Vfx::prepare_meshes` checked the full mesh slot shader
+  once for every slot, about 12 ms each. It now checks it once per quality preset: slots differ only
+  in finite constants, which cannot change whether the shader is valid. A game with about 250 slots
+  reaches its first frame about 2.5 s sooner on a desktop GPU (issue #25). The shader each slot
+  compiles is unchanged, so effects look the same.
+
 ## 0.3.8
 
 Tagged `v0.3.8` on 2026-12-16. Move from `v0.3.7` by changing the tag, including the `wgpu-hal` line
