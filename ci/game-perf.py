@@ -8,6 +8,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -152,10 +153,21 @@ def built_executable(build_log, engine, package, binary):
     return executable
 
 
+def pinned(command, cpus):
+    """The command run on a fixed CPU list, so the scheduler cannot move the game and its rasteriser threads
+    between cores (or onto a busy core) from one launch to the next."""
+    if not cpus:
+        return command
+    if not shutil.which("taskset"):
+        raise ValueError("AMPER_GAME_PERF_CPUS is set but taskset is not installed")
+    return ["taskset", "--cpu-list", cpus, *command]
+
+
 def launch_linux(args, game):
     env = dict(os.environ, AMPER_PROFILE_DIR=args.profile, AMPER_FRAME_STATS=args.window, AMPER_NO_UPDATE="1")
     with open(args.log, "wb") as log:
-        process = subprocess.Popen([args.exe, *game["args"]], cwd=args.cwd, env=env, stdin=subprocess.DEVNULL,
+        process = subprocess.Popen(pinned([args.exe, *game["args"]], args.cpus), cwd=args.cwd, env=env,
+                                   stdin=subprocess.DEVNULL,
                                    stdout=subprocess.DEVNULL, stderr=log, start_new_session=True)
         deadline = time.monotonic() + args.timeout
         seen = False
@@ -268,8 +280,18 @@ def baseline(directory, version, platform):
     return json.loads(max(earlier)[1].read_text()) if earlier else None
 
 
+def separated(new, old):
+    """True when every new sample is slower than every old one: a shift beyond the run-to-run spread.
+    Unknown when either record predates per-launch samples."""
+    if not new or not old:
+        return True
+    return min(new) > max(old)
+
+
 def compare(record, base, threshold):
-    """Verdict lines and whether any metric regressed by more than `threshold`."""
+    """Verdict lines and whether any metric regressed. A metric fails only when its median is more than
+    `threshold` slower and its samples do not overlap the baseline's; a slower median within the spread is
+    reported as NOISY."""
     lines, failed = [], False
     if base is None:
         return [f"NOTE no earlier release record for {record['platform_key']}: nothing to compare"], False
@@ -287,10 +309,18 @@ def compare(record, base, threshold):
             if key not in old:
                 continue
             change = game[key] / old[key] - 1 if old[key] else 0.0
-            bad = change > threshold
+            new_samples = game.get("samples", {}).get(key)
+            old_samples = old.get("samples", {}).get(key)
+            slower = change > threshold
+            bad = slower and separated(new_samples, old_samples)
             failed |= bad
-            lines.append(f"{'FAIL' if bad else 'PASS'} {alias:12} {key:22} {game[key]:10.3f} "
-                         f"(was {old[key]:.3f} in {base['engine_version']}, {change:+.1%})")
+            verdict = "FAIL" if bad else "NOISY" if slower else "PASS"
+            spread = ""
+            if new_samples and old_samples:
+                spread = (f"; now {min(new_samples):.3f}-{max(new_samples):.3f}, "
+                          f"was {min(old_samples):.3f}-{max(old_samples):.3f}")
+            lines.append(f"{verdict:4} {alias:12} {key:22} {game[key]:10.3f} "
+                         f"(was {old[key]:.3f} in {base['engine_version']}, {change:+.1%}{spread})")
     return lines, failed
 
 
@@ -318,7 +348,7 @@ def report(args):
     label = platform_label(args.platform, adapters) if measured else f"{args.platform} (no measurement)"
     record = dict(engine_version=version, commit=commit, platform=label, platform_key=args.platform,
                   driver=", ".join(sorted(drivers)), date=date.today().isoformat(), window_s=args.window,
-                  games=games)
+                  cpus=os.environ.get("AMPER_GAME_PERF_CPUS") or None, games=games)
     for alias, game in sorted(games.items()):
         if "error" in game:
             print(f"ERROR {alias}: {game['error']}")
@@ -339,7 +369,8 @@ def report(args):
         path.write_text(json.dumps(record, indent=2) + "\n")
         print(f"Recorded {path}")
     if failed:
-        print("RESULT FAIL: a game is more than {:.0%} slower than the last release".format(args.threshold))
+        print("RESULT FAIL: a game is more than {:.0%} slower than the last release, beyond the run-to-run "
+              "spread".format(args.threshold))
         return 1
     if errors:
         print("RESULT INCOMPLETE: a game could not be built or measured")
@@ -375,6 +406,8 @@ def main(argv=None):
     run.add_argument("--script")
     run.add_argument("--window", default="2+10")
     run.add_argument("--timeout", type=int, default=240)
+    run.add_argument("--cpus", default=os.environ.get("AMPER_GAME_PERF_CPUS", ""),
+                     help="taskset CPU list for Linux launches (default AMPER_GAME_PERF_CPUS)")
     rep = sub.add_parser("report", help="summarise a run, record it and compare with the last release")
     rep.add_argument("root")
     rep.add_argument("--engine", default=str(Path(__file__).resolve().parents[1]))

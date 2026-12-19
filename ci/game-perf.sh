@@ -10,7 +10,7 @@
 # a game that could not be built or measured, 75 the machine or Windows desktop is busy: retry later.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
-platform=linux runs=3 only= priority=normal
+platform=linux runs=5 only= priority=normal
 record=()
 usage() { sed -n '5p' "$0" | sed 's/^# *//' >&2; exit 2; }
 while (( $# )); do
@@ -223,6 +223,16 @@ if [[ $platform == linux ]]; then
   printf 'pcm.!default { type null }\nctl.!default { type hw card 0 }\n' >"$out/asound.conf"
   export DISPLAY=:$xvfb_started ALSA_CONFIG_PATH=$out/asound.conf
   export VK_ICD_FILENAMES=$icd VK_DRIVER_FILES=$icd WGPU_BACKEND=vulkan LP_NUM_THREADS=${LP_NUM_THREADS:-4}
+  # Pin every launch to the same CPUs: the rasteriser threads plus two for the game's own threads, taken
+  # from the top of the CPU list. AMPER_GAME_PERF_CPUS sets another taskset list, or "none" to not pin.
+  cpus=${AMPER_GAME_PERF_CPUS:-}
+  if [[ -z $cpus ]] && command -v taskset >/dev/null; then
+    total=$(nproc --all) want=$(( LP_NUM_THREADS + 2 ))
+    (( want < total )) && cpus=$(( total - want ))-$(( total - 1 ))
+  fi
+  [[ $cpus == none ]] && cpus=
+  export AMPER_GAME_PERF_CPUS=$cpus
+  echo "pinned to CPUs ${cpus:-(not pinned)}" >>"$out/load"
   unset PULSE_SERVER WAYLAND_DISPLAY WAYLAND_SOCKET
 else
   idle_gate
