@@ -1,0 +1,189 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Amper: a Rust game engine for native and browser games</title>
+<meta name="description" content="Amper is a Rust game engine with deterministic rules, server-authoritative netcode, a wgpu renderer, animation, UI, audio, input, an editor and verification tools. It runs on Linux, Windows and in the browser.">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="top">
+  <nav class="wrap nav" aria-label="Main">
+    <a class="brand" href="#top" aria-label="Amper home">
+      <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d="M13.5 2 4 14h7l-1.5 8L20 9.5h-7z" fill="currentColor"/></svg>
+      Amper
+    </a>
+    <ul>
+      <li><a href="#features">Features</a></li>
+      <li><a href="#numbers">Numbers</a></li>
+      <li><a href="#quickstart">Quickstart</a></li>
+      <li><a href="book/index.html">Book</a></li>
+      <li><a class="gh" href="https://github.com/alaarab/amper">GitHub</a></li>
+    </ul>
+  </nav>
+</header>
+
+<main id="top">
+  <section class="hero wrap">
+    <p class="tag">Early access · v0.3.9 · MIT or Apache-2.0</p>
+    <h1>A Rust game engine for games that run natively and in the browser.</h1>
+    <p class="lede">
+      Amper runs on Linux and Windows, and in the browser through WebGPU with a WebGL2 fallback.
+      It is game-agnostic. Your game supplies its rules, its replicated view and its presentation code.
+      The engine supplies the rest: rules and netcode, rendering, animation, UI, audio, input, an editor
+      and tools that check your game behaves the same everywhere.
+    </p>
+    <div class="cta">
+      <a class="btn primary" href="https://github.com/alaarab/amper">View on GitHub</a>
+      <a class="btn" href="book/index.html">Read the book</a>
+      <a class="btn" href="book/release-notes-0.3.html">0.3 release notes</a>
+    </div>
+  </section>
+
+  <section class="wrap what" aria-labelledby="what">
+    <h2 id="what">What Amper is</h2>
+    <div class="cols">
+      <p>
+        Amper is built around three pieces that fit together. A <strong>deterministic rules kernel</strong>
+        uses a fixed tick, strict floating-point rules and state hashing, so the same inputs produce the same
+        bits natively and as WebAssembly.
+      </p>
+      <p>
+        <strong>Server-authoritative netcode</strong> sends delta snapshots. A client predicts its own player
+        and reconciles against the server. You write the rules once, and the client and server run the same
+        simulation.
+      </p>
+      <p>
+        A <strong>wgpu client</strong> owns the window, the frame loop and the GPU. A game implements three
+        hooks, <code>simulate</code>, <code>present</code> and <code>ui</code>, and the client calls them in
+        a fixed order every frame.
+      </p>
+    </div>
+  </section>
+
+  <section class="wrap" id="features" aria-labelledby="features-h">
+    <h2 id="features-h">What is in the engine</h2>
+    <ul class="grid">
+      <li><h3>Deterministic rules</h3><p>Fixed tick, seeded random streams, state hashing and rollback-friendly prediction. Transcendental math is ported from glibc so native and WASM agree to the bit.</p></li>
+      <li><h3>Netcode</h3><p>WebTransport over QUIC with a WebSocket fallback, delta snapshots against the last acknowledged state, clock sync, input lead and interpolation.</p></li>
+      <li><h3>Renderer</h3><p>wgpu forward renderer with skinned meshes, WGSL materials, cascaded and local shadows, MSAA, bloom, post-processing, render targets and a WebGL2 path.</p></li>
+      <li><h3>Animation</h3><p>Clips, layers, masks, state machines, inertialization, two-bone IK and foot locking. Steady-state updates allocate nothing.</p></li>
+      <li><h3>UI</h3><p>Screens loaded from JSON, laid out with Taffy and shaped with cosmic-text. Keyboard and gamepad navigation, text input and world-space bars.</p></li>
+      <li><h3>Audio and input</h3><p>Kira-backed audio buses and spatial voices. Data-driven action maps for keyboard, mouse and gamepad.</p></li>
+      <li><h3>2D and physics</h3><p>Sprites, tilemaps and 2D physics. Rapier 3D physics with a character controller and simulate-in-editor.</p></li>
+      <li><h3>Editor</h3><p>A live scene editor with an inspector, profiler and debugger panels, Rhai scripting with breakpoints and a visual shader editor.</p></li>
+      <li><h3>Verification tools</h3><p>The <code>amper</code> CLI runs network simulation, replay, scenario checks, codec fuzzing, trace comparison, headless capture and benchmarks.</p></li>
+    </ul>
+  </section>
+
+  <section class="band" id="numbers" aria-labelledby="numbers-h">
+    <div class="wrap">
+      <h2 id="numbers-h">Fast to the first frame</h2>
+      <p class="sub">
+        Measured by the pre-tag performance check for v0.3.9 on Windows, on a desktop with an
+        Intel Core i7-12700K and an NVIDIA GeForce RTX 3080, using the engine's <code>practice</code> example.
+        Times run from process start to the first frame on screen.
+      </p>
+      <dl class="stats">
+        <div><dt>405 ms</dt><dd>Cold launch, empty pipeline cache</dd></div>
+        <div><dt>379 ms</dt><dd>Warm launch, pipeline cache from an earlier run</dd></div>
+        <div><dt>329 ms</dt><dd>First menu frame, with the menu drawn while shaders compile</dd></div>
+        <div><dt>546 ms</dt><dd>First scene frame in the same menu-first launch</dd></div>
+      </dl>
+      <p class="note">
+        The cold, warm and menu-first launches use Vulkan. Direct3D 12 launches reached the first frame in
+        under 330 ms with either shader compiler, DXC or FXC, because compiled shaders are kept on disk
+        between launches.
+      </p>
+
+      <h3 class="fix-h">A startup fix in 0.3.9</h3>
+      <p class="sub">
+        A shipped game with about 250 VFX mesh slots checked the same shader once per slot. Version 0.3.9 checks it
+        once per quality preset. Same hardware, Direct3D 12, median of four runs:
+      </p>
+      <table class="fix">
+        <thead><tr><th scope="col">Launch</th><th scope="col">v0.3.8</th><th scope="col">v0.3.9</th></tr></thead>
+        <tbody>
+          <tr><th scope="row">Fresh profile</th><td>4.29 s</td><td>1.75 s</td></tr>
+          <tr><th scope="row">Warm</th><td>4.19 s</td><td>1.62 s</td></tr>
+        </tbody>
+      </table>
+      <p class="note">These are measurements on one machine, not guarantees. Check your own game on your own hardware.</p>
+    </div>
+  </section>
+
+  <section class="wrap" id="quickstart" aria-labelledby="qs-h">
+    <h2 id="qs-h">Quickstart</h2>
+    <p>
+      Install Git and <a href="https://rustup.rs">rustup</a>. Amper needs Rust 1.100 and edition 2024; the
+      repository pins the toolchain. On Linux, install the packages listed in
+      <a href="book/getting-started.html">Set up Amper</a> (ALSA, udev, D-Bus and a Vulkan driver).
+    </p>
+
+    <ol class="steps">
+      <li>
+        <h3>Run an example</h3>
+        <p>Clone the development branch and open a window. You need a display and a GPU.</p>
+<pre><code>git clone --branch engine https://github.com/alaarab/amper.git
+cd amper
+cargo run -p amper_client --example hello_window
+cargo run -p amper_client --example lit_scene</code></pre>
+      </li>
+      <li>
+        <h3>Start a project with the CLI</h3>
+        <p>Build the <code>amper</code> CLI from the checkout, then create a starter next to it.
+        Templates are <code>blank</code>, <code>third-person</code>, <code>top-down</code>,
+        <code>platformer</code>, <code>multiplayer</code> and <code>vr</code>.</p>
+<pre><code>cargo build -p amper_tools --bin amper
+target/debug/amper new Orbit --template third-person --renderer high --folder ..
+cd ../Orbit
+cargo run</code></pre>
+        <p>The starter links to your engine checkout. Run <code>cargo run -- --headless</code> to check the
+        first frame without a window. <code>target/debug/amper editor</code> opens the project manager.</p>
+      </li>
+      <li>
+        <h3>Pin a release in your own game</h3>
+        <p>A shipped game pins an exact tag. Put both lines in the root <code>Cargo.toml</code> of the game's
+        workspace and keep the two tags the same. The patched <code>wgpu-hal</code> lets Direct3D 12 keep
+        compiled shaders between launches; without it a Windows build does not compile.</p>
+<pre><code>[dependencies]
+amper_client = { git = "https://github.com/alaarab/amper.git", tag = "v0.3.9" }
+
+[patch.crates-io]
+wgpu-hal = { git = "https://github.com/alaarab/amper.git", tag = "v0.3.9" }</code></pre>
+        <p>Read the <a href="book/release-policy.html">release policy</a> before changing versions.</p>
+      </li>
+    </ol>
+  </section>
+
+  <section class="wrap status" aria-labelledby="status-h">
+    <h2 id="status-h">Status</h2>
+    <p>
+      Amper is in early access. APIs, data formats and the network protocol can change between minor
+      releases, and each minor release ships a migration guide. Patch releases fix bugs only.
+    </p>
+    <ul class="plain">
+      <li><strong>Linux</strong> with Vulkan is built and tested in CI.</li>
+      <li><strong>Windows</strong> uses Direct3D 12 by default, with Vulkan selectable. CI cross-builds it; the numbers above come from a real Windows desktop.</li>
+      <li><strong>Browser</strong> builds use WebGPU with a WebGL2 fallback and are tested in headless Chrome. They run single-threaded.</li>
+      <li><strong>macOS</strong> is unverified. Android, iOS and XR are newer, and parts of them are not yet validated on physical hardware.</li>
+    </ul>
+    <p>Read <a href="book/status.html">Status and roadmap</a> for what is stable and what will change.</p>
+  </section>
+</main>
+
+<footer class="foot">
+  <div class="wrap">
+    <p>
+      <a href="https://github.com/alaarab/amper">Source on GitHub</a> ·
+      <a href="book/index.html">The Amper Book</a> ·
+      <a href="book/release-notes-0.3.html">Release notes</a> ·
+      <a href="https://github.com/alaarab/amper/issues">Issues</a>
+    </p>
+    <p>Amper is licensed under MIT or Apache-2.0, at your option.</p>
+  </div>
+</footer>
+</body>
+</html>
