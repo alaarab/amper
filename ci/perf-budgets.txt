@@ -19,4 +19,4 @@ menu.first-scene.ms          631.989     84.808  # 2026-12-15 RTX 3080
 Prep.ms                     0.663131   0.020393  # 2026-12-15 i7-12700K Lavapipe
 Finish.ms                   0.389405   0.007103  # 2026-12-15 i7-12700K Lavapipe
 gpu.bytes                  162748568      65536  # 2026-12-15 i7-12700K Lavapipe
-practice.bytes              22912512      16384  # 2026-12-15 i7-12700K Win64
+practice.bytes              23190528      16384  # 2026-12-18 i7-12700K Win64
