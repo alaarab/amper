@@ -226,13 +226,16 @@ Game code that builds an engine context itself breaks on every field the engine 
 `ci/game-perf.sh` measures each downstream game built against the engine commit under test: cold and warm
 startup (`amper:first-present`) and frame time (p50 and p99). It records the medians in
 `perf/games/<engine version>-<platform>.json` and compares them with the record of the newest earlier release on
-the same platform. A metric more than 10% worse prints `FAIL`. With no earlier record there is nothing to compare,
-which is not a failure.
+the same platform. A metric fails only when its median is more than 10% worse and every sample of this run is
+slower than every sample of the baseline, so the change is larger than the run-to-run spread. A median more than
+10% worse whose samples overlap the baseline's prints `NOISY` and passes; rerun with more `--runs` to settle it.
+Each line shows both ranges. Records from before per-launch samples compare on the median alone. With no earlier
+record there is nothing to compare, which is not a failure.
 
 ```sh
 AMPER_GAME_PERF_LIST=~/game-perf.txt ci/game-perf.sh                 # Linux, Xvfb and Lavapipe
 AMPER_GAME_PERF_LIST=~/game-perf.txt ci/game-perf.sh --windows       # Windows desktop, D3D12, from WSL
-ci/game-perf.sh --only alpha --runs 5 --no-record                    # one game, five pairs, no record
+ci/game-perf.sh --only alpha --runs 9 --no-record                    # one game, nine pairs, no record
 python3 ci/game-perf.py report <results dir> --no-record             # replay a run's verdict
 ```
 
@@ -256,14 +259,17 @@ python3 ci/game-perf.py report <results dir> --no-record             # replay a 
   reusing the profile the cold launch left. `AMPER_FRAME_STATS=2+10` makes the engine ignore the first 2 s
   after the first present, then print one `amper:frame-stats` line with the p50, p99 and maximum interval
   between presented frames over the next 10 s (`AMPER_GAME_PERF_WINDOW` changes it). The game is stopped
-  once that line arrives, or after `AMPER_GAME_PERF_TIMEOUT` (240 s). Three runs by default; the record holds
+  once that line arrives, or after `AMPER_GAME_PERF_TIMEOUT` (240 s). Five runs by default; the record holds
   the medians and every sample. Startup is cumulative from shell start, as in the [engine check](releases.md#performance-before-every-tag).
   Frame percentiles are medians over all launches of a game.
 - **Linux.** One Xvfb server at 1920×1080, Lavapipe through `VK_ICD_FILENAMES` (`AMPER_LVP_ICD` names
-  another ICD file), `LP_NUM_THREADS=4` and a null ALSA device. Results are labelled `Linux lavapipe` and
+  another ICD file), `LP_NUM_THREADS=4` and a null ALSA device. Every launch is pinned with `taskset` to the
+  same `LP_NUM_THREADS + 2` CPUs at the top of the CPU list, so the rasteriser threads do not move between
+  cores from one launch to the next. `AMPER_GAME_PERF_CPUS` sets another CPU list, or `none` to not pin; the
+  record keeps the list. Results are labelled `Linux lavapipe` and
   name the Mesa version; compare records from the same Mesa. Lavapipe frame times are CPU bound: two quiet
-  runs of the same commit on a shared 20-core host differed by up to 20% in p50 and more in p99, so rerun
-  a `FAIL` with `--runs 5` before treating it as a regression.
+  runs of the same commit on a shared 20-core host differed by up to 20% in p50 and more in p99 before pinning
+  and the spread rule.
 - **Windows.** On a WSL host with interop, the game runs on the Windows desktop with D3D12 and DXC beside
   the executable, in a folder under the Windows `TEMP`. The run starts only when the desktop has had no input
   for `AMPER_GAME_PERF_IDLE` seconds (600) and no game is running: no process named after a listed binary

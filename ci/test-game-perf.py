@@ -195,6 +195,34 @@ class GamePerf(unittest.TestCase):
         self.assertEqual(set(games), {"alpha", "beta", "gamma", "delta"})
         self.assertNotIn("error", games["beta"])
 
+    def test_a_slower_median_inside_the_spread_is_noise(self):
+        # The baseline's per-launch samples span 10.0-13.0 ms p50 and 20-32 ms p99.
+        samples = dict(frame_p50_ms=[10.0, 13.0, 11.0, 12.0], frame_p99_ms=[20.0, 32.0, 21.0, 22.0])
+        base = dict(cold_first_present_ms=100, warm_first_present_ms=80, frame_p50_ms=10, frame_p99_ms=20,
+                    samples=samples)
+        self.record("0.3.9", alpha=base)
+        noisy = self.tmp / "noisy"
+        self.launches(noisy, "alpha", p50=11.0, p99=21.0)  # medians +12% and +10.5%, inside the old range
+        code, output = self.report(noisy, "--no-record")
+        self.assertEqual(code, 0, output)
+        self.assertRegex(output, r"NOISY alpha +frame_p50_ms .*now 11\.100-11\.300, was 10\.000-13\.000")
+        self.assertRegex(output, r"NOISY alpha +frame_p99_ms")
+        self.assertIn("RESULT PASS", output)
+
+        slow = self.tmp / "slow"
+        self.launches(slow, "alpha", p50=13.5)  # every sample above the old maximum
+        code, output = self.report(slow, "--no-record")
+        self.assertEqual(code, 1, output)
+        self.assertRegex(output, r"FAIL alpha +frame_p50_ms")
+        self.assertIn("beyond the run-to-run spread", output)
+
+    def test_launches_are_pinned(self):
+        self.assertEqual(perf.pinned(["game", "-x"], ""), ["game", "-x"])
+        with patch.object(perf.shutil, "which", return_value="/usr/bin/taskset"):
+            self.assertEqual(perf.pinned(["game"], "14-19"), ["taskset", "--cpu-list", "14-19", "game"])
+        with patch.object(perf.shutil, "which", return_value=None), self.assertRaises(ValueError):
+            perf.pinned(["game"], "14-19")
+
     def test_platform_labels(self):
         self.assertEqual(perf.platform_label("windows", {"NVIDIA GeForce RTX 3080"}), "Windows D3D12 RTX 3080")
         self.assertEqual(perf.platform_label("linux", {"llvmpipe (LLVM 20)"}), "Linux lavapipe")
