@@ -1506,6 +1506,33 @@ fn validate_wgsl(name: &str, source: &str) -> Result<naga::Module, Error> {
     Ok(module)
 }
 
+/// Validates `source` like [`validate_wgsl`], once per process. A source that passed before
+/// returns at once; failures are not remembered.
+fn validate_wgsl_once(name: &str, source: String) -> Result<(), Error> {
+    use std::{
+        collections::BTreeSet,
+        sync::{Mutex, PoisonError},
+    };
+    static VALID: Mutex<Option<BTreeSet<String>>> = Mutex::new(None);
+    let known = |source: &String| {
+        VALID
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(|valid| valid.contains(source))
+    };
+    if known(&source) {
+        return Ok(());
+    }
+    validate_wgsl(name, &source)?;
+    VALID
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get_or_insert_with(BTreeSet::new)
+        .insert(source);
+    Ok(())
+}
+
 /// Advances one instance by a frame: release, age, anchor, beam lengths and trail. Returns
 /// false once the instance has ended.
 fn advance(

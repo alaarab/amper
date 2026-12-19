@@ -447,16 +447,24 @@ fn register_part(
         };
     let alpha_over = slot.blend == Blend::AlphaOver;
     let limit = slot.emission_limit.unwrap_or_default();
-    let constants = format!(
-        "const BASE: vec4<f32> = vec4({r:?}, {g:?}, {b:?}, {a:?});\n\
-         const TINTABLE: f32 = {:?};\nconst OPACITY: f32 = {:?};\n\
-         const EMISSION: f32 = {emission:?};\nconst FALLOFF: f32 = {:?};\n\
-         const RIM: f32 = {:?};\nconst ALPHA_OVER: bool = {alpha_over};\nconst EMISSION_LIMIT: f32 = {limit:?};\n",
+    let values = [
+        r,
+        g,
+        b,
+        a,
         f32::from(slot.tint),
         slot.opacity,
+        emission,
         slot.falloff,
-        slot.rim
-    );
+        slot.rim,
+        limit,
+    ];
+    // Recipes are validated, but `emission` adds to a game value. A non-finite value would
+    // print as a WGSL token that does not parse.
+    if !values.iter().all(|v| v.is_finite()) {
+        return Err("VFX mesh slot: material values must be finite".into());
+    }
+    let constants = slot_constants(values, alpha_over);
     let mut forward = MaterialPass::new(
         if opaque {
             MaterialPhase::Opaque
@@ -503,11 +511,38 @@ fn register_part(
         passes,
         textures: Vec::new(),
     };
-    crate::validate_wgsl(&module.label, &module.wgsl_source(setup.preset, false))?;
+    validate_slot_shader(setup.preset)?;
     *next = next.checked_add(1).ok_or("VFX model ID range exhausted")?;
     setup.set_material_module(id, module);
     setup.register_model(id, model);
     Ok(id)
+}
+
+/// The WGSL constants header of one mesh slot: `BASE` RGBA, then `TINTABLE`, `OPACITY`,
+/// `EMISSION`, `FALLOFF`, `RIM` and `EMISSION_LIMIT`.
+fn slot_constants(v: [f32; 10], alpha_over: bool) -> String {
+    let [r, g, b, a, tint, opacity, emission, falloff, rim, limit] = v;
+    format!(
+        "const BASE: vec4<f32> = vec4({r:?}, {g:?}, {b:?}, {a:?});\n\
+         const TINTABLE: f32 = {tint:?};\nconst OPACITY: f32 = {opacity:?};\n\
+         const EMISSION: f32 = {emission:?};\nconst FALLOFF: f32 = {falloff:?};\n\
+         const RIM: f32 = {rim:?};\nconst ALPHA_OVER: bool = {alpha_over};\nconst EMISSION_LIMIT: f32 = {limit:?};\n"
+    )
+}
+
+/// Validates the mesh slot shader for `preset`.
+///
+/// Slots differ only in the scalar constants of [`slot_constants`], and finite values cannot
+/// change whether the module is valid. One placeholder header therefore stands for every slot,
+/// and the source is checked once per preset rather than once per slot.
+fn validate_slot_shader(preset: amper_render::Preset) -> Result<(), Error> {
+    let module = MaterialModule {
+        label: "VFX mesh slot".into(),
+        source: Cow::Owned(slot_constants([0.0; 10], false) + include_str!("mesh.wgsl")),
+        passes: Vec::new(),
+        textures: Vec::new(),
+    };
+    crate::validate_wgsl_once(&module.label, module.wgsl_source(preset, false))
 }
 
 fn box_primitive(b: &BoxPart) -> Primitive {
@@ -565,5 +600,49 @@ fn box_primitive(b: &BoxPart) -> Primitive {
         uv_offset: [0.0; 2],
         uv1: None,
         colors: Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use amper_render::Preset;
+
+    #[test]
+    fn slot_header_text_is_unchanged() {
+        // The renderer keys compiled shaders by this text: the same slots must keep the same
+        // source, and so the same pipelines.
+        assert_eq!(
+            slot_constants([1.0, 0.5, 0.25, 1.0, 1.0, 0.8, 2.3, 0.0, 1.5, 0.0], true),
+            "const BASE: vec4<f32> = vec4(1.0, 0.5, 0.25, 1.0);\n\
+             const TINTABLE: f32 = 1.0;\nconst OPACITY: f32 = 0.8;\n\
+             const EMISSION: f32 = 2.3;\nconst FALLOFF: f32 = 0.0;\n\
+             const RIM: f32 = 1.5;\nconst ALPHA_OVER: bool = true;\nconst EMISSION_LIMIT: f32 = 0.0;\n"
+        );
+    }
+
+    #[test]
+    fn any_finite_slot_validates_like_the_placeholder() -> Result<(), Error> {
+        for preset in [Preset::High, Preset::Medium, Preset::Mobile] {
+            validate_slot_shader(preset)?;
+            for (v, alpha_over) in [
+                ([f32::MAX; 10], true),
+                ([f32::MIN; 10], false),
+                ([f32::MIN_POSITIVE / 8.0; 10], true),
+                (
+                    [-0.0, 1e-7, 3.0e9, 1.0, 0.0, 0.5, 12.25, 4.0, 0.0, 1.28],
+                    false,
+                ),
+            ] {
+                let module = MaterialModule {
+                    label: "VFX mesh slot".into(),
+                    source: Cow::Owned(slot_constants(v, alpha_over) + include_str!("mesh.wgsl")),
+                    passes: Vec::new(),
+                    textures: Vec::new(),
+                };
+                crate::validate_wgsl(&module.label, &module.wgsl_source(preset, false))?;
+            }
+        }
+        Ok(())
     }
 }
