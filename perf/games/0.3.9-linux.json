@@ -1,0 +1,183 @@
+{
+  "engine_version": "0.3.9",
+  "commit": "9da170349027c7a7ba01dfd7579a23dc51c2468b",
+  "platform": "Linux lavapipe",
+  "platform_key": "linux",
+  "driver": "Mesa 25.2.8-0ubuntu0.24.04.2 (LLVM 20.1.2)",
+  "date": "2026-12-19",
+  "window_s": "2+10",
+  "games": {
+    "game-a": {
+      "cold_first_present_ms": 11500.24,
+      "warm_first_present_ms": 12125.485,
+      "frame_p50_ms": 6.53,
+      "frame_p99_ms": 13.241,
+      "runs": 3,
+      "samples": {
+        "cold_first_present_ms": [
+          11493.1,
+          11500.24,
+          12040.641
+        ],
+        "warm_first_present_ms": [
+          11072.88,
+          12125.485,
+          12153.259
+        ],
+        "frame_p50_ms": [
+          6.336,
+          6.523,
+          6.602,
+          6.369,
+          6.561,
+          6.537
+        ],
+        "frame_p99_ms": [
+          10.93,
+          13.472,
+          14.304,
+          10.156,
+          13.484,
+          13.011
+        ]
+      },
+      "cache": {
+        "cold": [
+          "empty"
+        ],
+        "warm": [
+          "empty"
+        ]
+      }
+    },
+    "game-b": {
+      "cold_first_present_ms": 3091.432,
+      "warm_first_present_ms": 2311.489,
+      "frame_p50_ms": 680.659,
+      "frame_p99_ms": 716.402,
+      "runs": 3,
+      "samples": {
+        "cold_first_present_ms": [
+          3091.432,
+          3323.012,
+          2930.846
+        ],
+        "warm_first_present_ms": [
+          2196.623,
+          2352.284,
+          2311.489
+        ],
+        "frame_p50_ms": [
+          649.251,
+          678.885,
+          682.432,
+          652.853,
+          834.447,
+          687.799
+        ],
+        "frame_p99_ms": [
+          699.457,
+          1022.217,
+          708.461,
+          702.634,
+          1232.069,
+          724.343
+        ]
+      },
+      "cache": {
+        "cold": [
+          "empty"
+        ],
+        "warm": [
+          "seed-supplied"
+        ]
+      }
+    },
+    "game-c": {
+      "cold_first_present_ms": 1791.336,
+      "warm_first_present_ms": 1736.381,
+      "frame_p50_ms": 30.601,
+      "frame_p99_ms": 43.95,
+      "runs": 3,
+      "samples": {
+        "cold_first_present_ms": [
+          1896.216,
+          1702.389,
+          1791.336
+        ],
+        "warm_first_present_ms": [
+          1736.381,
+          1678.717,
+          1783.658
+        ],
+        "frame_p50_ms": [
+          29.881,
+          29.372,
+          32.884,
+          29.873,
+          32.122,
+          31.32
+        ],
+        "frame_p99_ms": [
+          43.377,
+          41.067,
+          48.463,
+          41.387,
+          48.616,
+          44.522
+        ]
+      },
+      "cache": {
+        "cold": [
+          "empty"
+        ],
+        "warm": [
+          "seed-supplied"
+        ]
+      }
+    },
+    "game-d": {
+      "cold_first_present_ms": 3067.581,
+      "warm_first_present_ms": 2701.35,
+      "frame_p50_ms": 77.71,
+      "frame_p99_ms": 85.11,
+      "runs": 3,
+      "samples": {
+        "cold_first_present_ms": [
+          3232.323,
+          3067.581,
+          2685.127
+        ],
+        "warm_first_present_ms": [
+          3016.138,
+          2681.867,
+          2701.35
+        ],
+        "frame_p50_ms": [
+          83.197,
+          241.075,
+          73.353,
+          81.632,
+          73.302,
+          73.787
+        ],
+        "frame_p99_ms": [
+          92.579,
+          396.59,
+          75.661,
+          92.057,
+          76.468,
+          78.163
+        ]
+      },
+      "cache": {
+        "cold": [
+          "empty"
+        ],
+        "warm": [
+          "seed-supplied"
+        ]
+      }
+    }
+  }
+}

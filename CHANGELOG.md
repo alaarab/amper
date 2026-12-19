@@ -5,6 +5,16 @@ All notable changes to Amper are recorded here. The format follows
 follow semantic versioning yet: one release may rename a method, add a field or
 change a JSON key.
 
+## [Unreleased]
+
+### Added
+
+- `AMPER_FRAME_STATS=SECONDS` or `DELAY+SECONDS` makes a native build print one
+  `amper:frame-stats` line with the p50, p99 and maximum time between presented
+  frames over a window after the first present. `ci/game-perf.sh` uses it to
+  record each downstream game's startup and frame time per release and to flag
+  a regression of more than 10% against the last release.
+
 ## [0.3.9] - 2026-12-18
 
 Faster startup for games with many VFX mesh slots. Games move from `v0.3.8`
