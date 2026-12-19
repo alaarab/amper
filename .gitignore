@@ -10,3 +10,4 @@ spikes/assets/
 .cargo-home/
 tests/art/*/out/
 .amper-cache/
+__pycache__/
