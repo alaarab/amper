@@ -272,7 +272,9 @@ python3 ci/game-perf.py report <results dir> --no-record             # replay a 
   window resets the last-input time. Otherwise the script exits 75. The label names the adapter, for example
   `Windows D3D12 RTX 3080`. The working directory stays in the WSL checkout, so files a game reads by a
   relative path come over `\\wsl.localhost`. That slows startup compared with an installed build; compare
-  Windows records only with each other.
+  Windows records only with each other. An idle desktop may have its display asleep or locked, and Windows
+  then paces presentation itself: the first record (0.3.9) shows a steady 78 to 95 ms p50 for every game.
+  Its frame times guard against that state changing, not against the GPU's real frame time.
 - **Shared hosts.** Like `ci/perf-check.sh`, every launch waits for a quiet host (`ci/perf-step.py`) and
   takes the capture lock of `AMPER_LOCK_RUNNER`. Builds go through `AMPER_HEAVY`. A launch that finds the
   host busy is retried `AMPER_GAME_PERF_RETRIES` times (3), each after a wait of up to five minutes, before the script exits 75.
