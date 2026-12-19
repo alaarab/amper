@@ -153,6 +153,17 @@ diagnostic. This excludes resources outside wgpu's allocator and cannot
 predict physical VRAM residency. Prep and Finish measure CPU time on the
 same software backend. Size covers the stripped shipping executable alone.
 
+### Game performance before every tag
+
+Also before every tag, on the exact release commit, check that no downstream game got slower. Start the heavy
+pipeline with `AMPER_GAME_PERF=true` for the Linux run, or run `ci/game-perf.sh` on the Linux GPU runner, and
+run `ci/game-perf.sh --windows --tag` in WSL on the GPU test host. The Windows run waits for nobody: it exits
+75 unless the desktop has been idle for 10 minutes and no game is running, so retry it later rather than
+interrupting someone. Each run compares every game with the last release's record in `perf/games` and exits 1
+when a metric is more than 10% worse. Hold the tag on 1, rerun on a quiet host and fix or explain the
+regression. Commit the new `perf/games/<version>-linux.json` and `-windows.json` records with the release.
+See [Game performance](ci.md#game-performance).
+
 ## Check the public instructions
 
 Run this Python 3.11+ check from the repository root before tagging. Set `AMPER_VERIFY_CLONE=1` after publication to also test a live clone.

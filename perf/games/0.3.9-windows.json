@@ -1,0 +1,183 @@
+{
+  "engine_version": "0.3.9",
+  "commit": "98ea13544e0b7b59dc29e4413a5606458f0d80b7",
+  "platform": "Windows D3D12 RTX 3080",
+  "platform_key": "windows",
+  "driver": "",
+  "date": "2026-12-19",
+  "window_s": "2+10",
+  "games": {
+    "game-a": {
+      "cold_first_present_ms": 21172.101,
+      "warm_first_present_ms": 21806.652,
+      "frame_p50_ms": 78.341,
+      "frame_p99_ms": 102.612,
+      "runs": 3,
+      "samples": {
+        "cold_first_present_ms": [
+          22714.856,
+          21172.101,
+          20627.03
+        ],
+        "warm_first_present_ms": [
+          21180.537,
+          22065.796,
+          21806.652
+        ],
+        "frame_p50_ms": [
+          78.526,
+          78.303,
+          78.258,
+          78.506,
+          78.38,
+          78.303
+        ],
+        "frame_p99_ms": [
+          108.314,
+          109.327,
+          85.444,
+          114.71,
+          93.676,
+          96.911
+        ]
+      },
+      "cache": {
+        "cold": [
+          "unsupported"
+        ],
+        "warm": [
+          "unsupported"
+        ]
+      }
+    },
+    "game-b": {
+      "cold_first_present_ms": 3750.154,
+      "warm_first_present_ms": 1510.937,
+      "frame_p50_ms": 79.12,
+      "frame_p99_ms": 93.751,
+      "runs": 3,
+      "samples": {
+        "cold_first_present_ms": [
+          5155.257,
+          3750.154,
+          3687.966
+        ],
+        "warm_first_present_ms": [
+          1421.064,
+          1510.937,
+          1651.77
+        ],
+        "frame_p50_ms": [
+          79.038,
+          79.142,
+          79.52,
+          79.098,
+          91.585,
+          78.695
+        ],
+        "frame_p99_ms": [
+          93.535,
+          93.752,
+          94.454,
+          93.955,
+          93.497,
+          93.75
+        ]
+      },
+      "cache": {
+        "cold": [
+          "unsupported"
+        ],
+        "warm": [
+          "unsupported"
+        ]
+      }
+    },
+    "game-c": {
+      "cold_first_present_ms": 2215.234,
+      "warm_first_present_ms": 944.893,
+      "frame_p50_ms": 93.488,
+      "frame_p99_ms": 96.106,
+      "runs": 3,
+      "samples": {
+        "cold_first_present_ms": [
+          3390.004,
+          2215.234,
+          2202.656
+        ],
+        "warm_first_present_ms": [
+          961.889,
+          944.893,
+          920.213
+        ],
+        "frame_p50_ms": [
+          93.433,
+          93.542,
+          93.683,
+          93.313,
+          93.322,
+          93.662
+        ],
+        "frame_p99_ms": [
+          107.384,
+          96.343,
+          95.495,
+          95.544,
+          95.869,
+          99.142
+        ]
+      },
+      "cache": {
+        "cold": [
+          "unsupported"
+        ],
+        "warm": [
+          "unsupported"
+        ]
+      }
+    },
+    "game-d": {
+      "cold_first_present_ms": 4498.461,
+      "warm_first_present_ms": 2662.874,
+      "frame_p50_ms": 94.406,
+      "frame_p99_ms": 97.556,
+      "runs": 3,
+      "samples": {
+        "cold_first_present_ms": [
+          4895.239,
+          4461.597,
+          4498.461
+        ],
+        "warm_first_present_ms": [
+          2662.874,
+          2732.166,
+          2242.079
+        ],
+        "frame_p50_ms": [
+          94.587,
+          94.318,
+          94.595,
+          94.241,
+          94.494,
+          93.938
+        ],
+        "frame_p99_ms": [
+          97.715,
+          97.398,
+          104.978,
+          97.759,
+          96.992,
+          95.957
+        ]
+      },
+      "cache": {
+        "cold": [
+          "unsupported"
+        ],
+        "warm": [
+          "unsupported"
+        ]
+      }
+    }
+  }
+}

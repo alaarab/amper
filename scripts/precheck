@@ -19,6 +19,7 @@ else
 fi
 bash ci/test-clock.sh
 bash ci/game-names.sh
+python3 ci/test-game-perf.py
 while IFS= read -r -d '' script; do
   bash -n "$script"
 done < <(git ls-files -z -- '*.sh' scripts/precheck)
