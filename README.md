@@ -13,6 +13,8 @@ Try the [scene editor](book/src/editor.md), [physics](book/src/physics.md) and
 [self-hosted lobby](book/src/self-hosting.md). APIs may change before release.
 See [status](book/src/status.md) for distribution and limitations.
 
+[Why Amper](book/src/why-amper.md) has a short overview, startup measurements and a quickstart.
+
 ## What is in the engine
 
 - **Deterministic rules.** `amper_core` provides the `Rules` and `Predicted` traits, a fixed tick, seeded RNG
@@ -130,6 +132,8 @@ so stateful VFX particles simulate on the CPU and bloom is unavailable.
 
 ## Documentation
 
+- [Why Amper](book/src/why-amper.md) — what the engine is, startup numbers and a quickstart. The same
+  content is in `site/`, the project's landing page.
 - [The Amper Book](book/) — the guide: getting started, your first scene, animated characters, the frame, netcode,
   UI, the browser build, a crate reference and the current status. Build it with `mdbook build book`.
 - [Examples](crates/amper_client/examples/) — from `hello_window` to a dedicated server and two clients.

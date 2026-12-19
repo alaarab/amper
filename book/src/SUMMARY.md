@@ -1,6 +1,7 @@
 # Summary
 
 [Welcome](introduction.md)
+[Why Amper](why-amper.md)
 
 # Getting started
 
