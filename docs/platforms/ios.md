@@ -12,6 +12,7 @@ Run these commands through Gitboy CI on the Mac with the `xcode-build` resource:
 
 ```sh
 scripts/ios-app hello_window
+scripts/ios-app touch_controls
 scripts/ios-app hello_window --device --release
 ```
 
