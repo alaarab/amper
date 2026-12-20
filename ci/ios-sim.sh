@@ -55,7 +55,8 @@ run_one() {
   xcrun simctl terminate "$udid" "$id"
 }
 alive() {
-  xcrun simctl spawn "$udid" launchctl list | grep -q "$2" && return
+  # Read the whole list: grep -q would stop early and break the pipe under pipefail.
+  xcrun simctl spawn "$udid" launchctl list | grep -F "$2" >/dev/null && return
   echo "$1 stopped after $3" >&2
   cat "$out/$1-stdout.txt" "$out/$1-stderr.txt" >&2 2>/dev/null || true
   xcrun simctl spawn "$udid" log show --last 3m --style compact \
