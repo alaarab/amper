@@ -88,6 +88,16 @@ The clipboard stays in the app. Settings and the pipeline cache resolve
 their root through `dirs` to the app container's `Library/Application Support`.
 Use `DataPath::from_bytes` for embedded startup assets as in the starter.
 
-Linking, bundle installation, first-frame rendering, touch, audio, storage
-and suspend/resume still need verification on the Mac simulator or a device.
-Device signing and provisioning also need verification.
+The `ios` CI lane links both samples with the iOS 27 SDK, installs them on an
+iPhone simulator, checks the first Metal frame and the safe-area insets, and
+sends each one to the background and back. Device signing, provisioning,
+rotation and audio output still need a check on a phone.
+
+## Scene life cycle
+
+UIKit refuses to launch an app built with a current SDK unless it adopts the
+UIScene life cycle. The Info.plist declares one window scene whose delegate
+class is `AmperSceneDelegate`. `scripts/ios-app` and `amper export ios` both
+write it. The client registers that class before UIKit starts and puts each
+window into the scene once both exist. Keep the declaration in a game's own
+Info.plist.
