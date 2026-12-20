@@ -1,7 +1,8 @@
 # Replay clips
 
 On Unix, use `amper capture clip` to film a range of simulation ticks.
-The output path selects a silent MP4 or a looping GIF. Use an absolute path
+The output path selects an MP4, with or without a sound track, or a looping
+GIF. Use an absolute path
 in an existing directory. Finishing a clip replaces the file at that path.
 
 ## Check a change in movement
@@ -22,7 +23,10 @@ amper capture clip --json '{
 The cube starts at x = 0. Each input sets a new destination before the step
 at that tick. Each step closes the specified fraction of the remaining gap.
 Use strictly increasing input ticks and a response greater than zero and at
-most one. Tick 0 shows the initial state. To track the cube, replace the
+most one. Tick 0 shows the initial state. Add `"tones":[60,150]` to an MP4
+fixture to play a short 440 Hz tone at those ticks: the clip then carries an
+AAC track as long as the video, with each tone starting on the first frame that
+shows its tick. To track the cube, replace the
 camera with `{"mode":"follow","entity":1,"offset":[3,2.5,5],"fov":42}`.
 
 Run `python3 scripts/clip-check.py /path/to/amper /tmp/clip-check` from
@@ -76,6 +80,14 @@ the pre-step tick and the world after the step. Check
 `journal_truncated_at` before relying on a recording. Keep simulation and
 presentation clocks independent of elapsed render time.
 
+To film with sound, create the client with
+`HeadlessConfig { offline_audio: true, .. }`. After each `push`, render
+`recorder.audio_due()` samples with `Headless::render_audio` and pass them to
+`recorder.push_audio`. A driver using `Capture` calls `frame_audio` after
+every `push_frame` instead, since its images come back a few frames late.
+[Replays and fast-forward](replays.md) explains how the samples line up with
+the frames.
+
 For a running game, call `clip::Recorder::start(&clip)` before the first
 sample. When `next_tick()` equals the current tick, resolve the camera,
 render and call `push(tick, &rgba)`. Once `next_tick()` returns `None`, call
@@ -92,6 +104,9 @@ tick, the recorder reuses its image. Rates are positive integers. Each
 dimension is 1–8192 pixels and a clip can contain up to 10,000 frames.
 
 MP4 streams raw frames to `ffmpeg` on PATH and requires the libx264 encoder.
+Sound is 48 kHz stereo. The recorder keeps it in a temporary file beside the
+output and muxes it as AAC when the clip finishes; samples missing at the end
+are silence. A GIF has no sound track.
 GIF needs no external program. It stores two temporary bytes per pixel per
 frame to build one palette from the entire clip. GIF accepts up to 100 fps
 and rounds frame boundaries to the nearest hundredth of a second.

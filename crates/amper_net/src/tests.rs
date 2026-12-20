@@ -2048,6 +2048,49 @@ fn a_seat_without_input_and_a_seat_without_a_connection_ask_different_hooks() {
 }
 
 #[test]
+fn a_replay_writer_records_the_stepped_inputs_for_unpaced_playback() {
+    use amper_core::replay::{Header, Player, Recorder, Replay, ReplayError};
+    let mut server = MemServer::for_attached_sessions();
+    let (conn, _client) = server.connect();
+    let mut authority = authority_with_seats(2, false, false, 2);
+    authority.replicator().unsupplied = (3, 9);
+    let (writer, mut steps) = rtrb::RingBuffer::new(64);
+    authority.set_replay_writer(writer, 2);
+    authority.attach(conn, 0, CONFIG, Duration::ZERO).unwrap();
+    for step in 0..3 {
+        assert_eq!(authority.advance(&mut server, time(step)), 1);
+    }
+    authority.detach(conn);
+    for step in 3..5 {
+        assert_eq!(authority.advance(&mut server, time(step)), 1);
+    }
+    let mut recorder = Recorder::new(Header::new(0, 0, 2, Vec::new()), 2);
+    let mut skipped = None;
+    while let Ok(step) = steps.pop() {
+        if step.tick == 1 {
+            skipped = Some(step.clone());
+        }
+        step.record(&mut recorder).unwrap();
+    }
+    // A step out of order is refused rather than recorded at the wrong tick.
+    assert_eq!(
+        skipped.unwrap().record(&mut recorder),
+        Err(ReplayError::Gap {
+            expected: 5,
+            found: 1
+        })
+    );
+    let replay = Replay::from_bytes(&recorder.finish(authority.world().hash()).to_bytes()).unwrap();
+    assert_eq!(replay.ticks, 5);
+    assert_eq!(replay.hashes, [(2, 2), (4, 4)]);
+    let mut player = Player::<World>::new(&replay, &()).unwrap();
+    player.seek(3).unwrap();
+    assert_eq!(player.inputs(), [(3, None), (9, None)]);
+    assert_eq!(player.play_to_end().unwrap(), 5);
+    assert_eq!(player.inputs(), [(9, None), (9, None)]);
+}
+
+#[test]
 fn pulses_before_the_first_sample_are_marked_unsampled_and_counted() {
     let mut server = MemServer::for_attached_sessions();
     let sent: Rc<RefCell<Vec<Vec<u8>>>> = Rc::default();

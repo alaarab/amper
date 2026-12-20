@@ -13,6 +13,8 @@
 //! - [`predictor::Predictor`]: local prediction, checkpoint history and reconcile against the
 //!   authority.
 //! - [`Tick`] and [`Seat`]: the tick counter and a player seat index.
+//! - [`replay::Recorder`], [`replay::Replay`] and [`replay::Player`]: deterministic replays
+//!   that record every seat's input per tick and play back unpaced, checking state hashes.
 //! - [`Rng`]: a seeded PCG32 stream for bots and content; it is never used inside a step.
 //! - [`Hasher64`]: FNV-1a over 64-bit words, used for state and trace hashes.
 //! - [`Vec2`]: the ground-plane vector whose arithmetic matches the rules contract.
@@ -61,6 +63,7 @@ pub mod det;
 pub mod effects;
 pub mod hash;
 pub mod predictor;
+pub mod replay;
 pub mod rng;
 pub mod rules;
 pub mod vec2;

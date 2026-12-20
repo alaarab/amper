@@ -46,6 +46,40 @@ pub struct StepSample<I: Copy> {
     pub inputs: arrayvec::ArrayVec<I, MAX_SEATS>,
 }
 
+/// One step for an [`amper_core::replay::Recorder`]: the pre-step tick, the inputs the world
+/// stepped with and, when due, the hash of the state after the step. Made by
+/// [`ServerMatch::set_replay_writer`].
+#[derive(Clone)]
+pub struct ReplayStep<I: Copy> {
+    /// The tick this step simulated.
+    pub tick: Tick,
+    /// Each seat's input for the tick, in seat order.
+    pub inputs: arrayvec::ArrayVec<I, MAX_SEATS>,
+    /// The state hash after the step, on ticks the recording checks.
+    pub hash: Option<u64>,
+}
+
+impl<I: amper_core::wire::Wire + Copy + Default + PartialEq> ReplayStep<I> {
+    /// Adds this step to a recording that started at tick zero.
+    ///
+    /// # Errors
+    ///
+    /// Reports a step that does not follow the recorder's last one, a seat count that differs
+    /// from the recorder's header and an input that does not fit its wire encoding.
+    pub fn record(
+        &self,
+        recorder: &mut amper_core::replay::Recorder<I>,
+    ) -> Result<(), amper_core::replay::ReplayError> {
+        if self.tick != recorder.ticks() {
+            return Err(amper_core::replay::ReplayError::Gap {
+                expected: recorder.ticks(),
+                found: self.tick,
+            });
+        }
+        recorder.push(&self.inputs, self.hash)
+    }
+}
+
 /// The writer drains the consumer on its own thread. On overflow the server
 /// reports the first lost tick and ends the stream at a contiguous prefix.
 pub fn writer_queue<I: Copy>(
@@ -357,6 +391,26 @@ impl<R: Rules, P: Replicate<R>, const NU: usize, const NX: usize> ServerMatch<R,
         self.set_journal(writer, |_, tick, inputs| StepSample {
             tick,
             inputs: inputs.iter().copied().collect(),
+        });
+    }
+
+    /// Journal every step as a [`ReplayStep`] for an [`amper_core::replay::Recorder`], with the
+    /// state hash after every `hash_every` steps (zero: none). The match must have started
+    /// from `R::new` at tick zero, with the seed and configuration in the recorder's header.
+    /// Drain the consumer into the recorder with [`ReplayStep::record`] and finish it with the
+    /// hash of [`Self::world`] once the match ends. Overflow truncates the journal as for
+    /// [`Self::set_journal`].
+    pub fn set_replay_writer(
+        &mut self,
+        writer: rtrb::Producer<ReplayStep<R::Input>>,
+        hash_every: Tick,
+    ) where
+        R::Input: Send + 'static,
+    {
+        self.set_journal(writer, move |world, tick, inputs| ReplayStep {
+            tick,
+            inputs: inputs.iter().copied().collect(),
+            hash: (hash_every != 0 && (tick + 1).is_multiple_of(hash_every)).then(|| world.hash()),
         });
     }
 

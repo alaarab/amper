@@ -23,7 +23,7 @@ Games depend on the engine crates. The `cargo metadata` gate checks the engine's
 
 | Layer | Crate | Owns | Does not own |
 | --- | --- | --- | --- |
-| core | `amper_core` | Fixed tick; deterministic math (`det`: f32 rules, `Vec2`, libm, .NET-compatible min/max/round); seeded RNG streams; state hashing; the `Rules` and `Predicted` traits; the `Predictor` (restore, replay pending inputs, report error); journals (record, play, seek with checkpoints) | Game concepts, IO, and presentation |
+| core | `amper_core` | Fixed tick; deterministic math (`det`: f32 rules, `Vec2`, libm, .NET-compatible min/max/round); seeded RNG streams; state hashing; the `Rules` and `Predicted` traits; the `Predictor` (restore, replay pending inputs, report error); replays (`replay`: record per-tick inputs with state hashes, play back unpaced, seek, report the first divergent tick) | Game concepts, IO, and presentation |
 | net | `amper_net` | Transport (WebTransport native and web, WebSocket fallback); the delta codec (`#[derive(Delta)]`, quantisation, baselines, acks, priority accumulator, entity slots, an acknowledged event ring); the server loop (fixed tick, matches owned by one thread, input jitter buffers); rooms, codes, tickets, reconnect, spectators; the client session (clock sync, input lead, interpolation buffer) | What a game replicates or who sees what. The game supplies its `View` and interest rule. |
 | client | `amper_client` | The shell, frame loop, clock, settings, camera and capture. The client integrates assets, rendering, animation, VFX, UI, audio, input and platform crates (section 7). | Game screens, model appearances and effect visuals |
 | tools | `amper_tools` and the `amper` CLI | Generic over `R: Rules`: `oracle` (seeded match matrix, state and snapshot-byte hashes), `replay` (verify, native vs WASM), `scenario` (scripted-input QA with assertions), `fuzz`, `parity` (trace compare with tolerances), `capture` and `showcase` (headless fixed-step video, highlight search, camera director), `motion` (slip, pops, freezes), `bench` | Game-specific parity fixtures |
@@ -137,7 +137,8 @@ QUIC and UDP add about 55–60 B per datagram.
 - **Threads.** One process per vCPU. `tokio` handles IO on one QUIC endpoint and TCP 443. One sim thread owns its
   matches and steps them at 60 Hz, with lock-free queues to IO. The steady state allocates nothing, and snapshots
   encode into reused per-recipient buffers.
-- **Output.** The host can record replay journals with the seed and per-tick inputs.
+- **Output.** The host can record a replay of each match through `ServerMatch::set_replay_writer`: the seed,
+  per-tick inputs and periodic state hashes, in the `amper_core::replay` format.
 
 ## 7. Client design (`amper_client`)
 
@@ -250,7 +251,7 @@ Keep the repo on the Linux filesystem on WSL. Cargo over `/mnt/d` is several tim
 amper/
   Cargo.toml  rust-toolchain.toml  clippy.toml
   crates/
-    amper_core/                fixed tick, det math, RNG, hash, Rules/Predicted, Predictor, journals
+    amper_core/                fixed tick, det math, RNG, hash, Rules/Predicted, Predictor, replays
     amper_net/                 transport, delta codec + derive, server loop, rooms/lobby, client session
     amper_client/              shell, frame loop, settings, clock, camera, capture
     amper_assets/              glTF import, APAK loading, asset streaming

@@ -14,6 +14,22 @@ change a JSON key.
   frames over a window after the first present. `ci/game-perf.sh` uses it to
   record each downstream game's startup and frame time per release and to flag
   a regression of more than 10% against the last release.
+- Deterministic replays in `amper_core::replay`: a `Recorder` stores the seed,
+  the game's configuration bytes, every seat's input per tick (ticks with no
+  change cost nothing) and a state hash every N ticks plus the final one.
+  `Replay::read`/`write` store it as bytes. A `Player` rebuilds the world from
+  the configuration and seed, steps it unpaced, seeks to any tick and reports
+  the first tick whose hash differs. `Replay::inputs` reads the inputs without
+  a world. `ServerMatch::set_replay_writer` records a server match through its
+  journal as `ReplayStep`s.
+- `Headless::fast_forward(frames)` steps a game's `simulate` and `present`
+  hooks unpaced and skips posing, VFX, UI and rendering, as a minimized window
+  does, for tests that need a match's outcome rather than its picture.
+- Replay clips can carry sound. `HeadlessConfig::offline_audio` mixes the
+  game's audio into an offline 48 kHz backend (`Audio::enable_offline_output`).
+  `Headless::render_audio` and `Capture::frame_audio` pull each frame's exact
+  share of samples, and `clip::Recorder::push_audio` muxes them into the MP4
+  as AAC. The built-in cube fixture takes `"tones"` ticks to demonstrate it.
 
 ## [0.3.9] - 2026-12-18
 

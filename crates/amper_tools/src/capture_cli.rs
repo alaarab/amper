@@ -150,12 +150,21 @@ mod cube {
         eye: Vec3,
         aspect: f32,
         shot: Option<(capture::clip::View, f32)>,
+        tone: Option<amper_client::audio::SoundId>,
+        ring: bool,
     }
 
     impl Game for Cube {
         fn simulate(&mut self, _: &mut SimCx<'_>) {}
         fn ui(&mut self, _: &mut UiCx<'_>) {}
         fn present(&mut self, cx: &mut PresentCx<'_>) {
+            if let Some(tone) = self.tone.filter(|_| std::mem::take(&mut self.ring)) {
+                cx.audio.play_one_shot(
+                    tone,
+                    amper_client::audio::Emit::Ui,
+                    &amper_client::audio::PlayParams::default(),
+                );
+            }
             if let Some((view, x)) = self.shot {
                 let eye = Vec3::from_array(view.eye);
                 let target = Vec3::from_array(view.target);
@@ -193,26 +202,62 @@ mod cube {
         }
     }
 
-    fn client(size: [u32; 2], step_seconds: f64) -> io::Result<Headless<Cube>> {
+    fn client(size: [u32; 2], step_seconds: f64, sound: bool) -> io::Result<Headless<Cube>> {
         Headless::new(
             HeadlessConfig {
                 size,
                 gpu: Gpu::Lavapipe,
                 step_seconds,
+                offline_audio: sound,
                 ..Default::default()
             },
             |cx| {
                 cx.render.set_clear_color([0.1, 0.13, 0.17, 1.]);
                 cx.render.register_model(CUBE, primitives::cuboid());
                 cx.render.prewarm_models(&[CUBE]);
+                let tone = if sound {
+                    let wave: std::sync::Arc<[u8]> = tone_wave().into();
+                    cx.audio.load_bank_with(
+                        &amper_client::DataPath::from_bytes(
+                            "cube-tone.json",
+                            &br#"{"tone":{"files":["tone.wav"],"bus":"ui"}}"#[..],
+                            0,
+                        ),
+                        |_| Ok(wave.clone()),
+                    )?;
+                    cx.audio.sound("tone")
+                } else {
+                    None
+                };
                 Ok(Cube {
                     eye: Vec3::Z,
                     shot: None,
                     aspect: size[0] as f32 / size[1] as f32,
+                    tone,
+                    ring: false,
                 })
             },
         )
         .map_err(|e| io::Error::other(e.to_string()))
+    }
+
+    /// A quarter second of a 440 Hz sine at half scale: 16-bit mono PCM at 48 kHz.
+    #[allow(clippy::disallowed_methods)] // Test audio, not rules.
+    fn tone_wave() -> Vec<u8> {
+        const FRAMES: u32 = 12_000;
+        let mut bytes = Vec::with_capacity(44 + 2 * FRAMES as usize);
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&(36 + 2 * FRAMES).to_le_bytes());
+        bytes.extend_from_slice(b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
+        bytes.extend_from_slice(&48_000_u32.to_le_bytes());
+        bytes.extend_from_slice(&96_000_u32.to_le_bytes());
+        bytes.extend_from_slice(b"\x02\0\x10\0data");
+        bytes.extend_from_slice(&(2 * FRAMES).to_le_bytes());
+        for i in 0..FRAMES {
+            let phase = std::f32::consts::TAU * 440. * i as f32 / 48_000.;
+            bytes.extend_from_slice(&((phase.sin() * 16_000.) as i16).to_le_bytes());
+        }
+        bytes
     }
 
     #[derive(serde::Deserialize)]
@@ -221,6 +266,9 @@ mod cube {
         // Each pair sets a new horizontal destination at a pre-step tick.
         inputs: Vec<(u32, f32)>,
         response: f32,
+        // Ticks that play a short tone; the clip gets a sound track. MP4 only.
+        #[serde(default)]
+        tones: Vec<u32>,
     }
 
     /// Replay horizontal cube motion and emit a clip receipt with frame hashes. Entity 1 tracks
@@ -235,14 +283,18 @@ mod cube {
         if !(replay.response > 0. && replay.response <= 1.)
             || replay.inputs.windows(2).any(|pair| pair[0].0 >= pair[1].0)
             || replay.inputs.iter().any(|&(_, x)| !x.is_finite())
+            || replay.tones.windows(2).any(|pair| pair[0] >= pair[1])
         {
             return Err(io::Error::other(
-                "expected increasing input ticks, finite positions and 0 < response <= 1",
+                "expected increasing input and tone ticks, finite positions and 0 < response <= 1",
             ));
         }
+        let sound = !replay.tones.is_empty();
         let mut recorder = capture::clip::Recorder::start(&clip)?;
-        let mut client = client(clip.size, 1. / f64::from(clip.fps))?;
+        let mut client = client(clip.size, 1. / f64::from(clip.fps), sound)?;
         let mut inputs = replay.inputs.into_iter().peekable();
+        let mut tones = replay.tones.into_iter().peekable();
+        let mut samples = Vec::new();
         let (mut step, mut x, mut destination) = (0, 0., 0.);
         while let Some(tick) = recorder.next_tick() {
             while step < tick {
@@ -251,6 +303,10 @@ mod cube {
                 }
                 x += (destination - x) * replay.response;
                 step += 1;
+            }
+            // A tone sounds from the first frame that shows its tick.
+            while tones.next_if(|&t| t <= tick).is_some() {
+                client.game().ring = true;
             }
             let view = clip
                 .camera
@@ -263,6 +319,11 @@ mod cube {
                 .try_screenshot()
                 .map_err(|e| io::Error::other(e.to_string()))?;
             recorder.push(tick, &image.rgba)?;
+            if sound {
+                samples.resize(recorder.audio_due(), [0.; 2]);
+                client.render_audio(&mut samples);
+                recorder.push_audio(&samples)?;
+            }
         }
         let provenance = recorder.provenance().clone();
         clip_receipt(&serde_json::to_vec(&recorder.finish()?)?, &provenance)
@@ -273,7 +334,7 @@ mod cube {
     /// from the vertical axis.
     pub fn renderer() -> impl FnMut(&Request) -> io::Result<()> {
         capture::headless(
-            |req| client(req.size, HeadlessConfig::default().step_seconds),
+            |req| client(req.size, HeadlessConfig::default().step_seconds, false),
             |client, req| {
                 if req.scene.as_deref() != Some("cube")
                     || req.screen.is_some()
