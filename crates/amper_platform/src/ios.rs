@@ -65,8 +65,23 @@ mod scene {
         }
     }
 
+    /// Registers the class and declares it a UIWindowSceneDelegate: UIKit refuses a scene
+    /// delegate class that does not conform. The protocols come from UIKit at run time.
     pub(super) fn register() {
-        let _ = <SceneDelegate as objc2::ClassType>::class();
+        let class = <SceneDelegate as objc2::ClassType>::class();
+        for name in [c"UISceneDelegate", c"UIWindowSceneDelegate"] {
+            match objc2::runtime::AnyProtocol::get(name) {
+                // SAFETY: both pointers name live runtime objects; adding a protocol the class
+                // already has is a no-op.
+                Some(protocol) => unsafe {
+                    objc2::ffi::class_addProtocol(
+                        (class as *const objc2::runtime::AnyClass).cast_mut(),
+                        protocol,
+                    );
+                },
+                None => eprintln!("amper: UIKit has no {name:?} protocol"),
+            }
+        }
     }
 
     /// Shows the UIWindow holding `view` in the scene now, or when the scene connects.
