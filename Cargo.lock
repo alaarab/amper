@@ -545,6 +545,8 @@ dependencies = [
  "android-activity",
  "jni",
  "log",
+ "objc2-avf-audio",
+ "objc2-foundation 0.3.2",
  "steamworks",
  "wasm-bindgen",
  "web-sys",

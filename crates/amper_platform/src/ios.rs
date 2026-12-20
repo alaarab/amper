@@ -19,6 +19,42 @@ pub fn safe_area(window: &winit::window::Window) -> [f32; 4] {
     )
 }
 
+/// How the game's sound shares the phone with other apps.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AudioSession {
+    /// The default. Mixes with music from other apps and goes quiet with the silent switch.
+    #[default]
+    Ambient,
+    /// Stops other apps' audio and plays with the silent switch on, for a game whose sound
+    /// carries the play.
+    Playback,
+}
+
+/// Sets the app's audio session category and activates it. The client calls this with
+/// [`AudioSession::Ambient`] before it opens audio output; a game that wants
+/// [`AudioSession::Playback`] calls it again from its init hook.
+#[cfg(target_os = "ios")]
+#[allow(unsafe_code)]
+pub fn set_audio_session(session: AudioSession) -> Result<(), String> {
+    use objc2_avf_audio::{
+        AVAudioSession, AVAudioSessionCategoryAmbient, AVAudioSessionCategoryPlayback,
+    };
+    // SAFETY: the shared session and the category constants are process-wide UIKit
+    // objects that live as long as the app; the calls take no other arguments.
+    unsafe {
+        let category = match session {
+            AudioSession::Ambient => AVAudioSessionCategoryAmbient,
+            AudioSession::Playback => AVAudioSessionCategoryPlayback,
+        }
+        .ok_or("this iOS has no such audio session category")?;
+        let shared = AVAudioSession::sharedInstance();
+        shared
+            .setCategory_error(category)
+            .and_then(|()| shared.setActive_error(true))
+            .map_err(|error| error.localizedDescription().to_string())
+    }
+}
+
 fn insets(full: [u32; 2], safe: [u32; 2], offset: [i32; 2], scale: f32) -> [f32; 4] {
     let axis = |i: usize| {
         let gap = full[i].saturating_sub(safe[i]);

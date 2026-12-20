@@ -31,6 +31,8 @@ android-activity = { version = "0.6", features = ["native-activity"] }
 jni = "0.22"
 [target.'cfg(target_os = "ios")'.dependencies]
 winit.workspace = true
+objc2-avf-audio = { version = "0.3.2", default-features = false, features = ["std", "AVAudioSession", "AVAudioSessionTypes"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSError", "NSString"] }
 
 [dev-dependencies]
 amper_client_core.workspace = true
