@@ -1,6 +1,8 @@
 workflow:
   rules:
     - if: '$AMPER_HEAVY_CI == "true" && ($GITBOY_PIPELINE_SOURCE == "api" || $GITBOY_PIPELINE_SOURCE == "manual")'
+    # A run started by hand in the ios lane builds and launches the iOS sample (docs/platforms/ios.md).
+    - if: '$GITBOY_LANE == "ios"'
     - when: never
 
 default:
@@ -13,6 +15,11 @@ variables:
   LP_NUM_THREADS: "4"
 
 stages: [start, gate, hardware, downstream, report]
+
+# Every heavy job stays out of the ios lane.
+.heavy:
+  rules:
+    - if: '$GITBOY_LANE != "ios"'
 
 .github-status:
   checkout: none
@@ -29,10 +36,13 @@ stages: [start, gate, hardware, downstream, report]
 
 github-status-pending:
   extends: .github-status
+  rules:
+    - if: '$GITBOY_LANE != "ios"'
   stage: start
   variables: {STATE: pending}
 
 full-gate:
+  extends: .heavy
   stage: gate
   tags: [windows-gpu]
   timeout: 150 minutes
@@ -40,6 +50,7 @@ full-gate:
     - scripts/integration-gate --full
 
 gpu:
+  extends: .heavy
   stage: hardware
   script:
     - |
@@ -50,6 +61,7 @@ gpu:
       CI
 
 windows-gpu:
+  extends: .heavy
   stage: hardware
   tags: [windows-gpu]
   script:
@@ -58,6 +70,7 @@ windows-gpu:
     - bash ci/browser-check.sh --backend all --hardware
 
 fxc:
+  extends: .heavy
   stage: hardware
   tags: [windows-gpu]
   script:
@@ -65,6 +78,7 @@ fxc:
     - cargo test --locked -p amper_render --features fxc --test d3d12_fxc
 
 game:
+  extends: .heavy
   stage: downstream
   script:
     - bash ci/game-check.sh
@@ -76,6 +90,8 @@ game-perf:
   timeout: 240 minutes
   reuse: false
   rules:
+    - if: '$GITBOY_LANE == "ios"'
+      when: never
     - if: '$AMPER_GAME_PERF == "true" || $GITBOY_REF_NAME =~ /^release\//'
   script:
     - bash ci/game-perf.sh
@@ -86,11 +102,30 @@ game-perf:
 github-status-success:
   extends: .github-status
   stage: report
-  when: on_success
+  rules:
+    - if: '$GITBOY_LANE != "ios"'
+      when: on_success
   variables: {STATE: success}
 
 github-status-failure:
   extends: .github-status
   stage: report
-  when: on_failure
+  rules:
+    - if: '$GITBOY_LANE != "ios"'
+      when: on_failure
   variables: {STATE: failure}
+
+# The iOS sample on a Mac: build for the simulator, boot one, install, launch, screenshot.
+ios-sim:
+  stage: hardware
+  tags: [macos]
+  resources: [xcode-build, sim-ui]
+  timeout: 45 minutes
+  reuse: false
+  rules:
+    - if: '$GITBOY_LANE == "ios"'
+  script:
+    - bash ci/ios-sim.sh
+  artifacts:
+    when: always
+    paths: [ios-sim]

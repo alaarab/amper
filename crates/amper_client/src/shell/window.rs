@@ -39,6 +39,9 @@ pub fn run<G: Game>(
     config: AppConfig,
     make: impl FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static,
 ) {
+    // UIKit looks the scene delegate up by name when it connects the scene.
+    #[cfg(target_os = "ios")]
+    amper_platform::ios::register_scene_delegate();
     if let Err(error) = start(EventLoop::with_user_event(), config, make) {
         report(&error);
         // A native client that cannot start (no display, no GPU adapter, missing data) must not exit 0: launchers and
@@ -1906,6 +1909,8 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
         requested: &DisplaySettings,
     ) -> Result<Arc<Window>, Error> {
         let window = Arc::new(event_loop.create_window(attributes(&self.config, requested)?)?);
+        #[cfg(target_os = "ios")]
+        amper_platform::ios::attach_window(&window);
         #[cfg(target_arch = "wasm32")]
         super::status::set_window_status(&window, "starting");
         self.accessibility = Some(crate::ui::accessibility::Bridge::new(event_loop, &window));
@@ -2705,6 +2710,7 @@ fn attributes(config: &AppConfig, display: &DisplaySettings) -> Result<WindowAtt
     }
     // Windows paints a new window white until something is drawn on it. The window opens hidden
     // and `reveal` shows it with its first frame already presented.
+    #[cfg(not(target_os = "ios"))]
     let attributes = attributes.with_visible(false);
     // A windowed resolution is physical pixels. Opening at that size keeps a compositor that
     // announces its scale later from resizing a window that opened at a logical size.

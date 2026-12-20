@@ -765,6 +765,13 @@ impl<G: Game> Runtime<G> {
         let mut audio = Audio::with_capacity(c.voices);
         let mut audio_volumes = settings.audio.volumes();
         audio.set_bus_volumes(audio_volumes);
+        #[cfg(target_os = "ios")]
+        if interactive
+            && let Err(error) =
+                amper_platform::ios::set_audio_session(amper_platform::ios::AudioSession::Ambient)
+        {
+            log::warn!("could not set the audio session: {error}");
+        }
         if interactive && let Err(error) = audio.enable_output() {
             log::warn!("could not enable audio output: {error}");
         }
