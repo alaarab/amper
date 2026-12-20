@@ -1,5 +1,110 @@
-//! UIKit geometry for the winit Metal drawable. Touch locations are relative
-//! to the full view. Winit 0.30's inner rectangle excludes the unsafe edges.
+//! UIKit glue for the winit Metal drawable: the scene life cycle, safe-area geometry and the
+//! audio session. Touch locations are relative to the full view. Winit 0.30's inner rectangle
+//! excludes the unsafe edges.
+//!
+//! An app built with a current iOS SDK must adopt the UIScene life cycle or UIKit refuses to
+//! launch it. Winit 0.30 creates its window without a scene, so the app's Info.plist names
+//! [`SCENE_DELEGATE_CLASS`] as its scene delegate in `UIApplicationSceneManifest` (as
+//! `scripts/ios-app` and `amper export ios` write it), the client
+//! registers that class with [`register_scene_delegate`] before UIKit starts, and
+//! [`attach_window`] hands each winit window to the scene once both exist. Winit still hears
+//! about backgrounding and activation through UIKit's application notifications, which a
+//! scene-based app keeps posting.
+
+/// The Objective-C class name of the scene delegate, as the Info.plist names it.
+pub const SCENE_DELEGATE_CLASS: &str = "AmperSceneDelegate";
+
+#[cfg(target_os = "ios")]
+#[allow(unsafe_code)]
+mod scene {
+    use objc2::{
+        MainThreadOnly, define_class, msg_send,
+        rc::Retained,
+        runtime::{AnyObject, NSObject},
+    };
+    use std::cell::RefCell;
+
+    thread_local! {
+        /// The connected window scene, once UIKit has connected it.
+        static SCENE: RefCell<Option<Retained<AnyObject>>> = const { RefCell::new(None) };
+        /// Winit windows created before the scene connected.
+        static WAITING: RefCell<Vec<Retained<AnyObject>>> = const { RefCell::new(Vec::new()) };
+    }
+
+    define_class!(
+        // SAFETY: NSObject has no subclassing requirements, and the class adds no ivars.
+        #[unsafe(super(NSObject))]
+        #[name = "AmperSceneDelegate"]
+        #[thread_kind = MainThreadOnly]
+        pub(super) struct SceneDelegate;
+
+        impl SceneDelegate {
+            // SAFETY: UIKit calls `scene:willConnectToSession:options:` on the main thread with
+            // a UIWindowScene, its session and its connection options.
+            #[unsafe(method(scene:willConnectToSession:options:))]
+            fn will_connect(&self, scene: &AnyObject, _session: &AnyObject, _options: &AnyObject) {
+                // SAFETY: `scene` is a live object UIKit passed in; retaining it keeps it alive.
+                let Some(scene) = (unsafe { Retained::retain(scene as *const _ as *mut AnyObject) })
+                else {
+                    return;
+                };
+                for window in WAITING.with_borrow_mut(std::mem::take) {
+                    show(&window, &scene);
+                }
+                SCENE.with_borrow_mut(|slot| *slot = Some(scene));
+            }
+        }
+    );
+
+    /// Puts `window` in `scene` and makes it the key window.
+    fn show(window: &AnyObject, scene: &AnyObject) {
+        // SAFETY: `window` is a UIWindow and `scene` a UIWindowScene, both on the main thread.
+        unsafe {
+            let _: () = msg_send![window, setWindowScene: scene];
+            let _: () = msg_send![window, makeKeyAndVisible];
+        }
+    }
+
+    pub(super) fn register() {
+        let _ = <SceneDelegate as objc2::ClassType>::class();
+    }
+
+    /// Shows the UIWindow holding `view` in the scene now, or when the scene connects.
+    pub(super) fn attach(view: *mut AnyObject) {
+        if view.is_null() {
+            return;
+        }
+        // SAFETY: `view` is winit's live UIView; `window` returns its UIWindow or nil.
+        let window: Option<Retained<AnyObject>> = unsafe { msg_send![view, window] };
+        let Some(window) = window else {
+            eprintln!("amper: the winit view has no UIWindow to put in a scene");
+            return;
+        };
+        match SCENE.with_borrow(Clone::clone) {
+            Some(scene) => show(&window, &scene),
+            None => WAITING.with_borrow_mut(|waiting| waiting.push(window)),
+        }
+    }
+}
+
+/// Registers the scene delegate class the Info.plist names. Call it on the main thread before
+/// the event loop starts; the client's `app::run` does.
+#[cfg(target_os = "ios")]
+pub fn register_scene_delegate() {
+    scene::register();
+}
+
+/// Puts a winit window in the app's window scene, now or as soon as UIKit connects it. The
+/// client calls it for every window it creates.
+#[cfg(target_os = "ios")]
+pub fn attach_window(window: &winit::window::Window) {
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    if let Ok(handle) = window.window_handle()
+        && let RawWindowHandle::UiKit(handle) = handle.as_raw()
+    {
+        scene::attach(handle.ui_view.as_ptr().cast());
+    }
+}
 
 /// Logical insets in top, right, bottom, left order. Query each frame since
 /// UIKit can change an inset without resizing the window.

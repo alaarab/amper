@@ -52,6 +52,15 @@ cat > "$bundle/Info.plist" <<PLIST
   <key>LSRequiresIPhoneOS</key><true/>
   <key>UIDeviceFamily</key><array><integer>1</integer><integer>2</integer></array>
   <key>UILaunchScreen</key><dict/>
+  <key>UIApplicationSceneManifest</key><dict>
+    <key>UIApplicationSupportsMultipleScenes</key><false/>
+    <key>UISceneConfigurations</key><dict>
+      <key>UIWindowSceneSessionRoleApplication</key><array><dict>
+        <key>UISceneConfigurationName</key><string>Default</string>
+        <key>UISceneDelegateClassName</key><string>AmperSceneDelegate</string>
+      </dict></array>
+    </dict>
+  </dict>
 </dict></plist>
 PLIST
 plutil -lint "$bundle/Info.plist"
