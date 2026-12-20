@@ -370,9 +370,167 @@ impl Cooldown {
     }
 }
 
+/// A press remembered for a few ticks so that one made just before an action
+/// is ready fires on the first ready tick instead of being lost. Keep it in
+/// the rules state (and the predicted checkpoint) and call
+/// [`PressBuffer::fire`] once per tick.
+///
+/// ```
+/// use amper_core::ability::PressBuffer;
+/// let mut buffer = PressBuffer::default();
+/// buffer.press(10);
+/// assert!(!buffer.fire(10, false, 6)); // not ready yet: remembered
+/// assert!(buffer.fire(13, true, 6)); // fires on the first ready tick
+/// assert!(!buffer.fire(14, true, 6)); // once
+/// ```
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct PressBuffer {
+    pressed: Option<Tick>,
+}
+
+impl PressBuffer {
+    /// Remembers a press on `tick`, replacing an earlier one.
+    pub fn press(&mut self, tick: Tick) {
+        self.pressed = Some(tick);
+    }
+
+    /// The tick of the remembered press.
+    pub fn pressed(self) -> Option<Tick> {
+        self.pressed
+    }
+
+    /// Forgets the remembered press, for example when the action is cancelled.
+    pub fn clear(&mut self) {
+        self.pressed = None;
+    }
+
+    /// Whether the remembered press fires on `tick`: the action is `ready`
+    /// and the press is at most `window` ticks old. A fired press is
+    /// forgotten, and so is one older than `window`.
+    pub fn fire(&mut self, tick: Tick, ready: bool, window: Tick) -> bool {
+        let Some(pressed) = self.pressed else {
+            return false;
+        };
+        if tick.saturating_sub(pressed) > window {
+            self.pressed = None;
+            return false;
+        }
+        if ready {
+            self.pressed = None;
+        }
+        ready
+    }
+}
+
+/// One presence bit, then the press tick in 32 bits.
+impl crate::wire::Wire for PressBuffer {
+    const SCHEMA: u64 = crate::wire::schema_fold(&[0x5052_4553_5342_5546, 1]);
+
+    fn write(
+        &self,
+        w: &mut crate::wire::BitWriter<'_>,
+        _: &crate::wire::WireCx,
+    ) -> Result<(), crate::wire::Full> {
+        w.write_bool(self.pressed.is_some())?;
+        if let Some(tick) = self.pressed {
+            w.write_bits(u64::from(tick), 32)?;
+        }
+        Ok(())
+    }
+
+    fn read(
+        r: &mut crate::wire::BitReader<'_>,
+        _: &crate::wire::WireCx,
+    ) -> Result<Self, crate::wire::Bad> {
+        let pressed = if r.read_bool()? {
+            Some(r.read_bits(32)? as Tick)
+        } else {
+            None
+        };
+        Ok(Self { pressed })
+    }
+}
+
+/// A changed buffer is coded whole, as [`Wire`](crate::wire::Wire).
+impl crate::wire::Delta for PressBuffer {
+    const SCHEMA: u64 = crate::wire::schema_fold(&[0x5052_4553_5342_5546, 2]);
+
+    fn same(&self, base: &Self) -> bool {
+        self == base
+    }
+
+    fn write_change(
+        &self,
+        _: &Self,
+        w: &mut crate::wire::BitWriter<'_>,
+        cx: &crate::wire::WireCx,
+    ) -> Result<(), crate::wire::Full> {
+        crate::wire::Wire::write(self, w, cx)
+    }
+
+    fn read_change(
+        _: &Self,
+        r: &mut crate::wire::BitReader<'_>,
+        cx: &crate::wire::WireCx,
+    ) -> Result<Self, crate::wire::Bad> {
+        crate::wire::Wire::read(r, cx)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn press_buffer_fires_once_on_the_first_ready_tick_within_its_window() {
+        let mut buffer = PressBuffer::default();
+        assert!(!buffer.fire(5, true, 6), "nothing pressed");
+        buffer.press(10);
+        assert!(!buffer.fire(10, false, 6));
+        assert!(!buffer.fire(16, false, 6));
+        assert!(buffer.fire(16, true, 6), "six ticks old still fires");
+        assert_eq!(buffer.pressed(), None);
+
+        buffer.press(20);
+        assert!(!buffer.fire(27, true, 6), "seven ticks old expired");
+        assert!(!buffer.fire(27, true, 6));
+
+        buffer.press(30);
+        buffer.press(32);
+        assert!(!buffer.fire(37, false, 6));
+        assert!(
+            buffer.fire(38, true, 6),
+            "the later press restarts the window"
+        );
+        buffer.press(40);
+        buffer.clear();
+        assert!(!buffer.fire(40, true, 6));
+    }
+
+    #[test]
+    fn press_buffer_round_trips_on_the_wire() {
+        use crate::wire::{BitReader, BitWriter, Delta, Wire, WireCx};
+        let cx = WireCx::default();
+        for buffer in [
+            PressBuffer::default(),
+            PressBuffer {
+                pressed: Some(u32::MAX),
+            },
+        ] {
+            let mut bytes = [0; 9];
+            let mut w = BitWriter::new(&mut bytes);
+            buffer.write(&mut w, &cx).unwrap();
+            buffer
+                .write_change(&PressBuffer::default(), &mut w, &cx)
+                .unwrap();
+            let mut r = BitReader::new(&bytes);
+            assert_eq!(PressBuffer::read(&mut r, &cx).unwrap(), buffer);
+            assert_eq!(
+                PressBuffer::read_change(&PressBuffer::default(), &mut r, &cx).unwrap(),
+                buffer
+            );
+        }
+    }
     use Footprint::*;
     const O: Vec2 = Vec2::ZERO;
     fn v([x, y]: [i32; 2]) -> Vec2 {

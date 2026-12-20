@@ -107,6 +107,80 @@ What goes in a checkpoint is the game's decision. The type must encode exactly e
 reproduce the predicted seat, and it must derive `Delta` and `Wire` so it can travel on the wire. The engine does
 not inspect its fields.
 
+### Presenting the local seat's hits at once
+
+Authoritative events normally play on the render clock, which runs a round trip plus the interpolation delay behind
+the present. A hit by the local player then shows well after the press. Key the events you predict instead. The
+client presents the predicted hit at once. When the server's copy arrives it is delivered on arrival and marked as
+a confirmation, so the game applies its numbers without playing the effect twice.
+
+```rust,ignore
+impl PredictReplication<World> for Replicator {
+    // ... checkpoint, input_acks, position, context ...
+
+    // A predicted rules event and the replicated event that confirms it
+    // share a key, here (target id, cast sequence).
+    fn predicted_key(event: &Event, seat: Seat) -> Option<u64> {
+        match event {
+            Event::Hit { by, target, cast } if *by == seat => Some(hit_key(*target, *cast)),
+            _ => None,
+        }
+    }
+    fn receipt_key(event: &WireEvent, seat: Seat) -> Option<u64> {
+        match event {
+            WireEvent::Hit { by, target, cast, .. } if *by == seat => Some(hit_key(*target, *cast)),
+            _ => None,
+        }
+    }
+}
+
+// Each frame, after ClientSession::frame:
+for due in session.predicted_events() {
+    play_hit_effects(&due.event); // the press lands now
+}
+for due in session.events() {
+    match due.source {
+        EventSource::Confirmed => apply_numbers(&due.event), // effects already played
+        _ => {
+            play_hit_effects_for(&due.event);
+            apply_numbers(&due.event);
+        }
+    }
+}
+for missed in session.mispredicted() {
+    retract_hit(missed.key); // never confirmed: the server disagreed
+}
+```
+
+A prediction that no authoritative event confirms is reported once by `mispredicted()` after the newest snapshot
+has passed its tick by `SessionConfig::prediction_timeout` ticks (60 by default). The session tracks at most
+`PREDICTION_CAPACITY` (64) unconfirmed keys and forgets them on `rejoin`. A keyed event with no pending
+prediction arrives as a `Receipt`, also on arrival.
+
+The rules can also forgive an early press. `amper_core::ability::PressBuffer` remembers a press for a few ticks
+and fires it on the first tick the action is ready, so a press made just before a cooldown ends is not lost:
+
+```rust,ignore
+if input.attack {
+    self.attack_buffer.press(self.tick);
+}
+let ready = self.cooldown.ready <= self.tick;
+if self.attack_buffer.fire(self.tick, ready, 6) {
+    self.start_attack();
+}
+```
+
+Keep the buffer in the predicted checkpoint so prediction fires it on the same tick as the server.
+
+Remote units trail the present by the interpolation delay. A game that sends snapshots every tick can lower the
+delay's floor from four ticks to one more than the observed snapshot interval:
+
+```rust,ignore
+let config = SessionConfig::new(protocol, wire).with_delay_floor(DelayFloor::SnapshotInterval);
+```
+
+Run `amper netsim latency` to compare press-to-visible latency and remote-unit delay on simulated links.
+
 ## The wire format
 
 `amper_core::wire` holds a bit-packed format and two traits:

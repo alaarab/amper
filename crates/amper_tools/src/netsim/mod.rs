@@ -2,11 +2,13 @@
 
 pub mod allocations;
 mod demo;
+mod latency;
 mod link;
 mod report;
 mod staging;
 
 pub use demo::run_demo;
+pub use latency::{LatencyReport, LatencySetup, run_latency};
 pub use link::{Bandwidth, DirectionConfig, Jitter, Loss, Preset};
 pub use report::{ClientReport, Corrections, Distribution, InputDelivery, Report, SectionBytes};
 

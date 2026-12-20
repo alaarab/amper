@@ -1,5 +1,6 @@
 use super::{
     clock::Clock,
+    confirm::{Confirmations, Mispredicted},
     input::{Commands, InputPacket, Sample},
     interpolation::{Bounds, Interpolated, InterpolationCounters},
 };
@@ -81,11 +82,22 @@ pub struct LinkHealth {
     pub since_heard: Option<Duration>,
 }
 
+/// How an event reached [ClientSession::events] or [ClientSession::predicted_events].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum EventSource {
+    /// Authoritative, presented when the render clock reaches its tick.
     Remote,
+    /// Authoritative for the local seat, delivered on arrival: either
+    /// [PredictReplication::is_receipt] or a keyed event
+    /// ([PredictReplication::receipt_key]) that matched no pending prediction.
     Receipt,
+    /// Stepped by the local prediction the first time its tick was predicted.
     Predicted,
+    /// Authoritative and keyed, delivered on arrival, and matching an earlier
+    /// [Predicted](EventSource::Predicted) event with the same key. Apply its
+    /// numbers and skip the effects already presented.
+    Confirmed,
 }
 
 pub struct Due<E> {
@@ -104,6 +116,13 @@ pub struct ClientCounters {
     pub send_dropped: u64,
     pub command_full: u64,
     pub interpolation: InterpolationCounters,
+    /// Keyed predictions confirmed by an authoritative event.
+    pub predictions_confirmed: u64,
+    /// Keyed predictions reported by [ClientSession::mispredicted].
+    pub predictions_mispredicted: u64,
+    /// Keyed predictions dropped unconfirmed because
+    /// [PREDICTION_CAPACITY](super::PREDICTION_CAPACITY) were pending.
+    pub predictions_evicted: u64,
 }
 
 pub type Remote<R, P, const NU: usize = 128, const NX: usize = 128> = Interpolated<
@@ -145,6 +164,7 @@ pub struct ClientSession<
     due: Vec<Due<P::Event>>,
     predicted: Vec<Due<R::Event>>,
     predict_events: Vec<R::Event>,
+    confirmations: Confirmations,
     commands: GameCommands<R, P>,
     recent: [Option<(Tick, P::Input)>; RECENT_INPUTS],
     spectator_focus: Option<QPos>,
@@ -183,13 +203,15 @@ impl<R: Predicted, P: PredictReplication<R, NU, NX>, const NU: usize, const NX: 
     ) -> Self {
         #[cfg(feature = "heap-scopes")]
         amper_client_core::heap_scope!(Net);
+        let mut clock = Clock::default();
+        clock.set_delay_floor(config.delay_floor);
         Self {
             config,
             predictor: prediction.map(|(world, seat, seats)| {
                 Box::new(Predictor::new(world, seat, seats, P::position))
             }),
             context: None,
-            clock: Clock::default(),
+            clock,
             baselines: Baselines::default(),
             latest_ack: None,
             remote: Box::default(),
@@ -203,6 +225,7 @@ impl<R: Predicted, P: PredictReplication<R, NU, NX>, const NU: usize, const NX: 
             due: Vec::with_capacity(64),
             predicted: Vec::with_capacity(64),
             predict_events: Vec::with_capacity(256),
+            confirmations: Confirmations::default(),
             commands: Commands::default(),
             recent: [None; RECENT_INPUTS],
             spectator_focus: None,
@@ -268,6 +291,7 @@ impl<R: Predicted, P: PredictReplication<R, NU, NX>, const NU: usize, const NX: 
         self.due.clear();
         self.predicted.clear();
         self.predict_events.clear();
+        self.confirmations.clear();
         self.commands = Commands::default();
         self.recent.fill(None);
         self.timing = None;
@@ -365,6 +389,16 @@ impl<R: Predicted, P: PredictReplication<R, NU, NX>, const NU: usize, const NX: 
     pub fn predicted_events(&self) -> &[Due<R::Event>] {
         &self.predicted
     }
+    /// Keyed predictions ([PredictReplication::predicted_key]) that no
+    /// authoritative event confirmed before the newest snapshot passed their
+    /// tick by [SessionConfig::prediction_timeout](crate::replicate::SessionConfig::prediction_timeout)
+    /// ticks, reported once, in the frame that found them. Retract what was
+    /// presented for each. A copy that arrives later is a
+    /// [Receipt](EventSource::Receipt). [ClientSession::rejoin] forgets
+    /// pending predictions without reporting them.
+    pub fn mispredicted(&self) -> &[Mispredicted] {
+        self.confirmations.expired()
+    }
     pub fn reconciled(&self) -> Option<Reconciled> {
         self.reconciled
     }
@@ -387,6 +421,7 @@ impl<R: Predicted, P: PredictReplication<R, NU, NX>, const NU: usize, const NX: 
         amper_client_core::heap_scope!(Net);
         self.due.clear();
         self.predicted.clear();
+        self.confirmations.begin_frame();
         self.reconciled = None;
         let previous_poll = self.last_frame;
         let now = previous_poll.map_or(now, |last| now.max(last));
@@ -498,6 +533,11 @@ impl<R: Predicted, P: PredictReplication<R, NU, NX>, const NU: usize, const NX: 
                 }
             }
             self.refresh_keepalive(transport);
+        }
+        if let Some(newest) = self.baselines.newest() {
+            self.counters.predictions_mispredicted +=
+                self.confirmations
+                    .expire(newest.tick, self.config.prediction_timeout) as u64;
         }
         self.counters.interpolation.holds +=
             self.remote
@@ -620,13 +660,19 @@ impl<R: Predicted, P: PredictReplication<R, NU, NX>, const NU: usize, const NX: 
             self.apply_checkpoint(header.substituted & ((1 << since) - 1) != 0);
         }
         let seat = self.predictor.as_deref().map(Predictor::seat);
+        let mut scheduled = Scheduled {
+            seat,
+            due: &mut self.due,
+            future: &mut self.future_events,
+            confirmations: &mut self.confirmations,
+            counters: &mut self.counters,
+        };
         for event in self.decode.events.drain(..) {
-            self.event_receiver.receive(event, |item| {
-                Self::schedule_event(seat, &mut self.due, &mut self.future_events, item);
-            });
+            self.event_receiver
+                .receive(event, |item| scheduled.schedule::<R, P, NU, NX>(item));
         }
         for item in self.decode.cues.drain(..) {
-            Self::schedule_event(seat, &mut self.due, &mut self.future_events, item);
+            scheduled.schedule::<R, P, NU, NX>(item);
         }
         Ok(())
     }
@@ -712,28 +758,15 @@ impl<R: Predicted, P: PredictReplication<R, NU, NX>, const NU: usize, const NX: 
     }
 
     fn receive_event(&mut self, event: crate::event_ring::Sequenced<P::Event>) {
-        let seat = self.predictor.as_deref().map(Predictor::seat);
-        self.event_receiver.receive(event, |item| {
-            Self::schedule_event(seat, &mut self.due, &mut self.future_events, item);
-        });
-    }
-
-    fn schedule_event(
-        seat: Option<Seat>,
-        due: &mut Vec<Due<P::Event>>,
-        future: &mut Vec<Timed<P::Event>>,
-        item: Timed<P::Event>,
-    ) {
-        if seat.is_some_and(|seat| P::is_receipt(&item.event, seat)) {
-            due.push(Due {
-                tick: item.tick,
-                source: EventSource::Receipt,
-                event: item.event,
-            });
-        } else {
-            let index = future.partition_point(|other| other.tick <= item.tick);
-            future.insert(index, item);
-        }
+        let mut scheduled = Scheduled {
+            seat: self.predictor.as_deref().map(Predictor::seat),
+            due: &mut self.due,
+            future: &mut self.future_events,
+            confirmations: &mut self.confirmations,
+            counters: &mut self.counters,
+        };
+        self.event_receiver
+            .receive(event, |item| scheduled.schedule::<R, P, NU, NX>(item));
     }
 
     fn predict(
@@ -795,12 +828,19 @@ impl<R: Predicted, P: PredictReplication<R, NU, NX>, const NU: usize, const NX: 
             if predictor.predict(tick, input, &mut self.predict_events) {
                 self.first_input.get_or_insert(tick);
                 self.recent[tick as usize % RECENT_INPUTS] = Some((tick, sample.held));
-                self.predicted
-                    .extend(self.predict_events.drain(..).map(|event| Due {
+                let seat = predictor.seat();
+                for event in self.predict_events.drain(..) {
+                    if let Some(key) = P::predicted_key(&event, seat)
+                        && self.confirmations.predict(key, tick + 1)
+                    {
+                        self.counters.predictions_evicted += 1;
+                    }
+                    self.predicted.push(Due {
                         tick: tick + 1,
                         source: EventSource::Predicted,
                         event,
-                    }));
+                    });
+                }
                 steps += 1;
                 sampled += 1;
                 if sampled.is_multiple_of(NEW_INPUTS_PER_PACKET) {
@@ -952,6 +992,46 @@ impl<R: Predicted, P: PredictReplication<R, NU, NX>, const NU: usize, const NX: 
             }
         } else {
             self.counters.send_dropped += 1;
+        }
+    }
+}
+
+/// Where an arriving authoritative event goes: delivered now, or queued for
+/// the render clock.
+struct Scheduled<'a, E> {
+    seat: Option<Seat>,
+    due: &'a mut Vec<Due<E>>,
+    future: &'a mut Vec<Timed<E>>,
+    confirmations: &'a mut Confirmations,
+    counters: &'a mut ClientCounters,
+}
+
+impl<E> Scheduled<'_, E> {
+    fn schedule<R, P, const NU: usize, const NX: usize>(&mut self, item: Timed<E>)
+    where
+        R: Predicted,
+        P: PredictReplication<R, NU, NX, Event = E>,
+    {
+        let source = match self.seat {
+            Some(seat) => match P::receipt_key(&item.event, seat) {
+                Some(key) if self.confirmations.confirm(key) => {
+                    self.counters.predictions_confirmed += 1;
+                    Some(EventSource::Confirmed)
+                }
+                Some(_) => Some(EventSource::Receipt),
+                None => P::is_receipt(&item.event, seat).then_some(EventSource::Receipt),
+            },
+            None => None,
+        };
+        if let Some(source) = source {
+            self.due.push(Due {
+                tick: item.tick,
+                source,
+                event: item.event,
+            });
+        } else {
+            let index = self.future.partition_point(|other| other.tick <= item.tick);
+            self.future.insert(index, item);
         }
     }
 }

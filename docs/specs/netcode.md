@@ -434,7 +434,7 @@ Per connection, on a snapshot tick (every second tick):
 
 Events carry their tick as an age from the snapshot tick, so a resent event keeps its original tick and the client
 presents it on the right frame. Schedule remote events against the interpolation clock and apply receipts for
-local actions on arrival.
+local actions on arrival. Keyed events for the local seat (6.6) are also delivered on arrival.
 
 ### 4.7 Keyframes
 
@@ -539,8 +539,12 @@ estimate and derives three clocks from it.
 
 ### 5.6 Interpolation and extrapolation
 
-- **Delay.** `D = 4 + spread + min(2, spread / 2)` ticks, capped at 30 (500 ms), where `spread` is the 2 s range of
-  transit samples. `D` grows at once and shrinks at 0.25 ticks per second (faster when it exceeds the target by more
+- **Delay.** `D = floor + spread + min(2, spread / 2)` ticks, capped at 30 (500 ms), where `spread` is the 2 s range of
+  transit samples. `floor` is 4 by default. A session opts into `DelayFloor::SnapshotInterval`
+  (`SessionConfig::with_delay_floor`) to use `max(2, interval + 1)` instead, where `interval` is the smallest tick
+  gap between the last 16 newer snapshots (loss widens a gap, never the minimum). It stays 4 until two snapshots
+  have arrived. At 60 Hz snapshots the floor is 2 ticks, at 30 Hz 3. `D` starts at 4 and shrinks to the lower
+  target at the usual rate. `D` grows at once and shrinks at 0.25 ticks per second (faster when it exceeds the target by more
   than two snapshot intervals). `R` follows its target at a pace within [0.96, 1.04], braking to 0.90 when the
    buffer is about to run dry. A delay change plays as a slight pace adjustment.
 - **Sampling.** Each decoded view is complete, so the client interpolates each entity between the two decoded views
@@ -549,6 +553,8 @@ estimate and derives three clocks from it.
   that tick and interpolates or extrapolates from its last known samples.
 - **Extrapolation.** Past the newest sample: units continue linearly from their last two samples for at most 6 ticks
    (100 ms), then hold. The game can use additional motion fields to extrapolate and clamp to world bounds.
+- **Lower floor.** With the interval floor and 60 Hz snapshots, `m2-gate` runs without holds and `bad` holds no
+  more often than with the default floor. `amper netsim latency` reports the remote delay and holds for both.
 
 ## 6. Prediction and reconcile
 
@@ -628,6 +634,35 @@ Per client, logged every 10 s and in the match summary:
 | `snaps`, `replay_ticks` (mean, max), `checkpoint_matches` (share of snapshots that hit step 2) | |
 | `clock_resyncs`, `reserve` (mean), `margin` histogram | |
 | `interp_holds` (an entity held past extrapolation), `stale_samples` | |
+
+### 6.6 Keyed predicted events
+
+`Predictor::predict` returns a tick's events the first time it predicts the tick, never on replay, and the session
+lists them in `predicted_events()` as `EventSource::Predicted`. A game presents a local action's result from them
+at once, before the server has stepped it. Two `PredictReplication` hooks, both `None` by default, pair a
+prediction with its authoritative copy:
+
+```rust
+fn predicted_key(event: &R::Event, seat: Seat) -> Option<u64> { None }
+fn receipt_key(event: &Self::Event, seat: Seat) -> Option<u64> { None }
+```
+
+- **Prediction.** A predicted event with a key joins a ring of pending predictions (`PREDICTION_CAPACITY` = 64,
+  no heap). A key already pending keeps its first entry. A full ring evicts the oldest (`predictions_evicted`).
+- **Confirmation.** An arriving reliable event or cue with a receipt key for the local seat is delivered on arrival,
+  not on the render clock: `EventSource::Confirmed` if it removes a pending prediction with that key
+  (`predictions_confirmed`), otherwise `EventSource::Receipt`. The game applies a confirmation's authoritative
+  numbers and skips the effects it already played. Events without a receipt key keep `is_receipt` and 4.6.
+- **Expiry.** After each frame's polling and prediction, a pending prediction whose tick the newest snapshot has
+  passed by `SessionConfig::prediction_timeout` ticks (60, one second, by default) moves to `mispredicted()` for
+  that frame (`predictions_mispredicted`) so the game can retract it. Measuring against snapshot ticks rather than
+  time means a stalled link reports nothing until snapshots resume.
+- **Reset.** `rejoin` clears the ring without reporting. A seat that loses its checkpoint keeps its pending
+  predictions; their copies can still arrive.
+
+On `m2-gate` (100 ms RTT) and `bad` (200 ms) the keyed path shows the local seat's hits on the press frame. The
+authoritative copy is delivered 80-130 ms sooner than on the render clock: the interpolation delay plus one-way
+latency it no longer waits for (10.1, `amper netsim latency`).
 
 ## 8. The server
 
@@ -749,6 +784,10 @@ keyframe. It replaces the old session with close code 4. A host can attach a jou
 
 - **Clients.** Headless `ClientSession` plus `Predictor` (native), frames at 60 and 144 Hz on virtual time, inputs
   from a journal seat or a scripted scenario.
+- **Latency.** `amper netsim latency` (and `netsim::run_latency`) runs one 60 Hz client that presses an attack at
+  an always-in-reach target every 23 ticks on `m2-gate` and `bad`, seed 7 by default. It reports press-to-visible
+  hit latency (median, p95), the authoritative copy's delivery, and the remote-unit delay (`C - R` in ms), for
+  unkeyed hits on the render clock, keyed hits, and keyed hits with 60 Hz snapshots and the interval floor.
 - **Report** (JSON plus a table): bytes per section, kB/s per client, snapshot size mean/p95/max, deferred
   entities, dropped cues, keyframes, substituted ticks, margin histogram, clock error against the true server tick,
   input-lead reserve, interpolation holds, corrections by cause, replay ticks, sim tick time.
