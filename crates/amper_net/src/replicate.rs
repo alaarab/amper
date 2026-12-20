@@ -1,5 +1,6 @@
 //! The game supplies quantised data and input conversion. Replication owns the per-peer wire state.
 
+pub use crate::client::clock::DelayFloor;
 use crate::{
     event_ring::{EventWire, Timed},
     frame::{Cue, Entity, Frame, Snapshot},
@@ -19,11 +20,38 @@ use amper_core::{
 pub struct SessionConfig {
     pub protocol: Protocol,
     pub wire: WireCx,
+    /// Lower bound of a client's interpolation delay. The server ignores it.
+    pub delay_floor: DelayFloor,
+    /// Ticks the newest snapshot may pass a keyed prediction before the client
+    /// reports it as mispredicted. The server ignores it.
+    pub prediction_timeout: Tick,
 }
+
+/// Default for [SessionConfig::prediction_timeout]: one second.
+pub const PREDICTION_TIMEOUT: Tick = 60;
 
 impl SessionConfig {
     pub const fn new(protocol: Protocol, wire: WireCx) -> Self {
-        Self { protocol, wire }
+        Self {
+            protocol,
+            wire,
+            delay_floor: DelayFloor::Fixed,
+            prediction_timeout: PREDICTION_TIMEOUT,
+        }
+    }
+
+    /// Opts a client into a different interpolation delay floor.
+    #[must_use]
+    pub const fn with_delay_floor(mut self, floor: DelayFloor) -> Self {
+        self.delay_floor = floor;
+        self
+    }
+
+    /// Sets how many ticks a keyed prediction waits for its authoritative copy.
+    #[must_use]
+    pub const fn with_prediction_timeout(mut self, ticks: Tick) -> Self {
+        self.prediction_timeout = ticks;
+        self
     }
 }
 
@@ -249,5 +277,21 @@ pub trait PredictReplication<R: Predicted, const NU: usize = 128, const NX: usiz
     /// Own-seat receipts are presented immediately. Other events follow the render clock.
     fn is_receipt(_event: &Self::Event, _seat: Seat) -> bool {
         false
+    }
+    /// Key of a predicted rules event that the server will confirm with a
+    /// replicated event of the same key, such as the local seat's hit on a
+    /// target: `(target id, cast sequence)` packed into 64 bits. `None` (the
+    /// default) leaves the event unmatched.
+    fn predicted_key(_event: &R::Event, _seat: Seat) -> Option<u64> {
+        None
+    }
+    /// Key of a replicated event for `seat` that confirms a prediction with
+    /// the same [PredictReplication::predicted_key]. A keyed event is delivered
+    /// on arrival as [Confirmed](crate::client::EventSource::Confirmed) when
+    /// it matches a pending prediction, otherwise as
+    /// [Receipt](crate::client::EventSource::Receipt). `None` (the default)
+    /// keeps [PredictReplication::is_receipt] and the render clock.
+    fn receipt_key(_event: &Self::Event, _seat: Seat) -> Option<u64> {
+        None
     }
 }

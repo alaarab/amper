@@ -5,6 +5,7 @@ pub use crate::flow::Failure;
 pub use progress::{JoinAssets, JoinProgress, JoinTask};
 
 pub mod clock;
+mod confirm;
 mod delivery;
 pub mod input;
 pub mod interpolation;
@@ -13,6 +14,7 @@ mod session;
 mod timing;
 pub use timing::{JoinReport, JoinTiming};
 
+pub use confirm::{Mispredicted, PREDICTION_CAPACITY};
 pub use join::{Join, JoinError, JoinState};
 pub use session::{
     ClientCounters, ClientSession, Due, EventSource, GameSample, LINK_LOST, LINK_STALLED,

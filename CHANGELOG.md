@@ -30,6 +30,28 @@ change a JSON key.
   `Headless::render_audio` and `Capture::frame_audio` pull each frame's exact
   share of samples, and `clip::Recorder::push_audio` muxes them into the MP4
   as AAC. The built-in cube fixture takes `"tones"` ticks to demonstrate it.
+- Keyed predicted events. `PredictReplication::predicted_key` and
+  `receipt_key` (default `None`) pair a predicted rules event with the
+  authoritative event that confirms it. A keyed event for the local seat is
+  delivered on arrival as `EventSource::Confirmed` when it matches a pending
+  prediction, or `EventSource::Receipt` otherwise, instead of waiting for the
+  render clock. `ClientSession::mispredicted` reports predictions left
+  unconfirmed for `SessionConfig::prediction_timeout` ticks (60 by default),
+  and three `ClientCounters` fields count confirmations, mispredictions and
+  evictions. The pending ring holds 64 keys and allocates nothing (#32).
+- `DelayFloor::SnapshotInterval`, opted into with
+  `SessionConfig::with_delay_floor`, lowers the interpolation delay floor from
+  4 ticks to one more than the observed snapshot interval (2 ticks at 60 Hz
+  snapshots). The default is unchanged (#32).
+- `amper_core::ability::PressBuffer` fires a press made up to N ticks before an
+  action is ready on the first ready tick (#32).
+- `amper netsim latency` and `netsim::run_latency` measure press-to-visible
+  hit latency and remote-unit delay on `m2-gate` and `bad` (#32).
+
+### Changed
+
+- `EventSource` gains `Confirmed` and is now `#[non_exhaustive]`. A `match` on
+  it needs a wildcard arm (#32).
 
 ## [0.3.9] - 2026-12-18
 
