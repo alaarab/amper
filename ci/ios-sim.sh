@@ -25,7 +25,7 @@ read -r runtime device < <(xcrun simctl list runtimes available -j | python3 -c 
 import json, sys
 rs = [r for r in json.load(sys.stdin)["runtimes"] if r["platform"] == "iOS"]
 r = max(rs, key=lambda r: [int(p) for p in r["version"].split(".")])
-phones = [t["identifier"] for t in r["supportedDeviceTypes"] if t["productFamily"] == "iPhone"]
+phones = sorted((t["identifier"] for t in r["supportedDeviceTypes"] if t["productFamily"] == "iPhone"), key=lambda i: [int(n) for n in __import__("re").findall(r"\d+", i)] or [0])
 print(r["identifier"], phones[-1])')
 udid=$(xcrun simctl create "amper-ci-$$" "$device" "$runtime")
 cleanup() {
@@ -57,7 +57,19 @@ run_one() {
 alive() {
   xcrun simctl spawn "$udid" launchctl list | grep -q "$2" && return
   echo "$1 stopped after $3" >&2
-  cat "$out/$1-stderr.txt" >&2
+  cat "$out/$1-stdout.txt" "$out/$1-stderr.txt" >&2 2>/dev/null || true
+  xcrun simctl spawn "$udid" log show --last 3m --style compact \
+    --predicate "process == \"$1\"" > "$out/$1-log.txt" 2>&1 || true
+  tail -60 "$out/$1-log.txt" >&2
+  # Crash reports land in the host account's diagnostics folder, not the job's HOME.
+  local reports=~$(id -un)/Library/Logs/DiagnosticReports
+  eval reports="$reports"
+  local report
+  report=$(ls -t "$reports"/"$1"*.ips 2>/dev/null | head -1) || true
+  if [ -n "$report" ]; then
+    cp "$report" "$out/"
+    head -c 6000 "$report" >&2
+  fi
   return 1
 }
 run_sim() {
@@ -66,6 +78,7 @@ run_sim() {
   xcrun simctl bootstatus "$udid" -b >/dev/null
   for example in "$@"; do run_one "$example"; done
 }
+export SIMCTL_CHILD_RUST_BACKTRACE=1 SIMCTL_CHILD_RUST_LOG=info
 export -f run_sim run_one alive; export udid out CARGO_TARGET_DIR
 ${AMPER_SIM_WRAPPER:-} bash -c 'run_sim "$@"' run_sim "${examples[@]}"
 echo "ios-sim: ${examples[*]} launched and resumed; screenshots in $out"
