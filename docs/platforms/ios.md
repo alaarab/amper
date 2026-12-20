@@ -44,6 +44,16 @@ finger a control captures drives its action like a gamepad stick or key.
 Fingers no control captures arrive as `touches()` and `gestures()`: taps,
 long presses, drags and pinches.
 
+## On-screen keyboard
+
+A text field that takes focus raises the keyboard. While it is up,
+`amper_platform::ios::safe_area` adds the part of the window the keyboard covers
+to the bottom inset, so a screen laid out in the safe rectangle moves its fields
+above the keys. When the keyboard goes, the inset returns to the home
+indicator's. A screen whose content is taller than what is left above the
+keyboard keeps its focused field visible only if the field sits in that space,
+so keep sign-in and chat forms short.
+
 ## Audio session
 
 Before it opens audio output the client sets the Ambient audio session

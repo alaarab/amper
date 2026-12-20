@@ -9,6 +9,8 @@ change a JSON key.
 
 ### Added
 
+- iOS: the on-screen keyboard counts as unsafe area. While it is up, the bottom
+  safe-area inset covers it, so screens move their fields above the keys.
 - iOS: `amper_platform::ios::set_audio_session` picks how the game's sound
   shares the device (`Ambient` mixes with other apps' music and follows the
   silent switch; `Playback` takes over). The client sets `Ambient` before it

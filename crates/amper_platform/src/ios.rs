@@ -10,6 +10,10 @@
 //! [`attach_window`] hands each winit window to the scene once both exist. Winit still hears
 //! about backgrounding and activation through UIKit's application notifications, which a
 //! scene-based app keeps posting.
+//!
+//! The on-screen keyboard counts as unsafe area: while it is up, [`safe_area`] grows the bottom
+//! inset by the part of the window it covers, so a screen laid out in the safe rectangle moves
+//! its fields above the keys.
 
 /// The Objective-C class name of the scene delegate, as the Info.plist names it.
 pub const SCENE_DELEGATE_CLASS: &str = "AmperSceneDelegate";
@@ -102,11 +106,112 @@ mod scene {
     }
 }
 
+#[cfg(target_os = "ios")]
+#[allow(unsafe_code)]
+mod keyboard {
+    use objc2::{
+        Encode, Encoding, MainThreadMarker, MainThreadOnly, define_class, msg_send,
+        rc::Retained,
+        runtime::{AnyObject, NSObject},
+        sel,
+    };
+    use objc2_foundation::NSString;
+    use std::cell::Cell;
+
+    thread_local! {
+        /// The top of the keyboard's last end frame, in points from the top of the screen.
+        static TOP: Cell<Option<f64>> = const { Cell::new(None) };
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Point {
+        x: f64,
+        y: f64,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Size {
+        width: f64,
+        height: f64,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Rect {
+        origin: Point,
+        size: Size,
+    }
+    // SAFETY: the layouts match CGPoint, CGSize and CGRect on 64-bit iOS, where CGFloat is f64.
+    unsafe impl Encode for Point {
+        const ENCODING: Encoding = Encoding::Struct("CGPoint", &[f64::ENCODING, f64::ENCODING]);
+    }
+    // SAFETY: as above.
+    unsafe impl Encode for Size {
+        const ENCODING: Encoding = Encoding::Struct("CGSize", &[f64::ENCODING, f64::ENCODING]);
+    }
+    // SAFETY: as above.
+    unsafe impl Encode for Rect {
+        const ENCODING: Encoding = Encoding::Struct("CGRect", &[Point::ENCODING, Size::ENCODING]);
+    }
+
+    define_class!(
+        // SAFETY: NSObject has no subclassing requirements, and the class adds no ivars.
+        #[unsafe(super(NSObject))]
+        #[name = "AmperKeyboardObserver"]
+        #[thread_kind = MainThreadOnly]
+        struct Observer;
+
+        impl Observer {
+            // SAFETY: the notification center calls this on the main thread (the observer was
+            // added there with no queue) with an NSNotification.
+            #[unsafe(method(keyboardWillChangeFrame:))]
+            fn changed(&self, note: &AnyObject) {
+                let key = NSString::from_str("UIKeyboardFrameEndUserInfoKey");
+                // SAFETY: userInfo is an NSDictionary or nil; the value for this key is an
+                // NSValue holding a CGRect.
+                unsafe {
+                    let info: Option<Retained<AnyObject>> = msg_send![note, userInfo];
+                    let Some(info) = info else { return };
+                    let value: Option<Retained<AnyObject>> = msg_send![&*info, objectForKey: &*key];
+                    let Some(value) = value else { return };
+                    let frame: Rect = msg_send![&*value, CGRectValue];
+                    TOP.set(Some(frame.origin.y));
+                }
+            }
+        }
+    );
+
+    /// Starts following the keyboard's frame. Call once on the main thread.
+    pub(super) fn register() {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        let name = NSString::from_str("UIKeyboardWillChangeFrameNotification");
+        // SAFETY: plain allocation and init of an NSObject subclass; the notification center
+        // keeps a weak reference, so the observer is leaked to live as long as the app.
+        unsafe {
+            let observer: Retained<Observer> = msg_send![Observer::alloc(mtm), init];
+            let center: Retained<AnyObject> =
+                msg_send![objc2::class!(NSNotificationCenter), defaultCenter];
+            let _: () = msg_send![&*center, addObserver: &*observer,
+                selector: sel!(keyboardWillChangeFrame:), name: &*name,
+                object: std::ptr::null::<AnyObject>()];
+            std::mem::forget(observer);
+        }
+    }
+
+    /// How many points of a window `height` points tall the keyboard covers.
+    pub(super) fn covered(height: f64) -> f32 {
+        TOP.get().map_or(0., |top| (height - top).clamp(0., height)) as f32
+    }
+}
+
 /// Registers the scene delegate class the Info.plist names. Call it on the main thread before
 /// the event loop starts; the client's `app::run` does.
 #[cfg(target_os = "ios")]
 pub fn register_scene_delegate() {
     scene::register();
+    keyboard::register();
 }
 
 /// Puts a winit window in the app's window scene, now or as soon as UIKit connects it. The
@@ -121,22 +226,26 @@ pub fn attach_window(window: &winit::window::Window) {
     }
 }
 
-/// Logical insets in top, right, bottom, left order. Query each frame since
-/// UIKit can change an inset without resizing the window.
+/// Logical insets in top, right, bottom, left order, the bottom raised to clear the on-screen
+/// keyboard while it is up. Query each frame since UIKit can change an inset, or show the
+/// keyboard, without resizing the window.
 #[cfg(target_os = "ios")]
 pub fn safe_area(window: &winit::window::Window) -> [f32; 4] {
     let (Ok(inner), Ok(outer)) = (window.inner_position(), window.outer_position()) else {
         return [0.; 4];
     };
-    insets(
+    let scale = window.scale_factor();
+    let mut area = insets(
         window.outer_size().into(),
         window.inner_size().into(),
         [
             inner.x.saturating_sub(outer.x),
             inner.y.saturating_sub(outer.y),
         ],
-        window.scale_factor() as f32,
-    )
+        scale as f32,
+    );
+    area[2] = area[2].max(keyboard::covered(window.outer_size().height as f64 / scale));
+    area
 }
 
 /// How the game's sound shares the phone with other apps.
