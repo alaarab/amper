@@ -7,6 +7,15 @@ change a JSON key.
 
 ## [Unreleased]
 
+## [0.3.9] - 2026-12-20
+
+iOS: apps built with the current SDK launch (scene life cycle), the audio
+session follows the silent switch, and the on-screen keyboard moves screens
+above it. Also deterministic replays, keyed predicted events, fast-forward for
+tests and faster startup for games with many VFX mesh slots. Games move from
+`v0.3.8` by changing the tag, including the `wgpu-hal` patch line. A `match` on
+`EventSource` needs a wildcard arm.
+
 ### Added
 
 - iOS: the on-screen keyboard counts as unsafe area. While it is up, the bottom
@@ -63,11 +72,6 @@ change a JSON key.
 
 - `EventSource` gains `Confirmed` and is now `#[non_exhaustive]`. A `match` on
   it needs a wildcard arm (#32).
-
-## [0.3.9] - 2026-12-18
-
-Faster startup for games with many VFX mesh slots. Games move from `v0.3.8`
-by changing the tag, including the `wgpu-hal` patch line.
 
 ### Fixed
 
