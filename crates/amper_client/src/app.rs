@@ -1517,6 +1517,12 @@ impl<G: Game> Runtime<G> {
         }
     }
 
+    /// The mixer, for a headless run that renders it offline.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn audio_mut(&mut self) -> &mut Audio {
+        &mut self.audio
+    }
+
     #[cfg(all(feature = "capture", not(target_arch = "wasm32")))]
     pub(crate) fn set_capture_camera(
         &mut self,

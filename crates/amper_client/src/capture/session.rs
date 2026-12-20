@@ -101,9 +101,15 @@ pub struct Capture<G> {
     staging: [Staging; STAGING_SLOTS],
     oldest: usize,
     queued: usize,
+    fps: u32,
+    stepped: u64,
+    mixed: u64,
 }
 
 impl<G: Game> Capture<G> {
+    /// Sample rate of [`Self::frame_audio`] in stereo frames per second.
+    pub const AUDIO_RATE: u32 = 48_000;
+
     /// Start GPU capture at the supplied fixed rate, replacing scripted intervals and optionally
     /// overriding the camera.
     ///
@@ -132,6 +138,9 @@ impl<G: Game> Capture<G> {
             headless,
             oldest: 0,
             queued: 0,
+            fps: step.fps(),
+            stepped: 0,
+            mixed: 0,
         };
         capture.set_camera(camera)?;
         Ok(capture)
@@ -167,6 +176,26 @@ impl<G: Game> Capture<G> {
         Ok(())
     }
 
+    /// Mixes the game's sound for the frames stepped since the last call, at
+    /// [`Self::AUDIO_RATE`], into `out`, replacing its contents. Frame `i` covers
+    /// `floor(i * rate / fps)` up to `floor((i + 1) * rate / fps)` samples, so calling this
+    /// after every [`Self::push_frame`] yields a track exactly as long as the frames with
+    /// each sound starting on the frame that played it. The readback ring delays images, not
+    /// sound. Returns false, leaving `out` empty, unless the run was created with
+    /// [`HeadlessConfig::offline_audio`].
+    pub fn frame_audio(&mut self, out: &mut Vec<[f32; 2]>) -> bool {
+        let samples = |frames: u64| frames * u64::from(Self::AUDIO_RATE) / u64::from(self.fps);
+        let due = samples(self.stepped) - samples(self.mixed);
+        out.clear();
+        out.resize(due as usize, [0.0; 2]);
+        if !self.headless.render_audio(out) {
+            out.clear();
+            return false;
+        }
+        self.mixed = self.stepped;
+        true
+    }
+
     /// Schedule controls for upcoming capture frames.
     pub fn input(&mut self) -> &mut ScriptedInput {
         self.headless.input()
@@ -181,6 +210,7 @@ impl<G: Game> Capture<G> {
             None
         };
         self.headless.try_step()?;
+        self.stepped += 1;
         let target = self.headless.offscreen()?;
         let next = (self.oldest + self.queued) % STAGING_SLOTS;
         self.staging[next].submit(&target.gpu, &target.color);

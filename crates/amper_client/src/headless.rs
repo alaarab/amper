@@ -53,6 +53,10 @@ pub struct HeadlessConfig {
     pub record: bool,
     /// Maximum retained frame measurements. Zero disables tracing.
     pub trace_capacity: usize,
+    /// Mix the game's sound on an offline 48 kHz backend that [`Headless::render_audio`]
+    /// pulls from, so a capture can store it beside its frames. Without it, audio calls are
+    /// recorded but nothing is mixed. Native targets only.
+    pub offline_audio: bool,
 }
 
 impl Default for HeadlessConfig {
@@ -65,6 +69,7 @@ impl Default for HeadlessConfig {
             scripted_steps: Vec::new(),
             record: false,
             trace_capacity: 0,
+            offline_audio: false,
         }
     }
 }
@@ -257,6 +262,19 @@ impl<G: Game> Headless<G> {
         if let Some(display) = display {
             settings.display = display;
         }
+        #[cfg(target_arch = "wasm32")]
+        if cfg.offline_audio {
+            return Err("offline headless audio requires a native target".into());
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let offline_audio = cfg.offline_audio;
+        let make = move |cx: &mut InitCx<'_>| {
+            #[cfg(not(target_arch = "wasm32"))]
+            if offline_audio {
+                cx.audio.enable_offline_output()?;
+            }
+            make(cx)
+        };
         let recorder = cfg.record.then(Recorder::default);
         #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
         let mut runtime = Runtime::new(
@@ -360,6 +378,34 @@ impl<G: Game> Headless<G> {
     /// Simulates a minimized window while continuing to advance the scripted clock.
     pub fn set_minimized(&mut self, minimized: bool) {
         self.minimized = minimized;
+    }
+
+    /// Advances `frames` frames as fast as the CPU allows, for tests that need a game's
+    /// simulation and not its picture. Each frame runs the game's `simulate` and `present`
+    /// hooks on the scripted clock, as a minimized window does: posing, VFX, `after_anim`,
+    /// UI layout and rendering are skipped, with or without a GPU. Nothing in a headless run
+    /// waits for wall time, so a game that does not wait itself runs unpaced. Scripted input
+    /// for these frames applies as usual. The minimized state set by
+    /// [`Self::set_minimized`] is restored afterwards.
+    ///
+    /// # Errors
+    ///
+    /// Stops at the first failed frame.
+    pub fn fast_forward(&mut self, frames: u32) -> Result<(), Error> {
+        let minimized = std::mem::replace(&mut self.minimized, true);
+        let result = (0..frames).try_for_each(|_| self.try_step());
+        self.minimized = minimized;
+        result
+    }
+
+    /// Mixes the next `frames.len()` stereo samples at 48 kHz of the game's sound. Returns
+    /// false, leaving `frames` untouched, unless the run was created with
+    /// [`HeadlessConfig::offline_audio`]. Sounds the game started in a frame begin in the
+    /// first block rendered after it, so a capture that renders each frame's share of samples
+    /// right after stepping it keeps sound on its frames.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn render_audio(&mut self, frames: &mut [[f32; 2]]) -> bool {
+        self.runtime.audio_mut().render_offline(frames)
     }
 
     #[cfg(all(feature = "dev", not(target_arch = "wasm32")))]
@@ -1291,6 +1337,149 @@ mod tests {
         client.set_minimized(true);
         client.try_step()?;
         assert!(client.game().retired_while_minimized);
+        Ok(())
+    }
+
+    /// Counts the hooks a frame ran and plays a tone on one frame.
+    struct Hooks {
+        simulated: u32,
+        presented: u32,
+        ui: u32,
+        last_now: f64,
+        tone: Option<(crate::audio::SoundId, u64)>,
+    }
+
+    impl Game for Hooks {
+        fn simulate(&mut self, cx: &mut SimCx<'_>) {
+            self.simulated += 1;
+            self.last_now = cx.time.now;
+        }
+
+        fn present(&mut self, cx: &mut PresentCx<'_>) {
+            self.presented += 1;
+            if let Some((sound, frame)) = self.tone
+                && cx.time.index == frame
+            {
+                cx.audio
+                    .play_one_shot(
+                        sound,
+                        crate::audio::Emit::Ui,
+                        &crate::audio::PlayParams::default(),
+                    )
+                    .expect("tone");
+            }
+        }
+
+        fn ui(&mut self, _: &mut UiCx<'_>) {
+            self.ui += 1;
+        }
+    }
+
+    fn hooks() -> Hooks {
+        Hooks {
+            simulated: 0,
+            presented: 0,
+            ui: 0,
+            last_now: -1.0,
+            tone: None,
+        }
+    }
+
+    #[test]
+    fn fast_forward_runs_the_simulation_on_the_scripted_clock_without_drawing() -> Result<(), Error>
+    {
+        let mut client = Headless::new(
+            HeadlessConfig {
+                step_seconds: 0.5,
+                ..Default::default()
+            },
+            |_| Ok(hooks()),
+        )?;
+        client.step(2);
+        assert_eq!(client.game().ui, 2);
+        client.fast_forward(600)?;
+        let game = client.game();
+        assert_eq!((game.simulated, game.presented, game.ui), (602, 602, 2));
+        assert_eq!(game.last_now, 601.0 * 0.5, "the scripted clock advanced");
+        // The run is drawn again afterwards, and a minimized run stays minimized.
+        client.step(1);
+        assert_eq!(client.game().ui, 3);
+        client.set_minimized(true);
+        client.fast_forward(1)?;
+        client.step(1);
+        assert_eq!(client.game().ui, 3);
+        Ok(())
+    }
+
+    /// Unsigned 8-bit mono PCM at 48 kHz holding a constant level.
+    fn level_wave(frames: u32) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(44 + frames as usize);
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&(36 + frames).to_le_bytes());
+        bytes.extend_from_slice(b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
+        bytes.extend_from_slice(&48_000_u32.to_le_bytes());
+        bytes.extend_from_slice(&48_000_u32.to_le_bytes());
+        bytes.extend_from_slice(b"\x01\0\x08\0data");
+        bytes.extend_from_slice(&frames.to_le_bytes());
+        bytes.resize(44 + frames as usize, 192);
+        bytes
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn offline_audio_renders_a_cue_from_the_frame_that_played_it() -> Result<(), Error> {
+        const PER_FRAME: usize = 800;
+        let make = |offline_audio| {
+            Headless::new(
+                HeadlessConfig {
+                    step_seconds: 1.0 / 60.0,
+                    offline_audio,
+                    ..Default::default()
+                },
+                |cx| {
+                    let wave: std::sync::Arc<[u8]> = level_wave(4_800).into();
+                    cx.audio.load_bank_with(
+                        &DataPath::from_bytes(
+                            "tone-bank.json",
+                            &br#"{"tone":{"files":["tone.wav"],"bus":"ui"}}"#[..],
+                            0,
+                        ),
+                        |_| Ok(wave.clone()),
+                    )?;
+                    let sound = cx.audio.sound("tone").expect("tone cue");
+                    Ok(Hooks {
+                        tone: Some((sound, 3)),
+                        ..hooks()
+                    })
+                },
+            )
+        };
+        let mut client = make(true)?;
+        let mut samples = Vec::new();
+        for _ in 0..6 {
+            client.try_step()?;
+            let mut block = [[0.0; 2]; PER_FRAME];
+            assert!(client.render_audio(&mut block));
+            samples.extend(block.iter().map(|frame| frame[0].abs() + frame[1].abs()));
+        }
+        let first = samples.iter().position(|&level| level > 0.01);
+        assert_eq!(
+            first.map(|sample| sample / PER_FRAME),
+            Some(3),
+            "the tone starts in the block of the frame that played it"
+        );
+        assert!(
+            samples[3 * PER_FRAME..4 * PER_FRAME]
+                .iter()
+                .all(|&level| level > 0.01)
+        );
+
+        // Without offline audio nothing is mixed and the block is left alone.
+        let mut silent = make(false)?;
+        silent.step(4);
+        let mut block = [[7.0; 2]; 4];
+        assert!(!silent.render_audio(&mut block));
+        assert_eq!(block, [[7.0; 2]; 4]);
         Ok(())
     }
 
