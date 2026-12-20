@@ -2705,6 +2705,7 @@ fn attributes(config: &AppConfig, display: &DisplaySettings) -> Result<WindowAtt
     }
     // Windows paints a new window white until something is drawn on it. The window opens hidden
     // and `reveal` shows it with its first frame already presented.
+    #[cfg(not(target_os = "ios"))]
     let attributes = attributes.with_visible(false);
     // A windowed resolution is physical pixels. Opening at that size keeps a compositor that
     // announces its scale later from resizing a window that opened at a logical size.

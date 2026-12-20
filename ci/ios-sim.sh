@@ -20,14 +20,13 @@ for example in "${examples[@]}"; do
   nice -n 19 scripts/ios-app "$example" | tee "$out/build-$example.txt"
 done
 
-runtime=$(xcrun simctl list runtimes available -j | python3 -c '
+# The newest iOS runtime and the newest iPhone it supports.
+read -r runtime device < <(xcrun simctl list runtimes available -j | python3 -c '
 import json, sys
 rs = [r for r in json.load(sys.stdin)["runtimes"] if r["platform"] == "iOS"]
-print(max(rs, key=lambda r: [int(p) for p in r["version"].split(".")])["identifier"])')
-device=$(xcrun simctl list devicetypes -j | python3 -c '
-import json, sys
-names = [t["identifier"] for t in json.load(sys.stdin)["devicetypes"] if t["name"].startswith("iPhone")]
-print(names[-1])')
+r = max(rs, key=lambda r: [int(p) for p in r["version"].split(".")])
+phones = [t["identifier"] for t in r["supportedDeviceTypes"] if t["productFamily"] == "iPhone"]
+print(r["identifier"], phones[-1])')
 udid=$(xcrun simctl create "amper-ci-$$" "$device" "$runtime")
 cleanup() {
   xcrun simctl shutdown "$udid" >/dev/null 2>&1 || true
