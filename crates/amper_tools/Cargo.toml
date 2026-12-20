@@ -25,6 +25,11 @@ harness = false
 required-features = ["golden"]
 
 [[test]]
+name = "clip_audio"
+path = "tests/clip_audio.rs"
+required-features = ["golden"]
+
+[[test]]
 name = "debug_views"
 path = "tests/debug_views.rs"
 harness = false

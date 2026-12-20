@@ -46,6 +46,37 @@ fn near(actual: f32, expected: f32) {
 }
 
 #[test]
+fn offline_output_is_enabled_before_loading_and_renders_through_the_public_call() {
+    let bank = br#"{"beep":{"files":["a.wav"],"bus":"ui"}}"#;
+    let mut audio = Audio::with_capacity(2);
+    audio.enable_offline_output().unwrap();
+    assert!(audio.enable_offline_output().is_err(), "enabled twice");
+    audio
+        .load_bank_with(&DataPath::from_bytes("bank.json", &bank[..], 0), |_| {
+            Ok(level_wave(192))
+        })
+        .unwrap();
+    let mut frames = [[0.0; 2]; 64];
+    assert!(audio.render_offline(&mut frames));
+    assert!(
+        frames.iter().all(|frame| *frame == [0.0; 2]),
+        "silent before a cue"
+    );
+    play(&mut audio, "beep", Emit::Ui);
+    assert!(audio.render_offline(&mut frames));
+    assert!(frames.iter().all(|frame| frame[0] > 0.1), "{frames:?}");
+
+    // Once a bank is loaded the output can no longer change.
+    let mut late = Audio::with_capacity(2);
+    late.load_bank_with(&DataPath::from_bytes("bank.json", &bank[..], 0), |_| {
+        Ok(level_wave(192))
+    })
+    .unwrap();
+    assert!(late.enable_offline_output().is_err());
+    assert!(!late.render_offline(&mut frames));
+}
+
+#[test]
 fn a_played_cue_reaches_the_rendered_output() {
     let mut audio = rendered(
         2,

@@ -1,7 +1,8 @@
 use crate::{
     baseline::{BASELINES, Baseline, Baselines, LOOKUPS},
     client::{
-        ClientSession, Join, JoinState, LINK_LOST, LINK_STALLED, LinkHealth, LinkState,
+        ClientSession, EventSource, Join, JoinState, LINK_LOST, LINK_STALLED, LinkHealth,
+        LinkState,
         clock::{Clock, TICK_HZ},
         input::{InputPacket, Sample},
         interpolation::{Bounds, Interpolated, Motion},
@@ -233,18 +234,42 @@ impl<const NU: usize, const NX: usize> PredictReplication<World, NU, NX> for Fix
     fn is_receipt(_: &u32, _: Seat) -> bool {
         true
     }
+
+    fn predicted_key(event: &u32, _: Seat) -> Option<u64> {
+        KEYS.get()[0](*event)
+    }
+
+    fn receipt_key(event: &u32, _: Seat) -> Option<u64> {
+        KEYS.get()[1](*event)
+    }
 }
 
-const CONFIG: SessionConfig = SessionConfig {
-    protocol: Protocol {
+type Key = fn(u32) -> Option<u64>;
+
+thread_local! {
+    /// The fixture's predicted and receipt keys. Unkeyed unless a test sets them.
+    static KEYS: std::cell::Cell<[Key; 2]> = const { std::cell::Cell::new([no_key, no_key]) };
+}
+
+fn no_key(_: u32) -> Option<u64> {
+    None
+}
+
+/// Keys each tick's event by its tick. Bulk events (1000 and up) stay unkeyed.
+fn tick_key(event: u32) -> Option<u64> {
+    (event < 1000).then_some(u64::from(event))
+}
+
+const CONFIG: SessionConfig = SessionConfig::new(
+    Protocol {
         version: 1,
         generation: 0,
     },
-    wire: WireCx {
+    WireCx {
         id_bits: 12,
         pos_bits: [16, 16],
     },
-};
+);
 
 type Authority = ServerMatch<World, Fixture, 32, 4>;
 type Session = ClientSession<World, Fixture, 32, 4>;
@@ -2048,6 +2073,49 @@ fn a_seat_without_input_and_a_seat_without_a_connection_ask_different_hooks() {
 }
 
 #[test]
+fn a_replay_writer_records_the_stepped_inputs_for_unpaced_playback() {
+    use amper_core::replay::{Header, Player, Recorder, Replay, ReplayError};
+    let mut server = MemServer::for_attached_sessions();
+    let (conn, _client) = server.connect();
+    let mut authority = authority_with_seats(2, false, false, 2);
+    authority.replicator().unsupplied = (3, 9);
+    let (writer, mut steps) = rtrb::RingBuffer::new(64);
+    authority.set_replay_writer(writer, 2);
+    authority.attach(conn, 0, CONFIG, Duration::ZERO).unwrap();
+    for step in 0..3 {
+        assert_eq!(authority.advance(&mut server, time(step)), 1);
+    }
+    authority.detach(conn);
+    for step in 3..5 {
+        assert_eq!(authority.advance(&mut server, time(step)), 1);
+    }
+    let mut recorder = Recorder::new(Header::new(0, 0, 2, Vec::new()), 2);
+    let mut skipped = None;
+    while let Ok(step) = steps.pop() {
+        if step.tick == 1 {
+            skipped = Some(step.clone());
+        }
+        step.record(&mut recorder).unwrap();
+    }
+    // A step out of order is refused rather than recorded at the wrong tick.
+    assert_eq!(
+        skipped.unwrap().record(&mut recorder),
+        Err(ReplayError::Gap {
+            expected: 5,
+            found: 1
+        })
+    );
+    let replay = Replay::from_bytes(&recorder.finish(authority.world().hash()).to_bytes()).unwrap();
+    assert_eq!(replay.ticks, 5);
+    assert_eq!(replay.hashes, [(2, 2), (4, 4)]);
+    let mut player = Player::<World>::new(&replay, &()).unwrap();
+    player.seek(3).unwrap();
+    assert_eq!(player.inputs(), [(3, None), (9, None)]);
+    assert_eq!(player.play_to_end().unwrap(), 5);
+    assert_eq!(player.inputs(), [(9, None), (9, None)]);
+}
+
+#[test]
 fn pulses_before_the_first_sample_are_marked_unsampled_and_counted() {
     let mut server = MemServer::for_attached_sessions();
     let sent: Rc<RefCell<Vec<Vec<u8>>>> = Rc::default();
@@ -2568,4 +2636,116 @@ fn replication_crosses_24_bits_and_resumes_from_a_restored_world() {
         assert!(authority.connection_counters(0).unwrap().keyframes > 1);
         world = World(authority.world().tick());
     }
+}
+
+#[test]
+fn keyed_events_confirm_predictions_on_arrival() {
+    KEYS.set([tick_key, tick_key]);
+    let mut server = MemServer::for_attached_sessions();
+    let (conn, mut link) = server.connect();
+    link.set_rtt(Duration::from_millis(1));
+    let mut authority = authority(2, false, false);
+    authority.attach(conn, 0, CONFIG, Duration::ZERO).unwrap();
+    let mut session = session();
+    let mut predicted = std::collections::BTreeSet::new();
+    let (mut confirmed, mut receipts) = (0, 0);
+    for step in 0..40 {
+        pump(&mut authority, &mut server, &mut link, &mut session, step);
+        predicted.extend(session.predicted_events().iter().map(|due| due.event));
+        for due in session.events() {
+            match (due.source, tick_key(due.event)) {
+                (EventSource::Confirmed, Some(_)) => {
+                    assert!(predicted.contains(&due.event));
+                    // Delivered on arrival, ahead of the render clock.
+                    assert!(f64::from(due.tick) > session.clock().render());
+                    confirmed += 1;
+                }
+                // The ticks before prediction started, and unkeyed receipts.
+                (EventSource::Receipt, key) => {
+                    assert!(key.is_none() || !predicted.contains(&due.event));
+                    receipts += 1;
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        assert!(session.mispredicted().is_empty());
+    }
+    assert!(confirmed > 25, "{confirmed} confirmed");
+    assert!(receipts > 0);
+    assert_eq!(session.counters().predictions_confirmed, confirmed);
+    assert_eq!(session.counters().predictions_mispredicted, 0);
+}
+
+#[test]
+fn unconfirmed_predictions_are_reported_once_after_the_timeout_and_forgotten_on_rejoin() {
+    const TIMEOUT: Tick = 10;
+    // Predictions are keyed but the server's copies are not, so none confirm.
+    KEYS.set([tick_key, no_key]);
+    let config = CONFIG.with_prediction_timeout(TIMEOUT);
+    let mut server = MemServer::for_attached_sessions();
+    let (old, mut first) = server.connect();
+    first.set_rtt(Duration::from_millis(1));
+    let mut authority = authority(1, false, false);
+    authority.attach(old, 0, config, Duration::ZERO).unwrap();
+    let mut session = Session::new(config, Some((World::default(), 0, 1)), Bounds::default());
+    let mut predicted = std::collections::BTreeSet::new();
+    let mut reported = std::collections::BTreeSet::new();
+    let mut previous_newest = 0;
+    for step in 0..40 {
+        pump(&mut authority, &mut server, &mut first, &mut session, step);
+        predicted.extend(
+            session
+                .predicted_events()
+                .iter()
+                .filter(|due| tick_key(due.event).is_some())
+                .map(|due| due.tick),
+        );
+        let newest = session.snapshots().newest().unwrap().tick;
+        for missed in session.mispredicted() {
+            assert_eq!(missed.key, u64::from(missed.tick));
+            assert!(newest - missed.tick >= TIMEOUT);
+            assert!(previous_newest < missed.tick + TIMEOUT, "reported late");
+            assert!(reported.insert(missed.tick), "reported twice");
+        }
+        previous_newest = newest;
+    }
+    let due: std::collections::BTreeSet<_> = predicted
+        .iter()
+        .copied()
+        .filter(|&tick| tick + TIMEOUT <= previous_newest)
+        .collect();
+    assert!(due.len() > 15);
+    assert_eq!(reported, due);
+    assert_eq!(
+        session.counters().predictions_mispredicted,
+        reported.len() as u64
+    );
+
+    // The match runs on while the seat is away, so every prediction still
+    // pending is far past its timeout when the replacement keyframe arrives.
+    server.close(old, 4, "replaced");
+    session.frame(&mut first, time(40), neutral_sample, |_| {});
+    for step in 40..100 {
+        server.advance_to(time(step));
+        authority.poll(&mut server, time(step), |_, _, _| {});
+        authority.advance(&mut server, time(step));
+    }
+    let (replacement, mut second) = server.connect();
+    second.set_rtt(Duration::from_millis(1));
+    authority.attach(replacement, 0, config, time(100)).unwrap();
+    session.rejoin();
+    pump(&mut authority, &mut server, &mut second, &mut session, 100);
+    assert!(session.snapshots().newest().unwrap().tick > 100);
+    assert!(session.mispredicted().is_empty());
+    let before = session.counters().predictions_mispredicted;
+    for step in 101..130 {
+        pump(&mut authority, &mut server, &mut second, &mut session, step);
+        assert!(
+            session
+                .mispredicted()
+                .iter()
+                .all(|missed| missed.tick > 100)
+        );
+    }
+    assert!(session.counters().predictions_mispredicted > before);
 }

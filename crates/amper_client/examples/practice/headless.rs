@@ -181,7 +181,7 @@ fn measure(profile: NetsimProfile) -> Result<Report, Error> {
                     assert!(f64::from(event.tick) <= view.render_tick);
                     report.remote_cues += 1;
                 }
-                DueSource::Predicted => unreachable!(),
+                _ => unreachable!("practice keys no predictions"),
             }
         }
         if frame >= WARM_UP {

@@ -11,6 +11,20 @@ const SAMPLE_CAPACITY: usize = 128;
 const CLOCK_WINDOW: Duration = Duration::from_secs(2);
 const STREAM_LEAD_CAP_TICKS: f64 = 16.0;
 const MAX_FRAME_LEAD_TICKS: f64 = 8.0;
+const INTERVAL_GAPS: usize = 16;
+
+/// The lower bound of the interpolation delay `D` (netcode spec 5.6).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DelayFloor {
+    /// Four ticks at any snapshot rate.
+    #[default]
+    Fixed,
+    /// One tick more than the observed snapshot interval, and at least two:
+    /// two ticks at 60 Hz snapshots, three at 30 Hz. Four until an interval
+    /// has been observed.
+    SnapshotInterval,
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct ClockCounters {
@@ -40,6 +54,10 @@ pub struct Clock {
     last_increase: Option<Duration>,
     recovering: bool,
     high_margin: Option<Duration>,
+    floor: DelayFloor,
+    last_tick: Option<Tick>,
+    gaps: [Tick; INTERVAL_GAPS],
+    gap_index: usize,
     counters: ClockCounters,
 }
 
@@ -65,6 +83,10 @@ impl Default for Clock {
             last_increase: None,
             recovering: false,
             high_margin: None,
+            floor: DelayFloor::Fixed,
+            last_tick: None,
+            gaps: [0; INTERVAL_GAPS],
+            gap_index: 0,
             counters: ClockCounters {
                 resyncs: 0,
                 reserve_sum: 0.0,
@@ -79,8 +101,34 @@ impl Clock {
     pub(crate) fn reset(&mut self) {
         *self = Self {
             counters: self.counters,
+            floor: self.floor,
             ..Self::default()
         };
+    }
+
+    /// Chooses the interpolation delay floor. The default is [DelayFloor::Fixed].
+    pub fn set_delay_floor(&mut self, floor: DelayFloor) {
+        self.floor = floor;
+    }
+
+    /// The floor chosen with [Clock::set_delay_floor].
+    pub fn delay_floor(&self) -> DelayFloor {
+        self.floor
+    }
+
+    /// The smallest tick gap between the last 16 newer snapshots: the
+    /// server's snapshot interval for this seat, unaffected by losses.
+    pub fn snapshot_interval(&self) -> Option<Tick> {
+        self.gaps.iter().copied().filter(|&gap| gap != 0).min()
+    }
+
+    fn min_delay(&self) -> f64 {
+        match (self.floor, self.snapshot_interval()) {
+            (DelayFloor::SnapshotInterval, Some(interval)) => {
+                f64::from(interval.saturating_add(1).max(2))
+            }
+            _ => MIN_DELAY,
+        }
     }
 
     pub fn started(&self) -> bool {
@@ -202,6 +250,13 @@ impl Clock {
     }
 
     pub fn observe(&mut self, now: Duration, tick: Tick) {
+        if let Some(last) = self.last_tick
+            && tick > last
+        {
+            self.gaps[self.gap_index] = tick - last;
+            self.gap_index = (self.gap_index + 1) % INTERVAL_GAPS;
+        }
+        self.last_tick = self.last_tick.max(Some(tick));
         self.delivery.snapshot(now);
         self.samples[self.sample_index] =
             Some((now, now.as_secs_f64() * TICK_HZ - f64::from(tick)));
@@ -289,7 +344,7 @@ impl Clock {
         let mut server_step = step;
         let mut newest_estimate = None;
         if min.is_finite() {
-            let delay = (MIN_DELAY + spread + (spread * 0.5).min(2.0)).min(30.0);
+            let delay = (self.min_delay() + spread + (spread * 0.5).min(2.0)).min(30.0);
             let shrink = if self.delay - delay > 4.0 { 1.0 } else { 0.25 };
             self.delay = (self.delay - dt * shrink).max(delay);
             let desired = now.as_secs_f64() * TICK_HZ - min + owd;

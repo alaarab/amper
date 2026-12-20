@@ -576,16 +576,37 @@ pub(crate) mod offline {
         /// Create a native mixer for offline rendering without opening a device.
         pub fn offline(voices: usize) -> Result<Self, amper_client_core::Error> {
             let mut audio = Self::with_capacity(voices);
-            audio.output = Some(Box::new(super::Output::with_backend(
-                audio.capacity,
-                &audio.applied,
-                &audio.buses,
+            audio.enable_offline_output()?;
+            Ok(audio)
+        }
+
+        /// Mixes into an offline 48 kHz backend instead of a device: nothing plays until
+        /// [`Self::render_offline`] asks for the next block of samples. Capture uses it to
+        /// render a game's sound in step with its frames. Like [`Self::enable_output`], call
+        /// it during initialization, before loading banks or playing cues.
+        ///
+        /// # Errors
+        ///
+        /// Fails once banks are loaded or cues have played, or if output is already enabled.
+        pub fn enable_offline_output(&mut self) -> Result<(), amper_client_core::Error> {
+            if self.wants_output {
+                return Err("audio output is already enabled".into());
+            }
+            if !self.sounds.is_empty() || !self.voices.is_empty() || self.current_music.is_some() {
+                return Err(
+                    "enable offline audio output before loading banks or playing cues".into(),
+                );
+            }
+            self.output = Some(Box::new(super::Output::with_backend(
+                self.capacity,
+                &self.applied,
+                &self.buses,
                 Settings::Offline,
             )?));
-            audio.ready = true;
-            audio.unlocked = true;
-            audio.wants_output = true;
-            Ok(audio)
+            self.ready = true;
+            self.unlocked = true;
+            self.wants_output = true;
+            Ok(())
         }
 
         /// Render interleaved stereo at 48 kHz. Returns false for non-offline output.

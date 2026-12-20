@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-usage='Usage: scripts/ios-app hello_window [--device] [--release]'
+usage='Usage: scripts/ios-app hello_window|touch_controls [--device] [--release]'
 case ${1:-} in
   -h|--help) echo "$usage"; exit 0 ;;
-  hello_window) shift ;;
+  hello_window|touch_controls) example=$1; shift ;;
   *) echo "$usage" >&2; exit 2 ;;
 esac
+bundle_id=dev.amper.${example//_/-}
 
 target=aarch64-apple-ios-sim
 sdk=iphonesimulator
@@ -22,28 +23,28 @@ for option in "$@"; do
 done
 
 if ! SDKROOT=$(xcrun --sdk "$sdk" --show-sdk-path 2>/dev/null) || [[ ! -d "$SDKROOT" ]]; then
-  echo "Select an Xcode installation with the $sdk SDK to build hello_window." >&2
+  echo "Select an Xcode installation with the $sdk SDK to build $example." >&2
   exit 1
 fi
 export SDKROOT
 export IPHONEOS_DEPLOYMENT_TARGET=${IPHONEOS_DEPLOYMENT_TARGET:-14.0}
 cd "$(dirname "$0")/.."
 target_dir=${CARGO_TARGET_DIR:-target}
-scripts/with-sccache cargo build --locked -p amper_client --example hello_window \
+scripts/with-sccache cargo build --locked -p amper_client --example "$example" \
   --target "$target" --target-dir "$target_dir" --profile "$profile"
 
-bundle="$target_dir/ios/$sdk/$output/hello_window.app"
+bundle="$target_dir/ios/$sdk/$output/$example.app"
 mkdir -p "$bundle"
-cp "$target_dir/$target/$output/examples/hello_window" "$bundle/hello_window"
+cp "$target_dir/$target/$output/examples/$example" "$bundle/$example"
 cat > "$bundle/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
   <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleIdentifier</key><string>dev.amper.hello-window</string>
-  <key>CFBundleExecutable</key><string>hello_window</string>
-  <key>CFBundleName</key><string>Hello, Amper</string>
+  <key>CFBundleIdentifier</key><string>$bundle_id</string>
+  <key>CFBundleExecutable</key><string>$example</string>
+  <key>CFBundleName</key><string>$example</string>
   <key>CFBundleShortVersionString</key><string>0.1</string>
   <key>CFBundleVersion</key><string>1</string>
   <key>CFBundleSupportedPlatforms</key><array><string>$platform</string></array>
@@ -51,6 +52,15 @@ cat > "$bundle/Info.plist" <<PLIST
   <key>LSRequiresIPhoneOS</key><true/>
   <key>UIDeviceFamily</key><array><integer>1</integer><integer>2</integer></array>
   <key>UILaunchScreen</key><dict/>
+  <key>UIApplicationSceneManifest</key><dict>
+    <key>UIApplicationSupportsMultipleScenes</key><false/>
+    <key>UISceneConfigurations</key><dict>
+      <key>UIWindowSceneSessionRoleApplication</key><array><dict>
+        <key>UISceneConfigurationName</key><string>Default</string>
+        <key>UISceneDelegateClassName</key><string>AmperSceneDelegate</string>
+      </dict></array>
+    </dict>
+  </dict>
 </dict></plist>
 PLIST
 plutil -lint "$bundle/Info.plist"

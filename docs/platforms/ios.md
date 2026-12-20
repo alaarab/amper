@@ -12,12 +12,14 @@ Run these commands through Gitboy CI on the Mac with the `xcode-build` resource:
 
 ```sh
 scripts/ios-app hello_window
+scripts/ios-app touch_controls
 scripts/ios-app hello_window --device --release
 ```
 
 The script generates Info.plist and writes the bundle under
 `target/ios/<sdk>/<profile>/hello_window.app`. It honors `CARGO_TARGET_DIR`
-and defaults to a minimum iOS version of 14.0. The simulator bundle is
+and defaults to a minimum iOS version of 14.0. The bundle identifier is
+`dev.amper.` followed by the example name with `-` for `_`. The simulator bundle is
 ad-hoc signed. The device build requires development signing and a matching
 provisioning profile before installation.
 
@@ -27,6 +29,46 @@ In a Gitboy `sim-ui` job with a booted arm64 simulator, install and launch with:
 xcrun simctl install booted target/ios/iphonesimulator/debug/hello_window.app
 xcrun simctl launch booted dev.amper.hello-window
 ```
+
+To run both samples on a fresh simulator, start the `ios` lane by hand:
+`gitboy ci run OWNER/amper --lane ios --ref BRANCH`. The `ios-sim` job
+(`ci/ios-sim.sh`) builds them, launches each one, backgrounds and resumes it,
+and keeps screenshots and logs as the `ios-sim` artifact. A host with a
+shared simulator queue sets `AMPER_SIM_WRAPPER` to its command prefix.
+
+## Touch
+
+`touch_controls` places a virtual stick and a button with
+`amper_input::TouchControls` and re-places them when the window turns. A
+finger a control captures drives its action like a gamepad stick or key.
+Fingers no control captures arrive as `touches()` and `gestures()`: taps,
+long presses, drags and pinches.
+
+## On-screen keyboard
+
+A text field that takes focus raises the keyboard. While it is up,
+`amper_platform::ios::safe_area` adds the part of the window the keyboard covers
+to the bottom inset, so a screen laid out in the safe rectangle moves its fields
+above the keys. When the keyboard goes, the inset returns to the home
+indicator's. A screen whose content is taller than what is left above the
+keyboard keeps its focused field visible only if the field sits in that space,
+so keep sign-in and chat forms short.
+
+## Audio session
+
+Before it opens audio output the client sets the Ambient audio session
+category: the game mixes with music from other apps and goes quiet with the
+silent switch. A game whose sound carries the play calls
+`amper_platform::ios::set_audio_session(AudioSession::Playback)` from its
+init hook. Interruptions such as a phone call stop and restart the output
+stream through cpal.
+
+## Networking
+
+Name servers by hostname, never by an IPv4 literal. The native transport
+resolves a hostname through the system resolver, which on an IPv6-only
+network returns NAT64 addresses for an IPv4-only server, and binds its
+socket to the family of the address it dials.
 
 ## Type-checking on Linux
 
@@ -56,6 +98,16 @@ The clipboard stays in the app. Settings and the pipeline cache resolve
 their root through `dirs` to the app container's `Library/Application Support`.
 Use `DataPath::from_bytes` for embedded startup assets as in the starter.
 
-Linking, bundle installation, first-frame rendering, touch, audio, storage
-and suspend/resume still need verification on the Mac simulator or a device.
-Device signing and provisioning also need verification.
+The `ios` CI lane links both samples with the iOS 27 SDK, installs them on an
+iPhone simulator, checks the first Metal frame and the safe-area insets, and
+sends each one to the background and back. Device signing, provisioning,
+rotation and audio output still need a check on a phone.
+
+## Scene life cycle
+
+UIKit refuses to launch an app built with a current SDK unless it adopts the
+UIScene life cycle. The Info.plist declares one window scene whose delegate
+class is `AmperSceneDelegate`. `scripts/ios-app` and `amper export ios` both
+write it. The client registers that class before UIKit starts and puts each
+window into the scene once both exist. Keep the declaration in a game's own
+Info.plist.

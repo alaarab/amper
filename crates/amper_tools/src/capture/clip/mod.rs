@@ -2,7 +2,7 @@
 
 mod palette;
 mod recorder;
-pub use recorder::{FrameDigest, Recorder, record};
+pub use recorder::{AUDIO_RATE, FrameDigest, Recorder, record};
 
 use serde::{Deserialize, Serialize};
 use std::{io, path::PathBuf};

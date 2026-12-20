@@ -7,18 +7,71 @@ change a JSON key.
 
 ## [Unreleased]
 
+## [0.3.9] - 2026-12-20
+
+iOS: apps built with the current SDK launch (scene life cycle), the audio
+session follows the silent switch, and the on-screen keyboard moves screens
+above it. Also deterministic replays, keyed predicted events, fast-forward for
+tests and faster startup for games with many VFX mesh slots. Games move from
+`v0.3.8` by changing the tag, including the `wgpu-hal` patch line. A `match` on
+`EventSource` needs a wildcard arm.
+
 ### Added
+
+- iOS: the on-screen keyboard counts as unsafe area. While it is up, the bottom
+  safe-area inset covers it, so screens move their fields above the keys.
+- iOS: `amper_platform::ios::set_audio_session` picks how the game's sound
+  shares the device (`Ambient` mixes with other apps' music and follows the
+  silent switch; `Playback` takes over). The client sets `Ambient` before it
+  opens audio output. A `touch_controls` example shows a virtual stick, a
+  button, tap counting and the safe area, and `scripts/ios-app` packages it.
+  A hand-started `ios` CI lane builds both iOS samples on a Mac, launches
+  them on a fresh simulator, backgrounds and resumes them, and keeps
+  screenshots.
 
 - `AMPER_FRAME_STATS=SECONDS` or `DELAY+SECONDS` makes a native build print one
   `amper:frame-stats` line with the p50, p99 and maximum time between presented
   frames over a window after the first present. `ci/game-perf.sh` uses it to
   record each downstream game's startup and frame time per release and to flag
   a regression of more than 10% against the last release.
+- Deterministic replays in `amper_core::replay`: a `Recorder` stores the seed,
+  the game's configuration bytes, every seat's input per tick (ticks with no
+  change cost nothing) and a state hash every N ticks plus the final one.
+  `Replay::read`/`write` store it as bytes. A `Player` rebuilds the world from
+  the configuration and seed, steps it unpaced, seeks to any tick and reports
+  the first tick whose hash differs. `Replay::inputs` reads the inputs without
+  a world. `ServerMatch::set_replay_writer` records a server match through its
+  journal as `ReplayStep`s.
+- `Headless::fast_forward(frames)` steps a game's `simulate` and `present`
+  hooks unpaced and skips posing, VFX, UI and rendering, as a minimized window
+  does, for tests that need a match's outcome rather than its picture.
+- Replay clips can carry sound. `HeadlessConfig::offline_audio` mixes the
+  game's audio into an offline 48 kHz backend (`Audio::enable_offline_output`).
+  `Headless::render_audio` and `Capture::frame_audio` pull each frame's exact
+  share of samples, and `clip::Recorder::push_audio` muxes them into the MP4
+  as AAC. The built-in cube fixture takes `"tones"` ticks to demonstrate it.
+- Keyed predicted events. `PredictReplication::predicted_key` and
+  `receipt_key` (default `None`) pair a predicted rules event with the
+  authoritative event that confirms it. A keyed event for the local seat is
+  delivered on arrival as `EventSource::Confirmed` when it matches a pending
+  prediction, or `EventSource::Receipt` otherwise, instead of waiting for the
+  render clock. `ClientSession::mispredicted` reports predictions left
+  unconfirmed for `SessionConfig::prediction_timeout` ticks (60 by default),
+  and three `ClientCounters` fields count confirmations, mispredictions and
+  evictions. The pending ring holds 64 keys and allocates nothing (#32).
+- `DelayFloor::SnapshotInterval`, opted into with
+  `SessionConfig::with_delay_floor`, lowers the interpolation delay floor from
+  4 ticks to one more than the observed snapshot interval (2 ticks at 60 Hz
+  snapshots). The default is unchanged (#32).
+- `amper_core::ability::PressBuffer` fires a press made up to N ticks before an
+  action is ready on the first ready tick (#32).
+- `amper netsim latency` and `netsim::run_latency` measure press-to-visible
+  hit latency and remote-unit delay on `m2-gate` and `bad` (#32).
 
-## [0.3.9] - 2026-12-18
+### Changed
 
-Faster startup for games with many VFX mesh slots. Games move from `v0.3.8`
-by changing the tag, including the `wgpu-hal` patch line.
+- `EventSource` gains `Confirmed` and is now `#[non_exhaustive]`. A `match` on
+  it needs a wildcard arm (#32).
 
 ### Fixed
 

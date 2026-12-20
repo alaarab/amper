@@ -274,10 +274,6 @@ amper_net::client::session::Due
 amper_net::client::session::Due::event
 amper_net::client::session::Due::source
 amper_net::client::session::Due::tick
-amper_net::client::session::EventSource
-amper_net::client::session::EventSource::Predicted
-amper_net::client::session::EventSource::Receipt
-amper_net::client::session::EventSource::Remote
 amper_net::client::session::GameSample
 amper_net::client::session::LinkHealth::state
 amper_net::client::session::Remote

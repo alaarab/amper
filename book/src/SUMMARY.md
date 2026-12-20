@@ -120,6 +120,7 @@
   - [Asset formats](asset-formats.md)
 - [Rules and networking](deterministic-rules-and-netcode.md)
   - [Test a long-running world](long-running-worlds.md)
+  - [Replays and fast-forward](replays.md)
   - [Status effects](status-effects.md)
   - [Ability footprints and telegraphs](abilities.md)
   - [Host your own online play](host-online.md)
