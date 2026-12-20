@@ -9,6 +9,15 @@ change a JSON key.
 
 ### Added
 
+- iOS: `amper_platform::ios::set_audio_session` picks how the game's sound
+  shares the device (`Ambient` mixes with other apps' music and follows the
+  silent switch; `Playback` takes over). The client sets `Ambient` before it
+  opens audio output. A `touch_controls` example shows a virtual stick, a
+  button, tap counting and the safe area, and `scripts/ios-app` packages it.
+  A hand-started `ios` CI lane builds both iOS samples on a Mac, launches
+  them on a fresh simulator, backgrounds and resumes them, and keeps
+  screenshots.
+
 - `AMPER_FRAME_STATS=SECONDS` or `DELAY+SECONDS` makes a native build print one
   `amper:frame-stats` line with the p50, p99 and maximum time between presented
   frames over a window after the first present. `ci/game-perf.sh` uses it to

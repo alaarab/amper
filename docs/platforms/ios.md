@@ -18,7 +18,8 @@ scripts/ios-app hello_window --device --release
 
 The script generates Info.plist and writes the bundle under
 `target/ios/<sdk>/<profile>/hello_window.app`. It honors `CARGO_TARGET_DIR`
-and defaults to a minimum iOS version of 14.0. The simulator bundle is
+and defaults to a minimum iOS version of 14.0. The bundle identifier is
+`dev.amper.` followed by the example name with `-` for `_`. The simulator bundle is
 ad-hoc signed. The device build requires development signing and a matching
 provisioning profile before installation.
 
@@ -28,6 +29,36 @@ In a Gitboy `sim-ui` job with a booted arm64 simulator, install and launch with:
 xcrun simctl install booted target/ios/iphonesimulator/debug/hello_window.app
 xcrun simctl launch booted dev.amper.hello-window
 ```
+
+To run both samples on a fresh simulator, start the `ios` lane by hand:
+`gitboy ci run OWNER/amper --lane ios --ref BRANCH`. The `ios-sim` job
+(`ci/ios-sim.sh`) builds them, launches each one, backgrounds and resumes it,
+and keeps screenshots and logs as the `ios-sim` artifact. A host with a
+shared simulator queue sets `AMPER_SIM_WRAPPER` to its command prefix.
+
+## Touch
+
+`touch_controls` places a virtual stick and a button with
+`amper_input::TouchControls` and re-places them when the window turns. A
+finger a control captures drives its action like a gamepad stick or key.
+Fingers no control captures arrive as `touches()` and `gestures()`: taps,
+long presses, drags and pinches.
+
+## Audio session
+
+Before it opens audio output the client sets the Ambient audio session
+category: the game mixes with music from other apps and goes quiet with the
+silent switch. A game whose sound carries the play calls
+`amper_platform::ios::set_audio_session(AudioSession::Playback)` from its
+init hook. Interruptions such as a phone call stop and restart the output
+stream through cpal.
+
+## Networking
+
+Name servers by hostname, never by an IPv4 literal. The native transport
+resolves a hostname through the system resolver, which on an IPv6-only
+network returns NAT64 addresses for an IPv4-only server, and binds its
+socket to the family of the address it dials.
 
 ## Type-checking on Linux
 
