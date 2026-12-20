@@ -8,6 +8,8 @@ out=$PWD/ios-sim
 rm -rf "$out"; mkdir -p "$out"
 [ -f "$HOME/.cargo/env" ] && . "$HOME/.cargo/env"
 rustup target add aarch64-apple-ios-sim >/dev/null
+# rustup may be installed without its cargo proxies on PATH.
+command -v cargo >/dev/null || PATH="$(dirname "$(rustup which cargo)"):$PATH"
 xcodebuild -version | tee "$out/xcode.txt"
 
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$HOME/.cache/amper-ios-target}
