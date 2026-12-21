@@ -13,7 +13,8 @@
 //! - [`ScreenId`] and [`LayerName`]: a loaded screen and its default layer: overlay, menu,
 //!   modal or toast.
 //! - [`UiAction`]: a named action with its node, pointer and optional value.
-//! - [`KeyStroke`], [`UiInput`] and [`NativeIme`]: input and text editing.
+//! - [`KeyStroke`], [`UiInput`] and [`NativeIme`]: input and text editing; [`Autofill`]
+//!   marks username and password fields for the platform's password AutoFill.
 //! - [`Widget`]: custom measure, draw and input for one node.
 //! - [`WorldUi`], [`Bar`] and [`Marker`]: bars, numbers and markers over the 3D view.
 //! - [`Motion`] and [`Easing`]: tweened layout and opacity.
@@ -52,6 +53,7 @@ pub mod ability;
 mod data;
 mod draw;
 mod expand;
+mod host_ime;
 mod input;
 mod mobile;
 mod model;
@@ -68,6 +70,9 @@ mod world;
 
 pub use data::{MIN_FONT_SIZE, ScreenAssets, TextOverflow};
 pub use draw::{Rect, Rgba};
+pub use host_ime::Autofill;
+#[cfg(any(test, target_os = "ios"))]
+pub use host_ime::{HostField, HostIme, TextHost};
 #[cfg(target_arch = "wasm32")]
 pub use input::WebIme;
 pub use input::{Clipboard, Direction, ImeEdit, KeyStroke, MenuActions, NativeIme, UiInput};

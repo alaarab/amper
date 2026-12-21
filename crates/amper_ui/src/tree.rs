@@ -351,14 +351,14 @@ pub(crate) fn single_line(value: &str) -> std::borrow::Cow<'_, str> {
 
 /// Map queued DOM snapshots to the accepted bytes until exchange corrects
 /// the element. Only allocate when a browser insertion exceeds capacity.
-#[cfg(any(test, target_arch = "wasm32"))]
+#[cfg(any(test, target_arch = "wasm32", target_os = "ios"))]
 #[derive(Default)]
 pub(crate) struct BrowserBatch {
     rejected: Vec<bool>,
     selection: Option<Range<usize>>,
 }
 
-#[cfg(any(test, target_arch = "wasm32"))]
+#[cfg(any(test, target_arch = "wasm32", target_os = "ios"))]
 impl BrowserBatch {
     fn offset(&self, byte: usize) -> usize {
         byte - self
@@ -3642,6 +3642,64 @@ impl Ui {
         self.focused().is_some_and(|p| self.spec(p).password)
     }
 
+    /// What the field being edited holds, for the platform's password AutoFill. A field's
+    /// `autofill` property sets it; a `password` field without one is
+    /// [`Autofill::Password`](crate::Autofill::Password).
+    pub fn editing_autofill(&self) -> crate::Autofill {
+        #[cfg(all(feature = "dev", not(target_arch = "wasm32")))]
+        if self.panel_edit.is_some() || self.hud_input().is_some() {
+            return crate::Autofill::Off;
+        }
+        self.focused()
+            .filter(|&p| self.instance(p).edit.is_some())
+            .map_or(crate::Autofill::Off, |p| self.spec(p).autofill)
+    }
+
+    /// The other half of the sign-in form the edited field belongs to: for a username field,
+    /// the first laid-out password field on the same screen, and for a password field, the
+    /// first username field. AutoFill fills both at once. Returns the partner, whether it is
+    /// masked, what it holds and its current value.
+    pub fn autofill_partner(&self) -> Option<(NodeRef, bool, crate::Autofill, &str)> {
+        let focused = self.focused()?;
+        let want = self.spec(focused).autofill.partner()?;
+        self.placed
+            .iter()
+            .copied()
+            .filter(|&p| p.screen == focused.screen && p.i != focused.i && p.enabled)
+            .find_map(|p| {
+                let spec = self.spec(p);
+                let edit = self.instance(p).edit.as_ref()?;
+                (spec.kind == WidgetKind::TextInput && want.contains(&spec.autofill)).then(|| {
+                    (
+                        self.instance(p).id,
+                        spec.password,
+                        spec.autofill,
+                        edit.value.as_str(),
+                    )
+                })
+            })
+    }
+
+    /// Replace the whole value of the laid-out text field `node`, focused or not, as if the
+    /// player had typed it: the bound slot takes it and the field's `change` action fires.
+    /// For text the platform filled in, such as AutoFill writing a username and password
+    /// together. Returns false when `node` is not a laid-out text field.
+    pub fn fill_text(&mut self, node: NodeRef, text: &str) -> bool {
+        amper_client_core::heap_scope!(Ui);
+        let Some(p) = self.placed_node(node) else {
+            return false;
+        };
+        let Some(edit) = self.screen_mut(p.screen).dom.instances[p.i].edit.as_mut() else {
+            return false;
+        };
+        let line = single_line(text);
+        let end = line.len();
+        if edit.input(ImeEdit::Replace(&line, end, end)) {
+            self.edited(p);
+        }
+        true
+    }
+
     pub fn edit_value(&self) -> Option<(&str, Range<usize>)> {
         #[cfg(all(feature = "dev", not(target_arch = "wasm32")))]
         if let Some((e, _, _)) = &self.panel_edit {
@@ -3691,7 +3749,7 @@ impl Ui {
 
     /// Apply the changed span only. The browser reports a whole value, but
     /// capacity belongs to the insertion and separators outside it are model data.
-    #[cfg(any(test, target_arch = "wasm32"))]
+    #[cfg(any(test, target_arch = "wasm32", target_os = "ios"))]
     pub(crate) fn browser_input(
         &mut self,
         batch: &mut BrowserBatch,
@@ -3815,7 +3873,17 @@ impl Ui {
         if !edit.input(input) {
             return true;
         }
-        self.rejected_input |= edit.rejected;
+        self.edited(p);
+        true
+    }
+
+    /// Writes the field's new value to its bound slot and fires its `change` action.
+    fn edited(&mut self, p: Placed) {
+        let Some(edit) = &self.screen(p.screen).unwrap().dom.instances[p.i].edit else {
+            return;
+        };
+        let rejected = edit.rejected;
+        self.rejected_input |= rejected;
         let screen = self.screens.get_index(p.screen.0 as usize).unwrap().1;
         let instance = &screen.dom.instances[p.i];
         let node = &screen.doc.nodes[instance.def];
@@ -3826,7 +3894,7 @@ impl Ui {
             Some(crate::data::Binding::Item(name, _)) => {
                 let Some((item, current)) = row_model(screen, p.i, &mut self.model) else {
                     // A removed row no longer has a valid change action target.
-                    return true;
+                    return;
                 };
                 index = Some(current);
                 let slot = item
@@ -3839,7 +3907,6 @@ impl Ui {
         if let Some(name) = node.change {
             self.emit_at(p, name, None, None, index);
         }
-        true
     }
 
     fn emit(&mut self, p: Placed, name: TextRef, pointer: Option<Vec2>, value: Option<f32>) {

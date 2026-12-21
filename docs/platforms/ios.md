@@ -13,6 +13,7 @@ Run these commands through Gitboy CI on the Mac with the `xcode-build` resource:
 ```sh
 scripts/ios-app hello_window
 scripts/ios-app touch_controls
+scripts/ios-app sign_in
 scripts/ios-app hello_window --device --release
 ```
 
@@ -30,10 +31,11 @@ xcrun simctl install booted target/ios/iphonesimulator/debug/hello_window.app
 xcrun simctl launch booted dev.amper.hello-window
 ```
 
-To run both samples on a fresh simulator, start the `ios` lane by hand:
+To run the samples on a fresh simulator, start the `ios` lane by hand:
 `gitboy ci run OWNER/amper --lane ios --ref BRANCH`. The `ios-sim` job
-(`ci/ios-sim.sh`) builds them, launches each one, backgrounds and resumes it,
-and keeps screenshots and logs as the `ios-sim` artifact. A host with a
+(`ci/ios-sim.sh`) builds `hello_window`, `touch_controls` and `sign_in`,
+launches each one, backgrounds and resumes it, and keeps screenshots and logs
+as the `ios-sim` artifact. A host with a
 shared simulator queue sets `AMPER_SIM_WRAPPER` to its command prefix.
 
 The same script runs each sample a second time in landscape. It sets
@@ -67,6 +69,34 @@ above the keys. When the keyboard goes, the inset returns to the home
 indicator's. A screen whose content is taller than what is left above the
 keyboard keeps its focused field visible only if the field sits in that space,
 so keep sign-in and chat forms short.
+
+## Paste and password AutoFill
+
+While a game field is edited, a UIKit text field with clear text and caret
+sits over it and holds the keyboard. The player gets what a native field
+offers: Paste from the edit menu on a long press, the QuickType bar,
+dictation, autocorrection for ordinary text, and password AutoFill from
+iCloud Keychain and installed password managers. The client mirrors text and
+selection both ways each frame, so typing, a paste or an AutoFill lands in the
+game's field and its bound slot, and a field the game clears empties the
+native one. Return taps Enter into the action map, as Accept.
+
+Each native field's content type comes from the game field's `autofill`
+property (`username`, `password`, `new_password`), and a masked field uses
+secure entry. When the edited field has a partner on the same screen (the
+password beside a username, or the username beside a password), a second
+native field sits over the partner without taking touches, so an AutoFill
+that fills both reaches both game fields. Name the fields this way on any
+sign-in or create-account screen; the account and online screens do.
+
+For the app's own site's logins to be suggested first, give the app the
+Associated Domains entitlement `webcredentials:` plus the site's domain, and
+serve the matching `apple-app-site-association` file. Without it the
+QuickType bar still offers the key button that opens the saved passwords and
+password managers. The `sign_in` sample focuses a password field at launch.
+
+The general pasteboard backs the text-entry clipboard. Reading it from code
+may make iOS ask the player to allow the paste; the edit menu's Paste does not.
 
 ## Audio session
 
@@ -108,11 +138,11 @@ app. The shell selects Metal, releases the surface and pauses audio on
 suspend, then recreates the surface and resumes the game on activation.
 Use the game's suspend hook to save progress.
 
-The clipboard stays in the app. Settings and the pipeline cache resolve
+Settings and the pipeline cache resolve
 their root through `dirs` to the app container's `Library/Application Support`.
 Use `DataPath::from_bytes` for embedded startup assets as in the starter.
 
-The `ios` CI lane links both samples with the iOS 27 SDK, installs them on an
+The `ios` CI lane links the samples with the iOS 27 SDK, installs them on an
 iPhone simulator, checks the first Metal frame and the safe-area insets, and
 sends each one to the background and back. Device signing, provisioning,
 rotation and audio output still need a check on a phone.

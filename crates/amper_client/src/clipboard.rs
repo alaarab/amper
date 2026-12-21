@@ -12,6 +12,9 @@ pub(crate) enum HostClipboard {
     /// The system clipboard, opened on the first paste or copy.
     #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
     System(System),
+    /// UIKit's general pasteboard.
+    #[cfg(target_os = "ios")]
+    Pasteboard,
 }
 
 impl HostClipboard {
@@ -19,11 +22,14 @@ impl HostClipboard {
     pub(crate) fn window() -> Self {
         #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
         return Self::System(System::default());
+        #[cfg(target_os = "ios")]
+        return Self::Pasteboard;
         #[cfg(not(any(
             target_arch = "wasm32",
             target_os = "windows",
             target_os = "macos",
-            target_os = "linux"
+            target_os = "linux",
+            target_os = "ios"
         )))]
         return Self::Memory(None);
         #[cfg(target_arch = "wasm32")]
@@ -39,6 +45,8 @@ impl Clipboard for HostClipboard {
             Self::Memory(text) => text.clone(),
             #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
             Self::System(system) => system.paste(),
+            #[cfg(target_os = "ios")]
+            Self::Pasteboard => crate::platform::ios_text::pasteboard_text(),
         }
     }
 
@@ -49,6 +57,8 @@ impl Clipboard for HostClipboard {
             Self::Memory(slot) => *slot = Some(text.to_owned()),
             #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
             Self::System(system) => system.copy(text),
+            #[cfg(target_os = "ios")]
+            Self::Pasteboard => crate::platform::ios_text::set_pasteboard_text(text),
         }
     }
 }

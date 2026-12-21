@@ -15,7 +15,7 @@ export PATH RUSTC
 xcodebuild -version | tee "$out/xcode.txt"
 
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$HOME/.cache/amper-ios-target}
-examples=(hello_window touch_controls)
+examples=(hello_window touch_controls sign_in)
 for example in "${examples[@]}"; do
   nice -n 19 scripts/ios-app "$example" | tee "$out/build-$example.txt"
 done
