@@ -341,7 +341,14 @@ pub fn log_geometry(window: &winit::window::Window, why: &str) {
         return;
     }
     if let Some(view) = layers::view(window) {
-        eprintln!("amper ios geometry ({why}): {}", layers::describe(&view));
+        let [top, right, bottom, left] = safe_area(window);
+        eprintln!(
+            "amper ios geometry ({why}): {} | reported safe t{top} r{right} b{bottom} l{left} \
+             outer {:?} inner {:?}",
+            layers::describe(&view),
+            window.outer_size(),
+            window.inner_size()
+        );
     }
 }
 
