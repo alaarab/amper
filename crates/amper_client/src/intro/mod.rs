@@ -34,44 +34,43 @@ struct Timeline {
     skip: Option<f32>,
 }
 
+fn smooth(start: f32, end: f32, t: f32) -> f32 {
+    let u = ((t - start) / (end - start)).clamp(0., 1.);
+    u * u * (3. - 2. * u)
+}
+
 impl Timeline {
     fn cue(&self, t: f32) -> f32 {
-        let smooth = |v: f32| {
-            let x = v.clamp(0., 1.);
-            x * x * (3. - 2. * x)
-        };
         let ready = self.ready.unwrap_or(f32::INFINITY);
-        smooth((t.min(ready) - 3.6) / 0.4) * (1. - smooth((t - ready) / 0.2))
+        let fade_in = smooth(3., 3.18, t.min(ready));
+        fade_in * (1. - smooth(0., 0.2, t - ready))
     }
-    // The first game frame fixes the transition. Late loads see coal on both sides.
+
+    // Artwork is composited onto coal. Keep that backdrop opaque until
+    // both the publisher and any loading indicator have disappeared.
     fn sample(&self, t: f32) -> [f32; 2] {
-        let ease = |v: f32| {
-            let u = v.clamp(0., 1.);
-            u * u * (3. - 2. * u)
-        };
-        let end = ease((t - 2.15) / 0.45);
+        let art = 1. - smooth(2.15, 2.42, t);
         let Some(ready) = self.ready.filter(|&r| r <= t) else {
-            return [1. - end, 1.];
+            return [art, 1.];
         };
-        let ready = if ready > 3.6 { ready + 0.2 } else { ready };
-        if let Some(skip) = self.skip.filter(|&s| s <= t) {
-            let at = ready.max(skip);
-            let fade = ease((t - at) / 0.25);
-            let initial = if ready <= 2.15 {
-                1. - ease((at - 2.15) / 0.45)
-            } else {
-                1. - ease((at - ready) / 0.45)
-            };
-            return [
-                if ready <= 2.15 { 1. } else { 1. - end },
-                initial * (1. - fade),
-            ];
-        }
-        if ready <= 2.15 {
-            [1., 1. - end]
+        let reveal = if ready > 3. {
+            ready + 0.2
         } else {
-            [1. - end, 1. - ease((t - ready) / 0.45)]
-        }
+            ready.max(2.42)
+        };
+        let end = if ready <= 2.42 { 2.60 } else { reveal + 0.45 };
+        let backdrop = 1. - smooth(reveal, end, t);
+        let Some(skip) = self.skip.filter(|&s| s <= t) else {
+            return [art, backdrop];
+        };
+        let start = skip.max(ready);
+        let exit = if start < 2.42 {
+            start + 0.15
+        } else {
+            start.max(reveal)
+        };
+        let art = art.min(1. - smooth(start, start + 0.15, t));
+        [art, backdrop.min(1. - smooth(exit, exit + 0.15, t))]
     }
 }
 
@@ -79,11 +78,12 @@ fn layout([w, h]: [u32; 2], a: SafeArea) -> [f32; 5] {
     let w = (w as f32 - a.left - a.right).max(0.);
     let h = (h as f32 - a.top - a.bottom).max(0.);
     let short = w.min(h);
-    let margin = (short * 0.045).min(180.);
+    let scale = short.clamp(420., 4320.).min(short * 1.4).max(1.) / 1000.;
+    let margin = scale * (48. / 1.08);
     [
         a.left + w * 0.5,
         a.top + h * 0.5,
-        short.clamp(420., 4320.).min(short * 1.4).max(1.) / 1000.,
+        scale,
         a.left + w - margin,
         a.top + h - margin,
     ]
@@ -279,7 +279,7 @@ pub fn capture(
         None
     };
     for i in
-        0..((ready + if ready > 3.6 { 0.65 } else { 0.45 }).max(2.6) * fps as f32).round() as u32
+        0..((ready + if ready > 3. { 0.65 } else { 0.45 }).max(2.6) * fps as f32).round() as u32
     {
         let t = i as f32 / fps as f32;
         let [light, alpha] = timeline.sample(t);
@@ -513,7 +513,9 @@ mod tests {
         };
         assert_eq!(timeline.sample(0.), [1., 1.]);
         assert_eq!(timeline.sample(2.15), [1., 1.]);
-        assert!((timeline.sample(2.375)[1] - 0.5).abs() < 0.001);
+        assert!((timeline.sample(2.285)[0] - 0.5).abs() < 0.001);
+        assert_eq!(timeline.sample(2.42), [0., 1.]);
+        assert!((timeline.sample(2.51)[1] - 0.5).abs() < 0.001);
         for t in [2.61, 5., 500.] {
             assert_eq!(timeline.sample(t)[1], 0.);
         }
@@ -527,8 +529,8 @@ mod tests {
         for t in [2.61, 10., 15.] {
             assert_eq!(timeline.sample(t), [0., 1.]);
         }
-        assert_eq!(timeline.cue(3.6), 0.);
-        assert!((timeline.cue(3.8) - 0.5).abs() < 0.001);
+        assert_eq!(timeline.cue(3.), 0.);
+        assert!((timeline.cue(3.09) - 0.5).abs() < 0.001);
         assert_eq!(timeline.cue(15.), 1.);
         assert!((timeline.cue(15.1) - 0.5).abs() < 0.001);
         assert_eq!(timeline.sample(15.1), [0., 1.]);
@@ -538,18 +540,55 @@ mod tests {
     }
     #[test]
     fn skip_before_or_after_ready() {
-        for (ready, skip) in [(4., 0.4), (0.1, 1.), (0.1, 2.3)] {
+        for (ready, skip) in [(0.1, 1.), (1., 0.1)] {
             let timeline = Timeline {
                 ready: Some(ready),
                 skip: Some(skip),
             };
-            let at = ready.max(skip) + if ready > 3.6 { 0.2 } else { 0. };
-            assert!(timeline.sample(at)[1] > 0.);
-            assert_eq!(timeline.sample(at + 0.25)[1], 0.);
+            assert!((timeline.sample(1.075)[0] - 0.5).abs() < 0.001);
+            assert_eq!(timeline.sample(1.15), [0., 1.]);
+            assert!((timeline.sample(1.225)[1] - 0.5).abs() < 0.001);
+            assert_eq!(timeline.sample(1.31), [0., 0.]);
         }
     }
+
+    #[test]
+    fn foregrounds_never_overlap_or_reappear() {
+        for ready in [0., 1.5, 2.28, 2.45, 2.99, 3.08, 6.] {
+            for skip in [
+                None,
+                Some(0.1),
+                Some(2.19),
+                Some(2.41),
+                Some(2.53),
+                Some(6.1),
+            ] {
+                let timeline = Timeline {
+                    ready: Some(ready),
+                    skip,
+                };
+                let mut previous = [1., 1.];
+                for ms in 0..7500 {
+                    let t = ms as f32 / 1000.;
+                    let [art, backdrop] = timeline.sample(t);
+                    assert!(art <= previous[0] && backdrop <= previous[1]);
+                    if backdrop < 1. {
+                        assert_eq!(
+                            [art, timeline.cue(t)],
+                            [0., 0.],
+                            "ready={ready} skip={skip:?} t={t}"
+                        );
+                    }
+                    previous = [art, backdrop];
+                }
+                assert_eq!(previous, [0., 0.]);
+            }
+        }
+    }
+
     #[test]
     fn safe_lockup() {
+        assert_eq!(layout([1920, 1080], SafeArea::ZERO)[3..], [1872., 1032.]);
         for [w, h] in [
             [1920, 1080],
             [3440, 1440],
