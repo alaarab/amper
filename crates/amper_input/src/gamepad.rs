@@ -67,6 +67,17 @@ pub enum PadControl {
 
 impl PadControl {
     fn feed(self, input: &mut Input, value: Vec2) {
+        if !self.is_analog() {
+            if value == Vec2::ZERO {
+                input.blocked_buttons.retain(|button| *button != self);
+            } else if input.blocked_buttons.contains(&self) {
+                return;
+            } else if input.intercept_buttons {
+                input.intercepted = true;
+                input.blocked_buttons.push(self);
+                return;
+            }
+        }
         input.feed(ControlKey::Pad(self), value);
     }
 
@@ -107,6 +118,18 @@ pub use backend::Gamepads as BrowserPads;
 mod tests {
     use super::{Input, PadControl, Vec2};
     use amper_client_core::{DataPath, FrameTime};
+
+    #[test]
+    fn intro_intercepts_held_buttons_until_release() {
+        let mut input = Input::default();
+        assert!(!input.intercept_gamepad_buttons(true));
+        PadControl::South.feed(&mut input, Vec2::X);
+        assert!(input.intercept_gamepad_buttons(false));
+        PadControl::South.feed(&mut input, Vec2::X);
+        assert_eq!(input.blocked_buttons, [PadControl::South]);
+        PadControl::South.feed(&mut input, Vec2::ZERO);
+        assert!(input.blocked_buttons.is_empty());
+    }
 
     #[test]
     fn switching_pads_releases_the_old_pad_before_the_new_press() {

@@ -289,6 +289,9 @@ pub struct Input {
     /// The on-screen controls, when the game set any.
     controls: Option<touch::TouchControls>,
     gamepads: Option<gamepad::Gamepads>,
+    intercept_buttons: bool,
+    intercepted: bool,
+    blocked_buttons: Vec<PadControl>,
     gamepads_initialized: bool,
     replayed_pads: gamepad::ReplayedPads,
     replayed_snapshots: gamepad::SnapshotPads,
@@ -340,6 +343,9 @@ impl Input {
             touch_axis: [Vec2::ZERO; MAX_ACTIONS],
             controls: None,
             gamepads: None,
+            intercept_buttons: false,
+            intercepted: false,
+            blocked_buttons: Vec::new(),
             gamepads_initialized: false,
             replayed_pads: gamepad::ReplayedPads::default(),
             replayed_snapshots: gamepad::SnapshotPads::default(),
@@ -724,6 +730,13 @@ impl Input {
         }
     }
 
+    /// Consume controller buttons during a modal presentation, through release.
+    /// Returns whether a button was consumed since the preceding call.
+    pub fn intercept_gamepad_buttons(&mut self, enabled: bool) -> bool {
+        self.intercept_buttons = enabled;
+        std::mem::take(&mut self.intercepted)
+    }
+
     /// Poll the selected gamepad. Call before sampling, after dispatching window events.
     pub fn poll_gamepads(&mut self, focused: bool) {
         self.poll_gamepads_with(focused, |_, _| false);
@@ -769,10 +782,17 @@ impl Input {
             if self.accepting_input() {
                 handoff = std::mem::take(&mut self.platform_context_changed);
                 let map = &self.map;
+                if self.intercept_buttons
+                    && self
+                        .next_platform_actions
+                        .new_activity(&self.platform_actions)
+                {
+                    self.intercepted = true;
+                }
                 self.next_platform_actions.suppress_held(
                     &mut self.platform_held,
-                    handoff,
-                    |action| map.handoff(action) == Some(Handoff::Carry),
+                    handoff || self.intercept_buttons,
+                    |action| !self.intercept_buttons && map.handoff(action) == Some(Handoff::Carry),
                 );
                 if self
                     .next_platform_actions
