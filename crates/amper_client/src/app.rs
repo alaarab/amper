@@ -2163,7 +2163,9 @@ mod tests {
                         assert!(intro::play(cx.audio, sound).is_some());
                         assert_eq!(cx.audio.active_voices(Bus::Ui), 1);
                         let mut block = [[0.; 2]; 128];
-                        for _ in 0..375 {
+                        // Compare the swell before the 850 ms transient. The
+                        // master limiter compresses the full-volume strike.
+                        for _ in 0..300 {
                             assert!(cx.audio.render_offline(&mut block));
                             for sample in block.as_flattened() {
                                 peak = peak.max(sample.abs());
@@ -2178,8 +2180,9 @@ mod tests {
         assert_eq!(render(0., 1.)?, 0.);
         assert_eq!(render(1., 0.)?, 0.);
         let full = render(1., 1.)?;
-        assert!(full > 0.1);
-        assert!((render(0.5, 0.4)? / full - 0.2).abs() < 0.002);
+        assert!(full > 0.01);
+        let ratio = render(0.5, 0.4)? / full;
+        assert!((ratio - 0.2).abs() < 0.002, "{ratio} at {full}");
         Ok(())
     }
 
