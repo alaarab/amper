@@ -124,7 +124,7 @@ fn rivet(base:vec3f, q:vec2f, radius:f32, opacity:f32) -> vec3f {
     // Sample fixed blue noise at physical resolution, after scaling.
     // Limit it to one display code and preserve the flat coal endpoints.
     let tile=vec2i(1440,0)+vec2i(pixel.xy)%vec2i(64);
-    let noise=textureLoad(atlas,tile,0).r;
+    let noise=textureLoad(atlas,tile,0).g;
     let dither=(2.*noise-1.)*glow*u.light*(1.-smoothstep(300.,730.,r));
     return vec4f(linear(mix(coal,c,u.light)+dither),u.opacity);
 }

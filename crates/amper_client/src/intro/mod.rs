@@ -655,7 +655,7 @@ mod tests {
         let format = TextureFormat::Rgba8UnormSrgb;
         let art = Art::new(&gpu.device, &gpu.queue, format);
         gpu.health.check()?;
-        for size in [[640, 360], [360, 640]] {
+        for size in [[640, 360], [360, 640], [1920, 1080]] {
             let tex = gpu.device.create_texture(&TextureDescriptor {
                 label: None,
                 size: extent(size),
@@ -668,7 +668,8 @@ mod tests {
             });
             let mut copy = Staging::new(&gpu.device, size)?;
             let center = layout(size, SafeArea::ZERO);
-            for t in [0., 0.6, 50. / 60., 51. / 60., 1.8] {
+            let mut background = Vec::new();
+            for t in [0., 0.6, 50. / 60., 51. / 60., 0.95, 1.8] {
                 art.draw(
                     &gpu.device,
                     &gpu.queue,
@@ -701,7 +702,34 @@ mod tests {
                             assert!(red > 220, "open weld {red}");
                         }
                     }
+                    if t == 0.95 {
+                        background.clone_from(&image.rgba);
+                        continue;
+                    }
                     if t > 1.6 {
+                        if size == [1920, 1080] {
+                            // Compare the eight gaps and the strip above the rule to the
+                            // pre-lettering halo. Allow for its slight dimming and dither.
+                            let check = |x: usize, y: usize| {
+                                let i = (y * 1920 + x) * 4;
+                                assert!(
+                                    image.rgba[i].abs_diff(background[i]) <= 4,
+                                    "stray ink at {x},{y}"
+                                );
+                            };
+                            for mid in [752, 825, 882, 937, 998, 1063, 1125, 1177] {
+                                for x in mid - 5..mid + 5 {
+                                    for y in 596..667 {
+                                        check(x, y);
+                                    }
+                                }
+                            }
+                            for x in 697..1223 {
+                                for y in 667..693 {
+                                    check(x, y);
+                                }
+                            }
+                        }
                         // Project the text band onto X. Every capital should form
                         // its own island, with a dark gap before the next.
                         let [cx, cy, s, ..] = center;
@@ -721,7 +749,11 @@ mod tests {
                     let rows = image.rgba.chunks_exact(size[0] as usize * 4);
                     let bright = |row: &[u8]| row.as_chunks::<4>().0.iter().any(|p| p[0] > 175);
                     assert!(rows.clone().take(size[1] as usize / 2).any(bright));
-                    assert_eq!(rows.skip(size[1] as usize / 2 + 10).any(bright), t > 1.6);
+                    assert_eq!(
+                        rows.skip((center[1] + 40. * center[2]) as usize)
+                            .any(bright),
+                        t > 1.6
+                    );
                 }
             }
         }

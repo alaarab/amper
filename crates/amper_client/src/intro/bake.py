@@ -52,7 +52,8 @@ phase[:,:512] = gaussian_filter(phase[:,:512][tuple(nearest)],2)
 distance[:,:512] *= .375
 atlas = np.stack((128+distance*8, (phase+.04)*400),axis=-1)
 # Rank a periodic blue-noise tile by removing the densest dot, then
-# filling the emptiest cell. Store it beyond the last letter cell.
+# filling the emptiest cell. The red channel here includes the R.
+# Only the gate uses green for arrival times, so green is free here.
 def blue_noise(n=64):
     y,x = np.indices((n,n))
     r2 = np.minimum(y,n-y)**2 + np.minimum(x,n-x)**2
@@ -86,5 +87,5 @@ def blue_noise(n=64):
         density += stamp(i)
     return ranks*255/(n*n-1)
 
-atlas[:64,1440:1504,0] = blue_noise()
+atlas[:64,1440:1504,1] = blue_noise()
 Image.fromarray(np.clip(atlas,0,255).round().astype('u1')).save(root/"atlas.png",optimize=True)
