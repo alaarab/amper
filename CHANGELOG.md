@@ -7,8 +7,33 @@ change a JSON key.
 
 ## [Unreleased]
 
+### Fixed
+
+- iOS: the game fills the screen after the app returns from the background or
+  the app switcher. Each new surface used to add another Metal layer under the
+  view, and the old one, holding its last frame, showed around the new one.
+  The surface now stays while the app is inactive, and the client keeps one
+  Metal layer, sized to the view, on every resize and resume.
+- iOS: the safe area comes from the view's own insets, so a landscape game
+  lays out clear of the Dynamic Island. winit's inner geometry kept the
+  portrait insets after a rotation.
+
 ### Added
 
+- iOS: `AMPER_IOS_GEOMETRY` prints the window, view, safe-area and Metal layer
+  geometry on every resize and resume, and `AMPER_IOS_ORIENTATION=landscape`
+  turns the app to landscape when it starts. `ci/ios-sim.sh` runs each sample
+  in portrait and in landscape.
+- iOS: the field being edited is backed by a UIKit text field, so Paste from
+  the edit menu, the QuickType bar, dictation and password AutoFill (iCloud
+  Keychain and password managers) work in game text fields. The text-entry
+  clipboard uses the system pasteboard.
+- A `text_input`'s `autofill` property (`off`, `username`, `password`,
+  `new_password`) tells the platform what the field holds. A `password` field
+  defaults to `password`. On iOS a username and password field on one screen
+  fill together. `Ui::editing_autofill`, `Ui::autofill_partner` and
+  `Ui::fill_text` expose it to hosts; the account and online sign-in screens
+  set it.
 - `amper_net` servers can serve a public browser certificate by TLS server
   name while keeping the default certificate for pinned clients. Both
   listeners reload renewed PEM pairs independently.

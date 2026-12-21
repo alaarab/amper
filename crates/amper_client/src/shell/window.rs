@@ -1636,7 +1636,7 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
                 safe_area: live.safe_area,
                 #[cfg(target_os = "ios")]
                 safe_area: {
-                    let [top, right, bottom, left] = amper_platform::ios::safe_area(&window);
+                    let [top, right, bottom, left] = amper_platform::ios::safe_area(window);
                     crate::ui::SafeArea {
                         top,
                         right,
@@ -2033,6 +2033,11 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
             live.runtime.window_event(&WindowEvent::Focused(true));
             self.lifecycle.resume(live)
         };
+        #[cfg(target_os = "ios")]
+        {
+            amper_platform::ios::fit_layers(&window);
+            amper_platform::ios::log_geometry(&window, "resumed");
+        }
         match resumed {
             Ok(_) => {
                 #[cfg(not(target_arch = "wasm32"))]
@@ -2163,9 +2168,11 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> Applicat
             // UIKit can interrupt a gesture without delivering its final touch.
             #[cfg(target_os = "ios")]
             live.runtime.window_event(&WindowEvent::Focused(false));
-            // The surface goes on every native suspend: iOS resigns active and Android destroys
-            // the surface. A page entering the back/forward cache keeps its canvas.
-            let release_surface = !cfg!(target_arch = "wasm32");
+            // Android destroys the surface on suspend, so it goes. iOS keeps its view and Metal
+            // layer while the app is inactive or in the background; the client only stops
+            // drawing, and a new surface would add a second layer. A page entering the
+            // back/forward cache keeps its canvas.
+            let release_surface = !cfg!(any(target_arch = "wasm32", target_os = "ios"));
             if !self.lifecycle.suspend(live, release_surface) {
                 return;
             }
@@ -2349,6 +2356,11 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> Applicat
                 }
             }
             WindowEvent::Resized(size) => {
+                #[cfg(target_os = "ios")]
+                {
+                    amper_platform::ios::fit_layers(&window);
+                    amper_platform::ios::log_geometry(&window, "resized");
+                }
                 if let Some(live) = &mut self.live {
                     // Repeatedly discarding FIFO images without reconfiguring can
                     // exhaust the swapchain before the first scene on Wayland.

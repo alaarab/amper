@@ -15,7 +15,7 @@ export PATH RUSTC
 xcodebuild -version | tee "$out/xcode.txt"
 
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$HOME/.cache/amper-ios-target}
-examples=(hello_window touch_controls)
+examples=(hello_window touch_controls sign_in)
 for example in "${examples[@]}"; do
   nice -n 19 scripts/ios-app "$example" | tee "$out/build-$example.txt"
 done
@@ -37,36 +37,57 @@ echo "simulator $udid ($device, $runtime)" | tee "$out/device.txt"
 
 # Launch one sample, check it is still running after its first frames, send it to the
 # background and bring it back: the surface and the process must survive both.
+# A second pass turns the app to landscape before the same steps: after a resume the drawing
+# must still fill the rotated screen. Each pass logs the view and Metal layer geometry.
 run_one() {
   local example=$1 id=dev.amper.${1//_/-}
   local app=$CARGO_TARGET_DIR/ios/iphonesimulator/debug/$example.app
   xcrun simctl install "$udid" "$app"
-  xcrun simctl launch --terminate-running-process \
-    --stdout="$out/$example-stdout.txt" --stderr="$out/$example-stderr.txt" "$udid" "$id"
-  sleep 20
-  xcrun simctl io "$udid" screenshot "$out/$example-launch.png"
-  alive "$example" "$id" launch
-  xcrun simctl launch "$udid" com.apple.Preferences >/dev/null
-  sleep 5
-  xcrun simctl launch "$udid" "$id" >/dev/null
-  sleep 8
-  xcrun simctl io "$udid" screenshot "$out/$example-resumed.png"
-  alive "$example" "$id" resume
-  xcrun simctl terminate "$udid" "$id"
+  local pass
+  for pass in portrait landscape; do
+    local name=$example-$pass
+    # The console stays attached while the app runs and ends when it is terminated.
+    SIMCTL_CHILD_AMPER_IOS_ORIENTATION=$pass SIMCTL_CHILD_AMPER_IOS_GEOMETRY=1 \
+      xcrun simctl launch --terminate-running-process --console-pty "$udid" "$id" \
+      > "$out/$name-stdout.txt" 2>&1 < /dev/null &
+    local console=$!
+    sleep 20
+    xcrun simctl io "$udid" screenshot "$out/$name-launch.png"
+    alive "$name" "$id" launch "$example"
+    background
+    xcrun simctl launch "$udid" "$id" >/dev/null
+    sleep 8
+    xcrun simctl io "$udid" screenshot "$out/$name-resumed.png"
+    alive "$name" "$id" resume "$example"
+    xcrun simctl terminate "$udid" "$id"
+    wait "$console" 2>/dev/null || true
+    grep -h "amper ios geometry" "$out/$name-stdout.txt" || true
+  done
+}
+# Send the app to the background by opening Settings. A freshly booted simulator sometimes
+# refuses the first launch, so try a few times.
+background() {
+  local try
+  for try in 1 2 3; do
+    xcrun simctl launch "$udid" com.apple.Preferences >/dev/null && { sleep 5; return; }
+    sleep 3
+  done
+  echo "could not open Settings to background the app" >&2
+  return 1
 }
 alive() {
   # Read the whole list: grep -q would stop early and break the pipe under pipefail.
   xcrun simctl spawn "$udid" launchctl list | grep -F "$2" >/dev/null && return
   echo "$1 stopped after $3" >&2
-  cat "$out/$1-stdout.txt" "$out/$1-stderr.txt" >&2 2>/dev/null || true
+  cat "$out/$1-stdout.txt" >&2 2>/dev/null || true
   xcrun simctl spawn "$udid" log show --last 3m --style compact \
-    --predicate "process == \"$1\"" > "$out/$1-log.txt" 2>&1 || true
+    --predicate "process == \"${4:-$1}\"" > "$out/$1-log.txt" 2>&1 || true
   tail -60 "$out/$1-log.txt" >&2
   # Crash reports land in the host account's diagnostics folder, not the job's HOME.
   local reports=~$(id -un)/Library/Logs/DiagnosticReports
   eval reports="$reports"
   local report
-  report=$(ls -t "$reports"/"$1"*.ips 2>/dev/null | head -1) || true
+  report=$(ls -t "$reports"/"${4:-$1}"*.ips 2>/dev/null | head -1) || true
   if [ -n "$report" ]; then
     cp "$report" "$out/"
     head -c 6000 "$report" >&2
@@ -80,6 +101,6 @@ run_sim() {
   for example in "$@"; do run_one "$example"; done
 }
 export SIMCTL_CHILD_RUST_BACKTRACE=1 SIMCTL_CHILD_RUST_LOG=info
-export -f run_sim run_one alive; export udid out CARGO_TARGET_DIR
+export -f run_sim run_one alive background; export udid out CARGO_TARGET_DIR
 ${AMPER_SIM_WRAPPER:-} bash -c 'run_sim "$@"' run_sim "${examples[@]}"
 echo "ios-sim: ${examples[*]} launched and resumed; screenshots in $out"

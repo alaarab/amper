@@ -67,6 +67,29 @@ mod scene {
             let _: () = msg_send![window, setWindowScene: scene];
             let _: () = msg_send![window, makeKeyAndVisible];
         }
+        if std::env::var("AMPER_IOS_ORIENTATION").as_deref() == Ok("landscape") {
+            request_landscape(scene);
+        }
+    }
+
+    /// Asks the scene to turn to landscape, for a simulator run that checks the rotated
+    /// layout. Needs iOS 16; earlier systems keep the launch orientation.
+    fn request_landscape(scene: &AnyObject) {
+        let Some(class) = objc2::runtime::AnyClass::get(c"UIWindowSceneGeometryPreferencesIOS")
+        else {
+            return;
+        };
+        // UIInterfaceOrientationMaskLandscape: landscape left and landscape right.
+        const LANDSCAPE: usize = (1 << 3) | (1 << 4);
+        // SAFETY: plain alloc and init of a UIKit value class on the main thread; a nil error
+        // handler is allowed.
+        unsafe {
+            let prefs: objc2::rc::Allocated<AnyObject> = msg_send![class, alloc];
+            let prefs: Retained<AnyObject> =
+                msg_send![prefs, initWithInterfaceOrientations: LANDSCAPE];
+            let _: () = msg_send![scene, requestGeometryUpdateWithPreferences: &*prefs,
+                errorHandler: std::ptr::null::<AnyObject>()];
+        }
     }
 
     /// Registers the class and declares it a UIWindowSceneDelegate: UIKit refuses a scene
@@ -106,42 +129,40 @@ mod scene {
     }
 }
 
+/// CoreGraphics and UIKit geometry structs, for messages that pass them by value.
 #[cfg(target_os = "ios")]
 #[allow(unsafe_code)]
-mod keyboard {
-    use objc2::{
-        Encode, Encoding, MainThreadMarker, MainThreadOnly, define_class, msg_send,
-        rc::Retained,
-        runtime::{AnyObject, NSObject},
-        sel,
-    };
-    use objc2_foundation::NSString;
-    use std::cell::Cell;
-
-    thread_local! {
-        /// The top of the keyboard's last end frame, in points from the top of the screen.
-        static TOP: Cell<Option<f64>> = const { Cell::new(None) };
-    }
+mod geom {
+    use objc2::{Encode, Encoding};
 
     #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct Point {
-        x: f64,
-        y: f64,
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub(super) struct Point {
+        pub x: f64,
+        pub y: f64,
     }
     #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct Size {
-        width: f64,
-        height: f64,
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub(super) struct Size {
+        pub width: f64,
+        pub height: f64,
     }
     #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct Rect {
-        origin: Point,
-        size: Size,
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub(super) struct Rect {
+        pub origin: Point,
+        pub size: Size,
     }
-    // SAFETY: the layouts match CGPoint, CGSize and CGRect on 64-bit iOS, where CGFloat is f64.
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub(super) struct Insets {
+        pub top: f64,
+        pub left: f64,
+        pub bottom: f64,
+        pub right: f64,
+    }
+    // SAFETY: the layouts match CGPoint, CGSize, CGRect and UIEdgeInsets on 64-bit iOS, where
+    // CGFloat is f64.
     unsafe impl Encode for Point {
         const ENCODING: Encoding = Encoding::Struct("CGPoint", &[f64::ENCODING, f64::ENCODING]);
     }
@@ -152,6 +173,207 @@ mod keyboard {
     // SAFETY: as above.
     unsafe impl Encode for Rect {
         const ENCODING: Encoding = Encoding::Struct("CGRect", &[Point::ENCODING, Size::ENCODING]);
+    }
+    // SAFETY: as above.
+    unsafe impl Encode for Insets {
+        const ENCODING: Encoding = Encoding::Struct(
+            "UIEdgeInsets",
+            &[f64::ENCODING, f64::ENCODING, f64::ENCODING, f64::ENCODING],
+        );
+    }
+}
+
+/// The Metal layers under winit's view. The renderer draws into a `CAMetalLayer` that the
+/// graphics backend adds as a sublayer of the view's own layer.
+#[cfg(target_os = "ios")]
+#[allow(unsafe_code)]
+mod layers {
+    use super::geom::{Insets, Rect, Size};
+    use objc2::{
+        msg_send,
+        rc::Retained,
+        runtime::{AnyClass, AnyObject},
+    };
+    use std::fmt::Write as _;
+
+    /// The UIView winit draws in.
+    pub(super) fn view(window: &winit::window::Window) -> Option<Retained<AnyObject>> {
+        use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        let handle = window.window_handle().ok()?;
+        let RawWindowHandle::UiKit(handle) = handle.as_raw() else {
+            return None;
+        };
+        let view: *mut AnyObject = handle.ui_view.as_ptr().cast();
+        // SAFETY: the handle names winit's live UIView; retaining it keeps it alive.
+        unsafe { Retained::retain(view) }
+    }
+
+    /// The view's sublayers, oldest first.
+    fn sublayers(layer: &AnyObject) -> Vec<Retained<AnyObject>> {
+        // SAFETY: `sublayers` is an NSArray of CALayer or nil, read on the main thread.
+        unsafe {
+            let list: Option<Retained<AnyObject>> = msg_send![layer, sublayers];
+            let Some(list) = list else { return Vec::new() };
+            let count: usize = msg_send![&*list, count];
+            (0..count)
+                .map(|i| msg_send![&*list, objectAtIndex: i])
+                .collect()
+        }
+    }
+
+    fn is_metal(layer: &AnyObject) -> bool {
+        let Some(class) = AnyClass::get(c"CAMetalLayer") else {
+            return false;
+        };
+        // SAFETY: isKindOfClass: takes any class.
+        unsafe { msg_send![layer, isKindOfClass: class] }
+    }
+
+    fn rect(r: Rect) -> String {
+        format!(
+            "{}x{}@{},{}",
+            r.size.width, r.size.height, r.origin.x, r.origin.y
+        )
+    }
+
+    /// Keeps one Metal layer under `view`, filling the view. The graphics backend adds a new
+    /// `CAMetalLayer` sublayer for every surface it creates and never removes it, so a surface
+    /// made again would leave the old layer, holding its last frame, behind the new one.
+    /// The newest layer is the live one; the others go. Its frame is set to the view's
+    /// bounds without the implicit animation Core Animation adds to a frame change.
+    pub(super) fn fit(view: &AnyObject) {
+        // SAFETY: Core Animation and UIKit calls on live objects, on the main thread.
+        unsafe {
+            let root: Retained<AnyObject> = msg_send![view, layer];
+            let mut metal: Vec<_> = sublayers(&root)
+                .into_iter()
+                .filter(|layer| is_metal(layer))
+                .collect();
+            let Some(live) = metal.pop() else { return };
+            let transaction = AnyClass::get(c"CATransaction");
+            if let Some(class) = transaction {
+                let _: () = msg_send![class, begin];
+                let _: () = msg_send![class, setDisableActions: true];
+            }
+            for stale in metal {
+                let _: () = msg_send![&*stale, removeFromSuperlayer];
+            }
+            let bounds: Rect = msg_send![&*root, bounds];
+            let frame: Rect = msg_send![&*live, frame];
+            if frame != bounds {
+                let _: () = msg_send![&*live, setFrame: bounds];
+            }
+            let scale: f64 = msg_send![&*root, contentsScale];
+            let live_scale: f64 = msg_send![&*live, contentsScale];
+            if scale != live_scale {
+                let _: () = msg_send![&*live, setContentsScale: scale];
+            }
+            if let Some(class) = transaction {
+                let _: () = msg_send![class, commit];
+            }
+        }
+    }
+
+    /// The view's safe area insets in points, as UIKit has them now.
+    pub(super) fn safe_insets(view: &AnyObject) -> Insets {
+        // SAFETY: a UIView getter on a live view, on the main thread.
+        unsafe { msg_send![view, safeAreaInsets] }
+    }
+
+    /// One line describing the window, view and layer geometry, in points.
+    pub(super) fn describe(view: &AnyObject) -> String {
+        let mut out = String::new();
+        // SAFETY: plain UIKit and Core Animation getters on live objects, on the main thread.
+        unsafe {
+            let window: Option<Retained<AnyObject>> = msg_send![view, window];
+            if let Some(window) = &window {
+                let frame: Rect = msg_send![&**window, frame];
+                let _ = write!(out, "window {}", rect(frame));
+                let screen: Retained<AnyObject> = msg_send![&**window, screen];
+                let bounds: Rect = msg_send![&*screen, bounds];
+                let _ = write!(out, " screen {}", rect(bounds));
+            }
+            let bounds: Rect = msg_send![view, bounds];
+            let insets: Insets = msg_send![view, safeAreaInsets];
+            let _ = write!(
+                out,
+                " view {} safe t{} l{} b{} r{}",
+                rect(bounds),
+                insets.top,
+                insets.left,
+                insets.bottom,
+                insets.right
+            );
+            let root: Retained<AnyObject> = msg_send![view, layer];
+            let root_bounds: Rect = msg_send![&*root, bounds];
+            let _ = write!(out, " layer {}", rect(root_bounds));
+            for (i, sub) in sublayers(&root).iter().enumerate() {
+                let frame: Rect = msg_send![&**sub, frame];
+                let _ = write!(out, " | sub{i} {}", rect(frame));
+                if is_metal(sub) {
+                    let drawable: Size = msg_send![&**sub, drawableSize];
+                    let scale: f64 = msg_send![&**sub, contentsScale];
+                    let _ = write!(
+                        out,
+                        " metal drawable {}x{} scale {scale}",
+                        drawable.width, drawable.height
+                    );
+                }
+                let hidden: bool = msg_send![&**sub, isHidden];
+                if hidden {
+                    out.push_str(" hidden");
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Keeps the renderer's Metal layer alone under the window's view and the same size as the
+/// view. The client calls it after it creates a surface and on every resize and resume.
+#[cfg(target_os = "ios")]
+pub fn fit_layers(window: &winit::window::Window) {
+    if let Some(view) = layers::view(window) {
+        layers::fit(&view);
+    }
+}
+
+/// Prints the window, view and Metal layer geometry to stderr when the `AMPER_IOS_GEOMETRY`
+/// environment variable is set, for a simulator run that checks the layout. `why` names the
+/// event that prompted it.
+#[cfg(target_os = "ios")]
+pub fn log_geometry(window: &winit::window::Window, why: &str) {
+    if std::env::var_os("AMPER_IOS_GEOMETRY").is_none() {
+        return;
+    }
+    if let Some(view) = layers::view(window) {
+        let [top, right, bottom, left] = safe_area(window);
+        eprintln!(
+            "amper ios geometry ({why}): {} | reported safe t{top} r{right} b{bottom} l{left} \
+             outer {:?} inner {:?}",
+            layers::describe(&view),
+            window.outer_size(),
+            window.inner_size()
+        );
+    }
+}
+
+#[cfg(target_os = "ios")]
+#[allow(unsafe_code)]
+mod keyboard {
+    use super::geom::Rect;
+    use objc2::{
+        MainThreadMarker, MainThreadOnly, define_class, msg_send,
+        rc::Retained,
+        runtime::{AnyObject, NSObject},
+        sel,
+    };
+    use objc2_foundation::NSString;
+    use std::cell::Cell;
+
+    thread_local! {
+        /// The top of the keyboard's last end frame, in points from the top of the screen.
+        static TOP: Cell<Option<f64>> = const { Cell::new(None) };
     }
 
     define_class!(
@@ -231,21 +453,42 @@ pub fn attach_window(window: &winit::window::Window) {
 /// keyboard, without resizing the window.
 #[cfg(target_os = "ios")]
 pub fn safe_area(window: &winit::window::Window) -> [f32; 4] {
+    // The view's own insets, read each time: winit's inner position and size lag behind a
+    // rotation and keep the portrait insets in landscape.
+    let mut area = match layers::view(window) {
+        Some(view) => {
+            let i = layers::safe_insets(&view);
+            [i.top, i.right, i.bottom, i.left].map(|v| v.max(0.) as f32)
+        }
+        None => winit_safe_area(window),
+    };
+    area[2] = area[2].max(keyboard::covered(
+        window.outer_size().height as f64 / window.scale_factor(),
+    ));
+    thread_local! {
+        static LAST: std::cell::Cell<[f32; 4]> = const { std::cell::Cell::new([-1.; 4]) };
+    }
+    if LAST.replace(area) != area {
+        log_geometry(window, "safe area");
+    }
+    area
+}
+
+/// The safe area from winit's inner and outer geometry, for when the view can't be read.
+#[cfg(target_os = "ios")]
+fn winit_safe_area(window: &winit::window::Window) -> [f32; 4] {
     let (Ok(inner), Ok(outer)) = (window.inner_position(), window.outer_position()) else {
         return [0.; 4];
     };
-    let scale = window.scale_factor();
-    let mut area = insets(
+    insets(
         window.outer_size().into(),
         window.inner_size().into(),
         [
             inner.x.saturating_sub(outer.x),
             inner.y.saturating_sub(outer.y),
         ],
-        scale as f32,
-    );
-    area[2] = area[2].max(keyboard::covered(window.outer_size().height as f64 / scale));
-    area
+        window.scale_factor() as f32,
+    )
 }
 
 /// How the game's sound shares the phone with other apps.

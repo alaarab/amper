@@ -582,6 +582,8 @@ impl SurfaceGpu {
                 || descriptor(backends),
                 async |instance| {
                     let surface = instance.create_surface(Arc::clone(&window))?;
+                    #[cfg(target_os = "ios")]
+                    amper_platform::ios::fit_layers(&window);
                     let adapter = GpuDevice::select(instance, Some(&surface), false).await?;
                     Ok::<_, Error>((adapter, surface))
                 },
@@ -753,6 +755,8 @@ impl SurfaceGpu {
             return Ok(());
         }
         let surface = self.instance.create_surface(Arc::clone(window))?;
+        #[cfg(target_os = "ios")]
+        amper_platform::ios::fit_layers(window);
         let capabilities = surface.get_capabilities(&self.gpu.adapter);
         // The renderer's pipelines were built for this format. A new window on the same adapter
         // reports it again; a different one would need a renderer rebuild, which is an error here
@@ -861,6 +865,8 @@ impl SurfaceGpu {
                 }
                 self.recreated += 1;
                 let surface = self.instance.create_surface(Arc::clone(window))?;
+                #[cfg(target_os = "ios")]
+                amper_platform::ios::fit_layers(window);
                 self.surface = Some(surface);
                 #[cfg(target_arch = "wasm32")]
                 self.check.recreate();
