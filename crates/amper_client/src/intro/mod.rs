@@ -406,6 +406,26 @@ impl Player {
         }
         self.start.map_or(0., |start| start.elapsed().as_secs_f32())
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn exclude_pause(&mut self, paused: std::time::Duration) {
+        if let Some(start) = self.start.as_mut() {
+            *start += paused;
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn end(&self) {
+        let reason = if self.timeline.skip.is_some() {
+            "skipped"
+        } else {
+            "played"
+        };
+        eprintln!(
+            "amper:intro end elapsed={:.3} reason={reason}",
+            self.elapsed()
+        );
+    }
+
     /// Latch the first skip request.
     pub(crate) fn skip(&mut self) {
         let t = self.elapsed();
@@ -492,29 +512,62 @@ mod native {
         time::Duration,
     };
 
-    type Returned = (Surface<'static>, Option<Player>);
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub(crate) enum Exit {
+        Stopped,
+        Outdated,
+        Lost,
+    }
+    type Returned = (Surface<'static>, Result<(Player, Exit), String>);
     pub(crate) struct Worker {
         stop: SyncSender<()>,
         cancelled: Arc<AtomicBool>,
-        returned: Option<Receiver<Returned>>,
+        returned: Receiver<Returned>,
         thread: JoinHandle<()>,
-        stopping: Option<Instant>,
+        stopping: bool,
     }
 
-    // Keep ownership outside every fallible step, including the presentation callback.
+    // Preserve the player, including its first presentation instant, when
+    // a window transition only invalidates the surface configuration.
     fn run<S, P>(
         surface: S,
         mut player: P,
-        play: impl FnOnce(&S, &mut P) -> Result<(), crate::Error>,
-    ) -> (S, Option<P>) {
+        play: impl FnOnce(&S, &mut P) -> Result<Exit, crate::Error>,
+    ) -> (S, Result<(P, Exit), String>) {
         let result = guard(|| play(&surface, &mut player));
-        match result {
-            Ok(()) => (surface, Some(player)),
-            Err(error) => {
-                log::warn!("intro disabled: {error}");
-                (surface, None)
+        let reason = match &result {
+            Ok(Exit::Stopped) => "stopped",
+            Ok(Exit::Outdated) => "outdated",
+            Ok(Exit::Lost) => "lost",
+            Err(_) => "error",
+        };
+        eprintln!("amper:intro worker-exit {reason}");
+        (
+            surface,
+            result
+                .map(|exit| (player, exit))
+                .map_err(|error| error.to_string()),
+        )
+    }
+
+    fn acquired(
+        current: CurrentSurfaceTexture,
+        present: impl FnOnce(SurfaceTexture) -> Result<(), crate::Error>,
+    ) -> Result<Option<Exit>, crate::Error> {
+        match current {
+            CurrentSurfaceTexture::Success(image) => present(image)?,
+            CurrentSurfaceTexture::Suboptimal(image) => {
+                present(image)?;
+                return Ok(Some(Exit::Outdated));
+            }
+            CurrentSurfaceTexture::Outdated => return Ok(Some(Exit::Outdated)),
+            CurrentSurfaceTexture::Lost => return Ok(Some(Exit::Lost)),
+            CurrentSurfaceTexture::Timeout | CurrentSurfaceTexture::Occluded => (),
+            CurrentSurfaceTexture::Validation => {
+                return Err("intro surface validation failed".into());
             }
         }
+        Ok(None)
     }
 
     impl Worker {
@@ -562,14 +615,10 @@ mod native {
                             if revoked() || signal.try_recv() != Err(mpsc::TryRecvError::Empty) {
                                 break;
                             }
-                            match current {
-                                CurrentSurfaceTexture::Success(image)
-                                | CurrentSurfaceTexture::Suboptimal(image) => {
-                                    player.present(&gpu, image, revoked)?
-                                }
-                                CurrentSurfaceTexture::Timeout
-                                | CurrentSurfaceTexture::Occluded => (),
-                                _ => return Err("intro surface unavailable".into()),
+                            if let Some(exit) =
+                                acquired(current, |image| player.present(&gpu, image, revoked))?
+                            {
+                                return Ok(exit);
                             }
                             #[cfg(feature = "capture")]
                             let fixed = player.recording.is_some();
@@ -582,7 +631,7 @@ mod native {
                             };
                             next = (next + period).max(Instant::now());
                         }
-                        Ok(())
+                        Ok(Exit::Stopped)
                     });
                     let _ = send.send(result);
                 })?;
@@ -593,9 +642,9 @@ mod native {
             Ok(Self {
                 stop,
                 cancelled,
-                returned: Some(returned),
+                returned,
                 thread,
-                stopping: None,
+                stopping: false,
             })
         }
 
@@ -609,33 +658,50 @@ mod native {
             if suspend {
                 self.cancelled.store(true, Ordering::Release);
             }
-            let start = self.stopping.get_or_insert_with(Instant::now);
             let _ = self.stop.try_send(());
-            let polling = recording && !suspend;
-            let wait = if polling {
-                Duration::ZERO
-            } else {
+            let wait = if suspend || (!recording && !self.stopping) {
                 Duration::from_millis(64)
+            } else {
+                Duration::ZERO
             };
-            match self
-                .returned
-                .as_ref()
-                .ok_or("surface retired")?
-                .recv_timeout(wait)
-            {
+            self.stopping = true;
+            match self.returned.recv_timeout(wait) {
                 Ok(pair) => Ok(Some(pair)),
-                Err(mpsc::RecvTimeoutError::Timeout)
-                    if polling && start.elapsed() < Duration::from_secs(25) =>
-                {
-                    Ok(None)
-                }
-                Err(error) => {
-                    self.cancelled.store(true, Ordering::Release);
-                    // A late return must drop its poisoned surface immediately.
-                    self.returned.take();
-                    Err(error.into())
-                }
+                // Keep the receiver and the exclusive loan intact. Later frames
+                // poll for acknowledgement without blocking the event loop.
+                Err(mpsc::RecvTimeoutError::Timeout) => Ok(None),
+                Err(error) => Err(error.into()),
             }
+        }
+
+        #[cfg(all(test, target_os = "linux", feature = "intro"))]
+        pub(crate) fn stalled(
+            surface: Surface<'static>,
+            player: Player,
+        ) -> (Self, SyncSender<()>, Receiver<()>) {
+            let (stop, _signal) = mpsc::sync_channel(1);
+            let (send, returned) = mpsc::sync_channel(1);
+            let (release, held) = mpsc::sync_channel(1);
+            let (ack, done) = mpsc::sync_channel(1);
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let revoked = cancelled.clone();
+            let thread = std::thread::spawn(move || {
+                held.recv_timeout(Duration::from_secs(5)).unwrap();
+                assert!(revoked.load(Ordering::Acquire));
+                let _ = send.send((surface, Ok((player, Exit::Stopped))));
+                let _ = ack.send(());
+            });
+            (
+                Self {
+                    stop,
+                    returned,
+                    thread,
+                    cancelled,
+                    stopping: false,
+                },
+                release,
+                done,
+            )
         }
         pub(crate) fn retired(&self) -> bool {
             self.thread.is_finished()
@@ -648,35 +714,33 @@ mod native {
         }
     }
     #[test]
-    fn suspend_revokes_a_stalled_worker_and_discards_late_returns() {
-        let (stop, signal) = mpsc::sync_channel(1);
-        let (send, returned) = mpsc::sync_channel(1);
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let mut worker = Worker {
-            stop,
-            cancelled: cancelled.clone(),
-            returned: Some(returned),
-            thread: std::thread::spawn(move || {
-                let _ = signal.recv_timeout(Duration::from_secs(1));
-            }),
-            stopping: None,
-        };
-        assert!(worker.finish(false, true).unwrap().is_none());
-        assert!(worker.finish(true, false).is_err());
-        assert!(cancelled.load(Ordering::Acquire));
-        assert!(worker.returned.is_none());
-        drop(send);
+    fn early_outdated_and_loss_keep_the_original_timeline() {
+        for (current, exit) in [
+            (CurrentSurfaceTexture::Outdated, Exit::Outdated),
+            (CurrentSurfaceTexture::Lost, Exit::Lost),
+        ] {
+            let (surface, result) = run(42, Timeline::default(), |_, timeline| {
+                assert_eq!(timeline.sample(0.4), [1., 1.]);
+                Ok(acquired(current, |_| panic!("no drawable"))?.unwrap())
+            });
+            let (mut timeline, reason) = result.unwrap();
+            assert_eq!((surface, reason), (42, exit));
+            timeline.ready = Some(0.93);
+            assert_eq!(timeline.sample(2.1), [1., 1.]);
+            assert_eq!(timeline.sample(2.6), [0., 0.]);
+        }
     }
+
     #[test]
     fn present_failure_returns_surface_without_player() {
-        let (surface, player) = run(42, (), |_, _| Err("injected present failure".into()));
+        let (surface, result) = run(42, (), |_, _| Err("injected present failure".into()));
         assert_eq!(surface, 42);
-        assert!(player.is_none());
+        assert_eq!(result.unwrap_err(), "injected present failure");
     }
 }
 use crate::audio::{Audio, Bus, Emit, VoiceHandle};
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) use native::Worker;
+pub(crate) use native::{Exit, Worker};
 pub(crate) fn audible(master: f32, ui: f32, muted: bool) -> bool {
     !muted && master * ui > 0.
 }

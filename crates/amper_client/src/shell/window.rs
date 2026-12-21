@@ -279,9 +279,7 @@ impl<G> Drop for Live<G> {
 impl<G: Game> LifecycleTarget for Live<G> {
     fn release(&mut self, release_surface: bool) {
         self.acquired = None;
-        if release_surface {
-            self.surface.suspend();
-        }
+        self.surface.stop_presenting(release_surface);
     }
 
     fn restore(&mut self) -> Result<(), Error> {
@@ -1079,6 +1077,12 @@ fn mark_renderer(
 }
 
 mod intro_input;
+fn request_skip(skip: &mut bool, _source: &str) {
+    if !std::mem::replace(skip, true) {
+        #[cfg(not(target_arch = "wasm32"))]
+        eprintln!("amper:intro skip {_source}");
+    }
+}
 struct App<G, F> {
     intro_input: intro_input::IntroInput,
     skip_intro: bool,
@@ -1634,7 +1638,9 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
             {
                 started.runtime.input.intercept_gamepad_buttons(true);
                 started.runtime.input.poll_gamepads(self.focused);
-                self.skip_intro |= started.runtime.input.intercept_gamepad_buttons(true);
+                if started.runtime.input.intercept_gamepad_buttons(true) {
+                    request_skip(&mut self.skip_intro, "gamepad");
+                }
                 if self.skip_intro
                     && let Some(voice) = self.sting.take()
                 {
@@ -1651,10 +1657,13 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
         };
         if self.config.intro == crate::Intro::Amperhall {
             live.surface.update_intro_area(self.intro_area);
-            self.skip_intro |= live
+            if live
                 .runtime
                 .input
-                .intercept_gamepad_buttons(live.surface.playing());
+                .intercept_gamepad_buttons(live.surface.playing())
+            {
+                request_skip(&mut self.skip_intro, "gamepad");
+            }
         }
         if self.skip_intro && live.surface.playing() {
             live.surface.skip();
@@ -2373,6 +2382,12 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> Applicat
             // A suspend before the game started dropped the surface request; make it again for
             // the window that is here now.
             if !self.surface_requested {
+                #[cfg(target_os = "ios")]
+                if self.pending.borrow().is_some() {
+                    self.surface_requested = true;
+                    window.request_redraw();
+                    return;
+                }
                 self.start_surface(event_loop, window);
             }
             return;
@@ -2459,9 +2474,12 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> Applicat
             #[cfg(not(target_arch = "wasm32"))]
             {
                 if let Some(started) = &mut self.started {
-                    started.surface.suspend();
+                    started.surface.stop_presenting(!cfg!(target_os = "ios"));
                 }
-                *self.pending.borrow_mut() = None;
+                #[cfg(not(target_os = "ios"))]
+                {
+                    *self.pending.borrow_mut() = None;
+                }
                 self.surface_requested = false;
                 #[cfg(target_os = "android")]
                 {
@@ -2514,7 +2532,15 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> Applicat
                 .as_ref()
                 .is_none_or(|started| started.surface.playing());
         if let Some(press) = self.intro_input.intercept(&event, covered) {
-            self.skip_intro |= press;
+            if press && !self.lifecycle.is_suspended() {
+                let source = match event {
+                    WindowEvent::KeyboardInput { .. } => "key",
+                    WindowEvent::Touch(_) => "touch",
+                    WindowEvent::MouseInput { .. } => "mouse",
+                    _ => "other",
+                };
+                request_skip(&mut self.skip_intro, source);
+            }
             #[cfg(not(target_arch = "wasm32"))]
             if self.skip_intro
                 && let Some(started) = &mut self.started

@@ -536,12 +536,17 @@ pub struct SurfaceGpu {
     #[cfg(not(target_arch = "wasm32"))]
     worker: Option<crate::intro::Worker>,
     #[cfg(not(target_arch = "wasm32"))]
-    retired: Option<crate::intro::Worker>,
+    destroy_on_return: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    paused_at: Option<std::time::Instant>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pause_duration: std::time::Duration,
+    #[cfg(not(target_arch = "wasm32"))]
+    intro_started: Option<std::time::Instant>,
     #[cfg(not(target_arch = "wasm32"))]
     dirty: bool,
     instance: Instance,
-    /// The window surface. `None` while the app is suspended on a platform that takes the window
-    /// away (Android, iOS); the device, pipelines and assets stay for [`SurfaceGpu::restore`].
+    /// Absent during a worker loan or when the platform takes the window away.
     surface: Option<Surface<'static>>,
     config: SurfaceConfiguration,
     supported: Vec<WgpuMode>,
@@ -618,6 +623,11 @@ impl SurfaceGpu {
             player.recording = self.recording.clone();
         }
         crate::intro::guard(|| player.present(&self.gpu, frame.texture, || false))?;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.intro_started = Some(std::time::Instant::now());
+            super::timing::mark("intro start", "");
+        }
         self.recreated = 0;
         if frame.reconfigure {
             self.configure(window);
@@ -626,6 +636,16 @@ impl SurfaceGpu {
     }
 
     pub(super) fn abandon_intro(&mut self, error: &Error) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let elapsed = self
+                .intro_started
+                .take()
+                .map_or(0., |start| start.elapsed().as_secs_f32());
+            eprintln!("amper:intro abandon {error}");
+            eprintln!("amper:intro end elapsed={elapsed:.3} reason=abandoned");
+        }
+        #[cfg(target_arch = "wasm32")]
         log::warn!("intro disabled: {error}");
         self.intro = None;
     }
@@ -651,36 +671,56 @@ impl SurfaceGpu {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn handoff(&mut self, window: &Arc<Window>) -> Result<bool, Error> {
-        if self.retired.as_ref().is_some_and(|w| w.retired()) {
-            self.retired = None;
-        }
-        if let Some(mut worker) = self.worker.take() {
-            #[cfg(feature = "capture")]
-            let recording = self.recording.is_some();
-            #[cfg(not(feature = "capture"))]
-            let recording = false;
-            match worker.finish(false, recording) {
-                Ok(Some((surface, player))) => {
+    fn reclaim(&mut self, suspend: bool) -> bool {
+        let Some(worker) = &mut self.worker else {
+            return true;
+        };
+        #[cfg(feature = "capture")]
+        let recording = self.recording.is_some();
+        #[cfg(not(feature = "capture"))]
+        let recording = false;
+        let returned = worker.finish(suspend, recording);
+        match returned {
+            Ok(None) => return false,
+            Ok(Some((surface, result))) => {
+                if !self.destroy_on_return {
                     self.surface = Some(surface);
-                    self.intro = player;
-                    if std::mem::take(&mut self.dirty) || self.intro.is_none() {
-                        self.configure(window);
+                }
+                match result {
+                    Ok((mut player, exit)) => {
+                        self.dirty |= exit != crate::intro::Exit::Stopped;
+                        player.exclude_pause(std::mem::take(&mut self.pause_duration));
+                        eprintln!("amper:intro handoff elapsed={:.3}", player.elapsed());
+                        self.intro = Some(player);
                     }
-                }
-                Ok(None) => {
-                    self.worker = Some(worker);
-                    return Ok(false);
-                }
-                Err(error) => {
-                    self.abandon_intro(&error);
-                    self.retired = Some(worker);
-                    self.restore(window)?;
-                    if recording {
-                        return Err("startup recording handoff timed out".into());
+                    Err(error) => {
+                        self.abandon_intro(&error.into());
+                        self.dirty = true;
                     }
                 }
             }
+            Err(error) => {
+                // Channel disconnection means the worker dropped its surface.
+                self.abandon_intro(&error);
+            }
+        }
+        self.destroy_on_return = false;
+        self.worker = None;
+        true
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn handoff(&mut self, window: &Arc<Window>) -> Result<bool, Error> {
+        if self.worker.is_none() {
+            return Ok(true);
+        }
+        if !self.reclaim(false) {
+            return Ok(false);
+        }
+        if self.surface.is_none() {
+            self.restore(window)?;
+        } else if std::mem::take(&mut self.dirty) {
+            self.configure(window);
         }
         Ok(true)
     }
@@ -689,16 +729,22 @@ impl SurfaceGpu {
         if self.skip_intro {
             self.skip();
         }
-        if self.intro.as_mut().is_some_and(|intro| {
-            crate::intro::guard(|| {
-                Ok(intro.paint(&self.gpu.device, &self.gpu.queue, view, self.size, true))
-            })
-            .unwrap_or_else(|error| {
-                log::warn!("intro disabled: {error}");
-                true
-            })
+        let Some(intro) = &mut self.intro else {
+            return;
+        };
+        match crate::intro::guard(|| {
+            Ok(intro.paint(&self.gpu.device, &self.gpu.queue, view, self.size, true))
         }) {
-            self.intro = None;
+            Ok(false) => (),
+            Ok(true) => {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    intro.end();
+                    self.intro_started = None;
+                }
+                self.intro = None;
+            }
+            Err(error) => self.abandon_intro(&error),
         }
     }
 
@@ -806,7 +852,13 @@ impl SurfaceGpu {
             #[cfg(not(target_arch = "wasm32"))]
             worker: None,
             #[cfg(not(target_arch = "wasm32"))]
-            retired: None,
+            destroy_on_return: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            paused_at: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            pause_duration: std::time::Duration::ZERO,
+            #[cfg(not(target_arch = "wasm32"))]
+            intro_started: None,
             #[cfg(not(target_arch = "wasm32"))]
             dirty: false,
             config,
@@ -901,33 +953,43 @@ impl SurfaceGpu {
         )
     }
 
-    /// Releases the surface while the app is in the background. The device, queue, pipelines and
-    /// assets stay; [`Self::restore`] makes a surface for the next window and configures it. The
-    /// caller releases the frame's surface texture first.
-    pub fn suspend(&mut self) {
+    /// Revoke presentation even when the window keeps its surface across suspend.
+    pub(super) fn stop_presenting(&mut self, release: bool) {
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some(mut worker) = self.worker.take() {
-            match worker.finish(true, false) {
-                Ok(Some((surface, player))) => {
-                    drop(surface);
-                    self.intro = player;
-                }
-                Ok(None) => unreachable!("suspension never polls"),
-                Err(error) => {
-                    self.abandon_intro(&error);
-                    self.retired = Some(worker);
-                }
-            }
+        if self.playing() {
+            self.paused_at.get_or_insert_with(std::time::Instant::now);
+            self.destroy_on_return = release;
+            self.reclaim(true);
         }
-        self.surface = None;
+        if release {
+            self.surface = None;
+        }
     }
 
     /// Creates the surface again for `window` (the same one on iOS and in the browser, a new one
     /// on Android) and configures it. The GPU device is reused, so a game does not re-initialise.
     pub fn restore(&mut self, window: &Arc<Window>) -> Result<(), Error> {
         self.size = drawable_size(window);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if let Some(start) = self.paused_at.take() {
+                let pause = start.elapsed();
+                if let Some(intro) = &mut self.intro {
+                    intro.exclude_pause(pause);
+                } else if self.worker.is_some() {
+                    self.pause_duration += pause;
+                }
+            }
+            // A slow acquire can outlive the lifecycle callback. The original
+            // surface is still on loan. Never create a parallel Metal layer.
+            if !self.reclaim(false) {
+                self.dirty = true;
+                return Ok(());
+            }
+            self.dirty = false;
+        }
         if let Some(surface) = &self.surface {
-            // A browser tab kept its surface; it only needs the size and present mode again.
+            // A browser tab or UIKit view kept its surface.
             self.configure_window(surface, window);
             return Ok(());
         }
@@ -1510,8 +1572,28 @@ fn intro_surface_retry_reconfigure_and_suspend() {
             assert!(surface.dirty);
             surface.handoff(&window).unwrap();
             assert!(!surface.dirty);
+            // Stall the presenter beyond the callback budget. Resume cannot
+            // manufacture a second surface while the original is outstanding.
+            let (worker, release, done) = crate::intro::Worker::stalled(
+                surface.surface.take().unwrap(),
+                surface.intro.take().unwrap(),
+            );
+            surface.worker = Some(worker);
+            surface.stop_presenting(false);
+            assert!(surface.surface.is_none() && surface.worker.is_some());
+            surface.restore(&window).unwrap();
+            assert!(surface.surface.is_none() && surface.worker.is_some());
+            release.send(()).unwrap();
+            done.recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            assert!(surface.handoff(&window).unwrap());
+            assert!(surface.surface.is_some() && surface.intro.is_some());
             surface.animate().unwrap();
-            surface.suspend();
+            surface.stop_presenting(false);
+            assert!(surface.surface.is_some() && surface.worker.is_none());
+            surface.restore(&window).unwrap();
+            surface.animate().unwrap();
+            surface.stop_presenting(true);
             assert!(surface.worker.is_none() && surface.surface.is_none());
             surface.restore(&window).unwrap();
             assert!(surface.surface.is_some());
