@@ -60,7 +60,9 @@ pub enum Content {
     /// Ordinary text, with autocorrection.
     #[default]
     Plain,
+    /// An account name or email address.
     Username,
+    /// An existing password.
     Password,
     /// A password being chosen; iOS may offer a strong one.
     NewPassword,
@@ -70,9 +72,13 @@ pub enum Content {
 /// where the game draws it in physical pixels (x, y, width, height).
 #[derive(Clone, Copy, Debug)]
 pub struct Field<'a> {
+    /// What the field holds, for AutoFill.
     pub content: Content,
+    /// Whether the field hides its text.
     pub secure: bool,
+    /// The field's accessible name.
     pub label: &'a str,
+    /// Where the game draws the field: x, y, width and height in physical pixels.
     pub rect: [f32; 4],
 }
 

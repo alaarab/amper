@@ -48,6 +48,7 @@ mod mirror {
     /// A native text field the platform shows for a game field.
     #[derive(Clone, Copy, Debug, PartialEq)]
     pub struct HostField<'a> {
+        /// What the field holds, for the platform's AutoFill.
         pub autofill: Autofill,
         /// The game masks the field: the native one hides its text too.
         pub password: bool,
@@ -73,7 +74,9 @@ mod mirror {
         fn changed(&mut self, partner: bool) -> Option<&str>;
         /// Replace the field's text without reporting it as a change.
         fn write(&mut self, partner: bool, text: &str);
+        /// The native field's selection as UTF-16 offsets, start then end.
         fn selection(&mut self) -> (u32, u32);
+        /// Select UTF-16 offsets `start` to `end` in the native field.
         fn select(&mut self, selection: (u32, u32));
         /// Whether Return was pressed since the last call.
         fn take_return(&mut self) -> bool;
