@@ -261,6 +261,17 @@ pub struct QuicServer {
 impl QuicServer {
     /// Starts both listeners. Port 0 chooses one ephemeral port for both.
     pub fn bind(config: ServerConfig) -> Result<Self, Error> {
+        Self::bind_with_named_certificates(config, Vec::new())
+    }
+
+    /// Starts both listeners with extra PEM identities for exact DNS names.
+    /// Names must be unique ignoring ASCII case. IP literals and development
+    /// identities are rejected. Missing or unmatched SNI uses the default
+    /// [ServerConfig::certificates], which also supplies the published pin.
+    pub fn bind_with_named_certificates(
+        config: ServerConfig,
+        named: Vec<(String, CertificateConfig)>,
+    ) -> Result<Self, Error> {
         if config.max_connections == 0
             || config.max_connections > Semaphore::MAX_PERMITS - 2 * PENDING_LIMIT
         {
@@ -287,7 +298,7 @@ impl QuicServer {
                     }
                 };
                 LocalSet::new().block_on(&rt, async move {
-                    let (listener, endpoint, tls, certs) = match listen(&config).await {
+                    let (listener, endpoint, tls, certs) = match listen(&config, named).await {
                         Ok(listeners) => listeners,
                         Err(error) => {
                             let _ = startup.send(Err(error));
@@ -372,9 +383,10 @@ impl QuicServer {
     /// Reloads PEM files for new handshakes on both listeners now, and returns
     /// why they did not load. The server also reloads changed files by itself
     /// within 30 s ([CertificateConfig]). Call from a supervisor because this
-    /// waits for the IO thread to validate the identity.
+    /// waits for the IO thread. Each pair updates independently, even if
+    /// another fails. Returns the first error.
     pub fn reload_pem(&self) -> Result<(), Error> {
-        if self.certificates.is_dev() {
+        if !self.certificates.has_pem() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "server uses dev certificates",
@@ -501,10 +513,12 @@ impl ServerTransport for QuicServer {
 
 async fn listen(
     config: &ServerConfig,
+    named: Vec<(String, CertificateConfig)>,
 ) -> Result<(TcpListener, quinn::Endpoint, TlsAcceptor, Arc<Certificates>), Error> {
     let (listener, udp) = bind_both(config.bind).await?;
     let addr = listener.local_addr()?;
-    let certs = Arc::new(Certificates::new(config.certificates.clone(), addr.ip())?);
+    let certs =
+        Arc::new(Certificates::new(config.certificates.clone(), addr.ip())?.with_named(named)?);
     let quic_tls = web_transport_quinn::crypto::QuicServerConfig::try_from(certs.tls(true)?)?;
     let mut quic = web_transport_quinn::crypto::server_config(Arc::new(quic_tls))?;
     quic.transport_config(Arc::new(quic_config()));
@@ -567,17 +581,15 @@ async fn maintain_certificates(
     loop {
         tokio::select! {
             // A pair that does not load keeps the old identity and is tried again next time.
-            _ = pem_poll.tick(), if !certs.is_dev() => {
-                if certs.pem_changed() {
-                    let _ = certs.reload();
-                }
+            _ = pem_poll.tick(), if certs.has_pem() => {
+                let _ = certs.reload_pem(false);
             }
             _ = time::sleep_until(rotate_at), if certs.is_dev() => {
                 let delay = if certs.reload().is_ok() { DEV_ROTATION } else { Duration::from_secs(3600) };
                 rotate_at = Instant::now() + delay;
             }
             reply = reloads.recv() => match reply {
-                Some(reply) => { let _ = reply.send(certs.reload()); }
+                Some(reply) => { let _ = reply.send(certs.reload_pem(true)); }
                 None => return,
             }
         }
