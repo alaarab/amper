@@ -324,23 +324,33 @@ impl Player {
         format: TextureFormat,
         area: SafeArea,
     ) -> Result<Self, crate::Error> {
-        let scope = gpu.device.push_error_scope(ErrorFilter::Validation);
+        let scopes = [
+            ErrorFilter::OutOfMemory,
+            ErrorFilter::Internal,
+            ErrorFilter::Validation,
+        ]
+        .map(|filter| gpu.device.push_error_scope(filter));
         let art = guard(|| Art::new(&gpu.device, &gpu.queue, format));
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some(error) = pollster::block_on(scope.pop()) {
-            return Err(error.into());
+        for scope in scopes.into_iter().rev() {
+            if let Some(error) = pollster::block_on(scope.pop()) {
+                return Err(error.into());
+            }
         }
         #[cfg(target_arch = "wasm32")]
         let failed = {
             let failed = std::rc::Rc::new(std::cell::Cell::new(false));
-            let status = failed.clone();
-            let result = scope.pop();
-            wasm_bindgen_futures::spawn_local(async move {
-                if let Some(error) = result.await {
-                    log::warn!("intro disabled: {error}");
-                    status.set(true);
-                }
-            });
+            for scope in scopes.into_iter().rev() {
+                let status = failed.clone();
+                let result = scope.pop();
+                wasm_bindgen_futures::spawn_local(async move {
+                    if let Some(error) = result.await
+                        && !status.replace(true)
+                    {
+                        log::warn!("intro disabled: {error}");
+                    }
+                });
+            }
             failed
         };
         Ok(Self {
@@ -642,34 +652,34 @@ pub(crate) use native::Worker;
 pub(crate) fn audible(master: f32, ui: f32, muted: bool) -> bool {
     !muted && master * ui > 0.
 }
-pub(crate) fn prepare(audio: &mut Audio, muted: bool) -> Option<crate::audio::SoundId> {
+pub(crate) fn prepare(
+    audio: &mut Audio,
+    muted: bool,
+) -> Result<Option<crate::audio::SoundId>, crate::Error> {
     if !audible(
         audio.bus_volume(Bus::Master),
         audio.bus_volume(Bus::Ui),
         muted,
     ) {
-        return None;
+        return Ok(None);
     }
     let bank = crate::DataPath::from_bytes(
         "intro.json",
         br#"{"amperhall.intro":{"files":["sting.wav"],"bus":"ui"}}"#.as_slice(),
         0,
     );
-    if let Err(error) = guard(|| audio.load_bank_with(&bank, |_| Ok(STING.into()))) {
-        log::warn!("intro audio unavailable: {error}");
-        return None;
-    }
-    audio.sound("amperhall.intro")
+    guard(|| audio.load_bank_with(&bank, |_| Ok(STING.into())))?;
+    Ok(audio.sound("amperhall.intro"))
 }
 
-pub(crate) fn play(audio: &mut Audio, sound: Option<crate::audio::SoundId>) -> Option<VoiceHandle> {
-    let sound = sound?;
-    let voice = guard(|| Ok(audio.play(sound, Emit::Ui, &Default::default())));
+pub(crate) fn play(
+    audio: &mut Audio,
+    sound: Option<crate::audio::SoundId>,
+) -> Result<Option<VoiceHandle>, crate::Error> {
+    let Some(sound) = sound else { return Ok(None) };
+    let result = guard(|| Ok(audio.play(sound, Emit::Ui, &Default::default())));
     audio.release_media(sound);
-    voice.unwrap_or_else(|error| {
-        log::warn!("intro audio unavailable: {error}");
-        None
-    })
+    result
 }
 
 #[cfg(test)]
@@ -804,7 +814,7 @@ mod tests {
         let mut audio = Audio::with_capacity(2);
         audio.set_bus_volume(Bus::Master, 0.5);
         audio.set_bus_volume(Bus::Ui, 0.4);
-        let sound = prepare(&mut audio, false);
+        let sound = prepare(&mut audio, false).unwrap();
         assert!(sound.is_some());
         assert!(audio.sample_bytes() > 0);
         audio.release_media(sound.unwrap());

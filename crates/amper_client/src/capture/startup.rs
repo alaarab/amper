@@ -115,7 +115,6 @@ impl Recording {
                 _audio: audio.map(|(file, _)| file),
                 staging,
                 size,
-
                 limit: (seconds * 60.).round() as u32,
             })),
         }))
@@ -138,7 +137,7 @@ impl Recording {
     fn write_frame(&self, gpu: &GpuDevice, texture: &Texture) -> Result<bool, Error> {
         let mut state = self
             .state
-            .lock()
+            .try_lock()
             .map_err(|_| "startup recording interrupted")?;
         if state.pipe.is_none() {
             return Err("encoder unavailable".into());

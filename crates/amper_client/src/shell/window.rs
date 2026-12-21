@@ -1195,26 +1195,30 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
             #[cfg(not(target_arch = "wasm32"))]
             |cx| {
                 if let Some(frame) = first {
-                    let sound = crate::intro::prepare(cx.audio, muted || self.skip_intro);
-                    match surface
-                        .intro_frame(window, frame)
-                        .and_then(|()| surface.animate())
-                    {
-                        Ok(()) => {
-                            self.sting = crate::intro::play(cx.audio, sound);
-                            #[cfg(target_os = "windows")]
-                            reveal(&mut self.hidden_since, window);
-                        }
-                        Err(error) => {
-                            if let Some(sound) = sound {
-                                cx.audio.release_media(sound);
+                    let launch = crate::intro::prepare(cx.audio, muted || self.skip_intro)
+                        .and_then(|sound| {
+                            if let Err(error) = surface.intro_frame(window, frame) {
+                                if let Some(sound) = sound {
+                                    cx.audio.release_media(sound);
+                                }
+                                return Err(error);
                             }
-                            surface.abandon_intro(&error);
-                            #[cfg(feature = "capture")]
-                            if let Some(recording) = &surface.recording {
-                                recording.done()?;
-                            }
+                            self.sting = crate::intro::play(cx.audio, sound)?;
+                            surface.animate()
+                        });
+                    if let Err(error) = launch {
+                        if let Some(voice) = self.sting.take() {
+                            cx.audio.stop(voice, 0.15);
                         }
+                        surface.abandon_intro(&error);
+                        #[cfg(feature = "capture")]
+                        if let Some(recording) = &surface.recording {
+                            recording.done()?;
+                        }
+                    }
+                    #[cfg(target_os = "windows")]
+                    if surface.playing() {
+                        reveal(&mut self.hidden_since, window);
                     }
                 }
                 let game = make(cx)?;
@@ -1425,8 +1429,12 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
                 // One-shots are dropped while WebAudio is locked, never replayed later.
                 let muted = runtime.settings_mut().audio.mute_unfocused && !self.focused;
                 let mut audio = audio.borrow_mut();
-                let sound = crate::intro::prepare(&mut audio, muted);
-                self.sting = crate::intro::play(&mut audio, sound);
+                match crate::intro::prepare(&mut audio, muted)
+                    .and_then(|sound| crate::intro::play(&mut audio, sound))
+                {
+                    Ok(voice) => self.sting = voice,
+                    Err(error) => surface.abandon_intro(&error),
+                }
             }
             surface.resume_intro();
         }
@@ -1597,6 +1605,24 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
             return Ok(());
         }
         self.activate(window)?;
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some((surface, runtime)) = self
+            .started
+            .as_mut()
+            .map(|s| (&mut s.surface, &mut s.runtime))
+            .or_else(|| {
+                self.live
+                    .as_mut()
+                    .map(|live| (&mut live.surface, &mut live.runtime))
+            })
+        {
+            surface.collect_stopped(window)?;
+            if !surface.playing()
+                && let Some(voice) = self.sting.take()
+            {
+                runtime.audio_mut().stop(voice, 0.15);
+            }
+        }
         #[cfg(not(target_arch = "wasm32"))]
         if self.compiling.is_some() && self.live.is_none() {
             if let Some(started) = &mut self.started

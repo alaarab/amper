@@ -2164,11 +2164,11 @@ mod tests {
                     cx.audio.enable_offline_output()?;
                     assert_eq!(cx.audio.bus_volume(Bus::Master), master);
                     assert_eq!(cx.audio.bus_volume(Bus::Ui), ui);
-                    assert!(intro::prepare(cx.audio, true).is_none());
-                    let sound = intro::prepare(cx.audio, false);
+                    assert!(intro::prepare(cx.audio, true)?.is_none());
+                    let sound = intro::prepare(cx.audio, false)?;
                     assert_eq!(sound.is_some(), master * ui > 0.);
                     if sound.is_some() {
-                        assert!(intro::play(cx.audio, sound).is_some());
+                        assert!(intro::play(cx.audio, sound)?.is_some());
                         assert_eq!(cx.audio.active_voices(Bus::Ui), 1);
                         let mut block = [[0.; 2]; 128];
                         // Compare the swell before the 850 ms transient. The

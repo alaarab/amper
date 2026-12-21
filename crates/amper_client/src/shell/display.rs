@@ -643,6 +643,14 @@ impl SurfaceGpu {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn collect_stopped(&mut self, window: &Arc<Window>) -> Result<(), Error> {
+        if self.worker.as_ref().is_some_and(|worker| worker.retired()) {
+            self.handoff(window)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     fn handoff(&mut self, window: &Arc<Window>) -> Result<bool, Error> {
         if self.retired.as_ref().is_some_and(|w| w.retired()) {
             self.retired = None;
