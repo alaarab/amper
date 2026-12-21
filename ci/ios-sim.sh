@@ -17,7 +17,11 @@ xcodebuild -version | tee "$out/xcode.txt"
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$HOME/.cache/amper-ios-target}
 examples=(hello_window touch_controls sign_in)
 for example in "${examples[@]}"; do
-  nice -n 19 scripts/ios-app "$example" | tee "$out/build-$example.txt"
+  if [[ $example == hello_window ]]; then
+    nice -n 19 scripts/ios-app "$example" --features intro
+  else
+    nice -n 19 scripts/ios-app "$example"
+  fi | tee "$out/build-$example.txt"
 done
 
 # The newest iOS runtime and the newest iPhone it supports.
@@ -60,6 +64,16 @@ run_one() {
     xcrun simctl io "$udid" screenshot "$out/$name-resumed.png"
     alive "$name" "$id" resume "$example"
     xcrun simctl terminate "$udid" "$id"
+    local attempt
+    for attempt in $(seq 1 50); do
+      kill -0 "$console" 2>/dev/null || break
+      sleep 0.2
+    done
+    if kill -0 "$console" 2>/dev/null; then
+      kill "$console" 2>/dev/null || true
+      echo "$name console timeout after termination" >&2
+      return 1
+    fi
     wait "$console" 2>/dev/null || true
     grep -h "amper ios geometry" "$out/$name-stdout.txt" || true
   done
@@ -70,24 +84,7 @@ run_one() {
 # background and foreground in the middle of it. The resumed screenshot must show the sample
 # and the geometry lines a single Metal sublayer.
 intro_pass() {
-  local example=$1 id=$2 name=$1-intro
-  SIMCTL_CHILD_AMPER_INTRO=1 SIMCTL_CHILD_AMPER_IOS_GEOMETRY=1 \
-    xcrun simctl launch --terminate-running-process --console-pty "$udid" "$id" \
-    > "$out/$name-stdout.txt" 2>&1 < /dev/null &
-  local console=$!
-  sleep 1.2
-  xcrun simctl io "$udid" screenshot "$out/$name-playing.png"
-  sleep 0.8
-  xcrun simctl io "$udid" screenshot "$out/$name-logo.png"
-  alive "$name" "$id" launch "$example"
-  background
-  xcrun simctl launch "$udid" "$id" >/dev/null
-  sleep 8
-  xcrun simctl io "$udid" screenshot "$out/$name-resumed.png"
-  alive "$name" "$id" resume "$example"
-  xcrun simctl terminate "$udid" "$id"
-  wait "$console" 2>/dev/null || true
-  grep -h "amper ios geometry" "$out/$name-stdout.txt" || true
+  python3 ci/ios-intro.py "$udid" "$2" "$out/$1-intro"
 }
 # Send the app to the background by opening Settings. A freshly booted simulator sometimes
 # refuses the first launch, so try a few times.
