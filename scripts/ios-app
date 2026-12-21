@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-usage='Usage: scripts/ios-app hello_window|touch_controls [--device] [--release]'
+usage='Usage: scripts/ios-app hello_window|touch_controls|sign_in [--device] [--release]'
 case ${1:-} in
   -h|--help) echo "$usage"; exit 0 ;;
-  hello_window|touch_controls) example=$1; shift ;;
+  hello_window|touch_controls|sign_in) example=$1; shift ;;
   *) echo "$usage" >&2; exit 2 ;;
 esac
 bundle_id=dev.amper.${example//_/-}

@@ -784,7 +784,11 @@ impl PemFixture {
     }
 
     fn replace(&self) -> Arc<rustls::ClientConfig> {
-        let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+        self.replace_for(vec![Ipv4Addr::LOCALHOST.to_string()])
+    }
+
+    fn replace_for(&self, names: Vec<String>) -> Arc<rustls::ClientConfig> {
+        let cert = rcgen::generate_simple_self_signed(names).unwrap();
         fs::write(self.0.join("cert.pem"), cert.cert.pem()).unwrap();
         fs::write(self.0.join("key.pem"), cert.signing_key.serialize_pem()).unwrap();
         trust(cert.cert.der().clone())
@@ -2579,4 +2583,105 @@ async fn compatibility_refuses_before_match_admission() {
     .await;
     // A preface the link consumed is not a drop, which a game may treat as a flood.
     assert_eq!(server.stats(conn).control_frames_dropped_inbound, 0);
+}
+
+#[tokio::test]
+async fn named_certificate_routes_tls_and_reloads_independently() {
+    async fn handshake(server: &QuicServer, name: &str, trust: &Arc<rustls::ClientConfig>) {
+        timeout(WAIT, async {
+            let tcp = TcpStream::connect(server.local_addr()).await.unwrap();
+            tokio_rustls::TlsConnector::from(trust.clone())
+                .connect(
+                    rustls::pki_types::ServerName::try_from(name.to_owned()).unwrap(),
+                    tcp,
+                )
+                .await
+                .unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    let default = PemFixture::new("sni-default");
+    let named = PemFixture::new("sni-browser");
+    let ip = Ipv4Addr::LOCALHOST.to_string();
+    let default_tls = default.replace_for(vec![ip.clone(), "other.example.com".into()]);
+    let browser = || named.replace_for(vec!["web.example.com".into()]);
+    let first = browser();
+    let server = QuicServer::bind_with_named_certificates(
+        config(default.config()),
+        vec![("Web.Example.com".into(), named.config())],
+    )
+    .unwrap();
+    handshake(&server, "WEB.example.com", &first).await;
+    handshake(&server, "other.example.com", &default_tls).await;
+    handshake(&server, &ip, &default_tls).await;
+
+    let second = browser();
+    server.reload_pem().unwrap();
+    handshake(&server, "web.example.com", &second).await;
+    handshake(&server, &ip, &default_tls).await;
+
+    fs::write(named.0.join("key.pem"), "broken").unwrap();
+    let renewed = default.replace();
+    assert!(server.reload_pem().is_err());
+    handshake(&server, "web.example.com", &second).await;
+    handshake(&server, &ip, &renewed).await;
+
+    fs::write(default.0.join("cert.pem"), "broken").unwrap();
+    let third = browser();
+    assert!(server.reload_pem().is_err());
+    handshake(&server, "web.example.com", &third).await;
+    handshake(&server, &ip, &renewed).await;
+}
+
+#[test]
+fn named_certificate_validation_and_dev_pin() {
+    let pem = PemFixture::new("sni-validation");
+    pem.replace();
+    let make =
+        || cert::Certificates::new(CertificateConfig::dev(), Ipv4Addr::LOCALHOST.into()).unwrap();
+    for name in ["", "192.0.2.1", "::1", "*.example.com"] {
+        assert!(
+            make()
+                .with_named(vec![(name.into(), pem.config())])
+                .is_err()
+        );
+    }
+    let entry = || ("web.example.com".into(), pem.config());
+    assert!(
+        make()
+            .with_named(vec![entry(), ("WEB.example.com".into(), pem.config())])
+            .is_err()
+    );
+    assert!(
+        make()
+            .with_named(vec![entry(), ("web.example.com.".into(), pem.config())])
+            .is_err(),
+        "a trailing root dot names the same host"
+    );
+    assert!(
+        make()
+            .with_named(vec![("web.example.com..".into(), pem.config())])
+            .is_err()
+    );
+    for dev in [
+        CertificateConfig::dev(),
+        CertificateConfig::dev_ca("cert", "key"),
+    ] {
+        assert!(
+            make()
+                .with_named(vec![("web.example.com".into(), dev)])
+                .is_err()
+        );
+    }
+    let certs = make();
+    let pin = certs.hash().unwrap();
+    let certs = certs.with_named(vec![entry()]).unwrap();
+    fs::write(pem.0.join("key.pem"), "broken").unwrap();
+    assert!(certs.reload_pem(false).is_err());
+    assert!(certs.reload_pem(false).is_err());
+    pem.replace();
+    certs.reload_pem(false).unwrap();
+    assert_eq!(certs.hash(), Some(pin));
 }

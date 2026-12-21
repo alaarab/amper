@@ -98,6 +98,8 @@ pub mod editor;
 pub mod feel;
 pub mod gpu_memory;
 pub mod headless;
+#[cfg(target_os = "ios")]
+mod ios_text;
 pub mod mobile;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod pipeline_cache;

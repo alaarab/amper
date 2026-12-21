@@ -439,7 +439,7 @@ fn document(page: Page, shared: bool) -> Value {
     let copy = button("copy", "Copy code", false);
     let meter = json!({"progress":{"bind":"online.fraction","style":"$meter"}});
     let task = json!({"text":{"bind":"online.task","style":"$line"}});
-    let field = |id: &str, password: bool| json!({"text_input":{"id":id,"bind":format!("online.{id}"),"password":password,"style":"$field"}});
+    let field = |id: &str, password: bool| json!({"text_input":{"id":id,"bind":format!("online.{id}"),"password":password,"autofill":match id {"name" => "username", "password" => "password", _ => "off"},"style":"$field"}});
     let label = |text: &str| json!({"text":{"text":text,"style":"$line"}});
     let bound = |id: &str, key: &str| json!({"button":{"id":id,"bind":key,"style":"$primary","on":{"activate":format!("online.{id}")}}});
     let timer = json!({"text":{"bind":"online.timer","style":"$timer"}});

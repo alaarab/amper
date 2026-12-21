@@ -55,7 +55,7 @@ impl Ui {
             self.access_requests.push(request);
         }
     }
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(any(test, target_arch = "wasm32", target_os = "ios"))]
     pub(crate) fn editing_label(&self) -> &str {
         let Some(p) = self.focused() else {
             return "Game text input";

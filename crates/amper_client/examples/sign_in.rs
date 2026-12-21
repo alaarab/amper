@@ -1,0 +1,85 @@
+//! A sign-in form: a username field and a password field marked for the platform's password
+//! AutoFill. The password field takes focus at launch, so on a phone the keyboard comes up
+//! with its QuickType bar; a long press on the field offers Paste. A status line reports
+//! what reached the game.
+//!
+//! Run it with `cargo run -p amper_client --example sign_in`, or package it for the iOS
+//! simulator with `scripts/ios-app sign_in`.
+
+use amper_client::{
+    DataPath, Error,
+    app::{self, AppConfig, Game, InitCx, PresentCx, SimCx, UiCx},
+    ui::{Kind, SlotId},
+};
+
+const FONT: &[u8] = include_bytes!("assets/Inter-Regular.ttf");
+
+const SCREEN: &[u8] = br#"{"screen":"sign_in","layer":"menu","default_focus":"password",
+  "root":{"box":{"style":{"size":["100%","100%"],"flex":"column","align":"center","gap":16,"padding":48},
+    "children":[
+      {"text":{"text":"Username","style":{"size":[480,40],"font_size":28}}},
+      {"text_input":{"id":"username","bind":"username","autofill":"username",
+        "style":{"size":[480,64],"font_size":30,"background":[0.16,0.2,0.26,1.0]}}},
+      {"text":{"text":"Password","style":{"size":[480,40],"font_size":28}}},
+      {"text_input":{"id":"password","bind":"password","password":true,
+        "style":{"size":[480,64],"font_size":30,"background":[0.16,0.2,0.26,1.0]}}},
+      {"text":{"bind":"status","style":{"size":[480,80],"wrap":true,"font_size":24,"colour":[0.7,0.85,1.0,1.0]}}}
+    ]}}}"#;
+
+fn main() {
+    app::run(config(), SignIn::new);
+}
+
+fn config() -> AppConfig {
+    AppConfig {
+        title: "Amper sign-in",
+        settings_key: "amper-sign-in",
+        ..AppConfig::default()
+    }
+}
+
+struct SignIn {
+    username: SlotId,
+    password: SlotId,
+    status: SlotId,
+}
+
+impl SignIn {
+    fn new(cx: &mut InitCx<'_>) -> Result<Self, Error> {
+        cx.ui
+            .load_font(&DataPath::from_bytes("Inter-Regular.ttf", FONT, 0))?;
+        let model = cx.ui.model();
+        let username = model.declare("username", Kind::Text);
+        let password = model.declare("password", Kind::Text);
+        let status = model.declare("status", Kind::Text);
+        model.set_text(username, "player");
+        let screen = cx
+            .ui
+            .load_screen(&DataPath::from_bytes("sign_in.screen.json", SCREEN, 0))?;
+        cx.ui.push(screen);
+        cx.render.set_clear_color([0.07, 0.10, 0.14, 1.0]);
+        Ok(Self {
+            username,
+            password,
+            status,
+        })
+    }
+}
+
+impl Game for SignIn {
+    fn simulate(&mut self, _: &mut SimCx<'_>) {}
+
+    fn present(&mut self, _: &mut PresentCx<'_>) {}
+
+    fn ui(&mut self, cx: &mut UiCx<'_>) {
+        let model = cx.ui.model();
+        let user = model.text(self.username).unwrap_or_default().to_owned();
+        let chars = model
+            .text(self.password)
+            .unwrap_or_default()
+            .chars()
+            .count();
+        let text = format!("username \"{user}\", password {chars} characters");
+        cx.ui.model().set_text(self.status, &text);
+    }
+}

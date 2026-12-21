@@ -1,0 +1,304 @@
+//! Downloads from a plain HTTPS host (feature `http`), such as a CDN bucket holding the same
+//! release directory a game server serves.
+//!
+//! The host serves the release directory as-is: `<base>/manifest.json`, `<base>/regions.json`
+//! and each file at `<base>/files/<path>`, by its manifest path rather than its hash. The
+//! manifest's signature covers the version and files, so it is checked with the game's release
+//! keys exactly as a server's answer is; TLS only has to get the bytes there.
+//!
+//! A download the network cuts off continues where it stopped with an HTTP `Range` request, so
+//! a large file is not fetched again from the start.
+
+use crate::{FileEntry, MAX_MANIFEST, Manifest, PLATFORM, manifest::invalid};
+use std::{
+    io::{self, Read, Write},
+    time::Duration,
+};
+
+/// Where Amperhall's games are published: `<DEFAULT_HOST>/<game>/<platform>/`.
+pub const DEFAULT_HOST: &str = "https://dl.amperhall.com";
+
+/// How many times one file's download is resumed after the connection drops.
+const RESUMES: u32 = 5;
+
+/// A release directory on an HTTPS host.
+pub struct HttpSource {
+    base: String,
+    agent: ureq::Agent,
+}
+
+impl HttpSource {
+    /// The release at `base`, e.g. `https://dl.amperhall.com/<game>/windows`.
+    pub fn new(base: &str) -> Self {
+        let agent = ureq::Agent::config_builder()
+            .timeout_connect(Some(Duration::from_secs(10)))
+            .timeout_recv_response(Some(Duration::from_secs(20)))
+            .timeout_recv_body(Some(Duration::from_secs(60)))
+            .http_status_as_error(false)
+            .user_agent(concat!("amper_update/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .into();
+        Self {
+            base: base.trim_end_matches('/').to_owned(),
+            agent,
+        }
+    }
+
+    /// This platform's release of `game` on [DEFAULT_HOST] ([PLATFORM]).
+    pub fn for_game(game: &str) -> Self {
+        Self::new(&format!("{DEFAULT_HOST}/{game}/{PLATFORM}"))
+    }
+
+    /// The release's base URL.
+    pub fn base(&self) -> &str {
+        &self.base
+    }
+
+    /// The manifest, its signature checked against `keys` ([Manifest::parse_signed]). The host
+    /// has no certificate pins to add, so `pins` stays as published (usually empty); `regions`
+    /// is filled from the host's `regions.json` when it has a valid one. A caller should keep its
+    /// own pins and regions when these are empty.
+    pub fn manifest(&self, keys: &[[u8; 32]]) -> io::Result<Manifest> {
+        let bytes = self.get_small(&format!("{}/manifest.json", self.base))?;
+        let mut manifest = Manifest::parse_signed(&bytes, keys)?;
+        if manifest.regions.is_empty()
+            && let Ok(json) = self.get_small(&format!("{}/regions.json", self.base))
+            && let Ok(regions) = crate::parse_regions(&String::from_utf8_lossy(&json))
+        {
+            manifest.regions = regions;
+        }
+        Ok(manifest)
+    }
+
+    /// Writes one listed file's body to `out`, for [crate::download]. When the connection drops
+    /// partway it asks for the rest with `Range` and carries on, up to a few times; the caller's
+    /// size and hash check still decides whether the file is good.
+    pub fn fetch(&self, entry: &FileEntry, out: &mut dyn Write) -> io::Result<()> {
+        let url = format!("{}/files/{}", self.base, encode_path(&entry.path));
+        let mut written = 0u64;
+        let mut resumes = 0;
+        loop {
+            match self.fetch_from(&url, written, entry.size, out) {
+                Ok(()) => return Ok(()),
+                Err(Fetch::Fatal(error)) => return Err(error),
+                Err(Fetch::Cut(error, now)) => {
+                    let progressed = now > written;
+                    written = now;
+                    if written >= entry.size || resumes >= RESUMES {
+                        return Err(error);
+                    }
+                    // A try that moved forward earns another; one that got nothing counts.
+                    if !progressed {
+                        resumes += 1;
+                        std::thread::sleep(Duration::from_secs(1 << resumes.min(4)));
+                    }
+                }
+            }
+        }
+    }
+
+    fn fetch_from(
+        &self,
+        url: &str,
+        from: u64,
+        size: u64,
+        out: &mut dyn Write,
+    ) -> Result<(), Fetch> {
+        let mut request = self.agent.get(url);
+        if from > 0 {
+            request = request.header("Range", &format!("bytes={from}-"));
+        }
+        let response = request
+            .call()
+            .map_err(|e| Fetch::Cut(io::Error::other(e), from))?;
+        let status = response.status().as_u16();
+        match (from, status) {
+            (0, 200) | (1.., 206) => {}
+            (_, 500..) | (_, 408) | (_, 429) => {
+                return Err(Fetch::Cut(invalid(format!("{url}: HTTP {status}")), from));
+            }
+            _ => return Err(Fetch::Fatal(invalid(format!("{url}: HTTP {status}")))),
+        }
+        let mut body = response.into_body().into_reader().take(size - from);
+        let mut buf = vec![0; 64 << 10];
+        let mut at = from;
+        loop {
+            match body.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    out.write_all(&buf[..n]).map_err(Fetch::Fatal)?;
+                    at += n as u64;
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(Fetch::Cut(error, at)),
+            }
+        }
+        if at < size {
+            return Err(Fetch::Cut(
+                invalid(format!("{url}: body ended at {at} of {size} bytes")),
+                at,
+            ));
+        }
+        Ok(())
+    }
+
+    fn get_small(&self, url: &str) -> io::Result<Vec<u8>> {
+        let response = self.agent.get(url).call().map_err(io::Error::other)?;
+        let status = response.status().as_u16();
+        if status != 200 {
+            return Err(invalid(format!("{url}: HTTP {status}")));
+        }
+        let mut bytes = Vec::new();
+        response
+            .into_body()
+            .into_reader()
+            .take(MAX_MANIFEST + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_MANIFEST {
+            return Err(invalid(format!("{url}: too large")));
+        }
+        Ok(bytes)
+    }
+}
+
+enum Fetch {
+    /// Worth resuming from this many bytes.
+    Cut(io::Error, u64),
+    /// Not worth trying again (not found, forbidden, or the output failed).
+    Fatal(io::Error),
+}
+
+/// Percent-encodes a manifest path for a URL, keeping `/` between segments.
+fn encode_path(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for b in path.bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~/".contains(&b) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        io::{BufRead, BufReader},
+        net::TcpListener,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+    };
+
+    /// Serves `body` at any path; the first answer stops after `cut` bytes. Returns the base
+    /// URL and the Range header of each request.
+    fn server(body: Vec<u8>, cut: usize) -> (String, Arc<std::sync::Mutex<Vec<Option<String>>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = seen.clone();
+        let count = Arc::new(AtomicUsize::new(0));
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut range = None;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("range: bytes=") {
+                        range = Some(v.trim().trim_end_matches('-').to_owned());
+                    }
+                }
+                log.lock().unwrap().push(range.clone());
+                let from: usize = range.as_deref().map_or(0, |r| r.parse().unwrap());
+                let part = &body[from..];
+                let head = if from > 0 {
+                    format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {from}-{}/{}\r\nConnection: close\r\n\r\n",
+                        part.len(),
+                        body.len() - 1,
+                        body.len()
+                    )
+                } else {
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        part.len()
+                    )
+                };
+                stream.write_all(head.as_bytes()).unwrap();
+                let first = count.fetch_add(1, Ordering::SeqCst) == 0;
+                let send = if first {
+                    &part[..cut.min(part.len())]
+                } else {
+                    part
+                };
+                let _ = stream.write_all(send);
+                // Dropping the stream closes it: a short body on the first answer.
+            }
+        });
+        (base, seen)
+    }
+
+    #[test]
+    fn a_cut_download_resumes_with_range() {
+        let body: Vec<u8> = (0..300_000u32).map(|i| (i * 7 % 251) as u8).collect();
+        let (base, seen) = server(body.clone(), 100_000);
+        let source = HttpSource::new(&base);
+        let entry = FileEntry {
+            path: "bin/game data.pak".into(),
+            size: body.len() as u64,
+            sha256: "0".repeat(64), // fetch writes the body; crate::download checks the hash
+        };
+        let mut out = Vec::new();
+        source.fetch(&entry, &mut out).unwrap();
+        assert_eq!(out, body);
+        assert_eq!(*seen.lock().unwrap(), vec![None, Some("100000".into())]);
+    }
+
+    #[test]
+    fn paths_are_encoded_segment_by_segment() {
+        assert_eq!(encode_path("bin/game data.pak"), "bin/game%20data.pak");
+        assert_eq!(encode_path("a/ü#?.txt"), "a/%C3%BC%23%3F.txt");
+    }
+}
+
+/// Against the live host: `cargo test -p amper_update --features http -- --ignored live`.
+#[cfg(test)]
+#[test]
+#[ignore = "network"]
+fn live_dl_amperhall_com() {
+    let key: [u8; 32] = (0..32)
+        .map(|i| {
+            u8::from_str_radix(
+                &"f1b5ba0fee921c04ab8a835e09fe9398b22d06e27ee0d1800f6d72183b314efd"
+                    [i * 2..i * 2 + 2],
+                16,
+            )
+            .unwrap()
+        })
+        .collect::<Vec<_>>()
+        .try_into()
+        .unwrap();
+    let source = HttpSource::new(&format!("{DEFAULT_HOST}/hellhalt/windows"));
+    let manifest = source.manifest(&[key]).unwrap();
+    assert!(
+        !manifest.regions.is_empty(),
+        "regions.json fills the regions"
+    );
+    let dir = std::env::temp_dir().join(format!("amper-http-live-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut small = manifest.clone();
+    small.files.sort_by_key(|f| f.size);
+    small.files.truncate(3);
+    let plan = crate::plan(&dir, &small).unwrap();
+    crate::download(&dir, &plan, &mut |e, out| source.fetch(e, out), &mut |_| {}).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+}

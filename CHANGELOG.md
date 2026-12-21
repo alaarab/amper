@@ -7,6 +7,51 @@ change a JSON key.
 
 ## [Unreleased]
 
+## [0.3.10] - 2026-12-21
+
+Browser players and pinned desktop clients can share one server: a dedicated
+server can hold a publicly trusted certificate for a browser hostname next to
+the long-lived certificate its native clients pin. `amper_update` can also
+download releases from a plain HTTPS host. On iOS the game fills the screen
+after a resume, lays out by the view's own safe area, and text fields take
+Paste and password AutoFill. Games move from `v0.3.9` by changing the tag,
+including the `wgpu-hal` patch line. Nothing else changes for existing callers.
+
+### Added
+
+- iOS: `AMPER_IOS_GEOMETRY` prints the window, view, safe-area and Metal layer
+  geometry on every resize and resume, and `AMPER_IOS_ORIENTATION=landscape`
+  turns the app to landscape when it starts. `ci/ios-sim.sh` runs each sample
+  in portrait and in landscape.
+- iOS: the field being edited is backed by a UIKit text field, so Paste from
+  the edit menu, the QuickType bar, dictation and password AutoFill (iCloud
+  Keychain and password managers) work in game text fields. The text-entry
+  clipboard uses the system pasteboard.
+- A `text_input`'s `autofill` property (`off`, `username`, `password`,
+  `new_password`) tells the platform what the field holds. A `password` field
+  defaults to `password`. On iOS a username and password field on one screen
+  fill together. `Ui::editing_autofill`, `Ui::autofill_partner` and
+  `Ui::fill_text` expose it to hosts; the account and online sign-in screens
+  set it.
+- `amper_net` servers can serve a public browser certificate by TLS server
+  name while keeping the default certificate for pinned clients. Both
+  listeners reload renewed PEM pairs independently.
+- `amper_update` feature `http`: `HttpSource` downloads a release from a plain HTTPS host
+  (`https://dl.amperhall.com/<game>/<platform>/`, files by manifest path), checks the manifest
+  signature with the game's release keys, fills regions from the host's `regions.json`, and
+  resumes a cut file with `Range`. Use it first and keep the game server as the fallback.
+
+### Fixed
+
+- iOS: the game fills the screen after the app returns from the background or
+  the app switcher. Each new surface used to add another Metal layer under the
+  view, and the old one, holding its last frame, showed around the new one.
+  The surface now stays while the app is inactive, and the client keeps one
+  Metal layer, sized to the view, on every resize and resume.
+- iOS: the safe area comes from the view's own insets, so a landscape game
+  lays out clear of the Dynamic Island. winit's inner geometry kept the
+  portrait insets after a rotation.
+
 ## [0.3.9] - 2026-12-20
 
 iOS: apps built with the current SDK launch (scene life cycle), the audio
