@@ -55,11 +55,14 @@ fn rivet(base:vec3f, q:vec2f, radius:f32, opacity:f32) -> vec3f {
         c=mix(c,bronze,.31*ghost);
         let spill=bell(min(d,0.)/9.)*bell(front/11.)*smoothstep(-16.,-5.,d);
         c+=vec3f(56,31,11)*spill;
-        // The glint leaves the apex on frame 51. Delay the shoulders by
-        // their projected distance along the roof, up to three frames.
-        let strike=t-.850-.05*clamp(abs(g.x)/86.,0.,1.);
+        // Start exactly on frame 51 and carry a rounded wave along the
+        // shoulders. Feather the front within each frame, then let it ring.
+        let travel=length(g+vec2f(0,81.6));
+        let strike=t-.850-.05*clamp((travel-4.)/99.,0.,1.);
         let roof=1.-smoothstep(-28.,-12.,g.y);
-        let hit=select(0.,exp(-max(strike,0.)/.055)*roof,strike>=0.);
+        let arrival=smoothstep(-.011,0.,strike);
+        let decay=exp(-max(strike,0.)/.055);
+        let hit=select(0.,arrival*decay*roof,t>=.850);
         let base=mix(gold,bronze,.25*smoothstep(-82.,77.,g.y));
         let slope=abs(g.y+81.6+g.x*.666667)*.832;
         let lintel=abs(g.y-33.6);

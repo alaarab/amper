@@ -14,29 +14,31 @@ Returning to the title screen or changing scenes cannot restart it.
 
 | Seconds | Picture |
 |---|---|
-| 0–0.25 | Coal, then a warm glow from 0.10 |
-| 0.25–0.85 | The gate fills from the base to the arch |
-| 0.85 | The sound hits as light crosses the gate |
-| 0.95–1.60 | The lettering settles and the rule extends |
-| 1.60–2.15 | A glint and rising embers |
+| 0–0.25 | Coal, then a warm glow and faint bronze outline |
+| 0.25–0.85 | Heat climbs the four strokes and meets at the crown |
+| 0.85 | The strike lights the apex, then the shoulders |
+| 0.95–1.55 | The lettering settles and the rule extends |
+| 1.55–2.15 | A glint and rising embers |
 | 2.15–2.60 | Fade into the first game frames |
 
 The gate and lettering fit the short side inside the safe insets. If the game
-is still loading when the exit starts, the gate fades to coal. Coal keeps the
-screen still without looping the animation or repeating the hit. The game
-fades in over 450 ms when it can present. Treat the first UI frame as visible,
+is still loading when the exit starts, the gate fades to coal. After one second on coal, a small rivet
+fades in over 400 ms and pulses in the lower right of the safe area. Once
+the first game frame arrives, the rivet fades away over 200 ms before the
+game fades in over 450 ms. Treat the first UI frame as visible,
 including when using staged renderer startup.
 
 A key, mouse button, touch or controller button requests a 250 ms transition
 when a game frame is available. The shell consumes the press. Native window
 events queued during construction are handled when the event loop resumes.
-The native sting plays on the UI bus with the saved UI and master gains.
+The embedded stereo WAV plays on the UI bus with the saved UI and master gains.
 Skipping fades it over 150 ms. A muted mixer or missing output is silent.
 
 ## Platform behavior
 
 Native builds present coal and lend the surface to a rendering thread during
-game construction and renderer setup. The first game acquisition takes back
+game construction and renderer setup. The thread keeps presenting at 30 fps
+during a long load. The first game acquisition takes back
 the surface, pipeline and clock. The shell composites the remaining animation
 over the game before presenting.
 
@@ -63,3 +65,31 @@ ffmpeg -framerate 60 -i frames/%05d.png -i frames/sting.wav -c:v libx264 -pix_fm
 Capture uses the live shader with a fixed clock and a coal stand-in for the
 game. To review a late load on a landscape phone, use
 `frames-phone 2532 1170 60 4 141 0 141 63`. Use a fresh directory per run.
+
+## Record a windowed launch
+
+Build the native client with the `capture` feature. Install FFmpeg with
+H.264 and AAC support and choose a new output file in a writable directory.
+To record the sample entry screen from the repository root, run
+
+```sh
+AMPER_RECORD_STARTUP=launch.mp4 AMPER_RECORD_STARTUP_SECONDS=6 \
+  cargo run --locked -p amper_client --features capture --example intro_capture -- --launch
+```
+
+For your own application set the same environment variables before starting
+its executable. The duration defaults to six seconds. Allow enough time for
+startup on the recording machine. The shell closes after the requested
+number of frames even when the game is still loading.
+
+Recording advances the intro and game in 1/60 s increments. The surface
+owner copies each presented frame after the overlay and sends it to
+`VideoPipe`. Slow readback can extend wall-clock time. The encoder starts
+the sting at the first coal frame using the launch gains. It records the
+embedded track, excluding subsequent mixer changes and gameplay audio.
+The encoder temporarily places the audio beside the destination.
+
+Keep the window size fixed during recording. The adapter must support
+copying the window surface in RGBA8 or BGRA8 format. For a reproducible
+loading interval independent of construction speed, use the offline
+capture above.
