@@ -236,6 +236,44 @@ mod layers {
         )
     }
 
+    /// Keeps one Metal layer under `view`, filling the view. The graphics backend adds a new
+    /// `CAMetalLayer` sublayer for every surface it creates and never removes it, so a surface
+    /// made again would leave the old layer, holding its last frame, behind the new one.
+    /// The newest layer is the live one; the others go. Its frame is set to the view's
+    /// bounds without the implicit animation Core Animation adds to a frame change.
+    pub(super) fn fit(view: &AnyObject) {
+        // SAFETY: Core Animation and UIKit calls on live objects, on the main thread.
+        unsafe {
+            let root: Retained<AnyObject> = msg_send![view, layer];
+            let mut metal: Vec<_> = sublayers(&root)
+                .into_iter()
+                .filter(|layer| is_metal(layer))
+                .collect();
+            let Some(live) = metal.pop() else { return };
+            let transaction = AnyClass::get(c"CATransaction");
+            if let Some(class) = transaction {
+                let _: () = msg_send![class, begin];
+                let _: () = msg_send![class, setDisableActions: true];
+            }
+            for stale in metal {
+                let _: () = msg_send![&*stale, removeFromSuperlayer];
+            }
+            let bounds: Rect = msg_send![&*root, bounds];
+            let frame: Rect = msg_send![&*live, frame];
+            if frame != bounds {
+                let _: () = msg_send![&*live, setFrame: bounds];
+            }
+            let scale: f64 = msg_send![&*root, contentsScale];
+            let live_scale: f64 = msg_send![&*live, contentsScale];
+            if scale != live_scale {
+                let _: () = msg_send![&*live, setContentsScale: scale];
+            }
+            if let Some(class) = transaction {
+                let _: () = msg_send![class, commit];
+            }
+        }
+    }
+
     /// One line describing the window, view and layer geometry, in points.
     pub(super) fn describe(view: &AnyObject) -> String {
         let mut out = String::new();
@@ -282,6 +320,15 @@ mod layers {
             }
         }
         out
+    }
+}
+
+/// Keeps the renderer's Metal layer alone under the window's view and the same size as the
+/// view. The client calls it after it creates a surface and on every resize and resume.
+#[cfg(target_os = "ios")]
+pub fn fit_layers(window: &winit::window::Window) {
+    if let Some(view) = layers::view(window) {
+        layers::fit(&view);
     }
 }
 

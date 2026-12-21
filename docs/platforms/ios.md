@@ -36,6 +36,20 @@ To run both samples on a fresh simulator, start the `ios` lane by hand:
 and keeps screenshots and logs as the `ios-sim` artifact. A host with a
 shared simulator queue sets `AMPER_SIM_WRAPPER` to its command prefix.
 
+The same script runs each sample a second time in landscape. It sets
+`AMPER_IOS_ORIENTATION=landscape`, which asks the scene to turn once the
+window shows (iOS 16 or later), and `AMPER_IOS_GEOMETRY=1`, which prints the
+window, view, safe-area and Metal layer geometry to stderr on every resize and
+resume. After a resume the view should hold one Metal layer, as large as the
+view.
+
+## Background and resume
+
+While the app is inactive or in the background the client stops drawing but
+keeps its surface and Metal layer. On every resize and resume it keeps exactly
+one Metal layer under the view, sized to the view's bounds, so a rotation or a
+trip to the app switcher cannot leave an old frame around the game.
+
 ## Touch
 
 `touch_controls` places a virtual stick and a button with

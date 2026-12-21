@@ -7,6 +7,21 @@ change a JSON key.
 
 ## [Unreleased]
 
+### Fixed
+
+- iOS: the game fills the screen after the app returns from the background or
+  the app switcher. Each new surface used to add another Metal layer under the
+  view, and the old one, holding its last frame, showed around the new one.
+  The surface now stays while the app is inactive, and the client keeps one
+  Metal layer, sized to the view, on every resize and resume.
+
+### Added
+
+- iOS: `AMPER_IOS_GEOMETRY` prints the window, view, safe-area and Metal layer
+  geometry on every resize and resume, and `AMPER_IOS_ORIENTATION=landscape`
+  turns the app to landscape when it starts. `ci/ios-sim.sh` runs each sample
+  in portrait and in landscape.
+
 ## [0.3.9] - 2026-12-20
 
 iOS: apps built with the current SDK launch (scene life cycle), the audio
