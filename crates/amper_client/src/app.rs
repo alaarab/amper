@@ -2144,6 +2144,7 @@ mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
+    #[cfg(feature = "intro")]
     fn intro_inherits_saved_gains_before_make() -> Result<(), Error> {
         use crate::{audio::Bus, intro};
         let render = |master: f32, ui: f32| -> Result<f32, Error> {

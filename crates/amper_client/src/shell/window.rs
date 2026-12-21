@@ -80,6 +80,10 @@ fn start<G: Game, F>(
 where
     F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static,
 {
+    let config = AppConfig {
+        intro: config.intro.enabled(),
+        ..config
+    };
     #[cfg(target_arch = "wasm32")]
     super::marks::mark("amper:start");
     #[cfg(all(target_arch = "wasm32", feature = "load-profile"))]

@@ -7,10 +7,30 @@ pub enum Intro {
     /// Present the game directly.
     #[default]
     None,
-    /// Play the Amperhall gate and sting.
+    /// Play the Amperhall gate and sting with the `intro` feature enabled.
     Amperhall,
 }
 
+impl Intro {
+    pub(crate) fn enabled(self) -> Self {
+        if self == Self::Amperhall && !cfg!(feature = "intro") {
+            crate::shell::warn("Amperhall intro requested but the intro feature is disabled");
+            return Self::None;
+        }
+        self
+    }
+}
+
+#[test]
+fn intro_feature_controls_opt_in() {
+    assert_eq!(Intro::None.enabled(), Intro::None);
+    assert_eq!(
+        Intro::Amperhall.enabled() == Intro::Amperhall,
+        cfg!(feature = "intro")
+    );
+}
+
+#[cfg(feature = "intro")]
 fn atlas_pixels() -> Result<Vec<u8>, crate::Error> {
     let source = std::io::Cursor::new(include_bytes!("atlas.png").as_slice());
     let mut reader = png::Decoder::new(source).read_info()?;
@@ -21,6 +41,9 @@ fn atlas_pixels() -> Result<Vec<u8>, crate::Error> {
     }
     Ok(pixels)
 }
+#[cfg(not(feature = "intro"))]
+pub(crate) const STING: &[u8] = &[];
+#[cfg(feature = "intro")]
 pub(crate) const STING: &[u8] = include_bytes!("sting.wav");
 
 #[derive(Default)]
@@ -91,6 +114,11 @@ struct Art {
 }
 
 impl Art {
+    #[cfg(not(feature = "intro"))]
+    fn new(_: &Device, _: &Queue, _: TextureFormat) -> Result<Self, crate::Error> {
+        Err("intro feature disabled".into())
+    }
+    #[cfg(feature = "intro")]
     fn new(device: &Device, queue: &Queue, format: TextureFormat) -> Result<Self, crate::Error> {
         let shader = device.create_shader_module(include_wgsl!("gate.wgsl"));
         let pipe = device.create_render_pipeline(&RenderPipelineDescriptor {
@@ -218,7 +246,7 @@ impl Art {
     }
 }
 
-#[cfg(all(feature = "capture", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "intro", feature = "capture", not(target_arch = "wasm32")))]
 /// Render the intro against coal at fixed time steps, with a separate WAV track.
 ///
 /// # Errors
@@ -682,7 +710,7 @@ pub(crate) fn play(
     result
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "intro"))]
 mod tests {
     use super::*;
     #[test]

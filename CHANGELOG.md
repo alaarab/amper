@@ -33,7 +33,7 @@ including the `wgpu-hal` patch line. Nothing else changes for existing callers.
   fill together. `Ui::editing_autofill`, `Ui::autofill_partner` and
   `Ui::fill_text` expose it to hosts; the account and online sign-in screens
   set it.
-- `amper_client` can play the optional Amperhall gate and sound during startup. Set `AppConfig::intro` to `Intro::Amperhall`. Existing struct literals listing every field need `intro: Intro::None`.
+- `amper_client` can play the optional Amperhall gate and sound during startup. Enable the `intro` Cargo feature and set `AppConfig::intro` to `Intro::Amperhall`. Existing struct literals listing every field need `intro: Intro::None`.
 
 - `amper_net` servers can serve a public browser certificate by TLS server
   name while keeping the default certificate for pinned clients. Both

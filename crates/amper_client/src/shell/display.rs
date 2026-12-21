@@ -1437,6 +1437,7 @@ mod tests {
 
 #[cfg(all(test, target_os = "linux"))]
 #[test]
+#[cfg(feature = "intro")]
 fn intro_surface_retry_reconfigure_and_suspend() {
     use winit::{
         application::ApplicationHandler, event_loop::EventLoop,

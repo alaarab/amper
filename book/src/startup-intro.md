@@ -1,6 +1,9 @@
 # Play a startup intro
 
-Opt in when creating the window.
+Enable the `intro` Cargo feature on `amper_client`, then opt in when
+creating the window. The feature is off by default so the embedded atlas
+and sound stay out of builds that do not use them. Without the feature,
+requesting `Intro::Amperhall` logs a startup warning and runs as `Intro::None`.
 
 ```rust
 use amper_client::app::{AppConfig, Intro};
@@ -68,7 +71,7 @@ time in seconds when the game is ready. Optionally append left, top, right
 and bottom insets in physical pixels.
 
 ```sh
-cargo run --locked -p amper_client --features capture --example intro_capture -- frames 1920 1080 60 0
+cargo run --locked -p amper_client --features intro,capture --example intro_capture -- frames 1920 1080 60 0
 ffmpeg -framerate 60 -i frames/%05d.png -i frames/sting.wav -c:v libx264 -pix_fmt yuv420p -c:a aac intro.mp4
 ```
 
@@ -78,13 +81,13 @@ game. To review a late load on a landscape phone, use
 
 ## Record a windowed launch
 
-Build the native client with the `capture` feature. Install FFmpeg with
+Build the native client with the `intro` and `capture` features. Install FFmpeg with
 H.264 and AAC support and choose a new output file in a writable directory.
 To record the sample entry screen from the repository root, run
 
 ```sh
 AMPER_RECORD_STARTUP=launch.mp4 AMPER_RECORD_STARTUP_SECONDS=6 \
-  cargo run --locked -p amper_client --features capture --example intro_capture -- --launch
+  cargo run --locked -p amper_client --features intro,capture --example intro_capture -- --launch
 ```
 
 For your own application set the same environment variables before starting
