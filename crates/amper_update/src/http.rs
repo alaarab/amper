@@ -28,7 +28,7 @@ pub struct HttpSource {
 }
 
 impl HttpSource {
-    /// The release at `base`, e.g. `https://dl.amperhall.com/hellhalt/windows`.
+    /// The release at `base`, e.g. `https://dl.amperhall.com/<game>/windows`.
     pub fn new(base: &str) -> Self {
         let agent = ureq::Agent::config_builder()
             .timeout_connect(Some(Duration::from_secs(10)))
