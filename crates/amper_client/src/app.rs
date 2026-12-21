@@ -669,6 +669,9 @@ pub(crate) struct Runtime<G> {
     pub(crate) ui: Ui,
     /// Routes window keys and IME events to the field being edited, ahead of `input`.
     text: NativeIme,
+    /// On iOS a UIKit field holds the keyboard instead, for paste and password AutoFill.
+    #[cfg(target_os = "ios")]
+    ios_text: crate::ios_text::IosText,
     clipboard: crate::clipboard::HostClipboard,
     input: Input,
     binding_warnings: Vec<BindingWarning>,
@@ -833,6 +836,8 @@ impl<G: Game> Runtime<G> {
             audio_volumes,
             ui,
             text: NativeIme::default(),
+            #[cfg(target_os = "ios")]
+            ios_text: Default::default(),
             // Scripted runtimes keep their own clipboard and never touch the system's.
             clipboard: if interactive {
                 crate::clipboard::HostClipboard::window()
@@ -1635,7 +1640,8 @@ impl<G: Game> Runtime<G> {
                 target_arch = "wasm32",
                 target_os = "windows",
                 target_os = "macos",
-                target_os = "linux"
+                target_os = "linux",
+                target_os = "ios"
             ))]
             _ => None,
         }
@@ -1648,6 +1654,10 @@ impl<G: Game> Runtime<G> {
     /// Allows the window's IME while a field is edited and places it at the caret.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn sync_ime(&mut self, window: &winit::window::Window) {
+        #[cfg(target_os = "ios")]
+        if self.ios_text.sync(window, &mut self.ui, &mut self.input) {
+            return;
+        }
         self.text.sync(window, &self.ui);
     }
 

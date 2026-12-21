@@ -734,6 +734,7 @@ struct Properties {
     coordinates: Coordinates,
     interactive: bool,
     password: bool,
+    autofill: Option<crate::Autofill>,
     row_height: Option<f32>,
     options: Vec<String>,
     size_classes: Map<String, Json>,
@@ -1622,6 +1623,8 @@ pub(crate) struct Node {
     pub(crate) widget: Option<usize>,
     pub(crate) interactive: bool,
     pub(crate) password: bool,
+    /// What the field holds, for the platform's password AutoFill.
+    pub(crate) autofill: crate::Autofill,
     pub(crate) children: Vec<usize>,
     pub(crate) item: Option<usize>,
     pub(crate) row_height: Option<f32>,
@@ -2525,6 +2528,11 @@ impl Compiler<'_> {
             widget,
             interactive: p.interactive,
             password: p.password,
+            autofill: p.autofill.unwrap_or(if p.password {
+                crate::Autofill::Password
+            } else {
+                crate::Autofill::Off
+            }),
             children: Vec::new(),
             item: None,
             row_height: p.row_height,

@@ -58,12 +58,18 @@ impl AccountScreens {
         let password = ui.model().declare("account.password", Kind::Text);
         let message = ui.model().declare("account.message", Kind::Text);
         let button = |id: &str, label: &str, primary: bool| json!({"button":{"id":id,"label":label,"style":if primary{"$primary"}else{"$button"},"on":{"activate":format!("account.{id}")}}});
+        // The create form asks for a new password, so the platform can offer a strong one.
         let form = |id: &str, label: &str| {
+            let autofill = if id == "register" {
+                "new_password"
+            } else {
+                "password"
+            };
             vec![
                 json!({"text":{"text":"Username","style":"$line"}}),
-                json!({"text_input":{"id":"username","bind":"account.username","style":"$field"}}),
+                json!({"text_input":{"id":"username","bind":"account.username","autofill":"username","style":"$field"}}),
                 json!({"text":{"text":"Password","style":"$line"}}),
-                json!({"text_input":{"id":"password","bind":"account.password","password":true,"style":"$field"}}),
+                json!({"text_input":{"id":"password","bind":"account.password","password":true,"autofill":autofill,"style":"$field"}}),
                 button(id, label, true),
                 button("back", "Back", false),
             ]

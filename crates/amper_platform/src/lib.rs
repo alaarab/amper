@@ -44,6 +44,8 @@
 pub mod android;
 #[cfg(any(target_os = "ios", test))]
 pub mod ios;
+#[cfg(target_os = "ios")]
+pub mod ios_text;
 #[cfg(all(not(target_arch = "wasm32"), any(feature = "steam", test)))]
 mod join_requests;
 #[cfg(all(feature = "steam", not(target_arch = "wasm32")))]

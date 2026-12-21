@@ -7,6 +7,19 @@ change a JSON key.
 
 ## [Unreleased]
 
+### Added
+
+- iOS: the field being edited is backed by a UIKit text field, so Paste from
+  the edit menu, the QuickType bar, dictation and password AutoFill (iCloud
+  Keychain and password managers) work in game text fields. The text-entry
+  clipboard uses the system pasteboard.
+- A `text_input`'s `autofill` property (`off`, `username`, `password`,
+  `new_password`) tells the platform what the field holds. A `password` field
+  defaults to `password`. On iOS a username and password field on one screen
+  fill together. `Ui::editing_autofill`, `Ui::autofill_partner` and
+  `Ui::fill_text` expose it to hosts; the account and online sign-in screens
+  set it.
+
 ## [0.3.9] - 2026-12-20
 
 iOS: apps built with the current SDK launch (scene life cycle), the audio

@@ -17,3 +17,9 @@
    `ui.model().item(items, index).text(name_slot)`. Scroll away and back.
    The name stays with its row. Use `replace_text` to change a focused field
    from game code.
+6. Mark sign-in fields so the platform can fill them. Set `"autofill"` on a
+   `text_input` to `"username"`, `"password"` or `"new_password"` (a password
+   being chosen, on a create-account form). A field with `"password": true`
+   and no `autofill` counts as `"password"`; `"off"` opts a masked field out,
+   such as a PIN. On iOS a username field and a password field on the same
+   screen form one sign-in form, so AutoFill fills both at once.
