@@ -15,10 +15,39 @@
 use objc2::{
     Encode, Encoding, MainThreadMarker, MainThreadOnly, define_class, msg_send,
     rc::{Retained, autoreleasepool},
-    runtime::{AnyClass, AnyObject, NSObject},
+    runtime::{AnyClass, AnyObject, NSObject, Sel},
 };
 use objc2_foundation::NSString;
 use std::cell::Cell;
+
+/// Sends a UITextInput or UITextInputTraits message to a UITextField. UIKit forwards
+/// some of these to an inner object, so the class has no method of that name and objc2's
+/// debug check would reject the send; this calls `objc_msgSend` directly. The field is asked
+/// first whether it responds, and a field that doesn't gets nothing (a zero result).
+///
+/// `field!(obj, "sel:with:", a: A, b: B => R)`; the types must match the method's.
+macro_rules! field {
+    ($obj:expr, $sel:literal $(, $arg:expr => $t:ty)* ; $ret:ty) => {{
+        let obj: &AnyObject = $obj;
+        let sel = Sel::register(
+            std::ffi::CStr::from_bytes_with_nul(concat!($sel, "\0").as_bytes()).unwrap(),
+        );
+        let responds: bool = msg_send![obj, respondsToSelector: sel];
+        if responds {
+            let send: unsafe extern "C-unwind" fn(*const AnyObject, Sel $(, $t)*) -> $ret =
+                std::mem::transmute(objc2::ffi::objc_msgSend as unsafe extern "C-unwind" fn());
+            Some(send(obj, sel $(, $arg)*))
+        } else {
+            None
+        }
+    }};
+}
+
+/// An object a UIKit getter returned (or nil), retained.
+unsafe fn retained(object: Option<*mut AnyObject>) -> Option<Retained<AnyObject>> {
+    // SAFETY: the caller passes a getter's result, a valid object or nil.
+    object.and_then(|object| unsafe { Retained::retain(object) })
+}
 
 thread_local! {
     /// Return presses since the client last asked.
@@ -258,16 +287,20 @@ impl TextFields {
         // SAFETY: UITextInput calls on a live UITextField on the main thread; positions come
         // from the same field.
         autoreleasepool(|_| unsafe {
-            let range: Option<Retained<AnyObject>> = msg_send![field, selectedTextRange];
-            let Some(range) = range else {
+            let range = retained(field!(field, "selectedTextRange"; *mut AnyObject));
+            let begin = retained(field!(field, "beginningOfDocument"; *mut AnyObject));
+            let (Some(range), Some(begin)) = (range, begin) else {
                 return (0, 0);
             };
-            let begin: Retained<AnyObject> = msg_send![field, beginningOfDocument];
             let start: Retained<AnyObject> = msg_send![&*range, start];
             let end: Retained<AnyObject> = msg_send![&*range, end];
             let offset = |to: &AnyObject| -> u32 {
-                let offset: isize = msg_send![field, offsetFromPosition: &*begin, toPosition: to];
-                offset.max(0) as u32
+                let begin: *const AnyObject = &*begin;
+                let offset = field!(
+                    field, "offsetFromPosition:toPosition:",
+                    begin => *const AnyObject, to => *const AnyObject; isize
+                );
+                offset.unwrap_or(0).max(0) as u32
             };
             (offset(&start), offset(&end))
         })
@@ -278,16 +311,28 @@ impl TextFields {
         let field = &*self.fields[0];
         // SAFETY: as in `selection`; UIKit returns nil for an offset past the text.
         autoreleasepool(|_| unsafe {
-            let begin: Retained<AnyObject> = msg_send![field, beginningOfDocument];
+            let Some(begin) = retained(field!(field, "beginningOfDocument"; *mut AnyObject)) else {
+                return;
+            };
             let position = |offset: u32| -> Option<Retained<AnyObject>> {
-                msg_send![field, positionFromPosition: &*begin, offset: offset as isize]
+                let begin: *const AnyObject = &*begin;
+                retained(field!(
+                    field, "positionFromPosition:offset:",
+                    begin => *const AnyObject, offset as isize => isize; *mut AnyObject
+                ))
             };
             let (Some(from), Some(to)) = (position(start), position(end)) else {
                 return;
             };
-            let range: Option<Retained<AnyObject>> =
-                msg_send![field, textRangeFromPosition: &*from, toPosition: &*to];
-            let _: () = msg_send![field, setSelectedTextRange: range.as_deref()];
+            let (from, to): (*const AnyObject, *const AnyObject) = (&*from, &*to);
+            let range = retained(field!(
+                field, "textRangeFromPosition:toPosition:",
+                from => *const AnyObject, to => *const AnyObject; *mut AnyObject
+            ));
+            let range = range
+                .as_deref()
+                .map_or(std::ptr::null(), |r| r as *const AnyObject);
+            field!(field, "setSelectedTextRange:", range => *const AnyObject; ());
         });
     }
 
@@ -300,8 +345,8 @@ impl TextFields {
     pub fn composing(&self) -> bool {
         // SAFETY: a UITextInput call on a live UITextField on the main thread.
         autoreleasepool(|_| unsafe {
-            let marked: Option<Retained<AnyObject>> = msg_send![&*self.fields[0], markedTextRange];
-            marked.is_some()
+            field!(&self.fields[0], "markedTextRange"; *mut AnyObject)
+                .is_some_and(|marked| !marked.is_null())
         })
     }
 }
@@ -339,15 +384,16 @@ unsafe fn configure(field: &AnyObject, spec: &Field<'_>) {
     // SAFETY: the caller's guarantee; the setters take an NSString or nil and integers from
     // UIKit's enums.
     unsafe {
-        let _: () = msg_send![field, setTextContentType: content];
-        let _: () = msg_send![field, setSecureTextEntry: spec.secure];
+        let content = content.map_or(std::ptr::null(), |c| c as *const NSString);
+        field!(field, "setTextContentType:", content => *const NSString; ());
+        field!(field, "setSecureTextEntry:", spec.secure => bool; ());
         // UITextAutocapitalizationTypeNone or Sentences.
-        let _: () =
-            msg_send![field, setAutocapitalizationType: if credential { 0isize } else { 2 }];
+        let capitalize: isize = if credential { 0 } else { 2 };
+        field!(field, "setAutocapitalizationType:", capitalize => isize; ());
         // UITextAutocorrectionTypeNo or Default, and the same for spell checking.
         let correction: isize = if credential { 1 } else { 0 };
-        let _: () = msg_send![field, setAutocorrectionType: correction];
-        let _: () = msg_send![field, setSpellCheckingType: correction];
+        field!(field, "setAutocorrectionType:", correction => isize; ());
+        field!(field, "setSpellCheckingType:", correction => isize; ());
         let _: () = msg_send![field, setAccessibilityLabel: &*label];
     }
 }
