@@ -51,4 +51,40 @@ phase[:,:512] = gaussian_filter(phase[:,:512][tuple(nearest)],2)
 # Wider SDF range around the mark for a ten-pixel bloom at full HD.
 distance[:,:512] *= .375
 atlas = np.stack((128+distance*8, (phase+.04)*400),axis=-1)
+# Rank a periodic blue-noise tile by removing the densest dot, then
+# filling the emptiest cell. Store it beyond the last letter cell.
+def blue_noise(n=64):
+    y,x = np.indices((n,n))
+    r2 = np.minimum(y,n-y)**2 + np.minimum(x,n-x)**2
+    kernel = np.exp(-r2/(2*1.5**2))
+    dots = np.zeros((n,n),bool)
+    dots.flat[np.random.default_rng(51).choice(n*n,n*n//8,replace=False)] = True
+    def stamp(i):
+        return np.roll(kernel,divmod(int(i),n),(0,1))
+    density = sum(stamp(i) for i in np.flatnonzero(dots))
+    for _ in range(n*n):
+        i = np.where(dots,density,-np.inf).argmax()
+        dots.flat[i] = False
+        density -= stamp(i)
+        j = np.where(dots,np.inf,density).argmin()
+        dots.flat[j] = True
+        density += stamp(j)
+        if i == j:
+            break
+    ranks = np.empty((n,n),np.int32)
+    seed, initial = dots.copy(),density.copy()
+    for rank in reversed(range(seed.sum())):
+        i = np.where(dots,density,-np.inf).argmax()
+        ranks.flat[i] = rank
+        dots.flat[i] = False
+        density -= stamp(i)
+    dots,density = seed,initial
+    for rank in range(seed.sum(),n*n):
+        i = np.where(dots,np.inf,density).argmin()
+        ranks.flat[i] = rank
+        dots.flat[i] = True
+        density += stamp(i)
+    return ranks*255/(n*n-1)
+
+atlas[:64,1440:1504,0] = blue_noise()
 Image.fromarray(np.clip(atlas,0,255).round().astype('u1')).save(root/"atlas.png",optimize=True)

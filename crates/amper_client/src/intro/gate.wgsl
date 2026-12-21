@@ -36,7 +36,7 @@ fn rivet(base:vec3f, q:vec2f, radius:f32, opacity:f32) -> vec3f {
     if u.light<=0. {
         let q=(pixel.xy-u.corner)/u.scale;
         let pulse=.79+.21*cos(6.2831853*(t-3.18)/1.9);
-        return vec4f(linear(rivet(coal,q,10.185185,u.cue*pulse)),u.opacity);
+        return vec4f(linear(rivet(coal,q,9.135,u.cue*pulse)),u.opacity);
     }
     let g=p+vec2f(0,65);
     let r=length(g*vec2f(.87,1.));
@@ -54,13 +54,18 @@ fn rivet(base:vec3f, q:vec2f, radius:f32, opacity:f32) -> vec3f {
         let along=abs(g.x)*1.20185;
         let depth=(g.y+81.6-abs(g.x)*.666667)*.83205;
         let lip=along/(1.+.18*bell((depth-18.)/12.));
-        let join=t-.850+lip*.0045;
-        let age=select(forged,min(forged,join),g.y < -31.);
+        let join=t-.850+lip*.0045+.25*smoothstep(38.,62.,along);
+        // Separate the two arches in slope coordinates, including the
+        // underside of the roof. Crossfade only the spill in the open gap.
+        let outer=min(forged,join);
+        let age=select(forged,outer,depth<47.);
+
         let front=age*360.;
         let coverage=edge(d);
         let ghost=edge(.695-abs(d))*smoothstep(.145,.235,t);
         c=mix(c,bronze,.31*ghost);
-        let spill=bell(min(d,0.)/9.)*bell(front/11.)*smoothstep(-16.,-5.,d);
+        let heat=mix(bell(outer*360./11.),bell(forged*360./11.),smoothstep(42.,52.,depth));
+        let spill=bell(min(d,0.)/9.)*heat*smoothstep(-16.,-5.,d);
         c+=vec3f(56,31,11)*spill;
         // A four-pixel glint travels out from the weld. Feather the leading
         // edge along each slope, then let the light ring for 55 ms.
@@ -116,9 +121,10 @@ fn rivet(base:vec3f, q:vec2f, radius:f32, opacity:f32) -> vec3f {
             c+=gold*.54*(1.-smoothstep(1.20,1.55,t))*exp(-dot(v,v)*.59)*smoothstep(0.,.3,age)*(1.-smoothstep(.45,1.05,age));
         }
     }
-    // Fixed interleaved gradient noise in display codes. Fade it with the
-    // halo so both the first presentation and the loading hold stay flat.
-    let noise=fract(52.982*fract(dot(floor(pixel.xy),vec2f(.06711056,.00583715))));
-    let dither=(2.*noise-1.)*glow*u.light*bell(r/470.);
+    // Sample fixed blue noise at physical resolution, after scaling.
+    // Limit it to one display code and preserve the flat coal endpoints.
+    let tile=vec2i(1440,0)+vec2i(pixel.xy)%vec2i(64);
+    let noise=textureLoad(atlas,tile,0).r;
+    let dither=(2.*noise-1.)*glow*u.light*(1.-smoothstep(300.,730.,r));
     return vec4f(linear(mix(coal,c,u.light)+dither),u.opacity);
 }
