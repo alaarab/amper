@@ -18,7 +18,7 @@
 //!
 //! # Features
 //!
-//! - `http`: [http::HttpSource], downloads from a plain HTTPS host (a CDN bucket holding the
+//! - `http`: `http::HttpSource`, downloads from a plain HTTPS host (a CDN bucket holding the
 //!   release directory), resuming a cut file with `Range`. Off by default.
 //!
 //! # Platform notes
