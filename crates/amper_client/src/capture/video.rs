@@ -23,6 +23,15 @@ impl VideoPipe {
     /// Rejects zero dimensions or rate and frame size overflow, and reports path resolution or
     /// process startup failures. Encoder and output errors may surface on write or at `finish`.
     pub fn new(path: impl AsRef<Path>, [width, height]: [u32; 2], fps: u32) -> Result<Self, Error> {
+        Self::encode(path.as_ref(), [width, height], fps, None)
+    }
+
+    pub(crate) fn encode(
+        path: &Path,
+        [width, height]: [u32; 2],
+        fps: u32,
+        sting: Option<(&Path, f32)>,
+    ) -> Result<Self, Error> {
         if width == 0 || height == 0 || fps == 0 {
             return Err("video dimensions and frame rate must be positive".into());
         }
@@ -35,29 +44,39 @@ impl VideoPipe {
         } else {
             "yuv444p"
         };
-        let output = output_path(path.as_ref())?;
-        let child = Command::new("ffmpeg")
-            .args([
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-n",
-                "-f",
-                "rawvideo",
-                "-pixel_format",
-                "rgba",
-                "-video_size",
-                &format!("{width}x{height}"),
-                "-framerate",
-                &fps.to_string(),
-                "-i",
-                "pipe:0",
-                "-an",
-                "-c:v",
-                "libx264",
-                "-pix_fmt",
-                pixel_format,
-            ])
+        let output = output_path(path)?;
+        let mut command = Command::new("ffmpeg");
+        command.args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-n",
+            "-f",
+            "rawvideo",
+            "-pixel_format",
+            "rgba",
+            "-video_size",
+            &format!("{width}x{height}"),
+            "-framerate",
+            &fps.to_string(),
+            "-i",
+            "pipe:0",
+        ]);
+        if let Some((audio, gain)) = sting {
+            command.arg("-i").arg(output_path(audio)?).args([
+                "-af",
+                &format!("volume={gain},apad"),
+                "-shortest",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "160k",
+            ]);
+        } else {
+            command.arg("-an");
+        }
+        let child = command
+            .args(["-threads", "5", "-c:v", "libx264", "-pix_fmt", pixel_format])
             .arg(output)
             .stdin(Stdio::piped())
             .spawn()

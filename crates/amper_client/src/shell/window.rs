@@ -1165,6 +1165,17 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
         let mut menu_first = false;
         #[cfg(not(target_arch = "wasm32"))]
         let muted = settings.audio.mute_unfocused && !self.focused;
+        #[cfg(all(feature = "capture", not(target_arch = "wasm32")))]
+        {
+            let gain = (self.config.intro == crate::Intro::Amperhall && !self.skip_intro)
+                .then_some(if muted {
+                    0.
+                } else {
+                    settings.audio.master * settings.audio.ui
+                });
+            surface.recording =
+                crate::capture::startup::Recording::start(&surface.gpu, surface.size, gain)?;
+        }
         let mut runtime = Runtime::new_with_status(
             &self.config,
             settings,
@@ -1521,6 +1532,15 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
                 };
             }
         }
+        #[cfg(all(feature = "capture", not(target_arch = "wasm32")))]
+        if self
+            .started
+            .as_ref()
+            .is_some_and(|s| s.surface.recording.as_ref().is_some_and(|r| r.done()))
+        {
+            event_loop.exit();
+            return Ok(());
+        }
         self.activate(window)?;
         #[cfg(not(target_arch = "wasm32"))]
         if self.compiling.is_some() && self.live.is_none() {
@@ -1839,6 +1859,11 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
                 }
             },
         )?;
+        #[cfg(all(feature = "capture", not(target_arch = "wasm32")))]
+        if live.surface.recording.as_ref().is_some_and(|r| r.done()) {
+            event_loop.exit();
+            return Ok(());
+        }
         if let Some(a) = &mut self.accessibility {
             a.sync(&mut live.runtime.ui);
         }
@@ -2841,6 +2866,10 @@ impl Drop for WebGestures {
 /// The clock the window shell drives. `AppConfig::clock` lets a game hold the frame to a fixed or
 /// scripted step; `None` follows real time.
 fn frame_clock(config: &AppConfig) -> Clock {
+    #[cfg(all(feature = "capture", not(target_arch = "wasm32")))]
+    if crate::capture::startup::enabled() {
+        return Clock::fixed(1. / 60.);
+    }
     config.clock.clone().unwrap_or_else(Clock::real)
 }
 

@@ -307,6 +307,8 @@ use crate::shell::gpu::GpuDevice;
 use web_time::Instant;
 
 pub(crate) struct Player {
+    #[cfg(all(feature = "capture", not(target_arch = "wasm32")))]
+    pub(crate) recording: Option<crate::capture::startup::Recording>,
     art: Art,
     start: Option<Instant>,
     timeline: Timeline,
@@ -318,6 +320,8 @@ impl Player {
     /// Prepare the atlas and pipeline for the surface format.
     pub(crate) fn new(gpu: &GpuDevice, format: TextureFormat, area: SafeArea) -> Self {
         Self {
+            #[cfg(all(feature = "capture", not(target_arch = "wasm32")))]
+            recording: None,
             format,
             art: Art::new(&gpu.device, &gpu.queue, format),
             start: None,
@@ -332,6 +336,10 @@ impl Player {
     }
     /// Time since the first presentation, in seconds.
     pub(crate) fn elapsed(&self) -> f32 {
+        #[cfg(all(feature = "capture", not(target_arch = "wasm32")))]
+        if let Some(recording) = &self.recording {
+            return recording.time();
+        }
         self.start.map_or(0., |start| start.elapsed().as_secs_f32())
     }
     /// Latch the first skip request.
@@ -340,15 +348,24 @@ impl Player {
         self.timeline.skip.get_or_insert(t);
     }
     /// Paint a standalone frame and present the surface texture.
-    pub(crate) fn present(&mut self, device: &Device, queue: &Queue, frame: SurfaceTexture) {
+    pub(crate) fn present(
+        &mut self,
+        gpu: &GpuDevice,
+        frame: SurfaceTexture,
+    ) -> Result<(), crate::Error> {
         let view = frame.texture.create_view(&TextureViewDescriptor {
             format: Some(self.format),
             ..Default::default()
         });
         let size = [frame.texture.width(), frame.texture.height()];
-        self.paint(device, queue, &view, size, false);
-        queue.present(frame);
+        self.paint(&gpu.device, &gpu.queue, &view, size, false);
+        #[cfg(all(feature = "capture", not(target_arch = "wasm32")))]
+        if let Some(recording) = &self.recording {
+            recording.write(gpu, &frame.texture)?;
+        }
+        gpu.queue.present(frame);
         self.start.get_or_insert_with(Instant::now);
+        Ok(())
     }
     /// Composite the lockup and return whether the game is now unobscured.
     pub(crate) fn paint(
@@ -391,7 +408,7 @@ mod native {
     type Returned = (Surface<'static>, Player);
     pub(crate) struct Worker {
         stop: SyncSender<()>,
-        returned: Receiver<Returned>,
+        returned: Receiver<Result<Returned, String>>,
     }
     impl Worker {
         /// Move presentation to a paced thread while the game loads.
@@ -400,8 +417,7 @@ mod native {
             mut player: Player,
             gpu: &GpuDevice,
         ) -> Result<Self, crate::Error> {
-            let device = gpu.device.clone();
-            let queue = gpu.queue.clone();
+            let gpu = gpu.clone();
             let (stop, signal) = mpsc::sync_channel(1);
             let (send, returned) = mpsc::sync_channel(1);
             std::thread::Builder::new()
@@ -412,7 +428,13 @@ mod native {
                     // presented. Use deadlines relative to the first present to avoid drift.
                     let start = player.start.unwrap_or_else(Instant::now);
                     let mut next = start + frame;
+                    // A disconnect cancels the worker as well as an explicit handoff.
+                    // Recheck it at each bounded frame deadline, even during a long load.
                     while signal.try_recv() == Err(mpsc::TryRecvError::Empty) {
+                        #[cfg(feature = "capture")]
+                        if player.recording.as_ref().is_some_and(|r| r.done()) {
+                            break;
+                        }
                         if !matches!(
                             signal.recv_timeout(next.saturating_duration_since(Instant::now())),
                             Err(mpsc::RecvTimeoutError::Timeout)
@@ -422,26 +444,33 @@ mod native {
                         match surface.get_current_texture() {
                             CurrentSurfaceTexture::Success(image)
                             | CurrentSurfaceTexture::Suboptimal(image) => {
-                                player.present(&device, &queue, image)
+                                if let Err(error) = player.present(&gpu, image) {
+                                    let _ = send.send(Err(error.to_string()));
+                                    return;
+                                }
                             }
                             CurrentSurfaceTexture::Timeout | CurrentSurfaceTexture::Occluded => (),
                             _ => break,
                         }
-                        let period = if player.elapsed() >= 2.6 {
+                        #[cfg(feature = "capture")]
+                        let fixed = player.recording.is_some();
+                        #[cfg(not(feature = "capture"))]
+                        let fixed = false;
+                        let period = if !fixed && player.elapsed() >= 2.6 {
                             frame * 2
                         } else {
                             frame
                         };
                         next = (next + period).max(Instant::now());
                     }
-                    let _ = send.send((surface, player));
+                    let _ = send.send(Ok((surface, player)));
                 })?;
             Ok(Self { stop, returned })
         }
         /// Recover exclusive surface ownership before the next acquisition.
         pub(crate) fn finish(self) -> Result<Returned, crate::Error> {
             let _ = self.stop.try_send(());
-            Ok(self.returned.recv_timeout(Duration::from_secs(5))?)
+            Ok(self.returned.recv_timeout(Duration::from_secs(30))??)
         }
     }
 }
@@ -552,7 +581,7 @@ mod tests {
     fn atlas_has_both_contours() {
         let atlas = atlas_pixels();
         assert!(atlas[2 * (256 * 1536 + 256)] > 128);
-        assert!(atlas[2 * (420 * 1536 + 256)]<128);
+        assert!(atlas[2 * (420 * 1536 + 256)] < 128);
         assert_eq!(atlas[2 * (352 * 1536 + 1472)], 255);
     }
     #[cfg(not(target_arch = "wasm32"))]

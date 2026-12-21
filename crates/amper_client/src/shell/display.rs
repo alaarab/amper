@@ -529,6 +529,8 @@ const SURFACE_RECREATIONS: u8 = if cfg!(target_arch = "wasm32") { 1 } else { 3 }
 
 /// Window surface, graphics device and active presentation configuration.
 pub struct SurfaceGpu {
+    #[cfg(all(feature = "capture", not(target_arch = "wasm32")))]
+    pub(super) recording: Option<crate::capture::startup::Recording>,
     intro: Option<crate::intro::Player>,
     skip_intro: bool,
     #[cfg(not(target_arch = "wasm32"))]
@@ -606,7 +608,11 @@ impl SurfaceGpu {
             .get_or_insert_with(|| crate::intro::Player::new(&self.gpu, format, area));
         player.area = area;
         window.pre_present_notify();
-        player.present(&self.gpu.device, &self.gpu.queue, frame.texture);
+        #[cfg(all(feature = "capture", not(target_arch = "wasm32")))]
+        {
+            player.recording = self.recording.clone();
+        }
+        player.present(&self.gpu, frame.texture)?;
         let elapsed = player.elapsed();
         if frame.reconfigure {
             self.configure(window);
@@ -727,12 +733,25 @@ impl SurfaceGpu {
         if !config.format.is_srgb() {
             config.view_formats.push(config.format.add_srgb_suffix());
         }
+        #[cfg(all(feature = "capture", not(target_arch = "wasm32")))]
+        if crate::capture::startup::enabled() {
+            if !surface
+                .get_capabilities(&gpu.adapter)
+                .usages
+                .contains(wgpu::TextureUsages::COPY_SRC)
+            {
+                return Err("surface cannot be read for startup recording".into());
+            }
+            config.usage |= wgpu::TextureUsages::COPY_SRC;
+        }
         surface.configure(&gpu.device, &config);
         #[cfg(target_arch = "wasm32")]
         super::marks::mark("amper:surface");
         Ok(Self {
             instance,
             surface: Some(surface),
+            #[cfg(all(feature = "capture", not(target_arch = "wasm32")))]
+            recording: None,
             intro: None,
             skip_intro: false,
             #[cfg(not(target_arch = "wasm32"))]
@@ -1007,6 +1026,10 @@ impl SurfaceGpu {
         }));
         self.gpu.queue.submit([encoder.finish()]);
         window.pre_present_notify();
+        #[cfg(feature = "capture")]
+        if let Some(recording) = &self.recording {
+            recording.write(&self.gpu, &frame.texture.texture)?;
+        }
         self.gpu.queue.present(frame.texture);
         if frame.reconfigure {
             self.configure(window);
@@ -1035,6 +1058,10 @@ impl SurfaceGpu {
             });
         let sample = renderer.draw_first_frame(&self.gpu, &view, self.size, frame)?;
         self.overlay(&view);
+        #[cfg(all(feature = "capture", not(target_arch = "wasm32")))]
+        if let Some(recording) = &self.recording {
+            recording.write(&self.gpu, &acquired.texture.texture)?;
+        }
         Ok(self.finish_present(window, acquired, sample, renderer))
     }
 
@@ -1069,6 +1096,10 @@ impl SurfaceGpu {
             super::marks::mark_counts("amper:pipelines-warm", counts);
         }
         self.overlay(&view);
+        #[cfg(all(feature = "capture", not(target_arch = "wasm32")))]
+        if let Some(recording) = &self.recording {
+            recording.write(&self.gpu, &acquired.texture.texture)?;
+        }
         Ok(self.finish_present(window, acquired, sample, renderer))
     }
 
