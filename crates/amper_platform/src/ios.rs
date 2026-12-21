@@ -274,6 +274,12 @@ mod layers {
         }
     }
 
+    /// The view's safe area insets in points, as UIKit has them now.
+    pub(super) fn safe_insets(view: &AnyObject) -> Insets {
+        // SAFETY: a UIView getter on a live view, on the main thread.
+        unsafe { msg_send![view, safeAreaInsets] }
+    }
+
     /// One line describing the window, view and layer geometry, in points.
     pub(super) fn describe(view: &AnyObject) -> String {
         let mut out = String::new();
@@ -447,21 +453,42 @@ pub fn attach_window(window: &winit::window::Window) {
 /// keyboard, without resizing the window.
 #[cfg(target_os = "ios")]
 pub fn safe_area(window: &winit::window::Window) -> [f32; 4] {
+    // The view's own insets, read each time: winit's inner position and size lag behind a
+    // rotation and keep the portrait insets in landscape.
+    let mut area = match layers::view(window) {
+        Some(view) => {
+            let i = layers::safe_insets(&view);
+            [i.top, i.right, i.bottom, i.left].map(|v| v.max(0.) as f32)
+        }
+        None => winit_safe_area(window),
+    };
+    area[2] = area[2].max(keyboard::covered(
+        window.outer_size().height as f64 / window.scale_factor(),
+    ));
+    thread_local! {
+        static LAST: std::cell::Cell<[f32; 4]> = const { std::cell::Cell::new([-1.; 4]) };
+    }
+    if LAST.replace(area) != area {
+        log_geometry(window, "safe area");
+    }
+    area
+}
+
+/// The safe area from winit's inner and outer geometry, for when the view can't be read.
+#[cfg(target_os = "ios")]
+fn winit_safe_area(window: &winit::window::Window) -> [f32; 4] {
     let (Ok(inner), Ok(outer)) = (window.inner_position(), window.outer_position()) else {
         return [0.; 4];
     };
-    let scale = window.scale_factor();
-    let mut area = insets(
+    insets(
         window.outer_size().into(),
         window.inner_size().into(),
         [
             inner.x.saturating_sub(outer.x),
             inner.y.saturating_sub(outer.y),
         ],
-        scale as f32,
-    );
-    area[2] = area[2].max(keyboard::covered(window.outer_size().height as f64 / scale));
-    area
+        window.scale_factor() as f32,
+    )
 }
 
 /// How the game's sound shares the phone with other apps.
