@@ -77,6 +77,7 @@ intro_pass() {
   local console=$!
   sleep 1.2
   xcrun simctl io "$udid" screenshot "$out/$name-playing.png"
+  alive "$name" "$id" launch "$example"
   background
   xcrun simctl launch "$udid" "$id" >/dev/null
   sleep 8
