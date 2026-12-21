@@ -1,0 +1,611 @@
+//! Optional one-shot publisher animation.
+use crate::{render::wgpu::*, ui::SafeArea};
+
+/// Window startup presentation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Intro {
+    /// Present the game directly.
+    #[default]
+    None,
+    /// Play the Amperhall gate and sting.
+    Amperhall,
+}
+
+const ATLAS: &[u8; 1536 * 512] = include_bytes!("atlas.r8");
+const STING: &[u8] = include_bytes!("sting.wav");
+
+#[derive(Default)]
+struct Timeline {
+    ready: Option<f32>,
+    skip: Option<f32>,
+}
+
+impl Timeline {
+    // The first game frame fixes the transition. Late loads see coal on both sides.
+    fn sample(&self, t: f32) -> [f32; 2] {
+        let ease = |v: f32| {
+            let u = v.clamp(0., 1.);
+            u * u * (3. - 2. * u)
+        };
+        let end = ease((t - 2.15) / 0.45);
+        let Some(ready) = self.ready.filter(|&r| r <= t) else {
+            return [1. - end, 1.];
+        };
+        if let Some(skip) = self.skip.filter(|&s| s <= t) {
+            let at = ready.max(skip);
+            let fade = ease((t - at) / 0.25);
+            let initial = if ready <= 2.15 {
+                1. - ease((at - 2.15) / 0.45)
+            } else {
+                1. - ease((at - ready) / 0.45)
+            };
+            return [
+                if ready <= 2.15 { 1. } else { 1. - end },
+                initial * (1. - fade),
+            ];
+        }
+        if ready <= 2.15 {
+            [1., 1. - end]
+        } else {
+            [1. - end, 1. - ease((t - ready) / 0.45)]
+        }
+    }
+}
+
+fn layout([w, h]: [u32; 2], a: SafeArea) -> [f32; 3] {
+    let w = (w as f32 - a.left - a.right).max(0.);
+    let h = (h as f32 - a.top - a.bottom).max(0.);
+    let short = w.min(h);
+    [
+        a.left + w * 0.5,
+        a.top + h * 0.5,
+        short.clamp(420., 4320.).min(short * 1.4).max(1.) / 1000.,
+    ]
+}
+
+struct Art {
+    pipe: RenderPipeline,
+    group: BindGroup,
+    params: Buffer,
+}
+
+impl Art {
+    fn new(device: &Device, queue: &Queue, format: TextureFormat) -> Self {
+        let shader = device.create_shader_module(include_wgsl!("gate.wgsl"));
+        let pipe = device.create_render_pipeline(&RenderPipelineDescriptor {
+            label: Some("Amperhall"),
+            layout: None,
+            vertex: VertexState {
+                module: &shader,
+                entry_point: Some("vertex"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(FragmentState {
+                module: &shader,
+                entry_point: Some("fragment"),
+                compilation_options: Default::default(),
+                targets: &[Some(ColorTargetState {
+                    format,
+                    blend: Some(BlendState::ALPHA_BLENDING),
+                    write_mask: ColorWrites::ALL,
+                })],
+            }),
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        let atlas = device.create_texture(&TextureDescriptor {
+            label: Some("gate SDF"),
+            size: Extent3d {
+                width: 1536,
+                height: 512,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::R8Unorm,
+            usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            atlas.as_image_copy(),
+            ATLAS,
+            TexelCopyBufferLayout {
+                bytes_per_row: Some(1536),
+                ..Default::default()
+            },
+            atlas.size(),
+        );
+        let sampler = device.create_sampler(&SamplerDescriptor {
+            min_filter: FilterMode::Linear,
+            mag_filter: FilterMode::Linear,
+            ..Default::default()
+        });
+        let params = device.create_buffer(&BufferDescriptor {
+            label: None,
+            size: 32,
+            usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let group = device.create_bind_group(&BindGroupDescriptor {
+            label: None,
+            layout: &pipe.get_bind_group_layout(0),
+            entries: &[
+                BindGroupEntry {
+                    binding: 0,
+                    resource: params.as_entire_binding(),
+                },
+                BindGroupEntry {
+                    binding: 1,
+                    resource: BindingResource::TextureView(&atlas.create_view(&Default::default())),
+                },
+                BindGroupEntry {
+                    binding: 2,
+                    resource: BindingResource::Sampler(&sampler),
+                },
+            ],
+        });
+        Self {
+            pipe,
+            group,
+            params,
+        }
+    }
+    fn draw(
+        &self,
+        device: &Device,
+        queue: &Queue,
+        view: &TextureView,
+        center: [f32; 3],
+        time: [f32; 3],
+        load: bool,
+    ) {
+        let [x, y, s] = center;
+        let [t, light, opacity] = time;
+        queue.write_buffer(
+            &self.params,
+            0,
+            bytemuck::cast_slice(&[x, y, s, t, light, opacity, 0., 0.]),
+        );
+        let mut encoder = device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
+                color_attachments: &[Some(RenderPassColorAttachment {
+                    view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: Operations {
+                        load: if load {
+                            LoadOp::Load
+                        } else {
+                            LoadOp::Clear(Color::BLACK)
+                        },
+                        store: StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+            pass.set_pipeline(&self.pipe);
+            pass.set_bind_group(0, &self.group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        queue.submit([encoder.finish()]);
+    }
+}
+
+#[cfg(all(feature = "capture", not(target_arch = "wasm32")))]
+/// Render the intro against coal at fixed time steps, with a separate WAV track.
+///
+/// # Errors
+/// Returns GPU, readback and file errors or invalid capture parameters.
+pub fn capture(
+    out: &std::path::Path,
+    size: [u32; 2],
+    area: SafeArea,
+    fps: u32,
+    ready: f32,
+    raw: bool,
+) -> Result<(), crate::Error> {
+    use crate::{
+        capture::readback::Staging,
+        shell::gpu::{GpuDevice, extent},
+    };
+    use std::io::Write;
+    if !(1..=240).contains(&fps) || !(0.0..=120.).contains(&ready) || size.contains(&0) {
+        return Err("invalid intro capture dimensions, fps or ready time".into());
+    }
+    let instance = Instance::new(InstanceDescriptor::new_without_display_handle_from_env());
+    let gpu = pollster::block_on(GpuDevice::new(&instance, None, false))?;
+    if size
+        .iter()
+        .any(|&n| n > gpu.device.limits().max_texture_dimension_2d)
+    {
+        return Err("capture exceeds device limit".into());
+    }
+    let format = TextureFormat::Rgba8UnormSrgb;
+    let art = Art::new(&gpu.device, &gpu.queue, format);
+    let target = gpu.device.create_texture(&TextureDescriptor {
+        label: None,
+        size: extent(size),
+        dimension: TextureDimension::D2,
+        format,
+        mip_level_count: 1,
+        sample_count: 1,
+        usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let view = target.create_view(&Default::default());
+    let mut copy = Staging::new(&gpu.device, size)?;
+    std::fs::create_dir_all(out)?;
+    std::fs::write(out.join("sting.wav"), STING)?;
+    let timeline = Timeline {
+        ready: Some(ready),
+        skip: None,
+    };
+    gpu.health.check()?;
+    let mut stream = if raw {
+        Some(std::fs::File::create(out.join("frames.rgba"))?)
+    } else {
+        None
+    };
+    for i in 0..((ready + 0.45).max(2.6) * fps as f32).round() as u32 {
+        let t = i as f32 / fps as f32;
+        let [light, alpha] = timeline.sample(t);
+        art.draw(
+            &gpu.device,
+            &gpu.queue,
+            &view,
+            layout(size, area),
+            [t, light * alpha, 1.],
+            false,
+        );
+        copy.submit(&gpu, &target);
+        let frame = copy.read(&gpu.device)?;
+        gpu.health.check()?;
+        if let Some(file) = &mut stream {
+            file.write_all(&frame.rgba)?;
+        } else {
+            frame.save_png(out.join(format!("{i:05}.png")))?;
+        }
+    }
+    Ok(())
+}
+
+use crate::shell::gpu::GpuDevice;
+use web_time::Instant;
+
+pub(crate) struct Player {
+    art: Art,
+    start: Option<Instant>,
+    timeline: Timeline,
+    format: TextureFormat,
+    pub area: SafeArea,
+}
+
+impl Player {
+    /// Prepare the atlas and pipeline for the surface format.
+    pub(crate) fn new(gpu: &GpuDevice, format: TextureFormat, area: SafeArea) -> Self {
+        Self {
+            format,
+            art: Art::new(&gpu.device, &gpu.queue, format),
+            start: None,
+            timeline: Timeline::default(),
+            area,
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    /// Begin the browser timeline after blocking setup on the coal frame.
+    pub(crate) fn resume(&mut self) {
+        self.start = Some(Instant::now());
+    }
+    /// Time since the first presentation, in seconds.
+    pub(crate) fn elapsed(&self) -> f32 {
+        self.start.map_or(0., |start| start.elapsed().as_secs_f32())
+    }
+    /// Latch the first skip request.
+    pub(crate) fn skip(&mut self) {
+        let t = self.elapsed();
+        self.timeline.skip.get_or_insert(t);
+    }
+    /// Paint a standalone frame and present the surface texture.
+    pub(crate) fn present(&mut self, device: &Device, queue: &Queue, frame: SurfaceTexture) {
+        let view = frame.texture.create_view(&TextureViewDescriptor {
+            format: Some(self.format),
+            ..Default::default()
+        });
+        let size = [frame.texture.width(), frame.texture.height()];
+        self.paint(device, queue, &view, size, false);
+        queue.present(frame);
+        self.start.get_or_insert_with(Instant::now);
+    }
+    /// Composite the lockup and return whether the game is now unobscured.
+    pub(crate) fn paint(
+        &mut self,
+        device: &Device,
+        queue: &Queue,
+        view: &TextureView,
+        size: [u32; 2],
+        game: bool,
+    ) -> bool {
+        let t = self.elapsed();
+        if game {
+            self.timeline.ready.get_or_insert(t);
+        }
+        let [light, opacity] = self.timeline.sample(t);
+        if opacity <= 0. {
+            return true;
+        }
+        self.art.draw(
+            device,
+            queue,
+            view,
+            layout(size, self.area),
+            [t, light, opacity],
+            game,
+        );
+        false
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+mod native {
+    use super::*;
+
+    use std::{
+        sync::mpsc::{self, Receiver, SyncSender},
+        time::Duration,
+    };
+
+    type Returned = (Surface<'static>, Player);
+    pub(crate) struct Worker {
+        stop: SyncSender<()>,
+        returned: Receiver<Returned>,
+    }
+    impl Worker {
+        /// Move presentation to a paced thread while the game loads.
+        pub(crate) fn spawn(
+            surface: Surface<'static>,
+            mut player: Player,
+            gpu: &GpuDevice,
+        ) -> Result<Self, crate::Error> {
+            let device = gpu.device.clone();
+            let queue = gpu.queue.clone();
+            let (stop, signal) = mpsc::sync_channel(1);
+            let (send, returned) = mpsc::sync_channel(1);
+            std::thread::Builder::new()
+                .name("amper-intro".into())
+                .spawn(move || {
+                    let frame = Duration::from_nanos(16_666_667);
+                    // Only this thread owns the surface until the last texture is
+                    // presented. Use deadlines relative to the first present to avoid drift.
+                    let start = player.start.unwrap_or_else(Instant::now);
+                    for tick in 1..=157 {
+                        let next = start + frame * tick;
+                        if next + frame < Instant::now() {
+                            continue;
+                        }
+                        if !matches!(
+                            signal.recv_timeout(next.saturating_duration_since(Instant::now())),
+                            Err(mpsc::RecvTimeoutError::Timeout)
+                        ) {
+                            break;
+                        }
+                        match surface.get_current_texture() {
+                            CurrentSurfaceTexture::Success(image)
+                            | CurrentSurfaceTexture::Suboptimal(image) => {
+                                player.present(&device, &queue, image)
+                            }
+                            CurrentSurfaceTexture::Timeout | CurrentSurfaceTexture::Occluded => (),
+                            _ => break,
+                        }
+                        if player.elapsed() >= 2.6 {
+                            break;
+                        }
+                    }
+                    let _ = send.send((surface, player));
+                })?;
+            Ok(Self { stop, returned })
+        }
+        /// Recover exclusive surface ownership before the next acquisition.
+        pub(crate) fn finish(self) -> Result<Returned, crate::Error> {
+            let _ = self.stop.try_send(());
+            Ok(self.returned.recv_timeout(Duration::from_secs(5))?)
+        }
+    }
+}
+use crate::audio::{Audio, Bus, Emit, VoiceHandle};
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use native::Worker;
+pub(crate) fn audible(master: f32, ui: f32, muted: bool) -> bool {
+    !muted && master * ui > 0.
+}
+pub(crate) fn prepare(audio: &mut Audio, muted: bool) -> Option<crate::audio::SoundId> {
+    if !audible(
+        audio.bus_volume(Bus::Master),
+        audio.bus_volume(Bus::Ui),
+        muted,
+    ) {
+        return None;
+    }
+    let bank = crate::DataPath::from_bytes(
+        "intro.json",
+        br#"{"amperhall.intro":{"files":["sting.wav"],"bus":"ui"}}"#.as_slice(),
+        0,
+    );
+    audio.load_bank_with(&bank, |_| Ok(STING.into())).ok()?;
+    audio.sound("amperhall.intro")
+}
+
+pub(crate) fn play(audio: &mut Audio, sound: Option<crate::audio::SoundId>) -> Option<VoiceHandle> {
+    audio.play(sound?, Emit::Ui, &Default::default())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn normal_early_and_once_per_launch() {
+        assert_eq!(crate::app::AppConfig::default().intro, Intro::None);
+        let timeline = Timeline {
+            ready: Some(0.2),
+            skip: None,
+        };
+        assert_eq!(timeline.sample(0.), [1., 1.]);
+        assert_eq!(timeline.sample(2.15), [1., 1.]);
+        assert!((timeline.sample(2.375)[1] - 0.5).abs() < 0.001);
+        for t in [2.61, 5., 500.] {
+            assert_eq!(timeline.sample(t)[1], 0.);
+        }
+    }
+    #[test]
+    fn late_game_holds_coal() {
+        let timeline = Timeline {
+            ready: Some(15.),
+            skip: None,
+        };
+        for t in [2.61, 10., 15.] {
+            assert_eq!(timeline.sample(t), [0., 1.]);
+        }
+        assert!((timeline.sample(15.225)[1] - 0.5).abs() < 0.001);
+        assert_eq!(timeline.sample(15.5), [0., 0.]);
+    }
+    #[test]
+    fn skip_before_or_after_ready() {
+        for (ready, skip) in [(4., 0.4), (0.1, 1.), (0.1, 2.3)] {
+            let timeline = Timeline {
+                ready: Some(ready),
+                skip: Some(skip),
+            };
+            let at = ready.max(skip);
+            assert!(timeline.sample(at)[1] > 0.);
+            assert_eq!(timeline.sample(at + 0.25)[1], 0.);
+        }
+    }
+    #[test]
+    fn safe_lockup() {
+        for [w, h] in [
+            [1920, 1080],
+            [3440, 1440],
+            [5120, 1440],
+            [1024, 768],
+            [2532, 1170],
+            [768, 1024],
+            [390, 844],
+            [320, 180],
+            [7680, 4320],
+        ] {
+            let a = if w == 2532 {
+                SafeArea {
+                    left: 141.,
+                    right: 141.,
+                    bottom: 63.,
+                    top: 0.,
+                }
+            } else {
+                SafeArea::ZERO
+            };
+            let [x, y, s] = layout([w, h], a);
+            // Include the widest tracking and the outer rivets.
+            assert!(x - 310. * s > a.left && x + 310. * s < w as f32 - a.right);
+            assert!(y - 165. * s > a.top && y + 165. * s < h as f32 - a.bottom);
+        }
+    }
+    #[test]
+    fn atlas_has_both_contours() {
+        assert_eq!(ATLAS[256 * 1536 + 256], 255);
+        assert_eq!(ATLAS[420 * 1536 + 256], 0);
+        assert_eq!(ATLAS[352 * 1536 + 1472], 255);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn volume_and_bank() {
+        use crate::audio::{Audio, Bus};
+        assert!(!audible(1., 1., true));
+        assert!(!audible(0., 1., false));
+        assert!(!audible(1., 0., false));
+        let mut audio = Audio::with_capacity(2);
+        audio.set_bus_volume(Bus::Master, 0.5);
+        audio.set_bus_volume(Bus::Ui, 0.4);
+        let sound = prepare(&mut audio, false);
+        assert!(sound.is_some());
+        assert_eq!(
+            audio.bus_volume(Bus::Master) * audio.bus_volume(Bus::Ui),
+            0.2
+        );
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn intro_pixels() -> Result<(), crate::Error> {
+        use crate::{capture::readback::Staging, shell::gpu::extent};
+        let mut desc = InstanceDescriptor::new_without_display_handle_from_env();
+        desc.backends = Backends::VULKAN;
+        let gpu = pollster::block_on(GpuDevice::new(&Instance::new(desc), None, true))?;
+        let format = TextureFormat::Rgba8UnormSrgb;
+        let art = Art::new(&gpu.device, &gpu.queue, format);
+        gpu.health.check()?;
+        for size in [[640, 360], [360, 640]] {
+            let tex = gpu.device.create_texture(&TextureDescriptor {
+                label: None,
+                size: extent(size),
+                dimension: TextureDimension::D2,
+                format,
+                mip_level_count: 1,
+                sample_count: 1,
+                usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            let mut copy = Staging::new(&gpu.device, size)?;
+            let center = layout(size, SafeArea::ZERO);
+            for t in [0., 0.6, 0.85, 1.8] {
+                art.draw(
+                    &gpu.device,
+                    &gpu.queue,
+                    &tex.create_view(&Default::default()),
+                    center,
+                    [t, 1., 1.],
+                    false,
+                );
+                copy.submit(&gpu, &tex);
+                let image = copy.read(&gpu.device)?;
+                gpu.health.check()?;
+                if t == 0. {
+                    assert!(
+                        image
+                            .rgba
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .all(|p| *p == [18, 15, 14, 255])
+                    );
+                } else {
+                    if t > 1.6 {
+                        // Project the text band onto X. Every capital should form
+                        // its own island, with a dark gap before the next.
+                        let [cx, cy, s] = center;
+                        let pixel = |x: usize, y: usize| image.rgba[(y * size[0] as usize + x) * 4];
+                        let mut visible = false;
+                        let mut letters = 0;
+                        for x in 0..size[0] as usize {
+                            let ink = ((cy + 60. * s) as usize..(cy + 120. * s) as usize)
+                                .any(|y| pixel(x, y) > 150);
+                            letters += usize::from(ink && !visible);
+                            visible = ink;
+                        }
+                        assert_eq!(letters, 9);
+                        let y = (cy - 156. * s) as usize;
+                        assert!(pixel(cx as usize, y) < 55);
+                    }
+                    let rows = image.rgba.chunks_exact(size[0] as usize * 4);
+                    let bright = |row: &[u8]| row.as_chunks::<4>().0.iter().any(|p| p[0] > 175);
+                    assert!(rows.clone().take(size[1] as usize / 2).any(bright));
+                    assert_eq!(rows.skip(size[1] as usize / 2 + 10).any(bright), t > 1.6);
+                }
+            }
+        }
+        Ok(())
+    }
+}

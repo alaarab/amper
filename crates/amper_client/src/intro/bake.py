@@ -1,5 +1,6 @@
 """Rebuild the R8 atlas and provisional audition sound with Pillow, NumPy and SciPy."""
 from pathlib import Path
+import sys
 import wave
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
@@ -38,5 +39,5 @@ def placeholder():
         f.setparams((1,2,rate,0,"NONE",""))
         f.writeframes((tone*np.clip((2.6-t)*3,0,1)*32000).astype("<i2").tobytes())
 
-if __name__ == "__main__":
+if __name__ == "__main__" and "--placeholder" in sys.argv:
     placeholder()

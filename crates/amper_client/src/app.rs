@@ -1,5 +1,6 @@
 //! The game's phase hooks and shared frame driver.
 
+pub use crate::intro::Intro;
 pub use crate::shell::{DisplayStatus, ShellEvent, ShellRequests};
 pub use crate::{Capacities, DataRoot};
 use crate::{
@@ -35,6 +36,8 @@ pub(crate) static ANDROID_FILES_DIR: std::sync::OnceLock<std::path::PathBuf> =
 /// key, an optional Steam app id and canvas id, an optional fixed clock and capacities.
 #[derive(Clone, Debug)]
 pub struct AppConfig {
+    /// Optional publisher animation before the first game frame.
+    pub intro: Intro,
     /// Initial window caption.
     pub title: &'static str,
     /// Game data root, defaulting to `data`.
@@ -63,6 +66,7 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             title: "Client",
+            intro: Intro::None,
             data: DataRoot::new("data"),
             assets: DataRoot::new("assets"),
             settings_key: "amper_client",
@@ -673,7 +677,7 @@ pub(crate) struct Runtime<G> {
     #[cfg(target_os = "ios")]
     ios_text: crate::ios_text::IosText,
     clipboard: crate::clipboard::HostClipboard,
-    input: Input,
+    pub(crate) input: Input,
     binding_warnings: Vec<BindingWarning>,
     render: RenderSetup,
     settings: Settings,

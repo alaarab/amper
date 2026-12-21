@@ -529,6 +529,10 @@ const SURFACE_RECREATIONS: u8 = if cfg!(target_arch = "wasm32") { 1 } else { 3 }
 
 /// Window surface, graphics device and active presentation configuration.
 pub struct SurfaceGpu {
+    intro: Option<crate::intro::Player>,
+    skip_intro: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    worker: Option<crate::intro::Worker>,
     instance: Instance,
     /// The window surface. `None` while the app is suspended on a platform that takes the window
     /// away (Android, iOS); the device, pipelines and assets stay for [`SurfaceGpu::restore`].
@@ -560,6 +564,89 @@ pub struct Acquired {
 }
 
 impl SurfaceGpu {
+    pub(super) fn playing(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.worker.is_some() {
+            return true;
+        }
+        self.intro.is_some()
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(super) fn resume_intro(&mut self) {
+        if let Some(intro) = &mut self.intro {
+            intro.resume();
+        }
+    }
+
+    pub(super) fn update_intro_area(&mut self, area: crate::ui::SafeArea) {
+        if let Some(intro) = &mut self.intro {
+            intro.area = area;
+        }
+    }
+
+    pub(super) fn skip(&mut self) {
+        self.skip_intro = true;
+        if let Some(player) = &mut self.intro {
+            player.skip();
+        }
+    }
+
+    pub(super) fn intro_frame(
+        &mut self,
+        window: &Arc<Window>,
+        area: crate::ui::SafeArea,
+    ) -> Result<f32, Error> {
+        let Some(frame) = self.acquire(window)? else {
+            return Ok(0.);
+        };
+        let format = self.format();
+        let player = self
+            .intro
+            .get_or_insert_with(|| crate::intro::Player::new(&self.gpu, format, area));
+        player.area = area;
+        window.pre_present_notify();
+        player.present(&self.gpu.device, &self.gpu.queue, frame.texture);
+        let elapsed = player.elapsed();
+        if frame.reconfigure {
+            self.configure(window);
+        }
+        Ok(elapsed)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn animate(&mut self) -> Result<(), Error> {
+        if let Some(player) = self.intro.take() {
+            let surface = self.surface.take().ok_or("intro has no surface")?;
+            self.worker = Some(crate::intro::Worker::spawn(surface, player, &self.gpu)?);
+        }
+        Ok(())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn handoff(&mut self, window: &Window) -> Result<(), Error> {
+        if let Some(worker) = self.worker.take() {
+            let (surface, player) = worker.finish()?;
+            self.surface = Some(surface);
+            self.intro = Some(player);
+            if self.size != [self.config.width, self.config.height] {
+                self.configure(window);
+            }
+        }
+        Ok(())
+    }
+
+    fn overlay(&mut self, view: &wgpu::TextureView) {
+        if self.skip_intro {
+            self.skip();
+        }
+        if self.intro.as_mut().is_some_and(|intro| {
+            intro.paint(&self.gpu.device, &self.gpu.queue, view, self.size, true)
+        }) {
+            self.intro = None;
+        }
+    }
+
     /// Initialize a surface and compatible device for the window.
     ///
     /// # Errors
@@ -646,6 +733,10 @@ impl SurfaceGpu {
         Ok(Self {
             instance,
             surface: Some(surface),
+            intro: None,
+            skip_intro: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            worker: None,
             config,
             supported,
             gpu,
@@ -742,6 +833,12 @@ impl SurfaceGpu {
     /// assets stay; [`Self::restore`] makes a surface for the next window and configures it. The
     /// caller releases the frame's surface texture first.
     pub fn suspend(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(worker) = self.worker.take()
+            && let Ok((_, player)) = worker.finish()
+        {
+            self.intro = Some(player);
+        }
         self.surface = None;
     }
 
@@ -837,6 +934,8 @@ impl SurfaceGpu {
         if self.size.contains(&0) {
             return Ok(None);
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        self.handoff(window)?;
         let Some(surface) = self.surface.as_ref() else {
             return Ok(None);
         };
@@ -935,6 +1034,7 @@ impl SurfaceGpu {
                 ..Default::default()
             });
         let sample = renderer.draw_first_frame(&self.gpu, &view, self.size, frame)?;
+        self.overlay(&view);
         Ok(self.finish_present(window, acquired, sample, renderer))
     }
 
@@ -968,6 +1068,7 @@ impl SurfaceGpu {
             super::marks::mark_counts("amper:pipelines-ready", counts);
             super::marks::mark_counts("amper:pipelines-warm", counts);
         }
+        self.overlay(&view);
         Ok(self.finish_present(window, acquired, sample, renderer))
     }
 
