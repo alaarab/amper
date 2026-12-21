@@ -46,27 +46,40 @@ run_one() {
   local pass
   for pass in portrait landscape; do
     local name=$example-$pass
+    # The console stays attached while the app runs and ends when it is terminated.
     SIMCTL_CHILD_AMPER_IOS_ORIENTATION=$pass SIMCTL_CHILD_AMPER_IOS_GEOMETRY=1 \
-      xcrun simctl launch --terminate-running-process \
-      --stdout="$out/$name-stdout.txt" --stderr="$out/$name-stderr.txt" "$udid" "$id"
+      xcrun simctl launch --terminate-running-process --console-pty "$udid" "$id" \
+      > "$out/$name-stdout.txt" 2>&1 < /dev/null &
+    local console=$!
     sleep 20
     xcrun simctl io "$udid" screenshot "$out/$name-launch.png"
     alive "$name" "$id" launch "$example"
-    xcrun simctl launch "$udid" com.apple.Preferences >/dev/null
-    sleep 5
+    background
     xcrun simctl launch "$udid" "$id" >/dev/null
     sleep 8
     xcrun simctl io "$udid" screenshot "$out/$name-resumed.png"
     alive "$name" "$id" resume "$example"
     xcrun simctl terminate "$udid" "$id"
-    grep -h "amper ios geometry" "$out/$name-stderr.txt" || true
+    wait "$console" 2>/dev/null || true
+    grep -h "amper ios geometry" "$out/$name-stdout.txt" || true
   done
+}
+# Send the app to the background by opening Settings. A freshly booted simulator sometimes
+# refuses the first launch, so try a few times.
+background() {
+  local try
+  for try in 1 2 3; do
+    xcrun simctl launch "$udid" com.apple.Preferences >/dev/null && { sleep 5; return; }
+    sleep 3
+  done
+  echo "could not open Settings to background the app" >&2
+  return 1
 }
 alive() {
   # Read the whole list: grep -q would stop early and break the pipe under pipefail.
   xcrun simctl spawn "$udid" launchctl list | grep -F "$2" >/dev/null && return
   echo "$1 stopped after $3" >&2
-  cat "$out/$1-stdout.txt" "$out/$1-stderr.txt" >&2 2>/dev/null || true
+  cat "$out/$1-stdout.txt" >&2 2>/dev/null || true
   xcrun simctl spawn "$udid" log show --last 3m --style compact \
     --predicate "process == \"${4:-$1}\"" > "$out/$1-log.txt" 2>&1 || true
   tail -60 "$out/$1-log.txt" >&2
@@ -88,6 +101,6 @@ run_sim() {
   for example in "$@"; do run_one "$example"; done
 }
 export SIMCTL_CHILD_RUST_BACKTRACE=1 SIMCTL_CHILD_RUST_LOG=info
-export -f run_sim run_one alive; export udid out CARGO_TARGET_DIR
+export -f run_sim run_one alive background; export udid out CARGO_TARGET_DIR
 ${AMPER_SIM_WRAPPER:-} bash -c 'run_sim "$@"' run_sim "${examples[@]}"
 echo "ios-sim: ${examples[*]} launched and resumed; screenshots in $out"
