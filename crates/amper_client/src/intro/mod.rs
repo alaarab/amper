@@ -663,7 +663,7 @@ mod tests {
             });
             let mut copy = Staging::new(&gpu.device, size)?;
             let center = layout(size, SafeArea::ZERO);
-            for t in [0., 0.6, 0.85, 1.8] {
+            for t in [0., 0.6, 50. / 60., 51. / 60., 1.8] {
                 art.draw(
                     &gpu.device,
                     &gpu.queue,
@@ -685,6 +685,17 @@ mod tests {
                             .all(|p| *p == [18, 15, 14, 255])
                     );
                 } else {
+                    if (0.83..0.86).contains(&t) {
+                        // Check inside the crown, well below the flare.
+                        let [x, y, s, ..] = center;
+                        let index = (y - 128. * s) as usize * size[0] as usize + x as usize;
+                        let red = image.rgba[index * 4];
+                        if t < 0.85 {
+                            assert!(red < 160, "premature join {red}");
+                        } else {
+                            assert!(red > 220, "open weld {red}");
+                        }
+                    }
                     if t > 1.6 {
                         // Project the text band onto X. Every capital should form
                         // its own island, with a dark gap before the next.

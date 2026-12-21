@@ -35,8 +35,8 @@ fn rivet(base:vec3f, q:vec2f, radius:f32, opacity:f32) -> vec3f {
     let t=u.t;
     if u.light<=0. {
         let q=(pixel.xy-u.corner)/u.scale;
-        let pulse=.79+.21*cos(3.14159*(t-4.));
-        return vec4f(linear(rivet(coal,q,9.26,u.cue*pulse)),u.opacity);
+        let pulse=.79+.21*cos(6.2831853*(t-3.18)/1.9);
+        return vec4f(linear(rivet(coal,q,10.185185,u.cue*pulse)),u.opacity);
     }
     let g=p+vec2f(0,65);
     let r=length(g*vec2f(.87,1.));
@@ -48,21 +48,27 @@ fn rivet(base:vec3f, q:vec2f, radius:f32, opacity:f32) -> vec3f {
     if all(abs(g)<vec2f(102.)) {
         let field=textureSampleLevel(atlas,linear_sampler,(g*2.5+256.)/vec2f(1536,512),0.).rg;
         let d=(field.r*255.-128.)/7.5;
-        let age=t-(.21+field.g*255./400.);
+        let forged=t-(.21+field.g*255./400.);
+        // Project onto the 3:2 roof. Keep the two lips apart through
+        // frame 50, with 12 physical pixels per side left at 1080p on 48.
+        let along=abs(g.x)*1.20185;
+        let depth=(g.y+81.6-abs(g.x)*.666667)*.83205;
+        let lip=along/(1.+.18*bell((depth-18.)/12.));
+        let join=t-.850+lip*.0045;
+        let age=select(forged,min(forged,join),g.y < -31.);
         let front=age*360.;
         let coverage=edge(d);
         let ghost=edge(.695-abs(d))*smoothstep(.145,.235,t);
         c=mix(c,bronze,.31*ghost);
         let spill=bell(min(d,0.)/9.)*bell(front/11.)*smoothstep(-16.,-5.,d);
         c+=vec3f(56,31,11)*spill;
-        // Start exactly on frame 51 and carry a rounded wave along the
-        // shoulders. Feather the front within each frame, then let it ring.
-        let travel=length(g+vec2f(0,81.6));
-        let strike=t-.850-.05*clamp((travel-4.)/99.,0.,1.);
+        // A four-pixel glint travels out from the weld. Feather the leading
+        // edge along each slope, then let the light ring for 55 ms.
+        let strike=t-.850-.050*clamp(along/103.84,0.,1.);
         let roof=1.-smoothstep(-28.,-12.,g.y);
-        let arrival=smoothstep(-.011,0.,strike);
-        let decay=exp(-max(strike,0.)/.055);
-        let hit=select(0.,arrival*decay*roof,t>=.850);
+        let seam=edge(3.7037-depth);
+        let wave=smoothstep(-.007,0.,strike)*exp(-max(strike,0.)/.055);
+        let hit=select(0.,wave*roof*mix(.28,1.,seam),t>=.850);
         let base=mix(gold,bronze,.25*smoothstep(-82.,77.,g.y));
         let slope=abs(g.y+81.6+g.x*.666667)*.832;
         let lintel=abs(g.y-33.6);
@@ -76,7 +82,7 @@ fn rivet(base:vec3f, q:vec2f, radius:f32, opacity:f32) -> vec3f {
     let flash=t-.850;
     if flash>=0. && flash<.15 {
         let apex=g+vec2f(0,81.6);
-        let streak=bell(apex.y/1.1)*bell(apex.x/91.);
+        let streak=bell(apex.y/1.1)*bell(apex.x/45.5);
         let bloom=bell(length(apex)/23.);
         let flare=exp(-flash/.055)*(1.-smoothstep(.095,.15,flash));
         c=mix(c,glint,flare*(.48*streak+.44*bloom));
@@ -101,13 +107,13 @@ fn rivet(base:vec3f, q:vec2f, radius:f32, opacity:f32) -> vec3f {
     let width=max(1.1574,1./u.scale);
     c=mix(c,bronze,.75*rule*edge(width-abs(rp.y))*edge(-rp.x));
     c=rivet(c,rp,7.407,rule);
-    if abs(p.x)<310. && abs(p.y)<240. && t>.7 {
+    if abs(p.x)<310. && abs(p.y)<240. && t>.7 && t<1.55 {
         for(var i=0;i<7;i++){
             let k=f32(i);
-            let age=(t-.72-fract(k*.618)*.89);
+            let age=(t-.72-fract(k*.618)*.33);
             let ember=vec2f(sin(k*2.4+1.)*(131.+k*18.)+15.*age,18.-k*13.-age*(74.+k*7.));
             let v=p-ember;
-            c+=gold*.54*exp(-dot(v,v)*.59)*smoothstep(0.,.3,age)*(1.-smoothstep(.45,1.05,age));
+            c+=gold*.54*(1.-smoothstep(1.20,1.55,t))*exp(-dot(v,v)*.59)*smoothstep(0.,.3,age)*(1.-smoothstep(.45,1.05,age));
         }
     }
     // Fixed interleaved gradient noise in display codes. Fade it with the
