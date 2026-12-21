@@ -197,6 +197,25 @@ and adding one `[patch.crates-io]` line for `wgpu-hal` to the root `Cargo.toml` 
   `AccessibilitySettings::screen_shake` is now a `ScreenShake` instead of an `f32`: use
   `f32::from(level)` for the old strength. Saved numbers load as the nearest level.
 
+## 0.3.10
+
+Tagged `v0.3.10` on 2026-12-21. Move from `v0.3.9` by changing the tag, including the `wgpu-hal` line
+under `[patch.crates-io]`.
+
+- **Browsers and pinned clients on one server.** `QuicServer::bind_with_named_certificates` adds PEM
+  identities chosen by the TLS server name a client asks for. A browser dials a hostname with a
+  publicly trusted certificate and no `serverCertificateHashes`; native clients keep dialing the
+  address with their long-lived pin, and everyone lands in the same rooms. Each pair reloads on its
+  own when renewed. See [Serve browsers and pinned clients from one server](dedicated-server.md).
+- **Releases from an HTTPS host.** `amper_update`'s `http` feature adds `HttpSource`, which fetches a
+  release from a plain HTTPS host by manifest path, checks the manifest signature with the game's
+  release keys, reads regions from the host's `regions.json` and resumes a cut file with `Range`.
+- **iOS text fields and screen fit.** The field being edited is backed by a UIKit text field, so
+  Paste, the QuickType bar, dictation and password AutoFill work; a `text_input`'s `autofill`
+  property says whether it holds a username, password or new password. The game fills the screen
+  after returning from the background, and the safe area comes from the view, so landscape layouts
+  stay clear of the Dynamic Island.
+
 ## 0.3.9
 
 Tagged `v0.3.9` on 2026-12-18. Move from `v0.3.8` by changing the tag, including the `wgpu-hal` line

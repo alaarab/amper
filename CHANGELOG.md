@@ -7,16 +7,15 @@ change a JSON key.
 
 ## [Unreleased]
 
-### Fixed
+## [0.3.10] - 2026-12-21
 
-- iOS: the game fills the screen after the app returns from the background or
-  the app switcher. Each new surface used to add another Metal layer under the
-  view, and the old one, holding its last frame, showed around the new one.
-  The surface now stays while the app is inactive, and the client keeps one
-  Metal layer, sized to the view, on every resize and resume.
-- iOS: the safe area comes from the view's own insets, so a landscape game
-  lays out clear of the Dynamic Island. winit's inner geometry kept the
-  portrait insets after a rotation.
+Browser players and pinned desktop clients can share one server: a dedicated
+server can hold a publicly trusted certificate for a browser hostname next to
+the long-lived certificate its native clients pin. `amper_update` can also
+download releases from a plain HTTPS host. On iOS the game fills the screen
+after a resume, lays out by the view's own safe area, and text fields take
+Paste and password AutoFill. Games move from `v0.3.9` by changing the tag,
+including the `wgpu-hal` patch line. Nothing else changes for existing callers.
 
 ### Added
 
@@ -41,6 +40,17 @@ change a JSON key.
   (`https://dl.amperhall.com/<game>/<platform>/`, files by manifest path), checks the manifest
   signature with the game's release keys, fills regions from the host's `regions.json`, and
   resumes a cut file with `Range`. Use it first and keep the game server as the fallback.
+
+### Fixed
+
+- iOS: the game fills the screen after the app returns from the background or
+  the app switcher. Each new surface used to add another Metal layer under the
+  view, and the old one, holding its last frame, showed around the new one.
+  The surface now stays while the app is inactive, and the client keeps one
+  Metal layer, sized to the view, on every resize and resume.
+- iOS: the safe area comes from the view's own insets, so a landscape game
+  lays out clear of the Dynamic Island. winit's inner geometry kept the
+  portrait insets after a rotation.
 
 ## [0.3.9] - 2026-12-20
 
