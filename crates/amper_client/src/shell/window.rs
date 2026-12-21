@@ -126,6 +126,7 @@ where
     #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
     let mut app = App {
         skip_intro: false,
+        pending_intro: None,
         intro_area: crate::ui::SafeArea::ZERO,
         sting: None,
         #[cfg(target_os = "android")]
@@ -1074,6 +1075,7 @@ fn mark_renderer(
 
 struct App<G, F> {
     skip_intro: bool,
+    pending_intro: Option<Instant>,
     intro_area: crate::ui::SafeArea,
     sting: Option<crate::audio::VoiceHandle>,
     #[cfg(target_os = "android")]
@@ -1149,10 +1151,12 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
     /// Sizes the surface and creates the game runtime: the first half of `activate`.
     fn start_game(
         &mut self,
-        mut surface: SurfaceGpu,
-        window: &Arc<Window>,
+        surface: SurfaceGpu,
+        #[cfg(not(target_arch = "wasm32"))] window: &Arc<Window>,
+        #[cfg(not(target_arch = "wasm32"))] first: Option<display::Acquired>,
     ) -> Result<Started<G>, Error> {
-        surface.resize(display::drawable_size(window), window);
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut surface = surface;
         let settings = self.settings.take().expect("initial settings");
         let confirmed = settings.display.clone();
         let make = self.make.take().expect("game factory");
@@ -1187,14 +1191,25 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
             make,
             #[cfg(not(target_arch = "wasm32"))]
             |cx| {
-                if self.config.intro == crate::Intro::Amperhall {
+                if let Some(frame) = first {
                     let sound = crate::intro::prepare(cx.audio, muted || self.skip_intro);
-                    surface.intro_frame(window, self.intro_area)?;
-                    if surface.playing() {
-                        self.sting = crate::intro::play(cx.audio, sound);
-                        surface.animate()?;
-                        #[cfg(target_os = "windows")]
-                        reveal(&mut self.hidden_since, window);
+                    match surface
+                        .intro_frame(window, frame)
+                        .and_then(|()| surface.animate())
+                    {
+                        Ok(()) => {
+                            self.sting = crate::intro::play(cx.audio, sound);
+                            #[cfg(target_os = "windows")]
+                            reveal(&mut self.hidden_since, window);
+                        }
+                        Err(error) => {
+                            surface.abandon_intro(&error);
+
+                            #[cfg(feature = "capture")]
+                            if let Some(recording) = &surface.recording {
+                                recording.done()?;
+                            }
+                        }
                     }
                 }
                 let game = make(cx)?;
@@ -1206,6 +1221,9 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
         let staged = runtime.render_setup().has_pack_pipelines();
         #[cfg(not(target_arch = "wasm32"))]
         let staged = menu_first && Compiling::supported(&surface);
+        if !surface.playing() {
+            self.config.intro = crate::Intro::None;
+        }
         // Only desktop menu-first leaves constructor edits pending. The
         // initial renderer uses the adapter's negotiated startup profile.
         let confirmed = if staged && !cfg!(target_arch = "wasm32") {
@@ -1240,24 +1258,53 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
                 let Some(ready) = self.pending.borrow_mut().take() else {
                     return Ok(());
                 };
-                #[cfg(target_arch = "wasm32")]
-                let ready = {
-                    let mut surface = ready?;
-                    if self.config.intro == crate::Intro::Amperhall {
-                        if !surface.playing() {
-                            super::status::set_window_status(window, "intro");
-                            surface.resize(display::drawable_size(window), window);
-                            surface.intro_frame(window, self.intro_area)?;
-                            // Let the browser composite coal. Start fetches in make on
-                            // the next turn, before the first animated frame.
+                let mut surface = ready?;
+                surface.resize(display::drawable_size(window), window);
+                #[cfg(not(target_arch = "wasm32"))]
+                let mut first = None;
+                if self.config.intro == crate::Intro::Amperhall && !surface.playing() {
+                    #[cfg(target_arch = "wasm32")]
+                    super::status::set_window_status(window, "intro");
+                    let since = self.pending_intro.get_or_insert_with(Instant::now);
+                    let attempt =
+                        crate::intro::guard(|| surface.prepare_intro(window, self.intro_area));
+                    let failure = match attempt {
+                        Ok(None) if since.elapsed().as_secs_f32() < 2.0 => {
                             *self.pending.borrow_mut() = Some(Ok(surface));
                             window.request_redraw();
                             return Ok(());
                         }
+                        Ok(None) => Some(Error::from("initial intro acquisition timed out")),
+                        Err(error) => Some(error),
+                        Ok(Some(frame)) => {
+                            #[cfg(not(target_arch = "wasm32"))]
+                            {
+                                first = Some(frame);
+                                None
+                            }
+                            #[cfg(target_arch = "wasm32")]
+                            match surface.intro_frame(window, frame) {
+                                Ok(()) => {
+                                    *self.pending.borrow_mut() = Some(Ok(surface));
+                                    window.request_redraw();
+                                    return Ok(());
+                                }
+                                Err(error) => Some(error),
+                            }
+                        }
+                    };
+                    if let Some(error) = failure {
+                        surface.abandon_intro(&error);
+                        self.config.intro = crate::Intro::None;
                     }
-                    Ok::<_, Error>(surface)
-                };
-                let started = self.start_game(ready?, window)?;
+                }
+                let started = self.start_game(
+                    surface,
+                    #[cfg(not(target_arch = "wasm32"))]
+                    window,
+                    #[cfg(not(target_arch = "wasm32"))]
+                    first,
+                )?;
                 // The browser builds the renderer on the next frame: each is seconds of work
                 // on a slow machine, and the page draws and answers input in between.
                 #[cfg(target_arch = "wasm32")]
@@ -2256,6 +2303,21 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> Applicat
         if self.live.is_some() {
             return;
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(started) = &mut self.started
+            && let Some(window) = &self.window
+        {
+            if self.surface_requested {
+                return;
+            }
+            self.surface_requested = true;
+            if let Err(error) = started.surface.restore(window) {
+                self.fail(event_loop, error);
+            } else {
+                window.request_redraw();
+            }
+            return;
+        }
         if let Some(window) = self.window.clone() {
             // A suspend before the game started dropped the surface request; make it again for
             // the window that is here now.
@@ -2344,6 +2406,9 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> Applicat
             // surface is left alone.
             #[cfg(not(target_arch = "wasm32"))]
             {
+                if let Some(started) = &mut self.started {
+                    started.surface.suspend();
+                }
                 *self.pending.borrow_mut() = None;
                 self.surface_requested = false;
                 #[cfg(target_os = "android")]
@@ -2621,6 +2686,7 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> Applicat
             return;
         }
         if !event_loop.exiting()
+            && self.surface_requested
             && let Some(window) = self.window.clone()
             && let Err(error) = self.frame(event_loop, &window)
         {

@@ -11,20 +11,15 @@ pub enum Intro {
     Amperhall,
 }
 
-fn atlas_pixels() -> Vec<u8> {
+fn atlas_pixels() -> Result<Vec<u8>, crate::Error> {
     let source = std::io::Cursor::new(include_bytes!("atlas.png").as_slice());
-    let mut reader = png::Decoder::new(source)
-        .read_info()
-        .expect("embedded gate atlas");
+    let mut reader = png::Decoder::new(source).read_info()?;
     let mut pixels = vec![0; 1536 * 512 * 2];
-    let info = reader
-        .next_frame(&mut pixels)
-        .expect("gate distance and travel channels");
-    assert_eq!(
-        (info.width, info.height, info.color_type),
-        (1536, 512, png::ColorType::GrayscaleAlpha)
-    );
-    pixels
+    let info = reader.next_frame(&mut pixels)?;
+    if (info.width, info.height, info.color_type) != (1536, 512, png::ColorType::GrayscaleAlpha) {
+        return Err("invalid gate atlas".into());
+    }
+    Ok(pixels)
 }
 pub(crate) const STING: &[u8] = include_bytes!("sting.wav");
 
@@ -96,7 +91,7 @@ struct Art {
 }
 
 impl Art {
-    fn new(device: &Device, queue: &Queue, format: TextureFormat) -> Self {
+    fn new(device: &Device, queue: &Queue, format: TextureFormat) -> Result<Self, crate::Error> {
         let shader = device.create_shader_module(include_wgsl!("gate.wgsl"));
         let pipe = device.create_render_pipeline(&RenderPipelineDescriptor {
             label: Some("Amperhall"),
@@ -139,7 +134,7 @@ impl Art {
         });
         queue.write_texture(
             atlas.as_image_copy(),
-            &atlas_pixels(),
+            &atlas_pixels()?,
             TexelCopyBufferLayout {
                 bytes_per_row: Some(3072),
                 ..Default::default()
@@ -175,11 +170,11 @@ impl Art {
                 },
             ],
         });
-        Self {
+        Ok(Self {
             pipe,
             group,
             params,
-        }
+        })
     }
     fn draw(
         &self,
@@ -253,7 +248,7 @@ pub fn capture(
         return Err("capture exceeds device limit".into());
     }
     let format = TextureFormat::Rgba8UnormSrgb;
-    let art = Art::new(&gpu.device, &gpu.queue, format);
+    let art = Art::new(&gpu.device, &gpu.queue, format)?;
     let target = gpu.device.create_texture(&TextureDescriptor {
         label: None,
         size: extent(size),
@@ -309,6 +304,8 @@ use web_time::Instant;
 pub(crate) struct Player {
     #[cfg(all(feature = "capture", not(target_arch = "wasm32")))]
     pub(crate) recording: Option<crate::capture::startup::Recording>,
+    #[cfg(target_arch = "wasm32")]
+    failed: std::rc::Rc<std::cell::Cell<bool>>,
     art: Art,
     start: Option<Instant>,
     timeline: Timeline,
@@ -316,18 +313,47 @@ pub(crate) struct Player {
     pub area: SafeArea,
 }
 
+pub(crate) fn guard<T>(f: impl FnOnce() -> Result<T, crate::Error>) -> Result<T, crate::Error> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
+        .unwrap_or_else(|_| Err("intro presentation interrupted".into()))
+}
 impl Player {
     /// Prepare the atlas and pipeline for the surface format.
-    pub(crate) fn new(gpu: &GpuDevice, format: TextureFormat, area: SafeArea) -> Self {
-        Self {
+    pub(crate) fn new(
+        gpu: &GpuDevice,
+        format: TextureFormat,
+        area: SafeArea,
+    ) -> Result<Self, crate::Error> {
+        let scope = gpu.device.push_error_scope(ErrorFilter::Validation);
+        let art = guard(|| Art::new(&gpu.device, &gpu.queue, format));
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(error) = pollster::block_on(scope.pop()) {
+            return Err(error.into());
+        }
+        #[cfg(target_arch = "wasm32")]
+        let failed = {
+            let failed = std::rc::Rc::new(std::cell::Cell::new(false));
+            let status = failed.clone();
+            let result = scope.pop();
+            wasm_bindgen_futures::spawn_local(async move {
+                if let Some(error) = result.await {
+                    log::warn!("intro disabled: {error}");
+                    status.set(true);
+                }
+            });
+            failed
+        };
+        Ok(Self {
+            #[cfg(target_arch = "wasm32")]
+            failed,
             #[cfg(all(feature = "capture", not(target_arch = "wasm32")))]
             recording: None,
             format,
-            art: Art::new(&gpu.device, &gpu.queue, format),
+            art: art?,
             start: None,
             timeline: Timeline::default(),
             area,
-        }
+        })
     }
     #[cfg(target_arch = "wasm32")]
     /// Begin the browser timeline after blocking setup on the coal frame.
@@ -352,16 +378,25 @@ impl Player {
         &mut self,
         gpu: &GpuDevice,
         frame: SurfaceTexture,
+        cancelled: impl Fn() -> bool,
     ) -> Result<(), crate::Error> {
         let view = frame.texture.create_view(&TextureViewDescriptor {
             format: Some(self.format),
             ..Default::default()
         });
         let size = [frame.texture.width(), frame.texture.height()];
+        if cancelled() {
+            return Ok(());
+        }
         self.paint(&gpu.device, &gpu.queue, &view, size, false);
         #[cfg(all(feature = "capture", not(target_arch = "wasm32")))]
-        if let Some(recording) = &self.recording {
+        if let Some(recording) = &self.recording
+            && !cancelled()
+        {
             recording.write(gpu, &frame.texture)?;
+        }
+        if cancelled() {
+            return Ok(());
         }
         gpu.queue.present(frame);
         self.start.get_or_insert_with(Instant::now);
@@ -377,6 +412,10 @@ impl Player {
         game: bool,
     ) -> bool {
         let t = self.elapsed();
+        #[cfg(target_arch = "wasm32")]
+        if self.failed.get() {
+            return true;
+        }
         if game {
             #[cfg(all(feature = "capture", not(target_arch = "wasm32")))]
             let t = self
@@ -406,81 +445,195 @@ mod native {
     use super::*;
 
     use std::{
-        sync::mpsc::{self, Receiver, SyncSender},
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+            mpsc::{self, Receiver, SyncSender},
+        },
+        thread::JoinHandle,
         time::Duration,
     };
 
-    type Returned = (Surface<'static>, Player);
+    type Returned = (Surface<'static>, Option<Player>);
     pub(crate) struct Worker {
         stop: SyncSender<()>,
-        returned: Receiver<Result<Returned, String>>,
+        cancelled: Arc<AtomicBool>,
+        returned: Option<Receiver<Returned>>,
+        thread: JoinHandle<()>,
+        stopping: Option<Instant>,
     }
+
+    // Keep ownership outside every fallible step, including the presentation callback.
+    fn run<S, P>(
+        surface: S,
+        mut player: P,
+        play: impl FnOnce(&S, &mut P) -> Result<(), crate::Error>,
+    ) -> (S, Option<P>) {
+        let result = guard(|| play(&surface, &mut player));
+        match result {
+            Ok(()) => (surface, Some(player)),
+            Err(error) => {
+                log::warn!("intro disabled: {error}");
+                (surface, None)
+            }
+        }
+    }
+
     impl Worker {
-        /// Move presentation to a paced thread while the game loads.
         pub(crate) fn spawn(
-            surface: Surface<'static>,
-            mut player: Player,
+            surface: &mut Option<Surface<'static>>,
+            player: Player,
             gpu: &GpuDevice,
         ) -> Result<Self, crate::Error> {
             let gpu = gpu.clone();
             let (stop, signal) = mpsc::sync_channel(1);
             let (send, returned) = mpsc::sync_channel(1);
-            std::thread::Builder::new()
+            // Transfer only after thread creation succeeds.
+            let (give, take) = mpsc::sync_channel::<Surface<'static>>(1);
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let cancel = cancelled.clone();
+            let thread = std::thread::Builder::new()
                 .name("amper-intro".into())
                 .spawn(move || {
-                    let frame = Duration::from_nanos(16_666_667);
-                    // Only this thread owns the surface until the last texture is
-                    // presented. Use deadlines relative to the first present to avoid drift.
-                    let start = player.start.unwrap_or_else(Instant::now);
-                    let mut next = start + frame;
-                    // A disconnect cancels the worker as well as an explicit handoff.
-                    // Recheck it at each bounded frame deadline, even during a long load.
-                    while signal.try_recv() == Err(mpsc::TryRecvError::Empty) {
-                        #[cfg(feature = "capture")]
-                        if player
-                            .recording
-                            .as_ref()
-                            .is_some_and(|r| r.done().unwrap_or(true))
-                        {
-                            break;
-                        }
-                        if !matches!(
-                            signal.recv_timeout(next.saturating_duration_since(Instant::now())),
-                            Err(mpsc::RecvTimeoutError::Timeout)
-                        ) {
-                            break;
-                        }
-                        match surface.get_current_texture() {
-                            CurrentSurfaceTexture::Success(image)
-                            | CurrentSurfaceTexture::Suboptimal(image) => {
-                                if let Err(error) = player.present(&gpu, image) {
-                                    let _ = send.send(Err(error.to_string()));
-                                    return;
-                                }
+                    let Ok(surface) = take.recv() else { return };
+                    let result = run(surface, player, |surface, player| {
+                        let frame = Duration::from_nanos(16_666_667);
+                        let mut next = player.start.unwrap_or_else(Instant::now) + frame;
+                        let revoked = || cancel.load(Ordering::Acquire);
+                        loop {
+                            if revoked()
+                                || !matches!(
+                                    signal.recv_timeout(
+                                        next.saturating_duration_since(Instant::now())
+                                    ),
+                                    Err(mpsc::RecvTimeoutError::Timeout)
+                                )
+                            {
+                                break;
                             }
-                            CurrentSurfaceTexture::Timeout | CurrentSurfaceTexture::Occluded => (),
-                            _ => break,
+                            #[cfg(feature = "capture")]
+                            if let Some(rec) = &player.recording
+                                && rec.done()?
+                            {
+                                break;
+                            }
+                            if revoked() {
+                                break;
+                            }
+                            let current = surface.get_current_texture();
+                            if revoked() || signal.try_recv() != Err(mpsc::TryRecvError::Empty) {
+                                break;
+                            }
+                            match current {
+                                CurrentSurfaceTexture::Success(image)
+                                | CurrentSurfaceTexture::Suboptimal(image) => {
+                                    player.present(&gpu, image, revoked)?
+                                }
+                                CurrentSurfaceTexture::Timeout
+                                | CurrentSurfaceTexture::Occluded => (),
+                                _ => return Err("intro surface unavailable".into()),
+                            }
+                            #[cfg(feature = "capture")]
+                            let fixed = player.recording.is_some();
+                            #[cfg(not(feature = "capture"))]
+                            let fixed = false;
+                            let period = if !fixed && player.elapsed() >= 2.6 {
+                                frame * 2
+                            } else {
+                                frame
+                            };
+                            next = (next + period).max(Instant::now());
                         }
-                        #[cfg(feature = "capture")]
-                        let fixed = player.recording.is_some();
-                        #[cfg(not(feature = "capture"))]
-                        let fixed = false;
-                        let period = if !fixed && player.elapsed() >= 2.6 {
-                            frame * 2
-                        } else {
-                            frame
-                        };
-                        next = (next + period).max(Instant::now());
-                    }
-                    let _ = send.send(Ok((surface, player)));
+                        Ok(())
+                    });
+                    let _ = send.send(result);
                 })?;
-            Ok(Self { stop, returned })
+            if let Err(error) = give.send(surface.take().ok_or("intro has no surface")?) {
+                *surface = Some(error.0);
+                return Err("intro thread unavailable".into());
+            }
+            Ok(Self {
+                stop,
+                cancelled,
+                returned: Some(returned),
+                thread,
+                stopping: None,
+            })
         }
-        /// Recover exclusive surface ownership before the next acquisition.
-        pub(crate) fn finish(self) -> Result<Returned, crate::Error> {
+
+        // wgpu owns the acquire timeout. Revoke late frames at the boundary
+        // of every driver call, and never reuse a surface without an acknowledgement.
+        pub(crate) fn finish(
+            &mut self,
+            suspend: bool,
+            recording: bool,
+        ) -> Result<Option<Returned>, crate::Error> {
+            if suspend {
+                self.cancelled.store(true, Ordering::Release);
+            }
+            let start = self.stopping.get_or_insert_with(Instant::now);
             let _ = self.stop.try_send(());
-            Ok(self.returned.recv_timeout(Duration::from_secs(30))??)
+            let polling = recording && !suspend;
+            let wait = if polling {
+                Duration::ZERO
+            } else {
+                Duration::from_millis(64)
+            };
+            match self
+                .returned
+                .as_ref()
+                .ok_or("surface retired")?
+                .recv_timeout(wait)
+            {
+                Ok(pair) => Ok(Some(pair)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+                    if polling && start.elapsed() < Duration::from_secs(25) =>
+                {
+                    Ok(None)
+                }
+                Err(error) => {
+                    self.cancelled.store(true, Ordering::Release);
+                    // A late return must drop its poisoned surface immediately.
+                    self.returned.take();
+                    Err(error.into())
+                }
+            }
         }
+        pub(crate) fn retired(&self) -> bool {
+            self.thread.is_finished()
+        }
+    }
+    impl Drop for Worker {
+        fn drop(&mut self) {
+            self.cancelled.store(true, Ordering::Release);
+            let _ = self.stop.try_send(());
+        }
+    }
+    #[test]
+    fn suspend_revokes_a_stalled_worker_and_discards_late_returns() {
+        let (stop, signal) = mpsc::sync_channel(1);
+        let (send, returned) = mpsc::sync_channel(1);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let mut worker = Worker {
+            stop,
+            cancelled: cancelled.clone(),
+            returned: Some(returned),
+            thread: std::thread::spawn(move || {
+                let _ = signal.recv_timeout(Duration::from_secs(1));
+            }),
+            stopping: None,
+        };
+        assert!(worker.finish(false, true).unwrap().is_none());
+        assert!(worker.finish(true, false).is_err());
+        assert!(cancelled.load(Ordering::Acquire));
+        assert!(worker.returned.is_none());
+        drop(send);
+    }
+    #[test]
+    fn present_failure_returns_surface_without_player() {
+        let (surface, player) = run(42, (), |_, _| Err("injected present failure".into()));
+        assert_eq!(surface, 42);
+        assert!(player.is_none());
     }
 }
 use crate::audio::{Audio, Bus, Emit, VoiceHandle};
@@ -627,7 +780,7 @@ mod tests {
     }
     #[test]
     fn atlas_has_both_contours() {
-        let atlas = atlas_pixels();
+        let atlas = atlas_pixels().unwrap();
         assert!(atlas[2 * (256 * 1536 + 256)] > 128);
         assert!(atlas[2 * (420 * 1536 + 256)] < 128);
         assert_eq!(atlas[2 * (352 * 1536 + 1472)], 255);
@@ -657,7 +810,7 @@ mod tests {
         desc.backends = Backends::VULKAN;
         let gpu = pollster::block_on(GpuDevice::new(&Instance::new(desc), None, true))?;
         let format = TextureFormat::Rgba8UnormSrgb;
-        let art = Art::new(&gpu.device, &gpu.queue, format);
+        let art = Art::new(&gpu.device, &gpu.queue, format)?;
         gpu.health.check()?;
         for size in [[640, 360], [360, 640], [1920, 1080]] {
             let tex = gpu.device.create_texture(&TextureDescriptor {
