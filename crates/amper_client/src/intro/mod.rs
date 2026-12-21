@@ -11,8 +11,22 @@ pub enum Intro {
     Amperhall,
 }
 
-const ATLAS: &[u8; 1536 * 512] = include_bytes!("atlas.r8");
-const STING: &[u8] = include_bytes!("sting.wav");
+fn atlas_pixels() -> Vec<u8> {
+    let source = std::io::Cursor::new(include_bytes!("atlas.png").as_slice());
+    let mut reader = png::Decoder::new(source)
+        .read_info()
+        .expect("embedded gate atlas");
+    let mut pixels = vec![0; 1536 * 512 * 2];
+    let info = reader
+        .next_frame(&mut pixels)
+        .expect("gate distance and travel channels");
+    assert_eq!(
+        (info.width, info.height, info.color_type),
+        (1536, 512, png::ColorType::GrayscaleAlpha)
+    );
+    pixels
+}
+pub(crate) const STING: &[u8] = include_bytes!("sting.wav");
 
 #[derive(Default)]
 struct Timeline {
@@ -21,6 +35,14 @@ struct Timeline {
 }
 
 impl Timeline {
+    fn cue(&self, t: f32) -> f32 {
+        let smooth = |v: f32| {
+            let x = v.clamp(0., 1.);
+            x * x * (3. - 2. * x)
+        };
+        let ready = self.ready.unwrap_or(f32::INFINITY);
+        smooth((t.min(ready) - 3.6) / 0.4) * (1. - smooth((t - ready) / 0.2))
+    }
     // The first game frame fixes the transition. Late loads see coal on both sides.
     fn sample(&self, t: f32) -> [f32; 2] {
         let ease = |v: f32| {
@@ -31,6 +53,7 @@ impl Timeline {
         let Some(ready) = self.ready.filter(|&r| r <= t) else {
             return [1. - end, 1.];
         };
+        let ready = if ready > 3.6 { ready + 0.2 } else { ready };
         if let Some(skip) = self.skip.filter(|&s| s <= t) {
             let at = ready.max(skip);
             let fade = ease((t - at) / 0.25);
@@ -52,14 +75,17 @@ impl Timeline {
     }
 }
 
-fn layout([w, h]: [u32; 2], a: SafeArea) -> [f32; 3] {
+fn layout([w, h]: [u32; 2], a: SafeArea) -> [f32; 5] {
     let w = (w as f32 - a.left - a.right).max(0.);
     let h = (h as f32 - a.top - a.bottom).max(0.);
     let short = w.min(h);
+    let margin = (short * 0.045).min(180.);
     [
         a.left + w * 0.5,
         a.top + h * 0.5,
         short.clamp(420., 4320.).min(short * 1.4).max(1.) / 1000.,
+        a.left + w - margin,
+        a.top + h - margin,
     ]
 }
 
@@ -107,15 +133,15 @@ impl Art {
             mip_level_count: 1,
             sample_count: 1,
             dimension: TextureDimension::D2,
-            format: TextureFormat::R8Unorm,
+            format: TextureFormat::Rg8Unorm,
             usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
             view_formats: &[],
         });
         queue.write_texture(
             atlas.as_image_copy(),
-            ATLAS,
+            &atlas_pixels(),
             TexelCopyBufferLayout {
-                bytes_per_row: Some(1536),
+                bytes_per_row: Some(3072),
                 ..Default::default()
             },
             atlas.size(),
@@ -127,7 +153,7 @@ impl Art {
         });
         let params = device.create_buffer(&BufferDescriptor {
             label: None,
-            size: 32,
+            size: 48,
             usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -160,16 +186,16 @@ impl Art {
         device: &Device,
         queue: &Queue,
         view: &TextureView,
-        center: [f32; 3],
-        time: [f32; 3],
+        center: [f32; 5],
+        time: [f32; 4],
         load: bool,
     ) {
-        let [x, y, s] = center;
-        let [t, light, opacity] = time;
+        let [x, y, s, right, bottom] = center;
+        let [t, light, opacity, cue] = time;
         queue.write_buffer(
             &self.params,
             0,
-            bytemuck::cast_slice(&[x, y, s, t, light, opacity, 0., 0.]),
+            bytemuck::cast_slice(&[x, y, s, t, light, opacity, cue, 0., right, bottom, 0., 0.]),
         );
         let mut encoder = device.create_command_encoder(&Default::default());
         {
@@ -252,7 +278,9 @@ pub fn capture(
     } else {
         None
     };
-    for i in 0..((ready + 0.45).max(2.6) * fps as f32).round() as u32 {
+    for i in
+        0..((ready + if ready > 3.6 { 0.65 } else { 0.45 }).max(2.6) * fps as f32).round() as u32
+    {
         let t = i as f32 / fps as f32;
         let [light, alpha] = timeline.sample(t);
         art.draw(
@@ -260,7 +288,7 @@ pub fn capture(
             &gpu.queue,
             &view,
             layout(size, area),
-            [t, light * alpha, 1.],
+            [t, light * alpha, 1., timeline.cue(t)],
             false,
         );
         copy.submit(&gpu, &target);
@@ -344,7 +372,7 @@ impl Player {
             queue,
             view,
             layout(size, self.area),
-            [t, light, opacity],
+            [t, light, opacity, self.timeline.cue(t)],
             game,
         );
         false
@@ -383,11 +411,8 @@ mod native {
                     // Only this thread owns the surface until the last texture is
                     // presented. Use deadlines relative to the first present to avoid drift.
                     let start = player.start.unwrap_or_else(Instant::now);
-                    for tick in 1..=157 {
-                        let next = start + frame * tick;
-                        if next + frame < Instant::now() {
-                            continue;
-                        }
+                    let mut next = start + frame;
+                    while signal.try_recv() == Err(mpsc::TryRecvError::Empty) {
                         if !matches!(
                             signal.recv_timeout(next.saturating_duration_since(Instant::now())),
                             Err(mpsc::RecvTimeoutError::Timeout)
@@ -402,9 +427,12 @@ mod native {
                             CurrentSurfaceTexture::Timeout | CurrentSurfaceTexture::Occluded => (),
                             _ => break,
                         }
-                        if player.elapsed() >= 2.6 {
-                            break;
-                        }
+                        let period = if player.elapsed() >= 2.6 {
+                            frame * 2
+                        } else {
+                            frame
+                        };
+                        next = (next + period).max(Instant::now());
                     }
                     let _ = send.send((surface, player));
                 })?;
@@ -470,8 +498,14 @@ mod tests {
         for t in [2.61, 10., 15.] {
             assert_eq!(timeline.sample(t), [0., 1.]);
         }
-        assert!((timeline.sample(15.225)[1] - 0.5).abs() < 0.001);
-        assert_eq!(timeline.sample(15.5), [0., 0.]);
+        assert_eq!(timeline.cue(3.6), 0.);
+        assert!((timeline.cue(3.8) - 0.5).abs() < 0.001);
+        assert_eq!(timeline.cue(15.), 1.);
+        assert!((timeline.cue(15.1) - 0.5).abs() < 0.001);
+        assert_eq!(timeline.sample(15.1), [0., 1.]);
+        assert_eq!(timeline.cue(15.21), 0.);
+        assert!((timeline.sample(15.425)[1] - 0.5).abs() < 0.001);
+        assert_eq!(timeline.sample(15.7), [0., 0.]);
     }
     #[test]
     fn skip_before_or_after_ready() {
@@ -480,7 +514,7 @@ mod tests {
                 ready: Some(ready),
                 skip: Some(skip),
             };
-            let at = ready.max(skip);
+            let at = ready.max(skip) + if ready > 3.6 { 0.2 } else { 0. };
             assert!(timeline.sample(at)[1] > 0.);
             assert_eq!(timeline.sample(at + 0.25)[1], 0.);
         }
@@ -508,7 +542,7 @@ mod tests {
             } else {
                 SafeArea::ZERO
             };
-            let [x, y, s] = layout([w, h], a);
+            let [x, y, s, ..] = layout([w, h], a);
             // Include the widest tracking and the outer rivets.
             assert!(x - 310. * s > a.left && x + 310. * s < w as f32 - a.right);
             assert!(y - 165. * s > a.top && y + 165. * s < h as f32 - a.bottom);
@@ -516,9 +550,10 @@ mod tests {
     }
     #[test]
     fn atlas_has_both_contours() {
-        assert_eq!(ATLAS[256 * 1536 + 256], 255);
-        assert_eq!(ATLAS[420 * 1536 + 256], 0);
-        assert_eq!(ATLAS[352 * 1536 + 1472], 255);
+        let atlas = atlas_pixels();
+        assert!(atlas[2 * (256 * 1536 + 256)] > 128);
+        assert!(atlas[2 * (420 * 1536 + 256)]<128);
+        assert_eq!(atlas[2 * (352 * 1536 + 1472)], 255);
     }
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
@@ -566,7 +601,7 @@ mod tests {
                     &gpu.queue,
                     &tex.create_view(&Default::default()),
                     center,
-                    [t, 1., 1.],
+                    [t, 1., 1., 0.],
                     false,
                 );
                 copy.submit(&gpu, &tex);
@@ -585,7 +620,7 @@ mod tests {
                     if t > 1.6 {
                         // Project the text band onto X. Every capital should form
                         // its own island, with a dark gap before the next.
-                        let [cx, cy, s] = center;
+                        let [cx, cy, s, ..] = center;
                         let pixel = |x: usize, y: usize| image.rgba[(y * size[0] as usize + x) * 4];
                         let mut visible = false;
                         let mut letters = 0;

@@ -2134,6 +2134,55 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn intro_inherits_saved_gains_before_make() -> Result<(), Error> {
+        use crate::{audio::Bus, intro};
+        let render = |master: f32, ui: f32| -> Result<f32, Error> {
+            let settings = Settings::parse(&format!(
+                r#"{{"audio":{{"master":{master},"ui":{ui},"sfx":0}}}}"#
+            ))?;
+            let mut peak = 0_f32;
+            Runtime::new(
+                &AppConfig {
+                    intro: intro::Intro::Amperhall,
+                    ..Default::default()
+                },
+                settings,
+                Box::new(crate::platform::Desktop),
+                None,
+                false,
+                |cx| {
+                    cx.audio.enable_offline_output()?;
+                    assert_eq!(cx.audio.bus_volume(Bus::Master), master);
+                    assert_eq!(cx.audio.bus_volume(Bus::Ui), ui);
+                    assert!(intro::prepare(cx.audio, true).is_none());
+                    let sound = intro::prepare(cx.audio, false);
+                    assert_eq!(sound.is_some(), master * ui > 0.);
+                    if sound.is_some() {
+                        assert!(intro::play(cx.audio, sound).is_some());
+                        assert_eq!(cx.audio.active_voices(Bus::Ui), 1);
+                        let mut block = [[0.; 2]; 128];
+                        for _ in 0..375 {
+                            assert!(cx.audio.render_offline(&mut block));
+                            for sample in block.as_flattened() {
+                                peak = peak.max(sample.abs());
+                            }
+                        }
+                    }
+                    Ok(TestGame::default())
+                },
+            )?;
+            Ok(peak)
+        };
+        assert_eq!(render(0., 1.)?, 0.);
+        assert_eq!(render(1., 0.)?, 0.);
+        let full = render(1., 1.)?;
+        assert!(full > 0.1);
+        assert!((render(0.5, 0.4)? / full - 0.2).abs() < 0.002);
+        Ok(())
+    }
+
     #[test]
     fn a_suspend_silences_the_mixer_and_reaches_the_game_hooks() -> Result<(), Error> {
         let mut runtime = Runtime::new(

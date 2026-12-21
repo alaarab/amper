@@ -1,7 +1,5 @@
-"""Rebuild the R8 atlas and provisional audition sound with Pillow, NumPy and SciPy."""
+"""Rebuild atlas.png with python3 bake.py using Pillow, NumPy and SciPy."""
 from pathlib import Path
-import sys
-import wave
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 from scipy.ndimage import distance_transform_edt as edt
@@ -26,18 +24,31 @@ for x,r in [(1344,56),(1472,24)]:
 inside = np.asarray(mask)>127
 distance = edt(inside)-edt(~inside)
 distance -= np.sign(distance)*.5
-np.clip(128+distance*8,0,255).round().astype('u1').tofile(root/"atlas.r8")
+# Within each connected contour, measure the shortest path from the
+# centre of either foot. Sixteen directions keep diagonal costs smooth.
+from scipy.sparse import coo_matrix
+from scipy.sparse.csgraph import dijkstra
+from scipy.ndimage import gaussian_filter
 
-def placeholder():
-    rate = 24000
-    t = np.arange(int(2.6*rate))/rate
-    s = np.maximum(t-.85,0)
-    tone = .09*np.sin(2*np.pi*(68*t+12*t*t))*np.sin(np.pi*np.minimum(t/.85,1))**2
-    for hz, gain, decay in [(82,.46,3),(164,.19,4),(329,.12,2),(493,.1,2),(988,.06,4),(2431,.05,9)]:
-        tone += gain*np.sin(2*np.pi*hz*s)*np.exp(-decay*s)*(1-np.exp(-500*s))
-    with wave.open(str(root/"sting.wav"),"wb") as f:
-        f.setparams((1,2,rate,0,"NONE",""))
-        f.writeframes((tone*np.clip((2.6-t)*3,0,1)*32000).astype("<i2").tobytes())
-
-if __name__ == "__main__" and "--placeholder" in sys.argv:
-    placeholder()
+gate = inside[:,:512]
+ids = np.arange(gate.size).reshape(gate.shape)
+edges = []
+for dy,dx in [(0,1),(1,0),(1,1),(1,-1),(2,1),(2,-1),(1,2),(1,-2)]:
+    a = ids[gate & np.roll(gate,(-dy,-dx),(0,1))]
+    edges.append((a,a+dy*512+dx,np.full(a.shape,np.hypot(dx,dy))))
+a,b,cost = map(np.concatenate,zip(*edges))
+graph = coo_matrix((cost,(a,b)), shape=(gate.size,gate.size)).tocsr()
+phase = np.zeros_like(distance)
+for feet,lead in [([6,34],0),([16,24],2/60)]:
+    seeds = ids[448,16+12*np.array(feet)]
+    travel = dijkstra(graph,directed=False,indices=seeds,min_only=True).reshape(gate.shape)
+    valid = np.isfinite(travel)
+    travel = travel[valid]
+    phase[:,:512][valid] = (travel/travel.max()*(.83-.25)-lead)
+# Extend arrival time along the contour normals for a soft, rounded spill.
+nearest = edt(~gate,return_distances=False,return_indices=True)
+phase[:,:512] = gaussian_filter(phase[:,:512][tuple(nearest)],2)
+# Wider SDF range around the mark for a ten-pixel bloom at full HD.
+distance[:,:512] *= .375
+atlas = np.stack((128+distance*8, (phase+.04)*400),axis=-1)
+Image.fromarray(np.clip(atlas,0,255).round().astype('u1')).save(root/"atlas.png",optimize=True)
