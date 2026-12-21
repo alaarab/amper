@@ -7,6 +7,19 @@ change a JSON key.
 
 ## [Unreleased]
 
+### Added
+
+- `amper_client` can play the optional Amperhall gate and sound during
+  startup. Enable the `intro` Cargo feature and set `AppConfig::intro` to
+  `Intro::Amperhall`. Struct literals that list every field need
+  `intro: Intro::None`.
+
+### Changed
+
+- Generated web and iOS exports now default to a coal launch background
+  (`#120f0e`), including when the intro is disabled. Set a different color
+  with `--launch-background '#RRGGBB'`.
+
 ## [0.3.10] - 2026-12-21
 
 Browser players and pinned desktop clients can share one server: a dedicated
@@ -33,8 +46,6 @@ including the `wgpu-hal` patch line. Nothing else changes for existing callers.
   fill together. `Ui::editing_autofill`, `Ui::autofill_partner` and
   `Ui::fill_text` expose it to hosts; the account and online sign-in screens
   set it.
-- `amper_client` can play the optional Amperhall gate and sound during startup. Enable the `intro` Cargo feature and set `AppConfig::intro` to `Intro::Amperhall`. Existing struct literals listing every field need `intro: Intro::None`.
-
 - `amper_net` servers can serve a public browser certificate by TLS server
   name while keeping the default certificate for pinned clients. Both
   listeners reload renewed PEM pairs independently.
@@ -116,10 +127,6 @@ tests and faster startup for games with many VFX mesh slots. Games move from
   hit latency and remote-unit delay on `m2-gate` and `bad` (#32).
 
 ### Changed
-
-- Generated web and iOS exports now default to a coal launch background
-  (`#120f0e`), including when the intro is disabled. Set a different color
-  with `--launch-background '#RRGGBB'`.
 
 - `EventSource` gains `Confirmed` and is now `#[non_exhaustive]`. A `match` on
   it needs a wildcard arm (#32).
