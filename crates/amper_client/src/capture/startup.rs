@@ -29,7 +29,11 @@ struct State {
 
 /// The clock and encoder move together across the presentation handoff.
 #[derive(Clone)]
-pub(crate) struct Recording(Arc<Mutex<State>>);
+pub(crate) struct Recording {
+    state: Arc<Mutex<State>>,
+    /// Earliest simulated game readiness for reviewing the loading transition.
+    pub(crate) ready_at: f32,
+}
 
 pub(crate) fn enabled() -> bool {
     std::env::var_os("AMPER_RECORD_STARTUP").is_some()
@@ -50,6 +54,11 @@ impl Recording {
         if !(1. / 60. ..=3600.).contains(&seconds) || size.contains(&0) {
             return Err("invalid startup recording duration or size".into());
         }
+        let ready_at =
+            std::env::var("AMPER_RECORD_STARTUP_READY_AT").map_or(Ok(0.), |s| s.parse::<f32>())?;
+        if !(0. ..seconds as f32).contains(&ready_at) {
+            return Err("startup readiness must be within the recording".into());
+        }
         // ffmpeg reads the embedded clip beside the destination. Never replace
         // a user's file, and keep it alive through encoder shutdown.
         let audio = if let Some(gain) = gain {
@@ -68,26 +77,32 @@ impl Recording {
             60,
             audio.as_ref().map(|(file, gain)| (file.0.as_path(), *gain)),
         )?;
-        Ok(Some(Self(Arc::new(Mutex::new(State {
-            pipe: Some(pipe),
-            _audio: audio.map(|(file, _)| file),
-            staging,
-            size,
-            frame: 0,
-            limit: (seconds * 60.).round() as u32,
-        })))))
+        Ok(Some(Self {
+            ready_at,
+            state: Arc::new(Mutex::new(State {
+                pipe: Some(pipe),
+                _audio: audio.map(|(file, _)| file),
+                staging,
+                size,
+                frame: 0,
+                limit: (seconds * 60.).round() as u32,
+            })),
+        }))
     }
 
     pub(crate) fn time(&self) -> f32 {
-        self.0.lock().expect("recording clock").frame as f32 / 60.
+        self.state.lock().expect("recording clock").frame as f32 / 60.
     }
 
     pub(crate) fn done(&self) -> bool {
-        self.0.lock().expect("recording state").pipe.is_none()
+        self.state.lock().expect("recording state").pipe.is_none()
     }
 
     pub(crate) fn write(&self, gpu: &GpuDevice, texture: &Texture) -> Result<(), Error> {
-        let mut state = self.0.lock().map_err(|_| "startup recording interrupted")?;
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| "startup recording interrupted")?;
         if state.pipe.is_none() {
             return Ok(());
         }

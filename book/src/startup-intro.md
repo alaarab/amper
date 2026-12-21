@@ -18,18 +18,20 @@ Returning to the title screen or changing scenes cannot restart it.
 | 0.25–0.85 | Heat climbs the four strokes and meets at the crown |
 | 0.85 | The strike lights the apex, then the shoulders |
 | 0.95–1.55 | The lettering settles and the rule extends |
-| 1.55–2.15 | A glint and rising embers |
-| 2.15–2.60 | Fade into the first game frames |
+| 1.55–2.15 | Embers have faded. A glint crosses the resting gate |
+| 2.15–2.42 | Publisher artwork fades to coal |
+| 2.42–2.60 | The backdrop clears to reveal the game |
 
-The gate and lettering fit the short side inside the safe insets. If the game
-is still loading when the exit starts, the gate fades to coal. After one second on coal, a small rivet
-fades in over 400 ms and pulses in the lower right of the safe area. Once
-the first game frame arrives, the rivet fades away over 200 ms before the
-game fades in over 450 ms. Treat the first UI frame as visible,
-including when using staged renderer startup.
+The gate and lettering fit the short side inside the safe insets. The
+backdrop stays opaque until the artwork is gone, so a title cannot overlap
+the publisher name. If the game is still loading at 3.00 s, a rivet fades
+in over 180 ms and pulses near the lower right of the safe area. When the
+game is ready the rivet fades out over 200 ms before a 450 ms reveal.
+The first UI frame counts as ready, including with staged renderer startup.
 
-A key, mouse button, touch or controller button requests a 250 ms transition
-when a game frame is available. The shell consumes the press. Native window
+A key, mouse button, touch or controller button requests a skip. Once a
+game frame is available, the artwork fades over 150 ms and then the backdrop
+fades over 150 ms. The shell consumes the press. Native window
 events queued during construction are handled when the event loop resumes.
 The embedded stereo WAV plays on the UI bus with the saved UI and master gains.
 Skipping fades it over 150 ms. A muted mixer or missing output is silent.
@@ -88,6 +90,12 @@ owner copies each presented frame after the overlay and sends it to
 the sting at the first coal frame using the launch gains. It records the
 embedded track, excluding subsequent mixer changes and gameplay audio.
 The encoder temporarily places the audio beside the destination.
+
+To see a delayed handoff with a real entry screen, set
+`AMPER_RECORD_STARTUP_READY_AT=6` and `AMPER_RECORD_STARTUP_SECONDS=7.5`.
+The intro stays over the running game until the later of the first game
+frame and the requested time in seconds. This option only applies during
+native recording with the intro enabled.
 
 Keep the window size fixed during recording. The adapter must support
 copying the window surface in RGBA8 or BGRA8 format. For a reproducible

@@ -378,6 +378,11 @@ impl Player {
     ) -> bool {
         let t = self.elapsed();
         if game {
+            #[cfg(all(feature = "capture", not(target_arch = "wasm32")))]
+            let t = self
+                .recording
+                .as_ref()
+                .map_or(t, |recording| t.max(recording.ready_at));
             self.timeline.ready.get_or_insert(t);
         }
         let [light, opacity] = self.timeline.sample(t);
