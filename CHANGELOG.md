@@ -7,6 +7,12 @@ change a JSON key.
 
 ## [Unreleased]
 
+### Added
+
+- `amper_net` servers can serve a public browser certificate by TLS server
+  name while keeping the default certificate for pinned clients. Both
+  listeners reload renewed PEM pairs independently.
+
 ## [0.3.9] - 2026-12-20
 
 iOS: apps built with the current SDK launch (scene life cycle), the audio
