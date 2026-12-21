@@ -188,3 +188,9 @@ Each notice includes the copyright and licence terms. See the
 | Noto Emoji | [notoemoji-LICENSE](../crates/amper_ui/src/text/fixtures/notoemoji-LICENSE) |
 | Noto Sans Hebrew | [notosanshebrew-LICENSE](../crates/amper_ui/src/text/fixtures/notosanshebrew-LICENSE) |
 | Noto Sans SC | [notosanssc-LICENSE](../crates/amper_ui/src/text/fixtures/notosanssc-LICENSE) |
+
+## Alegreya Bold
+
+The Amperhall startup wordmark uses Alegreya Bold. The font and its
+[SIL Open Font License 1.1](../crates/amper_client/src/intro/Alegreya-OFL.txt)
+are bundled with the atlas sources. Include this notice when distributing the font.
