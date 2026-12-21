@@ -162,6 +162,9 @@ impl Certificates {
         })
     }
 
+    /// Adds PEM identities chosen when a handshake's SNI names one of these hosts exactly
+    /// (ignoring ASCII case and a trailing root dot). Rejects IP literals, wildcards,
+    /// duplicates and development identities.
     pub fn with_named(mut self, named: Vec<(String, CertificateConfig)>) -> Result<Self, Error> {
         for (name, config) in named {
             // SNI never carries the root label, so `host.example.com.` names `host.example.com`.
@@ -208,10 +211,13 @@ impl Certificates {
         self.default.config.is_dev()
     }
 
+    /// True when any identity, default or named, is read from PEM files.
     pub fn has_pem(&self) -> bool {
         !self.is_dev() || !self.named.is_empty()
     }
 
+    /// Reloads each PEM identity whose files changed, or every one when `force` is set.
+    /// A pair that fails to load keeps its old identity; the first error is returned.
     pub fn reload_pem(&self, force: bool) -> Result<(), Error> {
         let mut result = Ok(());
         let slots = std::iter::once((None, &self.default))
