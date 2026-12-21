@@ -782,17 +782,25 @@ impl Input {
             if self.accepting_input() {
                 handoff = std::mem::take(&mut self.platform_context_changed);
                 let map = &self.map;
+                let digital =
+                    |index: usize| map.kind(ActionId(index as u32)) == Some(ActionKind::Button);
                 if self.intercept_buttons
-                    && self
-                        .next_platform_actions
-                        .new_activity(&self.platform_actions)
+                    && (0..MAX_ACTIONS).any(|i| {
+                        digital(i)
+                            && !self.platform_held[i]
+                            && self.next_platform_actions.axis(i) != Vec2::ZERO
+                            && self.platform_actions.axis(i) == Vec2::ZERO
+                    })
                 {
                     self.intercepted = true;
                 }
                 self.next_platform_actions.suppress_held(
                     &mut self.platform_held,
                     handoff || self.intercept_buttons,
-                    |action| !self.intercept_buttons && map.handoff(action) == Some(Handoff::Carry),
+                    |action| {
+                        !(self.intercept_buttons && digital(action))
+                            && (!handoff || map.handoff(action) == Some(Handoff::Carry))
+                    },
                 );
                 if self
                     .next_platform_actions

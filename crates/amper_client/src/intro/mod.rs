@@ -655,12 +655,21 @@ pub(crate) fn prepare(audio: &mut Audio, muted: bool) -> Option<crate::audio::So
         br#"{"amperhall.intro":{"files":["sting.wav"],"bus":"ui"}}"#.as_slice(),
         0,
     );
-    audio.load_bank_with(&bank, |_| Ok(STING.into())).ok()?;
+    if let Err(error) = guard(|| audio.load_bank_with(&bank, |_| Ok(STING.into()))) {
+        log::warn!("intro audio unavailable: {error}");
+        return None;
+    }
     audio.sound("amperhall.intro")
 }
 
 pub(crate) fn play(audio: &mut Audio, sound: Option<crate::audio::SoundId>) -> Option<VoiceHandle> {
-    audio.play(sound?, Emit::Ui, &Default::default())
+    let sound = sound?;
+    let voice = guard(|| Ok(audio.play(sound, Emit::Ui, &Default::default())));
+    audio.release_media(sound);
+    voice.unwrap_or_else(|error| {
+        log::warn!("intro audio unavailable: {error}");
+        None
+    })
 }
 
 #[cfg(test)]
@@ -797,6 +806,9 @@ mod tests {
         audio.set_bus_volume(Bus::Ui, 0.4);
         let sound = prepare(&mut audio, false);
         assert!(sound.is_some());
+        assert!(audio.sample_bytes() > 0);
+        audio.release_media(sound.unwrap());
+        assert_eq!(audio.sample_bytes(), 0);
         assert_eq!(
             audio.bus_volume(Bus::Master) * audio.bus_volume(Bus::Ui),
             0.2

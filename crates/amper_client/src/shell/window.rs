@@ -126,6 +126,7 @@ where
     #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
     let mut app = App {
         skip_intro: false,
+        intro_input: Default::default(),
         pending_intro: None,
         intro_area: crate::ui::SafeArea::ZERO,
         sting: None,
@@ -1073,7 +1074,9 @@ fn mark_renderer(
     );
 }
 
+mod intro_input;
 struct App<G, F> {
+    intro_input: intro_input::IntroInput,
     skip_intro: bool,
     pending_intro: Option<Instant>,
     intro_area: crate::ui::SafeArea,
@@ -1203,8 +1206,10 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
                             reveal(&mut self.hidden_since, window);
                         }
                         Err(error) => {
+                            if let Some(sound) = sound {
+                                cx.audio.release_media(sound);
+                            }
                             surface.abandon_intro(&error);
-
                             #[cfg(feature = "capture")]
                             if let Some(recording) = &surface.recording {
                                 recording.done()?;
@@ -1808,9 +1813,14 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
         }
         // Commit the DOM snapshots before sampling keys or dispatching a click
         // that can move focus away from the field they were typed into.
+        let block_edits = self.intro_input.editing_blocked(live.surface.playing());
         #[cfg(target_arch = "wasm32")]
         if let Some(ime) = &mut live.ime {
-            live.runtime.begin_web_input(ime);
+            if block_edits {
+                ime.discard_edits();
+            } else {
+                live.runtime.begin_web_input(ime);
+            }
         }
         live.runtime.frame(
             &mut live.clock,
@@ -1940,12 +1950,19 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
             }
         }
         #[cfg(not(target_arch = "wasm32"))]
-        live.runtime.sync_ime(window);
+        if !block_edits {
+            live.runtime.sync_ime(window);
+        }
         #[cfg(target_arch = "wasm32")]
         if let Some(ime) = &mut live.ime {
-            live.runtime.sync_web_ime(ime);
+            if block_edits {
+                ime.discard_edits();
+            } else {
+                live.runtime.sync_web_ime(ime);
+            }
             if let Some(focused) = ime.take_page_focus() {
                 self.focused = focused;
+                live.runtime.audio_focus(focused);
                 live.runtime.window_event(&WindowEvent::Focused(focused));
                 live.runtime.shell_event(ShellEvent::Focused(focused));
             }
@@ -2455,26 +2472,22 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> Applicat
         else {
             return;
         };
-        if self.config.intro == crate::Intro::Amperhall
+        let covered = self.config.intro == crate::Intro::Amperhall
             && self.live.as_ref().is_none_or(|live| live.surface.playing())
-        {
-            let pressed = match &event {
-                WindowEvent::KeyboardInput { event, .. } => Some(event.state.is_pressed()),
-                WindowEvent::MouseInput { state, .. } => Some(state.is_pressed()),
-                WindowEvent::Touch(t) => Some(t.phase == winit::event::TouchPhase::Started),
-                _ => None,
-            };
-            if let Some(press) = pressed {
-                self.skip_intro |= press;
-                #[cfg(not(target_arch = "wasm32"))]
-                if self.skip_intro
-                    && let Some(started) = &mut self.started
-                    && let Some(voice) = self.sting.take()
-                {
-                    started.runtime.audio_mut().stop(voice, 0.15);
-                }
-                return;
+            && self
+                .started
+                .as_ref()
+                .is_none_or(|started| started.surface.playing());
+        if let Some(press) = self.intro_input.intercept(&event, covered) {
+            self.skip_intro |= press;
+            #[cfg(not(target_arch = "wasm32"))]
+            if self.skip_intro
+                && let Some(started) = &mut self.started
+                && let Some(voice) = self.sting.take()
+            {
+                started.runtime.audio_mut().stop(voice, 0.15);
             }
+            return;
         }
         if let Some(a) = &mut self.accessibility {
             a.event(&window, &event);
@@ -2587,7 +2600,11 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> Applicat
             }
             WindowEvent::Focused(focused) => {
                 self.focused = focused;
+                if let Some(started) = &mut self.started {
+                    started.runtime.audio_focus(focused);
+                }
                 if let Some(live) = &mut self.live {
+                    live.runtime.audio_focus(focused);
                     live.runtime.shell_event(ShellEvent::Focused(focused));
                 }
             }

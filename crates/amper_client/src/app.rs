@@ -1472,6 +1472,14 @@ impl<G: Game> Runtime<G> {
         amper_client_core::heap_scope!(Game, self.game.shell_failed(error));
     }
 
+    pub(crate) fn audio_focus(&mut self, focused: bool) {
+        let mute = !focused && self.settings.audio.mute_unfocused;
+        #[cfg(not(target_arch = "wasm32"))]
+        self.audio.set_muted(mute);
+        #[cfg(target_arch = "wasm32")]
+        self.audio.borrow_mut().set_muted(mute);
+    }
+
     /// Silences the mixer without touching the game's mute setting, or restores it.
     pub(crate) fn set_audio_suspended(&mut self, suspended: bool) {
         #[cfg(not(target_arch = "wasm32"))]
@@ -2186,6 +2194,26 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn intro_focus_mutes_before_first_frame() -> Result<(), Error> {
+        let mut runtime = Runtime::new(
+            &AppConfig::default(),
+            Settings::default(),
+            Box::new(crate::platform::Desktop),
+            None,
+            false,
+            |_| Ok(TestGame::default()),
+        )?;
+        runtime.audio_focus(false);
+        assert_eq!(runtime.audio.bus_volume(crate::audio::Bus::Master), 0.);
+        runtime.audio_focus(true);
+        assert_eq!(runtime.audio.bus_volume(crate::audio::Bus::Master), 1.);
+        runtime.settings.audio.mute_unfocused = false;
+        runtime.audio_focus(false);
+        assert_eq!(runtime.audio.bus_volume(crate::audio::Bus::Master), 1.);
+        Ok(())
+    }
     #[test]
     fn a_suspend_silences_the_mixer_and_reaches_the_game_hooks() -> Result<(), Error> {
         let mut runtime = Runtime::new(

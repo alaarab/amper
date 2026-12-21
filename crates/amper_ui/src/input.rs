@@ -658,6 +658,12 @@ mod web {
             self.shared.page_focus.take()
         }
 
+        /// Discard snapshots captured while a modal surface covers the fields.
+        pub fn discard_edits(&mut self) {
+            self.shared.events.borrow_mut().clear();
+            self.shared.composing.set(false);
+        }
+
         /// Drain browser edits before sampling input and dispatching the frame's UI.
         /// A press in this frame may submit the value or move focus to another field.
         pub fn begin_frame(&mut self, ui: &mut Ui, input: &mut Input) {
