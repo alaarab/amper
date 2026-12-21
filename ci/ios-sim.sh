@@ -63,6 +63,28 @@ run_one() {
     wait "$console" 2>/dev/null || true
     grep -h "amper ios geometry" "$out/$name-stdout.txt" || true
   done
+  [ "$example" = hello_window ] && intro_pass "$example" "$id"
+  return 0
+}
+# hello_window again with the startup intro on: a screenshot while the intro plays, then a
+# background and foreground in the middle of it. The resumed screenshot must show the sample
+# and the geometry lines a single Metal sublayer.
+intro_pass() {
+  local example=$1 id=$2 name=$1-intro
+  SIMCTL_CHILD_AMPER_INTRO=1 SIMCTL_CHILD_AMPER_IOS_GEOMETRY=1 \
+    xcrun simctl launch --terminate-running-process --console-pty "$udid" "$id" \
+    > "$out/$name-stdout.txt" 2>&1 < /dev/null &
+  local console=$!
+  sleep 1.2
+  xcrun simctl io "$udid" screenshot "$out/$name-playing.png"
+  background
+  xcrun simctl launch "$udid" "$id" >/dev/null
+  sleep 8
+  xcrun simctl io "$udid" screenshot "$out/$name-resumed.png"
+  alive "$name" "$id" resume "$example"
+  xcrun simctl terminate "$udid" "$id"
+  wait "$console" 2>/dev/null || true
+  grep -h "amper ios geometry" "$out/$name-stdout.txt" || true
 }
 # Send the app to the background by opening Settings. A freshly booted simulator sometimes
 # refuses the first launch, so try a few times.
@@ -101,6 +123,6 @@ run_sim() {
   for example in "$@"; do run_one "$example"; done
 }
 export SIMCTL_CHILD_RUST_BACKTRACE=1 SIMCTL_CHILD_RUST_LOG=info
-export -f run_sim run_one alive background; export udid out CARGO_TARGET_DIR
+export -f run_sim run_one intro_pass alive background; export udid out CARGO_TARGET_DIR
 ${AMPER_SIM_WRAPPER:-} bash -c 'run_sim "$@"' run_sim "${examples[@]}"
 echo "ios-sim: ${examples[*]} launched and resumed; screenshots in $out"
