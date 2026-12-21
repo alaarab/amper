@@ -65,11 +65,9 @@ def run(udid, bundle, prefix):
             launched = wait_for("launch PID", pid)
             print(f"intro launch PID {launched}", flush=True)
             wait_for("first intro presentation", lambda: "amper:intro start " in output())
-            # The first screenshot catches the forge. The second targets the lockup.
-            start = time.monotonic()
+            # One screenshot catches the forge; a simulator screenshot takes most of a
+            # second, so background straight after it while the 2.6 s intro still plays.
             sim("io", "screenshot", prefix + "-playing.png")
-            time.sleep(max(0, start + 1.65 - time.monotonic()))
-            sim("io", "screenshot", prefix + "-logo.png")
             same_process()
             if "amper:intro end" in output():
                 raise RuntimeError("intro ended before backgrounding")
