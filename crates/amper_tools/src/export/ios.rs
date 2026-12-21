@@ -61,7 +61,7 @@ fn target(root: &Path) -> io::Result<(&'static str, String)> {
     Ok(("bin", name.to_owned()))
 }
 
-pub(super) fn generate(root: &Path, out: &Path, release: bool) -> io::Result<()> {
+pub(super) fn generate(root: &Path, out: &Path, release: bool, background: &str) -> io::Result<()> {
     let root = root.canonicalize()?;
     let (kind, name) = target(&root)?;
     fs::create_dir_all(out)?;
@@ -75,6 +75,16 @@ pub(super) fn generate(root: &Path, out: &Path, release: bool) -> io::Result<()>
     let spec = include_str!("ios.yml").replace("@CONFIG@", config);
     let settings = format!("{}\n{kind}\n{name}\n", relative(&root, &dir)?);
     let build = include_str!("ios.sh").replace("@PROFILE@", super::release_profile(&root)?);
+    let mut color: Value = serde_json::from_str(include_str!(
+        "Launch.xcassets/LaunchBackground.colorset/Contents.json"
+    ))?;
+    let hex = super::launch_background(background)?.to_ascii_uppercase();
+    for (index, channel) in ["red", "green", "blue"].into_iter().enumerate() {
+        let start = 1 + index * 2;
+        color["colors"][0]["color"]["components"][channel] =
+            Value::String(format!("0x{}", &hex[start..start + 2]));
+    }
+    let color = serde_json::to_string_pretty(&color)?;
     let files = [
         (
             "Launch.xcassets/Contents.json",
@@ -82,7 +92,7 @@ pub(super) fn generate(root: &Path, out: &Path, release: bool) -> io::Result<()>
         ),
         (
             "Launch.xcassets/LaunchBackground.colorset/Contents.json",
-            include_str!("Launch.xcassets/LaunchBackground.colorset/Contents.json"),
+            color.as_str(),
         ),
         ("project.yml", spec.as_str()),
         ("build.sh", build.as_str()),
@@ -148,12 +158,22 @@ fn exports_portable_game_and_switches_scheme() {
     fs::create_dir_all(&out).unwrap();
     let existing = out.join("build.sh");
     fs::write(&existing, "original").unwrap();
-    assert!(generate(&root, &out, false).is_err());
+    assert!(generate(&root, &out, false, super::LAUNCH_BACKGROUND).is_err());
     assert_eq!(fs::read_to_string(&existing).unwrap(), "original");
     assert!(!out.join("project.yml").exists());
     fs::remove_file(&existing).unwrap();
     for (release, config) in [(false, "Debug"), (true, "Release")] {
-        generate(&root, &out, release).unwrap();
+        generate(
+            &root,
+            &out,
+            release,
+            if release {
+                "#AbCdef"
+            } else {
+                super::LAUNCH_BACKGROUND
+            },
+        )
+        .unwrap();
         assert_eq!(
             fs::read_to_string(out.join("game.txt")).unwrap(),
             "./../my game\nbin\ndemo\n"
@@ -178,7 +198,10 @@ fn exports_portable_game_and_switches_scheme() {
             &fs::read(out.join("Launch.xcassets/LaunchBackground.colorset/Contents.json")).unwrap(),
         )
         .unwrap();
-        assert_eq!(color["colors"][0]["color"]["components"]["red"], "0x12");
+        assert_eq!(
+            color["colors"][0]["color"]["components"]["red"],
+            if release { "0xAB" } else { "0x12" }
+        );
         let target = spec.split_once("targets:").unwrap().1;
         for key in [
             "MARKETING_VERSION",

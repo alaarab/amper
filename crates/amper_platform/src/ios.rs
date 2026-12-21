@@ -112,7 +112,7 @@ mod scene {
     }
 
     /// Shows the UIWindow holding `view` in the scene now, or when the scene connects.
-    pub(super) fn attach(view: *mut AnyObject) {
+    pub(super) fn attach(view: *mut AnyObject, intro: bool) {
         if view.is_null() {
             return;
         }
@@ -122,17 +122,19 @@ mod scene {
             eprintln!("amper: the winit view has no UIWindow to put in a scene");
             return;
         };
-        // SAFETY: UIKit owns the live window and view. Their layer and the
-        // autoreleased UIColor remain live throughout this main-thread call.
-        unsafe {
-            let color: *mut AnyObject = msg_send![objc2::class!(UIColor),
+        if intro {
+            // SAFETY: UIKit owns the live window and view. Their layer and the
+            // autoreleased UIColor remain live throughout this main-thread call.
+            unsafe {
+                let color: *mut AnyObject = msg_send![objc2::class!(UIColor),
                 colorWithRed: 18.0_f64 / 255.0 green: 15.0_f64 / 255.0
                 blue: 14.0_f64 / 255.0 alpha: 1.0_f64];
-            let _: () = msg_send![&*window, setBackgroundColor: color];
-            let _: () = msg_send![view, setBackgroundColor: color];
-            let layer: *mut AnyObject = msg_send![view, layer];
-            let cg: *const std::ffi::c_void = msg_send![color, CGColor];
-            let _: () = msg_send![layer, setBackgroundColor: cg];
+                let _: () = msg_send![&*window, setBackgroundColor: color];
+                let _: () = msg_send![view, setBackgroundColor: color];
+                let layer: *mut AnyObject = msg_send![view, layer];
+                let cg: *const std::ffi::c_void = msg_send![color, CGColor];
+                let _: () = msg_send![layer, setBackgroundColor: cg];
+            }
         }
         match SCENE.with_borrow(Clone::clone) {
             Some(scene) => show(&window, &scene),
@@ -452,11 +454,17 @@ pub fn register_scene_delegate() {
 /// client calls it for every window it creates.
 #[cfg(target_os = "ios")]
 pub fn attach_window(window: &winit::window::Window) {
+    attach_startup_window(window, false);
+}
+
+/// Attach a window, matching its backing layers to coal only for the publisher intro.
+#[cfg(target_os = "ios")]
+pub fn attach_startup_window(window: &winit::window::Window, intro: bool) {
     use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
     if let Ok(handle) = window.window_handle()
         && let RawWindowHandle::UiKit(handle) = handle.as_raw()
     {
-        scene::attach(handle.ui_view.as_ptr().cast());
+        scene::attach(handle.ui_view.as_ptr().cast(), intro);
     }
 }
 

@@ -117,6 +117,10 @@ tests and faster startup for games with many VFX mesh slots. Games move from
 
 ### Changed
 
+- Generated web and iOS exports now default to a coal launch background
+  (`#120f0e`), including when the intro is disabled. Set a different color
+  with `--launch-background '#RRGGBB'`.
+
 - `EventSource` gains `Confirmed` and is now `#[non_exhaustive]`. A `match` on
   it needs a wildcard arm (#32).
 

@@ -2130,7 +2130,10 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
     ) -> Result<Arc<Window>, Error> {
         let window = Arc::new(event_loop.create_window(attributes(&self.config, requested)?)?);
         #[cfg(target_os = "ios")]
-        amper_platform::ios::attach_window(&window);
+        amper_platform::ios::attach_startup_window(
+            &window,
+            self.config.intro == crate::Intro::Amperhall,
+        );
         #[cfg(target_arch = "wasm32")]
         super::status::set_window_status(&window, "starting");
         self.accessibility = Some(crate::ui::accessibility::Bridge::new(event_loop, &window));

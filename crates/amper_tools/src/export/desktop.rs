@@ -21,6 +21,7 @@ pub(super) fn run(platform: &str, flags: &[String]) -> io::Result<()> {
     let mut cargo = Command::new("cargo");
     cargo.args(["build", "--message-format=json-render-diagnostics"]);
     let mut args = flags.iter();
+    let mut background = super::LAUNCH_BACKGROUND;
     let mut explicit_target = false;
     let mut seen = BTreeSet::new();
     let mut excluded = BTreeSet::new();
@@ -61,6 +62,9 @@ pub(super) fn run(platform: &str, flags: &[String]) -> io::Result<()> {
             .filter(|s| !s.is_empty() && !s.starts_with('-'))
             .ok_or_else(|| Error::other(format!("missing value for {flag}")))?;
         match flag.as_str() {
+            "--launch-background" if platform == "web" => {
+                background = super::launch_background(value)?
+            }
             "--dxc" if platform == "windows" => dxc = Some(value.into()),
             "--exclude-asset" => {
                 let path = PathBuf::from(value);
@@ -205,10 +209,7 @@ pub(super) fn run(platform: &str, flags: &[String]) -> io::Result<()> {
                 out.join("game.js"),
                 include_str!("../../../../scripts/web-launcher.js"),
             )?;
-            fs::write(
-                out.join("index.html"),
-                r#"<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>Game</title><style>html,body,canvas{background:#120f0e}body{margin:0}canvas{display:block;width:100vw;height:100dvh}</style><canvas id="amper" tabindex="0"></canvas><p id="status"></p><script type="module">import init from './game.js';await init();</script>"#,
-            )?;
+            fs::write(out.join("index.html"), web_page(background))?;
         }
     } else {
         if !explicit_target && platform != std::env::consts::OS {
@@ -584,4 +585,14 @@ fn export_excludes_only_explicit_asset_paths() -> io::Result<()> {
     assert!(assets.join("source/image.png").is_file());
     assert!(export("web", &["source"]).is_err());
     Ok(())
+}
+
+fn web_page(background: &str) -> String {
+    r#"<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>Game</title><style>html,body,canvas{background:#120f0e}body{margin:0}canvas{display:block;width:100vw;height:100dvh}</style><canvas id="amper" tabindex="0"></canvas><p id="status"></p><script type="module">import init from './game.js';await init();</script>"#.replace("#120f0e",background)
+}
+#[test]
+fn generated_page_uses_launch_background() {
+    for color in [super::LAUNCH_BACKGROUND, "#427594"] {
+        assert!(web_page(color).contains(&format!("html,body,canvas{{background:{color}}}")));
+    }
 }

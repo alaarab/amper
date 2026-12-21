@@ -127,7 +127,6 @@ export default async function init() {
     canvas?.addEventListener("amper-status", ({detail}) => {
         if (detail === "intro") {
             document.getElementById("status")?.remove();
-            document.documentElement.style.background = canvas.style.background = "#120f0e";
         }
         if (detail === "failed" || detail === "not-presenting") amper.graphics("render-failed");
     });

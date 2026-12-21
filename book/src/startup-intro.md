@@ -36,6 +36,14 @@ events queued during construction are handled when the event loop resumes.
 The embedded stereo WAV plays on the UI bus with the saved UI and master gains.
 Skipping fades it over 150 ms. A muted mixer or missing output is silent.
 
+## Launch background
+
+Generated web pages and iOS launch screens default to coal (`#120f0e`)
+independently of `AppConfig::intro`. Use `--launch-background '#203040'`
+with `amper export web` or `amper export ios` to change the initial sRGB
+color. The option applies to generated files. A site copied with `--from`
+keeps its own styling. Keep coal for a seamless transition into the intro.
+
 ## Platform behavior
 
 Native builds present coal and lend the surface to a rendering thread during
