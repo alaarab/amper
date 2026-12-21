@@ -2654,6 +2654,17 @@ fn named_certificate_validation_and_dev_pin() {
             .with_named(vec![entry(), ("WEB.example.com".into(), pem.config())])
             .is_err()
     );
+    assert!(
+        make()
+            .with_named(vec![entry(), ("web.example.com.".into(), pem.config())])
+            .is_err(),
+        "a trailing root dot names the same host"
+    );
+    assert!(
+        make()
+            .with_named(vec![("web.example.com..".into(), pem.config())])
+            .is_err()
+    );
     for dev in [
         CertificateConfig::dev(),
         CertificateConfig::dev_ca("cert", "key"),

@@ -164,7 +164,9 @@ impl Certificates {
 
     pub fn with_named(mut self, named: Vec<(String, CertificateConfig)>) -> Result<Self, Error> {
         for (name, config) in named {
-            if rustls::pki_types::DnsName::try_from(name.as_str()).is_err() {
+            // SNI never carries the root label, so `host.example.com.` names `host.example.com`.
+            let name = name.strip_suffix('.').unwrap_or(&name).to_owned();
+            if name.ends_with('.') || rustls::pki_types::DnsName::try_from(name.as_str()).is_err() {
                 return Err(format!(
                     "expected a nonempty DNS server name, not an IP literal: {name:?}"
                 )
