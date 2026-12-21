@@ -92,3 +92,34 @@ libraries before building. Embed small rule tables or collision data
 with Rust's `include_bytes!`. For large data, mount your own read-only
 directory and load it before calling `serve`. Export copies the executable
 only. Use a new generation when the game data changes.
+
+## Serve browsers and pinned clients from one server
+
+Browser WebTransport limits certificates pinned by hash to 14 days of
+validity. If installed clients pin a long-lived leaf, keep that PEM pair in
+`ServerConfig::certificates`. Point a separate DNS name at the same server
+and add a publicly trusted certificate for it when binding the listeners.
+
+```rust,ignore
+let browser = CertificateConfig::pem("fullchain.pem", "privkey.pem");
+let server = QuicServer::bind_with_named_certificates(
+    config,
+    vec![("web.example.com".into(), browser)],
+)?;
+```
+
+Browsers connect to `https://web.example.com:4433/match` using the listener's
+port. Omit `certHash` so the browser verifies the public chain. WebTransport
+and secure WebSocket both select the certificate by the TLS server name
+(SNI). Names match exactly, ignoring ASCII case. Connections without SNI
+and other names receive the default certificate and keep the same pin.
+Use unique DNS names for these entries. IP literals, wildcards and
+development identities are rejected.
+
+Use Certbot with HTTP-01 or DNS-01 to obtain and renew the browser
+certificate. Have a renewal hook stage the full chain and private key
+beside their destinations and atomically rename each file into place.
+Amper checks each pair's modification times and lengths every 30 seconds.
+A broken or mismatched pair keeps its previous identity and retries on the
+next check. Other pairs can still update. Call `server.reload_pem()?` to
+load all pairs immediately. Existing connections stay open.

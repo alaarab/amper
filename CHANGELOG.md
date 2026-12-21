@@ -34,6 +34,13 @@ change a JSON key.
   fill together. `Ui::editing_autofill`, `Ui::autofill_partner` and
   `Ui::fill_text` expose it to hosts; the account and online sign-in screens
   set it.
+- `amper_net` servers can serve a public browser certificate by TLS server
+  name while keeping the default certificate for pinned clients. Both
+  listeners reload renewed PEM pairs independently.
+- `amper_update` feature `http`: `HttpSource` downloads a release from a plain HTTPS host
+  (`https://dl.amperhall.com/<game>/<platform>/`, files by manifest path), checks the manifest
+  signature with the game's release keys, fills regions from the host's `regions.json`, and
+  resumes a cut file with `Range`. Use it first and keep the game server as the fallback.
 
 ## [0.3.9] - 2026-12-20
 

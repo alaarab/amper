@@ -126,9 +126,15 @@ fn pem_stamp(config: &CertificateConfig) -> Option<PemStamp> {
 
 #[derive(Debug)]
 pub(super) struct Certificates {
-    config: CertificateConfig,
+    default: IdentitySlot,
+    named: Vec<(String, IdentitySlot)>,
     provider: Arc<CryptoProvider>,
     bound_ip: IpAddr,
+}
+
+#[derive(Debug)]
+struct IdentitySlot {
+    config: CertificateConfig,
     identity: RwLock<Identity>,
 }
 
@@ -146,38 +152,103 @@ impl Certificates {
         let provider = web_transport_quinn::crypto::default_provider()?;
         let identity = load(&config, &provider, bound_ip)?;
         Ok(Self {
-            config,
+            default: IdentitySlot {
+                config,
+                identity: RwLock::new(identity),
+            },
+            named: Vec::new(),
             provider,
             bound_ip,
-            identity: RwLock::new(identity),
         })
     }
 
-    pub fn reload(&self) -> Result<(), Error> {
-        let identity = load(&self.config, &self.provider, self.bound_ip)?;
-        *self.identity.write().expect("certificate lock poisoned") = identity;
+    /// Adds PEM identities chosen when a handshake's SNI names one of these hosts exactly
+    /// (ignoring ASCII case and a trailing root dot). Rejects IP literals, wildcards,
+    /// duplicates and development identities.
+    pub fn with_named(mut self, named: Vec<(String, CertificateConfig)>) -> Result<Self, Error> {
+        for (name, config) in named {
+            // SNI never carries the root label, so `host.example.com.` names `host.example.com`.
+            let name = name.strip_suffix('.').unwrap_or(&name).to_owned();
+            if name.ends_with('.') || rustls::pki_types::DnsName::try_from(name.as_str()).is_err() {
+                return Err(format!(
+                    "expected a nonempty DNS server name, not an IP literal: {name:?}"
+                )
+                .into());
+            }
+            if self
+                .named
+                .iter()
+                .any(|(existing, _)| existing.eq_ignore_ascii_case(&name))
+            {
+                return Err(format!("duplicate TLS server name: {name}").into());
+            }
+            if config.is_dev() {
+                return Err(format!("named certificate for {name} requires PEM files").into());
+            }
+            let identity = load(&config, &self.provider, self.bound_ip)?;
+            self.named.push((
+                name,
+                IdentitySlot {
+                    config,
+                    identity: RwLock::new(identity),
+                },
+            ));
+        }
+        Ok(self)
+    }
+
+    fn replace(&self, slot: &IdentitySlot) -> Result<(), Error> {
+        let identity = load(&slot.config, &self.provider, self.bound_ip)?;
+        *slot.identity.write().expect("certificate lock poisoned") = identity;
         Ok(())
     }
 
-    pub fn is_dev(&self) -> bool {
-        self.config.is_dev()
+    pub fn reload(&self) -> Result<(), Error> {
+        self.replace(&self.default)
     }
 
-    /// True when a PEM file's modification time or length is not the loaded identity's. Stays
-    /// true while the files on disk do not load.
-    pub fn pem_changed(&self) -> bool {
-        let stamp = pem_stamp(&self.config);
-        stamp.is_some()
-            && stamp
-                != self
-                    .identity
-                    .read()
-                    .expect("certificate lock poisoned")
-                    .stamp
+    pub fn is_dev(&self) -> bool {
+        self.default.config.is_dev()
+    }
+
+    /// True when any identity, default or named, is read from PEM files.
+    pub fn has_pem(&self) -> bool {
+        !self.is_dev() || !self.named.is_empty()
+    }
+
+    /// Reloads each PEM identity whose files changed, or every one when `force` is set.
+    /// A pair that fails to load keeps its old identity; the first error is returned.
+    pub fn reload_pem(&self, force: bool) -> Result<(), Error> {
+        let mut result = Ok(());
+        let slots = std::iter::once((None, &self.default))
+            .chain(self.named.iter().map(|(name, slot)| (Some(name), slot)));
+        for (name, slot) in slots {
+            if slot.config.is_dev()
+                || (!force
+                    && pem_stamp(&slot.config)
+                        == slot
+                            .identity
+                            .read()
+                            .expect("certificate lock poisoned")
+                            .stamp)
+            {
+                continue;
+            }
+            match self.replace(slot) {
+                Ok(()) => {
+                    if let Some(name) = name {
+                        eprintln!("Reloaded TLS certificate for {name}");
+                    }
+                }
+                Err(error) => result = result.and(Err(error)),
+            }
+        }
+        result
     }
 
     pub fn hash(&self) -> Option<[u8; 32]> {
-        self.identity
+        self.default
+            .identity
             .read()
             .expect("certificate lock poisoned")
             .hash
@@ -200,8 +271,16 @@ impl Certificates {
 }
 
 impl ResolvesServerCert for Certificates {
-    fn resolve(&self, _: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
-        Some(self.identity.read().ok()?.key.clone())
+    fn resolve(&self, hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        let slot = hello
+            .server_name()
+            .and_then(|sni| {
+                self.named
+                    .iter()
+                    .find(|(name, _)| name.eq_ignore_ascii_case(sni))
+            })
+            .map_or(&self.default, |(_, slot)| slot);
+        Some(slot.identity.read().ok()?.key.clone())
     }
 }
 

@@ -18,7 +18,8 @@
 //!
 //! # Features
 //!
-//! This crate has no Cargo features.
+//! - `http`: [http::HttpSource], downloads from a plain HTTPS host (a CDN bucket holding the
+//!   release directory), resuming a cut file with `Range`. Off by default.
 //!
 //! # Platform notes
 //!
@@ -59,6 +60,8 @@
 //! it is, even when the server offers another one.
 
 mod client;
+#[cfg(feature = "http")]
+pub mod http;
 mod manifest;
 mod regions;
 mod release;
