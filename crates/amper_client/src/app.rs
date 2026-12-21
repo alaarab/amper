@@ -1472,7 +1472,10 @@ impl<G: Game> Runtime<G> {
         amper_client_core::heap_scope!(Game, self.game.shell_failed(error));
     }
 
-    pub(crate) fn audio_focus(&mut self, focused: bool) {
+    pub(crate) fn intro_audio_focus(&mut self, focused: bool, playing: bool) {
+        if !playing {
+            return;
+        }
         let mute = !focused && self.settings.audio.mute_unfocused;
         #[cfg(not(target_arch = "wasm32"))]
         self.audio.set_muted(mute);
@@ -2206,12 +2209,14 @@ mod tests {
             false,
             |_| Ok(TestGame::default()),
         )?;
-        runtime.audio_focus(false);
+        runtime.intro_audio_focus(false, false);
+        assert_eq!(runtime.audio.bus_volume(crate::audio::Bus::Master), 1.);
+        runtime.intro_audio_focus(false, true);
         assert_eq!(runtime.audio.bus_volume(crate::audio::Bus::Master), 0.);
-        runtime.audio_focus(true);
+        runtime.intro_audio_focus(true, true);
         assert_eq!(runtime.audio.bus_volume(crate::audio::Bus::Master), 1.);
         runtime.settings.audio.mute_unfocused = false;
-        runtime.audio_focus(false);
+        runtime.intro_audio_focus(false, true);
         assert_eq!(runtime.audio.bus_volume(crate::audio::Bus::Master), 1.);
         Ok(())
     }

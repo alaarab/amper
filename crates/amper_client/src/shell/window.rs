@@ -1992,7 +1992,8 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
             }
             if let Some(focused) = ime.take_page_focus() {
                 self.focused = focused;
-                live.runtime.audio_focus(focused);
+                live.runtime
+                    .intro_audio_focus(focused, live.surface.playing());
                 live.runtime.window_event(&WindowEvent::Focused(focused));
                 live.runtime.shell_event(ShellEvent::Focused(focused));
             }
@@ -2430,6 +2431,7 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> Applicat
     }
 
     fn suspended(&mut self, event_loop: &ActiveEventLoop) {
+        self.intro_input.interrupt();
         if let Some(live) = &mut self.live {
             #[cfg(not(target_arch = "wasm32"))]
             live.menu_visibility(true);
@@ -2634,10 +2636,13 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> Applicat
             WindowEvent::Focused(focused) => {
                 self.focused = focused;
                 if let Some(started) = &mut self.started {
-                    started.runtime.audio_focus(focused);
+                    started
+                        .runtime
+                        .intro_audio_focus(focused, started.surface.playing());
                 }
                 if let Some(live) = &mut self.live {
-                    live.runtime.audio_focus(focused);
+                    live.runtime
+                        .intro_audio_focus(focused, live.surface.playing());
                     live.runtime.shell_event(ShellEvent::Focused(focused));
                 }
             }

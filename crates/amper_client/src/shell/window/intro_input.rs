@@ -7,14 +7,27 @@ use winit::{
 
 #[derive(Default)]
 pub(super) struct IntroInput {
+    held: Gestures,
+    interrupted: Gestures,
+}
+#[derive(Default)]
+struct Gestures {
     keys: BTreeSet<PhysicalKey>,
     buttons: BTreeSet<MouseButton>,
     touches: BTreeSet<u64>,
 }
 
 impl IntroInput {
+    // Focus loss can synthesize releases or omit them entirely. Retain their
+    // identities without keeping text input blocked indefinitely.
+    pub(super) fn interrupt(&mut self) {
+        self.interrupted.keys.append(&mut self.held.keys);
+        self.interrupted.buttons.append(&mut self.held.buttons);
+        self.interrupted.touches.append(&mut self.held.touches);
+    }
+
     pub(super) fn editing_blocked(&self, covered: bool) -> bool {
-        covered || !self.keys.is_empty()
+        covered || !self.held.keys.is_empty()
     }
 
     fn key(
@@ -26,13 +39,26 @@ impl IntroInput {
         covered: bool,
     ) -> Option<bool> {
         if !down {
-            return (self.keys.remove(&key) || covered).then_some(false);
+            let consumed = self.held.keys.remove(&key);
+            if synthetic && consumed {
+                self.interrupted.keys.insert(key);
+            }
+            let stale = if synthetic {
+                self.interrupted.keys.contains(&key)
+            } else {
+                self.interrupted.keys.remove(&key)
+            };
+            return (consumed || stale || covered).then_some(false);
+        }
+        if self.interrupted.keys.remove(&key) && (repeat || synthetic) {
+            self.held.keys.insert(key);
+            return Some(false);
         }
         if covered {
-            let fresh = self.keys.insert(key);
+            let fresh = self.held.keys.insert(key);
             return Some(fresh && !synthetic && !repeat);
         }
-        self.keys.contains(&key).then_some(false)
+        self.held.keys.contains(&key).then_some(false)
     }
 
     // None passes through, Some(false) consumes without requesting a skip.
@@ -50,21 +76,33 @@ impl IntroInput {
                 covered,
             ),
             WindowEvent::MouseInput { state, button, .. } => {
+                let interrupted = self.interrupted.buttons.remove(button);
                 if state.is_pressed() {
                     if covered {
-                        return Some(self.buttons.insert(*button));
+                        return Some(self.held.buttons.insert(*button));
                     }
-                    self.buttons.contains(button).then_some(false)
+                    self.held.buttons.contains(button).then_some(false)
                 } else {
-                    (self.buttons.remove(button) || covered).then_some(false)
+                    (self.held.buttons.remove(button) || interrupted || covered).then_some(false)
                 }
             }
             WindowEvent::Touch(t) => match t.phase {
-                TouchPhase::Started if covered => Some(self.touches.insert(t.id)),
-                TouchPhase::Ended | TouchPhase::Cancelled => {
-                    (self.touches.remove(&t.id) || covered).then_some(false)
+                TouchPhase::Started => {
+                    self.interrupted.touches.remove(&t.id);
+                    if covered {
+                        Some(self.held.touches.insert(t.id))
+                    } else {
+                        None
+                    }
                 }
-                _ => (covered || self.touches.contains(&t.id)).then_some(false),
+                TouchPhase::Ended | TouchPhase::Cancelled => {
+                    let stale = self.interrupted.touches.remove(&t.id);
+                    (self.held.touches.remove(&t.id) || stale || covered).then_some(false)
+                }
+                TouchPhase::Moved => (covered
+                    || self.held.touches.contains(&t.id)
+                    || self.interrupted.touches.contains(&t.id))
+                .then_some(false),
             },
             WindowEvent::Ime(Ime::Commit(_)) if self.editing_blocked(covered) => Some(false),
             WindowEvent::Ime(Ime::Preedit(text, _))
@@ -73,9 +111,7 @@ impl IntroInput {
                 Some(false)
             }
             WindowEvent::Focused(false) => {
-                self.keys.clear();
-                self.buttons.clear();
-                self.touches.clear();
+                self.interrupt();
                 None
             }
             _ => None,
@@ -110,4 +146,57 @@ fn intro_key_and_composition_lifetimes() {
         None
     );
     assert_eq!(input.intercept(&WindowEvent::Focused(false), true), None);
+}
+
+#[test]
+fn intro_blur_keeps_consumed_gestures_through_refocus() {
+    use winit::{
+        event::{DeviceId, ElementState, Touch},
+        keyboard::KeyCode,
+    };
+    let mut input = IntroInput::default();
+    let key = PhysicalKey::Code(KeyCode::KeyA);
+    let mouse = |state| WindowEvent::MouseInput {
+        device_id: DeviceId::dummy(),
+        state,
+        button: MouseButton::Left,
+    };
+    let touch = |phase| {
+        WindowEvent::Touch(Touch {
+            device_id: DeviceId::dummy(),
+            phase,
+            location: Default::default(),
+            force: None,
+            id: 4,
+        })
+    };
+    assert_eq!(input.key(key, true, false, true, true), Some(false));
+    assert_eq!(
+        input.intercept(&mouse(ElementState::Pressed), true),
+        Some(true)
+    );
+    assert_eq!(
+        input.intercept(&touch(TouchPhase::Started), true),
+        Some(true)
+    );
+    assert_eq!(input.intercept(&WindowEvent::Focused(false), true), None);
+    assert_eq!(input.key(key, false, false, true, false), Some(false));
+    assert_eq!(input.intercept(&WindowEvent::Focused(true), false), None);
+    assert_eq!(input.key(key, true, false, true, false), Some(false));
+    assert_eq!(input.key(key, true, true, false, false), Some(false));
+    assert_eq!(input.key(key, false, false, false, false), Some(false));
+    assert_eq!(input.key(key, true, false, false, false), None);
+    assert_eq!(
+        input.intercept(&mouse(ElementState::Released), false),
+        Some(false)
+    );
+    assert_eq!(
+        input.intercept(&touch(TouchPhase::Ended), false),
+        Some(false)
+    );
+    assert_eq!(input.intercept(&mouse(ElementState::Pressed), false), None);
+    assert_eq!(input.intercept(&touch(TouchPhase::Started), false), None);
+    assert_eq!(input.key(key, true, false, false, true), Some(true));
+    input.interrupt();
+    assert_eq!(input.key(key, true, false, false, false), None);
 }
