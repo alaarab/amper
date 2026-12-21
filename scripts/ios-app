@@ -51,7 +51,7 @@ cat > "$bundle/Info.plist" <<PLIST
   <key>MinimumOSVersion</key><string>$IPHONEOS_DEPLOYMENT_TARGET</string>
   <key>LSRequiresIPhoneOS</key><true/>
   <key>UIDeviceFamily</key><array><integer>1</integer><integer>2</integer></array>
-  <key>UILaunchScreen</key><dict/>
+  <key>UILaunchScreen</key><dict><key>UIColorName</key><string>LaunchBackground</string></dict>
   <key>UIApplicationSceneManifest</key><dict>
     <key>UIApplicationSupportsMultipleScenes</key><false/>
     <key>UISceneConfigurations</key><dict>
@@ -64,6 +64,9 @@ cat > "$bundle/Info.plist" <<PLIST
 </dict></plist>
 PLIST
 plutil -lint "$bundle/Info.plist"
+xcrun --sdk "$sdk" actool crates/amper_tools/src/export/Launch.xcassets \
+  --compile "$bundle" --platform "$sdk" --target-device iphone --target-device ipad \
+  --minimum-deployment-target "$IPHONEOS_DEPLOYMENT_TARGET"
 if [[ "$sdk" == iphonesimulator ]]; then
   codesign --force --sign - "$bundle"
 fi

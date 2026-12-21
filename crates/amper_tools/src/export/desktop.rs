@@ -207,7 +207,7 @@ pub(super) fn run(platform: &str, flags: &[String]) -> io::Result<()> {
             )?;
             fs::write(
                 out.join("index.html"),
-                r#"<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>Game</title><style>body{margin:0}canvas{display:block;width:100vw;height:100dvh}</style><canvas id="amper" tabindex="0"></canvas><p id="status"></p><script type="module">import init from './game.js';await init();</script>"#,
+                r#"<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>Game</title><style>html,body,canvas{background:#120f0e}body{margin:0}canvas{display:block;width:100vw;height:100dvh}</style><canvas id="amper" tabindex="0"></canvas><p id="status"></p><script type="module">import init from './game.js';await init();</script>"#,
             )?;
         }
     } else {

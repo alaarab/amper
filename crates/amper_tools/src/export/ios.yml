@@ -11,6 +11,8 @@ targets:
   Amper:
     type: application
     platform: iOS
+    sources:
+      - Launch.xcassets
     configFiles:
       Debug: Game.xcconfig
       Release: Game.xcconfig
@@ -19,6 +21,8 @@ targets:
     info:
       path: Info.plist
       properties:
+        UILaunchScreen:
+          UIColorName: LaunchBackground
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false
           UISceneConfigurations:
@@ -35,7 +39,6 @@ targets:
         ENABLE_DEBUG_DYLIB: NO
         ONLY_ACTIVE_ARCH: YES
         GENERATE_INFOPLIST_FILE: YES
-        INFOPLIST_KEY_UILaunchScreen_Generation: YES
     preBuildScripts:
       - name: Build Rust game
         script: /bin/sh "$SRCROOT/build.sh"

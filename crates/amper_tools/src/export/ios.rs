@@ -76,6 +76,14 @@ pub(super) fn generate(root: &Path, out: &Path, release: bool) -> io::Result<()>
     let settings = format!("{}\n{kind}\n{name}\n", relative(&root, &dir)?);
     let build = include_str!("ios.sh").replace("@PROFILE@", super::release_profile(&root)?);
     let files = [
+        (
+            "Launch.xcassets/Contents.json",
+            include_str!("Launch.xcassets/Contents.json"),
+        ),
+        (
+            "Launch.xcassets/LaunchBackground.colorset/Contents.json",
+            include_str!("Launch.xcassets/LaunchBackground.colorset/Contents.json"),
+        ),
         ("project.yml", spec.as_str()),
         ("build.sh", build.as_str()),
         ("game.txt", &settings),
@@ -85,6 +93,16 @@ pub(super) fn generate(root: &Path, out: &Path, release: bool) -> io::Result<()>
     let overrides = dir.join("Game.xcconfig");
     if overrides.is_symlink() || (overrides.exists() && (!ours || !overrides.is_file())) {
         return Err(io::Error::other("expected an exported Game.xcconfig"));
+    }
+    let catalogs = [
+        "Launch.xcassets",
+        "Launch.xcassets/LaunchBackground.colorset",
+    ];
+    for catalog in catalogs {
+        let path = dir.join(catalog);
+        if path.is_symlink() || (path.exists() && (!ours || !path.is_dir())) {
+            return Err(io::Error::other("expected an exported launch catalog"));
+        }
     }
     for (file, _) in files {
         let path = dir.join(file);
@@ -101,6 +119,9 @@ pub(super) fn generate(root: &Path, out: &Path, release: bool) -> io::Result<()>
     }
     if !overrides.exists() {
         fs::write(overrides, include_str!("ios.xcconfig"))?;
+    }
+    for catalog in catalogs {
+        fs::create_dir_all(dir.join(catalog))?;
     }
     for (file, data) in files {
         fs::write(dir.join(file), data)?;
@@ -152,6 +173,12 @@ fn exports_portable_game_and_switches_scheme() {
         let spec = fs::read_to_string(out.join("project.yml")).unwrap();
         assert!(spec.contains(&format!("config: {config}")));
         assert!(spec.contains("build.sh"));
+        assert!(spec.contains("UIColorName: LaunchBackground"));
+        let color: Value = serde_json::from_slice(
+            &fs::read(out.join("Launch.xcassets/LaunchBackground.colorset/Contents.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(color["colors"][0]["color"]["components"]["red"], "0x12");
         let target = spec.split_once("targets:").unwrap().1;
         for key in [
             "MARKETING_VERSION",

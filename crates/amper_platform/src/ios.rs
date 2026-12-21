@@ -122,6 +122,18 @@ mod scene {
             eprintln!("amper: the winit view has no UIWindow to put in a scene");
             return;
         };
+        // SAFETY: UIKit owns the live window and view. Their layer and the
+        // autoreleased UIColor remain live throughout this main-thread call.
+        unsafe {
+            let color: *mut AnyObject = msg_send![objc2::class!(UIColor),
+                colorWithRed: 18.0_f64 / 255.0 green: 15.0_f64 / 255.0
+                blue: 14.0_f64 / 255.0 alpha: 1.0_f64];
+            let _: () = msg_send![&*window, setBackgroundColor: color];
+            let _: () = msg_send![view, setBackgroundColor: color];
+            let layer: *mut AnyObject = msg_send![view, layer];
+            let cg: *const std::ffi::c_void = msg_send![color, CGColor];
+            let _: () = msg_send![layer, setBackgroundColor: cg];
+        }
         match SCENE.with_borrow(Clone::clone) {
             Some(scene) => show(&window, &scene),
             None => WAITING.with_borrow_mut(|waiting| waiting.push(window)),
