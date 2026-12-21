@@ -437,7 +437,11 @@ mod native {
                     // Recheck it at each bounded frame deadline, even during a long load.
                     while signal.try_recv() == Err(mpsc::TryRecvError::Empty) {
                         #[cfg(feature = "capture")]
-                        if player.recording.as_ref().is_some_and(|r| r.done()) {
+                        if player
+                            .recording
+                            .as_ref()
+                            .is_some_and(|r| r.done().unwrap_or(true))
+                        {
                             break;
                         }
                         if !matches!(

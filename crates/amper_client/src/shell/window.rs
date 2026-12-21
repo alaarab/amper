@@ -1536,7 +1536,10 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
         if self
             .started
             .as_ref()
-            .is_some_and(|s| s.surface.recording.as_ref().is_some_and(|r| r.done()))
+            .and_then(|s| s.surface.recording.as_ref())
+            .map(|r| r.done())
+            .transpose()?
+            .unwrap_or(false)
         {
             event_loop.exit();
             return Ok(());
@@ -1860,7 +1863,14 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
             },
         )?;
         #[cfg(all(feature = "capture", not(target_arch = "wasm32")))]
-        if live.surface.recording.as_ref().is_some_and(|r| r.done()) {
+        if live
+            .surface
+            .recording
+            .as_ref()
+            .map(|r| r.done())
+            .transpose()?
+            .unwrap_or(false)
+        {
             event_loop.exit();
             return Ok(());
         }

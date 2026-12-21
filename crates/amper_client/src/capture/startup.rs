@@ -8,7 +8,10 @@ use crate::{
 use std::{
     io::Write,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicU32, Ordering},
+    },
 };
 
 struct AudioFile(PathBuf);
@@ -23,7 +26,7 @@ struct State {
     _audio: Option<AudioFile>,
     staging: Staging,
     size: [u32; 2],
-    frame: u32,
+
     limit: u32,
 }
 
@@ -31,6 +34,8 @@ struct State {
 #[derive(Clone)]
 pub(crate) struct Recording {
     state: Arc<Mutex<State>>,
+    clock: Arc<AtomicU32>,
+    completion: Arc<Completion>,
     /// Earliest simulated game readiness for reviewing the loading transition.
     pub(crate) ready_at: f32,
 }
@@ -39,6 +44,30 @@ pub(crate) fn enabled() -> bool {
     std::env::var_os("AMPER_RECORD_STARTUP").is_some()
 }
 
+#[derive(Default)]
+struct Completion(OnceLock<Result<(), String>>);
+impl Completion {
+    fn poll(&self) -> Result<bool, Error> {
+        match self.0.get() {
+            None => Ok(false),
+            Some(Ok(())) => Ok(true),
+            Some(Err(e)) => Err(e.clone().into()),
+        }
+    }
+    fn publish(&self, result: Result<bool, Error>) -> Result<(), Error> {
+        match result {
+            Ok(false) => (),
+            Ok(true) => {
+                let _ = self.0.set(Ok(()));
+            }
+            Err(e) => {
+                let _ = self.0.set(Err(e.to_string()));
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+}
 impl Recording {
     pub(crate) fn start(
         gpu: &GpuDevice,
@@ -79,32 +108,40 @@ impl Recording {
         )?;
         Ok(Some(Self {
             ready_at,
+            clock: Default::default(),
+            completion: Default::default(),
             state: Arc::new(Mutex::new(State {
                 pipe: Some(pipe),
                 _audio: audio.map(|(file, _)| file),
                 staging,
                 size,
-                frame: 0,
+
                 limit: (seconds * 60.).round() as u32,
             })),
         }))
     }
 
     pub(crate) fn time(&self) -> f32 {
-        self.state.lock().expect("recording clock").frame as f32 / 60.
+        self.clock.load(Ordering::Acquire) as f32 / 60.
     }
 
-    pub(crate) fn done(&self) -> bool {
-        self.state.lock().expect("recording state").pipe.is_none()
+    pub(crate) fn done(&self) -> Result<bool, Error> {
+        self.completion.poll()
     }
 
     pub(crate) fn write(&self, gpu: &GpuDevice, texture: &Texture) -> Result<(), Error> {
+        if self.done()? {
+            return Ok(());
+        }
+        self.completion.publish(self.write_frame(gpu, texture))
+    }
+    fn write_frame(&self, gpu: &GpuDevice, texture: &Texture) -> Result<bool, Error> {
         let mut state = self
             .state
             .lock()
             .map_err(|_| "startup recording interrupted")?;
         if state.pipe.is_none() {
-            return Ok(());
+            return Err("encoder unavailable".into());
         }
         if state.size != [texture.width(), texture.height()] {
             return Err("window resized during startup recording".into());
@@ -123,12 +160,25 @@ impl Recording {
         if let Some(pipe) = &mut state.pipe {
             pipe.write_frame(&image)?;
         }
-        state.frame += 1;
-        if state.frame == state.limit
+        let frame = self.clock.fetch_add(1, Ordering::Release) + 1;
+        if frame == state.limit
             && let Some(pipe) = state.pipe.take()
         {
             pipe.finish()?;
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
     }
+}
+
+#[test]
+fn completion_requires_successful_finalization() {
+    let c = Completion::default();
+    c.publish(Ok(false)).unwrap();
+    assert!(!c.poll().unwrap());
+    assert!(c.publish(Err("encoder failed".into())).is_err());
+    assert!(c.poll().is_err());
+    let success = Completion::default();
+    success.publish(Ok(true)).unwrap();
+    assert!(success.poll().unwrap());
 }
