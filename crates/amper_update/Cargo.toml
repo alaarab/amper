@@ -16,6 +16,11 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 ed25519-dalek = "3"
+ureq = { version = "3.5", default-features = false, features = ["rustls"], optional = true }
+
+[features]
+# Downloads from a plain HTTPS host such as dl.amperhall.com ([http::HttpSource]).
+http = ["dep:ureq"]
 
 [lints]
 workspace = true
