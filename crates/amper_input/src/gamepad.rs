@@ -66,15 +66,16 @@ pub enum PadControl {
 }
 
 impl PadControl {
-    fn feed(self, input: &mut Input, value: Vec2) {
+    fn feed(self, input: &mut Input, pad: PadId, value: Vec2) {
         if !self.is_analog() {
+            let source = (pad, self);
             if value == Vec2::ZERO {
-                input.blocked_buttons.retain(|button| *button != self);
-            } else if input.blocked_buttons.contains(&self) {
+                input.blocked_buttons.retain(|button| *button != source);
+            } else if input.blocked_buttons.contains(&source) {
                 return;
-            } else if input.intercept_buttons {
+            } else if input.intercept_buttons && input.accepting_input() {
                 input.intercepted = true;
-                input.blocked_buttons.push(self);
+                input.blocked_buttons.push(source);
                 return;
             }
         }
@@ -116,19 +117,52 @@ pub use backend::Gamepads as BrowserPads;
 
 #[cfg(test)]
 mod tests {
-    use super::{Input, PadControl, Vec2};
+    use super::{Input, PadControl, PadEvent, PadId, Vec2};
     use amper_client_core::{DataPath, FrameTime};
 
     #[test]
     fn intro_intercepts_held_buttons_until_release() {
         let mut input = Input::default();
         assert!(!input.intercept_gamepad_buttons(true));
-        PadControl::South.feed(&mut input, Vec2::X);
+        PadControl::South.feed(&mut input, PadId(0), Vec2::X);
         assert!(input.intercept_gamepad_buttons(false));
-        PadControl::South.feed(&mut input, Vec2::X);
-        assert_eq!(input.blocked_buttons, [PadControl::South]);
-        PadControl::South.feed(&mut input, Vec2::ZERO);
+        PadControl::South.feed(&mut input, PadId(0), Vec2::X);
+        assert_eq!(input.blocked_buttons, [(PadId(0), PadControl::South)]);
+        PadControl::South.feed(&mut input, PadId(0), Vec2::ZERO);
         assert!(input.blocked_buttons.is_empty());
+    }
+
+    #[test]
+    fn intro_release_off_focus_and_switch_pad() {
+        for switch in [false, true] {
+            let mut input = Input::default();
+            input.load_actions(&DataPath::from_bytes("pad.json",br#"{"contexts":{"play":{"actions":{"jump":{"kind":"button","bindings":[{"device":"gamepad","control":"South"}]}}}}}"#.as_slice(),0)).unwrap();
+            let jump = input.action("jump");
+            let press = |pad, pressed| PadEvent::Button {
+                pad: PadId(pad),
+                control: PadControl::South,
+                pressed,
+            };
+            input.intercept_gamepad_buttons(true);
+            input.replay_pad_events(&[
+                PadEvent::Connected(PadId(0)),
+                PadEvent::Connected(PadId(1)),
+                press(0, true),
+            ]);
+            assert!(input.intercept_gamepad_buttons(false));
+            if !switch {
+                input.set_focused(false);
+                input.replay_pad_events(&[press(0, false)]);
+                input.set_focused(true);
+            }
+            input.replay_pad_events(&[press(u32::from(switch), true)]);
+            input.sample(FrameTime::default());
+            assert_eq!(input.state().pressed(jump), 1);
+            if switch {
+                input.replay_pad_events(&[press(0, false)]);
+                assert!(input.blocked_buttons.is_empty());
+            }
+        }
     }
 
     #[test]
@@ -149,7 +183,7 @@ mod tests {
         let cast = input.action("cast");
         let mut active = None;
         assert!(super::select_pad(&mut active, Some(0), &mut input));
-        PadControl::South.feed(&mut input, Vec2::X);
+        PadControl::South.feed(&mut input, PadId(0), Vec2::X);
         input.sample(FrameTime::default());
         assert!(input.state().held(jump));
 
@@ -160,7 +194,7 @@ mod tests {
         );
 
         assert!(super::select_pad(&mut active, Some(1), &mut input));
-        PadControl::East.feed(&mut input, Vec2::X);
+        PadControl::East.feed(&mut input, PadId(0), Vec2::X);
         assert!(!super::select_pad(&mut active, Some(1), &mut input));
         input.sample(FrameTime::default());
         assert_eq!(input.state().released(jump), 1);
@@ -202,8 +236,8 @@ mod tests {
         let throttle = input.action("throttle");
         let diagonal = Vec2::ONE.normalize();
         for (raw, expected) in [(0.19, 0.0), (0.5, 0.5), (0.9, 1.0)] {
-            PadControl::LeftStick.feed(&mut input, diagonal * raw);
-            PadControl::RightTriggerAxis.feed(&mut input, Vec2::X * raw);
+            PadControl::LeftStick.feed(&mut input, PadId(0), diagonal * raw);
+            PadControl::RightTriggerAxis.feed(&mut input, PadId(0), Vec2::X * raw);
             input.sample(FrameTime::default());
             assert!(
                 input

@@ -291,7 +291,7 @@ pub struct Input {
     gamepads: Option<gamepad::Gamepads>,
     intercept_buttons: bool,
     intercepted: bool,
-    blocked_buttons: Vec<PadControl>,
+    blocked_buttons: Vec<(PadId, PadControl)>,
     gamepads_initialized: bool,
     replayed_pads: gamepad::ReplayedPads,
     replayed_snapshots: gamepad::SnapshotPads,

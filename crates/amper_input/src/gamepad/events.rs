@@ -106,6 +106,24 @@ impl PadMapper {
         mut connected: impl FnMut() -> Pads,
         input: &mut Input,
     ) -> bool {
+        // A release belongs to its originating pad even after focus or selection changed.
+        let pad = event.pad();
+        match event {
+            PadEvent::Disconnected(_) => input.blocked_buttons.retain(|(id, _)| *id != pad),
+            PadEvent::Button {
+                control,
+                pressed: false,
+                ..
+            } => input.blocked_buttons.retain(|b| *b != (pad, control)),
+            PadEvent::Trigger { side, value, .. } if value <= 0.65 => {
+                let control = match side {
+                    PadSide::Left => PadControl::LeftTrigger2,
+                    PadSide::Right => PadControl::RightTrigger2,
+                };
+                input.blocked_buttons.retain(|b| *b != (pad, control));
+            }
+            _ => (),
+        }
         let next = match event {
             PadEvent::Button { control, .. } if control.is_analog() => return false,
             PadEvent::Connected(pad) if self.pad.is_none() => Some(pad),
@@ -131,35 +149,35 @@ impl PadMapper {
         match event {
             PadEvent::Button {
                 control, pressed, ..
-            } => control.feed(input, if pressed { Vec2::X } else { Vec2::ZERO }),
+            } => control.feed(input, pad, if pressed { Vec2::X } else { Vec2::ZERO }),
             PadEvent::TriggerPressure { side, value, .. } => {
                 side.trigger_axis()
-                    .feed(input, Vec2::X * value.clamp(0.0, 1.0));
+                    .feed(input, pad, Vec2::X * value.clamp(0.0, 1.0));
             }
-            PadEvent::Trigger { side, value, .. } => self.axis_trigger(side, value, input),
+            PadEvent::Trigger { side, value, .. } => self.axis_trigger(pad, side, value, input),
             PadEvent::Stick { side, x, y, .. } => {
                 let stick = match side {
                     PadSide::Left => PadControl::LeftStick,
                     PadSide::Right => PadControl::RightStick,
                 };
-                stick.feed(input, Vec2::new(x, -y));
+                stick.feed(input, pad, Vec2::new(x, -y));
             }
             PadEvent::Connected(_) | PadEvent::Disconnected(_) => {}
         }
         switched
     }
 
-    fn axis_trigger(&mut self, side: PadSide, value: f32, input: &mut Input) {
+    fn axis_trigger(&mut self, pad: PadId, side: PadSide, value: f32, input: &mut Input) {
         let (index, button) = match side {
             PadSide::Left => (0, PadControl::LeftTrigger2),
             PadSide::Right => (1, PadControl::RightTrigger2),
         };
-        side.trigger_axis().feed(input, Vec2::X * value);
+        side.trigger_axis().feed(input, pad, Vec2::X * value);
         let was_held = self.trigger_buttons[index];
         let held = value > if was_held { 0.65 } else { 0.75 };
         if was_held != held {
             self.trigger_buttons[index] = held;
-            button.feed(input, if held { Vec2::X } else { Vec2::ZERO });
+            button.feed(input, pad, if held { Vec2::X } else { Vec2::ZERO });
         }
     }
 }
