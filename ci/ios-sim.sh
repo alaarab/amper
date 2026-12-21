@@ -37,22 +37,30 @@ echo "simulator $udid ($device, $runtime)" | tee "$out/device.txt"
 
 # Launch one sample, check it is still running after its first frames, send it to the
 # background and bring it back: the surface and the process must survive both.
+# A second pass turns the app to landscape before the same steps: after a resume the drawing
+# must still fill the rotated screen. Each pass logs the view and Metal layer geometry.
 run_one() {
   local example=$1 id=dev.amper.${1//_/-}
   local app=$CARGO_TARGET_DIR/ios/iphonesimulator/debug/$example.app
   xcrun simctl install "$udid" "$app"
-  xcrun simctl launch --terminate-running-process \
-    --stdout="$out/$example-stdout.txt" --stderr="$out/$example-stderr.txt" "$udid" "$id"
-  sleep 20
-  xcrun simctl io "$udid" screenshot "$out/$example-launch.png"
-  alive "$example" "$id" launch
-  xcrun simctl launch "$udid" com.apple.Preferences >/dev/null
-  sleep 5
-  xcrun simctl launch "$udid" "$id" >/dev/null
-  sleep 8
-  xcrun simctl io "$udid" screenshot "$out/$example-resumed.png"
-  alive "$example" "$id" resume
-  xcrun simctl terminate "$udid" "$id"
+  local pass
+  for pass in portrait landscape; do
+    local name=$example-$pass
+    SIMCTL_CHILD_AMPER_IOS_ORIENTATION=$pass SIMCTL_CHILD_AMPER_IOS_GEOMETRY=1 \
+      xcrun simctl launch --terminate-running-process \
+      --stdout="$out/$name-stdout.txt" --stderr="$out/$name-stderr.txt" "$udid" "$id"
+    sleep 20
+    xcrun simctl io "$udid" screenshot "$out/$name-launch.png"
+    alive "$name" "$id" launch "$example"
+    xcrun simctl launch "$udid" com.apple.Preferences >/dev/null
+    sleep 5
+    xcrun simctl launch "$udid" "$id" >/dev/null
+    sleep 8
+    xcrun simctl io "$udid" screenshot "$out/$name-resumed.png"
+    alive "$name" "$id" resume "$example"
+    xcrun simctl terminate "$udid" "$id"
+    grep -h "amper ios geometry" "$out/$name-stderr.txt" || true
+  done
 }
 alive() {
   # Read the whole list: grep -q would stop early and break the pipe under pipefail.
@@ -60,13 +68,13 @@ alive() {
   echo "$1 stopped after $3" >&2
   cat "$out/$1-stdout.txt" "$out/$1-stderr.txt" >&2 2>/dev/null || true
   xcrun simctl spawn "$udid" log show --last 3m --style compact \
-    --predicate "process == \"$1\"" > "$out/$1-log.txt" 2>&1 || true
+    --predicate "process == \"${4:-$1}\"" > "$out/$1-log.txt" 2>&1 || true
   tail -60 "$out/$1-log.txt" >&2
   # Crash reports land in the host account's diagnostics folder, not the job's HOME.
   local reports=~$(id -un)/Library/Logs/DiagnosticReports
   eval reports="$reports"
   local report
-  report=$(ls -t "$reports"/"$1"*.ips 2>/dev/null | head -1) || true
+  report=$(ls -t "$reports"/"${4:-$1}"*.ips 2>/dev/null | head -1) || true
   if [ -n "$report" ]; then
     cp "$report" "$out/"
     head -c 6000 "$report" >&2
