@@ -232,7 +232,7 @@ const BACKGROUND_PAUSE: u32 = 3;
 
 /// A background pipeline that takes longer than this no longer holds up the others. Its
 /// first draw still waits for it.
-const COMPILING_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
+pub(crate) const COMPILING_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Pipelines browser WebGPU prepares at once while frames go on.
 const COMPILING_ASIDE: usize = 2;
@@ -4638,7 +4638,9 @@ impl Renderer {
                 let (model, mesh, primitive, ..) = draw.key;
                 let part = &self.models[&model].1.meshes[mesh].primitives[primitive];
                 let gpu = &self.programs[part.program].pipelines[draw.pipeline].gpu;
-                if !gpu.is_ready() {
+                if cfg!(target_arch = "wasm32") {
+                    gpu.drawable();
+                } else if !gpu.is_ready() {
                     gpu.poll();
                 }
             }
