@@ -650,7 +650,7 @@ impl Settings {
     }
 
     #[cfg(test)]
-    fn parse(data: &str) -> Result<Self, Error> {
+    pub(crate) fn parse(data: &str) -> Result<Self, Error> {
         Self::parse_with(data, |_, _| {})
     }
 

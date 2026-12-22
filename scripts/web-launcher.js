@@ -125,6 +125,9 @@ export default async function init() {
     };
     const canvas = document.querySelector("canvas");
     canvas?.addEventListener("amper-status", ({detail}) => {
+        if (detail === "intro") {
+            document.getElementById("status")?.remove();
+        }
         if (detail === "failed" || detail === "not-presenting") amper.graphics("render-failed");
     });
     if (backend === "webgl2") {

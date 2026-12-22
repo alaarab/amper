@@ -19,7 +19,7 @@ amper_input.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 log = { workspace = true, optional = true }
-amper_save = { path = "../amper_save", version = "0.3.10", optional = true }
+amper_save = { path = "../amper_save", version = "0.3.11", optional = true }
 steamworks = { workspace = true, optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]

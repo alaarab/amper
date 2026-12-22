@@ -161,6 +161,33 @@ mod tests {
     use winit::keyboard::KeyCode;
 
     #[test]
+    fn intro_intercepts_only_platform_buttons() {
+        let mut input = Input::default();
+        input.load_actions(&DataPath::from_bytes("pad.json",br#"{"contexts":{"play":{"actions":{"walk":{"kind":"axis2"},"accept":{"kind":"button"}}}}}"#.as_slice(),0)).unwrap();
+        let walk = input.action("walk");
+        let accept = input.action("accept");
+        let poll = |input: &mut Input, button: bool| {
+            input.poll_gamepads_with(true, |_, frame| {
+                frame.set(walk, [0.75, 0.], None);
+                frame.set(accept, [f32::from(button), 0.], None);
+                true
+            });
+            input.sample(FrameTime::default());
+            assert_eq!(input.state().axis(walk).x, 0.75);
+        };
+        input.intercept_gamepad_buttons(true);
+        poll(&mut input, false);
+        assert!(!input.intercept_gamepad_buttons(true));
+        poll(&mut input, true);
+        assert!(input.intercept_gamepad_buttons(false));
+        poll(&mut input, true);
+        assert_eq!(input.state().pressed(accept), 0);
+        poll(&mut input, false);
+        poll(&mut input, true);
+        assert_eq!(input.state().pressed(accept), 1);
+    }
+
+    #[test]
     fn changing_platform_action_sets_suppresses_held_values_until_neutral() {
         let mut input = Input::default();
         input

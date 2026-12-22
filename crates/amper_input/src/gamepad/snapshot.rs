@@ -1,6 +1,6 @@
 //! Standard button ordering and snapshot replay for polled controllers.
 
-use super::{Input, PadControl, Vec2, select_pad};
+use super::{Input, PadControl, PadId, Vec2, select_pad};
 
 /// The Gamepad API's standard button order.
 const BUTTONS: [PadControl; 17] = [
@@ -50,6 +50,16 @@ impl SnapshotPads {
     /// Apply one poll. Slots are browser pad indices; `None` is an empty slot or a pad
     /// without the standard mapping.
     pub(crate) fn poll(&mut self, pads: &[Option<PadSnapshot>], input: &mut Input) {
+        input.blocked_buttons.retain(|(pad, button)| {
+            pads.get(pad.0 as usize)
+                .and_then(Option::as_ref)
+                .is_some_and(|sample| {
+                    BUTTONS
+                        .iter()
+                        .position(|control| control == button)
+                        .is_some_and(|i| sample.buttons[i])
+                })
+        });
         self.pad_buttons.resize(pads.len(), [false; BUTTONS.len()]);
         let mut first = None;
         let mut current = None;
@@ -81,13 +91,14 @@ impl SnapshotPads {
                 self.previous.buttons = previous;
             }
         }
-        let Some((_, _, &snapshot)) = chosen else {
+        let Some((slot, _, &snapshot)) = chosen else {
             return;
         };
         for (index, control) in BUTTONS.into_iter().enumerate() {
             if snapshot.buttons[index] != self.previous.buttons[index] {
                 control.feed(
                     input,
+                    PadId(slot as u32),
                     if snapshot.buttons[index] {
                         Vec2::X
                     } else {
@@ -119,7 +130,7 @@ impl SnapshotPads {
             ),
         ] {
             if current != previous {
-                control.feed(input, current);
+                control.feed(input, PadId(slot as u32), current);
             }
         }
         self.previous = snapshot;

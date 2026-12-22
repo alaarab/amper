@@ -55,6 +55,7 @@ gpu:
   script:
     - |
       bash ci/docker-gates.sh bash -se <<'CI'
+      cargo test --locked -p amper_client --features intro --lib intro -- --test-threads=8
       cargo test --locked -p amper_client --lib lavapipe_
       cargo test --locked -p amper_client --lib cosmetic_variants_golden
       cargo test --locked -p amper_tools --features golden

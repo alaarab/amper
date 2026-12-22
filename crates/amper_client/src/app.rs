@@ -1,5 +1,6 @@
 //! The game's phase hooks and shared frame driver.
 
+pub use crate::intro::Intro;
 pub use crate::shell::{DisplayStatus, ShellEvent, ShellRequests};
 pub use crate::{Capacities, DataRoot};
 use crate::{
@@ -35,6 +36,8 @@ pub(crate) static ANDROID_FILES_DIR: std::sync::OnceLock<std::path::PathBuf> =
 /// key, an optional Steam app id and canvas id, an optional fixed clock and capacities.
 #[derive(Clone, Debug)]
 pub struct AppConfig {
+    /// Optional publisher animation before the first game frame.
+    pub intro: Intro,
     /// Initial window caption.
     pub title: &'static str,
     /// Game data root, defaulting to `data`.
@@ -63,6 +66,7 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             title: "Client",
+            intro: Intro::None,
             data: DataRoot::new("data"),
             assets: DataRoot::new("assets"),
             settings_key: "amper_client",
@@ -673,7 +677,7 @@ pub(crate) struct Runtime<G> {
     #[cfg(target_os = "ios")]
     ios_text: crate::ios_text::IosText,
     clipboard: crate::clipboard::HostClipboard,
-    input: Input,
+    pub(crate) input: Input,
     binding_warnings: Vec<BindingWarning>,
     render: RenderSetup,
     settings: Settings,
@@ -1468,6 +1472,17 @@ impl<G: Game> Runtime<G> {
         amper_client_core::heap_scope!(Game, self.game.shell_failed(error));
     }
 
+    pub(crate) fn intro_audio_focus(&mut self, focused: bool, playing: bool) {
+        if !playing {
+            return;
+        }
+        let mute = !focused && self.settings.audio.mute_unfocused;
+        #[cfg(not(target_arch = "wasm32"))]
+        self.audio.set_muted(mute);
+        #[cfg(target_arch = "wasm32")]
+        self.audio.borrow_mut().set_muted(mute);
+    }
+
     /// Silences the mixer without touching the game's mute setting, or restores it.
     pub(crate) fn set_audio_suspended(&mut self, suspended: bool) {
         #[cfg(not(target_arch = "wasm32"))]
@@ -2130,6 +2145,81 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    #[cfg(feature = "intro")]
+    fn intro_inherits_saved_gains_before_make() -> Result<(), Error> {
+        use crate::{audio::Bus, intro};
+        let render = |master: f32, ui: f32| -> Result<f32, Error> {
+            let settings = Settings::parse(&format!(
+                r#"{{"audio":{{"master":{master},"ui":{ui},"sfx":0}}}}"#
+            ))?;
+            let mut peak = 0_f32;
+            Runtime::new(
+                &AppConfig {
+                    intro: intro::Intro::Amperhall,
+                    ..Default::default()
+                },
+                settings,
+                Box::new(crate::platform::Desktop),
+                None,
+                false,
+                |cx| {
+                    cx.audio.enable_offline_output()?;
+                    assert_eq!(cx.audio.bus_volume(Bus::Master), master);
+                    assert_eq!(cx.audio.bus_volume(Bus::Ui), ui);
+                    assert!(intro::prepare(cx.audio, true)?.is_none());
+                    let sound = intro::prepare(cx.audio, false)?;
+                    assert_eq!(sound.is_some(), master * ui > 0.);
+                    if sound.is_some() {
+                        assert!(intro::play(cx.audio, sound)?.is_some());
+                        assert_eq!(cx.audio.active_voices(Bus::Ui), 1);
+                        let mut block = [[0.; 2]; 128];
+                        // Compare the swell before the 850 ms transient. The
+                        // master limiter compresses the full-volume strike.
+                        for _ in 0..300 {
+                            assert!(cx.audio.render_offline(&mut block));
+                            for sample in block.as_flattened() {
+                                peak = peak.max(sample.abs());
+                            }
+                        }
+                    }
+                    Ok(TestGame::default())
+                },
+            )?;
+            Ok(peak)
+        };
+        assert_eq!(render(0., 1.)?, 0.);
+        assert_eq!(render(1., 0.)?, 0.);
+        let full = render(1., 1.)?;
+        assert!(full > 0.01);
+        let ratio = render(0.5, 0.4)? / full;
+        assert!((ratio - 0.2).abs() < 0.002, "{ratio} at {full}");
+        Ok(())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn intro_focus_mutes_before_first_frame() -> Result<(), Error> {
+        let mut runtime = Runtime::new(
+            &AppConfig::default(),
+            Settings::default(),
+            Box::new(crate::platform::Desktop),
+            None,
+            false,
+            |_| Ok(TestGame::default()),
+        )?;
+        runtime.intro_audio_focus(false, false);
+        assert_eq!(runtime.audio.bus_volume(crate::audio::Bus::Master), 1.);
+        runtime.intro_audio_focus(false, true);
+        assert_eq!(runtime.audio.bus_volume(crate::audio::Bus::Master), 0.);
+        runtime.intro_audio_focus(true, true);
+        assert_eq!(runtime.audio.bus_volume(crate::audio::Bus::Master), 1.);
+        runtime.settings.audio.mute_unfocused = false;
+        runtime.intro_audio_focus(false, true);
+        assert_eq!(runtime.audio.bus_volume(crate::audio::Bus::Master), 1.);
+        Ok(())
+    }
     #[test]
     fn a_suspend_silences_the_mixer_and_reaches_the_game_hooks() -> Result<(), Error> {
         let mut runtime = Runtime::new(
