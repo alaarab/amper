@@ -204,6 +204,9 @@ Tagged `v0.3.13`. Move from `v0.3.12` by changing the tag, including the `wgpu-h
 `default-features = false` on `amper_client`, `amper_anim` or `amper_dylib` and use `anim::ragdoll` or
 `anim::modifiers` foot planting, add `features = ["physics"]`.
 
+- **Opus music in the browser.** It streams, as Vorbis music does, instead of decoding whole on the main
+  thread. Long clips in a deferred bank also decode over several frames. A music cue played with
+  `play_one_shot`, `play_loop` or `music_stem` still decodes whole at its first play.
 - **Lighter tool builds.** A game that links `amper_tools` for `netsim`, `parity`, `capture` or `golden`
   can set `default-features = false` on it and stop building the desktop editor, plugins, scripting and
   exporters. Keep `features = ["golden"]` where it was used. A binary that calls
