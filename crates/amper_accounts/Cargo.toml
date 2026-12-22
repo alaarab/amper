@@ -12,13 +12,14 @@ keywords = ["game-engine", "networking", "wasm"]
 categories = ["game-development"]
 
 [features]
-client = ["client-native","dep:reqwest"]
+client = ["client-native","dep:reqwest","dep:amper_debug"]
 screens = ["client","dep:amper_ui","dep:amper_client_core"]
 service = ["server","dep:axum","dep:axum-server","dep:tokio","dep:rustls","dep:tower-http"]
 client-native = ["dep:sha2", "dep:tempfile"]
 server = ["dep:argon2", "dep:getrandom", "dep:rusqlite", "dep:sha2"]
 
 [dependencies]
+amper_debug = { workspace = true, optional = true }
 serde_json.workspace = true
 ed25519-dalek = "3"
 base64 = "0.22"

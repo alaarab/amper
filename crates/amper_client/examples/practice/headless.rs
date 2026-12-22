@@ -47,7 +47,19 @@ pub fn run() -> Result<(), Error> {
             client.step(frames);
             client.try_screenshot()?.save_png(path)?;
         }
-        _ => return Err("expected --headless [--loss] or --screenshot <file.png>".into()),
+        #[cfg(all(feature = "agent", debug_assertions))]
+        Some("--agent") => Headless::new(
+            HeadlessConfig {
+                app: config(),
+                gpu: Gpu::Any,
+                step_seconds: 1.0 / HZ,
+                size: [960, 540],
+                ..HeadlessConfig::default()
+            },
+            |cx| Practice::new(cx, Some(NetsimProfile::default())),
+        )?
+        .run_agent()?,
+        _ => return Err("expected --headless [--loss], --screenshot <file.png> or --agent".into()),
     }
     Ok(())
 }

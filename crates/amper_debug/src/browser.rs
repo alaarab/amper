@@ -15,6 +15,9 @@ pub(super) struct Bridge {
 }
 impl Bridge {
     pub fn connect() -> Option<Self> {
+        if !super::LINK {
+            return None;
+        }
         let window = web_sys::window()?;
         let location = window.location();
         let mode = web_sys::UrlSearchParams::new_with_str(&location.search().ok()?)

@@ -29,6 +29,7 @@ acme = ["dep:rustls-acme"]
 [dependencies]
 amper_accounts = { version = "0.3.13", path = "../amper_accounts" }
 amper_core.workspace = true
+amper_debug.workspace = true
 amper_client_core = { workspace = true, optional = true }
 bytes.workspace = true
 serde.workspace = true

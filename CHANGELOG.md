@@ -7,6 +7,22 @@ change a JSON key.
 
 ## [Unreleased]
 
+### Added
+
+- `amper agent`: an MCP server that lets an agent run one game on this PC. It can
+  start, step, play, look at and playtest the game, and compare two replays. The
+  game's half is `amper_client`'s `agent` feature, which compiles to nothing
+  without debug assertions. A game it runs uses a throwaway profile and reaches
+  servers and account services on this PC only. See the book's agent page.
+- A data file that `Game::reload_data` refuses shows its error on screen until it
+  reads cleanly again.
+
+### Changed
+
+- The debug link is absent from builds without debug assertions. `amper profile`
+  on an optimized build now needs `amper_client`'s `debug-link` feature. Do not
+  ship a game with it.
+
 ### Fixed
 
 - Browser: a click that moves focus from the canvas to one of the page's

@@ -22,6 +22,10 @@ net-server = ["net", "amper_net/server"]
 load-profile = ["amper_assets/load-profile", "amper_render/load-profile", "web-sys/console"]
 dev = ["dep:amper_edit", "load-profile", "amper_render/dev", "amper_anim/dev", "amper_vfx/dev", "amper_assets/dev", "amper_ui/dev"]
 capture = []
+# The debug link in an optimized build, for `amper profile`. Not for shipped games.
+debug-link = ["amper_debug/link"]
+# The game's half of `amper agent`. Absent from builds without debug assertions.
+agent = ["amper_debug/agent"]
 # `anim::ragdoll` and foot planting. Games without physics turn the defaults off.
 physics = ["amper_anim/physics"]
 intro = []

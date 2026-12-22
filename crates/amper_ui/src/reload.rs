@@ -116,7 +116,7 @@ impl Live {
         self.notice.clear();
         if !self.errors.is_empty() {
             self.notice
-                .push_str("UI reload failed; the last good version stays on screen.");
+                .push_str("Reload failed; the last good version stays in use.");
             for (name, error) in &self.errors {
                 self.notice.push('\n');
                 self.notice.push_str(name);
@@ -229,6 +229,17 @@ impl Ui {
         self.live
             .as_deref()
             .map_or(&[][..], |live| live.errors.as_slice())
+    }
+
+    /// Shows on the reload notice that a game data file was refused, or clears that once it
+    /// reads cleanly. The client shell calls this after `Game::reload_data`.
+    pub fn data_reloaded(&mut self, file: &str, error: Option<String>) {
+        if error.is_some() {
+            self.set_live_reload(true);
+        }
+        if let Some(live) = self.live.as_deref_mut() {
+            live.settle(file, error);
+        }
     }
 
     /// Rebuilds, in place, every screen that read one of `changed`: its own file, a fragment

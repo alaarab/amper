@@ -1,6 +1,8 @@
 # Inspect a browser game
 
 1. Serve the wasm game over HTTP on localhost or 127.0.0.1.
+   Build it with debug assertions, or turn on `amper_client`'s `debug-link`
+   feature for an optimized build. Never publish a build with that feature.
    Open the [debugger](editor-debugger.md) in the native editor.
 2. Click **Web**. Copy the query shown at the bottom into the game URL.
    For example, if the editor shows `?amper_debug=49152`, open

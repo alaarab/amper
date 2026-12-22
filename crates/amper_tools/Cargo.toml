@@ -80,7 +80,7 @@ required-features = ["editor"]
 default = ["cli", "editor"]
 # The `amper` command. Games that link only netsim, capture or golden turn the defaults off.
 cli = [
-    "dep:toml_edit", "dep:amper_nav", "dep:amper_2d", "dep:tungstenite", "dep:amper_debug",
+    "dep:toml_edit", "dep:amper_nav", "dep:amper_2d", "dep:tungstenite", "dep:amper_debug", "amper_debug/agent",
     "dep:amper_edit", "dep:amper_physics", "dep:amper_render", "dep:glam", "dep:rayon",
     "dep:winit", "dep:amper_ui", "dep:amper_anim", "dep:amper_assets", "dep:amper_audio",
     "dep:amper_client_core", "dep:amper_client", "amper_client/dev", "dep:png", "dep:zune-jpeg",

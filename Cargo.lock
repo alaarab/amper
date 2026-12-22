@@ -217,6 +217,7 @@ name = "amper_accounts"
 version = "0.3.13"
 dependencies = [
  "amper_client_core",
+ "amper_debug",
  "amper_lobby",
  "amper_net",
  "amper_ui",
@@ -484,6 +485,7 @@ dependencies = [
  "amper_accounts",
  "amper_client_core",
  "amper_core",
+ "amper_debug",
  "amper_derive",
  "arboard",
  "arrayvec",

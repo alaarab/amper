@@ -59,6 +59,10 @@ impl AccountService {
         {
             return Err(Error::InvalidOrigin);
         }
+        // A game run by `amper agent` never reaches a live account service.
+        if !amper_debug::agent::may_connect(url.authority()) {
+            return Err(Error::Transport);
+        }
         let origin = url.origin().ascii_serialization();
         #[cfg(not(target_arch = "wasm32"))]
         let (http, token) = {
