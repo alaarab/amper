@@ -415,7 +415,7 @@ mod tests {
         // Music that streams, and a clip that cannot be read, have nothing to decode.
         assert!(matches!(
             PartialClip::start(job(MONO, true), &mut decoders),
-            Err(Ok(Media::WebStream(_)))
+            Err(Ok(Media::WebStream(..)))
         ));
         assert!(matches!(
             PartialClip::start((Err("missing".into()), false), &mut decoders),
@@ -439,7 +439,7 @@ mod tests {
             true,
             Arc::new(AtomicUsize::new(0)),
         );
-        assert!(matches!(&web[0], Ok(Media::WebStream(_))));
+        assert!(matches!(&web[0], Ok(Media::WebStream(..))));
     }
 
     #[test]

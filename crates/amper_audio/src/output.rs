@@ -340,7 +340,7 @@ where
                 })?
             }
             #[cfg(any(target_arch = "wasm32", test))]
-            Media::WebStream(bytes) => {
+            Media::WebStream(bytes, _) => {
                 let (stream, source) = MusicDecoder::start(bytes.clone())?;
                 decoder = Some(stream);
                 track.play(MusicData {
@@ -1063,7 +1063,7 @@ mod tests {
             let theme = audio.sound("theme").unwrap();
             assert!(matches!(
                 audio.sounds["theme"].media[0],
-                Media::WebStream(_)
+                Media::WebStream(..)
             ));
             (audio, theme)
         };
@@ -1113,7 +1113,7 @@ mod tests {
             let media = &audio.sounds[name].media;
             media
                 .iter()
-                .filter(|media| matches!(media, Media::WebStream(_)))
+                .filter(|media| media.samples().is_none())
                 .count()
         };
         let params = PlayParams::default();
@@ -1137,10 +1137,22 @@ mod tests {
         // A file that does not decode is tried once.
         audio.set_voice_limit(crate::Bus::Music, 4);
         let bad = sound(&audio, "bad");
+        let voices = audio.voices.len();
         for _ in 0..3 {
-            audio.play_one_shot(bad, Emit::Ui, &params);
+            // Without output too: the play neither starts, nor takes a voice, nor starts the cue's cooldown.
+            assert!(!audio.wants_output);
+            assert!(audio.play_one_shot(bad, Emit::Ui, &params).is_none());
         }
         assert_eq!(audio.stats.decode_errors, 1);
+        assert_eq!((audio.voices.len(), audio.stats.stolen), (voices, 0));
+        assert!(audio.sounds["bad"].last_played.is_none());
+
+        // A cue that attaches the clip only after another cue played it gets the samples that play decoded.
+        let late = audio.sounds["shut"].media[0].clone();
+        let shut = sound(&audio, "shut");
+        assert!(audio.play_one_shot(shut, Emit::Ui, &params).is_some());
+        let first = audio.sounds["shut"].media[0].samples().unwrap();
+        assert!(Arc::ptr_eq(first, late.samples().unwrap()));
     }
 
     #[test]
@@ -1167,7 +1179,7 @@ mod tests {
         )
         .unwrap();
         for cue in bank.sounds.values() {
-            assert!(matches!(&cue.media[0], Media::WebStream(stream) if stream.shares(&bytes)));
+            assert!(matches!(&cue.media[0], Media::WebStream(stream, _) if stream.shares(&bytes)));
         }
 
         let mut output = Output::<Render>::new(0, &[1.0; MAX_BUSES], &Buses::default()).unwrap();

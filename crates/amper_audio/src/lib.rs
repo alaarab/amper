@@ -628,6 +628,7 @@ impl Decoding {
         for &job in jobs {
             self.live[job] -= 1;
             if self.live[job] == 0 {
+                self.partial.take_if(|(paused, _)| *paused == job);
                 self.jobs[job] = None;
                 self.decoded[job] = None;
             }
@@ -701,9 +702,6 @@ pub struct Audio {
     resume_after: f64,
     output: Option<Box<Output>>,
     pending_music: Option<(SoundId, f32)>,
-    /// Browser Opus music that failed to decode for a voice, so that it is not tried again at every play.
-    #[cfg(any(target_arch = "wasm32", test))]
-    failed_voices: Vec<ClipBytes>,
     #[cfg(all(test, not(target_arch = "wasm32")))]
     decode_gate: Option<DecodeGate>,
     /// Bytes of decoded PCM allocated for this `Audio`, including clips still decoding or held by old voices.
@@ -766,8 +764,6 @@ impl Audio {
             resume_after: 0.0,
             output: None,
             pending_music: None,
-            #[cfg(any(target_arch = "wasm32", test))]
-            failed_voices: Vec::new(),
             #[cfg(all(test, not(target_arch = "wasm32")))]
             decode_gate: None,
             decoded_bytes: Arc::new(AtomicUsize::new(0)),
@@ -1132,34 +1128,22 @@ impl Audio {
     }
 
     /// Browser Opus music stays encoded for [Self::music]. A game may also play such a cue as a voice, which needs its
-    /// samples, so the first such play decodes the file it chose whole. Every cue using the file shares the result.
+    /// samples, so the first such play decodes the file it chose whole. `false` when the file does not decode.
     #[cfg(any(target_arch = "wasm32", test))]
-    fn decode_opus_voice(&mut self, sound: SoundId, seed: u32) {
+    fn decode_opus_voice(&mut self, sound: SoundId, seed: u32) -> bool {
         let Some((name, cue)) = self.sounds.get_index(sound.0 as usize) else {
-            return;
+            return true;
         };
-        let (Some(Media::WebStream(bytes)), ..) = cue.variation(sound, seed) else {
-            return;
+        let (Some(media), ..) = cue.variation(sound, seed) else {
+            return true;
         };
-        if self.failed_voices.iter().any(|failed| failed.same(bytes)) {
-            return;
-        }
-        let bytes = bytes.clone();
-        match Media::whole_opus(&bytes, &self.decoded_bytes) {
-            None => {}
-            Some(Ok(whole)) => {
-                for media in self.sounds.values_mut().flat_map(|cue| &mut cue.media) {
-                    if matches!(media, Media::WebStream(other) if other.same(&bytes)) {
-                        *media = whole.clone();
-                    }
-                }
-            }
-            Some(Err(error)) => {
+        media
+            .decode_voice(&self.decoded_bytes)
+            .unwrap_or_else(|error| {
                 log::warn!("{name}: {error}");
                 self.stats.decode_errors += 1;
-                self.failed_voices.push(bytes);
-            }
-        }
+                false
+            })
     }
 
     fn install(&mut self, bank: Bank) -> Result<(), Error> {
@@ -1415,7 +1399,9 @@ impl Audio {
         };
         // The play is accepted, so it may cost a decode.
         #[cfg(any(target_arch = "wasm32", test))]
-        self.decode_opus_voice(sound, params.seed);
+        if !self.decode_opus_voice(sound, params.seed) {
+            return None;
+        }
         let cue = self.sounds.get_index(sound.0 as usize).map(|(_, cue)| cue);
         let (media, pitch, gain, variant) =
             cue.map_or((None, 1., 1., 0), |cue| cue.variation(sound, params.seed));

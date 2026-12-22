@@ -171,12 +171,6 @@ impl ClipBytes {
     pub fn shares(&self, buffer: &Arc<[u8]>) -> bool {
         Arc::ptr_eq(&self.bytes, buffer)
     }
-
-    /// Whether both are the same part of one buffer.
-    #[cfg(any(target_arch = "wasm32", test))]
-    pub(crate) fn same(&self, other: &Self) -> bool {
-        other.shares(&self.bytes) && (self.start, self.end) == (other.start, other.end)
-    }
 }
 
 impl From<Arc<[u8]>> for ClipBytes {
@@ -196,6 +190,11 @@ impl AsRef<[u8]> for ClipBytes {
     }
 }
 
+/// The samples of browser Opus music that was played as a voice, shared by every cue using the clip. `None` inside
+/// once the decode has failed.
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) type VoiceClip = Arc<OnceLock<Option<Arc<Clip>>>>;
+
 #[derive(Clone)]
 pub(crate) enum Media {
     Samples(Arc<Clip>),
@@ -205,7 +204,7 @@ pub(crate) enum Media {
         duration: f64,
     },
     #[cfg(any(target_arch = "wasm32", test))]
-    WebStream(ClipBytes),
+    WebStream(ClipBytes, VoiceClip),
 }
 
 /// A share of some decoded bytes: the first owner charges them, and dropping the last owner refunds them.
@@ -426,57 +425,63 @@ impl Media {
     #[cfg(any(target_arch = "wasm32", test))]
     pub(crate) fn web_stream(bytes: ClipBytes) -> Result<Self, Error> {
         crate::opus::check_header(bytes.as_ref())?;
-        Ok(Self::WebStream(bytes))
+        Ok(Self::WebStream(bytes, VoiceClip::default()))
     }
 
-    /// The whole decode of browser Opus music, for a voice: only the music track plays from a stream.
-    /// `None` for other formats.
+    /// Decodes browser Opus music whole for a voice, once for every cue that uses the clip: only the music track plays
+    /// from a stream. An error is the clip's first failure; later calls yield `Ok(false)`.
+    /// `Ok(true)` means the clip did not fail, which includes media that needs no such decode.
     #[cfg(any(target_arch = "wasm32", test))]
-    pub(crate) fn whole_opus(
-        bytes: &ClipBytes,
-        byte_counter: &Arc<AtomicUsize>,
-    ) -> Option<Result<Self, String>> {
-        crate::opus::is_ogg_opus(bytes.as_ref()).then(|| {
-            Self::decode(
-                bytes.clone(),
-                false,
-                true,
-                &mut Decoders::default(),
-                byte_counter,
-            )
-            .map_err(|error| error.to_string())
-            .and_then(Decoded::into_media)
-        })
+    pub(crate) fn decode_voice(&self, byte_counter: &Arc<AtomicUsize>) -> Result<bool, String> {
+        let Self::WebStream(bytes, voice) = self else {
+            return Ok(true);
+        };
+        if !crate::opus::is_ogg_opus(bytes.as_ref()) {
+            return Ok(true);
+        }
+        if let Some(clip) = voice.get() {
+            return Ok(clip.is_some());
+        }
+        let decoded = Self::decode(
+            bytes.clone(),
+            false,
+            true,
+            &mut Decoders::default(),
+            byte_counter,
+        )
+        .map_err(|error| error.to_string())
+        .and_then(Decoded::into_media);
+        let clip = decoded.as_ref().ok().and_then(Self::samples).cloned();
+        let _ = voice.set(clip);
+        decoded.map(|_| true)
     }
 
-    /// Playback length in seconds, unknown for browser streams.
+    /// Playback length in seconds, unknown for browser streams not decoded for a voice.
     ///
     /// # Panics
     /// A decoded clip must have a nonzero sample rate and a representable duration.
     pub fn duration(&self) -> Option<f64> {
+        // Preserve Kira's rounding to whole nanoseconds.
+        let seconds = |clip: &Arc<Clip>| {
+            Duration::from_secs_f64(clip.len() as f64 / f64::from(clip.sample_rate)).as_secs_f64()
+        };
         match self {
-            Self::Samples(clip) => {
-                // Preserve Kira's rounding to whole nanoseconds.
-                Some(
-                    Duration::from_secs_f64(clip.len() as f64 / f64::from(clip.sample_rate))
-                        .as_secs_f64(),
-                )
-            }
             #[cfg(not(target_arch = "wasm32"))]
             Self::Stream { duration, .. } => Some(*duration),
             #[cfg(any(target_arch = "wasm32", test))]
-            Self::WebStream(_) => None,
+            Self::WebStream(..) => self.samples().map(seconds),
+            Self::Samples(clip) => Some(seconds(clip)),
         }
     }
 
-    /// Borrows resident PCM, yielding `None` for streamed music.
+    /// Borrows resident PCM, yielding `None` for streamed music. Browser Opus music has it once decoded for a voice.
     pub fn samples(&self) -> Option<&Arc<Clip>> {
         match self {
             Self::Samples(samples) => Some(samples),
             #[cfg(not(target_arch = "wasm32"))]
             Self::Stream { .. } => None,
             #[cfg(any(target_arch = "wasm32", test))]
-            Self::WebStream(_) => None,
+            Self::WebStream(_, voice) => voice.get()?.as_ref(),
         }
     }
 }
