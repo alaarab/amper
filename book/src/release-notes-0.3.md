@@ -197,6 +197,17 @@ and adding one `[patch.crates-io]` line for `wgpu-hal` to the root `Cargo.toml` 
   `AccessibilitySettings::screen_shake` is now a `ScreenShake` instead of an `f32`: use
   `f32::from(level)` for the old strength. Saved numbers load as the nearest level.
 
+## 0.3.11
+
+Tagged `v0.3.11` on 2026-12-22. Move from `v0.3.10` by changing the tag, including the `wgpu-hal` line
+under `[patch.crates-io]`. Tests skipped by owner decision; the full CI runs after the tag.
+
+- **Startup intro.** With the `intro` Cargo feature, `AppConfig::intro = Intro::Amperhall` plays the
+  Amperhall gate and sound while the game loads. Struct literals that list every field need
+  `intro: Intro::None`.
+- **Launch background.** Generated web and iOS exports default to a coal launch background
+  (`#120f0e`); `--launch-background '#RRGGBB'` picks another.
+
 ## 0.3.10
 
 Tagged `v0.3.10` on 2026-12-21. Move from `v0.3.9` by changing the tag, including the `wgpu-hal` line

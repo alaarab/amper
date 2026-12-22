@@ -7,6 +7,14 @@ change a JSON key.
 
 ## [Unreleased]
 
+## [0.3.11] - 2026-12-22
+
+Games can open with the Amperhall gate and sound while they load: enable the
+`intro` feature and set `AppConfig::intro`. Generated web and iOS exports default
+to a coal launch background. Games move from `v0.3.10` by changing the tag,
+including the `wgpu-hal` patch line. Release tests were skipped by owner
+decision; the full CI runs after the tag.
+
 ### Added
 
 - `amper_client` can play the optional Amperhall gate and sound during
