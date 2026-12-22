@@ -272,14 +272,14 @@ fn bitexact_log2tan(isin: i32, icos: i32) -> i32 {
 
 /// One-stage Haar transform used by CELT TF reordering.
 ///
-/// Params: mutable vector, base size and stride.
+/// Params: mutable vector, base size and step.
 /// Returns: nothing; vector is updated in-place.
-fn haar1(x: &mut [f32], n0: usize, stride: usize) {
+fn haar1(x: &mut [f32], n0: usize, step: usize) {
     let half = n0 >> 1;
-    for i in 0..stride {
+    for i in 0..step {
         for j in 0..half {
-            let idx0 = stride * 2 * j + i;
-            let idx1 = stride * (2 * j + 1) + i;
+            let idx0 = step * 2 * j + i;
+            let idx1 = step * (2 * j + 1) + i;
             let tmp1 = std::f32::consts::FRAC_1_SQRT_2 * x[idx0];
             let tmp2 = std::f32::consts::FRAC_1_SQRT_2 * x[idx1];
             x[idx0] = tmp1 + tmp2;
@@ -290,22 +290,22 @@ fn haar1(x: &mut [f32], n0: usize, stride: usize) {
 
 /// Convert natural to ordery Hadamard index order.
 ///
-/// Params: vector, segment size, stride and hadamard mode.
+/// Params: vector, segment size, step and hadamard mode.
 /// Returns: nothing; vector is updated in-place.
-fn deinterleave_hadamard(x: &mut [f32], n0: usize, stride: usize, hadamard: bool) {
-    let n = n0 * stride;
+fn deinterleave_hadamard(x: &mut [f32], n0: usize, step: usize, hadamard: bool) {
+    let n = n0 * step;
     let mut tmp = vec![0.0f32; n];
     if hadamard {
-        let ordery = &ORDERY_TABLE[(stride - 2)..];
-        for i in 0..stride {
+        let ordery = &ORDERY_TABLE[(step - 2)..];
+        for i in 0..step {
             for j in 0..n0 {
-                tmp[ordery[i] * n0 + j] = x[j * stride + i];
+                tmp[ordery[i] * n0 + j] = x[j * step + i];
             }
         }
     } else {
-        for i in 0..stride {
+        for i in 0..step {
             for j in 0..n0 {
-                tmp[i * n0 + j] = x[j * stride + i];
+                tmp[i * n0 + j] = x[j * step + i];
             }
         }
     }
@@ -314,22 +314,22 @@ fn deinterleave_hadamard(x: &mut [f32], n0: usize, stride: usize, hadamard: bool
 
 /// Convert ordery Hadamard back to natural order.
 ///
-/// Params: vector, segment size, stride and hadamard mode.
+/// Params: vector, segment size, step and hadamard mode.
 /// Returns: nothing; vector is updated in-place.
-fn interleave_hadamard(x: &mut [f32], n0: usize, stride: usize, hadamard: bool) {
-    let n = n0 * stride;
+fn interleave_hadamard(x: &mut [f32], n0: usize, step: usize, hadamard: bool) {
+    let n = n0 * step;
     let mut tmp = vec![0.0f32; n];
     if hadamard {
-        let ordery = &ORDERY_TABLE[(stride - 2)..];
-        for i in 0..stride {
+        let ordery = &ORDERY_TABLE[(step - 2)..];
+        for i in 0..step {
             for j in 0..n0 {
-                tmp[j * stride + i] = x[ordery[i] * n0 + j];
+                tmp[j * step + i] = x[ordery[i] * n0 + j];
             }
         }
     } else {
-        for i in 0..stride {
+        for i in 0..step {
             for j in 0..n0 {
-                tmp[j * stride + i] = x[i * n0 + j];
+                tmp[j * step + i] = x[i * n0 + j];
             }
         }
     }

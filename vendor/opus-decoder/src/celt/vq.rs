@@ -17,35 +17,35 @@ pub(crate) struct PvqDecodeInfo {
 
 /// Run one exponential rotation stage.
 ///
-/// Params: mutable band vector, stage stride and sin/cos factors.
+/// Params: mutable band vector, stage step and sin/cos factors.
 /// Returns: nothing.
-fn exp_rotation1(x: &mut [f32], stride: usize, c: f32, s: f32) {
+fn exp_rotation1(x: &mut [f32], step: usize, c: f32, s: f32) {
     let len = x.len();
-    if len <= stride {
+    if len <= step {
         return;
     }
-    for i in 0..(len - stride) {
+    for i in 0..(len - step) {
         let x1 = x[i];
-        let x2 = x[i + stride];
-        x[i + stride] = c * x2 + s * x1;
+        let x2 = x[i + step];
+        x[i + step] = c * x2 + s * x1;
         x[i] = c * x1 - s * x2;
     }
-    if len <= 2 * stride {
+    if len <= 2 * step {
         return;
     }
-    for i in (0..=(len - 2 * stride - 1)).rev() {
+    for i in (0..=(len - 2 * step - 1)).rev() {
         let x1 = x[i];
-        let x2 = x[i + stride];
-        x[i + stride] = c * x2 + s * x1;
+        let x2 = x[i + step];
+        x[i + step] = c * x2 + s * x1;
         x[i] = c * x1 - s * x2;
     }
 }
 
 /// Apply CELT spreading rotation.
 ///
-/// Params: mutable band vector, direction, stride, pulses and spread mode.
+/// Params: mutable band vector, direction, step, pulses and spread mode.
 /// Returns: nothing.
-fn exp_rotation(x: &mut [f32], dir: i32, stride: usize, k: i32, spread: i32) {
+fn exp_rotation(x: &mut [f32], dir: i32, step: usize, k: i32, spread: i32) {
     const SPREAD_FACTOR: [i32; 3] = [15, 10, 5];
     if 2 * k >= x.len() as i32 || spread == SPREAD_NONE {
         return;
@@ -57,14 +57,14 @@ fn exp_rotation(x: &mut [f32], dir: i32, stride: usize, k: i32, spread: i32) {
     let c = angle.cos();
     let s = angle.sin();
     let mut stride2 = 0usize;
-    if x.len() >= 8 * stride {
+    if x.len() >= 8 * step {
         stride2 = 1;
-        while (stride2 * stride2 + stride2) * stride + (stride >> 2) < x.len() {
+        while (stride2 * stride2 + stride2) * step + (step >> 2) < x.len() {
             stride2 += 1;
         }
     }
-    let len = x.len() / stride;
-    for i in 0..stride {
+    let len = x.len() / step;
+    for i in 0..step {
         let xs = &mut x[i * len..(i + 1) * len];
         if dir < 0 {
             if stride2 > 0 {

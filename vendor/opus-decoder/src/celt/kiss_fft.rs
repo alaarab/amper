@@ -160,8 +160,8 @@ impl ForwardFft {
         }
     }
 
-    /// Transform `out.len()` points of `input`, taken every `stride` from `start`.
-    fn stage(&self, input: &[f32], start: usize, stride: usize, out: &mut [(f64, f64)]) {
+    /// Transform `out.len()` points of `input`, taken every `step` from `start`.
+    fn stage(&self, input: &[f32], start: usize, step: usize, out: &mut [(f64, f64)]) {
         let n = out.len();
         if n == 1 {
             out[0] = (input[2 * start] as f64, input[2 * start + 1] as f64);
@@ -170,13 +170,13 @@ impl ForwardFft {
         let radix = radix(n);
         let span = n / radix;
         for (q, part) in out.chunks_exact_mut(span).enumerate() {
-            self.stage(input, start + q * stride, stride * radix, part);
+            self.stage(input, start + q * step, step * radix, part);
         }
         let total = self.len();
         let mut terms = [(0.0, 0.0); 5];
         for k in 0..span {
             for (q, term) in terms[..radix].iter_mut().enumerate() {
-                *term = mul(out[q * span + k], self.twiddles[q * k * stride]);
+                *term = mul(out[q * span + k], self.twiddles[q * k * step]);
             }
             for j in 0..radix {
                 let mut sum = terms[0];
