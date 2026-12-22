@@ -23,6 +23,9 @@ change a JSON key.
   rejects switches to the stock material. Preview, diagnostic and scattering
   versions are created only if used. This changes the patched `wgpu-hal`: move that
   line under `[patch.crates-io]` to the same tag as the engine.
+- Small numbers no longer have uneven gaps between digits. All digits still share one
+  width, now a fraction of a pixel wide instead of rounded up, so a label made only of
+  digits can be a few pixels narrower.
 - A damaged Opus packet no longer panics a build with overflow checks.
 
 ## [0.3.14] - 2026-12-22
