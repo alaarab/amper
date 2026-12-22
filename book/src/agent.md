@@ -42,6 +42,10 @@ amper agent -- target/debug/examples/practice --agent
 | `compare_replays` | The first tick where two replays' state hashes differ |
 | `playtest` | Play random legal moves until every goal is reached |
 
+Without a window, a step draws only its last few frames, so a long step costs
+little more than your game's own simulation. The game's `ui` hook runs only on
+drawn frames, as in a minimized window.
+
 A picture or an input needs a frame, so `screenshot` advances the game by one.
 Each run keeps its pictures, moves and report in its own folder.
 

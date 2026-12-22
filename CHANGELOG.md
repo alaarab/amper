@@ -7,6 +7,11 @@ change a JSON key.
 
 ## [Unreleased]
 
+### Changed
+
+- `amper agent` steps a game without a window much faster: only the last frames of
+  a step are drawn. `ui` lists real controls and no layout boxes.
+
 ## [0.3.14] - 2026-12-22
 
 A browser game keeps its sound when a click moves focus to a page control. An
