@@ -17,6 +17,13 @@ enum Source {
     Capture(crate::capture::FixedStep),
 }
 
+#[cfg(all(debug_assertions, feature = "dev", not(target_arch = "wasm32")))]
+#[derive(Clone, Copy)]
+enum Speed {
+    Times(f64),
+    Seconds(f64),
+}
+
 /// The shell's frame clock. It follows real time by default; a replay or capture sets a fixed
 /// step or a script of steps so animation, VFX and the camera stay on integer ticks.
 #[derive(Clone)]
@@ -24,6 +31,9 @@ pub struct Clock {
     index: u64,
     now: f64,
     source: Source,
+    /// The pace set by the time controls.
+    #[cfg(all(debug_assertions, feature = "dev", not(target_arch = "wasm32")))]
+    speed: Option<Speed>,
 }
 
 impl std::fmt::Debug for Clock {
@@ -46,6 +56,8 @@ impl Clock {
                 last: Instant::now(),
                 paused: false,
             },
+            #[cfg(all(debug_assertions, feature = "dev", not(target_arch = "wasm32")))]
+            speed: None,
         }
     }
 
@@ -70,6 +82,8 @@ impl Clock {
             index: 0,
             now: 0.0,
             source: Source::Fixed { step, script },
+            #[cfg(all(debug_assertions, feature = "dev", not(target_arch = "wasm32")))]
+            speed: None,
         }
     }
 
@@ -79,7 +93,21 @@ impl Clock {
             index: 0,
             now: 0.0,
             source: Source::Capture(step),
+            #[cfg(all(debug_assertions, feature = "dev", not(target_arch = "wasm32")))]
+            speed: None,
         }
+    }
+
+    /// Run time at a multiple of its own speed. Zero keeps frames coming with no time passing.
+    #[cfg(all(debug_assertions, feature = "dev", not(target_arch = "wasm32")))]
+    pub(crate) fn set_speed(&mut self, speed: f64) {
+        self.speed = Some(Speed::Times(speed));
+    }
+
+    /// Advance the next frame by exactly this many seconds.
+    #[cfg(all(debug_assertions, feature = "dev", not(target_arch = "wasm32")))]
+    pub(crate) fn step_once(&mut self, seconds: f64) {
+        self.speed = Some(Speed::Seconds(seconds));
     }
 
     /// Pause the display clock and discard time spent without display frames.
@@ -145,6 +173,15 @@ impl Clock {
             }
             #[cfg(all(feature = "capture", not(target_arch = "wasm32")))]
             Source::Capture(step) => (step.seconds_at(index), true),
+        };
+        #[cfg(all(debug_assertions, feature = "dev", not(target_arch = "wasm32")))]
+        let now = match (self.speed, &self.source) {
+            _ if index == 0 => now,
+            (Some(Speed::Seconds(seconds)), _) => previous + seconds,
+            // Fixed time counts from the start, so its interval is measured on its own.
+            (Some(Speed::Times(speed)), Source::Fixed { step, .. }) => previous + step * speed,
+            (Some(Speed::Times(speed)), _) => previous + (now - previous) * speed,
+            (None, _) => now,
         };
         self.now = now;
         let dt = if index == 0 {

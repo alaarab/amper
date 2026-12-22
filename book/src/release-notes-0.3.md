@@ -197,6 +197,17 @@ and adding one `[patch.crates-io]` line for `wgpu-hal` to the root `Cargo.toml` 
   `AccessibilitySettings::screen_shake` is now a `ScreenShake` instead of an `f32`: use
   `f32::from(level)` for the old strength. Saved numbers load as the nearest level.
 
+## 0.3.16
+
+Tagged `v0.3.16`. Move from `v0.3.15` by changing the tag, **including** the `wgpu-hal` line under
+`[patch.crates-io]`.
+
+- **Browser WebGPU.** The page keeps running while materials compile. An object can appear a moment late. Draw a
+  render target each frame while it is on screen. See [Browser builds](browser.md).
+- **Memory.** Idle render targets and unloaded models give back more memory.
+- **Models on demand.** A game can upload a model before anything draws it.
+- **Time controls.** Development builds can pause, step, slow down and restart.
+
 ## 0.3.15
 
 Tagged `v0.3.15`. Move from `v0.3.14` by changing the tag, **including** the `wgpu-hal` line under

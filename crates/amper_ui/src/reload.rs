@@ -50,6 +50,8 @@ pub(in crate::tree) struct Live {
     unread: Vec<PathBuf>,
     /// The on-screen notice of those errors, and its laid-out text.
     notice: String,
+    /// A line the shell keeps above the errors.
+    note: String,
     run: Run,
     font: usize,
 }
@@ -113,8 +115,15 @@ impl Live {
         if let Some(error) = error {
             self.errors.push((name.to_owned(), error));
         }
-        self.notice.clear();
+        self.write_notice();
+    }
+
+    fn write_notice(&mut self) {
+        self.notice.clone_from(&self.note);
         if !self.errors.is_empty() {
+            if !self.notice.is_empty() {
+                self.notice.push('\n');
+            }
             self.notice
                 .push_str("Reload failed; the last good version stays in use.");
             for (name, error) in &self.errors {
@@ -197,6 +206,7 @@ impl Ui {
                 errors: Vec::new(),
                 unread: Vec::new(),
                 notice: String::new(),
+                note: String::new(),
                 run: Run::default(),
                 font: self.overlay_font(),
             })
@@ -239,6 +249,20 @@ impl Ui {
         }
         if let Some(live) = self.live.as_deref_mut() {
             live.settle(file, error);
+        }
+    }
+
+    /// Keeps one line above the reload errors, or removes it when empty. The client shell
+    /// shows the state of its time controls with it.
+    pub fn set_reload_note(&mut self, note: &str) {
+        if !note.is_empty() {
+            self.set_live_reload(true);
+        }
+        if let Some(live) = self.live.as_deref_mut()
+            && live.note != note
+        {
+            note.clone_into(&mut live.note);
+            live.write_notice();
         }
     }
 
@@ -452,15 +476,22 @@ impl Ui {
             &live.notice,
             &mut live.run,
         );
-        let notice = notice_rect(viewport, live.run.size, pad);
+        let mut notice = notice_rect(viewport, live.run.size, pad);
+        // A note alone is no error, and the corners belong to the game.
+        let (fill, border) = if live.errors.is_empty() {
+            notice.min.y = ((viewport.size.y - notice.size.y) * 0.5).max(viewport.min.y);
+            ([0.05, 0.06, 0.08, 0.88], [0.6, 0.64, 0.7, 1.0])
+        } else {
+            ([0.42, 0.04, 0.05, 0.94], [1.0, 0.45, 0.4, 1.0])
+        };
         self.paint.clip = viewport;
         self.paint.rotation = Rotation::IDENTITY;
         self.paint.add(
             notice,
-            [0.42, 0.04, 0.05, 0.94],
+            fill,
             Brush::Solid {
                 radius: 6.0 * unit,
-                border: [1.0, 0.45, 0.4, 1.0],
+                border,
                 width: unit,
             },
         );
