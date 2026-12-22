@@ -197,6 +197,17 @@ and adding one `[patch.crates-io]` line for `wgpu-hal` to the root `Cargo.toml` 
   `AccessibilitySettings::screen_shake` is now a `ScreenShake` instead of an `f32`: use
   `f32::from(level)` for the old strength. Saved numbers load as the nearest level.
 
+## 0.3.15
+
+Tagged `v0.3.15`. Move from `v0.3.14` by changing the tag, **including** the `wgpu-hal` line under
+`[patch.crates-io]`. This release does not compile with an older one.
+
+- **Browser start.** On WebGL2 the first picture no longer waits for every material. Materials compile when
+  first drawn, or in the background once their model has loaded. See [Browser builds](browser.md).
+- **Numbers.** Digits in small text are evenly spaced. A label made only of digits can be a few pixels narrower.
+- **Opus.** Ogg Opus takes much less work to decode. Games no longer need a patched `opus-decoder`.
+- **Agent steps.** `amper agent` steps a game without a window much faster.
+
 ## 0.3.14
 
 Tagged `v0.3.14`. Move from `v0.3.13` by changing the tag, including the `wgpu-hal` line under

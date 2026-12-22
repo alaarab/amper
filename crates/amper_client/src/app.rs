@@ -1494,6 +1494,11 @@ impl<G: Game> Runtime<G> {
             }
         }
     }
+    /// Frames left in the agent's or debugger's current step.
+    #[cfg(all(feature = "agent", debug_assertions, not(target_arch = "wasm32")))]
+    pub(crate) fn debug_steps_left(&self) -> u32 {
+        self.debug.as_ref().map_or(0, |debug| debug.steps_left())
+    }
     pub(crate) fn debug_held(&self) -> bool {
         self.held
     }
@@ -1933,7 +1938,7 @@ fn agent_op(
             if ui.request_click(node) {
                 Ok(serde_json::Value::Null)
             } else {
-                Err("no control with that id can be pressed now".into())
+                Err("no control with that id takes a focus press now; use `input` with a cursor and your pointer action".into())
             }
         }
         Op::State => Ok(serde_json::json!({

@@ -18,7 +18,8 @@ log.workspace = true
 # kira's own decoder crate (same version and features): bank loading reuses decoders across clips.
 symphonia = { version = "0.6", default-features = false }
 # Ogg Opus packets: symphonia reads the pages but has no Opus decoder. Pure Rust, no unsafe.
-opus-decoder = "0.1.1"
+# Vendored for a faster transform (vendor/opus-decoder/AMPER-PATCH.md).
+opus-decoder = { version = "0.1.1", path = "../../vendor/opus-decoder" }
 
 [lints]
 workspace = true

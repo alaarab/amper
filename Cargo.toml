@@ -37,11 +37,13 @@ members = [
     "crates/amper_crash",
     "crates/amper_plugin",
     "crates/amper_tools",
+
+    "vendor/opus-decoder",
 ]
 
 [workspace.package]
 edition = "2024"
-version = "0.3.14"
+version = "0.3.15"
 license = "MIT OR Apache-2.0"
 authors = ["The Amper Authors"]
 repository = "https://github.com/alaarab/amper"
@@ -49,28 +51,28 @@ readme = "README.md"
 rust-version = "1.100"
 
 [workspace.dependencies]
-amper_debug = { version = "0.3.14", path = "crates/amper_debug" }
-amper_provenance = { version = "0.3.14", path = "crates/amper_provenance" }
-amper_core = { version = "0.3.14", path = "crates/amper_core" }
+amper_debug = { version = "0.3.15", path = "crates/amper_debug" }
+amper_provenance = { version = "0.3.15", path = "crates/amper_provenance" }
+amper_core = { version = "0.3.15", path = "crates/amper_core" }
 libm = "0.2.16"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["float_roundtrip"] }
 sha2 = "0.11"
-amper_derive = { version = "0.3.14", path = "crates/amper_derive" }
-amper_edit = { version = "0.3.14", path = "crates/amper_edit" }
-amper_net = { version = "0.3.14", path = "crates/amper_net" }
+amper_derive = { version = "0.3.15", path = "crates/amper_derive" }
+amper_edit = { version = "0.3.15", path = "crates/amper_edit" }
+amper_net = { version = "0.3.15", path = "crates/amper_net" }
 # M2 client (docs/specs/client.md)
-amper_client_core = { version = "0.3.14", path = "crates/amper_client_core" }
-amper_assets = { version = "0.3.14", path = "crates/amper_assets" }
-amper_anim = { version = "0.3.14", path = "crates/amper_anim", default-features = false }
-amper_render = { version = "0.3.14", path = "crates/amper_render" }
-amper_2d = { version = "0.3.14", path = "crates/amper_2d" }
-amper_vfx = { version = "0.3.14", path = "crates/amper_vfx" }
-amper_ui = { version = "0.3.14", path = "crates/amper_ui" }
-amper_audio = { version = "0.3.14", path = "crates/amper_audio" }
-amper_input = { version = "0.3.14", path = "crates/amper_input" }
-amper_platform = { version = "0.3.14", path = "crates/amper_platform" }
-amper_client = { version = "0.3.14", path = "crates/amper_client", default-features = false }
+amper_client_core = { version = "0.3.15", path = "crates/amper_client_core" }
+amper_assets = { version = "0.3.15", path = "crates/amper_assets" }
+amper_anim = { version = "0.3.15", path = "crates/amper_anim", default-features = false }
+amper_render = { version = "0.3.15", path = "crates/amper_render" }
+amper_2d = { version = "0.3.15", path = "crates/amper_2d" }
+amper_vfx = { version = "0.3.15", path = "crates/amper_vfx" }
+amper_ui = { version = "0.3.15", path = "crates/amper_ui" }
+amper_audio = { version = "0.3.15", path = "crates/amper_audio" }
+amper_input = { version = "0.3.15", path = "crates/amper_input" }
+amper_platform = { version = "0.3.15", path = "crates/amper_platform" }
+amper_client = { version = "0.3.15", path = "crates/amper_client", default-features = false }
 glam = { version = "0.34", features = ["bytemuck", "serde"] }
 bytemuck = { version = "1", features = ["derive"] }
 indexmap = "2"
