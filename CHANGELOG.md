@@ -13,6 +13,11 @@ change a JSON key.
   the page shows a message with a reload button. `amper_assets::download` does the same for
   files a game loads itself, and `crates/amper_assets/web/load.js` for the page's own files.
 
+### Changed
+
+- On browser WebGL2 a draw is left out of the frame until its material has compiled, as on
+  WebGPU. The first scene used to wait for all of its materials.
+
 ### Fixed
 
 - On browser WebGPU, `data-amper-status` leaves `intro` within 15 seconds of the first picture

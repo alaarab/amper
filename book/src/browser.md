@@ -122,14 +122,16 @@ the browser the renderer builds a material's shader and its pipelines when they 
 it also prepares the materials of models that have finished loading. A material of a model that never loads costs
 nothing more.
 
-On WebGPU the browser compiles on its own threads while frames go on. A draw whose pipeline is not ready yet is left
-out of the frame, so an object can appear a moment late, but the page never waits for it. The same goes for
-render targets: draw a picture again each frame while it is on screen, because the first one can lack an object.
+Compiling goes on while frames do. A draw whose pipeline is not ready yet is left out of the frame, so an object can
+appear a moment late, but the page does not wait for it.
 
-On WebGL2 the driver compiles one pipeline at a time, with a pause after each to protect the frame rate. This needs the
-browser's `KHR_parallel_shader_compile`. Without it, each creation holds up one frame, with a longer pause after it. A
-pipeline that is still compiling when its material is drawn is finished before that frame, so nothing is left out of
-the picture. Point the `wgpu-hal` line under `[patch.crates-io]` at the engine's tag.
+On WebGPU the browser compiles on its own threads. The same goes for render targets there: draw a picture again each
+frame while it is on screen, because the first one can lack an object.
+
+On WebGL2 the driver compiles the materials on screen together, and those of loaded models one at a time, with a pause
+after each to protect the frame rate. This needs the browser's `KHR_parallel_shader_compile`. Without it, each creation
+holds up one frame, with a longer pause after it. A draw waits for a pipeline that has compiled for more than five
+seconds. Render targets always wait. Point the `wgpu-hal` line under `[patch.crates-io]` at the engine's tag.
 
 If the browser rejects a shader or pipeline, the log names the material and it draws with the stock material from then
 on. The draws are left out until then. A broken material is reported when it is first used, not at startup.

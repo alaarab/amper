@@ -16,7 +16,9 @@ use bytemuck::{Pod, Zeroable};
 use glam::Mat4;
 use wgpu::{util::DeviceExt, *};
 
-use crate::{GpuCx, InstancePayload, Preset, compile::Compile};
+use web_time::Instant;
+
+use crate::{GpuCx, InstancePayload, Preset, compile::Compile, renderer::COMPILING_LIMIT};
 
 /// Stage of scene rendering in which a material pass runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -730,7 +732,13 @@ struct LazyPipelineState {
     failed: OnceLock<()>,
     build: std::sync::Mutex<Option<PipelineBuild>>,
     compile: std::sync::Mutex<Compile>,
+    /// When a frame first asked for this pipeline while it compiled, and last.
+    asked: std::sync::Mutex<Option<(Instant, Instant)>>,
 }
+
+/// How often frames ask WebGL2 for a pipeline that is still compiling. Asking repeats part of
+/// its setup.
+const ASK_AGAIN: std::time::Duration = std::time::Duration::from_millis(50);
 
 struct PipelineBuild {
     device: Device,
@@ -845,6 +853,7 @@ impl LazyPipeline {
             failed: OnceLock::new(),
             build: std::sync::Mutex::new(None),
             compile: Default::default(),
+            asked: Default::default(),
         }))
     }
 
@@ -854,6 +863,7 @@ impl LazyPipeline {
             failed: OnceLock::new(),
             build: std::sync::Mutex::new(Some(build)),
             compile: Default::default(),
+            asked: Default::default(),
         }))
     }
 
@@ -867,11 +877,14 @@ impl LazyPipeline {
         self.0.failed.get().is_some()
     }
 
-    /// Whether a frame can draw with this pipeline. Browser WebGPU compiles a missing one aside,
-    /// so the frame leaves its draws out. Elsewhere the first draw waits for it.
+    /// Whether a frame can draw with this pipeline. In browsers a missing one compiles while
+    /// frames go on, and the frame leaves its draws out. Elsewhere the first draw waits for it.
     pub fn drawable(&self) -> bool {
-        if self.is_ready() {
+        if !cfg!(target_arch = "wasm32") {
             return true;
+        }
+        if self.is_ready() {
+            return !self.failed();
         }
         let aside = self
             .0
@@ -880,7 +893,28 @@ impl LazyPipeline {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
             .is_some_and(|build| Compile::supported(&build.device));
-        !aside || (self.poll() && !self.failed())
+        if aside {
+            return self.poll() && !self.failed();
+        }
+        let now = Instant::now();
+        let first = {
+            let mut asked = self
+                .0
+                .asked
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if asked.is_some_and(|(_, last)| now - last < ASK_AGAIN) {
+                return false;
+            }
+            let first = asked.map_or(now, |(first, _)| first);
+            *asked = Some((first, now));
+            first
+        };
+        if self.poll() {
+            return !self.failed();
+        }
+        // A driver may never report that it has finished. The draw waits for it then.
+        now - first > COMPILING_LIMIT
     }
 
     /// The pipeline, created now if this is its first use.
