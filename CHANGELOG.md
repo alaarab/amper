@@ -7,6 +7,8 @@ change a JSON key.
 
 ## [Unreleased]
 
+## [0.3.17] - 2026-12-22
+
 ### Added
 
 - Browser downloads that fail or stop partway are tried again three times. If they still fail,
