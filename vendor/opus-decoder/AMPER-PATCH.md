@@ -18,12 +18,18 @@ needs no `[patch]` entry.
 ## Checking a change
 
 `cargo test -p opus-decoder` compares the transform with the direct sum. For
-the RFC 8251 vectors, set `OPUS_TESTVECTORS_DIR` to a directory that holds them
-and a `vectors.txt` manifest (`tests/conformance_rfc.rs` documents its
-columns), then run
+the twelve RFC 8251 vectors, unpack `opus_testvectors-rfc8251.tar.gz` from
+opus-codec.org, enter the unpacked directory and write its manifest:
 
 ```sh
-cargo test --release -p opus-decoder --test conformance_rfc -- --ignored rfc
+for i in $(seq -w 1 12); do echo "testvector$i testvector$i.bit testvector$i.dec 48000 2"; done > vectors.txt
+export OPUS_TESTVECTORS_DIR=$PWD
+```
+
+Then run every ignored test from the Amper checkout. All twelve vectors pass.
+
+```sh
+cargo test --release -p opus-decoder -- --ignored
 ```
 
 ## Licence
