@@ -87,7 +87,7 @@ js-sys.workspace = true
 workspace = true
 
 [dev-dependencies]
-amper_lobby = { version = "0.3.12", path = "../amper_lobby" }
+amper_lobby = { version = "0.3.13", path = "../amper_lobby" }
 amper_core.workspace = true
 amper_derive.workspace = true
 # Run the practice example in workspace tests while keeping net opt-in for library users.
