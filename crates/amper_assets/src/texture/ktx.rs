@@ -427,9 +427,8 @@ pub(super) fn downsample(mip: &Mip, usage: TextureUsage) -> Mip {
 /// conversion computed, so mips are bit-identical, without a `powf` per channel of every source
 /// pixel. On wasm `powf` is a software libm call: capping a menu's loose prop textures spent most
 /// of a 150 s synchronous startup task in it, long enough that the page stopped answering.
-fn linear_u8(v: u8) -> f32 {
-    LINEAR[usize::from(v)]
-}
+static LINEAR: std::sync::LazyLock<[f32; 256]> =
+    std::sync::LazyLock::new(|| std::array::from_fn(|i| linear(i as f32 / 255.0)));
 
 /// `srgb(linear)` as a rounded 8-bit sample, without its `powf`.
 struct SrgbTable {
@@ -469,8 +468,6 @@ impl SrgbTable {
 }
 
 static SRGB: std::sync::LazyLock<SrgbTable> = std::sync::LazyLock::new(SrgbTable::new);
-static LINEAR: std::sync::LazyLock<[f32; 256]> =
-    std::sync::LazyLock::new(|| std::array::from_fn(|i| linear(i as f32 / 255.0)));
 
 fn srgb_sample(linear: f32) -> u8 {
     (srgb(linear) * 255.0).round() as u8
@@ -630,7 +627,7 @@ mod tests {
     fn srgb_table_matches_powf_for_every_byte() {
         for v in 0..=u8::MAX {
             assert_eq!(
-                linear_u8(v).to_bits(),
+                LINEAR[usize::from(v)].to_bits(),
                 linear(f32::from(v) / 255.0).to_bits(),
                 "sample {v}"
             );

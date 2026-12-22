@@ -7,6 +7,12 @@ change a JSON key.
 
 ## [Unreleased]
 
+### Changed
+
+- On browser WebGPU the renderer's own pipelines compile while the page keeps running. This was
+  a pause of one to two seconds before the first scene.
+- Making smaller copies of a color texture takes less time.
+
 ## [0.3.17] - 2026-12-22
 
 ### Added
