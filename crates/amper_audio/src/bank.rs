@@ -393,8 +393,6 @@ impl Media {
         decoders: &mut Decoders,
         byte_counter: &Arc<AtomicUsize>,
     ) -> Result<Decoded, Error> {
-        // The browser's music streamer has no Opus decoder, so Opus music decodes whole there.
-        let stream = stream && !(web && crate::opus::is_ogg_opus(bytes.as_ref()));
         #[cfg(any(target_arch = "wasm32", test))]
         if stream && web {
             return Ok(Decoded::Media(Self::WebStream(bytes)));

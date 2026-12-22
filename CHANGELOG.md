@@ -7,6 +7,12 @@ change a JSON key.
 
 ## [Unreleased]
 
+### Fixed
+
+- Browser: Ogg Opus music streams, as Ogg Vorbis music does. A track used to
+  decode whole in one frame, which froze the page for about a second per 100
+  seconds of music each time one started or its turn to decode came.
+
 ## [0.3.13] - 2026-12-22
 
 Games can skip building the desktop editor and the physics engine when they use
@@ -65,7 +71,6 @@ decision; the full CI runs after the tag.
 - Generated web and iOS exports now default to a coal launch background
   (`#120f0e`), including when the intro is disabled. Set a different color
   with `--launch-background '#RRGGBB'`.
-
 ## [0.3.10] - 2026-12-21
 
 Browser players and pinned desktop clients can share one server: a dedicated

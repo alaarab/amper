@@ -28,6 +28,7 @@ pub(crate) const OPUS_RATE: u32 = 48_000;
 const MAX_PACKET_FRAMES: usize = 5_760;
 
 /// Whether `bytes` start an Ogg stream whose first packet is an Opus header.
+#[cfg(any(not(target_arch = "wasm32"), test))]
 pub(crate) fn is_ogg_opus(bytes: &[u8]) -> bool {
     let Some(&segments) = bytes.get(26) else {
         return false;
@@ -368,13 +369,13 @@ mod tests {
         for clip in &media[1..] {
             assert_eq!(clip.as_ref().unwrap().samples().unwrap().len(), 24_000);
         }
-        // The browser streamer has no Opus decoder: Opus music decodes whole there.
+        // Browser music stays encoded, to be decoded a little at a time as it plays.
         let web = decode_all(
             vec![(Ok(ClipBytes::from(Arc::<[u8]>::from(MONO))), true)],
             true,
             Arc::new(AtomicUsize::new(0)),
         );
-        assert_eq!(web[0].as_ref().unwrap().samples().unwrap().len(), 24_000);
+        assert!(matches!(&web[0], Ok(Media::WebStream(_))));
     }
 
     #[test]
