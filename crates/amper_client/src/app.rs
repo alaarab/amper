@@ -750,8 +750,11 @@ impl<G: Game> Runtime<G> {
             None,
             make,
         )
+        .map(|runtime| *runtime)
     }
 
+    /// Boxed, so startup never moves the runtime by value: the iOS main thread has 1 MB.
+    #[inline(never)]
     pub(crate) fn new_with_status(
         config: &AppConfig,
         mut settings: Settings,
@@ -760,7 +763,7 @@ impl<G: Game> Runtime<G> {
         interactive: bool,
         render_status: Option<RenderStatus>,
         make: impl FnOnce(&mut InitCx<'_>) -> Result<G, Error>,
-    ) -> Result<Self, Error> {
+    ) -> Result<Box<Self>, Error> {
         let c = config.capacities;
         let mut assets = Assets::new(config.assets.clone());
         #[cfg(target_arch = "wasm32")]
@@ -827,7 +830,7 @@ impl<G: Game> Runtime<G> {
         let audio = std::rc::Rc::new(std::cell::RefCell::new(audio));
         let max_uniform = crate::render::wgpu::Limits::default().max_uniform_buffer_binding_size;
         scene.reserve_game_uniform(render.game_uniform_size.min(max_uniform) as usize);
-        Ok(Self {
+        Ok(Box::new(Self {
             debug: amper_debug::Session::connect(),
             debug_draws: vec![],
             debug_entities: None,
@@ -885,7 +888,7 @@ impl<G: Game> Runtime<G> {
             scene_growth_reported: false,
             #[cfg(all(feature = "dev", not(target_arch = "wasm32")))]
             ui_failures: Vec::new(),
-        })
+        }))
     }
 
     /// Drive one frame through rendering, forwarding asset events to the target.

@@ -197,6 +197,13 @@ and adding one `[patch.crates-io]` line for `wgpu-hal` to the root `Cargo.toml` 
   `AccessibilitySettings::screen_shake` is now a `ScreenShake` instead of an `f32`: use
   `f32::from(level)` for the old strength. Saved numbers load as the nearest level.
 
+## 0.3.12
+
+Startup keeps the runtime and renderer on the heap, so a game with a large
+state fits the iOS main thread's 1 MB stack. The game's own state still passes
+through the stack once while it is constructed: box fields over a few tens of
+kilobytes.
+
 ## 0.3.11
 
 Tagged `v0.3.11` on 2026-12-22. Move from `v0.3.10` by changing the tag, including the `wgpu-hal` line

@@ -7,6 +7,18 @@ change a JSON key.
 
 ## [Unreleased]
 
+## [0.3.12] - 2026-12-22
+
+A game with a large state no longer overflows the iOS main thread's 1 MB stack
+at launch. Games move from `v0.3.11` by changing the tag, including the
+`wgpu-hal` patch line. The full release tests were skipped by owner decision;
+the full CI runs after the tag.
+
+### Fixed
+
+- Startup keeps the runtime and renderer on the heap instead of moving them by
+  value through several stack frames.
+
 ## [0.3.11] - 2026-12-22
 
 Games can open with the Amperhall gate and sound while they load: enable the

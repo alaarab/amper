@@ -218,9 +218,10 @@ impl WarmGate {
 }
 
 struct Live<G> {
-    runtime: Runtime<G>,
+    // Boxed: moving these by value through startup outgrew the 1 MB iOS main-thread stack.
+    runtime: Box<Runtime<G>>,
     surface: SurfaceGpu,
-    renderer: Renderer,
+    renderer: Box<Renderer>,
     /// The window the live surface is for. Android hands back a new one after a suspend; the
     /// resume replaces this before recreating the surface.
     window: Arc<Window>,
@@ -423,7 +424,7 @@ impl<G: Game> Live<G> {
         }
         #[cfg(target_arch = "wasm32")]
         super::marks::mark("amper:renderer");
-        self.renderer = renderer;
+        *self.renderer = renderer;
         self.startup.stage_b_submitted();
         Ok(())
     }
@@ -875,10 +876,30 @@ impl<G: Game> DisplayHost for DisplayApplier<'_, G> {
 
 type Pending = Rc<RefCell<Option<Result<SurfaceGpu, Error>>>>;
 
+/// Builds the renderer in its own frame, so its by-value result is gone from the stack while
+/// the rest of startup runs.
+#[inline(never)]
+fn boxed_renderer(
+    gpu: &super::gpu::GpuDevice,
+    format: crate::render::wgpu::TextureFormat,
+    setup: &crate::render::RenderSetup,
+    display: &DisplaySettings,
+    collector: crate::render::pipeline_stats::PipelineCollector,
+) -> Result<Box<Renderer>, Error> {
+    Ok(Box::new(Renderer::new_with_collector(
+        gpu,
+        format,
+        setup,
+        Some(display),
+        collector,
+        crate::render::Warmup::Now,
+    )?))
+}
+
 /// A game whose runtime exists but whose renderer is not built yet.
 struct Started<G> {
     surface: SurfaceGpu,
-    runtime: Runtime<G>,
+    runtime: Box<Runtime<G>>,
     startup: super::startup::StartupState,
     confirmed: crate::settings::DisplaySettings,
     stage_a: bool,
@@ -1160,6 +1181,7 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
     }
 
     /// Sizes the surface and creates the game runtime: the first half of `activate`.
+    #[inline(never)]
     fn start_game(
         &mut self,
         surface: SurfaceGpu,
@@ -1390,28 +1412,27 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
             .as_ref()
             .map_or_else(std::time::Instant::now, |(since, _)| *since);
         let renderer = if stage_a {
-            Renderer::ui_only(
+            Box::new(Renderer::ui_only(
                 &surface.gpu,
                 surface.format(),
                 runtime.render_setup(),
                 collector,
-            )
+            ))
         } else {
             let build = || {
-                Renderer::new_with_collector(
+                boxed_renderer(
                     &surface.gpu,
                     surface.format(),
                     runtime.render_setup(),
-                    Some(&confirmed),
+                    &confirmed,
                     collector,
-                    crate::render::Warmup::Now,
                 )
             };
             #[cfg(target_arch = "wasm32")]
             let mut renderer = build()?;
             #[cfg(not(target_arch = "wasm32"))]
             let mut renderer = match compiled {
-                Some((_, renderer)) => renderer,
+                Some((_, renderer)) => Box::new(renderer),
                 None => build()?,
             };
             runtime.prepare_renderer(&surface.gpu, &mut renderer)?;
