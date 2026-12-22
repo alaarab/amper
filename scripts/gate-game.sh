@@ -35,6 +35,17 @@ with open('Cargo.toml','a') as out:
             if (crate/'Cargo.toml').exists():
                 print(crate.name, '= { path =', json.dumps(str(crate)), '}', file=out)
 PY
+# A lockfile from another engine version keeps its packages and ignores the patch until they are updated.
+mapfile -t locked < <(python3 - <<'PY'
+from pathlib import Path
+import tomllib
+root = next(d for d in (Path.cwd(), *Path.cwd().parents) if (d/'Cargo.lock').exists())
+for p in tomllib.loads((root/'Cargo.lock').read_text())['package']:
+    if p['name'].startswith('amper_') and p.get('source', '').startswith('git+'):
+        print(f"{p['source'].split('#')[0]}#{p['name']}@{p['version']}")
+PY
+)
+if (( ${#locked[@]} )); then cargo update "${locked[@]}"; fi
 cargo metadata --format-version 1 > "$work/meta"
 python3 - "$root" "$work/meta" <<'PY'
 import json, sys
