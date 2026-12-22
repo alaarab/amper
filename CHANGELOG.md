@@ -7,6 +7,30 @@ change a JSON key.
 
 ## [Unreleased]
 
+### Changed
+
+- The WebGPU browser build uses WebAssembly SIMD for animation, culling and other
+  vector maths. `amper export web` and `scripts/web` turn it on. The WebGL2 build
+  stays scalar, and the launcher now sends a browser without SIMD to it with the
+  reason `simd-unavailable`. Rules keep the same bits. Animation poses can
+  round differently in the last bits between the two builds. A game with its own
+  build script adds the flag to the WebGPU build only, and copies the new launcher with it
+  ([Building for the browser](book/src/browser.md#one-target-two-graphics-backends)).
+- A large static world that is mostly out of view takes less CPU time per frame.
+  The renderer groups its meshes into chunks by position and skips the chunks no
+  camera, sun cascade or shadowed light can reach. What it draws is unchanged.
+- `ci/game-perf.sh` fails only when a game is slower by more than 10% and by more
+  than the interquartile spread of both runs, so one stray launch no longer hides
+  a regression. A slowdown above 25% inside the spread exits 3 as inconclusive
+  instead of passing. Games take turns, and pinning respects the CPUs the script
+  may use. `ci/game-perf.py report --baseline` compares two runs directly.
+
+### Fixed
+
+- Players on a touch screen can close the on-screen keyboard. A touch away from every
+  control stops text entry, and so does closing the keyboard itself, which the browser
+  build used to reopen at once. `Ui::end_editing` does the same from game code.
+
 ## [0.3.17] - 2026-12-22
 
 ### Added

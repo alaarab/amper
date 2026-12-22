@@ -22,6 +22,7 @@ const REPLY: Duration = Duration::from_secs(30);
 const SHEET: usize = 12;
 const SHEET_WIDTH: u32 = 480;
 
+/// Runs the `amper agent` command with the arguments after its name.
 pub fn run(args: &[String]) -> Result<(), Fail> {
     let mut dir = None;
     let mut rest = args;
