@@ -11,7 +11,7 @@ default:
   timeout: 60 minutes
 
 variables:
-  AMPER_CI_IMAGE: amper-ci:1.100.0-mesa25.2.8-5888b6a9b093
+  AMPER_CI_IMAGE: amper-ci:1.100.0-mesa25.2.8-c486db54488b
   CARGO_INCREMENTAL: "0"
   LP_NUM_THREADS: "4"
 
