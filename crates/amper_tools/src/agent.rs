@@ -499,7 +499,14 @@ impl Agent {
                 game.ask(request.into(), REPLY)?;
                 Ok(done)
             }
-            "ui" => Ok(pretty(&game.ask(json!({"do": "ui"}), REPLY)?)),
+            "ui" => {
+                // One control a line: indenting would triple what the agent has to read.
+                let controls = game.ask(json!({"do": "ui"}), REPLY)?;
+                let lines = controls.as_array().into_iter().flatten();
+                Ok(Answer::Text(
+                    lines.map(Value::to_string).collect::<Vec<_>>().join("\n"),
+                ))
+            }
             "click" => {
                 game.ask(json!({"do": "click", "node": text(args, "node")?}), REPLY)?;
                 Ok(done)
@@ -513,7 +520,7 @@ impl Agent {
                 if args["scene"] == true {
                     state["scene"] = game.scene.clone();
                 }
-                Ok(pretty(&state))
+                Ok(Answer::Text(state.to_string()))
             }
             "logs" => {
                 let lines = args["lines"].as_u64().unwrap_or(100) as usize;

@@ -340,7 +340,13 @@ impl<G: Game> Headless<G> {
             return Err("start this game with `amper agent`".into());
         }
         while self.runtime.debug_connected() {
-            self.try_step()?;
+            // Drawing is most of a frame's cost and only a step's end is looked at. The last few
+            // frames draw, so layout, poses and effects settle before a picture.
+            let minimized = self.minimized;
+            self.minimized |= self.runtime.debug_steps_left() > 3;
+            let stepped = self.try_step();
+            self.minimized = minimized;
+            stepped?;
             if self.runtime.debug_held() {
                 // wall-clock: wait for the agent's next request without spinning.
                 std::thread::sleep(std::time::Duration::from_millis(1));
