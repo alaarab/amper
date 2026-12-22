@@ -295,6 +295,9 @@ struct AdapterShared {
     shading_language_version: naga::back::glsl::Version,
     next_shader_id: AtomicU32,
     program_cache: Mutex<ProgramCache>,
+    /// Programs a creation started without waiting for them.
+    started_programs: Mutex<FastHashMap<ProgramCacheKey, StartedProgram>>,
+    parallel_shader_compile: bool,
     es: bool,
 
     /// Result of `gl.get_parameter_i32(glow::MAX_SAMPLES)`.
@@ -315,6 +318,8 @@ impl fmt::Debug for AdapterShared {
             shading_language_version,
             next_shader_id,
             program_cache: _,
+            started_programs: _,
+            parallel_shader_compile: _,
             es,
             max_msaa_samples,
         } = self;
@@ -789,6 +794,18 @@ struct ProgramStage {
 struct ProgramCacheKey {
     stages: ArrayVec<ProgramStage, 3>,
     group_to_binding_to_slot: Box<[Option<Box<[u8]>>]>,
+}
+
+/// A program handed to the driver whose result has not been asked for.
+struct StartedProgram {
+    program: glow::Program,
+    shaders: ArrayVec<(naga::ShaderStage, glow::Shader), { crate::MAX_CONCURRENT_SHADER_STAGES }>,
+    stages: wgt::ShaderStages,
+    name_binding_map: FastHashMap<String, (BindingRegister, u8)>,
+    immediates_items:
+        ArrayVec<Vec<naga::back::glsl::ImmediateItem>, { crate::MAX_CONCURRENT_SHADER_STAGES }>,
+    sampler_map: SamplerBindMap,
+    clip_distance_count: u32,
 }
 
 type ProgramCache = FastHashMap<ProgramCacheKey, Result<Arc<PipelineInner>, crate::PipelineError>>;

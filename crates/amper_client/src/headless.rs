@@ -3292,6 +3292,81 @@ mod tests {
         Ok(())
     }
 
+    /// The device can reject a pipeline of a valid shader. A material built on first use must
+    /// then draw with the stock program, like one that was checked during setup.
+    #[cfg(target_os = "linux")]
+    fn rejected_on_first_use(gpu: Gpu) -> Result<(), Error> {
+        use crate::render::{MaterialModule, MaterialPass, MaterialPhase};
+
+        struct Rejected;
+
+        impl Game for Rejected {
+            fn simulate(&mut self, _: &mut SimCx<'_>) {}
+
+            fn present(&mut self, cx: &mut PresentCx<'_>) {
+                cx.camera.set_matrices(Mat4::IDENTITY, Mat4::IDENTITY);
+                cx.scene.mesh(
+                    ModelId(0),
+                    Affine3A::from_translation(Vec3::new(0.0, -0.4, 0.5)),
+                    &Look::default(),
+                );
+            }
+
+            fn ui(&mut self, _: &mut UiCx<'_>) {}
+        }
+
+        let mut client = Headless::new(
+            HeadlessConfig {
+                gpu,
+                size: [64, 64],
+                ..Default::default()
+            },
+            |cx| {
+                cx.render.pipelines_on_demand(true);
+                cx.render.set_clear_color([0.0, 0.0, 0.0, 1.0]);
+                cx.render.set_lighting(&crate::render::Lighting {
+                    ambient: [1.0; 3],
+                    ..Default::default()
+                });
+                cx.render.register_model(ModelId(0), scene_model());
+                let mut pass =
+                    MaterialPass::new(MaterialPhase::Opaque, "mesh_vertex", Some("absent"));
+                pass.cull = None;
+                cx.render.set_material_module(
+                    ModelId(0),
+                    MaterialModule {
+                        label: "rejected".into(),
+                        source: "fn unused() {}".into(),
+                        passes: vec![pass],
+                        textures: Vec::new(),
+                    },
+                );
+                Ok(Rejected)
+            },
+        )?;
+        let stats = client.pipeline_stats().expect("renderer");
+        assert_eq!(stats.before_first_present.materials, 0, "{stats:?}");
+        // The first draw finds out and is skipped. The next frame uses stock.
+        client.try_step()?;
+        client.try_step()?;
+        let pixel = pixel_at(&client.try_screenshot()?, 32, 32);
+        assert!(pixel[..3].iter().any(|&c| c > 20), "{pixel:?}");
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_material_rejected_on_first_use_draws_with_stock() -> Result<(), Error> {
+        rejected_on_first_use(Gpu::Lavapipe)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires Mesa surfaceless EGL"]
+    fn gl_material_rejected_on_first_use_draws_with_stock() -> Result<(), Error> {
+        rejected_on_first_use(Gpu::Gl)
+    }
+
     /// A registered UI image must draw its own texels on GL. There the UI shader's
     /// `texture_2d_array` bindings are only real array textures if the texture was created
     /// with two or more layers; with one layer wgpu-hal ignores the array view and the image

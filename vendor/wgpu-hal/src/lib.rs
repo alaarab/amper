@@ -247,6 +247,45 @@ extern crate wgpu_types as wgt;
 #[macro_use]
 extern crate std;
 
+// Amper patch, see AMPER-PATCH.md: GL pipeline creation that does not wait for the driver.
+#[cfg(gles_with_std)]
+std::thread_local! {
+    /// Whether this thread may leave a GL program compiling, and whether it did.
+    pub(crate) static WITHOUT_WAITING: core::cell::Cell<(bool, bool)> =
+        const { core::cell::Cell::new((false, false)) };
+}
+
+/// Runs `create` so that a GL pipeline whose program is still compiling fails at once instead
+/// of blocking. The flag is true if that happened: discard the failed pipeline and repeat the
+/// same creation later. An ordinary creation of it waits for the program already started.
+/// Other backends, and drivers without `KHR_parallel_shader_compile`, never report it.
+pub fn without_waiting<T>(create: impl FnOnce() -> T) -> (T, bool) {
+    #[cfg(gles_with_std)]
+    {
+        struct Restore((bool, bool));
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                WITHOUT_WAITING.set(self.0);
+            }
+        }
+        let _restore = Restore(WITHOUT_WAITING.replace((true, false)));
+        let result = create();
+        (result, WITHOUT_WAITING.get().1)
+    }
+    #[cfg(not(gles_with_std))]
+    (create(), false)
+}
+
+/// Whether the current [`without_waiting`] call has left a program compiling.
+pub fn left_compiling() -> bool {
+    #[cfg(gles_with_std)]
+    {
+        WITHOUT_WAITING.get().1
+    }
+    #[cfg(not(gles_with_std))]
+    false
+}
+
 /// DirectX12 API internals.
 #[cfg(dx12)]
 pub mod dx12;
