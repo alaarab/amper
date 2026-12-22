@@ -12,6 +12,9 @@ change a JSON key.
 - `PresentCx::render` can upload a model before anything draws it: `upload_model`,
   `set_upload_budget` and `uploaded`. See "Load models on demand" in the book.
 
+- Time controls for development builds: pause, step, run to the next hit, slow motion and
+  restart, with keys the game can choose. See "Time controls" in the book's hot reload page.
+
 ### Changed
 
 - A render target that has not been drawn for 60 frames frees its depth, multisample and

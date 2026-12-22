@@ -136,6 +136,32 @@ A failed update logs a warning and leaves the previous version available. Fix it
 * Recipe bundles validate as a whole. Entries update by name, preserving IDs. Removing
   a name from the file leaves its old definition available until restart.
 
+## Time controls
+
+A mode that shows one unit or one fight can give you keys for time. They exist only in native debug builds with `dev`.
+
+```rust,ignore
+#[cfg(all(feature = "dev", debug_assertions, not(target_arch = "wasm32")))]
+cx.time_controls(TimeControls { step: 1.0 / 30.0, ..Default::default() });
+```
+
+| Key | Does |
+|---|---|
+| Space | Pause or continue |
+| . | Pause, then one step per press |
+| Enter | Run to the next moment, then pause |
+| [ and ] | Slower, down to 0.05 times, or faster, up to 2 times |
+| Backspace | Restart |
+
+`TimeControls` has a field for each key. These keys no longer reach the game, except while you type in a field.
+
+* Set `step` to the length of your simulation tick.
+* Slow motion shortens each frame's `dt`. A game that adds up `dt` and runs fixed ticks plays out the same, only slower.
+* `Game::restart` starts the scene again from the same seed. A paused scene stays paused.
+* For Enter, count hits, casts or other moments in `Game::moments`.
+* Frames continue while paused, so a file you save is still loaded. Sounds already playing are not slowed or paused.
+* The current state is shown over the game.
+
 ## Tuning files
 
 Put shipping JSON tables in `data/tuning/` under the project root. Run

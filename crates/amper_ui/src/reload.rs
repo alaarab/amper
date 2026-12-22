@@ -50,6 +50,8 @@ pub(in crate::tree) struct Live {
     unread: Vec<PathBuf>,
     /// The on-screen notice of those errors, and its laid-out text.
     notice: String,
+    /// A line the shell keeps above the errors.
+    note: String,
     run: Run,
     font: usize,
 }
@@ -113,8 +115,15 @@ impl Live {
         if let Some(error) = error {
             self.errors.push((name.to_owned(), error));
         }
-        self.notice.clear();
+        self.write_notice();
+    }
+
+    fn write_notice(&mut self) {
+        self.notice.clone_from(&self.note);
         if !self.errors.is_empty() {
+            if !self.notice.is_empty() {
+                self.notice.push('\n');
+            }
             self.notice
                 .push_str("Reload failed; the last good version stays in use.");
             for (name, error) in &self.errors {
@@ -197,6 +206,7 @@ impl Ui {
                 errors: Vec::new(),
                 unread: Vec::new(),
                 notice: String::new(),
+                note: String::new(),
                 run: Run::default(),
                 font: self.overlay_font(),
             })
@@ -239,6 +249,20 @@ impl Ui {
         }
         if let Some(live) = self.live.as_deref_mut() {
             live.settle(file, error);
+        }
+    }
+
+    /// Keeps one line above the reload errors, or removes it when empty. The client shell
+    /// shows the state of its time controls with it.
+    pub fn set_reload_note(&mut self, note: &str) {
+        if !note.is_empty() {
+            self.set_live_reload(true);
+        }
+        if let Some(live) = self.live.as_deref_mut()
+            && live.note != note
+        {
+            note.clone_into(&mut live.note);
+            live.write_notice();
         }
     }
 
