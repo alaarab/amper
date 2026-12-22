@@ -986,6 +986,12 @@ impl Renderer {
             .map(|scene| (scene.preset(), scene.shadow_settings()))
     }
 
+    /// Whether this renderer draws a scene, not only the UI.
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn has_scene(&self) -> bool {
+        self.scene.is_some()
+    }
+
     pub(crate) fn pipeline_collector(&self) -> &crate::render::pipeline_stats::PipelineCollector {
         &self.collector
     }

@@ -371,14 +371,21 @@ fn write_ktx(
 pub(super) fn downsample(mip: &Mip, usage: TextureUsage) -> Mip {
     let (width, height) = ((mip.width / 2).max(1), (mip.height / 2).max(1));
     let mut bytes = Vec::with_capacity(width as usize * height as usize * 4);
+    let stride = mip.width as usize * 4;
+    let columns: Vec<_> = (0..width)
+        .map(|x| {
+            let edge = |x: u32| (x * mip.width / width) as usize * 4;
+            edge(x)..edge(x + 1)
+        })
+        .collect();
     for y in 0..height {
-        for x in 0..width {
+        let rows = (y * mip.height / height) as usize..((y + 1) * mip.height / height) as usize;
+        let rows = &mip.bytes[rows.start * stride..rows.end * stride];
+        for column in &columns {
             let mut sum = [0.0; 4];
             let mut count = 0.0;
-            for py in y * mip.height / height..(y + 1) * mip.height / height {
-                for px in x * mip.width / width..(x + 1) * mip.width / width {
-                    let start = ((py * mip.width + px) * 4) as usize;
-                    let pixel = &mip.bytes[start..start + 4];
+            for row in rows.chunks_exact(stride) {
+                for pixel in row[column.clone()].as_chunks::<4>().0 {
                     let alpha = f32::from(pixel[3]) / 255.0;
                     for (c, &v) in pixel.iter().enumerate() {
                         sum[c] += if usage == TextureUsage::Color && c < 3 {
@@ -393,8 +400,9 @@ pub(super) fn downsample(mip: &Mip, usage: TextureUsage) -> Mip {
             let pixel = match usage {
                 TextureUsage::Color => {
                     let [r, g, b] =
-                        [sum[0], sum[1], sum[2]].map(|v| srgb(v / sum[3].max(f32::EPSILON)));
-                    [r, g, b, sum[3] / count]
+                        [sum[0], sum[1], sum[2]].map(|v| srgb_u8(v / sum[3].max(f32::EPSILON)));
+                    bytes.extend([r, g, b, (sum[3] / count * 255.0).round() as u8]);
+                    continue;
                 }
                 TextureUsage::Normal => {
                     let n = Vec3::from_slice(&sum) * (2.0 / count) - Vec3::ONE;
@@ -422,6 +430,30 @@ fn linear_u8(v: u8) -> f32 {
     static TABLE: std::sync::LazyLock<[f32; 256]> =
         std::sync::LazyLock::new(|| std::array::from_fn(|i| linear(i as f32 / 255.0)));
     TABLE[usize::from(v)]
+}
+
+/// `srgb(linear)` as a rounded 8-bit sample, without its `powf`: the table holds the smallest
+/// input that gives each sample above zero.
+fn srgb_u8(linear: f32) -> u8 {
+    static TABLE: std::sync::LazyLock<[f32; 255]> = std::sync::LazyLock::new(|| {
+        std::array::from_fn(|i| {
+            let (mut below, mut reaches) = (0, 1.0f32.to_bits());
+            while reaches - below > 1 {
+                let middle = below + (reaches - below) / 2;
+                if srgb_sample(f32::from_bits(middle)) > i as u8 {
+                    reaches = middle;
+                } else {
+                    below = middle;
+                }
+            }
+            f32::from_bits(reaches)
+        })
+    });
+    TABLE.partition_point(|&smallest| smallest <= linear) as u8
+}
+
+fn srgb_sample(linear: f32) -> u8 {
+    (srgb(linear) * 255.0).round() as u8
 }
 
 fn linear(srgb: f32) -> f32 {
@@ -561,6 +593,18 @@ impl MipIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn srgb_thresholds_match_powf() {
+        let steps = (0..=400_000).map(|i| i as f32 / 400_000.0);
+        let near_edges = (0..=u8::MAX).flat_map(|v| {
+            let edge = linear((f32::from(v) + 0.5) / 255.0).to_bits();
+            (edge - 40..edge + 40).map(f32::from_bits)
+        });
+        for value in steps.chain(near_edges) {
+            assert_eq!(srgb_u8(value), srgb_sample(value), "linear {value}");
+        }
+    }
 
     #[test]
     fn srgb_table_matches_powf_for_every_byte() {

@@ -17,6 +17,14 @@ change a JSON key.
 
 ### Changed
 
+- Browser WebGPU compiles materials on the browser's own threads, when they are first drawn
+  or when their model has loaded. An object whose material is not ready is left out of the
+  frame, or the render target, for a moment. The page used to stop until every material was
+  compiled, for a minute in a large game.
+- In browsers a material's shader is built with its first pipeline, so a broken material is
+  reported when it is first used and not at startup.
+- A page grows its memory in one step at startup, uploads the first scene's textures over
+  several frames, and makes smaller color mips with less work. The mips are unchanged.
 - A render target that has not been drawn for 60 frames frees its depth, multisample and
   intermediate buffers and keeps its picture. `RenderTarget::rest` does the same by hand.
 - Unloading a model also frees its skeleton, clips and graph bindings, once no rig uses
