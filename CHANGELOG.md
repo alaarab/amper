@@ -14,6 +14,9 @@ change a JSON key.
   Decoded samples can differ from before by a step or two of 16-bit rounding,
   and sit closer to the reference decoder. `amper_audio` now uses a patched
   copy of `opus-decoder` in `vendor/`, so games need no `[patch]` entry.
+- A large static world that is mostly out of view takes less CPU time per frame.
+  The renderer groups its meshes into chunks by position and skips the chunks no
+  camera, sun cascade or shadowed light can reach. What it draws is unchanged.
 
 ## [0.3.13] - 2026-12-22
 
