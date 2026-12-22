@@ -19,6 +19,8 @@ change a JSON key.
   a regression. A slowdown above 25% inside the spread exits 3 as inconclusive
   instead of passing. Games take turns, and pinning respects the CPUs the script
   may use. `ci/game-perf.py report --baseline` compares two runs directly.
+- `amper agent` steps a game without a window much faster: only the last frames of
+  a step are drawn. `ui` lists real controls and no layout boxes.
 
 ## [0.3.14] - 2026-12-22
 

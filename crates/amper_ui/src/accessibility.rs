@@ -387,6 +387,13 @@ impl Ui {
                 let value = (node.role() != Role::PasswordInput)
                     .then(|| node.value().map(str::to_owned))
                     .flatten();
+                (key, node, value)
+            })
+            // Layout boxes say nothing to an agent and outnumber the controls.
+            .filter(|(_, node, value)| {
+                node.label().is_some() || value.is_some() || node.supports_action(Action::Click)
+            })
+            .map(|(key, node, value)| {
                 serde_json::json!({
                     "id": key.0.to_string(),
                     "role": format!("{:?}", node.role()),

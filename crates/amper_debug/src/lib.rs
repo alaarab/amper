@@ -493,6 +493,10 @@ impl Session {
     pub fn refresh(&self) -> bool {
         self.refresh && self.bridge.ready()
     }
+    /// Frames left in the current step: 0 while held or running freely.
+    pub fn steps_left(&self) -> u32 {
+        self.steps
+    }
     pub fn connected(&self) -> bool {
         self.connected
     }
