@@ -6,7 +6,7 @@ workflow:
     - when: never
 
 default:
-  # These jobs only need Docker and the CI image: they render in software.
+  # Jobs that only need Docker and the CI image: they render in software.
   tags: [docker-host, linux]
   timeout: 60 minutes
 
@@ -89,6 +89,7 @@ game:
 # Requested with AMPER_GAME_PERF=true, or run on a release branch. The host provides AMPER_GAME_PERF_LIST.
 game-perf:
   stage: downstream
+  tags: [gpu, linux]
   timeout: 240 minutes
   reuse: false
   rules:
