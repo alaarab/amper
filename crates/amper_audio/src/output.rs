@@ -1082,6 +1082,68 @@ mod tests {
     }
 
     #[test]
+    fn a_browser_opus_voice_decodes_only_what_an_accepted_play_chose() {
+        use crate::{Emit, PlayParams, bank::Bank};
+        use amper_client_core::DataPath;
+
+        let good: Arc<[u8]> = Arc::from(&include_bytes!("../tests/fixtures/tone-stereo.opus")[..]);
+        // The identification header alone passes the check at load, and has nothing to decode.
+        let bad: Arc<[u8]> = Arc::from(&good[..27 + usize::from(good[26]) + 19]);
+        let bank = DataPath::from_bytes(
+            "bank.json",
+            br#"{
+                "pair":{"files":["a.opus","b.opus"],"bus":"music","retrigger":10},
+                "same":{"files":["a.opus","b.opus"],"bus":"music"},
+                "shut":{"files":["c.opus"],"bus":"music"},
+                "bad":{"files":["bad.opus"],"bus":"music"}
+            }"#
+            .as_slice(),
+            0,
+        );
+        let mut audio = Audio::with_capacity(4);
+        let read = Some(|file: &std::path::Path| {
+            let bad_file = file.ends_with("bad.opus");
+            let copy: Arc<[u8]> = Arc::from(if bad_file { &bad[..] } else { &good[..] });
+            Ok(copy.into())
+        });
+        let bank = Bank::load(&bank, read, true, counter(), &Buses::default()).unwrap();
+        audio.install(bank).unwrap();
+        let sound = |audio: &Audio, name: &str| audio.sound(name).unwrap();
+        let encoded = |audio: &Audio, name: &str| {
+            let media = &audio.sounds[name].media;
+            media
+                .iter()
+                .filter(|media| matches!(media, Media::WebStream(_)))
+                .count()
+        };
+        let params = PlayParams::default();
+        let pair = sound(&audio, "pair");
+        assert!(audio.play_one_shot(pair, Emit::Ui, &params).is_some());
+        // One of two files decoded, and the other cue that lists it has the same samples.
+        assert_eq!((encoded(&audio, "pair"), encoded(&audio, "same")), (1, 1));
+        let samples = |audio: &Audio, name: &str| {
+            let media = &audio.sounds[name].media;
+            Arc::as_ptr(media.iter().find_map(Media::samples).unwrap())
+        };
+        assert_eq!(samples(&audio, "pair"), samples(&audio, "same"));
+        // Refused by its cooldown, then by its bus: neither decodes.
+        assert!(audio.play_one_shot(pair, Emit::Ui, &params).is_none());
+        assert_eq!(encoded(&audio, "pair"), 1);
+        audio.set_voice_limit(crate::Bus::Music, 0);
+        let shut = sound(&audio, "shut");
+        assert!(audio.play_one_shot(shut, Emit::Ui, &params).is_none());
+        assert_eq!(encoded(&audio, "shut"), 1);
+
+        // A file that does not decode is tried once.
+        audio.set_voice_limit(crate::Bus::Music, 4);
+        let bad = sound(&audio, "bad");
+        for _ in 0..3 {
+            audio.play_one_shot(bad, Emit::Ui, &params);
+        }
+        assert_eq!(audio.stats.decode_errors, 1);
+    }
+
+    #[test]
     fn web_bank_streams_music_through_a_bounded_buffer() {
         use crate::{bank::Bank, tests::test_wave};
         use amper_client_core::DataPath;

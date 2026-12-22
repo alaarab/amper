@@ -701,6 +701,9 @@ pub struct Audio {
     resume_after: f64,
     output: Option<Box<Output>>,
     pending_music: Option<(SoundId, f32)>,
+    /// Browser Opus music that failed to decode for a voice, so that it is not tried again at every play.
+    #[cfg(any(target_arch = "wasm32", test))]
+    failed_voices: Vec<ClipBytes>,
     #[cfg(all(test, not(target_arch = "wasm32")))]
     decode_gate: Option<DecodeGate>,
     /// Bytes of decoded PCM allocated for this `Audio`, including clips still decoding or held by old voices.
@@ -763,6 +766,8 @@ impl Audio {
             resume_after: 0.0,
             output: None,
             pending_music: None,
+            #[cfg(any(target_arch = "wasm32", test))]
+            failed_voices: Vec::new(),
             #[cfg(all(test, not(target_arch = "wasm32")))]
             decode_gate: None,
             decoded_bytes: Arc::new(AtomicUsize::new(0)),
@@ -1014,11 +1019,13 @@ impl Audio {
         // Without a clock, decode one packet per frame instead of the whole bank at once.
         #[cfg(target_arch = "wasm32")]
         let over_budget = || elapsed_ms().is_none_or(|elapsed| elapsed >= DECODE_BUDGET_MS);
+        // Whether this frame has decoded anything: the first work of a frame is always done.
+        #[cfg(target_arch = "wasm32")]
+        let mut decoded_some = false;
         let mut index = 0;
         while index < self.decoding.len() {
-            // A later bank waits for the next frame once an earlier one has used this one up.
             #[cfg(target_arch = "wasm32")]
-            if index > 0 && over_budget() {
+            if decoded_some && over_budget() {
                 break;
             }
             #[cfg(not(target_arch = "wasm32"))]
@@ -1055,16 +1062,19 @@ impl Audio {
                 // Continue where the last frame stopped instead of rescanning decoded clips every frame.
                 let mut job = decoding.next_job;
                 while job < decoding.jobs.len() {
-                    // Skip clips that only cues this bank no longer owns used.
+                    if decoded_some && over_budget() {
+                        break;
+                    }
+                    // Skip clips that only cues this bank no longer owns used, and those already decoded.
                     if decoding.live[job] == 0 {
                         decoding.partial = None;
-                    } else if !decoding.decode_job(job, &over_budget, &decoded_bytes) {
-                        break;
+                    } else if decoding.partial.is_some() || decoding.jobs[job].is_some() {
+                        decoded_some = true;
+                        if !decoding.decode_job(job, &over_budget, &decoded_bytes) {
+                            break;
+                        }
                     }
                     job += 1;
-                    if over_budget() {
-                        break;
-                    }
                 }
                 decoding.next_job = job;
                 let sounds = &mut self.sounds;
@@ -1122,17 +1132,32 @@ impl Audio {
     }
 
     /// Browser Opus music stays encoded for [Self::music]. A game may also play such a cue as a voice, which needs its
-    /// samples, so the first such play decodes it whole and keeps the result.
+    /// samples, so the first such play decodes the file it chose whole. Every cue using the file shares the result.
     #[cfg(any(target_arch = "wasm32", test))]
-    fn decode_opus_voice(&mut self, sound: SoundId) {
-        let Some((name, cue)) = self.sounds.get_index_mut(sound.0 as usize) else {
+    fn decode_opus_voice(&mut self, sound: SoundId, seed: u32) {
+        let Some((name, cue)) = self.sounds.get_index(sound.0 as usize) else {
             return;
         };
-        for media in &mut cue.media {
-            match media.whole_opus(&self.decoded_bytes) {
-                Some(Ok(whole)) => *media = whole,
-                Some(Err(error)) => log::warn!("{name}: {error}"),
-                None => {}
+        let (Some(Media::WebStream(bytes)), ..) = cue.variation(sound, seed) else {
+            return;
+        };
+        if self.failed_voices.iter().any(|failed| failed.same(bytes)) {
+            return;
+        }
+        let bytes = bytes.clone();
+        match Media::whole_opus(&bytes, &self.decoded_bytes) {
+            None => {}
+            Some(Ok(whole)) => {
+                for media in self.sounds.values_mut().flat_map(|cue| &mut cue.media) {
+                    if matches!(media, Media::WebStream(other) if other.same(&bytes)) {
+                        *media = whole.clone();
+                    }
+                }
+            }
+            Some(Err(error)) => {
+                log::warn!("{name}: {error}");
+                self.stats.decode_errors += 1;
+                self.failed_voices.push(bytes);
             }
         }
     }
@@ -1318,8 +1343,6 @@ impl Audio {
         looped: Option<bool>,
         window: CueWindow,
     ) -> Option<VoiceHandle> {
-        #[cfg(any(target_arch = "wasm32", test))]
-        self.decode_opus_voice(sound);
         self.retire_voices();
         let cue = self.sounds.get_index(sound.0 as usize).map(|(_, cue)| cue);
         if cue.is_none() && self.wants_output {
@@ -1354,6 +1377,46 @@ impl Audio {
                 same = Some(cue.steal?);
             }
         }
+        let mut full = None;
+        for check in std::iter::once(bus).chain(self.buses.0[bus.index()].ancestors.iter().copied())
+        {
+            let limit = self.limits[check.index()];
+            let active = self.active_voices(check);
+            if limit == 0 || active > limit {
+                return None;
+            }
+            if active == limit && full.is_none() {
+                full = Some(check);
+            }
+        }
+        let stolen = if full.is_some() || same.is_some() {
+            // A single replacement must free every saturated quota, even after a bank reload.
+            let policy = same.or_else(|| full.and_then(|b| self.stealing[b.index()]));
+            let victim = self
+                .voices
+                .iter()
+                .filter(|v| {
+                    (same.is_none() || v.sound == sound)
+                        && full.is_none_or(|b| self.buses.0[v.bus.index()].includes(b))
+                        && (policy.is_some() || v.priority <= priority)
+                })
+                .min_by(|a, b| {
+                    let age = a.order.cmp(&b.order);
+                    let quiet = || self.loudness(a).total_cmp(&self.loudness(b)).then(age);
+                    match policy {
+                        Some(Steal::Oldest) => age,
+                        Some(Steal::Quietest) => quiet(),
+                        None => a.priority.cmp(&b.priority).then_with(quiet),
+                    }
+                });
+            Some(cue.and(victim).map(|voice| (voice.handle, voice.sound))?)
+        } else {
+            None
+        };
+        // The play is accepted, so it may cost a decode.
+        #[cfg(any(target_arch = "wasm32", test))]
+        self.decode_opus_voice(sound, params.seed);
+        let cue = self.sounds.get_index(sound.0 as usize).map(|(_, cue)| cue);
         let (media, pitch, gain, variant) =
             cue.map_or((None, 1., 1., 0), |cue| cue.variation(sound, params.seed));
         let rate = if params.pitch.is_finite() && params.pitch > 0.0 {
@@ -1397,39 +1460,7 @@ impl Audio {
             return None;
         }
 
-        let mut full = None;
-        for check in std::iter::once(bus).chain(self.buses.0[bus.index()].ancestors.iter().copied())
-        {
-            let limit = self.limits[check.index()];
-            let active = self.active_voices(check);
-            if limit == 0 || active > limit {
-                return None;
-            }
-            if active == limit && full.is_none() {
-                full = Some(check);
-            }
-        }
-        if full.is_some() || same.is_some() {
-            // A single replacement must free every saturated quota, even after a bank reload.
-            let policy = same.or_else(|| full.and_then(|b| self.stealing[b.index()]));
-            let victim = self
-                .voices
-                .iter()
-                .filter(|v| {
-                    (same.is_none() || v.sound == sound)
-                        && full.is_none_or(|b| self.buses.0[v.bus.index()].includes(b))
-                        && (policy.is_some() || v.priority <= priority)
-                })
-                .min_by(|a, b| {
-                    let age = a.order.cmp(&b.order);
-                    let quiet = || self.loudness(a).total_cmp(&self.loudness(b)).then(age);
-                    match policy {
-                        Some(Steal::Oldest) => age,
-                        Some(Steal::Quietest) => quiet(),
-                        None => a.priority.cmp(&b.priority).then_with(quiet),
-                    }
-                });
-            let (handle, stolen) = cue.and(victim).map(|voice| (voice.handle, voice.sound))?;
+        if let Some((handle, stolen)) = stolen {
             // A few milliseconds of fade instead of a click. The new cue may take this very slot; the mixer then
             // finishes the fade beside it.
             self.remove_voice(handle, STEAL_FADE);

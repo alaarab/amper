@@ -171,6 +171,12 @@ impl ClipBytes {
     pub fn shares(&self, buffer: &Arc<[u8]>) -> bool {
         Arc::ptr_eq(&self.bytes, buffer)
     }
+
+    /// Whether both are the same part of one buffer.
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn same(&self, other: &Self) -> bool {
+        other.shares(&self.bytes) && (self.start, self.end) == (other.start, other.end)
+    }
 }
 
 impl From<Arc<[u8]>> for ClipBytes {
@@ -424,15 +430,12 @@ impl Media {
     }
 
     /// The whole decode of browser Opus music, for a voice: only the music track plays from a stream.
-    /// `None` for other media.
+    /// `None` for other formats.
     #[cfg(any(target_arch = "wasm32", test))]
     pub(crate) fn whole_opus(
-        &self,
+        bytes: &ClipBytes,
         byte_counter: &Arc<AtomicUsize>,
     ) -> Option<Result<Self, String>> {
-        let Self::WebStream(bytes) = self else {
-            return None;
-        };
         crate::opus::is_ogg_opus(bytes.as_ref()).then(|| {
             Self::decode(
                 bytes.clone(),
@@ -651,7 +654,11 @@ impl ClipDecode {
 
 /// A browser clip decoded over several frames, so a long one does not hold up the frame its turn comes in.
 #[cfg(any(target_arch = "wasm32", test))]
-pub(crate) struct PartialClip(Box<ClipDecode>);
+pub(crate) struct PartialClip {
+    clip: Box<ClipDecode>,
+    /// Counts the samples decoded so far while the clip is paused.
+    charge: Option<ByteCharge>,
+}
 
 #[cfg(any(target_arch = "wasm32", test))]
 impl PartialClip {
@@ -665,7 +672,10 @@ impl PartialClip {
             Ok(bytes) if stream => Err(Media::web_stream(bytes).map_err(|error| error.to_string())),
             Ok(bytes) => decoders
                 .open(bytes)
-                .map(|clip| Self(Box::new(clip)))
+                .map(|clip| Self {
+                    clip: Box::new(clip),
+                    charge: None,
+                })
                 .map_err(|error| Err(error.to_string())),
             Err(error) => Err(Err(error.to_string())),
         }
@@ -680,14 +690,24 @@ impl PartialClip {
         byte_counter: &Arc<AtomicUsize>,
     ) -> Result<Result<Media, String>, Self> {
         loop {
-            match self.0.step() {
-                Ok(true) if pause() => return Err(self),
+            match self.clip.step() {
+                Ok(true) if pause() => {
+                    // Out of the old charge first: the new one covers those samples too.
+                    self.charge = None;
+                    let bytes = self
+                        .clip
+                        .frames
+                        .as_ref()
+                        .map_or(0, DecodedFrames::sample_bytes);
+                    self.charge = Some(ByteCharge::new(bytes, Arc::clone(byte_counter)));
+                    return Err(self);
+                }
                 Ok(true) => {}
                 Ok(false) => break,
                 Err(error) => return Ok(Err(error.to_string())),
             }
         }
-        let (sample_rate, frames) = decoders.finish(*self.0);
+        let (sample_rate, frames) = decoders.finish(*self.clip);
         let charge = ByteCharge::new(frames.sample_bytes(), Arc::clone(byte_counter));
         Ok(Decoded::Frames(sample_rate, frames, charge).into_media())
     }

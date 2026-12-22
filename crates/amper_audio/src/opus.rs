@@ -393,6 +393,7 @@ mod tests {
                     Ok(media) => break media.unwrap(),
                     Err(rest) => part = rest,
                 }
+                let paused_bytes = bytes.load(std::sync::atomic::Ordering::Relaxed);
                 // A cue played before its turn decodes at once with a like decoder in the middle of this clip.
                 assert!(
                     start(clip, &mut decoders)
@@ -400,6 +401,11 @@ mod tests {
                         .is_ok()
                 );
                 frames += 1;
+                // The first packets can be all pre-skip.
+                assert!(
+                    frames < 4 || paused_bytes > 0,
+                    "a paused clip's samples are counted"
+                );
             };
             assert!(frames > 3, "{frames} frames");
             let media = media.samples().unwrap();

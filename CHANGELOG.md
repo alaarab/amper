@@ -11,7 +11,9 @@ change a JSON key.
 
 - Browser: Ogg Opus music streams, as Ogg Vorbis music does. A track used to
   decode whole in one frame, which froze the page for about a second per 100
-  seconds of music each time one started or its turn to decode came.
+  seconds of music each time one started or its turn to decode came. A music cue
+  played as a voice (`play_one_shot`, `play_loop`, `music_stem`) still decodes
+  whole at its first play, and can freeze the page then.
 - Browser: `load_bank_deferred` spreads a long clip's decode over frames. Its
   3 ms a frame applied between clips only, so a 40 second loop held up one
   frame for all of its decode.
