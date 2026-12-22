@@ -37,6 +37,8 @@ members = [
     "crates/amper_crash",
     "crates/amper_plugin",
     "crates/amper_tools",
+
+    "vendor/opus-decoder",
 ]
 
 [workspace.package]
