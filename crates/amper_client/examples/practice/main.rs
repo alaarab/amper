@@ -103,6 +103,9 @@ struct Practice {
     link: Link,
     actions: Actions,
     aim: Vec2,
+    /// A move the agent chose, held until its next one.
+    #[cfg(all(feature = "agent", debug_assertions))]
+    agent_move: Option<Vec2>,
     presenter: Arena,
     overlay: Option<ScreenId>,
     overlay_pushed: bool,
@@ -237,6 +240,8 @@ impl Practice {
             ),
             actions,
             aim: Vec2::ZERO,
+            #[cfg(all(feature = "agent", debug_assertions))]
+            agent_move: None,
             presenter: Arena::default(),
             overlay,
             overlay_pushed: false,
@@ -250,7 +255,45 @@ impl Practice {
 }
 
 impl Game for Practice {
+    #[cfg(all(feature = "agent", debug_assertions))]
+    fn agent_state(&self) -> serde_json::Value {
+        let at = self.link.view().local.map(|unit| unit.curr.position());
+        serde_json::json!({"position": at.map(|at| [at.x, at.y])})
+    }
+    #[cfg(all(feature = "agent", debug_assertions))]
+    fn agent_goals(&self) -> Vec<(String, bool)> {
+        let at = self.link.view().local.map(|unit| unit.curr.position());
+        vec![
+            ("join the match".into(), at.is_some()),
+            (
+                "walk 3 m from the middle".into(),
+                at.is_some_and(|at| at.x.hypot(at.y) > 3.0),
+            ),
+        ]
+    }
+    #[cfg(all(feature = "agent", debug_assertions))]
+    fn agent_actions(&self) -> Vec<String> {
+        ["north", "south", "east", "west", "stop"]
+            .map(String::from)
+            .to_vec()
+    }
+    #[cfg(all(feature = "agent", debug_assertions))]
+    fn agent_act(&mut self, action: &str) -> Result<(), String> {
+        self.agent_move = Some(match action {
+            "north" => Vec2::NEG_Y,
+            "south" => Vec2::Y,
+            "east" => Vec2::X,
+            "west" => Vec2::NEG_X,
+            _ => Vec2::ZERO,
+        });
+        Ok(())
+    }
     fn simulate(&mut self, cx: &mut SimCx<'_>) {
+        #[cfg(all(feature = "agent", debug_assertions))]
+        if let Some(axis) = self.agent_move {
+            cx.input
+                .set_action(self.actions.movement, axis != Vec2::ZERO, axis);
+        }
         let origin = self.link.view().local.map_or(Vec2::ZERO, |unit| {
             let pos = unit.curr.position();
             Vec2::new(pos.x, pos.y)

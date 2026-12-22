@@ -328,6 +328,27 @@ impl<G: Game> Headless<G> {
         })
     }
 
+    /// Runs the game for `amper agent` without a window, until the agent disconnects or the game
+    /// quits. Needs the `agent` feature and a build with debug assertions.
+    ///
+    /// # Errors
+    ///
+    /// Fails when no agent started this process, and propagates frame failures.
+    #[cfg(all(feature = "agent", debug_assertions, not(target_arch = "wasm32")))]
+    pub fn run_agent(&mut self) -> Result<(), Error> {
+        if !amper_debug::agent::launched() || !self.runtime.debug_connected() {
+            return Err("start this game with `amper agent`".into());
+        }
+        while self.runtime.debug_connected() {
+            self.try_step()?;
+            if self.runtime.debug_held() {
+                // wall-clock: wait for the agent's next request without spinning.
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+        Ok(())
+    }
+
     /// Advance the requested number of frames with scripted input.
     ///
     /// # Panics
@@ -471,6 +492,15 @@ impl<G: Game> Headless<G> {
             self.runtime
                 .sync_model_pixels(renderer, self.keep_model_pixels);
         }
+        #[cfg(all(feature = "agent", debug_assertions, not(target_arch = "wasm32")))]
+        if self.target.is_some()
+            && let Some(path) = amper_debug::agent::take_shot()
+        {
+            let saved = self
+                .try_screenshot()
+                .and_then(|image| image.save_png(&path));
+            amper_debug::agent::shot_done(saved.map(|()| path).map_err(|e| e.to_string()));
+        }
         Ok(())
     }
 
@@ -555,20 +585,10 @@ impl<G: Game> Headless<G> {
     /// Types `text` into the field being edited, one press and release per character with
     /// no physical key, so nothing reaches the action map.
     pub fn type_text(&mut self, text: &str) {
-        use winit::keyboard::{Key, NativeKeyCode, PhysicalKey, SmolStr};
         for character in text.chars() {
-            let text = SmolStr::new(character.encode_utf8(&mut [0; 4]));
-            let mut key = crate::ui::KeyStroke {
-                physical: PhysicalKey::Unidentified(NativeKeyCode::Unidentified),
-                logical: Key::Character(text.clone()),
-                text: Some(text),
-                pressed: true,
-                repeat: false,
-            };
-            self.runtime.key(&key);
-            key.pressed = false;
-            key.text = None;
-            self.runtime.key(&key);
+            for key in crate::ui::KeyStroke::typed(character) {
+                self.runtime.key(&key);
+            }
         }
     }
 

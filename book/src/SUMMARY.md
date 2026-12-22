@@ -162,6 +162,7 @@
   - [Replay clips](clips.md)
 - [Render debug views](render-debug-views.md)
 - [Runtime profiler and debug protocol](debug-protocol.md)
+- [Let an agent run your game](agent.md)
 - [Debug a game in the editor](editor-debugger.md)
 - [Inspect a browser game](debug-browser.md)
 - [Crate reference](crate-reference.md)

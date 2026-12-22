@@ -1,4 +1,6 @@
 #[cfg(not(target_arch = "wasm32"))]
+mod agent;
+#[cfg(not(target_arch = "wasm32"))]
 mod bake;
 #[cfg(not(target_arch = "wasm32"))]
 mod export;
@@ -190,6 +192,8 @@ fn run(args: &[String]) -> Result<(), String> {
             }
         }
         #[cfg(not(target_arch = "wasm32"))]
+        Some("agent") => agent::run(&args[1..]).map_err(|error| format!("agent: {error}"))?,
+        #[cfg(not(target_arch = "wasm32"))]
         Some("profile") => profile::run(&args[1..]).map_err(|e|format!("profile: {e}"))?,
         #[cfg(not(target_arch = "wasm32"))]
         Some("ui-check") => ui_check::run(&args[1..])?,
@@ -228,7 +232,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 coverage.inputs, coverage.overflows,
             );
         }
-        _ => return Err("usage: amper profile GAME [--out FILE] [-- ARGS...]\n       amper editor [PROJECT SCENE]\n       amper export <linux|windows|macos|web> --help\n       amper export android --help\n       amper export ios [--release] [--out DIR] (experimental, see amper export ios --help)\n       amper export server [--help]\n       amper hot GAME_DIR PROJECT SCENE\n       amper new NAME [--template TEMPLATE]\n       amper netsim [--preset lan|good|m2-gate|wifi|bad|ws-fallback] [--seconds N] [--seed N] [--json]\n       amper netsim latency [--seconds N] [--seed N]\n       amper fuzz codec [--cases N] [--seed N]\n       amper ui-check --help\n       amper audio-check --help\n       amper pack --help\n       amper motion --help\n       amper anim-graph --help\n       amper retarget --help\n       amper bake --help\n       amper scene --help\n       amper art --help\n       amper capture --help\n       amper pins --help\n       amper third-party [--check]\n       amper golden <scene-dir> --game <adapter> [--out <dir>] [--backend <name>]".into()),
+        _ => return Err("usage: amper agent [--dir DIR] -- GAME [ARGS...]\n       amper profile GAME [--out FILE] [-- ARGS...]\n       amper editor [PROJECT SCENE]\n       amper export <linux|windows|macos|web> --help\n       amper export android --help\n       amper export ios [--release] [--out DIR] (experimental, see amper export ios --help)\n       amper export server [--help]\n       amper hot GAME_DIR PROJECT SCENE\n       amper new NAME [--template TEMPLATE]\n       amper netsim [--preset lan|good|m2-gate|wifi|bad|ws-fallback] [--seconds N] [--seed N] [--json]\n       amper netsim latency [--seconds N] [--seed N]\n       amper fuzz codec [--cases N] [--seed N]\n       amper ui-check --help\n       amper audio-check --help\n       amper pack --help\n       amper motion --help\n       amper anim-graph --help\n       amper retarget --help\n       amper bake --help\n       amper scene --help\n       amper art --help\n       amper capture --help\n       amper pins --help\n       amper third-party [--check]\n       amper golden <scene-dir> --game <adapter> [--out <dir>] [--backend <name>]".into()),
     }
     Ok(())
 }
