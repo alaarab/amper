@@ -17,8 +17,10 @@ workspace with `CARGO_TARGET_DIR` set to the build directory.
 ```bash
 profile=wasm-shipping  # Use release with the engine-tip checkout for the baseline.
 for backend in webgpu webgl2; do
+  simd=()
+  if [[ $backend == webgpu ]]; then simd=(--config .cargo/simd.toml); fi  # Omit for the baselines below.
   scripts/with-sccache cargo build --locked --profile "$profile" --target wasm32-unknown-unknown \
-    -p amper_client --example practice --features "net,$backend"
+    -p amper_client --example practice --features "net,$backend" "${simd[@]}"
   input="$CARGO_TARGET_DIR/wasm32-unknown-unknown/$profile/examples/practice.wasm"
   output="$CARGO_TARGET_DIR/wasm-size-report/$profile/$backend"
   wasm-bindgen --target web --no-typescript --out-dir "$output/named" "$input"
@@ -41,6 +43,21 @@ the file transferred to the browser, including embedded data.
 `wasm-opt -Oz input_bg.wasm -o optimized_bg.wasm` on the stripped browser-facing module and run the report with
 `--summary` on the result. Treat this as a separate size measurement, then validate the optimized artifact in the
 browser before adopting it.
+
+## SIMD
+
+The WebGPU build uses `simd128` and the WebGL2 build does not. [Building for the browser](../book/src/browser.md)
+explains the split. These are single `wasm-shipping` builds of `practice` after 0.3.13, with names removed.
+
+| Build | Raw | Brotli |
+| --- | ---: | ---: |
+| WebGPU, scalar | 6,485,713 | 1,914,758 |
+| WebGPU, SIMD | 6,430,406 | 1,900,589 |
+| WebGL2, scalar | 8,393,583 | 2,407,106 |
+
+The [animation benchmark](perf/anim-bench.md) ran 12 times per build under Node 22 WASI on a shared 4-core machine.
+With this profile the median p50 fell from 1.56 ms to 0.94 ms and the median p99 from 2.34 ms to 1.64 ms. The machine was
+busy, so compare the two builds with each other and not with the animation budget.
 
 ## Shipping settings
 
