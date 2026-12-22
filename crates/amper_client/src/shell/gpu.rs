@@ -105,7 +105,22 @@ impl DeviceHealth {
             }
             match error {
                 // The browser logs these and carries on. Keep that.
-                _ if cfg!(target_arch = "wasm32") => log::error!("wgpu error: {error}"),
+                _ if cfg!(target_arch = "wasm32") => {
+                    let text = error.to_string();
+                    // Each browser and backend words it in its own way.
+                    if [
+                        "CreateRenderPipeline",
+                        "createRenderPipeline",
+                        "create_render_pipeline",
+                    ]
+                    .iter()
+                    .any(|call| text.contains(call))
+                    {
+                        crate::render::reject(text);
+                    } else {
+                        log::error!("wgpu error: {text}");
+                    }
+                }
                 // A validation error is a bug in the engine or the game. Stay loud.
                 wgpu::Error::Validation { .. } => panic!("wgpu error: {error}\n"),
                 // Out of memory and driver failures usually come with a device loss.
