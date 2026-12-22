@@ -376,6 +376,47 @@ impl Ui {
             focus,
         }
     }
+    /// The visible controls as plain JSON for `amper agent`, with ids for [`Self::request_click`].
+    /// A password field's value is left out.
+    pub fn accessibility_json(&self) -> serde_json::Value {
+        let tree = self.accessibility_tree();
+        tree.nodes
+            .iter()
+            .filter(|(key, _)| *key != ROOT)
+            .map(|(key, node)| {
+                let value = (node.role() != Role::PasswordInput)
+                    .then(|| node.value().map(str::to_owned))
+                    .flatten();
+                serde_json::json!({
+                    "id": key.0.to_string(),
+                    "role": format!("{:?}", node.role()),
+                    "label": node.label(),
+                    "value": value,
+                    "disabled": node.is_disabled(),
+                    "focused": tree.focus == *key,
+                    "clickable": node.supports_action(Action::Click),
+                    "bounds": node.bounds().map(|r| [r.x0, r.y0, r.x1, r.y1]),
+                })
+            })
+            .collect()
+    }
+    /// Presses a control as assistive technology would, on the next frame. False when the control
+    /// is gone, disabled or takes no press.
+    pub fn request_click(&mut self, node: u64) -> bool {
+        let target_node = NodeId(node);
+        let pressable = self.accessibility_tree().nodes.iter().any(|(key, node)| {
+            *key == target_node && node.supports_action(Action::Click) && !node.is_disabled()
+        });
+        if pressable {
+            self.receive_accessibility(std::iter::once(ActionRequest {
+                action: Action::Click,
+                target_tree: TreeId::ROOT,
+                target_node,
+                data: None,
+            }));
+        }
+        pressable
+    }
     pub fn accessibility_action(&mut self, request: ActionRequest) -> bool {
         if request.target_tree != TreeId::ROOT {
             return false;

@@ -2,6 +2,9 @@
 
 1. Build your game's native executable with the current client. Run
    `amper profile ./my-game --out run.ndjson -- --windowed`.
+   A build without debug assertions has no debug link. Turn on
+   `amper_client`'s `debug-link` feature to profile an optimized build, and
+   never ship a game with it.
    Everything after `--` goes to the game. Both options are optional.
    Close the game to finish. The default file is `profile.ndjson`.
    Choose a new file each time. The recorder refuses to overwrite a file.

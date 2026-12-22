@@ -174,6 +174,25 @@ pub struct KeyStroke {
 }
 
 impl KeyStroke {
+    /// The press and release that type one character, with no physical key, so nothing reaches
+    /// the action map.
+    pub fn typed(character: char) -> [Self; 2] {
+        let text = SmolStr::new(character.encode_utf8(&mut [0; 4]));
+        let press = Self {
+            physical: PhysicalKey::Unidentified(winit::keyboard::NativeKeyCode::Unidentified),
+            logical: Key::Character(text.clone()),
+            text: Some(text),
+            pressed: true,
+            repeat: false,
+        };
+        let release = Self {
+            text: None,
+            pressed: false,
+            ..press.clone()
+        };
+        [press, release]
+    }
+
     /// A key that types `text` when pressed, such as `KeyQ` typing "a" on AZERTY.
     pub fn text(physical: KeyCode, text: &str, pressed: bool) -> Self {
         Self {

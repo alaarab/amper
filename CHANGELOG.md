@@ -7,6 +7,34 @@ change a JSON key.
 
 ## [Unreleased]
 
+## [0.3.14] - 2026-12-22
+
+A browser game keeps its sound when a click moves focus to a page control. An
+agent can run and playtest a game on your PC. Games move from `v0.3.13` by
+changing the tag, including the `wgpu-hal` patch line. Remaining release checks
+were skipped by owner decision; they run together at the end of the build phase.
+
+### Added
+
+- `amper agent`: an MCP server that lets an agent run one game on this PC. It can
+  start, step, play, look at and playtest the game, and compare two replays. The
+  game's half is `amper_client`'s `agent` feature, which compiles to nothing
+  without debug assertions. A game it runs uses a throwaway profile and reaches
+  servers and account services on this PC only. See the book's agent page.
+- A data file that `Game::reload_data` refuses shows its error on screen until it
+  reads cleanly again.
+
+### Changed
+
+- The debug link is absent from builds without debug assertions. `amper profile`
+  on an optimized build now needs `amper_client`'s `debug-link` feature. Do not
+  ship a game with it.
+
+### Fixed
+
+- Browser: a click that moves focus from the canvas to one of the page's
+  accessible controls no longer mutes the game or tells it that the player left.
+
 ## [0.3.13] - 2026-12-22
 
 Long Opus music no longer freezes a browser game. Games can skip building the

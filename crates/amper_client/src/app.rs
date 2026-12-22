@@ -120,6 +120,23 @@ pub trait Game: 'static {
         Err("read only".into())
     }
 
+    /// Game state for `amper agent`, as JSON.
+    fn agent_state(&self) -> serde_json::Value {
+        serde_json::Value::Null
+    }
+    /// Named goals for the agent's playtester, each with whether it has been reached.
+    fn agent_goals(&self) -> Vec<(String, bool)> {
+        Vec::new()
+    }
+    /// Moves that are legal now, in a stable order, for the agent's playtester.
+    fn agent_actions(&self) -> Vec<String> {
+        Vec::new()
+    }
+    /// Plays one move from [`Self::agent_actions`].
+    fn agent_act(&mut self, _action: &str) -> Result<(), String> {
+        Err("this game offers no agent moves".into())
+    }
+
     /// Return false to defer a native close request until the game requests quit.
     fn allow_close(&mut self) -> bool {
         true
@@ -660,6 +677,8 @@ pub(crate) struct Runtime<G> {
     pub game: Box<G>,
     debug: Option<amper_debug::Session>,
     debug_draws: Vec<amper_debug::Node>,
+    #[cfg(all(feature = "agent", debug_assertions, not(target_arch = "wasm32")))]
+    agent_input: Vec<amper_debug::agent::Op>,
     debug_entities: Option<usize>,
     held: bool,
     assets: Assets,
@@ -832,6 +851,8 @@ impl<G: Game> Runtime<G> {
         scene.reserve_game_uniform(render.game_uniform_size.min(max_uniform) as usize);
         Ok(Box::new(Self {
             debug: amper_debug::Session::connect(),
+            #[cfg(all(feature = "agent", debug_assertions, not(target_arch = "wasm32")))]
+            agent_input: Vec::new(),
             debug_draws: vec![],
             debug_entities: None,
             held: false,
@@ -908,6 +929,17 @@ impl<G: Game> Runtime<G> {
         let mut stepping = false;
         if let Some(debug) = &mut self.debug {
             let action = debug.begin(|edit| self.game.debug_edit(edit));
+            #[cfg(all(feature = "agent", debug_assertions, not(target_arch = "wasm32")))]
+            for (seq, op) in debug.agent_ops() {
+                let result = agent_op(
+                    op,
+                    &mut *self.game,
+                    &mut self.ui,
+                    &self.input,
+                    &mut self.agent_input,
+                );
+                debug.agent_reply(seq, result);
+            }
             debug.diagnostics(||serde_json::json!({"stack":self.game.debug_stack(),"memory":self.render_status.gpu_memory(64)}));
             if action == amper_debug::Action::Hold {
                 clock.set_paused(true);
@@ -974,9 +1006,14 @@ impl<G: Game> Runtime<G> {
                             self.game.reload_data(path, &bytes)
                         }
                     });
-                    if let Err(error) = result {
+                    if let Err(error) = &result {
                         log::warn!("data {}: {error}", path.display());
                     }
+                    let name = path.file_name().unwrap_or(path.as_os_str());
+                    self.ui.data_reloaded(
+                        &name.to_string_lossy(),
+                        result.err().map(|e| e.to_string()),
+                    );
                 }
                 AssetEvent::WatchError(error) => log::warn!("asset watcher: {error}"),
                 _ => {}
@@ -1043,6 +1080,10 @@ impl<G: Game> Runtime<G> {
                 .cursor_pixels()
                 .and_then(|p| self.camera.screen_to_ground(p, options.size));
             self.input.set_cursor_ground(ground);
+        }
+        #[cfg(all(feature = "agent", debug_assertions, not(target_arch = "wasm32")))]
+        for op in std::mem::take(&mut self.agent_input) {
+            self.agent_input(op, options.size);
         }
         #[cfg(feature = "dev")]
         let editor_input = self.game.dev_capture().then(|| EditorInput {
@@ -1426,6 +1467,32 @@ impl<G: Game> Runtime<G> {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn debug_connected(&self) -> bool {
         self.debug.is_some()
+    }
+    /// Applies queued agent input where scripted input goes, after the frame's own sampling.
+    #[cfg(all(feature = "agent", debug_assertions, not(target_arch = "wasm32")))]
+    fn agent_input(&mut self, op: amper_debug::agent::Op, size: [u32; 2]) {
+        let amper_debug::agent::Op::Input {
+            actions,
+            cursor,
+            text,
+        } = op
+        else {
+            return;
+        };
+        for action in actions {
+            let id = self.input.action(&action.name);
+            self.input.set_action(id, action.held, action.axis.into());
+        }
+        if let Some(pixels) = cursor {
+            self.input.queue_cursor(pixels.into());
+            let ground = self.camera.screen_to_ground(pixels.into(), size);
+            self.input.set_cursor_ground(ground);
+        }
+        for character in text.iter().flat_map(|text| text.chars()) {
+            for key in crate::ui::KeyStroke::typed(character) {
+                self.key(&key);
+            }
+        }
     }
     pub(crate) fn debug_held(&self) -> bool {
         self.held
@@ -1838,6 +1905,50 @@ fn unlogged_failures(
     logged.extend(fresh.iter().cloned());
     logged.retain(|failure| standing.contains(failure));
     fresh
+}
+
+/// Answers one agent request. Input is checked here and applied on the next frame.
+#[cfg(all(feature = "agent", debug_assertions, not(target_arch = "wasm32")))]
+fn agent_op(
+    op: amper_debug::agent::Op,
+    game: &mut impl Game,
+    ui: &mut crate::ui::Ui,
+    input: &crate::input::Input,
+    queued: &mut Vec<amper_debug::agent::Op>,
+) -> Result<serde_json::Value, String> {
+    use amper_debug::agent::Op;
+    match &op {
+        Op::Input { actions, .. } => {
+            for action in actions {
+                if input.action(&action.name).0 == u32::MAX {
+                    return Err(format!("no action named {}", action.name));
+                }
+            }
+            queued.push(op);
+            Ok(serde_json::Value::Null)
+        }
+        Op::Ui => Ok(ui.accessibility_json()),
+        Op::Click { node } => {
+            let node = node.parse().map_err(|_| "bad control id")?;
+            if ui.request_click(node) {
+                Ok(serde_json::Value::Null)
+            } else {
+                Err("no control with that id can be pressed now".into())
+            }
+        }
+        Op::State => Ok(serde_json::json!({
+            "state": game.agent_state(),
+            "goals": game.agent_goals().into_iter().collect::<std::collections::BTreeMap<_, _>>(),
+            "actions": game.agent_actions(),
+        })),
+        Op::Act { action } => {
+            if !game.agent_actions().contains(action) {
+                return Err(format!("{action} is not a legal move now"));
+            }
+            game.agent_act(action).map(|()| serde_json::Value::Null)
+        }
+        Op::Step { .. } => Err("the session answers steps".into()),
+    }
 }
 
 #[cfg(test)]

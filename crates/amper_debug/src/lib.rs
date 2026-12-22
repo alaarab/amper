@@ -28,6 +28,11 @@ mod browser;
 #[cfg(target_arch = "wasm32")]
 use browser::Bridge;
 
+pub mod agent;
+
+/// Whether this build may open the debug link. Shipped games must not: the link pauses and edits
+/// the game.
+pub const LINK: bool = cfg!(any(debug_assertions, feature = "link"));
 const LIMIT: usize = 4 * 1024 * 1024;
 #[derive(Default)]
 struct PacketWriter(Vec<u8>);
@@ -84,6 +89,12 @@ enum Command {
     Diagnostics,
     Subscribe {
         every: u64,
+    },
+    #[cfg(all(feature = "agent", debug_assertions, not(target_arch = "wasm32")))]
+    Agent {
+        seq: u64,
+        key: String,
+        request: agent::Op,
     },
 }
 
@@ -206,13 +217,15 @@ pub struct Session {
     history: VecDeque<Frame>,
     capacity: usize,
     paused: bool,
-    steps: u16,
+    steps: u32,
     connected: bool,
     refresh: bool,
     diagnostics: bool,
     every: u64,
     index: u64,
     last_start: Option<Instant>,
+    #[cfg(all(feature = "agent", debug_assertions, not(target_arch = "wasm32")))]
+    agent: agent::Pending,
 }
 #[derive(PartialEq, Debug)]
 pub enum Action {
@@ -237,6 +250,8 @@ impl Session {
             every: 30,
             index: 0,
             last_start: None,
+            #[cfg(all(feature = "agent", debug_assertions, not(target_arch = "wasm32")))]
+            agent: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             bridge: Transport::new(bridge),
             #[cfg(target_arch = "wasm32")]
@@ -333,11 +348,44 @@ impl Session {
                         Err("frame expired".into())
                     }
                 }
+                #[cfg(all(feature = "agent", debug_assertions, not(target_arch = "wasm32")))]
+                Ok(Command::Agent {
+                    seq,
+                    key,
+                    request: op,
+                }) => {
+                    if !agent::allowed(&key) {
+                        self.agent_reply(seq, Err("wrong agent key".into()));
+                    } else if let agent::Op::Step { frames, shot } = op {
+                        if self.agent.stepping.is_some() || !(1..=36_000).contains(&frames) {
+                            self.agent_reply(
+                                seq,
+                                Err("step 1 to 36000 frames, one step at a time".into()),
+                            );
+                        } else {
+                            self.paused = true;
+                            self.steps = frames;
+                            self.agent.stepping = Some((seq, shot));
+                        }
+                    } else {
+                        self.agent.ops.push((seq, op));
+                    }
+                    continue;
+                }
                 Err(e) => Err(e.to_string()),
             };
             self.bridge.send(&serde_json::json!({"v":1,"type":"reply","error":result.err(),"paused":self.paused}));
         }
         if self.paused && self.steps == 0 {
+            #[cfg(all(feature = "agent", debug_assertions, not(target_arch = "wasm32")))]
+            if let Some((seq, _)) = self.agent.stepping.take() {
+                let shot = agent::take_result();
+                self.agent_reply(
+                    seq,
+                    shot.transpose()
+                        .map(|path| serde_json::json!({ "shot": path })),
+                );
+            }
             return Action::Hold;
         }
         let frame = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -359,10 +407,31 @@ impl Session {
         ACTIVE.store(frame, Ordering::Relaxed);
         if self.paused {
             self.steps -= 1;
+            #[cfg(all(feature = "agent", debug_assertions, not(target_arch = "wasm32")))]
+            if self.steps == 0
+                && let Some((_, Some(name))) = &self.agent.stepping
+            {
+                agent::request_shot(name);
+            }
             Action::Step
         } else {
             Action::Run
         }
+    }
+    /// Agent requests received since the last frame, for the client to answer.
+    #[cfg(all(feature = "agent", debug_assertions, not(target_arch = "wasm32")))]
+    pub fn agent_ops(&mut self) -> Vec<(u64, agent::Op)> {
+        std::mem::take(&mut self.agent.ops)
+    }
+    /// Answers the agent request `seq`.
+    #[cfg(all(feature = "agent", debug_assertions, not(target_arch = "wasm32")))]
+    pub fn agent_reply(&mut self, seq: u64, result: Result<Value, String>) {
+        let (data, error) = match result {
+            Ok(data) => (data, None),
+            Err(error) => (Value::Null, Some(error)),
+        };
+        self.bridge
+            .send(&serde_json::json!({"v":1,"type":"agent","seq":seq,"data":data,"error":error}));
     }
     fn merge_passes(&mut self, late: Vec<Pass>) {
         if late.is_empty() {

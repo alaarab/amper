@@ -12,7 +12,7 @@ rust-version.workspace = true
 
 [dependencies]
 amper_net.workspace = true
-amper_accounts = { version = "0.3.13", path = "../amper_accounts" }
+amper_accounts = { version = "0.3.14", path = "../amper_accounts" }
 serde_json.workspace = true
 getrandom = "0.4"
 

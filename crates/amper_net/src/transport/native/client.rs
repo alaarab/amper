@@ -94,7 +94,7 @@ async fn run(
         cached_websocket: fallback && preferred == TransportKind::WebSocket,
         ..ConnectReport::default()
     };
-    if !valid_authority(&config.authority) {
+    if !valid_authority(&config.authority) || !amper_debug::agent::may_connect(&config.authority) {
         report.record(preferred, DialFailure::InvalidAuthority);
         let _ = published.set(report);
         io.finish(Close::CONNECTION_LOST);
