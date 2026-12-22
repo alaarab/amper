@@ -7,21 +7,10 @@ change a JSON key.
 
 ## [Unreleased]
 
-### Fixed
-
-- Browser: Ogg Opus music streams, as Ogg Vorbis music does. A track used to
-  decode whole in one frame, which froze the page for about a second per 100
-  seconds of music each time one started or its turn to decode came. A music cue
-  played as a voice (`play_one_shot`, `play_loop`, `music_stem`) still decodes
-  whole at its first play, and can freeze the page then.
-- Browser: `load_bank_deferred` spreads a long clip's decode over frames. Its
-  3 ms a frame applied between clips only, so a 40 second loop held up one
-  frame for all of its decode.
-
 ## [0.3.13] - 2026-12-22
 
-Games can skip building the desktop editor and the physics engine when they use
-neither. Games move from `v0.3.12` by changing the tag, including the `wgpu-hal`
+Long Opus music no longer freezes a browser game. Games can skip building the
+desktop editor and the physics engine when they use neither. Games move from `v0.3.12` by changing the tag, including the `wgpu-hal`
 patch line. The savings are opt-in. Only a
 project that already turned off the defaults of `amper_client`, `amper_anim` or
 `amper_dylib` and uses ragdolls or foot planting has to add the `physics` feature.
@@ -43,6 +32,14 @@ project that already turned off the defaults of `amper_client`, `amper_anim` or
 
 - Two captures that start at the same moment no longer fail with "unsafe capture
   lock directory" when neither had run since the machine started.
+- Browser: Ogg Opus music streams, as Ogg Vorbis music does. A track used to
+  decode whole in one frame, which froze the page for about a second per 100
+  seconds of music each time one started or its turn to decode came. A music cue
+  played as a voice (`play_one_shot`, `play_loop`, `music_stem`) still decodes
+  whole at its first play, and can freeze the page then.
+- Browser: `load_bank_deferred` spreads a long clip's decode over frames. Its
+  3 ms a frame applied between clips only, so a 40 second loop held up one
+  frame for all of its decode.
 
 ## [0.3.12] - 2026-12-22
 
