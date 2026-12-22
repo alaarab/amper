@@ -80,6 +80,8 @@ pub mod tracks;
 pub use events::ClipEvent;
 pub use import::{import, import_lod};
 pub use io::read_model;
+#[cfg(target_arch = "wasm32")]
+pub use loader::download;
 pub use loader::{
     AssetEvent, Assets, DECODE_BACKLOG_BYTES, FileId, FileState, ModelId, Progress, StreamPack,
 };

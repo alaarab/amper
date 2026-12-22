@@ -15,8 +15,12 @@ use crate::{Mip, Model, StreamLease, TextureLayout};
 mod files;
 mod secondary;
 pub use secondary::StreamPack;
+#[cfg(target_arch = "wasm32")]
+mod download;
 #[cfg(not(target_arch = "wasm32"))]
 mod native;
+#[cfg(target_arch = "wasm32")]
+pub use download::download;
 #[cfg(target_arch = "wasm32")]
 pub(crate) mod web;
 

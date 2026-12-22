@@ -64,6 +64,33 @@ A game can add its own HTML around the canvas, a loading indicator, a title and 
 focusable if the game uses the keyboard. Pointer and gamepad input arrive through the shell; touch drives the same
 pointer path as a mouse.
 
+### When a file does not load
+
+The engine asks again for an asset that fails or stops partway, after 0.5, 1.5 and 4 seconds. If it still fails, the
+page shows a message with **Reload** and **Dismiss** buttons, and the asset reports its error as before. A file the
+server does not have (HTTP 403 or 404) reports its error at once, without a message. For files your game loads itself,
+call `amper_client::assets::download(url).await`. It does the same, and returns `None` for a missing file.
+
+The page loads the engine's script and wasm before any of that can help. Copy the functions in
+`crates/amper_assets/web/load.js` into the page's own module script and use them for those files:
+
+```html
+<script type="module">
+  // paste crates/amper_assets/web/load.js here
+  try {
+    const { default: init } = await amperImport('./lit_scene.js');
+    const wasm = await amperLoad('./lit_scene_bg.wasm', async response => WebAssembly.compile(await response.arrayBuffer()));
+    await init({ module_or_path: wasm });
+  } catch (error) {
+    console.error(error);
+    amperLoadFailed('The game did not load. Check your connection, then reload.');
+  }
+</script>
+```
+
+Use `amperLoad` for the page's own data files too. If your packaging script pastes the engine's scripts into the page,
+these functions are already there. Do not paste them twice.
+
 ## What differs from native
 
 - **One thread.** The frame, input, asset decoding and game logic all run on the main thread. Large texture decodes
@@ -95,14 +122,16 @@ the browser the renderer builds a material's shader and its pipelines when they 
 it also prepares the materials of models that have finished loading. A material of a model that never loads costs
 nothing more.
 
-On WebGPU the browser compiles on its own threads while frames go on. A draw whose pipeline is not ready yet is left
-out of the frame, so an object can appear a moment late, but the page never waits for it. The same goes for
-render targets: draw a picture again each frame while it is on screen, because the first one can lack an object.
+Compiling goes on while frames do. A draw whose pipeline is not ready yet is left out of the frame, so an object can
+appear a moment late, but the page does not wait for it.
 
-On WebGL2 the driver compiles one pipeline at a time, with a pause after each to protect the frame rate. This needs the
-browser's `KHR_parallel_shader_compile`. Without it, each creation holds up one frame, with a longer pause after it. A
-pipeline that is still compiling when its material is drawn is finished before that frame, so nothing is left out of
-the picture. Point the `wgpu-hal` line under `[patch.crates-io]` at the engine's tag.
+On WebGPU the browser compiles on its own threads. The same goes for render targets there: draw a picture again each
+frame while it is on screen, because the first one can lack an object.
+
+On WebGL2 the driver compiles the materials on screen together, and those of loaded models one at a time, with a pause
+after each to protect the frame rate. This needs the browser's `KHR_parallel_shader_compile`. Without it, each creation
+holds up one frame, with a longer pause after it. A draw waits for a pipeline that has compiled for more than five
+seconds. Render targets always wait. Point the `wgpu-hal` line under `[patch.crates-io]` at the engine's tag.
 
 If the browser rejects a shader or pipeline, the log names the material and it draws with the stock material from then
 on. The draws are left out until then. A broken material is reported when it is first used, not at startup.
