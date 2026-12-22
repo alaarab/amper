@@ -7,6 +7,13 @@ change a JSON key.
 
 ## [Unreleased]
 
+## [0.3.14] - 2026-12-22
+
+A browser game keeps its sound when a click moves focus to a page control. An
+agent can run and playtest a game on your PC. Games move from `v0.3.13` by
+changing the tag, including the `wgpu-hal` patch line. Remaining release checks
+were skipped by owner decision; they run together at the end of the build phase.
+
 ### Added
 
 - `amper agent`: an MCP server that lets an agent run one game on this PC. It can

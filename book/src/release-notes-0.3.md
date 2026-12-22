@@ -197,6 +197,19 @@ and adding one `[patch.crates-io]` line for `wgpu-hal` to the root `Cargo.toml` 
   `AccessibilitySettings::screen_shake` is now a `ScreenShake` instead of an `f32`: use
   `f32::from(level)` for the old strength. Saved numbers load as the nearest level.
 
+## 0.3.14
+
+Tagged `v0.3.14`. Move from `v0.3.13` by changing the tag, including the `wgpu-hal` line under
+`[patch.crates-io]`.
+
+- **Browser sound.** A click that moves focus from the canvas to one of the page's accessible controls
+  no longer mutes the game.
+- **Agent connection.** `amper agent` lets a coding agent start, play and playtest a game. See
+  [Let an agent run your game](agent.md).
+- **Debug link.** Builds without debug assertions no longer contain it. To profile an optimized build,
+  turn on `amper_client`'s `debug-link` feature. Never ship a game with it.
+- **Data files.** One that `Game::reload_data` refuses shows its error on screen until it is fixed.
+
 ## 0.3.13
 
 Tagged `v0.3.13`. Move from `v0.3.12` by changing the tag, including the `wgpu-hal` line under
