@@ -7,6 +7,18 @@ change a JSON key.
 
 ## [Unreleased]
 
+### Added
+
+- `PresentCx::render` can upload a model before anything draws it: `upload_model`,
+  `set_upload_budget` and `uploaded`. See "Load models on demand" in the book.
+
+### Changed
+
+- A render target that has not been drawn for 60 frames frees its depth, multisample and
+  intermediate buffers and keeps its picture. `RenderTarget::rest` does the same by hand.
+- Unloading a model also frees its skeleton, clips and graph bindings, once no rig uses
+  it. They return when the model loads again.
+
 ## [0.3.15] - 2026-12-22
 
 ### Changed

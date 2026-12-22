@@ -634,6 +634,9 @@ pub struct Renderer {
     collector: crate::render::pipeline_stats::PipelineCollector,
 }
 
+/// Frames without a new picture after which a target frees everything but its last one.
+const TARGET_REST_FRAMES: u64 = 60;
+
 struct TargetImage {
     target: RenderTarget,
     // Which lifetime of the ID owns this cached target.
@@ -897,6 +900,28 @@ impl Renderer {
         }
     }
 
+    /// Uploads models the game asked for ahead of their first draw. See
+    /// [`upload_ahead`](crate::render::renderer::Renderer::upload_ahead).
+    pub fn upload_ahead(
+        &mut self,
+        gpu: &GpuDevice,
+        assets: &crate::assets::Assets,
+        queue: &mut std::collections::VecDeque<crate::render::ModelId>,
+        budget: usize,
+    ) -> Result<(), Error> {
+        let Some(scene) = &mut self.scene else {
+            return Ok(());
+        };
+        let cx = GpuCx {
+            device: &gpu.device,
+            queue: &gpu.queue,
+            collector: self.collector.clone(),
+            cache: gpu.cache.as_ref(),
+            token: Some(&gpu.token),
+        };
+        scene.upload_ahead(&cx, assets, queue, budget)
+    }
+
     /// Models that finished uploading since the last call, with their revisions.
     pub fn take_uploads(&mut self) -> impl Iterator<Item = (crate::render::ModelId, u64)> + '_ {
         self.scene
@@ -1129,6 +1154,11 @@ impl Renderer {
                     if image.rendered.as_ref() != Some(color) {
                         image.rendered = Some(color.clone());
                     }
+                } else if image
+                    .encoded
+                    .is_some_and(|last| stamp.wrapping_sub(last) == TARGET_REST_FRAMES)
+                {
+                    image.target.rest();
                 }
             }
             return Ok(sample);

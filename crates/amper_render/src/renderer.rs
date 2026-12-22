@@ -191,6 +191,12 @@ impl RenderTarget {
         self.attachments.size
     }
 
+    /// Frees the depth, multisample and intermediate colour buffers and keeps the finished
+    /// picture in [`color`](Self::color). The next encode allocates them again.
+    pub fn rest(&mut self) {
+        self.attachments.work = None;
+    }
+
     /// Returns the target's current colour attachment.
     ///
     /// It holds the output of the last [`Renderer::encode_target`] call, or the
@@ -1837,6 +1843,48 @@ impl Renderer {
         }
     }
 
+    /// Uploads models from the front of `queue` that nothing has drawn yet, until about `budget`
+    /// bytes were uploaded. A model is uploaded whole, so one larger than the budget has a call
+    /// to itself. Models still loading stay queued. Uploaded, failed and unloaded ones leave.
+    pub fn upload_ahead(
+        &mut self,
+        gpu: &GpuCx<'_>,
+        assets: &Assets,
+        queue: &mut std::collections::VecDeque<ModelId>,
+        budget: usize,
+    ) -> Result<(), Error> {
+        self.discard_unloaded(assets);
+        let mut spent = 0;
+        for _ in 0..queue.len() {
+            let id = queue.pop_front().expect("counted above");
+            let revision = assets.revision(id);
+            if self.models.current(assets, id, revision).is_some()
+                || assets.requested_revision(id).is_none()
+                || revision.is_some_and(|revision| self.failed_models.get(&id.0) == Some(&revision))
+                || (revision.is_none() && assets.error(id).is_some())
+            {
+                continue;
+            }
+            let Some(model) = assets.model(id).filter(|_| assets.model_complete(id)) else {
+                queue.push_back(id);
+                continue;
+            };
+            let clips: usize = model.clips.iter().map(amper_assets::Clip::heap_bytes).sum();
+            let bytes = model.heap_bytes() - clips;
+            if spent > 0 && spent + bytes > budget {
+                queue.push_front(id);
+                break;
+            }
+            if self.prepare_model(gpu, assets, id)? {
+                spent += bytes;
+            } else {
+                // Its pixels were released and are loading again, or it just failed.
+                queue.push_back(id);
+            }
+        }
+        Ok(())
+    }
+
     /// Updates material layers on every primitive of a resident model, ignoring unknown IDs.
     #[doc(hidden)]
     pub fn preview_layers(&mut self, queue: &Queue, id: ModelId, m: &amper_assets::Material) {
@@ -2541,8 +2589,12 @@ impl Renderer {
             instance_bytes: upload_instances(gpu, &mut target.instances, &self.instance_data),
         });
         stats.record_cpu(FrameStage::Prep, prep.elapsed());
+        if target.attachments.work.is_none() {
+            let work = PreviewWork::new(gpu.device, self, target.size());
+            target.attachments.work = Some(work);
+        }
         let pass = self.target_pass(target)?;
-        let attachments = &target.attachments;
+        let work = target.attachments.work.as_ref().expect("allocated above");
         let clear = view.clear;
         let alpha = clear.a.clamp(0.0, 1.0);
         let clear = Color {
@@ -2556,15 +2608,12 @@ impl Renderer {
             let desc = RenderPassDescriptor {
                 label: Some("target opaque"),
                 color_attachments: &[attachment(
-                    attachments
-                        .msaa
-                        .as_ref()
-                        .unwrap_or(&attachments.scene_color),
-                    attachments.msaa.as_ref().map(|_| &attachments.scene_color),
+                    work.msaa.as_ref().unwrap_or(&work.scene_color),
+                    work.msaa.as_ref().map(|_| &work.scene_color),
                     LoadOp::Clear(clear),
                 )],
                 depth_stencil_attachment: Some(RenderPassDepthStencilAttachment {
-                    view: &attachments.depth,
+                    view: &work.depth,
                     depth_ops: Some(Operations {
                         load: LoadOp::Clear(1.0),
                         store: StoreOp::Discard,
@@ -2597,13 +2646,13 @@ impl Renderer {
             )
         };
         self.post
-            .target_environment(gpu.queue, &attachments.post_params, frame.scene.environment);
+            .target_environment(gpu.queue, &work.post_params, frame.scene.environment);
         blit(
             encoder,
             "target post",
-            &attachments.color,
+            &target.attachments.color,
             &pass.post,
-            &attachments.post,
+            &work.post,
             None,
             (stats, FrameStage::Post),
         );
@@ -6283,15 +6332,38 @@ fn frame_groups(
 
 struct PreviewAttachments {
     size: [u32; 2],
+    color: TextureView,
+    // None after `RenderTarget::rest`. The next encode allocates it again.
+    work: Option<PreviewWork>,
+}
+
+/// What a target needs only while it is being drawn.
+struct PreviewWork {
     scene_color: TextureView,
     msaa: Option<TextureView>,
     depth: TextureView,
-    color: TextureView,
     post: BindGroup,
     post_params: Buffer,
 }
 
 impl PreviewAttachments {
+    fn new(device: &Device, renderer: &Renderer, size: [u32; 2]) -> Self {
+        Self {
+            size,
+            color: target(
+                device,
+                "preview output",
+                size,
+                TextureFormat::Rgba8UnormSrgb,
+                1,
+                TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_SRC,
+            ),
+            work: Some(PreviewWork::new(device, renderer, size)),
+        }
+    }
+}
+
+impl PreviewWork {
     fn new(device: &Device, renderer: &Renderer, size: [u32; 2]) -> Self {
         let preset = renderer.format.preset;
         let scene_color = target(
@@ -6320,21 +6392,11 @@ impl PreviewAttachments {
             preset.samples(),
             TextureUsages::empty(),
         );
-        let color = target(
-            device,
-            "preview output",
-            size,
-            TextureFormat::Rgba8UnormSrgb,
-            1,
-            TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_SRC,
-        );
         let (post, post_params) = renderer.post.bind_target(device, &scene_color);
         Self {
-            size,
             scene_color,
             msaa,
             depth,
-            color,
             post,
             post_params,
         }
