@@ -16,6 +16,9 @@ change a JSON key.
   Decoded samples can differ from before by a step or two of 16-bit rounding,
   and sit closer to the reference decoder. `amper_audio` now uses a patched
   copy of `opus-decoder` in `vendor/`, so games need no `[patch]` entry.
+- Small numbers no longer have uneven gaps between digits. All digits still share one
+  width, now a fraction of a pixel wide instead of rounded up, so a label made only of
+  digits can be a few pixels narrower.
 - A damaged Opus packet no longer panics a build with overflow checks.
 
 ## [0.3.14] - 2026-12-22
