@@ -6,6 +6,14 @@ version.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[features]
+# The live debug link in builds without debug assertions, for `amper profile` on an optimized build.
+# Never turn it on in a shipped game.
+link = []
+# `amper agent`: input, UI, screenshots and goals over the debug link. Compiles to nothing
+# without debug assertions.
+agent = []
+
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true

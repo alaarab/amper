@@ -144,6 +144,18 @@ impl io::Write for Counted<'_> {
     }
 }
 
+/// A game run by `amper agent` reaches this PC's own servers only.
+fn check_agent(authority: &str) -> Result<(), FetchError> {
+    if amper_debug::agent::may_connect(authority) {
+        return Ok(());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        "an agent's game may only reach this PC",
+    )
+    .into())
+}
+
 /// `GET path` from `authority` (`host:port`) on the match's UDP port: a WebTransport session
 /// to `path`, trusting only the certificate whose SHA-256 is `pin`. The server answers with the
 /// body's length and the body on one stream, or refuses the session with a status. Blocks the
@@ -156,6 +168,7 @@ pub fn webtransport_get(
     sink: &mut dyn io::Write,
 ) -> Result<u64, FetchError> {
     check_path(path)?;
+    check_agent(authority)?;
     super::runtime()?.block_on(async {
         let client = wt_client(Some(pin)).map_err(|error| io::Error::other(error.to_string()))?;
         let url = parse_url(&format!("https://{authority}{path}"), |request| request.url)
@@ -250,6 +263,7 @@ pub fn https_get(
     sink: &mut dyn io::Write,
 ) -> Result<u64, FetchError> {
     check_path(path)?;
+    check_agent(authority)?;
     super::runtime()?.block_on(get(authority, pin, path, limit, sink))
 }
 

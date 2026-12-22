@@ -162,3 +162,32 @@ mod tests {
         Ok(())
     }
 }
+
+/// Saves a presented surface as PNG, for `amper agent`.
+#[cfg(all(feature = "agent", debug_assertions, not(target_arch = "wasm32")))]
+pub(crate) fn save_surface(
+    gpu: &GpuDevice,
+    texture: &Texture,
+    path: &std::path::Path,
+) -> Result<(), Error> {
+    use crate::render::wgpu::{TextureFormat, TextureUsages};
+    if !texture.usage().contains(TextureUsages::COPY_SRC) {
+        return Err("this window's surface cannot be read; run the game headless".into());
+    }
+    let mut staging = Staging::new(&gpu.device, [texture.width(), texture.height()])?;
+    staging.submit(gpu, texture);
+    let mut image = staging.read(&gpu.device)?;
+    match texture.format().remove_srgb_suffix() {
+        TextureFormat::Bgra8Unorm => {
+            for pixel in image.rgba.as_chunks_mut::<4>().0 {
+                pixel.swap(0, 2);
+            }
+        }
+        TextureFormat::Rgba8Unorm => (),
+        _ => return Err("a screenshot needs an RGBA8 or BGRA8 surface".into()),
+    }
+    for pixel in image.rgba.as_chunks_mut::<4>().0 {
+        pixel[3] = 255;
+    }
+    image.save_png(path)
+}

@@ -12,6 +12,9 @@ pub(super) struct Bridge {
 }
 impl Bridge {
     pub fn connect() -> Option<Self> {
+        if !super::LINK {
+            return None;
+        }
         let port = std::env::var("AMPER_DEBUG_PORT")
             .ok()?
             .parse::<u16>()

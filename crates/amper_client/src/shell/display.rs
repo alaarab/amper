@@ -839,6 +839,11 @@ impl SurfaceGpu {
             }
             config.usage |= wgpu::TextureUsages::COPY_SRC;
         }
+        #[cfg(all(feature = "agent", debug_assertions, not(target_arch = "wasm32")))]
+        if amper_debug::agent::launched() {
+            config.usage |=
+                surface.get_capabilities(&gpu.adapter).usages & wgpu::TextureUsages::COPY_SRC;
+        }
         surface.configure(&gpu.device, &config);
         #[cfg(target_arch = "wasm32")]
         super::marks::mark("amper:surface");
@@ -1228,6 +1233,12 @@ impl SurfaceGpu {
         #[cfg(all(feature = "capture", not(target_arch = "wasm32")))]
         if let Some(recording) = &self.recording {
             recording.write(&self.gpu, &acquired.texture.texture)?;
+        }
+        #[cfg(all(feature = "agent", debug_assertions, not(target_arch = "wasm32")))]
+        if let Some(path) = amper_debug::agent::take_shot() {
+            let saved =
+                crate::capture::readback::save_surface(&self.gpu, &acquired.texture.texture, &path);
+            amper_debug::agent::shot_done(saved.map(|()| path).map_err(|e| e.to_string()));
         }
         Ok(self.finish_present(window, acquired, sample, renderer))
     }
