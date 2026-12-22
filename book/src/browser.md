@@ -88,6 +88,19 @@ The `browser_check` example and `ci/browser-check.sh` drive a headless Chrome pa
 text entry and networking. They are the closest thing to an integration test for the browser path, and they need
 the Chrome and Node versions pinned in `ci/Dockerfile`.
 
+## Material pipelines on WebGL2
+
+A browser can take tens of milliseconds to create one pipeline, and a game with many materials needs hundreds. On
+WebGL2 the renderer checks every material's shader at startup and creates each pipeline when it is first drawn.
+After the first frame it also prepares the materials of models that have finished loading, with pauses so the
+menu stays responsive. A material of a model that never loads costs nothing more.
+
+If the browser rejects a pipeline, the log names the material, one frame skips it, and it draws with the stock
+material from then on.
+
+Load a match's models while a loading screen is up, so most of this work is done before play. To compile the
+materials of chosen packs before the scene opens, use the next section.
+
 ## Pack material startup
 
 In the game constructor, after requesting the scene packs, call

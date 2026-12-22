@@ -220,6 +220,9 @@ const MAX_RELOAD_ATTEMPTS: u32 = 3;
 /// always progresses and a submission can overshoot by at most one mip.
 pub const STREAM_DECODE_BUDGET: usize = 4 << 20;
 
+/// Material pipelines a browser compiles at once in the background.
+const COMPILING_MATERIALS: usize = 8;
+
 /// Total streamed texture bytes a main view may upload per submission.
 const STREAM_UPLOAD_BUDGET: usize = 4 << 20;
 
@@ -257,6 +260,8 @@ pub struct Renderer {
     live_shaders: Vec<live::Shader>,
     programs: Vec<Program>,
     pending_programs: Vec<crate::geometry::PendingProgram>,
+    /// Stock programs for materials whose pipelines are built, and so checked, on first use.
+    fallback_programs: Vec<(usize, Program)>,
     custom: BTreeMap<u32, ModelStyle>,
     models: Models,
     variants: Vec<MaterialVariant>,
@@ -334,7 +339,14 @@ pub struct Renderer {
     stock_programs: usize,
     staged_models: Vec<ModelId>,
     startup_materials: VecDeque<LazyPipeline>,
+    /// Material pipelines wait for a draw or for background preparation.
+    on_demand: bool,
+    /// Unbuilt pipelines of uploaded models, and the model generation they were listed at.
     deferred_materials: VecDeque<LazyPipeline>,
+    /// Pipelines the driver is compiling, oldest first.
+    compiling_materials: VecDeque<LazyPipeline>,
+    deferred_generation: Option<u64>,
+    background_after: Option<Instant>,
     warming: bool,
     collector: crate::pipeline_stats::PipelineCollector,
 }
@@ -888,6 +900,8 @@ impl Renderer {
         let mut cache = ProgramCache::default();
         cache.batched = warmup == Warmup::Batched && warmup_started.is_some();
         cache.defer = on_demand || cache.batched;
+        // Browser WebGPU answers an error scope later, so it checks pipelines before publishing.
+        cache.check_on_use = on_demand && device.adapter_info().backend != Backend::BrowserWebGpu;
         let asset_upload_budget = AssetUploadBudget::new(device);
         let uploads = AssetUploads::new(gpu, &asset_upload_budget);
         // Same-device rebuilds and retries reuse the textures static models already uploaded,
@@ -1165,6 +1179,7 @@ impl Renderer {
         }
         drop(static_uploads);
         let pending_programs = std::mem::take(&mut cache.pending);
+        let fallback_programs = std::mem::take(&mut cache.fallbacks);
         drop(cache);
         let shadow = target(
             device,
@@ -1252,17 +1267,14 @@ impl Renderer {
             live_textures,
             #[cfg(all(debug_assertions, feature = "dev", not(target_arch = "wasm32")))]
             live_shaders,
-            deferred_materials: if on_demand {
-                programs
-                    .iter()
-                    .flat_map(|program| &program.pipelines)
-                    .map(|pipeline| pipeline.gpu.clone())
-                    .collect()
-            } else {
-                Default::default()
-            },
+            on_demand,
+            deferred_materials: VecDeque::new(),
+            compiling_materials: VecDeque::new(),
+            deferred_generation: None,
+            background_after: None,
             programs,
             pending_programs,
+            fallback_programs,
             custom,
             models: Models::new(models),
             variants: setup.variants.clone(),
@@ -1440,18 +1452,64 @@ impl Renderer {
         self.startup_materials.is_empty()
     }
 
-    /// Builds up to `max_pipelines` unused main-view material pipelines after the first
-    /// present. Stops starting new builds when the CPU budget expires. One pipeline can
-    /// exceed the budget by itself. Preview and diagnostic variants are built on demand.
+    /// Builds up to `max_pipelines` main-view material pipelines after the first present, for
+    /// models that are uploaded but not drawn yet. The driver compiles them while frames go on,
+    /// a few at once, where it can. Elsewhere one pipeline can exceed the budget by itself, and
+    /// the next then waits three times as long. Preview and diagnostic variants are built on demand.
     pub fn prepare_background_pipelines(
         &mut self,
         max_pipelines: usize,
         budget: std::time::Duration,
     ) {
-        if self.deferred_materials.is_empty() || !self.collector.startup_stats().first_presented {
+        if !self.on_demand || !self.collector.startup_stats().first_presented {
             return;
         }
-        prepare_batch(&mut self.deferred_materials, max_pipelines, budget);
+        let started = Instant::now();
+        if self.background_after.is_some_and(|after| started < after) {
+            return;
+        }
+        // Ask the oldest first. Each question costs a little even when the answer is no.
+        for _ in 0..self.compiling_materials.len().min(max_pipelines) {
+            let Some(pipeline) = self.compiling_materials.pop_front() else {
+                break;
+            };
+            if !pipeline.is_ready() && !pipeline.poll() {
+                self.compiling_materials.push_front(pipeline);
+                break;
+            }
+        }
+        if self.deferred_generation != Some(self.models.generation) {
+            self.deferred_generation = Some(self.models.generation);
+            let used: BTreeSet<usize> = self
+                .models
+                .values()
+                .flat_map(|(_, model)| &model.meshes)
+                .flat_map(|mesh| &mesh.primitives)
+                .map(|part| part.program)
+                .collect();
+            self.deferred_materials = used
+                .into_iter()
+                .flat_map(|program| &self.programs[program].pipelines)
+                .map(|pipeline| &pipeline.gpu)
+                .filter(|gpu| !gpu.is_ready() && !self.compiling_materials.contains(gpu))
+                .cloned()
+                .collect();
+        }
+        for _ in 0..max_pipelines {
+            if self.compiling_materials.len() >= COMPILING_MATERIALS || started.elapsed() >= budget
+            {
+                break;
+            }
+            let Some(pipeline) = self.deferred_materials.pop_front() else {
+                break;
+            };
+            if !pipeline.is_ready() && !pipeline.poll() {
+                self.compiling_materials.push_back(pipeline);
+            }
+        }
+        // A driver that made this thread wait gets fewer turns.
+        let spent = started.elapsed();
+        self.background_after = (spent > budget * 4).then(|| Instant::now() + spent * 3);
     }
 
     /// Override main-view resolution independently of the preset. Pass None to restore
@@ -1973,11 +2031,35 @@ impl Renderer {
                 false
             });
             if changed {
-                self.variant_bindings.clear();
-                for (_, model) in self.models.edit().values_mut() {
-                    model.rebind(gpu, &self.programs, &self.defaults, None);
-                }
+                self.rebind_models(gpu);
             }
+        }
+    }
+
+    fn rebind_models(&mut self, gpu: &GpuCx<'_>) {
+        self.variant_bindings.clear();
+        for (_, model) in self.models.edit().values_mut() {
+            model.rebind(gpu, &self.programs, &self.defaults, None);
+        }
+    }
+
+    /// Gives a material the device rejected on first use its stock program. Its draws were
+    /// skipped in the frame that found out.
+    fn replace_failed_programs(&mut self, gpu: &GpuCx<'_>) {
+        let programs = &mut self.programs;
+        let before = self.fallback_programs.len();
+        self.fallback_programs.retain_mut(|(index, stock)| {
+            let program = &mut programs[*index];
+            if !program.failed() {
+                return true;
+            }
+            stock.variants = program.variants;
+            stock.emissive = program.emissive;
+            std::mem::swap(program, stock);
+            false
+        });
+        if self.fallback_programs.len() != before {
+            self.rebind_models(gpu);
         }
     }
 
@@ -1985,6 +2067,7 @@ impl Renderer {
     /// The next mip can cross the budget, which lets large authored mips make progress.
     fn pump_stream(&mut self, gpu: &GpuCx<'_>) {
         self.resolve_programs(gpu, 0..self.programs.len());
+        self.replace_failed_programs(gpu);
         #[cfg(all(debug_assertions, feature = "dev", not(target_arch = "wasm32")))]
         self.poll_shaders(gpu);
         while let Some(event) = self.stream_deferred.front() {
@@ -4389,6 +4472,17 @@ impl Renderer {
                 visibility.as_ref().filter(|_| target.is_none()),
             )?;
         }
+        if self.on_demand && target.is_none() {
+            // Hand the driver every pipeline this frame lacks before waiting for the first.
+            for draw in &self.draws {
+                let (model, mesh, primitive, ..) = draw.key;
+                let part = &self.models[&model].1.meshes[mesh].primitives[primitive];
+                let gpu = &self.programs[part.program].pipelines[draw.pipeline].gpu;
+                if !gpu.is_ready() {
+                    gpu.poll();
+                }
+            }
+        }
         self.draws.sort_unstable_by_key(|draw| {
             (
                 draw.phase,
@@ -4715,6 +4809,10 @@ impl Renderer {
                 gpu
             }
         };
+        // Checked on first use: the next frame draws this material with its stock program.
+        if pipeline.gpu.failed() {
+            return false;
+        }
         pass.set_pipeline(gpu);
         if self.format.depth.has_stencil_aspect()
             && !matches!(

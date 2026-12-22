@@ -16,6 +16,11 @@ change a JSON key.
   Decoded samples can differ from before by a step or two of 16-bit rounding,
   and sit closer to the reference decoder. `amper_audio` now uses a patched
   copy of `opus-decoder` in `vendor/`, so games need no `[patch]` entry.
+- Browser WebGL2 starts without creating every material pipeline first. A material's
+  shader is still checked at startup, but each pipeline is created when it is first
+  drawn, or a little at a time for models that have loaded. One the browser
+  rejects then switches to the stock material. Preview, diagnostic and scattering
+  versions are created only if used.
 - A damaged Opus packet no longer panics a build with overflow checks.
 
 ## [0.3.14] - 2026-12-22

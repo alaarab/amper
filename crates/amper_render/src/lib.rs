@@ -2044,9 +2044,11 @@ impl RenderSetup {
 
     /// Whether material pipelines are created when a frame first draws them instead of
     /// during setup. On by default for browser WebGL2 only, where creating every
-    /// permutation up front delays the first frame on a software GPU. Elsewhere setup
-    /// creates (and with [`RenderSetup::prewarm`] warms) them, so a material first drawn
-    /// mid-game does not hitch.
+    /// permutation up front delays the first frame by seconds. Setup still checks each
+    /// material's shader; a pipeline the device rejects later switches the material to
+    /// stock. The browser shell prepares the pipelines of loaded models between frames.
+    /// Elsewhere setup creates (and with [`RenderSetup::prewarm`] warms) them, so a
+    /// material first drawn mid-game does not hitch.
     pub fn pipelines_on_demand(&mut self, on: bool) {
         self.pipelines_on_demand = Some(on);
     }

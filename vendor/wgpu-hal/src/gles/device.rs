@@ -247,7 +247,7 @@ impl super::Device {
         shader: &str,
         naga_stage: naga::ShaderStage,
         #[cfg_attr(target_arch = "wasm32", allow(unused))] label: Option<&str>,
-    ) -> Result<glow::Shader, crate::PipelineError> {
+    ) -> glow::Shader {
         let target = match naga_stage {
             naga::ShaderStage::Vertex => glow::VERTEX_SHADER,
             naga::ShaderStage::Fragment => glow::FRAGMENT_SHADER,
@@ -270,18 +270,25 @@ impl super::Device {
         unsafe { gl.shader_source(raw, shader) };
         unsafe { gl.compile_shader(raw) };
 
-        log::debug!("\tCompiled shader {raw:?}");
+        log::debug!("\tCompiling shader {raw:?}");
+        raw
+    }
 
+    /// Reports the compile result. Waits for the compile, so call it only for a failed link.
+    unsafe fn check_shader(
+        gl: &glow::Context,
+        naga_stage: naga::ShaderStage,
+        raw: glow::Shader,
+    ) -> Result<(), crate::PipelineError> {
         let compiled_ok = unsafe { gl.get_shader_compile_status(raw) };
         let msg = unsafe { gl.get_shader_info_log(raw) };
         if compiled_ok {
             if !msg.is_empty() {
                 log::debug!("\tCompile message: {msg}");
             }
-            Ok(raw)
+            Ok(())
         } else {
             log::error!("\tShader compilation failed: {msg}");
-            unsafe { gl.delete_shader(raw) };
             Err(crate::PipelineError::Linkage(
                 map_naga_stage(naga_stage),
                 msg,
@@ -392,7 +399,7 @@ impl super::Device {
             Cow::Owned(output)
         };
 
-        unsafe { Self::compile_shader(gl, &source, naga_stage, stage.module.label.as_deref()) }
+        Ok(unsafe { Self::compile_shader(gl, &source, naga_stage, stage.module.label.as_deref()) })
     }
 
     unsafe fn create_pipeline<'a>(
@@ -425,13 +432,18 @@ impl super::Device {
             .expect("Couldn't acquire program_cache lock");
         // This guard ensures that we can't accidentally destroy a program whilst we're about to reuse it
         // The only place that destroys a pipeline is also locking on `program_cache`
-        let program = guard
-            .entry(super::ProgramCacheKey {
-                stages: program_stages,
-                group_to_binding_to_slot: group_to_binding_to_slot.into_boxed_slice(),
-            })
-            .or_insert_with(|| unsafe {
-                Self::create_program(
+        let key = super::ProgramCacheKey {
+            stages: program_stages,
+            group_to_binding_to_slot: group_to_binding_to_slot.into_boxed_slice(),
+        };
+        if let Some(program) = guard.get(&key) {
+            return program.to_owned();
+        }
+        let mut started_programs = self.shared.started_programs.lock();
+        let started = match started_programs.remove(&key) {
+            Some(started) => Ok(started),
+            None => unsafe {
+                Self::start_program(
                     gl,
                     shaders,
                     layout,
@@ -440,11 +452,30 @@ impl super::Device {
                     self.shared.shading_language_version,
                     self.shared.private_caps,
                 )
-            })
-            .to_owned()?;
-        drop(guard);
-
-        Ok(program)
+            },
+        };
+        let program = match started {
+            Ok(started) => {
+                #[cfg(gles_with_std)]
+                if crate::WITHOUT_WAITING.get().0
+                    && self.shared.parallel_shader_compile
+                    && !unsafe { gl.get_program_completion_status(started.program) }
+                {
+                    let stages = started.stages;
+                    started_programs.insert(key, started);
+                    crate::WITHOUT_WAITING.set((true, true));
+                    // wgpu logs a linkage error as a bug to report. This one is expected.
+                    return Err(crate::PipelineError::PipelineConstants(
+                        stages,
+                        "still compiling".to_string(),
+                    ));
+                }
+                unsafe { Self::finish_program(gl, started, self.shared.private_caps) }
+            }
+            Err(error) => Err(error),
+        };
+        guard.insert(key, program.clone());
+        program
     }
 
     fn create_constant_hash(stage: &crate::ProgrammableStage<super::ShaderModule>) -> Vec<u8> {
@@ -458,15 +489,15 @@ impl super::Device {
         buf
     }
 
-    unsafe fn create_program<'a>(
+    unsafe fn start_program<'a>(
         gl: &glow::Context,
         shaders: ArrayVec<ShaderStage<'a>, { crate::MAX_CONCURRENT_SHADER_STAGES }>,
         layout: &super::PipelineLayout,
         #[cfg_attr(target_arch = "wasm32", allow(unused))] label: Option<&str>,
         multiview_mask: Option<NonZeroU32>,
         glsl_version: naga::back::glsl::Version,
-        private_caps: PrivateCapabilities,
-    ) -> Result<Arc<super::PipelineInner>, crate::PipelineError> {
+        #[cfg_attr(target_arch = "wasm32", allow(unused))] private_caps: PrivateCapabilities,
+    ) -> Result<super::StartedProgram, crate::PipelineError> {
         let glsl_version = match glsl_version {
             naga::back::glsl::Version::Embedded { version, .. } => format!("{version} es"),
             naga::back::glsl::Version::Desktop(version) => format!("{version}"),
@@ -484,7 +515,7 @@ impl super::Device {
         let mut immediates_items = ArrayVec::<_, { crate::MAX_CONCURRENT_SHADER_STAGES }>::new();
         let mut sampler_map = [None; super::MAX_TEXTURE_SLOTS];
         let mut has_stages = wgt::ShaderStages::empty();
-        let mut shaders_to_delete = ArrayVec::<_, { crate::MAX_CONCURRENT_SHADER_STAGES }>::new();
+        let mut started_shaders = ArrayVec::<_, { crate::MAX_CONCURRENT_SHADER_STAGES }>::new();
         let mut clip_distance_count = 0;
 
         for &(naga_stage, stage) in &shaders {
@@ -503,7 +534,7 @@ impl super::Device {
             };
 
             let shader = Self::create_shader(gl, naga_stage, stage, context, program)?;
-            shaders_to_delete.push(shader);
+            started_shaders.push((naga_stage, shader));
         }
 
         // Create empty fragment shader if only vertex shader is present
@@ -517,26 +548,66 @@ impl super::Device {
                     naga::ShaderStage::Fragment,
                     Some("(wgpu internal) dummy fragment shader"),
                 )
-            }?;
-            shaders_to_delete.push(shader);
+            };
+            started_shaders.push((naga::ShaderStage::Fragment, shader));
         }
 
-        for &shader in shaders_to_delete.iter() {
+        for &(_, shader) in started_shaders.iter() {
             unsafe { gl.attach_shader(program, shader) };
         }
         unsafe { gl.link_program(program) };
 
-        for shader in shaders_to_delete {
+        Ok(super::StartedProgram {
+            program,
+            shaders: started_shaders,
+            stages: has_stages,
+            name_binding_map,
+            immediates_items,
+            sampler_map,
+            clip_distance_count,
+        })
+    }
+
+    /// Asks for the link result, waiting for it if the driver is not done.
+    unsafe fn finish_program(
+        gl: &glow::Context,
+        started: super::StartedProgram,
+        private_caps: PrivateCapabilities,
+    ) -> Result<Arc<super::PipelineInner>, crate::PipelineError> {
+        let super::StartedProgram {
+            program,
+            shaders,
+            stages: has_stages,
+            name_binding_map,
+            immediates_items,
+            sampler_map,
+            clip_distance_count,
+        } = started;
+        let linked_ok = unsafe { gl.get_program_link_status(program) };
+        // A shader that did not compile explains the failed link better than the linker does.
+        let compiled = if linked_ok {
+            Ok(())
+        } else {
+            shaders
+                .iter()
+                .try_for_each(|&(stage, shader)| unsafe { Self::check_shader(gl, stage, shader) })
+        };
+        for (_, shader) in shaders {
             unsafe { gl.delete_shader(shader) };
         }
-
-        log::debug!("\tLinked program {program:?}");
-
-        let linked_ok = unsafe { gl.get_program_link_status(program) };
-        let msg = unsafe { gl.get_program_info_log(program) };
         if !linked_ok {
+            let msg = unsafe { gl.get_program_info_log(program) };
+            unsafe { gl.delete_program(program) };
+            compiled?;
             return Err(crate::PipelineError::Linkage(has_stages, msg));
         }
+        log::debug!("\tLinked program {program:?}");
+        // The browser answers each query separately, so ask for the log only if it is shown.
+        let msg = if log::log_enabled!(log::Level::Debug) {
+            unsafe { gl.get_program_info_log(program) }
+        } else {
+            String::new()
+        };
         if !msg.is_empty() {
             log::debug!("\tLink message: {msg}");
         }

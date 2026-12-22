@@ -938,6 +938,14 @@ impl super::Adapter {
         let downlevel_defaults = wgt::DownlevelLimits {};
         let max_samples = unsafe { gl.get_parameter_i32(glow::MAX_SAMPLES) };
 
+        let parallel_shader_compile = [
+            "KHR_parallel_shader_compile",
+            "GL_KHR_parallel_shader_compile",
+            "GL_ARB_parallel_shader_compile",
+        ]
+        .iter()
+        .any(|name| extensions.contains(*name));
+
         // Drop the GL guard so we can move the context into AdapterShared
         // ( on Wasm the gl handle is just a ref so we tell clippy to allow
         // dropping the ref )
@@ -956,6 +964,8 @@ impl super::Adapter {
                     shading_language_version,
                     next_shader_id: Default::default(),
                     program_cache: Default::default(),
+                    started_programs: Default::default(),
+                    parallel_shader_compile,
                     es: es_ver.is_some(),
                     max_msaa_samples: max_samples,
                 }),
