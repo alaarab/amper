@@ -7,6 +7,12 @@ change a JSON key.
 
 ## [Unreleased]
 
+## [0.3.13] - 2026-12-22
+
+Games can skip building the desktop editor and the physics engine when they use
+neither. Games move from `v0.3.12` by changing the tag, including the `wgpu-hal`
+patch line. Nothing else has to change. The savings are opt-in.
+
 ### Changed
 
 - `amper` builds for `wasm32-wasip1` again, without `export` and `audio-check`.

@@ -197,6 +197,20 @@ and adding one `[patch.crates-io]` line for `wgpu-hal` to the root `Cargo.toml` 
   `AccessibilitySettings::screen_shake` is now a `ScreenShake` instead of an `f32`: use
   `f32::from(level)` for the old strength. Saved numbers load as the nearest level.
 
+## 0.3.13
+
+Tagged `v0.3.13`. Move from `v0.3.12` by changing the tag, including the `wgpu-hal` line under
+`[patch.crates-io]`. Defaults are unchanged, so nothing else is required.
+
+- **Lighter tool builds.** A game that links `amper_tools` for `netsim`, `parity`, `capture` or `golden`
+  can set `default-features = false` on it and stop building the desktop editor, plugins, scripting and
+  exporters. Keep `features = ["golden"]` where it was used. A binary that calls
+  `amper_tools::editor::run` enables `editor`.
+- **Optional physics.** A game without ragdolls or physics foot planting can set
+  `default-features = false` on `amper_client` and skip the physics engine. Set it on the
+  `[workspace.dependencies]` line when crates inherit it.
+- **`wasm32-wasip1`.** The `amper` command compiles for it again, without `export` and `audio-check`.
+
 ## 0.3.12
 
 Startup keeps the runtime and renderer on the heap, so a game with a large
