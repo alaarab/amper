@@ -63,10 +63,15 @@ fn render(metadata: &serde_json::Value) -> Result<String, String> {
     let mut rows = Vec::new();
     let mut licences = BTreeMap::<&str, usize>::new();
     for package in packages {
-        // Include the patched HAL alongside registry crates, skipping workspace members.
-        let Some(source) = package["source"].as_str().or_else(|| {
-            (package["name"] == "wgpu-hal").then_some("vendored and patched in `vendor/wgpu-hal`")
-        }) else {
+        // Include the patched crates alongside registry crates, skipping Amper's own.
+        let Some(source) = package["source"]
+            .as_str()
+            .or_else(|| match package["name"].as_str() {
+                Some("wgpu-hal") => Some("vendored and patched in `vendor/wgpu-hal`"),
+                Some("opus-decoder") => Some("vendored and patched in `vendor/opus-decoder`"),
+                _ => None,
+            })
+        else {
             continue;
         };
         let text = |key: &str| package[key].as_str();

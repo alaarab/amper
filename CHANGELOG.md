@@ -11,6 +11,12 @@ change a JSON key.
 
 - `amper agent` steps a game without a window much faster: only the last frames of
   a step are drawn. `ui` lists real controls and no layout boxes.
+- Ogg Opus decodes with a fast transform instead of a direct sum, which cuts
+  the decoder's work by a large factor for music and other full-band clips.
+  Decoded samples can differ from before by a step or two of 16-bit rounding,
+  and sit closer to the reference decoder. `amper_audio` now uses a patched
+  copy of `opus-decoder` in `vendor/`, so games need no `[patch]` entry.
+- A damaged Opus packet no longer panics a build with overflow checks.
 
 ## [0.3.14] - 2026-12-22
 

@@ -472,4 +472,64 @@ mod tests {
         assert!(start + chunk.len() > 10_000);
         assert_eq!(chunk[10_000 - start], clip.frame(10_000));
     }
+
+    /// Rewrites each Ogg page's checksum, so damage inside a page reaches the decoder.
+    fn seal(bytes: &mut [u8]) {
+        let mut at = 0;
+        while bytes.get(at..at + 4) == Some(b"OggS") && at + 27 <= bytes.len() {
+            let body = at + 27 + usize::from(bytes[at + 26]);
+            let Some(table) = bytes.get(at + 27..body) else {
+                return;
+            };
+            let end = body + table.iter().copied().map(usize::from).sum::<usize>();
+            let Some(page) = bytes.get_mut(at..end) else {
+                return;
+            };
+            page[22..26].fill(0);
+            let sum = page.iter().fold(0_u32, |sum, &byte| {
+                (0..8).fold(sum ^ u32::from(byte) << 24, |sum, _| {
+                    sum << 1 ^ if sum >> 31 == 1 { 0x04c1_1db7 } else { 0 }
+                })
+            });
+            page[22..26].copy_from_slice(&sum.to_le_bytes());
+            at = end;
+        }
+    }
+
+    #[test]
+    fn damaged_and_cut_off_opus_files_never_panic() {
+        let mut state = 0x9e37_79b9_u32;
+        let mut random = |below: usize| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state as usize % below
+        };
+        let mut refused = 0;
+        for clip in [MONO, STEREO] {
+            for round in 0..150 {
+                let mut bytes = clip.to_vec();
+                if round % 3 == 0 {
+                    bytes.truncate(random(clip.len()));
+                } else {
+                    for _ in 0..=random(12) {
+                        let at = random(bytes.len());
+                        bytes[at] = random(256) as u8;
+                    }
+                    seal(&mut bytes);
+                }
+                let samples =
+                    Decoders::default().decode(ClipBytes::from(Arc::<[u8]>::from(bytes.clone())));
+                refused += usize::from(samples.is_err());
+                if let Ok(mut stream) = OpusStream::new(ClipBytes::from(Arc::<[u8]>::from(bytes))) {
+                    for _ in 0..200 {
+                        if stream.decode().is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(refused > 0, "no damaged clip was refused");
+    }
 }
