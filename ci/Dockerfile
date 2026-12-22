@@ -36,7 +36,7 @@ RUN sed -i -E "s#https?://(archive|security)\.ubuntu\.com/ubuntu/?#https://snaps
  && apt-get -o Acquire::https::Verify-Peer=false -o Acquire::https::Verify-Host=false install -y --no-install-recommends \
       ca-certificates \
  && apt-get install -y --no-install-recommends \
-      curl git xz-utils build-essential pkg-config \
+      curl git xz-utils build-essential pkg-config ffmpeg \
       libasound2-dev libudev-dev libdbus-1-dev \
       mesa-vulkan-drivers libvulkan1 libegl1 libgl1-mesa-dri \
       xvfb xauth libxkbcommon-x11-0 libx11-xcb1 libxrandr2 libxi6 libxcursor1 libxinerama1 \

@@ -87,7 +87,9 @@ Features: `net` enables the network integration and `amper_client::net`; `net-se
 server used by practice and the browser check; `webgpu` and `webgl2` select the browser backend (exactly one on
 wasm32); `steam` links Steam through `amper_platform`; `capture` adds offline frame capture and trace recording;
 `dev` adds asset hot reload; `heap-scopes` tags allocations; `dynamic` is reserved for a dynamically linked build;
-`example-window-only` builds the practice example without its benchmark and capture CLI.
+`example-window-only` builds the practice example without its benchmark and capture CLI. The default feature `physics`
+builds `anim::ragdoll` and foot planting. A game that uses neither sets `default-features = false` and skips the
+physics engine.
 
 ### `amper_assets`
 
@@ -108,7 +110,8 @@ Skeletal animation: clips, layers and masks, per-unit state machines, inertializ
 warping, two-bone IK, foot locking and sockets. Rigs and commands live in fixed storage, so steady-state updates
 allocate nothing.
 
-Use it directly in a headless animation test or a motion tool. It has no features.
+Use it directly in a headless animation test or a motion tool. The default feature `physics` builds `ragdoll` and
+`modifiers` foot planting.
 
 ### `amper_render`
 
@@ -255,8 +258,9 @@ Steam Input on native.
 ### `amper_dylib`
 
 A dynamic-library build of `amper_client` for fast iterative native linking. A development build links this crate
-so a code change does not relink every dependency. Shipping builds use `amper_client` directly. It is native only
-and has no features; enable features on `amper_client` through the dependency.
+so a code change does not relink every dependency. Shipping builds use `amper_client` directly. It is native only.
+It forwards `dev` and the default feature `physics` to `amper_client`. Its hot-reload support always builds the physics
+engine.
 
 ## Shipping and accounts
 
@@ -289,6 +293,16 @@ exposes the parts that make sense from a shell: `netsim`, `fuzz codec`, `pack`, 
 
 Use it in CI or when you need a deterministic network run without a server. The `golden` feature builds the
 golden-image module, which needs the client, PNG and glTF. It is native only.
+
+The default features `cli` and `editor` build the `amper` command and the desktop editor. A game that links only
+`netsim`, `parity`, `capture` or `golden` turns them off and skips the desktop editor, plugin and scripting packages:
+
+```toml
+amper_tools = { git = "https://github.com/alaarab/amper", tag = "vX.Y.Z", default-features = false, features = ["golden"] }
+```
+
+Add `editor` for a binary that calls `amper_tools::editor::run`. Cargo merges features across a workspace build, so
+enable `editor` only through an optional feature of the crate that hosts the editor.
 
 ## Choosing a dependency
 

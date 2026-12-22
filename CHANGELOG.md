@@ -7,6 +7,40 @@ change a JSON key.
 
 ## [Unreleased]
 
+## [0.3.13] - 2026-12-22
+
+Long Opus music no longer freezes a browser game. Games can skip building the
+desktop editor and the physics engine when they use neither. Games move from `v0.3.12` by changing the tag, including the `wgpu-hal`
+patch line. The savings are opt-in. Only a
+project that already turned off the defaults of `amper_client`, `amper_anim` or
+`amper_dylib` and uses ragdolls or foot planting has to add the `physics` feature.
+
+### Changed
+
+- `amper` builds for `wasm32-wasip1` again, without `export` and `audio-check`.
+- `amper_tools` has default features `cli` and `editor`. A game that uses only
+  `netsim`, `parity`, `capture` or `golden` sets `default-features = false` and
+  no longer builds the desktop editor, plugins, scripting or exporters.
+- `amper_client`, `amper_anim` and `amper_dylib` have a default feature
+  `physics` for `anim::ragdoll` and `anim::modifiers` foot planting. A game that
+  uses neither sets `default-features = false` on `amper_client` and skips the
+  physics engine. A project that already sets it and uses those items now has to
+  enable `physics`. `amper_dylib` builds the physics engine either way, for hot
+  reload.
+
+### Fixed
+
+- Two captures that start at the same moment no longer fail with "unsafe capture
+  lock directory" when neither had run since the machine started.
+- Browser: Ogg Opus music streams, as Ogg Vorbis music does. A track used to
+  decode whole in one frame, which froze the page for about a second per 100
+  seconds of music each time one started or its turn to decode came. A music cue
+  played as a voice (`play_one_shot`, `play_loop`, `music_stem`) still decodes
+  whole at its first play, and can freeze the page then.
+- Browser: `load_bank_deferred` spreads a long clip's decode over frames. Its
+  3 ms a frame applied between clips only, so a 40 second loop held up one
+  frame for all of its decode.
+
 ## [0.3.12] - 2026-12-22
 
 A game with a large state no longer overflows the iOS main thread's 1 MB stack

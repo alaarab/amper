@@ -4,7 +4,10 @@ use std::{convert::Infallible, io::Cursor};
 
 use amper_client_core::Error;
 
-use crate::ClipBytes;
+use crate::{
+    ClipBytes,
+    opus::{OpusTrack, is_opus},
+};
 use kira::{
     Frame,
     info::Info,
@@ -78,6 +81,8 @@ pub(crate) struct MusicDecoder {
     channels: usize,
     cursor: usize,
     played_frames: bool,
+    #[cfg(test)]
+    packets: usize,
 }
 
 impl MusicDecoder {
@@ -97,6 +102,8 @@ impl MusicDecoder {
             channels: 0,
             cursor: 0,
             played_frames: false,
+            #[cfg(test)]
+            packets: 0,
         };
         decoder.fill(START_FRAMES)?;
         Ok((
@@ -158,7 +165,21 @@ impl MusicDecoder {
             return Ok(());
         };
         if packet.track_id == self.reader.track {
-            let decoded = self.reader.decoder.decode(&packet)?;
+            #[cfg(test)]
+            {
+                self.packets += 1;
+            }
+            let decoder = match &mut self.reader.decoder {
+                Decoder::Opus(track) => {
+                    // Always one or two channels, and never more than 120 ms in a packet.
+                    self.channels = track.channels();
+                    self.packet.extend_from_slice(track.decode(&packet)?);
+                    self.played_frames |= !self.packet.is_empty();
+                    return Ok(());
+                }
+                Decoder::Symphonia(decoder) => decoder,
+            };
+            let decoded = decoder.decode(&packet)?;
             self.channels = decoded.num_planes();
             if !(1..=2).contains(&self.channels)
                 || decoded.frames() > MAX_PACKET_FRAMES
@@ -173,9 +194,14 @@ impl MusicDecoder {
     }
 }
 
+enum Decoder {
+    Symphonia(Box<dyn AudioDecoder>),
+    Opus(Box<OpusTrack>),
+}
+
 struct Reader {
     format: Box<dyn FormatReader>,
-    decoder: Box<dyn AudioDecoder>,
+    decoder: Decoder,
     track: u32,
     sample_rate: u32,
 }
@@ -199,8 +225,13 @@ impl Reader {
             .sample_rate
             .filter(|&rate| (1..=384_000).contains(&rate))
             .ok_or("unsupported music sample rate")?;
-        let decoder =
-            symphonia::default::get_codecs().make_audio_decoder(params, &Default::default())?;
+        let decoder = if is_opus(params) {
+            Decoder::Opus(Box::new(OpusTrack::new(params)?))
+        } else {
+            Decoder::Symphonia(
+                symphonia::default::get_codecs().make_audio_decoder(params, &Default::default())?,
+            )
+        };
         Ok(Self {
             track: track.id,
             format,
@@ -258,5 +289,37 @@ impl Sound for BufferedMusic {
 
     fn finished(&self) -> bool {
         self.consumer.is_abandoned() && self.consumer.slots() == 0 && self.next.is_none()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bank::Decoders;
+    use std::sync::Arc;
+
+    const STEREO: &[u8] = include_bytes!("../tests/fixtures/tone-stereo.opus");
+
+    /// A long Opus track once decoded whole in the frame that started it. Streamed, a start decodes
+    /// only its first frames, and what plays is what the whole decode gives, over the loop too.
+    #[test]
+    fn opus_music_streams_the_whole_decode_and_loops() {
+        let clip = Decoders::default().decode(STEREO.into()).unwrap();
+        let (mut decoder, mut music) =
+            MusicDecoder::start(ClipBytes::from(Arc::<[u8]>::from(STEREO))).unwrap();
+        assert_eq!(music.consumer.slots(), START_FRAMES);
+        // 20 ms packets: the start decodes what it queues, and none of the rest.
+        assert!(decoder.packets <= START_FRAMES.div_ceil(960) + 1);
+        assert!(decoder.packets < clip.len() / 960);
+        let mut played = Vec::new();
+        while played.len() < clip.len() * 2 {
+            assert!(decoder.refill().unwrap());
+            while let Ok(frame) = music.consumer.pop() {
+                played.push(frame);
+            }
+        }
+        for (index, &frame) in played.iter().enumerate() {
+            assert!(frame == clip.frame(index % clip.len()), "frame {index}");
+        }
     }
 }

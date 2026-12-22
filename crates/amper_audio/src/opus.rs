@@ -29,11 +29,21 @@ const MAX_PACKET_FRAMES: usize = 5_760;
 
 /// Whether `bytes` start an Ogg stream whose first packet is an Opus header.
 pub(crate) fn is_ogg_opus(bytes: &[u8]) -> bool {
-    let Some(&segments) = bytes.get(26) else {
-        return false;
-    };
-    let head = 27 + usize::from(segments);
-    bytes.starts_with(b"OggS") && bytes.get(head..head + 8) == Some(b"OpusHead".as_slice())
+    ogg_opus_header(bytes).is_some()
+}
+
+/// The first packet of an Ogg stream from its `OpusHead` on, when it starts with one.
+fn ogg_opus_header(bytes: &[u8]) -> Option<&[u8]> {
+    let head = 27 + usize::from(*bytes.get(26)?);
+    bytes
+        .get(head..)
+        .filter(|head| bytes.starts_with(b"OggS") && head.starts_with(b"OpusHead"))
+}
+
+/// Refuses an Ogg Opus stream the decoder cannot play, from its header alone. Other formats pass.
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) fn check_header(bytes: &[u8]) -> Result<(), Error> {
+    ogg_opus_header(bytes).map_or(Ok(()), |head| Header::parse(head).map(drop))
 }
 
 /// Whether symphonia's reader marked this track as Opus.
@@ -53,11 +63,13 @@ struct Header {
 
 impl Header {
     fn read(params: &AudioCodecParameters) -> Result<Self, Error> {
-        let head = params
-            .extra_data
-            .as_deref()
-            .filter(|head| head.len() >= 19 && head.starts_with(b"OpusHead"))
-            .ok_or("Opus clip has no identification header")?;
+        Self::parse(params.extra_data.as_deref().unwrap_or_default())
+    }
+
+    fn parse(head: &[u8]) -> Result<Self, Error> {
+        if head.len() < 19 || !head.starts_with(b"OpusHead") {
+            return Err("Opus clip has no identification header".into());
+        }
         let channels = usize::from(head[9]);
         // Mapping family 0 is one mono or stereo stream; other families carry several streams.
         if !(1..=2).contains(&channels) || head[18] != 0 {
@@ -308,7 +320,7 @@ fn io_error(error: Error) -> std::io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bank::{ClipBytes, Decoders, Media, decode_all};
+    use crate::bank::{ClipBytes, Decoders, Media, PartialClip, decode_all};
     use kira::sound::streaming::Decoder;
     use std::sync::{Arc, atomic::AtomicUsize};
 
@@ -335,6 +347,11 @@ mod tests {
         assert!(is_ogg_opus(MONO) && is_ogg_opus(STEREO));
         assert!(!is_ogg_opus(VORBIS));
         assert!(!is_ogg_opus(b"OggS"));
+        // Browser music is not decoded when its bank loads, but a stream that cannot play is still refused then.
+        assert!(check_header(STEREO).is_ok() && check_header(VORBIS).is_ok());
+        let mut surround = STEREO.to_vec();
+        surround[27 + usize::from(STEREO[26]) + 9] = 6;
+        assert!(Media::web_stream(ClipBytes::from(Arc::<[u8]>::from(surround))).is_err());
     }
 
     #[test]
@@ -359,6 +376,54 @@ mod tests {
     }
 
     #[test]
+    fn a_browser_clip_decodes_over_several_frames_with_others_between() {
+        let bytes = Arc::new(AtomicUsize::new(0));
+        let mut decoders = Decoders::default();
+        let job =
+            |clip: &'static [u8], stream| (Ok(ClipBytes::from(Arc::<[u8]>::from(clip))), stream);
+        let start = |clip, decoders: &mut Decoders| {
+            PartialClip::start(job(clip, false), decoders).unwrap_or_else(|_| panic!("not a clip"))
+        };
+        for clip in [MONO, STEREO, VORBIS] {
+            let whole = Decoders::default().decode(clip.into()).unwrap();
+            let mut part = start(clip, &mut decoders);
+            let mut frames = 1;
+            let media = loop {
+                match part.run(|| true, &mut decoders, &bytes) {
+                    Ok(media) => break media.unwrap(),
+                    Err(rest) => part = rest,
+                }
+                let paused_bytes = bytes.load(std::sync::atomic::Ordering::Relaxed);
+                // A cue played before its turn decodes at once with a like decoder in the middle of this clip.
+                assert!(
+                    start(clip, &mut decoders)
+                        .run(|| false, &mut decoders, &bytes)
+                        .is_ok()
+                );
+                frames += 1;
+                // The first packets can be all pre-skip.
+                assert!(
+                    frames < 4 || paused_bytes > 0,
+                    "a paused clip's samples are counted"
+                );
+            };
+            assert!(frames > 3, "{frames} frames");
+            let media = media.samples().unwrap();
+            assert_eq!(media.len(), whole.len());
+            assert!((0..whole.len()).all(|index| media.frame(index) == whole.frame(index)));
+        }
+        // Music that streams, and a clip that cannot be read, have nothing to decode.
+        assert!(matches!(
+            PartialClip::start(job(MONO, true), &mut decoders),
+            Err(Ok(Media::WebStream(..)))
+        ));
+        assert!(matches!(
+            PartialClip::start((Err("missing".into()), false), &mut decoders),
+            Err(Err(_))
+        ));
+    }
+
+    #[test]
     fn opus_decodes_on_the_bank_decode_threads_and_streams() {
         let jobs = (0..40)
             .map(|index| (Ok(ClipBytes::from(Arc::<[u8]>::from(MONO))), index == 0))
@@ -368,13 +433,13 @@ mod tests {
         for clip in &media[1..] {
             assert_eq!(clip.as_ref().unwrap().samples().unwrap().len(), 24_000);
         }
-        // The browser streamer has no Opus decoder: Opus music decodes whole there.
+        // Browser music stays encoded, to be decoded a little at a time as it plays.
         let web = decode_all(
             vec![(Ok(ClipBytes::from(Arc::<[u8]>::from(MONO))), true)],
             true,
             Arc::new(AtomicUsize::new(0)),
         );
-        assert_eq!(web[0].as_ref().unwrap().samples().unwrap().len(), 24_000);
+        assert!(matches!(&web[0], Ok(Media::WebStream(..))));
     }
 
     #[test]

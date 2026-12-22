@@ -340,7 +340,7 @@ where
                 })?
             }
             #[cfg(any(target_arch = "wasm32", test))]
-            Media::WebStream(bytes) => {
+            Media::WebStream(bytes, _) => {
                 let (stream, source) = MusicDecoder::start(bytes.clone())?;
                 decoder = Some(stream);
                 track.play(MusicData {
@@ -1045,6 +1045,117 @@ mod tests {
     }
 
     #[test]
+    fn a_browser_opus_music_cue_still_plays_as_a_voice() {
+        use crate::{Emit, PlayParams, bank::Bank};
+        use amper_client_core::DataPath;
+
+        let bank = DataPath::from_bytes(
+            "bank.json",
+            br#"{"theme":{"files":["theme.opus"],"bus":"music"}}"#.as_slice(),
+            0,
+        );
+        let bytes: Arc<[u8]> = Arc::from(&include_bytes!("../tests/fixtures/tone-stereo.opus")[..]);
+        let load = || {
+            let mut audio = Audio::with_capacity(4);
+            let read = Some(|_: &std::path::Path| Ok(bytes.clone().into()));
+            let bank = Bank::load(&bank, read, true, counter(), &Buses::default()).unwrap();
+            audio.install(bank).unwrap();
+            let theme = audio.sound("theme").unwrap();
+            assert!(matches!(
+                audio.sounds["theme"].media[0],
+                Media::WebStream(..)
+            ));
+            (audio, theme)
+        };
+        let params = PlayParams::default();
+        let plays: [fn(&mut Audio, crate::SoundId, &PlayParams) -> bool; 3] = [
+            |audio, theme, params| audio.play_one_shot(theme, Emit::Ui, params).is_some(),
+            |audio, theme, params| audio.play_loop(theme, Emit::Ui, params).is_some(),
+            |audio, theme, _| audio.music_stem(theme, 0.0, 1.0).is_some(),
+        ];
+        for play in plays {
+            let (mut audio, theme) = load();
+            assert!(play(&mut audio, theme, &params));
+            let clip = audio.sounds["theme"].media[0].samples().expect("decoded");
+            assert_eq!(clip.len(), 24_000);
+        }
+    }
+
+    #[test]
+    fn a_browser_opus_voice_decodes_only_what_an_accepted_play_chose() {
+        use crate::{Emit, PlayParams, bank::Bank};
+        use amper_client_core::DataPath;
+
+        let good: Arc<[u8]> = Arc::from(&include_bytes!("../tests/fixtures/tone-stereo.opus")[..]);
+        // The identification header alone passes the check at load, and has nothing to decode.
+        let bad: Arc<[u8]> = Arc::from(&good[..27 + usize::from(good[26]) + 19]);
+        let bank = DataPath::from_bytes(
+            "bank.json",
+            br#"{
+                "pair":{"files":["a.opus","b.opus"],"bus":"music","retrigger":10},
+                "same":{"files":["a.opus","b.opus"],"bus":"music"},
+                "shut":{"files":["c.opus"],"bus":"music"},
+                "bad":{"files":["bad.opus"],"bus":"music"}
+            }"#
+            .as_slice(),
+            0,
+        );
+        let mut audio = Audio::with_capacity(4);
+        let read = Some(|file: &std::path::Path| {
+            let bad_file = file.ends_with("bad.opus");
+            let copy: Arc<[u8]> = Arc::from(if bad_file { &bad[..] } else { &good[..] });
+            Ok(copy.into())
+        });
+        let bank = Bank::load(&bank, read, true, counter(), &Buses::default()).unwrap();
+        audio.install(bank).unwrap();
+        let sound = |audio: &Audio, name: &str| audio.sound(name).unwrap();
+        let encoded = |audio: &Audio, name: &str| {
+            let media = &audio.sounds[name].media;
+            media
+                .iter()
+                .filter(|media| media.samples().is_none())
+                .count()
+        };
+        let params = PlayParams::default();
+        let pair = sound(&audio, "pair");
+        assert!(audio.play_one_shot(pair, Emit::Ui, &params).is_some());
+        // One of two files decoded, and the other cue that lists it has the same samples.
+        assert_eq!((encoded(&audio, "pair"), encoded(&audio, "same")), (1, 1));
+        let samples = |audio: &Audio, name: &str| {
+            let media = &audio.sounds[name].media;
+            Arc::as_ptr(media.iter().find_map(Media::samples).unwrap())
+        };
+        assert_eq!(samples(&audio, "pair"), samples(&audio, "same"));
+        // Refused by its cooldown, then by its bus: neither decodes.
+        assert!(audio.play_one_shot(pair, Emit::Ui, &params).is_none());
+        assert_eq!(encoded(&audio, "pair"), 1);
+        audio.set_voice_limit(crate::Bus::Music, 0);
+        let shut = sound(&audio, "shut");
+        assert!(audio.play_one_shot(shut, Emit::Ui, &params).is_none());
+        assert_eq!(encoded(&audio, "shut"), 1);
+
+        // A file that does not decode is tried once.
+        audio.set_voice_limit(crate::Bus::Music, 4);
+        let bad = sound(&audio, "bad");
+        let voices = audio.voices.len();
+        for _ in 0..3 {
+            // Without output too: the play neither starts, nor takes a voice, nor starts the cue's cooldown.
+            assert!(!audio.wants_output);
+            assert!(audio.play_one_shot(bad, Emit::Ui, &params).is_none());
+        }
+        assert_eq!(audio.stats.decode_errors, 1);
+        assert_eq!((audio.voices.len(), audio.stats.stolen), (voices, 0));
+        assert!(audio.sounds["bad"].last_played.is_none());
+
+        // A cue that attaches the clip only after another cue played it gets the samples that play decoded.
+        let late = audio.sounds["shut"].media[0].clone();
+        let shut = sound(&audio, "shut");
+        assert!(audio.play_one_shot(shut, Emit::Ui, &params).is_some());
+        let first = audio.sounds["shut"].media[0].samples().unwrap();
+        assert!(Arc::ptr_eq(first, late.samples().unwrap()));
+    }
+
+    #[test]
     fn web_bank_streams_music_through_a_bounded_buffer() {
         use crate::{bank::Bank, tests::test_wave};
         use amper_client_core::DataPath;
@@ -1068,7 +1179,7 @@ mod tests {
         )
         .unwrap();
         for cue in bank.sounds.values() {
-            assert!(matches!(&cue.media[0], Media::WebStream(stream) if stream.shares(&bytes)));
+            assert!(matches!(&cue.media[0], Media::WebStream(stream, _) if stream.shares(&bytes)));
         }
 
         let mut output = Output::<Render>::new(0, &[1.0; MAX_BUSES], &Buses::default()).unwrap();

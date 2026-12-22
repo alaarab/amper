@@ -197,6 +197,25 @@ and adding one `[patch.crates-io]` line for `wgpu-hal` to the root `Cargo.toml` 
   `AccessibilitySettings::screen_shake` is now a `ScreenShake` instead of an `f32`: use
   `f32::from(level)` for the old strength. Saved numbers load as the nearest level.
 
+## 0.3.13
+
+Tagged `v0.3.13`. Move from `v0.3.12` by changing the tag, including the `wgpu-hal` line under
+`[patch.crates-io]`. Default builds are unchanged. If you already set
+`default-features = false` on `amper_client`, `amper_anim` or `amper_dylib` and use `anim::ragdoll` or
+`anim::modifiers` foot planting, add `features = ["physics"]`.
+
+- **Opus music in the browser.** It streams, as Vorbis music does, instead of decoding whole on the main
+  thread. Long clips in a deferred bank also decode over several frames. A music cue played with
+  `play_one_shot`, `play_loop` or `music_stem` still decodes whole at its first play.
+- **Lighter tool builds.** A game that links `amper_tools` for `netsim`, `parity`, `capture` or `golden`
+  can set `default-features = false` on it and stop building the desktop editor, plugins, scripting and
+  exporters. Keep `features = ["golden"]` where it was used. A binary that calls
+  `amper_tools::editor::run` enables `editor`.
+- **Optional physics.** A game without ragdolls or physics foot planting can set
+  `default-features = false` on `amper_client` and skip the physics engine. Set it on the
+  `[workspace.dependencies]` line when crates inherit it.
+- **`wasm32-wasip1`.** The `amper` command compiles for it again, without `export` and `audio-check`.
+
 ## 0.3.12
 
 Startup keeps the runtime and renderer on the heap, so a game with a large

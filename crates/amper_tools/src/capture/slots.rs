@@ -16,17 +16,30 @@ static NEXT: AtomicU64 = AtomicU64::new(0);
 
 fn root() -> io::Result<&'static Path> {
     let path = Path::new(ROOT);
+    shared_dir(path)?;
+    Ok(path)
+}
+
+fn shared_dir(path: &Path) -> io::Result<()> {
     match fs::create_dir(path) {
-        Ok(()) => fs::set_permissions(path, Permissions::from_mode(0o1777))?,
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-            let meta = path.symlink_metadata()?;
-            if !meta.is_dir() || meta.permissions().mode() & 0o1000 == 0 {
-                return Err(io::Error::other("unsafe capture lock directory"));
-            }
-        }
+        Ok(()) => return fs::set_permissions(path, Permissions::from_mode(0o1777)),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
         Err(e) => return Err(e),
     }
-    Ok(path)
+    // Another process may have created it a moment ago and not made it sticky yet. mkdir cannot do both
+    // in one step on every system, so give it a second.
+    for _ in 0..100 {
+        let meta = path.symlink_metadata()?;
+        if !meta.is_dir() {
+            break;
+        }
+        if meta.permissions().mode() & 0o1000 != 0 {
+            return Ok(());
+        }
+        // wall-clock: poll backoff, there is nothing to wait on
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    Err(io::Error::other("unsafe capture lock directory"))
 }
 
 fn count() -> io::Result<usize> {
@@ -179,6 +192,30 @@ pub fn status() -> io::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_directory_that_never_becomes_sticky_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let error = shared_dir(dir.path()).unwrap_err();
+        assert_eq!(error.to_string(), "unsafe capture lock directory");
+    }
+
+    #[test]
+    fn processes_starting_together_share_a_new_lock_directory() {
+        let parent = tempfile::tempdir().unwrap();
+        for round in 0..200 {
+            let path = parent.path().join(round.to_string());
+            let start = std::sync::Barrier::new(4);
+            std::thread::scope(|scope| {
+                for _ in 0..4 {
+                    scope.spawn(|| {
+                        start.wait();
+                        shared_dir(&path).unwrap();
+                    });
+                }
+            });
+        }
+    }
 
     #[test]
     fn status_removes_abandoned_tickets() {

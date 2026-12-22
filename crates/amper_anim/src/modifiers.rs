@@ -1,6 +1,7 @@
 //! Ordered pose edits. Targets, poles and ray distances are in world space.
 //! Reuse one workspace across frames. Use rigid or uniformly scaled roots.
 use crate::{Pose, Skeleton, solve_two_bone};
+#[cfg(feature = "physics")]
 use amper_physics::{
     World,
     rapier::prelude::{QueryFilter, Ray},
@@ -268,6 +269,7 @@ impl Pass<'_> {
         Some(self.work.globals[chain[n]].w_axis.truncate().distance(goal))
     }
 
+    #[cfg(feature = "physics")]
     /// Probe above and below the animated ankle. Filter out the character itself.
     pub fn plant(
         &mut self,
@@ -296,6 +298,7 @@ impl Pass<'_> {
     }
 }
 
+#[cfg(feature = "physics")]
 /// Settings for a downward ground query and leg adjustment.
 #[derive(Clone, Copy)]
 pub struct FootProbe {
