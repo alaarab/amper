@@ -7,6 +7,8 @@ change a JSON key.
 
 ## [Unreleased]
 
+## [0.3.15] - 2026-12-22
+
 ### Changed
 
 - `amper agent` steps a game without a window much faster: only the last frames of
