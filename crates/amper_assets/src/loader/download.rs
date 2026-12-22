@@ -4,42 +4,19 @@ use amper_client_core::Error;
 use js_sys::{Promise, Reflect, Uint8Array};
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::{JsFuture, spawn_local};
-use web_sys::{AbortSignal, ReadableStreamDefaultReader, RequestInit, Response, Window};
+use web_sys::{
+    AbortSignal, ReadableStreamDefaultReader, RequestCache, RequestInit, Response, Window,
+};
 
 use crate::io::{optional_sidecar_missing, retriable};
 
-/// Waits before each further try, in milliseconds.
+/// Waits before each further try, in milliseconds. `web/load.js` has the same ones.
 const RETRY_AFTER: [i32; 3] = [500, 1500, 4000];
 
-#[wasm_bindgen::prelude::wasm_bindgen(inline_js = "
-let shown = false;
-export function amper_download_failed() {
-  if (shown || !document.body) return;
-  shown = true;
-  const bar = document.createElement('div');
-  bar.setAttribute('role', 'alert');
-  bar.dataset.amperDownloadFailed = '';
-  bar.style.cssText = 'position:fixed;left:50%;bottom:24px;transform:translateX(-50%);z-index:2147483647;box-sizing:border-box;width:max-content;max-width:calc(100vw - 24px);display:flex;flex-wrap:wrap;gap:12px;align-items:center;justify-content:center;padding:14px 18px;border:1px solid #fff6;border-radius:8px;background:#16191f;color:#fff;font:16px/1.4 system-ui,sans-serif';
-  const text = document.createElement('span');
-  text.textContent = 'Part of the game did not load. Check your connection, then reload.';
-  const button = (label, style, action) => {
-    const button = document.createElement('button');
-    button.textContent = label;
-    button.style.cssText = 'min-height:44px;padding:8px 18px;border-radius:6px;font:inherit;cursor:pointer;' + style;
-    button.onclick = action;
-    return button;
-  };
-  bar.append(text,
-    button('Reload', 'border:0;background:#fff;color:#16191f;font-weight:600', () => location.reload()),
-    button('Dismiss', 'border:1px solid #fff6;background:none;color:#fff', () => { bar.remove(); shown = false; }));
-  // The game reads clicks and keys from the window.
-  for (const event of ['pointerdown', 'pointerup', 'mousedown', 'mouseup', 'click', 'keydown', 'keyup', 'touchstart', 'touchend'])
-    bar.addEventListener(event, event => event.stopPropagation());
-  document.body.append(bar);
-}
-")]
+#[wasm_bindgen::prelude::wasm_bindgen(module = "/web/load.js")]
 extern "C" {
-    fn amper_download_failed();
+    #[wasm_bindgen(js_name = amperLoadFailed)]
+    fn load_failed();
 }
 
 /// Downloads a file, or returns None when the server does not have it.
@@ -75,6 +52,8 @@ pub(super) struct Download {
     signal: Option<AbortSignal>,
     timeout: Option<u32>,
     tries: usize,
+    /// Set after a failure. The browser may have kept an error page, so ask the server.
+    skip_cache: bool,
 }
 
 /// An answered request, and what is needed to ask again.
@@ -91,6 +70,7 @@ impl Download {
             signal: None,
             timeout: None,
             tries: 0,
+            skip_cache: false,
         }
     }
 
@@ -137,6 +117,9 @@ impl Download {
         #[cfg(feature = "load-profile")]
         let _timer = crate::load_profile::Stage::Fetch.time();
         let init = RequestInit::new();
+        if self.skip_cache {
+            init.set_cache(RequestCache::Reload);
+        }
         if let Some(ms) = self.timeout {
             init.set_signal(Some(&AbortSignal::timeout_with_u32(ms)));
         } else {
@@ -156,10 +139,11 @@ impl Download {
             return Err(crate::io::SUPERSEDED.into());
         }
         let Some(&ms) = RETRY_AFTER.get(self.tries) else {
-            amper_download_failed();
+            load_failed();
             return Err(error);
         };
         self.tries += 1;
+        self.skip_cache = true;
         log::warn!("{}: {error}, trying again in {ms} ms", self.url);
         let window = &self.window;
         JsFuture::from(Promise::new(&mut |resolve, _| {
@@ -249,7 +233,7 @@ impl Body {
             .ok_or("missing asset response")?;
         let (reader, version) = read(&opened.response)?;
         if version != self.version {
-            amper_download_failed();
+            load_failed();
             return Err("the file changed while it was loading".into());
         }
         cancel(&std::mem::replace(&mut self.reader, reader));

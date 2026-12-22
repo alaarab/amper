@@ -7,6 +7,12 @@ change a JSON key.
 
 ## [Unreleased]
 
+### Added
+
+- Browser downloads that fail or stop partway are tried again three times. If they still fail,
+  the page shows a message with a reload button. `amper_assets::download` does the same for
+  files a game loads itself, and `crates/amper_assets/web/load.js` for the page's own files.
+
 ## [0.3.16] - 2026-12-22
 
 ### Added
