@@ -5,7 +5,7 @@
 use std::{
     fs::{self, File, Permissions},
     io::{self, Write},
-    os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
+    os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
     time::{Duration, SystemTime},
@@ -21,19 +21,25 @@ fn root() -> io::Result<&'static Path> {
 }
 
 fn shared_dir(path: &Path) -> io::Result<()> {
-    // Create it sticky in one step, so a process starting at the same moment never sees it unprotected.
-    // The umask can still clear write bits, which the second call restores.
-    match fs::DirBuilder::new().mode(0o1777).create(path) {
-        Ok(()) => fs::set_permissions(path, Permissions::from_mode(0o1777))?,
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-            let meta = path.symlink_metadata()?;
-            if !meta.is_dir() || meta.permissions().mode() & 0o1000 == 0 {
-                return Err(io::Error::other("unsafe capture lock directory"));
-            }
-        }
+    match fs::create_dir(path) {
+        Ok(()) => return fs::set_permissions(path, Permissions::from_mode(0o1777)),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
         Err(e) => return Err(e),
     }
-    Ok(())
+    // Another process may have created it a moment ago and not made it sticky yet. mkdir cannot do both
+    // in one step on every system, so give it a second.
+    for _ in 0..100 {
+        let meta = path.symlink_metadata()?;
+        if !meta.is_dir() {
+            break;
+        }
+        if meta.permissions().mode() & 0o1000 != 0 {
+            return Ok(());
+        }
+        // wall-clock: poll backoff, there is nothing to wait on
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    Err(io::Error::other("unsafe capture lock directory"))
 }
 
 fn count() -> io::Result<usize> {
@@ -186,6 +192,13 @@ pub fn status() -> io::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_directory_that_never_becomes_sticky_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let error = shared_dir(dir.path()).unwrap_err();
+        assert_eq!(error.to_string(), "unsafe capture lock directory");
+    }
 
     #[test]
     fn processes_starting_together_share_a_new_lock_directory() {

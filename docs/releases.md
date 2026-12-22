@@ -41,6 +41,8 @@ Use `gh issue list` for planning. Replace `DATE` below with the active release d
   post pending, then success or failure. Require `gitboy/heavy` on `engine`.
 * Register Linux shell runners with both `docker-host` and `linux` labels, Docker,
   curl, the [pinned image](ci.md#the-ci-image) and a downstream checkout.
+  The game performance job runs outside the image and needs a runner labelled
+  `gpu` and `linux`, set up as [CI](ci.md) describes.
   Label Windows hosts running Bash in WSL with `windows-gpu`. That runner builds
   outside a container, so its service needs memory for a full workspace build.
   Install the
