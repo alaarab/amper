@@ -28,6 +28,11 @@ project that already turned off the defaults of `amper_client`, `amper_anim` or
   enable `physics`. `amper_dylib` builds the physics engine either way, for hot
   reload.
 
+### Fixed
+
+- Two captures that start at the same moment no longer fail with "unsafe capture
+  lock directory" when neither had run since the machine started.
+
 ## [0.3.12] - 2026-12-22
 
 A game with a large state no longer overflows the iOS main thread's 1 MB stack

@@ -6,11 +6,12 @@ workflow:
     - when: never
 
 default:
-  tags: [gpu, linux]
+  # Jobs that only need Docker and the CI image: they render in software.
+  tags: [docker-host, linux]
   timeout: 60 minutes
 
 variables:
-  AMPER_CI_IMAGE: amper-ci:1.100.0-mesa25.2.8-5888b6a9b093
+  AMPER_CI_IMAGE: amper-ci:1.100.0-mesa25.2.8-c486db54488b
   CARGO_INCREMENTAL: "0"
   LP_NUM_THREADS: "4"
 
@@ -55,6 +56,8 @@ gpu:
   script:
     - |
       bash ci/docker-gates.sh bash -se <<'CI'
+      validator=$(ci/fetch-gltf-validator.sh)
+      export PATH="$validator:$PATH"
       cargo test --locked -p amper_client --features intro --lib intro -- --test-threads=8
       cargo test --locked -p amper_client --lib lavapipe_
       cargo test --locked -p amper_client --lib cosmetic_variants_golden
@@ -88,6 +91,7 @@ game:
 # Requested with AMPER_GAME_PERF=true, or run on a release branch. The host provides AMPER_GAME_PERF_LIST.
 game-perf:
   stage: downstream
+  tags: [gpu, linux]
   timeout: 240 minutes
   reuse: false
   rules:
