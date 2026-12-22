@@ -28,6 +28,7 @@
 - [Feature tour](feature-tour.md)
 - [Using built-in help](help.md)
 - [The frame](the-frame.md)
+  - [Load models on demand](models-on-demand.md)
 - [Save and load a game](saving.md)
 - [Controllers and remapping](controllers.md)
 - [Bake occluders and cull hidden meshes](occlusion.md)

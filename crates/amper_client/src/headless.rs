@@ -494,9 +494,9 @@ impl<G: Game> Headless<G> {
             },
         )?;
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some((_, renderer)) = &mut self.target {
+        if let Some((target, renderer)) = &mut self.target {
             self.runtime
-                .sync_model_pixels(renderer, self.keep_model_pixels);
+                .finish_models(&target.gpu, renderer, self.keep_model_pixels);
         }
         #[cfg(all(feature = "agent", debug_assertions, not(target_arch = "wasm32")))]
         if self.target.is_some()
@@ -2742,6 +2742,156 @@ mod tests {
         client.game().remove = true;
         client.try_step()?;
         assert_eq!(edges(&client.try_screenshot()?), [[0, 0, 0, 255]; 2]);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn lavapipe_idle_render_target_keeps_only_its_picture() -> Result<(), Error> {
+        use crate::render::{TargetId, TargetView, wgpu::Color};
+
+        struct Portrait {
+            draw: bool,
+            bytes: u64,
+        }
+
+        impl Game for Portrait {
+            fn simulate(&mut self, _: &mut SimCx<'_>) {}
+            fn present(&mut self, cx: &mut PresentCx<'_>) {
+                if let Some(memory) = cx.render.gpu_memory(0) {
+                    self.bytes = memory.allocated_bytes;
+                }
+                if self.draw {
+                    let clear = Color {
+                        g: 1.0,
+                        ..Color::BLACK
+                    };
+                    cx.render_target(
+                        TargetId(0),
+                        [1024, 1024],
+                        TargetView {
+                            view: Mat4::IDENTITY,
+                            projection: Mat4::IDENTITY,
+                            eye: Vec3::ZERO,
+                            clear,
+                            lighting: None,
+                        },
+                    );
+                }
+            }
+            fn ui(&mut self, _: &mut UiCx<'_>) {}
+        }
+
+        let mut client = Headless::new(
+            HeadlessConfig {
+                gpu: Gpu::Lavapipe,
+                size: [32, 16],
+                ..Default::default()
+            },
+            |cx| {
+                cx.render.preset = Preset::High;
+                cx.ui.register_target_image("portrait", TargetId(0));
+                let screen = cx.ui.load_screen(&DataPath::from_bytes(
+                    "portrait.screen.json",
+                    &br#"{"screen":"portrait","layer":"hud","root":{"image":{"image":"portrait","style":{"size":["100%","100%"]}}}}"#[..],
+                    0,
+                ))?;
+                cx.ui.push(screen);
+                Ok(Portrait {
+                    draw: true,
+                    bytes: 0,
+                })
+            },
+        )?;
+        for _ in 0..4 {
+            client.try_step()?;
+        }
+        let shown = client.try_screenshot()?;
+        let drawing = client.game().bytes;
+        client.game().draw = false;
+        for _ in 0..80 {
+            client.try_step()?;
+        }
+        assert_eq!(client.try_screenshot()?, shown, "the picture stays");
+        let resting = client.game().bytes;
+        // High draws with 4 samples of 8-byte colour. The multisample buffer alone is 32 MiB.
+        assert!(
+            resting + 32 * 1024 * 1024 <= drawing,
+            "{drawing} bytes while drawing, {resting} at rest"
+        );
+        client.game().draw = true;
+        client.try_step()?;
+        assert_eq!(client.try_screenshot()?, shown, "it draws again");
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn lavapipe_model_uploads_before_anything_draws_it() -> Result<(), Error> {
+        struct Ahead {
+            models: [ModelId; 2],
+            uploaded: [bool; 2],
+            clips: [bool; 2],
+            unload: bool,
+        }
+
+        impl Game for Ahead {
+            fn simulate(&mut self, _: &mut SimCx<'_>) {}
+            fn present(&mut self, cx: &mut PresentCx<'_>) {
+                self.uploaded = self.models.map(|id| cx.render.uploaded(cx.assets, id));
+                self.clips = self.models.map(|id| cx.anim.clip(id, "idle").is_some());
+                if std::mem::take(&mut self.unload) {
+                    cx.assets.unload(self.models[0]);
+                }
+            }
+            fn ui(&mut self, cx: &mut UiCx<'_>) {
+                // Room for less than one model: one is uploaded after each frame.
+                cx.render.set_upload_budget(1);
+                for id in self.models {
+                    cx.render.upload_model(id);
+                }
+            }
+        }
+
+        let mut client = Headless::new(
+            HeadlessConfig {
+                gpu: Gpu::Lavapipe,
+                size: [32, 16],
+                ..Default::default()
+            },
+            |cx| {
+                let model = scene_model();
+                Ok(Ahead {
+                    models: [
+                        load_test_model(cx, &model, 8)?,
+                        load_test_model(cx, &model, 8)?,
+                    ],
+                    uploaded: [false; 2],
+                    clips: [false; 2],
+                    unload: false,
+                })
+            },
+        )?;
+        let mut seen = Vec::new();
+        for _ in 0..200 {
+            client.try_step()?;
+            let now = client.game().uploaded;
+            if seen.last() != Some(&now) {
+                seen.push(now);
+            }
+            if now == [true; 2] {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(seen.last(), Some(&[true; 2]), "{seen:?}");
+        assert!(seen.len() > 2, "both in one frame: {seen:?}");
+        assert_eq!(client.game().clips, [true; 2]);
+        client.game().unload = true;
+        client.try_step()?;
+        client.try_step()?;
+        assert_eq!(client.game().uploaded, [false, true]);
+        assert_eq!(client.game().clips, [false, true], "no rig used the clips");
         Ok(())
     }
 

@@ -2177,8 +2177,11 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
             live.runtime.shell_event(ShellEvent::Surface(status));
         }
 
-        live.runtime
-            .sync_model_pixels(&mut live.renderer, self.config.keep_model_pixels);
+        live.runtime.finish_models(
+            &live.surface.gpu,
+            &mut live.renderer,
+            self.config.keep_model_pixels,
+        );
 
         let quit = live.apply_requests(
             window,

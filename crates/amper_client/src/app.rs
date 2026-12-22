@@ -1835,6 +1835,8 @@ impl<G: Game> Runtime<G> {
         gpu: &GpuDevice,
         renderer: &mut Renderer,
     ) -> Result<(), Error> {
+        // A new renderer reports its uploads again, including those it took over.
+        self.render_status.clear_uploaded();
         renderer.prewarm_models(gpu, &self.assets, self.render.models_to_prewarm())?;
         // Every renderer passes here before it draws, so the game reads what this one runs.
         self.render_status.set_scene(renderer.scene_settings());
@@ -1847,6 +1849,23 @@ impl<G: Game> Runtime<G> {
         Ok(())
     }
 
+    /// Finishes a frame's model work: uploads asked for ahead of a draw, then the pixels
+    /// that uploads no longer need.
+    pub(crate) fn finish_models(
+        &mut self,
+        gpu: &GpuDevice,
+        renderer: &mut Renderer,
+        keep_pixels: bool,
+    ) {
+        if let Err(error) = self
+            .render_status
+            .upload_ahead(|queue, budget| renderer.upload_ahead(gpu, &self.assets, queue, budget))
+        {
+            log::warn!("could not upload a model ahead of its first draw: {error}");
+        }
+        self.sync_model_pixels(renderer, keep_pixels);
+    }
+
     pub(crate) fn sync_model_pixels(&mut self, renderer: &mut Renderer, keep_pixels: bool) {
         for id in renderer.take_reload_requests() {
             if let Err(error) = self.assets.reload_released(id) {
@@ -1855,6 +1874,7 @@ impl<G: Game> Runtime<G> {
             }
         }
         for (id, revision) in renderer.take_uploads() {
+            self.render_status.set_uploaded(id, revision);
             if !keep_pixels {
                 self.assets.release_uploaded(id, revision);
             }
