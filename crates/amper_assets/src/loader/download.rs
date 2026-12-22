@@ -13,10 +13,14 @@ use crate::io::{optional_sidecar_missing, retriable};
 /// Waits before each further try, in milliseconds. `web/load.js` has the same ones.
 const RETRY_AFTER: [i32; 3] = [500, 1500, 4000];
 
+const FAILED: &str = "Part of the game did not load. Check your connection, then reload.";
+
 #[wasm_bindgen::prelude::wasm_bindgen(module = "/web/load.js")]
 extern "C" {
     #[wasm_bindgen(js_name = amperLoadFailed)]
-    fn load_failed();
+    // With an argument, wasm-bindgen imports this by name like the engine's other scripts. A game
+    // that pastes those scripts into its page relies on that.
+    fn load_failed(message: &str);
 }
 
 /// Downloads a file, or returns None when the server does not have it.
@@ -139,7 +143,7 @@ impl Download {
             return Err(crate::io::SUPERSEDED.into());
         }
         let Some(&ms) = RETRY_AFTER.get(self.tries) else {
-            load_failed();
+            load_failed(FAILED);
             return Err(error);
         };
         self.tries += 1;
@@ -233,7 +237,7 @@ impl Body {
             .ok_or("missing asset response")?;
         let (reader, version) = read(&opened.response)?;
         if version != self.version {
-            load_failed();
+            load_failed(FAILED);
             return Err("the file changed while it was loading".into());
         }
         cancel(&std::mem::replace(&mut self.reader, reader));
