@@ -81,6 +81,8 @@ pub(crate) struct MusicDecoder {
     channels: usize,
     cursor: usize,
     played_frames: bool,
+    #[cfg(test)]
+    packets: usize,
 }
 
 impl MusicDecoder {
@@ -100,6 +102,8 @@ impl MusicDecoder {
             channels: 0,
             cursor: 0,
             played_frames: false,
+            #[cfg(test)]
+            packets: 0,
         };
         decoder.fill(START_FRAMES)?;
         Ok((
@@ -161,6 +165,10 @@ impl MusicDecoder {
             return Ok(());
         };
         if packet.track_id == self.reader.track {
+            #[cfg(test)]
+            {
+                self.packets += 1;
+            }
             let decoder = match &mut self.reader.decoder {
                 Decoder::Opus(track) => {
                     // Always one or two channels, and never more than 120 ms in a packet.
@@ -300,7 +308,9 @@ mod tests {
         let (mut decoder, mut music) =
             MusicDecoder::start(ClipBytes::from(Arc::<[u8]>::from(STEREO))).unwrap();
         assert_eq!(music.consumer.slots(), START_FRAMES);
-        assert!(START_FRAMES < clip.len());
+        // 20 ms packets: the start decodes what it queues, and none of the rest.
+        assert!(decoder.packets <= START_FRAMES.div_ceil(960) + 1);
+        assert!(decoder.packets < clip.len() / 960);
         let mut played = Vec::new();
         while played.len() < clip.len() * 2 {
             assert!(decoder.refill().unwrap());

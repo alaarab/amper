@@ -22,7 +22,7 @@ use symphonia::core::{
         sample::Sample,
     },
     codecs::{CodecParameters, audio::AudioCodecId, audio::AudioDecoder},
-    formats::TrackType,
+    formats::{FormatReader, TrackType},
     io::MediaSourceStream,
 };
 
@@ -395,7 +395,7 @@ impl Media {
     ) -> Result<Decoded, Error> {
         #[cfg(any(target_arch = "wasm32", test))]
         if stream && web {
-            return Ok(Decoded::Media(Self::WebStream(bytes)));
+            return Self::web_stream(bytes).map(Decoded::Media);
         }
         #[cfg(not(target_arch = "wasm32"))]
         if stream {
@@ -414,6 +414,36 @@ impl Media {
         // Charge the finished decode now, so it stays counted while the rest of the batch runs.
         let charge = ByteCharge::new(frames.sample_bytes(), Arc::clone(byte_counter));
         Ok(Decoded::Frames(sample_rate, frames, charge))
+    }
+
+    /// Keeps browser music encoded, to be decoded as it plays.
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn web_stream(bytes: ClipBytes) -> Result<Self, Error> {
+        crate::opus::check_header(bytes.as_ref())?;
+        Ok(Self::WebStream(bytes))
+    }
+
+    /// The whole decode of browser Opus music, for a voice: only the music track plays from a stream.
+    /// `None` for other media.
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn whole_opus(
+        &self,
+        byte_counter: &Arc<AtomicUsize>,
+    ) -> Option<Result<Self, String>> {
+        let Self::WebStream(bytes) = self else {
+            return None;
+        };
+        crate::opus::is_ogg_opus(bytes.as_ref()).then(|| {
+            Self::decode(
+                bytes.clone(),
+                false,
+                true,
+                &mut Decoders::default(),
+                byte_counter,
+            )
+            .map_err(|error| error.to_string())
+            .and_then(Decoded::into_media)
+        })
     }
 
     /// Playback length in seconds, unknown for browser streams.
@@ -483,8 +513,16 @@ impl Decoders {
 
     /// The sample rate and frames `StaticSoundData::from_cursor` decodes, with the decoder taken from the cache.
     fn decode_frames(&mut self, bytes: ClipBytes) -> Result<(u32, DecodedFrames), Error> {
+        let mut clip = self.open(bytes)?;
+        while clip.step()? {}
+        Ok(self.finish(clip))
+    }
+
+    /// Starts decoding a clip, a packet at a time. It takes its decoder out of the cache, so other clips can decode
+    /// before it is finished; [`Decoders::finish`] puts it back.
+    fn open(&mut self, bytes: ClipBytes) -> Result<ClipDecode, Error> {
         let stream = MediaSourceStream::new(Box::new(Cursor::new(bytes)), Default::default());
-        let mut reader = symphonia::default::get_probe().probe(
+        let reader = symphonia::default::get_probe().probe(
             &Default::default(),
             stream,
             Default::default(),
@@ -502,62 +540,102 @@ impl Decoders {
             return Err("audio clip has no default track".into());
         };
         let sample_rate = params.sample_rate.ok_or("audio clip has no sample rate")?;
-        if crate::opus::is_opus(params) {
-            let index = match self.1.iter().position(|track| track.fits(params)) {
+        let (decoder, frames) = if crate::opus::is_opus(params) {
+            let track = match self.1.iter().position(|track| track.fits(params)) {
                 Some(index) => {
-                    self.1[index].start(params)?;
-                    index
+                    let mut track = self.1.swap_remove(index);
+                    track.start(params)?;
+                    track
                 }
-                None => {
-                    self.1.push(crate::opus::OpusTrack::new(params)?);
-                    self.1.len() - 1
-                }
+                None => crate::opus::OpusTrack::new(params)?,
             };
-            let track = &mut self.1[index];
-            let mut frames = if track.channels() == 1 {
+            let frames = if track.channels() == 1 {
                 DecodedFrames::Mono(Vec::with_capacity(capacity))
             } else {
                 DecodedFrames::Stereo(Vec::with_capacity(capacity))
             };
-            while let Some(packet) = reader.next_packet()? {
-                if packet.track_id == track_id {
-                    let samples = track.decode(&packet)?;
-                    match &mut frames {
-                        DecodedFrames::Mono(mono) => mono.extend_from_slice(samples),
-                        DecodedFrames::Stereo(stereo) => {
-                            stereo.extend(crate::opus::stereo_frames(samples));
-                        }
+            (ClipDecoder::Opus(Box::new(track)), Some(frames))
+        } else {
+            let key = DecoderKey {
+                codec: params.codec,
+                sample_rate: params.sample_rate,
+                channels: params.channels.clone(),
+                bits_per_sample: params.bits_per_sample,
+                max_frames_per_packet: params.max_frames_per_packet,
+                extra_data: params.extra_data.clone(),
+            };
+            let decoder = match self.0.iter().position(|(cached, _)| *cached == key) {
+                Some(index) => {
+                    let (_, mut decoder) = self.0.swap_remove(index);
+                    decoder.reset();
+                    decoder
+                }
+                None => symphonia::default::get_codecs()
+                    .make_audio_decoder(params, &Default::default())?,
+            };
+            (ClipDecoder::Symphonia(key, decoder), None)
+        };
+        Ok(ClipDecode {
+            reader,
+            track_id,
+            sample_rate,
+            capacity,
+            decoder,
+            frames,
+        })
+    }
+
+    /// Returns a decoded clip's sample rate and frames, and its decoder to the cache.
+    fn finish(&mut self, clip: ClipDecode) -> (u32, DecodedFrames) {
+        match clip.decoder {
+            ClipDecoder::Opus(track) => self.1.push(*track),
+            ClipDecoder::Symphonia(key, decoder) => self.0.push((key, decoder)),
+        }
+        (
+            clip.sample_rate,
+            clip.frames.unwrap_or(DecodedFrames::Mono(Vec::new())),
+        )
+    }
+}
+
+enum ClipDecoder {
+    Symphonia(DecoderKey, Box<dyn AudioDecoder>),
+    Opus(Box<crate::opus::OpusTrack>),
+}
+
+/// A clip part way through decoding ([`Decoders::open`]).
+struct ClipDecode {
+    reader: Box<dyn FormatReader>,
+    track_id: u32,
+    sample_rate: u32,
+    capacity: usize,
+    decoder: ClipDecoder,
+    frames: Option<DecodedFrames>,
+}
+
+impl ClipDecode {
+    /// Decodes the next packet. Returns false once there is none left.
+    fn step(&mut self) -> Result<bool, Error> {
+        let Some(packet) = self.reader.next_packet()? else {
+            return Ok(false);
+        };
+        if packet.track_id != self.track_id {
+            return Ok(true);
+        }
+        match &mut self.decoder {
+            ClipDecoder::Opus(track) => {
+                let samples = track.decode(&packet)?;
+                match self.frames.as_mut().expect("Opus knows its channels") {
+                    DecodedFrames::Mono(mono) => mono.extend_from_slice(samples),
+                    DecodedFrames::Stereo(stereo) => {
+                        stereo.extend(crate::opus::stereo_frames(samples));
                     }
                 }
             }
-            return Ok((sample_rate, frames));
-        }
-        let key = DecoderKey {
-            codec: params.codec,
-            sample_rate: params.sample_rate,
-            channels: params.channels.clone(),
-            bits_per_sample: params.bits_per_sample,
-            max_frames_per_packet: params.max_frames_per_packet,
-            extra_data: params.extra_data.clone(),
-        };
-        let index = match self.0.iter().position(|(cached, _)| *cached == key) {
-            Some(index) => {
-                self.0[index].1.reset();
-                index
-            }
-            None => {
-                let decoder = symphonia::default::get_codecs()
-                    .make_audio_decoder(params, &Default::default())?;
-                self.0.push((key, decoder));
-                self.0.len() - 1
-            }
-        };
-        let decoder = &mut self.0[index].1;
-        let mut frames = None;
-        while let Some(packet) = reader.next_packet()? {
-            if packet.track_id == track_id {
+            ClipDecoder::Symphonia(_, decoder) => {
                 let buffer = decoder.decode(&packet)?;
-                let frames = frames.get_or_insert_with(|| {
+                let capacity = self.capacity;
+                let frames = self.frames.get_or_insert_with(|| {
                     if buffer.num_planes() == 1 {
                         DecodedFrames::Mono(Vec::with_capacity(capacity))
                     } else {
@@ -567,30 +645,56 @@ impl Decoders {
                 append_frames(&buffer, frames)?;
             }
         }
-        Ok((
-            sample_rate,
-            frames.unwrap_or(DecodedFrames::Mono(Vec::new())),
-        ))
+        Ok(true)
+    }
+}
+
+/// A browser clip decoded over several frames, so a long one does not hold up the frame its turn comes in.
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) struct PartialClip(Box<ClipDecode>);
+
+#[cfg(any(target_arch = "wasm32", test))]
+impl PartialClip {
+    /// Opens `job`. Clips that stream, or that cannot be read, are done at once.
+    pub(crate) fn start(
+        job: ClipJob,
+        decoders: &mut Decoders,
+    ) -> Result<Self, Result<Media, String>> {
+        let (bytes, stream) = job;
+        match bytes {
+            Ok(bytes) if stream => Err(Media::web_stream(bytes).map_err(|error| error.to_string())),
+            Ok(bytes) => decoders
+                .open(bytes)
+                .map(|clip| Self(Box::new(clip)))
+                .map_err(|error| Err(error.to_string())),
+            Err(error) => Err(Err(error.to_string())),
+        }
+    }
+
+    /// Decodes packets until the clip is done or `pause` says so, at least one. Returns the clip when it is done,
+    /// or itself to go on with later.
+    pub(crate) fn run(
+        mut self,
+        mut pause: impl FnMut() -> bool,
+        decoders: &mut Decoders,
+        byte_counter: &Arc<AtomicUsize>,
+    ) -> Result<Result<Media, String>, Self> {
+        loop {
+            match self.0.step() {
+                Ok(true) if pause() => return Err(self),
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(error) => return Ok(Err(error.to_string())),
+            }
+        }
+        let (sample_rate, frames) = decoders.finish(*self.0);
+        let charge = ByteCharge::new(frames.sample_bytes(), Arc::clone(byte_counter));
+        Ok(Decoded::Frames(sample_rate, frames, charge).into_media())
     }
 }
 
 /// A clip to decode: the bytes read (or the read error) and whether it streams.
 pub(crate) type ClipJob = (Result<ClipBytes, Error>, bool);
-
-/// Decodes one read clip with the given decoder cache.
-#[cfg(target_arch = "wasm32")]
-pub(crate) fn decode_one(
-    job: ClipJob,
-    web: bool,
-    decoders: &mut Decoders,
-    byte_counter: Arc<AtomicUsize>,
-) -> Result<Media, String> {
-    let (bytes, stream) = job;
-    bytes
-        .and_then(|bytes| Media::decode(bytes, stream, web, decoders, &byte_counter))
-        .map_err(|error| error.to_string())
-        .and_then(Decoded::into_media)
-}
 
 /// Decodes each read clip with its own decoder cache per thread: up to 4 threads natively, one in the browser.
 pub(crate) fn decode_all(

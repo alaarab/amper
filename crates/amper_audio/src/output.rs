@@ -1045,6 +1045,43 @@ mod tests {
     }
 
     #[test]
+    fn a_browser_opus_music_cue_still_plays_as_a_voice() {
+        use crate::{Emit, PlayParams, bank::Bank};
+        use amper_client_core::DataPath;
+
+        let bank = DataPath::from_bytes(
+            "bank.json",
+            br#"{"theme":{"files":["theme.opus"],"bus":"music"}}"#.as_slice(),
+            0,
+        );
+        let bytes: Arc<[u8]> = Arc::from(&include_bytes!("../tests/fixtures/tone-stereo.opus")[..]);
+        let load = || {
+            let mut audio = Audio::with_capacity(4);
+            let read = Some(|_: &std::path::Path| Ok(bytes.clone().into()));
+            let bank = Bank::load(&bank, read, true, counter(), &Buses::default()).unwrap();
+            audio.install(bank).unwrap();
+            let theme = audio.sound("theme").unwrap();
+            assert!(matches!(
+                audio.sounds["theme"].media[0],
+                Media::WebStream(_)
+            ));
+            (audio, theme)
+        };
+        let params = PlayParams::default();
+        let plays: [fn(&mut Audio, crate::SoundId, &PlayParams) -> bool; 3] = [
+            |audio, theme, params| audio.play_one_shot(theme, Emit::Ui, params).is_some(),
+            |audio, theme, params| audio.play_loop(theme, Emit::Ui, params).is_some(),
+            |audio, theme, _| audio.music_stem(theme, 0.0, 1.0).is_some(),
+        ];
+        for play in plays {
+            let (mut audio, theme) = load();
+            assert!(play(&mut audio, theme, &params));
+            let clip = audio.sounds["theme"].media[0].samples().expect("decoded");
+            assert_eq!(clip.len(), 24_000);
+        }
+    }
+
+    #[test]
     fn web_bank_streams_music_through_a_bounded_buffer() {
         use crate::{bank::Bank, tests::test_wave};
         use amper_client_core::DataPath;

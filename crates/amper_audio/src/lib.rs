@@ -561,6 +561,9 @@ struct Decoding {
     decoded: Vec<Option<Result<Media, String>>>,
     #[cfg(target_arch = "wasm32")]
     decoders: bank::Decoders,
+    /// The job whose clip the last decode pass left part way.
+    #[cfg(target_arch = "wasm32")]
+    partial: Option<(usize, bank::PartialClip)>,
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -591,6 +594,35 @@ impl Decoding {
         self.cues.is_empty()
     }
 
+    /// Decodes a job's clip, going on where an earlier pass left it, until it is done or `pause` says so. Returns
+    /// whether it is done. A job that is already decoded is done.
+    fn decode_job(
+        &mut self,
+        job: usize,
+        pause: &dyn Fn() -> bool,
+        decoded_bytes: &Arc<AtomicUsize>,
+    ) -> bool {
+        let clip = match self.partial.take_if(|(part, _)| *part == job) {
+            Some((_, clip)) => Ok(clip),
+            None => {
+                let Some(clip) = self.jobs[job].take() else {
+                    return true;
+                };
+                bank::PartialClip::start(clip, &mut self.decoders)
+            }
+        };
+        match clip.map(|clip| clip.run(pause, &mut self.decoders, decoded_bytes)) {
+            Ok(Err(clip)) => {
+                self.partial = Some((job, clip));
+                false
+            }
+            Ok(Ok(media)) | Err(media) => {
+                self.decoded[job] = Some(media);
+                true
+            }
+        }
+    }
+
     /// Drops one cue's claim on its jobs; the last claim releases the job's bytes and decoded result.
     fn release(&mut self, jobs: &[usize]) {
         for &job in jobs {
@@ -612,9 +644,9 @@ pub(crate) struct DecodeGate {
     pub finished: std::sync::mpsc::Sender<()>,
 }
 
-/// Browser decoding between frames starts no new clip once this many milliseconds of the frame have gone to
-/// decoding (at least one clip per frame), so the first frames stay fast; a cue played before its turn still decodes
-/// its own clips at once.
+/// Browser decoding between frames stops once this many milliseconds of the frame have gone to decoding, part way
+/// through a long clip if need be (at least one packet per frame), so frames stay fast; a cue played before its turn
+/// still decodes its own clips at once.
 #[cfg(target_arch = "wasm32")]
 const DECODE_BUDGET_MS: f64 = 3.0;
 
@@ -946,6 +978,7 @@ impl Audio {
                 live,
                 logged: vec![false; job_count],
                 decoders: bank::Decoders::default(),
+                partial: None,
             }
         };
         self.decoding.push(decoding);
@@ -977,11 +1010,17 @@ impl Audio {
                 .and_then(|performance| started.map(|started| performance.now() - started))
         };
         #[cfg(target_arch = "wasm32")]
-        let mut started_clips = 0_usize;
-        #[cfg(target_arch = "wasm32")]
         let decoded_bytes = Arc::clone(&self.decoded_bytes);
+        // Without a clock, decode one packet per frame instead of the whole bank at once.
+        #[cfg(target_arch = "wasm32")]
+        let over_budget = || elapsed_ms().is_none_or(|elapsed| elapsed >= DECODE_BUDGET_MS);
         let mut index = 0;
         while index < self.decoding.len() {
+            // A later bank waits for the next frame once an earlier one has used this one up.
+            #[cfg(target_arch = "wasm32")]
+            if index > 0 && over_budget() {
+                break;
+            }
             #[cfg(not(target_arch = "wasm32"))]
             let empty = {
                 let decoding = &mut self.decoding[index];
@@ -1016,25 +1055,16 @@ impl Audio {
                 // Continue where the last frame stopped instead of rescanning decoded clips every frame.
                 let mut job = decoding.next_job;
                 while job < decoding.jobs.len() {
-                    // Without a clock, decode one clip per frame instead of the whole bank at once.
-                    let over_budget =
-                        elapsed_ms().is_none_or(|elapsed| elapsed >= DECODE_BUDGET_MS);
-                    if started_clips > 0 && over_budget {
+                    // Skip clips that only cues this bank no longer owns used.
+                    if decoding.live[job] == 0 {
+                        decoding.partial = None;
+                    } else if !decoding.decode_job(job, &over_budget, &decoded_bytes) {
                         break;
                     }
-                    // Skip clips that only cues this bank no longer owns used.
-                    if decoding.live[job] > 0
-                        && let Some(clip) = decoding.jobs[job].take()
-                    {
-                        decoding.decoded[job] = Some(bank::decode_one(
-                            clip,
-                            true,
-                            &mut decoding.decoders,
-                            Arc::clone(&decoded_bytes),
-                        ));
-                        started_clips += 1;
-                    }
                     job += 1;
+                    if over_budget() {
+                        break;
+                    }
                 }
                 decoding.next_job = job;
                 let sounds = &mut self.sounds;
@@ -1069,14 +1099,7 @@ impl Audio {
             .expect("cue found above");
         let (_, jobs) = decoding.cues.swap_remove(at);
         for &job in &jobs {
-            if let Some(clip) = decoding.jobs[job].take() {
-                decoding.decoded[job] = Some(bank::decode_one(
-                    clip,
-                    true,
-                    &mut decoding.decoders,
-                    Arc::clone(&decoded_bytes),
-                ));
-            }
+            decoding.decode_job(job, &|| false, &decoded_bytes);
         }
         let sounds = &mut self.sounds;
         let errors = &mut self.stats.decode_errors;
@@ -1095,6 +1118,22 @@ impl Audio {
         }
         if decoding.cues.is_empty() {
             self.decoding.remove(index);
+        }
+    }
+
+    /// Browser Opus music stays encoded for [Self::music]. A game may also play such a cue as a voice, which needs its
+    /// samples, so the first such play decodes it whole and keeps the result.
+    #[cfg(any(target_arch = "wasm32", test))]
+    fn decode_opus_voice(&mut self, sound: SoundId) {
+        let Some((name, cue)) = self.sounds.get_index_mut(sound.0 as usize) else {
+            return;
+        };
+        for media in &mut cue.media {
+            match media.whole_opus(&self.decoded_bytes) {
+                Some(Ok(whole)) => *media = whole,
+                Some(Err(error)) => log::warn!("{name}: {error}"),
+                None => {}
+            }
         }
     }
 
@@ -1279,6 +1318,8 @@ impl Audio {
         looped: Option<bool>,
         window: CueWindow,
     ) -> Option<VoiceHandle> {
+        #[cfg(any(target_arch = "wasm32", test))]
+        self.decode_opus_voice(sound);
         self.retire_voices();
         let cue = self.sounds.get_index(sound.0 as usize).map(|(_, cue)| cue);
         if cue.is_none() && self.wants_output {
