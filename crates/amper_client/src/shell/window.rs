@@ -199,12 +199,12 @@ const BACKGROUND_PIPELINES_PER_FRAME: usize = 4;
 #[cfg(target_arch = "wasm32")]
 const BACKGROUND_PIPELINE_BUDGET: std::time::Duration = std::time::Duration::from_millis(2);
 
-/// Waits for the eager WebGPU scene warm-up to complete.
-#[cfg(target_arch = "wasm32")]
 /// Time a frame may spend on the textures of the scene that comes next.
 #[cfg(target_arch = "wasm32")]
 const TEXTURES_AHEAD: std::time::Duration = std::time::Duration::from_millis(24);
 
+/// Waits for the eager WebGPU scene warm-up to complete.
+#[cfg(target_arch = "wasm32")]
 struct WarmGate(Arc<std::sync::OnceLock<std::time::Duration>>);
 
 #[cfg(target_arch = "wasm32")]
@@ -496,9 +496,9 @@ impl<G: Game> Live<G> {
     }
 
     /// Installs the scene renderer. Pack compilation can span later UI frames.
-    #[cfg(target_arch = "wasm32")]
     /// Uploads some of the scene's textures. True once the renderer finds all of them ready.
     /// Inside its constructor they would hold up the page for seconds.
+    #[cfg(target_arch = "wasm32")]
     fn textures_ahead(&mut self) -> Result<bool, Error> {
         let gpu = &self.surface.gpu;
         self.runtime.render_setup().upload_ahead(

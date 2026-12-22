@@ -94,9 +94,21 @@ pub(crate) fn optional_sidecar_missing(optional: bool, status: u16) -> bool {
     optional && matches!(status, 403 | 404)
 }
 
+/// Whether the same request can succeed a moment later: timeouts, rate limits and server trouble.
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) fn retriable(status: u16) -> bool {
+    matches!(status, 408 | 425 | 429 | 500..=599)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_passing_trouble_is_tried_again() {
+        assert!([408, 429, 500, 503].into_iter().all(retriable));
+        assert!(![200, 403, 404, 410].into_iter().any(retriable));
+    }
 
     #[test]
     fn forbidden_or_absent_responses_only_skip_implicit_sidecars() {

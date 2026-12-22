@@ -6,13 +6,13 @@ use js_sys::{Promise, Reflect, Uint8Array};
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::{JsFuture, spawn_local};
 use web_sys::{
-    AbortController, AbortSignal, IdleDeadline, IdleRequestOptions, Performance,
-    ReadableStreamDefaultReader, RequestInit, Response, Url, Window,
+    AbortController, AbortSignal, IdleDeadline, IdleRequestOptions, Performance, Url, Window,
 };
 
+use super::download::{Body, Download, Opened, js_error};
 use super::{Job, Message, Progress};
 use crate::import::ParsedGlb;
-use crate::io::{default_sidecar, optional_sidecar_missing, parse_sidecar};
+use crate::io::{default_sidecar, parse_sidecar};
 use crate::pack::MAX_PACK_SIZE;
 use crate::{
     Model, PackStep, STREAM_MIP_BYTES, STREAM_PACK_SOURCE_BYTES, StreamBudget, StreamLease,
@@ -152,16 +152,12 @@ async fn load(
             send_progress(len, Some(len));
             PackDownload::Embedded(bytes)
         } else {
-            let init = RequestInit::new();
-            init.set_signal(Some(signal));
-            let response = fetch_response(
-                budget.window.fetch_with_str_and_init(url, &init),
-                url,
-                false,
-            )
-            .await?
-            .ok_or("missing asset response")?;
-            PackDownload::Fetch(Body::new(&response, MAX_PACK_SIZE as u64)?)
+            let opened = Download::new(&budget.window, url)
+                .cancelled_by(signal)
+                .open(false)
+                .await?
+                .ok_or("missing asset response")?;
+            PackDownload::Fetch(Body::new(opened, MAX_PACK_SIZE as u64)?)
         };
         return load_pack(
             download,
@@ -186,17 +182,13 @@ async fn load(
         )
     } else {
         // The download itself is aborted with the request; the steps after it check between awaits.
-        let init = RequestInit::new();
-        init.set_signal(Some(signal));
-        let response = fetch_response(
-            budget.window.fetch_with_str_and_init(url, &init),
-            url,
-            false,
-        )
-        .await?
-        .ok_or("missing asset response")?;
-        let base = response.url();
-        let bytes = read_body(&response, MAX_PACK_SIZE as u64, &mut source, send_progress).await?;
+        let opened = Download::new(&budget.window, url)
+            .cancelled_by(signal)
+            .open(false)
+            .await?
+            .ok_or("missing asset response")?;
+        let base = opened.response.url();
+        let bytes = read_body(opened, MAX_PACK_SIZE as u64, &mut source, send_progress).await?;
         (bytes, base)
     };
     source.set(bytes.capacity());
@@ -214,11 +206,12 @@ async fn load(
             bytes.into_owned()
         } else {
             let url = path.as_path().to_str().ok_or("sidecar URL must be UTF-8")?;
-            let response = fetch(&budget.window, url, false)
+            let opened = Download::new(&budget.window, url)
+                .open(false)
                 .await?
                 .ok_or("missing sidecar response")?;
             read_body(
-                &response,
+                opened,
                 MAX_PACK_SIZE as u64,
                 &mut sources.track(false),
                 |_, _| {},
@@ -236,11 +229,14 @@ async fn load(
             .ok_or("missing GLB file name")?;
         let url =
             Url::new_with_base(&dependency_url_path(name)?, &base_url.href()).map_err(js_error)?;
-        if let Some(response) = fetch(&budget.window, &url.href(), true).await? {
+        if let Some(opened) = Download::new(&budget.window, &url.href())
+            .open(true)
+            .await?
+        {
             Some(parse_sidecar(
                 &path,
                 &read_body(
-                    &response,
+                    opened,
                     MAX_PACK_SIZE as u64,
                     &mut sources.track(false),
                     |_, _| {},
@@ -257,11 +253,13 @@ async fn load(
         check_cancelled(signal)?;
         let path = dependency_url_path(uri)?;
         let url = Url::new_with_base(&path, &base).map_err(js_error)?;
-        let response = fetch(&budget.window, &url.href(), false)
+        let opened = Download::new(&budget.window, &url.href())
+            .cancelled_by(signal)
+            .open(false)
             .await?
             .ok_or("missing GLB dependency response")?;
         let mut source = sources.track(true);
-        let bytes = read_body(&response, MAX_PACK_SIZE as u64, &mut source, |_, _| {}).await?;
+        let bytes = read_body(opened, MAX_PACK_SIZE as u64, &mut source, |_, _| {}).await?;
         dependencies.insert(uri.to_owned(), (bytes, source));
     }
     budget.yield_if_needed().await?;
@@ -309,7 +307,7 @@ impl<'a> PackDownload<'a> {
     fn stream(&self) -> ZpakStream {
         match self {
             Self::Embedded(bytes) => ZpakStream::with_source_len(bytes.len()),
-            Self::Fetch(body) => match body.total.and_then(|total| usize::try_from(total).ok()) {
+            Self::Fetch(body) => match body.total().and_then(|total| usize::try_from(total).ok()) {
                 Some(total) => ZpakStream::with_source_hint(total),
                 None => ZpakStream::default(),
             },
@@ -328,7 +326,7 @@ impl<'a> PackDownload<'a> {
             Self::Fetch(body) => {
                 let bytes = body.next().await?;
                 if bytes.is_some() {
-                    progress(body.received, body.total);
+                    progress(body.received(), body.total());
                 }
                 Ok(bytes.map(PackChunk::Fetch))
             }
@@ -532,124 +530,25 @@ impl FrameBudget {
     }
 }
 
-pub(super) async fn fetch(
-    window: &Window,
-    url: &str,
-    optional: bool,
-) -> Result<Option<Response>, Error> {
-    fetch_response(window.fetch_with_str(url), url, optional).await
-}
-
-async fn fetch_response(
-    promise: Promise,
-    url: &str,
-    optional: bool,
-) -> Result<Option<Response>, Error> {
-    #[cfg(feature = "load-profile")]
-    let _timer = crate::load_profile::Stage::Fetch.time();
-    let response: Response = JsFuture::from(promise)
-        .await
-        .map_err(js_error)?
-        .dyn_into()
-        .map_err(js_error)?;
-    if optional_sidecar_missing(optional, response.status()) {
-        return Ok(None);
-    }
-    if !response.ok() {
-        return Err(format!("fetch {url} returned HTTP {}", response.status()).into());
-    }
-    Ok(Some(response))
-}
-
-struct Body {
-    reader: ReadableStreamDefaultReader,
-    received: u64,
-    total: Option<u64>,
-    limit: u64,
-}
-
-impl Body {
-    fn new(response: &Response, limit: u64) -> Result<Self, Error> {
-        let body = response.body().ok_or("fetch response has no body")?;
-        let reader = body
-            .get_reader()
-            .dyn_into()
-            .map_err(|error| js_error(error.into()))?;
-        let total = response
-            .headers()
-            .get("content-length")
-            .map_err(js_error)?
-            .and_then(|value| value.parse().ok());
-        Ok(Self {
-            reader,
-            received: 0,
-            total,
-            limit,
-        })
-    }
-
-    async fn next(&mut self) -> Result<Option<Uint8Array>, Error> {
-        loop {
-            if let Some(chunk) = self.read_chunk().await? {
-                if chunk.length() != 0 {
-                    return Ok(Some(chunk));
-                }
-            } else {
-                return Ok(None);
-            }
-        }
-    }
-
-    async fn read_chunk(&mut self) -> Result<Option<Uint8Array>, Error> {
-        #[cfg(feature = "load-profile")]
-        let _timer = crate::load_profile::Stage::Fetch.time();
-        let result = JsFuture::from(self.reader.read()).await.map_err(js_error)?;
-        if Reflect::get(&result, &"done".into())
-            .map_err(js_error)?
-            .as_bool()
-            == Some(true)
-        {
-            return Ok(None);
-        }
-        let data = Reflect::get(&result, &"value".into()).map_err(js_error)?;
-        let chunk: Uint8Array = data.dyn_into().map_err(js_error)?;
-        self.received += u64::from(chunk.length());
-        if self.received > self.limit {
-            return Err("download exceeds the size limit".into());
-        }
-        Ok(Some(chunk))
-    }
-}
-
-impl Drop for Body {
-    fn drop(&mut self) {
-        // Attach a rejection handler to cancellation so a network error stays in the Rust result.
-        let cancelled = self.reader.cancel();
-        spawn_local(async move {
-            let _ = JsFuture::from(cancelled).await;
-        });
-    }
-}
-
 pub(super) async fn read_body(
-    response: &Response,
+    opened: Opened,
     limit: u64,
     source: &mut SourceReservation,
     mut progress: impl FnMut(u64, Option<u64>),
 ) -> Result<Vec<u8>, Error> {
-    let mut body = Body::new(response, limit)?;
+    let mut body = Body::new(opened, limit)?;
     let mut bytes = Vec::new();
     while let Some(chunk) = body.next().await? {
         let start = bytes.len();
         let len = chunk.length() as usize;
-        let expected = body.total.filter(|&total| total <= limit).unwrap_or(0) as usize;
+        let expected = body.total().filter(|&total| total <= limit).unwrap_or(0) as usize;
         if start == 0 && expected > len {
             bytes.reserve_exact(expected);
         }
         bytes.resize(start + len, 0);
         chunk.copy_to(&mut bytes[start..]);
         source.set(bytes.capacity());
-        progress(body.received, body.total);
+        progress(body.received(), body.total());
     }
     Ok(bytes)
 }
@@ -658,13 +557,13 @@ pub(super) async fn read_body(
 /// held twice while a `Vec` is converted. A body that turns out longer or shorter than the header said (a
 /// compressed response, whose header counts encoded bytes) or that has no length is collected and copied once.
 pub(super) async fn read_body_shared(
-    response: &Response,
+    opened: Opened,
     limit: u64,
     source: &mut SourceReservation,
 ) -> Result<Arc<[u8]>, Error> {
-    let mut body = Body::new(response, limit)?;
+    let mut body = Body::new(opened, limit)?;
     let total = body
-        .total
+        .total()
         .filter(|&total| total <= limit)
         .and_then(|total| usize::try_from(total).ok())
         .unwrap_or(0);
@@ -701,23 +600,16 @@ fn check_cancelled(signal: &AbortSignal) -> Result<(), Error> {
     }
 }
 
-fn js_error(value: JsValue) -> Error {
-    value
-        .as_string()
-        .unwrap_or_else(|| format!("{value:?}"))
-        .into()
-}
-
 pub(crate) async fn terrain_bytes(url: &str, limit: u64) -> std::io::Result<Vec<u8>> {
     let window = web_sys::window().ok_or_else(|| std::io::Error::other("no window"))?;
-    let init = web_sys::RequestInit::new();
-    init.set_signal(Some(&web_sys::AbortSignal::timeout_with_u32(10000)));
-    let response = fetch_response(window.fetch_with_str_and_init(url, &init), url, false)
+    let opened = Download::new(&window, url)
+        .timeout(10_000)
+        .open(false)
         .await
         .map_err(|e| std::io::Error::other(format!("{url}: {e}")))?
         .ok_or(std::io::ErrorKind::NotFound)?;
     read_body(
-        &response,
+        opened,
         limit,
         &mut SourceReservation {
             total: None,
