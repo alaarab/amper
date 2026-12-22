@@ -40,10 +40,11 @@ sha2.workspace = true
 notify = { workspace = true, optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
+log.workspace = true
 wasm-bindgen.workspace = true
 wasm-bindgen-futures.workspace = true
 js-sys.workspace = true
-web-sys = { workspace = true, features = ["AbortController", "AbortSignal", "RequestInit", "Headers", "IdleDeadline", "IdleRequestOptions", "Response", "ReadableStream", "ReadableStreamDefaultReader", "Url"] }
+web-sys = { workspace = true, features = ["AbortController", "AbortSignal", "RequestCache", "RequestInit", "Headers", "IdleDeadline", "IdleRequestOptions", "Response", "ReadableStream", "ReadableStreamDefaultReader", "Url"] }
 
 [lints]
 workspace = true

@@ -64,6 +64,33 @@ A game can add its own HTML around the canvas, a loading indicator, a title and 
 focusable if the game uses the keyboard. Pointer and gamepad input arrive through the shell; touch drives the same
 pointer path as a mouse.
 
+### When a file does not load
+
+The engine asks again for an asset that fails or stops partway, after 0.5, 1.5 and 4 seconds. If it still fails, the
+page shows a message with **Reload** and **Dismiss** buttons, and the asset reports its error as before. A file the
+server does not have (HTTP 403 or 404) reports its error at once, without a message. For files your game loads itself,
+call `amper_client::assets::download(url).await`. It does the same, and returns `None` for a missing file.
+
+The page loads the engine's script and wasm before any of that can help. Copy the functions in
+`crates/amper_assets/web/load.js` into the page's own module script and use them for those files:
+
+```html
+<script type="module">
+  // paste crates/amper_assets/web/load.js here
+  try {
+    const { default: init } = await amperImport('./lit_scene.js');
+    const wasm = await amperLoad('./lit_scene_bg.wasm', async response => WebAssembly.compile(await response.arrayBuffer()));
+    await init({ module_or_path: wasm });
+  } catch (error) {
+    console.error(error);
+    amperLoadFailed('The game did not load. Check your connection, then reload.');
+  }
+</script>
+```
+
+Use `amperLoad` for the page's own data files too. If your packaging script pastes the engine's scripts into the page,
+these functions are already there. Do not paste them twice.
+
 ## What differs from native
 
 - **One thread.** The frame, input, asset decoding and game logic all run on the main thread. Large texture decodes
