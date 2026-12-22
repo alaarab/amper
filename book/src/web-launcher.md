@@ -18,7 +18,9 @@
    Hide controls flagged by `realtimeGi`, `taa`, `motionBlur`,
    `materialLobes` and `probeRefresh` in `disabledEffects`.
 4. Open <http://localhost:8000/?amper-backend=webgl2> to test GL. Normally the page
-   probes for a WebGPU adapter before downloading wasm. If device creation fails or
+   checks for WebAssembly SIMD and a WebGPU adapter before downloading wasm. The
+   WebGPU build needs both. Without SIMD the page uses the WebGL2 build, which is
+   compiled without it, and `reasons` lists `simd-unavailable`. If device creation fails or
    the device is lost, the page starts over once on GL. Unsaved game state is lost.
    Reload manually to try WebGPU again.
 5. To check the snapshots, export `terrain_web` to `.scratch/valley`.

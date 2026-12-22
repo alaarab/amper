@@ -9,6 +9,13 @@ change a JSON key.
 
 ### Changed
 
+- The WebGPU browser build uses WebAssembly SIMD for animation, culling and other
+  vector maths. `amper export web` and `scripts/web` turn it on. The WebGL2 build
+  stays scalar, and the launcher now sends a browser without SIMD to it with the
+  reason `simd-unavailable`. Rules keep the same bits. Animation poses can
+  round differently in the last bits between the two builds. A game with its own
+  build script adds the flag to the WebGPU build only, and copies the new launcher with it
+  ([Building for the browser](book/src/browser.md#one-target-two-graphics-backends)).
 - Ogg Opus decodes with a fast transform instead of a direct sum, which cuts
   the decoder's work by a large factor for music and other full-band clips.
   Decoded samples can differ from before by a step or two of 16-bit rounding,

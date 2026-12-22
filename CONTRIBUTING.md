@@ -51,8 +51,9 @@ See the [release guide](docs/releases.md) for commands and runner setup.
 
 For browser changes, install the target with
 `rustup target add wasm32-unknown-unknown`. Build both backends with
-`cargo build --locked -p amper_client --features net,webgpu --target wasm32-unknown-unknown`
-and repeat with `net,webgl2`.
+`cargo build --locked -p amper_client --features net,webgpu --target wasm32-unknown-unknown --config .cargo/simd.toml`
+and `cargo build --locked -p amper_client --features net,webgl2 --target wasm32-unknown-unknown`.
+Only the WebGPU build uses SIMD.
 
 Run `python3 scripts/roadmap` from a checkout to reproduce the roadmap.
 Edit the reviewed issue #196 snapshot in `docs/roadmap-0.3.md` when plans
