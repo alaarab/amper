@@ -60,6 +60,8 @@ compile_error!("select either WebGPU or WebGL2");
 
 mod bloom;
 mod compile;
+#[doc(hidden)]
+pub use compile::{compile_aside, compiled};
 mod decal;
 pub use decal::Decal;
 mod fog;
