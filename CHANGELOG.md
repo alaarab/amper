@@ -13,6 +13,11 @@ change a JSON key.
   the page shows a message with a reload button. `amper_assets::download` does the same for
   files a game loads itself, and `crates/amper_assets/web/load.js` for the page's own files.
 
+### Fixed
+
+- On browser WebGPU, `data-amper-status` leaves `intro` within 15 seconds of the first picture
+  on a slow GPU too. In 0.3.16 that could take minutes.
+
 ## [0.3.16] - 2026-12-22
 
 ### Added

@@ -561,9 +561,9 @@ pub struct SurfaceGpu {
     #[cfg(target_arch = "wasm32")]
     check: PresentCheck,
     /// While a check is due: set once the browser has finished the last frame, how many frames
-    /// in a row it had by the next one, and how many frames have passed.
+    /// in a row it had by the next one, and when the check became due.
     #[cfg(target_arch = "wasm32")]
-    caught_up: Option<(Arc<std::sync::OnceLock<()>>, u32, u32)>,
+    caught_up: Option<(Arc<std::sync::OnceLock<()>>, u32, crate::clock::Instant)>,
     #[cfg(target_arch = "wasm32")]
     notify: Option<EventLoopProxy<Wake>>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -1291,9 +1291,9 @@ impl SurfaceGpu {
 #[cfg(target_arch = "wasm32")]
 const CHECK_AFTER_QUIET_FRAMES: u32 = 10;
 
-/// Frames after which the readback goes ahead anyway.
+/// The readback goes ahead after this long anyway.
 #[cfg(target_arch = "wasm32")]
-const CHECK_AFTER_FRAMES: u32 = 900;
+const CHECK_AFTER: std::time::Duration = std::time::Duration::from_secs(15);
 
 #[cfg(target_arch = "wasm32")]
 impl SurfaceGpu {
@@ -1309,17 +1309,17 @@ impl SurfaceGpu {
                 return;
             }
         }
-        let (quiet, waited) = match self.caught_up.take() {
-            Some((done, quiet, waited)) if done.get().is_some() => (quiet + 1, waited + 1),
-            Some((.., waited)) => (0, waited + 1),
-            None if due => (0, 0),
+        let (quiet, since) = match self.caught_up.take() {
+            Some((done, quiet, since)) if done.get().is_some() => (quiet + 1, since),
+            Some((.., since)) => (0, since),
+            None if due => (0, crate::clock::Instant::now()),
             None => return,
         };
         // The readback waits for all submitted work, seconds of it while a scene loads. Ask
         // once the scene is there and the browser keeps up with it, which a slow GPU may never.
-        if !scene || (quiet < CHECK_AFTER_QUIET_FRAMES && waited < CHECK_AFTER_FRAMES) {
+        if (!scene || quiet < CHECK_AFTER_QUIET_FRAMES) && since.elapsed() < CHECK_AFTER {
             let done = Arc::new(std::sync::OnceLock::new());
-            self.caught_up = Some((done.clone(), quiet, waited));
+            self.caught_up = Some((done.clone(), quiet, since));
             self.gpu.queue.on_submitted_work_done(move || {
                 let _ = done.set(());
             });

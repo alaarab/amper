@@ -2,7 +2,7 @@ use std::sync::{Arc, mpsc::Sender};
 use std::{cell::Cell, collections::BTreeMap, rc::Rc};
 
 use amper_client_core::{Error, asset_path::dependency_url_path};
-use js_sys::{Promise, Uint8Array};
+use js_sys::{Promise, Reflect, Uint8Array};
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::{JsFuture, spawn_local};
 use web_sys::{
@@ -12,7 +12,7 @@ use web_sys::{
 use super::download::{Body, Download, Opened, js_error};
 use super::{Job, Message, Progress};
 use crate::import::ParsedGlb;
-use crate::io::{default_sidecar, optional_sidecar_missing, parse_sidecar};
+use crate::io::{default_sidecar, parse_sidecar};
 use crate::pack::MAX_PACK_SIZE;
 use crate::{
     Model, PackStep, STREAM_MIP_BYTES, STREAM_PACK_SOURCE_BYTES, StreamBudget, StreamLease,
