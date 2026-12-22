@@ -1,9 +1,13 @@
 #[cfg(not(target_arch = "wasm32"))]
 mod bake;
+#[cfg(not(target_arch = "wasm32"))]
 mod export;
 #[cfg(not(target_arch = "wasm32"))]
 mod profile;
-#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+#[cfg(all(
+    feature = "editor",
+    not(any(target_arch = "wasm32", target_os = "android"))
+))]
 mod project_manager;
 mod scene;
 use amper_tools::netsim::{
@@ -49,7 +53,7 @@ static ALLOCATOR: CountingAllocator = CountingAllocator;
 
 fn main() -> std::process::ExitCode {
     let args: Vec<_> = std::env::args().skip(1).collect();
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(feature = "editor", not(target_arch = "wasm32")))]
     if args.first().is_some_and(|a| a == "plugin") {
         return match amper_plugin::command(&args[1..]) {
             Ok(()) => std::process::ExitCode::SUCCESS,
@@ -97,17 +101,22 @@ fn run(args: &[String]) -> Result<(), String> {
                 return Err("Android export failed".into());
             }
         }
+        #[cfg(not(target_arch = "wasm32"))]
         Some("export") => export::run(&args[1..])?,
         #[cfg(not(target_arch = "wasm32"))]
         Some("bake") => bake::run(&args[1..]).map_err(|e|e.to_string())?,
-        #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+        #[cfg(all(feature = "editor", not(any(target_arch = "wasm32", target_os = "android"))))]
         Some("hot") => amper_tools::editor::hot(&args[1..]).map_err(|e| e.to_string())?,
-        #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+        #[cfg(all(feature = "editor", not(any(target_arch = "wasm32", target_os = "android"))))]
         Some("new") => project_manager::create::cli(&args[1..]).map_err(|e|e.to_string())?,
-        #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+        #[cfg(all(feature = "editor", not(any(target_arch = "wasm32", target_os = "android"))))]
         Some("editor") if args.len()==1 => project_manager::run()?,
-        #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+        #[cfg(all(feature = "editor", not(any(target_arch = "wasm32", target_os = "android"))))]
         Some("editor") => amper_tools::editor::command(&args[1..]).map_err(|e|e.to_string())?,
+        #[cfg(not(feature = "editor"))]
+        Some(name @ ("plugin" | "hot" | "new" | "editor")) => {
+            return Err(format!("this build has no editor: rebuild with `--features editor` to use `amper {name}`"));
+        }
         Some("scene") => scene::run(&args[1..]).map_err(|e|e.to_string())?,
         #[cfg(unix)]
         Some("capture") => capture_cli::run(&args[1..]).map_err(|e| e.to_string())?,
@@ -184,6 +193,7 @@ fn run(args: &[String]) -> Result<(), String> {
         Some("profile") => profile::run(&args[1..]).map_err(|e|format!("profile: {e}"))?,
         #[cfg(not(target_arch = "wasm32"))]
         Some("ui-check") => ui_check::run(&args[1..])?,
+        #[cfg(not(target_arch = "wasm32"))]
         Some("audio-check") => audio_check::run(&args[1..]).map_err(|error| format!("audio-check: {error}"))?,
         #[cfg(not(target_arch = "wasm32"))]
         Some("pack") => {

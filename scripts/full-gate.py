@@ -93,6 +93,9 @@ def native():
     cargo("tests", "test --locked --workspace --no-fail-fast", shared="test")
     cargo("clippy", "clippy --locked --workspace --all-targets -- -D warnings")
     cargo("dev", "clippy --locked -p amper_client --features net,dev --all-targets -- -D warnings")
+    for name, features in [("lean", "--lib"), ("lean-golden", "--features golden --lib"),
+                           ("lean-cli", "--features cli,golden --bin amper")]:
+        cargo(name, f"clippy --locked -p amper_tools --no-default-features {features} -- -D warnings")
     flags = "-D rustdoc::broken_intra_doc_links -D rustdoc::private_intra_doc_links"
     cargo("doc", "doc --locked --workspace --no-deps", env=dict(os.environ, RUSTDOCFLAGS=flags))
     cargo("notices", "run --locked -p amper_tools --bin amper -- third-party --check")

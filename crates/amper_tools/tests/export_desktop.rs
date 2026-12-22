@@ -140,6 +140,7 @@ fn main() {}
     }
 }
 
+#[cfg(feature = "editor")] // Uses `amper new`.
 #[test]
 #[ignore = "builds the full starter twice with wasm32-unknown-unknown and wasm-bindgen CLI"]
 fn new_project_web_export() {

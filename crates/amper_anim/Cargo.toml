@@ -11,7 +11,18 @@ repository.workspace = true
 keywords = ["gamedev", "game-engine", "animation", "rendering"]
 categories = ["game-engines", "game-development"]
 
+[[example]]
+name = "uneven"
+required-features = ["physics"]
+
+[[test]]
+name = "depth"
+required-features = ["physics"]
+
 [features]
+default = ["physics"]
+# Ragdolls and foot planting against a physics world.
+physics = ["dep:amper_physics"]
 dev = []
 
 [dependencies]
@@ -19,7 +30,7 @@ serde.workspace = true
 serde_json.workspace = true
 amper_client_core.workspace = true
 amper_assets.workspace = true
-amper_physics = { path = "../amper_physics" }
+amper_physics = { path = "../amper_physics", optional = true }
 glam.workspace = true
 web-time.workspace = true
 

@@ -14,7 +14,7 @@ keywords = ["gamedev", "game-engine", "wgpu", "rendering", "wasm"]
 categories = ["game-engines", "game-development"]
 
 [features]
-default = []
+default = ["physics"]
 heap-scopes = ["amper_client_core/heap-scopes", "amper_net?/heap-scopes"]
 net = ["dep:amper_net", "dep:amper_core"]
 # The loopback match server of the browser_check example (ci/browser-check.sh).
@@ -22,6 +22,8 @@ net-server = ["net", "amper_net/server"]
 load-profile = ["amper_assets/load-profile", "amper_render/load-profile", "web-sys/console"]
 dev = ["dep:amper_edit", "load-profile", "amper_render/dev", "amper_anim/dev", "amper_vfx/dev", "amper_assets/dev", "amper_ui/dev"]
 capture = []
+# `anim::ragdoll` and foot planting. Games without physics turn the defaults off.
+physics = ["amper_anim/physics"]
 intro = []
 dynamic = []
 steam = ["amper_platform/steam"]

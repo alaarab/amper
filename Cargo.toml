@@ -62,7 +62,7 @@ amper_net = { version = "0.3.12", path = "crates/amper_net" }
 # M2 client (docs/specs/client.md)
 amper_client_core = { version = "0.3.12", path = "crates/amper_client_core" }
 amper_assets = { version = "0.3.12", path = "crates/amper_assets" }
-amper_anim = { version = "0.3.12", path = "crates/amper_anim" }
+amper_anim = { version = "0.3.12", path = "crates/amper_anim", default-features = false }
 amper_render = { version = "0.3.12", path = "crates/amper_render" }
 amper_2d = { version = "0.3.12", path = "crates/amper_2d" }
 amper_vfx = { version = "0.3.12", path = "crates/amper_vfx" }
@@ -70,7 +70,7 @@ amper_ui = { version = "0.3.12", path = "crates/amper_ui" }
 amper_audio = { version = "0.3.12", path = "crates/amper_audio" }
 amper_input = { version = "0.3.12", path = "crates/amper_input" }
 amper_platform = { version = "0.3.12", path = "crates/amper_platform" }
-amper_client = { version = "0.3.12", path = "crates/amper_client" }
+amper_client = { version = "0.3.12", path = "crates/amper_client", default-features = false }
 glam = { version = "0.34", features = ["bytemuck", "serde"] }
 bytemuck = { version = "1", features = ["derive"] }
 indexmap = "2"
