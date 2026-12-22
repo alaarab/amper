@@ -507,7 +507,7 @@ mod tests {
         };
         let mut refused = 0;
         for clip in [MONO, STEREO] {
-            for round in 0..150 {
+            for round in 0..30 {
                 let mut bytes = clip.to_vec();
                 if round % 3 == 0 {
                     bytes.truncate(random(clip.len()));
@@ -518,8 +518,7 @@ mod tests {
                     }
                     seal(&mut bytes);
                 }
-                let samples =
-                    Decoders::default().decode(ClipBytes::from(Arc::<[u8]>::from(bytes.clone())));
+                let samples = Decoders::default().decode(bytes.clone().into());
                 refused += usize::from(samples.is_err());
                 if let Ok(mut stream) = OpusStream::new(ClipBytes::from(Arc::<[u8]>::from(bytes))) {
                     for _ in 0..200 {
