@@ -220,8 +220,12 @@ const MAX_RELOAD_ATTEMPTS: u32 = 3;
 /// always progresses and a submission can overshoot by at most one mip.
 pub const STREAM_DECODE_BUDGET: usize = 4 << 20;
 
-/// Material pipelines a browser compiles at once in the background.
-const COMPILING_MATERIALS: usize = 8;
+/// Pause after a background pipeline, as a multiple of the time it took.
+const BACKGROUND_PAUSE: u32 = 3;
+
+/// A background pipeline that takes longer than this no longer holds up the others. Its
+/// first draw still waits for it.
+const COMPILING_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Total streamed texture bytes a main view may upload per submission.
 const STREAM_UPLOAD_BUDGET: usize = 4 << 20;
@@ -343,8 +347,8 @@ pub struct Renderer {
     on_demand: bool,
     /// Unbuilt pipelines of uploaded models, and the model generation they were listed at.
     deferred_materials: VecDeque<LazyPipeline>,
-    /// Pipelines the driver is compiling, oldest first.
-    compiling_materials: VecDeque<LazyPipeline>,
+    /// The pipeline the driver is compiling in the background, and since when.
+    compiling_material: Option<(LazyPipeline, Instant)>,
     deferred_generation: Option<u64>,
     background_after: Option<Instant>,
     warming: bool,
@@ -1269,7 +1273,7 @@ impl Renderer {
             live_shaders,
             on_demand,
             deferred_materials: VecDeque::new(),
-            compiling_materials: VecDeque::new(),
+            compiling_material: None,
             deferred_generation: None,
             background_after: None,
             programs,
@@ -1453,9 +1457,9 @@ impl Renderer {
     }
 
     /// Builds up to `max_pipelines` main-view material pipelines after the first present, for
-    /// models that are uploaded but not drawn yet. The driver compiles them while frames go on,
-    /// a few at once, where it can. Elsewhere one pipeline can exceed the budget by itself, and
-    /// the next then waits three times as long. Preview and diagnostic variants are built on demand.
+    /// models that are uploaded but not drawn yet. The driver compiles them one at a time while
+    /// frames go on, with a pause after each, where it can. Elsewhere one pipeline can exceed
+    /// the budget by itself. Preview and diagnostic variants are built on demand.
     pub fn prepare_background_pipelines(
         &mut self,
         max_pipelines: usize,
@@ -1468,15 +1472,15 @@ impl Renderer {
         if self.background_after.is_some_and(|after| started < after) {
             return;
         }
-        // Ask the oldest first. Each question costs a little even when the answer is no.
-        for _ in 0..self.compiling_materials.len().min(max_pipelines) {
-            let Some(pipeline) = self.compiling_materials.pop_front() else {
-                break;
-            };
-            if !pipeline.is_ready() && !pipeline.poll() {
-                self.compiling_materials.push_front(pipeline);
-                break;
+        let mut pause = std::time::Duration::ZERO;
+        if let Some((pipeline, since)) = &self.compiling_material {
+            let compiling = since.elapsed();
+            if !pipeline.is_ready() && !pipeline.poll() && compiling < COMPILING_LIMIT {
+                return;
             }
+            // Compiling slows the browser's drawing too. Leave it alone for a while after each.
+            pause = compiling * BACKGROUND_PAUSE;
+            self.compiling_material = None;
         }
         if self.deferred_generation != Some(self.models.generation) {
             self.deferred_generation = Some(self.models.generation);
@@ -1491,25 +1495,30 @@ impl Renderer {
                 .into_iter()
                 .flat_map(|program| &self.programs[program].pipelines)
                 .map(|pipeline| &pipeline.gpu)
-                .filter(|gpu| !gpu.is_ready() && !self.compiling_materials.contains(gpu))
+                .filter(|gpu| !gpu.is_ready())
                 .cloned()
                 .collect();
         }
-        for _ in 0..max_pipelines {
-            if self.compiling_materials.len() >= COMPILING_MATERIALS || started.elapsed() >= budget
-            {
-                break;
+        if pause.is_zero() {
+            for _ in 0..max_pipelines {
+                if started.elapsed() >= budget {
+                    break;
+                }
+                let Some(pipeline) = self.deferred_materials.pop_front() else {
+                    break;
+                };
+                if !pipeline.is_ready() && !pipeline.poll() {
+                    self.compiling_material = Some((pipeline, started));
+                    return;
+                }
             }
-            let Some(pipeline) = self.deferred_materials.pop_front() else {
-                break;
-            };
-            if !pipeline.is_ready() && !pipeline.poll() {
-                self.compiling_materials.push_back(pipeline);
+            // Without background compiling, the driver made this thread wait instead.
+            let spent = started.elapsed();
+            if spent > budget * 4 {
+                pause = spent * BACKGROUND_PAUSE;
             }
         }
-        // A driver that made this thread wait gets fewer turns.
-        let spent = started.elapsed();
-        self.background_after = (spent > budget * 4).then(|| Instant::now() + spent * 3);
+        self.background_after = (!pause.is_zero()).then(|| Instant::now() + pause);
     }
 
     /// Override main-view resolution independently of the preset. Pass None to restore
