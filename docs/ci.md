@@ -6,6 +6,10 @@ rendering checks, the full gate, Windows hardware, browser backends, FXC
 and a downstream build. See [Heavy CI setup](releases.md#heavy-ci-setup).
 The following sections also document standalone diagnostics.
 
+Actions also runs the `amper_core` tests as a release `wasm32-wasip1` module in Node with `.cargo/simd.toml`, the
+instruction set of the WebGPU browser build. `crates/amper_core/tests/simd_parity.rs` pins loops the compiler
+vectorises to the bits of the native build. The WebGL2 browser build has no SIMD, so browsers without it can still play.
+
 ## The CI image
 
 `ci/Dockerfile` pins every input: the Ubuntu base by digest, apt by a `snapshot.ubuntu.com` timestamp, Mesa by a
