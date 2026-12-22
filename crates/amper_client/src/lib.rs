@@ -90,6 +90,8 @@ pub use amper_ui as ui;
 pub use amper_vfx as vfx;
 
 pub mod app;
+pub mod intro;
+pub use intro::Intro;
 mod clipboard;
 pub mod clock;
 pub mod cues;

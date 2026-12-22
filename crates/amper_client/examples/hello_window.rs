@@ -34,6 +34,15 @@ fn config() -> AppConfig {
     AppConfig {
         title: "Hello, Amper",
         settings_key: "amper-hello-window",
+        // The iOS simulator check sets AMPER_INTRO=1 to play the startup intro.
+        intro: if cfg!(feature = "intro")
+            && (cfg!(target_arch = "wasm32")
+                || std::env::var_os("AMPER_INTRO").is_some_and(|v| v == "1"))
+        {
+            amper_client::Intro::Amperhall
+        } else {
+            amper_client::Intro::None
+        },
         ..AppConfig::default()
     }
 }

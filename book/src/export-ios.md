@@ -103,3 +103,15 @@ iPad. It needs the Rust sources at build time.
    paused audio and stopped rendering. Return to the game. Check that the
    surface returns, audio resumes and no finger stays down. The starter
    has no interactive controls or audio, so use your game for these checks.
+
+## Launch background
+
+The generated project includes a universal sRGB color asset named
+`LaunchBackground`. The `UILaunchScreen` dictionary selects it with
+`UIColorName`. The example bundler compiles the same catalog with `actool`.
+Keep the catalog in the application target when customizing the project.
+The default is coal (`#120f0e`), even with the intro disabled. Set a custom
+sRGB color with `amper export ios --launch-background '#203040'`.
+Only the [optional publisher intro](startup-intro.md) sets the runtime UIKit
+window, view and layer backgrounds to coal. Check cold launch on a device
+in both appearance modes after changing the catalog.

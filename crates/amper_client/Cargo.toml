@@ -22,6 +22,7 @@ net-server = ["net", "amper_net/server"]
 load-profile = ["amper_assets/load-profile", "amper_render/load-profile", "web-sys/console"]
 dev = ["dep:amper_edit", "load-profile", "amper_render/dev", "amper_anim/dev", "amper_vfx/dev", "amper_assets/dev", "amper_ui/dev"]
 capture = []
+intro = []
 dynamic = []
 steam = ["amper_platform/steam"]
 webgpu = ["amper_render/webgpu"]
@@ -91,6 +92,10 @@ amper_derive.workspace = true
 amper_client_practice = { package = "amper_client", path = ".", features = ["net"] }
 # The UI inspector in the headless UI tests, without the rest of `dev`.
 amper_ui = { workspace = true, features = ["dev"] }
+
+[[example]]
+name = "intro_capture"
+required-features = ["capture", "intro"]
 
 [[example]]
 name = "hello_window_android"

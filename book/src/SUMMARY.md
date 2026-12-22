@@ -15,6 +15,7 @@
   - [Migrating from Train 57 to 58](migrating-57-to-58.md)
   - [Migrating from Train 58 to 59](migrating-58-to-59.md)
 - [Start a project](project-manager.md)
+- [Play a startup intro](startup-intro.md)
 - [Share a starter](share-starter.md)
   - [Play Saffron Station](starter-kits.md)
   - [Check starter content after an edit](starter-content.md)

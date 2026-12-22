@@ -100,9 +100,9 @@ impl Staging {
         // Wait for this copy while subsequent frames can remain queued.
         device.poll(PollType::Wait {
             submission_index: Some(submission),
-            timeout: None,
+            timeout: Some(std::time::Duration::from_secs(10)),
         })?;
-        receive.recv()??;
+        receive.recv_timeout(std::time::Duration::from_secs(1))??;
         let slice = self.buffer.slice(..);
         let image = slice.get_mapped_range().map(|data| {
             let [width, height] = self.size;

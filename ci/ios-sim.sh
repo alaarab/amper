@@ -17,7 +17,11 @@ xcodebuild -version | tee "$out/xcode.txt"
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$HOME/.cache/amper-ios-target}
 examples=(hello_window touch_controls sign_in)
 for example in "${examples[@]}"; do
-  nice -n 19 scripts/ios-app "$example" | tee "$out/build-$example.txt"
+  if [[ $example == hello_window ]]; then
+    nice -n 19 scripts/ios-app "$example" --features intro
+  else
+    nice -n 19 scripts/ios-app "$example"
+  fi | tee "$out/build-$example.txt"
 done
 
 # The newest iOS runtime and the newest iPhone it supports.
@@ -60,9 +64,27 @@ run_one() {
     xcrun simctl io "$udid" screenshot "$out/$name-resumed.png"
     alive "$name" "$id" resume "$example"
     xcrun simctl terminate "$udid" "$id"
+    local attempt
+    for attempt in $(seq 1 50); do
+      kill -0 "$console" 2>/dev/null || break
+      sleep 0.2
+    done
+    if kill -0 "$console" 2>/dev/null; then
+      kill "$console" 2>/dev/null || true
+      echo "$name console timeout after termination" >&2
+      return 1
+    fi
     wait "$console" 2>/dev/null || true
     grep -h "amper ios geometry" "$out/$name-stdout.txt" || true
   done
+  [ "$example" = hello_window ] && intro_pass "$example" "$id"
+  return 0
+}
+# hello_window again with the startup intro on: a screenshot while the intro plays, then a
+# background and foreground in the middle of it. The resumed screenshot must show the sample
+# and the geometry lines a single Metal sublayer.
+intro_pass() {
+  python3 ci/ios-intro.py "$udid" "$2" "$out/$1-intro"
 }
 # Send the app to the background by opening Settings. A freshly booted simulator sometimes
 # refuses the first launch, so try a few times.
@@ -101,6 +123,6 @@ run_sim() {
   for example in "$@"; do run_one "$example"; done
 }
 export SIMCTL_CHILD_RUST_BACKTRACE=1 SIMCTL_CHILD_RUST_LOG=info
-export -f run_sim run_one alive background; export udid out CARGO_TARGET_DIR
+export -f run_sim run_one intro_pass alive background; export udid out CARGO_TARGET_DIR
 ${AMPER_SIM_WRAPPER:-} bash -c 'run_sim "$@"' run_sim "${examples[@]}"
 echo "ios-sim: ${examples[*]} launched and resumed; screenshots in $out"

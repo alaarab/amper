@@ -61,7 +61,7 @@ fn target(root: &Path) -> io::Result<(&'static str, String)> {
     Ok(("bin", name.to_owned()))
 }
 
-pub(super) fn generate(root: &Path, out: &Path, release: bool) -> io::Result<()> {
+pub(super) fn generate(root: &Path, out: &Path, release: bool, background: &str) -> io::Result<()> {
     let root = root.canonicalize()?;
     let (kind, name) = target(&root)?;
     fs::create_dir_all(out)?;
@@ -75,7 +75,25 @@ pub(super) fn generate(root: &Path, out: &Path, release: bool) -> io::Result<()>
     let spec = include_str!("ios.yml").replace("@CONFIG@", config);
     let settings = format!("{}\n{kind}\n{name}\n", relative(&root, &dir)?);
     let build = include_str!("ios.sh").replace("@PROFILE@", super::release_profile(&root)?);
+    let mut color: Value = serde_json::from_str(include_str!(
+        "Launch.xcassets/LaunchBackground.colorset/Contents.json"
+    ))?;
+    let hex = super::launch_background(background)?.to_ascii_uppercase();
+    for (index, channel) in ["red", "green", "blue"].into_iter().enumerate() {
+        let start = 1 + index * 2;
+        color["colors"][0]["color"]["components"][channel] =
+            Value::String(format!("0x{}", &hex[start..start + 2]));
+    }
+    let color = serde_json::to_string_pretty(&color)?;
     let files = [
+        (
+            "Launch.xcassets/Contents.json",
+            include_str!("Launch.xcassets/Contents.json"),
+        ),
+        (
+            "Launch.xcassets/LaunchBackground.colorset/Contents.json",
+            color.as_str(),
+        ),
         ("project.yml", spec.as_str()),
         ("build.sh", build.as_str()),
         ("game.txt", &settings),
@@ -85,6 +103,16 @@ pub(super) fn generate(root: &Path, out: &Path, release: bool) -> io::Result<()>
     let overrides = dir.join("Game.xcconfig");
     if overrides.is_symlink() || (overrides.exists() && (!ours || !overrides.is_file())) {
         return Err(io::Error::other("expected an exported Game.xcconfig"));
+    }
+    let catalogs = [
+        "Launch.xcassets",
+        "Launch.xcassets/LaunchBackground.colorset",
+    ];
+    for catalog in catalogs {
+        let path = dir.join(catalog);
+        if path.is_symlink() || (path.exists() && (!ours || !path.is_dir())) {
+            return Err(io::Error::other("expected an exported launch catalog"));
+        }
     }
     for (file, _) in files {
         let path = dir.join(file);
@@ -101,6 +129,9 @@ pub(super) fn generate(root: &Path, out: &Path, release: bool) -> io::Result<()>
     }
     if !overrides.exists() {
         fs::write(overrides, include_str!("ios.xcconfig"))?;
+    }
+    for catalog in catalogs {
+        fs::create_dir_all(dir.join(catalog))?;
     }
     for (file, data) in files {
         fs::write(dir.join(file), data)?;
@@ -127,12 +158,22 @@ fn exports_portable_game_and_switches_scheme() {
     fs::create_dir_all(&out).unwrap();
     let existing = out.join("build.sh");
     fs::write(&existing, "original").unwrap();
-    assert!(generate(&root, &out, false).is_err());
+    assert!(generate(&root, &out, false, super::LAUNCH_BACKGROUND).is_err());
     assert_eq!(fs::read_to_string(&existing).unwrap(), "original");
     assert!(!out.join("project.yml").exists());
     fs::remove_file(&existing).unwrap();
     for (release, config) in [(false, "Debug"), (true, "Release")] {
-        generate(&root, &out, release).unwrap();
+        generate(
+            &root,
+            &out,
+            release,
+            if release {
+                "#AbCdef"
+            } else {
+                super::LAUNCH_BACKGROUND
+            },
+        )
+        .unwrap();
         assert_eq!(
             fs::read_to_string(out.join("game.txt")).unwrap(),
             "./../my game\nbin\ndemo\n"
@@ -152,6 +193,15 @@ fn exports_portable_game_and_switches_scheme() {
         let spec = fs::read_to_string(out.join("project.yml")).unwrap();
         assert!(spec.contains(&format!("config: {config}")));
         assert!(spec.contains("build.sh"));
+        assert!(spec.contains("UIColorName: LaunchBackground"));
+        let color: Value = serde_json::from_slice(
+            &fs::read(out.join("Launch.xcassets/LaunchBackground.colorset/Contents.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            color["colors"][0]["color"]["components"]["red"],
+            if release { "0xAB" } else { "0x12" }
+        );
         let target = spec.split_once("targets:").unwrap().1;
         for key in [
             "MARKETING_VERSION",

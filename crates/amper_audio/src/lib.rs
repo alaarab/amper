@@ -1151,6 +1151,15 @@ impl Audio {
         self.sounds.get_index_of(name).map(|i| SoundId(i as u32))
     }
 
+    /// Release the bank's reference to a synchronously loaded cue's media.
+    /// Active voices own their samples through playback or a fade. The name
+    /// and ID stay reserved. Reload the bank before playing the cue again.
+    pub fn release_media(&mut self, sound: SoundId) {
+        if let Some((_, cue)) = self.sounds.get_index_mut(sound.0 as usize) {
+            cue.media.clear();
+        }
+    }
+
     /// Plays a cue using the bank's loop flag. A handle identifies just this instance.
     pub fn play(&mut self, sound: SoundId, at: Emit, params: &PlayParams) -> Option<VoiceHandle> {
         self.play_cue(sound, at, params, None)

@@ -529,9 +529,24 @@ const SURFACE_RECREATIONS: u8 = if cfg!(target_arch = "wasm32") { 1 } else { 3 }
 
 /// Window surface, graphics device and active presentation configuration.
 pub struct SurfaceGpu {
+    #[cfg(all(feature = "capture", not(target_arch = "wasm32")))]
+    pub(super) recording: Option<crate::capture::startup::Recording>,
+    intro: Option<crate::intro::Player>,
+    skip_intro: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    worker: Option<crate::intro::Worker>,
+    #[cfg(not(target_arch = "wasm32"))]
+    destroy_on_return: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    paused_at: Option<std::time::Instant>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pause_duration: std::time::Duration,
+    #[cfg(not(target_arch = "wasm32"))]
+    intro_started: Option<std::time::Instant>,
+    #[cfg(not(target_arch = "wasm32"))]
+    dirty: bool,
     instance: Instance,
-    /// The window surface. `None` while the app is suspended on a platform that takes the window
-    /// away (Android, iOS); the device, pipelines and assets stay for [`SurfaceGpu::restore`].
+    /// Absent during a worker loan or when the platform takes the window away.
     surface: Option<Surface<'static>>,
     config: SurfaceConfiguration,
     supported: Vec<WgpuMode>,
@@ -560,6 +575,179 @@ pub struct Acquired {
 }
 
 impl SurfaceGpu {
+    pub(super) fn playing(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.worker.is_some() {
+            return true;
+        }
+        self.intro.is_some()
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(super) fn resume_intro(&mut self) {
+        if let Some(intro) = &mut self.intro {
+            intro.resume();
+        }
+    }
+
+    pub(super) fn update_intro_area(&mut self, area: crate::ui::SafeArea) {
+        if let Some(intro) = &mut self.intro {
+            intro.area = area;
+        }
+    }
+
+    pub(super) fn skip(&mut self) {
+        self.skip_intro = true;
+        if let Some(player) = &mut self.intro {
+            player.skip();
+        }
+    }
+
+    pub(super) fn prepare_intro(
+        &mut self,
+        window: &Arc<Window>,
+        area: crate::ui::SafeArea,
+    ) -> Result<Option<Acquired>, Error> {
+        let Some(frame) = self.acquire(window)? else {
+            return Ok(None);
+        };
+        self.intro = Some(crate::intro::Player::new(&self.gpu, self.format(), area)?);
+        Ok(Some(frame))
+    }
+
+    pub(super) fn intro_frame(&mut self, window: &Window, frame: Acquired) -> Result<(), Error> {
+        let player = self.intro.as_mut().ok_or("intro unavailable")?;
+        window.pre_present_notify();
+        #[cfg(all(feature = "capture", not(target_arch = "wasm32")))]
+        {
+            player.recording = self.recording.clone();
+        }
+        crate::intro::guard(|| player.present(&self.gpu, frame.texture, || false))?;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.intro_started = Some(std::time::Instant::now());
+            super::timing::mark("intro start", "");
+        }
+        self.recreated = 0;
+        if frame.reconfigure {
+            self.configure(window);
+        }
+        Ok(())
+    }
+
+    pub(super) fn abandon_intro(&mut self, error: &Error) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let elapsed = self
+                .intro_started
+                .take()
+                .map_or(0., |start| start.elapsed().as_secs_f32());
+            eprintln!("amper:intro abandon {error}");
+            eprintln!("amper:intro end elapsed={elapsed:.3} reason=abandoned");
+        }
+        #[cfg(target_arch = "wasm32")]
+        log::warn!("intro disabled: {error}");
+        self.intro = None;
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn animate(&mut self) -> Result<(), Error> {
+        if let Some(player) = self.intro.take() {
+            self.worker = Some(crate::intro::Worker::spawn(
+                &mut self.surface,
+                player,
+                &self.gpu,
+            )?);
+        }
+        Ok(())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn collect_stopped(&mut self, window: &Arc<Window>) -> Result<(), Error> {
+        if self.worker.as_ref().is_some_and(|worker| worker.retired()) {
+            self.handoff(window)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn reclaim(&mut self, suspend: bool) -> bool {
+        let Some(worker) = &mut self.worker else {
+            return true;
+        };
+        #[cfg(feature = "capture")]
+        let recording = self.recording.is_some();
+        #[cfg(not(feature = "capture"))]
+        let recording = false;
+        let returned = worker.finish(suspend, recording);
+        match returned {
+            Ok(None) => return false,
+            Ok(Some((surface, result))) => {
+                if !self.destroy_on_return {
+                    self.surface = Some(surface);
+                }
+                match result {
+                    Ok((mut player, exit)) => {
+                        self.dirty |= exit != crate::intro::Exit::Stopped;
+                        player.exclude_pause(std::mem::take(&mut self.pause_duration));
+                        eprintln!("amper:intro handoff elapsed={:.3}", player.elapsed());
+                        self.intro = Some(player);
+                    }
+                    Err(error) => {
+                        self.abandon_intro(&error.into());
+                        self.dirty = true;
+                    }
+                }
+            }
+            Err(error) => {
+                // Channel disconnection means the worker dropped its surface.
+                self.abandon_intro(&error);
+            }
+        }
+        self.destroy_on_return = false;
+        self.worker = None;
+        true
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn handoff(&mut self, window: &Arc<Window>) -> Result<bool, Error> {
+        if self.worker.is_none() {
+            return Ok(true);
+        }
+        if !self.reclaim(false) {
+            return Ok(false);
+        }
+        if self.surface.is_none() {
+            self.restore(window)?;
+        } else if std::mem::take(&mut self.dirty) {
+            self.configure(window);
+        }
+        Ok(true)
+    }
+
+    fn overlay(&mut self, view: &wgpu::TextureView) {
+        if self.skip_intro {
+            self.skip();
+        }
+        let Some(intro) = &mut self.intro else {
+            return;
+        };
+        match crate::intro::guard(|| {
+            Ok(intro.paint(&self.gpu.device, &self.gpu.queue, view, self.size, true))
+        }) {
+            Ok(false) => (),
+            Ok(true) => {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    intro.end();
+                    self.intro_started = None;
+                }
+                self.intro = None;
+            }
+            Err(error) => self.abandon_intro(&error),
+        }
+    }
+
     /// Initialize a surface and compatible device for the window.
     ///
     /// # Errors
@@ -640,12 +828,39 @@ impl SurfaceGpu {
         if !config.format.is_srgb() {
             config.view_formats.push(config.format.add_srgb_suffix());
         }
+        #[cfg(all(feature = "capture", not(target_arch = "wasm32")))]
+        if crate::capture::startup::enabled() {
+            if !surface
+                .get_capabilities(&gpu.adapter)
+                .usages
+                .contains(wgpu::TextureUsages::COPY_SRC)
+            {
+                return Err("surface cannot be read for startup recording".into());
+            }
+            config.usage |= wgpu::TextureUsages::COPY_SRC;
+        }
         surface.configure(&gpu.device, &config);
         #[cfg(target_arch = "wasm32")]
         super::marks::mark("amper:surface");
         Ok(Self {
             instance,
             surface: Some(surface),
+            #[cfg(all(feature = "capture", not(target_arch = "wasm32")))]
+            recording: None,
+            intro: None,
+            skip_intro: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            worker: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            destroy_on_return: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            paused_at: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            pause_duration: std::time::Duration::ZERO,
+            #[cfg(not(target_arch = "wasm32"))]
+            intro_started: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            dirty: false,
             config,
             supported,
             gpu,
@@ -738,19 +953,43 @@ impl SurfaceGpu {
         )
     }
 
-    /// Releases the surface while the app is in the background. The device, queue, pipelines and
-    /// assets stay; [`Self::restore`] makes a surface for the next window and configures it. The
-    /// caller releases the frame's surface texture first.
-    pub fn suspend(&mut self) {
-        self.surface = None;
+    /// Revoke presentation even when the window keeps its surface across suspend.
+    pub(super) fn stop_presenting(&mut self, release: bool) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.playing() {
+            self.paused_at.get_or_insert_with(std::time::Instant::now);
+            self.destroy_on_return = release;
+            self.reclaim(true);
+        }
+        if release {
+            self.surface = None;
+        }
     }
 
     /// Creates the surface again for `window` (the same one on iOS and in the browser, a new one
     /// on Android) and configures it. The GPU device is reused, so a game does not re-initialise.
     pub fn restore(&mut self, window: &Arc<Window>) -> Result<(), Error> {
         self.size = drawable_size(window);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if let Some(start) = self.paused_at.take() {
+                let pause = start.elapsed();
+                if let Some(intro) = &mut self.intro {
+                    intro.exclude_pause(pause);
+                } else if self.worker.is_some() {
+                    self.pause_duration += pause;
+                }
+            }
+            // A slow acquire can outlive the lifecycle callback. The original
+            // surface is still on loan. Never create a parallel Metal layer.
+            if !self.reclaim(false) {
+                self.dirty = true;
+                return Ok(());
+            }
+            self.dirty = false;
+        }
         if let Some(surface) = &self.surface {
-            // A browser tab kept its surface; it only needs the size and present mode again.
+            // A browser tab or UIKit view kept its surface.
             self.configure_window(surface, window);
             return Ok(());
         }
@@ -808,6 +1047,10 @@ impl SurfaceGpu {
     }
 
     pub(super) fn configure(&mut self, window: &Window) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.worker.is_some() {
+            self.dirty = true;
+        }
         if let Some(surface) = &self.surface {
             self.configure_window(surface, window);
         }
@@ -835,6 +1078,10 @@ impl SurfaceGpu {
     /// Reports unrecoverable surface or device failures.
     pub fn acquire(&mut self, window: &Arc<Window>) -> Result<Option<Acquired>, Error> {
         if self.size.contains(&0) {
+            return Ok(None);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if !self.handoff(window)? {
             return Ok(None);
         }
         let Some(surface) = self.surface.as_ref() else {
@@ -908,6 +1155,10 @@ impl SurfaceGpu {
         }));
         self.gpu.queue.submit([encoder.finish()]);
         window.pre_present_notify();
+        #[cfg(feature = "capture")]
+        if let Some(recording) = &self.recording {
+            recording.write(&self.gpu, &frame.texture.texture)?;
+        }
         self.gpu.queue.present(frame.texture);
         if frame.reconfigure {
             self.configure(window);
@@ -935,6 +1186,11 @@ impl SurfaceGpu {
                 ..Default::default()
             });
         let sample = renderer.draw_first_frame(&self.gpu, &view, self.size, frame)?;
+        self.overlay(&view);
+        #[cfg(all(feature = "capture", not(target_arch = "wasm32")))]
+        if let Some(recording) = &self.recording {
+            recording.write(&self.gpu, &acquired.texture.texture)?;
+        }
         Ok(self.finish_present(window, acquired, sample, renderer))
     }
 
@@ -967,6 +1223,11 @@ impl SurfaceGpu {
             let counts = renderer.pipeline_collector().counts();
             super::marks::mark_counts("amper:pipelines-ready", counts);
             super::marks::mark_counts("amper:pipelines-warm", counts);
+        }
+        self.overlay(&view);
+        #[cfg(all(feature = "capture", not(target_arch = "wasm32")))]
+        if let Some(recording) = &self.recording {
+            recording.write(&self.gpu, &acquired.texture.texture)?;
         }
         Ok(self.finish_present(window, acquired, sample, renderer))
     }
@@ -1234,4 +1495,116 @@ mod tests {
             None
         );
     }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+#[cfg(feature = "intro")]
+fn intro_surface_retry_reconfigure_and_suspend() {
+    use winit::{
+        application::ApplicationHandler, event_loop::EventLoop,
+        platform::x11::EventLoopBuilderExtX11,
+    };
+    if std::env::var_os("DISPLAY").is_none() {
+        return;
+    }
+    struct Probe;
+    impl ApplicationHandler for Probe {
+        fn window_event(
+            &mut self,
+            _: &ActiveEventLoop,
+            _: winit::window::WindowId,
+            _: winit::event::WindowEvent,
+        ) {
+        }
+        fn resumed(&mut self, events: &ActiveEventLoop) {
+            let window = Arc::new(
+                events
+                    .create_window(
+                        Window::default_attributes()
+                            .with_inner_size(winit::dpi::PhysicalSize::new(640, 360)),
+                    )
+                    .unwrap(),
+            );
+            let mut display = DisplaySettings::default();
+            let mut surface = pollster::block_on(SurfaceGpu::new(
+                descriptor(events),
+                window.clone(),
+                &mut display,
+                false,
+                None,
+            ))
+            .unwrap();
+            for failure in [
+                CurrentSurfaceTexture::Timeout,
+                CurrentSurfaceTexture::Outdated,
+                CurrentSurfaceTexture::Lost,
+            ] {
+                super::window::menu_tests::ACQUIRE.set(Some(failure));
+                assert!(
+                    surface
+                        .prepare_intro(&window, crate::ui::SafeArea::ZERO)
+                        .unwrap()
+                        .is_none()
+                );
+                assert!(!surface.playing());
+            }
+            let original = surface.size;
+            surface.resize([480, 270], &window);
+            let frame = surface
+                .prepare_intro(&window, crate::ui::SafeArea::ZERO)
+                .unwrap()
+                .unwrap();
+            surface.intro_frame(&window, frame).unwrap();
+            surface.animate().unwrap();
+            surface.resize(original, &window);
+            assert!(surface.dirty);
+            surface.handoff(&window).unwrap();
+            assert!(!surface.dirty);
+            assert!(surface.surface.is_some());
+            surface.animate().unwrap();
+            display.frame_latency = if surface.config.desired_maximum_frame_latency == 1 {
+                2
+            } else {
+                1
+            };
+            surface.apply(&display, &window);
+            assert!(surface.dirty);
+            surface.handoff(&window).unwrap();
+            assert!(!surface.dirty);
+            // Stall the presenter beyond the callback budget. Resume cannot
+            // manufacture a second surface while the original is outstanding.
+            let (worker, release, done) = crate::intro::Worker::stalled(
+                surface.surface.take().unwrap(),
+                surface.intro.take().unwrap(),
+            );
+            surface.worker = Some(worker);
+            surface.stop_presenting(false);
+            assert!(surface.surface.is_none() && surface.worker.is_some());
+            surface.restore(&window).unwrap();
+            assert!(surface.surface.is_none() && surface.worker.is_some());
+            release.send(()).unwrap();
+            done.recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            assert!(surface.handoff(&window).unwrap());
+            assert!(surface.surface.is_some() && surface.intro.is_some());
+            surface.animate().unwrap();
+            surface.stop_presenting(false);
+            assert!(surface.surface.is_some() && surface.worker.is_none());
+            surface.restore(&window).unwrap();
+            surface.animate().unwrap();
+            surface.stop_presenting(true);
+            assert!(surface.worker.is_none() && surface.surface.is_none());
+            surface.restore(&window).unwrap();
+            assert!(surface.surface.is_some());
+            events.exit();
+        }
+    }
+    EventLoop::builder()
+        .with_x11()
+        .with_any_thread(true)
+        .build()
+        .unwrap()
+        .run_app(&mut Probe)
+        .unwrap();
 }

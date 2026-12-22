@@ -80,6 +80,10 @@ fn start<G: Game, F>(
 where
     F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static,
 {
+    let config = AppConfig {
+        intro: config.intro.enabled(),
+        ..config
+    };
     #[cfg(target_arch = "wasm32")]
     super::marks::mark("amper:start");
     #[cfg(all(target_arch = "wasm32", feature = "load-profile"))]
@@ -125,6 +129,11 @@ where
     export_heap_scopes()?;
     #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
     let mut app = App {
+        skip_intro: false,
+        intro_input: Default::default(),
+        pending_intro: None,
+        intro_area: crate::ui::SafeArea::ZERO,
+        sting: None,
         #[cfg(target_os = "android")]
         insets: Default::default(),
         config,
@@ -270,9 +279,7 @@ impl<G> Drop for Live<G> {
 impl<G: Game> LifecycleTarget for Live<G> {
     fn release(&mut self, release_surface: bool) {
         self.acquired = None;
-        if release_surface {
-            self.surface.suspend();
-        }
+        self.surface.stop_presenting(release_surface);
     }
 
     fn restore(&mut self) -> Result<(), Error> {
@@ -1069,7 +1076,19 @@ fn mark_renderer(
     );
 }
 
+mod intro_input;
+fn request_skip(skip: &mut bool, _source: &str) {
+    if !std::mem::replace(skip, true) {
+        #[cfg(not(target_arch = "wasm32"))]
+        eprintln!("amper:intro skip {_source}");
+    }
+}
 struct App<G, F> {
+    intro_input: intro_input::IntroInput,
+    skip_intro: bool,
+    pending_intro: Option<Instant>,
+    intro_area: crate::ui::SafeArea,
+    sting: Option<crate::audio::VoiceHandle>,
     #[cfg(target_os = "android")]
     insets: amper_platform::android::InsetsCache,
     config: AppConfig,
@@ -1143,10 +1162,12 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
     /// Sizes the surface and creates the game runtime: the first half of `activate`.
     fn start_game(
         &mut self,
-        mut surface: SurfaceGpu,
-        window: &Window,
+        surface: SurfaceGpu,
+        #[cfg(not(target_arch = "wasm32"))] window: &Arc<Window>,
+        #[cfg(not(target_arch = "wasm32"))] first: Option<display::Acquired>,
     ) -> Result<Started<G>, Error> {
-        surface.resize(display::drawable_size(window), window);
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut surface = surface;
         let settings = self.settings.take().expect("initial settings");
         let confirmed = settings.display.clone();
         let make = self.make.take().expect("game factory");
@@ -1157,6 +1178,19 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
         let mut startup = super::startup::StartupState::new(stage_a);
         #[cfg(not(target_arch = "wasm32"))]
         let mut menu_first = false;
+        #[cfg(not(target_arch = "wasm32"))]
+        let muted = settings.audio.mute_unfocused && !self.focused;
+        #[cfg(all(feature = "capture", not(target_arch = "wasm32")))]
+        {
+            let gain = (self.config.intro == crate::Intro::Amperhall && !self.skip_intro)
+                .then_some(if muted {
+                    0.
+                } else {
+                    settings.audio.master * settings.audio.ui
+                });
+            surface.recording =
+                crate::capture::startup::Recording::start(&surface.gpu, surface.size, gain)?;
+        }
         let mut runtime = Runtime::new_with_status(
             &self.config,
             settings,
@@ -1168,6 +1202,33 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
             make,
             #[cfg(not(target_arch = "wasm32"))]
             |cx| {
+                if let Some(frame) = first {
+                    let launch = crate::intro::prepare(cx.audio, muted || self.skip_intro)
+                        .and_then(|sound| {
+                            if let Err(error) = surface.intro_frame(window, frame) {
+                                if let Some(sound) = sound {
+                                    cx.audio.release_media(sound);
+                                }
+                                return Err(error);
+                            }
+                            self.sting = crate::intro::play(cx.audio, sound)?;
+                            surface.animate()
+                        });
+                    if let Err(error) = launch {
+                        if let Some(voice) = self.sting.take() {
+                            cx.audio.stop(voice, 0.15);
+                        }
+                        surface.abandon_intro(&error);
+                        #[cfg(feature = "capture")]
+                        if let Some(recording) = &surface.recording {
+                            recording.done()?;
+                        }
+                    }
+                    #[cfg(target_os = "windows")]
+                    if surface.playing() {
+                        reveal(&mut self.hidden_since, window);
+                    }
+                }
                 let game = make(cx)?;
                 menu_first = cx.menu_first;
                 Ok(game)
@@ -1177,6 +1238,9 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
         let staged = runtime.render_setup().has_pack_pipelines();
         #[cfg(not(target_arch = "wasm32"))]
         let staged = menu_first && Compiling::supported(&surface);
+        if !surface.playing() {
+            self.config.intro = crate::Intro::None;
+        }
         // Only desktop menu-first leaves constructor edits pending. The
         // initial renderer uses the adapter's negotiated startup profile.
         let confirmed = if staged && !cfg!(target_arch = "wasm32") {
@@ -1211,7 +1275,53 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
                 let Some(ready) = self.pending.borrow_mut().take() else {
                     return Ok(());
                 };
-                let started = self.start_game(ready?, window)?;
+                let mut surface = ready?;
+                surface.resize(display::drawable_size(window), window);
+                #[cfg(not(target_arch = "wasm32"))]
+                let mut first = None;
+                if self.config.intro == crate::Intro::Amperhall && !surface.playing() {
+                    #[cfg(target_arch = "wasm32")]
+                    super::status::set_window_status(window, "intro");
+                    let since = self.pending_intro.get_or_insert_with(Instant::now);
+                    let attempt =
+                        crate::intro::guard(|| surface.prepare_intro(window, self.intro_area));
+                    let failure = match attempt {
+                        Ok(None) if since.elapsed().as_secs_f32() < 2.0 => {
+                            *self.pending.borrow_mut() = Some(Ok(surface));
+                            window.request_redraw();
+                            return Ok(());
+                        }
+                        Ok(None) => Some(Error::from("initial intro acquisition timed out")),
+                        Err(error) => Some(error),
+                        Ok(Some(frame)) => {
+                            #[cfg(not(target_arch = "wasm32"))]
+                            {
+                                first = Some(frame);
+                                None
+                            }
+                            #[cfg(target_arch = "wasm32")]
+                            match surface.intro_frame(window, frame) {
+                                Ok(()) => {
+                                    *self.pending.borrow_mut() = Some(Ok(surface));
+                                    window.request_redraw();
+                                    return Ok(());
+                                }
+                                Err(error) => Some(error),
+                            }
+                        }
+                    };
+                    if let Some(error) = failure {
+                        surface.abandon_intro(&error);
+                        self.config.intro = crate::Intro::None;
+                    }
+                }
+                let started = self.start_game(
+                    surface,
+                    #[cfg(not(target_arch = "wasm32"))]
+                    window,
+                    #[cfg(not(target_arch = "wasm32"))]
+                    first,
+                )?;
                 // The browser builds the renderer on the next frame: each is seconds of work
                 // on a slow machine, and the page draws and answers input in between.
                 #[cfg(target_arch = "wasm32")]
@@ -1256,7 +1366,9 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
                 || std::mem::take(runtime.setup_for_startup()),
                 &confirmed,
             )?;
-            surface.startup_placeholder(window)?;
+            if !surface.playing() {
+                surface.startup_placeholder(window)?;
+            }
             self.compiling = Some(job);
             self.started = Some(Started {
                 surface,
@@ -1316,6 +1428,23 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
             } else {
                 mark_renderer(&renderer, &confirmed, renderer_started);
             }
+        }
+        #[cfg(target_arch = "wasm32")]
+        if surface.playing() {
+            if !self.skip_intro
+                && let Some(audio) = runtime.audio_for_gestures().upgrade()
+            {
+                // One-shots are dropped while WebAudio is locked, never replayed later.
+                let muted = runtime.settings_mut().audio.mute_unfocused && !self.focused;
+                let mut audio = audio.borrow_mut();
+                match crate::intro::prepare(&mut audio, muted)
+                    .and_then(|sound| crate::intro::play(&mut audio, sound))
+                {
+                    Ok(voice) => self.sting = voice,
+                    Err(error) => surface.abandon_intro(&error),
+                }
+            }
+            surface.resume_intro();
         }
         let mut status = self.display_status.take().unwrap_or_default();
         if let Some(applied) = &mut status.applied {
@@ -1437,9 +1566,87 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
         {
             reveal(&mut self.hidden_since, window);
         }
+        if self.config.intro == crate::Intro::Amperhall
+            && self.live.as_ref().is_none_or(|live| live.surface.playing())
+        {
+            #[cfg(target_arch = "wasm32")]
+            let area = self
+                .live
+                .as_ref()
+                .map_or_else(|| page_safe_area(window), |live| live.safe_area);
+            #[cfg(target_os = "ios")]
+            let [top, right, bottom, left] = amper_platform::ios::safe_area(window);
+            #[cfg(target_os = "android")]
+            let [top, right, bottom, left] = {
+                use winit::platform::android::ActiveEventLoopExtAndroid;
+                self.insets
+                    .safe_area(event_loop.android_app(), window.scale_factor() as f32)
+            };
+            #[cfg(any(target_os = "ios", target_os = "android"))]
+            let area = crate::ui::SafeArea {
+                top,
+                right,
+                bottom,
+                left,
+            };
+            #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
+            {
+                let scale = window.scale_factor() as f32;
+                self.intro_area = crate::ui::SafeArea {
+                    left: area.left * scale,
+                    right: area.right * scale,
+                    top: area.top * scale,
+                    bottom: area.bottom * scale,
+                };
+            }
+        }
+        #[cfg(all(feature = "capture", not(target_arch = "wasm32")))]
+        if self
+            .started
+            .as_ref()
+            .and_then(|s| s.surface.recording.as_ref())
+            .map(|r| r.done())
+            .transpose()?
+            .unwrap_or(false)
+        {
+            event_loop.exit();
+            return Ok(());
+        }
         self.activate(window)?;
         #[cfg(not(target_arch = "wasm32"))]
+        if let Some((surface, runtime)) = self
+            .started
+            .as_mut()
+            .map(|s| (&mut s.surface, &mut s.runtime))
+            .or_else(|| {
+                self.live
+                    .as_mut()
+                    .map(|live| (&mut live.surface, &mut live.runtime))
+            })
+        {
+            surface.collect_stopped(window)?;
+            if !surface.playing()
+                && let Some(voice) = self.sting.take()
+            {
+                runtime.audio_mut().stop(voice, 0.15);
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
         if self.compiling.is_some() && self.live.is_none() {
+            if let Some(started) = &mut self.started
+                && started.surface.playing()
+            {
+                started.runtime.input.intercept_gamepad_buttons(true);
+                started.runtime.input.poll_gamepads(self.focused);
+                if started.runtime.input.intercept_gamepad_buttons(true) {
+                    request_skip(&mut self.skip_intro, "gamepad");
+                }
+                if self.skip_intro
+                    && let Some(voice) = self.sting.take()
+                {
+                    started.runtime.audio_mut().stop(voice, 0.15);
+                }
+            }
             event_loop.set_control_flow(ControlFlow::WaitUntil(
                 std::time::Instant::now() + std::time::Duration::from_millis(4),
             ));
@@ -1448,6 +1655,29 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
         let Some(live) = &mut self.live else {
             return Ok(());
         };
+        if self.config.intro == crate::Intro::Amperhall {
+            live.surface.update_intro_area(self.intro_area);
+            if live
+                .runtime
+                .input
+                .intercept_gamepad_buttons(live.surface.playing())
+            {
+                request_skip(&mut self.skip_intro, "gamepad");
+            }
+        }
+        if self.skip_intro && live.surface.playing() {
+            live.surface.skip();
+            #[cfg(target_arch = "wasm32")]
+            if let Some(voice) = self.sting.take()
+                && let Some(audio) = live.runtime.audio_for_gestures().upgrade()
+            {
+                audio.borrow_mut().stop(voice, 0.15);
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(voice) = self.sting.take() {
+                live.runtime.audio_mut().stop(voice, 0.15);
+            }
+        }
         // A lost device draws nothing and cannot be revived. Stop with its message.
         live.surface.gpu.health.check()?;
         #[cfg(not(target_arch = "wasm32"))]
@@ -1578,6 +1808,11 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
                 live.surface.waits_for_display(),
                 refresh,
             );
+            let cap = if live.surface.playing() && !background {
+                Some(60)
+            } else {
+                cap
+            };
             self.limiter.set_cap(cap);
             if let Some(hz) = cap.map(f64::from).or(refresh) {
                 self.traces.borrow_mut().set_target_hz(hz);
@@ -1617,9 +1852,14 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
         }
         // Commit the DOM snapshots before sampling keys or dispatching a click
         // that can move focus away from the field they were typed into.
+        let block_edits = self.intro_input.editing_blocked(live.surface.playing());
         #[cfg(target_arch = "wasm32")]
         if let Some(ime) = &mut live.ime {
-            live.runtime.begin_web_input(ime);
+            if block_edits {
+                ime.discard_edits();
+            } else {
+                live.runtime.begin_web_input(ime);
+            }
         }
         live.runtime.frame(
             &mut live.clock,
@@ -1718,6 +1958,18 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
                 }
             },
         )?;
+        #[cfg(all(feature = "capture", not(target_arch = "wasm32")))]
+        if live
+            .surface
+            .recording
+            .as_ref()
+            .map(|r| r.done())
+            .transpose()?
+            .unwrap_or(false)
+        {
+            event_loop.exit();
+            return Ok(());
+        }
         if let Some(a) = &mut self.accessibility {
             a.sync(&mut live.runtime.ui);
         }
@@ -1737,12 +1989,20 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
             }
         }
         #[cfg(not(target_arch = "wasm32"))]
-        live.runtime.sync_ime(window);
+        if !block_edits {
+            live.runtime.sync_ime(window);
+        }
         #[cfg(target_arch = "wasm32")]
         if let Some(ime) = &mut live.ime {
-            live.runtime.sync_web_ime(ime);
+            if block_edits {
+                ime.discard_edits();
+            } else {
+                live.runtime.sync_web_ime(ime);
+            }
             if let Some(focused) = ime.take_page_focus() {
                 self.focused = focused;
+                live.runtime
+                    .intro_audio_focus(focused, live.surface.playing());
                 live.runtime.window_event(&WindowEvent::Focused(focused));
                 live.runtime.shell_event(ShellEvent::Focused(focused));
             }
@@ -1910,7 +2170,10 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
     ) -> Result<Arc<Window>, Error> {
         let window = Arc::new(event_loop.create_window(attributes(&self.config, requested)?)?);
         #[cfg(target_os = "ios")]
-        amper_platform::ios::attach_window(&window);
+        amper_platform::ios::attach_startup_window(
+            &window,
+            self.config.intro == crate::Intro::Amperhall,
+        );
         #[cfg(target_arch = "wasm32")]
         super::status::set_window_status(&window, "starting");
         self.accessibility = Some(crate::ui::accessibility::Bridge::new(event_loop, &window));
@@ -2100,10 +2363,31 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> Applicat
         if self.live.is_some() {
             return;
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(started) = &mut self.started
+            && let Some(window) = &self.window
+        {
+            if self.surface_requested {
+                return;
+            }
+            self.surface_requested = true;
+            if let Err(error) = started.surface.restore(window) {
+                self.fail(event_loop, error);
+            } else {
+                window.request_redraw();
+            }
+            return;
+        }
         if let Some(window) = self.window.clone() {
             // A suspend before the game started dropped the surface request; make it again for
             // the window that is here now.
             if !self.surface_requested {
+                #[cfg(target_os = "ios")]
+                if self.pending.borrow().is_some() {
+                    self.surface_requested = true;
+                    window.request_redraw();
+                    return;
+                }
                 self.start_surface(event_loop, window);
             }
             return;
@@ -2162,6 +2446,7 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> Applicat
     }
 
     fn suspended(&mut self, event_loop: &ActiveEventLoop) {
+        self.intro_input.interrupt();
         if let Some(live) = &mut self.live {
             #[cfg(not(target_arch = "wasm32"))]
             live.menu_visibility(true);
@@ -2188,7 +2473,13 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> Applicat
             // surface is left alone.
             #[cfg(not(target_arch = "wasm32"))]
             {
-                *self.pending.borrow_mut() = None;
+                if let Some(started) = &mut self.started {
+                    started.surface.stop_presenting(!cfg!(target_os = "ios"));
+                }
+                #[cfg(not(target_os = "ios"))]
+                {
+                    *self.pending.borrow_mut() = None;
+                }
                 self.surface_requested = false;
                 #[cfg(target_os = "android")]
                 {
@@ -2234,6 +2525,31 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> Applicat
         else {
             return;
         };
+        let covered = self.config.intro == crate::Intro::Amperhall
+            && self.live.as_ref().is_none_or(|live| live.surface.playing())
+            && self
+                .started
+                .as_ref()
+                .is_none_or(|started| started.surface.playing());
+        if let Some(press) = self.intro_input.intercept(&event, covered) {
+            if press && !self.lifecycle.is_suspended() {
+                let source = match event {
+                    WindowEvent::KeyboardInput { .. } => "key",
+                    WindowEvent::Touch(_) => "touch",
+                    WindowEvent::MouseInput { .. } => "mouse",
+                    _ => "other",
+                };
+                request_skip(&mut self.skip_intro, source);
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            if self.skip_intro
+                && let Some(started) = &mut self.started
+                && let Some(voice) = self.sting.take()
+            {
+                started.runtime.audio_mut().stop(voice, 0.15);
+            }
+            return;
+        }
         if let Some(a) = &mut self.accessibility {
             a.event(&window, &event);
         }
@@ -2345,7 +2661,14 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> Applicat
             }
             WindowEvent::Focused(focused) => {
                 self.focused = focused;
+                if let Some(started) = &mut self.started {
+                    started
+                        .runtime
+                        .intro_audio_focus(focused, started.surface.playing());
+                }
                 if let Some(live) = &mut self.live {
+                    live.runtime
+                        .intro_audio_focus(focused, live.surface.playing());
                     live.runtime.shell_event(ShellEvent::Focused(focused));
                 }
             }
@@ -2390,7 +2713,11 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> Applicat
             #[cfg(target_arch = "wasm32")]
             WindowEvent::RedrawRequested => {
                 if let Some(live) = &self.live {
-                    self.pacer.set_cap(live.confirm.applied().frame_cap);
+                    self.pacer.set_cap(if live.surface.playing() {
+                        Some(60)
+                    } else {
+                        live.confirm.applied().frame_cap
+                    });
                 }
                 let now = self.pacer_epoch.elapsed();
                 if !self.pacer.due(now) {
@@ -2440,6 +2767,7 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> Applicat
             return;
         }
         if !event_loop.exiting()
+            && self.surface_requested
             && let Some(window) = self.window.clone()
             && let Err(error) = self.frame(event_loop, &window)
         {
@@ -2695,6 +3023,10 @@ impl Drop for WebGestures {
 /// The clock the window shell drives. `AppConfig::clock` lets a game hold the frame to a fixed or
 /// scripted step; `None` follows real time.
 fn frame_clock(config: &AppConfig) -> Clock {
+    #[cfg(all(feature = "capture", not(target_arch = "wasm32")))]
+    if crate::capture::startup::enabled() {
+        return Clock::fixed(1. / 60.);
+    }
     config.clock.clone().unwrap_or_else(Clock::real)
 }
 

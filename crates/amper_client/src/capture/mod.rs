@@ -16,3 +16,6 @@ pub use crate::headless::Image;
 pub use session::{CameraMatrices, Capture, FixedStep};
 #[cfg(all(feature = "capture", not(target_arch = "wasm32")))]
 pub use video::VideoPipe;
+
+#[cfg(all(feature = "capture", not(target_arch = "wasm32")))]
+pub(crate) mod startup;
