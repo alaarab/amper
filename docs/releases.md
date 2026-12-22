@@ -164,8 +164,10 @@ pipeline with `AMPER_GAME_PERF=true` for the Linux run, or run `ci/game-perf.sh`
 run `ci/game-perf.sh --windows --tag` in WSL on the GPU test host. The Windows run waits for nobody: it exits
 75 unless the desktop has been idle for 10 minutes and no game is running, so retry it later rather than
 interrupting someone. Each run compares every game with the last release's record in `perf/games` and exits 1
-when a metric is more than 10% worse. Hold the tag on 1, rerun on a quiet host and fix or explain the
-regression. Commit the new `perf/games/<version>-linux.json` and `-windows.json` records with the release.
+when a metric is worse by more than 10% and by more than the run-to-run spread. Hold the tag on 1, rerun on a
+quiet host and fix or explain the regression. Exit 3 means a slowdown of more than 25% that the launches are too
+uneven to confirm: hold the tag, and rerun or measure the last release again. Commit the new
+`perf/games/<version>-linux.json` and `-windows.json` records with the release.
 See [Game performance](ci.md#game-performance).
 
 ## Check the public instructions

@@ -14,6 +14,11 @@ change a JSON key.
   Decoded samples can differ from before by a step or two of 16-bit rounding,
   and sit closer to the reference decoder. `amper_audio` now uses a patched
   copy of `opus-decoder` in `vendor/`, so games need no `[patch]` entry.
+- `ci/game-perf.sh` fails only when a game is slower by more than 10% and by more
+  than the interquartile spread of both runs, so one stray launch no longer hides
+  a regression. A slowdown above 25% inside the spread exits 3 as inconclusive
+  instead of passing. Games take turns, and pinning respects the CPUs the script
+  may use. `ci/game-perf.py report --baseline` compares two runs directly.
 
 ## [0.3.14] - 2026-12-22
 
