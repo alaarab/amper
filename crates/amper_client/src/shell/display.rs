@@ -1303,11 +1303,9 @@ impl SurfaceGpu {
 
         let due = self.check.presented();
         let generation = self.check.generation();
-        if due {
-            if self.gpu.adapter.get_info().backend != wgpu::Backend::BrowserWebGpu {
-                self.send_result(PresentResult::new(generation, PresentOutcome::Unchecked));
-                return;
-            }
+        if due && self.gpu.adapter.get_info().backend != wgpu::Backend::BrowserWebGpu {
+            self.send_result(PresentResult::new(generation, PresentOutcome::Unchecked));
+            return;
         }
         let (quiet, since) = match self.caught_up.take() {
             Some((done, quiet, since)) if done.get().is_some() => (quiet + 1, since),
