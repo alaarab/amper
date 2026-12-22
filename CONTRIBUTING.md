@@ -32,7 +32,7 @@ Read the [code of conduct](CODE_OF_CONDUCT.md). Use the
    use cached Cargo dependencies. Cold builds can use the full ten-minute comparison budget.
    A missing registry version means no comparison was possible. The first
    publication establishes the baseline. Until then compare a crate with
-   `cargo semver-checks check-release -p amper_core --baseline-rev v0.3.15`.
+   `cargo semver-checks check-release -p amper_core --baseline-rev v0.3.16`.
    Reports are advisory before 1.0. Investigate warnings before review.
 6. Make focused commits with a short sentence describing the change.
    Explain the reason in the body. Create a fork and replace `FORK_URL`

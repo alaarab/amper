@@ -16,7 +16,7 @@ use bytemuck::{Pod, Zeroable};
 use glam::Mat4;
 use wgpu::{util::DeviceExt, *};
 
-use crate::{GpuCx, InstancePayload, Preset};
+use crate::{GpuCx, InstancePayload, Preset, compile::Compile};
 
 /// Stage of scene rendering in which a material pass runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -729,6 +729,7 @@ struct LazyPipelineState {
     pipeline: OnceLock<RenderPipeline>,
     failed: OnceLock<()>,
     build: std::sync::Mutex<Option<PipelineBuild>>,
+    compile: std::sync::Mutex<Compile>,
 }
 
 struct PipelineBuild {
@@ -736,7 +737,7 @@ struct PipelineBuild {
     collector: crate::pipeline_stats::PipelineCollector,
     cache: Option<PipelineCache>,
     label: String,
-    shader: ShaderModule,
+    shader: LazyShader,
     layout: PipelineLayout,
     format: GeometryFormat,
     state: MaterialPass,
@@ -776,7 +777,7 @@ impl PipelineBuild {
                 self.cache.as_ref(),
             ),
             &self.label,
-            &self.shader,
+            self.shader.get(),
             &self.layout,
             &self.format,
             &self.state,
@@ -798,6 +799,28 @@ impl LazyPipeline {
         let Some(build) = slot.as_ref() else {
             return true;
         };
+        if self.0.failed.get().is_some() {
+            return true;
+        }
+        if Compile::supported(&build.device) {
+            let mut compile = self
+                .0
+                .compile
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match compile.poll(|| build.create()) {
+                None => return false,
+                Some(Ok(pipeline)) => {
+                    let _ = self.0.pipeline.set(pipeline);
+                    *slot = None;
+                }
+                Some(Err(error)) => {
+                    log::warn!("{}: {error}, using stock material", build.label);
+                    let _ = self.0.failed.set(());
+                }
+            }
+            return true;
+        }
         // The scopes also swallow the failure that means "still compiling".
         let ((pipeline, mut check), compiling) = crate::pipeline_stats::without_waiting(|| {
             checked_creation(&build.device, || build.create())
@@ -821,6 +844,7 @@ impl LazyPipeline {
             pipeline: OnceLock::from(pipeline),
             failed: OnceLock::new(),
             build: std::sync::Mutex::new(None),
+            compile: Default::default(),
         }))
     }
 
@@ -829,6 +853,7 @@ impl LazyPipeline {
             pipeline: OnceLock::new(),
             failed: OnceLock::new(),
             build: std::sync::Mutex::new(Some(build)),
+            compile: Default::default(),
         }))
     }
 
@@ -840,6 +865,22 @@ impl LazyPipeline {
     /// Whether the device rejected this pipeline. Such a pipeline must not be drawn.
     pub fn failed(&self) -> bool {
         self.0.failed.get().is_some()
+    }
+
+    /// Whether a frame can draw with this pipeline. Browser WebGPU compiles a missing one aside,
+    /// so the frame leaves its draws out. Elsewhere the first draw waits for it.
+    pub fn drawable(&self) -> bool {
+        if self.is_ready() {
+            return true;
+        }
+        let aside = self
+            .0
+            .build
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(|build| Compile::supported(&build.device));
+        !aside || (self.poll() && !self.failed())
     }
 
     /// The pipeline, created now if this is its first use.
@@ -874,9 +915,50 @@ type SharedMaterialVariants = std::rc::Rc<MaterialVariants>;
 #[cfg(not(target_arch = "wasm32"))]
 type SharedMaterialVariants = Arc<MaterialVariants>;
 
+/// A material's shader, made at once or when its first pipeline is. Clones share one module.
+#[derive(Clone)]
+struct LazyShader(Arc<(OnceLock<ShaderModule>, Option<ShaderBuild>)>);
+
+struct ShaderBuild {
+    device: Device,
+    collector: crate::pipeline_stats::PipelineCollector,
+    label: String,
+    source: Arc<Cow<'static, str>>,
+    preset: Preset,
+    texture_palette: bool,
+}
+
+#[cfg_attr(target_arch = "wasm32", allow(clippy::arc_with_non_send_sync))]
+impl LazyShader {
+    fn ready(module: ShaderModule) -> Self {
+        Self(Arc::new((OnceLock::from(module), None)))
+    }
+
+    fn deferred(build: ShaderBuild) -> Self {
+        Self(Arc::new((OnceLock::new(), Some(build))))
+    }
+
+    fn get(&self) -> &ShaderModule {
+        let (module, build) = &*self.0;
+        module.get_or_init(|| {
+            let build = build.as_ref().expect("a deferred shader keeps its source");
+            let source = build.collector.assemble(|| {
+                material_wgsl_source(&build.source, build.preset, build.texture_palette)
+            });
+            build.collector.create_shader_module(
+                &build.device,
+                ShaderModuleDescriptor {
+                    label: Some(&build.label),
+                    source: ShaderSource::Wgsl(Cow::Owned(source)),
+                },
+            )
+        })
+    }
+}
+
 #[derive(Clone)]
 struct MaterialShader {
-    module: ShaderModule,
+    module: LazyShader,
     // Eager validation needs both entry points. Another pass sharing this
     // source may request a different hook, which still gets its own module.
     debug: Option<DebugEntry>,
@@ -895,8 +977,12 @@ struct MaterialVariants {
     /// Built on first use, so a rejected variant leaves `None` here and sets `failed`.
     checked: bool,
     failed: OnceLock<()>,
+    /// Variants the browser has not answered for yet.
+    checks: std::sync::Mutex<Vec<std::pin::Pin<Box<ShaderCheck>>>>,
     target: OnceLock<Option<RenderPipeline>>,
     diffusion: OnceLock<Option<RenderPipeline>>,
+    /// The browser's work on `target` and `diffusion`, in that order.
+    compiles: std::sync::Mutex<[Compile; 2]>,
     debug: OnceLock<Option<RenderPipeline>>,
 }
 
@@ -907,9 +993,71 @@ impl MaterialVariants {
         label: &str,
         create: impl FnOnce() -> RenderPipeline,
     ) -> Option<RenderPipeline> {
+        if device.adapter_info().backend == Backend::BrowserWebGpu {
+            let (pipeline, check) = checked_creation(device, create);
+            self.checks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(check);
+            return Some(pipeline);
+        }
         create_checked(device, self.checked, label, create)
             .map_err(|_| self.failed.set(()))
             .ok()
+    }
+
+    /// The pipeline in `slot`, created on first use. None if it was rejected, and in a frame
+    /// that comes before the browser has finished compiling it.
+    fn get<'a>(
+        &self,
+        device: &Device,
+        slot: &'a OnceLock<Option<RenderPipeline>>,
+        index: usize,
+        label: &str,
+        create: impl FnOnce() -> RenderPipeline,
+    ) -> Option<&'a RenderPipeline> {
+        if let Some(pipeline) = slot.get() {
+            return pipeline.as_ref();
+        }
+        if !Compile::supported(device) {
+            return slot
+                .get_or_init(|| self.create(device, label, create))
+                .as_ref();
+        }
+        let result = self
+            .compiles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)[index]
+            .poll(create)?;
+        slot.get_or_init(|| {
+            result
+                .map_err(|error| {
+                    log::warn!("{label}: {error}, using stock material");
+                    let _ = self.failed.set(());
+                })
+                .ok()
+        })
+        .as_ref()
+    }
+
+    /// Takes the browser's answers.
+    fn take_checks(&self) {
+        use std::task::{Context, Poll, Waker};
+        let mut checks = self
+            .checks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        checks.retain_mut(|check| {
+            match check.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+                Poll::Pending => true,
+                Poll::Ready(None) => false,
+                Poll::Ready(Some(error)) => {
+                    log::warn!("material variant: {error}, using stock material");
+                    let _ = self.failed.set(());
+                    false
+                }
+            }
+        });
     }
 }
 
@@ -932,8 +1080,10 @@ impl Pipeline {
                     layout,
                     checked,
                     failed: OnceLock::new(),
+                    checks: Default::default(),
                     target: OnceLock::new(),
                     diffusion: OnceLock::new(),
+                    compiles: Default::default(),
                     debug: OnceLock::new(),
                 })
             });
@@ -953,26 +1103,21 @@ impl Pipeline {
         collector: &crate::pipeline_stats::PipelineCollector,
         cache: Option<&wgpu::PipelineCache>,
     ) -> Option<&RenderPipeline> {
-        let target = self
+        let variants = self
             .variants
             .as_ref()
             .filter(|_| self.state.blend.is_none())?;
-        target
-            .target
-            .get_or_init(|| {
-                target.create(device, "target material", || {
-                    material_pipeline(
-                        crate::pipeline_stats::PipelineCtx::with_cache(device, collector, cache),
-                        "target material",
-                        &target.shader.module,
-                        &target.layout,
-                        format,
-                        &self.state,
-                        true,
-                    )
-                })
-            })
-            .as_ref()
+        variants.get(device, &variants.target, 0, "target material", || {
+            material_pipeline(
+                crate::pipeline_stats::PipelineCtx::with_cache(device, collector, cache),
+                "target material",
+                variants.shader.module.get(),
+                &variants.layout,
+                format,
+                &self.state,
+                true,
+            )
+        })
     }
 
     /// Lazily prepares a diffuse scattering pass for compatible forward shaders, otherwise
@@ -990,24 +1135,26 @@ impl Pipeline {
             }
             _ => return None,
         };
-        variants
-            .diffusion
-            .get_or_init(|| {
-                let mut state = self.state.clone();
-                state.fragment = Some(fragment);
-                variants.create(ctx.device, "diffuse lighting", || {
-                    material_pipeline(
-                        ctx,
-                        "diffuse lighting",
-                        &variants.shader.module,
-                        &variants.layout,
-                        format,
-                        &state,
-                        false,
-                    )
-                })
-            })
-            .as_ref()
+        let create = || {
+            let mut state = self.state.clone();
+            state.fragment = Some(fragment);
+            material_pipeline(
+                ctx,
+                "diffuse lighting",
+                variants.shader.module.get(),
+                &variants.layout,
+                format,
+                &state,
+                false,
+            )
+        };
+        variants.get(
+            ctx.device,
+            &variants.diffusion,
+            1,
+            "diffuse lighting",
+            create,
+        )
     }
 
     /// Selects the diagnostic variant on demand, falling back to the main pipeline when variants
@@ -1028,7 +1175,7 @@ impl Pipeline {
                     && entry.hook == state.debug_terms
                 {
                     state.fragment = Some(entry.fragment);
-                    &variants.shader.module
+                    variants.shader.module.get()
                 } else {
                     let (source, fragment) = ctx.collector.assemble(|| {
                         debug_material_wgsl_source(
@@ -1089,6 +1236,9 @@ impl Program {
     }
 }
 
+/// Uploaded views by the address of their shared texture.
+pub(crate) type SharedTextures = BTreeMap<usize, (Weak<amper_assets::Texture>, TextureView)>;
+
 type MaterialLayouts = BTreeMap<(usize, MaterialLayout), BindGroupLayout>;
 
 #[derive(Default)]
@@ -1103,12 +1253,14 @@ pub(crate) struct ProgramCache {
     /// Check a game material's shader at once, but leave each of its pipelines to the first
     /// draw. A program whose pipeline is then rejected takes its entry in `fallbacks`.
     pub check_on_use: bool,
+    /// Leave a material's shader to its first pipeline too, so nothing is checked before then.
+    pub shaders_on_use: bool,
     pub fallbacks: Vec<(usize, Program)>,
     pub batched: bool,
     shaders: MaterialShaders,
     plain_shaders: MaterialShaders,
     layouts: Arc<std::sync::Mutex<MaterialLayouts>>,
-    textures: BTreeMap<usize, (Weak<amper_assets::Texture>, TextureView)>,
+    textures: SharedTextures,
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -1142,6 +1294,30 @@ struct CompiledMaterial {
 }
 
 impl ProgramCache {
+    /// Takes views that were uploaded before this cache existed.
+    pub fn take_ahead(&mut self, textures: SharedTextures) {
+        self.textures.extend(textures);
+    }
+
+    /// Uploads `texture` for a later cache, unless this one has it. The caller keeps it alive.
+    pub fn upload_ahead(
+        &mut self,
+        uploads: &AssetUploads<'_>,
+        texture: &Arc<amper_assets::Texture>,
+    ) -> Result<(), Error> {
+        let key = Arc::as_ptr(texture) as usize;
+        if let std::collections::btree_map::Entry::Vacant(entry) = self.textures.entry(key) {
+            let view = upload_texture(uploads, texture)?.view;
+            entry.insert((Arc::downgrade(texture), view));
+        }
+        Ok(())
+    }
+
+    /// Hands the uploaded views to a later cache.
+    pub fn into_textures(self) -> SharedTextures {
+        self.textures
+    }
+
     /// Reuses texture views by shared asset identity and uploads missing entries.
     /// # Errors
     /// Propagates texture upload failures, including invalid mip data.
@@ -1295,9 +1471,28 @@ impl ProgramCache {
         plain: bool,
     ) -> &mut CompiledMaterial {
         let device = gpu.device;
+        let on_use = self.shaders_on_use;
         self.shader_cache(plain)
             .entry(module.source.clone())
             .or_insert_with(|| {
+                if on_use {
+                    let source = Arc::new(module.source.clone());
+                    return CompiledMaterial {
+                        source: Arc::clone(&source),
+                        shader: MaterialShader {
+                            module: LazyShader::deferred(ShaderBuild {
+                                device: device.clone(),
+                                collector: gpu.collector.clone(),
+                                label: module.label.to_string(),
+                                source,
+                                preset: format.preset,
+                                texture_palette: format.texture_palette,
+                            }),
+                            debug: None,
+                        },
+                        passes: BTreeMap::new(),
+                    };
+                }
                 let (source, debug) = gpu.collector.assemble(|| {
                     // Keep the original namespace when the game references
                     // diagnostic helpers. Appending them must never turn an
@@ -1344,7 +1539,7 @@ impl ProgramCache {
                 CompiledMaterial {
                     source: Arc::new(module.source.clone()),
                     shader: MaterialShader {
-                        module: shader,
+                        module: LazyShader::ready(shader),
                         debug,
                     },
                     passes: BTreeMap::new(),
@@ -1552,7 +1747,7 @@ impl ProgramCache {
             let states = pass_states(module, format);
             let plain = needs_plain_shader(&states);
             let compiled = self.compiled(gpu, format, module, false, plain);
-            let shader = compiled.shader.module.clone();
+            let shader = compiled.shader.module.get().clone();
             let built = compiled.passes.entry(count).or_default();
             for state in states {
                 let shared = shared_state(&state);
@@ -1822,9 +2017,16 @@ impl Program {
         {
             return Self::with_textures(gpu, layouts, format, module, extra, cache).map(Some);
         }
+        if cache.shaders_on_use {
+            return Self::build(gpu, layouts, format, module, extra, cache, false, true).map(Some);
+        }
         let (result, mut check) = checked_creation(device, || {
             let on_use = cache.check_on_use;
-            let debug = !cache.batched && !on_use;
+            // The browser would compile every variant before the first frame. Each has its own
+            // check there, from its first use.
+            let debug = !cache.batched
+                && !on_use
+                && device.adapter_info().backend != Backend::BrowserWebGpu;
             let result = Self::build(gpu, layouts, format, module, extra, cache, debug, on_use);
             if debug && let Ok(program) = &result {
                 program.validate_variants(gpu, format);
@@ -1902,10 +2104,10 @@ impl Program {
     pub(crate) fn failed(&self) -> bool {
         self.pipelines.iter().any(|pipeline| {
             pipeline.gpu.failed()
-                || pipeline
-                    .variants
-                    .as_ref()
-                    .is_some_and(|variants| variants.failed.get().is_some())
+                || pipeline.variants.as_ref().is_some_and(|variants| {
+                    variants.take_checks();
+                    variants.failed.get().is_some()
+                })
         })
     }
 
@@ -2003,8 +2205,10 @@ impl Program {
                             layout: shared.layout.clone(),
                             checked: shared.checked,
                             failed: OnceLock::new(),
+                            checks: Default::default(),
                             target: OnceLock::new(),
                             diffusion: OnceLock::new(),
+                            compiles: Default::default(),
                             debug: OnceLock::new(),
                         })
                     });
@@ -2041,7 +2245,7 @@ impl Program {
                             gpu.cache,
                         ),
                         &module.label,
-                        &shader.module,
+                        shader.module.get(),
                         &pipeline_layout,
                         format,
                         &state,
@@ -4168,8 +4372,8 @@ fn checked_workers_isolate_errors_and_share_repeated_sources() -> Result<(), Err
             assert!(variants.shader.debug.is_some());
             assert!(variants.debug.get().is_some());
             assert_eq!(
-                variants.shader.module,
-                cache.shaders[&valid.source].shader.module
+                variants.shader.module.get(),
+                cache.shaders[&valid.source].shader.module.get()
             );
             assert_eq!(cache.parallel_groups, if workers == 1 { 0 } else { 2 });
             assert_eq!(
@@ -4589,6 +4793,27 @@ mod tests {
             second[0].texture(),
             "the reused view belongs to one texture object"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn textures_uploaded_ahead_are_not_uploaded_again() -> Result<(), Error> {
+        let (device, queue) = device()?;
+        let gpu = GpuCx::new(&device, &queue);
+        // Nothing but the setup owns this one.
+        let texture = Arc::new(texture());
+        let budget = AssetUploadBudget::new(gpu.device);
+        let uploads = AssetUploads::new(&gpu, &budget);
+        let mut ahead = ProgramCache::default();
+        ahead.upload_ahead(&uploads, &texture)?;
+        let ahead = ahead.into_textures();
+        let first = ahead.values().next().expect("one view").1.clone();
+
+        let mut again = ProgramCache::default();
+        again.take_ahead(ahead);
+        again.upload_ahead(&uploads, &texture)?;
+        let bound = again.shared_textures(&uploads, std::slice::from_ref(&texture))?;
+        assert_eq!(bound, [first]);
         Ok(())
     }
 

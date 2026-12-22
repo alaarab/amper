@@ -85,7 +85,11 @@ where
         ..config
     };
     #[cfg(target_arch = "wasm32")]
-    super::marks::mark("amper:start");
+    {
+        super::marks::mark("amper:start");
+        // Loading a game takes about this much.
+        super::marks::reserve_memory(256 << 20);
+    }
     #[cfg(all(target_arch = "wasm32", feature = "load-profile"))]
     crate::assets::load_profile::start();
     #[cfg(not(target_arch = "wasm32"))]
@@ -194,6 +198,10 @@ where
 const BACKGROUND_PIPELINES_PER_FRAME: usize = 4;
 #[cfg(target_arch = "wasm32")]
 const BACKGROUND_PIPELINE_BUDGET: std::time::Duration = std::time::Duration::from_millis(2);
+
+/// Time a frame may spend on the textures of the scene that comes next.
+#[cfg(target_arch = "wasm32")]
+const TEXTURES_AHEAD: std::time::Duration = std::time::Duration::from_millis(24);
 
 /// Waits for the eager WebGPU scene warm-up to complete.
 #[cfg(target_arch = "wasm32")]
@@ -488,8 +496,26 @@ impl<G: Game> Live<G> {
     }
 
     /// Installs the scene renderer. Pack compilation can span later UI frames.
+    /// Uploads some of the scene's textures. True once the renderer finds all of them ready.
+    /// Inside its constructor they would hold up the page for seconds.
+    #[cfg(target_arch = "wasm32")]
+    fn textures_ahead(&mut self) -> Result<bool, Error> {
+        let gpu = &self.surface.gpu;
+        self.runtime.render_setup().upload_ahead(
+            &crate::render::GpuCx {
+                device: &gpu.device,
+                queue: &gpu.queue,
+                collector: self.renderer.pipeline_collector().clone(),
+                cache: None,
+                token: Some(&gpu.token),
+            },
+            TEXTURES_AHEAD,
+        )
+    }
+
     #[cfg(target_arch = "wasm32")]
     fn build_stage_b(&mut self) -> Result<(), Error> {
+        super::marks::reserve_memory(64 << 20);
         if !self.startup.begin_stage_b() {
             return Ok(());
         }
@@ -1778,7 +1804,9 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
         {
             use super::startup::StartupStage;
 
-            if live.startup.stage() == StartupStage::B
+            if live.startup.stage() == StartupStage::B && !live.textures_ahead()? {
+                // The next frame goes on with them.
+            } else if live.startup.stage() == StartupStage::B
                 && let Err(error) = live.build_stage_b()
             {
                 let permanent = super::startup::startup_error_is_permanent(&error);
