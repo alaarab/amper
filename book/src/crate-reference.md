@@ -258,8 +258,9 @@ Steam Input on native.
 ### `amper_dylib`
 
 A dynamic-library build of `amper_client` for fast iterative native linking. A development build links this crate
-so a code change does not relink every dependency. Shipping builds use `amper_client` directly. It is native only
-and has no features; enable features on `amper_client` through the dependency.
+so a code change does not relink every dependency. Shipping builds use `amper_client` directly. It is native only.
+It forwards `dev` and the default feature `physics` to `amper_client`. Its hot-reload support always builds the physics
+engine.
 
 ## Shipping and accounts
 

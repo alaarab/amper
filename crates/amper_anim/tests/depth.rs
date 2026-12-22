@@ -1,9 +1,11 @@
 use amper_anim::{
     Pose, RootMotion, Skeleton, SpringPreset,
-    modifiers::{FootProbe, Modifiers, Solver},
-    ragdoll::Ragdoll,
+    modifiers::{Modifiers, Solver},
 };
+#[cfg(feature = "physics")]
+use amper_anim::{modifiers::FootProbe, ragdoll::Ragdoll};
 use amper_assets::{Bone, Skin, Trs};
+#[cfg(feature = "physics")]
 use amper_physics::{World, rapier::prelude::*};
 use glam::{Affine3A, Mat4, Quat, Vec3};
 
@@ -56,6 +58,7 @@ fn aim_and_spring_share_pose() {
     preset.bind(&s).unwrap()[0].apply(&mut p, Vec3::ZERO, 1.);
     assert!((0.1..0.18).contains(&p.rotations[1].to_scaled_axis().length()));
 }
+#[cfg(feature = "physics")]
 #[test]
 fn ground_hit_and_miss() {
     let s = chain();
@@ -86,6 +89,7 @@ fn ground_hit_and_miss() {
     s.globals(&p, Mat4::IDENTITY, &mut g);
     assert!((g[3].transform_vector3(Vec3::Y).x + 0.2).abs() < 0.01);
 }
+#[cfg(feature = "physics")]
 #[test]
 fn physical_chain_falls_and_blends() {
     let s = chain();

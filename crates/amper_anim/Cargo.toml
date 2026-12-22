@@ -15,10 +15,6 @@ categories = ["game-engines", "game-development"]
 name = "uneven"
 required-features = ["physics"]
 
-[[test]]
-name = "depth"
-required-features = ["physics"]
-
 [features]
 default = ["physics"]
 # Ragdolls and foot planting against a physics world.
