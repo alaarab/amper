@@ -306,17 +306,18 @@ async fn load_web(
     path: &DataPath,
     source: &mut super::web::SourceReservation,
 ) -> Result<Arc<[u8]>, Error> {
-    use super::web::{fetch, read_body_shared};
+    use super::{download::Download, web::read_body_shared};
 
     let window = web_sys::window().ok_or("fetch requires a browser window")?;
     let url = path.as_path().to_str().ok_or("asset URL must be UTF-8")?;
-    let response = fetch(&window, url, false)
+    let opened = Download::new(&window, url)
+        .open(false)
         .await?
         .ok_or("missing asset response")?;
-    if response.body().is_none() {
+    if opened.response.body().is_none() {
         return Ok(Arc::from([]));
     }
-    read_body_shared(&response, MAX_FILE_SIZE, source).await
+    read_body_shared(opened, MAX_FILE_SIZE, source).await
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]

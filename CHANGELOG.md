@@ -7,20 +7,71 @@ change a JSON key.
 
 ## [Unreleased]
 
+## [0.3.17] - 2026-12-22
+
+### Added
+
+- Browser downloads that fail or stop partway are tried again three times. If they still fail,
+  the page shows a message with a reload button. `amper_assets::download` does the same for
+  files a game loads itself, and `crates/amper_assets/web/load.js` for the page's own files.
+
 ### Changed
 
+- On browser WebGL2 a draw is left out of the frame until its material has compiled, as on
+  WebGPU. The first scene used to wait for all of its materials.
+
+### Fixed
+
+- On browser WebGPU, `data-amper-status` leaves `intro` within 15 seconds of the first picture
+  on a slow GPU too. In 0.3.16 that could take minutes.
+
+## [0.3.16] - 2026-12-22
+
+### Added
+
+- `PresentCx::render` can upload a model before anything draws it: `upload_model`,
+  `set_upload_budget` and `uploaded`. See "Load models on demand" in the book.
+
+- Time controls for development builds: pause, step, run to the next hit, slow motion and
+  restart, with keys the game can choose. See "Time controls" in the book's hot reload page.
+
+### Changed
+
+- Browser WebGPU compiles materials on the browser's own threads, when they are first drawn
+  or when their model has loaded. An object whose material is not ready is left out of the
+  frame, or the render target, for a moment. The page used to stop until every material was
+  compiled, for a minute in a large game.
+- In browsers a material's shader is built with its first pipeline, so a broken material is
+  reported when it is first used and not at startup.
+- A page grows its memory in one step at startup, uploads the first scene's textures over
+  several frames, and makes smaller color mips with less work. The mips are unchanged.
+- A render target that has not been drawn for 60 frames frees its depth, multisample and
+  intermediate buffers and keeps its picture. `RenderTarget::rest` does the same by hand.
+- Unloading a model also frees its skeleton, clips and graph bindings, once no rig uses
+  it. They return when the model loads again.
+
+## [0.3.15] - 2026-12-22
+
+### Changed
+
+- `amper agent` steps a game without a window much faster: only the last frames of
+  a step are drawn. `ui` lists real controls and no layout boxes.
 - Ogg Opus decodes with a fast transform instead of a direct sum, which cuts
   the decoder's work by a large factor for music and other full-band clips.
   Decoded samples can differ from before by a step or two of 16-bit rounding,
   and sit closer to the reference decoder. `amper_audio` now uses a patched
   copy of `opus-decoder` in `vendor/`, so games need no `[patch]` entry.
-- `ci/game-perf.sh` fails only when a game is slower by more than 10% and by more
-  than the interquartile spread of both runs, so one stray launch no longer hides
-  a regression. A slowdown above 25% inside the spread exits 3 as inconclusive
-  instead of passing. Games take turns, and pinning respects the CPUs the script
-  may use. `ci/game-perf.py report --baseline` compares two runs directly.
-- `amper agent` steps a game without a window much faster: only the last frames of
-  a step are drawn. `ui` lists real controls and no layout boxes.
+- Browser WebGL2 starts without creating every material pipeline first. A material's
+  shader is still checked at startup, but each pipeline is created when it is first
+  drawn. Those of loaded models compile one at a time in the background while frames
+  go on, where the browser has `KHR_parallel_shader_compile`. One the browser
+  rejects switches to the stock material. Preview, diagnostic and scattering
+  versions are created only if used. This changes the patched `wgpu-hal`: move that
+  line under `[patch.crates-io]` to the same tag as the engine.
+- Small numbers no longer have uneven gaps between digits. All digits still share one
+  width, now a fraction of a pixel wide instead of rounded up, so a label made only of
+  digits can be a few pixels narrower.
+- A damaged Opus packet no longer panics a build with overflow checks.
 
 ## [0.3.14] - 2026-12-22
 

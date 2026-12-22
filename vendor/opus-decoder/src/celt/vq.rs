@@ -10,7 +10,7 @@ pub(crate) const SPREAD_NONE: i32 = 0;
 /// PVQ band decode diagnostic information.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct PvqDecodeInfo {
-    pub collapse_mask: u8,
+    pub collapse_mask: u32,
     pub nc: u32,
     pub index: u32,
 }
@@ -103,12 +103,12 @@ fn normalise_residual(iy: &[i32], x: &mut [f32], gain: f32) -> u32 {
 ///
 /// Params: decoded pulse vector, band length and block count.
 /// Returns: bit mask with one bit per short block.
-fn extract_collapse_mask(iy: &[i32], n: usize, b: usize) -> u8 {
+fn extract_collapse_mask(iy: &[i32], n: usize, b: usize) -> u32 {
     if b <= 1 {
         return 1;
     }
     let n0 = n / b;
-    let mut mask = 0u8;
+    let mut mask = 0u32;
     for i in 0..b {
         let mut nonzero = 0i32;
         for j in 0..n0 {
@@ -172,5 +172,19 @@ pub(crate) fn renormalise_vector(x: &mut [f32], gain: f32) {
     let g = gain / e.sqrt();
     for v in x.iter_mut() {
         *v *= g;
+    }
+}
+
+#[cfg(test)]
+mod amper_tests {
+    use super::extract_collapse_mask;
+
+    #[test]
+    fn a_band_split_into_sixteen_blocks_keeps_every_block() {
+        // Time-frequency changes can split eight short blocks further. Eight bits overflowed here.
+        let mut pulses = [0; 32];
+        pulses[2 * 15] = 1;
+        pulses[2 * 3 + 1] = -1;
+        assert_eq!(extract_collapse_mask(&pulses, 32, 16), 1 << 15 | 1 << 3);
     }
 }

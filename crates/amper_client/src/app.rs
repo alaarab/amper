@@ -196,6 +196,16 @@ pub trait Game: 'static {
     fn reload_data(&mut self, _path: &std::path::Path, _bytes: &[u8]) -> Result<(), Error> {
         Ok(())
     }
+    /// The restart key of the [time controls](crate::time_controls::TimeControls). Start the
+    /// scene again from the same seed. Called between frames.
+    #[cfg(all(debug_assertions, feature = "dev", not(target_arch = "wasm32")))]
+    fn restart(&mut self) {}
+    /// How many moments worth stopping at have passed, such as hits and casts. The time
+    /// controls can run to the next one.
+    #[cfg(all(debug_assertions, feature = "dev", not(target_arch = "wasm32")))]
+    fn moments(&self) -> u64 {
+        0
+    }
     /// Handle a host event and queue requests through [`ShellCx`].
     fn shell_event(&mut self, _ev: &ShellEvent, _cx: &mut ShellCx<'_>) {}
     /// The shell is stopping on an error it cannot recover from, such as a lost graphics
@@ -220,6 +230,8 @@ pub trait Game: 'static {
 /// platform chosen for this run. It is handed to the constructor once, before the first frame.
 pub struct InitCx<'a> {
     pub(crate) menu_first: bool,
+    #[cfg(all(debug_assertions, feature = "dev", not(target_arch = "wasm32")))]
+    time_controls: &'a mut Option<crate::time_controls::Running>,
     cues: &'a mut crate::cues::Cues,
     feel: &'a mut crate::feel::Feel,
     /// Load content relative to the configured asset root.
@@ -254,6 +266,14 @@ impl InitCx<'_> {
     /// Submit the scene and targets anew on the first warm frame.
     pub fn menu_first(&mut self) {
         self.menu_first = true;
+    }
+
+    /// Give this run keys to pause, step, slow down and restart. See
+    /// [`TimeControls`](crate::time_controls::TimeControls) for the keys. Ordinary play
+    /// should not turn this on: the keys no longer reach the game.
+    #[cfg(all(debug_assertions, feature = "dev", not(target_arch = "wasm32")))]
+    pub fn time_controls(&mut self, controls: crate::time_controls::TimeControls) {
+        *self.time_controls = Some(controls.into());
     }
 
     /// Load JSON cue variants after registering the VFX recipes and sound bank.
@@ -681,6 +701,8 @@ pub(crate) struct Runtime<G> {
     agent_input: Vec<amper_debug::agent::Op>,
     debug_entities: Option<usize>,
     held: bool,
+    #[cfg(all(debug_assertions, feature = "dev", not(target_arch = "wasm32")))]
+    time_controls: Option<crate::time_controls::Running>,
     assets: Assets,
     anim: Anim,
     vfx: Vfx,
@@ -825,10 +847,14 @@ impl<G: Game> Runtime<G> {
         let mut cues = crate::cues::Cues::default();
         let mut feel = crate::feel::Feel::default();
         let applied_scale = settings.display.render_scale;
+        #[cfg(all(debug_assertions, feature = "dev", not(target_arch = "wasm32")))]
+        let mut time_controls = None;
         let game = boxed_game(
             make,
             &mut InitCx {
                 menu_first: false,
+                #[cfg(all(debug_assertions, feature = "dev", not(target_arch = "wasm32")))]
+                time_controls: &mut time_controls,
                 cues: &mut cues,
                 feel: &mut feel,
                 assets: &mut assets,
@@ -856,6 +882,8 @@ impl<G: Game> Runtime<G> {
             debug_draws: vec![],
             debug_entities: None,
             held: false,
+            #[cfg(all(debug_assertions, feature = "dev", not(target_arch = "wasm32")))]
+            time_controls,
             game,
             assets,
             anim,
@@ -962,6 +990,13 @@ impl<G: Game> Runtime<G> {
                 self.debug = None;
                 self.debug_draws.clear();
             }
+        }
+        #[cfg(all(debug_assertions, feature = "dev", not(target_arch = "wasm32")))]
+        if let Some(controls) = &mut self.time_controls {
+            if controls.begin(clock, self.game.moments()) {
+                self.game.restart();
+            }
+            self.ui.set_reload_note(controls.note());
         }
         let mut span = traces.start();
         self.poll_platform(clock);
@@ -1691,6 +1726,12 @@ impl<G: Game> Runtime<G> {
     /// Text entry sees each window event first; a key it types into the field being edited
     /// does not reach the game's actions.
     pub fn window_event(&mut self, event: &winit::event::WindowEvent) {
+        #[cfg(all(debug_assertions, feature = "dev", not(target_arch = "wasm32")))]
+        if let winit::event::WindowEvent::KeyboardInput { event, .. } = event
+            && self.time_key(event.physical_key, event.state.is_pressed())
+        {
+            return;
+        }
         #[cfg(feature = "dev")]
         if let winit::event::WindowEvent::KeyboardInput { event, .. } = event
             && self.game.dev_key(&KeyStroke::from_event(event))
@@ -1706,8 +1747,22 @@ impl<G: Game> Runtime<G> {
         }
     }
 
+    /// Whether the time controls took this key. Typing into a field comes first.
+    #[cfg(all(debug_assertions, feature = "dev", not(target_arch = "wasm32")))]
+    fn time_key(&mut self, key: winit::keyboard::PhysicalKey, pressed: bool) -> bool {
+        !self.ui.is_editing()
+            && self
+                .time_controls
+                .as_mut()
+                .is_some_and(|controls| controls.key(key, pressed))
+    }
+
     /// A scripted key, routed as `window_event` routes a window's key.
     pub(crate) fn key(&mut self, key: &KeyStroke) {
+        #[cfg(all(debug_assertions, feature = "dev", not(target_arch = "wasm32")))]
+        if self.time_key(key.physical, key.pressed) {
+            return;
+        }
         #[cfg(feature = "dev")]
         if self.game.dev_key(key) && key.pressed {
             return;
@@ -1835,6 +1890,8 @@ impl<G: Game> Runtime<G> {
         gpu: &GpuDevice,
         renderer: &mut Renderer,
     ) -> Result<(), Error> {
+        // A new renderer reports its uploads again, including those it took over.
+        self.render_status.clear_uploaded();
         renderer.prewarm_models(gpu, &self.assets, self.render.models_to_prewarm())?;
         // Every renderer passes here before it draws, so the game reads what this one runs.
         self.render_status.set_scene(renderer.scene_settings());
@@ -1847,6 +1904,23 @@ impl<G: Game> Runtime<G> {
         Ok(())
     }
 
+    /// Finishes a frame's model work: uploads asked for ahead of a draw, then the pixels
+    /// that uploads no longer need.
+    pub(crate) fn finish_models(
+        &mut self,
+        gpu: &GpuDevice,
+        renderer: &mut Renderer,
+        keep_pixels: bool,
+    ) {
+        if let Err(error) = self
+            .render_status
+            .upload_ahead(|queue, budget| renderer.upload_ahead(gpu, &self.assets, queue, budget))
+        {
+            log::warn!("could not upload a model ahead of its first draw: {error}");
+        }
+        self.sync_model_pixels(renderer, keep_pixels);
+    }
+
     pub(crate) fn sync_model_pixels(&mut self, renderer: &mut Renderer, keep_pixels: bool) {
         for id in renderer.take_reload_requests() {
             if let Err(error) = self.assets.reload_released(id) {
@@ -1855,6 +1929,7 @@ impl<G: Game> Runtime<G> {
             }
         }
         for (id, revision) in renderer.take_uploads() {
+            self.render_status.set_uploaded(id, revision);
             if !keep_pixels {
                 self.assets.release_uploaded(id, revision);
             }

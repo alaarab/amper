@@ -328,6 +328,8 @@ pub struct Anim {
     events: Vec<AnimEvent>,
     presets: Presets,
     next_rig: u32,
+    // Never reused, so a consumer notices a model that was dropped and registered again.
+    next_binding: u64,
     clipped_joints: u64,
     clips_unreported: bool,
     /// `add_rig` calls refused because the pool was full, and how many were reported.
@@ -398,6 +400,7 @@ impl Anim {
             events: Vec::with_capacity(rigs.saturating_mul(32)),
             presets: Presets::default(),
             next_rig: 0,
+            next_binding: 0,
             clipped_joints: 0,
             clips_unreported: false,
             refused: (0, 0),
@@ -584,7 +587,6 @@ impl Anim {
         if previous.is_some_and(|entry| entry.data.built_from(asset)) {
             return Ok(());
         }
-        let binding = previous.map_or(0, |entry| entry.binding + 1);
         let mut markers = self.markers.clone();
         let mut sockets = self.sockets.clone();
         let data = Model::new(
@@ -617,6 +619,8 @@ impl Anim {
         }
         self.markers = markers;
         self.sockets = sockets;
+        let binding = self.next_binding;
+        self.next_binding += 1;
         self.models.insert(
             id,
             ModelEntry {
@@ -654,8 +658,19 @@ impl Anim {
     }
 
     /// Synchronizes ready models and calls `on_error` once for each rejected revision.
+    ///
+    /// Drops the skeleton, clips and graph bindings of an unloaded model once no rig uses
+    /// it. They come back when the model loads again. A model registered by hand and never
+    /// loaded stays.
     pub fn sync_assets(&mut self, assets: &Assets, mut on_error: impl FnMut(ModelId, Error)) {
         amper_client_core::heap_scope!(Anim);
+        let rigs = &self.rigs;
+        self.models.retain(|&id, entry| {
+            !entry
+                .revision
+                .is_some_and(|revision| assets.revision_unloaded(id, revision))
+                || rigs.iter().any(|unit| unit.model == id)
+        });
         for (id, revision, model) in assets.models() {
             if model.skin.is_none()
                 || self

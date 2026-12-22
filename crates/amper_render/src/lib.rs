@@ -59,6 +59,7 @@
 compile_error!("select either WebGPU or WebGL2");
 
 mod bloom;
+mod compile;
 mod decal;
 pub use decal::Decal;
 mod fog;
@@ -1594,6 +1595,8 @@ pub struct RenderSetup {
     /// Serializes renderer construction so a second constructor on the same setup sees the
     /// first one's static-model uploads before it compiles modules.
     static_uploads: std::sync::Mutex<()>,
+    /// Shared textures uploaded before the renderer that will bind them.
+    ahead: std::sync::Mutex<Option<renderer::UploadedAhead>>,
     models: Vec<(ModelId, amper_assets::Model)>,
     static_models: Vec<renderer::StaticModel>,
     static_model_reload: Option<StaticModelReload>,
@@ -1638,6 +1641,7 @@ impl Default for RenderSetup {
             shader_paths: Default::default(),
             modules: Vec::new(),
             static_uploads: std::sync::Mutex::new(()),
+            ahead: std::sync::Mutex::new(None),
             models: Vec::new(),
             static_models: Vec::new(),
             static_model_reload: None,
@@ -2022,7 +2026,7 @@ impl RenderSetup {
     }
 
     /// Draws built-in and registered material permutations during renderer setup, so no
-    /// later frame stalls on a first draw. Browser WebGL2 skips this unless
+    /// later frame stalls on a first draw. Browsers skip this unless
     /// [`RenderSetup::pipelines_on_demand`] says otherwise.
     pub fn prewarm(&mut self, extra: &[PipelineKey]) {
         amper_client_core::heap_scope!(Render);
@@ -2043,10 +2047,12 @@ impl RenderSetup {
     }
 
     /// Whether material pipelines are created when a frame first draws them instead of
-    /// during setup. On by default for browser WebGL2 only, where creating every
-    /// permutation up front delays the first frame on a software GPU. Elsewhere setup
-    /// creates (and with [`RenderSetup::prewarm`] warms) them, so a material first drawn
-    /// mid-game does not hitch.
+    /// during setup. On by default in browsers only, where creating every permutation up
+    /// front delays the first frame by seconds. A material's shader is then built with its
+    /// first pipeline; one the device rejects switches the material to stock. The browser
+    /// shell prepares the pipelines of loaded models between frames. On WebGPU a draw is left
+    /// out of the frame while its pipeline compiles. Elsewhere setup creates (and with
+    /// [`RenderSetup::prewarm`] warms) them, so a material first drawn mid-game does not hitch.
     pub fn pipelines_on_demand(&mut self, on: bool) {
         self.pipelines_on_demand = Some(on);
     }

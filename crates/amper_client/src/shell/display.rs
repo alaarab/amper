@@ -560,6 +560,10 @@ pub struct SurfaceGpu {
     first_present_marked: bool,
     #[cfg(target_arch = "wasm32")]
     check: PresentCheck,
+    /// While a check is due: set once the browser has finished the last frame, how many frames
+    /// in a row it had by the next one, and when the check became due.
+    #[cfg(target_arch = "wasm32")]
+    caught_up: Option<(Arc<std::sync::OnceLock<()>>, u32, crate::clock::Instant)>,
     #[cfg(target_arch = "wasm32")]
     notify: Option<EventLoopProxy<Wake>>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -875,6 +879,8 @@ impl SurfaceGpu {
             first_present_marked: false,
             #[cfg(target_arch = "wasm32")]
             check: PresentCheck::default(),
+            #[cfg(target_arch = "wasm32")]
+            caught_up: None,
             #[cfg(target_arch = "wasm32")]
             notify: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -1268,7 +1274,7 @@ impl SurfaceGpu {
         self.recreated = 0;
         sample.presented = true;
         #[cfg(target_arch = "wasm32")]
-        self.check_presented(window);
+        self.check_presented(window, renderer.has_scene());
         #[cfg(not(target_arch = "wasm32"))]
         if !self.status_sent {
             self.status_sent = true;
@@ -1281,18 +1287,40 @@ impl SurfaceGpu {
     }
 }
 
+/// Frames in a row the browser must finish in time before the canvas readback.
+#[cfg(target_arch = "wasm32")]
+const CHECK_AFTER_QUIET_FRAMES: u32 = 10;
+
+/// The readback goes ahead after this long anyway.
+#[cfg(target_arch = "wasm32")]
+const CHECK_AFTER: std::time::Duration = std::time::Duration::from_secs(15);
+
 #[cfg(target_arch = "wasm32")]
 impl SurfaceGpu {
     /// Starts one canvas readback after a few presented frames.
-    fn check_presented(&mut self, window: &Window) {
+    fn check_presented(&mut self, window: &Window, scene: bool) {
         use winit::platform::web::WindowExtWebSys;
 
-        if !self.check.presented() {
+        let due = self.check.presented();
+        let generation = self.check.generation();
+        if due && self.gpu.adapter.get_info().backend != wgpu::Backend::BrowserWebGpu {
+            self.send_result(PresentResult::new(generation, PresentOutcome::Unchecked));
             return;
         }
-        let generation = self.check.generation();
-        if self.gpu.adapter.get_info().backend != wgpu::Backend::BrowserWebGpu {
-            self.send_result(PresentResult::new(generation, PresentOutcome::Unchecked));
+        let (quiet, since) = match self.caught_up.take() {
+            Some((done, quiet, since)) if done.get().is_some() => (quiet + 1, since),
+            Some((.., since)) => (0, since),
+            None if due => (0, crate::clock::Instant::now()),
+            None => return,
+        };
+        // The readback waits for all submitted work, seconds of it while a scene loads. Ask
+        // once the scene is there and the browser keeps up with it, which a slow GPU may never.
+        if (!scene || quiet < CHECK_AFTER_QUIET_FRAMES) && since.elapsed() < CHECK_AFTER {
+            let done = Arc::new(std::sync::OnceLock::new());
+            self.caught_up = Some((done.clone(), quiet, since));
+            self.gpu.queue.on_submitted_work_done(move || {
+                let _ = done.set(());
+            });
             return;
         }
         let Some(canvas) = window.canvas() else {

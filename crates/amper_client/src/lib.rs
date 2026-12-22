@@ -112,6 +112,8 @@ mod shader_cache;
 pub mod shell;
 pub mod status;
 pub mod testing;
+#[cfg(all(debug_assertions, feature = "dev", not(target_arch = "wasm32")))]
+pub mod time_controls;
 pub mod video;
 
 pub mod capture;

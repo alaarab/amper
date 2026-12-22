@@ -1,6 +1,6 @@
 # Faster CELT transform
 
-opus-decoder 0.1.1 from crates.io, with two changes:
+opus-decoder 0.1.1 from crates.io, with three changes:
 
 1. The inverse MDCT computed its FFT as a direct sum, calling `sin_cos` for
    every pair of points. `ForwardFft` in `src/celt/kiss_fft.rs` is a planned
@@ -9,6 +9,9 @@ opus-decoder 0.1.1 from crates.io, with two changes:
    closer to libopus.
 2. The decoder no longer tries to append debug records to a log file while it
    decodes, nor carries the paths it used. This does not change its output.
+3. The collapse mask in `src/celt/vq.rs` is 32 bits wide, as in libopus. It was
+   8, and a band split into 16 blocks overflowed it: a panic with overflow
+   checks, a wrong mask without.
 
 The benchmark manifest entry and its development dependency were dropped.
 

@@ -1,11 +1,16 @@
 //! Read-only renderer state shared with the game.
 
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
+use std::{
+    collections::{BTreeMap, VecDeque},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use crate::{
+    Error,
+    assets::{Assets, ModelId},
     gpu_memory::GpuMemory,
     render::{Preset, RetainedTexture, ShadowSettings},
 };
@@ -24,9 +29,28 @@ struct Shared {
     scene: Mutex<Option<(Preset, ShadowSettings)>>,
     retained_textures: Mutex<Vec<RetainedTexture>>,
     pipelines: Mutex<Option<crate::render::pipeline_stats::PipelineCollector>>,
+    models: Mutex<Models>,
     /// The device the renderer draws with. Browser devices have no allocator report.
     #[cfg(not(target_arch = "wasm32"))]
     device: Mutex<Option<crate::render::wgpu::Device>>,
+}
+
+/// Models asked for ahead of a draw, and what the renderer holds.
+#[derive(Debug)]
+struct Models {
+    ahead: VecDeque<ModelId>,
+    budget: usize,
+    uploaded: BTreeMap<u32, u64>,
+}
+
+impl Default for Models {
+    fn default() -> Self {
+        Self {
+            ahead: VecDeque::new(),
+            budget: 8 * 1024 * 1024,
+            uploaded: BTreeMap::new(),
+        }
+    }
 }
 
 impl RenderStatus {
@@ -38,6 +62,7 @@ impl RenderStatus {
                 scene: Mutex::new(None),
                 retained_textures: Mutex::new(Vec::new()),
                 pipelines: Mutex::new(None),
+                models: Mutex::default(),
                 #[cfg(not(target_arch = "wasm32"))]
                 device: Mutex::new(None),
             }),
@@ -102,6 +127,60 @@ impl RenderStatus {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
+    }
+
+    /// Uploads this model without drawing it, so its first draw does not pause the game.
+    ///
+    /// Models upload after each frame in the order asked for, as many as fit the
+    /// [budget](Self::set_upload_budget). One that is still loading waits without holding up
+    /// the others. Call [`Assets::load`] first: a model that is not requested, fails or is
+    /// unloaded leaves the queue. [`uploaded`](Self::uploaded) says when it is there.
+    pub fn upload_model(&self, id: ModelId) {
+        let mut models = self.models();
+        if !models.ahead.contains(&id) {
+            models.ahead.push_back(id);
+        }
+    }
+
+    /// Bytes [`upload_model`](Self::upload_model) may upload after one frame, 8 MiB unless set.
+    /// A model is uploaded whole, so one larger than this has a frame to itself.
+    pub fn set_upload_budget(&self, bytes: usize) {
+        self.models().budget = bytes;
+    }
+
+    /// Whether the renderer holds the current revision of this model, so drawing it uploads
+    /// nothing. False without a renderer.
+    pub fn uploaded(&self, assets: &Assets, id: ModelId) -> bool {
+        assets
+            .revision(id)
+            .is_some_and(|revision| self.models().uploaded.get(&id.0) == Some(&revision))
+    }
+
+    fn models(&self) -> std::sync::MutexGuard<'_, Models> {
+        self.shared
+            .models
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(crate) fn upload_ahead(
+        &self,
+        upload: impl FnOnce(&mut VecDeque<ModelId>, usize) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let mut models = self.models();
+        if models.ahead.is_empty() {
+            return Ok(());
+        }
+        let budget = models.budget;
+        upload(&mut models.ahead, budget)
+    }
+
+    pub(crate) fn set_uploaded(&self, id: ModelId, revision: u64) {
+        self.models().uploaded.insert(id.0, revision);
+    }
+
+    pub(crate) fn clear_uploaded(&self) {
+        self.models().uploaded.clear();
     }
 
     fn scene(&self) -> Option<(Preset, ShadowSettings)> {

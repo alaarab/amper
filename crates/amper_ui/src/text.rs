@@ -193,6 +193,8 @@ impl Atlas {
 #[derive(Clone, Copy, Default)]
 struct Digit {
     glyph: Option<Glyph>,
+    /// Where the glyph starts in its cell, before rounding to a pixel.
+    x: f32,
     advance: f32,
 }
 
@@ -739,9 +741,14 @@ impl Text {
                 line_top: 0.0,
             }
         });
+        let x = run
+            .glyphs
+            .first()
+            .map_or(0.0, |glyph| glyph.x + glyph.font_size * glyph.x_offset);
         Some(Digit {
             glyph,
-            advance: run.line_w.ceil(),
+            x,
+            advance: run.line_w,
         })
     }
 
@@ -768,9 +775,7 @@ impl Text {
             .map(|digit| digit.advance)
             .fold(0.0, f32::max);
         for digit in &mut fast.digits[..10] {
-            if let Some(glyph) = &mut digit.glyph {
-                glyph.at.x += ((width - digit.advance) * 0.5).round();
-            }
+            digit.x += (width - digit.advance) * 0.5;
             digit.advance = width;
         }
         self.fast.insert((index, pixels), fast);
@@ -862,7 +867,10 @@ impl Text {
                 let index = FAST.iter().position(|&b| b == byte).unwrap();
                 let digit = fast.digits[index];
                 if let Some(mut glyph) = digit.glyph {
-                    glyph.at.x += x;
+                    // Whole-pixel cells would open uneven gaps in small text.
+                    let (pixel, bin) = cosmic_text::SubpixelBin::new(x + digit.x);
+                    glyph.at.x = pixel as f32;
+                    glyph.key.x_bin = bin;
                     glyph.edges = [x, x + digit.advance];
                     glyph.cluster = cluster;
                     glyph.end = cluster + 1;
@@ -870,7 +878,7 @@ impl Text {
                 }
                 x += digit.advance + spacing;
             }
-            run.size = Vec2::new(x - spacing, fast.line_height);
+            run.size = Vec2::new((x - spacing).ceil(), fast.line_height);
             return;
         }
         self.shape(text, style, px, width, spacing);

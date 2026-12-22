@@ -19,12 +19,13 @@ use crate::{
     PassContributor, PassId, Preset, RenderQuality, RenderSetup, Scene, SceneGpu, ShadowFrame,
     ShadowSettings, SsaoNormals, SsaoSettings, StaticWorldDesc, StaticWorlds, WorldUiDepth,
     bloom::{Bloom, BloomTargets},
+    compile::Compile,
     debug_view::{DebugPresent, ShadowDebug},
     geometry::{
         AssetDefaults, AssetUploadBudget, AssetUploads, GeometryFormat, GpuModel, GpuPrimitive,
         Instance, InstanceFilter, Layouts, LazyPipeline, MaterialBuild, MaterialModule,
-        MaterialPass, MaterialPhase, ModelStyle, Program, ProgramCache, cull_slack, upload_view,
-        view_entry,
+        MaterialPass, MaterialPhase, ModelStyle, Program, ProgramCache, SharedTextures, cull_slack,
+        upload_view, view_entry,
     },
     module_texture::{OwnedTexture, RetainedTexture, TextureHold},
     pipeline_stats::{FramePass, FrameStage, FrameStats, FrameUploads, PipelineCtx},
@@ -191,6 +192,12 @@ impl RenderTarget {
         self.attachments.size
     }
 
+    /// Frees the depth, multisample and intermediate colour buffers and keeps the finished
+    /// picture in [`color`](Self::color). The next encode allocates them again.
+    pub fn rest(&mut self) {
+        self.attachments.work = None;
+    }
+
     /// Returns the target's current colour attachment.
     ///
     /// It holds the output of the last [`Renderer::encode_target`] call, or the
@@ -220,10 +227,20 @@ const MAX_RELOAD_ATTEMPTS: u32 = 3;
 /// always progresses and a submission can overshoot by at most one mip.
 pub const STREAM_DECODE_BUDGET: usize = 4 << 20;
 
+/// Pause after a background pipeline, as a multiple of the time it took.
+const BACKGROUND_PAUSE: u32 = 3;
+
+/// A background pipeline that takes longer than this no longer holds up the others. Its
+/// first draw still waits for it.
+pub(crate) const COMPILING_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Pipelines browser WebGPU prepares at once while frames go on.
+const COMPILING_ASIDE: usize = 2;
+
 /// Total streamed texture bytes a main view may upload per submission.
 const STREAM_UPLOAD_BUDGET: usize = 4 << 20;
 
-/// Fixed-pass scene renderer. Browser WebGL2 creates material pipelines as the scene uses them.
+/// Fixed-pass scene renderer. Browsers create material pipelines as the scene uses them.
 pub struct Renderer {
     manual_scale: Option<f32>,
     gi: [Option<crate::gi::Gi>; 2],
@@ -257,6 +274,8 @@ pub struct Renderer {
     live_shaders: Vec<live::Shader>,
     programs: Vec<Program>,
     pending_programs: Vec<crate::geometry::PendingProgram>,
+    /// Stock programs for materials whose pipelines are built, and so checked, on first use.
+    fallback_programs: Vec<(usize, Program)>,
     custom: BTreeMap<u32, ModelStyle>,
     models: Models,
     variants: Vec<MaterialVariant>,
@@ -334,7 +353,16 @@ pub struct Renderer {
     stock_programs: usize,
     staged_models: Vec<ModelId>,
     startup_materials: VecDeque<LazyPipeline>,
+    /// Material pipelines wait for a draw or for background preparation.
+    on_demand: bool,
+    /// The browser compiles on its own threads and frames leave out what is not ready.
+    compiles_aside: bool,
+    /// Unbuilt pipelines of uploaded models, and the model generation they were listed at.
     deferred_materials: VecDeque<LazyPipeline>,
+    /// The pipeline the driver is compiling in the background, and since when.
+    compiling_material: Option<(LazyPipeline, Instant)>,
+    deferred_generation: Option<u64>,
+    background_after: Option<Instant>,
     warming: bool,
     collector: crate::pipeline_stats::PipelineCollector,
 }
@@ -469,6 +497,68 @@ fn same_device(device: &Device, token: Option<&crate::DeviceToken>, gpu: &GpuCx<
     match (token, gpu.token) {
         (Some(uploaded), Some(current)) => uploaded == current,
         _ => device == gpu.device,
+    }
+}
+
+/// Views of shared module textures, with the device that holds them.
+pub(crate) struct UploadedAhead {
+    device: Device,
+    token: Option<crate::DeviceToken>,
+    textures: SharedTextures,
+}
+
+impl crate::RenderSetup {
+    /// Uploads the textures of the game's materials before the renderer is built, for about
+    /// `budget` a call. True once none are left. Building then binds these views.
+    /// # Errors
+    /// Propagates texture upload failures, including invalid mip data.
+    pub fn upload_ahead(
+        &self,
+        gpu: &GpuCx<'_>,
+        budget: std::time::Duration,
+    ) -> Result<bool, Error> {
+        let started = Instant::now();
+        let mut slot = self
+            .ahead
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut cache = ProgramCache::default();
+        if let Some(ahead) = slot
+            .take()
+            .filter(|ahead| same_device(&ahead.device, ahead.token.as_ref(), gpu))
+        {
+            cache.take_ahead(ahead.textures);
+        }
+        let limit = AssetUploadBudget::new(gpu.device);
+        let uploads = AssetUploads::new(gpu, &limit);
+        let mut upload = |textures: &[Arc<amper_assets::Texture>]| {
+            for texture in textures {
+                if started.elapsed() >= budget {
+                    return Ok(false);
+                }
+                cache.upload_ahead(&uploads, texture)?;
+            }
+            Ok::<_, Error>(true)
+        };
+        let mut done = true;
+        for entry in &self.modules {
+            done = done && upload(&entry.shared)?;
+        }
+        for model in &self.static_models {
+            let data = model
+                .data
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let StaticModelData::Pending(_, textures) = &*data {
+                done = done && upload(textures)?;
+            }
+        }
+        *slot = Some(UploadedAhead {
+            device: gpu.device.clone(),
+            token: gpu.token.cloned(),
+            textures: cache.into_textures(),
+        });
+        Ok(done)
     }
 }
 
@@ -639,7 +729,7 @@ pub enum Warmup {
     /// Inside the constructor, in one submission on eager backends.
     Now,
     /// Through [`Renderer::prepare_step`] and [`Renderer::warm_step`].
-    /// Browser WebGL2 creates material pipelines on demand and prepares unused ones after present.
+    /// Browsers create material pipelines on demand and prepare unused ones after present.
     Batched,
 }
 
@@ -741,9 +831,9 @@ impl Renderer {
         let device = gpu.device;
         let staged = cfg!(target_arch = "wasm32") && setup.has_pack_pipelines();
         let on_demand = staged
-            || setup.pipelines_on_demand.unwrap_or(
-                cfg!(target_arch = "wasm32") && device.adapter_info().backend == wgpu::Backend::Gl,
-            );
+            || setup
+                .pipelines_on_demand
+                .unwrap_or(cfg!(target_arch = "wasm32"));
         let warmup_started = (setup.warm_pipelines && !on_demand).then(Instant::now);
         let features = device.features();
         let texture_palette = device.limits().max_storage_buffers_per_shader_stage == 0;
@@ -888,6 +978,18 @@ impl Renderer {
         let mut cache = ProgramCache::default();
         cache.batched = warmup == Warmup::Batched && warmup_started.is_some();
         cache.defer = on_demand || cache.batched;
+        cache.check_on_use = on_demand;
+        // Handing a browser every material's source at once takes it seconds.
+        cache.shaders_on_use = cfg!(target_arch = "wasm32") && on_demand;
+        if let Some(ahead) = setup
+            .ahead
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+            .filter(|ahead| same_device(&ahead.device, ahead.token.as_ref(), gpu))
+        {
+            cache.take_ahead(ahead.textures);
+        }
         let asset_upload_budget = AssetUploadBudget::new(device);
         let uploads = AssetUploads::new(gpu, &asset_upload_budget);
         // Same-device rebuilds and retries reuse the textures static models already uploaded,
@@ -1165,6 +1267,7 @@ impl Renderer {
         }
         drop(static_uploads);
         let pending_programs = std::mem::take(&mut cache.pending);
+        let fallback_programs = std::mem::take(&mut cache.fallbacks);
         drop(cache);
         let shadow = target(
             device,
@@ -1252,17 +1355,15 @@ impl Renderer {
             live_textures,
             #[cfg(all(debug_assertions, feature = "dev", not(target_arch = "wasm32")))]
             live_shaders,
-            deferred_materials: if on_demand {
-                programs
-                    .iter()
-                    .flat_map(|program| &program.pipelines)
-                    .map(|pipeline| pipeline.gpu.clone())
-                    .collect()
-            } else {
-                Default::default()
-            },
+            on_demand,
+            compiles_aside: on_demand && Compile::supported(device),
+            deferred_materials: VecDeque::new(),
+            compiling_material: None,
+            deferred_generation: None,
+            background_after: None,
             programs,
             pending_programs,
+            fallback_programs,
             custom,
             models: Models::new(models),
             variants: setup.variants.clone(),
@@ -1433,25 +1534,100 @@ impl Renderer {
         Ok(None)
     }
 
-    /// Compile a bounded batch on the browser thread. True when the declared
-    /// main-view pipelines are all ready. Each individual call can exceed budget.
+    /// Compile declared main-view pipelines while the page keeps drawing, or in bounded batches
+    /// where the browser cannot. True when they are all ready. Each individual call can exceed budget.
     pub fn prepare_pack_pipelines(&mut self, limit: usize, budget: std::time::Duration) -> bool {
-        prepare_batch(&mut self.startup_materials, limit, budget);
+        if self.compiles_aside {
+            self.startup_materials.retain(|pipeline| !pipeline.poll());
+        } else if cfg!(target_arch = "wasm32") {
+            // Start them all, then collect each as the driver finishes it. Without background
+            // compiling, asking for one creates it, so the budget still applies.
+            let started = Instant::now();
+            self.startup_materials.retain(|pipeline| {
+                started.elapsed() >= budget || !(pipeline.drawable() || pipeline.failed())
+            });
+        } else {
+            prepare_batch(&mut self.startup_materials, limit, budget);
+        }
         self.startup_materials.is_empty()
     }
 
-    /// Builds up to `max_pipelines` unused main-view material pipelines after the first
-    /// present. Stops starting new builds when the CPU budget expires. One pipeline can
-    /// exceed the budget by itself. Preview and diagnostic variants are built on demand.
+    /// Builds up to `max_pipelines` main-view material pipelines after the first present, for
+    /// models that are uploaded but not drawn yet. The driver compiles them one at a time while
+    /// frames go on, with a pause after each, where it can. Elsewhere one pipeline can exceed
+    /// the budget by itself. Preview and diagnostic variants are built on demand.
     pub fn prepare_background_pipelines(
         &mut self,
         max_pipelines: usize,
         budget: std::time::Duration,
     ) {
-        if self.deferred_materials.is_empty() || !self.collector.startup_stats().first_presented {
+        if !self.on_demand || !self.collector.startup_stats().first_presented {
             return;
         }
-        prepare_batch(&mut self.deferred_materials, max_pipelines, budget);
+        let started = Instant::now();
+        if self.background_after.is_some_and(|after| started < after) {
+            return;
+        }
+        let mut pause = std::time::Duration::ZERO;
+        if let Some((pipeline, since)) = &self.compiling_material {
+            let compiling = since.elapsed();
+            if !pipeline.poll() && compiling < COMPILING_LIMIT {
+                return;
+            }
+            // Compiling slows the browser's drawing too. Leave it alone for a while after each.
+            pause = compiling * BACKGROUND_PAUSE;
+            self.compiling_material = None;
+        }
+        if self.deferred_generation != Some(self.models.generation) {
+            self.deferred_generation = Some(self.models.generation);
+            let used: BTreeSet<usize> = self
+                .models
+                .values()
+                .flat_map(|(_, model)| &model.meshes)
+                .flat_map(|mesh| &mesh.primitives)
+                .map(|part| part.program)
+                .collect();
+            self.deferred_materials = used
+                .into_iter()
+                .flat_map(|program| &self.programs[program].pipelines)
+                .map(|pipeline| &pipeline.gpu)
+                .filter(|gpu| !gpu.is_ready())
+                .cloned()
+                .collect();
+        }
+        if self.compiles_aside {
+            // The browser's own threads compile these, so there is nothing to wait for.
+            let mut compiling = 0;
+            self.deferred_materials.retain(|pipeline| {
+                if compiling == COMPILING_ASIDE {
+                    return true;
+                }
+                let busy = !pipeline.poll();
+                compiling += usize::from(busy);
+                busy
+            });
+            return;
+        }
+        if pause.is_zero() {
+            for _ in 0..max_pipelines {
+                if started.elapsed() >= budget {
+                    break;
+                }
+                let Some(pipeline) = self.deferred_materials.pop_front() else {
+                    break;
+                };
+                if !pipeline.poll() {
+                    self.compiling_material = Some((pipeline, started));
+                    return;
+                }
+            }
+            // Without background compiling, the driver made this thread wait instead.
+            let spent = started.elapsed();
+            if spent > budget * 4 {
+                pause = spent * BACKGROUND_PAUSE;
+            }
+        }
+        self.background_after = (!pause.is_zero()).then(|| Instant::now() + pause);
     }
 
     /// Override main-view resolution independently of the preset. Pass None to restore
@@ -1770,6 +1946,48 @@ impl Renderer {
         }
     }
 
+    /// Uploads models from the front of `queue` that nothing has drawn yet, until about `budget`
+    /// bytes were uploaded. A model is uploaded whole, so one larger than the budget has a call
+    /// to itself. Models still loading stay queued. Uploaded, failed and unloaded ones leave.
+    pub fn upload_ahead(
+        &mut self,
+        gpu: &GpuCx<'_>,
+        assets: &Assets,
+        queue: &mut std::collections::VecDeque<ModelId>,
+        budget: usize,
+    ) -> Result<(), Error> {
+        self.discard_unloaded(assets);
+        let mut spent = 0;
+        for _ in 0..queue.len() {
+            let id = queue.pop_front().expect("counted above");
+            let revision = assets.revision(id);
+            if self.models.current(assets, id, revision).is_some()
+                || assets.requested_revision(id).is_none()
+                || revision.is_some_and(|revision| self.failed_models.get(&id.0) == Some(&revision))
+                || (revision.is_none() && assets.error(id).is_some())
+            {
+                continue;
+            }
+            let Some(model) = assets.model(id).filter(|_| assets.model_complete(id)) else {
+                queue.push_back(id);
+                continue;
+            };
+            let clips: usize = model.clips.iter().map(amper_assets::Clip::heap_bytes).sum();
+            let bytes = model.heap_bytes() - clips;
+            if spent > 0 && spent + bytes > budget {
+                queue.push_front(id);
+                break;
+            }
+            if self.prepare_model(gpu, assets, id)? {
+                spent += bytes;
+            } else {
+                // Its pixels were released and are loading again, or it just failed.
+                queue.push_back(id);
+            }
+        }
+        Ok(())
+    }
+
     /// Updates material layers on every primitive of a resident model, ignoring unknown IDs.
     #[doc(hidden)]
     pub fn preview_layers(&mut self, queue: &Queue, id: ModelId, m: &amper_assets::Material) {
@@ -1945,9 +2163,12 @@ impl Renderer {
                 token: gpu.token,
             };
             let mut changed = false;
-            self.pending_programs.retain_mut(|pending| {
+            // The browser compiles variants after this check, so keep stock for one it rejects.
+            let keep_stock = gpu.device.adapter_info().backend == Backend::BrowserWebGpu;
+            for mut pending in std::mem::take(&mut self.pending_programs) {
                 if !range.contains(&pending.index) {
-                    return true;
+                    self.pending_programs.push(pending);
+                    continue;
                 }
                 pending.prepare(gpu, &self.format);
                 match pending
@@ -1957,7 +2178,7 @@ impl Renderer {
                     .as_mut()
                     .poll(&mut Context::from_waker(Waker::noop()))
                 {
-                    Poll::Pending => return true,
+                    Poll::Pending => self.pending_programs.push(pending),
                     Poll::Ready(Some(error)) => log::warn!(
                         "material {} ({:?}): {error}, keeping stock material",
                         pending.label,
@@ -1967,17 +2188,44 @@ impl Renderer {
                         pending.program.variants = self.programs[pending.index].variants;
                         pending.program.emissive = self.programs[pending.index].emissive;
                         std::mem::swap(&mut self.programs[pending.index], &mut pending.program);
+                        if keep_stock {
+                            self.fallback_programs
+                                .push((pending.index, pending.program));
+                        }
                         changed = true;
                     }
                 }
-                false
-            });
-            if changed {
-                self.variant_bindings.clear();
-                for (_, model) in self.models.edit().values_mut() {
-                    model.rebind(gpu, &self.programs, &self.defaults, None);
-                }
             }
+            if changed {
+                self.rebind_models(gpu);
+            }
+        }
+    }
+
+    fn rebind_models(&mut self, gpu: &GpuCx<'_>) {
+        self.variant_bindings.clear();
+        for (_, model) in self.models.edit().values_mut() {
+            model.rebind(gpu, &self.programs, &self.defaults, None);
+        }
+    }
+
+    /// Gives a material the device rejected on first use its stock program. Its draws were
+    /// skipped in the frame that found out.
+    fn replace_failed_programs(&mut self, gpu: &GpuCx<'_>) {
+        let programs = &mut self.programs;
+        let before = self.fallback_programs.len();
+        self.fallback_programs.retain_mut(|(index, stock)| {
+            let program = &mut programs[*index];
+            if !program.failed() {
+                return true;
+            }
+            stock.variants = program.variants;
+            stock.emissive = program.emissive;
+            std::mem::swap(program, stock);
+            false
+        });
+        if self.fallback_programs.len() != before {
+            self.rebind_models(gpu);
         }
     }
 
@@ -1985,6 +2233,7 @@ impl Renderer {
     /// The next mip can cross the budget, which lets large authored mips make progress.
     fn pump_stream(&mut self, gpu: &GpuCx<'_>) {
         self.resolve_programs(gpu, 0..self.programs.len());
+        self.replace_failed_programs(gpu);
         #[cfg(all(debug_assertions, feature = "dev", not(target_arch = "wasm32")))]
         self.poll_shaders(gpu);
         while let Some(event) = self.stream_deferred.front() {
@@ -2449,8 +2698,12 @@ impl Renderer {
             instance_bytes: upload_instances(gpu, &mut target.instances, &self.instance_data),
         });
         stats.record_cpu(FrameStage::Prep, prep.elapsed());
+        if target.attachments.work.is_none() {
+            let work = PreviewWork::new(gpu.device, self, target.size());
+            target.attachments.work = Some(work);
+        }
         let pass = self.target_pass(target)?;
-        let attachments = &target.attachments;
+        let work = target.attachments.work.as_ref().expect("allocated above");
         let clear = view.clear;
         let alpha = clear.a.clamp(0.0, 1.0);
         let clear = Color {
@@ -2464,15 +2717,12 @@ impl Renderer {
             let desc = RenderPassDescriptor {
                 label: Some("target opaque"),
                 color_attachments: &[attachment(
-                    attachments
-                        .msaa
-                        .as_ref()
-                        .unwrap_or(&attachments.scene_color),
-                    attachments.msaa.as_ref().map(|_| &attachments.scene_color),
+                    work.msaa.as_ref().unwrap_or(&work.scene_color),
+                    work.msaa.as_ref().map(|_| &work.scene_color),
                     LoadOp::Clear(clear),
                 )],
                 depth_stencil_attachment: Some(RenderPassDepthStencilAttachment {
-                    view: &attachments.depth,
+                    view: &work.depth,
                     depth_ops: Some(Operations {
                         load: LoadOp::Clear(1.0),
                         store: StoreOp::Discard,
@@ -2505,13 +2755,13 @@ impl Renderer {
             )
         };
         self.post
-            .target_environment(gpu.queue, &attachments.post_params, frame.scene.environment);
+            .target_environment(gpu.queue, &work.post_params, frame.scene.environment);
         blit(
             encoder,
             "target post",
-            &attachments.color,
+            &target.attachments.color,
             &pass.post,
-            &attachments.post,
+            &work.post,
             None,
             (stats, FrameStage::Post),
         );
@@ -4389,6 +4639,19 @@ impl Renderer {
                 visibility.as_ref().filter(|_| target.is_none()),
             )?;
         }
+        if self.on_demand && target.is_none() {
+            // Hand the driver every pipeline this frame lacks before waiting for the first.
+            for draw in &self.draws {
+                let (model, mesh, primitive, ..) = draw.key;
+                let part = &self.models[&model].1.meshes[mesh].primitives[primitive];
+                let gpu = &self.programs[part.program].pipelines[draw.pipeline].gpu;
+                if cfg!(target_arch = "wasm32") {
+                    gpu.drawable();
+                } else if !gpu.is_ready() {
+                    gpu.poll();
+                }
+            }
+        }
         self.draws.sort_unstable_by_key(|draw| {
             (
                 draw.phase,
@@ -4690,7 +4953,12 @@ impl Renderer {
         let pipeline = &self.programs[part.program].pipelines[draw.pipeline];
         let offset = u64::from(draw.instance) * size_of::<Instance>() as u64;
         let gpu = match view {
-            DrawView::Main => pipeline.gpu.get(),
+            DrawView::Main => {
+                if !pipeline.gpu.drawable() {
+                    return false;
+                }
+                pipeline.gpu.get()
+            }
             DrawView::Diffusion(device) => {
                 if !part.scatters() && pipeline.state.fragment != Some("studio_forward") {
                     return false;
@@ -4715,6 +4983,10 @@ impl Renderer {
                 gpu
             }
         };
+        // Checked on first use: the next frame draws this material with its stock program.
+        if pipeline.gpu.failed() {
+            return false;
+        }
         pass.set_pipeline(gpu);
         if self.format.depth.has_stencil_aspect()
             && !matches!(
@@ -6176,15 +6448,38 @@ fn frame_groups(
 
 struct PreviewAttachments {
     size: [u32; 2],
+    color: TextureView,
+    // None after `RenderTarget::rest`. The next encode allocates it again.
+    work: Option<PreviewWork>,
+}
+
+/// What a target needs only while it is being drawn.
+struct PreviewWork {
     scene_color: TextureView,
     msaa: Option<TextureView>,
     depth: TextureView,
-    color: TextureView,
     post: BindGroup,
     post_params: Buffer,
 }
 
 impl PreviewAttachments {
+    fn new(device: &Device, renderer: &Renderer, size: [u32; 2]) -> Self {
+        Self {
+            size,
+            color: target(
+                device,
+                "preview output",
+                size,
+                TextureFormat::Rgba8UnormSrgb,
+                1,
+                TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_SRC,
+            ),
+            work: Some(PreviewWork::new(device, renderer, size)),
+        }
+    }
+}
+
+impl PreviewWork {
     fn new(device: &Device, renderer: &Renderer, size: [u32; 2]) -> Self {
         let preset = renderer.format.preset;
         let scene_color = target(
@@ -6213,21 +6508,11 @@ impl PreviewAttachments {
             preset.samples(),
             TextureUsages::empty(),
         );
-        let color = target(
-            device,
-            "preview output",
-            size,
-            TextureFormat::Rgba8UnormSrgb,
-            1,
-            TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_SRC,
-        );
         let (post, post_params) = renderer.post.bind_target(device, &scene_color);
         Self {
-            size,
             scene_color,
             msaa,
             depth,
-            color,
             post,
             post_params,
         }

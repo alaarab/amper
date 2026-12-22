@@ -8,7 +8,7 @@
 ## Check a material
 
 1. Switch between Mobile, Medium and High. High uses HDR and four samples per pixel. The other presets use 8-bit colour and one sample. WebGL2 uses a texture for joint data and reduces High to Medium.
-2. Check the log for the shader error if a model switches to the stock material. Browser WebGPU may show the stock material while it checks the new pipelines.
+2. Check the log for the shader error if a model switches to the stock material. Browser WebGPU may show the stock material while it checks the new pipelines. Browser WebGL2 reports a rejected pipeline when the material is first drawn.
 3. Fix the shader and reload it. A failed live edit keeps the previous working shader.
 
 The editor reports the upper middle frame after sorting all 32 times. On a Linux software renderer the cold and warm Vulkan files both held only 96 bytes of headers. Check the exported size before attributing a faster run to the cache.

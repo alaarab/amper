@@ -31,6 +31,13 @@ pub(crate) fn mark_counts(name: &str, counts: amper_render::pipeline_stats::Pipe
     record(name, Some(&detail));
 }
 
+/// Makes `bytes` of memory free, growing the page's memory in one step. The allocator otherwise
+/// asks the browser for 64 KiB at a time as it runs out, and each of those takes a good part of
+/// a millisecond.
+pub(crate) fn reserve_memory(bytes: usize) {
+    drop(std::hint::black_box(Vec::<u8>::with_capacity(bytes)));
+}
+
 fn record(name: &str, detail: Option<&js_sys::Object>) {
     thread_local! {
         static MARKED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };

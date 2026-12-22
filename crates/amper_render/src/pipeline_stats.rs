@@ -295,7 +295,10 @@ impl PipelineCollector {
     ) -> RenderPipeline {
         let started = web_time::Instant::now();
         let pipeline = amper_client_core::heap_scope!(Wgpu, device.create_render_pipeline(desc));
-        self.record_render(origin, started.elapsed());
+        // Counted once, when it is finished.
+        if !left_compiling() && !UNCOUNTED.get() {
+            self.record_render(origin, started.elapsed());
+        }
         pipeline
     }
 
@@ -310,6 +313,38 @@ impl PipelineCollector {
         self.record_compute(started.elapsed());
         pipeline
     }
+}
+
+/// Runs `create` without blocking on GL. True if the driver is still compiling: discard the
+/// invalid pipeline and create it again in a later frame.
+pub(crate) fn without_waiting<T>(create: impl FnOnce() -> T) -> (T, bool) {
+    #[cfg(any(not(target_arch = "wasm32"), feature = "webgl2"))]
+    {
+        wgpu::hal::without_waiting(create)
+    }
+    #[cfg(not(any(not(target_arch = "wasm32"), feature = "webgl2")))]
+    (create(), false)
+}
+
+thread_local! {
+    static UNCOUNTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `create` without counting the pipelines it only starts.
+#[cfg(all(target_arch = "wasm32", feature = "webgpu"))]
+pub(crate) fn uncounted(create: impl FnOnce()) {
+    UNCOUNTED.set(true);
+    create();
+    UNCOUNTED.set(false);
+}
+
+fn left_compiling() -> bool {
+    #[cfg(any(not(target_arch = "wasm32"), feature = "webgl2"))]
+    {
+        wgpu::hal::left_compiling()
+    }
+    #[cfg(not(any(not(target_arch = "wasm32"), feature = "webgl2")))]
+    false
 }
 
 /// Threads that build pipelines side by side while a renderer loads: 1 builds them one after
