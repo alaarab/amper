@@ -7,6 +7,8 @@ change a JSON key.
 
 ## [Unreleased]
 
+## [0.3.16] - 2026-12-22
+
 ### Added
 
 - `PresentCx::render` can upload a model before anything draws it: `upload_model`,
