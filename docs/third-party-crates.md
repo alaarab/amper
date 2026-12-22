@@ -489,7 +489,7 @@ source ports are in [third-party.md](third-party.md); the licence policy is `den
 | openxr | 0.23.0 | MIT OR Apache-2.0 | crates.io |
 | openxr-sys | 0.15.0 | MIT OR Apache-2.0 | crates.io |
 | option-ext | 0.2.0 | MPL-2.0 | crates.io |
-| opus-decoder | 0.1.1 | MIT OR Apache-2.0 | crates.io |
+| opus-decoder | 0.1.1 | MIT OR Apache-2.0 | vendored and patched in `vendor/opus-decoder` |
 | orbclient | 0.3.55 | MIT | crates.io |
 | ordered-float | 2.10.1 | MIT | crates.io |
 | ordered-float | 4.6.0 | MIT | crates.io |

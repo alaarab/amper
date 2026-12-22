@@ -64,6 +64,13 @@ Linux, `libsteam_api.dylib` on macOS). Follow Valve's
 Leave out the development `steam_appid.txt`, SDK headers and import libraries.
 Omit the SDK runtime entirely when Steam support is disabled.
 
+## Opus decoder (`vendor/opus-decoder`)
+
+A patched copy of `opus-decoder` 0.1.1, redistributed under Apache-2.0. It ports algorithms from libopus, so a
+game that plays Opus also ships the notice in
+[LICENSE-LIBOPUS](../vendor/opus-decoder/LICENSE-LIBOPUS). `scripts/collect-notices` includes both files.
+[AMPER-PATCH.md](../vendor/opus-decoder/AMPER-PATCH.md) lists the changes.
+
 ## Deterministic math
 
 The Rust routines in `crates/amper_core/src/det/glibc/` implement the corresponding

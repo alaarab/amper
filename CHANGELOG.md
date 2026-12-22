@@ -7,6 +7,14 @@ change a JSON key.
 
 ## [Unreleased]
 
+### Changed
+
+- Ogg Opus decodes with a fast transform instead of a direct sum, which cuts
+  the decoder's work by a large factor for music and other full-band clips.
+  Decoded samples can differ from before by a step or two of 16-bit rounding,
+  and sit closer to the reference decoder. `amper_audio` now uses a patched
+  copy of `opus-decoder` in `vendor/`, so games need no `[patch]` entry.
+
 ## [0.3.13] - 2026-12-22
 
 Long Opus music no longer freezes a browser game. Games can skip building the

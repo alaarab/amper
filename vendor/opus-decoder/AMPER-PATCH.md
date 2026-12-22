@@ -1,0 +1,38 @@
+# Faster CELT transform
+
+opus-decoder 0.1.1 from crates.io, with two changes:
+
+1. The inverse MDCT computed its FFT as a direct sum, calling `sin_cos` for
+   every pair of points. `ForwardFft` in `src/celt/kiss_fft.rs` is a planned
+   mixed-radix transform. Output can differ from 0.1.1 by a step or two of
+   16-bit rounding. The direct sum used an `f32` pi, so the new output is
+   closer to libopus.
+2. The decoder no longer tries to append debug records to a log file while it
+   decodes, nor carries the paths it used. This does not change its output.
+
+The benchmark manifest entry and its development dependency were dropped.
+
+Amper depends on this directory by path, so a game that takes Amper from Git
+needs no `[patch]` entry.
+
+## Checking a change
+
+`cargo test -p opus-decoder` compares the transform with the direct sum. For
+the RFC 8251 vectors, set `OPUS_TESTVECTORS_DIR` to a directory that holds them
+and a `vectors.txt` manifest (`tests/conformance_rfc.rs` documents its
+columns), then run
+
+```sh
+cargo test --release -p opus-decoder --test conformance_rfc -- --ignored rfc
+```
+
+## Licence
+
+The published crate declares `MIT OR Apache-2.0` and contains no licence file.
+Amper redistributes it under Apache-2.0, in [LICENSE-APACHE](LICENSE-APACHE).
+It ports algorithms from libopus, whose notice is in
+[LICENSE-LIBOPUS](LICENSE-LIBOPUS).
+
+When upstream releases an equivalent transform, return `amper_audio` to the
+registry version, remove the workspace member and this directory, refresh
+`Cargo.lock` and regenerate the third-party list.
