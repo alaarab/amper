@@ -231,7 +231,7 @@ pub trait Game: 'static {
 pub struct InitCx<'a> {
     pub(crate) menu_first: bool,
     #[cfg(all(debug_assertions, feature = "dev", not(target_arch = "wasm32")))]
-    time_controls: &'a mut Option<crate::time_controls::TimeControls>,
+    time_controls: &'a mut Option<crate::time_controls::Running>,
     cues: &'a mut crate::cues::Cues,
     feel: &'a mut crate::feel::Feel,
     /// Load content relative to the configured asset root.
@@ -273,7 +273,7 @@ impl InitCx<'_> {
     /// should not turn this on: the keys no longer reach the game.
     #[cfg(all(debug_assertions, feature = "dev", not(target_arch = "wasm32")))]
     pub fn time_controls(&mut self, controls: crate::time_controls::TimeControls) {
-        *self.time_controls = Some(controls);
+        *self.time_controls = Some(controls.into());
     }
 
     /// Load JSON cue variants after registering the VFX recipes and sound bank.
@@ -702,7 +702,7 @@ pub(crate) struct Runtime<G> {
     debug_entities: Option<usize>,
     held: bool,
     #[cfg(all(debug_assertions, feature = "dev", not(target_arch = "wasm32")))]
-    time_controls: Option<crate::time_controls::TimeControls>,
+    time_controls: Option<crate::time_controls::Running>,
     assets: Assets,
     anim: Anim,
     vfx: Vfx,
