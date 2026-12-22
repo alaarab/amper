@@ -251,6 +251,31 @@
     ],
     "tier": "medium"
   },
+  "simd": {
+    "backend": "webgl2",
+    "disabledEffects": {
+      "contactShadows": "webgl2",
+      "gpuParticles": "webgl2",
+      "gradingLut": "requires-high",
+      "gtao": "uses-ssao",
+      "localShadows": "webgl2",
+      "materialLobes": "webgl2",
+      "motionBlur": "webgl2",
+      "particleCollision": "webgl2",
+      "pcss": "webgl2",
+      "probeRefresh": "webgl2",
+      "realtimeGi": "webgl2",
+      "ssgi": "requires-gtao",
+      "ssr": "webgl2",
+      "taa": "webgl2",
+      "terrainDetail": "webgl2",
+      "volumetricFog": "requires-high"
+    },
+    "reasons": [
+      "simd-unavailable"
+    ],
+    "tier": "medium"
+  },
   "throwing": {
     "backend": "none",
     "disabledEffects": {},
