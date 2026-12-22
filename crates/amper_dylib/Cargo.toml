@@ -12,7 +12,9 @@ keywords = ["gamedev", "game-engine"]
 categories = ["game-development"]
 
 [features]
+default = ["physics"]
 dev = ["amper_client/dev"]
+physics = ["amper_client/physics"]
 
 [lib]
 crate-type = ["dylib"]

@@ -32,7 +32,7 @@
    the pose unchanged. An invalid chain or a segment at most 0.1 mm long returns `None`.
    Straight chains get a small initial bend for targets inside their reach.
    Iteration stops within 0.1 mm or at the budget.
-5. Step `amper_physics::World` or call `sync_queries` after placing terrain.
+5. Keep the default `physics` feature on. Step `amper_physics::World` or call `sync_queries` after placing terrain.
    Call `pass.plant` with a query filter that excludes the character.
    Set `range` to the distance to check above and below the ankle and
    `sole` to its height over the floor. The foot's local +Y follows the

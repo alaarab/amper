@@ -51,6 +51,7 @@ pub mod modifiers;
 mod pool;
 mod pose;
 mod procedural;
+#[cfg(feature = "physics")]
 pub mod ragdoll;
 pub use procedural::{Spring, SpringPreset};
 pub mod properties;

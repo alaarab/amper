@@ -161,7 +161,7 @@ fn command(index: &mut Index, sig: &str) {
 }
 
 fn supplement(index: &mut Index) {
-    for line in include_str!("editor-help.tsv").lines() {
+    for line in fs::read_to_string("editor-help.tsv").unwrap().lines() {
         let (path, body) = line.split_once('\t').expect("help path and description");
         if let Some((_, _, doc)) = index.get_mut(path)
             && doc.is_empty()
@@ -543,6 +543,11 @@ fn walk(map: &mut Exports, index: &mut Index, root: &Path, dir: &Path, krate: &s
     }
 }
 fn main() {
+    // The index only feeds the editor. Without it a change elsewhere must not rebuild this crate.
+    if env::var_os("CARGO_FEATURE_EDITOR").is_none() {
+        println!("cargo:rerun-if-changed=build.rs");
+        return;
+    }
     let mut index = Index::new();
     let mut map = Exports::new();
     for entry in fs::read_dir("..").unwrap() {
@@ -560,6 +565,7 @@ fn main() {
         }
     }
     resolve_owners(&mut index, &mut map);
+    println!("cargo:rerun-if-changed=editor-help.tsv");
     supplement(&mut index);
     let book = Path::new("../../book/src");
     println!("cargo:rerun-if-changed={}", book.display());

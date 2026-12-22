@@ -246,7 +246,10 @@ impl GpuDevice {
     /// # Errors
     ///
     /// Reports adapter selection or device creation failures.
-    #[cfg(all(any(test, feature = "capture"), not(target_arch = "wasm32")))]
+    #[cfg(all(
+        any(test, all(feature = "capture", feature = "intro")),
+        not(target_arch = "wasm32")
+    ))]
     pub async fn new(
         instance: &Instance,
         surface: Option<&Surface<'_>>,
@@ -256,7 +259,10 @@ impl GpuDevice {
     }
 
     /// Native entry point that can enable persistent pipeline-cache storage.
-    #[cfg(all(any(test, feature = "capture"), not(target_arch = "wasm32")))]
+    #[cfg(all(
+        any(test, all(feature = "capture", feature = "intro")),
+        not(target_arch = "wasm32")
+    ))]
     pub async fn new_with_cache(
         instance: &Instance,
         surface: Option<&Surface<'_>>,

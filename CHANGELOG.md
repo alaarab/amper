@@ -7,6 +7,16 @@ change a JSON key.
 
 ## [Unreleased]
 
+### Changed
+
+- `amper` builds for `wasm32-wasip1` again, without `export` and `audio-check`.
+- `amper_tools` has default features `cli` and `editor`. A game that uses only
+  `netsim`, `parity`, `capture` or `golden` sets `default-features = false` and
+  no longer builds the desktop editor, plugins, scripting or exporters.
+- `amper_client`, `amper_anim` and `amper_dylib` have a default feature
+  `physics` for `anim::ragdoll` and `anim::modifiers` foot planting. A game that
+  uses neither sets `default-features = false` and skips the physics engine.
+
 ## [0.3.12] - 2026-12-22
 
 A game with a large state no longer overflows the iOS main thread's 1 MB stack

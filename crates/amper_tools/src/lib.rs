@@ -18,6 +18,9 @@
 //!
 //! # Features
 //!
+//! - `cli` (default): the `amper` command and its dependencies.
+//! - `editor` (default): the `editor` module, project manager, plugins and hot reload.
+//!   Games that use only `netsim`, `capture` or `golden` set `default-features = false`.
 //! - `golden`: builds the `golden` module, which needs the client, PNG and glTF dependencies.
 //!
 //! # Platform notes
@@ -39,7 +42,10 @@
 //! # }
 //! ```
 
-#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+#[cfg(all(
+    feature = "editor",
+    not(any(target_arch = "wasm32", target_os = "android"))
+))]
 pub mod editor;
 pub mod netsim;
 pub mod parity;
