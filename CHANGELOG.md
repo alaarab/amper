@@ -18,9 +18,11 @@ change a JSON key.
   copy of `opus-decoder` in `vendor/`, so games need no `[patch]` entry.
 - Browser WebGL2 starts without creating every material pipeline first. A material's
   shader is still checked at startup, but each pipeline is created when it is first
-  drawn, or a little at a time for models that have loaded. One the browser
-  rejects then switches to the stock material. Preview, diagnostic and scattering
-  versions are created only if used.
+  drawn. Those of loaded models compile one at a time in the background while frames
+  go on, where the browser has `KHR_parallel_shader_compile`. One the browser
+  rejects switches to the stock material. Preview, diagnostic and scattering
+  versions are created only if used. This changes the patched `wgpu-hal`: move that
+  line under `[patch.crates-io]` to the same tag as the engine.
 - A damaged Opus packet no longer panics a build with overflow checks.
 
 ## [0.3.14] - 2026-12-22
