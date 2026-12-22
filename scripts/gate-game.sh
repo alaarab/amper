@@ -32,8 +32,9 @@ with open('Cargo.toml','a') as out:
     for url in sorted({d['git'] for n,d in deps.items() if n.startswith('amper_') and isinstance(d,dict) and 'git' in d}):
         print(f'\n[patch.{json.dumps(url)}]', file=out)
         for path in sorted((root/'crates').rglob('Cargo.toml')):
-            name = tomllib.loads(path.read_text())['package']['name']
-            print(name, '= { path =', json.dumps(str(path.parent)), '}', file=out)
+            package = tomllib.loads(path.read_text()).get('package')
+            if package:
+                print(package['name'], '= { path =', json.dumps(str(path.parent)), '}', file=out)
 PY
 # A lockfile from another engine version keeps its packages and ignores the patch until they are updated.
 mapfile -t locked < <(python3 - <<'PY'
@@ -51,7 +52,7 @@ python3 - "$root" "$work/meta" <<'PY'
 import json, sys, tomllib
 from pathlib import Path
 root = Path(sys.argv[1])/'crates'
-names = {tomllib.loads(p.read_text())['package']['name'] for p in root.rglob('Cargo.toml')}
+names = {tomllib.loads(p.read_text()).get('package', {}).get('name') for p in root.rglob('Cargo.toml')}
 paths = [Path(p['manifest_path']).resolve() for p in json.load(open(sys.argv[2]))['packages'] if p['name'] in names]
 if not paths or any(root not in path.parents for path in paths):
     sys.exit("downstream did not resolve the local engine")

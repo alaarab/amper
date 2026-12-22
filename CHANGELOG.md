@@ -12,8 +12,8 @@ change a JSON key.
 Games can skip building the desktop editor and the physics engine when they use
 neither. Games move from `v0.3.12` by changing the tag, including the `wgpu-hal`
 patch line. The savings are opt-in. Only a
-project that already turned off the defaults of `amper_client` or `amper_anim`
-and uses ragdolls or foot planting has to add the `physics` feature.
+project that already turned off the defaults of `amper_client`, `amper_anim` or
+`amper_dylib` and uses ragdolls or foot planting has to add the `physics` feature.
 
 ### Changed
 

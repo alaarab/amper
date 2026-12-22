@@ -201,7 +201,7 @@ and adding one `[patch.crates-io]` line for `wgpu-hal` to the root `Cargo.toml` 
 
 Tagged `v0.3.13`. Move from `v0.3.12` by changing the tag, including the `wgpu-hal` line under
 `[patch.crates-io]`. Default builds are unchanged. If you already set
-`default-features = false` on `amper_client` or `amper_anim` and use `anim::ragdoll` or
+`default-features = false` on `amper_client`, `amper_anim` or `amper_dylib` and use `anim::ragdoll` or
 `anim::modifiers` foot planting, add `features = ["physics"]`.
 
 - **Lighter tool builds.** A game that links `amper_tools` for `netsim`, `parity`, `capture` or `golden`
