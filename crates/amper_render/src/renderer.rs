@@ -1534,11 +1534,18 @@ impl Renderer {
         Ok(None)
     }
 
-    /// Compile a bounded batch on the browser thread. True when the declared
-    /// main-view pipelines are all ready. Each individual call can exceed budget.
+    /// Compile declared main-view pipelines while the page keeps drawing, or in bounded batches
+    /// where the browser cannot. True when they are all ready. Each individual call can exceed budget.
     pub fn prepare_pack_pipelines(&mut self, limit: usize, budget: std::time::Duration) -> bool {
         if self.compiles_aside {
             self.startup_materials.retain(|pipeline| !pipeline.poll());
+        } else if cfg!(target_arch = "wasm32") {
+            // Start them all, then collect each as the driver finishes it. Without background
+            // compiling, asking for one creates it, so the budget still applies.
+            let started = Instant::now();
+            self.startup_materials.retain(|pipeline| {
+                started.elapsed() >= budget || !(pipeline.drawable() || pipeline.failed())
+            });
         } else {
             prepare_batch(&mut self.startup_materials, limit, budget);
         }
