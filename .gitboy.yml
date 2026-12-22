@@ -6,7 +6,8 @@ workflow:
     - when: never
 
 default:
-  tags: [gpu, linux]
+  # These jobs only need Docker and the CI image: they render in software.
+  tags: [docker-host, linux]
   timeout: 60 minutes
 
 variables:

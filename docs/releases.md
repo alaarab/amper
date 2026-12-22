@@ -39,9 +39,11 @@ Use `gh issue list` for planning. Replace `DATE` below with the active release d
   variable because a SHA has no protected branch context. Scope this GitHub
   token to Amper with commit statuses read/write only. The reporting jobs
   post pending, then success or failure. Require `gitboy/heavy` on `engine`.
-* Register Linux shell runners with both `gpu` and `linux` labels, Docker,
+* Register Linux shell runners with both `docker-host` and `linux` labels, Docker,
   curl, the [pinned image](ci.md#the-ci-image) and a downstream checkout.
-  Label Windows hosts running Bash in WSL with `windows-gpu`. Install the
+  Label Windows hosts running Bash in WSL with `windows-gpu`. That runner builds
+  outside a container, so its service needs memory for a full workspace build.
+  Install the
   [Windows and browser prerequisites](ci.md), the pinned Rust toolchain,
   cargo-deny and Linux software Vulkan there. Configure the downstream
   checkout on both host types. Keep machine-specific settings outside Git.
