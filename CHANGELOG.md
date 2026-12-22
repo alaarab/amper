@@ -7,6 +7,11 @@ change a JSON key.
 
 ## [Unreleased]
 
+### Fixed
+
+- Browser: a click that moves focus from the canvas to one of the page's
+  accessible controls no longer mutes the game or tells it that the player left.
+
 ## [0.3.13] - 2026-12-22
 
 Long Opus music no longer freezes a browser game. Games can skip building the
