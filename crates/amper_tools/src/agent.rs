@@ -22,6 +22,7 @@ const REPLY: Duration = Duration::from_secs(30);
 const SHEET: usize = 12;
 const SHEET_WIDTH: u32 = 480;
 
+/// Runs `amper agent`, the server that lets an agent start and play one game.
 pub fn run(args: &[String]) -> Result<(), Fail> {
     let mut dir = None;
     let mut rest = args;
