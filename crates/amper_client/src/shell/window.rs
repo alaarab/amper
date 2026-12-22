@@ -1575,7 +1575,35 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
         Ok(())
     }
 
+    /// Follows the page's focus. The canvas's own focus also moves to the page's accessible
+    /// controls and text field, and that must not mute the game as if the player had left.
+    #[cfg(target_arch = "wasm32")]
+    fn sync_page_focus(&mut self) {
+        let Some(focused) = web_sys::window()
+            .and_then(|window| window.document())
+            .and_then(|document| document.has_focus().ok())
+        else {
+            return;
+        };
+        if focused == self.focused {
+            return;
+        }
+        self.focused = focused;
+        if let Some(started) = &mut self.started {
+            started
+                .runtime
+                .intro_audio_focus(focused, started.surface.playing());
+        }
+        if let Some(live) = &mut self.live {
+            live.runtime
+                .intro_audio_focus(focused, live.surface.playing());
+            live.runtime.shell_event(ShellEvent::Focused(focused));
+        }
+    }
+
     fn frame(&mut self, event_loop: &ActiveEventLoop, window: &Arc<Window>) -> Result<(), Error> {
+        #[cfg(target_arch = "wasm32")]
+        self.sync_page_focus();
         // A backgrounded app draws nothing until `resumed` rebuilds its surface.
         if self.lifecycle.is_suspended() {
             return Ok(());
@@ -2020,12 +2048,10 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
             } else {
                 live.runtime.sync_web_ime(ime);
             }
+            // Release held keys when the text field loses the page; the next frame's
+            // sync_page_focus tells the game.
             if let Some(focused) = ime.take_page_focus() {
-                self.focused = focused;
-                live.runtime
-                    .intro_audio_focus(focused, live.surface.playing());
                 live.runtime.window_event(&WindowEvent::Focused(focused));
-                live.runtime.shell_event(ShellEvent::Focused(focused));
             }
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -2680,6 +2706,10 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> Applicat
                 }
                 event_loop.exit();
             }
+            // On the web this is the canvas's focus, which moves to the page's own controls.
+            #[cfg(target_arch = "wasm32")]
+            WindowEvent::Focused(_) => self.sync_page_focus(),
+            #[cfg(not(target_arch = "wasm32"))]
             WindowEvent::Focused(focused) => {
                 self.focused = focused;
                 if let Some(started) = &mut self.started {
