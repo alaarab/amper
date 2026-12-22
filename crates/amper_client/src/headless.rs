@@ -2873,7 +2873,7 @@ mod tests {
             },
         )?;
         let mut seen = Vec::new();
-        for _ in 0..200 {
+        for _ in 0..8 {
             client.try_step()?;
             let now = client.game().uploaded;
             if seen.last() != Some(&now) {
@@ -2882,7 +2882,6 @@ mod tests {
             if now == [true; 2] {
                 break;
             }
-            std::thread::sleep(std::time::Duration::from_millis(5));
         }
         assert_eq!(seen.last(), Some(&[true; 2]), "{seen:?}");
         assert!(seen.len() > 2, "both in one frame: {seen:?}");

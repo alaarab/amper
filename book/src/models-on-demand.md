@@ -18,8 +18,8 @@ It uploads meshes and textures. It does not compile materials.
 
 - The meshes and textures, in ordinary and in graphics memory.
 - The skeleton, clips and graph bindings, once no rig uses the model. A rig that stays keeps them.
-- Not the bytes of a pack embedded with `DataPath::from_bytes`. Use files, or point the ID at an empty
-  source with `cx.assets.replace_source`.
+- Not the bytes of a pack embedded with `DataPath::from_bytes`. Use files, or point the ID at a
+  file path with `cx.assets.replace_source` until you load it again.
 
 ## Portraits
 
