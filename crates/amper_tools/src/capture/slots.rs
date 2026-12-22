@@ -5,7 +5,7 @@
 use std::{
     fs::{self, File, Permissions},
     io::{self, Write},
-    os::unix::fs::{MetadataExt, PermissionsExt},
+    os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
     time::{Duration, SystemTime},
@@ -16,7 +16,14 @@ static NEXT: AtomicU64 = AtomicU64::new(0);
 
 fn root() -> io::Result<&'static Path> {
     let path = Path::new(ROOT);
-    match fs::create_dir(path) {
+    shared_dir(path)?;
+    Ok(path)
+}
+
+fn shared_dir(path: &Path) -> io::Result<()> {
+    // Create it sticky in one step, so a process starting at the same moment never sees it unprotected.
+    // The umask can still clear write bits, which the second call restores.
+    match fs::DirBuilder::new().mode(0o1777).create(path) {
         Ok(()) => fs::set_permissions(path, Permissions::from_mode(0o1777))?,
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
             let meta = path.symlink_metadata()?;
@@ -26,7 +33,7 @@ fn root() -> io::Result<&'static Path> {
         }
         Err(e) => return Err(e),
     }
-    Ok(path)
+    Ok(())
 }
 
 fn count() -> io::Result<usize> {
@@ -179,6 +186,23 @@ pub fn status() -> io::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn processes_starting_together_share_a_new_lock_directory() {
+        let parent = tempfile::tempdir().unwrap();
+        for round in 0..200 {
+            let path = parent.path().join(round.to_string());
+            let start = std::sync::Barrier::new(4);
+            std::thread::scope(|scope| {
+                for _ in 0..4 {
+                    scope.spawn(|| {
+                        start.wait();
+                        shared_dir(&path).unwrap();
+                    });
+                }
+            });
+        }
+    }
 
     #[test]
     fn status_removes_abandoned_tickets() {
