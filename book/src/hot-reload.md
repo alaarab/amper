@@ -160,7 +160,7 @@ cx.time_controls(TimeControls { step: 1.0 / 30.0, ..Default::default() });
 * `Game::restart` starts the scene again from the same seed. A paused scene stays paused.
 * For Enter, count hits, casts or other moments in `Game::moments`.
 * Frames continue while paused, so a file you save is still loaded. Sounds already playing are not slowed or paused.
-* The current state is shown over the game.
+* "Paused" or the speed is shown at the left edge.
 
 ## Tuning files
 

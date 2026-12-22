@@ -11,6 +11,11 @@ const SPEEDS: [f64; 6] = [0.05, 0.1, 0.25, 0.5, 1., 2.];
 const NORMAL: usize = 4;
 
 /// The keys, and how far one step goes.
+///
+/// ```
+/// use amper_client::time_controls::TimeControls;
+/// let controls = TimeControls { step: 1.0 / 30.0, ..Default::default() };
+/// ```
 #[derive(Clone, Debug)]
 pub struct TimeControls {
     /// Seconds one step advances. Use the length of a simulation tick. 1/60 by default.
@@ -28,11 +33,11 @@ pub struct TimeControls {
     pub faster: KeyCode,
     /// Calls [`Game::restart`](crate::app::Game::restart). Backspace by default.
     pub restart: KeyCode,
-    state: State,
 }
 
-#[derive(Clone, Debug)]
-struct State {
+/// The controls of a running game.
+pub(crate) struct Running {
+    keys: TimeControls,
     paused: bool,
     /// An index into [`SPEEDS`].
     speed: usize,
@@ -54,54 +59,59 @@ impl Default for TimeControls {
             slower: KeyCode::BracketLeft,
             faster: KeyCode::BracketRight,
             restart: KeyCode::Backspace,
-            state: State {
-                paused: false,
-                speed: NORMAL,
-                steps: 0,
-                seeking: None,
-                seek: false,
-                restart: false,
-                note: String::new(),
-            },
         }
     }
 }
 
-impl TimeControls {
+impl From<TimeControls> for Running {
+    fn from(keys: TimeControls) -> Self {
+        Self {
+            keys,
+            paused: false,
+            speed: NORMAL,
+            steps: 0,
+            seeking: None,
+            seek: false,
+            restart: false,
+            note: String::new(),
+        }
+    }
+}
+
+impl Running {
     /// Whether this key is one of the controls. Holding `advance` or a speed key repeats it.
     pub(crate) fn key(&mut self, key: PhysicalKey, pressed: bool) -> bool {
         let PhysicalKey::Code(key) = key else {
             return false;
         };
-        let state = &mut self.state;
         let known = [
-            self.pause,
-            self.advance,
-            self.next,
-            self.slower,
-            self.faster,
-            self.restart,
+            self.keys.pause,
+            self.keys.advance,
+            self.keys.next,
+            self.keys.slower,
+            self.keys.faster,
+            self.keys.restart,
         ]
         .contains(&key);
         if !known || !pressed {
             return known;
         }
-        if key == self.pause {
-            state.paused = !state.paused;
-            state.seek = false;
-        } else if key == self.advance {
-            state.steps += u32::from(state.paused);
-            state.paused = true;
-        } else if key == self.next {
-            state.paused = true;
-            state.seek = true;
-            state.seeking = None;
-        } else if key == self.slower {
-            state.speed = state.speed.saturating_sub(1);
-        } else if key == self.faster {
-            state.speed = (state.speed + 1).min(SPEEDS.len() - 1);
-        } else if key == self.restart {
-            state.restart = true;
+        if key == self.keys.pause {
+            self.paused = !self.paused;
+            self.seek = false;
+        } else if key == self.keys.advance {
+            self.steps += u32::from(self.paused);
+            self.paused = true;
+        } else if key == self.keys.next {
+            self.paused = true;
+            self.seek = true;
+            self.seeking = None;
+        } else if key == self.keys.slower {
+            self.speed = self.speed.saturating_sub(1);
+        } else if key == self.keys.faster {
+            self.speed = (self.speed + 1).min(SPEEDS.len() - 1);
+        } else if key == self.keys.restart {
+            self.restart = true;
         }
         true
     }
@@ -109,26 +119,25 @@ impl TimeControls {
     /// Sets the pace of the next frame. True when the game should start again.
     /// `moments` is the game's count so far.
     pub(crate) fn begin(&mut self, clock: &mut Clock, moments: u64) -> bool {
-        let state = &mut self.state;
-        state.seek &= *state.seeking.get_or_insert(moments) == moments;
-        let speed = SPEEDS[state.speed];
-        if state.paused && (state.seek || state.steps > 0) {
-            state.steps = state.steps.saturating_sub(1);
-            clock.step_once(self.step);
+        self.seek &= *self.seeking.get_or_insert(moments) == moments;
+        let speed = SPEEDS[self.speed];
+        if self.paused && (self.seek || self.steps > 0) {
+            self.steps = self.steps.saturating_sub(1);
+            clock.step_once(self.keys.step);
         } else {
-            clock.set_speed(if state.paused { 0. } else { speed });
+            clock.set_speed(if self.paused { 0. } else { speed });
         }
-        state.note.clear();
-        if state.paused {
-            state.note.push_str("Paused");
+        self.note.clear();
+        if self.paused {
+            self.note.push_str("Paused");
         } else if speed != 1. {
-            state.note = format!("{speed}x speed");
+            self.note = format!("{speed}x speed");
         }
-        std::mem::take(&mut state.restart)
+        std::mem::take(&mut self.restart)
     }
 
     pub(crate) fn note(&self) -> &str {
-        &self.state.note
+        &self.note
     }
 }
 

@@ -476,15 +476,22 @@ impl Ui {
             &live.notice,
             &mut live.run,
         );
-        let notice = notice_rect(viewport, live.run.size, pad);
+        let mut notice = notice_rect(viewport, live.run.size, pad);
+        // A note alone is no error, and the corners belong to the game.
+        let (fill, border) = if live.errors.is_empty() {
+            notice.min.y = ((viewport.size.y - notice.size.y) * 0.5).max(viewport.min.y);
+            ([0.05, 0.06, 0.08, 0.88], [0.6, 0.64, 0.7, 1.0])
+        } else {
+            ([0.42, 0.04, 0.05, 0.94], [1.0, 0.45, 0.4, 1.0])
+        };
         self.paint.clip = viewport;
         self.paint.rotation = Rotation::IDENTITY;
         self.paint.add(
             notice,
-            [0.42, 0.04, 0.05, 0.94],
+            fill,
             Brush::Solid {
                 radius: 6.0 * unit,
-                border: [1.0, 0.45, 0.4, 1.0],
+                border,
                 width: unit,
             },
         );
