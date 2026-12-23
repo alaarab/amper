@@ -17,10 +17,13 @@ change a JSON key.
 - A window no longer uploads every model a frame draws at once. The main scene uploads up to
   8 MiB of new models a frame and draws the rest from later frames on, so many characters that
   appear together take a few frames instead of one long one. `cx.render.set_upload_budget` sets
-  the size, and now covers these draws too. If no character may be missing when a match starts,
-  upload them during the loading screen with `cx.render.upload_model` and wait for
-  `cx.render.uploaded`; having loaded them is not enough. Static worlds, render targets and
-  captures still upload at once, and so does a headless run unless the game sets a budget.
+  the size, and now covers these draws too. Static worlds, render targets and captures still
+  upload at once, and so does a headless run unless the game sets a budget.
+  **Games that only wait for `model_complete` must act,** or characters can be missing for the
+  first frames of a match: during the loading screen call `cx.render.upload_model` for each one
+  and wait for `cx.render.uploaded`. `cx.render.set_upload_budget(usize::MAX)` keeps the old
+  behavior. Games that already draw a model only once it is `uploaded` need no change
+  ([Load models on demand](book/src/models-on-demand.md#the-upload-budget)).
 - Uploading a model with an outline takes about a third of the time, and registering an animated
   model with many clips less than half.
 - The WebGPU browser build uses WebAssembly SIMD for animation, culling and other

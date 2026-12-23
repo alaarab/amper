@@ -20,7 +20,8 @@ The budget also covers models you draw in the main scene without `upload_model`.
 missing from the picture until a later frame has room. Forty characters that appear together can take forty
 frames.
 
-**If nothing may be missing when a match starts,** loading the models first is not enough. During the loading
+**If nothing may be missing when a match starts,** loading the models first is not enough, and
+neither is waiting for `model_complete`. During the loading
 screen, call `cx.render.upload_model(id)` for each one, and start once `cx.render.uploaded(cx.assets, id)` is true
 for all of them. A model that is uploaded is never held back by the budget. To upload everything in the frame
 that first draws it instead, with the pause that causes, call `cx.render.set_upload_budget(usize::MAX)`.
