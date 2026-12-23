@@ -26,6 +26,8 @@ pub struct RenderStatus {
 #[derive(Debug)]
 struct Shared {
     warm: AtomicBool,
+    /// Finished and all steps of the warm-up, once they can be counted.
+    warming: Mutex<Option<(usize, usize)>>,
     scene: Mutex<Option<(Preset, ShadowSettings)>>,
     retained_textures: Mutex<Vec<RetainedTexture>>,
     pipelines: Mutex<Option<crate::render::pipeline_stats::PipelineCollector>>,
@@ -68,6 +70,7 @@ impl RenderStatus {
         Self {
             shared: Arc::new(Shared {
                 warm: AtomicBool::new(warm),
+                warming: Mutex::new(None),
                 scene: Mutex::new(None),
                 retained_textures: Mutex::new(Vec::new()),
                 pipelines: Mutex::new(None),
@@ -85,6 +88,32 @@ impl RenderStatus {
     /// false during the two-stage startup and true when the shell opens the scene gate.
     pub fn pipelines_warm(&self) -> bool {
         self.shared.warm.load(Ordering::Acquire)
+    }
+
+    /// How far the warm-up behind [`pipelines_warm`](Self::pipelines_warm) is: the finished
+    /// steps and all of them, for a loading screen. In a browser a step is one pipeline, on the
+    /// desktop one material.
+    ///
+    /// `None` until they can be counted: while the renderer is being built, which on the desktop
+    /// is most of the wait, and where nothing is warmed up. A first number that rises means a
+    /// slow device, not a stuck one. The two can be equal shortly before `pipelines_warm` is
+    /// true, while the graphics card finishes, so do not start the match on this.
+    pub fn warmup_progress(&self) -> Option<(usize, usize)> {
+        *self.warming()
+    }
+
+    /// Notes how many steps of the warm-up are left. The most ever left is all of them.
+    pub(crate) fn set_waiting(&self, waiting: usize) {
+        let mut warming = self.warming();
+        let total = warming.map_or(waiting, |(_, total)| total.max(waiting));
+        *warming = (total > 0).then_some((total - waiting, total));
+    }
+
+    fn warming(&self) -> std::sync::MutexGuard<'_, Option<(usize, usize)>> {
+        self.shared
+            .warming
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// The preset the scene renderer runs at, or `None` before one exists. It can differ
@@ -288,6 +317,10 @@ impl RenderStatus {
     }
 
     pub(crate) fn set_warm(&self, warm: bool) {
+        {
+            let mut warming = self.warming();
+            *warming = warming.filter(|_| warm).map(|(_, total)| (total, total));
+        }
         self.shared.warm.store(warm, Ordering::Release);
     }
 
@@ -342,6 +375,19 @@ mod tests {
             status.set_draw_uploads(DrawUploads::AtOnce);
             assert_eq!(status.draw_budget(), None);
         }
+    }
+
+    #[test]
+    fn the_warm_up_counts_its_steps_and_starts_again_with_a_new_renderer() {
+        let status = RenderStatus::new(false);
+        assert_eq!(status.warmup_progress(), None, "not counted yet");
+        status.set_waiting(8);
+        status.set_waiting(3);
+        assert_eq!(status.warmup_progress(), Some((5, 8)));
+        status.set_warm(true);
+        assert_eq!(status.warmup_progress(), Some((8, 8)));
+        status.set_warm(false);
+        assert_eq!(status.warmup_progress(), None);
     }
 
     #[test]

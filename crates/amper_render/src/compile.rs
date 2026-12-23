@@ -98,10 +98,16 @@ pub fn compile_aside<T>(build: impl FnOnce() -> T) -> T {
 /// Whether every pipeline from [`compile_aside`] is finished.
 #[doc(hidden)]
 pub fn compiled() -> bool {
+    compiling() == 0
+}
+
+/// How many pipelines from [`compile_aside`] are not finished.
+#[doc(hidden)]
+pub fn compiling() -> usize {
     #[cfg(all(target_arch = "wasm32", feature = "webgpu"))]
-    return amper_compile_waiting() == 0;
+    return amper_compile_waiting() as usize;
     #[cfg(not(all(target_arch = "wasm32", feature = "webgpu")))]
-    true
+    0
 }
 
 static REJECTED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());

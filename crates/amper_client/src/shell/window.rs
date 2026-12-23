@@ -455,6 +455,15 @@ impl<G: Game> super::startup::StageBHandoff for StageBHandoff<'_, G> {
 }
 
 impl<G: Game> Live<G> {
+    /// Tells the game how far the scene renderer's warm-up is.
+    fn report_warmup(&self) {
+        if self.startup.stage() == super::startup::StartupStage::Warming {
+            self.startup
+                .status()
+                .set_waiting(self.renderer.warmup_waiting());
+        }
+    }
+
     fn install_scene(&mut self, mut renderer: Renderer) -> Result<(), Error> {
         // Prepare published models first, then replay buffered GPU work in order. The
         // buffer survives a failed candidate so a retry still has the geometry and mips.
@@ -1864,6 +1873,8 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
             mark_renderer(&live.renderer, live.confirm.applied(), since);
         }
         #[cfg(not(target_arch = "wasm32"))]
+        live.report_warmup();
+        #[cfg(not(target_arch = "wasm32"))]
         if live.startup.stage() == super::startup::StartupStage::Warming
             && live.warmup.step(
                 &live.surface,
@@ -1911,6 +1922,7 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
                 );
                 live.warm_gate = Some(WarmGate::new(&live.surface.gpu));
             }
+            live.report_warmup();
             if live.startup.stage() == StartupStage::Warming
                 && crate::render::compiled()
                 && let Some(elapsed) = live.warm_gate.as_ref().and_then(WarmGate::elapsed)

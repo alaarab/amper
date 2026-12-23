@@ -170,6 +170,7 @@ In the game constructor, after requesting the scene packs, call
 Calls accumulate. An empty list leaves the existing startup policy intact.
 On WebGL2 and WebGPU this selects staged startup and overrides eager material
 warmup. Wait for both asset readiness and `cx.render.pipelines_warm()` to play.
+`cx.render.warmup_progress()` gives the finished steps and all of them for the loading screen, once they can be counted.
 
 The shell shows UI while it creates up to four main-view material pipelines per
 turn. It stops starting calls after 2 ms. One synchronous driver call can take
