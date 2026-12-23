@@ -457,6 +457,11 @@ setup.post.ssao = Some(SsaoSettings {
 });
 ```
 
+To keep corners equally dark at every quality level, use
+`SsaoNormals::PrepassOnHigh`. High keeps its geometry normals, and Medium and
+Low take theirs from depth, where the default setting turns `Ao::Ssao` off. Mobile
+has no ambient occlusion.
+
 All presets inherit the scene by default. A quality override selects both
 the algorithm and the bounce flag together. The default algorithm is
 `Ao::Ssao` and the default `post.ssao` is `None`, so scenes that never
