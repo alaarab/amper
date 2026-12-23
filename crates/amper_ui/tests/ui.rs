@@ -781,3 +781,81 @@ fn hud_rejects_unknown_mask_images_and_invalid_world_label_effects() {
         );
     }
 }
+
+#[test]
+fn a_panel_whose_content_shrank_scrolls_back_at_once() {
+    let mut ui = Ui::default();
+    let more = ui.model().declare("more", Kind::Bool);
+    ui.model().set_bool(more, true);
+    let hud = ui
+        .load_screen(&screen(
+            r#"{
+        "screen":"hud", "layer":"hud",
+        "root":{"scroll":{"id":"panel", "style":{"size":[400, 200]}, "children":[
+            {"button":{"id":"first", "style":{"size":[400, 150]}}},
+            {"button":{"id":"second", "style":{"size":[400, 150]}}},
+            {"button":{"id":"third", "visible":"more", "style":{"size":[400, 600]}}}
+        ]}}
+    }"#,
+        ))
+        .unwrap();
+    ui.push(hud);
+    ui.layout([2560, 1440]);
+    let first = ui.node(hud, "first").unwrap();
+    let top = ui.node_rect(first).unwrap().min.y;
+    ui.input(UiInput::Pointer(ui.node_rect(first).unwrap().center()));
+    ui.input(UiInput::Scroll(5000.0));
+    ui.model().set_bool(more, false);
+    ui.layout([2560, 1440]);
+    assert_eq!(ui.node_rect(first).unwrap().min.y, top - 100.0);
+    ui.input(UiInput::Scroll(-48.0));
+    ui.layout([2560, 1440]);
+    assert_eq!(ui.node_rect(first).unwrap().min.y, top - 52.0);
+}
+
+#[test]
+fn a_toggle_in_a_row_changes_that_row_and_stays() {
+    let mut ui = Ui::default();
+    let list = ui.model().declare("hud.list", Kind::List);
+    ui.declare_item_field("hud.list", "on", Kind::Bool);
+    ui.model().set_len(list, 2);
+    for i in 0..2 {
+        let mut row = ui.model().item(list, i);
+        row.set_key((i + 90) as u64);
+        let slot = row.declare("on", Kind::Bool);
+        row.set_bool(slot, false);
+    }
+    let hud = ui
+        .load_screen(&screen(
+            r#"{
+        "screen": "hud", "layer": "hud",
+        "root": {"box": {"id": "box", "children": [
+            {"repeat": {"list": "hud.list", "item": {"toggle": {
+                "id": "ready", "bind": "on", "on": {"change": "ready"},
+                "style": {"size": [120, 44]}
+            }}}}
+        ]}}
+    }"#,
+        ))
+        .unwrap();
+    ui.push(hud);
+    ui.layout([1280, 800]);
+    let first = ui.node(hud, "ready").unwrap();
+    let center = ui.node_rect(first).unwrap().center();
+    for wanted in [1.0, 0.0] {
+        ui.input(UiInput::Pointer(center));
+        ui.input(UiInput::Press);
+        ui.input(UiInput::Release);
+        ui.layout([1280, 800]);
+        let action = *ui.actions().last().unwrap();
+        assert_eq!((action.index, action.value), (Some(0), Some(wanted)));
+        let on: Vec<bool> = (0..2)
+            .map(|i| {
+                let mut row = ui.model().item(list, i);
+                let slot = row.declare("on", Kind::Bool);
+                row.bool(slot).unwrap()
+            })
+            .collect();
+        assert_eq!(on, [wanted == 1.0, false]);
+    }
+}

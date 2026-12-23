@@ -31,6 +31,7 @@ change a JSON key.
 - Shadows are drawn pipeline by pipeline instead of model by model, so scenes with many different models change
   pipelines less often. The picture is the same.
 - A loaded screen takes less memory: it holds no room for nodes, state looks or row bindings it does not have.
+- Only the part of the interface that changed is sent to the graphics card each frame.
 - Looking up drawn glyphs takes a faster hash, so text costs less processor time each frame.
 - The field for the captured time vector in `bringup::ShaderTime` is now `source`. A field cannot keep its old
   name beside the new one, so code that reads or builds it needs the new name. Capture files are unchanged.
@@ -47,6 +48,14 @@ change a JSON key.
 - A party invitation accepted while still in another party, or while the party is full, can be accepted again.
 - The guest lobby goes on when it cannot take one connection. It ended for everyone.
 - An error on a match server's admin port no longer ends the match without saving.
+- Quitting from the macOS menu or the Dock tells the game with `ShellEvent::CloseRequested` and saves what it
+  asks for, as closing the window does. The game cannot refuse this one.
+- Settings damaged by a power cut come back from the save before them instead of resetting.
+- A finger that stays on a touch button while a menu opens and closes no longer presses it again. Actions with
+  `Handoff::Carry`, such as movement, go on without a new press.
+- A scroll panel whose content got shorter moves at the first scroll back, and brings the focused control into view.
+- Toggles, sliders and selects in list rows keep the value the player gives them. A game that writes the value
+  itself needs no change.
 - Streamed music on desktop no longer has a short gap at each loop. Vorbis tracks lost about 9 ms there and
   drifted behind the beat. Opus and browser music were not affected.
 - An object between two detail levels keeps its own when others join or leave in front of it.

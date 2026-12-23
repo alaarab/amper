@@ -11,7 +11,9 @@
 //! therefore deterministic for the same events and frame times, and a long press or a tap
 //! is reported on the first frame that sees it.
 
-use super::{ActionId, DeadZone, DeviceClass, Input, MAX_ACTIONS, Vec2, bindings::ControlKey};
+use super::{
+    ActionId, DeadZone, DeviceClass, Handoff, Input, MAX_ACTIONS, Vec2, bindings::ControlKey,
+};
 use winit::event::{MouseButton, TouchPhase};
 
 /// Movement, in logical pixels, that keeps a touch still enough to tap or long press.
@@ -724,14 +726,25 @@ impl Input {
             controls.actions(&mut next);
         }
         for index in 0..self.map.len() {
-            let value = if self.map.action_active(index) {
+            let held = next[index] != Vec2::ZERO;
+            let active = self.map.action_active(index);
+            let mut carry = false;
+            if !held {
+                self.touch_parked[index] = false;
+            } else if !active {
+                self.touch_parked[index] = true;
+            } else if self.touch_parked[index] && self.map.handoff(index) == Some(Handoff::Carry) {
+                self.touch_parked[index] = false;
+                carry = true;
+            }
+            let value = if active && !self.touch_parked[index] {
                 next[index].clamp_length_max(1.0)
             } else {
                 Vec2::ZERO
             };
             if value != self.touch_axis[index] {
                 self.touch_axis[index] = value;
-                self.resolve_action(index, false);
+                self.resolve_action(index, carry);
             }
         }
     }

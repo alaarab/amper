@@ -3,7 +3,7 @@
 
 use amper_client_core::{DataPath, FrameTime, glam::Vec2};
 use amper_input::{
-    ControlAnchor, ControlArea, DRAG_SLOP, DeadZone, DeviceClass, Gesture, Input,
+    ControlAnchor, ControlArea, DRAG_SLOP, DeadZone, DeviceClass, Gesture, Handoff, Input,
     LONG_PRESS_SECONDS, ScreenEdge, TAP_MAX_SECONDS, TouchControls, TouchPhase,
 };
 
@@ -587,4 +587,51 @@ fn capture_drains_touch_and_cursor() {
     input.capture_actions();
     assert!(input.touches_ended().is_empty());
     assert!(input.gestures().is_empty());
+}
+
+#[test]
+fn a_finger_held_through_a_context_switch_follows_the_handoff() {
+    // Off and on again within one frame, and with frames in between.
+    for frames in [0, 2] {
+        let mut input = actions();
+        let (jump, movement) = (input.action("jump"), input.action("move"));
+        input.set_handoff(movement, Handoff::Carry).unwrap();
+        let mut controls = TouchControls::new();
+        controls.button(jump, ControlArea::circle(at(100.0, 100.0), 40.0));
+        controls.stick(
+            movement,
+            ControlArea::circle(at(400.0, 100.0), 80.0),
+            100.0,
+            DeadZone {
+                inner: 0.2,
+                outer: 1.0,
+            },
+        );
+        input.set_touch_controls(Some(controls));
+        input.queue_touch(1, TouchPhase::Started, at(100.0, 100.0));
+        input.queue_touch(2, TouchPhase::Started, at(400.0, 100.0));
+        input.queue_touch(2, TouchPhase::Moved, at(460.0, 100.0));
+        frame(&mut input, 0.0);
+        assert!(input.state().held(jump) && input.state().held(movement));
+
+        let game = input.context("match").unwrap();
+        input.set_context(game, false);
+        for step in 0..frames {
+            frame(&mut input, 0.1 + f64::from(step) * 0.1);
+            assert!(!input.state().held(jump) && !input.state().held(movement));
+        }
+        input.set_context(game, true);
+        frame(&mut input, 0.5);
+        // The button waits for a new press. Movement goes on without one.
+        assert!(!input.state().held(jump), "after {frames} frames");
+        assert_eq!(input.state().pressed(jump), 0);
+        assert!(input.state().held(movement));
+        assert_eq!(input.state().pressed(movement), 0);
+
+        input.queue_touch(1, TouchPhase::Ended, at(100.0, 100.0));
+        frame(&mut input, 0.6);
+        input.queue_touch(3, TouchPhase::Started, at(100.0, 100.0));
+        frame(&mut input, 0.7);
+        assert_eq!(input.state().pressed(jump), 1);
+    }
 }

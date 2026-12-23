@@ -3982,13 +3982,20 @@ impl Ui {
     }
 
     fn change(&mut self, p: Placed, value: f32, pointer: Option<Vec2>) {
-        let spec = self.spec(p);
+        let screen = self.screens.get_index(p.screen.0 as usize).unwrap().1;
+        let spec = &screen.doc.nodes[screen.dom.instances[p.i].def];
         let name = spec.change.or(spec.activate);
-        if let Some(crate::data::Binding::Root(slot)) = spec.bind {
+        let target = match &spec.bind {
+            Some(crate::data::Binding::Root(slot)) => Some((&mut self.model, *slot)),
+            Some(crate::data::Binding::Item(field)) => row_model(screen, p.i, &mut self.model)
+                .and_then(|(row, _)| row.find(&field.name).map(|slot| (row, slot))),
+            None => None,
+        };
+        if let Some((model, slot)) = target {
             match spec.kind {
-                WidgetKind::Slider => self.model.set_f32(slot, value),
-                WidgetKind::Toggle => self.model.set_bool(slot, value > 0.5),
-                WidgetKind::Select => self.model.set_i64(slot, value as i64),
+                WidgetKind::Slider => model.set_f32(slot, value),
+                WidgetKind::Toggle => model.set_bool(slot, value > 0.5),
+                WidgetKind::Select => model.set_i64(slot, value as i64),
                 _ => {}
             }
         }
@@ -4105,7 +4112,9 @@ impl Ui {
             layout.scroll_height() + layout.size.height
         };
         let max = (content - layout.size.height).max(0.0);
-        instance.scroll = (instance.scroll + pixels / p.scale.max(0.01)).clamp(0.0, max);
+        // The content may have shrunk since: go on from the place that is shown.
+        let shown = instance.scroll.clamp(0.0, max);
+        instance.scroll = (shown + pixels / p.scale.max(0.01)).clamp(0.0, max);
     }
 
     /// Route an input event. The return value determines whether it reaches the game.

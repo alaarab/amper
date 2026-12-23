@@ -286,6 +286,9 @@ pub struct Input {
     pinch: Option<touch::Pinch>,
     /// The value each action's on-screen controls publish.
     touch_axis: [Vec2; MAX_ACTIONS],
+    /// Held on an on-screen control while the action's context was off, so it waits as its
+    /// [Handoff] says.
+    touch_parked: [bool; MAX_ACTIONS],
     /// The on-screen controls, when the game set any.
     controls: Option<touch::TouchControls>,
     gamepads: Option<gamepad::Gamepads>,
@@ -341,6 +344,7 @@ impl Input {
             gestures: Vec::new(),
             pinch: None,
             touch_axis: [Vec2::ZERO; MAX_ACTIONS],
+            touch_parked: [false; MAX_ACTIONS],
             controls: None,
             gamepads: None,
             intercept_buttons: false,
@@ -367,6 +371,7 @@ impl Input {
     pub fn load_actions(&mut self, path: &DataPath) -> Result<(), Error> {
         self.map = ActionMap::load(path, self.actions_capacity)?;
         self.touch_axis.fill(Vec2::ZERO);
+        self.touch_parked.fill(false);
         self.platform_actions.clear();
         self.platform_context_changed = self.platform_gamepad;
         self.platform_held.fill(false);
@@ -933,6 +938,7 @@ impl Input {
         self.gestures.clear();
         self.pinch = None;
         self.touch_axis.fill(Vec2::ZERO);
+        self.touch_parked.fill(false);
         if let Some(controls) = self.controls.as_mut() {
             controls.reset();
         }
@@ -982,6 +988,10 @@ impl Input {
     /// edge.
     fn resolve_handoff(&mut self) {
         for action in 0..self.map.len() {
+            if self.touch_axis[action] != Vec2::ZERO && !self.map.action_active(action) {
+                self.touch_axis[action] = Vec2::ZERO;
+                self.touch_parked[action] = true;
+            }
             self.resolve_action(action, true);
         }
     }

@@ -101,6 +101,34 @@ impl Rotation {
     }
 }
 
+/// The quads of `new` from the first to the last that `old` does not already hold in its place.
+fn changed(old: &[Instance], new: &[Instance]) -> std::ops::Range<usize> {
+    let differs = |at: &usize| {
+        old.get(*at)
+            .is_none_or(|old| bytemuck::bytes_of(old) != bytemuck::bytes_of(&new[*at]))
+    };
+    let Some(first) = (0..new.len()).find(differs) else {
+        return 0..0;
+    };
+    let last = (first..new.len()).rfind(differs).unwrap_or(first);
+    first..last + 1
+}
+
+#[test]
+fn only_the_quads_between_the_first_and_last_change_are_sent() {
+    let quads = |marks: &[u8]| -> Vec<Instance> {
+        let quad = |&mark| bytemuck::pod_read_unaligned(&[mark; size_of::<Instance>()]);
+        marks.iter().map(quad).collect()
+    };
+    let sent = |old: &[u8], new: &[u8]| changed(&quads(old), &quads(new));
+    assert_eq!(sent(&[], &[1, 2]), 0..2);
+    assert_eq!(sent(&[1, 2, 3], &[1, 2, 3]), 0..0);
+    assert_eq!(sent(&[1, 2, 3], &[1, 2]), 0..0);
+    assert_eq!(sent(&[1, 2, 3, 4], &[1, 9, 3, 9]), 1..4);
+    assert_eq!(sent(&[1, 2, 3, 4], &[1, 9, 3, 4]), 1..2);
+    assert_eq!(sent(&[1, 2], &[1, 2, 3, 4]), 2..4);
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub(crate) struct Instance {
@@ -967,6 +995,8 @@ pub(crate) struct Renderer {
     target_stamp: u64,
     format: TextureFormat,
     instances: Buffer,
+    /// What `instances` holds. Quads a shorter frame left behind stay in both.
+    sent: Vec<Instance>,
     viewport: Buffer,
     atlas: Texture,
     images: Texture,
@@ -1297,6 +1327,7 @@ impl Renderer {
             target_stamp: 0,
             format,
             instances,
+            sent: Vec::with_capacity(2_048),
             viewport,
             atlas,
             images,
@@ -1364,11 +1395,19 @@ impl Renderer {
             );
             self.size = size;
         }
-        if !paint.instances.is_empty() {
+        let changed = changed(&self.sent, &paint.instances);
+        if !changed.is_empty() {
+            let known = self.sent.len().min(changed.end);
+            self.sent[changed.start..known].copy_from_slice(&paint.instances[changed.start..known]);
+            self.sent
+                .extend_from_slice(&paint.instances[known..changed.end]);
             amper_client_core::heap_scope!(
                 Wgpu,
-                gpu.queue
-                    .write_buffer(&self.instances, 0, bytemuck::cast_slice(&paint.instances))
+                gpu.queue.write_buffer(
+                    &self.instances,
+                    (changed.start * size_of::<Instance>()) as u64,
+                    bytemuck::cast_slice(&paint.instances[changed.clone()]),
+                )
             );
         }
         if std::mem::take(&mut images.dirty) || new || grew {
@@ -1389,7 +1428,7 @@ impl Renderer {
         }
         FrameUploads {
             uniform_bytes: usize::from(viewport_changed) * size_of::<[f32; 4]>(),
-            instance_bytes: size_of_val(paint.instances.as_slice()),
+            instance_bytes: changed.len() * size_of::<Instance>(),
         }
     }
 

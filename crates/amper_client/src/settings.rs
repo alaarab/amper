@@ -657,6 +657,15 @@ impl Settings {
         let Some(data) = read(key)? else {
             return Ok(Self::default());
         };
+        #[cfg(not(target_arch = "wasm32"))]
+        if backup_suffix(&data) == "bad"
+            && let Ok(Some(backup)) = read_beside(key, "settings.json.bak")
+            && backup_suffix(&backup) == "bak"
+        {
+            // A power cut can leave the file empty or cut short. The save before it is whole.
+            log::warn!("settings are damaged, using the save before them");
+            return Self::parse_with(&backup, migrate);
+        }
         Self::parse_with(&data, migrate)
     }
 
@@ -1095,7 +1104,13 @@ fn replace_file(path: &std::path::Path, value: &[u8]) -> Result<(), Error> {
         std::process::id(),
         NEXT.fetch_add(1, Ordering::Relaxed)
     ));
-    let result = std::fs::write(&tmp, value).and_then(|()| std::fs::rename(&tmp, path));
+    let result = std::fs::File::create(&tmp)
+        .and_then(|mut file| {
+            std::io::Write::write_all(&mut file, value)?;
+            // On the disk before it takes the old file's place, so a power cut leaves one of them.
+            file.sync_all()
+        })
+        .and_then(|()| std::fs::rename(&tmp, path));
     if result.is_err() {
         let _ = std::fs::remove_file(tmp);
     }
@@ -1416,6 +1431,30 @@ mod tests {
         assert_eq!(saved["display"]["quality"]["old_detail"], 1024);
         assert_eq!(saved["future_field"]["version"], 42);
         fs::remove_dir_all(directory)?;
+        Ok(())
+    }
+
+    #[test]
+    fn damaged_settings_fall_back_to_the_save_before_them() -> Result<(), Error> {
+        use std::fs;
+        let config =
+            std::env::temp_dir().join(format!("amper-settings-damaged-{}", std::process::id()));
+        TEST_CONFIG.set(Some(config.clone()));
+        let mut settings = Settings::default();
+        settings.audio.master = 0.25;
+        settings.save("game")?;
+        settings.audio.master = 0.5;
+        settings.save("game")?;
+        let path = settings_path("game")?;
+        for damaged in ["", "{\"audio\": {\"mas", "\0\0\0\0"] {
+            fs::write(&path, damaged)?;
+            assert_eq!(Settings::load("game")?.audio.master, 0.25, "{damaged:?}");
+        }
+        // Without a backup it is still reported.
+        fs::remove_file(path.with_extension("json.bak"))?;
+        assert!(Settings::load("game").is_err());
+        TEST_CONFIG.set(None);
+        fs::remove_dir_all(config)?;
         Ok(())
     }
 

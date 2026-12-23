@@ -3031,7 +3031,17 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> Applicat
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+    fn exiting(&mut self, event_loop: &ActiveEventLoop) {
+        // The system ended the app without closing the window: Quit in the macOS menu or Dock.
+        // The game cannot refuse it, but it hears of it and what it asks to save is saved.
+        if !event_loop.exiting()
+            && self.error.is_none()
+            && !crate::mobile::detect()
+            && let Some(live) = &mut self.live
+        {
+            live.runtime.shell_event(ShellEvent::CloseRequested);
+            live.save_if_asked(self.config.settings_key);
+        }
         self.remember_place(true);
         if let Some(live) = &self.live
             && live.runtime.debug_connected()
