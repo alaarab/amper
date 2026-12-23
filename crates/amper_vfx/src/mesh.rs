@@ -203,6 +203,7 @@ impl MeshLayer {
     /// Emission limits must be positive and finite, and reference and tile lengths positive.
     pub fn validate(&self) -> Result<(), Error> {
         for (name, slot) in &self.visual.materials {
+            // These values become WGSL literals. JSON numbers can overflow f32.
             for (field, value) in [
                 ("emission", slot.emission),
                 ("opacity", slot.opacity),
@@ -223,22 +224,6 @@ impl MeshLayer {
                     "mesh slot {name}: expected blend opaque, additive, alpha or alpha_over"
                 )
                 .into());
-            }
-            // These values become WGSL literals. JSON numbers can overflow f32.
-            for (field, value) in [
-                ("emission", slot.emission),
-                ("opacity", slot.opacity),
-                ("falloff", slot.falloff),
-                ("rim", slot.rim),
-            ] {
-                if !value.is_finite() {
-                    return Err(format!("mesh slot {name}: {field} must be finite").into());
-                }
-            }
-            if let Color::Linear(color) = slot.color
-                && !color.iter().all(|v| v.is_finite())
-            {
-                return Err(format!("mesh slot {name}: color components must be finite").into());
             }
             if slot
                 .emission_limit
