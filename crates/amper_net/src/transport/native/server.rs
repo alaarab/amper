@@ -1,7 +1,7 @@
 use super::{
     cert::Certificates,
     limits::{PENDING_LIMIT, PendingPool},
-    queue::{GameLink, IoLink, IoWake, pair},
+    queue::{GameLink, IoLink, IoWake, Shared, pair},
     *,
 };
 use crate::{
@@ -705,6 +705,33 @@ impl Admission {
     }
 }
 
+/// Serves a file on an admitted connection. That is not a match connection, so its pending slot
+/// is given back first.
+async fn download<T>(admission: Admission, serve: impl Future<Output = T>) {
+    let mut stop = admission.stop.clone();
+    drop(admission);
+    tokio::select! {
+        _ = time::timeout(DOWNLOAD_LIMIT, serve) => {}
+        _ = stop.changed() => {}
+    }
+}
+
+/// Runs a match connection, and asks it to close when the server stops.
+async fn run_until_stop(
+    run: impl Future<Output = ()>,
+    shared: &Shared,
+    mut stop: watch::Receiver<bool>,
+) {
+    tokio::pin!(run);
+    tokio::select! {
+        _ = &mut run => {}
+        _ = stop.changed() => {
+            shared.request_close(Close::from_code(5), "server shutting down");
+            run.await;
+        }
+    }
+}
+
 async fn accept_quic(
     incoming: quinn::Incoming,
     files: Option<(FileRoutes, Arc<Semaphore>)>,
@@ -738,14 +765,7 @@ async fn accept_quic(
             let Some((routes, downloads)) = files else {
                 return;
             };
-            // A file request is not a match connection: give its pending slot back.
-            let mut stop = admission.stop.clone();
-            drop(admission);
-            tokio::select! {
-                _ = time::timeout(DOWNLOAD_LIMIT, serve_session(request, &routes, &downloads)) => {}
-                _ = stop.changed() => {}
-            }
-            return;
+            return download(admission, serve_session(request, &routes, &downloads)).await;
         }
         _ => return,
     };
@@ -770,14 +790,7 @@ async fn accept_quic(
         Ok(streams) => {
             let shared = io.shared.clone();
             let run = wt::run(session, streams, io, Some(policy), opened);
-            tokio::pin!(run);
-            tokio::select! {
-                _ = &mut run => {}
-                _ = stop.changed() => {
-                    shared.request_close(Close::from_code(5), "server shutting down");
-                    run.await;
-                }
-            }
+            run_until_stop(run, &shared, stop).await;
         }
         Err((close, reason)) => {
             io.finish(close);
@@ -828,33 +841,23 @@ async fn accept_tcp(
             let Some((routes, downloads)) = files else {
                 return;
             };
-            // A file request is not a match connection: give its pending slot back.
-            let mut stop = admission.stop.clone();
-            drop(admission);
-            tokio::select! {
-                _ = time::timeout(DOWNLOAD_LIMIT, serve_get(stream, path, offset, &routes, &downloads)) => {}
-                _ = stop.changed() => {}
-            }
-            return;
+            return download(
+                admission,
+                serve_get(stream, path, offset, &routes, &downloads),
+            )
+            .await;
         }
         _ => return,
     };
     let opened = Instant::now();
-    let Some((io, policy, mut stop)) = admission.open(peer, TransportKind::WebSocket, MAX_DATAGRAM)
+    let Some((io, policy, stop)) = admission.open(peer, TransportKind::WebSocket, MAX_DATAGRAM)
     else {
         ws::close_socket(&mut socket, REFUSED, "connection queue full").await;
         return;
     };
     let shared = io.shared.clone();
     let run = ws::run(socket, io, Some(policy), opened);
-    tokio::pin!(run);
-    tokio::select! {
-        _ = &mut run => {}
-        _ = stop.changed() => {
-            shared.request_close(Close::from_code(5), "server shutting down");
-            run.await;
-        }
-    }
+    run_until_stop(run, &shared, stop).await;
 }
 
 #[expect(
