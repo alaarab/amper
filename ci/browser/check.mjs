@@ -402,6 +402,7 @@ const KEYS = {
   Enter: { code: "Enter", key: "Enter", windowsVirtualKeyCode: 13, text: "\r" },
   Escape: { code: "Escape", key: "Escape", windowsVirtualKeyCode: 27 },
   Tab: { code: "Tab", key: "Tab", windowsVirtualKeyCode: 9 },
+  F7: { code: "F7", key: "F7", windowsVirtualKeyCode: 118 },
 };
 const keyOf = (name) =>
   KEYS[name] ?? {
@@ -787,8 +788,25 @@ check("menu-keys", async () => {
   await until("Q is released for the game", state, (value) => !value.text.cast_held);
   expect((await state()).text.casts === before.casts + 1, "one press of Q did not count once");
 
+  // A slider's hidden control is an input, and it passes the game's keys on too.
+  await evaluate(`document.querySelector('[id^="amper-node-"][role="slider"]').focus()`);
+  await until("the slider has the browser's focus", () => evaluate(`document.activeElement?.getAttribute("role")`), (role) => role === "slider");
+  await tap("F7");
+  await until("F7 on a slider is a game key", state, (value) => value.text.casts === before.casts + 2);
+
+  // In a text field a function key reaches the game and the field keeps the keyboard.
+  await focusField();
+  await keyDown("F7");
+  await until("F7 in a text field is held for the game", state, (value) => value.text.cast_held);
+  await keyUp("F7");
+  await until("F7 is released for the game", state, (value) => !value.text.cast_held);
+  expect((await state()).text.casts === before.casts + 3, "one press of F7 did not count once");
+  expect((await state()).text.editing && (await activeElement()) === "INPUT", "F7 took the keyboard from the text field");
+
   // Enter on the button closes the menu, so the button that had the focus is gone.
   await command("close-on-send");
+  await tap("Tab");
+  await canvasFocused("after Tab leaves the field");
   await tap("Enter");
   await closed();
   await open();
@@ -802,7 +820,7 @@ check("menu-keys", async () => {
   await until("Q is a game key after the menu closes", state, (value) => value.text.casts === before.casts + 1);
   await command("show");
   await until("the menu is back", state, (value) => value.text.button);
-  return "after Enter in a menu, and after Enter closes it, the game's keys still arrive once";
+  return "after Enter in a menu, and after Enter closes it, the game's keys still arrive once, from sliders and text fields too";
 });
 
 check("close-keyboard", async () => {

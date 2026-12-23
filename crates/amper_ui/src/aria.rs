@@ -55,13 +55,7 @@ fn pass_key(canvas: &HtmlElement, event: &Event) {
     event.prevent_default();
     event.stop_propagation();
     let _ = canvas.focus();
-    // An event has every field its init dictionary reads.
-    if let Ok(copy) = web_sys::KeyboardEvent::new_with_keyboard_event_init_dict(
-        "keydown",
-        key.unchecked_ref::<web_sys::KeyboardEventInit>(),
-    ) {
-        let _ = canvas.dispatch_event(&copy);
-    }
+    crate::input::repeat_key(canvas, key);
 }
 
 #[derive(Default)]

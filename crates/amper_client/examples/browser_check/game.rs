@@ -21,7 +21,8 @@ const SCREEN: &[u8] = br#"{
         {"text_input": {"id": "input", "bind": "chat.input", "on": {"submit": "send", "change": "changed"},
             "style": {"size": [300, 40], "font": "Inter", "font_size": 20, "background": [0.1, 0.1, 0.1, 1]}}},
         {"button": {"id": "send", "on": {"activate": "send"},
-            "style": {"size": [120, 44], "background": [0.2, 0.2, 0.2, 1]}}}
+            "style": {"size": [120, 44], "background": [0.2, 0.2, 0.2, 1]}}},
+        {"slider": {"id": "volume", "bind": "chat.volume", "style": {"size": [120, 44]}}}
     ]}}
 }"#;
 
@@ -41,7 +42,7 @@ const ACTIONS: &[u8] = br#"{"contexts":{
         "ui_text_back":{"kind":"button","bindings":[{"device":"keyboard_mouse","control":"Escape"}]}
     }},
     "match":{"priority":10,"actions":{
-        "cast":{"kind":"button","bindings":[{"device":"keyboard_mouse","control":"KeyQ"}]},
+        "cast":{"kind":"button","bindings":[{"device":"keyboard_mouse","control":"KeyQ"},{"device":"keyboard_mouse","control":"F7"}]},
         "forward":{"kind":"button","bindings":[{"device":"keyboard_mouse","control":"KeyW"}]}
     }}
 }}"#;
@@ -92,6 +93,7 @@ impl Check {
         cx.ui
             .load_font(&DataPath::from_bytes("Inter-Regular.ttf", FONT, 0))?;
         let slot = cx.ui.model().declare("chat.input", Kind::Text);
+        cx.ui.model().declare("chat.volume", Kind::Float);
         let screen = cx
             .ui
             .load_screen(&DataPath::from_bytes("chat.json", SCREEN, 0))?;
