@@ -759,6 +759,52 @@ check("held-key", async () => {
   return "a key released while the field had the keyboard is released for the game";
 });
 
+check("menu-keys", async () => {
+  // An opening menu gives its button the browser's focus. The game's own keys must still arrive.
+  const command = (name) => evaluate(`document.querySelector("#amper").setAttribute("data-cmd", "${name}")`);
+  const closed = () => until("Enter closes the menu", state, (value) => !value.text.button);
+  const open = async () => {
+    await command("show");
+    await until("the button of the opened menu has the browser's focus", activeElement, (tag) => tag === "BUTTON");
+  };
+  const canvasFocused = (when) => until(`the canvas has the keyboard ${when}`, activeElement, (tag) => tag === "CANVAS");
+  await command("close-on-send");
+  await focusField();
+  await tap("Tab");
+  await canvasFocused("after Tab leaves the field");
+  await tap("Enter");
+  await closed();
+  await open();
+
+  let before = (await state()).text;
+  await tap("Enter");
+  await until("Enter presses the button", state, (value) => value.text.sent.length > before.sent.length);
+  expect((await state()).text.sent.length === before.sent.length + 1, "Enter pressed the button more than once");
+  expect((await activeElement()) === "BUTTON", "Enter took the focus from the button");
+  await keyDown("q");
+  await until("Q is held for the game after Enter", state, (value) => value.text.cast_held);
+  await keyUp("q");
+  await until("Q is released for the game", state, (value) => !value.text.cast_held);
+  expect((await state()).text.casts === before.casts + 1, "one press of Q did not count once");
+
+  // Enter on the button closes the menu, so the button that had the focus is gone.
+  await command("close-on-send");
+  await tap("Enter");
+  await closed();
+  await open();
+  await command("close-on-send");
+  await nextFrame("the game reads the command");
+  before = (await state()).text;
+  await tap("Enter");
+  await closed();
+  await canvasFocused("after the menu closes");
+  await tap("q");
+  await until("Q is a game key after the menu closes", state, (value) => value.text.casts === before.casts + 1);
+  await command("show");
+  await until("the menu is back", state, (value) => value.text.button);
+  return "after Enter in a menu, and after Enter closes it, the game's keys still arrive once";
+});
+
 check("close-keyboard", async () => {
   // A phone player closes the on-screen keyboard; the page must not take it back.
   const empty = [800, 480];

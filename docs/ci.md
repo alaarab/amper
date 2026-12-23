@@ -67,6 +67,7 @@ ci/browser-check.sh --allow keepalive-wss
 | `press` | A mouse or touch press on a button that a text field gives focus to activates it once on release. It sends the whole line, an unfinished composition included, and the game's keys work afterwards. |
 | `text` | A click on the field moves the keyboard to the hidden input; typing, Enter, paste, Tab and Escape do what they do natively; the game's key stays quiet while typing. |
 | `held-key` | A key held while the field takes the keyboard is released for the game (#100). |
+| `menu-keys` | After Enter in a menu, and after Enter closes it, the game's own keys still arrive, once each. |
 | `close-keyboard` | Closing the on-screen keyboard, or touching empty space, stops editing and the keyboard stays closed. A mouse click there does not stop editing. |
 | `audio-typing` | A context suspended while the hidden input has the keyboard gets a resume request within 2 s of game time and actually runs again. The engine can request it through its periodic recovery or the typed key. |
 | `hidden-tab` | A hidden page tells the game. The first restored frame's step fits the visible time measured in the page. |

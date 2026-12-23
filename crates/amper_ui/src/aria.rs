@@ -14,8 +14,59 @@ impl Drop for Entry {
         self.element.remove()
     }
 }
+
+/// Whether a hidden button uses this key itself: it moves the focus, presses the button, scrolls,
+/// or is a browser or screen reader shortcut.
+fn mirror_key(key: &web_sys::KeyboardEvent) -> bool {
+    key.ctrl_key()
+        || key.alt_key()
+        || key.meta_key()
+        || matches!(
+            key.key().as_str(),
+            "Tab"
+                | "Enter"
+                | " "
+                | "ArrowLeft"
+                | "ArrowRight"
+                | "ArrowUp"
+                | "ArrowDown"
+                | "Home"
+                | "End"
+                | "PageUp"
+                | "PageDown"
+                | "Shift"
+                | "Control"
+                | "Alt"
+                | "AltGraph"
+                | "Meta"
+                | "CapsLock"
+        )
+}
+
+/// Gives a key the hidden button has no use for to the game, and the keyboard with it, so the
+/// release and the next keys arrive there too.
+fn pass_key(canvas: &HtmlElement, event: &Event) {
+    let Some(key) = event.dyn_ref::<web_sys::KeyboardEvent>() else {
+        return;
+    };
+    if key.is_composing() || mirror_key(key) {
+        return;
+    }
+    event.prevent_default();
+    event.stop_propagation();
+    let _ = canvas.focus();
+    // An event has every field its init dictionary reads.
+    if let Ok(copy) = web_sys::KeyboardEvent::new_with_keyboard_event_init_dict(
+        "keydown",
+        key.unchecked_ref::<web_sys::KeyboardEventInit>(),
+    ) {
+        let _ = canvas.dispatch_event(&copy);
+    }
+}
+
 #[derive(Default)]
 pub struct Bridge {
+    canvas: Option<HtmlElement>,
     entries: BTreeMap<NodeId, Entry>,
     queue: Rc<RefCell<Vec<ActionRequest>>>,
     focus: Option<NodeId>,
@@ -24,8 +75,12 @@ pub struct Bridge {
     arrows: Rc<RefCell<Vec<(NodeId, String)>>>,
 }
 impl Bridge {
-    pub fn new(_: &ActiveEventLoop, _: &Arc<Window>) -> Self {
-        Self::default()
+    pub fn new(_: &ActiveEventLoop, window: &Arc<Window>) -> Self {
+        use winit::platform::web::WindowExtWebSys;
+        Self {
+            canvas: window.canvas().map(|canvas| canvas.unchecked_into()),
+            ..Self::default()
+        }
     }
     pub fn event(&mut self, _: &Window, _: &WindowEvent) {}
     pub fn sync(&mut self, ui: &mut Ui) {
@@ -379,6 +434,18 @@ impl Bridge {
                     .add_event_listener_with_callback("keydown", handler.as_ref().unchecked_ref());
                 handlers.push(handler);
             }
+            if role != "textbox"
+                && let Some(canvas) = self.canvas.clone()
+                && [Action::Focus, Action::Click, Action::ScrollDown]
+                    .iter()
+                    .any(|&action| node.supports_action(action))
+            {
+                let handler =
+                    Closure::<dyn FnMut(Event)>::new(move |e: Event| pass_key(&canvas, &e));
+                let _ = el
+                    .add_event_listener_with_callback("keydown", handler.as_ref().unchecked_ref());
+                handlers.push(handler);
+            }
             for (event, action) in [
                 ("focus", Action::Focus),
                 ("click", Action::Click),
@@ -455,9 +522,9 @@ impl Bridge {
             {
                 let _ = entry.element.focus();
             }
-        } else if in_mirror && let Some(el) = active.and_then(|a| a.dyn_into::<HtmlElement>().ok())
-        {
-            let _ = el.blur();
+        } else if in_mirror && let Some(canvas) = &self.canvas {
+            // The menu closed. Without the keyboard on the canvas, the game's keys go nowhere.
+            let _ = canvas.focus();
         }
         self.focus = Some(tree.focus);
         self.navigating.set(false);

@@ -7,6 +7,12 @@ change a JSON key.
 
 ## [Unreleased]
 
+### Fixed
+
+- In browsers the game's keys, such as Escape and F7, stopped after Enter or Tab in a menu until the
+  next click. A menu button now keeps only the keys it uses, and closing the menu gives the keyboard
+  back to the game. A page workaround for this can go.
+
 ## [0.3.19] - 2026-12-23
 
 ### Added

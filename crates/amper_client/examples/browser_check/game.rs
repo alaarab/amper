@@ -6,7 +6,7 @@ use amper_client::{
     input::ActionId,
     render::{Look, MaterialModule, MaterialPass, MaterialPhase, ModelId},
     shell::ShellEvent,
-    ui::{Kind, LayerName, MenuActions, SlotId},
+    ui::{Kind, LayerName, MenuActions, ScreenId, SlotId},
 };
 use serde_json::json;
 
@@ -58,6 +58,9 @@ pub struct Check {
     casts: u32,
     cast_held: bool,
     slot: SlotId,
+    /// Whether the next Send closes the menu, and the menu while it is closed.
+    close_on_send: bool,
+    hidden: Option<ScreenId>,
     sent: Vec<String>,
     changes: usize,
     /// Times the page was hidden and shown again.
@@ -130,6 +133,8 @@ impl Check {
             casts: 0,
             cast_held: false,
             slot,
+            close_on_send: false,
+            hidden: None,
             sent: Vec::new(),
             changes: 0,
             visibility: [0; 2],
@@ -185,6 +190,12 @@ impl Game for Check {
                     let voice = cx.audio.play(self.tone, Emit::Ui, &PlayParams::default());
                     self.plays[usize::from(voice.is_none())] += 1;
                 }
+                "close-on-send" => self.close_on_send = true,
+                "show" => {
+                    if let Some(screen) = self.hidden.take() {
+                        cx.ui.push(screen);
+                    }
+                }
                 #[cfg(feature = "net")]
                 "leave" => {
                     if let Some(session) = &mut self.session {
@@ -212,6 +223,10 @@ impl Game for Check {
             self.sent
                 .push(cx.ui.model().text(self.slot).unwrap_or_default().to_owned());
             cx.ui.model().replace_text(self.slot, "");
+            if std::mem::take(&mut self.close_on_send) {
+                self.hidden = cx.ui.top(LayerName::Menu);
+                cx.ui.pop(LayerName::Menu);
+            }
         }
         let editing = cx.ui.is_editing();
         self.menu.set_contexts(cx.input, editing, &[]);
