@@ -3,7 +3,7 @@ use amper_accounts::ticket::{Keys, Verifier};
 use amper_core::Rules;
 use amper_net::{
     replicate::{Replicate, SessionConfig},
-    server::{SeatHost, ServerMatch},
+    server::{SeatHost, ServerMatch, rooms},
     transport::*,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -324,11 +324,19 @@ pub fn serve<
             let mut probes = tokio::task::JoinSet::new();
             let interrupt = tokio::signal::ctrl_c();
             tokio::pin!(interrupt);
+            let mut failure = None;
             loop {
                 tokio::select! {
                     _ = &mut stop => break,
                     result = &mut interrupt => { result?; break },
-                    _ = timer.tick() => lobby.pump(&mut m, &mut net, session, start.elapsed()),
+                    _ = timer.tick() => {
+                        // This match is the whole server, so a fault ends both, in order.
+                        let pump = || lobby.pump(&mut m, &mut net, session, start.elapsed());
+                        if let Err(error) = rooms::contain(std::panic::AssertUnwindSafe(pump)) {
+                            failure = Some(error);
+                            break;
+                        }
+                    },
                     Some(_) = probes.join_next() => {},
                     socket = admin.accept(), if probes.len() < 32 => {
                         let players = (0..seats).filter(|&s| m.seat_link(s as u8).is_some()).count();
@@ -337,6 +345,15 @@ pub fn serve<
                         probes.spawn(timeout(Duration::from_secs(2), response));
                     }
                 }
+            }
+            if let Some(failure) = failure {
+                let offered = lobby.offers.iter().flatten().map(|&(conn, _)| conn);
+                for conn in m.connections().chain(offered) {
+                    net.close(conn, close_code::ROOM_FAILED, rooms::ROOM_FAILED);
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                // The world may be half changed: the last good checkpoint stays as it is.
+                return Err(failure.into());
             }
             for s in 0..seats {
                 if let Some(link) = m.seat_link(s as u8) {

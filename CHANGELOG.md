@@ -7,10 +7,13 @@ change a JSON key.
 
 ## [Unreleased]
 
-## [0.3.20] - 2026-12-23
-
 ### Added
 
+- A panic in one room no longer stops the whole server. `amper_net::server::rooms::Rooms` holds a game's rooms:
+  one that panics is closed and logged with its message, place and backtrace, its players are free for
+  another room, and the others play on. `ServerLoop::isolate` does the same for engine matches. Clients can
+  tell from close code 10, `Close::is_room_failed`. `rooms::edit` changes shared state whole or not at all.
+  See the book page "Keep a server running when a room fails".
 - `AppConfig::keep_model_clips` and `Assets::release_clips` drop the second copy of a model's animation
   clips once its rig holds them. The default keeps them.
 - `amper pack --dense` compresses a finished pack again. Model packs came out about 10% smaller with identical
@@ -27,12 +30,16 @@ change a JSON key.
 
 ### Fixed
 
+- A fault in one lobby request or account request no longer locks out everyone else. The lobby keeps the state
+  from before the request, and the log has the full error.
+- A dedicated match server that hits a fault tells its players, keeps its last good checkpoint and exits with
+  an error, so a supervisor can start it again.
 - An object between two detail levels keeps its own when others join or leave in front of it.
 - A skinned object without a motion ID is no longer blurred when one leaves as another joins.
 - Holding Enter as a browser menu opens no longer presses the menu's own button again and again.
 - Redo keeps the right nodes selected when a step moved a parent and its child apart.
 
-## [0.3.20] - Unreleased
+## [0.3.20] - 2026-12-23
 
 ### Added
 

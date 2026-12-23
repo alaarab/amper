@@ -83,7 +83,9 @@ impl Lobby {
             if relay.supported {
                 self.server.expire_lists(crate::retention_time());
             } else {
-                self.server.0.lock().unwrap().retained.clear();
+                amper_net::server::rooms::lock(&self.server.0)
+                    .retained
+                    .clear();
             }
         }
         let mut events = Vec::new();

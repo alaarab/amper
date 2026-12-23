@@ -300,6 +300,8 @@ pub mod close_code {
     pub const RECEIVE_QUEUE_OVERFLOW: u16 = 7;
     pub const INCOMPATIBLE: u16 = 8;
     pub const UNAUTHORIZED: u16 = 9;
+    /// A fault closed this connection's room. The server and its other rooms keep running.
+    pub const ROOM_FAILED: u16 = 10;
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -326,7 +328,8 @@ pub struct Close {
 impl Close {
     pub const fn from_code(code: u16) -> Self {
         let reason = match code {
-            close_code::NORMAL => CloseReason::Normal,
+            // A client must not dial back into a room that is gone.
+            close_code::NORMAL | close_code::ROOM_FAILED => CloseReason::Normal,
             close_code::REFUSED | close_code::INCOMPATIBLE | close_code::UNAUTHORIZED => {
                 CloseReason::Refused
             }
@@ -344,6 +347,12 @@ impl Close {
     /// Whether the server refused the join because compatibility metadata was missing or different.
     pub const fn is_incompatible(self) -> bool {
         self.code == close_code::INCOMPATIBLE
+    }
+
+    /// Whether a fault on the server closed the match. Show the player
+    /// [`ROOM_FAILED`](crate::server::rooms::ROOM_FAILED) or words of your own.
+    pub const fn is_room_failed(self) -> bool {
+        self.code == close_code::ROOM_FAILED
     }
 
     pub const CONNECTION_LOST: Self = Self::from_code(u16::MAX);

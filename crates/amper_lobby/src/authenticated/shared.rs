@@ -1,6 +1,7 @@
 use super::*;
 use amper_accounts::friends::{Query, Reply};
 use amper_net::lobby::*;
+use amper_net::server::rooms;
 use std::{
     sync::{
         Arc,
@@ -17,7 +18,7 @@ const RETENTION: Duration = Duration::from_secs(TIMEOUT.as_secs() + 1);
 
 impl Server {
     pub(super) fn expire_lists(&self, now: std::time::Instant) {
-        let mut world = self.0.lock().unwrap();
+        let mut world = rooms::lock(&self.0);
         let expired: Vec<_> = world
             .retained
             .iter()
@@ -30,7 +31,7 @@ impl Server {
     }
 
     fn account_serial(&self) -> u64 {
-        let mut world = self.0.lock().unwrap();
+        let mut world = rooms::lock(&self.0);
         world.account_serial += 1;
         world.account_serial
     }
@@ -424,11 +425,15 @@ impl Session {
         {
             self.send(action);
         }
-        let world = self.server.0.lock().unwrap();
-        let party = world.guests[&self.name]
-            .party
-            .as_ref()
-            .map(|p| world.parties[p].clone());
+        let name = &self.name;
+        let party = crate::told(rooms::read(&self.server.0, |world| {
+            let party = world.guests[name].party.as_ref();
+            party.map(|p| world.parties[p].clone())
+        }))
+        .unwrap_or_else(|message| {
+            self.pending.push(Update::Error(message.into()));
+            None
+        });
         (
             Snapshot {
                 party,
@@ -443,7 +448,11 @@ impl Session {
     fn install_list(&self, reply: &Reply, started: u64, removal: Option<i64>) {
         let list = &reply.list;
         let installed = self.server.account_serial();
-        let mut world = self.server.0.lock().unwrap();
+        let mut world = rooms::lock(&self.server.0);
+        // Nothing after this can panic, so the list is never half installed.
+        if !world.guests.contains_key(&self.name) {
+            return;
+        }
         let names: std::collections::BTreeSet<_> = list
             .contacts
             .iter()
@@ -482,7 +491,45 @@ impl Session {
         list: &mut List,
         local: Option<Action>,
     ) -> (Snapshot, Vec<Update>) {
-        let mut world = self.server.0.lock().unwrap();
+        let name = &self.name;
+        let result = if local.is_some() {
+            let list = std::panic::AssertUnwindSafe(list);
+            rooms::edit(&self.server.0, move |world| {
+                let list = list;
+                Self::shared(world, name, game, current_game, list.0, local)
+            })
+        } else {
+            // Every client refreshes all the time, so this does not copy the lobby. It replaces
+            // the guest's own friends, then trims their invitations: whole at every step.
+            let mut world = rooms::lock(&self.server.0);
+            let state = std::panic::AssertUnwindSafe((&mut *world, list));
+            rooms::contain(move || {
+                let state = state;
+                let (world, list) = state.0;
+                Self::shared(world, name, game, current_game, list, None)
+            })
+        };
+        crate::told(result).unwrap_or_else(|message| {
+            (
+                Snapshot {
+                    friends: vec![],
+                    invites: vec![],
+                    requests: vec![],
+                    party: None,
+                },
+                vec![Update::Error(message.into())],
+            )
+        })
+    }
+
+    fn shared(
+        world: &mut crate::World,
+        name: &str,
+        game: &str,
+        current_game: bool,
+        list: &mut List,
+        local: Option<Action>,
+    ) -> (Snapshot, Vec<Update>) {
         // The detailed envelope also exposes presence via Contact::game.
         for c in &mut list.contacts {
             let Some(reported) = c.game.as_deref() else {
@@ -490,7 +537,7 @@ impl Session {
             };
             if !world.permits(
                 &c.account.to_string(),
-                &self.name,
+                name,
                 crate::Access::ContactGame {
                     here: reported == game,
                 },
@@ -506,11 +553,10 @@ impl Session {
             })
             .map(|c| c.account.to_string())
             .filter(|id| {
-                world.guests.contains_key(id)
-                    && world.permits(id, &self.name, crate::Access::SameGame)
+                world.guests.contains_key(id) && world.permits(id, name, crate::Access::SameGame)
             })
             .collect();
-        let me = world.guest(&self.name);
+        let me = world.guest(name);
         me.friends = local_ids;
         if current_game {
             let started = me.account_friends.as_ref().unwrap().started;
@@ -523,20 +569,20 @@ impl Session {
                     friends: vec![],
                     invites: vec![],
                     requests: vec![],
-                    party: world.snapshot(&self.name).party,
+                    party: world.snapshot(name).party,
                 },
                 vec![Update::Error("Switch to your active game.".into())],
             );
         }
         let mut updates = vec![];
         if let Some(action) = local {
-            match world.apply(&self.name, action) {
+            match world.apply(name, action) {
                 Ok(Some(update)) => updates.push(update),
                 Err(message) => updates.push(Update::Error(message.into())),
                 _ => {}
             }
         }
-        let mut snapshot = world.snapshot(&self.name);
+        let mut snapshot = world.snapshot(name);
         if !current_game {
             snapshot.invites.clear();
         }
@@ -562,7 +608,7 @@ impl Session {
                     advertised_party: parties.remove(&account),
                     account: account.clone(),
                     name: c.name.clone(),
-                    online: world.guests[&self.name].friends.contains(&account),
+                    online: world.guests[name].friends.contains(&account),
                 }),
                 _ => {}
             }

@@ -131,6 +131,7 @@
   - [Run your own account service](account-service.md)
   - [Host accounts and a lobby](self-hosting.md)
   - [Export a dedicated server](dedicated-server.md)
+  - [Keep a server running when a room fails](room-faults.md)
   - [Test a server handoff](test-handoff.md)
 - [Game feel](feel.md)
   - [Cue tables](cues.md)

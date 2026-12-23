@@ -3,6 +3,7 @@
 mod connection;
 pub mod input;
 mod join;
+pub mod rooms;
 mod spectator;
 
 pub use connection::{ConnectionCounters, Detach, Dropped, SeatLink, Timeouts};
@@ -516,6 +517,14 @@ impl<R: Rules, P: Replicate<R>, const NU: usize, const NX: usize> ServerMatch<R,
             .chain(self.spectators.iter_mut().map(|slot| &mut slot.connection))
     }
 
+    /// Every attached connection, players first.
+    pub fn connections(&self) -> impl Iterator<Item = ConnId> {
+        self.seats
+            .iter()
+            .chain(self.spectators.iter().map(|slot| &slot.connection))
+            .filter_map(|entry| entry.peer.as_ref().map(|peer| peer.conn))
+    }
+
     pub fn detach(&mut self, conn: ConnId) -> bool {
         self.remove(conn, Detach::Host)
     }
@@ -926,6 +935,8 @@ fn report(closed: &mut Vec<Closed>, conn: ConnId, role: Role, cause: Dropped) {
 /// Process-wide driver for homogeneous matches sharing one transport poll.
 pub struct ServerLoop<R: Rules, P: Replicate<R>, const NU: usize = 128, const NX: usize = 128> {
     matches: Vec<ServerMatch<R, P, NU, NX>>,
+    isolated: bool,
+    failed: Vec<rooms::Failed<u32>>,
 }
 
 impl<R: Rules, P: Replicate<R>, const NU: usize, const NX: usize> ServerLoop<R, P, NU, NX> {
@@ -934,7 +945,61 @@ impl<R: Rules, P: Replicate<R>, const NU: usize, const NX: usize> ServerLoop<R, 
         amper_client_core::heap_scope!(Net);
         Self {
             matches: Vec::with_capacity(matches),
+            isolated: false,
+            failed: Vec::new(),
         }
+    }
+
+    /// From now on a match that panics in [`Self::receive`], [`Self::advance`] or [`Self::pump`]
+    /// is removed and the others go on. Read [`Self::take_failed`] after each of these calls and
+    /// close what it names. Off by default, so a match inside a client reports its panic as one.
+    pub fn isolate(&mut self) {
+        self.isolated = true;
+    }
+
+    /// The matches that failed since the last call, by generation.
+    #[must_use = "the players of a failed match still wait to be told"]
+    pub fn take_failed(&mut self) -> Vec<rooms::Failed<u32>> {
+        std::mem::take(&mut self.failed)
+    }
+
+    /// Calls into the match at `index`. `None` when it panicked and is gone.
+    fn enter<T>(
+        &mut self,
+        index: usize,
+        work: impl FnOnce(&mut ServerMatch<R, P, NU, NX>) -> T,
+    ) -> Option<T> {
+        let authority = &mut self.matches[index];
+        if !self.isolated {
+            return Some(work(authority));
+        }
+        // The match goes when it fails. The transport takes whole messages, so none is half sent.
+        match rooms::contain(std::panic::AssertUnwindSafe(|| work(authority))) {
+            Ok(result) => Some(result),
+            Err(failure) => {
+                let remains = self.matches.remove(index);
+                let connections = remains.connections().collect();
+                self.failed.push(rooms::fail(
+                    remains.generation(),
+                    remains,
+                    connections,
+                    failure,
+                ));
+                None
+            }
+        }
+    }
+
+    /// The generation of the match that took the event.
+    fn hand(&mut self, now: Duration, conn: ConnId, event: &ServerEvent<'_>) -> Option<u32> {
+        let index = self
+            .matches
+            .iter()
+            .position(|authority| authority.role(conn).is_some())?;
+        let generation = self.matches[index].generation();
+        self.enter(index, |authority| authority.receive(now, conn, event))
+            .unwrap_or(true)
+            .then_some(generation)
     }
 
     pub fn insert(&mut self, authority: ServerMatch<R, P, NU, NX>) -> bool {
@@ -986,11 +1051,7 @@ impl<R: Rules, P: Replicate<R>, const NU: usize, const NX: usize> ServerLoop<R, 
     /// for a host that polls the transport itself. Returns that match's
     /// generation if it took the event.
     pub fn receive(&mut self, now: Duration, conn: ConnId, event: &ServerEvent<'_>) -> Option<u32> {
-        self.matches.iter_mut().find_map(|authority| {
-            authority
-                .receive(now, conn, event)
-                .then(|| authority.generation())
-        })
+        self.hand(now, conn, event)
     }
 
     /// Step every due match, without polling. Matches that have not started
@@ -1003,8 +1064,15 @@ impl<R: Rules, P: Replicate<R>, const NU: usize, const NX: usize> ServerLoop<R, 
         mut closed: impl FnMut(u32, Closed),
     ) -> u64 {
         let mut steps = 0;
-        for authority in &mut self.matches {
-            steps += u64::from(authority.advance(transport, now));
+        let mut index = 0;
+        while index < self.matches.len() {
+            let Some(advanced) = self.enter(index, |authority| authority.advance(transport, now))
+            else {
+                continue;
+            };
+            steps += u64::from(advanced);
+            let authority = &mut self.matches[index];
+            index += 1;
             let generation = authority.generation();
             for item in authority.drain_closed() {
                 closed(generation, item);
@@ -1022,18 +1090,21 @@ impl<R: Rules, P: Replicate<R>, const NU: usize, const NX: usize> ServerLoop<R, 
         mut control: impl FnMut(&mut Self, ConnId, ServerEvent<'_>),
     ) -> u64 {
         transport.poll(&mut |conn, event| {
-            let handled = self
-                .matches
-                .iter_mut()
-                .any(|authority| authority.receive(now, conn, &event));
+            let handled = self.hand(now, conn, &event).is_some();
             if !handled || !matches!(event, ServerEvent::Datagram(_)) {
                 control(self, conn, event);
             }
         });
-        self.matches
-            .iter_mut()
-            .map(|authority| u64::from(authority.advance(transport, now)))
-            .sum()
+        let mut steps = 0;
+        let mut index = 0;
+        while index < self.matches.len() {
+            if let Some(advanced) = self.enter(index, |authority| authority.advance(transport, now))
+            {
+                steps += u64::from(advanced);
+                index += 1;
+            }
+        }
+        steps
     }
 }
 
