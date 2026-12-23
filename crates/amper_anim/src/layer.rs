@@ -46,6 +46,8 @@ pub(crate) struct LayerState {
     cycle: f64,
     pub contacts: [bool; 2],
     pub floor: [f32; 2],
+    /// The clip whose floor was last asked for, and its answer before mirroring.
+    clip_floor: Option<(ClipId, [f32; 2])>,
     pub strike: bool,
     pub pose_speed: f32,
     pub playing: bool,
@@ -158,6 +160,7 @@ impl LayerState {
             cycle: 0.0,
             contacts: [false; 2],
             floor: [0.0; 2],
+            clip_floor: None,
             strike: false,
             pose_speed: 0.0,
             playing: weight > 0.0,
@@ -915,7 +918,14 @@ impl LayerState {
                 }
                 AnimProfiler::record(&mut profiler.stats.sample_ms, start);
             }
-            self.floor = take.floor(&model.skeleton, feet);
+            self.floor = match self.clip_floor {
+                Some((clip, floor)) if clip == take.id => floor,
+                _ => {
+                    let floor = take.floor(&model.skeleton, feet);
+                    self.clip_floor = Some((take.id, floor));
+                    floor
+                }
+            };
             if state.is_none_or(|s| s.contacts) {
                 self.contacts = [0, 1].map(|side| contains(take.contacts(feet, side), self.at));
             }

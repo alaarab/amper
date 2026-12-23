@@ -6,7 +6,7 @@ use std::sync::OnceLock;
 use crate::{
     Clip, ClipId, MarkerId, Pose, Skeleton, SocketId,
     feet::{Feet, point},
-    pose::rotation_delta,
+    pose::{rotation_delta, sample_frames, sample_time, shortest},
 };
 
 pub(crate) struct Model {
@@ -32,9 +32,9 @@ pub(crate) struct Take {
     pub seconds: f64,
     pub phase: Option<f32>,
     contacts: Vec<FootIntervals>,
-    /// The lowest point each joint reaches. Found when a rig with feet first plays the take:
-    /// doing it for every clip was most of the work of registering a model.
-    floor: OnceLock<Vec<f32>>,
+    /// The toes a rig with feet first played the take with, and the lowest point each reaches.
+    /// Doing it for every clip was most of the work of registering a model.
+    floor: OnceLock<([usize; 2], [f32; 2])>,
     track_slots: Vec<TrackSlots>,
     pub strike: Option<[f32; 2]>,
 }
@@ -82,7 +82,6 @@ impl Model {
                             .iter()
                             .map(|contact| vec_bytes(&contact.spans))
                             .sum::<usize>()
-                        + take.floor.get().map_or(0, vec_bytes)
                         + vec_bytes(&take.track_slots)
                 })
                 .sum::<usize>()
@@ -373,16 +372,40 @@ impl Take {
     /// sidecar intervals determine stance timing.
     pub(crate) fn floor(&self, skeleton: &Skeleton, feet: Option<&Feet>) -> [f32; 2] {
         let Some(feet) = feet else { return [0.0; 2] };
-        let floor = self.floor.get_or_init(|| {
-            let mut floor = vec![f32::INFINITY; skeleton.bone_count()];
-            each_pose(skeleton, &self.clip, |_, _, global| {
-                for (height, &joint) in floor.iter_mut().zip(global) {
-                    *height = height.min(point(joint).y);
-                }
-            });
-            floor
-        });
-        feet.legs.map(|leg| floor[leg.toe])
+        let toes = feet.legs.map(|leg| leg.toe);
+        let measure = || toes.map(|toe| self.lowest(skeleton, toe));
+        let &(known, floor) = self.floor.get_or_init(|| (toes, measure()));
+        if known == toes { floor } else { measure() }
+    }
+
+    /// The lowest point a bone reaches. A frame that starts a clip runs this, so it samples only
+    /// the bone's own chain and allocates nothing.
+    fn lowest(&self, skeleton: &Skeleton, bone: usize) -> f32 {
+        pose_times(&self.clip)
+            .map(|time| {
+                let time = sample_time(time, self.clip.duration, false);
+                let (a, b, t) = sample_frames(&self.clip, time);
+                let global = skeleton.global_of(bone, &|bone| {
+                    let slots = self.track_slots[bone];
+                    let tracks = &self.clip.tracks;
+                    let translation = slots.translation.map(|i| &tracks[i].translation);
+                    let rotation = slots.rotation.map(|i| &tracks[i].rotation);
+                    (
+                        match translation {
+                            Some(Some(Track::Constant(value))) => *value,
+                            Some(Some(Track::Samples(keys))) => keys[a].lerp(keys[b], t),
+                            _ => skeleton.rest.translations[bone],
+                        },
+                        match rotation {
+                            Some(Some(Track::Constant(value))) => *value,
+                            Some(Some(Track::Samples(keys))) => shortest(keys[a], keys[b], t),
+                            _ => skeleton.rest.rotations[bone],
+                        },
+                    )
+                });
+                point(global).y
+            })
+            .fold(f32::INFINITY, f32::min)
     }
 
     // A command start or seek is f32. Restore an exact marker time so
@@ -404,13 +427,18 @@ impl Take {
     }
 }
 
+/// The middles of 32 equal parts of `clip`.
+fn pose_times(clip: &Clip) -> impl Iterator<Item = f32> {
+    let step = clip.duration / 32.0;
+    (0..32).map(move |frame| step * (frame as f32 + 0.5))
+}
+
 /// Visits 32 poses spread over `clip` with their time, the time between them and the joints.
 fn each_pose(skeleton: &Skeleton, clip: &Clip, mut visit: impl FnMut(f32, f32, &[Mat4])) {
     let mut sample = Pose::rest(skeleton);
     let mut global = vec![Mat4::IDENTITY; skeleton.bone_count()];
     let step = clip.duration / 32.0;
-    for frame in 0..32 {
-        let time = step * (frame as f32 + 0.5);
+    for time in pose_times(clip) {
         skeleton.sample(clip, time, false, &mut sample);
         skeleton.globals(&sample, Mat4::IDENTITY, &mut global);
         visit(time, step, &global);
@@ -575,5 +603,73 @@ mod tests {
         // The nearest of the 32 poses is 1/64 of the clip from the lowest point.
         assert!((left + 0.3875).abs() < 1e-4, "{left}");
         assert!(right.abs() < 1e-6, "{right}");
+    }
+
+    #[test]
+    fn a_floor_is_the_lowest_of_the_full_poses_for_any_toe() {
+        let bone = |name: &str, parent, translation: Vec3, turn: f32| Bone {
+            name: name.into(),
+            parent,
+            rest: Trs {
+                translation,
+                rotation: Quat::from_rotation_z(turn),
+                scale: Vec3::new(1.0, 1.1, 0.9),
+            },
+        };
+        let track = |bone, translation, rotation| BoneTrack {
+            bone,
+            translation,
+            rotation,
+        };
+        let asset = AssetModel {
+            skin: Some(Skin {
+                bones: vec![
+                    bone("root", None, Vec3::Y, 0.1),
+                    bone("thigh", Some(0), Vec3::new(0.2, -0.4, 0.0), -0.3),
+                    bone("toe", Some(1), Vec3::new(0.0, -0.5, 0.2), 0.0),
+                    bone("other", Some(0), Vec3::new(-0.2, -0.8, 0.0), 0.2),
+                ],
+                sockets: vec![],
+                joints: vec![],
+            }),
+            clips: vec![AssetClip {
+                name: "step".into(),
+                fps: 10,
+                duration: 0.35,
+                sample_count: 5,
+                tracks: vec![
+                    track(0, None, Some(Track::Constant(Quat::from_rotation_x(0.4)))),
+                    track(
+                        1,
+                        Some(Track::Samples(
+                            [0.0, 0.3, -0.2, 0.1, 0.0]
+                                .map(|y| Vec3::new(0.1, y, 0.0))
+                                .to_vec(),
+                        )),
+                        Some(Track::Samples(
+                            [0.0, 0.7, -0.5, 0.2, 0.1]
+                                .map(Quat::from_rotation_x)
+                                .to_vec(),
+                        )),
+                    ),
+                ],
+            }],
+            sidecar: amper_assets::AnimSidecar {
+                fps: 10,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let model = Model::new(&asset, None, &mut IdMap::new(), &mut IdMap::new()).unwrap();
+        let take = &model.clips[0];
+        let mut lowest = vec![f32::INFINITY; model.skeleton.bone_count()];
+        each_pose(&model.skeleton, &take.clip, |_, _, global| {
+            for (height, &joint) in lowest.iter_mut().zip(global) {
+                *height = height.min(point(joint).y);
+            }
+        });
+        for (bone, &expected) in lowest.iter().enumerate() {
+            assert_eq!(take.lowest(&model.skeleton, bone), expected, "bone {bone}");
+        }
     }
 }

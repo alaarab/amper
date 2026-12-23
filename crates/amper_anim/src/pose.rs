@@ -159,6 +159,14 @@ impl Skeleton {
         }
     }
 
+    /// One bone's transform as [`globals`](Self::globals) finds it under an identity root. It
+    /// follows only the bone's own chain and allocates nothing.
+    pub(crate) fn global_of(&self, bone: usize, local: &impl Fn(usize) -> (Vec3, Quat)) -> Mat4 {
+        let (translation, rotation) = local(bone);
+        self.parents[bone].map_or(Mat4::IDENTITY, |parent| self.global_of(parent, local))
+            * Mat4::from_scale_rotation_translation(self.scales[bone], rotation, translation)
+    }
+
     /// Sampling uses the asset importer's fixed-rate tracks and exact final endpoint.
     pub fn sample(&self, clip: &Clip, seconds: f32, looped: bool, out: &mut Pose) {
         self.sample_at_times(clip, sample_time(seconds, clip.duration, looped), &[], out);
