@@ -26,6 +26,15 @@ const SCREEN: &[u8] = br#"{
     ]}}
 }"#;
 
+/// A second menu that Send can open over the first.
+const CONFIRM: &[u8] = br#"{
+    "screen": "confirm", "layer": "menu", "default_focus": "yes",
+    "root": {"box": {"children": [
+        {"button": {"id": "yes", "on": {"activate": "yes"},
+            "style": {"size": [120, 44], "background": [0.2, 0.3, 0.2, 1]}}}
+    ]}}
+}"#;
+
 /// A menu, the text context that keeps Enter and Escape while a field is edited, and one game key.
 const ACTIONS: &[u8] = br#"{"contexts":{
     "pointer":{"actions":{
@@ -62,6 +71,10 @@ pub struct Check {
     /// Whether the next Send closes the menu, and the menu while it is closed.
     close_on_send: bool,
     hidden: Option<ScreenId>,
+    /// Whether the next Send opens the second menu, that menu, and the times it was answered.
+    open_on_send: bool,
+    confirm: ScreenId,
+    confirmed: u32,
     sent: Vec<String>,
     changes: usize,
     /// Times the page was hidden and shown again.
@@ -98,6 +111,9 @@ impl Check {
             .ui
             .load_screen(&DataPath::from_bytes("chat.json", SCREEN, 0))?;
         cx.ui.push(screen);
+        let confirm = cx
+            .ui
+            .load_screen(&DataPath::from_bytes("confirm.json", CONFIRM, 0))?;
 
         // Fetched from next to the page and streamed, as a game's unit packs are.
         let model = cx
@@ -137,6 +153,9 @@ impl Check {
             slot,
             close_on_send: false,
             hidden: None,
+            open_on_send: false,
+            confirm,
+            confirmed: 0,
             sent: Vec::new(),
             changes: 0,
             visibility: [0; 2],
@@ -193,6 +212,25 @@ impl Game for Check {
                     self.plays[usize::from(voice.is_none())] += 1;
                 }
                 "close-on-send" => self.close_on_send = true,
+                "open-on-send" => self.open_on_send = true,
+                // Closes every open menu without a press on any of them.
+                "hide" => {
+                    while let Some(screen) = cx.ui.top(LayerName::Menu) {
+                        cx.ui.pop(LayerName::Menu);
+                        if screen != self.confirm {
+                            self.hidden = Some(screen);
+                        }
+                    }
+                }
+                // A screen keeps its focus while it is closed. This one opens on its button.
+                "show-send" => {
+                    if let Some(screen) = self.hidden.take() {
+                        cx.ui.push(screen);
+                        if let Some(send) = cx.ui.node(screen, "send") {
+                            cx.ui.focus(send);
+                        }
+                    }
+                }
                 "show" => {
                     if let Some(screen) = self.hidden.take() {
                         cx.ui.push(screen);
@@ -229,6 +267,18 @@ impl Game for Check {
                 self.hidden = cx.ui.top(LayerName::Menu);
                 cx.ui.pop(LayerName::Menu);
             }
+            if std::mem::take(&mut self.open_on_send) {
+                cx.ui.push(self.confirm);
+            }
+        }
+        let confirmed = cx
+            .ui
+            .actions()
+            .iter()
+            .any(|action| cx.ui.action_name(action.name) == Some("yes"));
+        if confirmed {
+            self.confirmed += 1;
+            cx.ui.pop(LayerName::Menu);
         }
         let editing = cx.ui.is_editing();
         self.menu.set_contexts(cx.input, editing, &[]);
@@ -266,6 +316,8 @@ impl Game for Check {
                 "cast_held": self.cast_held,
                 "field": rect("input"),
                 "button": rect("send"),
+                "confirm": rect("yes"),
+                "confirmed": self.confirmed,
             },
         })
         .to_string();
