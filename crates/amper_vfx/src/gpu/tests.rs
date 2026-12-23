@@ -437,6 +437,7 @@ fn moving_camera_with_scatter_and_particles() -> Result<(), Error> {
             dof: Some(Default::default()),
             sharpening: 0.2,
             spatial_upscale: false,
+            object_blur_only: false,
         });
         let target = device.create_texture(&TextureDescriptor {
             label: Some("combined scene"),
