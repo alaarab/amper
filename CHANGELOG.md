@@ -7,6 +7,8 @@ change a JSON key.
 
 ## [Unreleased]
 
+## [0.3.20] - 2026-12-23
+
 ### Added
 
 - `AppConfig::keep_model_clips` and `Assets::release_clips` drop the second copy of a model's animation

@@ -197,6 +197,22 @@ and adding one `[patch.crates-io]` line for `wgpu-hal` to the root `Cargo.toml` 
   `AccessibilitySettings::screen_shake` is now a `ScreenShake` instead of an `f32`: use
   `f32::from(level)` for the old strength. Saved numbers load as the nearest level.
 
+## 0.3.20
+
+Tagged `v0.3.20`. Move from `v0.3.19` by changing the tag, **including** the `wgpu-hal` line under
+`[patch.crates-io]`.
+
+- **Browser menus.** The game's keys no longer stop after Enter or Tab in a menu. A page workaround can go.
+- **Saves.** A save a game asks for in `Game::suspended` is done at once. In browsers this now also runs when the tab
+  closes, and a save asked for as the tab is hidden no longer waits for a frame.
+- **Windows** open where the player left them, at the same size. Games need no change.
+- **Updates continue** after a lost connection. A launcher calls `amper_update::download_resumable`.
+- **Large screens.** A UI screen can set `max_scale`, so panels and text stop growing.
+- **Motion blur, action needed.** With `object_blur_only`, only draws inside `Scene::with_motion_id` blur. Still objects no
+  longer blur when others join or leave.
+- **Sky reflections** without the sky's light on the scene: `Scene::set_reflection_sky`.
+- **Animation.** A clip's first play on a rig with feet no longer costs one long frame.
+
 ## 0.3.19
 
 Tagged `v0.3.19`. Move from `v0.3.18` by changing the tag, **including** the `wgpu-hal` line under
