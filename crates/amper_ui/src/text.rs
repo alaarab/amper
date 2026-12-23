@@ -1077,9 +1077,9 @@ impl Text {
     fn tile(&mut self, key: CacheKey) -> Option<Tile> {
         if !cfg!(feature = "webgl2") && key.flags.is_empty() {
             let em = match self.quality {
-                amper_render::Preset::High => 48,
+                amper_render::Preset::Mobile => 0,
                 amper_render::Preset::Medium => 32,
-                _ => 0,
+                _ => 48,
             };
             if em != 0
                 && let Some(tile) = self.msdf(key, em)
