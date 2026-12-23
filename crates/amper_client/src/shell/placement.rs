@@ -129,6 +129,7 @@ pub(crate) struct Placement {
 }
 
 impl Placement {
+    /// Reads the place saved for the game with this settings key. A missing or broken file means none.
     pub fn load(key: &str) -> Self {
         let place = crate::settings::read_beside(key, FILE)
             .ok()
@@ -140,6 +141,7 @@ impl Placement {
         }
     }
 
+    /// Where the window was last, if that is known.
     pub fn place(&self) -> Option<&Place> {
         self.place.as_ref()
     }
@@ -155,6 +157,7 @@ impl Placement {
             .is_some_and(|at| now.saturating_duration_since(at) >= SETTLE)
     }
 
+    /// True while a change waits to be taken in.
     pub fn pending(&self) -> bool {
         self.changed.is_some()
     }
@@ -203,6 +206,7 @@ impl Placement {
         news
     }
 
+    /// Writes the place next to the settings.
     pub fn save(&self, key: &str) -> Result<(), Error> {
         let Some(place) = &self.place else {
             return Ok(());
