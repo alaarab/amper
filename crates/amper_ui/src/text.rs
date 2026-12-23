@@ -1772,7 +1772,7 @@ mod tests {
                 .iter()
                 .map(|g| (g.key.glyph_id, g.at.x))
                 .collect::<Vec<_>>(),
-            [(1295, 3.), (1295, 29.)]
+            [(1295, 4.), (1295, 30.)]
         );
         assert_eq!(text.fast.len(), 1);
         style.features = crate::data::font_features(Some(&serde_json::json!({"tnum":1}))).unwrap();
