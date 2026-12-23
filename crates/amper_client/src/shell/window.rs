@@ -509,7 +509,6 @@ impl<G: Game> Live<G> {
         }
     }
 
-    /// Installs the scene renderer. Pack compilation can span later UI frames.
     /// Uploads some of the scene's textures. True once the renderer finds all of them ready.
     /// Inside its constructor they would hold up the page for seconds.
     #[cfg(target_arch = "wasm32")]
@@ -527,6 +526,7 @@ impl<G: Game> Live<G> {
         )
     }
 
+    /// Installs the scene renderer. Pack compilation can span later UI frames.
     #[cfg(target_arch = "wasm32")]
     fn build_stage_b(&mut self) -> Result<(), Error> {
         super::marks::reserve_memory(64 << 20);
