@@ -327,6 +327,29 @@ impl<G: Game> LifecycleTarget for Live<G> {
     }
 }
 
+/// Saves if the game asked for it, with the display the player kept: `confirmed`, or while the
+/// startup menu is open the one kept there.
+fn save_if_asked<G: Game>(runtime: &mut Runtime<G>, confirmed: &DisplaySettings, key: &str) {
+    if !runtime.take_save_request() {
+        return;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(menu) = &runtime.menu_display {
+        let kept = menu.kept.clone();
+        save_display(runtime, key, kept);
+        return;
+    }
+    save_display(runtime, key, confirmed.clone());
+}
+
+fn save_display<G: Game>(runtime: &mut Runtime<G>, key: &str, display: DisplaySettings) {
+    runtime.video_save_failed = false;
+    if let Err(error) = runtime.save_settings(key, display) {
+        runtime.video_save_failed = true;
+        warn(&format!("could not save settings: {error}"));
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
 struct MenuWarmup {
@@ -676,23 +699,11 @@ impl<G: Game> Live<G> {
 
     /// Does a save the game asked for without waiting for the next frame's requests.
     fn save_if_asked(&mut self, key: &str) {
-        if !self.runtime.take_save_request() {
-            return;
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Some(menu) = &self.runtime.menu_display {
-            self.save_display(key, menu.kept.clone());
-            return;
-        }
-        self.save_settings(key);
+        save_if_asked(&mut self.runtime, self.confirm.confirmed(), key);
     }
 
     fn save_display(&mut self, key: &str, display: DisplaySettings) {
-        self.runtime.video_save_failed = false;
-        if let Err(error) = self.runtime.save_settings(key, display) {
-            self.runtime.video_save_failed = true;
-            warn(&format!("could not save settings: {error}"));
-        }
+        save_display(&mut self.runtime, key, display);
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -3615,6 +3626,116 @@ mod tests {
         display.window_mode = crate::shell::WindowMode::Windowed;
         display.resolution = None;
         assert_eq!(size(&display), default);
+    }
+
+    /// Counts its suspends in the settings, and asks for a save and a quit when told to.
+    #[derive(Default)]
+    struct Saver {
+        put_away: u64,
+        save: bool,
+        quit: bool,
+    }
+
+    impl Game for Saver {
+        fn simulate(&mut self, _: &mut crate::app::SimCx<'_>) {}
+        fn present(&mut self, _: &mut crate::app::PresentCx<'_>) {}
+        fn ui(&mut self, _: &mut crate::app::UiCx<'_>) {}
+        fn suspended(&mut self, cx: &mut crate::app::ShellCx<'_>) {
+            self.put_away += 1;
+            cx.settings
+                .game
+                .insert("put_away".into(), self.put_away.into());
+            cx.shell.save_settings = self.save;
+            cx.shell.quit = self.quit;
+        }
+    }
+
+    /// Runs `check` with a game and a function that suspends it as the shell does, against an
+    /// empty settings folder. The function returns what is on disk before any later frame.
+    fn suspending(
+        name: &str,
+        check: impl FnOnce(&mut Runtime<Saver>, &dyn Fn(&mut Runtime<Saver>) -> Option<Settings>),
+    ) {
+        use crate::settings::TEST_CONFIG;
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.scratch")
+            .join(format!("suspend-{name}-{}", std::process::id()));
+        let file = dir.join("player/settings.json");
+        let previous = TEST_CONFIG.replace(Some(dir.clone()));
+        let mut runtime = Runtime::new(
+            &AppConfig::default(),
+            Settings::default(),
+            Box::new(crate::platform::Desktop),
+            None,
+            false,
+            |_| Ok(Saver::default()),
+        )
+        .unwrap();
+        check(&mut runtime, &|runtime| {
+            runtime.game_suspended();
+            save_if_asked(runtime, &DisplaySettings::default(), "player");
+            file.exists().then(|| Settings::load("player").unwrap())
+        });
+        TEST_CONFIG.set(previous);
+        if dir.exists() {
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_save_asked_for_while_suspending_is_on_disk_before_the_next_frame() {
+        suspending("save", |runtime, suspend| {
+            assert!(suspend(runtime).is_none(), "nobody asked for a save");
+            runtime.game.save = true;
+            assert_eq!(suspend(runtime).unwrap().game["put_away"], 2);
+            // The app comes back and goes again: the later state replaces the earlier one.
+            runtime.game_resumed();
+            assert_eq!(suspend(runtime).unwrap().game["put_away"], 3);
+            // An earlier save leaves no request behind for a suspend that asks for none.
+            runtime.game.save = false;
+            assert_eq!(suspend(runtime).unwrap().game["put_away"], 3);
+        });
+    }
+
+    #[test]
+    fn a_save_while_suspending_leaves_the_other_requests_for_the_next_frame() {
+        suspending("requests", |runtime, suspend| {
+            runtime.game.save = true;
+            runtime.game.quit = true;
+            assert!(suspend(runtime).is_some());
+            let left = runtime.shell_requests();
+            assert!(left.quit, "the save dropped the request to quit");
+            assert!(!left.save_settings, "the next frame would save again");
+        });
+    }
+
+    #[test]
+    fn a_save_while_suspending_leaves_out_a_display_choice_the_player_has_not_kept() {
+        suspending("display", |runtime, suspend| {
+            runtime.game.save = true;
+            let default = DisplaySettings::default();
+            let choice = |cap| DisplaySettings {
+                frame_cap: Some(cap),
+                ..Default::default()
+            };
+            // Shown on trial after the first scene: the confirmed settings are still the default.
+            runtime.settings_mut().display = choice(73);
+            assert_eq!(suspend(runtime).unwrap().display, default);
+
+            // The startup menu is open. A kept choice is saved, a later one only shown is not.
+            runtime.start_menu_display(&default);
+            runtime.shell_callback(|_, cx| {
+                cx.settings.display = choice(48);
+                cx.shell.confirm_display = true;
+            });
+            runtime.settings_mut().display = choice(73);
+            assert_eq!(suspend(runtime).unwrap().display, choice(48));
+            assert_eq!(
+                runtime.settings_mut().display,
+                choice(73),
+                "the open menu lost the player's choice"
+            );
+        });
     }
 }
 

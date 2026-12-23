@@ -101,6 +101,69 @@ fn a_reordered_enabled_row_emits_its_current_index_and_viewport_pointer() {
 }
 
 #[test]
+fn focus_and_a_press_stay_with_their_row_when_others_join_or_leave() {
+    let mut ui = Ui::default();
+    let list = ui.model().declare("shop.items", Kind::List);
+    let shop = ui
+        .load_screen(&screen(
+            r#"{
+        "screen": "shop", "layer": "menu",
+        "root": {"box": {"children": [
+            {"repeat": {"list": "shop.items", "item": {"button": {
+                "id": "buy", "on": {"activate": "buy"}, "style": {"size": [120, 44]}
+            }}}}
+        ]}}
+    }"#,
+        ))
+        .unwrap();
+    ui.push(shop);
+    let show = |ui: &mut Ui, keys: &[u64]| {
+        ui.model().set_len(list, keys.len());
+        for (i, &key) in keys.iter().enumerate() {
+            ui.model().item(list, i).set_key(key);
+        }
+        ui.layout([1280, 800]);
+    };
+    // The rows a press or Accept bought, by their place in the list now.
+    let bought = |ui: &mut Ui| {
+        let rows: Vec<_> = ui.actions().iter().map(|action| action.index).collect();
+        ui.clear_actions();
+        rows
+    };
+    show(&mut ui, &[1, 2, 3]);
+    let first = ui.node_rect(ui.node(shop, "buy").unwrap()).unwrap();
+    let place = |row: usize| first.center() + Vec2::Y * first.size.y * row as f32;
+
+    // Row 4 comes as the focused row 2 goes, and takes over its widget but not its focus.
+    ui.focus(ui.hit(place(1)).unwrap());
+    show(&mut ui, &[1, 4, 3]);
+    ui.input(UiInput::Accept);
+    assert!(
+        bought(&mut ui).is_empty(),
+        "Accept bought a row nobody had focused"
+    );
+
+    show(&mut ui, &[1, 2, 3]);
+    ui.focus(ui.hit(place(1)).unwrap());
+    for (keys, now) in [(&[9, 1, 2, 3][..], 2), (&[2, 3][..], 0)] {
+        show(&mut ui, keys);
+        assert!(ui.input(UiInput::Accept));
+        assert_eq!(bought(&mut ui), [Some(now)], "row 2 among {keys:?}");
+    }
+
+    // The list moves up under a held pointer: the release lands on another row.
+    show(&mut ui, &[1, 2, 3]);
+    ui.input(UiInput::Pointer(place(1)));
+    assert!(ui.input(UiInput::Press));
+    show(&mut ui, &[2, 3]);
+    ui.input(UiInput::Release);
+    assert!(bought(&mut ui).is_empty(), "a press on row 2 bought row 3");
+    ui.input(UiInput::Press);
+    ui.input(UiInput::Release);
+    assert_eq!(bought(&mut ui), [Some(1)]);
+}
+
+#[test]
 fn modal_focus_and_composition_commit_use_the_bound_text_slot() {
     let mut ui = Ui::default();
     let text = ui.model().declare("player", Kind::Text);

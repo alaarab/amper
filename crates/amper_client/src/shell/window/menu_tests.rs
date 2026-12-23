@@ -32,6 +32,7 @@ enum Case {
     ResidentReloadSuccess,
     HiddenFxc,
     Minimize,
+    SuspendSave,
 }
 
 thread_local! {
@@ -48,6 +49,8 @@ thread_local! {
     static HANDOFF_FRAMES: Cell<usize> = const { Cell::new(0) };
     static REQUESTS: Cell<usize> = const { Cell::new(0) };
     static WARMING: Cell<bool> = const { Cell::new(false) };
+    static SAVE: Cell<bool> = const { Cell::new(false) };
+    static SUSPENDS: Cell<u64> = const { Cell::new(0) };
 }
 
 pub(super) fn hidden_until_present() -> bool {
@@ -110,6 +113,15 @@ impl Game for Probe {
             cx.settings.display.frame_cap = Some(73);
             cx.shell.confirm_display = true;
             REQUESTS.set(2);
+        }
+    }
+    fn suspended(&mut self, cx: &mut crate::app::ShellCx<'_>) {
+        if CASE.get() == Some(Case::SuspendSave) {
+            SUSPENDS.set(SUSPENDS.get() + 1);
+            cx.settings
+                .game
+                .insert("suspends".into(), SUSPENDS.get().into());
+            cx.shell.save_settings = SAVE.get();
         }
     }
     fn allow_close(&mut self) -> bool {
@@ -240,6 +252,10 @@ pub(super) fn drive<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 's
         assert!(live.confirm.remaining(menu_now()).is_none());
         EXERCISED.set(true);
         events.exit();
+        return;
+    }
+    if case == Case::SuspendSave {
+        suspend_and_save(app, events, stage);
         return;
     }
     if matches!(case, Case::FifoResize | Case::FifoMiss) {
@@ -571,6 +587,7 @@ pub(super) fn drive<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 's
         | Case::HiddenFxc
         | Case::PendingRecovery
         | Case::VfxDeadline
+        | Case::SuspendSave
         | Case::VfxClose => unreachable!(),
         Case::CloseA | Case::CloseB => {
             event(app, WindowEvent::CloseRequested);
@@ -630,6 +647,67 @@ pub(super) fn drive<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 's
             app.compiling.as_mut().unwrap().ready = ready;
         }
     }
+}
+
+/// Suspends through the application handler, first with the startup menu open, then with a display
+/// change on trial. The file is read as soon as the handler returns.
+fn suspend_and_save<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static>(
+    app: &mut App<G, F>,
+    events: &ActiveEventLoop,
+    stage: StartupStage,
+) {
+    let saved = || {
+        let saved = crate::settings::Settings::load("amper_menu_surface_test").unwrap();
+        let suspends = saved
+            .game
+            .get("suspends")
+            .and_then(serde_json::Value::as_u64);
+        (suspends, saved.display)
+    };
+    let live = app.live.as_mut().unwrap();
+    if !STARTED.get() {
+        if stage == StartupStage::A {
+            return;
+        }
+        STARTED.set(true);
+        let kept = live.runtime.menu_display.as_ref().unwrap().kept.clone();
+        app.suspended(events);
+        assert_eq!((SUSPENDS.get(), saved().0), (1, None));
+        app.resumed(events);
+
+        SAVE.set(true);
+        let live = app.live.as_mut().unwrap();
+        live.runtime.settings_mut().display.frame_cap = Some(73);
+        app.suspended(events);
+        assert_eq!(saved(), (Some(2), kept.clone()));
+        // The platform repeats itself: the game is not told twice.
+        app.suspended(events);
+        assert_eq!((SUSPENDS.get(), saved().0), (2, Some(2)));
+        app.resumed(events);
+        app.suspended(events);
+        assert_eq!(saved().0, Some(3));
+        app.resumed(events);
+        app.live.as_mut().unwrap().runtime.settings_mut().display = kept;
+        return;
+    }
+    if !live.first_scene_marked {
+        return;
+    }
+    assert!(live.runtime.menu_display.is_none());
+    if live.confirm.remaining(menu_now()).is_none() {
+        // The next frame applies the change and starts its trial.
+        if REQUESTS.replace(1) == 0 {
+            live.runtime.settings_mut().display.frame_cap = Some(73);
+        }
+        return;
+    }
+    let confirmed = live.confirm.confirmed().clone();
+    assert_ne!(confirmed.frame_cap, Some(73));
+    app.suspended(events);
+    assert_eq!(saved(), (Some(4), confirmed));
+    app.resumed(events);
+    EXERCISED.set(true);
+    events.exit();
 }
 
 fn run_case(case: Case) {
@@ -754,6 +832,10 @@ fn first_scene_encode_reaches_ceiling_before_present() {
 #[test]
 fn stage_a_timeout_and_outdated_exclude_occlusion_and_suspend() {
     run_case(Case::Deadline)
+}
+#[test]
+fn a_suspend_saves_before_it_returns() {
+    run_case(Case::SuspendSave)
 }
 #[test]
 fn stage_a_close_veto_then_allow() {
