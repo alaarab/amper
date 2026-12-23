@@ -8,11 +8,24 @@ A game with many characters can keep only the ones it needs in memory.
 4. When it has not been needed for a while, remove its rigs with `cx.anim.remove_rig` and call
    `cx.assets.unload(id)`. A later `load` brings it back under the same ID.
 
-Without `upload_model`, a model is uploaded by the frame that first draws it, which can pause the game.
+`upload_model` works after each frame, in the order you ask. It uploads meshes and textures. It does not
+compile materials.
 
-`upload_model` works after each frame, in the order you ask, up to 8 MiB a frame. Change that with
-`cx.render.set_upload_budget(bytes)`. A model is uploaded whole, so a larger one still has a frame to itself.
-It uploads meshes and textures. It does not compile materials.
+## The upload budget
+
+A frame uploads up to 8 MiB of models. Change that with `cx.render.set_upload_budget(bytes)`. A model is
+uploaded whole, so a larger one still has a frame to itself.
+
+The budget also covers models you draw in the main scene without `upload_model`. Those that no longer fit are
+missing from the picture until a later frame has room. Forty characters that appear together can take forty
+frames, so use `upload_model` while a loading screen shows if they must appear at once.
+
+These upload at once, whatever their size:
+
+- the models of a static world,
+- what a render target draws, because you may draw it only once,
+- a new version of a model that is already on screen,
+- everything in a capture, and in a headless run unless the game sets a budget.
 
 ## What unloading frees
 
@@ -26,3 +39,21 @@ It uploads meshes and textures. It does not compile materials.
 Draw a portrait once with `cx.render_target` and show it with `Ui::register_target_image`. Then stop drawing it.
 After 60 frames the target frees its working buffers and keeps the picture, even if the model is unloaded.
 `cx.remove_render_target` frees the picture too.
+
+## Find what pauses a game
+
+Start a desktop build with `--trace`, load what you want to measure, and quit. `.scratch/frame-trace/frames.csv`
+has a row for each frame. Look at the rows with the highest sum of `phase_1_ms` to `phase_9_ms`:
+
+| Column | What it is |
+| --- | --- |
+| `phase_1_ms` | Taking loaded models over, with their skeletons and clips |
+| `phase_3_ms`, `phase_4_ms` | The game's own `simulate` and `present` |
+| `model_upload_ms` | Uploading models, since the last frame |
+| `pipelines`, `pipeline_ms` | Graphics pipelines created since the last frame, and the time that took |
+| `render_submit_ms` | Handing the frame to the graphics driver |
+
+If `pipelines` is above zero in a slow frame, call `cx.render.prewarm(&[])` at startup. Without it, a desktop
+game creates the pipelines of render targets when it first draws one.
+
+`cargo run --release -p amper_client --example load_frames` measures the same stages with made-up characters.

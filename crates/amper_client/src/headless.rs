@@ -515,6 +515,9 @@ impl<G: Game> Headless<G> {
         self.clock = Clock::capture(step);
         self.draw_ui = draw_ui;
         self.native_resolution = true;
+        // A captured frame must not miss a model.
+        self.runtime
+            .set_draw_uploads(crate::render_status::DrawUploads::AtOnce);
     }
 
     #[cfg(all(feature = "capture", not(target_arch = "wasm32")))]
@@ -2891,6 +2894,99 @@ mod tests {
         client.try_step()?;
         assert_eq!(client.game().uploaded, [false, true]);
         assert_eq!(client.game().clips, [false, true], "no rig used the clips");
+        Ok(())
+    }
+
+    /// Draws two models from the first frame on, in the scene or in a target.
+    #[cfg(target_os = "linux")]
+    struct DrawsBoth {
+        models: [ModelId; 2],
+        budget: Option<usize>,
+        portrait: bool,
+        uploaded: [bool; 2],
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Game for DrawsBoth {
+        fn simulate(&mut self, _: &mut SimCx<'_>) {}
+        fn present(&mut self, cx: &mut PresentCx<'_>) {
+            if let Some(bytes) = self.budget {
+                cx.render.set_upload_budget(bytes);
+            }
+            self.uploaded = self.models.map(|id| cx.render.uploaded(cx.assets, id));
+            let view = TargetView {
+                view: Mat4::IDENTITY,
+                projection: Mat4::IDENTITY,
+                eye: Vec3::ZERO,
+                clear: Default::default(),
+                lighting: None,
+            };
+            let scene = if self.portrait {
+                cx.render_target(TargetId(0), [8, 8], view)
+            } else {
+                &mut *cx.scene
+            };
+            for id in self.models {
+                scene.mesh(id, Affine3A::IDENTITY, &Look::default());
+            }
+        }
+        fn ui(&mut self, _: &mut UiCx<'_>) {}
+    }
+
+    #[cfg(target_os = "linux")]
+    fn draws_both(budget: Option<usize>, portrait: bool) -> Result<Headless<DrawsBoth>, Error> {
+        Headless::new(
+            HeadlessConfig {
+                gpu: Gpu::Lavapipe,
+                size: [32, 16],
+                trace_capacity: 8,
+                ..Default::default()
+            },
+            |cx| {
+                let mut model = scene_model();
+                model.meshes[0].skinned = false;
+                for vertex in &mut model.meshes[0].primitives[0].vertices {
+                    vertex.weights = [0; 4];
+                }
+                model.skin = None;
+                model.clips.clear();
+                model.sidecar = Default::default();
+                Ok(DrawsBoth {
+                    models: [
+                        load_test_model(cx, &model, 8)?,
+                        load_test_model(cx, &model, 8)?,
+                    ],
+                    budget,
+                    portrait,
+                    uploaded: [false; 2],
+                })
+            },
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn lavapipe_draws_upload_models_within_the_budget() -> Result<(), Error> {
+        let uploads = |client: &Headless<DrawsBoth>| -> Vec<_> {
+            let rows = client.traces().rows().iter();
+            rows.map(|row| row.model_uploads).collect()
+        };
+        // Everything at once, as a run without a window does unless the game sets a budget.
+        let mut whole = draws_both(None, false)?;
+        whole.step(3);
+        assert_eq!(uploads(&whole), [2, 0, 0]);
+        // Room for less than one model: one is uploaded each frame, and nothing is lost.
+        let mut spread = draws_both(Some(1), false)?;
+        spread.step(3);
+        assert_eq!(uploads(&spread), [1, 1, 0]);
+        assert_eq!(spread.game().uploaded, [true; 2]);
+        assert_eq!(spread.try_screenshot()?, whole.try_screenshot()?);
+        let row = &spread.traces().rows()[0].render;
+        assert!(row.model_upload_ms > 0.0);
+        // A target may be drawn a single time, so it is complete from its first frame.
+        let mut target = draws_both(Some(1), true)?;
+        target.step(1);
+        assert_eq!(uploads(&target), [2]);
         Ok(())
     }
 

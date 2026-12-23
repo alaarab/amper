@@ -35,22 +35,29 @@ struct Shared {
     device: Mutex<Option<crate::render::wgpu::Device>>,
 }
 
-/// Models asked for ahead of a draw, and what the renderer holds.
-#[derive(Debug)]
-struct Models {
-    ahead: VecDeque<ModelId>,
-    budget: usize,
-    uploaded: BTreeMap<u32, u64>,
+const UPLOAD_BUDGET: usize = 8 * 1024 * 1024;
+
+/// Which budget the main scene's draws keep to.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) enum DrawUploads {
+    /// The one the game chose, if any.
+    #[default]
+    Chosen,
+    /// The default one if the game chose none.
+    Spread,
+    /// None: every frame is complete.
+    #[cfg(all(feature = "capture", not(target_arch = "wasm32")))]
+    AtOnce,
 }
 
-impl Default for Models {
-    fn default() -> Self {
-        Self {
-            ahead: VecDeque::new(),
-            budget: 8 * 1024 * 1024,
-            uploaded: BTreeMap::new(),
-        }
-    }
+/// Models asked for ahead of a draw, and what the renderer holds.
+#[derive(Debug, Default)]
+struct Models {
+    ahead: VecDeque<ModelId>,
+    /// What the game chose.
+    budget: Option<usize>,
+    draws: DrawUploads,
+    uploaded: BTreeMap<u32, u64>,
 }
 
 impl RenderStatus {
@@ -142,10 +149,30 @@ impl RenderStatus {
         }
     }
 
-    /// Bytes [`upload_model`](Self::upload_model) may upload after one frame, 8 MiB unless set.
-    /// A model is uploaded whole, so one larger than this has a frame to itself.
+    /// Bytes of models one frame may upload, 8 MiB unless set. A model is uploaded whole, so one
+    /// larger than this has a frame to itself.
+    ///
+    /// It covers [`upload_model`](Self::upload_model) and what the main scene draws: a model that
+    /// no longer fits is drawn from a later frame on. Static worlds and render targets upload at
+    /// once. A headless run also uploads everything its scene draws at once, until this is
+    /// called; a [`Capture`](crate::capture::Capture) always does.
     pub fn set_upload_budget(&self, bytes: usize) {
-        self.models().budget = bytes;
+        self.models().budget = Some(bytes);
+    }
+
+    pub(crate) fn set_draw_uploads(&self, draws: DrawUploads) {
+        self.models().draws = draws;
+    }
+
+    /// Bytes the main scene's draws may upload in one frame, `None` for no limit.
+    pub(crate) fn draw_budget(&self) -> Option<usize> {
+        let models = self.models();
+        match models.draws {
+            DrawUploads::Chosen => models.budget,
+            DrawUploads::Spread => Some(models.budget.unwrap_or(UPLOAD_BUDGET)),
+            #[cfg(all(feature = "capture", not(target_arch = "wasm32")))]
+            DrawUploads::AtOnce => None,
+        }
     }
 
     /// Whether the renderer holds the current revision of this model, so drawing it uploads
@@ -171,7 +198,7 @@ impl RenderStatus {
         if models.ahead.is_empty() {
             return Ok(());
         }
-        let budget = models.budget;
+        let budget = models.budget.unwrap_or(UPLOAD_BUDGET);
         upload(&mut models.ahead, budget)
     }
 
@@ -253,6 +280,23 @@ impl Default for RenderStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_window_limits_draw_uploads_without_being_asked() {
+        let status = RenderStatus::default();
+        assert_eq!(status.draw_budget(), None, "a headless run");
+        status.set_draw_uploads(DrawUploads::Spread);
+        assert_eq!(status.draw_budget(), Some(UPLOAD_BUDGET));
+        status.set_upload_budget(5);
+        assert_eq!(status.draw_budget(), Some(5));
+        status.set_draw_uploads(DrawUploads::Chosen);
+        assert_eq!(status.draw_budget(), Some(5));
+        #[cfg(all(feature = "capture", not(target_arch = "wasm32")))]
+        {
+            status.set_draw_uploads(DrawUploads::AtOnce);
+            assert_eq!(status.draw_budget(), None);
+        }
+    }
 
     #[test]
     fn the_instance_budget_follows_the_reported_preset() {

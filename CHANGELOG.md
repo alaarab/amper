@@ -7,8 +7,20 @@ change a JSON key.
 
 ## [Unreleased]
 
+### Added
+
+- Frame traces have three more columns: `model_upload_ms`, `pipelines` and `pipeline_ms`, also in
+  `FrameStats`. The `load_frames` example measures frames while many characters load.
+
 ### Changed
 
+- A window no longer uploads every model a frame draws at once. The main scene uploads up to
+  8 MiB of new models a frame and draws the rest from later frames on, so many characters that
+  appear together take a few frames instead of one long one. `cx.render.set_upload_budget` sets
+  the size, and now covers these draws too. Static worlds, render targets and captures still
+  upload at once, and so does a headless run unless the game sets a budget.
+- Uploading a model with an outline takes about a third of the time, and registering an animated
+  model with many clips less than half.
 - On browser WebGPU the renderer's own pipelines compile while the page keeps running. This was
   a pause of one to two seconds before the first scene.
 - Making smaller copies of a color texture takes less time.
