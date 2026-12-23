@@ -12,6 +12,8 @@ change a JSON key.
 - On browser WebGPU the renderer's own pipelines compile while the page keeps running. This was
   a pause of one to two seconds before the first scene.
 - Making smaller copies of a color texture takes less time.
+- If a browser rejects one of the engine's own shaders, the page shows a message with a reload
+  button and the rest of the picture still draws. It could stay black without a word.
 
 ## [0.3.17] - 2026-12-22
 

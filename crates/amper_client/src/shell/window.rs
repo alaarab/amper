@@ -1757,6 +1757,13 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
         }
         // A lost device draws nothing and cannot be revived. Stop with its message.
         live.surface.gpu.health.check()?;
+        #[cfg(target_arch = "wasm32")]
+        while let Some(shader) = crate::render::rejected() {
+            log::error!("the browser refused a shader: {shader}");
+            crate::assets::show_reload(
+                "This browser cannot draw part of the picture. Reload, or try another browser.",
+            );
+        }
         #[cfg(not(target_arch = "wasm32"))]
         live.menu_visibility(self.occluded || self.window_status.minimized);
         #[cfg(not(target_arch = "wasm32"))]
