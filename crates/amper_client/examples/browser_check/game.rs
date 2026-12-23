@@ -75,6 +75,8 @@ pub struct Check {
     open_on_send: bool,
     confirm: ScreenId,
     confirmed: u32,
+    /// How often the page went away while `data-save-away` was set, saved in `suspended`.
+    put_away: u32,
     sent: Vec<String>,
     changes: usize,
     /// Times the page was hidden and shown again.
@@ -156,6 +158,7 @@ impl Check {
             open_on_send: false,
             confirm,
             confirmed: 0,
+            put_away: 0,
             sent: Vec::new(),
             changes: 0,
             visibility: [0; 2],
@@ -328,6 +331,17 @@ impl Game for Check {
         if state != self.published {
             let _ = self.canvas.set_attribute("data-check", &state);
             self.published = state;
+        }
+    }
+
+    /// The browser may never show the page again, so a game saves here.
+    fn suspended(&mut self, cx: &mut ShellCx<'_>) {
+        if self.canvas.has_attribute("data-save-away") {
+            self.put_away += 1;
+            cx.settings
+                .game
+                .insert("put_away".into(), self.put_away.into());
+            cx.shell.save_settings = true;
         }
     }
 

@@ -1105,6 +1105,33 @@ check("hidden-tab", async () => {
   return `first frame stepped ${frame.dt_ms.toFixed(1)} ms after ${(frame.at_ms - shownAt).toFixed(1)} ms visible`;
 });
 
+check("page-away-save", async () => {
+  // The back/forward cache keeps a page the player left and may drop it without another word, so a save the
+  // game asks for as it goes must be stored before the event returns. The events are synthetic: a real
+  // navigation would take the page from the checks after this one.
+  const go = (type) => evaluate(`(() => {
+    window.dispatchEvent(new PageTransitionEvent(${JSON.stringify(type)}, { persisted: true }));
+    return JSON.parse(localStorage.getItem("amper-browser-check") ?? "null")?.game?.put_away ?? null;
+  })()`);
+  const asks = (on) => evaluate(`document.querySelector("#amper").toggleAttribute("data-save-away", ${on})`);
+  await asks(true);
+  try {
+    const first = await go("pagehide");
+    expect(first === 1, `leaving the page stored ${first}, expected 1 before the event returned`);
+    const again = await go("pagehide");
+    expect(again === 1, `a second pagehide with no pageshow between stored ${again}, expected 1`);
+    await go("pageshow");
+    await nextFrame("the restored page draws again");
+    const second = await go("pagehide");
+    expect(second === 2, `leaving the page a second time stored ${second}, expected 2`);
+  } finally {
+    await go("pageshow");
+    await asks(false);
+  }
+  await nextFrame("the restored page draws again");
+  return "a save asked for in suspended is stored before pagehide returns, once each time the page goes";
+});
+
 /**
  * A match on the loopback server: the seat must survive a hidden tab, and a Leave must arrive before the close.
  * With `intervalMs` the page sets that keepalive interval, and the hidden tab must send at about that rate.
