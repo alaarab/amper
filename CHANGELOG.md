@@ -34,9 +34,6 @@ change a JSON key.
 
 - Firefox on Windows refused the stock material on browser WebGL2, after almost a minute of
   waiting. Games must move their `wgpu-hal` line to this version too.
-
-### Fixed
-
 - Players on a touch screen can close the on-screen keyboard. A touch away from every
   control stops text entry, and so does closing the keyboard itself, which the browser
   build used to reopen at once. `Ui::end_editing` does the same from game code.
