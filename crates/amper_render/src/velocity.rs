@@ -156,6 +156,7 @@ struct Params {
     extra: [f32; 4],
     jitter_uv: [f32; 4],
     earlier: Mat4,
+    blur: [f32; 4],
 }
 
 pub(super) struct Lens {
@@ -417,6 +418,7 @@ impl Lens {
         };
         let jitter_uv = jitter(self.index, t.size).w_axis * 0.5;
         let params = Params {
+            blur: [e.object_blur_only as u8 as f32, 0., 0., 0.],
             earlier: if self.index < 2 { prev } else { self.earlier },
             jitter_uv: [
                 jitter_uv.x,
@@ -472,7 +474,7 @@ impl Lens {
         };
         let mut draws = 0;
         let mut begin = r.timings.as_ref().map(|t| {
-            let mut stamp = t.pass(5);
+            let mut stamp = t.pass(12);
             stamp.end_of_pass_write_index = None;
             stamp
         });
@@ -630,15 +632,25 @@ impl Lens {
             && reprojection.y_axis.abs_diff_eq(glam::Vec4::Y, 1e-5)
             && reprojection.z_axis.abs_diff_eq(glam::Vec4::Z, 1e-5)
             && (reprojection.w_axis.w - 1.).abs() < 1e-5;
-        let need_tiles = draws > 0 || !uniform_pan;
-        let mut run = |name, pipe, out, src, hist| {
+        let need_tiles = draws > 0 || (!uniform_pan && !e.object_blur_only);
+        // The first pass opens the timer row and the last one closes it.
+        let mut run = |name, pipe, out, src, hist, last: bool| {
+            let mut stamp = begin.take();
+            if last && let Some(t) = r.timings.as_ref() {
+                let whole = t.pass(12);
+                stamp = Some(RenderPassTimestampWrites {
+                    beginning_of_pass_write_index: stamp
+                        .and_then(|s| s.beginning_of_pass_write_index),
+                    ..whole
+                });
+            }
             blit(
                 encoder,
                 name,
                 out,
                 pipe,
                 &bind(src, &self.velocity, hist),
-                begin.take(),
+                stamp,
                 (stats, FrameStage::Post),
             );
             draws += 1;
@@ -652,6 +664,7 @@ impl Lens {
                 &self.history[i],
                 src,
                 &self.history[1 - i],
+                false,
             );
             src = &self.history[i];
         }
@@ -659,12 +672,20 @@ impl Lens {
         if let Some((pipe, tiles)) = &self.tiles
             && need_tiles
         {
-            run("shutter tiles", pipe, tiles, src, &t.color);
+            run("shutter tiles", pipe, tiles, src, &t.color, false);
             coverage = tiles;
         }
-        run("camera lens", &self.gather, &self.resolved, src, coverage);
-        if let Some((pipe, out)) = self.spatial.as_ref().zip(self.scaled.as_ref()) {
-            run("spatial", pipe, out, &self.resolved, &t.color);
+        let upscale = self.spatial.as_ref().zip(self.scaled.as_ref());
+        run(
+            "camera lens",
+            &self.gather,
+            &self.resolved,
+            src,
+            coverage,
+            upscale.is_none(),
+        );
+        if let Some((pipe, out)) = upscale {
+            run("spatial", pipe, out, &self.resolved, &t.color, true);
         }
         if self.temporal.is_some() {
             std::mem::swap(&mut self.velocity, &mut self.prior_velocity);

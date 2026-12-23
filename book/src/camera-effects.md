@@ -4,12 +4,14 @@
    distances. Set `FrameGpu.render_scale` to 0.75 to draw the scene at three
    quarters of the display width and height. The renderer clamps the scale
    between 0.5 and the preset ceiling (1, 0.85 or 0.7). UI stays full size.
-2. Set the effects on your renderer. They start disabled.
+2. Set the effects on your scene. They start disabled and stay set until you
+   change them, so set them once and again when a player changes a setting.
+   `RenderSetup::camera_effects` holds the starting values.
 
    ```rust,ignore
-   use amper_render::{CameraEffects, DepthOfField, Preset};
+   use amper_client::render::{CameraEffects, DepthOfField, Preset};
 
-   renderer.set_camera_effects(CameraEffects {
+   cx.scene.set_camera_effects(CameraEffects {
        dof: Some(DepthOfField {
            focus_distance: 4.0,
            aperture_f_number: 2.0,
@@ -20,6 +22,7 @@
        taa: true,
        sharpening: 0.25,
        spatial_upscale: true,
+       object_blur_only: false,
    });
    ```
 
@@ -29,8 +32,9 @@
    projection. The preset caps disk samples at 6, 12 or 24 on Mobile, Medium
    or High.
 4. Pan across an edge. A 180 degree shutter covers half a frame of motion.
-   Set it to zero to stop blur. Keep untagged meshes in stable submission
-   order. Call `renderer.reset_camera_history()` on cuts, teleports or when
+   Set it to zero to stop blur. Set `object_blur_only` to blur moving objects
+   and keep the scene sharp while the camera moves. Keep untagged meshes in stable submission
+   order. Call `cx.scene.cut_camera()` on the first frame after cuts, teleports or when
    reordering untagged meshes. Rigid transforms and skinned poses supply object motion. Custom
    vertex offsets and transparent layers have no separate
    vectors and use the opaque surface behind them.

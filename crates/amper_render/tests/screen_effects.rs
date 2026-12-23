@@ -1832,6 +1832,7 @@ fn camera_effect_cost() -> Result<(), Error> {
                     dof: Some(Default::default()),
                     spatial_upscale: true,
                     sharpening: 0.3,
+                    ..Default::default()
                 });
             }
             let mut times = Vec::new();
@@ -2186,6 +2187,140 @@ fn camera_effect_animated_character() -> Result<(), Error> {
     }
     for (x, y) in [(32, 30), (24, 31), (50, 15), (50, 46)] {
         assert!(value(&blur, x, y).abs_diff(value(&after, x, y)) < 4);
+    }
+    Ok(())
+}
+
+/// Two unlit bars: the left one stands still, the right one can move.
+fn bars(step: f32) -> Scene {
+    let mut scene = Scene::default();
+    for (id, x) in [(1, -0.5), (2, 0.3 + step)] {
+        scene.with_motion_id(id, |s| {
+            s.mesh(
+                ModelId(0xfe00),
+                glam::Affine3A::from_scale_rotation_translation(
+                    Vec3::new(0.25, 1.2, 0.1),
+                    glam::Quat::IDENTITY,
+                    Vec3::X * x,
+                ),
+                &Look::default(),
+            );
+        });
+    }
+    scene
+}
+
+fn unlit(setup: &mut RenderSetup, source: &'static str) {
+    let id = ModelId(0xfe00);
+    setup.register_model(id, amper_render::primitives::cuboid());
+    setup.set_material_module(
+        id,
+        MaterialModule {
+            label: "bar".into(),
+            source: source.into(),
+            passes: vec![MaterialPass::new(
+                MaterialPhase::Opaque,
+                "mesh_vertex",
+                Some("bar"),
+            )],
+            textures: vec![],
+        },
+    );
+}
+
+#[test]
+fn object_blur_ignores_the_camera_and_a_cut_clears_it() -> Result<(), Error> {
+    let (device, queue) = device()?;
+    let gpu = GpuCx::new(&device, &queue);
+    let mut setup = RenderSetup::default();
+    unlit(
+        &mut setup,
+        "@fragment fn bar(v: Fragment) -> @location(0) vec4<f32> { return vec4(1.0); }",
+    );
+    let poses = PaletteArena::new(0, 0);
+    let shot = |r: &mut Renderer, scene: &Scene, pan: f32| {
+        capture_pose::<false, 10>(
+            &gpu,
+            r,
+            scene,
+            SceneOverlays::default(),
+            0.,
+            [SIDE; 2],
+            (Vec3::X * pan, 1.),
+            &poses,
+        )
+    };
+    // The camera pans by four pixels while the right bar moves by eight.
+    let run = |object_blur_only: bool, shutter_angle: f32, cut: bool| -> Result<_, Error> {
+        let mut r = Renderer::new(&gpu, FORMAT, Preset::High, &setup)?;
+        let effects = amper_render::CameraEffects {
+            shutter_angle,
+            object_blur_only,
+            ..Default::default()
+        };
+        let mut from = bars(0.);
+        let mut to = bars(8. / 32.);
+        from.set_camera_effects(effects);
+        to.set_camera_effects(effects);
+        if cut {
+            to.cut_camera();
+        }
+        shot(&mut r, &from, 0.)?;
+        shot(&mut r, &to, 4. / 32.)
+    };
+    let plain = run(false, 0., false)?;
+    let all = run(false, 360., false)?;
+    let objects = run(true, 360., false)?;
+    let after_cut = run(true, 360., true)?;
+    let changed = |image: &[u8], columns: std::ops::Range<u32>| {
+        columns
+            .filter(|&x| pixel(image, x, 32)[0].abs_diff(pixel(&plain, x, 32)[0]) > 20)
+            .count()
+    };
+    assert!(changed(&all, 0..28) > 0, "a camera pan blurs by default");
+    assert_eq!(changed(&objects, 0..28), 0, "the still bar stays sharp");
+    assert!(changed(&objects, 28..SIDE) > 0, "the moving bar blurs");
+    assert_eq!(changed(&after_cut, 0..SIDE), 0, "a cut has no blur");
+    Ok(())
+}
+
+#[test]
+fn custom_materials_reflect_the_scene_sky() -> Result<(), Error> {
+    let (device, queue) = device()?;
+    let gpu = GpuCx::new(&device, &queue);
+    let sky = amper_render::sky::Sky::Procedural {
+        zenith: Vec3::new(0., 0., 0.8),
+        horizon: Vec3::new(0., 0.2, 0.),
+        ground: Vec3::new(0.8, 0., 0.),
+        radius_degrees: 0.01,
+    }
+    .load(|_| unreachable!())?;
+    for preset in [Preset::High, Preset::Medium, Preset::Mobile] {
+        let colour = |source: &'static str| -> Result<[u8; 4], Error> {
+            let mut setup = RenderSetup::default();
+            setup.post.ssao = None;
+            unlit(&mut setup, source);
+            let mut r = Renderer::new(&gpu, FORMAT, preset, &setup)?;
+            let mut scene = bars(0.);
+            scene.set_sky(&sky);
+            let image = capture(&gpu, &mut r, &scene, SceneOverlays::default())?;
+            Ok(pixel(&image, 16, 32))
+        };
+        let up = colour(
+            "@fragment fn bar(v: Fragment) -> @location(0) vec4<f32> { return vec4(image_reflection(vec3(0., 1., 0.), 0.), 1.); }",
+        )?;
+        let down = colour(
+            "@fragment fn bar(v: Fragment) -> @location(0) vec4<f32> { return vec4(image_reflection(vec3(0., -1., 0.), 0.), 1.); }",
+        )?;
+        assert!(up[2] > up[0] + 60, "{preset:?} up {up:?}");
+        assert!(down[0] > down[2] + 60, "{preset:?} down {down:?}");
+        let paint = colour(
+            "@fragment fn bar(v: Fragment) -> @location(0) vec4<f32> { return vec4(image_specular(vec3(0., 1., 0.), vec3(0., 1., 0.), vec3(0.04), 0.), 1.); }",
+        )?;
+        let metal = colour(
+            "@fragment fn bar(v: Fragment) -> @location(0) vec4<f32> { return vec4(image_specular(vec3(0., 1., 0.), vec3(0., 1., 0.), vec3(1.), 0.), 1.); }",
+        )?;
+        assert!(metal[2] > paint[2] + 60, "{preset:?} {metal:?} {paint:?}");
     }
     Ok(())
 }

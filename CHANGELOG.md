@@ -13,6 +13,17 @@ change a JSON key.
   many are ready. One call a frame replaces waiting for `model_complete`.
 - Frame traces have three more columns: `model_upload_ms`, `pipelines` and `pipeline_ms`, also in
   `FrameStats`. The `load_frames` example measures frames while many characters load.
+- `Scene::set_camera_effects` gives games temporal anti-aliasing, motion blur, depth of field and
+  sharpening. Until now only the renderer itself could turn them on. They stay off by default.
+  `Scene::cut_camera` clears their history after a camera cut
+  ([Focus, motion and scaling](book/src/camera-effects.md)).
+- `CameraEffects::object_blur_only` blurs moving objects and keeps the scene sharp while the
+  camera moves. Code that lists every field of `CameraEffects` needs the new one.
+- Custom shaders can call `image_reflection` and `image_specular` to reflect the scene's sky
+  ([Share an environment](book/src/environment.md#reflect-the-sky-in-your-own-shader)).
+- `QualityPreset::Ultra`: High with a 4096-texel shadow map and GTAO. The stock Video page does
+  not cycle to it, so a game offers it in its own settings.
+- GPU pass times list camera effects on their own row. They were counted under Post.
 
 ### Changed
 

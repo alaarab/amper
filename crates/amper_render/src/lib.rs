@@ -521,6 +521,8 @@ pub struct Scene {
     has_game_uniform: bool,
     sky: Option<sky::Source>,
     environment: Option<environment::Effects>,
+    camera_effects: Option<CameraEffects>,
+    camera_cut: bool,
     clear_override: Option<wgpu::Color>,
     fog_override: Option<(f32, Rgb)>,
     skip_fog: bool,
@@ -586,6 +588,8 @@ impl Scene {
             has_game_uniform: false,
             sky: None,
             environment: None,
+            camera_effects: None,
+            camera_cut: false,
             clear_override: None,
             fog_override: None,
             skip_fog: false,
@@ -1154,6 +1158,17 @@ impl Scene {
         self.multiply = effect;
     }
 
+    /// Sets temporal anti-aliasing, motion blur, depth of field and sharpening for the main
+    /// view. Kept across [`Self::clear`], so set it when a player changes a setting.
+    pub fn set_camera_effects(&mut self, effects: CameraEffects) {
+        self.camera_effects = Some(effects);
+    }
+
+    /// Call on the first frame after a camera cut, so nothing blends or blurs across it.
+    pub fn cut_camera(&mut self) {
+        self.camera_cut = true;
+    }
+
     /// Submits a full-screen RGB multiply to the current frame's scene queue.
     pub fn set_scene_multiply(&mut self, effect: SceneMultiply) {
         self.scene_multiply = Some(effect);
@@ -1258,6 +1273,7 @@ impl Scene {
         self.clear_override = None;
         self.sky = None;
         self.environment = None;
+        self.camera_cut = false;
         self.fog_override = None;
         self.skip_fog = false;
         self.debug_view = DebugView::Off;
@@ -1567,6 +1583,8 @@ pub struct RenderSetup {
     pub stock_material: Option<fn(MaterialModule) -> MaterialModule>,
     /// Default image effects and colour grading.
     pub post: PostProcess,
+    /// Camera effects until a scene sets its own with [`Scene::set_camera_effects`].
+    pub camera_effects: CameraEffects,
     film_grain: Option<FilmGrain>,
     /// Normal reconstruction to use when this preset enables SSAO.
     pub ssao_normals: SsaoNormals,
@@ -1624,6 +1642,7 @@ impl Default for RenderSetup {
             volumetric_fog: true,
             stock_material: None,
             post: PostProcess::default(),
+            camera_effects: CameraEffects::default(),
             film_grain: None,
             ssao_normals: SsaoNormals::default(),
             multiply_masks: Vec::new(),

@@ -60,6 +60,9 @@ pub enum QualityPreset {
     Medium,
     /// Single-sample rendering with HDR and bloom disabled.
     Low,
+    /// High with a 4096-texel shadow map and GTAO. Never chosen automatically, and
+    /// not in the stock Video page's cycle: a game offers it in its own settings.
+    Ultra,
     /// Phone and tablet quality: the renderer's
     /// [`Preset::Mobile`](crate::render::Preset::Mobile) values, chosen automatically on a
     /// mobile device and selectable like any other preset.
@@ -104,6 +107,12 @@ impl QualityPreset {
     /// Expand the preset into independently editable rendering options.
     pub fn quality(self) -> Quality {
         match self {
+            Self::Ultra => Quality {
+                shadow_size: 4096,
+                ao: Some(crate::render::Ao::Gtao),
+                particles: 65536,
+                ..Self::High.quality()
+            },
             Self::High => Quality {
                 shadow_size: 2048,
                 shadow_filter: 3,
@@ -286,7 +295,7 @@ impl DisplaySettings {
             self.preset.quality().scale_range
         };
         let default = match self.preset {
-            QualityPreset::High | QualityPreset::Low => 1.0,
+            QualityPreset::Ultra | QualityPreset::High | QualityPreset::Low => 1.0,
             QualityPreset::Medium => 0.85,
             QualityPreset::Mobile => crate::render::Preset::Mobile.scale(),
         };

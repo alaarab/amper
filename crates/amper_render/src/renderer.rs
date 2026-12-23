@@ -1433,7 +1433,7 @@ impl Renderer {
             shadow_sampler,
             depth_copy,
             world_ui_depth_layout: WorldUiDepth::layout(device),
-            camera_effects: Default::default(),
+            camera_effects: setup.camera_effects,
             post,
             output,
             debug_present: None,
@@ -2926,8 +2926,22 @@ impl Renderer {
             if self.warming { 0 } else { self.point_lights },
             frame.view_projection,
         );
+        if normal_frame {
+            if let Some(effects) = frame.scene.camera_effects
+                && effects != self.camera_effects
+            {
+                self.set_camera_effects(effects);
+            }
+            if frame.scene.camera_cut {
+                self.reset_camera_history();
+            }
+        }
         let effects = self.camera_effects.effective();
         let active = normal_frame && !self.warming && effects != Default::default();
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(timings) = &mut self.timings {
+            timings.active[12] = active;
+        }
         let jitter = if active && effects.taa && !velocity::GL {
             let targets = self.targets.as_ref().unwrap();
             velocity::jitter(
@@ -3629,12 +3643,7 @@ impl Renderer {
             output,
             &self.post.pipeline,
             camera_post.as_ref().unwrap_or(&targets.post),
-            timing(5).map(|mut stamp| {
-                if active {
-                    stamp.beginning_of_pass_write_index = None;
-                }
-                stamp
-            }),
+            timing(5),
             (stats, FrameStage::Post),
         );
         {
@@ -5092,7 +5101,7 @@ impl Renderer {
         self.targets.as_ref()?.mask.as_ref().map(|mask| &mask.image)
     }
 
-    fn pass_labels(&self) -> [&'static str; 12] {
+    fn pass_labels(&self) -> [&'static str; 13] {
         let mut labels = PASS_NAMES;
         if self.ssao.as_ref().is_some_and(|ao| ao.horizon.is_some()) {
             labels[9] = "GTAO estimate";
@@ -7027,7 +7036,7 @@ pub(crate) fn blit(
     pass.draw(0..3, 0..1);
 }
 
-const PASS_NAMES: [&str; 12] = [
+const PASS_NAMES: [&str; 13] = [
     "Shadow",
     "Opaque",
     "Scene depth",
@@ -7040,6 +7049,7 @@ const PASS_NAMES: [&str; 12] = [
     "SSAO estimate",
     "SSAO composite",
     "Capture mask",
+    "Camera effects",
 ];
 
 struct Timings {
@@ -7052,7 +7062,7 @@ struct Timings {
     staging: Buffer,
     count: u32,
     #[cfg(not(target_arch = "wasm32"))]
-    active: [bool; 12],
+    active: [bool; 13],
 }
 
 impl Timings {
@@ -7078,6 +7088,7 @@ impl Timings {
             _ssao,
             _ssao,
             _mask,
+            false,
         ];
         let bytes = u64::from(count) * 8;
         device
