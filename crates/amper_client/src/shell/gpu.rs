@@ -1125,7 +1125,6 @@ impl Renderer {
         &mut self,
         gpu: &GpuDevice,
         view: &TextureView,
-        _size: [u32; 2],
         frame: FrameRender<'_>,
     ) -> Result<RenderSample, Error> {
         amper_client_core::heap_scope!(Render);
