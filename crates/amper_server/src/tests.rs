@@ -51,7 +51,7 @@ impl Replicate<Count> for Network {
 
 /// A client that has only dialled, one with a seat, or one the server closed.
 enum Client {
-    Joining(Join),
+    Joining(Box<Join>),
     Seated(u8, Box<dyn Transport>),
     Closed(u16),
 }
@@ -140,7 +140,8 @@ impl Host {
         }
         .unwrap();
         let (_, transport) = self.net.connect();
-        Client::Joining(Join::new(Box::new(transport), JOIN).with_ticket(ticket))
+        let join = Join::new(Box::new(transport), JOIN).with_ticket(ticket);
+        Client::Joining(Box::new(join))
     }
 
     /// Runs both ends until every message in flight has been answered. No time passes, so nothing

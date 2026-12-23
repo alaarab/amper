@@ -344,7 +344,8 @@ mod tests {
         let bank = DataPath::from_bytes(
             "audio/bank.json",
             br#"{"ann":{"files":["ann.wav"],"bus":"sfx"},"bo":{"files":["bo.wav"],"bus":"sfx"},
-            "broken":{"files":["broken.wav"],"bus":"sfx"}}"#,
+            "broken":{"files":["broken.wav"],"bus":"sfx"}}"#
+                .as_slice(),
             0,
         );
         let mut audio = Audio::with_capacity(4);
@@ -449,7 +450,7 @@ mod tests {
         audio.prepare([ann]);
         let bank = DataPath::from_bytes(
             "audio/bank.json",
-            br#"{"ann":{"files":["ann.wav"],"bus":"sfx"}}"#,
+            br#"{"ann":{"files":["ann.wav"],"bus":"sfx"}}"#.as_slice(),
             0,
         );
         audio.load_bank_with(&bank, |_| Ok(test_wave(960))).unwrap();
