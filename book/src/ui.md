@@ -357,7 +357,8 @@ meta for those values to be non-zero:
 ```
 
 Screens lay out inside the rectangle that is left, so a HUD stays clear of a notch and a home indicator without
-any per-node work. `Ui::safe_area` and `Ui::safe_rect` report the same rectangle for custom drawing, and
+any per-node work. A node placed past that rectangle still shows, and can be pressed, up to the window's edge, so a
+backdrop can cover the whole screen. `Ui::safe_area` and `Ui::safe_rect` report the same rectangle for custom drawing, and
 `PresentCx::safe_area` makes it available in the render pass. `Ui::orientation` is `Portrait` when the window is
 taller than wide, and `Ui::orientation_changed` is true on the frame a rotation lands, so a layout can switch
 between its portrait and landscape arrangements.
