@@ -28,10 +28,8 @@ pub(super) fn shadow_level_as_gradient(mut source: String) -> String {
                 break;
             };
             if let Some(kept) = source[start..end].strip_suffix(", 0.0") {
-                let new = alloc::format!(
-                    "textureGrad({}, vec2(0.0), vec2(0.0)",
-                    &kept[CALL.len()..]
-                );
+                let new =
+                    alloc::format!("textureGrad({}, vec2(0.0), vec2(0.0)", &kept[CALL.len()..]);
                 source.replace_range(start..end, &new);
             }
             // Past the name only: a coordinate may hold another lookup.
