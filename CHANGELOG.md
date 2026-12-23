@@ -22,6 +22,13 @@ change a JSON key.
 - A windowed game opens where the player left it: the same size, position and maximized state, moved
   onto a connected screen when needed. The engine keeps this in `window.json` next to the settings. A
   size or screen chosen later in the settings wins. Games need no change (#23).
+- `Scene::set_reflection_sky` lets surfaces mirror a sky while the frame keeps its own ambient
+  light, background and fog.
+
+### Changed
+
+- `CameraEffects::object_blur_only` blurs only draws inside `Scene::with_motion_id`. A draw without an ID stays
+  sharp; temporal anti-aliasing still follows its motion.
 
 ### Fixed
 

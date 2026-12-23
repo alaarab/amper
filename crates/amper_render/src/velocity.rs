@@ -322,7 +322,7 @@ impl Lens {
         let vectors = motion.then(|| {
             let attributes = vertex_attr_array![
                 1=>Float32x4, 2=>Float32x4, 3=>Float32x4, 4=>Float32x4,
-                5=>Float32x4, 6=>Float32x4, 7=>Float32x4, 8=>Float32x4, 9=>Uint32x2
+                5=>Float32x4, 6=>Float32x4, 7=>Float32x4, 8=>Float32x4, 9=>Uint32x4
             ];
             let module = ctx.create_shader_module(ShaderModuleDescriptor {
                 label: Some("object velocity"),
@@ -594,7 +594,8 @@ impl Lens {
                 matrices.push(Transform {
                     current: vp * root,
                     previous: prev * old.root,
-                    bases: [base, old.base, 0, 0],
+                    // Object-only blur leaves unnamed draws sharp; anti-aliasing still needs them.
+                    bases: [base, old.base, u32::from(id.is_some()), 0],
                 });
                 match batches.last_mut() {
                     Some((key, buffer, count)) if *key == j.key && *buffer == old.vertices => {

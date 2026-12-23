@@ -32,10 +32,10 @@
    projection. The preset caps disk samples at 6, 12 or 24 on Mobile, Medium
    or High.
 4. Pan across an edge. A 180 degree shutter covers half a frame of motion.
-   Set it to zero to stop blur. Set `object_blur_only` to blur moving objects
-   and keep the scene sharp while the camera moves. Keep untagged meshes in stable submission
-   order. Call `cx.scene.cut_camera()` on the first frame after cuts, teleports or when
-   reordering untagged meshes. Rigid transforms and skinned poses supply object motion. Custom
+   Set it to zero to stop blur. Set `object_blur_only` to keep the scene
+   sharp while the camera moves and blur only draws inside
+   `scene.with_motion_id` ([Animated motion](animated-motion.md)). Call
+   `cx.scene.cut_camera()` on the first frame after cuts and teleports. Rigid transforms and skinned poses supply object motion. Custom
    vertex offsets and transparent layers have no separate
    vectors and use the opaque surface behind them.
 5. Turn on TAA for subpixel jitter and history rejection. Adjust sharpening

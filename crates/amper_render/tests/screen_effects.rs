@@ -2296,7 +2296,7 @@ fn still_objects_have_no_blur_when_another_joins_or_leaves() -> Result<(), Error
         "@fragment fn bar(v: Fragment) -> @location(0) vec4<f32> { return vec4(1.0); }",
     );
     let poses = PaletteArena::new(0, 0);
-    let scene = |columns: &[f32], shutter_angle: f32| {
+    let scene = |columns: &[f32], effects| {
         let mut scene = Scene::default();
         for &x in columns {
             scene.mesh(
@@ -2309,21 +2309,17 @@ fn still_objects_have_no_blur_when_another_joins_or_leaves() -> Result<(), Error
                 &Look::default(),
             );
         }
-        scene.set_camera_effects(amper_render::CameraEffects {
-            shutter_angle,
-            object_blur_only: true,
-            ..Default::default()
-        });
+        scene.set_camera_effects(effects);
         scene
     };
-    let run = |from: &[f32], to: &[f32], shutter_angle: f32| -> Result<_, Error> {
+    let run = |from: &[f32], to: &[f32], effects| -> Result<_, Error> {
         let mut r = Renderer::new(&gpu, FORMAT, Preset::High, &setup)?;
         let mut last = Vec::new();
         for columns in [from, to] {
             last = capture_pose::<false, 10>(
                 &gpu,
                 &mut r,
-                &scene(columns, shutter_angle),
+                &scene(columns, effects),
                 SceneOverlays::default(),
                 0.,
                 [SIDE; 2],
@@ -2333,23 +2329,40 @@ fn still_objects_have_no_blur_when_another_joins_or_leaves() -> Result<(), Error
         }
         Ok(last)
     };
+    let effects = |shutter_angle, object_blur_only, taa| amper_render::CameraEffects {
+        shutter_angle,
+        object_blur_only,
+        taa,
+        ..Default::default()
+    };
     let still = [0., 0.5];
     let with_another = [-0.5, 0., 0.5];
     for (name, from, to) in [
         ("joins", &still[..], &with_another[..]),
         ("leaves", &with_another[..], &still[..]),
     ] {
-        let sharp = run(from, to, 0.)?;
+        let sharp = run(from, to, effects(0., false, false))?;
         assert!(pixel(&sharp, 32, 32)[0] > 200, "the still bar is in view");
-        assert!(
-            run(from, to, 360.)? == sharp,
-            "a still bar blurs when another {name}"
-        );
+        for object_blur_only in [false, true] {
+            assert!(
+                run(from, to, effects(360., object_blur_only, false))? == sharp,
+                "a still bar blurs when another {name}"
+            );
+        }
     }
     let moved = [0., 0.75];
+    let step = |effects| run(&still, &moved, effects);
     assert!(
-        run(&still, &moved, 360.)? != run(&still, &moved, 0.)?,
+        step(effects(360., false, false))? != step(effects(0., false, false))?,
         "an unnamed bar that moves still blurs"
+    );
+    assert!(
+        step(effects(360., true, false))? == step(effects(0., false, false))?,
+        "object-only blur leaves an unnamed bar sharp"
+    );
+    assert!(
+        step(effects(0., true, true))? == step(effects(0., false, true))?,
+        "object-only blur takes nothing from anti-aliasing"
     );
     Ok(())
 }
@@ -2391,6 +2404,78 @@ fn custom_materials_reflect_the_scene_sky() -> Result<(), Error> {
             "@fragment fn bar(v: Fragment) -> @location(0) vec4<f32> { return vec4(image_specular(vec3(0., 1., 0.), vec3(0., 1., 0.), vec3(1.), 0.), 1.); }",
         )?;
         assert!(metal[2] > paint[2] + 60, "{preset:?} {metal:?} {paint:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_still_draw_stays_sharp_when_another_joins_before_it() -> Result<(), Error> {
+    let (device, queue) = device()?;
+    let gpu = GpuCx::new(&device, &queue);
+    let mut setup = RenderSetup::default();
+    unlit(
+        &mut setup,
+        "@fragment fn bar(v: Fragment) -> @location(0) vec4<f32> { return vec4(1.0); }",
+    );
+    // No identities: these draws are only known by their place in the list.
+    let bars = |places: &[f32], shutter_angle: f32| {
+        let mut scene = Scene::default();
+        for &x in places {
+            scene.mesh(
+                ModelId(0xfe00),
+                glam::Affine3A::from_scale_rotation_translation(
+                    Vec3::new(0.25, 1.2, 0.1),
+                    glam::Quat::IDENTITY,
+                    Vec3::new(x, -0.6, 0.),
+                ),
+                &Look::default(),
+            );
+        }
+        scene.set_camera_effects(amper_render::CameraEffects {
+            shutter_angle,
+            object_blur_only: true,
+            ..Default::default()
+        });
+        scene
+    };
+    let run = |shutter_angle: f32| -> Result<_, Error> {
+        let mut r = Renderer::new(&gpu, FORMAT, Preset::High, &setup)?;
+        let before = bars(&[0.3], shutter_angle);
+        let after = bars(&[-0.1, 0.3], shutter_angle);
+        capture(&gpu, &mut r, &before, SceneOverlays::default())?;
+        capture(&gpu, &mut r, &after, SceneOverlays::default())
+    };
+    assert!(run(0.)? == run(360.)?, "nothing moved, so nothing blurs");
+    Ok(())
+}
+
+#[test]
+fn a_reflection_sky_changes_only_what_surfaces_mirror() -> Result<(), Error> {
+    let (device, queue) = device()?;
+    let gpu = GpuCx::new(&device, &queue);
+    let sky = amper_render::sky::Sky::default().load(|_| unreachable!())?;
+    for preset in [Preset::High, Preset::Medium, Preset::Mobile] {
+        let image = |source: &'static str, reflect: bool| -> Result<_, Error> {
+            let mut setup = RenderSetup::default();
+            setup.post.ssao = None;
+            unlit(&mut setup, source);
+            let mut r = Renderer::new(&gpu, FORMAT, preset, &setup)?;
+            let mut scene = bars(0.);
+            if reflect {
+                scene.set_reflection_sky(&sky);
+            }
+            capture(&gpu, &mut r, &scene, SceneOverlays::default())
+        };
+        let ambient = "@fragment fn bar(v: Fragment) -> @location(0) vec4<f32> { return vec4(sample_sh(vec3(0., 1., 0.)), 1.); }";
+        assert!(
+            image(ambient, false)? == image(ambient, true)?,
+            "{preset:?}: the ambient light and the background stay"
+        );
+        let mirror = "@fragment fn bar(v: Fragment) -> @location(0) vec4<f32> { return vec4(image_reflection(vec3(0., 1., 0.), 0.), 1.); }";
+        assert!(
+            image(mirror, false)? != image(mirror, true)?,
+            "{preset:?}: surfaces mirror the sky"
+        );
     }
     Ok(())
 }

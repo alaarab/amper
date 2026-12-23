@@ -19,6 +19,7 @@
    when others join, leave or change order. Untagged draws that move pair in
    order. They get no motion in a frame where the number of moving draws of
    their model changes, and one leaving as another joins looks like one jump.
+   With `object_blur_only`, untagged draws never blur.
    Reset history on a cut with `renderer.reset_camera_history()`.
 5. Swing an arm with the camera still. The arm should blur along its path
    while the chest stays sharp. WebGL2 uses FXAA and skips motion vectors.

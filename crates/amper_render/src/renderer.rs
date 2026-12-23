@@ -3374,6 +3374,7 @@ impl Renderer {
             clip_scene(&mut pass, size);
             if normal_frame
                 && frame.scene.sky.is_some()
+                && !frame.scene.sky_reflections_only
                 && let Some(sky) = &self.sky
             {
                 sky.draw(&mut pass);
@@ -3521,14 +3522,13 @@ impl Renderer {
             && !frame.scene.skip_fog
             && let Some((fog, inputs)) = self.fog.as_mut().zip(targets.fog.as_ref())
         {
+            let hazy = frame.scene.sky.is_some() && !frame.scene.sky_reflections_only;
             let previous = frame
                 .scene
                 .fog_override
-                .or_else(|| frame.scene.sky.as_ref().map(|_| fog.medium()))
+                .or_else(|| hazy.then(|| fog.medium()))
                 .map(|(density, ambient)| {
-                    if frame.scene.sky.is_some()
-                        && let Some(sky) = &self.sky
-                    {
+                    if hazy && let Some(sky) = &self.sky {
                         let air = 0.003;
                         let color = (Vec3::from(ambient) * density + sky.sh[0] * air)
                             / (density + air).max(1e-6);
@@ -3888,9 +3888,11 @@ impl Renderer {
             && let Some(sky) = &self.sky
         {
             let effects = frame.scene.environment.unwrap_or_default();
-            uniform.sh = sky
-                .sh
-                .map(|v| (v * effects.ambient_energy).extend(0.).to_array());
+            if !frame.scene.sky_reflections_only {
+                uniform.sh = sky
+                    .sh
+                    .map(|v| (v * effects.ambient_energy).extend(0.).to_array());
+            }
             if effects.reflected_light && self.defaults.sky_slot() {
                 uniform.sh[0][3] = sky.lod;
             }
