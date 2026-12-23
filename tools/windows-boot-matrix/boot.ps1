@@ -155,7 +155,8 @@ if (Test-Path $err) {
 }
 $adapter = $null
 if (Test-Path $err) {
-    $a = Select-String -Path $err -Pattern '(?i)backend[=: ]+(Vulkan|Dx12|D3d12|Gl)' -ErrorAction SilentlyContinue | Select-Object -First 1
+    # The last one: the engine may start again on another backend.
+    $a = Select-String -Path $err -Pattern '^Amper adapter (\w+) ' -ErrorAction SilentlyContinue | Select-Object -Last 1
     if ($a) { $adapter = $a.Matches[0].Groups[1].Value }
 }
 
