@@ -1823,7 +1823,9 @@ impl Compiler<'_> {
         let root = self
             .one(&mut pass, doc.root, "", 0, &site)
             .map_err(|error| path.error(error))?;
+        // A game keeps every screen it loads, and a node is large: hold no spare room.
         let mut nodes = pass.nodes;
+        nodes.shrink_to_fit();
         for (phase, screen) in [doc.enter, doc.exit].into_iter().enumerate() {
             nodes[root].animations[phase] = nodes[root].animations[phase].or(screen);
             for i in (0..nodes.len()).rev() {

@@ -691,7 +691,7 @@ struct Dom {
 impl Dom {
     fn new(doc: &Compiled, next: &mut u32) -> Self {
         let mut dom = Self {
-            tree: TaffyTree::new(),
+            tree: TaffyTree::with_capacity(doc.nodes.len()),
             instances: Vec::with_capacity(doc.nodes.len()),
             children: Vec::with_capacity(doc.nodes.len()),
             root: 0,
