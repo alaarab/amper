@@ -665,6 +665,19 @@ impl<G: Game> Live<G> {
         self.save_display(key, self.confirm.confirmed().clone());
     }
 
+    /// Does a save the game asked for without waiting for the next frame's requests.
+    fn save_if_asked(&mut self, key: &str) {
+        if !self.runtime.take_save_request() {
+            return;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(menu) = &self.runtime.menu_display {
+            self.save_display(key, menu.kept.clone());
+            return;
+        }
+        self.save_settings(key);
+    }
+
     fn save_display(&mut self, key: &str, display: DisplaySettings) {
         self.runtime.video_save_failed = false;
         if let Err(error) = self.runtime.save_settings(key, display) {
@@ -2680,6 +2693,8 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> Applicat
             if !self.lifecycle.suspend(live, release_surface) {
                 return;
             }
+            // The next frame would save, but the platform may end the app before it comes.
+            live.save_if_asked(self.config.settings_key);
             #[cfg(target_os = "android")]
             {
                 // The surface is gone with the window; the resume creates a new one.

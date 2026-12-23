@@ -7,7 +7,7 @@
 
 use amper_client::{
     DataPath, Error,
-    app::{self, AppConfig, Game, InitCx, PresentCx, SimCx, UiCx},
+    app::{self, AppConfig, Game, InitCx, PresentCx, ShellCx, SimCx, UiCx},
     glam::Vec2,
     input::{ActionId, ControlArea, DeadZone, Gesture, TouchControls},
     ui::{Kind, SlotId},
@@ -54,6 +54,8 @@ struct Touch {
     jumps: u32,
     taps: u32,
     fingers: usize,
+    /// How often the app was put in the background, over every start: saved in `suspended`.
+    put_away: u64,
     /// The screen size, in logical pixels, the controls were last placed for.
     screen: Vec2,
 }
@@ -81,6 +83,12 @@ impl Touch {
             jumps: 0,
             taps: 0,
             fingers: 0,
+            put_away: cx
+                .settings
+                .game
+                .get("put_away")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0),
             screen: Vec2::ZERO,
         })
     }
@@ -120,6 +128,15 @@ impl Game for Touch {
         self.fingers = cx.input.touches().count();
     }
 
+    /// The platform may end a suspended app without another word, so save here.
+    fn suspended(&mut self, cx: &mut ShellCx<'_>) {
+        self.put_away += 1;
+        cx.settings
+            .game
+            .insert("put_away".into(), self.put_away.into());
+        cx.shell.save_settings = true;
+    }
+
     fn present(&mut self, _: &mut PresentCx<'_>) {}
 
     fn ui(&mut self, cx: &mut UiCx<'_>) {
@@ -134,7 +151,8 @@ impl Game for Touch {
         }
         let area = cx.ui.safe_area();
         let text = format!(
-            "fingers {}  taps {}  jumps {}  marker {:.2}, {:.2}\nsafe area {:.0} {:.0} {:.0} {:.0}",
+            "put away {}  fingers {}  taps {}  jumps {}  marker {:.2}, {:.2}\nsafe area {:.0} {:.0} {:.0} {:.0}",
+            self.put_away,
             self.fingers,
             self.taps,
             self.jumps,

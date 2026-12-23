@@ -1717,6 +1717,11 @@ impl<G: Game> Runtime<G> {
         std::mem::take(&mut self.shell)
     }
 
+    /// Takes only the request to save, leaving the others for the next frame.
+    pub(crate) fn take_save_request(&mut self) -> bool {
+        std::mem::take(&mut self.shell.save_settings)
+    }
+
     #[cfg(target_arch = "wasm32")]
     pub(crate) fn audio_for_gestures(&self) -> std::rc::Weak<std::cell::RefCell<Audio>> {
         std::rc::Rc::downgrade(&self.audio)

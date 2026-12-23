@@ -25,6 +25,8 @@ change a JSON key.
 
 ### Fixed
 
+- `cx.shell.save_settings` set in `Game::suspended` saves at once. It waited for the next frame, so the save
+  was lost when a phone ended the app in the background (#39).
 - In browsers the game's keys, such as Escape and F7, stopped after Enter or Tab in a menu until the
   next click. A menu button now keeps only the keys it uses, and closing the menu gives the keyboard
   back to the game. Sliders do the same, and F1 to F12 now work while the player types in a text field. A
