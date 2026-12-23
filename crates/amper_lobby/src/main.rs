@@ -40,32 +40,44 @@ fn serve(server: Server, mut socket: TcpStream) -> io::Result<()> {
         writeln!(socket, "{}", serde_json::to_string(&updates)?)?;
     }
 }
+/// `LOBBY_PLAYERS`: how many players the lobby takes at a time.
+fn player_limit() -> Result<Option<usize>, Box<dyn std::error::Error + Send + Sync>> {
+    match std::env::var("LOBBY_PLAYERS") {
+        Ok(text) => match text.parse() {
+            Ok(players @ 1..) => Ok(Some(players)),
+            _ => Err("LOBBY_PLAYERS must be a whole number of at least 1".into()),
+        },
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     if std::env::args().nth(1).as_deref() == Some("--accounts") {
-        use amper_lobby::authenticated::Lobby;
+        use amper_lobby::authenticated::{Lobby, PLAYERS, Social};
         use std::env::var;
         let addr = var("LOBBY_BIND")?.parse()?;
         let tls =
             amper_net::transport::CertificateConfig::pem(var("LOBBY_CERT")?, var("LOBBY_TLS_KEY")?);
         let keys = serde_json::from_slice(&std::fs::read(var("LOBBY_KEYS")?)?)?;
         let game = var("LOBBY_GAME")?;
+        let players = player_limit()?.unwrap_or(PLAYERS);
         let mut lobby = match var("LOBBY_ACCOUNTS") {
             Ok(origin) => {
                 let ca = std::env::var_os("LOBBY_CA")
                     .map(std::fs::read)
                     .transpose()?;
                 let key = std::fs::read_to_string(var("LOBBY_SOCIAL_KEY")?)?;
-                Lobby::bind_shared(
-                    addr,
-                    tls,
-                    keys,
-                    game,
-                    &origin,
-                    key.trim().to_owned(),
-                    ca.as_deref(),
-                )?
+                let social = Social {
+                    origin: &origin,
+                    relay_key: key.trim().to_owned(),
+                    ca: ca.as_deref(),
+                };
+                Lobby::bind_with_limit(addr, tls, keys, game, Some(social), players)?
             }
-            Err(std::env::VarError::NotPresent) => Lobby::bind(addr, tls, keys, game)?,
+            Err(std::env::VarError::NotPresent) => {
+                Lobby::bind_with_limit(addr, tls, keys, game, None, players)?
+            }
             Err(e) => return Err(e.into()),
         };
         loop {
@@ -77,20 +89,51 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .nth(1)
         .ok_or_else(|| io::Error::other("usage: amper_lobby ADDRESS:PORT"))?;
     let listener = TcpListener::bind(addr)?;
-    let server = Server::default();
-    for incoming in listener.incoming() {
-        let socket = incoming?;
-        let server = server.clone();
-        std::thread::spawn(move || {
-            let _ = serve(server, socket);
-        });
+    let mut server = Server::default();
+    if let Some(players) = player_limit()? {
+        server = server.with_player_limit(players);
     }
+    accept(&server, listener.incoming());
     Ok(())
+}
+
+/// Serves every connection on its own thread. One that cannot be taken, for example when the process
+/// is out of file descriptors, is skipped and the others go on.
+fn accept(server: &Server, incoming: impl Iterator<Item = io::Result<TcpStream>>) {
+    for socket in incoming {
+        let server = server.clone();
+        let started = socket.and_then(|socket| {
+            std::thread::Builder::new().spawn(move || {
+                let _ = serve(server, socket);
+            })
+        });
+        if let Err(error) = started {
+            let _ = writeln!(io::stderr(), "connection refused: {error}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_connection_that_fails_does_not_stop_the_lobby() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let (peer, _) = listener.accept().unwrap();
+        let failed = io::Error::other("too many open files");
+        accept(&Server::default(), [Err(failed), Ok(peer)].into_iter());
+        client.write_all(b"sam\n").unwrap();
+        let mut line = String::new();
+        BufReader::new(client).read_line(&mut line).unwrap();
+        let updates: Vec<Update> = serde_json::from_str(&line).unwrap();
+        assert!(matches!(updates[..], [Update::Social(_)]), "{line}");
+    }
+
     #[test]
     fn guest_over_tcp() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();

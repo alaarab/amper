@@ -118,6 +118,14 @@ Export keeps only smaller frames with identical decoded bytes and checks
 the new pack with the runtime reader. Unsupported packs pass through. Generate
 any distribution checksums from the finished package.
 
+Add `--optimize-png` to shrink loose PNGs and PNGs embedded in GLB models.
+The exporter compares decoded RGBA pixels and keeps the original if they
+differ or the file would not shrink. It runs after `--compress-textures`,
+`--texture` and `--strip-buffer-gaps`, skipping images converted to KTX2.
+The report lists bytes saved in loose PNGs and GLBs separately. This adds
+export time and is off by default. Animated PNGs, 16-bit images and images
+over 16,777,216 pixels are left alone.
+
 Use `--strip-buffer-gaps` to remove space outside GLB buffer views while
 preserving four-byte alignment. Only smaller results are kept. GLBs declaring
 extensions are skipped because extensions can address other buffer data.

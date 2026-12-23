@@ -142,6 +142,23 @@ fn declined_invitation_and_removed_friend_lose_access() {
     rejected(&mut a, Invite("b".into()));
 }
 
+#[test]
+fn an_invitation_accepted_too_early_still_works_later() {
+    let (mut a, mut b) = friends(&Server::default());
+    a.send(CreateParty);
+    a.send(Invite("b".into()));
+    let token = social(&mut b).invites[0].1.clone();
+    let join = Respond {
+        token,
+        accept: true,
+    };
+    b.send(CreateParty);
+    rejected(&mut b, join.clone());
+    b.send(Leave);
+    b.send(join);
+    assert_eq!(social(&mut b).party.unwrap().leader, "a");
+}
+
 struct Seat(bool);
 impl amper_net::flow::SeatPolicy for Seat {
     fn can_resume(&self) -> bool {
@@ -227,4 +244,15 @@ fn recovery_only_resumes_a_live_match_seat() {
 fn expected_rejection_is_visible_to_the_caller() {
     let mut a = Server::default().connect("a").unwrap();
     rejected(&mut a, Ready(true));
+}
+
+#[test]
+fn a_full_lobby_says_so_and_takes_the_next_player_when_one_leaves() {
+    let server = Server::default().with_player_limit(2);
+    let a = server.connect("a").unwrap();
+    let _b = server.connect("b").unwrap();
+    let full = server.connect("c").err();
+    assert_eq!(full, Some(amper_net::flow::SERVER_FULL));
+    drop(a);
+    assert!(server.connect("c").is_ok());
 }

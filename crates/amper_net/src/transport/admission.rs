@@ -1,5 +1,5 @@
 use super::{Close, Player, close_code};
-use amper_accounts::ticket::Audience;
+use amper_accounts::ticket::{Audience, LoginId};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Guests {
@@ -155,6 +155,7 @@ pub(super) struct ControlIngress {
     compat_verified: bool,
     pub(super) ticket: Option<String>,
     pub(super) player: Option<Player>,
+    pub(super) login: Option<LoginId>,
     control: Window,
     kinds: Box<[(u8, Window)]>,
     chat: Window,
@@ -168,6 +169,7 @@ impl ControlIngress {
             compat_verified: false,
             ticket: None,
             player: None,
+            login: None,
             control: window(
                 policy
                     .as_ref()
@@ -231,7 +233,9 @@ impl ControlIngress {
                         .duration_since(web_time::UNIX_EPOCH)
                         .map_err(|_| denied)?
                         .as_secs() as i64;
-                    self.player = Some(verifier.verify(&ticket, now).map_err(|_| denied)?);
+                    let (player, login) =
+                        verifier.verify_login(&ticket, now).map_err(|_| denied)?;
+                    (self.player, self.login) = (Some(player), login);
                     if policy.retain_ticket {
                         self.ticket = Some(ticket);
                     }

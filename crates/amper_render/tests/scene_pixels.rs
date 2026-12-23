@@ -144,6 +144,26 @@ fn sized_frame(
     projection: glam::Mat4,
     [width, height]: [u32; 2],
 ) -> Result<Vec<[u8; 4]>, Error> {
+    read_scene(
+        gpu,
+        renderer,
+        scene,
+        now,
+        palettes,
+        projection,
+        ([width, height], SceneOverlays::default()),
+    )
+}
+
+fn read_scene(
+    gpu: &GpuCx<'_>,
+    renderer: &mut Renderer,
+    scene: &Scene,
+    now: f64,
+    palettes: &PaletteArena,
+    projection: glam::Mat4,
+    ([width, height], overlays): ([u32; 2], SceneOverlays<'_>),
+) -> Result<Vec<[u8; 4]>, Error> {
     let size = Extent3d {
         width,
         height,
@@ -188,7 +208,7 @@ fn sized_frame(
             render_scale: 1.0,
         },
         &Assets::default(),
-        SceneOverlays::default(),
+        overlays,
     )?;
     encoder.copy_texture_to_buffer(
         image.as_image_copy(),
@@ -3488,5 +3508,175 @@ fn targets_keep_visible_lights_over_brighter_offscreen_lights() -> Result<(), Er
         });
     }
     assert!(capture(&scene)? == lit, "visible preview light was evicted");
+    Ok(())
+}
+
+#[test]
+fn arena_pin_and_shoulder_preserve_emissive_ratios() -> Result<(), Error> {
+    use amper_render::{Highlights, PostInput, Tonemapper};
+    let (device, queue) = device()?;
+    let gpu = GpuCx::new(&device, &queue);
+    for rgb in [[1., 0.9, 0.02], [0.02, 0.9, 1.], [1.; 3], [1., 0.3, 0.02]] {
+        let mut setup = RenderSetup::default();
+        setup.set_clear_color([rgb[0], rgb[1], rgb[2], 1.]);
+        setup.post.input = PostInput::Linear;
+        setup.post.tonemapper = Tonemapper::Aces;
+        setup.post.bloom = None;
+        setup.post.auto_exposure = Some(Default::default());
+        setup.highlights = Highlights::for_preset(Preset::High);
+        let mut renderer = Renderer::new(&gpu, FORMAT, Preset::High, &setup)?;
+        let mut last = 0;
+        for ev in [-2., -1., 0., 1., 2., 3.] {
+            let mut scene = Scene::default();
+            scene.set_arena_ev(ev, ev);
+            let pixel = frame(&gpu, &mut renderer, &scene, 0.)?[0];
+            let peak = *pixel[..3].iter().max().unwrap();
+            assert!(peak > last && peak < 255, "{pixel:?} at {ev}");
+            let level = 2_f64.powf(f64::from(ev));
+            let expected = if level <= 0.6 {
+                level
+            } else {
+                1. - 0.16 / (level - 0.2)
+            };
+            for (ratio, value) in rgb.into_iter().zip(pixel) {
+                assert!(
+                    (expected * ratio * 255. - f64::from(value)).abs() < 1.5,
+                    "{pixel:?} at {ev}"
+                );
+            }
+            last = peak;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn selective_bloom_weights_and_overlay_queue() -> Result<(), Error> {
+    let (device, queue) = device()?;
+    let gpu = GpuCx::new(&device, &queue);
+    let render = |weight: f32, phase, queue, bloom: bool| -> Result<_, Error> {
+        let mut setup = RenderSetup::default();
+        setup.set_clear_color([0., 0., 0., 0.]);
+        setup.post.input = amper_render::PostInput::Linear;
+        setup.highlights.overlay_queue = Some(3024);
+        setup.post.bloom = bloom.then(|| amper_render::BloomSettings {
+            intensity: 1.,
+            ..Default::default()
+        });
+        setup.register_model(GROUND, panel(1.));
+        let mut pass = MaterialPass::new(phase, "mesh_vertex", Some("glow"));
+        pass.queue = queue;
+        pass.cull = None;
+        setup.set_material_module(
+            GROUND,
+            MaterialModule {
+                label: "weighted".into(),
+                source:
+                    "@fragment fn glow(v:Fragment) -> @location(0) vec4f { return v.payload_a; }"
+                        .into(),
+                passes: vec![pass],
+                textures: vec![],
+            },
+        );
+        let mut scene = Scene::default();
+        scene.mesh(
+            GROUND,
+            Affine3A::from_scale(Vec3::splat(0.3)),
+            &Look {
+                color: [4., 1., 0.],
+                opacity: weight,
+                ..Default::default()
+            },
+        );
+        let mut renderer = Renderer::new(&gpu, FORMAT, Preset::High, &setup)?;
+        frame(&gpu, &mut renderer, &scene, 0.)
+    };
+    let energy = |pixels: Vec<[u8; 4]>| pixels.iter().map(|p| u32::from(p[0])).sum::<u32>();
+    let dark = energy(render(0., MaterialPhase::Opaque, 3000, true)?);
+    let half = energy(render(0.5, MaterialPhase::Opaque, 3000, true)?);
+    let full = energy(render(1., MaterialPhase::Opaque, 3000, true)?);
+    assert!(
+        dark > 0 && dark < half && half < full,
+        "{dark} {half} {full}"
+    );
+    let overlay = render(1., MaterialPhase::Transparent, 3024, true)?;
+    assert!(energy(overlay.clone()) > 0);
+    assert_eq!(
+        overlay,
+        render(1., MaterialPhase::Transparent, 3024, false)?
+    );
+    Ok(())
+}
+
+#[test]
+fn bright_ui_has_no_bloom_halo() -> Result<(), Error> {
+    struct Ui(RenderPipeline);
+    impl amper_render::PassContributor for Ui {
+        fn prepare(&mut self, _: &GpuCx<'_>, _: &FrameGpu<'_>) {}
+        fn draw<'p>(&'p self, pass: amper_render::PassId, rp: &mut RenderPass<'p>) {
+            if matches!(pass, amper_render::PassId::Ui) {
+                rp.set_pipeline(&self.0);
+                rp.set_scissor_rect(28, 28, 8, 8);
+                rp.draw(0..3, 0..1);
+            }
+        }
+    }
+    let (device, queue) = device()?;
+    let gpu = GpuCx::new(&device, &queue);
+    let shader = device.create_shader_module(ShaderModuleDescriptor {
+        label: None,
+        source: ShaderSource::Wgsl(
+            "
+        @vertex fn vs(@builtin(vertex_index) i:u32) -> @builtin(position) vec4f {
+            return vec4f(vec2f(f32(i & 1u),f32(i >> 1u))*4.-1.,0.,1.);
+        }
+        @fragment fn fs() -> @location(0) vec4f {return vec4f(8.,8.,8.,1.);}"
+                .into(),
+        ),
+    });
+    let ui = Ui(device.create_render_pipeline(&RenderPipelineDescriptor {
+        label: None,
+        layout: None,
+        vertex: VertexState {
+            module: &shader,
+            entry_point: None,
+            buffers: &[],
+            compilation_options: Default::default(),
+        },
+        fragment: Some(FragmentState {
+            module: &shader,
+            entry_point: None,
+            targets: &[Some(FORMAT.into())],
+            compilation_options: Default::default(),
+        }),
+        primitive: Default::default(),
+        depth_stencil: None,
+        multisample: Default::default(),
+        multiview_mask: None,
+        cache: None,
+    }));
+    let mut setup = RenderSetup::default();
+    setup.set_clear_color([0., 0., 0., 1.]);
+    setup.post.input = amper_render::PostInput::Linear;
+    setup.post.bloom = Some(Default::default());
+    setup.highlights.overlay_queue = Some(3024);
+    let mut renderer = Renderer::new(&gpu, FORMAT, Preset::High, &setup)?;
+    let pixels = read_scene(
+        &gpu,
+        &mut renderer,
+        &Scene::default(),
+        0.,
+        &PaletteArena::new(0, 0),
+        rh::proj::directx::orthographic(-1., 1., -1., 1., 1., 12.),
+        (
+            [SIDE; 2],
+            SceneOverlays {
+                vfx: None,
+                ui: Some(&ui),
+            },
+        ),
+    )?;
+    assert_eq!(pixels.iter().filter(|p| p[0] == 255).count(), 64);
+    assert_eq!(pixels.iter().filter(|p| p[0] > 0).count(), 64);
     Ok(())
 }

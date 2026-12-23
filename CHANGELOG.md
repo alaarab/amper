@@ -7,6 +7,88 @@ change a JSON key.
 
 ## [Unreleased]
 
+### Added
+
+- Spell hits can light nearby surfaces. `RenderSetup` turns it on per preset: up to 16 at once on High, four on Medium
+  and two on Mobile, chosen by screen area and faded over four frames. They share the local light limit. Off by default.
+- `ContactSettings` adds short sun contacts and occlusion at the base of units, with a cap on how dark they get together.
+  Off by default.
+- `Highlights` can hold the automatic exposure within bounds, keep the hue of very bright hits and leave overlays such as
+  target lines out of the bloom. Off by default.
+- The `look_bench` example shows a ten-second fight and saves timed views of it.
+- `SsaoNormals::PrepassOnHigh` runs ambient occlusion on Medium and Low without changing how High looks, so a scene is
+  not brighter at the lower levels.
+- `ShadowSettings::world_box_in_view` fits a box shadow map to the part of the box the camera sees, so shadows on a
+  large level get finer as the camera moves in. `ShadowFrame::fit_box_in_view` does the same for one frame.
+- A scene takes up to 256 lights, 64 before. When there are more than the preset draws, the renderer now picks them
+  for each view by brightness, size and place in the picture, and the last quarter of them fades towards the first
+  one left out. Before, only brightness counted, and lights switched on and off at once.
+- A panic in one room no longer stops the whole server. `amper_net::server::rooms::Rooms` holds a game's rooms:
+  one that panics is closed and logged with its message, place and backtrace, its players are free for
+  another room, and the others play on. `ServerLoop::isolate` does the same for engine matches. Clients can
+  tell from close code 10, `Close::is_room_failed`. `rooms::edit` changes shared state whole or not at all.
+  See the book page "Keep a server running when a room fails".
+- A signed-in player whose connection dropped takes their seat back at once and the old connection is closed. Play
+  tickets now say which sign-in asked for them, and only the same account in the same sign-in may do this.
+  `ServerTransport::same_login` answers that for a game's own server.
+- `LOBBY_PLAYERS` and `authenticated::Lobby::bind_with_limit` set how many players a lobby takes, 256 as before. A full
+  lobby closes with the new code 11, `Close::is_full`, and the player reads that the server is full.
+- `Audio::load_bank_on_demand` keeps a sound bank's clips encoded. `Audio::prepare` decodes the cues a match needs,
+  a cue played unprepared decodes at once, and `Audio::set_prepared_budget` drops the samples used longest ago.
+  Other banks load as before.
+- `Ui::register_image_from` takes a function that supplies a picture's pixels, so a large picture no longer stays
+  in memory beside the graphics card's copy. `register_image` works as before.
+- `AppConfig::keep_model_clips` and `Assets::release_clips` drop the second copy of a model's animation
+  clips once its rig holds them. The default keeps them.
+- `amper pack --dense` compresses a finished pack again. Model packs came out about 10% smaller with identical
+  content, but took three to four times as long to unpack in WebAssembly, so it is off by default.
+- The `unit_crowd` example reports load time, memory and frame cost for a crowd of skinned models.
+
+### Changed
+
+- Names for captured scenes in `amper_render` now say what they do: `LightingFrame::unpack_sh`,
+  `Cascade::from_source_atlas` and `bringup::SOURCE_TO_WORLD`. The old names still work for this version and
+  warn with the new one; the next version drops them.
+- A server keeps the views it sent to each player packed, so empty unit and effect slots take no memory. What goes
+  over the network is unchanged.
+- Shadows are drawn pipeline by pipeline instead of model by model, so scenes with many different models change
+  pipelines less often. The picture is the same.
+- A loaded screen takes less memory: it holds no room for nodes, state looks or row bindings it does not have.
+- When the interface's image atlas grows, the graphics card copies the old pictures. They were all sent again.
+- Only the part of the interface that changed is sent to the graphics card each frame.
+- Looking up drawn glyphs takes a faster hash, so text costs less processor time each frame.
+- The field for the captured time vector in `bringup::ShaderTime` is now `source`. A field cannot keep its old
+  name beside the new one, so code that reads or builds it needs the new name. Capture files are unchanged.
+
+### Fixed
+
+- A fault in one lobby request or account request no longer locks out everyone else. The lobby keeps the state
+  from before the request, and the log has the full error.
+- A dedicated match server that hits a fault tells its players, keeps its last good checkpoint and exits with
+  an error, so a supervisor can start it again.
+- A client that repeats its join after it is ready no longer takes a second seat in `SeatHost`.
+- The account service still answers new players when thousands have signed in within 15 minutes. One IPv6
+  network now counts as one source, and the address that tried longest ago makes room.
+- A party invitation accepted while still in another party, or while the party is full, can be accepted again.
+- The guest lobby goes on when it cannot take one connection. It ended for everyone.
+- An error on a match server's admin port no longer ends the match without saving.
+- Quitting from the macOS menu or the Dock tells the game with `ShellEvent::CloseRequested` and saves what it
+  asks for, as closing the window does. The game cannot refuse this one.
+- Settings damaged by a power cut come back from the save before them instead of resetting.
+- A finger that stays on a touch button while a menu opens and closes no longer presses it again. Actions with
+  `Handoff::Carry`, such as movement, go on without a new press.
+- A scroll panel whose content got shorter moves at the first scroll back, and brings the focused control into view.
+- Toggles, sliders and selects in list rows keep the value the player gives them. A game that writes the value
+  itself needs no change.
+- In Safari, the Enter that accepts a Japanese or Chinese word no longer also sends the line.
+- An animation layer that is told to stop every frame now fades out.
+- Streamed music on desktop no longer has a short gap at each loop. Vorbis tracks lost about 9 ms there and
+  drifted behind the beat. Opus and browser music were not affected.
+- An object between two detail levels keeps its own when others join or leave in front of it.
+- A skinned object without a motion ID is no longer blurred when one leaves as another joins.
+- Holding Enter as a browser menu opens no longer presses the menu's own button again and again.
+- Redo keeps the right nodes selected when a step moved a parent and its child apart.
+
 ## [0.3.20] - 2026-12-23
 
 ### Added
@@ -487,6 +569,7 @@ becomes an enum (see Changed).
   `Full`) instead of an `f32`. Use `f32::from(level)` or `.into()` for the old
   strength (0, 0.5 or 1). Saved files still hold a number: 0 loads as Off,
   up to 0.5 as Low and above 0.5 as Full.
+- Use `amper export --optimize-png` to shrink PNG files and images inside GLB models without changing their pixels.
 
 ## [0.3.5] - 2026-12-15
 

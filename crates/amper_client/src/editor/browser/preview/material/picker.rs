@@ -25,11 +25,7 @@ impl Picker {
             self.color = inspector::parse_color(&hex)?;
             self.hsv = inspector::hsv(self.color);
         } else {
-            let v = text
-                .parse::<f32>()
-                .ok()
-                .filter(|v| v.is_finite())
-                .ok_or_else(|| io::Error::other("Enter a finite number"))?;
+            let v = finite(text)?;
             if i < 4 {
                 self.color[i] = v.clamp(0., 1.);
                 self.hsv = inspector::hsv(self.color);

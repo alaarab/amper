@@ -20,9 +20,18 @@ git rev-parse HEAD
 cd "${AMPER_GAME_DIR:-.}"
 python3 - "$root" <<'PY'
 from pathlib import Path
-import sys, tomllib, json
+import json, re, sys, tomllib
 root = Path(sys.argv[1])
-manifest = tomllib.loads(Path('Cargo.toml').read_text())
+text = Path('Cargo.toml').read_text()
+manifest = tomllib.loads(text)
+# The game may take the engine's patched copies of other crates by tag. Use this checkout's.
+vendored = {p.parent.name: p.parent for p in (root/'vendor').glob('*/Cargo.toml')}
+for name, spec in manifest.get('patch', {}).get('crates-io', {}).items():
+    if name in vendored and isinstance(spec, dict) and 'git' in spec:
+        text, count = re.subn(rf'(?m)^{re.escape(name)} *=.*$', lambda _: f'{name} = {{ path = {json.dumps(str(vendored[name]))} }}', text)
+        if count != 1:
+            sys.exit(f'could not point the {name} patch at this engine')
+Path('Cargo.toml').write_text(text)
 deps = {}
 tables = [manifest.get('workspace', {}), manifest, *manifest.get('target', {}).values()]
 for table in tables:

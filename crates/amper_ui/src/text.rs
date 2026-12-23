@@ -109,7 +109,8 @@ impl Page {
 struct Atlas {
     pages: [Page; GLYPH_PAGES as usize],
     layers: u32,
-    glyphs: IdMap<(CacheKey, u32), Option<Tile>>,
+    // Looked up for every glyph of every frame, by keys the engine makes itself.
+    glyphs: IdMap<(CacheKey, u32), Option<Tile>, rustc_hash::FxBuildHasher>,
     frame: u64,
 }
 

@@ -259,11 +259,16 @@ impl crate::History {
         }
         self.redo(scene)?;
         for id in ids {
-            for (from, to) in &self.undo.last().unwrap().moved {
-                if crate::tree::within(id, from) {
-                    remap(std::iter::once(id), from, to);
-                    break;
-                }
+            if let Some((from, to)) = self
+                .undo
+                .last()
+                .unwrap()
+                .moved
+                .iter()
+                .filter(|(from, _)| crate::tree::within(id, from))
+                .max_by_key(|(from, _)| from.len())
+            {
+                remap(std::iter::once(id), from, to);
             }
         }
         Ok(())
@@ -301,6 +306,31 @@ mod tests {
         assert_eq!(scene.entities, original);
         history.redo_selected(&mut scene, ids.iter_mut()).unwrap();
         assert_eq!(ids, ["room/chair", "room/chair/b", "ab"]);
+    }
+
+    #[test]
+    fn redo_follows_a_child_moved_apart_from_its_parent() {
+        let original: Document = ["a", "a/c", "b"]
+            .into_iter()
+            .map(|id| (id.into(), Entity::default()))
+            .collect();
+        let mut scene = JsonScene::new(Default::default(), original);
+        let mut history = History::default();
+        let changes = [
+            ("a".into(), None),
+            ("a/c".into(), None),
+            ("b/a".into(), Some(Entity::default())),
+            ("c".into(), Some(Entity::default())),
+        ]
+        .into();
+        // The parent comes first, so the child's own move is not the first match.
+        let moves = vec![("a".into(), "b/a".into()), ("a/c".into(), "c".into())];
+        crate::tree::commit_move(&mut scene, &mut history, changes, moves, None).unwrap();
+        let mut ids = ["b/a".to_string(), "c".to_string()];
+        history.undo_selected(&mut scene, ids.iter_mut()).unwrap();
+        assert_eq!(ids, ["a", "a/c"]);
+        history.redo_selected(&mut scene, ids.iter_mut()).unwrap();
+        assert_eq!(ids, ["b/a", "c"]);
     }
 }
 

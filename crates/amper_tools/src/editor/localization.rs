@@ -22,6 +22,13 @@ impl Input {
         ui.panel_edit(self.0.borrow().clone());
     }
 }
+fn draft(value: String) -> amper_ui::PanelDraft {
+    std::sync::Arc::new(std::sync::Mutex::new(amper_ui::PanelText {
+        display: format!("{value}|"),
+        value,
+        composing: false,
+    }))
+}
 pub(super) struct Localization {
     pub(super) input: Input,
     path: PathBuf,
@@ -60,6 +67,20 @@ impl Localization {
             status: String::new(),
             collapsed: false,
         })
+    }
+    /// A row's key and its text in the open locale.
+    fn entry(
+        &self,
+        key: &str,
+        row: &std::collections::BTreeMap<String, String>,
+    ) -> (String, String) {
+        let value = row.get(&self.locales[self.locale]).cloned();
+        (key.to_owned(), value.unwrap_or_default())
+    }
+    fn begin_edit(&mut self, key: String, value: String) {
+        self.edit = Some(key);
+        self.draft = draft(value);
+        self.status.clear();
     }
     fn row_at(
         &self,
@@ -181,19 +202,10 @@ impl EditorPanel<PanelCx<'_>> for Localization {
             if let Some(i) = activate
                 && let Some((key, row)) = self.table.0.iter().nth(i)
             {
+                let (key, value) = self.entry(key, row);
                 self.first = i;
                 self.collapsed = false;
-                let value = row
-                    .get(&self.locales[self.locale])
-                    .cloned()
-                    .unwrap_or_default();
-                self.edit = Some(key.clone());
-                self.draft = std::sync::Arc::new(std::sync::Mutex::new(amper_ui::PanelText {
-                    display: format!("{value}|"),
-                    value,
-                    composing: false,
-                }));
-                self.status.clear();
+                self.begin_edit(key, value);
                 *cx.focused = true;
             }
         } else if let Some(id) = self.edit.clone() {
@@ -205,11 +217,7 @@ impl EditorPanel<PanelCx<'_>> for Localization {
                     active.value.clone(),
                     false,
                 ) {
-                    self.draft = std::sync::Arc::new(std::sync::Mutex::new(amper_ui::PanelText {
-                        display: format!("{value}|"),
-                        value,
-                        composing: false,
-                    }));
+                    self.draft = draft(value);
                     *cx.focused = true;
                 }
                 if cx
@@ -253,17 +261,8 @@ impl EditorPanel<PanelCx<'_>> for Localization {
                         self.locale = (self.locale + 1) % self.locales.len();
                     }
                 } else if let Some((key, row)) = self.row_at(p.y, count) {
-                    let value = row
-                        .get(&self.locales[self.locale])
-                        .cloned()
-                        .unwrap_or_default();
-                    self.edit = Some(key.clone());
-                    self.draft = std::sync::Arc::new(std::sync::Mutex::new(amper_ui::PanelText {
-                        display: format!("{value}|"),
-                        value,
-                        composing: false,
-                    }));
-                    self.status.clear();
+                    let (key, value) = self.entry(key, row);
+                    self.begin_edit(key, value);
                     *cx.focused = true;
                 }
             }

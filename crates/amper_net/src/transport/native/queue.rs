@@ -238,6 +238,7 @@ fn bounded_reason(text: &str) -> ArrayString<123> {
 
 pub(super) struct Shared {
     pub(super) player: OnceLock<amper_accounts::ticket::Player>,
+    pub(super) login: OnceLock<amper_accounts::ticket::LoginId>,
     pub(super) relay: OnceLock<String>,
     kind: AtomicUsize,
     ready: std::sync::atomic::AtomicBool,
@@ -284,6 +285,7 @@ impl Shared {
             rtt_micros: 0.into(),
             request: OnceLock::new(),
             player: OnceLock::new(),
+            login: OnceLock::new(),
             relay: OnceLock::new(),
             closing: Notify::new(),
             closed: OnceLock::new(),

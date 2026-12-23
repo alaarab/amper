@@ -49,7 +49,13 @@ fn pass_key(canvas: &HtmlElement, event: &Event) {
     let Some(key) = event.dyn_ref::<web_sys::KeyboardEvent>() else {
         return;
     };
-    if key.is_composing() || mirror_key(key) {
+    // The browser presses a button again for every repeat of a held Enter, and for the release of
+    // a held space bar that was pressed somewhere else. The game asked for one press.
+    if key.repeat() && matches!(key.key().as_str(), "Enter" | " ") {
+        event.prevent_default();
+        return;
+    }
+    if crate::input::composing(key) || mirror_key(key) {
         return;
     }
     event.prevent_default();

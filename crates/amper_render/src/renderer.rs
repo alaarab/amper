@@ -8,7 +8,7 @@ use std::{
 };
 
 use amper_assets::{AssetEvent, Assets};
-use amper_client_core::{Error, FrameTime, PaletteArena, PaletteSpace};
+use amper_client_core::{Error, FrameTime, PaletteArena, PaletteSpace, RigId};
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
 use web_time::Instant;
@@ -265,6 +265,7 @@ pub struct Renderer {
     /// Main-view distance past which instances are culled, or `None` for the camera's far plane.
     draw_distance: Option<f32>,
     shadow_parameters: [f32; 4],
+    contact_cap: f32,
     shadow_offsets: [[f32; 4]; 2],
     lighting: LightingFrame,
     inputs: FrameInputs,
@@ -324,8 +325,9 @@ pub struct Renderer {
     /// Dynamic jobs in submission order, indexed by `dynamic_order` for the sorted merge.
     dynamic_jobs: Vec<Job>,
     dynamic_order: Vec<usize>,
-    // Main-camera history in submission order, independent of sorting and visibility.
-    lod_history: Vec<Option<(DrawKey, u8)>>,
+    /// The main camera's levels of the frame's own draws, by who each draw is.
+    lod_history: LodHistory,
+    // The static world's levels in job order, which never changes.
     world_lod_history: Vec<Option<(DrawKey, u8)>>,
     /// Scratch for grouping a key's dynamic and static jobs without allocating per frame.
     job_scratch: Vec<Job>,
@@ -909,6 +911,27 @@ impl Renderer {
             settings.contact_length = 0.0;
             settings.blend = 0.0;
         }
+        let contacts = setup
+            .contacts
+            .filter(|_| {
+                !fallback && preset != crate::Preset::Mobile && setup.captured_shadows.is_none()
+            })
+            .and_then(crate::ContactSettings::active);
+        let (ssao_settings, normals, horizon) = if let Some(c) = contacts {
+            settings.contact_length = c.length;
+            (
+                Some(SsaoSettings {
+                    radius: if c.radius > 0.0 { c.radius } else { c.length },
+                    intensity: if c.radius > 0.0 { c.gain.max(0.0) } else { 0.0 },
+                    samples: if preset.is_high() { 8 } else { 4 },
+                    ..Default::default()
+                }),
+                SsaoNormals::DepthMedium,
+                None,
+            )
+        } else {
+            (ssao_settings, normals, horizon)
+        };
         // Contacts share the half-resolution estimate and bilateral upsample.
         // With AO off, reconstruct from opaque depth and skip the AO sample loop.
         let ssao_normals = if ssao_settings.is_none() && settings.contact_length > 0.0 {
@@ -1117,6 +1140,8 @@ impl Renderer {
                         settings,
                         device.adapter_info().backend == Backend::Gl || preset.reduced(),
                         setup.post.input,
+                        setup.highlights.overlay_queue.is_some()
+                            && setup.post.input == crate::PostInput::Linear,
                         &collector,
                         gpu.cache,
                     )
@@ -1126,6 +1151,7 @@ impl Renderer {
                 preset,
                 output,
                 &setup.post,
+                setup.highlights,
                 setup.film_grain,
                 bloom.is_some(),
             )?;
@@ -1336,6 +1362,7 @@ impl Renderer {
             settings,
             draw_distance,
             shadow_parameters,
+            contact_cap: contacts.map_or(0.0, |c| c.cap),
             shadow_offsets,
             lighting,
             inputs: setup.frame_inputs.clone(),
@@ -1414,7 +1441,7 @@ impl Renderer {
                 .collect(),
             dynamic_jobs: Vec::with_capacity(1024),
             dynamic_order: Vec::new(),
-            lod_history: Vec::new(),
+            lod_history: LodHistory::default(),
             world_lod_history: Vec::new(),
             job_scratch: Vec::new(),
             pose_spheres: Vec::with_capacity(256),
@@ -1712,9 +1739,7 @@ impl Renderer {
         let dummy = warmup_triangle();
         let mut scene = crate::Scene::default();
         let mut poses = amper_client_core::PaletteArena::new(1, 1);
-        poses
-            .rig_mut(amper_client_core::RigId(0))
-            .expect("warmup pose");
+        poses.rig_mut(RigId(0)).expect("warmup pose");
         let mut available_ids = (0..=u32::MAX)
             .rev()
             .filter(|id| !self.models.contains_key(id));
@@ -1736,7 +1761,7 @@ impl Renderer {
             scene.skinned_at(
                 ModelId(id),
                 crate::Lod::Lod0,
-                amper_client_core::RigId(0),
+                RigId(0),
                 glam::Affine3A::IDENTITY,
                 &look,
                 [[1.0; 4], [1.0, 0.0, 0.0, 0.0]],
@@ -2978,6 +3003,7 @@ impl Renderer {
                 let mut cones = [([0.; 4], 0.); 32];
                 for (i, &source) in self.local.selected.iter().take(points.len()).enumerate() {
                     points[i] = frame.scene.lights[source];
+                    points[i].intensity *= self.local.strengths[i];
                     cones[i] = (frame.scene.cones[source], frame.scene.cone_widths[source]);
                 }
                 let uploads = vfx.prepare_scene_counted(
@@ -3035,7 +3061,7 @@ impl Renderer {
                 frame.view_projection.inverse(),
             );
         }
-        let gi_view = self.write_uniforms(gpu.queue, frame, size)?;
+        let gi_view = self.write_uniforms(gpu.queue, frame, size, stats)?;
         stats.record_uploads(FrameUploads {
             uniform_bytes: self.uniforms.uploaded,
             instance_bytes: upload_instances(gpu, &mut self.instances, &self.instance_data),
@@ -3083,8 +3109,9 @@ impl Renderer {
                         intensity: 0.,
                         radius: 1.,
                     }; 8];
-                    for (light, &source) in lights[..count].iter_mut().zip(&self.local.selected) {
-                        *light = frame.scene.lights[source];
+                    for (i, light) in lights[..count].iter_mut().enumerate() {
+                        *light = frame.scene.lights[self.local.selected[i]];
+                        light.intensity *= self.local.strengths[i];
                     }
                     gi.encode(
                         gpu.queue,
@@ -3572,7 +3599,27 @@ impl Renderer {
         if let Some(contributor) = vfx {
             contributor.before_transparents(encoder);
         }
+        let bloom = self.bloom.as_ref().zip(targets.bloom.as_ref());
+        let split = self
+            .post
+            .highlights
+            .overlay_queue
+            .filter(|_| bloom.is_some())
+            .map_or(self.transparent.len(), |queue| {
+                self.transparent.partition_point(|job| job.queue < queue)
+            });
+        for (index, jobs) in [&self.transparent[..split], &self.transparent[split..]]
+            .into_iter()
+            .enumerate()
         {
+            if index == 1 {
+                if let Some((filter, inputs)) = bloom {
+                    total_draws += filter.encode(encoder, inputs, timing(7), stats);
+                }
+                if jobs.is_empty() {
+                    break;
+                }
+            }
             let desc = RenderPassDescriptor {
                 label: Some("transparents and resolve"),
                 color_attachments: &[attachment(
@@ -3581,12 +3628,12 @@ impl Renderer {
                     LoadOp::Load,
                 )],
                 depth_stencil_attachment: Some(targets.depth(false)),
-                timestamp_writes: timing(4),
+                timestamp_writes: if index == 0 { timing(4) } else { None },
                 ..Default::default()
             };
             let mut pass = stats.begin_pass(encoder, &desc, FrameStage::Transparent);
             clip_scene(&mut pass, size);
-            for job in &self.transparent {
+            for job in jobs {
                 pass.stage(match job.source {
                     TransparentSource::Contributor(_) => FrameStage::Vfx,
                     _ => FrameStage::Transparent,
@@ -3613,9 +3660,7 @@ impl Renderer {
                 total_draws += 1;
             }
         }
-        if let Some((bloom, targets)) = self.bloom.as_ref().zip(targets.bloom.as_ref()) {
-            total_draws += bloom.encode(encoder, targets, timing(7), stats);
-        }
+        self.post.area(gpu.queue, frame.scene.arena_ev);
         if !self.warming
             && let Some((meter, inputs)) = self.post.exposure.as_mut().zip(targets.meter.as_ref())
         {
@@ -3777,6 +3822,10 @@ impl Renderer {
                 .or(self.inputs.shadows)
                 .filter(|shadows| shadows.count() <= self.settings.count)
                 .unwrap_or_else(|| match self.settings.world_box {
+                    Some([a, b]) if self.settings.world_box_in_view => {
+                        let view = frame.view_projection;
+                        ShadowFrame::fit_box_in_view(a, b, light, self.settings, view)
+                    }
                     Some([a, b]) => ShadowFrame::fit_box(a, b, light, self.settings),
                     None => ShadowFrame::fit(frame.view_projection, view, light, self.settings),
                 })
@@ -3827,6 +3876,7 @@ impl Renderer {
             cones: [[0.; 4]; 32],
             local_clip: self.local.clips,
             cone_widths: [0.; 32],
+            local_bounds: [[0.; 4]; 2],
             caster_bias: [
                 0.0,
                 0.0,
@@ -3853,9 +3903,16 @@ impl Renderer {
         } else {
             None
         };
+        let strengths = match selected {
+            Some(lights) => {
+                crate::shadows::light_strengths(&lights[..frame.scene.lights.len()], budget)
+            }
+            None if target.is_some() => [1.; 32],
+            None => self.local.strengths,
+        };
         for index in 0..budget.min(frame.scene.lights.len()) {
             let source = if target.is_some() {
-                selected.map_or(index, |lights| lights[index].0)
+                selected.map_or(index, |lights| lights[index].index)
             } else {
                 self.local.selected[index]
             };
@@ -3864,13 +3921,20 @@ impl Renderer {
             uniform.cone_widths[index] = frame.scene.cone_widths[source];
             uniform.point_meta[0] += 1;
             uniform.point_geometry[index] = light.position.extend(light.radius).to_array();
-            uniform.point_color[index] = (Vec3::from_array(light.color) * light.intensity)
+            uniform.point_color[index] = (Vec3::from_array(light.color)
+                * (light.intensity * strengths[index]))
                 .extend(if target.is_some() {
                     0.
                 } else {
                     self.local.slots[source] as f32
                 })
                 .to_array();
+        }
+        let effects = frame.scene.effect_light_stats;
+        if effects.winners != 0 || effects.retiring != 0 {
+            // Include lamps and retiring lights, in exactly the view's selected set.
+            uniform.local_bounds =
+                local_bounds(&uniform.point_geometry[..uniform.point_meta[0] as usize]);
         }
         (uniform, shadow)
     }
@@ -3880,10 +3944,13 @@ impl Renderer {
         queue: &Queue,
         frame: &FrameGpu<'_>,
         size: [u32; 2],
+        stats: &mut FrameStats,
     ) -> Result<crate::gi::View, Error> {
         let game = Self::game_uniform(&self.inputs, self.uniforms.game_size, frame.scene)?;
         self.uniforms.set_game(game);
         let (mut uniform, shadow) = self.frame_uniform(frame, size, None);
+        stats.effect_lights = frame.scene.effect_light_stats;
+        stats.local_lights = uniform.point_meta[0];
         if frame.scene.sky.is_some()
             && let Some(sky) = &self.sky
         {
@@ -3972,7 +4039,7 @@ impl Renderer {
                 self.shadow_parameters[0],
                 self.shadow_parameters[2],
                 self.shadow_parameters[3],
-                0.0,
+                self.contact_cap,
             ],
             ao_flags: [
                 self.ssao_normals.quality(),
@@ -4052,7 +4119,7 @@ impl Renderer {
             + vec_bytes(&self.uniforms.bytes)
             + vec_bytes(&self.dynamic_jobs)
             + vec_bytes(&self.dynamic_order)
-            + vec_bytes(&self.lod_history)
+            + self.lod_history.heap_bytes()
             + vec_bytes(&self.world_lod_history)
             + vec_bytes(&self.job_scratch)
             + vec_bytes(&self.pose_spheres)
@@ -4458,7 +4525,7 @@ impl Renderer {
         let dynamic_count = orders - world_count;
         let remember = target.is_none() && !self.warming;
         if remember {
-            self.lod_history.resize(dynamic_count, None);
+            self.lod_history.begin(dynamic_count);
             self.world_lod_history.resize(world_count, None);
         }
         for group in self.jobs.chunk_by_mut(|a, b| a.key == b.key) {
@@ -4470,19 +4537,15 @@ impl Renderer {
             }
             for job in group.iter_mut() {
                 if !part.levels.is_empty() {
-                    let history = remember.then(|| {
-                        if job.order < dynamic_count {
-                            &mut self.lod_history[job.order]
-                        } else {
-                            &mut self.world_lod_history[job.order - dynamic_count]
-                        }
-                    });
-                    let previous = history
-                        .as_deref()
-                        .copied()
-                        .flatten()
-                        .filter(|(key, _)| *key == job.key)
-                        .map_or(0, |(_, level)| level);
+                    let dynamic = job.order < dynamic_count;
+                    let owner = (remember && dynamic).then(|| DrawOwner::of(job, frame.scene));
+                    let previous = match owner {
+                        Some(owner) => self.lod_history.level(job.order, job.key, owner),
+                        None if remember => self.world_lod_history[job.order - dynamic_count]
+                            .filter(|(key, _)| *key == job.key)
+                            .map_or(0, |(_, level)| level),
+                        None => 0,
+                    };
                     // World palettes have an identity instance transform. Use the
                     // same posed bound as culling, including shared model poses.
                     let (transform, center, half) = match job.lod_pose {
@@ -4495,8 +4558,10 @@ impl Renderer {
                         _ => (job.instance.transform(), part.center, part.half_extents),
                     };
                     let level = lod_view.select(transform, center, half, &part.levels, previous);
-                    if let Some(slot) = history {
-                        *slot = Some((job.key, level));
+                    if let Some(owner) = owner {
+                        self.lod_history.keep(job.order, job.key, owner, level);
+                    } else if remember {
+                        self.world_lod_history[job.order - dynamic_count] = Some((job.key, level));
                     }
                     job.key.4 = level;
                 }
@@ -4536,9 +4601,12 @@ impl Renderer {
             let drawn = pipelines.iter().enumerate().filter(|(_, pipeline)| {
                 target.is_none() || pipeline.state.phase == MaterialPhase::Opaque
             });
+            let program = primitive.program;
             let draw = |pipeline: usize, state: &MaterialPass| Draw {
                 key,
+                program,
                 pipeline,
+                nearest_wins: nearest_wins(state),
                 phase: state.phase,
                 queue: state.queue,
                 depth: jobs[0].depth,
@@ -4736,15 +4804,7 @@ impl Renderer {
                 }
             }
         }
-        self.draws.sort_unstable_by_key(|draw| {
-            (
-                draw.phase,
-                draw.key,
-                draw.pipeline,
-                draw.view,
-                draw.instance,
-            )
-        });
+        sort_draws(&mut self.draws);
         Ok(())
     }
 
@@ -5470,6 +5530,51 @@ mod tests {
     }
 
     #[test]
+    fn shadows_change_pipeline_once_each_and_other_passes_keep_their_order() {
+        // Four models that take turns between two programs, in two passes.
+        let draws = |nearest_wins: bool| {
+            let mut draws = Vec::new();
+            for model in 0..4 {
+                for phase in [MaterialPhase::Shadow, MaterialPhase::Opaque] {
+                    draws.push(Draw {
+                        scatter: None,
+                        key: (model, 0, 0, None, 0),
+                        program: model as usize % 2,
+                        pipeline: 0,
+                        nearest_wins: nearest_wins && phase == MaterialPhase::Shadow,
+                        phase,
+                        queue: 0,
+                        depth: 0.0,
+                        instance: model,
+                        count: 1,
+                        static_instance: false,
+                        order: 0,
+                        view: u8::from(phase == MaterialPhase::Shadow),
+                    });
+                }
+            }
+            sort_draws(&mut draws);
+            let models = |phase| {
+                let of_phase = draws.iter().filter(|draw| draw.phase == phase);
+                of_phase.map(|draw| draw.key.0).collect::<Vec<_>>()
+            };
+            [models(MaterialPhase::Shadow), models(MaterialPhase::Opaque)]
+        };
+        assert_eq!(draws(true), [vec![0, 2, 1, 3], vec![0, 1, 2, 3]]);
+        // One shadow whose order can show keeps the old order for all of them.
+        assert_eq!(draws(false), [vec![0, 1, 2, 3], vec![0, 1, 2, 3]]);
+
+        let shadow = MaterialPass::new(MaterialPhase::Shadow, "shadow_vertex", None);
+        assert!(nearest_wins(&shadow));
+        for depth_compare in [CompareFunction::Always, CompareFunction::Greater] {
+            assert!(!nearest_wins(&MaterialPass {
+                depth_compare,
+                ..shadow.clone()
+            }));
+        }
+    }
+
+    #[test]
     fn shader_clock_keeps_millisecond_steps_for_three_hours() {
         for now in [1_000.0, 3_600.0, 10_800.0] {
             let step = shader_seconds(now + 0.001) - shader_seconds(now);
@@ -5568,6 +5673,101 @@ struct VariantBindings {
 }
 
 type DrawKey = (u32, usize, usize, Option<MaterialVariantId>, u8);
+
+/// Who a draw is from one frame to the next, as far as its submission tells.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum DrawOwner {
+    /// A motion ID and the draw's place in it.
+    Named(u64, usize),
+    /// Where the draw stands and the rig that poses it.
+    Stands(Option<RigId>, [u32; 16]),
+}
+
+impl DrawOwner {
+    fn of(job: &Job, scene: &crate::Scene) -> Self {
+        if let Some(&(id, slot)) = scene.motion_ids.get(&job.submission_slot) {
+            return Self::Named(id, slot);
+        }
+        let (root, _) = job.instance.motion_transform();
+        Self::Stands(
+            scene.instances[job.submission_slot].rig,
+            root.to_cols_array().map(f32::to_bits),
+        )
+    }
+}
+
+/// The detail level each draw had, so that one between two thresholds keeps its own when others
+/// join or leave in front of it.
+#[derive(Default)]
+struct LodHistory {
+    /// By job order. Culled draws leave their entry as it was.
+    levels: Vec<Option<(DrawKey, DrawOwner, u8)>>,
+    before: Vec<Option<(DrawKey, DrawOwner, u8)>>,
+    /// `before` sorted by draw, built when the first draw is not where it was.
+    sorted: Vec<u32>,
+    indexed: bool,
+}
+
+impl LodHistory {
+    fn begin(&mut self, orders: usize) {
+        self.before.clone_from(&self.levels);
+        self.levels.resize(orders, None);
+        self.indexed = false;
+    }
+
+    /// The level this draw had. One that moved and has no motion ID is taken for the draw of the
+    /// same primitive at its place in the list.
+    fn level(&mut self, order: usize, key: DrawKey, owner: DrawOwner) -> u8 {
+        let here = self
+            .before
+            .get(order)
+            .copied()
+            .flatten()
+            .filter(|entry| entry.0 == key);
+        if let Some((_, was, level)) = here
+            && was == owner
+        {
+            return level;
+        }
+        let Self {
+            levels,
+            before,
+            sorted,
+            indexed,
+        } = self;
+        let draw = |at: u32| before[at as usize].map(|(key, owner, _)| (key, owner));
+        if !*indexed {
+            *indexed = true;
+            sorted.clear();
+            sorted.extend((0..before.len() as u32).filter(|&at| before[at as usize].is_some()));
+            sorted.sort_unstable_by_key(|&at| (draw(at), at));
+        }
+        let first = sorted.partition_point(|&at| draw(at) < Some((key, owner)));
+        if let Some(&at) = sorted.get(first)
+            && draw(at) == Some((key, owner))
+        {
+            let at = at as usize;
+            // Its old place must not answer for it later, unless another draw took that place.
+            if levels.get(at).is_some_and(|entry| *entry == before[at]) {
+                levels[at] = None;
+            }
+            return before[at].map_or(0, |(_, _, level)| level);
+        }
+        match (owner, here) {
+            (DrawOwner::Stands(..), Some((_, _, level))) => level,
+            _ => 0,
+        }
+    }
+
+    fn keep(&mut self, order: usize, key: DrawKey, owner: DrawOwner, level: u8) {
+        self.levels[order] = Some((key, owner, level));
+    }
+
+    fn heap_bytes(&self) -> usize {
+        use amper_client_core::vec_bytes;
+        vec_bytes(&self.levels) + vec_bytes(&self.before) + vec_bytes(&self.sorted)
+    }
+}
 
 /// Uploaded models by id. Every mutable access moves `generation`, so whatever was resolved
 /// from the map can tell that it is out of date.
@@ -5751,6 +5951,31 @@ impl Job {
 /// The main view, then one view per shadow cascade.
 const VIEWS: usize = 1 + 4 + 12; // Camera, sun cascades and local faces.
 
+// World space keeps this rejection conservative across camera projections,
+// including spheres crossing the near plane. Zero w leaves ordinary views alone.
+fn local_bounds(lights: &[[f32; 4]]) -> [[f32; 4]; 2] {
+    if lights.is_empty() {
+        return [[0.; 4]; 2];
+    }
+    let mut lo = Vec3::splat(f32::INFINITY);
+    let mut hi = Vec3::splat(f32::NEG_INFINITY);
+    for &[x, y, z, r] in lights {
+        let center = Vec3::new(x, y, z);
+        lo = lo.min(center - Vec3::splat(r));
+        hi = hi.max(center + Vec3::splat(r));
+    }
+    [lo.extend(1.).to_array(), hi.extend(1.).to_array()]
+}
+
+#[test]
+fn local_bounds_include_every_selected_sphere() {
+    assert_eq!(local_bounds(&[]), [[0.; 4]; 2]);
+    assert_eq!(
+        local_bounds(&[[-2., 3., 4., 1.], [2., -1., 1., 2.]]),
+        [[-3., -3., -1., 1.], [4., 4., 5., 1.]]
+    );
+}
+
 #[test]
 fn decal_gpu_uniform_budget() {
     // Include dynamic-offset padding and every cascade copy in the GPU cost.
@@ -5904,6 +6129,39 @@ impl Reads {
             _ => Self::InOrder,
         }
     }
+}
+
+/// Whether a pass only keeps the nearest depth. Passes like this give the same depth whatever
+/// order they draw in, also among each other.
+fn nearest_wins(state: &MaterialPass) -> bool {
+    Reads::of(state) == Reads::AnyOrder
+        && matches!(
+            state.depth_compare,
+            CompareFunction::Less | CompareFunction::LessEqual
+        )
+}
+
+/// Orders the frame's draws by pass, then by model. Shadows go by pipeline first when their
+/// order cannot show: changing the pipeline costs more than anything else in a draw.
+fn sort_draws(draws: &mut [Draw]) {
+    let by_pipeline = draws
+        .iter()
+        .all(|draw| draw.phase != MaterialPhase::Shadow || draw.nearest_wins);
+    draws.sort_unstable_by_key(|draw| {
+        let group = if by_pipeline && draw.phase == MaterialPhase::Shadow {
+            (draw.program, draw.pipeline)
+        } else {
+            (0, 0)
+        };
+        (
+            draw.phase,
+            group,
+            draw.key,
+            draw.pipeline,
+            draw.view,
+            draw.instance,
+        )
+    });
 }
 
 /// A shadow pass draws once per cascade; every other pass draws the main view.
@@ -6108,7 +6366,10 @@ fn place_world_selector(
 struct Draw {
     scatter: Option<usize>,
     key: DrawKey,
+    program: usize,
     pipeline: usize,
+    /// See [`nearest_wins`].
+    nearest_wins: bool,
     phase: MaterialPhase,
     queue: i32,
     depth: f32,
@@ -6163,6 +6424,7 @@ struct Uniforms {
     decals: [u32; 4],
     local_clip: [Mat4; 12],
     cone_widths: [f32; 32],
+    local_bounds: [[f32; 4]; 2],
     gi: [[f32; 4]; 12],
     gi_tail: [[[f32; 4]; 32]; 23],
     gi_end: [[f32; 4]; 20],

@@ -47,6 +47,46 @@ impl Default for SsaoSettings {
     }
 }
 
+/// Short-range screen shading. Both distances are in world units.
+/// Replaces legacy contact and AO (including GI history) when active.
+#[derive(Clone, Copy, Debug)]
+pub struct ContactSettings {
+    /// Sunward reach. Zero disables the ray.
+    pub length: f32,
+    /// Neighbourhood radius. Zero disables ambient occlusion.
+    pub radius: f32,
+    /// Ambient occlusion gain.
+    pub gain: f32,
+    /// Maximum combined loss of lit colour, clamped to 0–0.8.
+    pub cap: f32,
+}
+
+impl ContactSettings {
+    /// Start with one base radius of reach. Medium uses four taps instead
+    /// of eight and lighter shading. Mobile skips the pass.
+    pub fn for_preset(preset: crate::Preset, base_radius: f32) -> Self {
+        let high = preset.is_high();
+        Self {
+            length: base_radius,
+            radius: base_radius,
+            gain: if high { 1.35 } else { 1.0 },
+            cap: if high { 0.32 } else { 0.24 },
+        }
+    }
+
+    pub(crate) fn active(mut self) -> Option<Self> {
+        self.radius = self.radius.max(0.0);
+        self.length = self.length.max(0.0);
+        self.cap = self.cap.min(0.8);
+        (self.cap > 0.0
+            && self.radius.max(self.length) > 0.0
+            && [self.radius, self.length, self.gain, self.cap]
+                .into_iter()
+                .all(f32::is_finite))
+        .then_some(self)
+    }
+}
+
 /// Source of the world-space normals used by ambient occlusion.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -60,12 +100,15 @@ pub enum SsaoNormals {
     DepthMedium,
     /// Nine taps, checking the extrapolated depth on each side.
     DepthHigh,
+    /// [`Prepass`](Self::Prepass) on High and [`DepthMedium`](Self::DepthMedium) below it. Unlike
+    /// `Prepass`, it keeps [`Ao::Ssao`](crate::Ao::Ssao) on at Medium and Low. Mobile has none.
+    PrepassOnHigh,
 }
 
 impl SsaoNormals {
     pub(crate) fn quality(self) -> u32 {
         match self {
-            Self::Prepass => 0,
+            Self::Prepass | Self::PrepassOnHigh => 0,
             Self::DepthLow => 1,
             Self::DepthMedium => 2,
             Self::DepthHigh => 3,
@@ -88,7 +131,11 @@ pub(crate) fn resolve(
     let override_ao = quality.and_then(|q| q.ao);
     let ao = override_ao.unwrap_or(setup.post.ao);
     let explicit = override_ao.is_some() || ao == Ao::Gtao;
-    let mut normals = setup.ssao_normals;
+    let mut normals = match setup.ssao_normals {
+        SsaoNormals::PrepassOnHigh if preset.is_high() => SsaoNormals::Prepass,
+        SsaoNormals::PrepassOnHigh => SsaoNormals::DepthMedium,
+        normals => normals,
+    };
     if preset == crate::Preset::Mobile || ao == Ao::Off {
         return (None, normals, None);
     }
@@ -471,5 +518,36 @@ mod tests {
         let (settings, _, horizon) = mode(Some(Ao::Ssao), true);
         assert!(settings.is_some() && horizon.is_none());
         assert!(resolve(&setup, None, Preset::Mobile, false).2.is_none());
+    }
+}
+
+#[cfg(test)]
+mod contact_tests {
+    use super::ContactSettings;
+    use crate::Preset;
+
+    #[test]
+    fn ray_and_neighbourhood_scale_together() {
+        for radius in [0.3, 0.6, 1.5] {
+            let c = ContactSettings::for_preset(Preset::High, radius)
+                .active()
+                .unwrap();
+            assert_eq!((c.length, c.radius), (radius, radius));
+        }
+        assert!(
+            ContactSettings::for_preset(Preset::High, 0.)
+                .active()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn stacks_keep_fill() {
+        let mut c = ContactSettings::for_preset(Preset::High, 0.3);
+        assert_eq!(c.active().unwrap().cap, 0.32);
+        c.cap = 1.;
+        assert_eq!(c.active().unwrap().cap, 0.8);
+        c.cap = 0.;
+        assert!(c.active().is_none());
     }
 }

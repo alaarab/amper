@@ -101,6 +101,69 @@ fn a_reordered_enabled_row_emits_its_current_index_and_viewport_pointer() {
 }
 
 #[test]
+fn focus_and_a_press_stay_with_their_row_when_others_join_or_leave() {
+    let mut ui = Ui::default();
+    let list = ui.model().declare("shop.items", Kind::List);
+    let shop = ui
+        .load_screen(&screen(
+            r#"{
+        "screen": "shop", "layer": "menu",
+        "root": {"box": {"children": [
+            {"repeat": {"list": "shop.items", "item": {"button": {
+                "id": "buy", "on": {"activate": "buy"}, "style": {"size": [120, 44]}
+            }}}}
+        ]}}
+    }"#,
+        ))
+        .unwrap();
+    ui.push(shop);
+    let show = |ui: &mut Ui, keys: &[u64]| {
+        ui.model().set_len(list, keys.len());
+        for (i, &key) in keys.iter().enumerate() {
+            ui.model().item(list, i).set_key(key);
+        }
+        ui.layout([1280, 800]);
+    };
+    // The rows a press or Accept bought, by their place in the list now.
+    let bought = |ui: &mut Ui| {
+        let rows: Vec<_> = ui.actions().iter().map(|action| action.index).collect();
+        ui.clear_actions();
+        rows
+    };
+    show(&mut ui, &[1, 2, 3]);
+    let first = ui.node_rect(ui.node(shop, "buy").unwrap()).unwrap();
+    let place = |row: usize| first.center() + Vec2::Y * first.size.y * row as f32;
+
+    // Row 4 comes as the focused row 2 goes, and takes over its widget but not its focus.
+    ui.focus(ui.hit(place(1)).unwrap());
+    show(&mut ui, &[1, 4, 3]);
+    ui.input(UiInput::Accept);
+    assert!(
+        bought(&mut ui).is_empty(),
+        "Accept bought a row nobody had focused"
+    );
+
+    show(&mut ui, &[1, 2, 3]);
+    ui.focus(ui.hit(place(1)).unwrap());
+    for (keys, now) in [(&[9, 1, 2, 3][..], 2), (&[2, 3][..], 0)] {
+        show(&mut ui, keys);
+        assert!(ui.input(UiInput::Accept));
+        assert_eq!(bought(&mut ui), [Some(now)], "row 2 among {keys:?}");
+    }
+
+    // The list moves up under a held pointer: the release lands on another row.
+    show(&mut ui, &[1, 2, 3]);
+    ui.input(UiInput::Pointer(place(1)));
+    assert!(ui.input(UiInput::Press));
+    show(&mut ui, &[2, 3]);
+    ui.input(UiInput::Release);
+    assert!(bought(&mut ui).is_empty(), "a press on row 2 bought row 3");
+    ui.input(UiInput::Press);
+    ui.input(UiInput::Release);
+    assert_eq!(bought(&mut ui), [Some(1)]);
+}
+
+#[test]
 fn modal_focus_and_composition_commit_use_the_bound_text_slot() {
     let mut ui = Ui::default();
     let text = ui.model().declare("player", Kind::Text);
@@ -716,5 +779,83 @@ fn hud_rejects_unknown_mask_images_and_invalid_world_label_effects() {
             error.contains("invalid") && error.contains(expected),
             "{error}"
         );
+    }
+}
+
+#[test]
+fn a_panel_whose_content_shrank_scrolls_back_at_once() {
+    let mut ui = Ui::default();
+    let more = ui.model().declare("more", Kind::Bool);
+    ui.model().set_bool(more, true);
+    let hud = ui
+        .load_screen(&screen(
+            r#"{
+        "screen":"hud", "layer":"hud",
+        "root":{"scroll":{"id":"panel", "style":{"size":[400, 200]}, "children":[
+            {"button":{"id":"first", "style":{"size":[400, 150]}}},
+            {"button":{"id":"second", "style":{"size":[400, 150]}}},
+            {"button":{"id":"third", "visible":"more", "style":{"size":[400, 600]}}}
+        ]}}
+    }"#,
+        ))
+        .unwrap();
+    ui.push(hud);
+    ui.layout([2560, 1440]);
+    let first = ui.node(hud, "first").unwrap();
+    let top = ui.node_rect(first).unwrap().min.y;
+    ui.input(UiInput::Pointer(ui.node_rect(first).unwrap().center()));
+    ui.input(UiInput::Scroll(5000.0));
+    ui.model().set_bool(more, false);
+    ui.layout([2560, 1440]);
+    assert_eq!(ui.node_rect(first).unwrap().min.y, top - 100.0);
+    ui.input(UiInput::Scroll(-48.0));
+    ui.layout([2560, 1440]);
+    assert_eq!(ui.node_rect(first).unwrap().min.y, top - 52.0);
+}
+
+#[test]
+fn a_toggle_in_a_row_changes_that_row_and_stays() {
+    let mut ui = Ui::default();
+    let list = ui.model().declare("hud.list", Kind::List);
+    ui.declare_item_field("hud.list", "on", Kind::Bool);
+    ui.model().set_len(list, 2);
+    for i in 0..2 {
+        let mut row = ui.model().item(list, i);
+        row.set_key((i + 90) as u64);
+        let slot = row.declare("on", Kind::Bool);
+        row.set_bool(slot, false);
+    }
+    let hud = ui
+        .load_screen(&screen(
+            r#"{
+        "screen": "hud", "layer": "hud",
+        "root": {"box": {"id": "box", "children": [
+            {"repeat": {"list": "hud.list", "item": {"toggle": {
+                "id": "ready", "bind": "on", "on": {"change": "ready"},
+                "style": {"size": [120, 44]}
+            }}}}
+        ]}}
+    }"#,
+        ))
+        .unwrap();
+    ui.push(hud);
+    ui.layout([1280, 800]);
+    let first = ui.node(hud, "ready").unwrap();
+    let center = ui.node_rect(first).unwrap().center();
+    for wanted in [1.0, 0.0] {
+        ui.input(UiInput::Pointer(center));
+        ui.input(UiInput::Press);
+        ui.input(UiInput::Release);
+        ui.layout([1280, 800]);
+        let action = *ui.actions().last().unwrap();
+        assert_eq!((action.index, action.value), (Some(0), Some(wanted)));
+        let on: Vec<bool> = (0..2)
+            .map(|i| {
+                let mut row = ui.model().item(list, i);
+                let slot = row.declare("on", Kind::Bool);
+                row.bool(slot).unwrap()
+            })
+            .collect();
+        assert_eq!(on, [wanted == 1.0, false]);
     }
 }

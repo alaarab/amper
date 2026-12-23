@@ -478,6 +478,13 @@ fn copy(ui: &mut Ui, clipboard: &mut dyn Clipboard, cut: bool) -> bool {
     true
 }
 
+/// Whether the key belongs to an input method. Safari ends the composition before it reports the
+/// Enter that accepted the word, and marks that Enter with key code 229 only.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn composing(key: &web_sys::KeyboardEvent) -> bool {
+    key.is_composing() || key.key_code() == 229
+}
+
 /// Sends the canvas a copy of a key event another element received. Returns false when the game's
 /// handler prevented the browser's own use of the key.
 #[cfg(target_arch = "wasm32")]
@@ -502,6 +509,7 @@ fn function_key(key: &web_sys::KeyboardEvent) -> bool {
 #[cfg(target_arch = "wasm32")]
 mod web {
     use super::*;
+    use crate::utf16::{from_utf16, utf16_len};
     use std::{
         cell::{Cell, RefCell},
         rc::Rc,
@@ -645,7 +653,7 @@ mod web {
                             return;
                         }
                         if let Ok(key) = event.dyn_into::<KeyboardEvent>()
-                            && !key.is_composing()
+                            && !composing(&key)
                         {
                             if !key.repeat() {
                                 shared.stale_repeat.set(false);
@@ -925,21 +933,6 @@ mod web {
             events.remove(0);
         }
         events.push(value);
-    }
-
-    fn utf16_len(text: &str) -> u32 {
-        text.encode_utf16().count() as u32
-    }
-
-    fn from_utf16(text: &str, count: u32) -> usize {
-        let mut remaining = count as usize;
-        for (byte, code) in text.char_indices() {
-            if remaining < code.len_utf16() {
-                return byte;
-            }
-            remaining -= code.len_utf16();
-        }
-        text.len()
     }
 }
 

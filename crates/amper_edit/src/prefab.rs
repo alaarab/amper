@@ -560,6 +560,14 @@ pub fn save_prefab_with_history(
         decode(path, expected)?,
     )
 }
+/// One side of the history from its cursor up to a publication.
+#[cfg(not(target_arch = "wasm32"))]
+fn unpublished(stack: &mut [EditGroup]) -> impl Iterator<Item = &mut EditGroup> {
+    stack
+        .iter_mut()
+        .rev()
+        .take_while(|g| g.publication.is_none())
+}
 #[cfg(not(target_arch = "wasm32"))]
 fn reconcile(
     scene: &mut dyn SceneAdapter,
@@ -732,19 +740,7 @@ fn reconcile(
     // Stage every historical update before touching disk. Never discard half a batch.
     let mut revised = (!changes.is_empty()).then(|| history.clone());
     let staged = revised.as_mut().unwrap_or(history);
-    for group in staged
-        .undo
-        .iter_mut()
-        .rev()
-        .take_while(|g| g.publication.is_none())
-        .chain(
-            staged
-                .redo
-                .iter_mut()
-                .rev()
-                .take_while(|g| g.publication.is_none()),
-        )
-    {
+    for group in unpublished(&mut staged.undo).chain(unpublished(&mut staged.redo)) {
         if changes.is_empty() {
             break;
         }
@@ -807,19 +803,7 @@ fn reconcile(
             .extend(extra.into_iter().filter(|c| c.before != c.after));
     }
     let mut pending = Vec::new();
-    for group in staged
-        .undo
-        .iter_mut()
-        .rev()
-        .take_while(|g| g.publication.is_none())
-        .chain(
-            staged
-                .redo
-                .iter_mut()
-                .rev()
-                .take_while(|g| g.publication.is_none()),
-        )
-    {
+    for group in unpublished(&mut staged.undo).chain(unpublished(&mut staged.redo)) {
         for change in &mut group.changes {
             for slot in change.before.iter_mut().chain(&mut change.after) {
                 if let Some(mut next) = rebase_link(slot, scene.path(), &target, &base, &children)?
@@ -898,11 +882,7 @@ fn rebase_child_motion(
     current: &Entity,
 ) {
     let mut live = current.clone();
-    for group in stack
-        .iter_mut()
-        .rev()
-        .take_while(|g| g.publication.is_none())
-    {
+    for group in unpublished(stack) {
         let delta = group
             .changes
             .iter()

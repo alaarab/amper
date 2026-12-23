@@ -3,7 +3,7 @@ use amper_accounts::ticket::{Keys, Verifier};
 use amper_core::Rules;
 use amper_net::{
     replicate::{Replicate, SessionConfig},
-    server::{SeatHost, ServerMatch},
+    server::{SeatHost, ServerMatch, rooms},
     transport::*,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -109,6 +109,28 @@ impl Lobby {
         self.joins.retain(|&other| other != id);
     }
 
+    /// Frees the seat `id`'s own sign-in still holds through an earlier connection, and closes that
+    /// connection. A dropped connection looks alive until it times out. The same account signed in
+    /// elsewhere gives no right to the seat.
+    fn take_over<R: Rules, P: Replicate<R>, const U: usize, const X: usize>(
+        &mut self,
+        m: &mut ServerMatch<R, P, U, X>,
+        net: &mut impl ServerTransport,
+        id: ConnId,
+    ) -> Option<usize> {
+        let (seat, old) = (0..self.owners.len()).find_map(|i| {
+            let seated = m.seat_link(i as u8).map(|link| link.conn);
+            let offered = self.offers[i].map(|(conn, _)| conn);
+            let old = seated.or(offered)?;
+            net.same_login(old, id).then_some((i, old))
+        })?;
+        self.forget(old);
+        self.offers[seat] = None;
+        m.detach(old);
+        net.close(old, close_code::REPLACED, "the player connected again");
+        Some(seat)
+    }
+
     fn available<R: Rules, P: Replicate<R>, const U: usize, const X: usize>(
         &self,
         m: &ServerMatch<R, P, U, X>,
@@ -171,6 +193,7 @@ impl Lobby {
             }
             let existing =
                 account.and_then(|_| self.owners.iter().position(|&owner| owner == account));
+            let returned = self.take_over(m, net, id);
             let pending = account.is_some()
                 && self
                     .offers
@@ -178,7 +201,7 @@ impl Lobby {
                     .flatten()
                     .any(|&(other, _)| net.player(other).map(|p| p.account) == account);
             let free = self.available(m);
-            if !pending && let Some(i) = existing.or(free) {
+            if !pending && let Some(i) = returned.or(existing).or(free) {
                 if self.host.admit(m, id, i as u8).is_some() {
                     self.offers[i] = Some((id, now + Duration::from_secs(10)));
                 }
@@ -324,19 +347,46 @@ pub fn serve<
             let mut probes = tokio::task::JoinSet::new();
             let interrupt = tokio::signal::ctrl_c();
             tokio::pin!(interrupt);
+            let mut failure = None;
+            let mut admin_rests = start;
             loop {
                 tokio::select! {
                     _ = &mut stop => break,
                     result = &mut interrupt => { result?; break },
-                    _ = timer.tick() => lobby.pump(&mut m, &mut net, session, start.elapsed()),
+                    _ = timer.tick() => {
+                        // This match is the whole server, so a fault ends both, in order.
+                        let pump = || lobby.pump(&mut m, &mut net, session, start.elapsed());
+                        if let Err(error) = rooms::contain(std::panic::AssertUnwindSafe(pump)) {
+                            failure = Some(error);
+                            break;
+                        }
+                    },
                     Some(_) = probes.join_next() => {},
-                    socket = admin.accept(), if probes.len() < 32 => {
+                    socket = admin.accept(), if probes.len() < 32 && Instant::now() >= admin_rests => {
+                        // Out of file descriptors, for example. The match goes on without probes.
+                        let socket = match socket {
+                            Ok((socket, _)) => socket,
+                            Err(error) => {
+                                let _ = writeln!(std::io::stderr(), "admin port: {error}");
+                                admin_rests = Instant::now() + Duration::from_secs(1);
+                                continue;
+                            }
+                        };
                         let players = (0..seats).filter(|&s| m.seat_link(s as u8).is_some()).count();
                         let ready = lobby.available(&m).is_some();
-                        let response = probe(socket?.0, m.tick(), players, ready, *m.counters());
+                        let response = probe(socket, m.tick(), players, ready, *m.counters());
                         probes.spawn(timeout(Duration::from_secs(2), response));
                     }
                 }
+            }
+            if let Some(failure) = failure {
+                let offered = lobby.offers.iter().flatten().map(|&(conn, _)| conn);
+                for conn in m.connections().chain(offered) {
+                    net.close(conn, close_code::ROOM_FAILED, rooms::ROOM_FAILED);
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                // The world may be half changed: the last good checkpoint stays as it is.
+                return Err(failure.into());
             }
             for s in 0..seats {
                 if let Some(link) = m.seat_link(s as u8) {
@@ -364,3 +414,6 @@ pub fn serve<
             Ok::<_, Error>(())
         })
 }
+
+#[cfg(test)]
+mod tests;

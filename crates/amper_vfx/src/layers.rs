@@ -380,16 +380,7 @@ impl Draw<'_> {
             runtime_shape(layer, if looped { DUST } else { CORE }),
         );
         let seed = self.instance.spawn.seed;
-        let count = match layer.count.as_ref() {
-            Some(Count::Fixed(count)) => *count,
-            Some(Count::Range([lo, hi])) => {
-                let n = hi.saturating_sub(*lo).saturating_add(1);
-                lo.saturating_add((random(seed, 0) * n as f32) as u32)
-            }
-            None if looped => 6,
-            None => 1,
-        }
-        .min(64);
+        let count = particle_count(layer, seed, if looped { 6 } else { 1 }).min(64);
         let lifespan = layer.life.unwrap_or([self.instance.life; 2]);
         let speed = layer
             .speed
@@ -474,15 +465,7 @@ impl Draw<'_> {
     fn drift(&mut self, layer: &QuadLayer, f: LayerFrame, half_extents: Vec3) {
         let template = self.quad(layer, f, runtime_shape(layer, DUST));
         let seed = self.instance.spawn.seed;
-        let count = match layer.count.as_ref() {
-            Some(Count::Fixed(count)) => *count,
-            Some(Count::Range([lo, hi])) => {
-                let n = hi.saturating_sub(*lo).saturating_add(1);
-                lo.saturating_add((random(seed, 0) * n as f32) as u32)
-            }
-            None => 64,
-        }
-        .min(VOLUME_PARTICLES);
+        let count = particle_count(layer, seed, 64).min(VOLUME_PARTICLES);
         let extent = half_extents.abs() * 2.0;
         let velocity = Vec3::from_array(layer.velocity.unwrap_or([0.0; 3]));
         let pace = layer.speed.unwrap_or([1.0; 2]);
@@ -615,6 +598,18 @@ pub(crate) fn telegraph_quad(t: Telegraph, queue: i32, projection_height: f32) -
         additive: false,
         ..Quad::default()
     })
+}
+
+/// How many particles a layer emits for this seed, before any cap.
+fn particle_count(layer: &QuadLayer, seed: u32, default: u32) -> u32 {
+    match layer.count.as_ref() {
+        Some(Count::Fixed(count)) => *count,
+        Some(Count::Range([lo, hi])) => {
+            let n = hi.saturating_sub(*lo).saturating_add(1);
+            lo.saturating_add((random(seed, 0) * n as f32) as u32)
+        }
+        None => default,
+    }
 }
 
 pub(super) fn random(seed: u32, index: u32) -> f32 {

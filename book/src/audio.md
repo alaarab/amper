@@ -3,3 +3,28 @@
 Choose a bus for each sound and set limits for overlapping cues. On the web, check the unlock rules before scheduling music.
 
 {{#include ../../docs/specs/client.md:audio}}
+
+## Keep a large bank small in memory
+
+A decoded clip takes many times the memory of its file. When one match needs
+only a part of a bank, load it on demand.
+
+```rust,ignore
+audio.load_bank_on_demand(&voices, |file| Ok(files.read(file)?))?;
+audio.set_prepared_budget(Some(64 * 1024 * 1024));
+
+// The units of this match are known.
+audio.prepare(units.iter().flat_map(|unit| unit.voices()));
+// Hold the start until `audio.decoded()`.
+```
+
+`prepare` decodes on a thread, or between frames in a browser. A cue that is
+played before it is ready decodes in that frame, so it is never late or silent.
+`AudioStats::decoded_late` counts these. If it rises during a match, prepare
+more cues or raise the budget.
+
+Above the budget, the cues used longest ago drop their samples and decode again
+when needed. Cues with a playing voice keep theirs. `Audio::prepared_bytes`
+shows the current size.
+
+Music on the music bus streams as before.

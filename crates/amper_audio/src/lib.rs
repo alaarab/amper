@@ -48,6 +48,7 @@ mod bank;
 mod routing;
 pub use routing::{BusMix, Occlusion, Steal};
 mod fx;
+mod held;
 mod layout;
 mod mixer;
 mod opus;
@@ -58,6 +59,8 @@ mod output;
 mod score;
 pub use score::Boundary;
 mod spatial;
+#[cfg(not(target_arch = "wasm32"))]
+mod stream;
 #[cfg(any(target_arch = "wasm32", test))]
 mod web_music;
 
@@ -367,6 +370,9 @@ pub struct AudioStats {
     pub dropped_while_suspended: u64,
     /// Deferred clips that failed to decode and left their cues silent, each logged once.
     pub decode_errors: u64,
+    /// Cues from [`Audio::load_bank_on_demand`] that were played before [`Audio::prepare`] had them ready, so the
+    /// play decoded them in its frame.
+    pub decoded_late: u64,
 }
 
 /// Playback state owned by [`Audio`] and addressed through a [`VoiceHandle`].
@@ -538,7 +544,13 @@ impl MusicTrack {
 
 type FootstepCue = dyn Fn(RigId, u8, f32, SurfaceId) -> Option<(SoundId, PlayParams)>;
 
-/// A bank from [Audio::load_bank_deferred] whose clips are still decoding: natively on a thread, in the browser
+/// Where a pending decode gets its clips: a thread's results, or in the browser the clips themselves.
+#[cfg(not(target_arch = "wasm32"))]
+type DecodeSource = std::sync::mpsc::Receiver<Vec<Result<Media, String>>>;
+#[cfg(target_arch = "wasm32")]
+type DecodeSource = Vec<bank::ClipJob>;
+
+/// A bank from [Audio::load_bank_deferred], or cues from [Audio::prepare], whose clips are still decoding: natively on a thread, in the browser
 /// between frames ([Audio::begin_frame]) and, for a cue played before its turn, at once.
 struct Decoding {
     path: DataPath,
@@ -547,7 +559,7 @@ struct Decoding {
     /// Which failed clips were already logged, so that cues sharing one do not warn once each.
     logged: Vec<bool>,
     #[cfg(not(target_arch = "wasm32"))]
-    done: std::sync::mpsc::Receiver<Vec<Result<Media, String>>>,
+    done: DecodeSource,
     #[cfg(target_arch = "wasm32")]
     jobs: Vec<Option<bank::ClipJob>>,
     /// The next job [Audio::begin_frame]'s decode pass starts at: earlier jobs are decoded or skipped for good.
@@ -661,6 +673,8 @@ const RESUME_RETRY: f64 = 1.0;
 pub struct Audio {
     sounds: IdMap<String, Cue>,
     decoding: Vec<Decoding>,
+    held: Vec<held::Held>,
+    prepared_budget: Option<usize>,
     voices: Pool<Voice>,
     /// Stopped voices still fading out, at most one per pool slot.
     fading: Vec<Fading>,
@@ -732,6 +746,8 @@ impl Audio {
         Self {
             sounds: IdMap::new(),
             decoding: Vec::new(),
+            held: Vec::new(),
+            prepared_budget: None,
             voices: Pool::with_capacity(voices),
             fading: Vec::with_capacity(voices),
             capacity: voices,
@@ -912,55 +928,85 @@ impl Audio {
         let (bank, clips) = Bank::read(path, Some(read), &self.buses)?;
         bank.validate(path)?;
         let names: Vec<String> = bank.sounds.iter().map(|(name, _)| name.clone()).collect();
+        if names.is_empty() {
+            return self.install(bank);
+        }
         let job_count = clips.jobs.len();
         // Start the worker before changing the mixer, so a failed spawn leaves the loaded cues as they were.
-        #[cfg(not(target_arch = "wasm32"))]
-        let done = if names.is_empty() {
-            None
-        } else {
-            let (send, done) = std::sync::mpsc::channel();
-            let jobs = clips.jobs;
-            let decoded_bytes = Arc::clone(&self.decoded_bytes);
-            #[cfg(all(test, not(target_arch = "wasm32")))]
-            let gate = self.decode_gate.take();
-            // One path for production and tests, so a test that drops the receiver exercises the real send too.
-            let work = move || {
-                let _ = send.send(bank::decode_all(jobs, false, decoded_bytes));
-            };
-            std::thread::Builder::new()
-                .name("amper-audio-decode".into())
-                .spawn(move || {
-                    #[cfg(all(test, not(target_arch = "wasm32")))]
-                    if let Some(gate) = gate {
-                        let _ = gate.started.send(());
-                        let _ = gate.release.recv();
-                        work();
-                        let _ = gate.finished.send(());
-                        return;
-                    }
-                    work();
-                })?;
-            Some(done)
-        };
+        let source = self.decode_source(clips.jobs)?;
         self.install(bank)?;
         let cues: Vec<(SoundId, Vec<usize>)> = names
             .iter()
             .zip(clips.uses)
             .filter_map(|(name, uses)| Some((self.sound(name)?, uses)))
             .collect();
-        if cues.is_empty() {
-            return Ok(());
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        let Some(done) = done else {
-            return Ok(());
+        self.queue_decoding(path, cues, job_count, source);
+        Ok(())
+    }
+
+    /// Decodes clips off the frame and attaches them to installed cues.
+    fn start_decoding(
+        &mut self,
+        path: &DataPath,
+        jobs: Vec<bank::ClipJob>,
+        cues: Vec<(SoundId, Vec<usize>)>,
+    ) -> Result<(), Error> {
+        let job_count = jobs.len();
+        let source = self.decode_source(jobs)?;
+        self.queue_decoding(path, cues, job_count, source);
+        Ok(())
+    }
+
+    /// Hands the clips to a decode thread.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn decode_source(&mut self, jobs: Vec<bank::ClipJob>) -> Result<DecodeSource, Error> {
+        let (send, done) = std::sync::mpsc::channel();
+        let decoded_bytes = Arc::clone(&self.decoded_bytes);
+        #[cfg(test)]
+        let gate = self.decode_gate.take();
+        // One path for production and tests, so a test that drops the receiver exercises the real send too.
+        let work = move || {
+            let _ = send.send(bank::decode_all(jobs, false, decoded_bytes));
         };
+        std::thread::Builder::new()
+            .name("amper-audio-decode".into())
+            .spawn(move || {
+                #[cfg(test)]
+                if let Some(gate) = gate {
+                    let _ = gate.started.send(());
+                    let _ = gate.release.recv();
+                    work();
+                    let _ = gate.finished.send(());
+                    return;
+                }
+                work();
+            })?;
+        Ok(done)
+    }
+
+    /// The browser decodes the clips between frames.
+    #[cfg(target_arch = "wasm32")]
+    #[allow(clippy::unnecessary_wraps, clippy::unused_self)] // The native twin can fail.
+    fn decode_source(&mut self, jobs: Vec<bank::ClipJob>) -> Result<DecodeSource, Error> {
+        Ok(jobs)
+    }
+
+    fn queue_decoding(
+        &mut self,
+        path: &DataPath,
+        cues: Vec<(SoundId, Vec<usize>)>,
+        job_count: usize,
+        source: DecodeSource,
+    ) {
+        if cues.is_empty() {
+            return;
+        }
         #[cfg(not(target_arch = "wasm32"))]
         let decoding = Decoding {
             path: path.clone(),
             cues,
             logged: vec![false; job_count],
-            done,
+            done: source,
         };
         #[cfg(target_arch = "wasm32")]
         let decoding = {
@@ -973,8 +1019,8 @@ impl Audio {
             Decoding {
                 path: path.clone(),
                 cues,
-                decoded: clips.jobs.iter().map(|_| None).collect(),
-                jobs: clips.jobs.into_iter().map(Some).collect(),
+                decoded: source.iter().map(|_| None).collect(),
+                jobs: source.into_iter().map(Some).collect(),
                 next_job: 0,
                 live,
                 logged: vec![false; job_count],
@@ -983,7 +1029,25 @@ impl Audio {
             }
         };
         self.decoding.push(decoding);
-        Ok(())
+    }
+
+    /// Takes a cue out of every pending decode and releases the clips only it still used.
+    fn forget_pending(&mut self, sound: SoundId) {
+        for decoding in &mut self.decoding {
+            let mut at = 0;
+            while at < decoding.cues.len() {
+                if decoding.cues[at].0 == sound {
+                    let (_, _jobs) = decoding.cues.swap_remove(at);
+                    #[cfg(target_arch = "wasm32")]
+                    decoding.release(&_jobs);
+                } else {
+                    at += 1;
+                }
+            }
+        }
+        // A decode entry with no pending cues has nothing left to attach: drop it so `decoded()` does not wait on
+        // clips no cue uses.
+        self.decoding.retain(|decoding| !decoding.cues.is_empty());
     }
 
     /// Whether no installed cue is waiting for deferred media: every deferred bank has finished decoding, including
@@ -1158,30 +1222,13 @@ impl Audio {
                 cue.last_played = old.last_played;
             }
             // The name now belongs to this bank: drop it from any pending decode, which must not attach an older
-            // bank's clips to this bank's cue, and release the clips only it still used.
-            for decoding in &mut self.decoding {
-                let mut at = 0;
-                while at < decoding.cues.len() {
-                    let replaced = {
-                        let (sound, _) = &decoding.cues[at];
-                        self.sounds
-                            .get_index(sound.0 as usize)
-                            .is_some_and(|(installed, _)| installed == &name)
-                    };
-                    if replaced {
-                        let (_, _jobs) = decoding.cues.swap_remove(at);
-                        #[cfg(target_arch = "wasm32")]
-                        decoding.release(&_jobs);
-                    } else {
-                        at += 1;
-                    }
-                }
+            // bank's clips to this bank's cue.
+            if let Some(sound) = self.sound(&name) {
+                self.forget_pending(sound);
+                self.disown_held(sound);
             }
             self.sounds.insert(name, cue);
         }
-        // A decode entry with no pending cues has nothing left to attach: drop it so `decoded()` does not wait on
-        // clips no cue uses.
-        self.decoding.retain(|decoding| !decoding.cues.is_empty());
         // Only a `ducking` section changes the rules, and it replaces all of them. A game can send the same section
         // with every bank: a rule that is installed again keeps the duck it has in progress.
         if let Some(mut rules) = bank.ducking {
@@ -1201,11 +1248,13 @@ impl Audio {
 
     /// Release the bank's reference to a synchronously loaded cue's media.
     /// Active voices own their samples through playback or a fade. The name
-    /// and ID stay reserved. Reload the bank before playing the cue again.
+    /// and ID stay reserved. Reload the bank before playing the cue again; a cue
+    /// from [`Self::load_bank_on_demand`] decodes again by itself.
     pub fn release_media(&mut self, sound: SoundId) {
         if let Some((_, cue)) = self.sounds.get_index_mut(sound.0 as usize) {
             cue.media.clear();
         }
+        self.release_held(sound);
     }
 
     /// Plays a cue using the bank's loop flag. A handle identifies just this instance.
@@ -1398,6 +1447,7 @@ impl Audio {
             None
         };
         // The play is accepted, so it may cost a decode.
+        self.decode_held(sound);
         #[cfg(any(target_arch = "wasm32", test))]
         if !self.decode_opus_voice(sound, params.seed) {
             return None;
@@ -1952,6 +2002,7 @@ impl Audio {
         if self.last_decode_frame != Some(time.index) {
             self.last_decode_frame = Some(time.index);
             self.attach_decoded();
+            self.trim_held();
             self.flush_pending_music();
         }
         #[cfg(target_arch = "wasm32")]

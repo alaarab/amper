@@ -1,0 +1,8 @@
+{
+  "screen":"bench", "layer":"hud",
+  "root":{"box":{"style":{"size":["100%","100%"]},"children":[
+    {"box":{"style":{"anchor":"top_left","left":48,"top":36,"size":[320,54],"background":[0.01,0.03,0.08,0.82]},"children":[
+      {"text":{"text":"  VANGUARD    /    40","style":{"font":"Inter","font_size":28,"colour":[0.8,0.95,1,1]}}}
+    ]}}
+  ]}}
+}

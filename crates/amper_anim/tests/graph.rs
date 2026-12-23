@@ -581,6 +581,30 @@ fn stopping_the_only_layer_clears_its_strike_after_fade_out() -> Result<(), Erro
 }
 
 #[test]
+fn a_layer_told_to_stop_every_frame_fades_out() -> Result<(), Error> {
+    let graph = r#"{"graph":"stop","layers":[{"name":"base","timeline":"world","driven":true}]}"#;
+    let mut run = Run::with_model(graph, &figure(), 1)?;
+    let base = run.layer("base");
+    let wave = run.anim.clip(FIGURE, "wave").unwrap();
+    run.anim.rig(run.rig).play(base, wave, &Play::default());
+    run.step();
+    run.step_by(0.3);
+    let full = run.weight("base");
+    assert!(full > 0.0);
+    for _ in 0..3 {
+        run.anim.rig(run.rig).stop(base, 0.1);
+        run.step_by(0.02);
+    }
+    assert!(run.weight("base") > 0.0 && run.weight("base") < full);
+    for _ in 0..6 {
+        run.anim.rig(run.rig).stop(base, 0.1);
+        run.step_by(0.02);
+    }
+    assert_eq!(run.weight("base"), 0.0);
+    Ok(())
+}
+
+#[test]
 fn an_empty_state_returns_its_layer_after_a_play_or_a_stop() -> Result<(), Error> {
     let mut run = Run::new(&worked_example())?;
     let upper = run.layer("upper");

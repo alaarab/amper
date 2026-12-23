@@ -103,7 +103,9 @@ impl Renderer {
                                 self.draws.push(Draw {
                                     scatter: Some(slot),
                                     key: (id.0, index, part, None, 0),
+                                    program: primitive.program,
                                     pipeline,
+                                    nearest_wins: nearest_wins(state),
                                     phase: state.phase,
                                     queue: state.queue,
                                     depth,

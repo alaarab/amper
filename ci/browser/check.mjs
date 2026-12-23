@@ -402,6 +402,7 @@ const KEYS = {
   Enter: { code: "Enter", key: "Enter", windowsVirtualKeyCode: 13, text: "\r" },
   Escape: { code: "Escape", key: "Escape", windowsVirtualKeyCode: 27 },
   Tab: { code: "Tab", key: "Tab", windowsVirtualKeyCode: 9 },
+  Space: { code: "Space", key: " ", windowsVirtualKeyCode: 32, text: " " },
   F7: { code: "F7", key: "F7", windowsVirtualKeyCode: 118 },
 };
 const keyOf = (name) =>
@@ -686,6 +687,25 @@ check("press", async () => {
   return "mouse and touch presses on Send activate it once with the whole line, unfinished composition included";
 });
 
+check("ime-enter", async () => {
+  // Safari ends the composition first and then reports the Enter that accepted the word, marked with key code 229.
+  const enter = (keyCode) => evaluate(`document.activeElement.dispatchEvent(
+    new KeyboardEvent("keydown", { key: "Enter", code: "Enter", keyCode: ${keyCode}, bubbles: true, cancelable: true }))`);
+  await focusField();
+  await send("Input.insertText", { text: "日本" });
+  await textIs("日本");
+  const { sent } = (await state()).text;
+  await enter(229);
+  await nextFrame("the accepting Enter is handled");
+  await nextFrame("the game has seen it");
+  expect((await state()).text.sent.length === sent.length, "the Enter that accepts a word sent the line");
+  await enter(13);
+  await until("the next Enter sends the line", state, (value) => value.text.sent.length === sent.length + 1 && value.text.sent.at(-1) === "日本");
+  await tap("Escape");
+  await until("Escape leaves the field", state, (value) => !value.text.editing);
+  return "the Enter that accepts a word stays in the field; the next one sends";
+});
+
 check("text", async () => {
   expect(!(await state()).text.editing, "the field edits before it is focused");
   await focusField();
@@ -821,6 +841,173 @@ check("menu-keys", async () => {
   await command("show");
   await until("the menu is back", state, (value) => value.text.button);
   return "after Enter in a menu, and after Enter closes it, the game's keys still arrive once, from sliders and text fields too";
+});
+
+const focusedElement = () => evaluate(`[document.activeElement?.tagName, document.activeElement?.id].join(" ")`);
+const canvasFocus = (when) => until(`the canvas has the keyboard ${when}`, activeElement, (tag) => tag === "CANVAS");
+const buttonFocus = (when) => until(`a menu button has the browser's focus ${when}`, activeElement, (tag) => tag === "BUTTON");
+const menuClosed = () => until("the menu closes", state, ({ text }) => !text.button && !text.confirm);
+/** Hides the menu, whatever had the focus, and gives the canvas the keyboard. */
+const hideMenu = async (when) => {
+  await command("hide");
+  await menuClosed();
+  await canvasFocus(when);
+};
+const showMenu = async () => {
+  await command("show-send");
+  await until("the menu is open", state, ({ text }) => text.button);
+};
+/** Opens the menu afresh, which gives its button the browser's focus. */
+const menuWithFocus = async () => {
+  await hideMenu("while the menu is hidden");
+  await showMenu();
+  await buttonFocus("after the menu opens");
+};
+/** Presses and releases Q, which must count as one press for the game and not stay held. */
+const gameKeyOnce = async (when) => {
+  const { casts } = (await state()).text;
+  await keyDown("q");
+  await until(`Q is held for the game ${when}`, state, ({ text }) => text.cast_held);
+  await keyUp("q");
+  await until(`Q is released for the game ${when}`, state, ({ text }) => !text.cast_held);
+  await nextFrame("a second copy of the key would arrive");
+  const after = (await state()).text.casts;
+  expect(after === casts + 1, `${when}: one press of Q counted ${after - casts} times`);
+};
+/** Presses `key` on Send, which must send once. */
+const sendOnce = async (key, when) => {
+  const { sent } = (await state()).text;
+  await tap(key);
+  await until(`${key} presses Send ${when}`, state, ({ text }) => text.sent.length > sent.length);
+  await nextFrame("a second press would arrive");
+  const after = (await state()).text.sent.length;
+  expect(after === sent.length + 1, `${when}: ${key} pressed Send ${after - sent.length} times`);
+};
+
+check("menu-focus", async () => {
+  // Space presses a focused button when it comes up, unlike Enter.
+  await menuWithFocus();
+  await sendOnce("Space", "in a menu");
+  expect((await activeElement()) === "BUTTON", "Space took the focus from the button");
+  await gameKeyOnce("after Space in a menu");
+
+  // Shift+Tab goes back from the button to the field, which must get the keyboard, and out of it again.
+  await menuWithFocus();
+  const { casts, value } = (await state()).text;
+  const back = async () => {
+    await keyDown("Tab", { modifiers: 8 });
+    await keyUp("Tab");
+  };
+  await back();
+  await until("Shift+Tab on the button starts editing the field", state, ({ text }) => text.editing);
+  await until("the hidden input takes the keyboard", activeElement, (tag) => tag === "INPUT");
+  await tap("q");
+  await until("the key types into the field", state, ({ text }) => text.value.length > value.length);
+  await nextFrame("a second copy of the key would arrive");
+  const typed = (await state()).text;
+  expect(typed.value.length === value.length + 1 && typed.value.includes("q"), `Q typed ${JSON.stringify(typed.value)} after ${JSON.stringify(value)}`);
+  expect(typed.casts === casts, "a key typed into the field reached the game too");
+  await back();
+  await until("Shift+Tab leaves the field", state, ({ text }) => !text.editing);
+  await canvasFocus("after Shift+Tab leaves the field");
+  await gameKeyOnce("after Shift+Tab leaves the field");
+
+  // A menu opens from another menu, and gives the focus back when it is answered.
+  for (const key of ["Enter", "Space"]) {
+    await menuWithFocus();
+    await command("open-on-send");
+    await nextFrame("the game reads the command");
+    const first = await focusedElement();
+    const { confirmed } = (await state()).text;
+    await sendOnce(key, "to open the second menu");
+    await until("the second menu opens", state, ({ text }) => text.confirm);
+    await until("the second menu's button has the browser's focus", focusedElement, (at) => at.startsWith("BUTTON") && at !== first);
+    const { sent } = (await state()).text;
+    await tap(key);
+    await until(`${key} answers the second menu`, state, ({ text }) => text.confirmed > confirmed && !text.confirm);
+    await nextFrame("the same press would reach the menu below");
+    const after = (await state()).text;
+    expect(after.confirmed === confirmed + 1, `${key} answered the second menu ${after.confirmed - confirmed} times`);
+    expect(after.sent.length === sent.length, `the ${key} that answered the second menu pressed Send below it too`);
+    await until("the first menu's button has the browser's focus again", focusedElement, (at) => at === first);
+    await gameKeyOnce("after the second menu closes");
+  }
+
+  // The menu closes under a focused slider, and under a field being edited.
+  await menuWithFocus();
+  await evaluate(`document.querySelector('[id^="amper-node-"][role="slider"]').focus()`);
+  await nextFrame("the game sees the slider's focus");
+  await hideMenu("after the menu closes under a slider");
+  await gameKeyOnce("after the menu closes under a slider");
+  await showMenu();
+  await focusField();
+  await hideMenu("after the menu closes under a text field");
+  expect(!(await state()).text.editing, "the closed menu's field is still edited");
+  await gameKeyOnce("after the menu closes under a text field");
+
+  // A key goes down in one place and comes up in another: the game must not keep it held.
+  await keyDown("q");
+  await until("Q is held for the game", state, ({ text }) => text.cast_held);
+  await showMenu();
+  await buttonFocus("after the menu opens with a key held");
+  await keyUp("q");
+  await until("Q is released after its key-up went to the menu's button", state, ({ text }) => !text.cast_held);
+  await gameKeyOnce("after a key was held into the menu");
+  await focusField();
+  await keyDown("F7");
+  await until("F7 in the field is held for the game", state, ({ text }) => text.cast_held);
+  await tap("Tab");
+  await canvasFocus("after Tab leaves the field with F7 held");
+  await keyUp("F7");
+  await until("F7 is released after the focus left the field", state, ({ text }) => !text.cast_held);
+  await gameKeyOnce("after F7 was held out of the field");
+  return "Space, Shift+Tab, a menu over a menu, closing under a slider or field, and keys held across a focus move";
+});
+
+check("menu-held-enter", async () => {
+  // The browser repeats a held key. One press opens the second menu; its repeats must not answer it.
+  await menuWithFocus();
+  await command("open-on-send");
+  await nextFrame("the game reads the command");
+  const first = await focusedElement();
+  const before = (await state()).text;
+  try {
+    await keyDown("Enter");
+    await until("Enter opens the second menu", state, ({ text }) => text.confirm);
+    await until("the second menu's button has the browser's focus", focusedElement, (at) => at.startsWith("BUTTON") && at !== first);
+    for (let repeat = 0; repeat < 3; repeat++) {
+      await keyDown("Enter", { autoRepeat: true });
+      await nextFrame("the game processes the repeat");
+    }
+    await nextFrame("the last repeat would act");
+    const { confirmed, sent } = (await state()).text;
+    expect(confirmed === before.confirmed, "holding Enter answered the menu it had just opened");
+    expect(sent.length === before.sent.length + 1, `holding Enter pressed Send ${sent.length - before.sent.length} times`);
+  } finally {
+    await keyUp("Enter");
+  }
+  await tap("Enter");
+  await until("a new press answers the second menu", state, ({ text }) => text.confirmed === before.confirmed + 1);
+  return "repeats of a held Enter do not press the button of the menu it opened";
+});
+
+check("menu-tab-return", async () => {
+  // Another tab comes in front while a menu button has the keyboard, then goes.
+  await menuWithFocus();
+  const [hiddenBefore, shownBefore] = await visibility();
+  const other = await send("Target.createTarget", { url: "about:blank" }, undefined);
+  try {
+    await send("Target.activateTarget", { targetId: other.targetId }, undefined);
+    await until("the game hears it was hidden", visibility, ([hidden]) => hidden === hiddenBefore + 1);
+  } finally {
+    await send("Target.activateTarget", { targetId }, undefined);
+    await send("Target.closeTarget", { targetId: other.targetId }, undefined);
+  }
+  await until("the game hears it is shown again", visibility, ([, shown]) => shown === shownBefore + 1);
+  await nextFrame("the page draws again");
+  await sendOnce("Enter", "after the tab returns");
+  await gameKeyOnce("after the tab returns");
+  return "a menu keeps the keyboard over a tab switch, and each key arrives once";
 });
 
 check("close-keyboard", async () => {

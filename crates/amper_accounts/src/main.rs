@@ -150,7 +150,7 @@ impl Service {
                     unreachable!()
                 };
                 let ticket = signer
-                    .sign(player(db, &s)?, &game, now)
+                    .sign_login(player(db, &s)?, &game, now, &login)
                     .map_err(|_| Error::Unavailable)?;
                 if lobby_keys.contains_key(&game) {
                     server::friends::grant(db, &login, &ticket, &game, now)?;
@@ -210,7 +210,11 @@ async fn dispatch(
             .duration_since(UNIX_EPOCH)
             .map_err(|_| Error::Unavailable)?
             .as_secs() as i64;
-        service.handle(addr.ip(), uri.path(), method, bearer, body, now)
+        // The panic is on the log. Its transaction rolls back, and the lock stays usable for the
+        // next request.
+        let mut handle = || service.handle(addr.ip(), uri.path(), method, bearer, body, now);
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(&mut handle))
+            .unwrap_or(Err(Error::Unavailable))
     })
     .await
     .unwrap_or(Err(Error::Unavailable))

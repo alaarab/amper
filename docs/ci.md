@@ -68,6 +68,9 @@ ci/browser-check.sh --allow keepalive-wss
 | `text` | A click on the field moves the keyboard to the hidden input; typing, Enter, paste, Tab and Escape do what they do natively; the game's key stays quiet while typing. |
 | `held-key` | A key held while the field takes the keyboard is released for the game (#100). |
 | `menu-keys` | After Enter in a menu, and after Enter closes it, the game's own keys still arrive, once each. So does F7 on a slider and in a text field. |
+| `menu-focus` | Space presses a menu button once. Shift+Tab goes from the button to the text field and out again. A menu that opens over another takes the focus and gives it back. A menu that closes under a slider or an edited field leaves the keyboard with the game. A key held across a focus move does not stay held. After each step the game's own key arrives once. |
+| `menu-held-enter` | The repeats of a held Enter do not press the button of the menu that the first press opened. |
+| `menu-tab-return` | A menu button that had the keyboard before a tab switch still takes Enter once afterwards, and the game's own key arrives once. |
 | `close-keyboard` | Closing the on-screen keyboard, or touching empty space, stops editing and the keyboard stays closed. A mouse click there does not stop editing. |
 | `audio-typing` | A context suspended while the hidden input has the keyboard gets a resume request within 2 s of game time and actually runs again. The engine can request it through its periodic recovery or the typed key. |
 | `hidden-tab` | A hidden page tells the game. The first restored frame's step fits the visible time measured in the page. |

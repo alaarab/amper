@@ -95,6 +95,7 @@ impl Bloom {
         mut settings: BloomSettings,
         reduced: bool,
         input: crate::PostInput,
+        selective: bool,
         collector: &crate::pipeline_stats::PipelineCollector,
         cache: Option<&PipelineCache>,
     ) -> Self {
@@ -137,7 +138,11 @@ impl Bloom {
         });
         let pipelines = ["downsample", "upsample"]
             .into_iter()
-            .chain((input == crate::PostInput::Linear).then_some("extract"))
+            .chain((input == crate::PostInput::Linear).then_some(if selective {
+                "extract_weighted"
+            } else {
+                "extract"
+            }))
             .map(|label| {
                 fullscreen(
                     crate::pipeline_stats::PipelineCtx::with_cache(device, collector, cache),

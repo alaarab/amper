@@ -1313,7 +1313,7 @@ impl SurfaceGpu {
                 format: Some(self.format()),
                 ..Default::default()
             });
-        let sample = renderer.draw_first_frame(&self.gpu, &view, self.size, frame)?;
+        let sample = renderer.draw_first_frame(&self.gpu, &view, frame)?;
         self.overlay(&view);
         #[cfg(all(feature = "capture", not(target_arch = "wasm32")))]
         if let Some(recording) = &self.recording {

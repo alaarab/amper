@@ -3,7 +3,7 @@
 //! received payload is borrowed only for the duration of its callback.
 
 mod admission;
-pub use amper_accounts::ticket::Player;
+pub use amper_accounts::ticket::{LoginId, Player};
 pub(crate) const TICKET_PREFIX: &[u8] = b"\xff\x00apt1\0";
 mod handshake;
 mod memory;
@@ -300,6 +300,10 @@ pub mod close_code {
     pub const RECEIVE_QUEUE_OVERFLOW: u16 = 7;
     pub const INCOMPATIBLE: u16 = 8;
     pub const UNAUTHORIZED: u16 = 9;
+    /// A fault closed this connection's room. The server and its other rooms keep running.
+    pub const ROOM_FAILED: u16 = 10;
+    /// Everyone the server takes is there. Trying again later can work.
+    pub const FULL: u16 = 11;
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -326,10 +330,12 @@ pub struct Close {
 impl Close {
     pub const fn from_code(code: u16) -> Self {
         let reason = match code {
-            close_code::NORMAL => CloseReason::Normal,
-            close_code::REFUSED | close_code::INCOMPATIBLE | close_code::UNAUTHORIZED => {
-                CloseReason::Refused
-            }
+            // A client must not dial back into a room that is gone.
+            close_code::NORMAL | close_code::ROOM_FAILED => CloseReason::Normal,
+            close_code::REFUSED
+            | close_code::INCOMPATIBLE
+            | close_code::UNAUTHORIZED
+            | close_code::FULL => CloseReason::Refused,
             close_code::PROTOCOL_ERROR => CloseReason::ProtocolError,
             close_code::SEND_QUEUE_OVERFLOW => CloseReason::SendQueueOverflow,
             close_code::REPLACED => CloseReason::Replaced,
@@ -344,6 +350,18 @@ impl Close {
     /// Whether the server refused the join because compatibility metadata was missing or different.
     pub const fn is_incompatible(self) -> bool {
         self.code == close_code::INCOMPATIBLE
+    }
+
+    /// Whether a fault on the server closed the match. Show the player
+    /// [`ROOM_FAILED`](crate::server::rooms::ROOM_FAILED) or words of your own.
+    pub const fn is_room_failed(self) -> bool {
+        self.code == close_code::ROOM_FAILED
+    }
+
+    /// Whether the server had no place left. Show the player
+    /// [`SERVER_FULL`](crate::flow::SERVER_FULL) or words of your own.
+    pub const fn is_full(self) -> bool {
+        self.code == close_code::FULL
     }
 
     pub const CONNECTION_LOST: Self = Self::from_code(u16::MAX);
@@ -558,6 +576,17 @@ pub trait ServerTransport {
     /// Identity verified during admission. Anonymous guests have none.
     fn player(&self, _conn: ConnId) -> Option<Player> {
         None
+    }
+    /// The sign-in the connection's ticket named, checked during admission.
+    fn login(&self, _conn: ConnId) -> Option<LoginId> {
+        None
+    }
+    /// Whether both connections proved to be the same signed-in player in the same sign-in. Then
+    /// the newer one may take the older one's place at once: the player dropped and came back. The
+    /// same account signed in elsewhere is not the same sign-in.
+    fn same_login(&self, a: ConnId, b: ConnId) -> bool {
+        let who = |conn| Some((self.player(conn)?.account, self.login(conn)?));
+        a != b && who(a).is_some_and(|a| Some(a) == who(b))
     }
     fn poll(&mut self, sink: &mut dyn FnMut(ConnId, ServerEvent<'_>));
     fn send_datagram(&mut self, conn: ConnId, payload: &[u8]) -> Result<(), SendError>;

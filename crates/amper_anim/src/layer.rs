@@ -309,7 +309,11 @@ impl LayerState {
             Some(Command::Stop(seconds)) => {
                 let duration = floor(seconds);
                 if layer.states.is_empty() {
-                    self.fade(0.0, duration);
+                    // A game may ask every frame: a fade to nothing goes on unless this one ends sooner.
+                    let left = self.fade_duration - self.fade_age;
+                    if self.goal_weight != 0.0 || duration < left {
+                        self.fade(0.0, duration);
+                    }
                 } else {
                     self.fade(entered_weight(layer, layer.initial), duration);
                     self.options = None;

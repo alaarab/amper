@@ -532,7 +532,6 @@ impl<G: Game> Live<G> {
         }
     }
 
-    /// Installs the scene renderer. Pack compilation can span later UI frames.
     /// Uploads some of the scene's textures. True once the renderer finds all of them ready.
     /// Inside its constructor they would hold up the page for seconds.
     #[cfg(target_arch = "wasm32")]
@@ -550,6 +549,7 @@ impl<G: Game> Live<G> {
         )
     }
 
+    /// Installs the scene renderer. Pack compilation can span later UI frames.
     #[cfg(target_arch = "wasm32")]
     fn build_stage_b(&mut self) -> Result<(), Error> {
         super::marks::reserve_memory(64 << 20);
@@ -583,6 +583,34 @@ impl<G: Game> Live<G> {
         self.startup.stage_b_warm();
     }
 
+    /// The confirmation state and the parts of the live game a display change acts on.
+    fn display_applier<'a>(
+        &'a mut self,
+        window: &'a Window,
+        traces: &'a mut Traces,
+    ) -> (&'a mut DisplayConfirm, DisplayApplier<'a, G>) {
+        let host = DisplayApplier {
+            runtime: &mut self.runtime,
+            surface: &mut self.surface,
+            renderer: &mut self.renderer,
+            startup: &mut self.startup,
+            acquired: &mut self.acquired,
+            notify_applied: &mut self.notify_applied,
+            #[cfg(not(target_arch = "wasm32"))]
+            window_size: &mut self.window_size,
+            #[cfg(not(target_arch = "wasm32"))]
+            placement: &self.placement,
+            #[cfg(not(target_arch = "wasm32"))]
+            snapshot: self.rollback.as_ref(),
+            reverting: false,
+            #[cfg(target_arch = "wasm32")]
+            fullscreen: &self.gestures.fullscreen,
+            window,
+            traces,
+        };
+        (&mut self.confirm, host)
+    }
+
     fn apply_requests(&mut self, window: &Window, traces: &mut Traces, key: &str) -> bool {
         let requests = self.runtime.shell_requests();
         let quit = requests.quit;
@@ -607,28 +635,9 @@ impl<G: Game> Live<G> {
         {
             self.rollback = Some(display::WindowSnapshot::capture(window));
         }
-        let mut host = DisplayApplier {
-            runtime: &mut self.runtime,
-            surface: &mut self.surface,
-            renderer: &mut self.renderer,
-            startup: &mut self.startup,
-            acquired: &mut self.acquired,
-            notify_applied: &mut self.notify_applied,
-            #[cfg(not(target_arch = "wasm32"))]
-            window_size: &mut self.window_size,
-            #[cfg(not(target_arch = "wasm32"))]
-            placement: &self.placement,
-            #[cfg(not(target_arch = "wasm32"))]
-            snapshot: self.rollback.as_ref(),
-            reverting: false,
-            #[cfg(target_arch = "wasm32")]
-            fullscreen: &self.gestures.fullscreen,
-            window,
-            traces,
-        };
-        let changed = self.confirm.dispatch(&mut host, request, now);
-        self.confirm
-            .publish(host.runtime, changed && !host.reverting);
+        let (confirm, mut host) = self.display_applier(window, traces);
+        let changed = confirm.dispatch(&mut host, request, now);
+        confirm.publish(host.runtime, changed && !host.reverting);
         #[cfg(not(target_arch = "wasm32"))]
         if !self.runtime.video_owned()
             || (self.confirm.remaining(now).is_none() && !self.confirm.recovering())
@@ -707,26 +716,8 @@ impl<G: Game> Live<G> {
         key: &str,
     ) -> bool {
         let now = Instant::now();
-        let mut host = DisplayApplier {
-            runtime: &mut self.runtime,
-            surface: &mut self.surface,
-            renderer: &mut self.renderer,
-            startup: &mut self.startup,
-            acquired: &mut self.acquired,
-            notify_applied: &mut self.notify_applied,
-            #[cfg(not(target_arch = "wasm32"))]
-            window_size: &mut self.window_size,
-            #[cfg(not(target_arch = "wasm32"))]
-            placement: &self.placement,
-            #[cfg(not(target_arch = "wasm32"))]
-            snapshot: self.rollback.as_ref(),
-            reverting: false,
-            #[cfg(target_arch = "wasm32")]
-            fullscreen: &self.gestures.fullscreen,
-            window,
-            traces,
-        };
-        let applied = self.confirm.apply(&mut host, display, now);
+        let (confirm, mut host) = self.display_applier(window, traces);
+        let applied = confirm.apply(&mut host, display, now);
         self.confirm.publish(&mut self.runtime, false);
         self.runtime.applied_scale = self.confirm.applied().render_scale;
         self.runtime.display_mut().confirm_remaining = self.confirm.remaining(now);
@@ -1148,30 +1139,39 @@ impl Compiling {
     }
 }
 
+/// The renderer's pipeline counts as a startup mark prints them.
+#[cfg(not(target_arch = "wasm32"))]
+fn pipeline_marks(renderer: &Renderer) -> String {
+    let counts = renderer.pipeline_collector().counts();
+    format!(
+        "pipelines={} render={} compute={} shaders={} materials={} post={} vfx={} ui={} shell={}",
+        counts.total(),
+        counts.render,
+        counts.compute,
+        counts.shader_modules,
+        counts.materials,
+        counts.post,
+        counts.vfx,
+        counts.ui,
+        counts.shell,
+    )
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn mark_renderer(
     renderer: &Renderer,
     confirmed: &DisplaySettings,
     renderer_started: std::time::Instant,
 ) {
-    let counts = renderer.pipeline_collector().counts();
     let (assemble_ms, modules_ms) = renderer.pipeline_collector().shader_times_ms();
     super::timing::mark(
         "renderer",
         &format!(
-            "settings_preset={:?} render_preset={:?} render_ms={:.3} assemble_ms={assemble_ms:.3} modules_ms={modules_ms:.3} pipelines={} render={} compute={} shaders={} materials={} post={} vfx={} ui={} shell={}",
+            "settings_preset={:?} render_preset={:?} render_ms={:.3} assemble_ms={assemble_ms:.3} modules_ms={modules_ms:.3} {}",
             confirmed.preset,
             renderer.preset(),
             renderer_started.elapsed().as_secs_f64() * 1000.0,
-            counts.total(),
-            counts.render,
-            counts.compute,
-            counts.shader_modules,
-            counts.materials,
-            counts.post,
-            counts.vfx,
-            counts.ui,
-            counts.shell,
+            pipeline_marks(renderer),
         ),
     );
 }
@@ -1672,6 +1672,20 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
         Ok(())
     }
 
+    fn set_focused(&mut self, focused: bool) {
+        self.focused = focused;
+        if let Some(started) = &mut self.started {
+            started
+                .runtime
+                .intro_audio_focus(focused, started.surface.playing());
+        }
+        if let Some(live) = &mut self.live {
+            live.runtime
+                .intro_audio_focus(focused, live.surface.playing());
+            live.runtime.shell_event(ShellEvent::Focused(focused));
+        }
+    }
+
     /// Follows the page's focus. The canvas's own focus also moves to the page's accessible
     /// controls and text field, and that must not mute the game as if the player had left.
     #[cfg(target_arch = "wasm32")]
@@ -1685,17 +1699,7 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
         if focused == self.focused {
             return;
         }
-        self.focused = focused;
-        if let Some(started) = &mut self.started {
-            started
-                .runtime
-                .intro_audio_focus(focused, started.surface.playing());
-        }
-        if let Some(live) = &mut self.live {
-            live.runtime
-                .intro_audio_focus(focused, live.surface.playing());
-            live.runtime.shell_event(ShellEvent::Focused(focused));
-        }
+        self.set_focused(focused);
     }
 
     fn frame(&mut self, event_loop: &ActiveEventLoop, window: &Arc<Window>) -> Result<(), Error> {
@@ -2196,22 +2200,7 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
         #[cfg(not(target_arch = "wasm32"))]
         if first_present {
             live.first_present_marked = true;
-            let counts = live.renderer.pipeline_collector().counts();
-            super::timing::mark(
-                "first-present",
-                &format!(
-                    "pipelines={} render={} compute={} shaders={} materials={} post={} vfx={} ui={} shell={}",
-                    counts.total(),
-                    counts.render,
-                    counts.compute,
-                    counts.shader_modules,
-                    counts.materials,
-                    counts.post,
-                    counts.vfx,
-                    counts.ui,
-                    counts.shell,
-                ),
-            );
+            super::timing::mark("first-present", &pipeline_marks(&live.renderer));
         }
         #[cfg(not(target_arch = "wasm32"))]
         if first_present {
@@ -2915,19 +2904,7 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> Applicat
             #[cfg(target_arch = "wasm32")]
             WindowEvent::Focused(_) => self.sync_page_focus(),
             #[cfg(not(target_arch = "wasm32"))]
-            WindowEvent::Focused(focused) => {
-                self.focused = focused;
-                if let Some(started) = &mut self.started {
-                    started
-                        .runtime
-                        .intro_audio_focus(focused, started.surface.playing());
-                }
-                if let Some(live) = &mut self.live {
-                    live.runtime
-                        .intro_audio_focus(focused, live.surface.playing());
-                    live.runtime.shell_event(ShellEvent::Focused(focused));
-                }
-            }
+            WindowEvent::Focused(focused) => self.set_focused(focused),
             WindowEvent::Occluded(occluded) => {
                 self.occluded = occluded;
                 if occluded && let Some(live) = &mut self.live {
@@ -3054,7 +3031,17 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> Applicat
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+    fn exiting(&mut self, event_loop: &ActiveEventLoop) {
+        // The system ended the app without closing the window: Quit in the macOS menu or Dock.
+        // The game cannot refuse it, but it hears of it and what it asks to save is saved.
+        if !event_loop.exiting()
+            && self.error.is_none()
+            && !crate::mobile::detect()
+            && let Some(live) = &mut self.live
+        {
+            live.runtime.shell_event(ShellEvent::CloseRequested);
+            live.save_if_asked(self.config.settings_key);
+        }
         self.remember_place(true);
         if let Some(live) = &self.live
             && live.runtime.debug_connected()

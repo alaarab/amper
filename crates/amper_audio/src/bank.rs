@@ -255,6 +255,14 @@ pub(crate) enum ClipSamples {
 }
 
 impl Clip {
+    /// The size of the clip's own sample buffer.
+    pub fn buffer_bytes(&self) -> usize {
+        match &self.samples {
+            ClipSamples::Mono(samples) => size_of_val(samples.as_ref()),
+            ClipSamples::Stereo(frames) => size_of_val(frames.as_ref()),
+        }
+    }
+
     #[cfg(test)]
     /// Wraps PCM at the given sample rate in Hz and charges its storage to the shared byte counter.
     pub fn new(sample_rate: u32, samples: ClipSamples, byte_counter: Arc<AtomicUsize>) -> Self {
@@ -404,14 +412,11 @@ impl Media {
         }
         #[cfg(not(target_arch = "wasm32"))]
         if stream {
-            use kira::sound::streaming::StreamingSoundData;
             if crate::opus::is_ogg_opus(bytes.as_ref()) {
                 let duration = crate::opus::OpusStream::new(bytes.clone())?.duration();
                 return Ok(Decoded::Media(Self::Stream { bytes, duration }));
             }
-            let duration = StreamingSoundData::from_cursor(Cursor::new(bytes.clone()))?
-                .duration()
-                .as_secs_f64();
+            let duration = crate::stream::ClipStream::new(bytes.clone())?.duration();
             return Ok(Decoded::Media(Self::Stream { bytes, duration }));
         }
         let _ = (stream, web);
@@ -506,6 +511,17 @@ struct DecoderKey {
     extra_data: Option<Box<[u8]>>,
 }
 
+/// Opens a clip's container.
+pub(crate) fn probe(bytes: ClipBytes) -> Result<Box<dyn FormatReader>, Error> {
+    let stream = MediaSourceStream::new(Box::new(Cursor::new(bytes)), Default::default());
+    Ok(symphonia::default::get_probe().probe(
+        &Default::default(),
+        stream,
+        Default::default(),
+        Default::default(),
+    )?)
+}
+
 impl Decoders {
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
@@ -529,13 +545,7 @@ impl Decoders {
     /// Starts decoding a clip, a packet at a time. It takes its decoder out of the cache, so other clips can decode
     /// before it is finished; [`Decoders::finish`] puts it back.
     fn open(&mut self, bytes: ClipBytes) -> Result<ClipDecode, Error> {
-        let stream = MediaSourceStream::new(Box::new(Cursor::new(bytes)), Default::default());
-        let reader = symphonia::default::get_probe().probe(
-            &Default::default(),
-            stream,
-            Default::default(),
-            Default::default(),
-        )?;
+        let reader = probe(bytes)?;
         let track = reader
             .default_track(TrackType::Audio)
             .ok_or("audio clip has no default track")?;

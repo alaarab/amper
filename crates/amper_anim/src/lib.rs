@@ -657,6 +657,15 @@ impl Anim {
         Ok(())
     }
 
+    /// Whether this exact revision's clips are bound here, so the loaded copy can go.
+    #[doc(hidden)]
+    pub fn holds_clips(&self, model: ModelId, revision: u64) -> bool {
+        self.models
+            .get(&model)
+            .is_some_and(|entry| entry.revision == Some(revision))
+            && self.failed_revisions.get(&model) != Some(&revision)
+    }
+
     /// Synchronizes ready models and calls `on_error` once for each rejected revision.
     ///
     /// Drops the skeleton, clips and graph bindings of an unloaded model once no rig uses
@@ -1201,20 +1210,19 @@ impl RigMut<'_> {
         }
     }
 
+    fn param_kind(&self, p: ParamId) -> Option<Kind> {
+        let unit = self.anim.unit(self.rig)?;
+        let (_, kind) = self.anim.graphs[unit.graph.0 as usize]
+            .params
+            .get_index(p.0 as usize)?;
+        Some(*kind)
+    }
+
     /// Sets a finite value, treating nonzero as true for booleans. Ignores nonfinite values,
     /// unknown parameters and foot parameters.
     pub fn set_param(&mut self, p: ParamId, v: f32) {
         amper_client_core::heap_scope!(Anim);
-        let kind = self
-            .anim
-            .unit(self.rig)
-            .and_then(|unit| {
-                self.anim.graphs[unit.graph.0 as usize]
-                    .params
-                    .get_index(p.0 as usize)
-            })
-            .map(|(_, kind)| *kind);
-        if let Some(kind) = kind
+        if let Some(kind) = self.param_kind(p)
             && kind != Kind::Foot
             && v.is_finite()
             && let Some(unit) = self.unit_mut()
@@ -1231,16 +1239,9 @@ impl RigMut<'_> {
     /// Sets a parameter declared as `foot` in the graph.
     pub fn set_foot_param(&mut self, p: ParamId, foot: Foot) {
         amper_client_core::heap_scope!(Anim);
-        let typed = self
-            .anim
-            .unit(self.rig)
-            .and_then(|unit| {
-                self.anim.graphs[unit.graph.0 as usize]
-                    .params
-                    .get_index(p.0 as usize)
-            })
-            .is_some_and(|(_, kind)| *kind == Kind::Foot);
-        if typed && let Some(unit) = self.unit_mut() {
+        if self.param_kind(p) == Some(Kind::Foot)
+            && let Some(unit) = self.unit_mut()
+        {
             unit.params[p.0 as usize] = foot as u8 as f32;
         }
         self.anim

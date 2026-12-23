@@ -1,11 +1,12 @@
 //! Packet decoding runs on the game thread. Kira consumes the bounded PCM queue.
 
-use std::{convert::Infallible, io::Cursor};
+use std::convert::Infallible;
 
 use amper_client_core::Error;
 
 use crate::{
     ClipBytes,
+    bank::probe,
     opus::{OpusTrack, is_opus},
 };
 use kira::{
@@ -16,8 +17,7 @@ use kira::{
 use rtrb::{Consumer, Producer, RingBuffer};
 use symphonia::core::{
     codecs::{CodecParameters, audio::AudioDecoder},
-    formats::{FormatReader, TrackType, probe::Hint},
-    io::MediaSourceStream,
+    formats::{FormatReader, TrackType},
 };
 
 /// Decoded frames a lane can hold ahead of playback: 1.37 s at 48 kHz, 512 KiB. The feed is topped up by a
@@ -208,13 +208,7 @@ struct Reader {
 
 impl Reader {
     fn open(bytes: ClipBytes) -> Result<Self, Error> {
-        let stream = MediaSourceStream::new(Box::new(Cursor::new(bytes)), Default::default());
-        let format = symphonia::default::get_probe().probe(
-            &Hint::default(),
-            stream,
-            Default::default(),
-            Default::default(),
-        )?;
+        let format = probe(bytes)?;
         let track = format
             .default_track(TrackType::Audio)
             .ok_or("music has no audio track")?;

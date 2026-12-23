@@ -5,6 +5,13 @@ use winit::keyboard::{KeyCode::*, PhysicalKey::Code};
 mod picker;
 use picker::Picker;
 
+fn finite(text: &str) -> io::Result<f32> {
+    text.parse::<f32>()
+        .ok()
+        .filter(|v| v.is_finite())
+        .ok_or_else(|| io::Error::other("Enter a finite number"))
+}
+
 pub(super) fn surface(
     bytes: &[u8],
     browser: &AssetBrowser,
@@ -76,11 +83,7 @@ impl Controls {
         if let Some((id, text)) = &self.edit
             && !text.is_empty()
         {
-            let v = text
-                .parse::<f32>()
-                .ok()
-                .filter(|v| v.is_finite())
-                .ok_or_else(|| io::Error::other("Enter a finite number"))?;
+            let v = finite(text)?;
             *draft = write_number(draft, *id, v)?;
         }
         self.edit = None;

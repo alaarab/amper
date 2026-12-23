@@ -44,6 +44,68 @@ impl<T, const N: usize> Default for Slots<T, N> {
     }
 }
 
+/// Which slots of a sent view were empty on purpose, so that their old entity is gone for good.
+pub(crate) trait Vacancy<const N: usize> {
+    fn vacant(&self) -> [bool; N];
+}
+
+impl<T, const N: usize> Vacancy<N> for Slots<T, N> {
+    fn vacant(&self) -> [bool; N] {
+        std::array::from_fn(|slot| self.entities[slot].is_none() && !self.stale[slot])
+    }
+}
+
+/// [`Slots`] that writes memory for its entities only: the empty slots of a sparse table cost
+/// nothing. The space for a full table is reserved once, so storing a view never allocates.
+pub(crate) struct Packed<T, const N: usize> {
+    entities: Vec<(u16, T)>,
+    stale: [bool; N],
+    despawned: [Option<Despawn>; N],
+}
+
+impl<T, const N: usize> Default for Packed<T, N> {
+    fn default() -> Self {
+        Self {
+            entities: Vec::with_capacity(N),
+            stale: [false; N],
+            despawned: [None; N],
+        }
+    }
+}
+
+impl<T: Clone, const N: usize> Packed<T, N> {
+    pub fn store(&mut self, table: Slots<T, N>) {
+        self.entities.clear();
+        let taken = table.entities.into_iter().enumerate();
+        self.entities
+            .extend(taken.filter_map(|(slot, entity)| Some((slot as u16, entity?))));
+        self.stale = table.stale;
+        self.despawned = table.despawned;
+    }
+
+    pub fn table(&self) -> Slots<T, N> {
+        let mut table = Slots {
+            entities: std::array::from_fn(|_| None),
+            stale: self.stale,
+            despawned: self.despawned,
+        };
+        for (slot, entity) in &self.entities {
+            table.entities[usize::from(*slot)] = Some(entity.clone());
+        }
+        table
+    }
+}
+
+impl<T, const N: usize> Vacancy<N> for Packed<T, N> {
+    fn vacant(&self) -> [bool; N] {
+        let mut vacant = self.stale.map(|stale| !stale);
+        for (slot, _) in &self.entities {
+            vacant[usize::from(*slot)] = false;
+        }
+        vacant
+    }
+}
+
 pub(crate) const fn slot_bits<const N: usize>() -> u8 {
     (usize::BITS - N.saturating_sub(1).leading_zeros()) as u8
 }
@@ -123,14 +185,9 @@ impl<const N: usize> Assignment<N> {
         table
     }
 
-    pub fn acknowledge<T>(&mut self, seq: u16, view: &Slots<T, N>) {
-        for (assigned, (entity, stale)) in self
-            .slots
-            .iter_mut()
-            .zip(view.entities.iter().zip(view.stale))
-        {
-            if entity.is_none()
-                && !stale
+    pub fn acknowledge(&mut self, seq: u16, view: &impl Vacancy<N>) {
+        for (assigned, vacant) in self.slots.iter_mut().zip(view.vacant()) {
+            if vacant
                 && let Assigned::Quarantined { removed, .. } = *assigned
                 && (seq == removed || newer(seq, removed))
             {
@@ -143,6 +200,30 @@ impl<const N: usize> Assignment<N> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_packed_table_gives_back_what_was_stored_and_reuses_its_space() {
+        let mut packed = Packed::<u32, 128>::default();
+        let space = packed.entities.capacity();
+        let start = packed.entities.as_ptr();
+        for taken in [0..0, 0..128, 40..43] {
+            let mut table = Slots::default();
+            for slot in taken {
+                table.entities[slot] = Some(slot as u32 * 3);
+                table.stale[slot] = slot % 2 == 0;
+            }
+            table.stale[127] = true;
+            table.despawned[5] = Some(Despawn::Hidden);
+            packed.store(table.clone());
+            let back = packed.table();
+            assert_eq!(back.entities, table.entities);
+            assert_eq!(back.stale, table.stale);
+            assert_eq!(back.despawned, table.despawned);
+            assert_eq!(packed.vacant(), table.vacant());
+            assert_eq!(packed.entities.capacity(), space);
+            assert_eq!(packed.entities.as_ptr(), start);
+        }
+    }
 
     #[test]
     fn reused_slot_waits_for_acknowledged_despawn() {

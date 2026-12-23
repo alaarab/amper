@@ -108,7 +108,7 @@ impl Accounts {
         source: IpAddr,
         now: i64,
     ) -> Result<SignedIn, Error> {
-        self.sources.take(source.to_canonical(), now)?;
+        self.sources.take(network(source), now)?;
         let mut token = Token([0; 32]);
         getrandom::fill(&mut token.0).map_err(|_| Error::Unavailable)?;
         let tx = db.transaction()?;
@@ -152,7 +152,7 @@ impl Accounts {
             return Ok(Outcome::SignedOut);
         }
 
-        let source = source.to_canonical();
+        let source = network(source);
         self.sources.take(source, now)?;
         let result = match request {
             Request::Create { username, password } => {
@@ -398,6 +398,15 @@ fn session(db: &Connection, now: i64, token: &Token) -> Result<SignedIn, Error> 
     .ok_or(Error::SessionExpired)
 }
 
+/// The address an attempt counts against: an IPv6 /64, the smallest block a provider hands to one
+/// subscriber, or an IPv4 address.
+fn network(source: IpAddr) -> IpAddr {
+    match source.to_canonical() {
+        IpAddr::V6(ip) => IpAddr::V6((u128::from(ip) & !u128::from(u64::MAX)).into()),
+        ip => ip,
+    }
+}
+
 struct Gate<K> {
     buckets: BTreeMap<K, Bucket>,
     attempts: u8,
@@ -413,7 +422,7 @@ struct Bucket {
     seen: i64,
 }
 
-impl<K: Ord> Gate<K> {
+impl<K: Ord + Clone> Gate<K> {
     fn new(attempts: u8, capacity: usize) -> Self {
         Self {
             buckets: BTreeMap::new(),
@@ -423,8 +432,20 @@ impl<K: Ord> Gate<K> {
     }
 
     fn take(&mut self, key: K, now: i64) -> Result<(), Error> {
-        if self.buckets.len() >= self.capacity {
+        if self.buckets.len() >= self.capacity && !self.buckets.contains_key(&key) {
             self.buckets.retain(|_, bucket| bucket.seen + 900 > now);
+            // Still full: a newcomer takes the place of whoever tried longest ago, never of one
+            // that is locked out.
+            if self.buckets.len() >= self.capacity
+                && let Some(oldest) = self
+                    .buckets
+                    .iter()
+                    .filter(|(_, bucket)| bucket.blocked_until <= now)
+                    .min_by_key(|(_, bucket)| bucket.seen)
+                    .map(|(key, _)| key.clone())
+            {
+                self.buckets.remove(&oldest);
+            }
         }
         let full = self.buckets.len() >= self.capacity;
         let bucket = match self.buckets.entry(key) {

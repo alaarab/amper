@@ -4,7 +4,7 @@ Generated from `Cargo.lock` by `cargo run -p amper_tools --bin amper -- third-pa
 stale. It lists every locked registry crate for every target, so a given build links a subset. Vendored
 source ports are in [third-party.md](third-party.md); the licence policy is `deny.toml`.
 
-824 crates.
+828 crates.
 
 ## Licences
 
@@ -13,7 +13,7 @@ source ports are in [third-party.md](third-party.md); the licence policy is `den
 | (Apache-2.0 OR ISC OR MIT-0) AND (Apache-2.0 OR ISC OR MIT) AND Apache-2.0 AND ISC AND BSD-3-Clause | 1 |
 | (MIT OR Apache-2.0) AND Unicode-3.0 | 1 |
 | 0BSD OR MIT OR Apache-2.0 | 1 |
-| Apache-2.0 | 48 |
+| Apache-2.0 | 50 |
 | Apache-2.0 / MIT | 1 |
 | Apache-2.0 AND ISC | 1 |
 | Apache-2.0 AND MIT | 1 |
@@ -35,7 +35,7 @@ source ports are in [third-party.md](third-party.md); the licence policy is `den
 | CC0-1.0 | 3 |
 | CDLA-Permissive-2.0 | 3 |
 | ISC | 6 |
-| MIT | 170 |
+| MIT | 172 |
 | MIT / Apache-2.0 | 3 |
 | MIT AND BSD-3-Clause | 1 |
 | MIT AND Zlib | 1 |
@@ -389,6 +389,8 @@ source ports are in [third-party.md](third-party.md); the licence policy is `den
 | libcrux-sha2 | 0.0.9 | Apache-2.0 | crates.io |
 | libcrux-traits | 0.0.9 | Apache-2.0 | crates.io |
 | libdbus-sys | 0.2.7 | Apache-2.0/MIT | crates.io |
+| libdeflate-sys | 1.27.1 | Apache-2.0 | crates.io |
+| libdeflater | 1.27.1 | Apache-2.0 | crates.io |
 | libloading | 0.8.9 | ISC | crates.io |
 | libloading | 0.9.1 | ISC | crates.io |
 | libm | 0.2.16 | MIT | crates.io |
@@ -497,6 +499,7 @@ source ports are in [third-party.md](third-party.md); the licence policy is `den
 | ordered-stream | 0.2.0 | MIT OR Apache-2.0 | crates.io |
 | os_pipe | 1.2.3 | MIT | crates.io |
 | owned_ttf_parser | 0.25.3 | Apache-2.0 | crates.io |
+| oxipng | 10.2.1 | MIT | crates.io |
 | parking | 2.2.1 | Apache-2.0 OR MIT | crates.io |
 | parking_lot | 0.12.5 | MIT OR Apache-2.0 | crates.io |
 | parking_lot_core | 0.9.12 | MIT OR Apache-2.0 | crates.io |
@@ -579,6 +582,7 @@ source ports are in [third-party.md](third-party.md); the licence policy is `den
 | regex-syntax | 0.8.12 | MIT OR Apache-2.0 | crates.io |
 | renderdoc-sys | 1.1.0 | MIT OR Apache-2.0 | crates.io |
 | reqwest | 0.12.28 | MIT OR Apache-2.0 | crates.io |
+| rgb | 0.8.53 | MIT | crates.io |
 | rhai | 1.27.0 | MIT OR Apache-2.0 | crates.io |
 | rhai_codegen | 3.3.0 | MIT OR Apache-2.0 | crates.io |
 | rind | 0.3.2 | (Apache-2.0 OR ISC OR MIT-0) AND (Apache-2.0 OR ISC OR MIT) AND Apache-2.0 AND ISC AND BSD-3-Clause | crates.io |

@@ -101,6 +101,34 @@ impl Rotation {
     }
 }
 
+/// The quads of `new` from the first to the last that `old` does not already hold in its place.
+fn changed(old: &[Instance], new: &[Instance]) -> std::ops::Range<usize> {
+    let differs = |at: &usize| {
+        old.get(*at)
+            .is_none_or(|old| bytemuck::bytes_of(old) != bytemuck::bytes_of(&new[*at]))
+    };
+    let Some(first) = (0..new.len()).find(differs) else {
+        return 0..0;
+    };
+    let last = (first..new.len()).rfind(differs).unwrap_or(first);
+    first..last + 1
+}
+
+#[test]
+fn only_the_quads_between_the_first_and_last_change_are_sent() {
+    let quads = |marks: &[u8]| -> Vec<Instance> {
+        let quad = |&mark| bytemuck::pod_read_unaligned(&[mark; size_of::<Instance>()]);
+        marks.iter().map(quad).collect()
+    };
+    let sent = |old: &[u8], new: &[u8]| changed(&quads(old), &quads(new));
+    assert_eq!(sent(&[], &[1, 2]), 0..2);
+    assert_eq!(sent(&[1, 2, 3], &[1, 2, 3]), 0..0);
+    assert_eq!(sent(&[1, 2, 3], &[1, 2]), 0..0);
+    assert_eq!(sent(&[1, 2, 3, 4], &[1, 9, 3, 9]), 1..4);
+    assert_eq!(sent(&[1, 2, 3, 4], &[1, 9, 3, 4]), 1..2);
+    assert_eq!(sent(&[1, 2], &[1, 2, 3, 4]), 2..4);
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub(crate) struct Instance {
@@ -519,11 +547,16 @@ struct ImageRegion {
     blit: Blit,
 }
 
+/// Supplies an image's RGBA8 pixels whenever a renderer needs them.
+pub(crate) type ImageSource = Box<dyn Fn() -> Result<Vec<u8>, Error>>;
+
 struct Image {
     msdf_range: f32,
     region: ImageRegion,
+    /// With gutter. Empty once uploaded when there is a `source`.
     pixels: Vec<u8>,
     dirty: bool,
+    source: Option<ImageSource>,
 }
 
 impl Image {
@@ -541,6 +574,21 @@ impl Image {
             dest[4 + row_bytes..].copy_from_slice(&source[row_bytes - 4..]);
         }
         self.dirty = true;
+    }
+
+    /// Gets dropped pixels back for a new renderer. Returns whether there is something to upload.
+    fn restore(&mut self, name: &str) -> bool {
+        if self.pixels.is_empty()
+            && let Some(source) = &self.source
+        {
+            let Blit { w, h, .. } = self.region.blit;
+            match source() {
+                Ok(rgba) if rgba.len() == (w * h * 4) as usize => self.write(&rgba),
+                Ok(_) => log::warn!("UI image {name}: its source gave another size"),
+                Err(error) => log::warn!("UI image {name}: {error}"),
+            }
+        }
+        !self.pixels.is_empty()
     }
 }
 
@@ -724,6 +772,7 @@ impl Images {
                 region,
                 pixels: Vec::new(),
                 dirty: false,
+                source: None,
             };
             if let Some(previous) = previous {
                 self.pages[previous.page as usize].release(previous.blit);
@@ -735,8 +784,20 @@ impl Images {
         let image = self.names.get_mut(name).unwrap();
         image.write(rgba);
         image.msdf_range = 0.0;
+        image.source = None;
         self.dirty = true;
         self.targets.swap_remove(name);
+        Ok(())
+    }
+
+    pub(crate) fn register_from(
+        &mut self,
+        name: &str,
+        size: [u32; 2],
+        source: ImageSource,
+    ) -> Result<(), Error> {
+        self.register(name, size, &source()?)?;
+        self.names.get_mut(name).unwrap().source = Some(source);
         Ok(())
     }
 
@@ -967,6 +1028,8 @@ pub(crate) struct Renderer {
     target_stamp: u64,
     format: TextureFormat,
     instances: Buffer,
+    /// What `instances` holds. Quads a shorter frame left behind stay in both.
+    sent: Vec<Instance>,
     viewport: Buffer,
     atlas: Texture,
     images: Texture,
@@ -1005,7 +1068,9 @@ fn texture(
             sample_count: 1,
             dimension: TextureDimension::D2,
             format,
-            usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
+            usage: TextureUsages::TEXTURE_BINDING
+                | TextureUsages::COPY_DST
+                | TextureUsages::COPY_SRC,
             view_formats: &[],
         })
     )
@@ -1051,6 +1116,25 @@ fn image_texture(device: &Device, pages: u32, height: u32) -> Texture {
         layers,
         TextureFormat::Rgba8Unorm,
     )
+}
+
+/// Copies what an outgrown atlas holds into the same place of its replacement.
+fn copy_layers(gpu: &GpuCx<'_>, old: &Texture, new: &Texture) {
+    let layers = old.depth_or_array_layers().min(new.depth_or_array_layers());
+    amper_client_core::heap_scope!(Wgpu, {
+        // Commit independently of the caller's encoder, so later writes land on top.
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        encoder.copy_texture_to_texture(
+            old.as_image_copy(),
+            new.as_image_copy(),
+            Extent3d {
+                width: old.width(),
+                height: old.height().min(new.height()),
+                depth_or_array_layers: layers,
+            },
+        );
+        gpu.queue.submit([encoder.finish()]);
+    });
 }
 
 fn bind_textures(
@@ -1297,6 +1381,7 @@ impl Renderer {
             target_stamp: 0,
             format,
             instances,
+            sent: Vec::with_capacity(2_048),
             viewport,
             atlas,
             images,
@@ -1322,8 +1407,12 @@ impl Renderer {
         let grew = self.image_pages < image_pages
             || (image_pages > 0 && self.images.height() < image_height);
         if grew {
-            // Restore registered images below when either dimension grows.
-            self.images = image_texture(gpu.device, image_pages, image_height);
+            let grown = image_texture(gpu.device, image_pages, image_height);
+            // A new renderer's texture holds nothing yet, and one without pages is a placeholder.
+            if !new && self.image_pages > 0 {
+                copy_layers(gpu, &self.images, &grown);
+            }
+            self.images = grown;
         }
         let glyph_pages = text.atlas_layers();
         let glyph_height = text.atlas_height().max(self.atlas.height());
@@ -1364,17 +1453,27 @@ impl Renderer {
             );
             self.size = size;
         }
-        if !paint.instances.is_empty() {
+        let changed = changed(&self.sent, &paint.instances);
+        if !changed.is_empty() {
+            let known = self.sent.len().min(changed.end);
+            self.sent[changed.start..known].copy_from_slice(&paint.instances[changed.start..known]);
+            self.sent
+                .extend_from_slice(&paint.instances[known..changed.end]);
             amper_client_core::heap_scope!(
                 Wgpu,
-                gpu.queue
-                    .write_buffer(&self.instances, 0, bytemuck::cast_slice(&paint.instances))
+                gpu.queue.write_buffer(
+                    &self.instances,
+                    (changed.start * size_of::<Instance>()) as u64,
+                    bytemuck::cast_slice(&paint.instances[changed.clone()]),
+                )
             );
         }
-        if std::mem::take(&mut images.dirty) || new || grew {
-            for image in images.names.values_mut() {
+        if std::mem::take(&mut images.dirty) || new {
+            for (name, image) in images.names.iter_mut() {
                 let ImageRegion { page, blit } = image.region;
-                if page < image_pages && (std::mem::take(&mut image.dirty) || new || grew) {
+                if page < image_pages
+                    && (std::mem::take(&mut image.dirty) || new && image.restore(name))
+                {
                     let area = blit.with_gutter();
                     upload(
                         gpu.queue,
@@ -1384,12 +1483,16 @@ impl Renderer {
                         area,
                         area.w * 4,
                     );
+                    image.dirty = false;
+                    if image.source.is_some() {
+                        image.pixels = Vec::new();
+                    }
                 }
             }
         }
         FrameUploads {
             uniform_bytes: usize::from(viewport_changed) * size_of::<[f32; 4]>(),
-            instance_bytes: size_of_val(paint.instances.as_slice()),
+            instance_bytes: changed.len() * size_of::<Instance>(),
         }
     }
 

@@ -1,7 +1,7 @@
 //! One in-memory service per game. Guest names last for one connection.
 #[cfg(not(target_arch = "wasm32"))]
 pub mod authenticated;
-use amper_net::lobby::*;
+use amper_net::{flow::SERVER_FULL, lobby::*, server::rooms};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex},
@@ -9,6 +9,7 @@ use std::{
 };
 
 const MAX_RETAINED: usize = 4096;
+const FAULT: &str = "The lobby could not do that. Please try again.";
 
 // wall-clock: disconnected account retention follows the HTTP timeout.
 #[allow(clippy::disallowed_methods)]
@@ -16,6 +17,7 @@ fn retention_time() -> Instant {
     Instant::now()
 }
 
+#[derive(Clone)]
 struct Invitation {
     sender: String,
     party: String,
@@ -30,6 +32,7 @@ enum Access {
     SameGame,
 }
 
+#[derive(Clone)]
 struct Membership {
     current_game: bool,
     names: BTreeSet<String>,
@@ -37,7 +40,7 @@ struct Membership {
     installed: u64,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Guest {
     friends: BTreeSet<String>,
     // Full account membership, independent of same-game presence. None
@@ -51,7 +54,7 @@ struct Guest {
     ticket: Option<(String, Instant)>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct World {
     guests: BTreeMap<String, Guest>,
     parties: BTreeMap<String, Party>,
@@ -63,7 +66,15 @@ struct World {
 }
 
 #[derive(Default, Clone)]
-pub struct Server(Arc<Mutex<World>>);
+pub struct Server(Arc<Mutex<World>>, Option<usize>);
+
+/// The lobby outlives any one guest's fault: the log has the error and the guest is told.
+fn told<T>(result: Result<T, rooms::Failure>) -> Result<T, &'static str> {
+    result.map_err(|failure| {
+        rooms::log(format_args!("event=lobby_failed {failure}"));
+        FAULT
+    })
+}
 
 pub struct Session {
     server: Server,
@@ -72,25 +83,38 @@ pub struct Session {
 }
 
 impl Server {
+    /// Takes at most `players` at a time. The next one gets [`SERVER_FULL`] as the error of
+    /// [`connect`](Self::connect). `Server::default()` has no limit.
+    #[must_use]
+    pub fn with_player_limit(mut self, players: usize) -> Self {
+        self.1 = Some(players);
+        self
+    }
+
     pub fn connect(&self, name: &str) -> Result<Session, &'static str> {
-        let mut world = self.0.lock().unwrap();
         if name.is_empty()
             || name.len() > 32
             || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
         {
             return Err("invalid name");
         }
-        if world.guests.contains_key(name) {
-            return Err("name taken");
-        }
-        let account_friends = world.retained.remove(name).map(|(_, list)| list);
-        world.guests.insert(
-            name.into(),
-            Guest {
-                account_friends,
-                ..Guest::default()
-            },
-        );
+        told(rooms::edit(&self.0, |world| {
+            if world.guests.contains_key(name) {
+                return Err("name taken");
+            }
+            if self.1.is_some_and(|limit| world.guests.len() >= limit) {
+                return Err(SERVER_FULL);
+            }
+            let account_friends = world.retained.remove(name).map(|(_, list)| list);
+            world.guests.insert(
+                name.into(),
+                Guest {
+                    account_friends,
+                    ..Guest::default()
+                },
+            );
+            Ok(())
+        }))??;
         Ok(Session {
             server: self.clone(),
             name: name.into(),
@@ -100,60 +124,81 @@ impl Server {
 
     /// Consume a bearer ticket exactly once, returning the connected guest.
     pub fn redeem(&self, token: &str) -> Option<String> {
-        let mut world = self.0.lock().unwrap();
-        let (id, g) = world
-            .guests
-            .iter_mut()
-            .find(|(_, g)| g.ticket.as_ref().is_some_and(|(t, _)| t == token))?;
-        let (_, start) = g.ticket.take()?;
-        (start.elapsed() < Duration::from_secs(60)).then(|| id.clone())
+        told(rooms::edit(&self.0, |world| {
+            let (id, g) = world
+                .guests
+                .iter_mut()
+                .find(|(_, g)| g.ticket.as_ref().is_some_and(|(t, _)| t == token))?;
+            let (_, start) = g.ticket.take()?;
+            (start.elapsed() < Duration::from_secs(60)).then(|| id.clone())
+        }))
+        .ok()?
     }
 }
 
 impl Drop for Session {
     fn drop(&mut self) {
-        let mut w = self.server.0.lock().unwrap();
-        w.leave(&self.name);
-        if let Some(list) = w.guests.remove(&self.name).and_then(|g| g.account_friends) {
-            // One slot per disconnected account, even under repeated reconnects.
-            if w.retained.len() >= MAX_RETAINED {
-                let oldest = w
-                    .retained
-                    .iter()
-                    .min_by_key(|(_, (at, _))| *at)
-                    .unwrap()
-                    .0
-                    .clone();
-                w.forget(&oldest);
-            }
-            w.retained
-                .insert(self.name.clone(), (retention_time(), list));
-        }
-        for g in w.guests.values_mut() {
-            g.friends.remove(&self.name);
-            g.requests.remove(&self.name);
-        }
+        // A session can be dropped while its room unwinds. A panic here would end the process.
+        let name = &self.name;
+        let _ = told(rooms::edit(&self.server.0, |w| w.disconnect(name)));
     }
 }
 
 impl LobbyService for Session {
     fn send(&mut self, action: Action) {
-        let mut w = self.server.0.lock().unwrap();
-        match w.apply(&self.name, action) {
+        let name = &self.name;
+        // These two change nothing, and clients send them all the time: skip the copy.
+        let applied = if matches!(action, Action::Refresh | Action::Browse(_)) {
+            let mut w = std::panic::AssertUnwindSafe(rooms::lock(&self.server.0));
+            told(rooms::contain(move || {
+                let w = &mut w;
+                w.apply(name, action)
+            }))
+        } else {
+            told(rooms::edit(&self.server.0, |w| w.apply(name, action)))
+        };
+        match applied.and_then(|answer| answer) {
             Ok(Some(update)) => self.pending.push(update),
             Ok(None) => (),
             Err(message) => self.pending.push(Update::Error(message.into())),
         }
     }
     fn poll(&mut self) -> Vec<Update> {
-        let world = self.server.0.lock().unwrap();
-        self.pending
-            .push(Update::Social(world.snapshot(&self.name)));
+        let name = &self.name;
+        self.pending.push(
+            match told(rooms::read(&self.server.0, |w| w.snapshot(name))) {
+                Ok(social) => Update::Social(social),
+                Err(message) => Update::Error(message.into()),
+            },
+        );
         std::mem::take(&mut self.pending)
     }
 }
 
 impl World {
+    fn disconnect(&mut self, name: &str) {
+        self.leave(name);
+        if let Some(list) = self.guests.remove(name).and_then(|g| g.account_friends) {
+            // One slot per disconnected account, even under repeated reconnects.
+            if self.retained.len() >= MAX_RETAINED {
+                let oldest = self
+                    .retained
+                    .iter()
+                    .min_by_key(|(_, (at, _))| *at)
+                    .unwrap()
+                    .0
+                    .clone();
+                self.forget(&oldest);
+            }
+            self.retained
+                .insert(name.to_owned(), (retention_time(), list));
+        }
+        for g in self.guests.values_mut() {
+            g.friends.remove(name);
+            g.requests.remove(name);
+        }
+    }
+
     fn forget(&mut self, name: &str) {
         // An HTTP result can wait in a channel through a stalled poll. Fail
         // closed for overlapping reads if we no longer have the other list.
@@ -330,18 +375,23 @@ impl World {
                 );
             }
             Action::Respond { token, accept } => {
-                let Invitation {
-                    sender, party: key, ..
-                } = self
+                let invitation = self
                     .guest(id)
                     .invites
                     .remove(&token)
                     .ok_or("invalid invitation")?;
                 if accept {
-                    if !self.permits(&sender, id, Access::SameGame) {
+                    if !self.permits(&invitation.sender, id, Access::SameGame) {
                         return Err("invalid invitation");
                     }
-                    self.join(id, key)?;
+                    let key = invitation.party.clone();
+                    if let Err(error) = self.join(id, key) {
+                        // The guest can leave their party, or wait for a place, and accept again.
+                        if self.parties.contains_key(&invitation.party) {
+                            self.guest(id).invites.insert(token, invitation);
+                        }
+                        return Err(error);
+                    }
                 }
             }
             Action::Ready(ready) => {
@@ -385,5 +435,35 @@ impl World {
             }
         }
         Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod faults {
+    use super::*;
+
+    #[test]
+    fn a_fault_in_one_request_leaves_the_lobby_usable() {
+        let server = Server::default();
+        let mut ann = server.connect("ann").unwrap();
+        let mut bo = server.connect("bo").unwrap();
+        ann.send(Action::CreateParty);
+        // A party that is gone while its member still names it breaks every look at that guest.
+        rooms::lock(&server.0).parties.clear();
+        assert!(ann.poll().contains(&Update::Error(FAULT.into())));
+        ann.send(Action::Ready(true));
+        assert!(ann.poll().contains(&Update::Error(FAULT.into())));
+
+        bo.send(Action::CreateParty);
+        let updates = bo.poll();
+        assert!(
+            updates
+                .iter()
+                .any(|update| matches!(update, Update::Social(s) if s.party.is_some()))
+        );
+        // Leaving faults as well. It must not end the process or lock the others out.
+        drop(ann);
+        assert!(server.connect("cy").is_ok());
+        assert!(!server.0.is_poisoned());
     }
 }

@@ -2367,6 +2367,111 @@ fn still_objects_have_no_blur_when_another_joins_or_leaves() -> Result<(), Error
     Ok(())
 }
 
+/// Draws unnamed skinned bars, each `(rig, x)` posed at `x` by its own rig, for two frames and
+/// returns the second. World-space rigs all share one root, so only the rig tells them apart.
+fn skinned_bars(from: &[(u32, f32)], to: &[(u32, f32)], shutter: f32) -> Result<Vec<u8>, Error> {
+    use amper_client_core::RigId;
+    let (device, queue) = device()?;
+    let gpu = GpuCx::new(&device, &queue);
+    let mut model = crease();
+    model.meshes[0].skinned = true;
+    let part = &mut model.meshes[0].primitives[0];
+    part.vertices = [(-0.1, -0.6), (0.1, -0.6), (-0.1, 0.6), (0.1, 0.6)]
+        .map(|(x, y)| {
+            Vertex::new(
+                Vec3::new(x, y, 0.),
+                Vec3::Z,
+                glam::Vec2::ZERO,
+                [0; 4],
+                [255, 0, 0, 0],
+            )
+        })
+        .to_vec();
+    part.indices = Indices::U16(vec![0, 1, 2, 2, 1, 3]);
+    let id = ModelId(0xff00);
+    let mut setup = RenderSetup::default();
+    setup.register_model(id, model);
+    setup.set_material_module(
+        id,
+        MaterialModule {
+            label: "skinned bar".into(),
+            source: "@fragment fn bar(v: Fragment) -> @location(0) vec4<f32> { return vec4(1.0); }"
+                .into(),
+            passes: vec![MaterialPass::new(
+                MaterialPhase::Opaque,
+                "mesh_vertex",
+                Some("bar"),
+            )],
+            textures: vec![],
+        },
+    );
+    let mut r = Renderer::new(&gpu, FORMAT, Preset::High, &setup)?;
+    let mut last = Vec::new();
+    for bars in [from, to] {
+        let mut poses = PaletteArena::new(bars.len(), 1);
+        let mut scene = Scene::default();
+        for &(rig, x) in bars {
+            let rig = RigId(rig);
+            poses
+                .write_rig(rig)
+                .unwrap()
+                .fill(Mat4::from_translation(Vec3::X * x));
+            scene.skinned(id, amper_render::Lod::Lod0, rig, &Look::default());
+        }
+        scene.set_camera_effects(amper_render::CameraEffects {
+            shutter_angle: shutter,
+            ..Default::default()
+        });
+        last = capture_pose::<false, 10>(
+            &gpu,
+            &mut r,
+            &scene,
+            SceneOverlays::default(),
+            0.,
+            [SIDE; 2],
+            (Vec3::ZERO, 1.),
+            &poses,
+        )?;
+    }
+    Ok(last)
+}
+
+#[test]
+fn still_skinned_objects_have_no_blur_when_another_joins_or_leaves() -> Result<(), Error> {
+    let still = [(4, 0.), (5, 0.5)];
+    let with_another = [(3, -0.5), (4, 0.), (5, 0.5)];
+    for (name, from, to) in [
+        ("joins", &still[..], &with_another[..]),
+        ("leaves", &with_another[..], &still[..]),
+    ] {
+        let sharp = skinned_bars(from, to, 0.)?;
+        assert!(pixel(&sharp, 32, 32)[0] > 200, "the still bar is in view");
+        assert!(
+            skinned_bars(from, to, 360.)? == sharp,
+            "a still skinned bar blurs when another {name}"
+        );
+    }
+    let moved = [(4, 0.), (5, 0.75)];
+    assert!(
+        skinned_bars(&still, &moved, 360.)? != skinned_bars(&still, &moved, 0.)?,
+        "a skinned bar that moves still blurs"
+    );
+    Ok(())
+}
+
+/// The number of draws holds, so their count says nothing about who is who.
+#[test]
+fn a_still_skinned_object_has_no_blur_when_one_leaves_as_another_joins() -> Result<(), Error> {
+    let (from, to) = ([(3, -0.5), (4, 0.)], [(4, 0.), (5, 0.5)]);
+    let sharp = skinned_bars(&from, &to, 0.)?;
+    assert!(pixel(&sharp, 32, 32)[0] > 200, "the still bar is in view");
+    assert!(
+        skinned_bars(&from, &to, 360.)? == sharp,
+        "a still skinned bar takes the place of the one that left as its own last one"
+    );
+    Ok(())
+}
+
 #[test]
 fn custom_materials_reflect_the_scene_sky() -> Result<(), Error> {
     let (device, queue) = device()?;

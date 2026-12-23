@@ -606,9 +606,9 @@ fn row_model<'a>(
         if let Some(row) = list.rows.iter().find(|row| row.node == i) {
             let (owner, slot) = match screen.doc.nodes[list.def].list.as_ref()? {
                 crate::data::Binding::Root(slot) => (root, *slot),
-                crate::data::Binding::Item(name, _) => {
+                crate::data::Binding::Item(field) => {
                     let (owner, _) = row_model(screen, parent, root)?;
-                    let slot = owner.find(name)?;
+                    let slot = owner.find(&field.name)?;
                     (owner, slot)
                 }
             };
@@ -691,7 +691,7 @@ struct Dom {
 impl Dom {
     fn new(doc: &Compiled, next: &mut u32) -> Self {
         let mut dom = Self {
-            tree: TaffyTree::new(),
+            tree: TaffyTree::with_capacity(doc.nodes.len()),
             instances: Vec::with_capacity(doc.nodes.len()),
             children: Vec::with_capacity(doc.nodes.len()),
             root: 0,
@@ -1027,8 +1027,8 @@ impl Dom {
             // A focused field keeps its text, except for a `replace_text` of its slot.
             let replaced = match &spec.bind {
                 Some(crate::data::Binding::Root(slot)) => cx.model.replaced(*slot),
-                Some(crate::data::Binding::Item(name, _)) => {
-                    item.find(name).map_or(0, |slot| item.replaced(slot))
+                Some(crate::data::Binding::Item(field)) => {
+                    item.find(&field.name).map_or(0, |slot| item.replaced(slot))
                 }
                 None => 0,
             };
@@ -1860,6 +1860,23 @@ impl Ui {
     pub fn register_image(&mut self, name: &str, size: [u32; 2], rgba: &[u8]) -> Result<(), Error> {
         amper_client_core::heap_scope!(Ui);
         self.images.register(name, size, rgba)
+    }
+
+    /// [`register_image`](Self::register_image) for a large picture the game can supply again. `source`
+    /// is called now, and the engine drops its copy of the pixels once the graphics card has them. A
+    /// new renderer, as after a change of the graphics settings, calls `source` again in its first
+    /// frame. If it fails then, the picture stays empty and the log says why.
+    ///
+    /// # Errors
+    /// Passes on an error of `source`, and otherwise fails as `register_image` does.
+    pub fn register_image_from(
+        &mut self,
+        name: &str,
+        size: [u32; 2],
+        source: impl Fn() -> Result<Vec<u8>, Error> + 'static,
+    ) -> Result<(), Error> {
+        amper_client_core::heap_scope!(Ui);
+        self.images.register_from(name, size, Box::new(source))
     }
 
     /// Register linear RGBA8 MSDF data with a positive full distance range in source pixels.
@@ -3322,11 +3339,9 @@ impl Ui {
             {
                 continue;
             }
-            let parent = instance.parent.and_then(|i| {
-                self.placed
-                    .iter()
-                    .find(|p| p.screen == placed.screen && p.i == i)
-            });
+            let parent = instance
+                .parent
+                .and_then(|i| self.placed_instance(placed.screen, i));
             if !parent.is_some_and(|p| {
                 p.rect.contains(p.rotation.inverse(pointer)) && p.clip.contains(pointer)
             }) {
@@ -3474,6 +3489,11 @@ impl Ui {
             .copied()
     }
 
+    /// Where instance `i` of a screen was placed.
+    fn placed_instance(&self, screen: ScreenId, i: usize) -> Option<&Placed> {
+        self.placed.iter().find(|p| p.screen == screen && p.i == i)
+    }
+
     fn instance(&self, p: Placed) -> &Instance {
         &self.screen(p.screen).unwrap().dom.instances[p.i]
     }
@@ -3500,11 +3520,7 @@ impl Ui {
         let instances = &self.screen(p.screen).unwrap().dom.instances;
         std::iter::successors(instances[p.i].parent, |&i| instances[i].parent).filter_map(
             move |i| {
-                let ancestor = self
-                    .placed
-                    .iter()
-                    .copied()
-                    .find(|a| a.screen == p.screen && a.i == i)?;
+                let ancestor = *self.placed_instance(p.screen, i)?;
                 self.spec(ancestor).kind.scrolls().then_some(ancestor)
             },
         )
@@ -3939,15 +3955,15 @@ impl Ui {
         let mut index = instance.repeated;
         match &node.bind {
             Some(crate::data::Binding::Root(slot)) => self.model.set_text(*slot, text),
-            Some(crate::data::Binding::Item(name, _)) => {
+            Some(crate::data::Binding::Item(field)) => {
                 let Some((item, current)) = row_model(screen, p.i, &mut self.model) else {
                     // A removed row no longer has a valid change action target.
                     return;
                 };
                 index = Some(current);
                 let slot = item
-                    .find(name)
-                    .unwrap_or_else(|| item.declare(name, crate::Kind::Text));
+                    .find(&field.name)
+                    .unwrap_or_else(|| item.declare(&field.name, crate::Kind::Text));
                 item.set_text(slot, text);
             }
             None => {}
@@ -3983,13 +3999,20 @@ impl Ui {
     }
 
     fn change(&mut self, p: Placed, value: f32, pointer: Option<Vec2>) {
-        let spec = self.spec(p);
+        let screen = self.screens.get_index(p.screen.0 as usize).unwrap().1;
+        let spec = &screen.doc.nodes[screen.dom.instances[p.i].def];
         let name = spec.change.or(spec.activate);
-        if let Some(crate::data::Binding::Root(slot)) = spec.bind {
+        let target = match &spec.bind {
+            Some(crate::data::Binding::Root(slot)) => Some((&mut self.model, *slot)),
+            Some(crate::data::Binding::Item(field)) => row_model(screen, p.i, &mut self.model)
+                .and_then(|(row, _)| row.find(&field.name).map(|slot| (row, slot))),
+            None => None,
+        };
+        if let Some((model, slot)) = target {
             match spec.kind {
-                WidgetKind::Slider => self.model.set_f32(slot, value),
-                WidgetKind::Toggle => self.model.set_bool(slot, value > 0.5),
-                WidgetKind::Select => self.model.set_i64(slot, value as i64),
+                WidgetKind::Slider => model.set_f32(slot, value),
+                WidgetKind::Toggle => model.set_bool(slot, value > 0.5),
+                WidgetKind::Select => model.set_i64(slot, value as i64),
                 _ => {}
             }
         }
@@ -4106,7 +4129,9 @@ impl Ui {
             layout.scroll_height() + layout.size.height
         };
         let max = (content - layout.size.height).max(0.0);
-        instance.scroll = (instance.scroll + pixels / p.scale.max(0.01)).clamp(0.0, max);
+        // The content may have shrunk since: go on from the place that is shown.
+        let shown = instance.scroll.clamp(0.0, max);
+        instance.scroll = (shown + pixels / p.scale.max(0.01)).clamp(0.0, max);
     }
 
     /// Route an input event. The return value determines whether it reaches the game.
@@ -4306,7 +4331,7 @@ impl Ui {
                     Direction::Down => &spec.nav.down,
                 };
                 if let Some(name) = override_name {
-                    candidates.find(|&p| self.spec(p).name == *name)
+                    candidates.find(|&p| *self.spec(p).name == **name)
                 } else {
                     let axis = direction.vector();
                     candidates
@@ -4323,7 +4348,7 @@ impl Ui {
             } else {
                 &self.spec(current).nav.next
             } && let Some(placed) =
-                candidates.clone().find(|&p| self.spec(p).name == *target)
+                candidates.clone().find(|&p| *self.spec(p).name == **target)
             {
                 Some(placed)
             } else if backwards {
@@ -4429,11 +4454,7 @@ impl Ui {
         let turn = if parent {
             self.instance(p)
                 .parent
-                .and_then(|i| {
-                    self.placed
-                        .iter()
-                        .find(|q| q.screen == p.screen && q.i == i)
-                })
+                .and_then(|i| self.placed_instance(p.screen, i))
                 .map_or(Rotation::IDENTITY, |q| q.rotation)
         } else {
             p.rotation
@@ -4467,11 +4488,7 @@ impl Ui {
         let parent = self
             .instance(p)
             .parent
-            .and_then(|i| {
-                self.placed
-                    .iter()
-                    .find(|q| q.screen == p.screen && q.i == i)
-            })
+            .and_then(|i| self.placed_instance(p.screen, i))
             .map_or_else(|| self.safe_rect(), |q| q.rect);
         let spec = self.spec(p);
         let inset = spec.style.inset;

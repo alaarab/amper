@@ -9,6 +9,16 @@ use amper_render::{
 use std::{cell::Cell, collections::BTreeMap, path::PathBuf, rc::Rc};
 
 pub(super) mod navigation;
+/// Text colour of a viewport bar button.
+fn label_color(hover: bool, active: bool) -> [f32; 4] {
+    if hover {
+        [1.; 4]
+    } else if active {
+        [0.35, 0.85, 1., 1.]
+    } else {
+        [0.74, 0.78, 0.85, 1.]
+    }
+}
 /// Match the radial range cutoff at the outer cone and along the axis.
 fn spot_gizmo(
     scene: &mut amper_render::Scene,
@@ -289,13 +299,7 @@ impl EditorPanel<PanelCx<'_>> for Toolbar {
                 cx.frame.labels.push((
                     Vec2::new(x + 4., b.y + 7.),
                     name.into(),
-                    if hover {
-                        [1.; 4]
-                    } else if active {
-                        [0.35, 0.85, 1., 1.]
-                    } else {
-                        [0.74, 0.78, 0.85, 1.]
-                    },
+                    label_color(hover, active),
                 ));
             }
             x += width;
@@ -347,12 +351,8 @@ impl EditorPanel<PanelCx<'_>> for Toolbar {
                     label.to_string(),
                     if !enabled {
                         [0.39, 0.42, 0.48, 1.]
-                    } else if hover {
-                        [1.; 4]
-                    } else if active {
-                        [0.35, 0.85, 1., 1.]
                     } else {
-                        [0.74, 0.78, 0.85, 1.]
+                        label_color(hover, active)
                     },
                 ));
             }

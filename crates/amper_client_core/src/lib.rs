@@ -108,7 +108,7 @@ pub fn vec_bytes<T>(values: &Vec<T>) -> usize {
 
 /// Lower bound on an index map's entry storage. The index table and any
 /// capacity above the map's publicly reported capacity are opaque.
-pub fn map_entry_bytes<K, V>(map: &IdMap<K, V>) -> usize {
+pub fn map_entry_bytes<K, V, S>(map: &IdMap<K, V, S>) -> usize {
     map.capacity() * size_of::<(usize, K, V)>()
 }
 pub use pool::{Handle, HandleStatus, Pool};

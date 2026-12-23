@@ -268,17 +268,21 @@ impl Texture {
             .iter()
             .map(|mip| bc::decode(self.format, self.usage, mip))
             .collect::<Result<_, _>>()?;
-        let format = if self.format.is_srgb() {
-            TextureFormat::Rgba8Srgb
-        } else {
-            TextureFormat::Rgba8
-        };
-        Ok(Self {
+        Ok(self.decoded(mips))
+    }
+
+    /// This texture with uncompressed mips in its own colour space.
+    fn decoded(&self, mips: Vec<Mip>) -> Self {
+        Self {
             name: self.name.clone(),
             usage: self.usage,
-            format,
+            format: if self.format.is_srgb() {
+                TextureFormat::Rgba8Srgb
+            } else {
+                TextureFormat::Rgba8
+            },
             mips,
-        })
+        }
     }
 
     /// CPU fallback for adapters that lack BC support. Prefer the authored half-resolution mip.
@@ -297,17 +301,7 @@ impl Texture {
         if self.mips.len() == 1 && (base.width > 1 || base.height > 1) {
             mips[0] = ktx::downsample(&mips[0], self.usage);
         }
-        let format = if self.format.is_srgb() {
-            TextureFormat::Rgba8Srgb
-        } else {
-            TextureFormat::Rgba8
-        };
-        Ok(Self {
-            name: self.name.clone(),
-            usage: self.usage,
-            format,
-            mips,
-        })
+        Ok(self.decoded(mips))
     }
 }
 

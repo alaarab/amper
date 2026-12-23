@@ -60,6 +60,12 @@ pub struct AppConfig {
     /// Keeps CPU texture pixels and mesh buffers after upload for games that read them.
     /// With `Headless`'s `Gpu::None`, the CPU upload data is always available.
     pub keep_model_pixels: bool,
+    /// Keeps the loaded copy of every clip's keyframes, on by default. The animation system
+    /// holds its own copy, so a game that does not read
+    /// `Assets::model(..).clips[..].tracks` saves that memory by turning this off: the tracks
+    /// go empty once the model is animated and uploaded. Clip names, lengths and sample
+    /// counts stay.
+    pub keep_model_clips: bool,
 }
 
 impl Default for AppConfig {
@@ -75,6 +81,7 @@ impl Default for AppConfig {
             clock: None,
             capacities: Capacities::default(),
             keep_model_pixels: false,
+            keep_model_clips: true,
         }
     }
 }
@@ -754,6 +761,7 @@ pub(crate) struct Runtime<G> {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) menu_display: Option<Box<MenuDisplay>>,
     render_status: RenderStatus,
+    keep_model_clips: bool,
     /// What the renderer recorded for the latest frame; zero for a frame that drew nothing.
     last_render: crate::render::pipeline_stats::FrameStats,
     /// Set when the scene first grew past `scene_capacity`, so the log line is printed once.
@@ -937,6 +945,7 @@ impl<G: Game> Runtime<G> {
             #[cfg(not(target_arch = "wasm32"))]
             menu_display: None,
             render_status: render_status.unwrap_or_default(),
+            keep_model_clips: config.keep_model_clips,
             last_render: Default::default(),
             scene_growth_reported: false,
             #[cfg(all(feature = "dev", not(target_arch = "wasm32")))]
@@ -1165,6 +1174,13 @@ impl<G: Game> Runtime<G> {
         audio.begin_frame(time);
         self.scene.set_debug_view(self.settings.debug_view);
         self.scene.set_instance_budget(scene_budget);
+        let preset = self
+            .render_status
+            .preset()
+            .unwrap_or_else(|| self.settings.display.render_profile().0);
+        if let Some(settings) = self.render.effect_light_settings(preset) {
+            self.vfx.set_effect_light_settings(settings);
+        }
         self.cues.begin(time.now);
         self.feel.begin(time.now);
         self.assets.set_presenting(true);
@@ -1291,6 +1307,8 @@ impl<G: Game> Runtime<G> {
             );
             phase(&mut span, 6);
             self.camera.update(time, &self.timelines);
+            self.vfx
+                .set_effect_light_view(self.camera.view_projection());
             self.vfx.update(time, &self.timelines, &self.anim);
             self.vfx.submit_scene(&mut self.scene);
             audio.update_spatial(
@@ -1946,6 +1964,9 @@ impl<G: Game> Runtime<G> {
             self.render_status.set_uploaded(id, revision);
             if !keep_pixels {
                 self.assets.release_uploaded(id, revision);
+            }
+            if !self.keep_model_clips && self.anim.holds_clips(id, revision) {
+                self.assets.release_clips(id, revision);
             }
         }
     }
