@@ -95,6 +95,7 @@ mod conv;
 mod device;
 mod fence;
 mod queue;
+mod shadow_level;
 
 pub use fence::Fence;
 
@@ -214,6 +215,8 @@ bitflags::bitflags! {
         /// Indicates that buffers used as `GL_ELEMENT_ARRAY_BUFFER` may be created / initialized / used
         /// as other targets, if not present they must not be mixed with other targets.
         const INDEX_BUFFER_ROLE_CHANGE = 1 << 5;
+        /// Write a level 0 shadow comparison as `textureGrad`. See `shadow_level_as_gradient`.
+        const SHADOW_LEVEL_AS_GRADIENT = 1 << 6;
         /// Supports `glGetBufferSubData`
         const GET_BUFFER_SUB_DATA = 1 << 7;
         /// Supports `f16` color buffers

@@ -30,6 +30,7 @@ struct CompilationContext<'a> {
     immediates_items: &'a mut Vec<naga::back::glsl::ImmediateItem>,
     multiview_mask: Option<NonZeroU32>,
     clip_distance_count: &'a mut u32,
+    shadow_level_as_gradient: bool,
 }
 
 impl CompilationContext<'_> {
@@ -386,6 +387,10 @@ impl super::Device {
                 crate::PipelineError::Linkage(map_naga_stage(naga_stage), msg)
             })?;
 
+            if context.shadow_level_as_gradient {
+                output = super::shadow_level::shadow_level_as_gradient(output);
+            }
+
             log::debug!("Naga generated shader:\n{output}");
 
             context.consume_reflection(
@@ -531,6 +536,10 @@ impl super::Device {
                 immediates_items: pc_item,
                 multiview_mask,
                 clip_distance_count: &mut clip_distance_count,
+                shadow_level_as_gradient: self
+                    .shared
+                    .private_caps
+                    .contains(PrivateCapabilities::SHADOW_LEVEL_AS_GRADIENT),
             };
 
             let shader = Self::create_shader(gl, naga_stage, stage, context, program)?;

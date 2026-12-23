@@ -15,6 +15,11 @@ change a JSON key.
 - If a browser rejects one of the engine's own shaders, the page shows a message with a reload
   button and the rest of the picture still draws. It could stay black without a word.
 
+### Fixed
+
+- Firefox on Windows refused the stock material on browser WebGL2, after almost a minute of
+  waiting. Games must move their `wgpu-hal` line to this version too.
+
 ## [0.3.17] - 2026-12-22
 
 ### Added
