@@ -12,7 +12,8 @@ change a JSON key.
 - `ShadowSettings::world_box_in_view` fits a box shadow map to the part of the box the camera sees, so shadows on a
   large level get finer as the camera moves in. `ShadowFrame::fit_box_in_view` does the same for one frame.
 - A scene takes up to 256 lights, 64 before. When there are more than the preset draws, the renderer now picks them
-  for each view by brightness, distance and place in the picture. Before, only brightness counted.
+  for each view by brightness, size and place in the picture, and the last quarter of them fades towards the first
+  one left out. Before, only brightness counted, and lights switched on and off at once.
 - A panic in one room no longer stops the whole server. `amper_net::server::rooms::Rooms` holds a game's rooms:
   one that panics is closed and logged with its message, place and backtrace, its players are free for
   another room, and the others play on. `ServerLoop::isolate` does the same for engine matches. Clients can

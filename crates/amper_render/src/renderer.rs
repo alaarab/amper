@@ -2977,6 +2977,7 @@ impl Renderer {
                 let mut cones = [([0.; 4], 0.); 32];
                 for (i, &source) in self.local.selected.iter().take(points.len()).enumerate() {
                     points[i] = frame.scene.lights[source];
+                    points[i].intensity *= self.local.strengths[i];
                     cones[i] = (frame.scene.cones[source], frame.scene.cone_widths[source]);
                 }
                 let uploads = vfx.prepare_scene_counted(
@@ -3082,8 +3083,9 @@ impl Renderer {
                         intensity: 0.,
                         radius: 1.,
                     }; 8];
-                    for (light, &source) in lights[..count].iter_mut().zip(&self.local.selected) {
-                        *light = frame.scene.lights[source];
+                    for (i, light) in lights[..count].iter_mut().enumerate() {
+                        *light = frame.scene.lights[self.local.selected[i]];
+                        light.intensity *= self.local.strengths[i];
                     }
                     gi.encode(
                         gpu.queue,
@@ -3856,9 +3858,16 @@ impl Renderer {
         } else {
             None
         };
+        let strengths = match selected {
+            Some(lights) => {
+                crate::shadows::light_strengths(&lights[..frame.scene.lights.len()], budget)
+            }
+            None if target.is_some() => [1.; 32],
+            None => self.local.strengths,
+        };
         for index in 0..budget.min(frame.scene.lights.len()) {
             let source = if target.is_some() {
-                selected.map_or(index, |lights| lights[index].0)
+                selected.map_or(index, |lights| lights[index].index)
             } else {
                 self.local.selected[index]
             };
@@ -3867,7 +3876,8 @@ impl Renderer {
             uniform.cone_widths[index] = frame.scene.cone_widths[source];
             uniform.point_meta[0] += 1;
             uniform.point_geometry[index] = light.position.extend(light.radius).to_array();
-            uniform.point_color[index] = (Vec3::from_array(light.color) * light.intensity)
+            uniform.point_color[index] = (Vec3::from_array(light.color)
+                * (light.intensity * strengths[index]))
                 .extend(if target.is_some() {
                     0.
                 } else {
