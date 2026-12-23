@@ -131,6 +131,10 @@ required-features = ["net"]
 test = true
 
 [[example]]
+name = "unit_crowd"
+required-features = ["heap-scopes"]
+
+[[example]]
 name = "status_effects"
 required-features = ["net"]
 test = true

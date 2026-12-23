@@ -1,7 +1,7 @@
 //! Measure many animated units from real model files: loading, memory and a settled frame.
 //!
 //! ```text
-//! cargo run --release -p amper_client --example unit_crowd -- --units 200 path/to/*.zpak
+//! cargo run --release -p amper_client --example unit_crowd --features heap-scopes -- --units 200 path/to/*.apak
 //! ```
 //!
 //! Give it the GLB or APAK files a game ships. Each unit gets its own rig and plays the first
@@ -233,7 +233,7 @@ mod bench {
 
     fn report(rows: &[FrameRow], frames: usize) {
         let rows = &rows[rows.len().saturating_sub(frames)..];
-        let mut line = |name: &str, value: &dyn Fn(&FrameRow) -> f64| {
+        let line = |name: &str, value: &dyn Fn(&FrameRow) -> f64| {
             let mut values: Vec<_> = rows.iter().map(value).collect();
             values.sort_by(f64::total_cmp);
             println!(
