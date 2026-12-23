@@ -1284,6 +1284,8 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
                 Ok(game)
             },
         )?;
+        // Loading must not freeze the window, so models drawn at once appear over a few frames.
+        runtime.set_draw_uploads(crate::render_status::DrawUploads::Spread);
         #[cfg(target_arch = "wasm32")]
         let staged = runtime.render_setup().has_pack_pipelines();
         #[cfg(not(target_arch = "wasm32"))]

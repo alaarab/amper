@@ -470,6 +470,13 @@ pub struct FrameStats {
     /// Skinned instances left out because their posed bounds lay outside the main view and
     /// every shadow cascade.
     pub culled_skinned: usize,
+    /// Milliseconds this thread spent uploading models since the last frame was encoded. What a
+    /// draw asked for is also part of [`FrameStage::Prep`].
+    pub model_upload_ms: f64,
+    /// Render and compute pipelines created since the last frame was encoded.
+    pub pipelines: usize,
+    /// Milliseconds spent creating them. Pipelines made on other threads count too.
+    pub pipeline_ms: f64,
     cpu_ms: [f64; 9],
 }
 

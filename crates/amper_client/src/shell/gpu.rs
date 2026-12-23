@@ -1078,6 +1078,7 @@ impl Renderer {
         );
         if let Some(scene) = &mut self.scene {
             scene.set_main_view_scale(frame.manual_scale);
+            scene.set_draw_upload_budget(frame.model_upload_budget);
             scene.apply_worlds(frame.worlds);
             let mut sample = RenderSample::default();
             self.frame_stamp = self.frame_stamp.wrapping_add(1);

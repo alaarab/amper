@@ -14,6 +14,7 @@ then read `lit_scene`; the rest are larger or test-specific.
 | [`net_game`](net_game/main.rs) | One dedicated server and two windowed clients over a real transport: prediction, replication and the join handshake. | See [`net_game`](#net_game) below |
 | [`preview`](preview/main.rs) | A mesh rendered into a render target and shown by a UI image. | `cargo run -p amper_client --example preview` |
 | [`ui_live`](ui_live.rs) | A HUD read from JSON files that rebuilds when one is saved, and the UI inspector on F2. Needs the `dev` feature. | `cargo run -p amper_client --features dev --example ui_live` |
+| [`load_frames`](load_frames.rs) | How long frames take while many animated characters load, by stage, without a window. | `cargo run --release -p amper_client --example load_frames` |
 | [`browser_check`](browser_check/main.rs) | The page CI drives in headless Chrome: asset streaming, audio, text entry and networking. | `ci/browser-check.sh` |
 
 From the workspace root the same commands work without `-p amper_client`:

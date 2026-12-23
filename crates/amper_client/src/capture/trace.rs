@@ -209,7 +209,7 @@ impl Traces {
         }
         writeln!(
             out,
-            ",anim_rigs,anim_sample_ms,anim_blend_ms,anim_ik_ms,anim_total_ms"
+            ",anim_rigs,anim_sample_ms,anim_blend_ms,anim_ik_ms,anim_total_ms,model_upload_ms,pipelines,pipeline_ms"
         )?;
         for row in &self.rows {
             write!(
@@ -257,12 +257,15 @@ impl Traces {
             }
             writeln!(
                 out,
-                ",{},{:.6},{:.6},{:.6},{:.6}",
+                ",{},{:.6},{:.6},{:.6},{:.6},{:.6},{},{:.6}",
                 row.anim.rigs,
                 row.anim.sample_ms,
                 row.anim.blend_ms,
                 row.anim.ik_ms,
                 row.anim.total_ms,
+                row.render.model_upload_ms,
+                row.render.pipelines,
+                row.render.pipeline_ms,
             )?;
         }
         Ok(())

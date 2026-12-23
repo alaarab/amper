@@ -7,10 +7,27 @@ change a JSON key.
 
 ## [Unreleased]
 
+### Added
+
+- Frame traces have three more columns: `model_upload_ms`, `pipelines` and `pipeline_ms`, also in
+  `FrameStats`. The `load_frames` example measures frames while many characters load.
+
 ### Changed
 
 - The Windows boot check no longer passes a graphics mode that ran on another backend. It shows
   the backend of every run, and `--settings FILE` starts from a game's current settings.
+- A window no longer uploads every model a frame draws at once. The main scene uploads up to
+  8 MiB of new models a frame and draws the rest from later frames on, so many characters that
+  appear together take a few frames instead of one long one. `cx.render.set_upload_budget` sets
+  the size, and now covers these draws too. Static worlds, render targets and captures still
+  upload at once, and so does a headless run unless the game sets a budget.
+  **Games that only wait for `model_complete` must act,** or characters can be missing for the
+  first frames of a match: during the loading screen call `cx.render.upload_model` for each one
+  and wait for `cx.render.uploaded`. `cx.render.set_upload_budget(usize::MAX)` keeps the old
+  behavior. Games that already draw a model only once it is `uploaded` need no change
+  ([Load models on demand](book/src/models-on-demand.md#the-upload-budget)).
+- Uploading a model with an outline takes about a third of the time, and registering an animated
+  model with many clips less than half.
 
 ## [0.3.18] - 2026-12-22
 

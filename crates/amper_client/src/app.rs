@@ -655,6 +655,8 @@ pub(crate) struct FrameRender<'a> {
     pub eye: Option<crate::glam::Vec3>,
     pub render_scale: f32,
     pub manual_scale: Option<f32>,
+    /// Bytes of models the scene's draws may upload, `None` for no limit.
+    pub model_upload_budget: Option<usize>,
     pub vfx: &'a mut Vfx,
     pub ui: Option<&'a mut Ui>,
 }
@@ -1400,6 +1402,7 @@ impl<G: Game> Runtime<G> {
                     eye: self.camera.eye(),
                     render_scale,
                     manual_scale,
+                    model_upload_budget: self.render_status.draw_budget(),
                     vfx: &mut self.vfx,
                     ui: options.draw_ui.then_some(&mut self.ui),
                 },
@@ -1902,6 +1905,10 @@ impl<G: Game> Runtime<G> {
         #[cfg(not(target_arch = "wasm32"))]
         self.render_status.set_device(&gpu.device);
         Ok(())
+    }
+
+    pub(crate) fn set_draw_uploads(&self, draws: crate::render_status::DrawUploads) {
+        self.render_status.set_draw_uploads(draws);
     }
 
     /// Finishes a frame's model work: uploads asked for ahead of a draw, then the pixels

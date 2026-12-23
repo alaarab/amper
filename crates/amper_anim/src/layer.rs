@@ -915,7 +915,7 @@ impl LayerState {
                 }
                 AnimProfiler::record(&mut profiler.stats.sample_ms, start);
             }
-            self.floor = take.floor(feet);
+            self.floor = take.floor(&model.skeleton, feet);
             if state.is_none_or(|s| s.contacts) {
                 self.contacts = [0, 1].map(|side| contains(take.contacts(feet, side), self.at));
             }
