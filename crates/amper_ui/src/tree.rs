@@ -1614,7 +1614,8 @@ pub struct Ui {
     pointer: Option<Vec2>,
     hover: Option<NodeRef>,
     pressed: Option<NodeRef>,
-    /// The node a pointer press focused, until something else moves the focus.
+    /// The node focused by a pointer press, or by the game since then. Keys and assistive
+    /// technology that move the focus clear it.
     pub(crate) pointer_focus: Option<NodeRef>,
     pointer_captured: bool,
     scroll_drag: Option<(NodeRef, f32)>,
@@ -3556,7 +3557,11 @@ impl Ui {
             && self.focusable(p)
             && self.in_scope(p.screen)
         {
+            // A game may answer a press by moving the focus, for example to a resting place out
+            // of sight. That still belongs to the pointer.
+            let by_pointer = self.pressed.is_some() || self.pointer_focus.is_some();
             self.focus_placed(p);
+            self.pointer_focus = by_pointer.then_some(node);
             self.reveal(p);
         } else if self.placed.is_empty() {
             for (_, s) in &mut self.screens {

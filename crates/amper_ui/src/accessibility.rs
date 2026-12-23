@@ -434,6 +434,7 @@ impl Ui {
         if request.target_tree != TreeId::ROOT {
             return false;
         }
+        self.pointer_focus = None;
         #[cfg(feature = "dev")]
         if self.editor_access.dialog.is_some() {
             for (label, decision) in CLOSE_ACTIONS {
@@ -1170,6 +1171,40 @@ mod tests {
         ui.input(UiInput::Tab { backwards: false });
         assert_eq!(focus(&ui), node);
         assert!(!ui.focused_by_pointer(node));
+    }
+    #[test]
+    fn a_game_that_moves_the_focus_after_a_press_keeps_the_browser_focus_on_the_canvas() {
+        let mut ui = dialog();
+        ui.input(UiInput::Tab { backwards: false });
+        let target = ui.focused().unwrap();
+        let (pressed, at) = (ui.instance(target).id, target.rect.center());
+        ui.input(UiInput::Tab { backwards: true });
+        let rest = ui.instance(ui.focused().unwrap()).id;
+        assert_ne!(rest, pressed);
+
+        ui.input(UiInput::Pointer(at));
+        ui.input(UiInput::Press);
+        ui.focus(rest);
+        assert!(ui.focused_by_pointer(id(rest)), "while it is pressed");
+        ui.input(UiInput::Release);
+        ui.focus(pressed);
+        assert!(ui.focused_by_pointer(id(pressed)), "after the release");
+
+        // Keys and a screen reader still announce what they move to.
+        ui.input(UiInput::Tab { backwards: true });
+        assert!(!ui.focused_by_pointer(id(rest)));
+        ui.focus(pressed);
+        assert!(!ui.focused_by_pointer(id(pressed)));
+        ui.input(UiInput::Pointer(at));
+        ui.input(UiInput::Press);
+        ui.input(UiInput::Release);
+        ui.accessibility_action(ActionRequest {
+            target_node: id(rest),
+            target_tree: TreeId::ROOT,
+            action: Action::Focus,
+            data: None,
+        });
+        assert!(!ui.focused_by_pointer(id(rest)));
     }
     #[test]
     fn prefabs_load_and_seek() {
