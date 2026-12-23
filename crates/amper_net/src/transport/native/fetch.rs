@@ -5,7 +5,7 @@
 use super::{
     OFFSET_QUERY, TransportKind,
     client::{dev_pin_tls, parse_url, preferred, remember, wt_client, wt_failure},
-    header,
+    fallback, header,
 };
 use crate::{
     status::{STATUS_LIMIT, STATUS_PATH, ServerStatus},
@@ -77,7 +77,8 @@ impl From<io::Error> for FetchError {
 /// first ([webtransport_get]), then TCP ([https_get]) when the first gave no answer. The road
 /// that worked is tried first for the next few minutes, as it is for a match connection. A
 /// status or a certificate mismatch is the server's answer and is final, and so is a failure
-/// after part of the body reached `sink`. The one status that is not final is 503, a server
+/// after part of the body reached `sink`. A fallback host ([super::set_fallback_host]) is asked
+/// when neither road to `authority` answered. The one status that is not final is 503, a server
 /// already sending as many files as it allows: that is asked again every two seconds, for up
 /// to ten minutes.
 pub fn fetch(
@@ -111,16 +112,21 @@ pub fn fetch_from(
     let mut sink = Counted { sink, written: 0 };
     let mut unanswered = None;
     let mut busy = 0;
-    let mut roads = vec![first, second];
-    while let Some(&kind) = roads.first() {
+    let mut roads: Vec<_> = fallback::authorities(authority)
+        .into_iter()
+        .flat_map(|host| [(host.clone(), first), (host, second)])
+        .collect();
+    while let Some((host, kind)) = roads.first() {
+        let kind = *kind;
         let result = match kind {
             TransportKind::WebTransport => {
-                webtransport_get_from(authority, pin, path, offset, limit, &mut sink)
+                webtransport_get_from(host, pin, path, offset, limit, &mut sink)
             }
-            _ => https_get_from(authority, pin, path, offset, limit, &mut sink),
+            _ => https_get_from(host, pin, path, offset, limit, &mut sink),
         };
         match result {
             Ok(length) => {
+                fallback::answered(authority, host);
                 remember(authority, kind);
                 return Ok(length);
             }
@@ -135,7 +141,7 @@ pub fn fetch_from(
             Err(error) => return Err(error),
         }
     }
-    Err(FetchError::Io(unanswered.expect("both roads were tried")))
+    Err(FetchError::Io(unanswered.expect("every road was tried")))
 }
 
 /// Fetches and decodes `/status` using the pinned file transport.
