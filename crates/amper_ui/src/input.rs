@@ -478,6 +478,13 @@ fn copy(ui: &mut Ui, clipboard: &mut dyn Clipboard, cut: bool) -> bool {
     true
 }
 
+/// Whether the key belongs to an input method. Safari ends the composition before it reports the
+/// Enter that accepted the word, and marks that Enter with key code 229 only.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn composing(key: &web_sys::KeyboardEvent) -> bool {
+    key.is_composing() || key.key_code() == 229
+}
+
 /// Sends the canvas a copy of a key event another element received. Returns false when the game's
 /// handler prevented the browser's own use of the key.
 #[cfg(target_arch = "wasm32")]
@@ -646,7 +653,7 @@ mod web {
                             return;
                         }
                         if let Ok(key) = event.dyn_into::<KeyboardEvent>()
-                            && !key.is_composing()
+                            && !composing(&key)
                         {
                             if !key.repeat() {
                                 shared.stale_repeat.set(false);

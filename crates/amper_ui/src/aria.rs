@@ -55,7 +55,7 @@ fn pass_key(canvas: &HtmlElement, event: &Event) {
         event.prevent_default();
         return;
     }
-    if key.is_composing() || mirror_key(key) {
+    if crate::input::composing(key) || mirror_key(key) {
         return;
     }
     event.prevent_default();

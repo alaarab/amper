@@ -687,6 +687,25 @@ check("press", async () => {
   return "mouse and touch presses on Send activate it once with the whole line, unfinished composition included";
 });
 
+check("ime-enter", async () => {
+  // Safari ends the composition first and then reports the Enter that accepted the word, marked with key code 229.
+  const enter = (keyCode) => evaluate(`document.activeElement.dispatchEvent(
+    new KeyboardEvent("keydown", { key: "Enter", code: "Enter", keyCode: ${keyCode}, bubbles: true, cancelable: true }))`);
+  await focusField();
+  await send("Input.insertText", { text: "日本" });
+  await textIs("日本");
+  const { sent } = (await state()).text;
+  await enter(229);
+  await nextFrame("the accepting Enter is handled");
+  await nextFrame("the game has seen it");
+  expect((await state()).text.sent.length === sent.length, "the Enter that accepts a word sent the line");
+  await enter(13);
+  await until("the next Enter sends the line", state, (value) => value.text.sent.length === sent.length + 1 && value.text.sent.at(-1) === "日本");
+  await tap("Escape");
+  await until("Escape leaves the field", state, (value) => !value.text.editing);
+  return "the Enter that accepts a word stays in the field; the next one sends";
+});
+
 check("text", async () => {
   expect(!(await state()).text.editing, "the field edits before it is focused");
   await focusField();

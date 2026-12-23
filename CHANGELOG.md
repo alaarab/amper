@@ -56,6 +56,8 @@ change a JSON key.
 - A scroll panel whose content got shorter moves at the first scroll back, and brings the focused control into view.
 - Toggles, sliders and selects in list rows keep the value the player gives them. A game that writes the value
   itself needs no change.
+- In Safari, the Enter that accepts a Japanese or Chinese word no longer also sends the line.
+- An animation layer that is told to stop every frame now fades out.
 - Streamed music on desktop no longer has a short gap at each loop. Vorbis tracks lost about 9 ms there and
   drifted behind the beat. Opus and browser music were not affected.
 - An object between two detail levels keeps its own when others join or leave in front of it.
