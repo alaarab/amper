@@ -3322,11 +3322,9 @@ impl Ui {
             {
                 continue;
             }
-            let parent = instance.parent.and_then(|i| {
-                self.placed
-                    .iter()
-                    .find(|p| p.screen == placed.screen && p.i == i)
-            });
+            let parent = instance
+                .parent
+                .and_then(|i| self.placed_instance(placed.screen, i));
             if !parent.is_some_and(|p| {
                 p.rect.contains(p.rotation.inverse(pointer)) && p.clip.contains(pointer)
             }) {
@@ -3474,6 +3472,11 @@ impl Ui {
             .copied()
     }
 
+    /// Where instance `i` of a screen was placed.
+    fn placed_instance(&self, screen: ScreenId, i: usize) -> Option<&Placed> {
+        self.placed.iter().find(|p| p.screen == screen && p.i == i)
+    }
+
     fn instance(&self, p: Placed) -> &Instance {
         &self.screen(p.screen).unwrap().dom.instances[p.i]
     }
@@ -3500,11 +3503,7 @@ impl Ui {
         let instances = &self.screen(p.screen).unwrap().dom.instances;
         std::iter::successors(instances[p.i].parent, |&i| instances[i].parent).filter_map(
             move |i| {
-                let ancestor = self
-                    .placed
-                    .iter()
-                    .copied()
-                    .find(|a| a.screen == p.screen && a.i == i)?;
+                let ancestor = *self.placed_instance(p.screen, i)?;
                 self.spec(ancestor).kind.scrolls().then_some(ancestor)
             },
         )
@@ -4429,11 +4428,7 @@ impl Ui {
         let turn = if parent {
             self.instance(p)
                 .parent
-                .and_then(|i| {
-                    self.placed
-                        .iter()
-                        .find(|q| q.screen == p.screen && q.i == i)
-                })
+                .and_then(|i| self.placed_instance(p.screen, i))
                 .map_or(Rotation::IDENTITY, |q| q.rotation)
         } else {
             p.rotation
@@ -4467,11 +4462,7 @@ impl Ui {
         let parent = self
             .instance(p)
             .parent
-            .and_then(|i| {
-                self.placed
-                    .iter()
-                    .find(|q| q.screen == p.screen && q.i == i)
-            })
+            .and_then(|i| self.placed_instance(p.screen, i))
             .map_or_else(|| self.safe_rect(), |q| q.rect);
         let spec = self.spec(p);
         let inset = spec.style.inset;

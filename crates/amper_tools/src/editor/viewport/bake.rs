@@ -241,13 +241,7 @@ impl Bake {
             cx.frame.labels.push((
                 Vec2::new(x + 5., y + 5.),
                 label.into(),
-                if hover {
-                    [1.; 4]
-                } else if active {
-                    [0.35, 0.85, 1., 1.]
-                } else {
-                    [0.74, 0.78, 0.85, 1.]
-                },
+                label_color(hover, active),
             ));
             x += width;
             hover && cx.pressed
