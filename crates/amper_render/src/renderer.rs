@@ -4535,9 +4535,12 @@ impl Renderer {
             let drawn = pipelines.iter().enumerate().filter(|(_, pipeline)| {
                 target.is_none() || pipeline.state.phase == MaterialPhase::Opaque
             });
+            let program = primitive.program;
             let draw = |pipeline: usize, state: &MaterialPass| Draw {
                 key,
+                program,
                 pipeline,
+                nearest_wins: nearest_wins(state),
                 phase: state.phase,
                 queue: state.queue,
                 depth: jobs[0].depth,
@@ -4735,15 +4738,7 @@ impl Renderer {
                 }
             }
         }
-        self.draws.sort_unstable_by_key(|draw| {
-            (
-                draw.phase,
-                draw.key,
-                draw.pipeline,
-                draw.view,
-                draw.instance,
-            )
-        });
+        sort_draws(&mut self.draws);
         Ok(())
     }
 
@@ -5469,6 +5464,51 @@ mod tests {
     }
 
     #[test]
+    fn shadows_change_pipeline_once_each_and_other_passes_keep_their_order() {
+        // Four models that take turns between two programs, in two passes.
+        let draws = |nearest_wins: bool| {
+            let mut draws = Vec::new();
+            for model in 0..4 {
+                for phase in [MaterialPhase::Shadow, MaterialPhase::Opaque] {
+                    draws.push(Draw {
+                        scatter: None,
+                        key: (model, 0, 0, None, 0),
+                        program: model as usize % 2,
+                        pipeline: 0,
+                        nearest_wins: nearest_wins && phase == MaterialPhase::Shadow,
+                        phase,
+                        queue: 0,
+                        depth: 0.0,
+                        instance: model,
+                        count: 1,
+                        static_instance: false,
+                        order: 0,
+                        view: u8::from(phase == MaterialPhase::Shadow),
+                    });
+                }
+            }
+            sort_draws(&mut draws);
+            let models = |phase| {
+                let of_phase = draws.iter().filter(|draw| draw.phase == phase);
+                of_phase.map(|draw| draw.key.0).collect::<Vec<_>>()
+            };
+            [models(MaterialPhase::Shadow), models(MaterialPhase::Opaque)]
+        };
+        assert_eq!(draws(true), [vec![0, 2, 1, 3], vec![0, 1, 2, 3]]);
+        // One shadow whose order can show keeps the old order for all of them.
+        assert_eq!(draws(false), [vec![0, 1, 2, 3], vec![0, 1, 2, 3]]);
+
+        let shadow = MaterialPass::new(MaterialPhase::Shadow, "shadow_vertex", None);
+        assert!(nearest_wins(&shadow));
+        for depth_compare in [CompareFunction::Always, CompareFunction::Greater] {
+            assert!(!nearest_wins(&MaterialPass {
+                depth_compare,
+                ..shadow.clone()
+            }));
+        }
+    }
+
+    #[test]
     fn shader_clock_keeps_millisecond_steps_for_three_hours() {
         for now in [1_000.0, 3_600.0, 10_800.0] {
             let step = shader_seconds(now + 0.001) - shader_seconds(now);
@@ -5999,6 +6039,39 @@ impl Reads {
     }
 }
 
+/// Whether a pass only keeps the nearest depth. Passes like this give the same depth whatever
+/// order they draw in, also among each other.
+fn nearest_wins(state: &MaterialPass) -> bool {
+    Reads::of(state) == Reads::AnyOrder
+        && matches!(
+            state.depth_compare,
+            CompareFunction::Less | CompareFunction::LessEqual
+        )
+}
+
+/// Orders the frame's draws by pass, then by model. Shadows go by pipeline first when their
+/// order cannot show: changing the pipeline costs more than anything else in a draw.
+fn sort_draws(draws: &mut [Draw]) {
+    let by_pipeline = draws
+        .iter()
+        .all(|draw| draw.phase != MaterialPhase::Shadow || draw.nearest_wins);
+    draws.sort_unstable_by_key(|draw| {
+        let group = if by_pipeline && draw.phase == MaterialPhase::Shadow {
+            (draw.program, draw.pipeline)
+        } else {
+            (0, 0)
+        };
+        (
+            draw.phase,
+            group,
+            draw.key,
+            draw.pipeline,
+            draw.view,
+            draw.instance,
+        )
+    });
+}
+
 /// A shadow pass draws once per cascade; every other pass draws the main view.
 fn pass_views(state: &MaterialPass, cascades: usize) -> std::ops::Range<usize> {
     if state.phase == MaterialPhase::Shadow {
@@ -6201,7 +6274,10 @@ fn place_world_selector(
 struct Draw {
     scatter: Option<usize>,
     key: DrawKey,
+    program: usize,
     pipeline: usize,
+    /// See [`nearest_wins`].
+    nearest_wins: bool,
     phase: MaterialPhase,
     queue: i32,
     depth: f32,
