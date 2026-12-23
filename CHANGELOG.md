@@ -7,6 +7,8 @@ change a JSON key.
 
 ## [Unreleased]
 
+## [0.3.18] - 2026-12-22
+
 ### Changed
 
 - The WebGPU browser build uses WebAssembly SIMD for animation, culling and other
