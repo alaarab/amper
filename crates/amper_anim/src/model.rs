@@ -1,6 +1,7 @@
 use amper_assets::{Model as AssetModel, Track};
 use amper_client_core::{Error, IdMap};
 use glam::{Mat4, Quat, Vec3};
+use std::sync::OnceLock;
 
 use crate::{
     Clip, ClipId, MarkerId, Pose, Skeleton, SocketId,
@@ -31,7 +32,9 @@ pub(crate) struct Take {
     pub seconds: f64,
     pub phase: Option<f32>,
     contacts: Vec<FootIntervals>,
-    floor: Vec<f32>,
+    /// The lowest point each joint reaches. Found when a rig with feet first plays the take:
+    /// doing it for every clip was most of the work of registering a model.
+    floor: OnceLock<Vec<f32>>,
     track_slots: Vec<TrackSlots>,
     pub strike: Option<[f32; 2]>,
 }
@@ -79,7 +82,7 @@ impl Model {
                             .iter()
                             .map(|contact| vec_bytes(&contact.spans))
                             .sum::<usize>()
-                        + vec_bytes(&take.floor)
+                        + take.floor.get().map_or(0, vec_bytes)
                         + vec_bytes(&take.track_slots)
                 })
                 .sum::<usize>()
@@ -209,26 +212,16 @@ impl Model {
                     })
                 })
                 .collect();
-            // Estimate floors for the spatial check, including toes selected by
-            // a rig preset. Only sidecar intervals determine stance timing.
-            let mut floor = vec![f32::INFINITY; skeleton.bone_count()];
             let speed = metadata
                 .and_then(|m| m.cycle_speed)
                 .filter(|&speed| speed > 0.0);
             let measure_speed = feet
                 .as_ref()
-                .filter(|_| speed.is_none() && clip.duration > 0.0);
+                .filter(|_| speed.is_none() && clip.duration > 0.0 && !contacts.is_empty());
             let mut previous_toes = None::<[Vec3; 2]>;
             let mut stance_speeds = Vec::new();
-            let sample_dt = clip.duration / 32.0;
-            for frame in 0..32 {
-                let time = sample_dt * (frame as f32 + 0.5);
-                skeleton.sample(clip, time, false, &mut sample);
-                skeleton.globals(&sample, Mat4::IDENTITY, &mut global);
-                for (height, &joint) in floor.iter_mut().zip(&global) {
-                    *height = height.min(point(joint).y);
-                }
-                if let Some(feet) = measure_speed {
+            if let Some(feet) = measure_speed {
+                each_pose(&skeleton, clip, |time, sample_dt, global| {
                     let toes = feet.legs.map(|leg| point(global[leg.toe]));
                     if let Some(previous) = previous_toes.replace(toes) {
                         for (side, leg) in feet.legs.iter().enumerate() {
@@ -243,7 +236,7 @@ impl Model {
                             }
                         }
                     }
-                }
+                });
             }
             stance_speeds.sort_by(f32::total_cmp);
             let speed = speed
@@ -278,7 +271,7 @@ impl Model {
                 seconds: span,
                 phase: metadata.and_then(|m| m.run_phase),
                 contacts,
-                floor,
+                floor: OnceLock::new(),
                 track_slots,
                 strike: metadata
                     .and_then(|m| m.strike)
@@ -376,8 +369,20 @@ impl Take {
             .map_or(&[], |contact| &contact.spans)
     }
 
-    pub(crate) fn floor(&self, feet: Option<&Feet>) -> [f32; 2] {
-        feet.map_or([0.0; 2], |feet| feet.legs.map(|leg| self.floor[leg.toe]))
+    /// Estimates floors for the spatial check, including toes selected by a rig preset. Only
+    /// sidecar intervals determine stance timing.
+    pub(crate) fn floor(&self, skeleton: &Skeleton, feet: Option<&Feet>) -> [f32; 2] {
+        let Some(feet) = feet else { return [0.0; 2] };
+        let floor = self.floor.get_or_init(|| {
+            let mut floor = vec![f32::INFINITY; skeleton.bone_count()];
+            each_pose(skeleton, &self.clip, |_, _, global| {
+                for (height, &joint) in floor.iter_mut().zip(global) {
+                    *height = height.min(point(joint).y);
+                }
+            });
+            floor
+        });
+        feet.legs.map(|leg| floor[leg.toe])
     }
 
     // A command start or seek is f32. Restore an exact marker time so
@@ -396,6 +401,19 @@ impl Take {
         self.events
             .iter()
             .find_map(|&(time, name)| (name == id).then_some(time as f32))
+    }
+}
+
+/// Visits 32 poses spread over `clip` with their time, the time between them and the joints.
+fn each_pose(skeleton: &Skeleton, clip: &Clip, mut visit: impl FnMut(f32, f32, &[Mat4])) {
+    let mut sample = Pose::rest(skeleton);
+    let mut global = vec![Mat4::IDENTITY; skeleton.bone_count()];
+    let step = clip.duration / 32.0;
+    for frame in 0..32 {
+        let time = step * (frame as f32 + 0.5);
+        skeleton.sample(clip, time, false, &mut sample);
+        skeleton.globals(&sample, Mat4::IDENTITY, &mut global);
+        visit(time, step, &global);
     }
 }
 
@@ -495,5 +513,67 @@ mod tests {
         // must not replay its stale translation.
         assert!((out.translations[2].x + 2.0).abs() < 1e-6);
         assert!((out.rotations[2].to_scaled_axis().z + 0.1).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_take_finds_its_foot_floors_when_it_is_first_played() {
+        let bone = |name: &str, parent, y| Bone {
+            name: name.into(),
+            parent,
+            rest: Trs {
+                translation: Vec3::new(0.0, y, 0.0),
+                rotation: Quat::IDENTITY,
+                scale: Vec3::ONE,
+            },
+        };
+        let asset = AssetModel {
+            skin: Some(Skin {
+                bones: vec![
+                    bone("pelvis", None, 1.0),
+                    bone("spine_01", Some(0), 0.2),
+                    bone("thigh_l", Some(0), 0.0),
+                    bone("calf_l", Some(2), -0.5),
+                    bone("foot_l", Some(3), -0.5),
+                    bone("thigh_r", Some(0), 0.0),
+                    bone("calf_r", Some(5), -0.5),
+                    bone("foot_r", Some(6), -0.5),
+                ],
+                sockets: vec![],
+                joints: vec![],
+            }),
+            clips: vec![AssetClip {
+                name: "stretch".into(),
+                fps: 10,
+                duration: 0.2,
+                sample_count: 3,
+                // The left foot dips halfway through and comes back.
+                tracks: vec![BoneTrack {
+                    bone: 4,
+                    translation: Some(Track::Samples(
+                        [-0.5, -0.9, -0.5].map(|y| Vec3::new(0.0, y, 0.0)).to_vec(),
+                    )),
+                    rotation: None,
+                }],
+            }],
+            sidecar: amper_assets::AnimSidecar {
+                fps: 10,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut anim = crate::Anim::with_capacity(0);
+        anim.register_model(amper_assets::ModelId(0), &asset)
+            .expect("valid model");
+        let model = &anim.models[&amper_assets::ModelId(0)].data;
+        let take = &model.clips[0];
+        assert!(
+            take.floor.get().is_none(),
+            "registering a model measures no clip"
+        );
+        assert_eq!(take.floor(&model.skeleton, None), [0.0; 2]);
+        let [left, right] = take.floor(&model.skeleton, model.feet.as_ref());
+        // The nearest of the 32 poses is 1/64 of the clip from the lowest point.
+        assert!((left + 0.3875).abs() < 1e-4, "{left}");
+        assert!(right.abs() < 1e-6, "{right}");
     }
 }

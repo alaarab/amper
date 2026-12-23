@@ -1823,7 +1823,8 @@ it already has bound.
 `uniform_bytes` and `instance_bytes` cover frame buffer writes, while `palette_bytes` covers skin matrices.
 The `render_*_ms` columns measure CPU preparation and command encoding. Depth and outlines count toward opaque,
 and fullscreen effects count toward post. `render_finish_ms` is closing the frame's command encoder and
-`render_submit_ms` is the queue submit; both are part of `phase_8_ms`. Use the existing
+`render_submit_ms` is the queue submit; both are part of `phase_8_ms`. `model_upload_ms`, `pipelines` and
+`pipeline_ms` cover the time since the previous frame was encoded. Use the existing
 `phase_3_ms` for simulation and prediction and `phase_4_ms` for client presentation preparation. Compute p50 and
 p99 over the per-frame sum of those two phases, `anim_total_ms`, and `render_prep_ms` for prediction, animation,
 and prep. To compare against the 36-rig benchmark, use `anim_total_ms` where `anim_rigs` is 36, and use

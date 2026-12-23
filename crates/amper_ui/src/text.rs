@@ -1077,9 +1077,9 @@ impl Text {
     fn tile(&mut self, key: CacheKey) -> Option<Tile> {
         if !cfg!(feature = "webgl2") && key.flags.is_empty() {
             let em = match self.quality {
-                amper_render::Preset::High => 48,
+                amper_render::Preset::Mobile => 0,
                 amper_render::Preset::Medium => 32,
-                _ => 0,
+                _ => 48,
             };
             if em != 0
                 && let Some(tile) = self.msdf(key, em)
@@ -1147,6 +1147,8 @@ impl Text {
 
     fn msdf(&mut self, mut key: CacheKey, em: u16) -> Option<Tile> {
         let scale = f32::from_bits(key.font_size_bits) / f32::from(em);
+        // One field serves every position, so the fraction of a pixel moves the quad instead.
+        let fraction = Vec2::new(key.x_bin.as_float(), key.y_bin.as_float());
         key.font_size_bits = f32::from(em).to_bits();
         key.x_bin = cosmic_text::SubpixelBin::Zero;
         key.y_bin = cosmic_text::SubpixelBin::Zero;
@@ -1180,7 +1182,11 @@ impl Text {
             tile
         };
         self.atlas.pages[tile.page as usize].used = self.atlas.frame;
-        Some(Tile { scale, ..tile })
+        Some(Tile {
+            scale,
+            offset: tile.offset + fraction / scale,
+            ..tile
+        })
     }
 
     fn tile_with_field(&mut self, key: CacheKey, spread: u32) -> Option<Tile> {
@@ -1726,6 +1732,24 @@ mod tests {
         assert!(text.cpu_atlas_bytes() < (GLYPH_SIDE * GLYPH_SIDE) as usize);
     }
     use super::*;
+
+    #[test]
+    fn distance_field_text_keeps_the_fraction_of_a_pixel() {
+        let mut text = inter();
+        let mut key = text
+            .ascii(b'1', &FontStyle::default(), TextSize::new(20, 1.25))
+            .unwrap()
+            .glyph
+            .unwrap()
+            .key;
+        key.x_bin = cosmic_text::SubpixelBin::Zero;
+        let whole = text.msdf(key, 48).unwrap();
+        key.x_bin = cosmic_text::SubpixelBin::Three;
+        let moved = text.msdf(key, 48).unwrap();
+        let shift = (moved.offset - whole.offset) * moved.scale;
+        assert!((shift.x - 0.75).abs() < 1e-4 && shift.y == 0., "{shift}");
+        assert_eq!(text.atlas.glyphs.len(), 1, "both positions share one field");
+    }
 
     pub(super) fn inter() -> Text {
         let mut text = Text::default();

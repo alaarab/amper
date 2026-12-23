@@ -95,7 +95,7 @@ pub(super) fn bytes(d: &DisplaySettings) -> String {
         QualityPreset::High => r#""high""#,
         QualityPreset::Low => r#""low""#,
         QualityPreset::Mobile => r#""mobile""#,
-        QualityPreset::Medium => unreachable!(),
+        QualityPreset::Medium | QualityPreset::Ultra => unreachable!(),
     };
     let base = match d.quality.shadow_size {
         2048 => HIGH_BYTES,

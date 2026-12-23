@@ -894,6 +894,8 @@ pub struct CameraEffects {
     pub sharpening: f32,
     /// Reconstruct the scene at output resolution when rendering at a different size.
     pub spatial_upscale: bool,
+    /// Blur only what moves by itself. A camera move then leaves the scene sharp.
+    pub object_blur_only: bool,
 }
 
 /// A High-only resolve of direct diffuse lighting. Run before AO, fog and

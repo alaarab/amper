@@ -24,7 +24,7 @@ serde_json.workspace = true
 ed25519-dalek = "3"
 base64 = "0.22"
 amper_client_core = { workspace = true, optional = true }
-amper_ui = { version = "0.3.18", path = "../amper_ui", optional = true }
+amper_ui = { version = "0.3.19", path = "../amper_ui", optional = true }
 reqwest = { version = "0.12", default-features = false, features = ["json","rustls-tls"], optional = true }
 serde.workspace = true
 zeroize = { version = "1", features = ["alloc"] }

@@ -8,4 +8,13 @@
 6. Reopen the scene after changing auto exposure, bloom allocation, SSR, occlusion, SSIL or volumetric fog. The editor builds these passes from the current camera at startup, or from the world when no override is active. Selecting another camera previews its sky, fog, ambient light and grading using those passes. SSIL needs GTAO. GI and SDFGI store intent for future backends.
 7. In a game, deserialize the file as `amper_render::environment::Environment`. Put it in an `Arc` on `WorldEnvironment`. Call `world.resolve(camera_override)` for each view. Call `effects.configure(&mut setup)` before creating its renderer. Cache the source from `background.sky.clone().load(...)`. Each frame call `submit` with a fresh sun before setting frame inputs.
 
+## Reflect the sky in your own shader
+
+A custom material can call `image_reflection(ray, roughness)` for sky radiance
+along a unit ray, or `image_specular(normal, view, f0, roughness)` for the share
+a surface sends to the eye. Use 0.04 for the `f0` of paint, stone and cloth, and
+the base colour for metal. `sample_sh(normal)` gives diffuse light from the same
+sky. The engine adds these functions, and one texture slot, only to shaders that
+call them. They work on every quality level and on WebGL2.
+
 High supports the volumetric grid on capable devices. Medium and Mobile use analytic fog. WebGL2 uses analytic sky scattering, SSAO in place of GTAO and probe reflections in place of screen tracing.

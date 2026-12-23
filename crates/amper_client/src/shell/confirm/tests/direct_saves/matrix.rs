@@ -95,6 +95,7 @@ fn desktop() -> DisplaySettings {
         resolution: None,
         present_mode: PresentMode::Fifo,
         frame_cap: None,
+        frame_cap_auto: false,
         cap_unfocused: true,
         frame_latency: 1,
         render_scale: None,

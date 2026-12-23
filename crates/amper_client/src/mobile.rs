@@ -10,9 +10,13 @@
 /// user agent; desktop Windows, X11 and ChromeOS user agents are excluded.
 pub const TOUCH_SCREEN_SHORT_EDGE: f32 = 900.0;
 
-/// The thermal-friendly frame cap a phone or tablet starts with, in frames per second. The
-/// player can raise it to 60 through [`DisplaySettings::frame_cap`](crate::settings::DisplaySettings::frame_cap).
-pub const MOBILE_FRAME_CAP: u32 = 30;
+/// The frame cap a phone or tablet starts with, in frames per second.
+/// [`DisplaySettings::frame_cap_auto`](crate::settings::DisplaySettings::frame_cap_auto) lowers it
+/// to [`MOBILE_LOW_FRAME_CAP`] when the device needs that.
+pub const MOBILE_FRAME_CAP: u32 = 60;
+
+/// The frame rate of a phone that is hot, saves battery or cannot hold its full rate.
+pub const MOBILE_LOW_FRAME_CAP: u32 = 30;
 
 /// What the host reports about itself. Plain values, so [`is_mobile`] stays testable.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]

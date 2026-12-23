@@ -173,8 +173,14 @@ where
         limiter: super::limiter::Limiter::default(),
         #[cfg(target_arch = "wasm32")]
         pacer: super::frame_pacer::FramePacer::default(),
-        #[cfg(target_arch = "wasm32")]
-        pacer_epoch: Instant::now(),
+        rate: super::phone_rate::PhoneRate::default(),
+        rate_cap: None,
+        rate_epoch: Instant::now(),
+        phone: crate::mobile::detect(),
+        #[cfg(not(target_arch = "wasm32"))]
+        spare_power: false,
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        power_poll: None,
         #[cfg(target_os = "windows")]
         hidden_since: None,
     };
@@ -1180,9 +1186,17 @@ struct App<G, F> {
     /// Skips animation-frame callbacks on a capped browser page.
     #[cfg(target_arch = "wasm32")]
     pacer: super::frame_pacer::FramePacer,
-    /// The instant `pacer` times callbacks from.
-    #[cfg(target_arch = "wasm32")]
-    pacer_epoch: Instant,
+    /// Lowers the cap on a phone that needs it, with the cap it last chose.
+    rate: super::phone_rate::PhoneRate,
+    rate_cap: Option<u32>,
+    /// The instant `rate` and the browser's `pacer` count from.
+    rate_epoch: Instant,
+    phone: bool,
+    /// Whether the phone was hot or in battery saver at the last look.
+    #[cfg(not(target_arch = "wasm32"))]
+    spare_power: bool,
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    power_poll: Option<std::time::Duration>,
     /// When the window opened hidden; cleared once `reveal` has shown it.
     #[cfg(target_os = "windows")]
     hidden_since: Option<Instant>,
@@ -1284,6 +1298,8 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
                 Ok(game)
             },
         )?;
+        // Loading must not freeze the window, so models drawn at once appear over a few frames.
+        runtime.set_draw_uploads(crate::render_status::DrawUploads::Spread);
         #[cfg(target_arch = "wasm32")]
         let staged = runtime.render_setup().has_pack_pipelines();
         #[cfg(not(target_arch = "wasm32"))]
@@ -1887,10 +1903,32 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
         #[cfg(not(target_arch = "wasm32"))]
         {
             let display = live.confirm.applied();
+            let wanted = if display.frame_cap_auto && self.phone {
+                let now = self.rate_epoch.elapsed();
+                #[cfg(any(target_os = "android", target_os = "ios"))]
+                if self.power_poll.is_none_or(|at| now >= at) {
+                    self.power_poll = Some(now + std::time::Duration::from_secs(2));
+                    #[cfg(target_os = "android")]
+                    {
+                        use winit::platform::android::ActiveEventLoopExtAndroid;
+                        self.spare_power =
+                            amper_platform::android::spare_power(event_loop.android_app());
+                    }
+                    #[cfg(target_os = "ios")]
+                    {
+                        self.spare_power = amper_platform::ios::spare_power();
+                    }
+                }
+                self.rate.cap(now, display.frame_cap, self.spare_power)
+            } else {
+                display.frame_cap
+            };
             let background = minimized || !self.focused && display.cap_unfocused;
+            // A background frame is slow on purpose.
+            self.rate_cap = if background { Some(30) } else { wanted };
             let refresh = self.window_status.refresh;
             let cap = frame_cap(
-                display.frame_cap,
+                wanted,
                 background,
                 live.surface.waits_for_display(),
                 refresh,
@@ -2202,6 +2240,9 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.limiter.record(phase_start, Instant::now());
+            if self.phone {
+                self.rate.drew(self.rate_epoch.elapsed(), self.rate_cap);
+            }
             if live.runtime.debug_held() {
                 event_loop.set_control_flow(ControlFlow::WaitUntil(
                     Instant::now() + std::time::Duration::from_millis(16),
@@ -2807,14 +2848,19 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> Applicat
             }
             #[cfg(target_arch = "wasm32")]
             WindowEvent::RedrawRequested => {
+                let now = self.rate_epoch.elapsed();
                 if let Some(live) = &self.live {
-                    self.pacer.set_cap(if live.surface.playing() {
+                    let display = live.confirm.applied();
+                    let cap = if live.surface.playing() {
                         Some(60)
+                    } else if display.frame_cap_auto && self.phone {
+                        self.rate.cap(now, display.frame_cap, false)
                     } else {
-                        live.confirm.applied().frame_cap
-                    });
+                        display.frame_cap
+                    };
+                    self.rate_cap = cap;
+                    self.pacer.set_cap(cap);
                 }
-                let now = self.pacer_epoch.elapsed();
                 if !self.pacer.due(now) {
                     // This refresh is not due: skip the draw and ask for the next one. A
                     // browser frame cap skips callbacks; it never blocks the page.
@@ -2824,6 +2870,9 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> Applicat
                 match self.frame(event_loop, &window) {
                     Ok(()) if self.live.is_some() => {
                         self.pacer.drew(now);
+                        if self.phone {
+                            self.rate.drew(now, self.rate_cap);
+                        }
                         window.request_redraw();
                     }
                     Ok(()) => {}

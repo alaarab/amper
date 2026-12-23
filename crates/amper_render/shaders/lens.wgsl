@@ -1,6 +1,6 @@
 struct Camera {
     inverse: mat4x4f, previous: mat4x4f, view: mat4x4f,
-    lens: vec4f, flags: vec4f, extra: vec4f, jitter_uv: vec4f, earlier:mat4x4f,
+    lens: vec4f, flags: vec4f, extra: vec4f, jitter_uv: vec4f, earlier:mat4x4f, blur: vec4f,
 }
 @group(0) @binding(0) var<uniform> camera: Camera;
 @group(0) @binding(1) var scene: texture_2d<f32>;
@@ -135,7 +135,15 @@ fn depth_slack(z:f32)->f32 {
 }
 
 fn shutter(uv:vec2f,z:f32,size:vec2f)->vec2f {
-    let d=(motion(uv,z).xy-camera.extra.zw)*size*camera.lens.w;
+    var path=motion(uv,z).xy-camera.extra.zw;
+    if camera.blur.x>0. {
+        // Take the camera's share out of an object's vector. The rest of the scene has none.
+        let object=textureLoad(vectors,vec2i(uv*vec2f(textureDimensions(vectors))),0);
+        let clip=camera.previous*world(uv,z);
+        let still=clip.xy/max(clip.w,0.000001)*vec2f(0.5,-0.5)+0.5-uv;
+        path=select(vec2f(0),object.xy-still,object.w>0.);
+    }
+    let d=path*size*camera.lens.w;
     return d*min(1.,32./max(length(d),0.001));
 }
 

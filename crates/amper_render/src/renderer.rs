@@ -84,6 +84,18 @@ fn model_programs(
     }
 }
 
+/// Bytes a model uploads: everything it holds but its clips.
+fn upload_bytes(model: &amper_assets::Model) -> usize {
+    let clips: usize = model.clips.iter().map(amper_assets::Clip::heap_bytes).sum();
+    model.heap_bytes() - clips
+}
+
+/// Pipelines made so far, and the milliseconds that took.
+fn pipeline_totals(collector: &crate::pipeline_stats::PipelineCollector) -> (usize, f64) {
+    let made = collector.startup_stats();
+    (collector.counts().total(), made.creation_ms)
+}
+
 /// A posed bound: (model, LOD, palette base) and the sphere that holds every skinned vertex.
 type PoseSphere = ((u32, u8, usize), (Vec3, f32));
 
@@ -302,6 +314,11 @@ pub struct Renderer {
     // Bumped when the main palette storage is reallocated; targets rebind their groups.
     palette_epoch: u64,
     model_uploads: usize,
+    model_upload_ms: f64,
+    /// Bytes of models uploaded since the last encode began.
+    model_upload_bytes: usize,
+    draw_upload_budget: Option<usize>,
+    counted_pipelines: (usize, f64),
     point_lights: usize,
     capture_classes: BTreeMap<u32, [u8; 3]>,
     /// Dynamic jobs in submission order, indexed by `dynamic_order` for the sorted merge.
@@ -1384,6 +1401,11 @@ impl Renderer {
             palette_upload_bytes: 0,
             palette_epoch: 0,
             model_uploads: 0,
+            model_upload_ms: 0.0,
+            model_upload_bytes: 0,
+            draw_upload_budget: None,
+            // Setup made these, not a frame.
+            counted_pipelines: pipeline_totals(&collector),
             point_lights: quality.map_or(preset.point_light_budget(), |q| q.point_lights.min(32)),
             capture_classes: setup
                 .capture_classes
@@ -1411,7 +1433,7 @@ impl Renderer {
             shadow_sampler,
             depth_copy,
             world_ui_depth_layout: WorldUiDepth::layout(device),
-            camera_effects: Default::default(),
+            camera_effects: setup.camera_effects,
             post,
             output,
             debug_present: None,
@@ -1922,6 +1944,8 @@ impl Renderer {
             self.reload_requests.push(id);
             return Ok(false);
         }
+        let bytes = upload_bytes(model);
+        let started = Instant::now();
         let model = GpuModel::upload(
             &AssetUploads::new(gpu, &self.asset_upload_budget),
             model,
@@ -1929,6 +1953,8 @@ impl Renderer {
             &self.programs,
             &self.defaults,
         );
+        self.model_upload_ms += started.elapsed().as_secs_f64() * 1_000.0;
+        self.model_upload_bytes += bytes;
         match model {
             Ok(model) => {
                 self.failed_models.remove(&id.0);
@@ -1949,8 +1975,9 @@ impl Renderer {
     }
 
     /// Uploads models from the front of `queue` that nothing has drawn yet, until about `budget`
-    /// bytes were uploaded. A model is uploaded whole, so one larger than the budget has a call
-    /// to itself. Models still loading stay queued. Uploaded, failed and unloaded ones leave.
+    /// bytes were uploaded, counting those the last encode uploaded for its draws. A model is
+    /// uploaded whole, so one larger than the budget has a call to itself. Models still loading
+    /// stay queued. Uploaded, failed and unloaded ones leave.
     pub fn upload_ahead(
         &mut self,
         gpu: &GpuCx<'_>,
@@ -1959,7 +1986,6 @@ impl Renderer {
         budget: usize,
     ) -> Result<(), Error> {
         self.discard_unloaded(assets);
-        let mut spent = 0;
         for _ in 0..queue.len() {
             let id = queue.pop_front().expect("counted above");
             let revision = assets.revision(id);
@@ -1974,20 +2000,46 @@ impl Renderer {
                 queue.push_back(id);
                 continue;
             };
-            let clips: usize = model.clips.iter().map(amper_assets::Clip::heap_bytes).sum();
-            let bytes = model.heap_bytes() - clips;
-            if spent > 0 && spent + bytes > budget {
+            if self.over_upload_budget(model, budget) {
                 queue.push_front(id);
                 break;
             }
-            if self.prepare_model(gpu, assets, id)? {
-                spent += bytes;
-            } else {
+            if !self.prepare_model(gpu, assets, id)? {
                 // Its pixels were released and are loading again, or it just failed.
                 queue.push_back(id);
             }
         }
+        // A minimized window calls this again without encoding a frame.
+        self.model_upload_bytes = 0;
         Ok(())
+    }
+
+    /// Limits the bytes of models that the main view's draws upload in one frame. A draw whose
+    /// model no longer fits is left out until a later frame has room; at least one model uploads
+    /// each frame. Without a limit, the default, a frame uploads everything it draws.
+    ///
+    /// Static worlds, render targets and new revisions of a model that is already drawn upload
+    /// at once: a target can be drawn a single time, and a drawn model must not vanish.
+    pub fn set_draw_upload_budget(&mut self, bytes: Option<usize>) {
+        self.draw_upload_budget = bytes;
+    }
+
+    fn over_upload_budget(&self, model: &amper_assets::Model, budget: usize) -> bool {
+        let spent = self.model_upload_bytes;
+        spent > 0 && (spent >= budget || spent + upload_bytes(model) > budget)
+    }
+
+    /// Whether a draw of this model waits for a later frame to upload it.
+    fn upload_waits(&self, assets: &Assets, id: ModelId) -> bool {
+        let Some(budget) = self.draw_upload_budget.filter(|_| !self.warming) else {
+            return false;
+        };
+        !self.models.contains_key(&id.0)
+            && assets.model_complete(id)
+            && !assets.pixels_released(id)
+            && assets
+                .model(id)
+                .is_some_and(|model| self.over_upload_budget(model, budget))
     }
 
     /// Updates material layers on every primitive of a resident model, ignoring unknown IDs.
@@ -2513,11 +2565,12 @@ impl Renderer {
     ) -> Result<usize, Error> {
         amper_client_core::heap_scope!(Render);
         self.model_uploads = 0;
+        self.model_upload_bytes = 0;
         self.discard_unloaded(assets);
         let mut stats = FrameStats::default();
         let result =
             self.encode_target_view(gpu, encoder, target, (frame, assets), false, &mut stats);
-        self.frame_stats = stats;
+        self.finish_stats(stats);
         result
     }
 
@@ -2538,6 +2591,7 @@ impl Renderer {
     ) -> Result<usize, Error> {
         amper_client_core::heap_scope!(Render);
         self.model_uploads = 0;
+        self.model_upload_bytes = 0;
         let mut stats = FrameStats::default();
         let prep = Instant::now();
         if !self.warming {
@@ -2575,7 +2629,7 @@ impl Renderer {
             )?;
             Ok(draws)
         })();
-        self.frame_stats = stats;
+        self.finish_stats(stats);
         if !self.warming {
             self.stream_decoded = 0;
             self.stream_uploaded = 0;
@@ -2807,6 +2861,7 @@ impl Renderer {
     ) -> Result<usize, Error> {
         amper_client_core::heap_scope!(Render);
         self.model_uploads = 0;
+        self.model_upload_bytes = 0;
         let mut stats = FrameStats::default();
         let prep = Instant::now();
         if !self.warming {
@@ -2816,7 +2871,7 @@ impl Renderer {
         self.palette_upload_bytes = self.upload_shared_palette(gpu, frame.palettes);
         stats.record_cpu(FrameStage::Prep, prep.elapsed());
         let result = self.encode_main(gpu, encoder, (output, frame, assets), overlays, &mut stats);
-        self.frame_stats = stats;
+        self.finish_stats(stats);
         if !self.warming {
             self.stream_decoded = 0;
             self.stream_uploaded = 0;
@@ -2871,8 +2926,22 @@ impl Renderer {
             if self.warming { 0 } else { self.point_lights },
             frame.view_projection,
         );
+        if normal_frame {
+            if let Some(effects) = frame.scene.camera_effects
+                && effects != self.camera_effects
+            {
+                self.set_camera_effects(effects);
+            }
+            if frame.scene.camera_cut {
+                self.reset_camera_history();
+            }
+        }
         let effects = self.camera_effects.effective();
         let active = normal_frame && !self.warming && effects != Default::default();
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(timings) = &mut self.timings {
+            timings.active[12] = active;
+        }
         let jitter = if active && effects.taa && !velocity::GL {
             let targets = self.targets.as_ref().unwrap();
             velocity::jitter(
@@ -3574,12 +3643,7 @@ impl Renderer {
             output,
             &self.post.pipeline,
             camera_post.as_ref().unwrap_or(&targets.post),
-            timing(5).map(|mut stamp| {
-                if active {
-                    stamp.beginning_of_pass_write_index = None;
-                }
-                stamp
-            }),
+            timing(5),
             (stats, FrameStage::Post),
         );
         {
@@ -4016,6 +4080,15 @@ impl Renderer {
                 .sum::<usize>()
     }
 
+    fn finish_stats(&mut self, mut stats: FrameStats) {
+        stats.model_upload_ms = std::mem::take(&mut self.model_upload_ms);
+        let now = pipeline_totals(&self.collector);
+        let before = std::mem::replace(&mut self.counted_pipelines, now);
+        stats.pipelines = now.0 - before.0;
+        stats.pipeline_ms = now.1 - before.1;
+        self.frame_stats = stats;
+    }
+
     /// Joint matrix bytes written by the last encoded frame.
     pub fn frame_stats(&self) -> FrameStats {
         self.frame_stats
@@ -4112,6 +4185,9 @@ impl Renderer {
             let (model, variant) = match resident {
                 Some(model) => (model, None),
                 None => {
+                    if target.is_none() && self.upload_waits(assets, submission.model) {
+                        continue;
+                    }
                     if !self.prepare_model(gpu, assets, submission.model)? {
                         continue;
                     }
@@ -5025,7 +5101,7 @@ impl Renderer {
         self.targets.as_ref()?.mask.as_ref().map(|mask| &mask.image)
     }
 
-    fn pass_labels(&self) -> [&'static str; 12] {
+    fn pass_labels(&self) -> [&'static str; 13] {
         let mut labels = PASS_NAMES;
         if self.ssao.as_ref().is_some_and(|ao| ao.horizon.is_some()) {
             labels[9] = "GTAO estimate";
@@ -6960,7 +7036,7 @@ pub(crate) fn blit(
     pass.draw(0..3, 0..1);
 }
 
-const PASS_NAMES: [&str; 12] = [
+const PASS_NAMES: [&str; 13] = [
     "Shadow",
     "Opaque",
     "Scene depth",
@@ -6973,6 +7049,7 @@ const PASS_NAMES: [&str; 12] = [
     "SSAO estimate",
     "SSAO composite",
     "Capture mask",
+    "Camera effects",
 ];
 
 struct Timings {
@@ -6985,7 +7062,7 @@ struct Timings {
     staging: Buffer,
     count: u32,
     #[cfg(not(target_arch = "wasm32"))]
-    active: [bool; 12],
+    active: [bool; 13],
 }
 
 impl Timings {
@@ -7011,6 +7088,7 @@ impl Timings {
             _ssao,
             _ssao,
             _mask,
+            false,
         ];
         let bytes = u64::from(count) * 8;
         device

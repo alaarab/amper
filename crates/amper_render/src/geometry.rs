@@ -193,15 +193,33 @@ pub struct MaterialModule {
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum MaterialLayout {
     Custom,
+    /// Custom, plus the sky cube for `image_light.wgsl`.
+    CustomSky,
     Stock,
     Terrain,
+}
+
+impl MaterialLayout {
+    fn custom(self) -> bool {
+        matches!(self, Self::Custom | Self::CustomSky)
+    }
+}
+
+// A shader built on the stock material already has the sky through its own probes.
+fn samples_sky(source: &str) -> bool {
+    !source.contains("AMPER_STOCK_AO_BINDING")
+        && ["image_reflection(", "image_specular("]
+            .iter()
+            .any(|call| source.contains(call))
 }
 
 impl MaterialModule {
     // The shader declares its stock layout with a named binding constant.
     // Appending passes or stripping comments preserves that declaration.
     fn material_layout(&self) -> MaterialLayout {
-        if !self.source.contains("AMPER_STOCK_AO_BINDING") {
+        if samples_sky(&self.source) {
+            MaterialLayout::CustomSky
+        } else if !self.source.contains("AMPER_STOCK_AO_BINDING") {
             MaterialLayout::Custom
         } else if self.source.contains("AMPER_TERRAIN_LAYOUT") {
             MaterialLayout::Terrain
@@ -218,6 +236,7 @@ impl MaterialModule {
             MaterialLayout::Stock => 10,
             MaterialLayout::Terrain => 8,
             MaterialLayout::Custom => 3,
+            MaterialLayout::CustomSky => 4,
         };
         let scene = self
             .passes
@@ -226,7 +245,7 @@ impl MaterialModule {
             .max()
             .unwrap_or(0);
         let required = 2 + material + scene + count;
-        if required > limit as usize || (layout != MaterialLayout::Custom && count > 14) {
+        if required > limit as usize || (!layout.custom() && count > 14) {
             return Err(format!("{} needs {required} fragment textures (device limit {limit}, stock extensions have bindings 6 through 19)",self.label).into());
         }
         Ok(())
@@ -463,6 +482,11 @@ fn joint(index: u32) -> mat4x4<f32> { return joint_matrices[index]; }"
     } else {
         include_str!("../shaders/pcss.wgsl")
     };
+    let sky = if samples_sky(source) {
+        include_str!("../shaders/image_light.wgsl")
+    } else {
+        ""
+    };
     // Keep the stock vertex interface for materials without graph stages.
     // Both mesh_vertex and shadow_vertex pass through world_vertex.
     let mut geometry = Cow::Borrowed(include_str!("../shaders/geometry.wgsl"));
@@ -484,7 +508,7 @@ fn joint(index: u32) -> mat4x4<f32> { return joint_matrices[index]; }"
         );
     }
     format!(
-        "const MEDIUM: bool = {};\nconst MATERIAL_LOBES: bool = {};\n{}\n{geometry}\n{}\n{}\n{}\n{palette}\n{filter}\n{source}",
+        "const MEDIUM: bool = {};\nconst MATERIAL_LOBES: bool = {};\n{}\n{geometry}\n{}\n{}\n{}\n{palette}\n{filter}\n{sky}\n{source}",
         preset.reduced(),
         !texture_palette && !matches!(preset, Preset::Mobile),
         include_str!("../shaders/frame.wgsl"),
@@ -1430,7 +1454,23 @@ impl ProgramCache {
                         BindingType::Sampler(SamplerBindingType::Filtering),
                     ),
                 ];
-                if kind != MaterialLayout::Custom {
+                if kind == MaterialLayout::CustomSky {
+                    entries.push(entry(
+                        26,
+                        ShaderStages::FRAGMENT,
+                        BindingType::Sampler(SamplerBindingType::Filtering),
+                    ));
+                    entries.push(entry(
+                        30,
+                        ShaderStages::FRAGMENT,
+                        BindingType::Texture {
+                            sample_type: TextureSampleType::Float { filterable: true },
+                            view_dimension: TextureViewDimension::Cube,
+                            multisampled: false,
+                        },
+                    ));
+                }
+                if !kind.custom() {
                     // Leave 6..20 for module textures, even when extending stock WGSL.
                     if kind == MaterialLayout::Stock {
                         entries.extend([filtered(20), filtered(21)]);
@@ -1479,7 +1519,7 @@ impl ProgramCache {
                     }));
                 }
                 entries.extend((0..count).map(|index| filtered(6 + index as u32)));
-                if kind != MaterialLayout::Custom {
+                if !kind.custom() {
                     // Vertex graphs sample the base map and module maps at explicit LOD.
                     for entry in &mut entries {
                         if matches!(entry.binding, 1 | 4 | 6..=19) {
@@ -2737,6 +2777,14 @@ impl ProbeBindings {
         }
     }
 
+    fn bind_sky<'a>(&'a self, entries: &mut Vec<BindGroupEntry<'a>>) {
+        entries.push(BindGroupEntry {
+            binding: 26,
+            resource: BindingResource::Sampler(&self.sampler),
+        });
+        entries.push(view_entry(30, self.sky.as_ref().unwrap_or(&self.cubes[0])));
+    }
+
     fn bind<'a>(&'a self, entries: &mut Vec<BindGroupEntry<'a>>) {
         entries.push(BindGroupEntry {
             binding: 25,
@@ -3611,7 +3659,10 @@ impl MaterialBindings {
                 ),
             },
         ];
-        if program.material_layout != MaterialLayout::Custom {
+        if program.material_layout == MaterialLayout::CustomSky {
+            defaults.environment.bind_sky(&mut entries);
+        }
+        if !program.material_layout.custom() {
             defaults.environment.bind(&mut entries);
             entries.push(view_entry(31, &defaults.decal_maps));
             entries.push(BindGroupEntry {

@@ -41,6 +41,16 @@ Each mode runs twice: cold with a new profile, then warm with the profile the
 cold run left. Auto starts with no saved settings. The other modes save their
 backend in `settings.json`, as the settings menu does.
 
+If the game moves old settings to another backend, pass `--settings FILE` with a
+`settings.json` that the build saved. The tool changes only its backend, so the
+game sees current settings and keeps the mode. Without it, a Vulkan row could run
+on Direct3D 12.
+
+The engine prints the backend it uses, and the results show it for every run. A
+run on another backend than its mode asks for is unverified and fails, and so is
+a run that reports none. Auto passes on any
+backend.
+
 The tool takes these steps:
 
 * It refuses to start while the game is running. `--busy` takes a regular

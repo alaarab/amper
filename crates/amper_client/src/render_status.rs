@@ -35,22 +35,31 @@ struct Shared {
     device: Mutex<Option<crate::render::wgpu::Device>>,
 }
 
-/// Models asked for ahead of a draw, and what the renderer holds.
-#[derive(Debug)]
-struct Models {
-    ahead: VecDeque<ModelId>,
-    budget: usize,
-    uploaded: BTreeMap<u32, u64>,
+const UPLOAD_BUDGET: usize = 8 * 1024 * 1024;
+
+/// Which budget the main scene's draws keep to.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) enum DrawUploads {
+    /// The one the game chose, if any.
+    #[default]
+    Chosen,
+    /// The default one if the game chose none.
+    Spread,
+    /// None: every frame is complete.
+    #[cfg(all(feature = "capture", not(target_arch = "wasm32")))]
+    AtOnce,
 }
 
-impl Default for Models {
-    fn default() -> Self {
-        Self {
-            ahead: VecDeque::new(),
-            budget: 8 * 1024 * 1024,
-            uploaded: BTreeMap::new(),
-        }
-    }
+/// Models asked for ahead of a draw, and what the renderer holds.
+#[derive(Debug, Default)]
+struct Models {
+    ahead: VecDeque<ModelId>,
+    /// What the game chose.
+    budget: Option<usize>,
+    draws: DrawUploads,
+    uploaded: BTreeMap<u32, u64>,
+    /// Revisions `prepare_models` asked for. One that left the queue without an upload failed.
+    prepared: BTreeMap<u32, u64>,
 }
 
 impl RenderStatus {
@@ -142,10 +151,72 @@ impl RenderStatus {
         }
     }
 
-    /// Bytes [`upload_model`](Self::upload_model) may upload after one frame, 8 MiB unless set.
-    /// A model is uploaded whole, so one larger than this has a frame to itself.
+    /// The loading screen's one call: uploads these models ahead of the first draw, and returns
+    /// how many are ready and how many there are. Call it every frame with everything the match
+    /// can show, and start once both numbers are equal.
+    ///
+    /// Call [`Assets::load`] first; a model nobody loads never becomes ready. One that fails to
+    /// load or upload counts as ready, so it cannot hold the match back. Nothing is ready before
+    /// [`pipelines_warm`](Self::pipelines_warm). Without a renderer, a loaded model is ready.
+    pub fn prepare_models(
+        &self,
+        assets: &Assets,
+        ids: impl IntoIterator<Item = ModelId>,
+    ) -> (usize, usize) {
+        let warm = self.pipelines_warm();
+        let draws = self.preset().is_some();
+        let (mut ready, mut total) = (0, 0);
+        for id in ids {
+            total += 1;
+            let done = assets.error(id).is_some()
+                || assets.model_complete(id)
+                    && (!draws
+                        || assets
+                            .revision(id)
+                            .is_some_and(|revision| self.prepared(id, revision)));
+            ready += usize::from(warm && done);
+        }
+        (ready, total)
+    }
+
+    /// Whether this loaded revision needs no more waiting. Asks for its upload the first time.
+    fn prepared(&self, id: ModelId, revision: u64) -> bool {
+        let mut models = self.models();
+        if models.uploaded.get(&id.0) == Some(&revision) {
+            return true;
+        }
+        let asked = models.prepared.insert(id.0, revision) == Some(revision);
+        let queued = models.ahead.contains(&id);
+        if !asked && !queued {
+            models.ahead.push_back(id);
+        }
+        asked && !queued
+    }
+
+    /// Bytes of models one frame may upload, 8 MiB unless set. A model is uploaded whole, so one
+    /// larger than this has a frame to itself.
+    ///
+    /// It covers [`upload_model`](Self::upload_model) and what the main scene draws: a model that
+    /// no longer fits is drawn from a later frame on. Static worlds and render targets upload at
+    /// once. A headless run also uploads everything its scene draws at once, until this is
+    /// called; a capture always does.
     pub fn set_upload_budget(&self, bytes: usize) {
-        self.models().budget = bytes;
+        self.models().budget = Some(bytes);
+    }
+
+    pub(crate) fn set_draw_uploads(&self, draws: DrawUploads) {
+        self.models().draws = draws;
+    }
+
+    /// Bytes the main scene's draws may upload in one frame, `None` for no limit.
+    pub(crate) fn draw_budget(&self) -> Option<usize> {
+        let models = self.models();
+        match models.draws {
+            DrawUploads::Chosen => models.budget,
+            DrawUploads::Spread => Some(models.budget.unwrap_or(UPLOAD_BUDGET)),
+            #[cfg(all(feature = "capture", not(target_arch = "wasm32")))]
+            DrawUploads::AtOnce => None,
+        }
     }
 
     /// Whether the renderer holds the current revision of this model, so drawing it uploads
@@ -171,7 +242,7 @@ impl RenderStatus {
         if models.ahead.is_empty() {
             return Ok(());
         }
-        let budget = models.budget;
+        let budget = models.budget.unwrap_or(UPLOAD_BUDGET);
         upload(&mut models.ahead, budget)
     }
 
@@ -180,7 +251,9 @@ impl RenderStatus {
     }
 
     pub(crate) fn clear_uploaded(&self) {
-        self.models().uploaded.clear();
+        let mut models = self.models();
+        models.uploaded.clear();
+        models.prepared.clear();
     }
 
     fn scene(&self) -> Option<(Preset, ShadowSettings)> {
@@ -253,6 +326,44 @@ impl Default for RenderStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_window_limits_draw_uploads_without_being_asked() {
+        let status = RenderStatus::default();
+        assert_eq!(status.draw_budget(), None, "a headless run");
+        status.set_draw_uploads(DrawUploads::Spread);
+        assert_eq!(status.draw_budget(), Some(UPLOAD_BUDGET));
+        status.set_upload_budget(5);
+        assert_eq!(status.draw_budget(), Some(5));
+        status.set_draw_uploads(DrawUploads::Chosen);
+        assert_eq!(status.draw_budget(), Some(5));
+        #[cfg(all(feature = "capture", not(target_arch = "wasm32")))]
+        {
+            status.set_draw_uploads(DrawUploads::AtOnce);
+            assert_eq!(status.draw_budget(), None);
+        }
+    }
+
+    #[test]
+    fn a_prepared_model_is_ready_once_uploaded_or_failed() {
+        let status = RenderStatus::default();
+        let (good, bad) = (ModelId(1), ModelId(2));
+        assert!(!status.prepared(good, 7) && !status.prepared(bad, 7));
+        assert!(!status.prepared(good, 7), "still queued");
+        assert_eq!(status.models().ahead, [good, bad]);
+        status
+            .upload_ahead(|queue, _| {
+                queue.clear();
+                Ok(())
+            })
+            .unwrap();
+        status.set_uploaded(good, 7);
+        assert!(status.prepared(good, 7));
+        assert!(status.prepared(bad, 7), "a failed upload holds nothing up");
+        assert!(!status.prepared(good, 8), "a new version uploads again");
+        status.clear_uploaded();
+        assert!(!status.prepared(bad, 7), "so does a new renderer");
+    }
 
     #[test]
     fn the_instance_budget_follows_the_reported_preset() {

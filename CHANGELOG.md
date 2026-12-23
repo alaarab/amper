@@ -7,6 +7,55 @@ change a JSON key.
 
 ## [Unreleased]
 
+## [0.3.19] - 2026-12-23
+
+### Added
+
+- `cx.render.prepare_models` uploads a match's models during the loading screen and says how
+  many are ready. One call a frame replaces waiting for `model_complete`.
+- Frame traces have three more columns: `model_upload_ms`, `pipelines` and `pipeline_ms`, also in
+  `FrameStats`. The `load_frames` example measures frames while many characters load.
+- `Scene::set_camera_effects` gives games temporal anti-aliasing, motion blur, depth of field and
+  sharpening. Until now only the renderer itself could turn them on. They stay off by default.
+  `Scene::cut_camera` clears their history after a camera cut
+  ([Focus, motion and scaling](book/src/camera-effects.md)).
+- `CameraEffects::object_blur_only` blurs moving objects and keeps the scene sharp while the
+  camera moves. Code that lists every field of `CameraEffects` needs the new one.
+- Custom shaders can call `image_reflection` and `image_specular` to reflect the scene's sky
+  ([Share an environment](book/src/environment.md#reflect-the-sky-in-your-own-shader)).
+- `QualityPreset::Ultra`: High with a 4096-texel shadow map and GTAO. The stock Video page does
+  not cycle to it, so a game offers it in its own settings.
+- GPU pass times list camera effects on their own row. They were counted under Post.
+- `DisplaySettings::frame_cap_auto`: a phone or tablet draws at 30 frames per second while it is
+  hot, in battery saver or unable to hold its frame cap, and goes back up by itself. It is on by
+  default there, with a switch on the stock Video page. A browser reports neither heat nor battery
+  saver, so there only the measured rate counts.
+
+### Changed
+
+- Phones and tablets start at 60 frames per second instead of 30. A saved cap of 30 from an older
+  version rises to 60 once; a player who picks 30 again keeps it. No real phone
+  has tried this yet.
+- The Windows boot check no longer passes a graphics mode that ran on another backend. It shows
+  the backend of every run, and `--settings FILE` starts from a game's current settings.
+- A window no longer uploads every model a frame draws at once. The main scene uploads up to
+  8 MiB of new models a frame and draws the rest from later frames on, so many characters that
+  appear together take a few frames instead of one long one. `cx.render.set_upload_budget` sets
+  the size, and now covers these draws too. Static worlds, render targets and captures still
+  upload at once, and so does a headless run unless the game sets a budget.
+  **Games that only wait for `model_complete` must act,** or characters can be missing for the
+  first frames of a match: call `cx.render.prepare_models` during the loading screen and start
+  once all are ready. `cx.render.set_upload_budget(usize::MAX)` keeps the old
+  behavior. Games that already draw a model only once it is `uploaded` need no change
+  ([Load models on demand](book/src/models-on-demand.md#the-upload-budget)).
+- Uploading a model with an outline takes about a third of the time, and registering an animated
+  model with many clips less than half.
+
+### Fixed
+
+- Text on High and Medium quality is placed to a quarter of a pixel, as on the other presets. Each
+  letter was drawn at a whole pixel, which left uneven gaps.
+
 ## [0.3.18] - 2026-12-22
 
 ### Changed

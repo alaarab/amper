@@ -197,6 +197,26 @@ and adding one `[patch.crates-io]` line for `wgpu-hal` to the root `Cargo.toml` 
   `AccessibilitySettings::screen_shake` is now a `ScreenShake` instead of an `f32`: use
   `f32::from(level)` for the old strength. Saved numbers load as the nearest level.
 
+## 0.3.19
+
+Tagged `v0.3.19`. Move from `v0.3.18` by changing the tag, **including** the `wgpu-hal` line under
+`[patch.crates-io]`.
+
+- **Loading models, action needed.** New models reach the graphics card over several frames, so a crowd that
+  appears at once no longer causes one long frame. A game that starts a match when `model_complete` is true must
+  call `cx.render.prepare_models` on its loading screen instead, or characters can be missing for a moment. See
+  [Models on demand](models-on-demand.md#the-upload-budget).
+- **Camera effects.** Games can turn on temporal anti-aliasing, motion blur, depth of field and sharpening. They are
+  off by default. See [Focus, motion and scaling](camera-effects.md).
+- **Ultra quality.** A level above High, for a game's own settings page.
+- **Sky reflections** in a game's own shaders. See [Environment](environment.md#reflect-the-sky-in-your-own-shader).
+- **Phones and tablets** start at 60 frames per second and drop to 30 when they are hot, in battery saver or too slow.
+  **No real phone has tried this yet.** A player can turn the drop off or pick 30 on the Video page.
+- **Text** at High and Medium quality is spaced more evenly.
+
+`CameraEffects` has a new field, `object_blur_only`, and `DisplaySettings` has `frame_cap_auto`. Code that lists every
+field needs them.
+
 ## 0.3.18
 
 Tagged `v0.3.18`. Move from `v0.3.17` by changing the tag, **including** the `wgpu-hal` line under

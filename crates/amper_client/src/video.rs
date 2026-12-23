@@ -24,6 +24,8 @@ const DISPLAY: &[&str] = &[
     "latency",
     "shake",
 ];
+/// Shown after the display rows on a phone or tablet.
+const PHONE: &[&str] = &["auto_cap"];
 const GRAPHICS: &[&str] = &[
     "preset",
     "scale",
@@ -183,8 +185,15 @@ impl Video {
             &mut doc["root"]["box"]["children"][0]["box"]["children"][1]["box"]["children"];
         let mut rows = Vec::new();
         for (column, keys) in [DISPLAY, GRAPHICS].into_iter().enumerate() {
-            for &key in keys {
-                if (browser && column == 0 && !matches!(key, "cap" | "plus" | "minus" | "shake"))
+            let phone = if column == 0 && crate::mobile::detect() {
+                PHONE
+            } else {
+                &[]
+            };
+            for &key in keys.iter().chain(phone) {
+                if (browser
+                    && column == 0
+                    && !matches!(key, "cap" | "auto_cap" | "plus" | "minus" | "shake"))
                     || (mobile && matches!(key, "window" | "monitor" | "resolution"))
                 {
                     continue;
@@ -779,6 +788,7 @@ fn change(key: &str, d: &mut DisplaySettings, s: &DisplayStatus, gl: bool) {
                 Some(240),
             ],
         ),
+        "auto_cap" => d.frame_cap_auto = !d.frame_cap_auto,
         "minus" => d.frame_cap = Some(d.frame_cap.unwrap_or(60).saturating_sub(1).max(1)),
         "plus" => d.frame_cap = Some((d.frame_cap.unwrap_or(60) + 1).min(1000)),
         "background" => d.cap_unfocused = !d.cap_unfocused,
@@ -927,6 +937,10 @@ fn label(key: &str, d: &DisplaySettings, s: &DisplayStatus, gl: bool) -> (String
             "Frame rate cap    /    {}",
             d.frame_cap
                 .map_or_else(|| "Off".into(), |v| format!("{v} FPS"))
+        ),
+        "auto_cap" => format!(
+            "Drop to 30 FPS when hot or low on power    /    {}",
+            toggle(d.frame_cap_auto)
         ),
         "minus" => "Custom cap    /    -1 FPS".into(),
         "plus" => "Custom cap    /    +1 FPS".into(),
