@@ -1132,6 +1132,36 @@ check("page-away-save", async () => {
   return "a save asked for in suspended is stored before pagehide returns, once each time the page goes";
 });
 
+check("page-close-save", async () => {
+  // A tab of its own, so that it can really be closed. Both tabs share the storage, which this page reads.
+  const stored = () => evaluate(`JSON.parse(localStorage.getItem("amper-browser-check") ?? "null")?.game ?? {}`);
+  await evaluate(`localStorage.removeItem("amper-browser-check")`);
+  const other = await send("Target.createTarget", { url: `${origin}/index.html` }, undefined);
+  let open = true;
+  try {
+    const { sessionId } = await send("Target.attachToTarget", { targetId: other.targetId, flatten: true }, undefined);
+    const there = async (expression) =>
+      (await send("Runtime.evaluate", { expression, returnByValue: true }, sessionId)).result.value;
+    await until("the second tab presents frames",
+      () => there(`JSON.parse(document.querySelector("#amper")?.getAttribute("data-check") ?? "null")?.frames ?? 0`),
+      (frames) => frames >= 5, 90000);
+    await there(`for (const name of ["data-save-hidden", "data-save-away"])
+                   document.querySelector("#amper").setAttribute(name, "")`);
+    await send("Target.activateTarget", { targetId }, undefined);
+    await until("the second tab is hidden", () => there("document.visibilityState"), (value) => value === "hidden");
+    const hidden = await until("the save asked for as the tab was hidden", stored, (game) => game.hidden_save === true);
+    expect(hidden.put_away === undefined, "hiding the tab counted as leaving it");
+    await send("Page.close", {}, sessionId);
+    open = false;
+    await until("the save asked for as the tab closed", stored, (game) => game.put_away === 1);
+  } finally {
+    if (open) await send("Target.closeTarget", { targetId: other.targetId }, undefined);
+    await send("Target.activateTarget", { targetId }, undefined);
+  }
+  await nextFrame("this page draws again");
+  return "saves asked for as a tab is hidden and as it is closed are both stored";
+});
+
 /**
  * A match on the loopback server: the seat must survive a hidden tab, and a Leave must arrive before the close.
  * With `intervalMs` the page sets that keepalive interval, and the hidden tab must send at about that rate.

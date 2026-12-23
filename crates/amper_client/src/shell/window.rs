@@ -2992,6 +2992,8 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> Applicat
             Wake::Visibility => {
                 if let Some(live) = &mut self.live {
                     live.runtime.poll_platform(&mut live.clock);
+                    // A hidden page draws no frame, and the browser may drop it.
+                    live.save_if_asked(self.config.settings_key);
                 }
                 if let Some(window) = &self.window {
                     window.request_redraw();
@@ -3019,6 +3021,13 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> Applicat
         if self.live.is_some() && !event_loop.exiting() {
             menu_tests::drive(self, event_loop);
         }
+    }
+
+    /// The page is closing or going to another address for good. The browser says so only here,
+    /// and the game gets the same last chance to save as when the app is put away.
+    #[cfg(target_arch = "wasm32")]
+    fn exiting(&mut self, event_loop: &ActiveEventLoop) {
+        self.suspended(event_loop);
     }
 
     #[cfg(not(target_arch = "wasm32"))]

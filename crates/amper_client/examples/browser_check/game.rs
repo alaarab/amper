@@ -345,8 +345,12 @@ impl Game for Check {
         }
     }
 
-    fn shell_event(&mut self, event: &ShellEvent, _: &mut ShellCx<'_>) {
+    fn shell_event(&mut self, event: &ShellEvent, cx: &mut ShellCx<'_>) {
         if let ShellEvent::Visibility(visible) = event {
+            if !visible && self.canvas.has_attribute("data-save-hidden") {
+                cx.settings.game.insert("hidden_save".into(), true.into());
+                cx.shell.save_settings = true;
+            }
             self.visibility[usize::from(*visible)] += 1;
             self.record_resumed_frame = *visible;
             // No frame runs while the page is hidden, so this cannot wait for `ui`.
