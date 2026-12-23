@@ -58,6 +58,8 @@ mod output;
 mod score;
 pub use score::Boundary;
 mod spatial;
+#[cfg(not(target_arch = "wasm32"))]
+mod stream;
 #[cfg(any(target_arch = "wasm32", test))]
 mod web_music;
 

@@ -19,8 +19,6 @@ use kira::{
 
 #[cfg(not(target_arch = "wasm32"))]
 use kira::sound::streaming::StreamingSoundData;
-#[cfg(not(target_arch = "wasm32"))]
-use std::io::Cursor;
 
 #[cfg(target_arch = "wasm32")]
 use self::web::WebAudio as DeviceBackend;
@@ -331,8 +329,10 @@ where
             }
             #[cfg(not(target_arch = "wasm32"))]
             Media::Stream { bytes, .. } => {
-                let source =
-                    StreamingSoundData::from_cursor(Cursor::new(bytes.clone()))?.loop_region(..);
+                let source = StreamingSoundData::from_decoder(crate::stream::ClipStream::new(
+                    bytes.clone(),
+                )?)
+                .loop_region(..);
                 track.play(MusicData {
                     source,
                     ramp,

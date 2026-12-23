@@ -38,6 +38,8 @@ change a JSON key.
   from before the request, and the log has the full error.
 - A dedicated match server that hits a fault tells its players, keeps its last good checkpoint and exits with
   an error, so a supervisor can start it again.
+- Streamed music on desktop no longer has a short gap at each loop. Vorbis tracks lost about 9 ms there and
+  drifted behind the beat. Opus and browser music were not affected.
 - An object between two detail levels keeps its own when others join or leave in front of it.
 - A skinned object without a motion ID is no longer blurred when one leaves as another joins.
 - Holding Enter as a browser menu opens no longer presses the menu's own button again and again.

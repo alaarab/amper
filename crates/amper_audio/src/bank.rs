@@ -404,14 +404,11 @@ impl Media {
         }
         #[cfg(not(target_arch = "wasm32"))]
         if stream {
-            use kira::sound::streaming::StreamingSoundData;
             if crate::opus::is_ogg_opus(bytes.as_ref()) {
                 let duration = crate::opus::OpusStream::new(bytes.clone())?.duration();
                 return Ok(Decoded::Media(Self::Stream { bytes, duration }));
             }
-            let duration = StreamingSoundData::from_cursor(Cursor::new(bytes.clone()))?
-                .duration()
-                .as_secs_f64();
+            let duration = crate::stream::ClipStream::new(bytes.clone())?.duration();
             return Ok(Decoded::Media(Self::Stream { bytes, duration }));
         }
         let _ = (stream, web);
