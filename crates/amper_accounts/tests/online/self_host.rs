@@ -1429,3 +1429,55 @@ async fn deferred_action_boundaries() {
         );
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_player_past_the_lobby_limit_is_told_it_is_full() {
+    use amper_net::{
+        client::{JoinError, JoinState},
+        transport::CloseReason,
+    };
+    let mut fixture = RelayFixture::new(Router::new()).await;
+    let cert_path = fixture._dir.path().join("cert.pem");
+    fixture.lobby = Lobby::bind_with_limit(
+        "127.0.0.1:0".parse().unwrap(),
+        CertificateConfig::pem(&cert_path, fixture._dir.path().join("key.pem")),
+        fixture.signer.keys(),
+        "One".into(),
+        None,
+        1,
+    )
+    .unwrap();
+    fixture.config = ConnectConfig::new(fixture.lobby.local_addr().to_string());
+    fixture.config.cert_hash = Some(pem_cert_hash(&cert_path).unwrap());
+    let _first = fixture.join(1, false);
+    #[allow(clippy::disallowed_methods)]
+    // wall-clock: epoch shared with the running ticket verifier
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let player = Player {
+        account: 2,
+        username: "User2".into(),
+        guest: false,
+    };
+    let ticket = fixture.signer.sign(player, "One", now).unwrap();
+    let mut late = Join::new(connect(&fixture.config), PROTOCOL).with_ticket(ticket);
+    for _ in 0..2000 {
+        fixture.lobby.poll();
+        match late.poll() {
+            Ok(JoinState::Closed(close)) | Err(JoinError::Closed(close)) => {
+                assert!(close.is_full(), "{close:?}");
+                assert_eq!(close.reason, CloseReason::Refused);
+                let words = amper_net::flow::Failure::Closed(close).to_string();
+                assert_eq!(words, amper_net::flow::SERVER_FULL);
+                return;
+            }
+            Err(other) => panic!("{other:?}"),
+            Ok(_) => {}
+        }
+        // wall-clock: poll backoff for loopback I/O
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    panic!("the second player was never answered");
+}

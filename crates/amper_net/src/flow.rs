@@ -89,6 +89,9 @@ impl Code {
     }
 }
 
+/// What a player reads when a server or lobby has no place left.
+pub const SERVER_FULL: &str = "The server is full. Please try again in a moment.";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 /// Suggested response to a join result.
 pub enum Action {
@@ -217,6 +220,7 @@ impl Failure {
         use Action::*;
         match self {
             Self::Closed(Close { code: NORMAL, .. }) => ("The room has closed.", Back),
+            Self::Closed(Close { code: FULL, .. }) => (SERVER_FULL, Retry),
             Self::Closed(Close { code: REFUSED, .. }) => ("The room declined your request.", Back),
             Self::Closed(Close {
                 code: PROTOCOL_ERROR,

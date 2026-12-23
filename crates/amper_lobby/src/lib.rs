@@ -1,7 +1,7 @@
 //! One in-memory service per game. Guest names last for one connection.
 #[cfg(not(target_arch = "wasm32"))]
 pub mod authenticated;
-use amper_net::{lobby::*, server::rooms};
+use amper_net::{flow::SERVER_FULL, lobby::*, server::rooms};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex},
@@ -66,7 +66,7 @@ struct World {
 }
 
 #[derive(Default, Clone)]
-pub struct Server(Arc<Mutex<World>>);
+pub struct Server(Arc<Mutex<World>>, Option<usize>);
 
 /// The lobby outlives any one guest's fault: the log has the error and the guest is told.
 fn told<T>(result: Result<T, rooms::Failure>) -> Result<T, &'static str> {
@@ -83,6 +83,14 @@ pub struct Session {
 }
 
 impl Server {
+    /// Takes at most `players` at a time. The next one gets [`SERVER_FULL`] as the error of
+    /// [`connect`](Self::connect). `Server::default()` has no limit.
+    #[must_use]
+    pub fn with_player_limit(mut self, players: usize) -> Self {
+        self.1 = Some(players);
+        self
+    }
+
     pub fn connect(&self, name: &str) -> Result<Session, &'static str> {
         if name.is_empty()
             || name.len() > 32
@@ -93,6 +101,9 @@ impl Server {
         told(rooms::edit(&self.0, |world| {
             if world.guests.contains_key(name) {
                 return Err("name taken");
+            }
+            if self.1.is_some_and(|limit| world.guests.len() >= limit) {
+                return Err(SERVER_FULL);
             }
             let account_friends = world.retained.remove(name).map(|(_, list)| list);
             world.guests.insert(

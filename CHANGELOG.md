@@ -14,6 +14,11 @@ change a JSON key.
   another room, and the others play on. `ServerLoop::isolate` does the same for engine matches. Clients can
   tell from close code 10, `Close::is_room_failed`. `rooms::edit` changes shared state whole or not at all.
   See the book page "Keep a server running when a room fails".
+- A signed-in player whose connection dropped takes their seat back at once and the old connection is closed. Play
+  tickets now say which sign-in asked for them, and only the same account in the same sign-in may do this.
+  `ServerTransport::same_login` answers that for a game's own server.
+- `LOBBY_PLAYERS` and `authenticated::Lobby::bind_with_limit` set how many players a lobby takes, 256 as before. A full
+  lobby closes with the new code 11, `Close::is_full`, and the player reads that the server is full.
 - `Audio::load_bank_on_demand` keeps a sound bank's clips encoded. `Audio::prepare` decodes the cues a match needs,
   a cue played unprepared decodes at once, and `Audio::set_prepared_budget` drops the samples used longest ago.
   Other banks load as before.

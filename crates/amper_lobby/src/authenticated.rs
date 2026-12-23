@@ -3,6 +3,7 @@ mod shared;
 use crate::{Server, Session};
 use amper_accounts::ticket::{Keys, Verifier};
 use amper_net::{
+    flow::SERVER_FULL,
     lobby::{Action, LobbyService},
     transport::*,
 };
@@ -11,12 +12,26 @@ use std::{collections::BTreeMap, net::SocketAddr};
 pub const PROTOCOL: JoinProtocol = JoinProtocol::new(1, 2, 3, 4);
 
 const MAX_DEFERRED: usize = 8;
+/// How many players a lobby takes at a time unless [`Lobby::bind_with_limit`] says otherwise.
+pub const PLAYERS: usize = 256;
+/// Connections past the player limit, so that those players are told the lobby is full.
+const TURNED_AWAY: usize = 64;
 
 pub struct Lobby {
     transport: QuicServer,
     server: Server,
     sessions: BTreeMap<u64, Peer>,
     relay: Option<shared::Relay>,
+}
+
+/// The account service a lobby relays friends and parties to.
+pub struct Social<'a> {
+    /// Its HTTPS origin.
+    pub origin: &'a str,
+    /// The secret it shares with this lobby.
+    pub relay_key: String,
+    /// A private certificate authority to trust, in PEM.
+    pub ca: Option<&'a [u8]>,
 }
 
 impl Lobby {
@@ -26,7 +41,7 @@ impl Lobby {
         keys: Keys,
         game: String,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        Self::open(addr, tls, keys, game, None)
+        Self::bind_with_limit(addr, tls, keys, game, None, PLAYERS)
     }
 
     /// Bind a ticket lobby to an HTTPS account origin, optionally trusting a private CA.
@@ -39,8 +54,29 @@ impl Lobby {
         relay_key: String,
         ca: Option<&[u8]>,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        let relay = shared::Relay::new(game.clone(), origin, relay_key, ca)?;
-        Self::open(addr, tls, keys, game, Some(relay))
+        let social = Social {
+            origin,
+            relay_key,
+            ca,
+        };
+        Self::bind_with_limit(addr, tls, keys, game, Some(social), PLAYERS)
+    }
+
+    /// [`bind`](Self::bind), or [`bind_shared`](Self::bind_shared) with `social`, for at most `players`
+    /// at a time. The next player's connection closes with
+    /// [`close_code::FULL`](amper_net::transport::close_code::FULL), which reads as "The server is full."
+    pub fn bind_with_limit(
+        addr: SocketAddr,
+        tls: CertificateConfig,
+        keys: Keys,
+        game: String,
+        social: Option<Social<'_>>,
+        players: usize,
+    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        let relay = social
+            .map(|s| shared::Relay::new(game.clone(), s.origin, s.relay_key, s.ca))
+            .transpose()?;
+        Self::open(addr, tls, keys, game, relay, players)
     }
 
     fn open(
@@ -49,6 +85,7 @@ impl Lobby {
         keys: Keys,
         game: String,
         relay: Option<shared::Relay>,
+        players: usize,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         if keys.is_empty() || game.is_empty() || game.len() > 128 {
             return Err("provide public keys and a valid game ID".into());
@@ -60,10 +97,15 @@ impl Lobby {
         } else {
             policy
         };
+        let mut config = ServerConfig::new(addr, tls, policy);
+        config.max_connections = players
+            .checked_add(TURNED_AWAY)
+            .filter(|_| players > 0)
+            .ok_or("the player limit must be at least 1")?;
         Ok(Self {
             relay,
-            transport: QuicServer::bind(ServerConfig::new(addr, tls, policy))?,
-            server: Server::default(),
+            transport: QuicServer::bind(config)?,
+            server: Server::default().with_player_limit(players),
             sessions: BTreeMap::new(),
         })
     }
@@ -191,7 +233,16 @@ impl Lobby {
     fn reply(&mut self, id: ConnId, bytes: &[u8]) -> Option<Vec<u8>> {
         if bytes == [PROTOCOL.version, PROTOCOL.join] && !self.sessions.contains_key(&id.0) {
             let player = self.transport.player(id)?;
-            let session = self.server.connect(&player.account.to_string()).ok()?;
+            let session = match self.server.connect(&player.account.to_string()) {
+                Ok(session) => session,
+                Err(words) => {
+                    if words == SERVER_FULL {
+                        // The first close wins over the general one for a request without a reply.
+                        self.transport.close(id, close_code::FULL, words);
+                    }
+                    return None;
+                }
+            };
             self.sessions.insert(
                 id.0,
                 Peer {

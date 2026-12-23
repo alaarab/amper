@@ -435,6 +435,10 @@ impl ServerTransport for QuicServer {
             .get()
             .cloned()
     }
+    fn login(&self, conn: ConnId) -> Option<amper_accounts::ticket::LoginId> {
+        let shared = &self.links[self.link(conn).ok()?].1.shared;
+        shared.login.get().copied()
+    }
     fn poll(&mut self, sink: &mut dyn FnMut(ConnId, ServerEvent<'_>)) {
         self.retired.clear();
         while let Some(Opened { id, peer, link }) = self.queues.opened.pop() {

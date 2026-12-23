@@ -623,6 +623,9 @@ impl ServerTransport for MemServer {
     fn player(&self, conn: ConnId) -> Option<amper_accounts::ticket::Player> {
         self.links.get(&conn)?.borrow().control.player.clone()
     }
+    fn login(&self, conn: ConnId) -> Option<amper_accounts::ticket::LoginId> {
+        self.links.get(&conn)?.borrow().control.login
+    }
     fn keyframe_pending(&self, conn: ConnId) -> bool {
         self.links.get(&conn).is_some_and(|link| {
             link.borrow()

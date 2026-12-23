@@ -253,6 +253,9 @@ impl<'a> Ingress<'a> {
             if let Some(ticket) = control.ticket.take() {
                 let _ = self.shared.relay.set(ticket);
             }
+            if let Some(login) = control.login {
+                let _ = self.shared.login.set(login);
+            }
             let _ = self.shared.player.set(player);
         }
         match outcome {

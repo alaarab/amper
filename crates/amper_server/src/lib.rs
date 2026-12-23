@@ -109,6 +109,28 @@ impl Lobby {
         self.joins.retain(|&other| other != id);
     }
 
+    /// Frees the seat `id`'s own sign-in still holds through an earlier connection, and closes that
+    /// connection. A dropped connection looks alive until it times out. The same account signed in
+    /// elsewhere gives no right to the seat.
+    fn take_over<R: Rules, P: Replicate<R>, const U: usize, const X: usize>(
+        &mut self,
+        m: &mut ServerMatch<R, P, U, X>,
+        net: &mut impl ServerTransport,
+        id: ConnId,
+    ) -> Option<usize> {
+        let (seat, old) = (0..self.owners.len()).find_map(|i| {
+            let seated = m.seat_link(i as u8).map(|link| link.conn);
+            let offered = self.offers[i].map(|(conn, _)| conn);
+            let old = seated.or(offered)?;
+            net.same_login(old, id).then_some((i, old))
+        })?;
+        self.forget(old);
+        self.offers[seat] = None;
+        m.detach(old);
+        net.close(old, close_code::REPLACED, "the player connected again");
+        Some(seat)
+    }
+
     fn available<R: Rules, P: Replicate<R>, const U: usize, const X: usize>(
         &self,
         m: &ServerMatch<R, P, U, X>,
@@ -171,6 +193,7 @@ impl Lobby {
             }
             let existing =
                 account.and_then(|_| self.owners.iter().position(|&owner| owner == account));
+            let returned = self.take_over(m, net, id);
             let pending = account.is_some()
                 && self
                     .offers
@@ -178,7 +201,7 @@ impl Lobby {
                     .flatten()
                     .any(|&(other, _)| net.player(other).map(|p| p.account) == account);
             let free = self.available(m);
-            if !pending && let Some(i) = existing.or(free) {
+            if !pending && let Some(i) = returned.or(existing).or(free) {
                 if self.host.admit(m, id, i as u8).is_some() {
                     self.offers[i] = Some((id, now + Duration::from_secs(10)));
                 }
@@ -391,3 +414,6 @@ pub fn serve<
             Ok::<_, Error>(())
         })
 }
+
+#[cfg(test)]
+mod tests;

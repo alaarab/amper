@@ -93,6 +93,17 @@ with Rust's `include_bytes!`. For large data, mount your own read-only
 directory and load it before calling `serve`. Export copies the executable
 only. Use a new generation when the game data changes.
 
+## When a player drops and comes back
+
+A dropped connection looks alive until it times out. A player who connects again gets their own seat back at once
+and the old connection closes with code 4. The proof is in the play ticket: the account service signs into it which
+sign-in asked for it, and both connections must name the same account and the same sign-in. The same account signed
+in on another device is refused until the old connection has ended, and so is a ticket from an account service
+older than this version.
+
+A server of your own can ask `ServerTransport::same_login(old, new)` and then forget the old connection, detach it
+and close it with `close_code::REPLACED` before it admits the new one.
+
 ## Serve browsers and pinned clients from one server
 
 Browser WebTransport limits certificates pinned by hash to 14 days of

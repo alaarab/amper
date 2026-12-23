@@ -150,7 +150,7 @@ impl Service {
                     unreachable!()
                 };
                 let ticket = signer
-                    .sign(player(db, &s)?, &game, now)
+                    .sign_login(player(db, &s)?, &game, now, &login)
                     .map_err(|_| Error::Unavailable)?;
                 if lobby_keys.contains_key(&game) {
                     server::friends::grant(db, &login, &ticket, &game, now)?;

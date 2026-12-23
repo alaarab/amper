@@ -53,6 +53,10 @@ target/debug/amper_lobby --accounts & lobby_pid=$!
 curl --max-time 5 --retry 4 --retry-all-errors --retry-delay 1 --fail --cacert "$ACCOUNT_CERT" https://127.0.0.1:9443/v1/keys
 ```
 
+The lobby takes 256 players at a time. Set `LOBBY_PLAYERS` to another number to change that. The next player's
+connection closes with code 11 and `amper_net::flow::Failure` words it "The server is full. Please try again in a
+moment." A client built before this version sees an ordinary lost connection.
+
 Stop them with `kill "$lobby_pid" "$accounts_pid"`. The positional address
 form of `amper_lobby` runs the separate plaintext guest demo. Always use
 `--accounts` for signed joins.
