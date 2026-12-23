@@ -15,7 +15,9 @@ export PATH RUSTC
 xcodebuild -version | tee "$out/xcode.txt"
 
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$HOME/.cache/amper-ios-target}
-examples=(hello_window touch_controls sign_in)
+# hello_window comes last: its intro pass has to act within 2.6 s, and a slow host that misses that
+# must not keep the other samples from being checked.
+examples=(touch_controls sign_in hello_window)
 for example in "${examples[@]}"; do
   if [[ $example == hello_window ]]; then
     nice -n 19 scripts/ios-app "$example" --features intro
