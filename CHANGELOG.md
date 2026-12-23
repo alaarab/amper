@@ -43,6 +43,7 @@ change a JSON key.
 - In browsers the first click or tap on a button that did not have focus was lost, so Send or
   Sign in needed a second press after typing. The game's keys also stopped until the next press
   on the canvas. The press now activates the button and the canvas keeps the keyboard.
+  This also holds when the game moves the focus itself in answer to the press.
 
 ## [0.3.17] - 2026-12-22
 
