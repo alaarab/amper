@@ -657,6 +657,15 @@ impl Anim {
         Ok(())
     }
 
+    /// Whether this exact revision's clips are bound here, so the loaded copy can go.
+    #[doc(hidden)]
+    pub fn holds_clips(&self, model: ModelId, revision: u64) -> bool {
+        self.models
+            .get(&model)
+            .is_some_and(|entry| entry.revision == Some(revision))
+            && self.failed_revisions.get(&model) != Some(&revision)
+    }
+
     /// Synchronizes ready models and calls `on_error` once for each rejected revision.
     ///
     /// Drops the skeleton, clips and graph bindings of an unloaded model once no rig uses

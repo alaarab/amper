@@ -9,6 +9,12 @@ upload of its current revision. Set `AppConfig::keep_model_pixels` when the game
 `Assets::model(..).textures[..].mips[..].bytes` or `Assets::cpu_texture_bytes` after the first frame.
 `Headless` with `Gpu::None` uploads nothing, so its pixels always stay.
 
+## Animation keyframes
+
+The animation system copies a model's clips when it binds them, so the loaded model holds a second copy.
+Set `AppConfig::keep_model_clips` to `false` when the game never reads `Assets::model(..).clips[..].tracks`:
+the loaded tracks go empty once the model is animated and uploaded. Clip names, lengths and sample counts stay.
+
 ## Browser surface status
 
 On the web the shell marks the game's canvas so a blank page cannot pass silently. The

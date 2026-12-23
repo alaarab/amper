@@ -752,6 +752,26 @@ impl Assets {
         }
     }
 
+    /// Drops the keyframes of a complete revision after the animation system took its copy.
+    /// Clip names, lengths and sample counts remain, and a reload brings the keyframes back.
+    #[doc(hidden)]
+    pub fn release_clips(&mut self, id: ModelId, revision: u64) {
+        amper_client_core::heap_scope!(Assets);
+        let Some(slot) = self.slots.get_mut(id.0 as usize) else {
+            return;
+        };
+        if !slot.complete || slot.published != revision {
+            return;
+        }
+        if let Some(model) = &mut slot.model
+            && !model.clips.is_empty()
+        {
+            for clip in &mut Arc::make_mut(model).clips {
+                clip.tracks = Vec::new();
+            }
+        }
+    }
+
     /// Whether the published revision needs its CPU upload data restored for a fresh renderer.
     /// This includes retired mesh buffers as well as texture pixels.
     pub fn pixels_released(&self, id: ModelId) -> bool {

@@ -4171,6 +4171,76 @@ mod tests {
         model_pixel_run(Gpu::None, false)
     }
 
+    #[cfg(target_os = "linux")]
+    fn clip_run(keep: bool) -> Result<(usize, Vec<f32>), Error> {
+        struct Clips {
+            model: ModelId,
+            rigs: Vec<RigId>,
+            heights: Vec<f32>,
+        }
+        impl Game for Clips {
+            fn simulate(&mut self, _: &mut SimCx<'_>) {}
+            fn present(&mut self, cx: &mut PresentCx<'_>) {
+                if self.rigs.len() == 1 && cx.time.index == 3 {
+                    // One that arrives after the loaded copy is gone.
+                    let graph = cx.anim.single_clip_graph("idle");
+                    let rig = cx.anim.add_rig(self.model, graph, &RigConfig::default());
+                    self.rigs.push(rig);
+                }
+                for &rig in &self.rigs {
+                    cx.scene
+                        .skinned(self.model, Lod::Lod0, rig, &Look::default());
+                    if let Some(pose) = cx.anim.pose(rig) {
+                        self.heights.push(pose.translations[1].y);
+                    }
+                }
+            }
+            fn ui(&mut self, _: &mut UiCx<'_>) {}
+        }
+
+        let cfg = HeadlessConfig {
+            app: AppConfig {
+                keep_model_clips: keep,
+                ..AppConfig::default()
+            },
+            gpu: Gpu::Lavapipe,
+            size: [32, 16],
+            ..Default::default()
+        };
+        let mut client = Headless::new(cfg, |cx| {
+            let model = load_test_model(cx, &scene_model(), 8)?;
+            let graph = cx.anim.single_clip_graph("idle");
+            let rig = cx.anim.add_rig(model, graph, &RigConfig::default());
+            Ok(Clips {
+                model,
+                rigs: vec![rig],
+                heights: Vec::new(),
+            })
+        })?;
+        for _ in 0..12 {
+            client.try_step()?;
+        }
+        let model = client.game().model;
+        let clip = client.assets().model(model).unwrap().clip("idle").unwrap();
+        assert_eq!((clip.duration, clip.sample_count), (1.0, 31));
+        let tracks = clip.tracks.len();
+        Ok((tracks, std::mem::take(&mut client.game().heights)))
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn units_animate_the_same_after_the_loaded_clips_are_dropped() -> Result<(), Error> {
+        let (kept, expected) = clip_run(true)?;
+        let (dropped, heights) = clip_run(false)?;
+        assert_eq!((kept, dropped), (1, 0), "tracks in the loaded copy");
+        assert!(
+            expected.windows(2).any(|pair| pair[0] != pair[1]),
+            "the fixture moves"
+        );
+        assert_eq!(heights, expected);
+        Ok(())
+    }
+
     #[test]
     fn ui_atlas_growth_matches_starting_at_full_size() -> Result<(), Error> {
         struct Hud {
