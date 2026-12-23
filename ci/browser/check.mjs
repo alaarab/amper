@@ -641,6 +641,50 @@ const focusField = async () => {
 };
 const textIs = (value) => until(`the field reads ${JSON.stringify(value)}`, state, (now) => now.text.value === value);
 
+check("press", async () => {
+  // A control that a press focuses must still get the release, and the game must keep the keyboard.
+  const pointers = {
+    mouse: {
+      down: async (x, y) => {
+        await mouse("mouseMoved", x, y, { button: "none" });
+        await mouse("mousePressed", x, y, { buttons: 1 });
+      },
+      up: (x, y) => mouse("mouseReleased", x, y),
+    },
+    touch: {
+      down: (x, y) => send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x, y }] }),
+      up: () => send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] }),
+    },
+  };
+  for (const [name, { down, up }] of Object.entries(pointers)) {
+    const pressSend = async (what, line) => {
+      const { text } = await state();
+      const at = await centre(text.button);
+      await down(...at);
+      // Hold the press over a frame, as a player's does: the engine moves focus before the release.
+      await until(`${name}, ${what}: the press leaves the field`, state, (value) => !value.text.editing);
+      await nextFrame("the press is held for a frame");
+      await up(...at);
+      const { text: after } = await until(`${name}, ${what}: Send activates`, state, (value) => value.text.sent.length > text.sent.length);
+      expect(after.sent.length === text.sent.length + 1 && after.sent.at(-1) === line,
+        `${name}, ${what}: sent ${JSON.stringify(after.sent.slice(text.sent.length))}, expected ${JSON.stringify(line)} once`);
+      expect((await activeElement()) === "CANVAS", `${name}, ${what}: the press took the keyboard from the canvas`);
+    };
+    await focusField();
+    await pressSend("nothing typed", "");
+    await focusField();
+    for (const letter of "ab") await tap(letter);
+    await textIs("ab");
+    await send("Input.imeSetComposition", { text: "にほ", selectionStart: 2, selectionEnd: 2 });
+    await nextFrame("the composition reaches the field");
+    await pressSend("composing", "abにほ");
+    const { casts } = (await state()).text;
+    await tap("q");
+    await until(`${name}: Q is a game key after the press`, state, (value) => value.text.casts === casts + 1);
+  }
+  return "mouse and touch presses on Send activate it once with the whole line, unfinished composition included";
+});
+
 check("text", async () => {
   expect(!(await state()).text.editing, "the field edits before it is focused");
   await focusField();

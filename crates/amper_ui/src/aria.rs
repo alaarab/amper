@@ -444,7 +444,7 @@ impl Bridge {
             );
         }
         if let Some(entry) = self.entries.get(&tree.focus) {
-            let changed = self.focus != Some(tree.focus);
+            let changed = self.focus != Some(tree.focus) && !ui.focused_by_pointer(tree.focus);
             // WebIme owns the keyboard until it returns focus to the canvas.
             // Moving focus to a mirror button here would strand gameplay keys there.
             let game = active.as_ref().is_none_or(|a| {
