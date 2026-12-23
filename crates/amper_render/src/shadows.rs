@@ -103,6 +103,11 @@ pub struct ShadowSettings {
     /// atlas covers it in one cascade however far the camera stands. `count`, `distance`,
     /// `split` and `border` are then unused, and shadows do not fade with distance.
     pub world_box: Option<[Vec3; 2]>,
+    /// Fits the map to the part of [`world_box`](Self::world_box) the camera sees, so a zoomed
+    /// camera gets finer shadows from the same map. Off by default, when the map always covers
+    /// the whole box. Ground outside the view then has no shadow: leave this off if reflections
+    /// or baked light need one there. Without a box it does nothing.
+    pub world_box_in_view: bool,
 }
 
 impl ShadowSettings {
@@ -135,6 +140,7 @@ impl ShadowSettings {
             sun_radius: 0.0,
             contact_length: 0.0,
             world_box: None,
+            world_box_in_view: false,
         }
     }
 
@@ -316,6 +322,31 @@ impl ShadowFrame {
     /// the box frame by frame through [`FrameInputs::shadows`](crate::FrameInputs::shadows).
     /// A box with no size, or one that is not finite, gives no shadows.
     pub fn fit_box(a: Vec3, b: Vec3, toward_sun: Vec3, settings: ShadowSettings) -> Self {
+        Self::fit_box_to(a, b, toward_sun, settings, None)
+    }
+
+    /// [`Self::fit_box`] for the part of the box that `view_projection` shows. The renderer does
+    /// this itself when [`ShadowSettings::world_box_in_view`] is set.
+    ///
+    /// The map moves by whole texels and its size changes in steps, so shadow edges hold still
+    /// while the camera pans, except when the size steps. A view that shows none of the box gets the fit of the whole box.
+    pub fn fit_box_in_view(
+        a: Vec3,
+        b: Vec3,
+        toward_sun: Vec3,
+        settings: ShadowSettings,
+        view_projection: Mat4,
+    ) -> Self {
+        Self::fit_box_to(a, b, toward_sun, settings, Some(view_projection))
+    }
+
+    fn fit_box_to(
+        a: Vec3,
+        b: Vec3,
+        toward_sun: Vec3,
+        settings: ShadowSettings,
+        view: Option<Mat4>,
+    ) -> Self {
         let (min, max) = (a.min(b), a.max(b));
         let mut result = Self::default();
         if !(min.is_finite() && max.is_finite() && (max - min).max_element() > 0.0) {
@@ -336,11 +367,30 @@ impl ShadowFrame {
             low = low.min(local);
             high = high.max(local);
         }
-        let center = (low + high) * 0.5;
+        let mut center = (low + high) * 0.5;
         // Two texels of margin, as the view fit leaves, so the filter never reads past a tile.
         let tile = settings.tile() as f32;
-        let half = ((high - low).truncate() * 0.5).max(glam::Vec2::splat(1e-3)) * tile
-            / (tile - 2.0).max(1.0);
+        let margin = tile / (tile - 2.0).max(1.0);
+        let mut half = ((high - low).truncate() * 0.5).max(glam::Vec2::splat(1e-3)) * margin;
+        if let Some([seen_low, seen_high]) =
+            view.and_then(|view| box_in_view(min, max, view, light_view))
+        {
+            // Each way across the light on its own. The depth range stays that of the whole box.
+            for axis in 0..2 {
+                // Two more texels, for the centre that snaps to the grid.
+                let needed =
+                    (seen_high[axis] - seen_low[axis]) * 0.5 * tile / (tile - 4.0).max(1.0);
+                // Sizes in quarter octaves below the whole box, so the grid seldom changes.
+                let steps = (4.0 * (half[axis] / needed.max(1e-3)).log2()).floor();
+                if steps < 1.0 {
+                    continue;
+                }
+                half[axis] *= (-0.25 * steps).exp2();
+                let texel = 2.0 * half[axis] / tile;
+                let middle = (seen_low[axis] + seen_high[axis]) * 0.5;
+                center[axis] = (middle / texel).round() * texel;
+            }
+        }
         let caster_margin = 12.0;
         let near = -high.z - caster_margin;
         // A little past the far side, so the box's own far corner is inside the depth range.
@@ -439,6 +489,80 @@ impl ShadowFrame {
     }
 }
 
+/// The bounds across the light of what a view shows of a box: the corners of the box's faces
+/// clipped to the view, and those of the view's faces clipped to the box. `None` if the view
+/// shows nothing of it or cannot be inverted.
+fn box_in_view(min: Vec3, max: Vec3, view: Mat4, light_view: Mat4) -> Option<[glam::Vec2; 2]> {
+    let inverse = view.inverse();
+    if !inverse.is_finite() {
+        return None;
+    }
+    let sides = [
+        Vec3::X.extend(-min.x),
+        Vec3::NEG_X.extend(max.x),
+        Vec3::Y.extend(-min.y),
+        Vec3::NEG_Y.extend(max.y),
+        Vec3::Z.extend(-min.z),
+        Vec3::NEG_Z.extend(max.z),
+    ];
+    // Bits 0, 1 and 2 of a corner are its X, Y and Z side. Each row walks around one face.
+    const FACES: [[usize; 4]; 6] = [
+        [0, 2, 6, 4],
+        [1, 3, 7, 5],
+        [0, 1, 5, 4],
+        [2, 3, 7, 6],
+        [0, 1, 3, 2],
+        [4, 5, 7, 6],
+    ];
+    let corner = |i: usize| Vec3::new((i & 1) as f32, (i >> 1 & 1) as f32, (i >> 2) as f32);
+    let of_box: [Vec3; 8] = std::array::from_fn(|i| min + (max - min) * corner(i));
+    let of_view: [Vec3; 8] = std::array::from_fn(|i| {
+        let at = corner(i);
+        inverse.project_point3(Vec3::new(at.x * 2.0 - 1.0, at.y * 2.0 - 1.0, at.z))
+    });
+    if !of_view.iter().all(|point| point.is_finite()) {
+        return None;
+    }
+    let mut low = glam::Vec2::INFINITY;
+    let mut high = glam::Vec2::NEG_INFINITY;
+    for (corners, planes) in [(of_box, frustum(view)), (of_view, sides)] {
+        for face in FACES {
+            let (points, count) = clip_face(face.map(|i| corners[i]), planes);
+            for point in &points[..count] {
+                let across = light_view.transform_point3(*point).truncate();
+                low = low.min(across);
+                high = high.max(across);
+            }
+        }
+    }
+    (low.is_finite() && high.is_finite()).then_some([low, high])
+}
+
+/// The part of a face on the inner side of every plane. Each plane adds at most one corner.
+fn clip_face(face: [Vec3; 4], planes: [Vec4; 6]) -> ([Vec3; 10], usize) {
+    let mut points = [Vec3::ZERO; 10];
+    points[..4].copy_from_slice(&face);
+    let mut count = 4;
+    for plane in planes {
+        let from = points;
+        let before = std::mem::take(&mut count);
+        for i in 0..before {
+            let (a, b) = (from[i], from[(i + 1) % before]);
+            let (da, db) = (plane.dot(a.extend(1.0)), plane.dot(b.extend(1.0)));
+            // Rounding on a face that only touches a plane could add more than one corner.
+            if da >= 0.0 && count < points.len() {
+                points[count] = a;
+                count += 1;
+            }
+            if (da >= 0.0) != (db >= 0.0) && count < points.len() {
+                points[count] = a.lerp(b, da / (da - db));
+                count += 1;
+            }
+        }
+    }
+    (points, count)
+}
+
 /// World to the light's space: X and Y across the light, Z towards the sun.
 fn light_view(toward_sun: Vec3) -> Mat4 {
     let light = toward_sun.try_normalize().unwrap_or(Vec3::Y);
@@ -530,6 +654,50 @@ mod tests {
         // No texel is wider than the box's longest side spread over the tile.
         let texel = frame.cascades[0].texel_size;
         assert!(texel > 0.0 && texel < 56.0 / 2046.0, "{texel}");
+    }
+
+    #[test]
+    fn a_box_fit_in_view_is_finer_and_covers_what_the_camera_sees() {
+        use glam::camera::rh;
+        let (min, max) = (Vec3::new(-2.0, -2.0, -2.0), Vec3::new(62.0, 4.0, 47.0));
+        let sun = Vec3::new(-0.62, 0.62, 0.48);
+        let settings = ShadowSettings {
+            world_box: Some([min, max]),
+            ..ShadowSettings::for_preset(Preset::Medium)
+        };
+        let whole = ShadowFrame::fit_box(min, max, sun, settings).cascades[0];
+        let fit = |focus: Vec3, half: f32| {
+            let eye = focus + Vec3::new(1.0, 1.2, 1.0).normalize() * 40.0;
+            let view = rh::view::look_at_mat4(eye, focus, Vec3::Y);
+            let side = half * 1.6;
+            let projection = rh::proj::directx::orthographic(-side, side, -half, half, 0.1, 120.0);
+            let view = projection * view;
+            (
+                view,
+                ShadowFrame::fit_box_in_view(min, max, sun, settings, view),
+            )
+        };
+        let (view, close) = fit(Vec3::new(30.0, 0.0, 20.0), 6.0);
+        assert!(close.cascades[0].texel_size < 0.6 * whole.texel_size);
+        let mut seen = 0;
+        for x in -2..=62 {
+            for z in -2..=47 {
+                let at = Vec3::new(x as f32, 0.0, z as f32);
+                let clip = view.project_point3(at);
+                if clip.x.abs() < 1.0 && clip.y.abs() < 1.0 {
+                    seen += 1;
+                    assert!(sampled(&close, at).is_some(), "{at} is left lit");
+                }
+            }
+        }
+        assert!(seen > 20);
+        // A view of everything, and one of nothing, get the whole box.
+        for (focus, half) in [
+            (Vec3::new(30.0, 0.0, 22.0), 60.0),
+            (Vec3::splat(900.0), 6.0),
+        ] {
+            assert_eq!(fit(focus, half).1.cascades[0].clip, whole.clip);
+        }
     }
 
     #[test]
@@ -657,8 +825,8 @@ mod tests {
     }
 }
 
-// Leave room for challengers even at the High cap of 32.
-pub(crate) const CANDIDATES: usize = 64;
+// What a scene may submit. The renderer draws up to 32 of them, chosen for each view.
+pub(crate) const CANDIDATES: usize = 256;
 
 pub(crate) fn rank_lights(
     scene: &crate::Scene,
@@ -677,19 +845,40 @@ pub(crate) fn rank_lights(
             .iter()
             .all(|p| p.dot(l.position.extend(1.)) >= -l.radius);
         let resident = scene.shadow_ids[i].is_some_and(|id| owners.contains(&Some((id, 0))));
-        ranking[i] = (
-            i,
-            if !visible {
-                0.
-            } else if resident {
-                l.intensity
-            } else {
-                l.intensity / 1.1
-            },
-        );
+        let weight = if visible {
+            l.intensity * light_weight(l, &planes, camera)
+        } else {
+            0.
+        };
+        ranking[i] = (i, if resident { weight } else { weight / 1.1 });
     }
     ranking[..scene.lights.len()].sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
     ranking
+}
+
+/// How much of a light a view shows, from 0 to 1. It falls with the distance to the camera, as
+/// the light leaves the view, and to half between the middle of the picture and its edge. So
+/// among equal lights, the ones that swap do it near the edge.
+fn light_weight(light: &crate::PointLight, planes: &[Vec4; 6], camera: Mat4) -> f32 {
+    let at = light.position.extend(1.);
+    let inside = planes
+        .iter()
+        .map(|plane| (plane.dot(at) + light.radius) / light.radius)
+        .fold(1., f32::min);
+    let clip = camera * at;
+    // An orthographic view shows a light at one size from any distance.
+    let perspective = camera.row(3).truncate().length_squared() > 1e-12;
+    let size = if perspective {
+        light.radius / clip.w.max(light.radius)
+    } else {
+        1.
+    };
+    let from_middle = if clip.w > 1e-6 {
+        (clip.x.abs().max(clip.y.abs()) / clip.w).min(1.)
+    } else {
+        1.
+    };
+    inside.max(0.) * size * (1. - 0.5 * from_middle)
 }
 
 /// Four columns, at most three rows. Reserve all six faces together so a
@@ -862,6 +1051,25 @@ mod local_tests {
         {
             let p = atlas.clips[i].project_point3(Vec3::X + axis);
             assert!(p.truncate().length() < 1e-5 && (0.0..1.).contains(&p.z));
+        }
+    }
+    #[test]
+    fn equal_lamps_are_chosen_for_the_view() {
+        use glam::camera::rh;
+        let mut scene = Scene::default();
+        for i in 0..200 {
+            scene.light(lamp(i as f32));
+        }
+        // The camera stands beside the lamp at 150, and later close to the one at 120.
+        for middle in [150., 120.] {
+            let eye = Vec3::new(middle, 0., 6.);
+            let view = rh::view::look_at_mat4(eye, Vec3::X * middle, Vec3::Y);
+            let camera = rh::proj::directx::perspective(1., 1., 0.1, 100.) * view;
+            let mut atlas = LocalAtlas::new(Preset::Mobile, false);
+            atlas.update(&scene, 4, camera);
+            for &at in &atlas.selected[..4] {
+                assert!((scene.lights[at].position.x - middle).abs() <= 2.);
+            }
         }
     }
     #[test]

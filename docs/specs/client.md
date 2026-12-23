@@ -242,6 +242,11 @@ no size, or one that is not finite, is ignored and the view fit runs.
 `ShadowFrame::fit_box(a, b, toward_sun, settings)` is the same fit as a function, for a game that moves the box:
 pass the result in `FrameInputs::shadows` each frame (and still set `world_box`, which turns the distance fade off).
 
+`ShadowSettings::world_box_in_view` fits the map to the part of the box the camera sees instead of all of it. A camera
+that zooms in on a large box gets finer shadows from the same map. The map moves by whole texels and changes size in
+steps. Ground outside the view has no shadow then, which matters only if reflections or baked light need one there.
+`ShadowFrame::fit_box_in_view` is the same fit as a function. Off by default.
+
 #### Screen-space ambient occlusion and multiply
 
 Enable ambient occlusion in the preset's `RenderSetup.post.ssao`. Set `RenderSetup.ssao_normals` to

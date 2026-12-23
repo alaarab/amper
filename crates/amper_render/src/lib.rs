@@ -1004,8 +1004,10 @@ impl Scene {
         }
         self.observer.emit(SceneCall::Watch(pos, radius));
     }
-    /// Prioritizes brighter lights and excludes lights with nonfinite inputs or nonpositive
-    /// intensity or radius from rendering. The observer receives every submission.
+    /// Submits a point light. A scene holds up to 256, and keeps the brightest beyond that. Each
+    /// view draws as many as its preset allows: the ones that are bright, near and well inside
+    /// the picture. Lights with nonfinite inputs or nonpositive intensity or radius are left
+    /// out. The observer receives every submission.
     pub fn light(&mut self, light: PointLight) {
         self.local_light(light, [0.; 4], 0., None);
     }

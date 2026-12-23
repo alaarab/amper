@@ -408,6 +408,17 @@ With a near plane close to zero, the four slices end at about 6, 12, 24 and
 the camera moves. Set `blend` to zero for a hard transition. A fixed
 `world_box` uses one tile and disables distance fading.
 
+A box suits a camera that stands far away or looks down on a level. When the
+level is larger than the picture, let the map follow the view inside the box:
+
+```rust,ignore
+high.world_box = Some([Vec3::new(-2.0, -10.0, -2.0), Vec3::new(62.0, 14.0, 47.0)]);
+high.world_box_in_view = true;
+```
+
+The map then covers only the part of the box the camera sees, so shadows get
+finer as the camera moves in.
+
 Give casters a `MaterialPhase::Shadow` pass using `shadow_vertex`. In the
 receiving fragment shader, multiply the direct sun term by
 `shadow_visibility(v.world)` as in the `lit_scene` example. With soft filtering
