@@ -10,6 +10,8 @@ change a JSON key.
 ### Added
 
 - `Input::pointer_touch` returns the finger that stands in for the mouse.
+- `RenderStatus::warmup_progress` tells a loading screen how many steps of the renderer's warm-up are finished, of how
+  many.
 
 ### Fixed
 

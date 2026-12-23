@@ -801,6 +801,15 @@ impl Renderer {
         scene.submit_warm_step(&cx, 4)
     }
 
+    /// How many steps of the start-up warm-up are left.
+    pub(crate) fn warmup_waiting(&self) -> usize {
+        crate::render::compiling()
+            + self
+                .scene
+                .as_ref()
+                .map_or(0, |scene| scene.warmup_waiting())
+    }
+
     #[cfg(target_arch = "wasm32")]
     pub(crate) fn prepare_pack_pipelines(
         &mut self,
