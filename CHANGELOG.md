@@ -14,6 +14,9 @@ change a JSON key.
   another room, and the others play on. `ServerLoop::isolate` does the same for engine matches. Clients can
   tell from close code 10, `Close::is_room_failed`. `rooms::edit` changes shared state whole or not at all.
   See the book page "Keep a server running when a room fails".
+- `Audio::load_bank_on_demand` keeps a sound bank's clips encoded. `Audio::prepare` decodes the cues a match needs,
+  a cue played unprepared decodes at once, and `Audio::set_prepared_budget` drops the samples used longest ago.
+  Other banks load as before.
 - `AppConfig::keep_model_clips` and `Assets::release_clips` drop the second copy of a model's animation
   clips once its rig holds them. The default keeps them.
 - `amper pack --dense` compresses a finished pack again. Model packs came out about 10% smaller with identical

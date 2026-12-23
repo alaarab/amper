@@ -255,6 +255,14 @@ pub(crate) enum ClipSamples {
 }
 
 impl Clip {
+    /// The size of the clip's own sample buffer.
+    pub fn buffer_bytes(&self) -> usize {
+        match &self.samples {
+            ClipSamples::Mono(samples) => size_of_val(samples.as_ref()),
+            ClipSamples::Stereo(frames) => size_of_val(frames.as_ref()),
+        }
+    }
+
     #[cfg(test)]
     /// Wraps PCM at the given sample rate in Hz and charges its storage to the shared byte counter.
     pub fn new(sample_rate: u32, samples: ClipSamples, byte_counter: Arc<AtomicUsize>) -> Self {
