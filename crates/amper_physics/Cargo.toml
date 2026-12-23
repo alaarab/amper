@@ -8,7 +8,7 @@ rust-version.workspace = true
 [dependencies]
 amper_assets.workspace = true
 # Physics uses tile data. The client selects the browser rendering backend.
-amper_2d = { version = "0.3.19", path = "../amper_2d", default-features = false }
+amper_2d = { version = "0.3.20", path = "../amper_2d", default-features = false }
 amper_core.workspace = true
 amper_edit.workspace = true
 serde.workspace = true

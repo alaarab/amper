@@ -7,6 +7,8 @@ change a JSON key.
 
 ## [Unreleased]
 
+## [0.3.20] - 2026-12-23
+
 ### Added
 
 - A game update cut off by a bad connection continues inside the file it stopped in.
