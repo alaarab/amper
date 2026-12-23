@@ -6,6 +6,9 @@ use serde::Deserialize;
 #[derive(Deserialize)]
 pub(crate) struct Recipe {
     pub recipe: String,
+    pub light_curve: Option<crate::LightCurve>,
+    #[serde(default)]
+    pub disable_light: bool,
     pub tip_socket: Option<u32>,
     pub decal_limit: Option<usize>,
     pub anchor: String,

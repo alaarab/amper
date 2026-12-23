@@ -162,6 +162,7 @@
 - [Review playtest crashes](crash-reporting.md)
 - [Warm captures](capture.md)
   - [Replay clips](clips.md)
+  - [Look bench](look-bench.md)
 - [Render debug views](render-debug-views.md)
 - [Runtime profiler and debug protocol](debug-protocol.md)
 - [Let an agent run your game](agent.md)

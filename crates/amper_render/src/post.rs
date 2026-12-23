@@ -147,6 +147,7 @@ struct PostParams {
     seed: u32,
     pattern: u32,
     automatic: u32,
+    highlights: [f32; 4],
 }
 
 struct GrainClock {
@@ -182,6 +183,7 @@ fn held_grain_patterns_need_no_uniform_upload() {
 
 pub(crate) struct Post {
     pub exposure: Option<crate::exposure::Exposure>,
+    pub highlights: crate::Highlights,
     grain: GrainClock,
     defaults: PostParams,
     current: [f32; 4],
@@ -203,6 +205,7 @@ impl Post {
         preset: Preset,
         output: TextureFormat,
         config: &PostProcess,
+        highlights: crate::Highlights,
         grain: Option<FilmGrain>,
         bloom_enabled: bool,
     ) -> Result<Self, Error> {
@@ -296,6 +299,7 @@ impl Post {
             seed: grain.seed,
             pattern: 0,
             automatic: u32::from(exposure.is_some()),
+            highlights: highlights.params(None),
         };
         let params = device.create_buffer_init(&util::BufferInitDescriptor {
             label: Some("post parameters"),
@@ -332,6 +336,7 @@ impl Post {
             source,
             uniform: params,
             defaults: data,
+            highlights,
             current: data.exposure_lut,
             exposure,
             grain: GrainClock {
@@ -367,6 +372,19 @@ impl Post {
         Ok(())
     }
 
+    /// Sets the local exposure bounds in stops or restores the configured bounds with None.
+    pub fn area(&mut self, queue: &Queue, area: Option<[f32; 2]>) {
+        let next = self.highlights.params(area);
+        if self.defaults.highlights != next {
+            self.defaults.highlights = next;
+            queue.write_buffer(
+                &self.uniform,
+                std::mem::offset_of!(PostParams, highlights) as u64,
+                bytemuck::bytes_of(&next),
+            );
+        }
+    }
+
     fn values(&self, effects: Option<crate::environment::Effects>) -> [f32; 4] {
         let mut values = self.defaults.exposure_lut;
         if let Some(e) = effects {
@@ -391,6 +409,7 @@ impl Post {
         effects: Option<crate::environment::Effects>,
     ) {
         let mut data = self.defaults;
+        data.highlights = self.highlights.params(None);
         data.exposure_lut = self.values(effects);
         queue.write_buffer(buffer, 0, bytemuck::bytes_of(&data));
     }

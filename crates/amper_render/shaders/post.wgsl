@@ -6,6 +6,7 @@ struct Post {
     seed: u32,
     pattern: u32,
     automatic: u32,
+    highlights: vec4<f32>,
 }
 @group(0) @binding(0) var color: texture_2d<f32>;
 @group(0) @binding(1) var bilinear: sampler;
@@ -17,6 +18,19 @@ struct Post {
 
 // Narkowicz ACES filmic fit and the neutral AgX approximation (linear sRGB).
 fn image_tonemap(rgb: vec3<f32>) -> vec3<f32> {
+    let amount = post.highlights.z;
+    if amount == 0.0 { return original_curve(rgb); }
+    let c = max(rgb, vec3(0.0));
+    let peak = max(c.r, max(c.g, c.b));
+    // Identity through the knee. Match slope there and approach one asymptotically.
+    let width = 0.4 * amount;
+    let knee = 1.0 - width;
+    let excess = max(peak - knee, 0.0);
+    let mapped = min(peak, knee) + width * (excess / (width + excess));
+    return c * (mapped / max(peak, 1e-10));
+}
+
+fn original_curve(rgb: vec3<f32>) -> vec3<f32> {
     if post.exposure_lut.w == 0.0 { return rgb; }
     let c = clamp(rgb, vec3(0.0), vec3(65504.0));
     if post.exposure_lut.w == 1.0 {
@@ -70,11 +84,13 @@ fn post_color(src: vec3<f32>, bloom: vec3<f32>, uv: vec2<f32>, gain: f32) -> vec
 fn graded_scene(v: Screen) -> vec4<f32> {
     let src = textureSample(color, bilinear, v.uv).rgb;
     var gain = post.exposure_lut.x;
+    var metered = 0.0;
     if post.automatic != 0u {
         let packed = textureLoad(exposure_map, vec2(0), 0);
         let ev = decode_ev(packed);
-        gain *= exp2(ev);
+        metered = ev;
     }
+    gain *= exp2(clamp(metered, post.highlights.x, post.highlights.y));
     var bloom = src;
     if post.exposure_lut.z > 0.0 { bloom = textureSampleLevel(bloom_color, bilinear, v.uv, 0.0).rgb; }
     return vec4(post_color(src, bloom, v.uv, gain), 1.0);

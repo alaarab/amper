@@ -1174,6 +1174,13 @@ impl<G: Game> Runtime<G> {
         audio.begin_frame(time);
         self.scene.set_debug_view(self.settings.debug_view);
         self.scene.set_instance_budget(scene_budget);
+        let preset = self
+            .render_status
+            .preset()
+            .unwrap_or_else(|| self.settings.display.render_profile().0);
+        if let Some(settings) = self.render.effect_light_settings(preset) {
+            self.vfx.set_effect_light_settings(settings);
+        }
         self.cues.begin(time.now);
         self.feel.begin(time.now);
         self.assets.set_presenting(true);
@@ -1300,6 +1307,8 @@ impl<G: Game> Runtime<G> {
             );
             phase(&mut span, 6);
             self.camera.update(time, &self.timelines);
+            self.vfx
+                .set_effect_light_view(self.camera.view_projection());
             self.vfx.update(time, &self.timelines, &self.anim);
             self.vfx.submit_scene(&mut self.scene);
             audio.update_spatial(

@@ -24,6 +24,7 @@ struct Frame {
     decal_count: vec4<u32>,
     local_clip: array<mat4x4<f32>, 12>,
     cone_widths: array<vec4<f32>, 8>,
+    local_bounds: array<vec4<f32>, 2>, // world min/max, min.w enables rejection
     gi: array<vec4<f32>,768>,
 }
 

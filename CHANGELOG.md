@@ -9,6 +9,13 @@ change a JSON key.
 
 ### Added
 
+- Spell hits can light nearby surfaces. `RenderSetup` turns it on per preset: up to 16 at once on High, four on Medium
+  and two on Mobile, chosen by screen area and faded over four frames. They share the local light limit. Off by default.
+- `ContactSettings` adds short sun contacts and occlusion at the base of units, with a cap on how dark they get together.
+  Off by default.
+- `Highlights` can hold the automatic exposure within bounds, keep the hue of very bright hits and leave overlays such as
+  target lines out of the bloom. Off by default.
+- The `look_bench` example shows a ten-second fight and saves timed views of it.
 - `SsaoNormals::PrepassOnHigh` runs ambient occlusion on Medium and Low without changing how High looks, so a scene is
   not brighter at the lower levels.
 - `ShadowSettings::world_box_in_view` fits a box shadow map to the part of the box the camera sees, so shadows on a
