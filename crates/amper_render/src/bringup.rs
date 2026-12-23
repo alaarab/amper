@@ -22,6 +22,7 @@ pub struct Camera {
 /// The renderer uses right-handed world space, with source +Z mapped to renderer -Z.
 pub const SOURCE_TO_WORLD: Mat4 = Mat4::from_cols(Vec4::X, Vec4::Y, Vec4::NEG_Z, Vec4::W);
 
+/// The old name of `SOURCE_TO_WORLD`.
 #[doc(hidden)]
 #[deprecated(note = "renamed to SOURCE_TO_WORLD")]
 pub const UNITY_TO_WORLD: Mat4 = SOURCE_TO_WORLD;

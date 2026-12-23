@@ -58,6 +58,7 @@ impl LightingFrame {
         })
     }
 
+    /// The old name of `LightingFrame::unpack_sh`.
     #[doc(hidden)]
     #[deprecated(note = "renamed to LightingFrame::unpack_sh")]
     pub fn unity_sh(a: [[f32; 4]; 3], b: [[f32; 4]; 3], c: [f32; 3]) -> [Vec3; 9] {
@@ -257,6 +258,7 @@ impl Cascade {
         }
     }
 
+    /// The old name of `Cascade::from_source_atlas`.
     #[doc(hidden)]
     #[deprecated(note = "renamed to Cascade::from_source_atlas")]
     pub fn from_unity_atlas(
