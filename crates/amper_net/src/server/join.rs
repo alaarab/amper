@@ -101,13 +101,13 @@ impl SeatHost {
     ///
     /// Returns the seat, or `None` when every seat is attached or held; then a
     /// refusal close is queued for [`Self::flush`]. A repeated `Join` on the
-    /// same connection is answered with the seat it already holds.
+    /// same connection is answered with the seat it already has, readied or not.
     pub fn join<R: Rules, P: Replicate<R>, const NU: usize, const NX: usize>(
         &mut self,
         authority: &ServerMatch<R, P, NU, NX>,
         conn: ConnId,
     ) -> Option<Seat> {
-        if let Some(seat) = self.offered(conn) {
+        if let Some(seat) = self.seat(conn) {
             self.replies.push(Reply::Welcome { conn, seat });
             return Some(seat);
         }
@@ -131,7 +131,7 @@ impl SeatHost {
         conn: ConnId,
         seat: Seat,
     ) -> Option<Seat> {
-        if let Some(held) = self.offered(conn) {
+        if let Some(held) = self.seat(conn) {
             self.replies.push(Reply::Welcome { conn, seat: held });
             return Some(held);
         }

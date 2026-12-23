@@ -325,6 +325,7 @@ pub fn serve<
             let interrupt = tokio::signal::ctrl_c();
             tokio::pin!(interrupt);
             let mut failure = None;
+            let mut admin_rests = start;
             loop {
                 tokio::select! {
                     _ = &mut stop => break,
@@ -338,10 +339,19 @@ pub fn serve<
                         }
                     },
                     Some(_) = probes.join_next() => {},
-                    socket = admin.accept(), if probes.len() < 32 => {
+                    socket = admin.accept(), if probes.len() < 32 && Instant::now() >= admin_rests => {
+                        // Out of file descriptors, for example. The match goes on without probes.
+                        let socket = match socket {
+                            Ok((socket, _)) => socket,
+                            Err(error) => {
+                                let _ = writeln!(std::io::stderr(), "admin port: {error}");
+                                admin_rests = Instant::now() + Duration::from_secs(1);
+                                continue;
+                            }
+                        };
                         let players = (0..seats).filter(|&s| m.seat_link(s as u8).is_some()).count();
                         let ready = lobby.available(&m).is_some();
-                        let response = probe(socket?.0, m.tick(), players, ready, *m.counters());
+                        let response = probe(socket, m.tick(), players, ready, *m.counters());
                         probes.spawn(timeout(Duration::from_secs(2), response));
                     }
                 }

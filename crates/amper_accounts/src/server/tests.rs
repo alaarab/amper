@@ -216,3 +216,34 @@ fn failures_lock_the_canonical_username_and_source_independently() {
     ));
     signed(service.handle(&mut db, mapped, NOW + 115, login("Fern", OLD), None));
 }
+
+#[test]
+fn a_full_table_lets_newcomers_in_and_keeps_the_locked_out() {
+    let mut gate = Gate::new(5, 3);
+    for key in 0..3 {
+        gate.take(key, NOW + key).unwrap();
+    }
+    for _ in 0..4 {
+        gate.failed(&0, NOW + 3);
+    }
+    // 0 is oldest but locked out, so 1 makes room.
+    gate.take(3, NOW + 4).unwrap();
+    assert_eq!(gate.buckets.keys().copied().collect::<Vec<_>>(), [0, 2, 3]);
+    assert!(matches!(gate.take(0, NOW + 5), Err(Error::RateLimited)));
+    // With everyone locked out there is no room.
+    for key in [2, 3] {
+        for _ in 0..4 {
+            gate.failed(&key, NOW + 5);
+        }
+    }
+    assert!(matches!(gate.take(4, NOW + 6), Err(Error::RateLimited)));
+}
+
+#[test]
+fn one_ipv6_network_counts_as_one_source() {
+    let ip = |text: &str| network(text.parse().unwrap());
+    assert_eq!(ip("2001:db8::1"), ip("2001:db8::ffff:2"));
+    assert_ne!(ip("2001:db8::1"), ip("2001:db8:0:1::1"));
+    assert_eq!(ip("::ffff:192.0.2.1"), ip("192.0.2.1"));
+    assert_ne!(ip("192.0.2.1"), ip("192.0.2.2"));
+}

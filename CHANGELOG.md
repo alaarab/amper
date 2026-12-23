@@ -41,6 +41,10 @@ change a JSON key.
   from before the request, and the log has the full error.
 - A dedicated match server that hits a fault tells its players, keeps its last good checkpoint and exits with
   an error, so a supervisor can start it again.
+- A client that repeats its join after it is ready no longer takes a second seat in `SeatHost`.
+- The account service still answers new players when thousands have signed in within 15 minutes. One IPv6
+  network now counts as one source, and the address that tried longest ago makes room.
+- An error on a match server's admin port no longer ends the match without saving.
 - Streamed music on desktop no longer has a short gap at each loop. Vorbis tracks lost about 9 ms there and
   drifted behind the beat. Opus and browser music were not affected.
 - An object between two detail levels keeps its own when others join or leave in front of it.

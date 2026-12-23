@@ -2296,6 +2296,26 @@ fn the_join_helper_sends_join_and_keeps_what_arrived_before_the_session() {
 }
 
 #[test]
+fn a_connection_that_joins_again_after_ready_gets_no_second_seat() {
+    let mut authority = authority_with_seats(2, false, false, 3);
+    let mut host = SeatHost::new(HANDSHAKE, 3);
+    assert_eq!(host.join(&authority, ConnId(1)), Some(0));
+    assert_eq!(host.ready(ConnId(1)), Some(0));
+    for _ in 0..3 {
+        assert_eq!(host.join(&authority, ConnId(1)), Some(0));
+        assert_eq!(host.admit(&authority, ConnId(1), 2), Some(0));
+        // It has readied already, so there is nothing to attach again.
+        assert_eq!(host.ready(ConnId(1)), None);
+    }
+    authority
+        .attach(ConnId(1), 0, CONFIG, Duration::ZERO)
+        .unwrap();
+    assert_eq!(host.join(&authority, ConnId(1)), Some(0));
+    assert_eq!(host.free_seat(&authority), Some(1));
+    assert_eq!(host.forget(ConnId(1)), Some(0));
+}
+
+#[test]
 fn the_seat_host_holds_a_seat_from_join_to_ready_and_refuses_when_full() {
     let mut authority = authority_with_seats(2, false, false, 2);
     let mut host = SeatHost::new(HANDSHAKE, 2);
