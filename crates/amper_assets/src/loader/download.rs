@@ -23,6 +23,12 @@ extern "C" {
     fn load_failed(message: &str);
 }
 
+/// Shows a message with a reload button at the bottom of the page. The first one stays.
+#[doc(hidden)]
+pub fn show_reload(message: &str) {
+    load_failed(message);
+}
+
 /// Downloads a file, or returns None when the server does not have it.
 ///
 /// A request that fails or stops partway is tried again after short waits. If it still fails, the

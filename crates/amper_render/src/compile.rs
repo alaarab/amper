@@ -9,6 +9,7 @@ use wgpu::{Device, RenderPipeline};
 #[cfg(all(target_arch = "wasm32", feature = "webgpu"))]
 #[wasm_bindgen::prelude::wasm_bindgen(inline_js = "
 let current = null, aside = false, waiting = 0, patched = false;
+const rejected = [];
 function patch() {
   if (!patched) {
     patched = true;
@@ -20,10 +21,11 @@ function patch() {
         const stand = Object.create(GPURenderPipeline.prototype);
         stand.amper = null;
         waiting++;
-        this.createRenderPipelineAsync(description).then(
+        const compile = () => this.createRenderPipelineAsync(description);
+        // An internal error can pass. A shader the browser refuses stays refused.
+        compile().catch(error => { if (error?.reason === 'internal') return compile(); throw error; }).then(
           pipeline => { stand.amper = pipeline; },
-          // Create it again, so the device reports the error as usual.
-          () => { stand.amper = create.call(this, description); }
+          error => { refused = true; rejected.push(`${description.label}: ${error?.message ?? error}`); }
         ).finally(() => { waiting--; skipping(); });
         return stand;
       }
@@ -46,10 +48,11 @@ function patch() {
     };
   }
 }
-// Leaves out draws whose pipeline is not finished. Only while some are not: it costs every draw.
+// Leaves out draws whose pipeline is not finished or was refused. Only then: it costs every draw.
 const draws = {};
+let refused = false;
 function skipping() {
-  const pass = GPURenderPassEncoder.prototype, on = aside || waiting > 0;
+  const pass = GPURenderPassEncoder.prototype, on = aside || waiting > 0 || refused;
   if (on === 'draw' in draws) return;
   for (const name of ['draw', 'drawIndexed', 'drawIndirect', 'drawIndexedIndirect']) {
     if (on) {
@@ -64,6 +67,7 @@ function skipping() {
 export function amper_compile_with(job) { patch(); current = job; }
 export function amper_compile_aside(on) { patch(); aside = on; skipping(); }
 export function amper_compile_waiting() { return waiting; }
+export function amper_compile_rejected() { return rejected.shift(); }
 export function amper_compile_job() { return {state: 0, error: ''}; }
 export function amper_compile_state(job) { return job.state; }
 export function amper_compile_error(job) { return job.error; }
@@ -75,6 +79,7 @@ extern "C" {
     fn amper_compile_error(job: &wasm_bindgen::JsValue) -> String;
     fn amper_compile_aside(on: bool);
     fn amper_compile_waiting() -> u32;
+    fn amper_compile_rejected() -> Option<String>;
 }
 
 /// Runs `build` with every render pipeline it creates left to the browser's own threads. Draws
@@ -97,6 +102,31 @@ pub fn compiled() -> bool {
     return amper_compile_waiting() == 0;
     #[cfg(not(all(target_arch = "wasm32", feature = "webgpu")))]
     true
+}
+
+static REJECTED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Notes that the browser refused one of the engine's own shaders, so part of the picture is
+/// missing. A game's rejected material draws with the stock one instead and is not noted.
+#[doc(hidden)]
+pub fn reject(message: String) {
+    REJECTED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(message);
+}
+
+/// The next refused shader since the last call.
+#[doc(hidden)]
+pub fn rejected() -> Option<String> {
+    #[cfg(all(target_arch = "wasm32", feature = "webgpu"))]
+    if let Some(message) = amper_compile_rejected() {
+        return Some(message);
+    }
+    REJECTED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .pop()
 }
 
 /// One pipeline that compiles while frames go on.

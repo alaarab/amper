@@ -153,6 +153,9 @@ seconds. Render targets always wait. Point the `wgpu-hal` line under `[patch.cra
 If the browser rejects a shader or pipeline, the log names the material and it draws with the stock material from then
 on. The draws are left out until then. A broken material is reported when it is first used, not at startup.
 
+If the browser rejects one of the engine's own shaders, the draws that need it are left out. The page then shows a
+message with a reload button, and the log names the shader.
+
 `cx.render.pipelines_on_demand(false)` creates everything at startup instead. `prewarm` has no effect without it.
 
 Load a match's models while a loading screen is up, so most of this work is done before play. To compile the
