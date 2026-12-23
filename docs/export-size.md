@@ -204,3 +204,146 @@ excluding file I/O, scene parsing and upload. Paired totals in seconds
 were 2.296 → 6.580, 2.387 → 6.571 and 2.342 → 5.847. The median rose
 from 2.342 to 6.571 seconds across the inventory. Both recompression
 options are off unless requested.
+
+## 0.3.5 model inventory for #226
+
+At engine 9766e72a, clone the local game snapshots without checkout under ignored scratch,
+restore their origin URLs, install LFS locally in each clone and fetch HEAD under assets.
+Count only GLB and ZPAK under assets, excluding source art. The real files reproduce the
+declared totals above.
+
+| Game | Snapshot | GLB | ZPAK | Model bytes |
+|---|---|---:|---:|---:|
+| A | f3f209dc | 371 | 0 | 1,209,800,344 |
+| B | 84ff0afa | 12 | 64 | 292,260,868 |
+
+All 447 SHA-256 digests matched LFS. Split GLB by distinct non-overlapping buffer views
+referenced by primitives, skins, animations and images. Split legacy ZPAK v1 at its
+16-byte header, inflate the model frame and walk length-prefixed arrays. Keep KTX2
+lengths and headers with the textures. All figures below are bytes.
+
+| Payload | Game A GLB | Game B GLB | Game B ZPAK after model inflation |
+|---|---:|---:|---:|
+| Position f32×3 |17,347,332|31,236|16,522,704|
+| Normal f32×3, packed oct i16×2 |17,347,332|31,236|5,507,568|
+| Tangent f32×4, packed oct i16×2 with sign bit |22,030,272|0|5,507,568|
+| UV0 f32×2, packed unorm16×2 |11,416,624|6,840|5,507,568|
+| Colour unorm16×4, packed unorm8×4 |297,872|0|148,936|
+| Weights f32×4, packed unorm8×4 |18,078,032|0|5,507,568|
+| Joints u8×4 |4,519,508|0|5,507,568|
+| Indices u16 |5,156,268|11,040|4,946,808|
+| Morph targets, UV1 |0|0|0|
+| Inverse binds f32×16 |116,480|0|in metadata|
+| Key times f32 |69,420|0|implicit|
+| Rotation f32×4 |28,042,368|0|14,034,160|
+| Translation f32×3 |20,948,196|0|310,848|
+| Scale f32×3 |20,857,620|0|0|
+| JSON, framing, padding, unreferenced data |44,151,094|32,644|1,653,340|
+| Embedded images |999,421,926 PNG|0|252,761,643 KTX2 on disk|
+
+Game B's 1,376,892 fixed 32-byte vertices include slots even without skinning.
+The 65,154,636 decoded model bytes occupy 39,385,205 on disk plus 1,024 header
+bytes. Adding KTX2 gives 292,147,872. Individual compressed attribute sizes cannot
+be recovered from a shared frame. KTX2 splits into BC7 sRGB 109,750,214, BC7 linear
+96,399,468 and BC5 46,611,961. Mip blocks expand to 318,080,400 bytes. Current
+APAK v3 writes a ruzstd Fastest model frame and independent zstd mip frames
+(see amper_assets/src/pack, compression.rs and texture/ktx.rs). Export copies both
+formats verbatim. File extensions hide most texture bytes in both games.
+
+### Animation
+
+Game A has 63,766 channels per transform component. Comparing every output vector's
+bytes with the first finds 2,309 constant rotations, 1,592 translations and 2,325
+scales. There are 190,689 LINEAR and 609 STEP channels. Using (keys − 1) / time span,
+190,740 run at 30 keys/s and 186 each at 8.18, 8.57 and 10.91. Count shared time
+views once. No orphan samplers or non-joint targets. Four unreferenced accessors
+in pickleweezle occupy 1,268 bytes. The importer validates scale and uses its
+end time but discards scale values, so deleting channels could change duration.
+Game use of individual clips is unknown.
+
+Game B has 874 packed clips at 30 Hz. Rotation and translation respectively have
+30,146 and 884 sampled tracks, 23,121 and 24 explicit constants, and 150 and
+52,509 absent slots. No sampled array repeats a single bit-identical value throughout.
+No scale or morph tracks survive packing. The loose GLBs have no animations.
+
+### Five largest files overall
+
+All are under Game A assets/units in directories matching the stem.
+
+| File | Bytes | Dominant embedded PNG bytes |
+|---|---:|---:|
+| sniper977.glb |28,678,152|17,931,355|
+| sniper977_accursed.glb |28,465,996|17,662,554|
+| mindarchon.glb |28,189,620|17,429,038|
+| euryale_khaos.glb |27,587,224|18,221,697|
+| greydiviner.glb |27,355,640|17,527,201|
+
+Game B's largest, mindarchon-0a4bc8208d372979.zpak, similarly spends
+6,734,409 of 8,724,786 bytes on KTX2.
+
+### Ranked download changes
+
+These are independent trials against the original files. No default changes.
+Do not add the savings for two encodings of the same GLB. Timings are single
+arm64 macOS passes over memory buffers, excluding I/O, rendering and upload.
+
+1. **Optimize embedded PNGs offline during opt-in GLB export.** Saves
+   232,401,188 bytes on Game A (1,209,800,344 → 977,399,156) and zero on Game B.
+   All 463 distinct PNGs across 64 GLBs shrank, saving 232,400,953 bytes before
+   alignment. The aligned BIN chunks saved 232,400,952 and JSON saved 236.
+   Use oxipng 10.2.1 (MIT) at -o 1, without stripping metadata or changing hidden
+   RGB intentionally. Extract images by buffer view, keep the smaller encoding,
+   align each view to four bytes and update lengths and offsets. Preserve other
+   JSON bytes and re-pad the JSON chunk. Verify that updated views still select
+   the expected bytes. All non-image views matched
+   exactly, including animation. Decode original and optimized RGB8/RGBA8 PNGs
+   to RGBA8 with libpng and compare all 3,945,791,488 output bytes. Maximum
+   channel error was zero. Decode CPU time was 9.70 → 8.05 s in file pairs,
+   original first. The runtime still uses its existing PNG decoder. Treat these
+   timings as a proxy. Engine load times remain unmeasured.
+2. **Offer precompressed GLBs for negotiated download.** Per-file libzstd 1.6.0
+   level 10 saves 143,480,465 bytes on Game A and 77,501 on Game B. The GLBs
+   become 1,066,319,879 and 35,495 bytes respectively. Use an offline encoder
+   (BSD-3-Clause), serve only to clients supporting the encoding and retain
+   originals for others. This reduces wire bytes on uncompressed routes only.
+   Inflation before import took 293 ms and 0.25 ms respectively with Python
+   compression.zstd. Every inflated GLB matched byte for byte, so no image or
+   motion error. Check client support and existing CDN compression first.
+3. **Recompress packed frames offline.** Saves zero on Game A and an estimated
+   27,403,109 bytes on Game B, including 6,042,779 from model frames and
+   21,360,330 from KTX2 mips. Re-encode each decoded frame independently
+   with the same level 10 encoder and keep the smaller of old and new.
+   This estimates payload changes before any alignment adjustments. Rewrite
+   lengths and mip offsets. All decoded frames matched byte for byte, preserving
+   BC blocks and motion with zero additional error. Model inflation took
+   86 → 97 ms and mip inflation 324 → 708 ms with libzstd. Benchmark ruzstd
+   and validate its window and streaming limits before shipping. This needs
+   the same new offline dependency but no new runtime codec.
+
+For 0.3.5 the owner decision is whether to allow the new MIT-licensed oxipng
+export dependency behind an explicit option. The first choice gives the largest
+measured saving without changing runtime formats. No engine changes were made.
+
+## Lossless PNG optimization
+
+Use `amper export linux --optimize-png` to reduce loose PNG files and PNG
+images stored in GLB buffer views. The default export leaves them alone.
+After texture conversion and gap removal, the exporter tries oxipng preset
+1 with up to four workers. Fixed search effort and a limit of 16,777,216
+pixels per image keep the work predictable. Animated and 16-bit PNGs are
+skipped. The exporter compares decoded RGBA values and dimensions, keeps
+only smaller images and checks that the repacked GLB also shrinks. Its
+report counts net bytes saved separately for GLBs and loose PNGs.
+
+A single Linux export of Game A's 1,171 asset files used the same prebuilt
+executable with `--from` in both runs. Times include copying and reporting,
+excluding compilation and queue time. The dev build used optimization level
+3 for oxipng, png and amper_assets. Both runs used normal priority.
+
+| Export | Asset bytes | Wall time |
+|---|---:|---:|
+| Default | 1,300,217,696 | 5.03 s |
+| `--optimize-png` | 1,044,347,833 | 666.23 s |
+
+The four-worker run saved 255,869,863 bytes (19.7%), including 232,402,804
+in GLBs and 23,467,059 in loose PNGs.

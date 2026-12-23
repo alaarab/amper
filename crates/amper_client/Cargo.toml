@@ -109,6 +109,10 @@ path = "examples/hello_window_android/main.rs"
 crate-type = ["cdylib"]
 
 [[example]]
+name = "look_bench"
+test = true
+
+[[example]]
 name = "practice"
 path = "examples/practice/main.rs"
 required-features = ["net"]

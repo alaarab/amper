@@ -13,6 +13,7 @@ pub(super) struct Options {
     pub(super) music: BTreeSet<PathBuf>,
     pub(super) dense: bool,
     pub(super) recompress: bool,
+    pub(super) optimize_png: bool,
     pub(super) strip: bool,
     pub(super) embedded: bool,
     loose: BTreeMap<PathBuf, Usage>,
@@ -38,11 +39,16 @@ impl Options {
         self.embedded || !self.loose.is_empty()
     }
     pub(super) fn enabled(&self) -> bool {
-        self.recompress || self.audio.is_some() || self.strip || self.has_textures()
+        self.optimize_png
+            || self.recompress
+            || self.audio.is_some()
+            || self.strip
+            || self.has_textures()
     }
     pub(super) fn process(mut self, root: &Path) -> io::Result<()> {
         let mut report = super::report::Report::default();
-        self.visit(root, root, &mut report)?;
+        let mut paths = Vec::new();
+        self.visit(root, root, &mut paths)?;
         if let Some(path) = self.music.first() {
             return Err(Error::other(format!("unmatched music {}", path.display())));
         }
@@ -52,23 +58,24 @@ impl Options {
                 path.display()
             )));
         }
+        if self.optimize_png {
+            report.png_saved = Some(super::png_opt::process(&paths)?);
+        }
+        for path in paths {
+            report.record(root, &path)?;
+        }
         report.print();
         Ok(())
     }
-    fn visit(
-        &mut self,
-        root: &Path,
-        dir: &Path,
-        report: &mut super::report::Report,
-    ) -> io::Result<()> {
+    fn visit(&mut self, root: &Path, dir: &Path, paths: &mut Vec<PathBuf>) -> io::Result<()> {
         for entry in fs::read_dir(dir)? {
             let path = entry?.path();
             if path.is_dir() {
-                self.visit(root, &path, report)?;
+                self.visit(root, &path, paths)?;
                 continue;
             }
             self.convert(root, &path)?;
-            report.record(root, &path)?;
+            paths.push(path);
         }
         Ok(())
     }

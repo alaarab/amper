@@ -218,6 +218,8 @@ impl RecipeDesc {
             layers.push(layer.build().map_err(invalid)?);
         }
         Ok(Recipe {
+            light_curve: None,
+            disable_light: false,
             tip_socket: None,
             decal_limit: None,
             recipe: name.into(),

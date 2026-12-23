@@ -73,6 +73,7 @@ pub use exposure::AutoExposure;
 #[doc(hidden)]
 pub mod bringup;
 mod debug_view;
+pub mod effect_lights;
 #[cfg(feature = "fxc")]
 pub mod fxc;
 mod geometry;
@@ -119,7 +120,7 @@ pub use renderer::{
     validate_target_size,
 };
 pub use shadows::{Cascade, DirectionalLight, LightingFrame, ShadowFrame, ShadowSettings};
-pub use ssao::{Ao, SsaoNormals, SsaoSettings};
+pub use ssao::{Ao, ContactSettings, SsaoNormals, SsaoSettings};
 pub use wgpu;
 
 /// Handle to a registered static world, valid until that world is dropped.
@@ -513,6 +514,7 @@ pub struct Scene {
     world_looks: Vec<(usize, Look)>,
     world_decal_masks: std::collections::BTreeMap<usize, u8>,
     watches: Vec<(Vec3, f32)>,
+    effect_light_stats: effect_lights::EffectLightStats,
     lights: Vec<PointLight>,
     shadow_ids: [Option<u64>; shadows::CANDIDATES],
     cone_widths: [f32; shadows::CANDIDATES],
@@ -525,6 +527,7 @@ pub struct Scene {
     camera_effects: Option<CameraEffects>,
     camera_cut: bool,
     clear_override: Option<wgpu::Color>,
+    arena_ev: Option<[f32; 2]>,
     fog_override: Option<(f32, Rgb)>,
     skip_fog: bool,
     debug_view: DebugView,
@@ -549,7 +552,40 @@ impl Default for Scene {
     }
 }
 
+/// Controls exposure and highlight rolloff independently of bloom.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Highlights {
+    /// Bounds on metered EV before manual compensation. Equal bounds pin it.
+    pub arena_ev: Option<[f32; 2]>,
+    /// Peak-channel shoulder strength from zero (original curve) to one.
+    pub shoulder: f32,
+    /// Extract linear bloom using opaque output alpha as weight and defer
+    /// transparent queues at or above this value until after extraction.
+    pub overlay_queue: Option<i32>,
+}
+
+impl Highlights {
+    /// Opt-in defaults. Use linear post input and enable bloom separately.
+    pub fn for_preset(preset: Preset) -> Self {
+        Self {
+            arena_ev: Some([0.; 2]),
+            shoulder: 1.,
+            overlay_queue: (preset != Preset::Mobile).then_some(3024),
+        }
+    }
+    fn params(self, area: Option<[f32; 2]>) -> [f32; 4] {
+        let [lo, hi] = area.or(self.arena_ev).unwrap_or([-16., 16.]);
+        let lo = lo.clamp(-16., 16.);
+        [lo, hi.clamp(lo, 16.), self.shoulder.clamp(0., 1.), 0.]
+    }
+}
+
 impl Scene {
+    /// Override metered EV bounds for this frame. Pass the same value twice to pin.
+    pub fn set_arena_ev(&mut self, min: f32, max: f32) {
+        self.arena_ev = Some([min, max]);
+    }
+
     /// Makes a scene that reserves room for `instances` submissions. The reservation keeps
     /// steady-state frames allocation-free; a frame that submits more grows the scene instead
     /// of dropping anything.
@@ -581,6 +617,7 @@ impl Scene {
             world_looks: Vec::new(),
             world_decal_masks: Default::default(),
             watches: Vec::with_capacity(6),
+            effect_light_stats: Default::default(),
             lights: Vec::with_capacity(shadows::CANDIDATES),
             shadow_ids: [None; shadows::CANDIDATES],
             cone_widths: [0.; shadows::CANDIDATES],
@@ -593,6 +630,7 @@ impl Scene {
             camera_effects: None,
             camera_cut: false,
             clear_override: None,
+            arena_ev: None,
             fog_override: None,
             skip_fog: false,
             debug_view: DebugView::Off,
@@ -1264,6 +1302,7 @@ impl Scene {
         self.world_looks.clear();
         self.world_decal_masks.clear();
         self.watches.clear();
+        self.effect_light_stats = Default::default();
         self.lights.clear();
         self.decals.clear();
         self.decal_mask = 255;
@@ -1279,6 +1318,7 @@ impl Scene {
         self.sky_reflections_only = false;
         self.environment = None;
         self.camera_cut = false;
+        self.arena_ev = None;
         self.fog_override = None;
         self.skip_fog = false;
         self.debug_view = DebugView::Off;
@@ -1565,6 +1605,8 @@ type StaticModelReload =
 /// setup can tell devices apart: without one it can only compare wgpu's registry-local ids,
 /// which repeat across `wgpu::Instance`s.
 pub struct RenderSetup {
+    /// Optional main-view highlight controls. Disabled by default.
+    pub highlights: Highlights,
     worlds: StaticWorlds,
     decal_layers: Vec<amper_assets::Texture>,
     variants: Vec<MaterialVariant>,
@@ -1593,6 +1635,8 @@ pub struct RenderSetup {
     film_grain: Option<FilmGrain>,
     /// Normal reconstruction to use when this preset enables SSAO.
     pub ssao_normals: SsaoNormals,
+    /// Optional short-range shading, replacing the ordinary AO estimate.
+    pub contacts: Option<ContactSettings>,
     multiply_masks: Vec<post::MaskImage>,
     /// Initial camera, lighting and game shader data.
     pub frame_inputs: FrameInputs,
@@ -1605,6 +1649,7 @@ pub struct RenderSetup {
     /// Size of the game-defined frame uniform. Must be a multiple of 16.
     pub game_uniform_size: u64,
     captured_shadows: Option<CapturedShadows>,
+    effect_light_settings: [Option<effect_lights::EffectLightSettings>; 3],
     /// Game shadow settings for High, Medium and Mobile, in that order.
     shadow_settings: [Option<ShadowSettings>; 3],
     warm_pipelines: bool,
@@ -1646,16 +1691,19 @@ impl Default for RenderSetup {
             fog: None,
             volumetric_fog: true,
             stock_material: None,
+            highlights: Highlights::default(),
             post: PostProcess::default(),
             camera_effects: CameraEffects::default(),
             film_grain: None,
             ssao_normals: SsaoNormals::default(),
+            contacts: None,
             multiply_masks: Vec::new(),
             frame_inputs: FrameInputs::default(),
             shadow_raster_bias: None,
             draw_distance: None,
             game_uniform_size: 16,
             captured_shadows: None,
+            effect_light_settings: [None; 3],
             shadow_settings: [None; 3],
             warm_pipelines: false,
             pack_pipelines: Vec::new(),
@@ -1679,6 +1727,29 @@ impl Default for RenderSetup {
 }
 
 impl RenderSetup {
+    /// Set the effect light override for one quality tier.
+    pub fn set_effect_light_settings(
+        &mut self,
+        preset: Preset,
+        settings: effect_lights::EffectLightSettings,
+    ) {
+        self.effect_light_settings[preset.index()] = Some(settings);
+    }
+
+    /// Returns None if VFX manages settings directly. Once configured through setup,
+    /// tiers without overrides fall back to disabled when the active preset changes.
+    pub fn effect_light_settings(
+        &self,
+        preset: Preset,
+    ) -> Option<effect_lights::EffectLightSettings> {
+        self.effect_light_settings[preset.index()].or_else(|| {
+            self.effect_light_settings
+                .iter()
+                .any(Option::is_some)
+                .then(|| preset.effect_lights())
+        })
+    }
+
     /// CPU model, material and draw data retained for renderer construction or rebuilds.
     /// Shared texture backing is counted once across registered modules and static models.
     pub fn presentation_copy_bytes(&self) -> usize {

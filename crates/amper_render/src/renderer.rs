@@ -265,6 +265,7 @@ pub struct Renderer {
     /// Main-view distance past which instances are culled, or `None` for the camera's far plane.
     draw_distance: Option<f32>,
     shadow_parameters: [f32; 4],
+    contact_cap: f32,
     shadow_offsets: [[f32; 4]; 2],
     lighting: LightingFrame,
     inputs: FrameInputs,
@@ -910,6 +911,27 @@ impl Renderer {
             settings.contact_length = 0.0;
             settings.blend = 0.0;
         }
+        let contacts = setup
+            .contacts
+            .filter(|_| {
+                !fallback && preset != crate::Preset::Mobile && setup.captured_shadows.is_none()
+            })
+            .and_then(crate::ContactSettings::active);
+        let (ssao_settings, normals, horizon) = if let Some(c) = contacts {
+            settings.contact_length = c.length;
+            (
+                Some(SsaoSettings {
+                    radius: if c.radius > 0.0 { c.radius } else { c.length },
+                    intensity: if c.radius > 0.0 { c.gain.max(0.0) } else { 0.0 },
+                    samples: if preset.is_high() { 8 } else { 4 },
+                    ..Default::default()
+                }),
+                SsaoNormals::DepthMedium,
+                None,
+            )
+        } else {
+            (ssao_settings, normals, horizon)
+        };
         // Contacts share the half-resolution estimate and bilateral upsample.
         // With AO off, reconstruct from opaque depth and skip the AO sample loop.
         let ssao_normals = if ssao_settings.is_none() && settings.contact_length > 0.0 {
@@ -1118,6 +1140,8 @@ impl Renderer {
                         settings,
                         device.adapter_info().backend == Backend::Gl || preset.reduced(),
                         setup.post.input,
+                        setup.highlights.overlay_queue.is_some()
+                            && setup.post.input == crate::PostInput::Linear,
                         &collector,
                         gpu.cache,
                     )
@@ -1127,6 +1151,7 @@ impl Renderer {
                 preset,
                 output,
                 &setup.post,
+                setup.highlights,
                 setup.film_grain,
                 bloom.is_some(),
             )?;
@@ -1337,6 +1362,7 @@ impl Renderer {
             settings,
             draw_distance,
             shadow_parameters,
+            contact_cap: contacts.map_or(0.0, |c| c.cap),
             shadow_offsets,
             lighting,
             inputs: setup.frame_inputs.clone(),
@@ -3035,7 +3061,7 @@ impl Renderer {
                 frame.view_projection.inverse(),
             );
         }
-        let gi_view = self.write_uniforms(gpu.queue, frame, size)?;
+        let gi_view = self.write_uniforms(gpu.queue, frame, size, stats)?;
         stats.record_uploads(FrameUploads {
             uniform_bytes: self.uniforms.uploaded,
             instance_bytes: upload_instances(gpu, &mut self.instances, &self.instance_data),
@@ -3573,7 +3599,27 @@ impl Renderer {
         if let Some(contributor) = vfx {
             contributor.before_transparents(encoder);
         }
+        let bloom = self.bloom.as_ref().zip(targets.bloom.as_ref());
+        let split = self
+            .post
+            .highlights
+            .overlay_queue
+            .filter(|_| bloom.is_some())
+            .map_or(self.transparent.len(), |queue| {
+                self.transparent.partition_point(|job| job.queue < queue)
+            });
+        for (index, jobs) in [&self.transparent[..split], &self.transparent[split..]]
+            .into_iter()
+            .enumerate()
         {
+            if index == 1 {
+                if let Some((filter, inputs)) = bloom {
+                    total_draws += filter.encode(encoder, inputs, timing(7), stats);
+                }
+                if jobs.is_empty() {
+                    break;
+                }
+            }
             let desc = RenderPassDescriptor {
                 label: Some("transparents and resolve"),
                 color_attachments: &[attachment(
@@ -3582,12 +3628,12 @@ impl Renderer {
                     LoadOp::Load,
                 )],
                 depth_stencil_attachment: Some(targets.depth(false)),
-                timestamp_writes: timing(4),
+                timestamp_writes: if index == 0 { timing(4) } else { None },
                 ..Default::default()
             };
             let mut pass = stats.begin_pass(encoder, &desc, FrameStage::Transparent);
             clip_scene(&mut pass, size);
-            for job in &self.transparent {
+            for job in jobs {
                 pass.stage(match job.source {
                     TransparentSource::Contributor(_) => FrameStage::Vfx,
                     _ => FrameStage::Transparent,
@@ -3614,9 +3660,7 @@ impl Renderer {
                 total_draws += 1;
             }
         }
-        if let Some((bloom, targets)) = self.bloom.as_ref().zip(targets.bloom.as_ref()) {
-            total_draws += bloom.encode(encoder, targets, timing(7), stats);
-        }
+        self.post.area(gpu.queue, frame.scene.arena_ev);
         if !self.warming
             && let Some((meter, inputs)) = self.post.exposure.as_mut().zip(targets.meter.as_ref())
         {
@@ -3832,6 +3876,7 @@ impl Renderer {
             cones: [[0.; 4]; 32],
             local_clip: self.local.clips,
             cone_widths: [0.; 32],
+            local_bounds: [[0.; 4]; 2],
             caster_bias: [
                 0.0,
                 0.0,
@@ -3885,6 +3930,12 @@ impl Renderer {
                 })
                 .to_array();
         }
+        let effects = frame.scene.effect_light_stats;
+        if effects.winners != 0 || effects.retiring != 0 {
+            // Include lamps and retiring lights, in exactly the view's selected set.
+            uniform.local_bounds =
+                local_bounds(&uniform.point_geometry[..uniform.point_meta[0] as usize]);
+        }
         (uniform, shadow)
     }
 
@@ -3893,10 +3944,13 @@ impl Renderer {
         queue: &Queue,
         frame: &FrameGpu<'_>,
         size: [u32; 2],
+        stats: &mut FrameStats,
     ) -> Result<crate::gi::View, Error> {
         let game = Self::game_uniform(&self.inputs, self.uniforms.game_size, frame.scene)?;
         self.uniforms.set_game(game);
         let (mut uniform, shadow) = self.frame_uniform(frame, size, None);
+        stats.effect_lights = frame.scene.effect_light_stats;
+        stats.local_lights = uniform.point_meta[0];
         if frame.scene.sky.is_some()
             && let Some(sky) = &self.sky
         {
@@ -3985,7 +4039,7 @@ impl Renderer {
                 self.shadow_parameters[0],
                 self.shadow_parameters[2],
                 self.shadow_parameters[3],
-                0.0,
+                self.contact_cap,
             ],
             ao_flags: [
                 self.ssao_normals.quality(),
@@ -5897,6 +5951,31 @@ impl Job {
 /// The main view, then one view per shadow cascade.
 const VIEWS: usize = 1 + 4 + 12; // Camera, sun cascades and local faces.
 
+// World space keeps this rejection conservative across camera projections,
+// including spheres crossing the near plane. Zero w leaves ordinary views alone.
+fn local_bounds(lights: &[[f32; 4]]) -> [[f32; 4]; 2] {
+    if lights.is_empty() {
+        return [[0.; 4]; 2];
+    }
+    let mut lo = Vec3::splat(f32::INFINITY);
+    let mut hi = Vec3::splat(f32::NEG_INFINITY);
+    for &[x, y, z, r] in lights {
+        let center = Vec3::new(x, y, z);
+        lo = lo.min(center - Vec3::splat(r));
+        hi = hi.max(center + Vec3::splat(r));
+    }
+    [lo.extend(1.).to_array(), hi.extend(1.).to_array()]
+}
+
+#[test]
+fn local_bounds_include_every_selected_sphere() {
+    assert_eq!(local_bounds(&[]), [[0.; 4]; 2]);
+    assert_eq!(
+        local_bounds(&[[-2., 3., 4., 1.], [2., -1., 1., 2.]]),
+        [[-3., -3., -1., 1.], [4., 4., 5., 1.]]
+    );
+}
+
 #[test]
 fn decal_gpu_uniform_budget() {
     // Include dynamic-offset padding and every cascade copy in the GPU cost.
@@ -6345,6 +6424,7 @@ struct Uniforms {
     decals: [u32; 4],
     local_clip: [Mat4; 12],
     cone_widths: [f32; 32],
+    local_bounds: [[f32; 4]; 2],
     gi: [[f32; 4]; 12],
     gi_tail: [[[f32; 4]; 32]; 23],
     gi_end: [[f32; 4]; 20],

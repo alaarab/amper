@@ -1,5 +1,6 @@
 """Exercise the GPU test host verdicts without a Windows desktop or GPU."""
 import json
+import os
 import runpy
 import subprocess
 import sys
@@ -13,6 +14,7 @@ HERE = Path(__file__).parent
 
 class Performance(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.dict(os.environ, AMPER_HEAVY="test-queue"))
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
@@ -82,11 +84,19 @@ class Performance(unittest.TestCase):
     def step(self, load, labels, *later):
         readings = [self.status(load, labels), *later]
         with patch.object(sys, "argv", ["step", str(self.root), "mine", "42", "measure"]), \
-                patch("subprocess.check_output", side_effect=readings + [readings[-1]] * 31), \
+                patch("subprocess.check_output", side_effect=readings + [readings[-1]] * 31) as query, \
                 patch("time.sleep"), patch("subprocess.run") as run:
             run.return_value.returncode = 0
             runpy.run_path(str(HERE / "perf-step.py"))
+            if os.environ["AMPER_HEAVY"]:
+                query.assert_called_with(["test-queue", "status", "--json"], timeout=15)
+            else:
+                query.assert_not_called()
             run.assert_called_once_with(["timeout", "-k", "10s", "42", "measure"])
+
+    def test_direct_execution(self):
+        with patch.dict(os.environ, AMPER_HEAVY=""), patch("os.getloadavg", return_value=(0, 0, 0)):
+            self.step(0, [])
 
     def test_busy(self):
         for load, labels in [(10, []), (1, ["other"])]:

@@ -60,10 +60,40 @@ fn contact_shadow(center: vec3<f32>, n: vec3<f32>, dims: vec2<i32>) -> f32 {
         if z >= clip.z / clip.w { continue; }
         let surface = pixel_world(pixel, dims, z);
         if dot(surface - center, n) > 0.1 * step_length && distance(surface, point) < 2.0 * step_length {
+            if fade.w > 0.0 {
+                let gap = distance(surface, point) / step_length;
+                return strength * 0.38 * (1. - smoothstep(1., 2., gap)) * (1. - f32(i) / 7.);
+            }
             return strength * 0.55 * (1.0 - f32(i) / 7.0);
         }
     }
     return 0.0;
+}
+
+// Fixed world-space spokes avoid frame jitter and screen-space noise.
+fn base_occlusion(center: vec3<f32>, n: vec3<f32>, dims: vec2<i32>) -> f32 {
+    let ao = effects.ao_settings;
+    if ao.y <= 0.0 { return 0.0; }
+    let axis = select(vec3(0., 1., 0.), vec3(1., 0., 0.), abs(n.y) > 0.9);
+    let tangent = normalize(cross(n, axis));
+    let bitangent = cross(n, tangent);
+    let spokes = array<vec2<f32>, 8>(
+        vec2(0.32,0.), vec2(-0.32,0.), vec2(0.,0.32), vec2(0.,-0.32),
+        vec2(0.41,0.41), vec2(-0.41,0.41), vec2(0.41,-0.41), vec2(-0.41,-0.41));
+    var blocked = 0.0;
+    for (var i = 0u; i < min(8u, u32(ao.w)); i++) {
+        let point = center + ao.x * (tangent * spokes[i].x + bitangent * spokes[i].y);
+        let clip = effects.view_projection * vec4(point, 1.);
+        if clip.w <= 0. || any(abs(clip.xy) >= vec2(clip.w)) { continue; }
+        let q = depth_pixel(clip.xy / clip.w * vec2(0.5,-0.5) + 0.5, dims);
+        let z = depth_at(q);
+        if z >= 1.0 { continue; }
+        let delta = (pixel_world(q, dims, z) - center) / ao.x;
+        let d = length(delta);
+        blocked += max(dot(n, delta) - 0.035, 0.) / max(d, 0.035)
+                   * (1. - smoothstep(0.25, 1., d));
+    }
+    return blocked * ao.y / ao.w;
 }
 
 fn estimate(v: Screen, dims: vec2<i32>, z: f32, center: vec3<f32>, normal: vec3<f32>) -> vec4<f32> {
@@ -71,6 +101,16 @@ fn estimate(v: Screen, dims: vec2<i32>, z: f32, center: vec3<f32>, normal: vec3<
     if z >= 1.0 || !(normal_sq > 1e-16 && normal_sq < 1e30) { return vec4(1.0); }
     let n = normal * inverseSqrt(normal_sq);
     let contact = contact_shadow(center, n, dims);
+    let cap = effects.contact_fade.w;
+    if cap > 0.0 {
+        let edge = min(v.uv, vec2(1.) - v.uv);
+        let border = smoothstep(0., 0.045, min(edge.x, edge.y));
+        let far = effects.ao_settings.z;
+        let fade = 1. - smoothstep(0.65 * far, far, distance(center, effects.eye.xyz));
+        // Preserve the existing sky tint even when every tap is blocked.
+        let loss = min(cap, max(contact, base_occlusion(center, n, dims)));
+        return vec4(vec3(1. - loss * border * fade), 1.);
+    }
     if effects.ao_settings.w == 0.0 { return vec4(vec3(1.0 - contact), 1.0); }
     let radius = effects.ao_settings.x;
     let falloff_distance = effects.ao_settings.z;

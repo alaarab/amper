@@ -183,12 +183,19 @@ fn sample_sh(n: vec3<f32>) -> vec3<f32> {
         + frame.sh[8].xyz * (n.x*n.x - n.y*n.y));
 }
 
+fn outside_local_lights(world: vec3<f32>) -> bool {
+    let lo = frame.local_bounds[0];
+    return lo.w > 0.0 && (any(world < lo.xyz) || any(world > frame.local_bounds[1].xyz));
+}
+
 fn point_illumination(world: vec3<f32>, normal: vec3<f32>) -> vec3<f32> {
+    if outside_local_lights(world) { return vec3(0.0); }
     var illumination = vec3(0.0);
     for (var i = 0u; i < frame.point_meta.x; i += 1u) {
         let light = frame.point_geometry[i];
         let offset = light.xyz - world;
         let d2 = dot(offset, offset);
+        if frame.local_bounds[0].w > 0.0 && d2 >= light.w * light.w { continue; }
         let range = max(1.0 - d2 / (light.w * light.w), 0.0);
         let cosine = max(dot(normal, offset) * inverseSqrt(max(d2, 0.000001)), 0.0);
         illumination += frame.point_color[i].rgb * spot_cone_weight(frame.cones[i], offset, frame.cone_widths[i / 4u][i % 4u]) * local_visibility(i, offset) * cosine * range * range / (1.0 + d2);
