@@ -81,10 +81,11 @@ pub(super) fn answered(authority: &str, by: &str) {
 
 /// The fallback of `host`, without brackets, as a certificate names it.
 pub(super) fn certificate_name(host: &str) -> Option<String> {
-    HOSTS
-        .lock()
-        .expect("fallback hosts poisoned")
+    let hosts = HOSTS.lock().expect("fallback hosts poisoned");
+    // An IPv6 literal is registered in brackets.
+    hosts
         .get(&host.to_ascii_lowercase())
+        .or_else(|| hosts.get(&format!("[{host}]")))
         .map(|fallback| fallback.host.trim_matches(['[', ']']).to_owned())
 }
 
@@ -108,6 +109,15 @@ mod tests {
         assert_eq!(authorities(name), ["[::1]:4433", name]);
         answered(name, name);
         assert_eq!(authorities(name), [name, "[::1]:4433"]);
+    }
+
+    #[test]
+    fn a_certificate_may_name_the_fallback_of_an_ipv6_host() {
+        set_fallback_host("[2001:db8::7]", "play.fallback-ipv6.test");
+        assert_eq!(
+            certificate_name("2001:db8::7").as_deref(),
+            Some("play.fallback-ipv6.test")
+        );
     }
 
     #[test]

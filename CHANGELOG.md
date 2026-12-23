@@ -15,6 +15,14 @@ change a JSON key.
 
 ### Fixed
 
+- On browser WebGPU a picture drawn once into a render target is complete. Since 0.3.16 an object whose material was
+  still compiling stayed out of it for good. The first such draw of a material waits again.
+- On browser WebGL2 an object whose material the driver never reports as compiled appears after five seconds, as
+  intended.
+- `flow::Failure` says that a failed room had a problem and leads back to the menu. It said the connection was lost
+  and offered to try again.
+- A pinned certificate that names only the fallback host is also accepted from a first host given as an IPv6 address.
+- A page starts on a phone whose browser refuses 256 MiB of memory in one step. Since 0.3.16 it would have stopped.
 - A node that reaches past the safe area is drawn, and can be pressed, up to the window's edge instead of being cut off,
   so the dark veil behind a page covers a phone's whole screen.
 - A finger scrolls every list, also from one of its buttons, and then presses nothing. It scrolls after 10 logical
