@@ -2897,12 +2897,14 @@ mod tests {
         Ok(())
     }
 
-    /// Draws two models from the first frame on, in the scene or in a target.
+    /// Draws two models from the first frame on, in the scene or in a target, or once both
+    /// were uploaded ahead.
     #[cfg(target_os = "linux")]
     struct DrawsBoth {
         models: [ModelId; 2],
         budget: Option<usize>,
         portrait: bool,
+        ahead: bool,
         uploaded: [bool; 2],
     }
 
@@ -2914,6 +2916,12 @@ mod tests {
                 cx.render.set_upload_budget(bytes);
             }
             self.uploaded = self.models.map(|id| cx.render.uploaded(cx.assets, id));
+            if self.ahead && self.uploaded != [true; 2] {
+                for id in self.models {
+                    cx.render.upload_model(id);
+                }
+                return;
+            }
             let view = TargetView {
                 view: Mat4::IDENTITY,
                 projection: Mat4::IDENTITY,
@@ -2958,6 +2966,7 @@ mod tests {
                     ],
                     budget,
                     portrait,
+                    ahead: false,
                     uploaded: [false; 2],
                 })
             },
@@ -2987,6 +2996,30 @@ mod tests {
         let mut target = draws_both(Some(1), true)?;
         target.step(1);
         assert_eq!(uploads(&target), [2]);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn lavapipe_models_uploaded_ahead_are_all_in_the_first_frame_that_draws_them()
+    -> Result<(), Error> {
+        let mut whole = draws_both(None, false)?;
+        whole.step(1);
+        let mut client = draws_both(Some(1), false)?;
+        client.runtime.game.ahead = true;
+        client.step(1);
+        assert_ne!(client.try_screenshot()?, whole.try_screenshot()?);
+        for _ in 0..8 {
+            if client.game().uploaded == [true; 2] {
+                break;
+            }
+            client.step(1);
+        }
+        // The first frame that draws them has no room to upload both, and misses neither.
+        assert_eq!(client.game().uploaded, [true; 2]);
+        assert_eq!(client.try_screenshot()?, whole.try_screenshot()?);
+        let last = client.traces().rows().iter().last().unwrap();
+        assert_eq!(last.model_uploads, 0);
         Ok(())
     }
 
