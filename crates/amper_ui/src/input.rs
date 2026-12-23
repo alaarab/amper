@@ -502,6 +502,7 @@ fn function_key(key: &web_sys::KeyboardEvent) -> bool {
 #[cfg(target_arch = "wasm32")]
 mod web {
     use super::*;
+    use crate::utf16::{from_utf16, utf16_len};
     use std::{
         cell::{Cell, RefCell},
         rc::Rc,
@@ -925,21 +926,6 @@ mod web {
             events.remove(0);
         }
         events.push(value);
-    }
-
-    fn utf16_len(text: &str) -> u32 {
-        text.encode_utf16().count() as u32
-    }
-
-    fn from_utf16(text: &str, count: u32) -> usize {
-        let mut remaining = count as usize;
-        for (byte, code) in text.char_indices() {
-            if remaining < code.len_utf16() {
-                return byte;
-            }
-            remaining -= code.len_utf16();
-        }
-        text.len()
     }
 }
 

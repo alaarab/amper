@@ -41,7 +41,11 @@ pub use mirror::{HostField, HostIme, TextHost};
 #[cfg(any(test, target_os = "ios"))]
 mod mirror {
     use super::Autofill;
-    use crate::{NodeRef, Rect, Ui, tree::BrowserBatch, tree::single_line};
+    use crate::{
+        NodeRef, Rect, Ui,
+        tree::{BrowserBatch, single_line},
+        utf16::{from_utf16, utf16_len},
+    };
     use amper_input::Input;
     use winit::keyboard::KeyCode;
 
@@ -232,21 +236,6 @@ mod mirror {
 
     fn field_rect(ui: &Ui, node: NodeRef) -> Rect {
         ui.node_rect(node).unwrap_or_default()
-    }
-
-    fn utf16_len(text: &str) -> u32 {
-        text.encode_utf16().count() as u32
-    }
-
-    fn from_utf16(text: &str, count: u32) -> usize {
-        let mut remaining = count as usize;
-        for (byte, code) in text.char_indices() {
-            if remaining < code.len_utf16() {
-                return byte;
-            }
-            remaining -= code.len_utf16();
-        }
-        text.len()
     }
 }
 

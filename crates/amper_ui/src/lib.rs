@@ -64,6 +64,8 @@ pub mod remap;
 mod source;
 mod text;
 mod tree;
+#[cfg(any(test, target_os = "ios", target_arch = "wasm32"))]
+mod utf16;
 pub use accesskit;
 pub use tree::accessibility;
 mod world;
