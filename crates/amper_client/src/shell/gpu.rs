@@ -348,11 +348,7 @@ impl GpuDevice {
             (Backend::Dx12, false) => Compiler::Fxc,
             _ => Compiler::Other,
         };
-        let required_limits = if info.backend == Backend::Gl {
-            Limits::downlevel_webgl2_defaults()
-        } else {
-            Limits::downlevel_defaults().using_resolution(adapter.limits())
-        };
+        let required_limits = required_limits(info.backend, adapter.limits());
         let mut optional = Features::TEXTURE_COMPRESSION_BC;
         if info.backend != Backend::Gl {
             optional |= Features::TIMESTAMP_QUERY | Features::DEPTH32FLOAT_STENCIL8;
@@ -405,7 +401,13 @@ impl GpuDevice {
                 amper_graphics("device-failed");
             })?;
         #[cfg(target_arch = "wasm32")]
-        amper_graphics("device-ready");
+        {
+            amper_graphics("device-ready");
+            super::display::CANVAS_LIMIT.store(
+                device.limits().max_texture_dimension_2d,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
         let health = DeviceHealth::watch(&device);
         #[cfg(target_arch = "wasm32")]
         super::marks::mark("amper:device");
@@ -1785,4 +1787,27 @@ mod tests {
         assert_eq!(outcome, CacheOutcome::Empty);
         assert_eq!(recovered, Some(()));
     }
+}
+
+/// The portable limits, with the adapter's own texture sizes: a canvas on a large or
+/// high-density screen is wider than the 2048 pixels WebGL2 promises.
+fn required_limits(backend: Backend, adapter: Limits) -> Limits {
+    if backend == Backend::Gl {
+        Limits::downlevel_webgl2_defaults()
+    } else {
+        Limits::downlevel_defaults()
+    }
+    .using_resolution(adapter)
+}
+
+#[cfg(test)]
+#[test]
+fn gl_draws_windows_wider_than_2048_pixels() {
+    let adapter = Limits {
+        max_texture_dimension_2d: 16384,
+        ..Limits::downlevel_webgl2_defaults()
+    };
+    let limits = required_limits(Backend::Gl, adapter);
+    assert_eq!(limits.max_texture_dimension_2d, 16384);
+    assert_eq!(limits.max_storage_buffers_per_shader_stage, 0);
 }

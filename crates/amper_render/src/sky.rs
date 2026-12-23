@@ -647,7 +647,7 @@ impl Pass {
             let mut model = Model::new(source.clone(), sun, size == 16).illuminate(energy);
             if changed {
                 self.original = source.pixels.clone();
-                let limit = (size as u32 * 64).min(gpu.device.limits().max_texture_dimension_2d);
+                let limit = (size as u32 * 64).min(crate::renderer::content_limit(gpu.device));
                 self.bind_map(gpu, &model, limit);
                 if let Some(img) = &self.original
                     && img.width() > size as u32 * 4

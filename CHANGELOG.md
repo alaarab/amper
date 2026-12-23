@@ -19,6 +19,8 @@ change a JSON key.
 
 - Firefox on Windows refused the stock material on browser WebGL2, after almost a minute of
   waiting. Games must move their `wgpu-hal` line to this version too.
+- Browser WebGL2 draws canvases larger than 2048 pixels, as on large or high-density screens.
+  They stayed black. A canvas larger than the browser's own limit is drawn smaller and scaled up.
 
 ## [0.3.17] - 2026-12-22
 
