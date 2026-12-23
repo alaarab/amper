@@ -506,6 +506,17 @@ struct DecoderKey {
     extra_data: Option<Box<[u8]>>,
 }
 
+/// Opens a clip's container.
+pub(crate) fn probe(bytes: ClipBytes) -> Result<Box<dyn FormatReader>, Error> {
+    let stream = MediaSourceStream::new(Box::new(Cursor::new(bytes)), Default::default());
+    Ok(symphonia::default::get_probe().probe(
+        &Default::default(),
+        stream,
+        Default::default(),
+        Default::default(),
+    )?)
+}
+
 impl Decoders {
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
@@ -529,13 +540,7 @@ impl Decoders {
     /// Starts decoding a clip, a packet at a time. It takes its decoder out of the cache, so other clips can decode
     /// before it is finished; [`Decoders::finish`] puts it back.
     fn open(&mut self, bytes: ClipBytes) -> Result<ClipDecode, Error> {
-        let stream = MediaSourceStream::new(Box::new(Cursor::new(bytes)), Default::default());
-        let reader = symphonia::default::get_probe().probe(
-            &Default::default(),
-            stream,
-            Default::default(),
-            Default::default(),
-        )?;
+        let reader = probe(bytes)?;
         let track = reader
             .default_track(TrackType::Audio)
             .ok_or("audio clip has no default track")?;

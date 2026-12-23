@@ -13,12 +13,10 @@ use symphonia::core::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 use {
-    crate::bank::ClipBytes,
-    std::io::Cursor,
+    crate::bank::{ClipBytes, probe},
     symphonia::core::{
         codecs::CodecParameters,
         formats::{FormatReader, TrackType},
-        io::MediaSourceStream,
     },
 };
 
@@ -283,13 +281,7 @@ struct Opened {
 #[cfg(not(target_arch = "wasm32"))]
 impl Opened {
     fn new(bytes: ClipBytes) -> Result<Self, Error> {
-        let stream = MediaSourceStream::new(Box::new(Cursor::new(bytes)), Default::default());
-        let reader = symphonia::default::get_probe().probe(
-            &Default::default(),
-            stream,
-            Default::default(),
-            Default::default(),
-        )?;
+        let reader = probe(bytes)?;
         let track = reader
             .default_track(TrackType::Audio)
             .ok_or("audio clip has no default track")?;
