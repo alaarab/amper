@@ -199,7 +199,7 @@ impl RenderStatus {
     /// It covers [`upload_model`](Self::upload_model) and what the main scene draws: a model that
     /// no longer fits is drawn from a later frame on. Static worlds and render targets upload at
     /// once. A headless run also uploads everything its scene draws at once, until this is
-    /// called; a [`Capture`](crate::capture::Capture) always does.
+    /// called; a capture always does.
     pub fn set_upload_budget(&self, bytes: usize) {
         self.models().budget = Some(bytes);
     }
