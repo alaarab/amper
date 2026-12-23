@@ -570,6 +570,20 @@ impl Input {
         self.touches().find(|point| point.id == id)
     }
 
+    /// The finger that stands in for the mouse, from the frame it goes down to the frame it
+    /// lifts. `None` for a mouse, and for a finger on an on-screen control.
+    pub fn pointer_touch(&self) -> Option<&TouchPoint> {
+        if let Some(id) = self.pointer {
+            return self.touch(id);
+        }
+        // It lifted since the previous frame and left the cursor where it was.
+        self.ended.iter().rev().find(|point| {
+            self.mouse_emulation
+                && point.control.is_none()
+                && self.cursor.pixels == Some(point.position)
+        })
+    }
+
     /// The fingers that went down since the previous frame.
     pub fn touches_started(&self) -> &[TouchPoint] {
         &self.started

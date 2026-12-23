@@ -7,6 +7,15 @@ change a JSON key.
 
 ## [Unreleased]
 
+### Added
+
+- `Input::pointer_touch` returns the finger that stands in for the mouse.
+
+### Fixed
+
+- A finger scrolls every list, also from one of its buttons, and then presses nothing. It scrolls after 10 logical
+  pixels along the list instead of 4 physical pixels in any direction, so a shaky tap still presses.
+
 ## [0.3.21] - 2026-12-23
 
 ### Added

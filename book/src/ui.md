@@ -139,6 +139,10 @@ Scroll and list nodes can coast after a wheel or drag gesture. Reduced motion sk
 The optional scrollbar shows the visible fraction and position in the node's text colour.
 Use wheel or drag on content to move it.
 
+On a touch screen every scroll and list node follows a finger, also one that goes down on a button. A finger that
+moves more than 10 logical pixels along the list scrolls it and presses nothing. One that stays, or moves sideways,
+presses when it lifts. This needs `MenuActions::dispatch`; a mouse still drags rows only in a list with `momentum`.
+
 Load `amper_ui::DIALOG_SCREEN` with `DataPath::from_bytes("dialog.json", DIALOG_SCREEN, 0)`.
 Push it to dim the screen and trap focus, initially on Cancel. Handle `apply` or `cancel`
 and pop the modal layer. Copy `crates/amper_ui/src/dialog.json` to customize the text or actions.

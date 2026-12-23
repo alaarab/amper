@@ -121,7 +121,23 @@ impl MenuActions {
     /// While a field is edited only Accept, Back and Tab reach the UI, so a pad or a
     /// bound key can leave the field for the next or previous control.
     pub fn dispatch(&self, input: &Input, ui: &mut Ui) -> bool {
-        let mut consumed = ui.input(
+        let edges = input.state().get(self.pointer).edges;
+        let finger = input.pointer_touch();
+        ui.set_finger(finger);
+        // A finger presses where it went down, also when it has moved on within the frame.
+        let landed = finger.filter(|finger| {
+            edges.pressed > 0
+                && input
+                    .touches_started()
+                    .iter()
+                    .any(|touch| touch.id == finger.id)
+        });
+        let mut consumed = false;
+        if let Some(finger) = landed {
+            consumed |= ui.input(UiInput::Pointer(finger.start));
+            consumed |= ui.input(UiInput::Press);
+        }
+        consumed |= ui.input(
             input
                 .cursor_pixels()
                 .map_or(UiInput::PointerLeft, UiInput::Pointer),
@@ -131,8 +147,7 @@ impl MenuActions {
         if wheel != 0.0 {
             consumed |= ui.input(UiInput::Scroll(wheel));
         }
-        let edges = input.state().get(self.pointer).edges;
-        if edges.pressed > 0 {
+        if edges.pressed > 0 && landed.is_none() {
             consumed |= ui.input(UiInput::Press);
         }
         if edges.released > 0 {
@@ -938,3 +953,80 @@ mod web {
 
 #[cfg(target_arch = "wasm32")]
 pub use web::WebIme;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use amper_client_core::{DataPath, FrameTime};
+    use glam::Vec2;
+    use winit::event::TouchPhase;
+
+    /// Moves one finger through `path`, a frame for each place, and lifts it at the last.
+    /// Returns how far the first row moved up, and how many rows were pressed.
+    fn gesture(momentum: bool, path: &[Vec2]) -> (f32, usize) {
+        let rows: Vec<_> = (0..12)
+            .map(|row| {
+                format!(
+                    r#"{{"button":{{"id":"row_{row}","on":{{"activate":"pick"}},"style":{{"size":["100%",400]}}}}}}"#
+                )
+            })
+            .collect();
+        let doc = format!(
+            r#"{{"screen":"rows","layer":"menu","root":{{"scroll":{{"momentum":{momentum},"style":{{"size":["100%","100%"]}},"children":[{{"box":{{"style":{{"size":["100%","auto"]}},"children":[{}]}}}}]}}}}}}"#,
+            rows.join(",")
+        );
+        let mut ui = Ui::default();
+        let screen = ui
+            .load_screen(&DataPath::from_bytes("rows.json", doc.into_bytes(), 0))
+            .unwrap();
+        ui.push(screen);
+        ui.layout([1280, 720]);
+        let mut input = Input::default();
+        input
+            .load_actions(&DataPath::from_bytes(
+                "actions.json",
+                &br#"{"contexts":{"menu":{"actions":{"ui_pointer":{"kind":"button","bindings":[{"device":"keyboard_mouse","control":"MouseLeft"}]}}}}}"#[..],
+                0,
+            ))
+            .unwrap();
+        let actions = MenuActions::new(&input);
+        actions.set_contexts(&mut input, false, &[]);
+        let top = |ui: &Ui| {
+            let row = ui.node(screen, "row_0").unwrap();
+            ui.node_rect(row).unwrap().min.y
+        };
+        let before = top(&ui);
+        let mut frame = |ui: &mut Ui, phase, at| {
+            input.queue_touch(7, phase, at);
+            input.sample(FrameTime::default());
+            actions.dispatch(&input, ui);
+            ui.layout([1280, 720]);
+        };
+        for (i, &at) in path.iter().enumerate() {
+            let phase = if i == 0 {
+                TouchPhase::Started
+            } else {
+                TouchPhase::Moved
+            };
+            frame(&mut ui, phase, at);
+            assert!(ui.actions().is_empty(), "nothing is pressed on touch");
+        }
+        frame(&mut ui, TouchPhase::Ended, *path.last().unwrap());
+        (before - top(&ui), ui.actions().len())
+    }
+
+    #[test]
+    fn a_finger_scrolls_along_a_list_and_presses_a_row_only_when_it_stays() {
+        let start = Vec2::new(200., 60.);
+        let up = |pixels: f32| start - Vec2::new(0., pixels);
+        for momentum in [false, true] {
+            assert_eq!(gesture(momentum, &[start]), (0., 1), "a tap");
+            assert_eq!(gesture(momentum, &[start, up(6.)]), (0., 1), "a shaky tap");
+            let (moved, pressed) = gesture(momentum, &[start, up(6.), up(30.), up(50.)]);
+            assert_eq!(pressed, 0, "a drag presses nothing");
+            assert!((moved - 44.).abs() < 1.5, "the row follows: {moved}");
+            let sideways = start + Vec2::new(30., 4.);
+            assert_eq!(gesture(momentum, &[start, sideways]), (0., 1), "sideways");
+        }
+    }
+}
