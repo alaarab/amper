@@ -961,13 +961,18 @@ mod tests {
     use glam::Vec2;
     use winit::event::TouchPhase;
 
-    /// Moves one finger through `path`, a frame for each place, and lifts it at the last.
-    /// Returns how far the first row moved up, and how many rows were pressed.
-    fn gesture(momentum: bool, path: &[Vec2]) -> (f32, usize) {
+    /// Moves one finger through `path` on a list of `kind`, a frame for each place, and lifts
+    /// it at the last. Returns how far the first row moved up, and the values of the actions
+    /// while the finger was down and when it lifted.
+    fn gesture(
+        kind: &str,
+        momentum: bool,
+        path: &[Vec2],
+    ) -> (f32, Vec<Option<f32>>, Vec<Option<f32>>) {
         let rows: Vec<_> = (0..12)
             .map(|row| {
                 format!(
-                    r#"{{"button":{{"id":"row_{row}","on":{{"activate":"pick"}},"style":{{"size":["100%",400]}}}}}}"#
+                    r#"{{"{kind}":{{"id":"row_{row}","on":{{"activate":"pick"}},"style":{{"size":["100%",400]}}}}}}"#
                 )
             })
             .collect();
@@ -1002,6 +1007,8 @@ mod tests {
             actions.dispatch(&input, ui);
             ui.layout([1280, 720]);
         };
+        let values = |ui: &Ui| ui.actions().iter().map(|a| a.value).collect::<Vec<_>>();
+        let mut down = Vec::new();
         for (i, &at) in path.iter().enumerate() {
             let phase = if i == 0 {
                 TouchPhase::Started
@@ -1009,10 +1016,10 @@ mod tests {
                 TouchPhase::Moved
             };
             frame(&mut ui, phase, at);
-            assert!(ui.actions().is_empty(), "nothing is pressed on touch");
+            down = values(&ui);
         }
         frame(&mut ui, TouchPhase::Ended, *path.last().unwrap());
-        (before - top(&ui), ui.actions().len())
+        (before - top(&ui), down, values(&ui))
     }
 
     #[test]
@@ -1020,13 +1027,37 @@ mod tests {
         let start = Vec2::new(200., 60.);
         let up = |pixels: f32| start - Vec2::new(0., pixels);
         for momentum in [false, true] {
-            assert_eq!(gesture(momentum, &[start]), (0., 1), "a tap");
-            assert_eq!(gesture(momentum, &[start, up(6.)]), (0., 1), "a shaky tap");
-            let (moved, pressed) = gesture(momentum, &[start, up(6.), up(30.), up(50.)]);
+            let button = |path: &[Vec2]| {
+                let (moved, down, lifted) = gesture("button", momentum, path);
+                assert!(down.is_empty(), "nothing is pressed on touch");
+                (moved, lifted.len())
+            };
+            assert_eq!(button(&[start]), (0., 1), "a tap");
+            assert_eq!(button(&[start, up(6.)]), (0., 1), "a shaky tap");
+            let (moved, pressed) = button(&[start, up(6.), up(30.), up(50.)]);
             assert_eq!(pressed, 0, "a drag presses nothing");
             assert!((moved - 44.).abs() < 1.5, "the row follows: {moved}");
             let sideways = start + Vec2::new(30., 4.);
-            assert_eq!(gesture(momentum, &[start, sideways]), (0., 1), "sideways");
+            assert_eq!(button(&[start, sideways]), (0., 1), "sideways");
         }
+    }
+
+    #[test]
+    fn a_finger_that_scrolls_from_a_slider_keeps_its_value() {
+        let start = Vec2::new(320., 60.);
+        let up = |pixels: f32| start - Vec2::new(0., pixels);
+        let (moved, down, lifted) = gesture("slider", false, &[start, up(6.), up(30.), up(50.)]);
+        assert!(moved > 40., "the list follows: {moved}");
+        assert!(down.is_empty() && lifted.is_empty(), "the value stays");
+
+        let (moved, down, lifted) = gesture("slider", false, &[start, up(6.)]);
+        assert_eq!(moved, 0.);
+        assert!(down.is_empty(), "a tap waits until the finger lifts");
+        assert_eq!(lifted.last(), Some(&Some(0.25)), "a tap sets the value");
+
+        let sideways = start + Vec2::new(320., 4.);
+        let (moved, down, _) = gesture("slider", false, &[start, sideways]);
+        assert_eq!(moved, 0.);
+        assert_eq!(down.last(), Some(&Some(0.5)), "sideways moves the slider");
     }
 }

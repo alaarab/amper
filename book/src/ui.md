@@ -141,7 +141,8 @@ Use wheel or drag on content to move it.
 
 On a touch screen every scroll and list node follows a finger, also one that goes down on a button. A finger that
 moves more than 10 logical pixels along the list scrolls it and presses nothing. One that stays, or moves sideways,
-presses when it lifts. This needs `MenuActions::dispatch`; a mouse still drags rows only in a list with `momentum`.
+presses when it lifts. A slider in such a list keeps its value while the finger scrolls; a tap or a sideways
+move sets it. This needs `MenuActions::dispatch`; a mouse still drags rows only in a list with `momentum`.
 
 Load `amper_ui::DIALOG_SCREEN` with `DataPath::from_bytes("dialog.json", DIALOG_SCREEN, 0)`.
 Push it to dim the screen and trap focus, initially on Cancel. Handle `apply` or `cancel`

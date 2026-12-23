@@ -4213,14 +4213,16 @@ impl Ui {
                     self.feedback(p, SoundEvent::Hover);
                 }
                 self.hover = hit.map(|p| self.instance(p).id);
-                if let Some(p) = self.pressed.and_then(|id| self.placed_node(id))
+                self.follow_finger(point);
+                // A finger that may still scroll the list leaves the slider's value alone.
+                if self.scroll_drag.is_none()
+                    && let Some(p) = self.pressed.and_then(|id| self.placed_node(id))
                     && p.enabled
                     && self.spec(p).kind == WidgetKind::Slider
                 {
                     self.slider_at(p, point);
                     return true;
                 }
-                self.follow_finger(point);
                 if let Some(drag) = self.scroll_drag
                     && drag.finger != Some(false)
                     && let Some(p) = self.placed_node(drag.node)
@@ -4273,17 +4275,15 @@ impl Ui {
                         self.pointer_focus = Some(id);
                     }
                     self.pressed = Some(id);
-                    if self.spec(p).kind == WidgetKind::Slider {
-                        self.slider_at(p, self.pointer.unwrap());
-                    }
-                    let target = if self.spec(p).kind == WidgetKind::Slider {
-                        None
-                    } else if self.finger.is_some() {
+                    let slider = self.spec(p).kind == WidgetKind::Slider;
+                    let target = if self.finger.is_some() {
                         // The nearest list with something to scroll, also from one of its rows.
                         std::iter::once(p)
                             .filter(|&p| self.spec(p).kind.scrolls())
                             .chain(self.scroll_ancestors(p))
                             .find(|&list| self.scroll_limit(list) > 0.)
+                    } else if slider {
+                        None
                     } else if self.spec(p).kind.scrolls() {
                         Some(p)
                     } else {
@@ -4296,6 +4296,8 @@ impl Ui {
                             y: container.rotation.inverse(self.pointer.unwrap()).y,
                             finger: self.finger.map(|_| false),
                         });
+                    } else if slider {
+                        self.slider_at(p, self.pointer.unwrap());
                     }
                     self.custom_input(p, &event);
                 }
@@ -4303,10 +4305,8 @@ impl Ui {
             }
             UiInput::Release => {
                 self.pointer_captured = false;
-                let scrolled = self
-                    .scroll_drag
-                    .take()
-                    .is_some_and(|drag| drag.finger == Some(true));
+                let finger = self.scroll_drag.take().and_then(|drag| drag.finger);
+                let scrolled = finger == Some(true);
                 let pressed = self.pressed.take();
                 let hit = self.pointer.and_then(|point| self.hit_placed(point));
                 if let Some(p) = hit
@@ -4314,6 +4314,10 @@ impl Ui {
                     && pressed == Some(self.instance(p).id)
                     && p.enabled
                 {
+                    // A tap on a slider in a list: it waited to see whether the finger scrolls.
+                    if finger.is_some() && self.spec(p).kind == WidgetKind::Slider {
+                        self.slider_at(p, self.pointer.unwrap());
+                    }
                     self.custom_input(p, &event);
                     self.activate(p, self.pointer);
                 }

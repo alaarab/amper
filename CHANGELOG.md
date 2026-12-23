@@ -17,6 +17,8 @@ change a JSON key.
 
 - A finger scrolls every list, also from one of its buttons, and then presses nothing. It scrolls after 10 logical
   pixels along the list instead of 4 physical pixels in any direction, so a shaky tap still presses.
+- A finger that goes down on a slider in a list scrolls the list and leaves the value alone. A tap or a sideways move
+  sets it.
 
 ## [0.3.21] - 2026-12-23
 
