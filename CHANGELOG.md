@@ -17,6 +17,8 @@ change a JSON key.
 - `Audio::load_bank_on_demand` keeps a sound bank's clips encoded. `Audio::prepare` decodes the cues a match needs,
   a cue played unprepared decodes at once, and `Audio::set_prepared_budget` drops the samples used longest ago.
   Other banks load as before.
+- `Ui::register_image_from` takes a function that supplies a picture's pixels, so a large picture no longer stays
+  in memory beside the graphics card's copy. `register_image` works as before.
 - `AppConfig::keep_model_clips` and `Assets::release_clips` drop the second copy of a model's animation
   clips once its rig holds them. The default keeps them.
 - `amper pack --dense` compresses a finished pack again. Model packs came out about 10% smaller with identical
@@ -31,6 +33,7 @@ change a JSON key.
 - Shadows are drawn pipeline by pipeline instead of model by model, so scenes with many different models change
   pipelines less often. The picture is the same.
 - A loaded screen takes less memory: it holds no room for nodes, state looks or row bindings it does not have.
+- When the interface's image atlas grows, the graphics card copies the old pictures. They were all sent again.
 - Only the part of the interface that changed is sent to the graphics card each frame.
 - Looking up drawn glyphs takes a faster hash, so text costs less processor time each frame.
 - The field for the captured time vector in `bringup::ShaderTime` is now `source`. A field cannot keep its old

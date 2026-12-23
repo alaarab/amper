@@ -1862,6 +1862,23 @@ impl Ui {
         self.images.register(name, size, rgba)
     }
 
+    /// [`register_image`](Self::register_image) for a large picture the game can supply again. `source`
+    /// is called now, and the engine drops its copy of the pixels once the graphics card has them. A
+    /// new renderer, as after a change of the graphics settings, calls `source` again in its first
+    /// frame. If it fails then, the picture stays empty and the log says why.
+    ///
+    /// # Errors
+    /// Passes on an error of `source`, and otherwise fails as `register_image` does.
+    pub fn register_image_from(
+        &mut self,
+        name: &str,
+        size: [u32; 2],
+        source: impl Fn() -> Result<Vec<u8>, Error> + 'static,
+    ) -> Result<(), Error> {
+        amper_client_core::heap_scope!(Ui);
+        self.images.register_from(name, size, Box::new(source))
+    }
+
     /// Register linear RGBA8 MSDF data with a positive full distance range in source pixels.
     /// The median RGB channel is 0.5 at the edge and higher inside. Style tint supplies colour.
     /// Supply four bytes per texel and 1–2046 texels per axis. The range must be finite.

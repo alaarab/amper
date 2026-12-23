@@ -26,6 +26,7 @@ taffy.workspace = true
 cosmic-text = { workspace = true, features = ["wasm-web"] }
 unicode-segmentation.workspace = true
 rustc-hash = "2"
+log.workspace = true
 glam.workspace = true
 bytemuck.workspace = true
 

@@ -170,3 +170,59 @@ fn atlas_texels_match_sources_at_every_height() {
         }
     }
 }
+
+#[test]
+fn a_sourced_image_keeps_no_pixels_and_survives_growth_and_a_new_renderer() {
+    use std::{cell::Cell, rc::Rc};
+    let instance = w::Instance::default();
+    let adapter = ready(instance.request_adapter(&Default::default())).unwrap();
+    let (device, queue) = ready(adapter.request_device(&Default::default())).unwrap();
+    let gpu = GpuCx::new(&device, &queue);
+    let mut ui = Ui::default();
+    ui.set_target_format(w::TextureFormat::Rgba8Unorm);
+    ui.compose([128, 128], Mat4::IDENTITY);
+    let calls = Rc::new(Cell::new(0));
+    let counted = calls.clone();
+    ui.register_image_from("sky", [64, 64], move || {
+        counted.set(counted.get() + 1);
+        Ok([10, 200, 90, 255].repeat(64 * 64))
+    })
+    .unwrap();
+    assert_eq!(calls.get(), 1);
+    ui.images.draw(
+        "sky",
+        Rect::new(Vec2::ZERO, Vec2::splat(64.)),
+        Default::default(),
+        [1.; 4],
+        &mut ui.paint,
+    );
+    ui.ui_range = 0..ui.paint.instances.len() as u32;
+    let shown = |ui: &Ui| readback(ui, &gpu)[(32 * 128 + 32) * 4..][..4].to_vec();
+
+    let held = ui.images.cpu_bytes();
+    ui.upload(&gpu);
+    assert!(held - ui.images.cpu_bytes() >= 64 * 64 * 4);
+    assert_eq!(shown(&ui), [10, 200, 90, 255]);
+
+    // The atlas grows: the card copies the picture.
+    ui.register_image("tall", [1, 1000], &[0; 4000]).unwrap();
+    ui.upload(&gpu);
+    assert_eq!(shown(&ui), [10, 200, 90, 255]);
+    assert_eq!(calls.get(), 1);
+
+    // A new renderer asks for it again and drops it again.
+    let held = ui.images.cpu_bytes();
+    ui.renderer = None;
+    ui.upload(&gpu);
+    assert_eq!(shown(&ui), [10, 200, 90, 255]);
+    assert_eq!(calls.get(), 2);
+    assert_eq!(ui.images.cpu_bytes(), held);
+
+    // Registered plainly, it is an ordinary image again.
+    ui.register_image("sky", [64, 64], &[255; 64 * 64 * 4])
+        .unwrap();
+    ui.renderer = None;
+    ui.upload(&gpu);
+    assert_eq!(shown(&ui), [255; 4]);
+    assert_eq!(calls.get(), 2);
+}

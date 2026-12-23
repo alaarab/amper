@@ -541,6 +541,11 @@ stretches it as a nine-slice with a fixed corner size. A game can also register 
 `Ui::register_target_image`, which is how a character preview or a minimap drawn by the renderer appears inside a
 screen. The `preview` example renders a mesh into a target and shows it with an image node.
 
+The engine keeps a copy of every registered image's pixels in memory. For a large picture use
+`Ui::register_image_from(name, size, source)`, where `source` is a function that returns the pixels. The engine
+drops its copy once the graphics card has the picture and calls `source` again when it makes a new renderer, so
+`source` must stay able to supply them.
+
 ## World UI
 
 `WorldUi` is a separate pass that draws over the 3D view. A game submits world positions and the pass projects
