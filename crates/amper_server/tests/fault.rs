@@ -108,7 +108,7 @@ fn a_fault_tells_the_players_and_keeps_the_checkpoint() {
         if close.is_some() {
             break;
         }
-        std::thread::sleep(Duration::from_millis(2));
+        std::thread::sleep(Duration::from_millis(2)); // wall-clock: a real server process answers
     }
     assert!(close.expect("the player is told").is_room_failed());
     // Read to the end: the child still prints its result.
