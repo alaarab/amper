@@ -77,7 +77,8 @@ impl HttpSource {
         self.fetch_from(entry, 0, out)
     }
 
-    /// [fetch](Self::fetch) from byte `offset` on, for [crate::download_resumable].
+    /// [fetch](Self::fetch) from byte `offset` on, for [crate::download_resumable]. A host that
+    /// cannot start partway sends the whole file, and the bytes before `offset` are dropped.
     pub fn fetch_from(
         &self,
         entry: &FileEntry,
@@ -116,31 +117,34 @@ impl HttpSource {
             .call()
             .map_err(|e| Fetch::Cut(io::Error::other(e), from))?;
         let status = response.status().as_u16();
-        match (from, status) {
-            (0, 200) | (1.., 206) => {}
+        // A host may ignore the range and send the whole file: then what is known is passed over.
+        let mut at = match (from, status) {
+            (_, 200) => 0,
+            (1.., 206) => from,
             (_, 500..) | (_, 408) | (_, 429) => {
                 return Err(Fetch::Cut(invalid(format!("{url}: HTTP {status}")), from));
             }
             _ => return Err(Fetch::Fatal(invalid(format!("{url}: HTTP {status}")))),
-        }
-        let mut body = response.into_body().into_reader().take(size - from);
+        };
+        let mut body = response.into_body().into_reader().take(size - at);
         let mut buf = vec![0; 64 << 10];
-        let mut at = from;
         loop {
             match body.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
-                    out.write_all(&buf[..n]).map_err(Fetch::Fatal)?;
+                    let known = from.saturating_sub(at).min(n as u64);
+                    out.write_all(&buf[known as usize..n])
+                        .map_err(Fetch::Fatal)?;
                     at += n as u64;
                 }
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                Err(error) => return Err(Fetch::Cut(error, at)),
+                Err(error) => return Err(Fetch::Cut(error, at.max(from))),
             }
         }
         if at < size {
             return Err(Fetch::Cut(
                 invalid(format!("{url}: body ended at {at} of {size} bytes")),
-                at,
+                at.max(from),
             ));
         }
         Ok(())
@@ -200,6 +204,15 @@ mod tests {
     /// Serves `body` at any path; the first answer stops after `cut` bytes. Returns the base
     /// URL and the Range header of each request.
     fn server(body: Vec<u8>, cut: usize) -> (String, Arc<std::sync::Mutex<Vec<Option<String>>>>) {
+        serve(body, cut, true)
+    }
+
+    /// [server], or with `ranges` off a host that answers every request with the whole file.
+    fn serve(
+        body: Vec<u8>,
+        cut: usize,
+        ranges: bool,
+    ) -> (String, Arc<std::sync::Mutex<Vec<Option<String>>>>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -221,7 +234,10 @@ mod tests {
                     }
                 }
                 log.lock().unwrap().push(range.clone());
-                let from: usize = range.as_deref().map_or(0, |r| r.parse().unwrap());
+                let from: usize = range
+                    .as_deref()
+                    .filter(|_| ranges)
+                    .map_or(0, |r| r.parse().unwrap());
                 let part = &body[from..];
                 let head = if from > 0 {
                     format!(
@@ -269,6 +285,26 @@ mod tests {
         source.fetch_from(&entry, 250_000, &mut rest).unwrap();
         assert_eq!(rest, body[250_000..]);
         assert_eq!(seen.lock().unwrap().last(), Some(&Some("250000".into())));
+    }
+
+    #[test]
+    fn a_host_without_ranges_still_completes_a_cut_download() {
+        let body: Vec<u8> = (0..300_000u32).map(|i| (i * 7 % 251) as u8).collect();
+        let (base, seen) = serve(body.clone(), 100_000, false);
+        let source = HttpSource::new(&base);
+        let entry = FileEntry {
+            path: "game.pak".into(),
+            size: body.len() as u64,
+            sha256: "0".repeat(64), // fetch writes the body; crate::download checks the hash
+        };
+        let mut out = Vec::new();
+        source.fetch(&entry, &mut out).unwrap();
+        assert_eq!(out, body);
+        assert_eq!(*seen.lock().unwrap(), vec![None, Some("100000".into())]);
+
+        let mut rest = Vec::new();
+        source.fetch_from(&entry, 250_001, &mut rest).unwrap();
+        assert_eq!(rest, body[250_001..]);
     }
 
     #[test]
