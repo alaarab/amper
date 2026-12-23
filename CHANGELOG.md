@@ -7,6 +7,12 @@ change a JSON key.
 
 ## [Unreleased]
 
+### Added
+
+- A windowed game opens where the player left it: the same size, position and maximized state, moved
+  onto a connected screen when needed. The engine keeps this in `window.json` next to the settings. A
+  size or screen chosen later in the settings wins. Games need no change (#23).
+
 ### Fixed
 
 - In browsers the game's keys, such as Escape and F7, stopped after Enter or Tab in a menu until the

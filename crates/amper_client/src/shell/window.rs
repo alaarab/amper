@@ -131,6 +131,8 @@ where
     }
     #[cfg(all(target_arch = "wasm32", feature = "heap-scopes"))]
     export_heap_scopes()?;
+    #[cfg(not(target_arch = "wasm32"))]
+    let placement = super::placement::Placement::load(config.settings_key);
     #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
     let mut app = App {
         skip_intro: false,
@@ -167,6 +169,10 @@ where
         window_status: WindowStatus::default(),
         #[cfg(not(target_arch = "wasm32"))]
         window_size: display::WindowSize::default(),
+        #[cfg(not(target_arch = "wasm32"))]
+        placement: Rc::new(RefCell::new(placement)),
+        #[cfg(target_os = "windows")]
+        open_maximized: false,
         error: None,
         traces,
         #[cfg(not(target_arch = "wasm32"))]
@@ -267,6 +273,8 @@ struct Live<G> {
     notify_applied: bool,
     #[cfg(not(target_arch = "wasm32"))]
     window_size: display::WindowSize,
+    #[cfg(not(target_arch = "wasm32"))]
+    placement: Rc<RefCell<super::placement::Placement>>,
     acquired: Option<Acquired>,
     #[cfg(not(target_arch = "wasm32"))]
     menu: Option<FirstSceneDeadline>,
@@ -586,6 +594,8 @@ impl<G: Game> Live<G> {
             #[cfg(not(target_arch = "wasm32"))]
             window_size: &mut self.window_size,
             #[cfg(not(target_arch = "wasm32"))]
+            placement: &self.placement,
+            #[cfg(not(target_arch = "wasm32"))]
             snapshot: self.rollback.as_ref(),
             reverting: false,
             #[cfg(target_arch = "wasm32")]
@@ -683,6 +693,8 @@ impl<G: Game> Live<G> {
             #[cfg(not(target_arch = "wasm32"))]
             window_size: &mut self.window_size,
             #[cfg(not(target_arch = "wasm32"))]
+            placement: &self.placement,
+            #[cfg(not(target_arch = "wasm32"))]
             snapshot: self.rollback.as_ref(),
             reverting: false,
             #[cfg(target_arch = "wasm32")]
@@ -742,6 +754,8 @@ struct DisplayApplier<'a, G> {
     notify_applied: &'a mut bool,
     #[cfg(not(target_arch = "wasm32"))]
     window_size: &'a mut display::WindowSize,
+    #[cfg(not(target_arch = "wasm32"))]
+    placement: &'a RefCell<super::placement::Placement>,
     #[cfg(not(target_arch = "wasm32"))]
     snapshot: Option<&'a display::WindowSnapshot>,
     reverting: bool,
@@ -862,11 +876,13 @@ impl<G: Game> DisplayHost for DisplayApplier<'_, G> {
             outputs::forget_stale_name(&mut display, applied);
         }
         #[cfg(not(target_arch = "wasm32"))]
-        let (fitted, restored_size) = display::apply_with_snapshot(
+        let (fitted, restored_size, placed) = display::apply_with_snapshot(
             self.window,
             &display,
             self.runtime.display_mut(),
             if self.reverting { self.snapshot } else { None },
+            self.placement.borrow().place(),
+            false,
         );
         #[cfg(not(target_arch = "wasm32"))]
         if self.reverting && self.snapshot.is_some() && restored_size.is_none() {
@@ -885,6 +901,11 @@ impl<G: Game> DisplayHost for DisplayApplier<'_, G> {
             self.window_size.request(&display, Instant::now());
             if self.reverting {
                 self.window_size.restored(restored_size);
+            } else {
+                self.window_size.placed(placed.as_ref());
+            }
+            if placed.is_some_and(|place| place.maximized) {
+                self.window.set_maximized(true);
             }
         }
         *self.acquired = None;
@@ -1179,6 +1200,12 @@ struct App<G, F> {
     /// The windowed size asked for before the surface exists. `Live` takes it over.
     #[cfg(not(target_arch = "wasm32"))]
     window_size: display::WindowSize,
+    /// Where the player left the windowed window.
+    #[cfg(not(target_arch = "wasm32"))]
+    placement: Rc<RefCell<super::placement::Placement>>,
+    /// The window opens maximized once it is shown. Maximizing a hidden one shows it blank.
+    #[cfg(target_os = "windows")]
+    open_maximized: bool,
     error: Option<Error>,
     traces: Rc<RefCell<Traces>>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -1290,7 +1317,7 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
                     }
                     #[cfg(target_os = "windows")]
                     if surface.playing() {
-                        reveal(&mut self.hidden_since, window);
+                        reveal(&mut self.hidden_since, window, self.open_maximized);
                     }
                 }
                 let game = make(cx)?;
@@ -1571,6 +1598,8 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
         let mut live = Live {
             #[cfg(not(target_arch = "wasm32"))]
             window_size: std::mem::take(&mut self.window_size),
+            #[cfg(not(target_arch = "wasm32"))]
+            placement: Rc::clone(&self.placement),
             runtime,
             surface,
             renderer,
@@ -1657,7 +1686,7 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
             .hidden_since
             .is_some_and(|since| since.elapsed() >= REVEAL_WITHOUT_FRAME)
         {
-            reveal(&mut self.hidden_since, window);
+            reveal(&mut self.hidden_since, window, self.open_maximized);
         }
         if self.config.intro == crate::Intro::Amperhall
             && self.live.as_ref().is_none_or(|live| live.surface.playing())
@@ -2138,7 +2167,7 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
         let first_present = presented && !live.first_present_marked;
         #[cfg(target_os = "windows")]
         if first_present {
-            reveal(&mut self.hidden_since, window);
+            reveal(&mut self.hidden_since, window, self.open_maximized);
         }
         #[cfg(not(target_arch = "wasm32"))]
         if first_present {
@@ -2291,6 +2320,46 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
         Ok(())
     }
 
+    /// Saves where the player left the window once it holds still, or at once when `closing`.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn remember_place(&mut self, closing: bool) {
+        let mut placement = self.placement.borrow_mut();
+        if !placement.pending() || !closing && !placement.settled(Instant::now()) {
+            return;
+        }
+        let (Some(live), Some(window)) = (&mut self.live, &self.window) else {
+            return;
+        };
+        // Minimized, or showing a display the player has not kept: look again later.
+        if self.window_status.minimized
+            || live.runtime.menu_display.is_some()
+            || live.confirm.remaining(Instant::now()).is_some()
+            || live.confirm.recovering()
+            || live.window_size.waiting()
+        {
+            return;
+        }
+        live.window_size.rested();
+        let display = live.confirm.applied();
+        if crate::mobile::detect()
+            || display.window_mode != super::WindowMode::Windowed
+            || window.fullscreen().is_some()
+        {
+            placement.skip();
+            return;
+        }
+        let position = window.outer_position().ok().map(Into::into);
+        if placement.record(
+            display,
+            window.inner_size().into(),
+            position,
+            window.is_maximized(),
+        ) && let Err(error) = placement.save(self.config.settings_key)
+        {
+            warn(&format!("could not save the window's place: {error}"));
+        }
+    }
+
     /// Creates a window from the config, with the title and canvas the shell knows.
     fn create_window(
         &mut self,
@@ -2395,13 +2464,18 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
             // A fresh window is not fullscreen or at the saved size until the mode is applied.
             let fitted = {
                 let live = self.live.as_mut().expect("live");
-                display::apply_window_mode(
+                let applied = display::apply_window_mode(
                     &window,
                     &requested,
                     live.runtime.display_mut(),
                     #[cfg(target_arch = "wasm32")]
                     &self.fullscreen,
-                )
+                    #[cfg(not(target_arch = "wasm32"))]
+                    None,
+                );
+                #[cfg(not(target_arch = "wasm32"))]
+                let (applied, _) = applied;
+                applied
             };
             if fitted.display != requested {
                 self.live
@@ -2547,14 +2621,30 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> Applicat
             &mut status,
             #[cfg(target_arch = "wasm32")]
             &self.fullscreen,
+            #[cfg(not(target_arch = "wasm32"))]
+            self.placement.borrow().place(),
         );
+        #[cfg(not(target_arch = "wasm32"))]
+        let (fitted, placed) = fitted;
         let save_fitted = fitted.display != requested;
         if save_fitted {
             self.settings.as_mut().expect("initial settings").display = fitted.display.clone();
         }
         let settings = fitted.display.clone();
         #[cfg(not(target_arch = "wasm32"))]
-        self.window_size.request(&settings, Instant::now());
+        {
+            self.window_size.request(&settings, Instant::now());
+            self.window_size.placed(placed.as_ref());
+            let maximized = placed.is_some_and(|place| place.maximized);
+            #[cfg(target_os = "windows")]
+            {
+                self.open_maximized = maximized;
+            }
+            #[cfg(not(target_os = "windows"))]
+            if maximized {
+                window.set_maximized(true);
+            }
+        }
         status.applied = Some(DisplayApplied::new(
             &fitted,
             settings.present_mode,
@@ -2717,6 +2807,10 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> Applicat
                 | WindowEvent::Occluded(_)
         ) {
             self.window_status.update(&window);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if matches!(event, WindowEvent::Moved(_) | WindowEvent::Resized(_)) {
+            self.placement.borrow_mut().touched(Instant::now());
         }
         // Outputs can change while the game is in the background. The mode lists are kept
         // while the outputs are the same ones.
@@ -2917,6 +3011,7 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> Applicat
         {
             self.fail(event_loop, error);
         }
+        self.remember_place(false);
         #[cfg(all(test, target_os = "linux"))]
         if self.live.is_some() && !event_loop.exiting() {
             menu_tests::drive(self, event_loop);
@@ -2925,6 +3020,7 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> Applicat
 
     #[cfg(not(target_arch = "wasm32"))]
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        self.remember_place(true);
         if let Some(live) = &self.live
             && live.runtime.debug_connected()
         {
@@ -3181,9 +3277,12 @@ const REVEAL_WITHOUT_FRAME: std::time::Duration = std::time::Duration::from_secs
 
 /// Shows a window that opened hidden (`attributes`) and gives it the keyboard.
 #[cfg(target_os = "windows")]
-fn reveal(hidden_since: &mut Option<Instant>, window: &Window) {
+fn reveal(hidden_since: &mut Option<Instant>, window: &Window, maximized: bool) {
     if hidden_since.take().is_some() {
         window.set_visible(true);
+        if maximized {
+            window.set_maximized(true);
+        }
         window.focus_window();
     }
 }
