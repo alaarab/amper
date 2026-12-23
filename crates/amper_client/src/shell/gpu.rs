@@ -334,7 +334,8 @@ impl GpuDevice {
             _ => Compiler::Other,
         };
         let required_limits = if info.backend == Backend::Gl {
-            Limits::downlevel_webgl2_defaults()
+            // The defaults stop at 2048 pixels, narrower than a high-density window.
+            Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits())
         } else {
             Limits::downlevel_defaults().using_resolution(adapter.limits())
         };
