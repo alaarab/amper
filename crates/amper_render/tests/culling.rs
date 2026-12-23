@@ -1088,6 +1088,73 @@ fn lod_debug_draws_different_index_ranges_for_two_instances() -> Result<(), Erro
     Ok(())
 }
 
+/// Between the two thresholds a draw keeps the level it had, so that level must be its own.
+#[test]
+fn a_still_object_keeps_its_detail_when_another_joins_or_leaves() -> Result<(), Error> {
+    let mut setup = setup();
+    let mut slab = square(0.24);
+    slab.meshes[0].primitives[0].indices = Indices::U16(vec![0, 2, 1, 0, 3, 2]);
+    // The coarse level draws half of the square.
+    let error = 0.008;
+    slab.lods.insert(
+        (0, 0),
+        vec![amper_assets::MeshLod {
+            error,
+            indices: vec![0, 2, 1],
+        }],
+    );
+    setup.register_model(SLAB, slab);
+    // The view gives 160 pixels per unit, so this scale puts the coarse error at `pixels`.
+    let scale = |pixels: f32| pixels / (160. * error);
+    let (far, still) = ((0.36, scale(0.7)), (0.36, scale(0.9)));
+    let another = (-0.36, scale(1.2));
+    let scene = |slabs: &[(f32, f32)]| {
+        let mut scene = Scene::default();
+        scene.set_debug_view(amper_render::DebugView::Lod);
+        for &(x, scale) in slabs {
+            scene.mesh(
+                SLAB,
+                Affine3A::from_scale_rotation_translation(
+                    Vec3::splat(scale),
+                    glam::Quat::IDENTITY,
+                    Vec3::X * x,
+                ),
+                &Look::default(),
+            );
+        }
+        scene
+    };
+    // The debug view paints the coarse level blue and the full one green.
+    let coarse = |frame: &Frame| {
+        frame
+            .image
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|p| p[2] > p[1] && p[2] > p[0] && p[2] > 200)
+            .count()
+    };
+    for (name, frames) in [
+        ("joins", [&[far][..], &[still][..], &[another, still][..]]),
+        (
+            "leaves",
+            [&[another, far][..], &[another, still][..], &[still][..]],
+        ),
+    ] {
+        let mut stage = Stage::new(&setup)?;
+        let mut last = [0; 3];
+        for (count, slabs) in last.iter_mut().zip(frames) {
+            *count = coarse(&stage.shoot(&scene(slabs), Vec3::ZERO)?);
+        }
+        assert!(last[1] > 1000, "the object starts coarse: {last:?}");
+        assert_eq!(
+            last[2], last[1],
+            "a still object changes its detail when another {name}"
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn imported_grid_keeps_its_border_across_zoom_levels() -> Result<(), Error> {
     // Undulating height field with a square silhouette from overhead.

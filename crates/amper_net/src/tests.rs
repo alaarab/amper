@@ -1331,6 +1331,46 @@ fn interpolation_crosses_stale_runs_and_stops_at_despawn() {
     assert_eq!(remote.spawned, [2]);
 }
 
+#[test]
+fn an_entity_that_takes_over_a_slot_is_not_blended_with_the_one_that_left() {
+    let mut history = Baselines::default();
+    // The snapshot with the empty slot between the two was lost.
+    for (seq, (tick, entity)) in [(10, (1, 10)), (12, (1, 12)), (14, (2, 100))]
+        .into_iter()
+        .enumerate()
+    {
+        let mut view = Frame::<u32, Actor, Actor, 32, 0> {
+            fixed: tick,
+            ..Frame::default()
+        };
+        view.units.entities[0] = Some(entity);
+        assert!(history.insert(Baseline {
+            seq: seq as u16,
+            tick,
+            view,
+            acknowledged: false,
+            last_event: None
+        }));
+    }
+    let mut remote = Interpolated::default();
+    let mut at = |tick| {
+        remote.sample(&history, tick, Bounds::default());
+        let unit = remote.units[0].as_ref().unwrap();
+        let x = unit.motion.unwrap().position.x;
+        (
+            unit.entity.0,
+            x,
+            remote.spawned.clone(),
+            remote.despawned.clone(),
+        )
+    };
+    assert_eq!(at(11.0), (1, 11.0, vec![1], vec![]));
+    // The next sample is another entity's: the old one waits where it was last seen.
+    assert_eq!(at(13.0), (1, 12.0, vec![], vec![]));
+    // Past the newest snapshot, the new one takes no speed from the old one's place.
+    assert_eq!(at(15.0), (2, 100.0, vec![2], vec![1]));
+}
+
 const HELD: u8 = 7;
 
 fn held_sample(_: Tick) -> Sample<u8, bool, u8> {
