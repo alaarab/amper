@@ -828,17 +828,28 @@ mod tests {
 // What a scene may submit. The renderer draws up to 32 of them, chosen for each view.
 pub(crate) const CANDIDATES: usize = 256;
 
+/// A light's place in a view's order.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Ranked {
+    /// Index in the scene's lights.
+    pub index: usize,
+    /// What the order goes by: `weight`, raised for a light that holds shadow tiles.
+    priority: f32,
+    /// What the view shows of the light, zero if nothing.
+    weight: f32,
+}
+
 pub(crate) fn rank_lights(
     scene: &crate::Scene,
     camera: Mat4,
     owners: &[Option<(u64, usize)>],
-) -> [(usize, f32); CANDIDATES] {
+) -> [Ranked; CANDIDATES] {
     // Keep an incumbent through small intensity oscillations. Only spheres
     // intersecting the camera frustum can illuminate a visible receiver.
     let planes = frustum(camera);
     // Rank the candidates before truncating to the preset. Otherwise
     // two near-tied lights can evict one another at the last list slot.
-    let mut ranking = [(0usize, 0f32); CANDIDATES];
+    let mut ranking = [Ranked::default(); CANDIDATES];
 
     for (i, l) in scene.lights.iter().enumerate() {
         let visible = planes
@@ -850,15 +861,43 @@ pub(crate) fn rank_lights(
         } else {
             0.
         };
-        ranking[i] = (i, if resident { weight } else { weight / 1.1 });
+        ranking[i] = Ranked {
+            index: i,
+            priority: if resident { weight } else { weight / 1.1 },
+            weight,
+        };
     }
-    ranking[..scene.lights.len()].sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+    ranking[..scene.lights.len()].sort_unstable_by(|a, b| {
+        b.priority
+            .total_cmp(&a.priority)
+            .then(a.index.cmp(&b.index))
+    });
     ranking
 }
 
-/// How much of a light a view shows, from 0 to 1. It falls with the distance to the camera, as
-/// the light leaves the view, and to half between the middle of the picture and its edge. So
-/// among equal lights, the ones that swap do it near the edge.
+/// How strongly each of the first `limit` lights shines, from 0 to 1. The last quarter of the
+/// places fades towards the first light left out, so a light that takes a place or loses it
+/// does so dark. Nothing fades when every light the view shows has a place, nor among lights
+/// that rank exactly the same.
+pub(crate) fn light_strengths(ranking: &[Ranked], limit: usize) -> [f32; 32] {
+    let mut strengths = [1.; 32];
+    let limit = limit.min(32);
+    let (Some(out), true) = (ranking.get(limit), limit > 1) else {
+        return strengths;
+    };
+    let cut = out.weight;
+    let full = (1.25 * cut).min(ranking[limit - 1 - (limit / 4).max(1)].weight);
+    if cut > 0. && full > cut {
+        for (strength, light) in strengths.iter_mut().zip(&ranking[..limit]) {
+            *strength = ((light.weight - cut) / (full - cut)).clamp(0., 1.);
+        }
+    }
+    strengths
+}
+
+/// How much of a light a view shows, from 0 to 1: the share of the picture its sphere covers,
+/// less as it leaves the view, and down to half between the middle of the picture and its edge.
+/// So among equal lights, the ones that swap do it near the edge.
 fn light_weight(light: &crate::PointLight, planes: &[Vec4; 6], camera: Mat4) -> f32 {
     let at = light.position.extend(1.);
     let inside = planes
@@ -866,19 +905,19 @@ fn light_weight(light: &crate::PointLight, planes: &[Vec4; 6], camera: Mat4) -> 
         .map(|plane| (plane.dot(at) + light.radius) / light.radius)
         .fold(1., f32::min);
     let clip = camera * at;
-    // An orthographic view shows a light at one size from any distance.
-    let perspective = camera.row(3).truncate().length_squared() > 1e-12;
-    let size = if perspective {
-        light.radius / clip.w.max(light.radius)
-    } else {
-        1.
-    };
+    // The radius in half pictures. In an orthographic view W is one, and distance changes nothing.
+    let across = camera
+        .row(0)
+        .truncate()
+        .length()
+        .max(camera.row(1).truncate().length());
+    let size = (light.radius * across / clip.w.max(1e-6)).min(1.);
     let from_middle = if clip.w > 1e-6 {
         (clip.x.abs().max(clip.y.abs()) / clip.w).min(1.)
     } else {
         1.
     };
-    inside.max(0.) * size * (1. - 0.5 * from_middle)
+    inside.max(0.) * size * size * (1. - 0.5 * from_middle)
 }
 
 /// Four columns, at most three rows. Reserve all six faces together so a
@@ -890,6 +929,8 @@ pub(crate) struct LocalAtlas {
     pub clips: [Mat4; 12],
     pub slots: [u32; CANDIDATES],
     pub selected: [usize; 32],
+    /// See [`light_strengths`], in the order of `selected`.
+    pub strengths: [f32; 32],
 }
 impl LocalAtlas {
     /// Sets tile size and light budget by tier, disabling local shadow tiles on GL and Mobile.
@@ -906,6 +947,7 @@ impl LocalAtlas {
             clips: [Mat4::IDENTITY; 12],
             slots: [0; CANDIDATES],
             selected: std::array::from_fn(|i| i),
+            strengths: [1.; 32],
         }
     }
     /// Atlas width and height in pixels, at least one pixel per axis even when disabled.
@@ -923,16 +965,15 @@ impl LocalAtlas {
         let mut chosen = [None; 12];
         let mut count = 0;
         let ranking = rank_lights(scene, camera, &self.owners);
-        for (dst, &(i, priority)) in ranking
-            .iter()
-            .take(limit.min(scene.lights.len()))
-            .enumerate()
-        {
+        let ranking = &ranking[..scene.lights.len()];
+        self.strengths = light_strengths(ranking, limit);
+        for (dst, light) in ranking.iter().take(limit).enumerate() {
+            let i = light.index;
             self.selected[dst] = i;
             let Some(id) = scene.shadow_ids[i] else {
                 continue;
             };
-            if priority == 0. {
+            if light.priority == 0. {
                 continue;
             }
             let faces = if scene.cones[i] == [0.; 4] || scene.cones[i][3] < 0.01 {
@@ -1071,6 +1112,48 @@ mod local_tests {
                 assert!((scene.lights[at].position.x - middle).abs() <= 2.);
             }
         }
+    }
+    #[test]
+    fn a_light_takes_or_loses_its_place_dark() {
+        // An orthographic view moves along a row of lamps with room for eight.
+        let mut scene = Scene::default();
+        for i in 0..200 {
+            scene.light(lamp(i as f32));
+        }
+        let mut atlas = LocalAtlas::new(Preset::Medium, false);
+        let mut before = [0f32; 200];
+        for step in 0..400 {
+            let middle = 50.013 + step as f32 * 0.01;
+            let camera = Mat4::from_scale(Vec3::new(0.1, 0.1, 0.01))
+                * Mat4::from_translation(Vec3::new(-middle, 0., 50.));
+            atlas.update(&scene, 8, camera);
+            let mut now = [0f32; 200];
+            for (&at, &strength) in atlas.selected[..8].iter().zip(&atlas.strengths) {
+                now[scene.lights[at].position.x as usize] = strength;
+            }
+            if step > 0 {
+                for (a, b) in before.iter().zip(&now) {
+                    assert!((a - b).abs() < 0.2, "a lamp jumped from {a} to {b}");
+                }
+            }
+            assert!(now.iter().filter(|&&strength| strength == 1.).count() >= 6);
+            before = now;
+        }
+    }
+    #[test]
+    fn a_large_fire_outranks_a_small_bright_spark() {
+        let mut scene = Scene::default();
+        let fire = |x: f32, intensity: f32, radius: f32| PointLight {
+            intensity,
+            radius,
+            ..lamp(x)
+        };
+        scene.light(fire(5., 26., 5.));
+        scene.light(fire(-5., 20., 9.));
+        let camera = Mat4::from_scale(Vec3::new(0.05, 0.05, 0.01));
+        let mut atlas = LocalAtlas::new(Preset::Mobile, false);
+        atlas.update(&scene, 1, camera);
+        assert_eq!(scene.lights[atlas.selected[0]].radius, 9.);
     }
     #[test]
     fn eviction_preserves_other_tiles() {
