@@ -205,7 +205,9 @@ cx.scene.light(PointLight {
 });
 ```
 
-The renderer keeps the brightest lights within its per-frame budget. A scene can submit more than it draws.
+A scene can submit up to 256 lights. Each view draws as many as its preset allows: 32 on High, 8 on Medium and 4 on
+Mobile. It picks the lights that are bright, near the camera and well inside the picture, so submit every lamp of a
+level and leave the choice to the renderer.
 
 ## The camera
 

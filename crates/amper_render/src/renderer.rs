@@ -3776,6 +3776,10 @@ impl Renderer {
                 .or(self.inputs.shadows)
                 .filter(|shadows| shadows.count() <= self.settings.count)
                 .unwrap_or_else(|| match self.settings.world_box {
+                    Some([a, b]) if self.settings.world_box_in_view => {
+                        let view = frame.view_projection;
+                        ShadowFrame::fit_box_in_view(a, b, light, self.settings, view)
+                    }
                     Some([a, b]) => ShadowFrame::fit_box(a, b, light, self.settings),
                     None => ShadowFrame::fit(frame.view_projection, view, light, self.settings),
                 })
