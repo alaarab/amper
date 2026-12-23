@@ -857,25 +857,6 @@ impl Tiles {
                             });
                     }
                     14 => self.view.active = !self.view.active,
-                    8 if self.tool == 8 && !self.view.select && self.view.active => {
-                        let mut entries = self
-                            .map
-                            .patterns
-                            .iter()
-                            .cycle()
-                            .take(self.map.patterns.len() + 1);
-                        entries.find(|(_, v)| **v == self.pattern);
-                        if let Some((name, pattern)) = entries
-                            .next()
-                            .or_else(|| self.map.patterns.first_key_value())
-                        {
-                            self.pattern = pattern.clone();
-                            self.status = name.clone();
-                        }
-                    }
-                    6 if self.tool == 6 && !self.view.select && self.view.active => {
-                        self.terrain = (self.terrain + 1) % self.map.set.terrains.len().max(1)
-                    }
                     6 | 8 if self.tool == i && !self.view.select => self.cycle_variant(),
                     _ => {
                         self.nodes.selected = None;
