@@ -34,6 +34,23 @@ The renderer has two browser features and they are mutually exclusive:
 - `webgpu` selects wgpu's browser WebGPU backend. This is the normal build and the one with the full feature set.
 - `webgl2` selects the WebGL2 backend and its downlevel paths. Select exactly one; enabling both is a compile error.
 
+The two builds also use different instruction sets. The WebGPU build turns on WebAssembly SIMD, which speeds up
+animation, culling and other vector maths. The WebGL2 build stays scalar, so it still runs in a browser without SIMD.
+`amper export web` and `scripts/web` set this for you, and the [launcher](web-launcher.md) checks for SIMD before it
+picks the WebGPU build. If you run Cargo yourself for a release, add the flag to the WebGPU build only:
+
+```sh
+cargo build --release --target wasm32-unknown-unknown --features webgpu \
+  --config 'target.wasm32-unknown-unknown.rustflags=["-Ctarget-feature=+simd128"]'
+```
+
+Keep `simd128` out of `.cargo/config.toml`. That file applies to both builds, and your WebGL2 build would then fail
+in the browsers it is there to serve. `amper export web` turns SIMD off for WebGL2 even if the project enables it.
+Cargo ignores `--config` flags while `RUSTFLAGS` or `CARGO_ENCODED_RUSTFLAGS` is set. The exporter adds its flags to
+whichever variable is in use.
+
+Leave `relaxed-simd` off. Its results can differ between processors. The exporter turns it off.
+
 WebGL2 has no compute, no storage buffers, 2048-pixel content textures, 16 KB uniform buffers and no float render targets
 without an extension. In practice that means stateful particles simulate on the CPU, the skinning palette lives in
 a float texture, atlases stay at or below 2048, and Medium uses reduced bloom. Low skips bloom. Content is authored to the same limits on

@@ -3622,6 +3622,29 @@ impl Ui {
         Some(self.instance(focused).id)
     }
 
+    /// Stops editing the focused text field, which closes an on-screen keyboard. The field
+    /// keeps its text. Returns whether a field was being edited.
+    pub fn end_editing(&mut self) -> bool {
+        if self.editing_node().is_none() {
+            return false;
+        }
+        let p = self.focused().unwrap();
+        let screen = self.screen_mut(p.screen);
+        screen.focus = None;
+        let edit = screen.dom.instances[p.i].edit.as_mut().unwrap();
+        edit.preedit.clear();
+        edit.composition_cursor = None;
+        true
+    }
+
+    /// A finger went down at `point`. Away from every control it stops text entry, so a
+    /// player can close the on-screen keyboard. A control takes focus through its press.
+    pub(crate) fn touch_started(&mut self, point: Vec2) {
+        if !self.blocked() && self.hit_placed(point).is_none_or(|p| !self.focusable(p)) {
+            self.end_editing();
+        }
+    }
+
     pub fn is_editing(&self) -> bool {
         #[cfg(all(feature = "dev", not(target_arch = "wasm32")))]
         if self.panel_edit.is_some() {
@@ -4226,13 +4249,7 @@ impl Ui {
             }
             UiInput::Back => {
                 if self.is_editing() {
-                    if let Some(p) = self.focused() {
-                        let screen = self.screen_mut(p.screen);
-                        screen.focus = None;
-                        let edit = screen.dom.instances[p.i].edit.as_mut().unwrap();
-                        edit.preedit.clear();
-                        edit.composition_cursor = None;
-                    }
+                    self.end_editing();
                     return true;
                 }
                 if let Some(screen) = self.focus_screen()

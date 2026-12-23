@@ -24,12 +24,13 @@ if let Some(tier) = cx.render.preset() {
 ```
 
 4. Save a native reference with `cargo run -p amper_client --example lit_scene -- --screenshot frame.png`. Use a new name for each run. This records the fourth simulation step at 960 × 540.
-5. Follow [Building for the browser](browser.md#build-and-serve-the-lit-scene) to install the target and matching wasm-bindgen. Run the commands below from the workspace root. Set `backend=webgl2` for the second build. Stop the server before repeating.
+5. Follow [Building for the browser](browser.md#build-and-serve-the-lit-scene) to install the target and matching wasm-bindgen. Run the commands below from the workspace root. Set `backend=webgl2` and `simd=()` for the second build. Stop the server before repeating.
 
 ```sh
 backend=webgpu
+simd=(--config .cargo/simd.toml)
 out=.scratch/lit-$backend
-cargo build --release --target wasm32-unknown-unknown -p amper_client --features "$backend,load-profile" --example lit_scene
+cargo build --release --target wasm32-unknown-unknown -p amper_client --features "$backend,load-profile" --example lit_scene "${simd[@]}"
 mkdir -p "$out"
 wasm-bindgen --target web --out-dir "$out" "${CARGO_TARGET_DIR:-target}/wasm32-unknown-unknown/release/examples/lit_scene.wasm"
 cp crates/amper_client/examples/lit_scene/index.html "$out/"

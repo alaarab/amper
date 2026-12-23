@@ -86,6 +86,9 @@ impl TextHost for UiKit {
     fn take_return(&mut self) -> bool {
         self.0.take_return()
     }
+    fn dismissed(&mut self) -> bool {
+        self.0.dismissed()
+    }
     fn composing(&mut self) -> bool {
         self.0.composing()
     }

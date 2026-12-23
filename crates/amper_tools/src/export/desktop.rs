@@ -5,6 +5,7 @@ mod report;
 mod textures;
 use std::{
     collections::BTreeSet,
+    ffi::OsString,
     fs,
     io::{self, Error},
     path::{Path, PathBuf},
@@ -176,22 +177,12 @@ pub(super) fn run(platform: &str, flags: &[String]) -> io::Result<()> {
             for backend in ["webgpu", "webgl2"] {
                 let mut command = Command::new("cargo");
                 command.args(cargo.get_args()).args(["--features", backend]);
-                // A standalone project does not inherit the engine checkout's
-                // web-sys configuration (performance marks and WebTransport).
-                let flag = "--cfg=web_sys_unstable_apis";
-                if let Some(mut flags) = std::env::var_os("CARGO_ENCODED_RUSTFLAGS") {
-                    if !flags.is_empty() {
-                        flags.push("\x1f");
-                    }
-                    flags.push(flag);
-                    command.env("CARGO_ENCODED_RUSTFLAGS", flags);
-                } else if let Some(mut flags) = std::env::var_os("RUSTFLAGS") {
-                    flags.push(" ");
-                    flags.push(flag);
-                    command.env("RUSTFLAGS", flags);
-                } else {
-                    command.args(["--config",r#"target.wasm32-unknown-unknown.rustflags=["--cfg=web_sys_unstable_apis"]"#]);
-                }
+                web_rustflags(
+                    &mut command,
+                    backend,
+                    std::env::var_os("CARGO_ENCODED_RUSTFLAGS"),
+                    std::env::var_os("RUSTFLAGS"),
+                );
                 let wasm = build(&mut command)?;
                 let dir = out.join(backend);
                 fs::create_dir_all(&dir)?;
@@ -308,6 +299,103 @@ pub(super) fn run(platform: &str, flags: &[String]) -> io::Result<()> {
         );
     }
     Ok(())
+}
+
+/// Adds the compiler flags one browser backend needs.
+///
+/// A standalone project does not inherit the engine checkout's web-sys
+/// configuration (performance marks and WebTransport). The WebGPU build uses
+/// SIMD. The launcher sends a browser without SIMD to the WebGL2 build, so that
+/// build stays scalar even when the project turns SIMD on. The flags go last,
+/// where they win over the project's own `target-feature`.
+fn web_rustflags(
+    command: &mut Command,
+    backend: &str,
+    encoded: Option<OsString>,
+    plain: Option<OsString>,
+) {
+    let flags = [
+        "--cfg=web_sys_unstable_apis",
+        if backend == "webgpu" {
+            // Relaxed SIMD results depend on the player's CPU.
+            "-Ctarget-feature=+simd128,-relaxed-simd"
+        } else {
+            "-Ctarget-feature=-simd128"
+        },
+    ];
+    // Cargo reads one source: either variable replaces every configured flag.
+    // Without them, --config adds to the project's list.
+    let (name, separator, mut value) = match (encoded, plain) {
+        (Some(value), _) => ("CARGO_ENCODED_RUSTFLAGS", "\x1f", value),
+        (None, Some(value)) => ("RUSTFLAGS", " ", value),
+        (None, None) => {
+            command
+                .arg("--config")
+                .arg(format!("target.wasm32-unknown-unknown.rustflags={flags:?}"));
+            return;
+        }
+    };
+    for flag in flags {
+        if !value.is_empty() {
+            value.push(separator);
+        }
+        value.push(flag);
+    }
+    command.env(name, value);
+}
+
+#[test]
+fn web_builds_use_simd_only_for_webgpu() {
+    let simd = "-Ctarget-feature=+simd128,-relaxed-simd";
+    let scalar = "-Ctarget-feature=-simd128";
+    let web_sys = "--cfg=web_sys_unstable_apis";
+    for (backend, feature) in [("webgpu", simd), ("webgl2", scalar)] {
+        let mut command = Command::new("cargo");
+        web_rustflags(&mut command, backend, None, None);
+        let args: Vec<_> = command
+            .get_args()
+            .map(|arg| arg.to_str().unwrap())
+            .collect();
+        let config =
+            format!(r#"target.wasm32-unknown-unknown.rustflags=["{web_sys}", "{feature}"]"#);
+        assert_eq!(args, ["--config", &config]);
+        assert_eq!(command.get_envs().count(), 0);
+
+        // Cargo prefers the encoded variable. Flags already set stay in front.
+        for (encoded, plain, name, expected) in [
+            (
+                Some("-Cdebuginfo=1\x1f-Ctarget-feature=+relaxed-simd"),
+                Some("ignored"),
+                "CARGO_ENCODED_RUSTFLAGS",
+                format!(
+                    "-Cdebuginfo=1\x1f-Ctarget-feature=+relaxed-simd\x1f{web_sys}\x1f{feature}"
+                ),
+            ),
+            (
+                Some(""),
+                None,
+                "CARGO_ENCODED_RUSTFLAGS",
+                format!("{web_sys}\x1f{feature}"),
+            ),
+            (
+                None,
+                Some("-Cdebuginfo=1"),
+                "RUSTFLAGS",
+                format!("-Cdebuginfo=1 {web_sys} {feature}"),
+            ),
+        ] {
+            let mut command = Command::new("cargo");
+            web_rustflags(
+                &mut command,
+                backend,
+                encoded.map(Into::into),
+                plain.map(Into::into),
+            );
+            let envs: Vec<_> = command.get_envs().collect();
+            assert_eq!(envs, [(name.as_ref(), Some(expected.as_ref()))]);
+            assert_eq!(command.get_args().count(), 0);
+        }
+    }
 }
 
 fn copy_dxc(dir: &Path, out: &Path) -> io::Result<()> {

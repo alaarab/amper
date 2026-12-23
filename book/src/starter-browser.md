@@ -9,7 +9,8 @@
 3. Run `rustup target add wasm32-unknown-unknown`. Install the
    `wasm-bindgen-cli` version that matches `wasm-bindgen` in `Cargo.lock`.
 4. Run `cargo build --target wasm32-unknown-unknown` to check WebGPU.
-   Run `amper export web --release` to build both WebGPU and WebGL2.
+   Run `amper export web --release` to build both WebGPU and WebGL2. The
+   export also turns on SIMD for the WebGPU build.
 5. Run `python3 -m http.server 8000 --bind 127.0.0.1 --directory build/web`.
    Open <http://127.0.0.1:8000/>. Check the browser console for the
    selected backend.

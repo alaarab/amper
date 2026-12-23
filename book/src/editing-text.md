@@ -23,3 +23,7 @@
    and no `autofill` counts as `"password"`; `"off"` opts a masked field out,
    such as a PIN. On iOS a username field and a password field on the same
    screen form one sign-in form, so AutoFill fills both at once.
+7. Try the field on a touch screen. The on-screen keyboard opens with the field
+   and closes when the player touches anywhere away from a control or closes the
+   keyboard itself. The field keeps its text. Call `ui.end_editing()` to close
+   it from game code, such as after sending a chat message.
