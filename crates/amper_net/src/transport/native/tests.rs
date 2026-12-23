@@ -8,7 +8,7 @@ use rustls::{
 use std::{
     collections::BTreeSet,
     fs,
-    net::{Ipv4Addr, SocketAddrV4, UdpSocket},
+    net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, UdpSocket},
     path::PathBuf,
     sync::Arc,
     thread,
@@ -394,6 +394,33 @@ async fn webtransport_datagrams_streams_dev_hash_and_close() {
     })
     .await;
     assert!(!client.is_open());
+}
+
+/// An IPv6-only network, as some phone carriers have, needs every socket to be IPv6. There is no
+/// IPv4 address here for either side to fall back to.
+#[tokio::test]
+async fn clients_join_over_ipv6_alone_on_both_transports() {
+    let address = SocketAddr::from((Ipv6Addr::LOCALHOST, 0));
+    if let Err(error) = UdpSocket::bind(address) {
+        eprintln!("skipped: this host has no IPv6 loopback: {error}");
+        return;
+    }
+    for kind in [TransportKind::WebTransport, TransportKind::WebSocket] {
+        let mut settings = config(CertificateConfig::dev());
+        settings.bind = address;
+        let mut server = QuicServer::bind(settings).unwrap();
+        assert!(server.local_addr().is_ipv6());
+        let mut config = ConnectConfig::new(server.local_addr().to_string());
+        config.cert_hash = server.cert_hash();
+        let mut client = if kind == TransportKind::WebTransport {
+            connect_webtransport(&config)
+        } else {
+            connect_websocket(&config)
+        };
+        open(&mut client, kind).await;
+        let conn = join(&mut server, &mut client).await;
+        round_trip(&mut server, &mut client, conn).await;
+    }
 }
 
 /// The IO thread sends the game's keepalive on both transports while the game

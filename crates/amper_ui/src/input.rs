@@ -138,6 +138,9 @@ impl MenuActions {
         if edges.released > 0 {
             consumed |= ui.input(UiInput::Release);
         }
+        for touch in input.touches_started() {
+            ui.touch_started(touch.position);
+        }
         let editing = ui.is_editing();
         for (id, event) in self.map {
             if (!editing || matches!(event, UiInput::Accept | UiInput::Back | UiInput::Tab { .. }))
@@ -520,6 +523,8 @@ mod web {
         handlers: Vec<Handler>,
         shared: Rc<Shared>,
         focused: Option<crate::NodeRef>,
+        /// The input element has had the keyboard since `focused` started being edited.
+        held: bool,
         /// The value and UTF-16 selection last exchanged with the input element.
         mirror: String,
         batch: crate::tree::BrowserBatch,
@@ -553,6 +558,7 @@ mod web {
                 handlers: Vec::with_capacity(10),
                 shared,
                 focused: None,
+                held: false,
                 mirror: String::with_capacity(1024),
                 batch: Default::default(),
                 selection: (u32::MAX, u32::MAX),
@@ -671,6 +677,17 @@ mod web {
                 })
         }
 
+        /// Whether the player closed the on-screen keyboard: the input lost focus to nothing at
+        /// all while the page kept it. A tap on the canvas moves focus to the canvas instead.
+        fn keyboard_closed(&self) -> bool {
+            self.input.owner_document().is_some_and(|document| {
+                document.has_focus().unwrap_or(false)
+                    && document
+                        .active_element()
+                        .is_none_or(|active| active.tag_name() == "BODY")
+            })
+        }
+
         /// The page lost or regained focus while the input element held the keyboard,
         /// which the canvas cannot report.
         pub fn take_page_focus(&self) -> Option<bool> {
@@ -738,6 +755,7 @@ mod web {
             let focused = ui.editing_node();
             if focused != self.focused {
                 self.focused = focused;
+                self.held = false;
                 self.batch = Default::default();
                 self.input.set_attribute("data-amper-ime", "true")?;
                 self.input.set_attribute("aria-label", ui.editing_label())?;
@@ -759,11 +777,20 @@ mod web {
                 return Ok(());
             }
             if !self.has_focus() {
+                if self.held && self.keyboard_closed() {
+                    // Taking the keyboard back would reopen what the player just closed.
+                    ui.end_editing();
+                    self.shared.page_left.set(false);
+                    self.shared.page_focus.set(None);
+                    self.canvas.focus()?;
+                    return Ok(());
+                }
                 // Editing started, or a click on the canvas took the keyboard. The canvas
                 // gets no key-up from here on, so its held keys are released now.
                 input.release_keyboard();
                 self.input.focus()?;
             }
+            self.held = self.has_focus();
             if !self.shared.composing.get() {
                 self.exchange(ui)?;
                 self.batch = Default::default();

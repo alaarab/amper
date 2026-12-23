@@ -80,6 +80,10 @@ mod mirror {
         fn select(&mut self, selection: (u32, u32));
         /// Whether Return was pressed since the last call.
         fn take_return(&mut self) -> bool;
+        /// Whether the platform closed the keyboard since `focus`, such as with its hide key.
+        fn dismissed(&mut self) -> bool {
+            false
+        }
         /// Whether an input method is composing text that it has not committed.
         fn composing(&mut self) -> bool;
     }
@@ -102,6 +106,9 @@ mod mirror {
         /// the game's changes back. Return taps Enter into the action map, as Accept.
         pub fn sync(&mut self, ui: &mut Ui, input: &mut Input, host: &mut dyn TextHost) {
             ui.host_input(|ui| self.pull(ui, input, host));
+            if self.focused.is_some() && ui.editing_node() == self.focused && host.dismissed() {
+                ui.end_editing();
+            }
             let focused = ui.editing_node();
             if focused != self.focused {
                 self.focused = focused;
@@ -257,6 +264,7 @@ mod tests {
         dirty: [bool; 2],
         selection: (u32, u32),
         returned: bool,
+        dismissed: bool,
         focused: Option<(Autofill, bool, Option<Autofill>)>,
         blurred: u32,
     }
@@ -301,6 +309,9 @@ mod tests {
         }
         fn take_return(&mut self) -> bool {
             std::mem::take(&mut self.returned)
+        }
+        fn dismissed(&mut self) -> bool {
+            std::mem::take(&mut self.dismissed)
         }
         fn composing(&mut self) -> bool {
             false
@@ -429,6 +440,56 @@ mod tests {
         ui.layout([1280, 720]);
         ime.sync(&mut ui, &mut input, &mut host);
         assert_eq!((host.blurred, host.focused), (1, None));
+    }
+
+    #[test]
+    fn hiding_the_keyboard_stops_editing_and_keeps_the_text() {
+        let (mut ui, screen, mut input) = form(SIGN_IN);
+        let mut ime = HostIme::default();
+        let mut host = Fake::default();
+        ui.focus(ui.node(screen, "user").unwrap());
+        ime.sync(&mut ui, &mut input, &mut host);
+        host.type_in(false, "ada", 3);
+        host.dismissed = true;
+        ime.sync(&mut ui, &mut input, &mut host);
+        assert!(!ui.is_editing());
+        assert_eq!((host.blurred, host.focused), (1, None));
+        let user = ui.model().find("user").unwrap();
+        assert_eq!(ui.model().text(user), Some("ada"));
+        // The field opens the keyboard again.
+        ui.focus(ui.node(screen, "user").unwrap());
+        ime.sync(&mut ui, &mut input, &mut host);
+        assert!(host.focused.is_some() && ui.is_editing());
+    }
+
+    #[test]
+    fn a_touch_away_from_every_control_stops_editing() {
+        use winit::event::TouchPhase;
+        let (mut ui, screen, mut input) = form(SIGN_IN);
+        let actions = crate::MenuActions::new(&input);
+        let [user, pass] = ["user", "pass"].map(|name| ui.node(screen, name).unwrap());
+        let mut tap = |ui: &mut Ui, at: glam::Vec2| {
+            for phase in [TouchPhase::Started, TouchPhase::Ended] {
+                input.queue_touch(1, phase, at);
+            }
+            input.sample(amper_client_core::FrameTime::default());
+            actions.dispatch(&input, ui);
+            // The tap lasts one frame.
+            input.sample(amper_client_core::FrameTime::default());
+            actions.dispatch(&input, ui);
+        };
+        ui.focus(user);
+        let inside = ui.node_rect(user).unwrap().center();
+        tap(&mut ui, inside);
+        assert_eq!(ui.editing_node(), Some(user));
+        tap(&mut ui, glam::Vec2::new(1000., 600.));
+        assert_eq!(ui.editing_node(), None);
+
+        // A mouse click there leaves the field its keyboard.
+        ui.focus(pass);
+        ui.input(crate::UiInput::Pointer(glam::Vec2::new(1000., 600.)));
+        ui.input(crate::UiInput::Press);
+        assert_eq!(ui.editing_node(), Some(pass));
     }
 
     #[test]

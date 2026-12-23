@@ -20,6 +20,8 @@ async function check(browser, name, snapshot, site, client = false) {
             Object.defineProperty(navigator, "gpu", {get() { throw new Error("blocked"); }});
         } else if (mode === "wasm") {
             window.WebAssembly = undefined;
+        } else if (mode === "simd") {
+            WebAssembly.validate = () => false;
         } else if (mode === "shell") {
             const request = GPUAdapter.prototype.requestDevice;
             GPUAdapter.prototype.requestDevice = async function(options) {

@@ -69,7 +69,7 @@ unless `mul_add` is called. LLVM does not reassociate floats without fast-math f
 | No NaN in state. Inputs are checked as finite at decode, and debug builds assert after each step. | WASM leaves NaN payload bits nondeterministic. |
 | No `HashMap` or `HashSet` iteration in rules. Use sorted `Vec`, `BTreeMap`, or an insertion-ordered map with a fixed hasher. | Iteration order is part of the result. |
 | Wrapping arithmetic is explicit in the hash and RNG; checked arithmetic elsewhere in the test profile. Float-to-int casts saturate. | C# wraps silently. .NET 9+ float-to-int casts saturate, as Rust's do. |
-| No SIMD intrinsics or `relaxed-simd`, no threads or wall clock inside a match, and only seeded RNG streams. | `relaxed-simd` is nondeterministic by spec. |
+| No SIMD intrinsics or `relaxed-simd`, no threads or wall clock inside a match, and only seeded RNG streams. | `relaxed-simd` is nondeterministic by spec. The WebGPU build's `simd128` only lets the compiler vectorise rules code, which keeps every f32 result. |
 | Every commit runs the scenario set natively and as WASM in Node and compares per-tick hashes. A weekly pass repeats it in Firefox and WebKit. | This is the proof. |
 
 ### 4.2 Fixed point: no

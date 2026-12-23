@@ -51,13 +51,16 @@ rules:
   where inputs are decoded.
 - **No unordered iteration.** Rules use sorted vectors, `BTreeMap` or an insertion-ordered map with a fixed hasher.
   Iterating a `HashMap` would make the result depend on the hasher seed.
-- **No wall clock, threads or SIMD inside a match.** Randomness comes from seeded streams; `Rng` is a PCG32 stream
+- **No wall clock, threads or SIMD intrinsics inside a match.** Randomness comes from seeded streams; `Rng` is a PCG32 stream
   that a game uses for bots and content, not something a step may consult implicitly.
 - **Overflow behaviour is explicit.** Wrapping arithmetic is used in hashing and RNG where it is intended; the test
   profile keeps overflow checks on.
 
 Native and wasm32 both compute `+ - * /` and `sqrt` correctly, and Rust does not fuse or reassociate them without
-an explicit `mul_add` or fast-math flag. The `det` module and the lints cover the operations where that is not
+an explicit `mul_add` or fast-math flag. That also holds when the compiler vectorises a loop, so the SIMD build for
+WebGPU keeps the rules' bits. Types that pick their own SIMD code do not promise this. `glam`'s `Vec3A`, `Vec4`, `Quat`
+and `Mat4` can round differently between SIMD and scalar builds, so use them for presentation and keep them out of
+rules. The `det` module and the lints cover the operations where that is not
 enough.
 
 `hash` is the state comparison primitive. `Hasher64` is FNV-1a over 64-bit words. Two worlds with the same hash are

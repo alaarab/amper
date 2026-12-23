@@ -7,8 +7,25 @@ change a JSON key.
 
 ## [Unreleased]
 
+## [0.3.18] - 2026-12-22
+
 ### Changed
 
+- The WebGPU browser build uses WebAssembly SIMD for animation, culling and other
+  vector maths. `amper export web` and `scripts/web` turn it on. The WebGL2 build
+  stays scalar, and the launcher now sends a browser without SIMD to it with the
+  reason `simd-unavailable`. Rules keep the same bits. Animation poses can
+  round differently in the last bits between the two builds. A game with its own
+  build script adds the flag to the WebGPU build only, and copies the new launcher with it
+  ([Building for the browser](book/src/browser.md#one-target-two-graphics-backends)).
+- A large static world that is mostly out of view takes less CPU time per frame.
+  The renderer groups its meshes into chunks by position and skips the chunks no
+  camera, sun cascade or shadowed light can reach. What it draws is unchanged.
+- `ci/game-perf.sh` fails only when a game is slower by more than 10% and by more
+  than the interquartile spread of both runs, so one stray launch no longer hides
+  a regression. A slowdown above 25% inside the spread exits 3 as inconclusive
+  instead of passing. Games take turns, and pinning respects the CPUs the script
+  may use. `ci/game-perf.py report --baseline` compares two runs directly.
 - On browser WebGPU the renderer's own pipelines compile while the page keeps running. This was
   a pause of one to two seconds before the first scene.
 - Making smaller copies of a color texture takes less time.
@@ -21,12 +38,16 @@ change a JSON key.
   the backend of every run, and `--settings FILE` starts from a game's current settings.
 - Firefox on Windows refused the stock material on browser WebGL2, after almost a minute of
   waiting. Games must move their `wgpu-hal` line to this version too.
+- Players on a touch screen can close the on-screen keyboard. A touch away from every
+  control stops text entry, and so does closing the keyboard itself, which the browser
+  build used to reopen at once. `Ui::end_editing` does the same from game code.
 - Browser WebGL2 draws canvases larger than 2048 pixels, as on large or high-density screens.
   They stayed black. A canvas larger than the browser's own limit is drawn smaller and scaled up.
   If the browser still refuses the canvas, the page shows a message with a reload button.
 - In browsers the first click or tap on a button that did not have focus was lost, so Send or
   Sign in needed a second press after typing. The game's keys also stopped until the next press
   on the canvas. The press now activates the button and the canvas keeps the keyboard.
+  This also holds when the game moves the focus itself in answer to the press.
 
 ## [0.3.17] - 2026-12-22
 
