@@ -8,7 +8,16 @@ image=${AMPER_CI_IMAGE:?Set the prewarmed CI image}
 # Mount CI's registry at the same absolute path workers use for cacheable dependencies.
 cargo_home="$runner_home/.cache/amper-ci/cargo-home"
 mkdir -p "$cargo_home"
-docker image inspect "$image" >/dev/null
+# A new pin reaches a runner before its image does. Build it here when this checkout makes that very image;
+# one job builds and the others wait. The gate itself may arrive on stdin, so the build must not read it.
+if ! docker image inspect "$image" >/dev/null 2>&1; then
+  makes=$("$root/ci/build-image.sh" --tag)
+  [ "$makes" = "$image" ] || { echo "this runner has no $image, and this engine builds $makes" >&2; exit 1; }
+  (
+    flock 9
+    docker image inspect "$image" >/dev/null 2>&1 || "$root/ci/build-image.sh" </dev/null >&2
+  ) 9>"$runner_home/.cache/amper-ci/image.lock"
+fi
 
 sccache_args=()
 sccache_root="$runner_home/.cache/gitboy-sccache"
