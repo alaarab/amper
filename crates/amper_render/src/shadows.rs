@@ -37,7 +37,7 @@ pub struct LightingFrame {
 
 impl LightingFrame {
     /// Expands the packed polynomial into the renderer basis, reflecting the source Z axis.
-    pub fn unity_sh(a: [[f32; 4]; 3], b: [[f32; 4]; 3], c: [f32; 3]) -> [Vec3; 9] {
+    pub fn unpack_sh(a: [[f32; 4]; 3], b: [[f32; 4]; 3], c: [f32; 3]) -> [Vec3; 9] {
         std::array::from_fn(|term| {
             Vec3::from_array(std::array::from_fn(|channel| {
                 let a = a[channel];
@@ -56,6 +56,12 @@ impl LightingFrame {
                 }
             }))
         })
+    }
+
+    #[doc(hidden)]
+    #[deprecated(note = "renamed to LightingFrame::unpack_sh")]
+    pub fn unity_sh(a: [[f32; 4]; 3], b: [[f32; 4]; 3], c: [f32; 3]) -> [Vec3; 9] {
+        Self::unpack_sh(a, b, c)
     }
 }
 
@@ -80,10 +86,9 @@ pub struct ShadowSettings {
     pub depth_bias: f32,
     /// Caster offset along the surface normal scaled by cascade texel size and filtering.
     pub normal_bias: f32,
-    /// Constant rasterizer depth bias for shadow casters, in depth-buffer units,
-    /// matching URP's shadow caster pass.
+    /// Constant rasterizer depth bias for shadow casters, in depth-buffer units.
     pub raster_depth_bias: i32,
-    /// Slope-scaled rasterizer depth bias for shadow casters, matching URP's shadow caster pass.
+    /// Slope-scaled rasterizer depth bias for shadow casters.
     pub raster_slope_bias: f32,
     /// Filter the atlas. Independent of screen-space contacts.
     pub soft: bool,
@@ -190,7 +195,7 @@ impl ShadowSettings {
             // The box bounds the shadows, wherever the eye is: no fade with distance.
             return [self.strength, f32::from(self.soft), 0.0, 0.0];
         }
-        // URP applies the cascade border to the squared shadow distance.
+        // The cascade border applies to the squared shadow distance.
         let end = self.distance * self.distance;
         let start = (1.0 - self.border).powi(2) * end;
         let range = (end - start).max(0.001);
@@ -227,7 +232,7 @@ pub struct Cascade {
 impl Cascade {
     /// Converts the source world-to-shadow (atlas UV) transform into tile clip coordinates.
     /// World axes must match those of the sidecar.
-    pub fn from_unity_atlas(
+    pub fn from_source_atlas(
         world_to_shadow: Mat4,
         sphere: Vec4,
         texel_size: f32,
@@ -250,6 +255,28 @@ impl Cascade {
             sphere,
             texel_size,
         }
+    }
+
+    #[doc(hidden)]
+    #[deprecated(note = "renamed to Cascade::from_source_atlas")]
+    pub fn from_unity_atlas(
+        world_to_shadow: Mat4,
+        sphere: Vec4,
+        texel_size: f32,
+        tile: [u32; 2],
+        tile_size: u32,
+        atlas_size: u32,
+        reversed_depth: bool,
+    ) -> Self {
+        Self::from_source_atlas(
+            world_to_shadow,
+            sphere,
+            texel_size,
+            tile,
+            tile_size,
+            atlas_size,
+            reversed_depth,
+        )
     }
 }
 

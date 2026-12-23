@@ -20,12 +20,16 @@ pub struct Camera {
 }
 
 /// The renderer uses right-handed world space, with source +Z mapped to renderer -Z.
-pub const UNITY_TO_WORLD: Mat4 = Mat4::from_cols(Vec4::X, Vec4::Y, Vec4::NEG_Z, Vec4::W);
+pub const SOURCE_TO_WORLD: Mat4 = Mat4::from_cols(Vec4::X, Vec4::Y, Vec4::NEG_Z, Vec4::W);
+
+#[doc(hidden)]
+#[deprecated(note = "renamed to SOURCE_TO_WORLD")]
+pub const UNITY_TO_WORLD: Mat4 = SOURCE_TO_WORLD;
 
 impl Camera {
     /// Maps renderer world coordinates into the recorded camera space.
     pub fn view(&self) -> Mat4 {
-        Mat4::from_cols_array(&self.world_to_camera_matrix) * UNITY_TO_WORLD
+        Mat4::from_cols_array(&self.world_to_camera_matrix) * SOURCE_TO_WORLD
     }
 
     /// Combines view and projection, remapping clip depth to the WebGPU range of 0 through 1.
@@ -43,7 +47,7 @@ impl Camera {
 pub struct ShaderTime {
     /// Source time vector whose second component supplies elapsed seconds.
     #[serde(rename = "_Time")]
-    pub unity: [f32; 4],
+    pub source: [f32; 4],
     /// Separate effects clock in seconds.
     #[serde(rename = "vfxClock")]
     pub vfx: f32,
@@ -97,7 +101,7 @@ impl Sidecar {
         if scene.resolution.contains(&0)
             || !scene.camera.position.is_finite()
             || !scene.camera.view_projection().inverse().is_finite()
-            || !scene.time.unity.into_iter().all(f32::is_finite)
+            || !scene.time.source.into_iter().all(f32::is_finite)
             || !scene.time.vfx.is_finite()
             || scene
                 .units
@@ -114,8 +118,8 @@ impl Sidecar {
     pub fn frame_inputs(&self) -> FrameInputs {
         FrameInputs {
             view: Some(self.camera.view()),
-            eye: Some(UNITY_TO_WORLD.transform_point3(self.camera.position)),
-            clocks: Some([self.time.unity[1], self.time.vfx]),
+            eye: Some(SOURCE_TO_WORLD.transform_point3(self.camera.position)),
+            clocks: Some([self.time.source[1], self.time.vfx]),
             lighting: Some(self.lighting),
             shadows: self.shadows,
             game_uniform: bytemuck::cast_slice(&self.globals).to_vec(),

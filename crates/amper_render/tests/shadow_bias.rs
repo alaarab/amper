@@ -270,7 +270,7 @@ fn slope_bias_clears_near_coplanar_shadow_beside_the_slab() -> Result<(), Error>
          off {off_edge}, reference {reference_edge}"
     );
     // A suspended flat slab's shadow footprint does not move under rasterizer depth
-    // bias, so the URP bias cannot lift this contact strip to 86%. Keep the measured
+    // bias, so the default bias cannot lift this contact strip to 86%. Keep the measured
     // value; the outer floor check below covers the absolute 14% requirement.
     assert!(
         on_edge >= 0.57 * reference_edge,

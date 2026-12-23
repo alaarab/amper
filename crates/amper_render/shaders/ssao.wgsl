@@ -29,7 +29,7 @@
 
 // URP 17.3 ShaderLibrary/SSAO.hlsl SSAO(): Morgan 2011 obscurance with URP's sample picker (interleaved gradient),
 // radius test, kBeta 0.004, RADIUS normalisation, (1 - depth / falloff)^2 and the 0.6 contrast power.
-const URP_RANDOM = array<f32, 40>(
+const AO_RANDOM = array<f32, 40>(
     0.00000000, 0.33984375, 0.75390625, 0.56640625, 0.98437500, 0.07421875, 0.23828125, 0.64062500, 0.35937500, 0.50781250,
     0.38281250, 0.98437500, 0.17578125, 0.53906250, 0.28515625, 0.23137260, 0.45882360, 0.54117650, 0.12941180, 0.64313730,
     0.92968750, 0.76171875, 0.13333330, 0.01562500, 0.00000000, 0.10546875, 0.64062500, 0.74609375, 0.67968750, 0.35156250,
@@ -78,14 +78,14 @@ fn estimate(v: Screen, dims: vec2<i32>, z: f32, center: vec3<f32>, normal: vec3<
     if depth_o > falloff_distance { return vec4(vec3(1.0 - contact), 1.0); }
     let count = min(u32(effects.ao_settings.w), 20u);
     let rcp_count = 1.0 / f32(count);
-    // URP passes uv * half-resolution size, the texel centre, to InterleavedGradientNoise.
+    // The noise takes uv * half-resolution size, the texel centre.
     let position_ss = v.position.xy;
     var ao = 0.0;
     for (var s = 0u; s < count; s += 1u) {
         let pixel_ss = position_ss + f32(s) * vec2(2.083, 4.867);
         let noise = fract(52.9829189 * fract(dot(pixel_ss, vec2(0.06711056, 0.00583715))));
-        let u = fract(URP_RANDOM[s] + noise) * 2.0 - 1.0;
-        let theta = (URP_RANDOM[20u + s] + noise) * 6.2831853;
+        let u = fract(AO_RANDOM[s] + noise) * 2.0 - 1.0;
+        let theta = (AO_RANDOM[20u + s] + noise) * 6.2831853;
         let u2 = sqrt(max(0.0, 1.0 - u * u));
         var offset = vec3(u2 * cos(theta), u2 * sin(theta), u) * sqrt((f32(s) + 1.0) * rcp_count);
         if dot(offset, n) < 0.0 { offset = -offset; }

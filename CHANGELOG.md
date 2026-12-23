@@ -13,6 +13,14 @@ change a JSON key.
   clips once its rig holds them. The default keeps them.
 - The `unit_crowd` example reports load time, memory and frame cost for a crowd of skinned models.
 
+### Changed
+
+- Names for captured scenes in `amper_render` now say what they do: `LightingFrame::unpack_sh`,
+  `Cascade::from_source_atlas` and `bringup::SOURCE_TO_WORLD`. The old names still work for this version and
+  warn with the new one; the next version drops them.
+- The field for the captured time vector in `bringup::ShaderTime` is now `source`. A field cannot keep its old
+  name beside the new one, so code that reads or builds it needs the new name. Capture files are unchanged.
+
 ### Fixed
 
 - An object between two detail levels keeps its own when others join or leave in front of it.
