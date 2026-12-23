@@ -21,6 +21,10 @@ impl crate::Scene {
     }
 }
 
+/// One draw across frames: its primitive, its motion ID if it has one, the rig that poses it
+/// otherwise, and its slot.
+type MotionKey = (DrawKey, Option<u64>, Option<RigId>, usize);
+
 struct Pose {
     root: Mat4,
     base: u32,
@@ -211,7 +215,7 @@ pub(super) struct Lens {
     earlier: Mat4,
     last_shift: [f32; 2],
     tiles: Option<(RenderPipeline, TextureView)>,
-    roots: BTreeMap<(DrawKey, Option<u64>, usize), Pose>,
+    roots: BTreeMap<MotionKey, Pose>,
     joints: Vec<Mat4>,
     palette_bytes: u64,
     vectors: Option<RenderPipeline>,
@@ -533,28 +537,35 @@ impl Lens {
                 .next()
                 .map_or(&[][..], |(_, m)| m);
             let drawn = || r.dynamic_jobs.iter().filter(|j| j.clearance[0] >= 0.);
-            let mut unnamed: BTreeMap<DrawKey, BTreeMap<usize, (Mat4, u32)>> = BTreeMap::new();
+            // World-space rigs all draw with the same root, so the rig tells them apart.
+            let rig = |j: &Job| {
+                (j.instance.motion_transform().1 != u32::MAX)
+                    .then(|| f.scene.instances[j.submission_slot].rig)
+                    .flatten()
+            };
+            type Unnamed = BTreeMap<(DrawKey, Option<RigId>), BTreeMap<usize, (Mat4, u32)>>;
+            let mut unnamed = Unnamed::new();
             for j in drawn() {
                 if !f.scene.motion_ids.contains_key(&j.submission_slot) {
                     unnamed
-                        .entry(j.key)
+                        .entry((j.key, rig(j)))
                         .or_default()
                         .insert(j.submission_slot, j.instance.motion_transform());
                 }
             }
             let mut pairs = BTreeMap::new();
-            for (key, new) in unnamed {
+            for ((key, rig), new) in unnamed {
                 let old: Vec<_> = self
                     .roots
-                    .range((key, None, 0)..=(key, None, usize::MAX))
-                    .map(|(&(_, _, slot), pose)| (slot, pose.root))
+                    .range((key, None, rig, 0)..=(key, None, rig, usize::MAX))
+                    .map(|(&(_, _, _, slot), pose)| (slot, pose.root))
                     .collect();
                 let rigid = new.values().all(|&(_, base)| base == u32::MAX);
                 let new: Vec<_> = new
                     .into_iter()
                     .map(|(slot, (root, _))| (slot, root))
                     .collect();
-                pairs.insert(key, pair_draws(&old, &new, rigid));
+                pairs.insert((key, rig), pair_draws(&old, &new, rigid));
             }
             for j in drawn() {
                 let (root, base) = j.instance.motion_transform();
@@ -563,7 +574,8 @@ impl Lens {
                     .motion_ids
                     .get(&j.submission_slot)
                     .map_or((None, j.submission_slot), |&(id, slot)| (Some(id), slot));
-                let key = (j.key, id, slot);
+                let rig = if id.is_none() { rig(j) } else { None };
+                let key = (j.key, id, rig, slot);
                 let (model, mesh, primitive, _, _) = j.key;
                 let (revision, m) = &r.models[&model];
                 let vertices = &m.meshes[mesh].primitives[primitive].vertices;
@@ -578,9 +590,10 @@ impl Lens {
                 );
                 let earlier = match id {
                     Some(_) => Some(slot),
-                    None => pairs[&j.key].get(&slot).copied(),
+                    None => pairs[&(j.key, rig)].get(&slot).copied(),
                 };
-                let Some(old) = earlier.and_then(|slot| self.roots.get(&(j.key, id, slot))) else {
+                let Some(old) = earlier.and_then(|slot| self.roots.get(&(j.key, id, rig, slot)))
+                else {
                     continue;
                 };
                 let rigid = base == u32::MAX;

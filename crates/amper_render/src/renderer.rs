@@ -324,8 +324,9 @@ pub struct Renderer {
     /// Dynamic jobs in submission order, indexed by `dynamic_order` for the sorted merge.
     dynamic_jobs: Vec<Job>,
     dynamic_order: Vec<usize>,
-    // Main-camera history in submission order, independent of sorting and visibility.
-    lod_history: Vec<Option<(DrawKey, u8)>>,
+    /// The main camera's levels of the frame's own draws, by who each draw is.
+    lod_history: LodHistory,
+    // The static world's levels in job order, which never changes.
     world_lod_history: Vec<Option<(DrawKey, u8)>>,
     /// Scratch for grouping a key's dynamic and static jobs without allocating per frame.
     job_scratch: Vec<Job>,
@@ -1414,7 +1415,7 @@ impl Renderer {
                 .collect(),
             dynamic_jobs: Vec::with_capacity(1024),
             dynamic_order: Vec::new(),
-            lod_history: Vec::new(),
+            lod_history: LodHistory::default(),
             world_lod_history: Vec::new(),
             job_scratch: Vec::new(),
             pose_spheres: Vec::with_capacity(256),
@@ -4052,7 +4053,7 @@ impl Renderer {
             + vec_bytes(&self.uniforms.bytes)
             + vec_bytes(&self.dynamic_jobs)
             + vec_bytes(&self.dynamic_order)
-            + vec_bytes(&self.lod_history)
+            + self.lod_history.heap_bytes()
             + vec_bytes(&self.world_lod_history)
             + vec_bytes(&self.job_scratch)
             + vec_bytes(&self.pose_spheres)
@@ -4458,7 +4459,7 @@ impl Renderer {
         let dynamic_count = orders - world_count;
         let remember = target.is_none() && !self.warming;
         if remember {
-            self.lod_history.resize(dynamic_count, None);
+            self.lod_history.begin(dynamic_count);
             self.world_lod_history.resize(world_count, None);
         }
         for group in self.jobs.chunk_by_mut(|a, b| a.key == b.key) {
@@ -4470,19 +4471,15 @@ impl Renderer {
             }
             for job in group.iter_mut() {
                 if !part.levels.is_empty() {
-                    let history = remember.then(|| {
-                        if job.order < dynamic_count {
-                            &mut self.lod_history[job.order]
-                        } else {
-                            &mut self.world_lod_history[job.order - dynamic_count]
-                        }
-                    });
-                    let previous = history
-                        .as_deref()
-                        .copied()
-                        .flatten()
-                        .filter(|(key, _)| *key == job.key)
-                        .map_or(0, |(_, level)| level);
+                    let dynamic = job.order < dynamic_count;
+                    let owner = (remember && dynamic).then(|| DrawOwner::of(job, frame.scene));
+                    let previous = match owner {
+                        Some(owner) => self.lod_history.level(job.order, job.key, owner),
+                        None if remember => self.world_lod_history[job.order - dynamic_count]
+                            .filter(|(key, _)| *key == job.key)
+                            .map_or(0, |(_, level)| level),
+                        None => 0,
+                    };
                     // World palettes have an identity instance transform. Use the
                     // same posed bound as culling, including shared model poses.
                     let (transform, center, half) = match job.lod_pose {
@@ -4495,8 +4492,10 @@ impl Renderer {
                         _ => (job.instance.transform(), part.center, part.half_extents),
                     };
                     let level = lod_view.select(transform, center, half, &part.levels, previous);
-                    if let Some(slot) = history {
-                        *slot = Some((job.key, level));
+                    if let Some(owner) = owner {
+                        self.lod_history.keep(job.order, job.key, owner, level);
+                    } else if remember {
+                        self.world_lod_history[job.order - dynamic_count] = Some((job.key, level));
                     }
                     job.key.4 = level;
                 }
@@ -5568,6 +5567,100 @@ struct VariantBindings {
 }
 
 type DrawKey = (u32, usize, usize, Option<MaterialVariantId>, u8);
+
+/// Who a draw is from one frame to the next, as far as its submission tells.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum DrawOwner {
+    /// A motion ID and the draw's place in it.
+    Named(u64, usize),
+    /// Where the draw stands and the rig that poses it.
+    Stands(Option<RigId>, [u32; 16]),
+}
+
+impl DrawOwner {
+    fn of(job: &Job, scene: &crate::Scene) -> Self {
+        if let Some(&(id, slot)) = scene.motion_ids.get(&job.submission_slot) {
+            return Self::Named(id, slot);
+        }
+        let (root, _) = job.instance.motion_transform();
+        Self::Stands(
+            scene.instances[job.submission_slot].rig,
+            root.to_cols_array().map(f32::to_bits),
+        )
+    }
+}
+
+/// The detail level each draw had, so that one between two thresholds keeps its own when others
+/// join or leave in front of it.
+#[derive(Default)]
+struct LodHistory {
+    /// By job order. Culled draws leave their entry as it was.
+    levels: Vec<Option<(DrawKey, DrawOwner, u8)>>,
+    before: Vec<Option<(DrawKey, DrawOwner, u8)>>,
+    /// `before` sorted by draw, built when the first draw is not where it was.
+    sorted: Vec<u32>,
+    indexed: bool,
+}
+
+impl LodHistory {
+    fn begin(&mut self, orders: usize) {
+        self.before.clone_from(&self.levels);
+        self.levels.resize(orders, None);
+        self.indexed = false;
+    }
+
+    /// The level this draw had. One that moved and has no motion ID is taken for the draw of the
+    /// same primitive at its place in the list.
+    fn level(&mut self, order: usize, key: DrawKey, owner: DrawOwner) -> u8 {
+        let here = self
+            .before
+            .get(order)
+            .copied()
+            .flatten()
+            .filter(|entry| entry.0 == key);
+        if let Some((_, was, level)) = here
+            && was == owner
+        {
+            return level;
+        }
+        let Self {
+            levels,
+            before,
+            sorted,
+            indexed,
+        } = self;
+        let draw = |at: u32| before[at as usize].map(|(key, owner, _)| (key, owner));
+        if !*indexed {
+            *indexed = true;
+            sorted.clear();
+            sorted.extend((0..before.len() as u32).filter(|&at| before[at as usize].is_some()));
+            sorted.sort_unstable_by_key(|&at| (draw(at), at));
+        }
+        let first = sorted.partition_point(|&at| draw(at) < Some((key, owner)));
+        if let Some(&at) = sorted.get(first)
+            && draw(at) == Some((key, owner))
+        {
+            let at = at as usize;
+            // Its old place must not answer for it later, unless another draw took that place.
+            if levels.get(at).is_some_and(|entry| *entry == before[at]) {
+                levels[at] = None;
+            }
+            return before[at].map_or(0, |(_, _, level)| level);
+        }
+        match (owner, here) {
+            (DrawOwner::Stands(..), Some((_, _, level))) => level,
+            _ => 0,
+        }
+    }
+
+    fn keep(&mut self, order: usize, key: DrawKey, owner: DrawOwner, level: u8) {
+        self.levels[order] = Some((key, owner, level));
+    }
+
+    fn heap_bytes(&self) -> usize {
+        vec_bytes(&self.levels) + vec_bytes(&self.before) + vec_bytes(&self.sorted)
+    }
+}
 
 /// Uploaded models by id. Every mutable access moves `generation`, so whatever was resolved
 /// from the map can tell that it is out of date.
