@@ -197,6 +197,20 @@ and adding one `[patch.crates-io]` line for `wgpu-hal` to the root `Cargo.toml` 
   `AccessibilitySettings::screen_shake` is now a `ScreenShake` instead of an `f32`: use
   `f32::from(level)` for the old strength. Saved numbers load as the nearest level.
 
+## 0.3.18
+
+Tagged `v0.3.18`. Move from `v0.3.17` by changing the tag, **including** the `wgpu-hal` line under
+`[patch.crates-io]`. Firefox on Windows needs that line.
+
+- **Clicks and typing.** The first click or tap on a button works after typing, and the game's keys work straight
+  after. Players can close the on-screen keyboard on a touch screen.
+- **Large screens.** WebGL2 draws canvases larger than 2048 pixels. They stayed black.
+- **Browser WebGPU.** The page keeps running while the renderer starts, and the build uses SIMD. A game with its own
+  web build script needs two changes for SIMD. See [Browser builds](browser.md#one-target-two-graphics-backends).
+- **Firefox on Windows** accepts the stock material on WebGL2.
+- **Large static worlds** take less CPU time when most of the world is out of view.
+- **Errors.** A browser that refuses the canvas or an engine shader shows a message with a reload button.
+
 ## 0.3.17
 
 Tagged `v0.3.17`. Move from `v0.3.16` by changing the tag, **including** the `wgpu-hal` line under
