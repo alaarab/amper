@@ -824,6 +824,7 @@ async fn accept_tcp(
     let mut socket = match handshake {
         Ok(Some(Ok(socket))) => socket,
         Ok(Some(Err((stream, path)))) => {
+            let offset = stream.range_start();
             let Some((routes, downloads)) = files else {
                 return;
             };
@@ -831,7 +832,7 @@ async fn accept_tcp(
             let mut stop = admission.stop.clone();
             drop(admission);
             tokio::select! {
-                _ = time::timeout(DOWNLOAD_LIMIT, serve_get(stream, path, &routes, &downloads)) => {}
+                _ = time::timeout(DOWNLOAD_LIMIT, serve_get(stream, path, offset, &routes, &downloads)) => {}
                 _ = stop.changed() => {}
             }
             return;
@@ -888,6 +889,17 @@ impl<S: tokio::io::AsyncRead + Unpin> Prefixed<S> {
             replayed: 0,
             inner,
         }
+    }
+
+    /// The first byte a `Range: bytes=<offset>-` header asks for. Any other range is ignored, as
+    /// a server may, and gets the whole file.
+    fn range_start(&self) -> u64 {
+        let head = String::from_utf8_lossy(&self.read);
+        super::header(&head, "range")
+            .and_then(|range| range.strip_prefix("bytes="))
+            .and_then(|range| range.strip_suffix('-'))
+            .and_then(|start| start.parse().ok())
+            .unwrap_or(0)
     }
 
     /// Reads up to the end of the request head and returns the path of a `GET`, or `None` for
@@ -961,10 +973,12 @@ impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for Prefixed<S> {
     }
 }
 
-/// Answers one HTTPS GET from `routes` and closes the connection.
+/// Answers one HTTPS GET from `routes` and closes the connection. A file starts at `offset`;
+/// a small body made for the request is always sent whole.
 async fn serve_get<S>(
     mut stream: S,
     path: Option<String>,
+    offset: u64,
     routes: &FileRoutes,
     downloads: &Semaphore,
 ) -> io::Result<()>
@@ -1017,9 +1031,23 @@ where
         Some(FileReply::File { size, .. }) if file.is_some() => {
             use std::io::Read;
             let mut file = file.expect("checked above");
-            head(&mut stream, "200 OK", "application/octet-stream", size).await?;
+            if offset > 0 && offset >= size {
+                let status = format!("416 Range Not Satisfiable\r\nContent-Range: bytes */{size}");
+                head(&mut stream, &status, "text/plain", 0).await?;
+                return stalled(stream.shutdown()).await;
+            }
+            let status = if offset > 0 {
+                io::Seek::seek(&mut file, io::SeekFrom::Start(offset))?;
+                format!(
+                    "206 Partial Content\r\nContent-Range: bytes {offset}-{}/{size}",
+                    size - 1
+                )
+            } else {
+                "200 OK\r\nAccept-Ranges: bytes".into()
+            };
+            let mut left = size - offset;
+            head(&mut stream, &status, "application/octet-stream", left).await?;
             let mut chunk = vec![0; 64 * 1024];
-            let mut left = size;
             while left > 0 {
                 let want = chunk.len().min(usize::try_from(left).unwrap_or(usize::MAX));
                 // A local disk read of one chunk: brief beside the network write.
@@ -1037,7 +1065,8 @@ where
 }
 
 /// Answers one file request made as a WebTransport session: the body's length as eight
-/// big-endian bytes, then the body, down one unidirectional stream. The session closes once
+/// big-endian bytes, then the body, down one unidirectional stream. `?offset=<n>` leaves out
+/// the first `n` bytes and counts only the rest. The session closes once
 /// the client has acknowledged the last byte.
 async fn serve_session(
     request: web_transport_quinn::Request,
@@ -1045,16 +1074,23 @@ async fn serve_session(
     downloads: &Semaphore,
 ) -> Result<(), Error> {
     let permit = downloads.try_acquire();
-    let reply = match request.url.query() {
-        None => match routes.resolve(request.url.path(), permit.is_ok()) {
+    let offset = match request.url.query() {
+        None => Some(0),
+        Some(query) => query
+            .strip_prefix(super::OFFSET_QUERY)
+            .and_then(|offset| offset.parse::<u64>().ok()),
+    };
+    let reply = match offset {
+        Some(_) => match routes.resolve(request.url.path(), permit.is_ok()) {
             Ok(reply) => reply,
             Err(status) => {
                 drop(permit);
                 return Ok(request.reject(status).await?);
             }
         },
-        Some(_) => None,
+        None => None,
     };
+    let offset = offset.unwrap_or(0);
     let (mut file, length) = match &reply {
         Some(FileReply::File { path, size }) => match std::fs::File::open(path) {
             Ok(file) => (Some(file), *size),
@@ -1072,12 +1108,20 @@ async fn serve_session(
     let Ok(_permit) = permit else {
         return Ok(request.reject(StatusCode::SERVICE_UNAVAILABLE).await?);
     };
+    if offset > 0 && offset >= length {
+        return Ok(request.reject(StatusCode::RANGE_NOT_SATISFIABLE).await?);
+    }
+    if let Some(file) = &mut file {
+        io::Seek::seek(file, io::SeekFrom::Start(offset))?;
+    }
+    let length = length - offset;
     let session = request.ok().await?;
     let mut stream = session.open_uni().await?;
     let sent = async {
         within(stream.write_all(&length.to_be_bytes())).await?;
         if let Some(FileReply::Bytes { body, .. }) = &reply {
-            within(stream.write_all(body)).await?;
+            // Shorter than the whole length, which is a `usize`.
+            within(stream.write_all(&body[offset as usize..])).await?;
         }
         if let Some(file) = &mut file {
             use std::io::Read;

@@ -213,7 +213,9 @@ pub trait Game: 'static {
     /// A native process then exits with a failure status; a browser page keeps the message.
     fn shell_failed(&mut self, _error: &Error) {}
     /// The host is sending the app to the background: a phone returning to its home screen, a
-    /// page entering the back/forward cache. A hidden browser tab is not a suspend. The shell has already stopped
+    /// page entering the back/forward cache, or a page that closes. A hidden browser tab is not a
+    /// suspend: it sends [`ShellEvent::Visibility`], and a save asked for there is done at once too.
+    /// The shell has already stopped
     /// the frame loop, dropped the window surface where the platform takes it away, and silenced
     /// audio. Pause your game's network session, save its state, and release anything the host
     /// may reclaim here. No frame runs until
@@ -1715,6 +1717,11 @@ impl<G: Game> Runtime<G> {
     /// Drain pending host operations, leaving an empty request set.
     pub fn shell_requests(&mut self) -> ShellRequests {
         std::mem::take(&mut self.shell)
+    }
+
+    /// Takes only the request to save, leaving the others for the next frame.
+    pub(crate) fn take_save_request(&mut self) -> bool {
+        std::mem::take(&mut self.shell.save_settings)
     }
 
     #[cfg(target_arch = "wasm32")]

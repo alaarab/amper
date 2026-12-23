@@ -402,6 +402,7 @@ const KEYS = {
   Enter: { code: "Enter", key: "Enter", windowsVirtualKeyCode: 13, text: "\r" },
   Escape: { code: "Escape", key: "Escape", windowsVirtualKeyCode: 27 },
   Tab: { code: "Tab", key: "Tab", windowsVirtualKeyCode: 9 },
+  F7: { code: "F7", key: "F7", windowsVirtualKeyCode: 118 },
 };
 const keyOf = (name) =>
   KEYS[name] ?? {
@@ -759,6 +760,69 @@ check("held-key", async () => {
   return "a key released while the field had the keyboard is released for the game";
 });
 
+check("menu-keys", async () => {
+  // An opening menu gives its button the browser's focus. The game's own keys must still arrive.
+  const command = (name) => evaluate(`document.querySelector("#amper").setAttribute("data-cmd", "${name}")`);
+  const closed = () => until("Enter closes the menu", state, (value) => !value.text.button);
+  const open = async () => {
+    await command("show");
+    await until("the button of the opened menu has the browser's focus", activeElement, (tag) => tag === "BUTTON");
+  };
+  const canvasFocused = (when) => until(`the canvas has the keyboard ${when}`, activeElement, (tag) => tag === "CANVAS");
+  await command("close-on-send");
+  await focusField();
+  await tap("Tab");
+  await canvasFocused("after Tab leaves the field");
+  await tap("Enter");
+  await closed();
+  await open();
+
+  let before = (await state()).text;
+  await tap("Enter");
+  await until("Enter presses the button", state, (value) => value.text.sent.length > before.sent.length);
+  expect((await state()).text.sent.length === before.sent.length + 1, "Enter pressed the button more than once");
+  expect((await activeElement()) === "BUTTON", "Enter took the focus from the button");
+  await keyDown("q");
+  await until("Q is held for the game after Enter", state, (value) => value.text.cast_held);
+  await keyUp("q");
+  await until("Q is released for the game", state, (value) => !value.text.cast_held);
+  expect((await state()).text.casts === before.casts + 1, "one press of Q did not count once");
+
+  // A slider's hidden control is an input, and it passes the game's keys on too.
+  await evaluate(`document.querySelector('[id^="amper-node-"][role="slider"]').focus()`);
+  await until("the slider has the browser's focus", () => evaluate(`document.activeElement?.getAttribute("role")`), (role) => role === "slider");
+  await tap("F7");
+  await until("F7 on a slider is a game key", state, (value) => value.text.casts === before.casts + 2);
+
+  // In a text field a function key reaches the game and the field keeps the keyboard.
+  await focusField();
+  await keyDown("F7");
+  await until("F7 in a text field is held for the game", state, (value) => value.text.cast_held);
+  await keyUp("F7");
+  await until("F7 is released for the game", state, (value) => !value.text.cast_held);
+  expect((await state()).text.casts === before.casts + 3, "one press of F7 did not count once");
+  expect((await state()).text.editing && (await activeElement()) === "INPUT", "F7 took the keyboard from the text field");
+
+  // Enter on the button closes the menu, so the button that had the focus is gone.
+  await command("close-on-send");
+  await tap("Tab");
+  await canvasFocused("after Tab leaves the field");
+  await tap("Enter");
+  await closed();
+  await open();
+  await command("close-on-send");
+  await nextFrame("the game reads the command");
+  before = (await state()).text;
+  await tap("Enter");
+  await closed();
+  await canvasFocused("after the menu closes");
+  await tap("q");
+  await until("Q is a game key after the menu closes", state, (value) => value.text.casts === before.casts + 1);
+  await command("show");
+  await until("the menu is back", state, (value) => value.text.button);
+  return "after Enter in a menu, and after Enter closes it, the game's keys still arrive once, from sliders and text fields too";
+});
+
 check("close-keyboard", async () => {
   // A phone player closes the on-screen keyboard; the page must not take it back.
   const empty = [800, 480];
@@ -871,6 +935,63 @@ check("hidden-tab", async () => {
   const shownAt = await evaluate("window.__timing.shownAt");
   expect(resumedFrameFits(frame, shownAt), `the first restored frame stepped ${frame.dt_ms.toFixed(1)} ms with ${(frame.at_ms - shownAt).toFixed(1)} ms visible`);
   return `first frame stepped ${frame.dt_ms.toFixed(1)} ms after ${(frame.at_ms - shownAt).toFixed(1)} ms visible`;
+});
+
+check("page-away-save", async () => {
+  // The back/forward cache keeps a page the player left and may drop it without another word, so a save the
+  // game asks for as it goes must be stored before the event returns. The events are synthetic: a real
+  // navigation would take the page from the checks after this one.
+  const go = (type) => evaluate(`(() => {
+    window.dispatchEvent(new PageTransitionEvent(${JSON.stringify(type)}, { persisted: true }));
+    return JSON.parse(localStorage.getItem("amper-browser-check") ?? "null")?.game?.put_away ?? null;
+  })()`);
+  const asks = (on) => evaluate(`document.querySelector("#amper").toggleAttribute("data-save-away", ${on})`);
+  await asks(true);
+  try {
+    const first = await go("pagehide");
+    expect(first === 1, `leaving the page stored ${first}, expected 1 before the event returned`);
+    const again = await go("pagehide");
+    expect(again === 1, `a second pagehide with no pageshow between stored ${again}, expected 1`);
+    await go("pageshow");
+    await nextFrame("the restored page draws again");
+    const second = await go("pagehide");
+    expect(second === 2, `leaving the page a second time stored ${second}, expected 2`);
+  } finally {
+    await go("pageshow");
+    await asks(false);
+  }
+  await nextFrame("the restored page draws again");
+  return "a save asked for in suspended is stored before pagehide returns, once each time the page goes";
+});
+
+check("page-close-save", async () => {
+  // A tab of its own, so that it can really be closed. Both tabs share the storage, which this page reads.
+  const stored = () => evaluate(`JSON.parse(localStorage.getItem("amper-browser-check") ?? "null")?.game ?? {}`);
+  await evaluate(`localStorage.removeItem("amper-browser-check")`);
+  const other = await send("Target.createTarget", { url: `${origin}/index.html` }, undefined);
+  let open = true;
+  try {
+    const { sessionId } = await send("Target.attachToTarget", { targetId: other.targetId, flatten: true }, undefined);
+    const there = async (expression) =>
+      (await send("Runtime.evaluate", { expression, returnByValue: true }, sessionId)).result.value;
+    await until("the second tab presents frames",
+      () => there(`JSON.parse(document.querySelector("#amper")?.getAttribute("data-check") ?? "null")?.frames ?? 0`),
+      (frames) => frames >= 5, 90000);
+    await there(`for (const name of ["data-save-hidden", "data-save-away"])
+                   document.querySelector("#amper").setAttribute(name, "")`);
+    await send("Target.activateTarget", { targetId }, undefined);
+    await until("the second tab is hidden", () => there("document.visibilityState"), (value) => value === "hidden");
+    const hidden = await until("the save asked for as the tab was hidden", stored, (game) => game.hidden_save === true);
+    expect(hidden.put_away === undefined, "hiding the tab counted as leaving it");
+    await send("Page.close", {}, sessionId);
+    open = false;
+    await until("the save asked for as the tab closed", stored, (game) => game.put_away === 1);
+  } finally {
+    if (open) await send("Target.closeTarget", { targetId: other.targetId }, undefined);
+    await send("Target.activateTarget", { targetId }, undefined);
+  }
+  await nextFrame("this page draws again");
+  return "saves asked for as a tab is hidden and as it is closed are both stored";
 });
 
 /**

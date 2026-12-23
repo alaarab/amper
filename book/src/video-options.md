@@ -62,7 +62,11 @@ that order. Closing before the first scene leaves direct saves on disk.
 4. On desktop, pick Exclusive fullscreen to choose a listed refresh rate.
    Borderless uses the desktop mode. Windowed offers sizes that fit the
    desktop when the platform lists modes. On Wayland there are no listed
-   window sizes to choose from. The window system controls placement and
+   window sizes to choose from. A windowed game reopens with the size, position and
+   maximized state the player left, on a connected output, unless the settings have since
+   chosen another size or output. The engine keeps this in `window.json` next to the
+   settings, so `resolution` still holds what the player chose, not what they dragged to.
+   A game does not have to save dragged sizes itself. On Wayland the window system controls placement and
    may restrict fullscreen modes. On Steam Deck, the page checks the compositor's output and mode
    list. Native phones and tablets omit the window, monitor and resolution
    rows. Browsers also omit VSync, frame latency and the unfocused cap.

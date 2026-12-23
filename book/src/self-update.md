@@ -32,6 +32,28 @@ Your release key signs the version and the file list. The server can still fill 
 
 8. Test it: publish a build, edit one file hash in the served `manifest.json` and check that the game refuses the update.
 
+## Continue a broken download
+
+On a bad connection, `download` starts a large file again on every try. `download_resumable` keeps the bytes that arrived in the staging folder and gives your fetch function the byte to start at. Release files are named by their hash, so a part from an earlier try always fits.
+
+```rust,ignore
+amper_update::download_resumable(
+    &install,
+    &plan,
+    &mut |entry, offset, out| {
+        let path = amper_update::file_path(amper_update::PLATFORM, &entry.sha256);
+        fetch_from(&server, pin, &path, offset, entry.size, out)
+            .map(drop)
+            .map_err(std::io::Error::other)
+    },
+    &mut |bytes| bar.add(bytes),
+)?;
+```
+
+`fetch_from` is `amper_net::transport::fetch_from` for files on a game server. For a plain HTTPS host use `HttpSource::fetch_from(entry, offset, out)`. Call the function again after a failure, for example when the player presses Retry. The progress callback first receives the bytes that were already there, so the bar starts where it stopped. Call `cleanup` when the game starts, not between tries: it deletes the kept part.
+
+The finished file is checked whole against its size and hash. If a continued file does not match, it is fetched once more from its first byte.
+
 ## Turn updates off for a test
 
 Set `AMPER_NO_UPDATE=1` to keep the build that is running. `plan` then returns an empty plan, so the game reports its build as current, and `download` and `apply` fail without changing the install. An empty value or `0` leaves updates on. The [Windows boot check](windows-boot-check.md) sets the variable, so a staged build cannot update itself to the release the server still offers. A game that never calls `plan` needs its own check: read `amper_update::updates_off()`.

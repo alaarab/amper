@@ -95,7 +95,7 @@ golden = ["dep:amper_client", "amper_client/capture", "dep:glam", "dep:png", "de
 
 [dependencies]
 toml_edit = { version = "0.25", default-features = false, features = ["parse"], optional = true }
-amper_nav = { path = "../amper_nav", version = "0.3.19", optional = true }
+amper_nav = { path = "../amper_nav", version = "0.3.20", optional = true }
 amper_2d = { workspace = true, optional = true }
 tungstenite = { version = "0.30", optional = true }
 amper_debug = { workspace = true, optional = true }
@@ -146,7 +146,7 @@ workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies.amper_hot]
 path = "../amper_dylib/hot"
-version = "0.3.19"
+version = "0.3.20"
 optional = true
 
 [build-dependencies]

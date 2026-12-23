@@ -7,6 +7,47 @@ change a JSON key.
 
 ## [Unreleased]
 
+## [0.3.20] - 2026-12-23
+
+### Added
+
+- A game update cut off by a bad connection continues inside the file it stopped in.
+  `amper_update::download_resumable` keeps what arrived and passes the byte to start at,
+  `amper_net::transport::fetch_from` asks for the rest over either transport, and
+  `HttpSource::fetch_from` does so for a plain HTTPS host. Game servers now answer
+  `Range: bytes=<offset>-` on release files. With an older server the file is sent whole and the known part
+  is dropped. The finished file is still checked against its size and SHA-256. `download` and `fetch` are
+  unchanged (#22).
+- A UI screen can set `max_scale`, the most logical pixels one layout unit takes. In a larger window its
+  panels, buttons and text stop growing and the content gets the extra room. `Ui::screen_scale` reads the
+  scale a screen uses (#8).
+- A windowed game opens where the player left it: the same size, position and maximized state, moved
+  onto a connected screen when needed. The engine keeps this in `window.json` next to the settings. A
+  size or screen chosen later in the settings wins. Games need no change (#23).
+- `Scene::set_reflection_sky` lets surfaces mirror a sky while the frame keeps its own ambient
+  light, background and fog.
+
+### Changed
+
+- `CameraEffects::object_blur_only` blurs only draws inside `Scene::with_motion_id`. A draw without an ID stays
+  sharp; temporal anti-aliasing still follows its motion.
+
+### Fixed
+
+- A browser page saves what the game asks for as its tab is hidden, and calls `Game::suspended` when the tab
+  closes or goes to another address. Such a save was lost before.
+- A clip's first play on a rig with feet no longer allocates or samples the whole skeleton inside the frame.
+  Since 0.3.19 that frame measured every joint's lowest point; now it follows only the two toes.
+- Motion blur and temporal anti-aliasing no longer make still objects jump when another object joins or
+  leaves the scene. Draws without a motion ID were matched by their place in the draw list; now by where they
+  stand. Moving objects should still have an ID.
+- `cx.shell.save_settings` set in `Game::suspended` saves at once. It waited for the next frame, so the save
+  was lost when a phone ended the app in the background (#39).
+- In browsers the game's keys, such as Escape and F7, stopped after Enter or Tab in a menu until the
+  next click. A menu button now keeps only the keys it uses, and closing the menu gives the keyboard
+  back to the game. Sliders do the same, and F1 to F12 now work while the player types in a text field. A
+  page workaround for this can go.
+
 ## [0.3.19] - 2026-12-23
 
 ### Added

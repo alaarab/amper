@@ -15,7 +15,9 @@ export PATH RUSTC
 xcodebuild -version | tee "$out/xcode.txt"
 
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$HOME/.cache/amper-ios-target}
-examples=(hello_window touch_controls sign_in)
+# hello_window comes last: its intro pass has to act within 2.6 s, and a slow host that misses that
+# must not keep the other samples from being checked.
+examples=(touch_controls sign_in hello_window)
 for example in "${examples[@]}"; do
   if [[ $example == hello_window ]]; then
     nice -n 19 scripts/ios-app "$example" --features intro
@@ -78,6 +80,7 @@ run_one() {
     grep -h "amper ios geometry" "$out/$name-stdout.txt" || true
   done
   [ "$example" = hello_window ] && intro_pass "$example" "$id"
+  [ "$example" = touch_controls ] && save_pass "$example" "$id"
   return 0
 }
 # hello_window again with the startup intro on: a screenshot while the intro plays, then a
@@ -85,6 +88,32 @@ run_one() {
 # and the geometry lines a single Metal sublayer.
 intro_pass() {
   python3 ci/ios-intro.py "$udid" "$2" "$out/$1-intro"
+}
+# touch_controls counts how often it is put in the background and saves in its suspend hook. Close
+# it there, as iOS does when it needs the memory: the count must be on disk, and the next start
+# must go on from it.
+put_away() {
+  local home
+  home=$(xcrun simctl get_app_container "$udid" "$1" data) || return
+  python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["game"]["put_away"])' \
+    "$home/Library/Application Support/amper-touch-controls/settings.json"
+}
+save_pass() {
+  local before first second
+  before=$(put_away "$2") || { echo "$1 saved nothing when it was suspended" >&2; return 1; }
+  xcrun simctl launch "$udid" "$2" >/dev/null; sleep 8
+  background
+  first=$(put_away "$2")
+  xcrun simctl terminate "$udid" "$2"
+  xcrun simctl launch "$udid" "$2" >/dev/null; sleep 8
+  xcrun simctl io "$udid" screenshot "$out/$1-after-closing.png"
+  background
+  second=$(put_away "$2")
+  xcrun simctl terminate "$udid" "$2"
+  echo "$1 save on suspend: $before, $first, $second" | tee "$out/$1-saves.txt"
+  [ "$first" -eq $((before + 1)) ] && [ "$second" -eq $((first + 1)) ] && return
+  echo "$1 lost a save made while it was suspended" >&2
+  return 1
 }
 # Send the app to the background by opening Settings. A freshly booted simulator sometimes
 # refuses the first launch, so try a few times.
@@ -123,6 +152,6 @@ run_sim() {
   for example in "$@"; do run_one "$example"; done
 }
 export SIMCTL_CHILD_RUST_BACKTRACE=1 SIMCTL_CHILD_RUST_LOG=info
-export -f run_sim run_one intro_pass alive background; export udid out CARGO_TARGET_DIR
+export -f run_sim run_one intro_pass save_pass put_away alive background; export udid out CARGO_TARGET_DIR
 ${AMPER_SIM_WRAPPER:-} bash -c 'run_sim "$@"' run_sim "${examples[@]}"
 echo "ios-sim: ${examples[*]} launched and resumed; screenshots in $out"

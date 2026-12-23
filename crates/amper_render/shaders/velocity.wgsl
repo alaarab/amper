@@ -6,6 +6,8 @@ struct Settings {
 struct Motion {
     @builtin(position) clip: vec4f,
     @location(0) old: vec4f,
+    // 1 for a draw with a motion ID, 0.5 without: any vector is above 0.
+    @location(1) @interpolate(flat) mark: f32,
 }
 @group(1) @binding(0) var poses: texture_2d<f32>;
 fn joint(index:u32)->mat4x4f {
@@ -20,7 +22,7 @@ fn skin(indices:vec4u,w:vec4f)->mat4x4f {
 @vertex fn project(@location(0) position:vec3f,
     @location(1) a:vec4f, @location(2) b:vec4f, @location(3) c:vec4f, @location(4) d:vec4f,
     @location(5) e:vec4f, @location(6) f:vec4f, @location(7) g:vec4f, @location(8) h:vec4f,
-    @location(9) bases:vec2u,@location(10) joints:vec4u,@location(11) weights:vec4f,
+    @location(9) bases:vec4u,@location(10) joints:vec4u,@location(11) weights:vec4f,
     @location(12) previous_position:vec3f) -> Motion {
     var p=vec4f(position,1);
     var old=vec4f(previous_position,1);
@@ -29,7 +31,7 @@ fn skin(indices:vec4u,w:vec4f)->mat4x4f {
         p=skin(joints+bases.x,w)*p;
         old=skin(joints+bases.y,w)*old;
     }
-    return Motion(mat4x4f(a,b,c,d)*p,mat4x4f(e,f,g,h)*old);
+    return Motion(mat4x4f(a,b,c,d)*p,mat4x4f(e,f,g,h)*old,select(0.5,1.,bases.z!=0u));
 }
 @group(0) @binding(2) var depth: texture_2d<f32>;
 @fragment fn velocity(v:Motion) -> @location(0) vec4f {
@@ -40,5 +42,5 @@ fn skin(indices:vec4u,w:vec4f)->mat4x4f {
     if abs(z-v.clip.z)>tolerance || v.old.w<=0. {discard;}
     let ndc = v.old.xyz/v.old.w;
     let uv = v.clip.xy/vec2f(textureDimensions(depth));
-    return vec4f(ndc.xy*vec2f(0.5,-0.5)+0.5-uv,1.-ndc.z,1);
+    return vec4f(ndc.xy*vec2f(0.5,-0.5)+0.5-uv,1.-ndc.z,v.mark);
 }

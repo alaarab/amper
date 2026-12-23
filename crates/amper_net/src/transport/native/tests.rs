@@ -637,6 +637,107 @@ async fn files_share_the_match_udp_port_and_fetch_takes_either_road() {
     let _ = fs::remove_file(file);
 }
 
+#[tokio::test]
+async fn a_file_continues_from_an_offset_on_both_roads() {
+    let file = std::env::temp_dir().join(format!("amper-net-offset-{}", std::process::id()));
+    let contents: Vec<u8> = (0..700_000u32).map(|i| (i % 249) as u8).collect();
+    fs::write(&file, &contents).unwrap();
+    let mut listener = config(CertificateConfig::dev());
+    let served = file.clone();
+    listener.files = Some(FileRoutes::new(move |path| match path {
+        "/hello" => Some(FileReply::Bytes {
+            body: b"hello".to_vec(),
+            content_type: "text/plain",
+        }),
+        "/big" => Some(FileReply::File {
+            path: served.clone(),
+            size: 700_000,
+        }),
+        _ => None,
+    }));
+    let server = QuicServer::bind(listener).unwrap();
+    let authority = server.local_addr().to_string();
+    let pin = server.cert_hash().unwrap();
+    let get = |path: &'static str, offset: u64, limit: u64| {
+        let authority = authority.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut body = Vec::new();
+            let sent = fetch_from(&authority, pin, path, offset, limit, &mut body)?;
+            assert_eq!(sent, body.len() as u64);
+            Ok::<_, FetchError>(body)
+        })
+    };
+    for road in [TransportKind::WebTransport, TransportKind::WebSocket] {
+        super::client::remember(&authority, road);
+        for offset in [0, 1, 65_536, 699_999] {
+            let body = get("/big", offset, 700_000).await.unwrap().unwrap();
+            assert!(body == contents[offset as usize..], "{road:?} {offset}");
+        }
+        // Over TCP this body comes whole, as from a server that knows no ranges.
+        assert_eq!(get("/hello", 2, 5).await.unwrap().unwrap(), b"llo");
+        for past in [700_000, 900_000] {
+            assert!(
+                matches!(
+                    get("/big", past, 1 << 20).await.unwrap(),
+                    Err(FetchError::Status(416))
+                ),
+                "{road:?} {past}"
+            );
+        }
+        // The limit is on the whole file.
+        assert!(get("/big", 1, 699_999).await.unwrap().is_err(), "{road:?}");
+        assert!(matches!(
+            get("/elsewhere", 5, 16).await.unwrap(),
+            Err(FetchError::Status(404))
+        ));
+    }
+    let _ = fs::remove_file(file);
+}
+
+/// A released server refuses a WebTransport path with a query and sends whole files only.
+#[tokio::test]
+async fn a_file_continues_from_a_server_too_old_for_offsets() {
+    let certs = Arc::new(
+        super::cert::Certificates::new(CertificateConfig::dev(), Ipv4Addr::LOCALHOST.into())
+            .unwrap(),
+    );
+    let tls = certs.tls(true).unwrap();
+    let tls = web_transport_quinn::crypto::QuicServerConfig::try_from(tls).unwrap();
+    let mut quic = web_transport_quinn::crypto::server_config(Arc::new(tls)).unwrap();
+    quic.transport_config(Arc::new(quic_config()));
+    let endpoint =
+        quinn::Endpoint::server(quic, SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+    let authority = endpoint.local_addr().unwrap().to_string();
+    let old = tokio::spawn(async move {
+        let mut asked = Vec::new();
+        while asked.len() < 2 {
+            let conn = endpoint.accept().await.unwrap().await.unwrap();
+            let request = web_transport_quinn::Request::accept(conn).await.unwrap();
+            asked.push(request.url.query().map(str::to_owned));
+            if request.url.query().is_some() {
+                let not_found = web_transport_quinn::http::StatusCode::NOT_FOUND;
+                // Waits for the client to acknowledge it, which a client that hangs up may not.
+                tokio::spawn(request.reject(not_found));
+                continue;
+            }
+            let session = request.ok().await.unwrap();
+            let mut stream = session.open_uni().await.unwrap();
+            stream.write_all(&10u64.to_be_bytes()).await.unwrap();
+            stream.write_all(b"0123456789").await.unwrap();
+            stream.finish().unwrap();
+            stream.stopped().await.unwrap();
+        }
+        asked
+    });
+    let pin = certs.hash().unwrap();
+    let body = tokio::task::spawn_blocking(move || {
+        let mut body = Vec::new();
+        fetch_from(&authority, pin, "/file", 7, 10, &mut body).map(|_| body)
+    });
+    assert_eq!(body.await.unwrap().unwrap(), b"789");
+    assert_eq!(old.await.unwrap(), [Some("offset=7".to_owned()), None]);
+}
+
 /// More players update at once than the server sends files to: the rest wait their turn.
 #[tokio::test]
 async fn a_fetch_waits_out_a_server_busy_with_other_downloads() {

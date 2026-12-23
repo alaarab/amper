@@ -389,6 +389,15 @@ impl crate::Scene {
     /// Set before rendering each frame. Direction follows the primary light.
     pub fn set_sky(&mut self, source: &Source) {
         self.sky = Some(source.clone());
+        self.sky_reflections_only = false;
+    }
+
+    /// Give surfaces something to mirror without changing the picture otherwise. The sky is not
+    /// drawn and the frame keeps its own ambient light. Set before rendering each frame.
+    /// Extra views opened with their own target treat it like [`Self::set_sky`].
+    pub fn set_reflection_sky(&mut self, source: &Source) {
+        self.set_sky(source);
+        self.sky_reflections_only = true;
     }
 }
 pub(crate) fn cube(gpu: &GpuCx<'_>, preset: Preset) -> TextureView {

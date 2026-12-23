@@ -137,11 +137,11 @@ fn depth_slack(z:f32)->f32 {
 fn shutter(uv:vec2f,z:f32,size:vec2f)->vec2f {
     var path=motion(uv,z).xy-camera.extra.zw;
     if camera.blur.x>0. {
-        // Take the camera's share out of an object's vector. The rest of the scene has none.
+        // Take the camera's share out of a named object's vector. The rest of the scene has none.
         let object=textureLoad(vectors,vec2i(uv*vec2f(textureDimensions(vectors))),0);
         let clip=camera.previous*world(uv,z);
         let still=clip.xy/max(clip.w,0.000001)*vec2f(0.5,-0.5)+0.5-uv;
-        path=select(vec2f(0),object.xy-still,object.w>0.);
+        path=select(vec2f(0),object.xy-still,object.w>0.75);
     }
     let d=path*size*camera.lens.w;
     return d*min(1.,32./max(length(d),0.001));

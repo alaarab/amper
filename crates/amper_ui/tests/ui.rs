@@ -582,6 +582,61 @@ fn auto_scale_makes_a_phone_touch_sized_and_leaves_a_desktop_at_the_reference_sc
 }
 
 #[test]
+fn a_screen_with_a_max_scale_gives_the_extra_room_to_its_content() {
+    let source = |name: &str, cap: &str| {
+        let text = format!(
+            r#"{{"screen":"{name}", "layer":"menu", {cap}
+            "root":{{"box":{{"style":{{"size":["100%","100%"],"flex":"row"}},"children":[
+                {{"box":{{"id":"rail","style":{{"size":[600,"100%"]}},"children":[
+                    {{"button":{{"id":"play","style":{{"size":[200,64]}}}}}}
+                ]}}}},
+                {{"box":{{"id":"library","style":{{"size":["auto","100%"],"grow":1}}}}}}
+            ]}}}}}}"#
+        );
+        screen(Box::leak(text.into_boxed_str()))
+    };
+    let mut ui = Ui::default();
+    let plain = ui.load_screen(&source("plain", "")).unwrap();
+    let capped = ui
+        .load_screen(&source("capped", r#""max_scale":0.75,"#))
+        .unwrap();
+    ui.push(plain);
+    ui.push(capped);
+    let size = |ui: &Ui, on, id| ui.node_rect(ui.node(on, id).unwrap()).unwrap().size;
+
+    // Below the cap both screens are the same.
+    ui.layout([1280, 720]);
+    assert_eq!(ui.screen_scale(capped), Some(0.5));
+    for id in ["rail", "play", "library"] {
+        assert_eq!(size(&ui, capped, id), size(&ui, plain, id));
+    }
+
+    // Above it the rail and its button stop growing and the library takes the rest.
+    ui.layout([3840, 2160]);
+    assert_eq!(ui.layout_scale(), 1.5);
+    assert_eq!(size(&ui, plain, "rail"), Vec2::new(900.0, 2160.0));
+    assert_eq!(size(&ui, capped, "rail"), Vec2::new(450.0, 2160.0));
+    assert_eq!(size(&ui, capped, "play"), Vec2::new(150.0, 48.0));
+    assert_eq!(size(&ui, capped, "library"), Vec2::new(3390.0, 2160.0));
+
+    // The cap counts logical pixels, so a high-density display draws the same size finer.
+    ui.set_scale_factor(2.0);
+    ui.layout([3840, 2160]);
+    assert_eq!(size(&ui, capped, "rail").x, 900.0);
+    ui.set_scale_factor(1.0);
+
+    // The player's own scale still applies.
+    ui.set_scale(1.2);
+    ui.layout([3840, 2160]);
+    assert_eq!(size(&ui, capped, "rail").x, 540.0);
+
+    for bad in ["0", "-1", "17"] {
+        let cap = format!(r#""max_scale":{bad},"#);
+        assert!(ui.load_screen(&source("bad", &cap)).is_err());
+    }
+}
+
+#[test]
 fn a_flex_row_shrinks_to_fit_at_both_scales_and_respects_its_minimum() {
     let mut ui = Ui::default();
     let hud = ui

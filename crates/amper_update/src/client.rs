@@ -8,7 +8,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
     fs,
-    io::{self, Write},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     process::Command,
 };
@@ -89,7 +89,8 @@ pub fn plan(dir: &Path, remote: &Manifest) -> io::Result<Plan> {
 /// Downloads every planned file into [STAGING_DIR] under `dir`. `fetch` writes one file's body;
 /// each is checked against its listed size and hash as it arrives, so a short, long or altered
 /// body fails here and nothing in the install changes. `progress` receives byte counts as they
-/// are written. Fails with updates off ([updates_off]).
+/// are written. A failure deletes what had arrived; [download_resumable] keeps it for the next
+/// try. Fails with updates off ([updates_off]).
 pub fn download(
     dir: &Path,
     plan: &Plan,
@@ -98,36 +99,113 @@ pub fn download(
 ) -> io::Result<()> {
     refuse_when_off()?;
     let staging = dir.join(STAGING_DIR);
-    match fs::remove_dir_all(&staging) {
-        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
-        _ => {}
-    }
-    fs::create_dir_all(&staging)?;
-    let result = (|| {
-        for entry in &plan.files {
-            let staged = staging.join(&entry.sha256);
-            if staged.exists() {
-                continue;
+    remove_staging(&staging)?;
+    let result = download_resumable(
+        dir,
+        plan,
+        &mut |entry, offset, out| {
+            if offset > 0 {
+                return Err(invalid("a new download starts at its first byte"));
             }
-            let mut out = Checked {
-                file: fs::File::create(&staged)?,
-                hasher: Sha256::new(),
-                written: 0,
-                size: entry.size,
-                progress: &mut *progress,
-            };
-            fetch(entry, &mut out)?;
-            if out.written != entry.size || hex(&out.hasher.finalize_reset()) != entry.sha256 {
-                return Err(invalid(format!("download of {} did not match", entry.path)));
-            }
-            out.file.sync_all()?;
-        }
-        Ok(())
-    })();
+            fetch(entry, out)
+        },
+        progress,
+    );
     if result.is_err() {
         let _ = fs::remove_dir_all(&staging);
     }
     result
+}
+
+/// [download] that continues where an earlier call stopped. When it fails, the files that
+/// arrived and the part of the one being written stay in [STAGING_DIR]; the next call, for this
+/// or a newer release, uses what it still needs and deletes the rest. `fetch` writes one file's
+/// body from the given byte on. A kept part is hashed again first, so the finished file is
+/// checked whole. When a continued file does not match, it is fetched once more from its first
+/// byte. `progress` also receives the bytes that were already here. [cleanup] deletes
+/// everything kept, so call it when the game starts and not between tries.
+pub fn download_resumable(
+    dir: &Path,
+    plan: &Plan,
+    fetch: &mut dyn FnMut(&FileEntry, u64, &mut dyn Write) -> io::Result<()>,
+    progress: &mut dyn FnMut(u64),
+) -> io::Result<()> {
+    refuse_when_off()?;
+    let staging = dir.join(STAGING_DIR);
+    fs::create_dir_all(&staging)?;
+    prune(&staging, plan)?;
+    let mut done = BTreeSet::new();
+    for entry in &plan.files {
+        if !done.insert(entry.sha256.as_str()) {
+            continue;
+        }
+        let staged = staging.join(&entry.sha256);
+        if staged.exists() {
+            if hash_file(&staged)? == entry.sha256 {
+                progress(entry.size);
+                continue;
+            }
+            fs::remove_file(&staged)?;
+        }
+        let part = staging.join(format!("{}{PART_SUFFIX}", entry.sha256));
+        // Bytes of this file already counted, so a second pass over them is not.
+        let mut counted = 0;
+        loop {
+            let mut out = Checked::open(&part, entry.size, &mut counted, &mut *progress)?;
+            let offset = out.written;
+            if offset < entry.size || entry.size == 0 {
+                let fetched = fetch(entry, offset, &mut out);
+                if out.overrun {
+                    drop(out);
+                    fs::remove_file(&part)?;
+                    return Err(invalid(format!(
+                        "download of {} is longer than listed",
+                        entry.path
+                    )));
+                }
+                fetched?;
+            }
+            if out.written < entry.size {
+                return Err(invalid(format!("download of {} stopped early", entry.path)));
+            }
+            if hex(&out.hasher.finalize_reset()) == entry.sha256 {
+                out.file.sync_all()?;
+                drop(out);
+                fs::rename(&part, &staged)?;
+                break;
+            }
+            drop(out);
+            fs::remove_file(&part)?;
+            if offset == 0 {
+                return Err(invalid(format!("download of {} did not match", entry.path)));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Ends the name of a staged file that has not arrived whole.
+const PART_SUFFIX: &str = ".part";
+
+fn remove_staging(staging: &Path) -> io::Result<()> {
+    match fs::remove_dir_all(staging) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    }
+}
+
+/// Deletes what an earlier try left in `staging` for a file this plan does not need.
+fn prune(staging: &Path, plan: &Plan) -> io::Result<()> {
+    let needed: BTreeSet<&str> = plan.files.iter().map(|f| f.sha256.as_str()).collect();
+    for item in fs::read_dir(staging)? {
+        let item = item?;
+        let name = item.file_name();
+        let name = name.to_str().unwrap_or_default();
+        if !needed.contains(name.strip_suffix(PART_SUFFIX).unwrap_or(name)) {
+            fs::remove_file(item.path())?;
+        }
+    }
+    Ok(())
 }
 
 fn refuse_when_off() -> io::Result<()> {
@@ -144,18 +222,66 @@ struct Checked<'a> {
     hasher: Sha256,
     written: u64,
     size: u64,
+    /// The body went on past its listed size.
+    overrun: bool,
+    counted: &'a mut u64,
     progress: &'a mut dyn FnMut(u64),
+}
+
+impl<'a> Checked<'a> {
+    /// Opens the part of a file at `path`, hashing what is already there.
+    fn open(
+        path: &Path,
+        size: u64,
+        counted: &'a mut u64,
+        progress: &'a mut dyn FnMut(u64),
+    ) -> io::Result<Self> {
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)?;
+        let mut out = Self {
+            file,
+            hasher: Sha256::new(),
+            written: 0,
+            size,
+            overrun: false,
+            counted,
+            progress,
+        };
+        if out.file.metadata()?.len() > size {
+            out.file.set_len(0)?;
+        }
+        let mut chunk = vec![0; 64 << 10];
+        loop {
+            let count = out.file.read(&mut chunk)?;
+            if count == 0 {
+                return Ok(out);
+            }
+            out.took(&chunk[..count]);
+        }
+    }
+
+    fn took(&mut self, bytes: &[u8]) {
+        self.hasher.update(bytes);
+        self.written += bytes.len() as u64;
+        if self.written > *self.counted {
+            (self.progress)(self.written - *self.counted);
+            *self.counted = self.written;
+        }
+    }
 }
 
 impl Write for Checked<'_> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         if self.written + buf.len() as u64 > self.size {
+            self.overrun = true;
             return Err(invalid("download longer than listed"));
         }
         self.file.write_all(buf)?;
-        self.hasher.update(buf);
-        self.written += buf.len() as u64;
-        (self.progress)(buf.len() as u64);
+        self.took(buf);
         Ok(buf.len())
     }
 

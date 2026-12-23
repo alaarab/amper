@@ -478,6 +478,27 @@ fn copy(ui: &mut Ui, clipboard: &mut dyn Clipboard, cut: bool) -> bool {
     true
 }
 
+/// Sends the canvas a copy of a key event another element received. Returns false when the game's
+/// handler prevented the browser's own use of the key.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn repeat_key(canvas: &web_sys::EventTarget, key: &web_sys::KeyboardEvent) -> bool {
+    use wasm_bindgen::JsCast;
+    // An event has every field its init dictionary reads.
+    web_sys::KeyboardEvent::new_with_keyboard_event_init_dict(
+        &key.type_(),
+        key.unchecked_ref::<web_sys::KeyboardEventInit>(),
+    )
+    .and_then(|copy| canvas.dispatch_event(&copy))
+    .unwrap_or(true)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn function_key(key: &web_sys::KeyboardEvent) -> bool {
+    key.key()
+        .strip_prefix('F')
+        .is_some_and(|number| number.parse::<u8>().is_ok())
+}
+
 #[cfg(target_arch = "wasm32")]
 mod web {
     use super::*;
@@ -573,6 +594,7 @@ mod web {
                 "paste",
                 "select",
                 "keydown",
+                "keyup",
                 "blur",
                 "focus",
             ] {
@@ -603,8 +625,25 @@ mod web {
                     "beforeinput" | "input" | "select" if !shared.composing.get() => {
                         enqueue(&shared, &input, name == "input")
                     }
+                    "keyup" => {
+                        if let Some(key) = event.dyn_ref::<KeyboardEvent>()
+                            && function_key(key)
+                        {
+                            repeat_key(&canvas, key);
+                        }
+                    }
                     "keydown" => {
                         event.stop_propagation();
+                        // A function key types nothing: it is the game's, and the field keeps
+                        // the keyboard.
+                        if let Some(key) = event.dyn_ref::<KeyboardEvent>()
+                            && function_key(key)
+                        {
+                            if !repeat_key(&canvas, key) {
+                                key.prevent_default();
+                            }
+                            return;
+                        }
                         if let Ok(key) = event.dyn_into::<KeyboardEvent>()
                             && !key.is_composing()
                         {

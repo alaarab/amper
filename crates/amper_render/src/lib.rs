@@ -520,6 +520,7 @@ pub struct Scene {
     frame_inputs: FrameInputs,
     has_game_uniform: bool,
     sky: Option<sky::Source>,
+    sky_reflections_only: bool,
     environment: Option<environment::Effects>,
     camera_effects: Option<CameraEffects>,
     camera_cut: bool,
@@ -587,6 +588,7 @@ impl Scene {
             frame_inputs: FrameInputs::default(),
             has_game_uniform: false,
             sky: None,
+            sky_reflections_only: false,
             environment: None,
             camera_effects: None,
             camera_cut: false,
@@ -1272,6 +1274,7 @@ impl Scene {
         self.has_game_uniform = false;
         self.clear_override = None;
         self.sky = None;
+        self.sky_reflections_only = false;
         self.environment = None;
         self.camera_cut = false;
         self.fog_override = None;

@@ -3,6 +3,8 @@
 use super::DisplayOutput;
 #[cfg(not(target_arch = "wasm32"))]
 use super::SurfaceStatus;
+#[cfg(not(target_arch = "wasm32"))]
+use super::placement::Place;
 #[cfg(target_arch = "wasm32")]
 use super::present_check::{
     PresentCheck, PresentOutcome, PresentResult, PresentStatus, present_status,
@@ -261,6 +263,9 @@ pub(crate) struct WindowSize {
     held: Option<[u32; 2]>,
     /// When the latest request for `held` was made, until it is answered.
     asked: Option<crate::clock::Instant>,
+    /// The size an opening window without a resolution was given. Moving it to its output can
+    /// change the scale factor, which must not resize it.
+    opened: Option<[u32; 2]>,
 }
 
 #[cfg(any(test, not(target_arch = "wasm32")))]
@@ -272,6 +277,27 @@ impl WindowSize {
             .flatten()
             .map(|mode| [mode.width, mode.height]);
         self.asked = self.held.map(|_| now);
+        self.opened = None;
+    }
+
+    /// The window opens where the player left it, at `size` rather than the resolution of the
+    /// settings. A maximized window has the size the window system picks.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn placed(&mut self, place: Option<&Place>) {
+        let Some(place) = place else { return };
+        match &mut self.held {
+            Some(held) => *held = place.size,
+            None => self.opened = Some(place.size),
+        }
+        if place.maximized {
+            self.asked = None;
+        }
+    }
+
+    /// The window has come to rest, so a later scale change is the player's own move.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn rested(&mut self) {
+        self.opened = None;
     }
 
     /// Neither an exact rollback nor a primary fallback is a new player resize request.
@@ -291,7 +317,7 @@ impl WindowSize {
     /// The physical size to write back when the scale factor changes, so the window keeps its pixels.
     pub fn scale_changed(&mut self, now: crate::clock::Instant) -> Option<[u32; 2]> {
         self.asked = self.held.map(|_| now);
-        self.held
+        self.held.or(self.opened)
     }
 
     /// A size the player dragged the window to. It is held from then on and is not a refusal.
@@ -334,8 +360,10 @@ pub fn apply_window_mode(
     window: &Window,
     display: &DisplaySettings,
     status: &mut DisplayStatus,
-) -> Fitted {
-    apply_with_snapshot(window, display, status, None).0
+    place: Option<&Place>,
+) -> (Fitted, Option<Place>) {
+    let (fitted, _, placed) = apply_with_snapshot(window, display, status, None, place, true);
+    (fitted, placed)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -344,7 +372,9 @@ pub(super) fn apply_with_snapshot(
     display: &DisplaySettings,
     status: &mut DisplayStatus,
     snapshot: Option<&WindowSnapshot>,
-) -> (Fitted, Option<Resolution>) {
+    place: Option<&Place>,
+    opening: bool,
+) -> (Fitted, Option<Resolution>, Option<Place>) {
     let (monitors, current) = list_outputs(window, status);
     let target = snapshot.and_then(|saved| saved.target(&monitors));
     let fitted = target.map_or_else(
@@ -359,7 +389,7 @@ pub(super) fn apply_with_snapshot(
                 .and_then(|t| t.mode)
                 .is_some_and(|m| Some(m) != fitted.mode))
     {
-        return (fitted, None);
+        return (fitted, None, None);
     }
     let monitor = fitted.monitor.map(|index| monitors[index].0.clone());
     let fullscreen = match fitted.display.window_mode {
@@ -391,11 +421,30 @@ pub(super) fn apply_with_snapshot(
         }
         _ => fullscreen,
     };
+    // A window already on screen stays where the player has it.
+    let returning = opening || window.fullscreen().is_some();
     if window.fullscreen() != fullscreen {
         window.set_fullscreen(fullscreen);
     }
+    let mut placed = None;
     if fitted.display.window_mode == WindowMode::Windowed {
-        let size = match restored_size.or(fitted.display.resolution) {
+        placed = place
+            .filter(|_| returning && target.is_none())
+            .and_then(|place| place.restore(&fitted.display, &status.outputs));
+        let position = placed
+            .as_ref()
+            .and_then(|place| place.position)
+            .filter(|_| status.placement);
+        // Move first: the size is in physical pixels of the output the window ends up on.
+        if let Some([x, y]) = position {
+            window.set_outer_position(winit::dpi::PhysicalPosition::new(x, y));
+        }
+        let placed_size = placed.as_ref().map(|place| Resolution {
+            width: place.size[0],
+            height: place.size[1],
+            refresh_millihz: None,
+        });
+        let size = match restored_size.or(placed_size).or(fitted.display.resolution) {
             Some(mode) => {
                 // The window system may answer later or with another size; [WindowSize] checks it.
                 let _ = window.request_inner_size(PhysicalSize::new(mode.width, mode.height));
@@ -410,6 +459,7 @@ pub(super) fn apply_with_snapshot(
         {
             window.set_outer_position(position);
         } else if status.placement
+            && position.is_none()
             && let Some(index) = fitted.display.monitor
             && Some(index) != current
         {
@@ -417,7 +467,7 @@ pub(super) fn apply_with_snapshot(
             window.set_outer_position(winit::dpi::PhysicalPosition::new(x, y));
         }
     }
-    (fitted, restored_size)
+    (fitted, restored_size, placed)
 }
 
 /// Applies `display` to the canvas. The browser has no exclusive fullscreen or output list.

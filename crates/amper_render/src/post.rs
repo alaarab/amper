@@ -894,7 +894,8 @@ pub struct CameraEffects {
     pub sharpening: f32,
     /// Reconstruct the scene at output resolution when rendering at a different size.
     pub spatial_upscale: bool,
-    /// Blur only what moves by itself. A camera move then leaves the scene sharp.
+    /// Blur only draws inside [`Scene::with_motion_id`](crate::Scene::with_motion_id). A camera
+    /// move, and anything without an identity, then stays sharp.
     pub object_blur_only: bool,
 }
 

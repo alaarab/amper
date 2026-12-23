@@ -6,7 +6,7 @@ use amper_client::{
     input::ActionId,
     render::{Look, MaterialModule, MaterialPass, MaterialPhase, ModelId},
     shell::ShellEvent,
-    ui::{Kind, LayerName, MenuActions, SlotId},
+    ui::{Kind, LayerName, MenuActions, ScreenId, SlotId},
 };
 use serde_json::json;
 
@@ -21,7 +21,8 @@ const SCREEN: &[u8] = br#"{
         {"text_input": {"id": "input", "bind": "chat.input", "on": {"submit": "send", "change": "changed"},
             "style": {"size": [300, 40], "font": "Inter", "font_size": 20, "background": [0.1, 0.1, 0.1, 1]}}},
         {"button": {"id": "send", "on": {"activate": "send"},
-            "style": {"size": [120, 44], "background": [0.2, 0.2, 0.2, 1]}}}
+            "style": {"size": [120, 44], "background": [0.2, 0.2, 0.2, 1]}}},
+        {"slider": {"id": "volume", "bind": "chat.volume", "style": {"size": [120, 44]}}}
     ]}}
 }"#;
 
@@ -41,7 +42,7 @@ const ACTIONS: &[u8] = br#"{"contexts":{
         "ui_text_back":{"kind":"button","bindings":[{"device":"keyboard_mouse","control":"Escape"}]}
     }},
     "match":{"priority":10,"actions":{
-        "cast":{"kind":"button","bindings":[{"device":"keyboard_mouse","control":"KeyQ"}]},
+        "cast":{"kind":"button","bindings":[{"device":"keyboard_mouse","control":"KeyQ"},{"device":"keyboard_mouse","control":"F7"}]},
         "forward":{"kind":"button","bindings":[{"device":"keyboard_mouse","control":"KeyW"}]}
     }}
 }}"#;
@@ -58,6 +59,11 @@ pub struct Check {
     casts: u32,
     cast_held: bool,
     slot: SlotId,
+    /// Whether the next Send closes the menu, and the menu while it is closed.
+    close_on_send: bool,
+    hidden: Option<ScreenId>,
+    /// How often the page went away while `data-save-away` was set, saved in `suspended`.
+    put_away: u32,
     sent: Vec<String>,
     changes: usize,
     /// Times the page was hidden and shown again.
@@ -89,6 +95,7 @@ impl Check {
         cx.ui
             .load_font(&DataPath::from_bytes("Inter-Regular.ttf", FONT, 0))?;
         let slot = cx.ui.model().declare("chat.input", Kind::Text);
+        cx.ui.model().declare("chat.volume", Kind::Float);
         let screen = cx
             .ui
             .load_screen(&DataPath::from_bytes("chat.json", SCREEN, 0))?;
@@ -130,6 +137,9 @@ impl Check {
             casts: 0,
             cast_held: false,
             slot,
+            close_on_send: false,
+            hidden: None,
+            put_away: 0,
             sent: Vec::new(),
             changes: 0,
             visibility: [0; 2],
@@ -185,6 +195,12 @@ impl Game for Check {
                     let voice = cx.audio.play(self.tone, Emit::Ui, &PlayParams::default());
                     self.plays[usize::from(voice.is_none())] += 1;
                 }
+                "close-on-send" => self.close_on_send = true,
+                "show" => {
+                    if let Some(screen) = self.hidden.take() {
+                        cx.ui.push(screen);
+                    }
+                }
                 #[cfg(feature = "net")]
                 "leave" => {
                     if let Some(session) = &mut self.session {
@@ -212,6 +228,10 @@ impl Game for Check {
             self.sent
                 .push(cx.ui.model().text(self.slot).unwrap_or_default().to_owned());
             cx.ui.model().replace_text(self.slot, "");
+            if std::mem::take(&mut self.close_on_send) {
+                self.hidden = cx.ui.top(LayerName::Menu);
+                cx.ui.pop(LayerName::Menu);
+            }
         }
         let editing = cx.ui.is_editing();
         self.menu.set_contexts(cx.input, editing, &[]);
@@ -262,8 +282,23 @@ impl Game for Check {
         }
     }
 
-    fn shell_event(&mut self, event: &ShellEvent, _: &mut ShellCx<'_>) {
+    /// The browser may never show the page again, so a game saves here.
+    fn suspended(&mut self, cx: &mut ShellCx<'_>) {
+        if self.canvas.has_attribute("data-save-away") {
+            self.put_away += 1;
+            cx.settings
+                .game
+                .insert("put_away".into(), self.put_away.into());
+            cx.shell.save_settings = true;
+        }
+    }
+
+    fn shell_event(&mut self, event: &ShellEvent, cx: &mut ShellCx<'_>) {
         if let ShellEvent::Visibility(visible) = event {
+            if !visible && self.canvas.has_attribute("data-save-hidden") {
+                cx.settings.game.insert("hidden_save".into(), true.into());
+                cx.shell.save_settings = true;
+            }
             self.visibility[usize::from(*visible)] += 1;
             self.record_resumed_frame = *visible;
             // No frame runs while the page is hidden, so this cannot wait for `ui`.

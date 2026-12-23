@@ -11,6 +11,7 @@
 //! - [`Release`]: a directory served as `manifest.json` plus files addressed by hash.
 //! - [`plan`]: the files a client lacks, computed without trusting local timestamps.
 //! - [`download`]: fetch those files into a staging directory, checking size and hash.
+//! - [`download_resumable`]: the same, but a try that fails keeps its bytes for the next one.
 //! - [`apply`]: swap staged files into place, keeping a backup until the next start.
 //! - [`cleanup`]: remove backups and staging left by an earlier run.
 //! - [`relaunch`]: start the new executable and exit the current one.
@@ -54,6 +55,7 @@
 //! client asks for its own ([PLATFORM], [manifest_path], [file_path]).
 //!
 //! The transport is the caller's: [download] takes a fetch function that writes one file's body.
+//! With [download_resumable] that function also gets the byte to start at.
 //!
 //! Setting `AMPER_NO_UPDATE` ([NO_UPDATE_ENV]) turns updates off for the process: [plan] finds
 //! nothing to fetch, and [download] and [apply] refuse. A build under test then stays the build
@@ -66,7 +68,7 @@ mod manifest;
 mod regions;
 mod release;
 
-pub use client::{Plan, apply, cleanup, download, plan, relaunch};
+pub use client::{Plan, apply, cleanup, download, download_resumable, plan, relaunch};
 pub use manifest::{FileEntry, Manifest, hash_file, safe_path};
 pub use regions::{MAX_REGIONS, Region, check_regions, parse_regions, regions_json};
 pub use release::{Release, Releases, Response};

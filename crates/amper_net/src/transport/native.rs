@@ -21,9 +21,22 @@ pub use cert::{CertificateConfig, pem_cert_hash};
 #[cfg(feature = "client-native")]
 pub use client::{NativeClient, connect, connect_websocket, connect_webtransport};
 #[cfg(feature = "client-native")]
-pub use fetch::{FetchError, fetch, fetch_status, https_get, webtransport_get};
+pub use fetch::{FetchError, fetch, fetch_from, fetch_status, https_get, webtransport_get};
 #[cfg(feature = "server")]
 pub use server::{FileReply, FileRoutes, QuicServer, ServerConfig};
+
+/// The query that asks a WebTransport file session to start partway.
+const OFFSET_QUERY: &str = "offset=";
+
+/// The value of a header in an HTTP/1.x head.
+fn header<'a>(head: &'a str, name: &str) -> Option<&'a str> {
+    head.split("\r\n")
+        .skip(1)
+        .take_while(|line| !line.is_empty())
+        .filter_map(|line| line.split_once(':'))
+        .find(|(key, _)| key.trim().eq_ignore_ascii_case(name))
+        .map(|(_, value)| value.trim())
+}
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 

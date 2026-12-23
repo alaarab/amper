@@ -35,7 +35,8 @@ To run the samples on a fresh simulator, start the `ios` lane by hand:
 `gitboy ci run OWNER/amper --lane ios --ref BRANCH`. The `ios-sim` job
 (`ci/ios-sim.sh`) builds `hello_window`, `touch_controls` and `sign_in`,
 launches each one, backgrounds and resumes it, and keeps screenshots and logs
-as the `ios-sim` artifact. A host with a
+as the `ios-sim` artifact. It also closes `touch_controls` in the background and
+checks that what it saved in its suspend hook is there on the next start. A host with a
 shared simulator queue sets `AMPER_SIM_WRAPPER` to its command prefix.
 
 The same script runs each sample a second time in landscape. It sets
@@ -136,7 +137,9 @@ main thread, as in `crates/amper_client/examples/hello_window.rs`. Winit
 enters UIApplicationMain and creates the window when UIKit activates the
 app. The shell selects Metal, releases the surface and pauses audio on
 suspend, then recreates the surface and resumes the game on activation.
-Use the game's suspend hook to save progress.
+Use the game's suspend hook to save progress. `cx.shell.save_settings = true` saves the
+settings before the hook's caller returns to iOS, which may end a suspended app without
+another event.
 
 Settings and the pipeline cache resolve
 their root through `dirs` to the app container's `Library/Application Support`.

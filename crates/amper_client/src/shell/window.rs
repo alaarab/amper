@@ -131,6 +131,8 @@ where
     }
     #[cfg(all(target_arch = "wasm32", feature = "heap-scopes"))]
     export_heap_scopes()?;
+    #[cfg(not(target_arch = "wasm32"))]
+    let placement = super::placement::Placement::load(config.settings_key);
     #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
     let mut app = App {
         skip_intro: false,
@@ -167,6 +169,10 @@ where
         window_status: WindowStatus::default(),
         #[cfg(not(target_arch = "wasm32"))]
         window_size: display::WindowSize::default(),
+        #[cfg(not(target_arch = "wasm32"))]
+        placement: Rc::new(RefCell::new(placement)),
+        #[cfg(target_os = "windows")]
+        open_maximized: false,
         error: None,
         traces,
         #[cfg(not(target_arch = "wasm32"))]
@@ -267,6 +273,8 @@ struct Live<G> {
     notify_applied: bool,
     #[cfg(not(target_arch = "wasm32"))]
     window_size: display::WindowSize,
+    #[cfg(not(target_arch = "wasm32"))]
+    placement: Rc<RefCell<super::placement::Placement>>,
     acquired: Option<Acquired>,
     #[cfg(not(target_arch = "wasm32"))]
     menu: Option<FirstSceneDeadline>,
@@ -316,6 +324,29 @@ impl<G: Game> LifecycleTarget for Live<G> {
 
     fn game_resumed(&mut self) {
         self.runtime.game_resumed();
+    }
+}
+
+/// Saves if the game asked for it, with the display the player kept: `confirmed`, or while the
+/// startup menu is open the one kept there.
+fn save_if_asked<G: Game>(runtime: &mut Runtime<G>, confirmed: &DisplaySettings, key: &str) {
+    if !runtime.take_save_request() {
+        return;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(menu) = &runtime.menu_display {
+        let kept = menu.kept.clone();
+        save_display(runtime, key, kept);
+        return;
+    }
+    save_display(runtime, key, confirmed.clone());
+}
+
+fn save_display<G: Game>(runtime: &mut Runtime<G>, key: &str, display: DisplaySettings) {
+    runtime.video_save_failed = false;
+    if let Err(error) = runtime.save_settings(key, display) {
+        runtime.video_save_failed = true;
+        warn(&format!("could not save settings: {error}"));
     }
 }
 
@@ -586,6 +617,8 @@ impl<G: Game> Live<G> {
             #[cfg(not(target_arch = "wasm32"))]
             window_size: &mut self.window_size,
             #[cfg(not(target_arch = "wasm32"))]
+            placement: &self.placement,
+            #[cfg(not(target_arch = "wasm32"))]
             snapshot: self.rollback.as_ref(),
             reverting: false,
             #[cfg(target_arch = "wasm32")]
@@ -655,12 +688,13 @@ impl<G: Game> Live<G> {
         self.save_display(key, self.confirm.confirmed().clone());
     }
 
+    /// Does a save the game asked for without waiting for the next frame's requests.
+    fn save_if_asked(&mut self, key: &str) {
+        save_if_asked(&mut self.runtime, self.confirm.confirmed(), key);
+    }
+
     fn save_display(&mut self, key: &str, display: DisplaySettings) {
-        self.runtime.video_save_failed = false;
-        if let Err(error) = self.runtime.save_settings(key, display) {
-            self.runtime.video_save_failed = true;
-            warn(&format!("could not save settings: {error}"));
-        }
+        save_display(&mut self.runtime, key, display);
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -682,6 +716,8 @@ impl<G: Game> Live<G> {
             notify_applied: &mut self.notify_applied,
             #[cfg(not(target_arch = "wasm32"))]
             window_size: &mut self.window_size,
+            #[cfg(not(target_arch = "wasm32"))]
+            placement: &self.placement,
             #[cfg(not(target_arch = "wasm32"))]
             snapshot: self.rollback.as_ref(),
             reverting: false,
@@ -742,6 +778,8 @@ struct DisplayApplier<'a, G> {
     notify_applied: &'a mut bool,
     #[cfg(not(target_arch = "wasm32"))]
     window_size: &'a mut display::WindowSize,
+    #[cfg(not(target_arch = "wasm32"))]
+    placement: &'a RefCell<super::placement::Placement>,
     #[cfg(not(target_arch = "wasm32"))]
     snapshot: Option<&'a display::WindowSnapshot>,
     reverting: bool,
@@ -862,11 +900,13 @@ impl<G: Game> DisplayHost for DisplayApplier<'_, G> {
             outputs::forget_stale_name(&mut display, applied);
         }
         #[cfg(not(target_arch = "wasm32"))]
-        let (fitted, restored_size) = display::apply_with_snapshot(
+        let (fitted, restored_size, placed) = display::apply_with_snapshot(
             self.window,
             &display,
             self.runtime.display_mut(),
             if self.reverting { self.snapshot } else { None },
+            self.placement.borrow().place(),
+            false,
         );
         #[cfg(not(target_arch = "wasm32"))]
         if self.reverting && self.snapshot.is_some() && restored_size.is_none() {
@@ -885,6 +925,11 @@ impl<G: Game> DisplayHost for DisplayApplier<'_, G> {
             self.window_size.request(&display, Instant::now());
             if self.reverting {
                 self.window_size.restored(restored_size);
+            } else {
+                self.window_size.placed(placed.as_ref());
+            }
+            if placed.is_some_and(|place| place.maximized) {
+                self.window.set_maximized(true);
             }
         }
         *self.acquired = None;
@@ -1179,6 +1224,12 @@ struct App<G, F> {
     /// The windowed size asked for before the surface exists. `Live` takes it over.
     #[cfg(not(target_arch = "wasm32"))]
     window_size: display::WindowSize,
+    /// Where the player left the windowed window.
+    #[cfg(not(target_arch = "wasm32"))]
+    placement: Rc<RefCell<super::placement::Placement>>,
+    /// The window opens maximized once it is shown. Maximizing a hidden one shows it blank.
+    #[cfg(target_os = "windows")]
+    open_maximized: bool,
     error: Option<Error>,
     traces: Rc<RefCell<Traces>>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -1290,7 +1341,7 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
                     }
                     #[cfg(target_os = "windows")]
                     if surface.playing() {
-                        reveal(&mut self.hidden_since, window);
+                        reveal(&mut self.hidden_since, window, self.open_maximized);
                     }
                 }
                 let game = make(cx)?;
@@ -1571,6 +1622,8 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
         let mut live = Live {
             #[cfg(not(target_arch = "wasm32"))]
             window_size: std::mem::take(&mut self.window_size),
+            #[cfg(not(target_arch = "wasm32"))]
+            placement: Rc::clone(&self.placement),
             runtime,
             surface,
             renderer,
@@ -1657,7 +1710,7 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
             .hidden_since
             .is_some_and(|since| since.elapsed() >= REVEAL_WITHOUT_FRAME)
         {
-            reveal(&mut self.hidden_since, window);
+            reveal(&mut self.hidden_since, window, self.open_maximized);
         }
         if self.config.intro == crate::Intro::Amperhall
             && self.live.as_ref().is_none_or(|live| live.surface.playing())
@@ -2138,7 +2191,7 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
         let first_present = presented && !live.first_present_marked;
         #[cfg(target_os = "windows")]
         if first_present {
-            reveal(&mut self.hidden_since, window);
+            reveal(&mut self.hidden_since, window, self.open_maximized);
         }
         #[cfg(not(target_arch = "wasm32"))]
         if first_present {
@@ -2291,6 +2344,46 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
         Ok(())
     }
 
+    /// Saves where the player left the window once it holds still, or at once when `closing`.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn remember_place(&mut self, closing: bool) {
+        let mut placement = self.placement.borrow_mut();
+        if !placement.pending() || !closing && !placement.settled(Instant::now()) {
+            return;
+        }
+        let (Some(live), Some(window)) = (&mut self.live, &self.window) else {
+            return;
+        };
+        // Minimized, or showing a display the player has not kept: look again later.
+        if self.window_status.minimized
+            || live.runtime.menu_display.is_some()
+            || live.confirm.remaining(Instant::now()).is_some()
+            || live.confirm.recovering()
+            || live.window_size.waiting()
+        {
+            return;
+        }
+        live.window_size.rested();
+        let display = live.confirm.applied();
+        if crate::mobile::detect()
+            || display.window_mode != super::WindowMode::Windowed
+            || window.fullscreen().is_some()
+        {
+            placement.skip();
+            return;
+        }
+        let position = window.outer_position().ok().map(Into::into);
+        if placement.record(
+            display,
+            window.inner_size().into(),
+            position,
+            window.is_maximized(),
+        ) && let Err(error) = placement.save(self.config.settings_key)
+        {
+            warn(&format!("could not save the window's place: {error}"));
+        }
+    }
+
     /// Creates a window from the config, with the title and canvas the shell knows.
     fn create_window(
         &mut self,
@@ -2395,13 +2488,18 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
             // A fresh window is not fullscreen or at the saved size until the mode is applied.
             let fitted = {
                 let live = self.live.as_mut().expect("live");
-                display::apply_window_mode(
+                let applied = display::apply_window_mode(
                     &window,
                     &requested,
                     live.runtime.display_mut(),
                     #[cfg(target_arch = "wasm32")]
                     &self.fullscreen,
-                )
+                    #[cfg(not(target_arch = "wasm32"))]
+                    None,
+                );
+                #[cfg(not(target_arch = "wasm32"))]
+                let (applied, _) = applied;
+                applied
             };
             if fitted.display != requested {
                 self.live
@@ -2547,14 +2645,30 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> Applicat
             &mut status,
             #[cfg(target_arch = "wasm32")]
             &self.fullscreen,
+            #[cfg(not(target_arch = "wasm32"))]
+            self.placement.borrow().place(),
         );
+        #[cfg(not(target_arch = "wasm32"))]
+        let (fitted, placed) = fitted;
         let save_fitted = fitted.display != requested;
         if save_fitted {
             self.settings.as_mut().expect("initial settings").display = fitted.display.clone();
         }
         let settings = fitted.display.clone();
         #[cfg(not(target_arch = "wasm32"))]
-        self.window_size.request(&settings, Instant::now());
+        {
+            self.window_size.request(&settings, Instant::now());
+            self.window_size.placed(placed.as_ref());
+            let maximized = placed.is_some_and(|place| place.maximized);
+            #[cfg(target_os = "windows")]
+            {
+                self.open_maximized = maximized;
+            }
+            #[cfg(not(target_os = "windows"))]
+            if maximized {
+                window.set_maximized(true);
+            }
+        }
         status.applied = Some(DisplayApplied::new(
             &fitted,
             settings.present_mode,
@@ -2590,6 +2704,8 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> Applicat
             if !self.lifecycle.suspend(live, release_surface) {
                 return;
             }
+            // The next frame would save, but the platform may end the app before it comes.
+            live.save_if_asked(self.config.settings_key);
             #[cfg(target_os = "android")]
             {
                 // The surface is gone with the window; the resume creates a new one.
@@ -2717,6 +2833,10 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> Applicat
                 | WindowEvent::Occluded(_)
         ) {
             self.window_status.update(&window);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if matches!(event, WindowEvent::Moved(_) | WindowEvent::Resized(_)) {
+            self.placement.borrow_mut().touched(Instant::now());
         }
         // Outputs can change while the game is in the background. The mode lists are kept
         // while the outputs are the same ones.
@@ -2895,6 +3015,8 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> Applicat
             Wake::Visibility => {
                 if let Some(live) = &mut self.live {
                     live.runtime.poll_platform(&mut live.clock);
+                    // A hidden page draws no frame, and the browser may drop it.
+                    live.save_if_asked(self.config.settings_key);
                 }
                 if let Some(window) = &self.window {
                     window.request_redraw();
@@ -2917,14 +3039,23 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> Applicat
         {
             self.fail(event_loop, error);
         }
+        self.remember_place(false);
         #[cfg(all(test, target_os = "linux"))]
         if self.live.is_some() && !event_loop.exiting() {
             menu_tests::drive(self, event_loop);
         }
     }
 
+    /// The page is closing or going to another address for good. The browser says so only here,
+    /// and the game gets the same last chance to save as when the app is put away.
+    #[cfg(target_arch = "wasm32")]
+    fn exiting(&mut self, event_loop: &ActiveEventLoop) {
+        self.suspended(event_loop);
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        self.remember_place(true);
         if let Some(live) = &self.live
             && live.runtime.debug_connected()
         {
@@ -3181,9 +3312,12 @@ const REVEAL_WITHOUT_FRAME: std::time::Duration = std::time::Duration::from_secs
 
 /// Shows a window that opened hidden (`attributes`) and gives it the keyboard.
 #[cfg(target_os = "windows")]
-fn reveal(hidden_since: &mut Option<Instant>, window: &Window) {
+fn reveal(hidden_since: &mut Option<Instant>, window: &Window, maximized: bool) {
     if hidden_since.take().is_some() {
         window.set_visible(true);
+        if maximized {
+            window.set_maximized(true);
+        }
         window.focus_window();
     }
 }
@@ -3524,6 +3658,116 @@ mod tests {
         display.window_mode = crate::shell::WindowMode::Windowed;
         display.resolution = None;
         assert_eq!(size(&display), default);
+    }
+
+    /// Counts its suspends in the settings, and asks for a save and a quit when told to.
+    #[derive(Default)]
+    struct Saver {
+        put_away: u64,
+        save: bool,
+        quit: bool,
+    }
+
+    impl Game for Saver {
+        fn simulate(&mut self, _: &mut crate::app::SimCx<'_>) {}
+        fn present(&mut self, _: &mut crate::app::PresentCx<'_>) {}
+        fn ui(&mut self, _: &mut crate::app::UiCx<'_>) {}
+        fn suspended(&mut self, cx: &mut crate::app::ShellCx<'_>) {
+            self.put_away += 1;
+            cx.settings
+                .game
+                .insert("put_away".into(), self.put_away.into());
+            cx.shell.save_settings = self.save;
+            cx.shell.quit = self.quit;
+        }
+    }
+
+    /// Runs `check` with a game and a function that suspends it as the shell does, against an
+    /// empty settings folder. The function returns what is on disk before any later frame.
+    fn suspending(
+        name: &str,
+        check: impl FnOnce(&mut Runtime<Saver>, &dyn Fn(&mut Runtime<Saver>) -> Option<Settings>),
+    ) {
+        use crate::settings::TEST_CONFIG;
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.scratch")
+            .join(format!("suspend-{name}-{}", std::process::id()));
+        let file = dir.join("player/settings.json");
+        let previous = TEST_CONFIG.replace(Some(dir.clone()));
+        let mut runtime = Runtime::new(
+            &AppConfig::default(),
+            Settings::default(),
+            Box::new(crate::platform::Desktop),
+            None,
+            false,
+            |_| Ok(Saver::default()),
+        )
+        .unwrap();
+        check(&mut runtime, &|runtime| {
+            runtime.game_suspended();
+            save_if_asked(runtime, &DisplaySettings::default(), "player");
+            file.exists().then(|| Settings::load("player").unwrap())
+        });
+        TEST_CONFIG.set(previous);
+        if dir.exists() {
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_save_asked_for_while_suspending_is_on_disk_before_the_next_frame() {
+        suspending("save", |runtime, suspend| {
+            assert!(suspend(runtime).is_none(), "nobody asked for a save");
+            runtime.game.save = true;
+            assert_eq!(suspend(runtime).unwrap().game["put_away"], 2);
+            // The app comes back and goes again: the later state replaces the earlier one.
+            runtime.game_resumed();
+            assert_eq!(suspend(runtime).unwrap().game["put_away"], 3);
+            // An earlier save leaves no request behind for a suspend that asks for none.
+            runtime.game.save = false;
+            assert_eq!(suspend(runtime).unwrap().game["put_away"], 3);
+        });
+    }
+
+    #[test]
+    fn a_save_while_suspending_leaves_the_other_requests_for_the_next_frame() {
+        suspending("requests", |runtime, suspend| {
+            runtime.game.save = true;
+            runtime.game.quit = true;
+            assert!(suspend(runtime).is_some());
+            let left = runtime.shell_requests();
+            assert!(left.quit, "the save dropped the request to quit");
+            assert!(!left.save_settings, "the next frame would save again");
+        });
+    }
+
+    #[test]
+    fn a_save_while_suspending_leaves_out_a_display_choice_the_player_has_not_kept() {
+        suspending("display", |runtime, suspend| {
+            runtime.game.save = true;
+            let default = DisplaySettings::default();
+            let choice = |cap| DisplaySettings {
+                frame_cap: Some(cap),
+                ..Default::default()
+            };
+            // Shown on trial after the first scene: the confirmed settings are still the default.
+            runtime.settings_mut().display = choice(73);
+            assert_eq!(suspend(runtime).unwrap().display, default);
+
+            // The startup menu is open. A kept choice is saved, a later one only shown is not.
+            runtime.start_menu_display(&default);
+            runtime.shell_callback(|_, cx| {
+                cx.settings.display = choice(48);
+                cx.shell.confirm_display = true;
+            });
+            runtime.settings_mut().display = choice(73);
+            assert_eq!(suspend(runtime).unwrap().display, choice(48));
+            assert_eq!(
+                runtime.settings_mut().display,
+                choice(73),
+                "the open menu lost the player's choice"
+            );
+        });
     }
 }
 

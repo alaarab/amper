@@ -608,7 +608,7 @@ pub use native::{
 };
 #[cfg(all(not(target_arch = "wasm32"), feature = "client-native"))]
 pub use native::{
-    FetchError, NativeClient, connect, connect_websocket, connect_webtransport, fetch,
+    FetchError, NativeClient, connect, connect_websocket, connect_webtransport, fetch, fetch_from,
     fetch_status, https_get, webtransport_get,
 };
 #[cfg(all(target_arch = "wasm32", feature = "client-web"))]

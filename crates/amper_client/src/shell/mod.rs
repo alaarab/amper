@@ -106,6 +106,8 @@ mod limiter;
 mod marks;
 mod outputs;
 mod phone_rate;
+#[cfg(not(target_arch = "wasm32"))]
+mod placement;
 #[cfg(any(target_arch = "wasm32", test))]
 mod present_check;
 pub(crate) mod startup;

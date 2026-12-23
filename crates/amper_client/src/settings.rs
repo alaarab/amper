@@ -1102,6 +1102,23 @@ fn replace_file(path: &std::path::Path, value: &[u8]) -> Result<(), Error> {
     Ok(result?)
 }
 
+/// Reads a small state file the shell keeps next to the settings.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn read_beside(key: &str, name: &str) -> Result<Option<String>, Error> {
+    match std::fs::read_to_string(settings_path(key)?.with_file_name(name)) {
+        Ok(value) => Ok(Some(value)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn write_beside(key: &str, name: &str, value: &str) -> Result<(), Error> {
+    let path = settings_path(key)?.with_file_name(name);
+    std::fs::create_dir_all(path.parent().expect("settings path has a parent"))?;
+    replace_file(&path, value.as_bytes())
+}
+
 #[cfg(target_arch = "wasm32")]
 fn storage() -> Result<web_sys::Storage, Error> {
     web_sys::window()
