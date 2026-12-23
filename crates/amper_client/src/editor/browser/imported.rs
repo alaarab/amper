@@ -5,11 +5,7 @@ use std::fmt::Write;
 
 impl AssetBrowser {
     pub fn derivative(project: &Path, source: &Path, extension: &str) -> PathBuf {
-        let name = source
-            .strip_prefix(project)
-            .unwrap_or(source)
-            .to_string_lossy()
-            .replace('\\', "/");
+        let name = project_name(project, source);
         let mut key = String::with_capacity(64);
         for byte in Sha256::digest(name.as_bytes()) {
             write!(key, "{byte:02x}").unwrap();
@@ -40,11 +36,7 @@ impl AssetBrowser {
     ) -> Result<Vec<u8>, amper_client_core::Error> {
         let project = manifest.parent().ok_or("Missing project folder")?;
         let doc: serde_json::Value = serde_json::from_slice(&fs::read(manifest)?)?;
-        let name = source
-            .strip_prefix(project)
-            .unwrap_or(source)
-            .to_string_lossy()
-            .replace('\\', "/");
+        let name = project_name(project, source);
         let mut hash = Sha256::new();
         hash.update(b"editor-import-v1");
         hash.update(doc["editor_settings"]["imports"][name].to_string());

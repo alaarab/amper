@@ -12,6 +12,14 @@ mod imported;
 mod preview;
 mod studio;
 
+/// A file's name in the project's manifest: relative to the project, with forward slashes.
+fn project_name(project: &Path, file: &Path) -> String {
+    file.strip_prefix(project)
+        .unwrap_or(file)
+        .to_string_lossy()
+        .replace('\\', "/")
+}
+
 /// Synthetic empty root makes the first path segment a child of the prefab.
 fn branch_poses<'a>(
     root: &'a Entity,
@@ -738,13 +746,7 @@ impl EditorPanel<PanelCx<'_>> for AssetBrowser {
         }
         let query = self.query.to_lowercase();
         let picker = cx.editor.entry.as_ref().filter(|a| a.asset());
-        let relative = |item: &Item| {
-            item.path
-                .strip_prefix(&self.project)
-                .unwrap_or(&item.path)
-                .to_string_lossy()
-                .replace('\\', "/")
-        };
+        let relative = |item: &Item| project_name(&self.project, &item.path);
         input.completions.clear();
         let matches: Vec<_> = self
             .items
