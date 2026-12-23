@@ -846,14 +846,14 @@ impl Renderer {
         // Chosen after the adapter may have forced Medium, so the game's Medium values apply.
         let mut settings = setup
             .shadow_settings(preset)
-            .clamped(preset, device.limits().max_texture_dimension_2d);
+            .clamped(preset, content_limit(device));
         if let Some((constant, slope_scale)) = setup.shadow_raster_bias {
             settings.raster_depth_bias = constant;
             settings.raster_slope_bias = slope_scale;
         }
         if let Some(quality) = quality {
             let count = settings.count as u32;
-            let adapter_limit = device.limits().max_texture_dimension_2d;
+            let adapter_limit = content_limit(device);
             settings.atlas_size = (quality.shadow_size.min(adapter_limit) / count).max(4) * count;
             settings.soft = quality.soft_shadows;
             // Medium client quality can retain HDR and MSAA. Keep its smaller
@@ -870,7 +870,7 @@ impl Renderer {
                 let tile = setup
                     .captured_shadows
                     .map_or(1024, |capture| capture.tile_size);
-                if tile == 0 || tile > device.limits().max_texture_dimension_2d / count as u32 {
+                if tile == 0 || tile > content_limit(device) / count as u32 {
                     return Err(
                         "captured shadow atlas exceeds this adapter's texture limits".into(),
                     );
@@ -6517,6 +6517,31 @@ impl PreviewWork {
             post_params,
         }
     }
+}
+
+/// The largest side of a texture or shadow atlas a game's content may use. GL devices allow
+/// larger render targets, for large windows, but content keeps to WebGL2's portable size.
+pub(crate) fn content_limit(device: &Device) -> u32 {
+    content_edge(
+        device.adapter_info().backend,
+        device.limits().max_texture_dimension_2d,
+    )
+}
+
+fn content_edge(backend: Backend, limit: u32) -> u32 {
+    if backend == Backend::Gl {
+        limit.min(2048)
+    } else {
+        limit
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn larger_gl_targets_do_not_enlarge_content() {
+    assert_eq!(content_edge(Backend::Gl, 16384), 2048);
+    assert_eq!(content_edge(Backend::Gl, 1024), 1024);
+    assert_eq!(content_edge(Backend::Vulkan, 16384), 16384);
 }
 
 /// Checks that a target size is representable by the device's textures.

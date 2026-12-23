@@ -348,11 +348,7 @@ impl GpuDevice {
             (Backend::Dx12, false) => Compiler::Fxc,
             _ => Compiler::Other,
         };
-        let required_limits = if info.backend == Backend::Gl {
-            Limits::downlevel_webgl2_defaults()
-        } else {
-            Limits::downlevel_defaults().using_resolution(adapter.limits())
-        };
+        let required_limits = required_limits(info.backend, adapter.limits());
         let mut optional = Features::TEXTURE_COMPRESSION_BC;
         if info.backend != Backend::Gl {
             optional |= Features::TIMESTAMP_QUERY | Features::DEPTH32FLOAT_STENCIL8;
