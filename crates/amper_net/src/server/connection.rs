@@ -1,7 +1,7 @@
 use super::input::InputBuffer;
 use super::spectator::Audience;
 use crate::{
-    baseline::{Baseline, Baselines},
+    baseline::{Baseline, SentViews},
     client::input::InputPacket,
     event_ring::{EVENT_BUDGET, EventRing, Sequenced, write_overflow},
     frame::{Cue, Entity, read_keyframe_into, read_snapshot_into, write_keyframe},
@@ -199,7 +199,7 @@ pub(super) struct Connection<R: Rules, P: Replicate<R>, const NU: usize, const N
     pub malformed: usize,
     /// Set when this connection closes its own peer, for the match to report.
     pub dropped: Option<(ConnId, Dropped)>,
-    baselines: Baselines<View<R, P, NU, NX>>,
+    baselines: SentViews<P::Fixed, P::Unit, P::Effect, NU, NX>,
     units: Assignment<NU>,
     effects: Assignment<NX>,
     priority: Priority<NU, NX>,
@@ -218,7 +218,7 @@ impl<R: Rules, P: Replicate<R>, const NU: usize, const NX: usize> Default
             counters: ConnectionCounters::default(),
             malformed: 0,
             dropped: None,
-            baselines: Baselines::default(),
+            baselines: SentViews::default(),
             units: Assignment::default(),
             effects: Assignment::default(),
             priority: Priority::default(),
@@ -338,10 +338,9 @@ impl<R: Rules, P: Replicate<R>, const NU: usize, const NX: usize> Connection<R, 
         peer.last_received = now;
         peer.released = false;
         let Some(ack) = ack else { return Ok(()) };
-        self.baselines.acknowledge(ack, |baseline| {
-            self.units.acknowledge(baseline.seq, &baseline.view.units);
-            self.effects
-                .acknowledge(baseline.seq, &baseline.view.effects);
+        self.baselines.acknowledge(ack, |baseline, units, effects| {
+            self.units.acknowledge(baseline.seq, units);
+            self.effects.acknowledge(baseline.seq, effects);
             if let Some(last) = baseline.last_event {
                 self.events.acknowledge(last);
             }
@@ -440,8 +439,8 @@ impl<R: Rules, P: Replicate<R>, const NU: usize, const NX: usize> Connection<R, 
         let stationary = peer.camera.is_some()
             && self
                 .baselines
-                .newest()
-                .is_some_and(|base| tick <= base.tick);
+                .newest_tick()
+                .is_some_and(|newest| tick <= newest);
         if let Some(keyframe) = peer.keyframe {
             if transport.keyframe_pending(peer.conn) {
                 // The resend delay runs from when the transport lets go of it.
@@ -492,11 +491,10 @@ impl<R: Rules, P: Replicate<R>, const NU: usize, const NX: usize> Connection<R, 
             units: self.units.sync(seq, &source.units, Entity::net_id),
             effects: self.effects.sync(seq, &source.effects, Entity::net_id),
         };
-        let baseline = self.baselines.for_snapshot(seq).filter(|_| {
-            peer.last_ack_progress
-                .is_some_and(|last| now.saturating_sub(last) < ACK_TIMEOUT)
-        });
-        if let Some(base) = baseline {
+        let answers = peer
+            .last_ack_progress
+            .is_some_and(|last| now.saturating_sub(last) < ACK_TIMEOUT);
+        if answers && let Some(base) = self.baselines.for_snapshot(seq) {
             for (slot, entity) in base.view.units.entities.iter().enumerate() {
                 if current.units.entities[slot].is_none()
                     && let Some(entity) = entity

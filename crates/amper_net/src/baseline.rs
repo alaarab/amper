@@ -1,6 +1,10 @@
 //! Baselines indexed by their full sequence, with fixed storage for the last 32 views.
 
-use crate::header::{Ack, newer};
+use crate::{
+    frame::Frame,
+    header::{Ack, newer},
+    slots::Packed,
+};
 use amper_core::Tick;
 
 pub const BASELINES: usize = 32;
@@ -95,5 +99,81 @@ impl<V> Baselines<V> {
         (0..BASELINES as u16)
             .rev()
             .filter_map(move |distance| self.get(newest?.wrapping_sub(distance)))
+    }
+}
+
+/// The views a server sent to one connection. A client reads several of its views each frame and
+/// keeps them whole in [`Baselines`]; a server reads one per snapshot, so it keeps them packed.
+pub(crate) struct SentViews<F, U, X, const NU: usize, const NX: usize> {
+    sent: Baselines<F>,
+    /// The tables of the view in the same place of `sent`.
+    units: Vec<Packed<U, NU>>,
+    effects: Vec<Packed<X, NX>>,
+}
+
+impl<F, U, X, const NU: usize, const NX: usize> Default for SentViews<F, U, X, NU, NX> {
+    fn default() -> Self {
+        Self {
+            sent: Baselines::default(),
+            units: (0..BASELINES).map(|_| Packed::default()).collect(),
+            effects: (0..BASELINES).map(|_| Packed::default()).collect(),
+        }
+    }
+}
+
+impl<F: Clone, U: Clone, X: Clone, const NU: usize, const NX: usize> SentViews<F, U, X, NU, NX> {
+    pub fn clear(&mut self) {
+        self.sent.clear();
+    }
+
+    pub fn newest_tick(&self) -> Option<Tick> {
+        self.sent.newest().map(|sent| sent.tick)
+    }
+
+    pub fn insert(&mut self, entry: Baseline<Frame<F, U, X, NU, NX>>) {
+        let place = usize::from(entry.seq) % BASELINES;
+        let Frame {
+            fixed,
+            units,
+            effects,
+        } = entry.view;
+        if self.sent.insert(Baseline {
+            seq: entry.seq,
+            tick: entry.tick,
+            view: fixed,
+            last_event: entry.last_event,
+            acknowledged: entry.acknowledged,
+        }) {
+            self.units[place].store(units);
+            self.effects[place].store(effects);
+        }
+    }
+
+    pub fn acknowledge(
+        &mut self,
+        ack: Ack,
+        mut newly_acked: impl FnMut(&Baseline<F>, &Packed<U, NU>, &Packed<X, NX>),
+    ) {
+        self.sent.acknowledge(ack, |sent| {
+            let place = usize::from(sent.seq) % BASELINES;
+            newly_acked(sent, &self.units[place], &self.effects[place]);
+        });
+    }
+
+    /// The newest acknowledged view the snapshot `next` can build on.
+    pub fn for_snapshot(&self, next: u16) -> Option<Baseline<Frame<F, U, X, NU, NX>>> {
+        let sent = self.sent.for_snapshot(next)?;
+        let place = usize::from(sent.seq) % BASELINES;
+        Some(Baseline {
+            seq: sent.seq,
+            tick: sent.tick,
+            view: Frame {
+                fixed: sent.view.clone(),
+                units: self.units[place].table(),
+                effects: self.effects[place].table(),
+            },
+            last_event: sent.last_event,
+            acknowledged: sent.acknowledged,
+        })
     }
 }

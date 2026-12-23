@@ -35,6 +35,8 @@ change a JSON key.
 - Names for captured scenes in `amper_render` now say what they do: `LightingFrame::unpack_sh`,
   `Cascade::from_source_atlas` and `bringup::SOURCE_TO_WORLD`. The old names still work for this version and
   warn with the new one; the next version drops them.
+- A server keeps the views it sent to each player packed, so empty unit and effect slots take no memory. What goes
+  over the network is unchanged.
 - Shadows are drawn pipeline by pipeline instead of model by model, so scenes with many different models change
   pipelines less often. The picture is the same.
 - A loaded screen takes less memory: it holds no room for nodes, state looks or row bindings it does not have.
