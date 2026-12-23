@@ -1,5 +1,5 @@
 #[cfg(not(target_arch = "wasm32"))]
-mod desktop;
+pub(crate) mod desktop;
 mod ios;
 mod server;
 

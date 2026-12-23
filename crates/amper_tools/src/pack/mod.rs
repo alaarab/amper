@@ -16,7 +16,7 @@ use amper_client_core::{DataPath, Error};
 use sha2::{Digest, Sha256};
 
 const HELP: &str = "Usage: amper pack [--check] [--allow-missing] [--report] [--out-dir DIR] [--sidecar JSON]\n\
-    [--clips CLIPS.zpak]... [--max-texture-size PX] [--usage color|normal|data|scalar] [--budget-bytes N]\n\
+    [--clips CLIPS.zpak]... [--max-texture-size PX] [--usage color|normal|data|scalar] [--budget-bytes N] [--dense]\n\
     INPUT.glb|INPUT.png|INPUT.ktx2|INPUT.zpak ...\n\
     --check validates source and baked data without writing files.\n\
     --allow-missing permits local check runs without the validator or every input.\n\
@@ -25,6 +25,7 @@ const HELP: &str = "Usage: amper pack [--check] [--allow-missing] [--report] [--
     --color-encoding bc7|legacy|rgba8 selects shipping, BC1/BC3, or golden capture output.\n\
     --sidecar selects .anim.json or .export-report.json for one GLB.\n\
     --clips adds the clips of a clips file from amper retarget to one GLB; repeatable.\n\
+    --dense compresses again for a smaller download. Packing takes longer; the content is the same.\n\
     --budget-bytes fails when the combined output exceeds the supplied byte limit.";
 
 /// Process asset inputs and check the combined budget before publishing staged outputs.
@@ -93,6 +94,11 @@ pub fn run(args: impl Iterator<Item = OsString>) -> Result<(), Error> {
         } else {
             let pack_start = import_clock();
             let bytes = write_zpak(&model, options.max_texture_size, &options.texture_packing)?;
+            let bytes = if options.dense {
+                crate::export::desktop::packs::dense(&bytes)?
+            } else {
+                bytes
+            };
             let elapsed = pack_start.elapsed();
             if options.check {
                 let mut decoded = read_zpak(&bytes)?;
@@ -272,6 +278,7 @@ struct Options {
     usage: TextureUsage,
     texture_packing: TexturePacking,
     budget: Option<u64>,
+    dense: bool,
     check: bool,
     allow_missing: bool,
     report: bool,
@@ -288,6 +295,7 @@ impl Options {
             usage: TextureUsage::Color,
             texture_packing: TexturePacking::default(),
             budget: None,
+            dense: false,
             check: false,
             allow_missing: false,
             report: false,
@@ -300,6 +308,7 @@ impl Options {
             };
             match arg.to_str() {
                 Some("--help" | "-h") => return Ok(None),
+                Some("--dense") => options.dense = true,
                 Some("--check") => options.check = true,
                 Some("--allow-missing") => options.allow_missing = !amper_tools::in_ci(),
                 Some("--report") => options.report = true,

@@ -13,6 +13,8 @@ change a JSON key.
 
 - `AppConfig::keep_model_clips` and `Assets::release_clips` drop the second copy of a model's animation
   clips once its rig holds them. The default keeps them.
+- `amper pack --dense` compresses a finished pack again. Model packs came out about 10% smaller with identical
+  content, but took three to four times as long to unpack in WebAssembly, so it is off by default.
 - The `unit_crowd` example reports load time, memory and frame cost for a crowd of skinned models.
 
 ### Changed

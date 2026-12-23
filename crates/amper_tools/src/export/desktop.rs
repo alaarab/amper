@@ -1,6 +1,6 @@
 mod assets;
 mod audio;
-mod packs;
+pub(crate) mod packs;
 mod report;
 mod textures;
 use std::{
