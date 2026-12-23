@@ -1078,6 +1078,17 @@ impl SurfaceGpu {
             let mut config = self.config.clone();
             config.width = self.size[0];
             config.height = self.size[1];
+            #[cfg(target_arch = "wasm32")]
+            {
+                let limit = self.gpu.device.limits().max_texture_dimension_2d;
+                if self.size.iter().any(|&edge| edge > limit) {
+                    log::error!("the canvas is {:?} pixels, the limit is {limit}", self.size);
+                    crate::assets::show_reload(
+                        "This window is too large for this browser. Make it smaller, then reload.",
+                    );
+                    return;
+                }
+            }
             amper_client_core::heap_scope!(Wgpu, surface.configure(&self.gpu.device, &config));
         }
     }

@@ -34,7 +34,7 @@ The renderer has two browser features and they are mutually exclusive:
 - `webgpu` selects wgpu's browser WebGPU backend. This is the normal build and the one with the full feature set.
 - `webgl2` selects the WebGL2 backend and its downlevel paths. Select exactly one; enabling both is a compile error.
 
-WebGL2 has no compute, no storage buffers, 2048-pixel textures, 16 KB uniform buffers and no float render targets
+WebGL2 has no compute, no storage buffers, 2048-pixel content textures, 16 KB uniform buffers and no float render targets
 without an extension. In practice that means stateful particles simulate on the CPU, the skinning palette lives in
 a float texture, atlases stay at or below 2048, and Medium uses reduced bloom. Low skips bloom. Content is authored to the same limits on
 every backend so a game does not need a separate WebGL2 asset set.

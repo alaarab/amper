@@ -1782,3 +1782,26 @@ mod tests {
         assert_eq!(recovered, Some(()));
     }
 }
+
+/// The portable limits, with the adapter's own texture sizes: a canvas on a large or
+/// high-density screen is wider than the 2048 pixels WebGL2 promises.
+fn required_limits(backend: Backend, adapter: Limits) -> Limits {
+    if backend == Backend::Gl {
+        Limits::downlevel_webgl2_defaults()
+    } else {
+        Limits::downlevel_defaults()
+    }
+    .using_resolution(adapter)
+}
+
+#[cfg(test)]
+#[test]
+fn gl_draws_windows_wider_than_2048_pixels() {
+    let adapter = Limits {
+        max_texture_dimension_2d: 16384,
+        ..Limits::downlevel_webgl2_defaults()
+    };
+    let limits = required_limits(Backend::Gl, adapter);
+    assert_eq!(limits.max_texture_dimension_2d, 16384);
+    assert_eq!(limits.max_storage_buffers_per_shader_stage, 0);
+}
