@@ -30,7 +30,7 @@ change a JSON key.
   warn with the new one; the next version drops them.
 - Shadows are drawn pipeline by pipeline instead of model by model, so scenes with many different models change
   pipelines less often. The picture is the same.
-- A loaded screen holds no spare memory for nodes it does not have.
+- A loaded screen takes less memory: it holds no room for nodes, state looks or row bindings it does not have.
 - Looking up drawn glyphs takes a faster hash, so text costs less processor time each frame.
 - The field for the captured time vector in `bringup::ShaderTime` is now `source`. A field cannot keep its old
   name beside the new one, so code that reads or builds it needs the new name. Capture files are unchanged.

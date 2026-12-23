@@ -409,7 +409,7 @@ impl Ui {
             .map(|(property, binding)| {
                 let source = match binding {
                     Binding::Root(slot) => self.model.slot_name(*slot).unwrap_or("?").to_owned(),
-                    Binding::Item(field, _) => format!("row field {field}"),
+                    Binding::Item(field) => format!("row field {}", field.name),
                 };
                 let value = match binding {
                     Binding::Root(_) => binding.read(&self.model, &self.model),

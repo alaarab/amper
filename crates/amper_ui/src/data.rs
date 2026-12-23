@@ -781,12 +781,12 @@ pub(crate) struct Actions {
 #[derive(Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct Navigation {
-    pub(crate) next: Option<String>,
-    pub(crate) previous: Option<String>,
-    pub(crate) left: Option<String>,
-    pub(crate) right: Option<String>,
-    pub(crate) up: Option<String>,
-    pub(crate) down: Option<String>,
+    pub(crate) next: Option<Box<str>>,
+    pub(crate) previous: Option<Box<str>>,
+    pub(crate) left: Option<Box<str>>,
+    pub(crate) right: Option<Box<str>>,
+    pub(crate) up: Option<Box<str>>,
+    pub(crate) down: Option<Box<str>>,
 }
 
 #[derive(Clone, Copy, Default, Deserialize)]
@@ -1215,14 +1215,15 @@ pub(crate) struct Visual {
     pub(crate) text_outline: Option<(Rgba, f32)>,
     pub(crate) image: Option<String>,
     pub(crate) tint: Option<Rgba>,
-    pub(crate) states: [Option<StateLook>; 5],
+    /// Boxed, because most nodes dress no state.
+    pub(crate) states: [Option<Box<StateLook>>; 5],
     /// Seconds and easing of a change of state.
     pub(crate) transition: Option<(f32, Easing)>,
 }
 
 impl Visual {
     pub(crate) fn state(&self, state: State) -> Option<&StateLook> {
-        self.states[state as usize].as_ref()
+        self.states[state as usize].as_deref()
     }
 
     /// Whether the style dresses its own states, which replaces the built-in hover and
@@ -1497,7 +1498,7 @@ impl StyleDoc {
                 &self.states.disabled,
                 &self.states.focused,
             ]
-            .map(|state| state.as_ref().map(StateDoc::look)),
+            .map(|state| state.as_ref().map(|state| Box::new(state.look()))),
             transition: self
                 .transition
                 .filter(|transition| transition.seconds.is_finite() && transition.seconds > 0.0)
@@ -1509,14 +1510,24 @@ impl StyleDoc {
 #[derive(Clone)]
 pub(crate) enum Binding {
     Root(SlotId),
-    Item(String, &'static [Kind]),
+    /// Boxed, because a node has room for a dozen bindings and most have none.
+    Item(Box<ItemField>),
+}
+
+/// A field of the row a node sits in, and the kinds of value it takes.
+#[derive(Clone)]
+pub(crate) struct ItemField {
+    pub(crate) name: String,
+    kinds: &'static [Kind],
 }
 
 impl Binding {
     pub(crate) fn read<'a>(&self, root: &'a Model, item: &'a Model) -> Option<&'a Value> {
         match self {
             Self::Root(id) => root.value(*id),
-            Self::Item(name, kinds) => item.named(name).filter(|v| kinds.contains(&v.kind())),
+            Self::Item(field) => item
+                .named(&field.name)
+                .filter(|v| field.kinds.contains(&v.kind())),
         }
     }
 }
@@ -2389,7 +2400,10 @@ impl Compiler<'_> {
                 if allowed.is_empty() {
                     return Err(format!("conflicting uses of {scope}.{name}"));
                 }
-                Ok(Binding::Item(name.into(), kinds))
+                Ok(Binding::Item(Box::new(ItemField {
+                    name: name.into(),
+                    kinds,
+                })))
             } else {
                 Err(format!("unknown UI binding {name}"))
             }

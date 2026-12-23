@@ -606,9 +606,9 @@ fn row_model<'a>(
         if let Some(row) = list.rows.iter().find(|row| row.node == i) {
             let (owner, slot) = match screen.doc.nodes[list.def].list.as_ref()? {
                 crate::data::Binding::Root(slot) => (root, *slot),
-                crate::data::Binding::Item(name, _) => {
+                crate::data::Binding::Item(field) => {
                     let (owner, _) = row_model(screen, parent, root)?;
-                    let slot = owner.find(name)?;
+                    let slot = owner.find(&field.name)?;
                     (owner, slot)
                 }
             };
@@ -1027,8 +1027,8 @@ impl Dom {
             // A focused field keeps its text, except for a `replace_text` of its slot.
             let replaced = match &spec.bind {
                 Some(crate::data::Binding::Root(slot)) => cx.model.replaced(*slot),
-                Some(crate::data::Binding::Item(name, _)) => {
-                    item.find(name).map_or(0, |slot| item.replaced(slot))
+                Some(crate::data::Binding::Item(field)) => {
+                    item.find(&field.name).map_or(0, |slot| item.replaced(slot))
                 }
                 None => 0,
             };
@@ -3938,15 +3938,15 @@ impl Ui {
         let mut index = instance.repeated;
         match &node.bind {
             Some(crate::data::Binding::Root(slot)) => self.model.set_text(*slot, text),
-            Some(crate::data::Binding::Item(name, _)) => {
+            Some(crate::data::Binding::Item(field)) => {
                 let Some((item, current)) = row_model(screen, p.i, &mut self.model) else {
                     // A removed row no longer has a valid change action target.
                     return;
                 };
                 index = Some(current);
                 let slot = item
-                    .find(name)
-                    .unwrap_or_else(|| item.declare(name, crate::Kind::Text));
+                    .find(&field.name)
+                    .unwrap_or_else(|| item.declare(&field.name, crate::Kind::Text));
                 item.set_text(slot, text);
             }
             None => {}
@@ -4305,7 +4305,7 @@ impl Ui {
                     Direction::Down => &spec.nav.down,
                 };
                 if let Some(name) = override_name {
-                    candidates.find(|&p| self.spec(p).name == *name)
+                    candidates.find(|&p| *self.spec(p).name == **name)
                 } else {
                     let axis = direction.vector();
                     candidates
@@ -4322,7 +4322,7 @@ impl Ui {
             } else {
                 &self.spec(current).nav.next
             } && let Some(placed) =
-                candidates.clone().find(|&p| self.spec(p).name == *target)
+                candidates.clone().find(|&p| *self.spec(p).name == **target)
             {
                 Some(placed)
             } else if backwards {
