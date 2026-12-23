@@ -7,6 +7,8 @@ change a JSON key.
 
 ## [Unreleased]
 
+## [0.3.19] - 2026-12-23
+
 ### Added
 
 - `cx.render.prepare_models` uploads a match's models during the loading screen and says how
