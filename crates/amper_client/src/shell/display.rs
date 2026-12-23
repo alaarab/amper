@@ -448,7 +448,74 @@ pub(super) fn drawable_size(window: &Window) -> [u32; 2] {
     let size = window.outer_size();
     #[cfg(not(target_os = "ios"))]
     let size = window.inner_size();
-    size.into()
+    let size = size.into();
+    #[cfg(target_arch = "wasm32")]
+    let size = shrunk(size, canvas_shrink(size));
+    size
+}
+
+/// The largest canvas side the browser's GPU can draw.
+#[cfg(target_arch = "wasm32")]
+pub(super) static CANVAS_LIMIT: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(u32::MAX);
+
+/// How much smaller than the page's pixels a canvas of `size` is drawn. The page scales it up.
+/// The scale factor and pointer positions shrink with it, so layout and clicks stay in place.
+#[cfg(target_arch = "wasm32")]
+pub(super) fn canvas_shrink(size: [u32; 2]) -> f64 {
+    shrink(
+        size,
+        CANVAS_LIMIT.load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(super) fn window_scale(window: &Window) -> f64 {
+    window.scale_factor() * canvas_shrink(window.inner_size().into())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn window_scale(window: &Window) -> f64 {
+    window.scale_factor()
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+fn shrink(size: [u32; 2], limit: u32) -> f64 {
+    let edge = size[0].max(size[1]);
+    if edge > limit {
+        f64::from(limit) / f64::from(edge)
+    } else {
+        1.0
+    }
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+pub(super) fn shrunk(size: [u32; 2], by: f64) -> [u32; 2] {
+    size.map(|edge| {
+        if by < 1.0 && edge > 0 {
+            ((f64::from(edge) * by).round() as u32).max(1)
+        } else {
+            edge
+        }
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn a_canvas_over_the_gpu_limit_is_drawn_smaller_in_the_same_shape() {
+    for (size, limit, drawn) in [
+        ([2560, 1440], 2048, [2048, 1152]),
+        ([3840, 2160], 2048, [2048, 1152]),
+        ([1440, 3840], 2048, [768, 2048]),
+        ([3840, 2160], 16384, [3840, 2160]),
+        ([0, 0], 2048, [0, 0]),
+    ] {
+        assert_eq!(
+            shrunk(size, shrink(size, limit)),
+            drawn,
+            "{size:?} within {limit}"
+        );
+    }
 }
 
 /// Frames the surface may queue. The setting allows one or two, but Vulkan on Windows always gets
@@ -1078,17 +1145,6 @@ impl SurfaceGpu {
             let mut config = self.config.clone();
             config.width = self.size[0];
             config.height = self.size[1];
-            #[cfg(target_arch = "wasm32")]
-            {
-                let limit = self.gpu.device.limits().max_texture_dimension_2d;
-                if self.size.iter().any(|&edge| edge > limit) {
-                    log::error!("the canvas is {:?} pixels, the limit is {limit}", self.size);
-                    crate::assets::show_reload(
-                        "This window is too large for this browser. Make it smaller, then reload.",
-                    );
-                    return;
-                }
-            }
             amper_client_core::heap_scope!(Wgpu, surface.configure(&self.gpu.device, &config));
         }
     }

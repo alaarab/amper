@@ -401,7 +401,13 @@ impl GpuDevice {
                 amper_graphics("device-failed");
             })?;
         #[cfg(target_arch = "wasm32")]
-        amper_graphics("device-ready");
+        {
+            amper_graphics("device-ready");
+            super::display::CANVAS_LIMIT.store(
+                device.limits().max_texture_dimension_2d,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
         let health = DeviceHealth::watch(&device);
         #[cfg(target_arch = "wasm32")]
         super::marks::mark("amper:device");
