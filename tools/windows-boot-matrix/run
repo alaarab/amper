@@ -5,7 +5,7 @@
 #
 #   tools/windows-boot-matrix/run --exe 'C:\path\Game.exe' --key game [--key other] \
 #       [--modes auto,d3d12,vulkan] [--out DIR] [--warm-limit 20] [--cold-limit 60] [--busy REGEX] \
-#       [--env NAME=VALUE]... [--updates]
+#       [--env NAME=VALUE]... [--updates] [--settings FILE]
 #   tools/windows-boot-matrix/run --zip URL-or-path --exe-name Game.exe --key game ...
 #
 # Profile safety: every launch gets AMPER_PROFILE_DIR (and APPDATA, LOCALAPPDATA) pointing at a
@@ -17,6 +17,11 @@
 # Every launch gets AMPER_NO_UPDATE=1, so a game on amper_update keeps the build under test even
 # when its server offers another; --updates leaves updates on. --env NAME=VALUE (repeatable) sets
 # more variables for the game, such as its own switch for updates.
+#
+# Each mode except auto saves its backend in settings.json. A game that moves old settings to another
+# backend needs its current settings as the start: --settings FILE is a settings.json saved by the
+# build, and only its display.backend is replaced. A run that did not use the backend its mode asks
+# for, or did not report one, is unverified and fails.
 #
 # A run reaches the menu when the engine presents its first scene (`amper:first-present`) and the
 # window then keeps answering and presenting new frames for 15 s (`amper:frames`, from
@@ -31,7 +36,7 @@ modes=auto,d3d12,vulkan
 warm_limit=20
 cold_limit=60
 keys=()
-exe= zip= exe_name= out= host= label= busy_extra=
+exe= zip= exe_name= out= host= label= busy_extra= settings=
 game_args=()
 game_env=()
 updates=off
@@ -51,18 +56,28 @@ while [ $# -gt 0 ]; do
         --env)
             [[ $2 =~ ^[A-Za-z_][A-Za-z0-9_]*= ]] || { echo "--env takes NAME=VALUE: $2" >&2; exit 2; }
             game_env+=("$2"); shift 2 ;;
+        --settings) settings=$2; shift 2 ;;
         --updates) updates=on; shift ;;
         --) shift; game_args=("$@"); break ;;
-        -h|--help) sed -n 2,26p "$0"; exit 0 ;;
+        -h|--help) sed -n 2,31p "$0"; exit 0 ;;
         *) echo "unknown argument: $1" >&2; exit 2 ;;
     esac
 done
 
+if [ -n "$settings" ]; then
+    [ -f "$settings" ] || { echo "no settings file: $settings" >&2; exit 2; }
+    python3 "$here/judge.py" seed auto "$settings" > /dev/null || exit 2
+fi
+
 if [ -n "$host" ]; then
     # Copy this tool to the Windows machine and run it there; fetch the results back.
     remote=$(ssh "$host" 'mktemp -d')
-    scp -q "$here/run" "$here/boot.ps1" "$host:$remote/"
+    scp -q "$here/run" "$here/boot.ps1" "$here/judge.py" "$host:$remote/"
     args=()
+    if [ -n "$settings" ]; then
+        scp -q "$settings" "$host:$remote/settings.json"
+        args+=(--settings "$remote/settings.json")
+    fi
     for k in "${keys[@]}"; do args+=(--key "$k"); done
     [ -n "$exe" ] && args+=(--exe "$exe")
     [ -n "$zip" ] && args+=(--zip "$zip")
@@ -161,7 +176,7 @@ settings_for() {
         auto) return ;;
         *) for k in "${keys[@]}"; do
                mkdir -p "$profile/config/$k"
-               printf '{"display":{"backend":"%s"}}\n' "$1" > "$profile/config/$k/settings.json"
+               python3 "$here/judge.py" seed "$1" ${settings:+"$settings"} > "$profile/config/$k/settings.json"
            done ;;
     esac
 }
@@ -184,7 +199,7 @@ ps_out=$(wslpath -w "$out")
 ps_boot=$(wslpath -w "$work/boot.ps1")
 cp "$here/boot.ps1" "$work/boot.ps1"
 
-printf '| Build | Mode | Run | Window s | Menu s | Result |\n|---|---|---|---|---|---|\n' > "$out/table.md"
+printf '| Build | Mode | Run | Backend | Window s | Menu s | Result |\n|---|---|---|---|---|---|---|\n' > "$out/table.md"
 fail=0
 IFS=, read -ra mode_list <<< "$modes"
 for mode in "${mode_list[@]}"; do
@@ -199,21 +214,7 @@ for mode in "${mode_list[@]}"; do
             run_ps -NoProfile -ExecutionPolicy Bypass -File "$ps_boot" -Exe "$exe" -OutDir "$ps_out" -Name "$tag" \
                 -MaxWait $((cold_limit + 30)) -HangAfter "$cold_limit" ${game_args[@]+-GameArgs "${game_args[@]}"} | tr -d '\r' | tail -1)
         echo "$json" >> "$out/runs.jsonl"
-        read -r window menu hung exited stop resp frozen < <(python3 -c '
-import json,sys
-try: r=json.loads(sys.argv[1])
-except Exception: print("- - error - - - -"); sys.exit()
-f=lambda v:"-" if v is None else str(v)
-print(f(r["window_s"]),f(r["menu_s"]),r["hung"],r["exited_early"],r["stop"],r["settled"],r.get("frozen",False))' "$json")
-        result=pass
-        if [ "$hung" = error ]; then result="RUNNER ERROR (see runs.jsonl)"
-        elif [ "$frozen" = True ]; then result="FROZEN (no new frame for 5 s after the menu)"
-        elif [ "$hung" = True ]; then result="HANG (no menu after ${cold_limit}s)"
-        elif [ "$exited" = True ]; then result="CRASH (exited before menu)"
-        elif [ "$menu" = - ]; then result="NO FRAME (no first scene)"
-        elif [ "$resp" != True ]; then result="NOT RESPONDING after the first frame"
-        elif python3 -c "import sys; sys.exit(0 if float('$menu') > $limit else 1)"; then result="SLOW (over ${limit}s)"
-        fi
+        IFS=$'\t' read -r window menu backend result < <(python3 "$here/judge.py" verdict "$mode" "$limit" "$cold_limit" "$json")
         [ "$result" = pass ] || fail=1
         # Keep the game's own logs from the test profile.
         for k in "${keys[@]}"; do
@@ -221,8 +222,8 @@ print(f(r["window_s"]),f(r["menu_s"]),r["hung"],r["exited_early"],r["stop"],r["s
                 [ -f "$f" ] && cp "$f" "$out/$tag.$(basename "$f")"
             done
         done
-        printf '| %s | %s | %s | %s | %s | %s |\n' "$name" "$mode" "$run" "$window" "$menu" "$result" >> "$out/table.md"
-        echo "$tag: window $window s, menu $menu s, $result"
+        printf '| %s | %s | %s | %s | %s | %s | %s |\n' "$name" "$mode" "$run" "$backend" "$window" "$menu" "$result" >> "$out/table.md"
+        echo "$tag: backend $backend, window $window s, menu $menu s, $result"
         if [ "$(player_state)" != "$player_before" ]; then
             msg="STOPPED: $tag changed the player's own folders; the build writes outside AMPER_PROFILE_DIR"
             echo "$msg" >> "$out/summary.txt"
