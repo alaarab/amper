@@ -29,3 +29,10 @@ An ordinary creation finishes a program that was already started. The code is in
 
 When wgpu offers asynchronous pipeline creation on GL, move
 `LazyPipeline::poll` in amper_render to it and remove this part.
+
+# Shadow lookups in Firefox on Windows
+
+Firefox's Direct3D translator refuses `textureLod` on a `sampler2DShadow` inside a
+loop it cannot unroll. When the browser names Direct3D as its renderer,
+gles/shadow_level.rs writes a level 0 lookup as `textureGrad` with zero gradients.
+Remove it when naga writes flat shadow maps that way, as it does for cubes and arrays.

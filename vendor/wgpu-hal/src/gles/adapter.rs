@@ -649,6 +649,12 @@ impl super::Adapter {
             super::PrivateCapabilities::SHADER_TEXTURE_SHADOW_LOD,
             extensions.contains("GL_EXT_texture_shadow_lod"),
         );
+        // Firefox names Direct3D here, Chrome does not and needs no change.
+        private_caps.set(
+            super::PrivateCapabilities::SHADOW_LEVEL_AS_GRADIENT,
+            cfg!(webgl)
+                && unsafe { gl.get_parameter_string(glow::RENDERER) }.contains("Direct3D"),
+        );
         private_caps.set(
             super::PrivateCapabilities::MEMORY_BARRIERS,
             supported((3, 1), (4, 2)),
