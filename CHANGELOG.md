@@ -24,9 +24,15 @@ change a JSON key.
 - `QualityPreset::Ultra`: High with a 4096-texel shadow map and GTAO. The stock Video page does
   not cycle to it, so a game offers it in its own settings.
 - GPU pass times list camera effects on their own row. They were counted under Post.
+- `DisplaySettings::frame_cap_auto`: a phone or tablet draws at 30 frames per second while it is
+  hot, in battery saver or unable to hold its frame cap, and goes back up by itself. It is on by
+  default there, with a switch on the stock Video page. A browser reports neither heat nor battery
+  saver, so there only the measured rate counts.
 
 ### Changed
 
+- Phones and tablets start at 60 frames per second instead of 30. A saved cap of 30 from an older
+  version rises to 60 once; a player who picks 30 again keeps it.
 - The Windows boot check no longer passes a graphics mode that ran on another backend. It shows
   the backend of every run, and `--settings FILE` starts from a game's current settings.
 - A window no longer uploads every model a frame draws at once. The main scene uploads up to

@@ -194,9 +194,13 @@ pub struct DisplaySettings {
     /// Swapchain presentation and synchronization preference.
     pub present_mode: PresentMode,
     /// Frames per second to cap drawing at, or `None` for no cap. A phone or tablet starts at
-    /// [`MOBILE_FRAME_CAP`](crate::mobile::MOBILE_FRAME_CAP) for heat and battery; a desktop
-    /// starts uncapped. The browser honours it by skipping animation frames, never by sleeping.
+    /// [`MOBILE_FRAME_CAP`](crate::mobile::MOBILE_FRAME_CAP); a desktop starts uncapped. The browser honours it by skipping animation frames, never by sleeping.
     pub frame_cap: Option<u32>,
+    /// On a phone or tablet, draw at 30 frames per second while the device is hot, in battery
+    /// saver or unable to hold `frame_cap`. On by default there; a desktop ignores it. A browser
+    /// reports neither heat nor battery saver, so there only the measured rate counts.
+    #[serde(skip_serializing_if = "desktop_default")]
+    pub frame_cap_auto: bool,
     /// On native platforms, cap unfocused windows at 30 FPS or the configured cap, whichever is lower.
     pub cap_unfocused: bool,
     /// Desired maximum queued frame latency, one or two frames.
@@ -236,12 +240,26 @@ impl Default for DisplaySettings {
             }),
             present_mode: PresentMode::default(),
             frame_cap: mobile.then_some(crate::mobile::MOBILE_FRAME_CAP),
+            frame_cap_auto: mobile,
             cap_unfocused: true,
             frame_latency: 1,
             render_scale: None,
             preset,
             quality: preset.quality(),
         }
+    }
+}
+
+// Phones always save the switch: a file without it was written when they started at 30.
+fn desktop_default(auto: &bool) -> bool {
+    !auto && !crate::mobile::detect()
+}
+
+fn raise_old_phone_cap(display: &serde_json::Value, target: &mut DisplaySettings) {
+    if display.get("frame_cap_auto").is_none()
+        && target.frame_cap == Some(crate::mobile::MOBILE_LOW_FRAME_CAP)
+    {
+        target.frame_cap = Some(crate::mobile::MOBILE_FRAME_CAP);
     }
 }
 
@@ -698,6 +716,10 @@ impl Settings {
         field!(display, target, present_mode);
         field!(display, target, frame_cap, |v: &Option<u32>| v
             .is_none_or(|v| (1..=1_000).contains(&v)));
+        field!(display, target, frame_cap_auto);
+        if crate::mobile::detect() {
+            raise_old_phone_cap(display, target);
+        }
         field!(display, target, cap_unfocused);
         field!(display, target, frame_latency, |v| (1..=2).contains(v));
         field!(display, target, render_scale, |v: &Option<f32>| v
@@ -1510,13 +1532,32 @@ mod tests {
         let settings = Settings::parse(r#"{"display": {"preset": "mobile"}}"#).expect("valid");
         assert_eq!(settings.display.preset, QualityPreset::Mobile);
         assert_eq!(settings.display.quality, QualityPreset::Mobile.quality());
-        // The thermal cap a phone starts with is a valid, saved setting too.
-        assert_eq!(crate::mobile::MOBILE_FRAME_CAP, 30);
+        // The caps a phone uses are valid, saved settings too.
+        assert_eq!(crate::mobile::MOBILE_FRAME_CAP, 60);
         let capped = Settings::parse(r#"{"display": {"frame_cap": 30}}"#).expect("valid");
         assert_eq!(
             capped.display.frame_cap,
-            Some(crate::mobile::MOBILE_FRAME_CAP)
+            Some(crate::mobile::MOBILE_LOW_FRAME_CAP)
         );
+    }
+
+    #[test]
+    fn an_old_phone_cap_rises_once_and_a_chosen_one_stays() {
+        for (saved, expected) in [
+            (serde_json::json!({"frame_cap": 30}), Some(60)),
+            (serde_json::json!({"frame_cap": 45}), Some(45)),
+            (
+                serde_json::json!({"frame_cap": 30, "frame_cap_auto": false}),
+                Some(30),
+            ),
+        ] {
+            let mut display = DisplaySettings {
+                frame_cap: saved["frame_cap"].as_u64().map(|v| v as u32),
+                ..Default::default()
+            };
+            raise_old_phone_cap(&saved, &mut display);
+            assert_eq!(display.frame_cap, expected, "{saved}");
+        }
     }
 
     #[test]

@@ -580,3 +580,20 @@ mod tests {
         );
     }
 }
+
+/// Whether the device is hot or in Low Power Mode.
+#[cfg(target_os = "ios")]
+#[allow(unsafe_code)]
+pub fn spare_power() -> bool {
+    use objc2::{msg_send, rc::Retained, runtime::AnyObject};
+    /// `NSProcessInfoThermalStateSerious`: the system already slows apps down.
+    const SERIOUS: isize = 2;
+    // SAFETY: `processInfo` returns the shared object, and both properties are plain values that
+    // any thread may read.
+    unsafe {
+        let info: Retained<AnyObject> = msg_send![objc2::class!(NSProcessInfo), processInfo];
+        let saver: bool = msg_send![&*info, isLowPowerModeEnabled];
+        let heat: isize = msg_send![&*info, thermalState];
+        saver || heat >= SERIOUS
+    }
+}

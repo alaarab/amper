@@ -2201,7 +2201,8 @@ fn bars(step: f32) -> Scene {
                 glam::Affine3A::from_scale_rotation_translation(
                     Vec3::new(0.25, 1.2, 0.1),
                     glam::Quat::IDENTITY,
-                    Vec3::X * x,
+                    // A cuboid stands on its origin. Centre it on the view.
+                    Vec3::new(x, -0.6, 0.),
                 ),
                 &Look::default(),
             );

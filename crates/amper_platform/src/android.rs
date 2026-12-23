@@ -59,6 +59,59 @@ impl InsetsCache {
     }
 }
 
+/// Whether the phone is hot or in battery saver. False when Android does not say.
+#[cfg(target_os = "android")]
+pub fn spare_power(app: &android_activity::AndroidApp) -> bool {
+    power::read(app).unwrap_or(false)
+}
+
+#[cfg(target_os = "android")]
+mod power {
+    use android_activity::AndroidApp;
+    use jni::{errors::Result, jni_sig, jni_str, objects::JObject, refs::Global};
+
+    /// `PowerManager.THERMAL_STATUS_SEVERE`: the system already slows apps down.
+    const SEVERE: i32 = 3;
+
+    #[allow(unsafe_code)]
+    pub(super) fn read(app: &AndroidApp) -> Result<bool> {
+        // SAFETY: AndroidApp owns the VM handle and global Activity reference
+        // throughout this callback. Neither JNI reference escapes the local frame.
+        let vm = unsafe { jni::JavaVM::from_raw(app.vm_as_ptr().cast()) };
+        vm.attach_current_thread(|env| -> Result<bool> {
+            let raw = app.activity_as_ptr() as jni::sys::jobject;
+            let activity = unsafe { env.as_cast_raw::<Global<JObject>>(&raw)? };
+            let name = env.new_string("power")?;
+            let manager = env
+                .call_method(
+                    activity.as_ref(),
+                    jni_str!("getSystemService"),
+                    jni_sig!("(Ljava/lang/String;)Ljava/lang/Object;"),
+                    &[jni::JValue::Object(&name)],
+                )?
+                .l()?;
+            if manager.is_null() {
+                return Ok(false);
+            }
+            let saver = env
+                .call_method(&manager, jni_str!("isPowerSaveMode"), jni_sig!("()Z"), &[])?
+                .z()?;
+            if saver || AndroidApp::sdk_version() < 29 {
+                return Ok(saver);
+            }
+            let heat = env
+                .call_method(
+                    &manager,
+                    jni_str!("getCurrentThermalStatus"),
+                    jni_sig!("()I"),
+                    &[],
+                )?
+                .i()?;
+            Ok(heat >= SEVERE)
+        })
+    }
+}
+
 #[cfg(target_os = "android")]
 mod window {
     use super::{Insets, WindowInsets};
