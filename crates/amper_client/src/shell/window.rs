@@ -520,15 +520,17 @@ impl<G: Game> Live<G> {
             return Ok(());
         }
         let collector = self.renderer.pipeline_collector().clone();
-        let renderer = Renderer::new_with_collector(
-            &self.surface.gpu,
-            self.surface.format(),
-            self.runtime.render_setup(),
-            Some(self.confirm.applied()),
-            collector,
-            crate::render::Warmup::Now,
-        )?;
-        self.install_scene(renderer)?;
+        crate::render::compile_aside(|| {
+            let renderer = Renderer::new_with_collector(
+                &self.surface.gpu,
+                self.surface.format(),
+                self.runtime.render_setup(),
+                Some(self.confirm.applied()),
+                collector,
+                crate::render::Warmup::Now,
+            )?;
+            self.install_scene(renderer)
+        })?;
         if !self.runtime.render_setup().has_pack_pipelines() {
             self.warm_gate = Some(WarmGate::new(&self.surface.gpu));
         }
@@ -1830,6 +1832,7 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
                 live.warm_gate = Some(WarmGate::new(&live.surface.gpu));
             }
             if live.startup.stage() == StartupStage::Warming
+                && crate::render::compiled()
                 && let Some(elapsed) = live.warm_gate.as_ref().and_then(WarmGate::elapsed)
             {
                 live.renderer

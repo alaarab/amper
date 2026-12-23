@@ -53,7 +53,7 @@ mod live {
         Step {
             /// How many frames to run.
             frames: u32,
-            /// The screenshot's name: letters, digits, `-` and `_`.
+            /// The name of the picture to save, without an extension.
             #[serde(default)]
             shot: Option<String>,
         },
@@ -65,7 +65,7 @@ mod live {
             /// Where to move the cursor, in window pixels.
             #[serde(default)]
             cursor: Option<[f32; 2]>,
-            /// The text to type.
+            /// Text to type.
             #[serde(default)]
             text: Option<String>,
         },
@@ -84,15 +84,15 @@ mod live {
             action: String,
         },
     }
-    /// One named action to set.
+    /// One named action and its state.
     #[derive(Deserialize, Debug, Clone)]
     pub struct ActionInput {
-        /// The action's name in the game's action map.
+        /// The action's name in the game's input map.
         pub name: String,
-        /// Whether to hold it. It stays held until a later input releases it.
+        /// Whether it is held down.
         #[serde(default)]
         pub held: bool,
-        /// Its axis value, for a stick or movement.
+        /// Its two axis values. Both are zero for a button.
         #[serde(default)]
         pub axis: [f32; 2],
     }

@@ -8,13 +8,25 @@ use wgpu::{Device, RenderPipeline};
 
 #[cfg(all(target_arch = "wasm32", feature = "webgpu"))]
 #[wasm_bindgen::prelude::wasm_bindgen(inline_js = "
-let current = null, patched = false;
-export function amper_compile_with(job) {
+let current = null, aside = false, waiting = 0, patched = false;
+function patch() {
   if (!patched) {
     patched = true;
     const device = GPUDevice.prototype, create = device.createRenderPipeline;
     device.createRenderPipeline = function (description) {
       const job = current;
+      // The browser derives an automatic layout from the finished pipeline.
+      if (!job && aside && typeof description.layout !== 'string') {
+        const stand = Object.create(GPURenderPipeline.prototype);
+        stand.amper = null;
+        waiting++;
+        this.createRenderPipelineAsync(description).then(
+          pipeline => { stand.amper = pipeline; },
+          // Create it again, so the device reports the error as usual.
+          () => { stand.amper = create.call(this, description); }
+        ).finally(() => { waiting--; skipping(); });
+        return stand;
+      }
       if (!job) return create.call(this, description);
       if (job.pipeline) return job.pipeline;
       this.createRenderPipelineAsync(description).then(
@@ -22,9 +34,36 @@ export function amper_compile_with(job) {
         error => { job.error = String(error?.message ?? error); job.state = 2; });
       return Object.create(GPURenderPipeline.prototype);
     };
+    const pass = GPURenderPassEncoder.prototype, set = pass.setPipeline;
+    pass.setPipeline = function (pipeline) {
+      if (pipeline instanceof GPURenderPipeline && !Object.hasOwn(pipeline, 'amper')) {
+        this.amperSkip = false;
+        set.call(this, pipeline);
+      } else {
+        this.amperSkip = !pipeline.amper;
+        if (pipeline.amper) set.call(this, pipeline.amper);
+      }
+    };
   }
-  current = job;
 }
+// Leaves out draws whose pipeline is not finished. Only while some are not: it costs every draw.
+const draws = {};
+function skipping() {
+  const pass = GPURenderPassEncoder.prototype, on = aside || waiting > 0;
+  if (on === 'draw' in draws) return;
+  for (const name of ['draw', 'drawIndexed', 'drawIndirect', 'drawIndexedIndirect']) {
+    if (on) {
+      const draw = draws[name] = pass[name];
+      pass[name] = function (...values) { if (!this.amperSkip) draw.apply(this, values); };
+    } else {
+      pass[name] = draws[name];
+      delete draws[name];
+    }
+  }
+}
+export function amper_compile_with(job) { patch(); current = job; }
+export function amper_compile_aside(on) { patch(); aside = on; skipping(); }
+export function amper_compile_waiting() { return waiting; }
 export function amper_compile_job() { return {state: 0, error: ''}; }
 export function amper_compile_state(job) { return job.state; }
 export function amper_compile_error(job) { return job.error; }
@@ -34,6 +73,30 @@ extern "C" {
     fn amper_compile_with(job: &wasm_bindgen::JsValue);
     fn amper_compile_state(job: &wasm_bindgen::JsValue) -> u32;
     fn amper_compile_error(job: &wasm_bindgen::JsValue) -> String;
+    fn amper_compile_aside(on: bool);
+    fn amper_compile_waiting() -> u32;
+}
+
+/// Runs `build` with every render pipeline it creates left to the browser's own threads. Draws
+/// with one of them are left out until it is finished, so wait for [`compiled`] before a frame
+/// that must be complete. Other backends create them at once.
+#[doc(hidden)]
+pub fn compile_aside<T>(build: impl FnOnce() -> T) -> T {
+    #[cfg(all(target_arch = "wasm32", feature = "webgpu"))]
+    amper_compile_aside(true);
+    let built = build();
+    #[cfg(all(target_arch = "wasm32", feature = "webgpu"))]
+    amper_compile_aside(false);
+    built
+}
+
+/// Whether every pipeline from [`compile_aside`] is finished.
+#[doc(hidden)]
+pub fn compiled() -> bool {
+    #[cfg(all(target_arch = "wasm32", feature = "webgpu"))]
+    return amper_compile_waiting() == 0;
+    #[cfg(not(all(target_arch = "wasm32", feature = "webgpu")))]
+    true
 }
 
 /// One pipeline that compiles while frames go on.

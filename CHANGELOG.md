@@ -24,6 +24,9 @@ change a JSON key.
   a regression. A slowdown above 25% inside the spread exits 3 as inconclusive
   instead of passing. Games take turns, and pinning respects the CPUs the script
   may use. `ci/game-perf.py report --baseline` compares two runs directly.
+- On browser WebGPU the renderer's own pipelines compile while the page keeps running. This was
+  a pause of one to two seconds before the first scene.
+- Making smaller copies of a color texture takes less time.
 
 ### Fixed
 
