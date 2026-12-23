@@ -2356,7 +2356,8 @@ impl Ui {
     /// The insets of the usable screen, in logical pixels; [`SafeArea::ZERO`] on a desktop.
     ///
     /// The client sets these from the browser's `env(safe-area-inset-*)` values, or from the
-    /// native mobile shell later, and every screen lays out inside what is left. A game can
+    /// native mobile shell later, and every screen lays out inside what is left. A node placed
+    /// past that rectangle still shows, so a backdrop can cover the whole window. A game can
     /// also read the value to place its own touch controls clear of a notch or a home
     /// indicator. Negative and non-finite edges become zero.
     pub fn set_safe_area(&mut self, area: SafeArea) {
@@ -2716,7 +2717,11 @@ impl Ui {
                 i: screen.dom.root,
                 rect: safe,
                 rotation: Rotation::IDENTITY,
-                clip: safe,
+                // Screens lay out inside the insets, but a backdrop may reach the window's edges.
+                clip: Rect::new(
+                    Vec2::ZERO,
+                    Vec2::new(viewport[0] as f32, viewport[1] as f32),
+                ),
                 enabled: true,
                 opacity: 1.0,
                 scale,
