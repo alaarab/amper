@@ -155,8 +155,8 @@ if (Test-Path $err) {
 }
 $adapter = $null
 if (Test-Path $err) {
-    # The last one: the engine may start again on another backend.
-    $a = Select-String -Path $err -Pattern '^Amper adapter (\w+) ' -ErrorAction SilentlyContinue | Select-Object -Last 1
+    # The engine's own line. The last one counts: it may start again on another backend.
+    $a = Select-String -Path $err -Pattern '^Amper: backend (\w+) ' -ErrorAction SilentlyContinue | Select-Object -Last 1
     if ($a) { $adapter = $a.Matches[0].Groups[1].Value }
 }
 

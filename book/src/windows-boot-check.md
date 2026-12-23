@@ -48,8 +48,8 @@ on Direct3D 12.
 
 The engine prints the backend it uses, and the results show it for every run. A
 run on another backend than its mode asks for is unverified and fails, and so is
-a run that reports none. Builds on Amper 0.3.17 or older do not report Vulkan.
-Auto passes on any backend.
+a run that reports none. Auto passes on any
+backend.
 
 The tool takes these steps:
 

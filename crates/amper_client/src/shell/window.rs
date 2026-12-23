@@ -1508,7 +1508,7 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
         }
         let info = surface.gpu.adapter.get_info();
         let compiler = surface.gpu.compiler.status();
-        if cfg!(any(windows, target_os = "android")) || !compiler.is_empty() {
+        if cfg!(target_os = "android") || !compiler.is_empty() {
             eprintln!("Amper adapter {:?} {}{compiler}", info.backend, info.name);
         }
         {
