@@ -32,6 +32,8 @@ change a JSON key.
 
 ### Fixed
 
+- A clip's first play on a rig with feet no longer allocates or samples the whole skeleton inside the frame.
+  Since 0.3.19 that frame measured every joint's lowest point; now it follows only the two toes.
 - Motion blur and temporal anti-aliasing no longer make still objects jump when another object joins or
   leaves the scene. Draws without a motion ID were matched by their place in the draw list; now by where they
   stand. Moving objects should still have an ID.

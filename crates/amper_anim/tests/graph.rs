@@ -472,6 +472,34 @@ fn the_worked_example_is_deterministic_and_allocation_free_once_warm() -> Result
     Ok(())
 }
 
+/// A game plays most clips for the first time in the middle of play.
+#[test]
+fn a_clip_played_for_the_first_time_allocates_nothing_once_the_rig_is_warm() -> Result<(), Error> {
+    let json = r#"{"graph":"first","params":{"go":"f32"},"layers":[{"name":"base","timeline":"world",
+      "states":{"idle":{"clip":"idle","loop":true},"walk":{"clip":"walk","loop":true},
+                "run":{"clip":"run","loop":true}},
+      "transitions":[{"from":"idle","to":"walk","when":"go == 1","blend":0.1},
+                     {"from":"walk","to":"idle","when":"go == 0","blend":0.1},
+                     {"from":"idle","to":"run","when":"go == 2","blend":0.1}]}]}"#;
+    let mut run = Run::with_model(json, &legged(), 1)?;
+    run.palettes = PaletteArena::new(1, 32);
+    for go in [0.0, 1.0, 0.0] {
+        run.set("go", go);
+        for _ in 0..20 {
+            run.step();
+        }
+    }
+    assert_eq!(run.state("base").as_deref(), Some("idle"));
+    let before = allocations();
+    run.set("go", 2.0);
+    for _ in 0..20 {
+        run.step();
+    }
+    assert_eq!(allocations(), before);
+    assert_eq!(run.state("base").as_deref(), Some("run"));
+    Ok(())
+}
+
 #[test]
 fn every_graph_in_the_docs_loads_and_binds_to_the_figure() -> Result<(), Error> {
     let names = |json: &Value| -> Vec<String> {
