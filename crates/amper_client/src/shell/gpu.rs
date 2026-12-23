@@ -119,6 +119,13 @@ impl DeviceHealth {
                         crate::render::reject(text);
                     } else {
                         log::error!("wgpu error: {text}");
+                        // Nothing can be drawn on a canvas the browser refused.
+                        #[cfg(target_arch = "wasm32")]
+                        if text.contains("Surface::configure") {
+                            crate::assets::show_reload(
+                                "This browser cannot draw a picture this large. Make the window smaller, then reload.",
+                            );
+                        }
                     }
                 }
                 // A validation error is a bug in the engine or the game. Stay loud.

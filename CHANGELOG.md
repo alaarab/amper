@@ -21,6 +21,7 @@ change a JSON key.
   waiting. Games must move their `wgpu-hal` line to this version too.
 - Browser WebGL2 draws canvases larger than 2048 pixels, as on large or high-density screens.
   They stayed black. A canvas larger than the browser's own limit is drawn smaller and scaled up.
+  If the browser still refuses the canvas, the page shows a message with a reload button.
 
 ## [0.3.17] - 2026-12-22
 
