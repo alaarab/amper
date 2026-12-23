@@ -21,9 +21,16 @@ missing from the picture until a later frame has room. Forty characters that app
 frames.
 
 **If nothing may be missing when a match starts,** loading the models first is not enough, and
-neither is waiting for `model_complete`. During the loading
-screen, call `cx.render.upload_model(id)` for each one, and start once `cx.render.uploaded(cx.assets, id)` is true
-for all of them. A model that is uploaded is never held back by the budget. To upload everything in the frame
+neither is waiting for `model_complete`. Call `prepare_models` every frame of the loading screen, with every
+model the match can show:
+
+```rust
+let (ready, total) = cx.render.prepare_models(cx.assets, models.iter().copied());
+if ready == total { self.start_match(); }
+```
+
+It uploads them ahead and also gives the loading bar its numbers. A model that fails counts as ready, so it cannot
+hold the match back. An uploaded model is never held back by the budget. To upload everything in the frame
 that first draws it instead, with the pause that causes, call `cx.render.set_upload_budget(usize::MAX)`.
 
 These upload at once, whatever their size:

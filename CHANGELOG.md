@@ -9,6 +9,8 @@ change a JSON key.
 
 ### Added
 
+- `cx.render.prepare_models` uploads a match's models during the loading screen and says how
+  many are ready. One call a frame replaces waiting for `model_complete`.
 - Frame traces have three more columns: `model_upload_ms`, `pipelines` and `pipeline_ms`, also in
   `FrameStats`. The `load_frames` example measures frames while many characters load.
 
@@ -22,8 +24,8 @@ change a JSON key.
   the size, and now covers these draws too. Static worlds, render targets and captures still
   upload at once, and so does a headless run unless the game sets a budget.
   **Games that only wait for `model_complete` must act,** or characters can be missing for the
-  first frames of a match: during the loading screen call `cx.render.upload_model` for each one
-  and wait for `cx.render.uploaded`. `cx.render.set_upload_budget(usize::MAX)` keeps the old
+  first frames of a match: call `cx.render.prepare_models` during the loading screen and start
+  once all are ready. `cx.render.set_upload_budget(usize::MAX)` keeps the old
   behavior. Games that already draw a model only once it is `uploaded` need no change
   ([Load models on demand](book/src/models-on-demand.md#the-upload-budget)).
 - Uploading a model with an outline takes about a third of the time, and registering an animated

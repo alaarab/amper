@@ -58,6 +58,8 @@ struct Models {
     budget: Option<usize>,
     draws: DrawUploads,
     uploaded: BTreeMap<u32, u64>,
+    /// Revisions `prepare_models` asked for. One that left the queue without an upload failed.
+    prepared: BTreeMap<u32, u64>,
 }
 
 impl RenderStatus {
@@ -149,6 +151,48 @@ impl RenderStatus {
         }
     }
 
+    /// The loading screen's one call: uploads these models ahead of the first draw, and returns
+    /// how many are ready and how many there are. Call it every frame with everything the match
+    /// can show, and start once both numbers are equal.
+    ///
+    /// Call [`Assets::load`] first; a model nobody loads never becomes ready. One that fails to
+    /// load or upload counts as ready, so it cannot hold the match back. Nothing is ready before
+    /// [`pipelines_warm`](Self::pipelines_warm). Without a renderer, a loaded model is ready.
+    pub fn prepare_models(
+        &self,
+        assets: &Assets,
+        ids: impl IntoIterator<Item = ModelId>,
+    ) -> (usize, usize) {
+        let warm = self.pipelines_warm();
+        let draws = self.preset().is_some();
+        let (mut ready, mut total) = (0, 0);
+        for id in ids {
+            total += 1;
+            let done = assets.error(id).is_some()
+                || assets.model_complete(id)
+                    && (!draws
+                        || assets
+                            .revision(id)
+                            .is_some_and(|revision| self.prepared(id, revision)));
+            ready += usize::from(warm && done);
+        }
+        (ready, total)
+    }
+
+    /// Whether this loaded revision needs no more waiting. Asks for its upload the first time.
+    fn prepared(&self, id: ModelId, revision: u64) -> bool {
+        let mut models = self.models();
+        if models.uploaded.get(&id.0) == Some(&revision) {
+            return true;
+        }
+        let asked = models.prepared.insert(id.0, revision) == Some(revision);
+        let queued = models.ahead.contains(&id);
+        if !asked && !queued {
+            models.ahead.push_back(id);
+        }
+        asked && !queued
+    }
+
     /// Bytes of models one frame may upload, 8 MiB unless set. A model is uploaded whole, so one
     /// larger than this has a frame to itself.
     ///
@@ -207,7 +251,9 @@ impl RenderStatus {
     }
 
     pub(crate) fn clear_uploaded(&self) {
-        self.models().uploaded.clear();
+        let mut models = self.models();
+        models.uploaded.clear();
+        models.prepared.clear();
     }
 
     fn scene(&self) -> Option<(Preset, ShadowSettings)> {
@@ -296,6 +342,27 @@ mod tests {
             status.set_draw_uploads(DrawUploads::AtOnce);
             assert_eq!(status.draw_budget(), None);
         }
+    }
+
+    #[test]
+    fn a_prepared_model_is_ready_once_uploaded_or_failed() {
+        let status = RenderStatus::default();
+        let (good, bad) = (ModelId(1), ModelId(2));
+        assert!(!status.prepared(good, 7) && !status.prepared(bad, 7));
+        assert!(!status.prepared(good, 7), "still queued");
+        assert_eq!(status.models().ahead, [good, bad]);
+        status
+            .upload_ahead(|queue, _| {
+                queue.clear();
+                Ok(())
+            })
+            .unwrap();
+        status.set_uploaded(good, 7);
+        assert!(status.prepared(good, 7));
+        assert!(status.prepared(bad, 7), "a failed upload holds nothing up");
+        assert!(!status.prepared(good, 8), "a new version uploads again");
+        status.clear_uploaded();
+        assert!(!status.prepared(bad, 7), "so does a new renderer");
     }
 
     #[test]
