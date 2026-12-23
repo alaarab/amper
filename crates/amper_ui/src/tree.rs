@@ -1562,6 +1562,17 @@ impl Placement<'_> {
     }
 }
 
+/// A press that drags a list.
+#[derive(Clone, Copy)]
+struct ScrollDrag {
+    node: NodeRef,
+    /// The pointer's height on the list when it last moved it.
+    y: f32,
+    /// `None` for a mouse. For a finger, whether it scrolls: it does not until it has moved
+    /// further than a tap may.
+    finger: Option<bool>,
+}
+
 /// Loaded screens and the retained UI runtime. Load a screen, push it on a layer, feed input
 /// and bind the model, then lay out and compose once per frame.
 pub struct Ui {
@@ -1618,7 +1629,10 @@ pub struct Ui {
     /// technology that move the focus clear it.
     pub(crate) pointer_focus: Option<NodeRef>,
     pointer_captured: bool,
-    scroll_drag: Option<(NodeRef, f32)>,
+    scroll_drag: Option<ScrollDrag>,
+    /// The finger that moves the pointer this frame, if it is one: where it went down, and
+    /// whether it has moved further than a tap may.
+    finger: Option<(Vec2, bool)>,
     stats: UiStats,
     /// The inspector overlay, while a game has it on.
     #[cfg(feature = "dev")]
@@ -1685,6 +1699,7 @@ impl Default for Ui {
             pointer_focus: None,
             pointer_captured: false,
             scroll_drag: None,
+            finger: None,
             stats: UiStats::default(),
             #[cfg(feature = "dev")]
             inspector: None,
@@ -2643,7 +2658,7 @@ impl Ui {
             if v == 0.
                 || self
                     .scroll_drag
-                    .is_some_and(|(id, _)| id == self.instance(p).id)
+                    .is_some_and(|drag| drag.node == self.instance(p).id)
             {
                 continue;
             }
@@ -4112,6 +4127,36 @@ impl Ui {
         })
     }
 
+    /// The finger that moves the pointer this frame, before the frame's pointer events.
+    pub(crate) fn set_finger(&mut self, finger: Option<&amper_input::TouchPoint>) {
+        self.finger = finger.map(|finger| (finger.start, finger.dragged));
+    }
+
+    /// Decides what a finger on a list does once it has moved further than a tap: along the
+    /// list it scrolls and presses nothing, sideways it stays an ordinary pointer.
+    fn follow_finger(&mut self, point: Vec2) {
+        let Some(drag) = self.scroll_drag.filter(|drag| drag.finger == Some(false)) else {
+            return;
+        };
+        let Some((p, (start, dragged))) = self.placed_node(drag.node).zip(self.finger) else {
+            return;
+        };
+        let at = p.rotation.inverse(point);
+        if !dragged {
+            // The list starts to move from here, without a jump.
+            self.scroll_drag = Some(ScrollDrag { y: at.y, ..drag });
+            return;
+        }
+        let moved = (at - p.rotation.inverse(start)).abs();
+        self.scroll_drag = (moved.y > moved.x).then(|| {
+            self.pressed = Some(drag.node);
+            ScrollDrag {
+                finger: Some(true),
+                ..drag
+            }
+        });
+    }
+
     fn fling(&mut self, p: Placed, pixels: f32, speed: f32) {
         self.scroll_by(p, pixels);
         if self.spec(p).momentum && !self.reduce_motion {
@@ -4119,16 +4164,22 @@ impl Ui {
                 (pixels * speed).clamp(-4500., 4500.);
         }
     }
-    fn scroll_by(&mut self, p: Placed, pixels: f32) {
-        let screen = self.screen_mut(p.screen);
-        let instance = &mut screen.dom.instances[p.i];
+    /// How far the content of `p` can scroll, in its own units.
+    fn scroll_limit(&self, p: Placed) -> f32 {
+        let screen = self.screen(p.screen).unwrap();
+        let instance = &screen.dom.instances[p.i];
         let layout = screen.dom.tree.layout(instance.node).unwrap();
         let content = if screen.doc.nodes[instance.def].row_height.is_some() {
             instance.content_extent
         } else {
             layout.scroll_height() + layout.size.height
         };
-        let max = (content - layout.size.height).max(0.0);
+        (content - layout.size.height).max(0.0)
+    }
+
+    fn scroll_by(&mut self, p: Placed, pixels: f32) {
+        let max = self.scroll_limit(p);
+        let instance = &mut self.screen_mut(p.screen).dom.instances[p.i];
         // The content may have shrunk since: go on from the place that is shown.
         let shown = instance.scroll.clamp(0.0, max);
         instance.scroll = (shown + pixels / p.scale.max(0.01)).clamp(0.0, max);
@@ -4169,18 +4220,21 @@ impl Ui {
                     self.slider_at(p, point);
                     return true;
                 }
-                if let Some((id, y)) = self.scroll_drag
-                    && let Some(p) = self.placed_node(id)
+                self.follow_finger(point);
+                if let Some(drag) = self.scroll_drag
+                    && drag.finger != Some(false)
+                    && let Some(p) = self.placed_node(drag.node)
                 {
-                    let delta = y - p.rotation.inverse(point).y;
-                    if self.spec(p).momentum {
-                        if self.pressed != Some(id) && delta.abs() < 4. {
+                    let y = p.rotation.inverse(point).y;
+                    let delta = drag.y - y;
+                    if drag.finger.is_none() && self.spec(p).momentum {
+                        if self.pressed != Some(drag.node) && delta.abs() < 4. {
                             return true;
                         }
-                        self.pressed = Some(id);
+                        self.pressed = Some(drag.node);
                     }
                     self.fling(p, delta, 30.);
-                    self.scroll_drag = Some((id, p.rotation.inverse(point).y));
+                    self.scroll_drag = Some(ScrollDrag { y, ..drag });
                     return true;
                 }
                 if let Some(p) = hit
@@ -4222,19 +4276,26 @@ impl Ui {
                     if self.spec(p).kind == WidgetKind::Slider {
                         self.slider_at(p, self.pointer.unwrap());
                     }
-                    let target = if self.spec(p).kind.scrolls() {
-                        Some(p)
-                    } else if self.spec(p).kind == WidgetKind::Slider {
+                    let target = if self.spec(p).kind == WidgetKind::Slider {
                         None
+                    } else if self.finger.is_some() {
+                        // The nearest list with something to scroll, also from one of its rows.
+                        std::iter::once(p)
+                            .filter(|&p| self.spec(p).kind.scrolls())
+                            .chain(self.scroll_ancestors(p))
+                            .find(|&list| self.scroll_limit(list) > 0.)
+                    } else if self.spec(p).kind.scrolls() {
+                        Some(p)
                     } else {
                         self.scroll_ancestors(p).find(|&a| self.spec(a).momentum)
                     };
                     if let Some(container) = target {
                         self.screen_mut(container.screen).dom.instances[container.i].velocity = 0.;
-                        self.scroll_drag = Some((
-                            self.instance(container).id,
-                            container.rotation.inverse(self.pointer.unwrap()).y,
-                        ));
+                        self.scroll_drag = Some(ScrollDrag {
+                            node: self.instance(container).id,
+                            y: container.rotation.inverse(self.pointer.unwrap()).y,
+                            finger: self.finger.map(|_| false),
+                        });
                     }
                     self.custom_input(p, &event);
                 }
@@ -4242,10 +4303,14 @@ impl Ui {
             }
             UiInput::Release => {
                 self.pointer_captured = false;
-                self.scroll_drag = None;
+                let scrolled = self
+                    .scroll_drag
+                    .take()
+                    .is_some_and(|drag| drag.finger == Some(true));
                 let pressed = self.pressed.take();
                 let hit = self.pointer.and_then(|point| self.hit_placed(point));
                 if let Some(p) = hit
+                    && !scrolled
                     && pressed == Some(self.instance(p).id)
                     && p.enabled
                 {
