@@ -25,6 +25,9 @@ change a JSON key.
 
 ### Fixed
 
+- Motion blur and temporal anti-aliasing no longer make still objects jump when another object joins or
+  leaves the scene. Draws without a motion ID were matched by their place in the draw list; now by where they
+  stand. Moving objects should still have an ID.
 - `cx.shell.save_settings` set in `Game::suspended` saves at once. It waited for the next frame, so the save
   was lost when a phone ended the app in the background (#39).
 - In browsers the game's keys, such as Escape and F7, stopped after Enter or Tab in a menu until the

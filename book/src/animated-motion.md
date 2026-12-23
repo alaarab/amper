@@ -15,7 +15,10 @@
 4. Give each moving entity a stable ID. For example, call
    `scene.with_motion_id(42, |s| s.skinned(model, lod, rig, &look))`.
    Use the ID once per frame. Keep draws within each entity in order.
-   Untagged draws use their submission slot. Reset history on a cut or
-   when reordering untagged draws with `renderer.reset_camera_history()`.
+   An untagged draw is matched by where it stands, so a still one never blurs
+   when others join, leave or change order. Untagged draws that move pair in
+   order. They get no motion in a frame where the number of moving draws of
+   their model changes, and one leaving as another joins looks like one jump.
+   Reset history on a cut with `renderer.reset_camera_history()`.
 5. Swing an arm with the camera still. The arm should blur along its path
    while the chest stays sharp. WebGL2 uses FXAA and skips motion vectors.

@@ -9,7 +9,9 @@ use wgpu::util::DeviceExt;
 
 impl crate::Scene {
     /// Associate dynamic draws with a persistent entity. Keep draw order within
-    /// the entity stable and use each ID once per frame.
+    /// the entity stable and use each ID once per frame. A draw without an ID is
+    /// matched by where it stands, so it can lose its motion for a frame in which
+    /// another draw of the same model joins or leaves.
     pub fn with_motion_id(&mut self, id: u64, submit: impl FnOnce(&mut Self)) {
         let first = self.instances.len();
         submit(self);
@@ -32,6 +34,47 @@ struct Transform {
     current: Mat4,
     previous: Mat4,
     bases: [u32; 4],
+}
+
+/// Pairs this frame's draws of one primitive with last frame's when nothing names them. Both
+/// lists are in submission order; the result maps a new slot to its old one.
+///
+/// A draw that stands where one stood is that one, so a still object never takes the motion of
+/// its neighbour in the list when others join or leave. The rest moved: they pair in order while
+/// their number holds. When it does not, nothing tells who is new, and no motion is better than
+/// a jump. Skinned draws often share one root; that says who they are only while as many share it.
+fn pair_draws(old: &[(usize, Mat4)], new: &[(usize, Mat4)], rigid: bool) -> BTreeMap<usize, usize> {
+    if old == new {
+        return new.iter().map(|&(slot, _)| (slot, slot)).collect();
+    }
+    type Stands = BTreeMap<[u32; 16], Vec<usize>>;
+    let group = |draws: &[(usize, Mat4)]| {
+        let mut stands = Stands::new();
+        for (slot, root) in draws {
+            let place = root.to_cols_array().map(f32::to_bits);
+            stands.entry(place).or_default().push(*slot);
+        }
+        stands
+    };
+    let mut before = group(old);
+    let mut pairs = BTreeMap::new();
+    let mut moved = Vec::new();
+    for (place, slots) in group(new) {
+        match before.remove(&place) {
+            Some(olds) if rigid || olds.len() == slots.len() => {
+                pairs.extend(slots.into_iter().zip(olds))
+            }
+            Some(_) => {}
+            None => moved.extend(slots),
+        }
+    }
+    let mut left: Vec<usize> = before.into_values().flatten().collect();
+    if moved.len() == left.len() {
+        moved.sort_unstable();
+        left.sort_unstable();
+        pairs.extend(moved.into_iter().zip(left));
+    }
+    pairs
 }
 
 impl Renderer {
@@ -489,10 +532,31 @@ impl Lens {
                 .published_ranges()
                 .next()
                 .map_or(&[][..], |(_, m)| m);
-            for j in &r.dynamic_jobs {
-                if j.clearance[0] < 0. {
-                    continue;
+            let drawn = || r.dynamic_jobs.iter().filter(|j| j.clearance[0] >= 0.);
+            let mut unnamed: BTreeMap<DrawKey, BTreeMap<usize, (Mat4, u32)>> = BTreeMap::new();
+            for j in drawn() {
+                if !f.scene.motion_ids.contains_key(&j.submission_slot) {
+                    unnamed
+                        .entry(j.key)
+                        .or_default()
+                        .insert(j.submission_slot, j.instance.motion_transform());
                 }
+            }
+            let mut pairs = BTreeMap::new();
+            for (key, new) in unnamed {
+                let old: Vec<_> = self
+                    .roots
+                    .range((key, None, 0)..=(key, None, usize::MAX))
+                    .map(|(&(_, _, slot), pose)| (slot, pose.root))
+                    .collect();
+                let rigid = new.values().all(|&(_, base)| base == u32::MAX);
+                let new: Vec<_> = new
+                    .into_iter()
+                    .map(|(slot, (root, _))| (slot, root))
+                    .collect();
+                pairs.insert(key, pair_draws(&old, &new, rigid));
+            }
+            for j in drawn() {
                 let (root, base) = j.instance.motion_transform();
                 let (id, slot) = f
                     .scene
@@ -512,7 +576,11 @@ impl Lens {
                         revision: *revision,
                     },
                 );
-                let Some(old) = self.roots.get(&key) else {
+                let earlier = match id {
+                    Some(_) => Some(slot),
+                    None => pairs[&j.key].get(&slot).copied(),
+                };
+                let Some(old) = earlier.and_then(|slot| self.roots.get(&(j.key, id, slot))) else {
                     continue;
                 };
                 let rigid = base == u32::MAX;
@@ -702,5 +770,56 @@ impl Lens {
             ),
             draws,
         )
+    }
+}
+
+#[cfg(test)]
+mod pair_tests {
+    use super::*;
+
+    fn at(draws: &[(usize, f32)]) -> Vec<(usize, Mat4)> {
+        draws
+            .iter()
+            .map(|&(slot, x)| (slot, Mat4::from_translation(Vec3::X * x)))
+            .collect()
+    }
+
+    fn pairs(old: &[(usize, f32)], new: &[(usize, f32)], rigid: bool) -> Vec<(usize, usize)> {
+        pair_draws(&at(old), &at(new), rigid).into_iter().collect()
+    }
+
+    #[test]
+    fn still_draws_keep_their_partner_when_others_join_or_leave() {
+        let still = [(0, 1.), (1, 2.), (2, 3.)];
+        let joined = [(0, 9.), (1, 1.), (2, 2.), (3, 3.)];
+        assert_eq!(pairs(&still, &joined, true), [(1, 0), (2, 1), (3, 2)]);
+        assert_eq!(pairs(&joined, &still, true), [(0, 1), (1, 2), (2, 3)]);
+        // One leaves as another joins, and the still ones change their order.
+        assert_eq!(pairs(&still, &[(0, 3.), (1, 1.)], true), [(0, 2), (1, 0)]);
+        // Two on one spot are the same whichever is which.
+        assert_eq!(pairs(&[(0, 1.), (1, 1.)], &[(4, 1.)], true), [(4, 0)]);
+    }
+
+    #[test]
+    fn moving_draws_pair_in_order_only_while_their_number_holds() {
+        let old = [(0, 1.), (1, 5.), (2, 7.)];
+        // The still one goes from the front of the list to the back.
+        assert_eq!(
+            pairs(&old, &[(0, 5.5), (1, 7.5), (2, 1.)], true),
+            [(0, 1), (1, 2), (2, 0)]
+        );
+        assert_eq!(
+            pairs(&old, &[(0, 9.), (1, 1.), (2, 5.5), (3, 7.5)], true),
+            [(1, 0)]
+        );
+        assert_eq!(pairs(&old, &[(0, 1.), (1, 7.5)], true), [(0, 0)]);
+    }
+
+    #[test]
+    fn skinned_draws_that_share_a_root_pair_only_while_as_many_share_it() {
+        let two = [(0, 0.), (1, 0.)];
+        assert_eq!(pairs(&two, &[(3, 0.), (5, 0.)], false), [(3, 0), (5, 1)]);
+        assert_eq!(pairs(&two, &[(0, 0.)], false), []);
+        assert_eq!(pairs(&two, &[(0, 0.), (1, 0.), (2, 0.)], false), []);
     }
 }

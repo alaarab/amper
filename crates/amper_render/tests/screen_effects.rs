@@ -2285,6 +2285,75 @@ fn object_blur_ignores_the_camera_and_a_cut_clears_it() -> Result<(), Error> {
     Ok(())
 }
 
+/// Unnamed draws of one model: another one comes first in the list, then goes again.
+#[test]
+fn still_objects_have_no_blur_when_another_joins_or_leaves() -> Result<(), Error> {
+    let (device, queue) = device()?;
+    let gpu = GpuCx::new(&device, &queue);
+    let mut setup = RenderSetup::default();
+    unlit(
+        &mut setup,
+        "@fragment fn bar(v: Fragment) -> @location(0) vec4<f32> { return vec4(1.0); }",
+    );
+    let poses = PaletteArena::new(0, 0);
+    let scene = |columns: &[f32], shutter_angle: f32| {
+        let mut scene = Scene::default();
+        for &x in columns {
+            scene.mesh(
+                ModelId(0xfe00),
+                glam::Affine3A::from_scale_rotation_translation(
+                    Vec3::new(0.2, 1.2, 0.1),
+                    glam::Quat::IDENTITY,
+                    Vec3::new(x, -0.6, 0.),
+                ),
+                &Look::default(),
+            );
+        }
+        scene.set_camera_effects(amper_render::CameraEffects {
+            shutter_angle,
+            object_blur_only: true,
+            ..Default::default()
+        });
+        scene
+    };
+    let run = |from: &[f32], to: &[f32], shutter_angle: f32| -> Result<_, Error> {
+        let mut r = Renderer::new(&gpu, FORMAT, Preset::High, &setup)?;
+        let mut last = Vec::new();
+        for columns in [from, to] {
+            last = capture_pose::<false, 10>(
+                &gpu,
+                &mut r,
+                &scene(columns, shutter_angle),
+                SceneOverlays::default(),
+                0.,
+                [SIDE; 2],
+                (Vec3::ZERO, 1.),
+                &poses,
+            )?;
+        }
+        Ok(last)
+    };
+    let still = [0., 0.5];
+    let with_another = [-0.5, 0., 0.5];
+    for (name, from, to) in [
+        ("joins", &still[..], &with_another[..]),
+        ("leaves", &with_another[..], &still[..]),
+    ] {
+        let sharp = run(from, to, 0.)?;
+        assert!(pixel(&sharp, 32, 32)[0] > 200, "the still bar is in view");
+        assert!(
+            run(from, to, 360.)? == sharp,
+            "a still bar blurs when another {name}"
+        );
+    }
+    let moved = [0., 0.75];
+    assert!(
+        run(&still, &moved, 360.)? != run(&still, &moved, 0.)?,
+        "an unnamed bar that moves still blurs"
+    );
+    Ok(())
+}
+
 #[test]
 fn custom_materials_reflect_the_scene_sky() -> Result<(), Error> {
     let (device, queue) = device()?;
