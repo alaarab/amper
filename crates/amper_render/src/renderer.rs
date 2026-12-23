@@ -8,7 +8,7 @@ use std::{
 };
 
 use amper_assets::{AssetEvent, Assets};
-use amper_client_core::{Error, FrameTime, PaletteArena, PaletteSpace};
+use amper_client_core::{Error, FrameTime, PaletteArena, PaletteSpace, RigId};
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
 use web_time::Instant;
@@ -1713,9 +1713,7 @@ impl Renderer {
         let dummy = warmup_triangle();
         let mut scene = crate::Scene::default();
         let mut poses = amper_client_core::PaletteArena::new(1, 1);
-        poses
-            .rig_mut(amper_client_core::RigId(0))
-            .expect("warmup pose");
+        poses.rig_mut(RigId(0)).expect("warmup pose");
         let mut available_ids = (0..=u32::MAX)
             .rev()
             .filter(|id| !self.models.contains_key(id));
@@ -1737,7 +1735,7 @@ impl Renderer {
             scene.skinned_at(
                 ModelId(id),
                 crate::Lod::Lod0,
-                amper_client_core::RigId(0),
+                RigId(0),
                 glam::Affine3A::IDENTITY,
                 &look,
                 [[1.0; 4], [1.0, 0.0, 0.0, 0.0]],
@@ -5698,6 +5696,7 @@ impl LodHistory {
     }
 
     fn heap_bytes(&self) -> usize {
+        use amper_client_core::vec_bytes;
         vec_bytes(&self.levels) + vec_bytes(&self.before) + vec_bytes(&self.sorted)
     }
 }
