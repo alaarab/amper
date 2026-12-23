@@ -11,6 +11,8 @@ mod cert;
 #[cfg(feature = "client-native")]
 mod client;
 #[cfg(feature = "client-native")]
+mod fallback;
+#[cfg(feature = "client-native")]
 mod fetch;
 #[cfg(feature = "server")]
 mod server;
@@ -20,6 +22,8 @@ mod ws;
 pub use cert::{CertificateConfig, pem_cert_hash};
 #[cfg(feature = "client-native")]
 pub use client::{NativeClient, connect, connect_websocket, connect_webtransport};
+#[cfg(feature = "client-native")]
+pub use fallback::set_fallback_host;
 #[cfg(feature = "client-native")]
 pub use fetch::{FetchError, fetch, fetch_from, fetch_status, https_get, webtransport_get};
 #[cfg(feature = "server")]

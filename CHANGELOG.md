@@ -7,8 +7,13 @@ change a JSON key.
 
 ## [Unreleased]
 
+## [0.3.21] - 2026-12-23
+
 ### Added
 
+- `amper_net::transport::set_fallback_host` names a second host for a game's server. Native connections and downloads
+  dial it when the first cannot be resolved or does not answer, then try it first for ten minutes. A pinned certificate
+  that names only the fallback is accepted from the first, so a server can move from a bare IP to a name.
 - Spell hits can light nearby surfaces. `RenderSetup` turns it on per preset: up to 16 at once on High, four on Medium
   and two on Mobile, chosen by screen area and faded over four frames. They share the local light limit. Off by default.
 - `ContactSettings` adds short sun contacts and occlusion at the base of units, with a cap on how dark they get together.
