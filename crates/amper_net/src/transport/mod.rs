@@ -204,7 +204,8 @@ impl fmt::Display for DialFailure {
 }
 
 /// Final outcome of transport selection. Failed attempts are in dial order.
-/// A successful cached WSS preference skips the initial WT attempt.
+/// A successful cached WSS preference skips the initial WT attempt. With a fallback host
+/// (`set_fallback_host`) these are the first two failures of up to four.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ConnectReport {
     pub selected: Option<TransportKind>,
@@ -638,7 +639,7 @@ pub use native::{
 #[cfg(all(not(target_arch = "wasm32"), feature = "client-native"))]
 pub use native::{
     FetchError, NativeClient, connect, connect_websocket, connect_webtransport, fetch, fetch_from,
-    fetch_status, https_get, webtransport_get,
+    fetch_status, https_get, set_fallback_host, webtransport_get,
 };
 #[cfg(all(target_arch = "wasm32", feature = "client-web"))]
 pub use web::{WebClient, connect, connect_websocket, connect_webtransport, fetch_status};

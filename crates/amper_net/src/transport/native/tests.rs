@@ -460,6 +460,26 @@ async fn the_io_thread_sends_the_keepalive_while_the_game_is_silent() {
     }
 }
 
+/// The name does not resolve, and the certificate names the fallback alone.
+#[tokio::test]
+async fn a_host_without_an_answer_gives_way_to_its_fallback() {
+    super::set_fallback_host("fallback-host.invalid", "127.0.0.1");
+    let mut server = QuicServer::bind(config(CertificateConfig::dev())).unwrap();
+    let authority = format!("fallback-host.invalid:{}", server.local_addr().port());
+    let pin = server.cert_hash().unwrap();
+    let mut dial = ConnectConfig::new(&authority);
+    dial.cert_hash = Some(pin);
+    for kind in [TransportKind::WebTransport, TransportKind::WebSocket] {
+        let mut client = match kind {
+            TransportKind::WebTransport => connect_webtransport(&dial),
+            _ => connect_websocket(&dial),
+        };
+        open(&mut client, kind).await;
+        let conn = join(&mut server, &mut client).await;
+        round_trip(&mut server, &mut client, conn).await;
+    }
+}
+
 #[tokio::test]
 async fn websocket_dev_requires_the_matching_leaf_hash() {
     let mut server = QuicServer::bind(config(CertificateConfig::dev())).unwrap();

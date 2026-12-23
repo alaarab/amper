@@ -1,4 +1,5 @@
 use super::{
+    fallback,
     queue::{GameLink, IoLink, pair},
     *,
 };
@@ -86,12 +87,12 @@ pub(super) fn remember(authority: &str, kind: TransportKind) {
 async fn run(
     config: ConnectConfig,
     preferred: TransportKind,
-    fallback: bool,
+    either: bool,
     io: IoLink,
     published: &OnceLock<ConnectReport>,
 ) {
     let mut report = ConnectReport {
-        cached_websocket: fallback && preferred == TransportKind::WebSocket,
+        cached_websocket: either && preferred == TransportKind::WebSocket,
         ..ConnectReport::default()
     };
     if !valid_authority(&config.authority) || !amper_debug::agent::may_connect(&config.authority) {
@@ -104,62 +105,72 @@ async fn run(
         TransportKind::WebTransport => TransportKind::WebSocket,
         _ => TransportKind::WebTransport,
     };
-    for kind in [preferred, alternate]
-        .into_iter()
-        .take(if fallback { 2 } else { 1 })
-    {
-        let failure = if kind == TransportKind::WebTransport {
-            let result = tokio::select! {
-                close = io.shared.closing() => { io.finish(close.close); return; }
-                result = timeout(CONNECT_TIMEOUT, dial_wt(&config)) => result,
-            };
-            match result {
-                Ok(Ok((_client, session, streams))) => {
-                    report.selected = Some(kind);
-                    let _ = published.set(report);
-                    let opened = Instant::now();
-                    io.shared.publish(kind, datagram_limit(&session));
-                    if fallback {
-                        remember(&config.authority, kind);
-                    }
-                    wt::run(session, streams, io, None, opened).await;
-                    return;
-                }
-                Ok(Err(error)) => {
-                    if let Some(error) = error.downcast_ref::<web_transport_quinn::SessionError>() {
-                        let close = session_close(error.clone());
-                        if close != Close::CONNECTION_LOST {
-                            report.selected = Some(kind);
-                            let _ = published.set(report);
-                            io.finish(close);
-                            return;
-                        }
-                    }
-                    wt_failure(error.as_ref(), config.cert_hash.is_some())
-                }
-                Err(_) => DialFailure::TimedOut,
-            }
-        } else {
-            let result = tokio::select! {
-                close = io.shared.closing() => { io.finish(close.close); return; }
-                result = timeout(HANDSHAKE_TIMEOUT, dial_ws(&config)) => result,
-            };
-            match result {
-                Ok(Ok(socket)) => {
-                    report.selected = Some(kind);
-                    let _ = published.set(report);
-                    io.shared.publish(kind, MAX_DATAGRAM);
-                    if fallback {
-                        remember(&config.authority, kind);
-                    }
-                    ws::run(socket, io, None, time::Instant::now()).await;
-                    return;
-                }
-                Ok(Err(failure)) => failure,
-                Err(_) => DialFailure::TimedOut,
-            }
+    for authority in fallback::authorities(&config.authority) {
+        let dialled = ConnectConfig {
+            authority,
+            ..config.clone()
         };
-        report.record(kind, failure);
+        for kind in [preferred, alternate]
+            .into_iter()
+            .take(if either { 2 } else { 1 })
+        {
+            let failure = if kind == TransportKind::WebTransport {
+                let result = tokio::select! {
+                    close = io.shared.closing() => { io.finish(close.close); return; }
+                    result = timeout(CONNECT_TIMEOUT, dial_wt(&dialled)) => result,
+                };
+                match result {
+                    Ok(Ok((_client, session, streams))) => {
+                        report.selected = Some(kind);
+                        let _ = published.set(report);
+                        let opened = Instant::now();
+                        io.shared.publish(kind, datagram_limit(&session));
+                        fallback::answered(&config.authority, &dialled.authority);
+                        if either {
+                            remember(&config.authority, kind);
+                        }
+                        wt::run(session, streams, io, None, opened).await;
+                        return;
+                    }
+                    Ok(Err(error)) => {
+                        if let Some(error) =
+                            error.downcast_ref::<web_transport_quinn::SessionError>()
+                        {
+                            let close = session_close(error.clone());
+                            if close != Close::CONNECTION_LOST {
+                                report.selected = Some(kind);
+                                let _ = published.set(report);
+                                io.finish(close);
+                                return;
+                            }
+                        }
+                        wt_failure(error.as_ref(), dialled.cert_hash.is_some())
+                    }
+                    Err(_) => DialFailure::TimedOut,
+                }
+            } else {
+                let result = tokio::select! {
+                    close = io.shared.closing() => { io.finish(close.close); return; }
+                    result = timeout(HANDSHAKE_TIMEOUT, dial_ws(&dialled)) => result,
+                };
+                match result {
+                    Ok(Ok(socket)) => {
+                        report.selected = Some(kind);
+                        let _ = published.set(report);
+                        io.shared.publish(kind, MAX_DATAGRAM);
+                        fallback::answered(&config.authority, &dialled.authority);
+                        if either {
+                            remember(&config.authority, kind);
+                        }
+                        ws::run(socket, io, None, time::Instant::now()).await;
+                        return;
+                    }
+                    Ok(Err(failure)) => failure,
+                    Err(_) => DialFailure::TimedOut,
+                }
+            };
+            report.record(kind, failure);
+        }
     }
     let _ = published.set(report);
     io.finish(Close::CONNECTION_LOST);
@@ -353,7 +364,14 @@ impl ServerCertVerifier for DevCertificatePin {
             return Err(CertificateError::UnknownIssuer.into());
         }
         if self.check_hostname {
-            verify_server_name(&ParsedCertificate::try_from(leaf)?, name)?;
+            let parsed = ParsedCertificate::try_from(leaf)?;
+            verify_server_name(&parsed, name).or_else(|error| {
+                // The same server under its other name: the pin already says which one it is.
+                match fallback::certificate_name(&name.to_str()).map(ServerName::try_from) {
+                    Some(Ok(other)) => verify_server_name(&parsed, &other),
+                    _ => Err(error),
+                }
+            })?;
         }
         let (_, cert) =
             x509_parser::parse_x509_certificate(leaf).map_err(|_| CertificateError::BadEncoding)?;
