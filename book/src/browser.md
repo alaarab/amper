@@ -34,7 +34,24 @@ The renderer has two browser features and they are mutually exclusive:
 - `webgpu` selects wgpu's browser WebGPU backend. This is the normal build and the one with the full feature set.
 - `webgl2` selects the WebGL2 backend and its downlevel paths. Select exactly one; enabling both is a compile error.
 
-WebGL2 has no compute, no storage buffers, 2048-pixel textures, 16 KB uniform buffers and no float render targets
+The two builds also use different instruction sets. The WebGPU build turns on WebAssembly SIMD, which speeds up
+animation, culling and other vector maths. The WebGL2 build stays scalar, so it still runs in a browser without SIMD.
+`amper export web` and `scripts/web` set this for you, and the [launcher](web-launcher.md) checks for SIMD before it
+picks the WebGPU build. If you run Cargo yourself for a release, add the flag to the WebGPU build only:
+
+```sh
+cargo build --release --target wasm32-unknown-unknown --features webgpu \
+  --config 'target.wasm32-unknown-unknown.rustflags=["-Ctarget-feature=+simd128"]'
+```
+
+Keep `simd128` out of `.cargo/config.toml`. That file applies to both builds, and your WebGL2 build would then fail
+in the browsers it is there to serve. `amper export web` turns SIMD off for WebGL2 even if the project enables it.
+Cargo ignores `--config` flags while `RUSTFLAGS` or `CARGO_ENCODED_RUSTFLAGS` is set. The exporter adds its flags to
+whichever variable is in use.
+
+Leave `relaxed-simd` off. Its results can differ between processors. The exporter turns it off.
+
+WebGL2 has no compute, no storage buffers, 2048-pixel content textures, 16 KB uniform buffers and no float render targets
 without an extension. In practice that means stateful particles simulate on the CPU, the skinning palette lives in
 a float texture, atlases stay at or below 2048, and Medium uses reduced bloom. Low skips bloom. Content is authored to the same limits on
 every backend so a game does not need a separate WebGL2 asset set.
@@ -101,6 +118,8 @@ these functions are already there. Do not paste them twice.
   `Audio::unlock` from a click or key press. Before unlock, one-shots are skipped and loops and music wait.
 - **Text input uses one hidden element.** When a text field is focused, the client positions a hidden `<input>` over
   the caret so the browser's IME and clipboard work. The canvas gets the keyboard back when editing stops.
+- **A press leaves the keyboard on the canvas.** Focus moved with keys goes to the control's HTML mirror, so a
+  screen reader announces it. Focus moved with a mouse or a finger stays on the canvas, so the game's keys keep working.
 - **Smaller budgets.** Particle and quad capacities default lower on wasm32. A release build with the
   `wasm-shipping` profile strips symbols and optimises for size; the engine's own budget is 6 MB compressed for the
   game build.
@@ -135,6 +154,9 @@ seconds. Render targets always wait. Point the `wgpu-hal` line under `[patch.cra
 
 If the browser rejects a shader or pipeline, the log names the material and it draws with the stock material from then
 on. The draws are left out until then. A broken material is reported when it is first used, not at startup.
+
+If the browser rejects one of the engine's own shaders, the draws that need it are left out. The page then shows a
+message with a reload button, and the log names the shader.
 
 `cx.render.pipelines_on_demand(false)` creates everything at startup instead. `prewarm` has no effect without it.
 

@@ -1614,6 +1614,9 @@ pub struct Ui {
     pointer: Option<Vec2>,
     hover: Option<NodeRef>,
     pressed: Option<NodeRef>,
+    /// The node focused by a pointer press, or by the game since then. Keys and assistive
+    /// technology that move the focus clear it.
+    pub(crate) pointer_focus: Option<NodeRef>,
     pointer_captured: bool,
     scroll_drag: Option<(NodeRef, f32)>,
     stats: UiStats,
@@ -1679,6 +1682,7 @@ impl Default for Ui {
             pointer: None,
             hover: None,
             pressed: None,
+            pointer_focus: None,
             pointer_captured: false,
             scroll_drag: None,
             stats: UiStats::default(),
@@ -3553,7 +3557,11 @@ impl Ui {
             && self.focusable(p)
             && self.in_scope(p.screen)
         {
+            // A game may answer a press by moving the focus, for example to a resting place out
+            // of sight. That still belongs to the pointer.
+            let by_pointer = self.pressed.is_some() || self.pointer_focus.is_some();
             self.focus_placed(p);
+            self.pointer_focus = by_pointer.then_some(node);
             self.reveal(p);
         } else if self.placed.is_empty() {
             for (_, s) in &mut self.screens {
@@ -3582,6 +3590,7 @@ impl Ui {
             self.feedback(p, SoundEvent::FocusMove);
         }
         self.screen_mut(p.screen).focus = Some(id);
+        self.pointer_focus = None;
     }
 
     fn focused(&self) -> Option<Placed> {
@@ -3616,6 +3625,29 @@ impl Ui {
         let focused = self.focused()?;
         self.instance(focused).edit.as_ref()?;
         Some(self.instance(focused).id)
+    }
+
+    /// Stops editing the focused text field, which closes an on-screen keyboard. The field
+    /// keeps its text. Returns whether a field was being edited.
+    pub fn end_editing(&mut self) -> bool {
+        if self.editing_node().is_none() {
+            return false;
+        }
+        let p = self.focused().unwrap();
+        let screen = self.screen_mut(p.screen);
+        screen.focus = None;
+        let edit = screen.dom.instances[p.i].edit.as_mut().unwrap();
+        edit.preedit.clear();
+        edit.composition_cursor = None;
+        true
+    }
+
+    /// A finger went down at `point`. Away from every control it stops text entry, so a
+    /// player can close the on-screen keyboard. A control takes focus through its press.
+    pub(crate) fn touch_started(&mut self, point: Vec2) {
+        if !self.blocked() && self.hit_placed(point).is_none_or(|p| !self.focusable(p)) {
+            self.end_editing();
+        }
     }
 
     pub fn is_editing(&self) -> bool {
@@ -4140,10 +4172,11 @@ impl Ui {
                     },
                 );
                 if p.enabled {
+                    let id = self.instance(p).id;
                     if self.focusable(p) {
                         self.focus_placed(p);
+                        self.pointer_focus = Some(id);
                     }
-                    let id = self.instance(p).id;
                     self.pressed = Some(id);
                     if self.spec(p).kind == WidgetKind::Slider {
                         self.slider_at(p, self.pointer.unwrap());
@@ -4221,13 +4254,7 @@ impl Ui {
             }
             UiInput::Back => {
                 if self.is_editing() {
-                    if let Some(p) = self.focused() {
-                        let screen = self.screen_mut(p.screen);
-                        screen.focus = None;
-                        let edit = screen.dom.instances[p.i].edit.as_mut().unwrap();
-                        edit.preedit.clear();
-                        edit.composition_cursor = None;
-                    }
+                    self.end_editing();
                     return true;
                 }
                 if let Some(screen) = self.focus_screen()

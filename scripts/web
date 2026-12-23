@@ -17,8 +17,10 @@ if [[ $name == reference ]]; then
     export AMPER_REFERENCE_REV="${AMPER_REFERENCE_REV:-$(git describe --always --dirty --abbrev=12 2>/dev/null || echo unknown)}"
 fi
 for backend in webgpu webgl2; do
+    simd=()
+    if [[ $backend == webgpu ]]; then simd=(--config .cargo/simd.toml); fi
     scripts/with-sccache cargo build --locked --release -p "$package" --example "$name" \
-        --target wasm32-unknown-unknown --features "$features$backend"
+        --target wasm32-unknown-unknown --features "$features$backend" ${simd[@]+"${simd[@]}"}
     mkdir -p "$site/$backend"
     wasm-bindgen --target web --no-typescript --out-dir "$site/$backend" \
         "${CARGO_TARGET_DIR:-target}/wasm32-unknown-unknown/release/examples/$name.wasm"

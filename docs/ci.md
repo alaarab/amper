@@ -6,6 +6,10 @@ rendering checks, the full gate, Windows hardware, browser backends, FXC
 and a downstream build. See [Heavy CI setup](releases.md#heavy-ci-setup).
 The following sections also document standalone diagnostics.
 
+Actions also runs the `amper_core` tests as a release `wasm32-wasip1` module in Node with `.cargo/simd.toml`, the
+instruction set of the WebGPU browser build. `crates/amper_core/tests/simd_parity.rs` pins loops the compiler
+vectorises to the bits of the native build. The WebGL2 browser build has no SIMD, so browsers without it can still play.
+
 ## The CI image
 
 `ci/Dockerfile` pins every input: the Ubuntu base by digest, apt by a `snapshot.ubuntu.com` timestamp, Mesa by a
@@ -60,8 +64,10 @@ ci/browser-check.sh --allow keepalive-wss
 | `load` | The shell reports a presenting canvas and the game keeps presenting frames. |
 | `loader` | `fixture.zpak`, served in 1 KB chunks, streams to completion; progress matches the file; the streamed pixels are released; a screenshot shows the texture's colour on the quad. |
 | `audio` | No audio before a gesture; an untrusted event does not unlock it; a trusted click does; a cue reaches the output; after a suspend it runs again and a cue plays. |
+| `press` | A mouse or touch press on a button that a text field gives focus to activates it once on release. It sends the whole line, an unfinished composition included, and the game's keys work afterwards. |
 | `text` | A click on the field moves the keyboard to the hidden input; typing, Enter, paste, Tab and Escape do what they do natively; the game's key stays quiet while typing. |
 | `held-key` | A key held while the field takes the keyboard is released for the game (#100). |
+| `close-keyboard` | Closing the on-screen keyboard, or touching empty space, stops editing and the keyboard stays closed. A mouse click there does not stop editing. |
 | `audio-typing` | A context suspended while the hidden input has the keyboard gets a resume request within 2 s of game time and actually runs again. The engine can request it through its periodic recovery or the typed key. |
 | `hidden-tab` | A hidden page tells the game. The first restored frame's step fits the visible time measured in the page. |
 | `keepalive` | The page joins a match on a loopback server over WebTransport pinned to the server's certificate hash. With a key held, the tab is hidden for at least 10 server-clock seconds and 330 match ticks. While hidden the server holds the seat's sends until the match has sent 32 keyframes (about 9 s, since it resends one every 250 ms to a seat that stops acknowledging), then sends them at once, and the hidden time lasts at least 1 s past that: twice as many keyframe streams as a client reads at once reach the page together, as after a stalled path recovers. The server keeps the seat, the controlled entity stops within 300 ticks of the last active input and remains still for at least 30 ticks, and the controlled entity moves again when the tab is shown, with no reconnect. Then the page leaves: the Leave frame reaches the server before the close, with code 0. |
@@ -226,17 +232,38 @@ Game code that builds an engine context itself breaks on every field the engine 
 `ci/game-perf.sh` measures each downstream game built against the engine commit under test: cold and warm
 startup (`amper:first-present`) and frame time (p50 and p99). It records the medians in
 `perf/games/<engine version>-<platform>.json` and compares them with the record of the newest earlier release on
-the same platform. A metric fails only when its median is more than 10% worse and every sample of this run is
-slower than every sample of the baseline, so the change is larger than the run-to-run spread. A median more than
-10% worse whose samples overlap the baseline's prints `NOISY` and passes; rerun with more `--runs` to settle it.
-Each line shows both ranges. Records from before per-launch samples compare on the median alone. With no earlier
-record there is nothing to compare, which is not a failure.
+the same platform. With no earlier record there is nothing to compare, which is not a failure.
+
+Each metric's median over this run's launches is compared with the baseline's median. The spread is the
+interquartile range of this run's launches plus that of the baseline's, as a share of the baseline's median, so
+a single stray launch neither hides a regression nor looks like one. Each line prints the verdict, the change,
+the spread and both full ranges:
+
+| Verdict | When | Result |
+| --- | --- | --- |
+| `PASS` | At most 10% slower | passes |
+| `FAIL` | More than 10% slower, and slower by more than the spread | exit 1 |
+| `NOISY` | More than 10% and up to 25% slower, within the spread | passes, named in the result line |
+| `INCONCLUSIVE` | More than 25% slower but within the spread | exit 3 |
+
+Two more cases are `INCONCLUSIVE`. One is more than 10% slower with fewer than three launches on either side, which
+do not measure a spread. The other is a baseline whose own interquartile range is above 25%, when this run's median is
+more than 25% above the baseline's lower quartile: slow launches may have lifted the baseline's median above a
+regression. Records from before per-launch samples compare on the median alone.
+
+After an `INCONCLUSIVE`, rerun on a quiet host with more `--runs`. If the baseline is the uneven side, a rerun of
+this commit cannot settle it. Measure the last release again on the same host with
+`ci/game-perf.sh --runs 9 --no-record` in a checkout of its tag, then compare the two results folders with
+`report --baseline`. That also settles a change that may come from the host, its driver or a different CPU
+list. The spread covers one series only, so a host that stays slower for a whole series still looks like a
+regression. The committed record stays as it is.
 
 ```sh
 AMPER_GAME_PERF_LIST=~/game-perf.txt ci/game-perf.sh                 # Linux, Xvfb and Lavapipe
 AMPER_GAME_PERF_LIST=~/game-perf.txt ci/game-perf.sh --windows       # Windows desktop, D3D12, from WSL
 ci/game-perf.sh --only alpha --runs 9 --no-record                    # one game, nine pairs, no record
 python3 ci/game-perf.py report <results dir> --no-record             # replay a run's verdict
+python3 ci/game-perf.py report <results dir> --no-record --baseline <older results dir>/record.json
 ```
 
 - **The game list.** `AMPER_GAME_PERF_LIST` names a local file outside Git, one game per line:
@@ -260,13 +287,17 @@ python3 ci/game-perf.py report <results dir> --no-record             # replay a 
   after the first present, then print one `amper:frame-stats` line with the p50, p99 and maximum interval
   between presented frames over the next 10 s (`AMPER_GAME_PERF_WINDOW` changes it). The game is stopped
   once that line arrives, or after `AMPER_GAME_PERF_TIMEOUT` (240 s). Five runs by default; the record holds
-  the medians and every sample. Startup is cumulative from shell start, as in the [engine check](releases.md#performance-before-every-tag).
+  the medians and every sample. The games take turns, one cold and warm pair each per round, so a host that slows
+  down for part of the series widens every game's spread instead of shifting one game's median. Startup is cumulative from shell start, as in the [engine check](releases.md#performance-before-every-tag).
   Frame percentiles are medians over all launches of a game.
 - **Linux.** One Xvfb server at 1920×1080, Lavapipe through `VK_ICD_FILENAMES` (`AMPER_LVP_ICD` names
   another ICD file), `LP_NUM_THREADS=4` and a null ALSA device. Every launch is pinned with `taskset` to the
-  same `LP_NUM_THREADS + 2` CPUs at the top of the CPU list, so the rasteriser threads do not move between
-  cores from one launch to the next. `AMPER_GAME_PERF_CPUS` sets another CPU list, or `none` to not pin; the
-  record keeps the list. Results are labelled `Linux lavapipe` and
+  same `LP_NUM_THREADS + 2` CPUs, the highest the script may use, so the game and the rasteriser threads
+  inside its process do not move to other cores from one launch to the next. Only the launched games are pinned.
+  A host without a CPU to spare beyond those, or without `taskset`, runs unpinned and says why.
+  `AMPER_GAME_PERF_CPUS` sets another CPU list, or `none` to not pin; a list with unavailable CPUs or with fewer
+  than `LP_NUM_THREADS` is an error. The record keeps the list, and a comparison between different lists prints
+  a `NOTE`. Results are labelled `Linux lavapipe` and
   name the Mesa version; compare records from the same Mesa. Lavapipe frame times are CPU bound: two quiet
   runs of the same commit on a shared 20-core host differed by up to 20% in p50 and more in p99 before pinning
   and the spread rule.
@@ -280,7 +311,8 @@ python3 ci/game-perf.py report <results dir> --no-record             # replay a 
   relative path come over `\\wsl.localhost`. That slows startup compared with an installed build; compare
   Windows records only with each other. An idle desktop may have its display asleep or locked, and Windows
   then paces presentation itself: the first record (0.3.9) shows a steady 78 to 95 ms p50 for every game.
-  Its frame times guard against that state changing, not against the GPU's real frame time.
+  Its frame times guard against that state changing, not against the GPU's real frame time. Windows launches
+  are not pinned.
 - **Shared hosts.** Like `ci/perf-check.sh`, every launch waits for a quiet host (`ci/perf-step.py`) and
   takes the capture lock of `AMPER_LOCK_RUNNER`. Builds go through `AMPER_HEAVY`. A launch that finds the
   host busy is retried `AMPER_GAME_PERF_RETRIES` times (3), each after a wait of up to five minutes, before the script exits 75.
@@ -288,7 +320,7 @@ python3 ci/game-perf.py report <results dir> --no-record             # replay a 
 The `game-perf` job runs it on a Linux GPU runner in the heavy pipeline when the pipeline has
 `AMPER_GAME_PERF=true` or runs on a `release/*` branch. The runner provides `AMPER_GAME_PERF_LIST`. The job keeps
 `perf/games` as its artifact; commit the new record with the release. Exit statuses: 0 passed, 1 a regression,
-2 a setup error or a game that could not be built or measured, 75 busy: retry later.
+2 a setup error or a game that could not be built or measured, 3 inconclusive, 75 busy: retry later.
 
 ## D3D12 shaders and FXC
 

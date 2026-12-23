@@ -32,7 +32,7 @@ Read the [code of conduct](CODE_OF_CONDUCT.md). Use the
    use cached Cargo dependencies. Cold builds can use the full ten-minute comparison budget.
    A missing registry version means no comparison was possible. The first
    publication establishes the baseline. Until then compare a crate with
-   `cargo semver-checks check-release -p amper_core --baseline-rev v0.3.17`.
+   `cargo semver-checks check-release -p amper_core --baseline-rev v0.3.18`.
    Reports are advisory before 1.0. Investigate warnings before review.
 6. Make focused commits with a short sentence describing the change.
    Explain the reason in the body. Create a fork and replace `FORK_URL`
@@ -51,8 +51,9 @@ See the [release guide](docs/releases.md) for commands and runner setup.
 
 For browser changes, install the target with
 `rustup target add wasm32-unknown-unknown`. Build both backends with
-`cargo build --locked -p amper_client --features net,webgpu --target wasm32-unknown-unknown`
-and repeat with `net,webgl2`.
+`cargo build --locked -p amper_client --features net,webgpu --target wasm32-unknown-unknown --config .cargo/simd.toml`
+and `cargo build --locked -p amper_client --features net,webgl2 --target wasm32-unknown-unknown`.
+Only the WebGPU build uses SIMD.
 
 Run `python3 scripts/roadmap` from a checkout to reproduce the roadmap.
 Edit the reviewed issue #196 snapshot in `docs/roadmap-0.3.md` when plans

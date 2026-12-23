@@ -777,6 +777,14 @@ fn create_checked(
 }
 
 impl PipelineBuild {
+    fn rejected(&self, error: &str) {
+        if self.checked {
+            log::warn!("{}: {error}, using stock material", self.label);
+        } else {
+            crate::compile::reject(format!("{}: {error}", self.label));
+        }
+    }
+
     fn create(&self) -> RenderPipeline {
         material_pipeline(
             crate::pipeline_stats::PipelineCtx::with_cache(
@@ -823,7 +831,7 @@ impl LazyPipeline {
                     *slot = None;
                 }
                 Some(Err(error)) => {
-                    log::warn!("{}: {error}, using stock material", build.label);
+                    build.rejected(&error);
                     let _ = self.0.failed.set(());
                 }
             }
@@ -839,7 +847,7 @@ impl LazyPipeline {
         if let Poll::Ready(Some(error)) =
             check.as_mut().poll(&mut Context::from_waker(Waker::noop()))
         {
-            log::warn!("{}: {error}, using stock material", build.label);
+            build.rejected(&error.to_string());
             let _ = self.0.failed.set(());
         }
         let _ = self.0.pipeline.set(pipeline);
@@ -3732,7 +3740,7 @@ impl StreamTexture {
                 (layout.height >> shift).max(1),
             ]
         };
-        let max = gpu.device.limits().max_texture_dimension_2d;
+        let max = crate::renderer::content_limit(gpu.device);
         let base = (u32::from(without_bc && !half)..layout.levels)
             .find(|&level| dimensions(level).into_iter().all(|edge| edge <= max))
             .ok_or("stream has no mip that fits the adapter")?;
@@ -3883,7 +3891,7 @@ fn write_texture(
     let _timer = amper_assets::load_profile::Stage::Upload.time();
     amper_client_core::heap_scope!(TextureStream);
     let gpu = uploads.gpu;
-    let max = gpu.device.limits().max_texture_dimension_2d;
+    let max = crate::renderer::content_limit(gpu.device);
     let first_fitting = |texture: &amper_assets::Texture| {
         texture
             .mips

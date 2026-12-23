@@ -51,33 +51,48 @@ mod live {
     pub enum Op {
         /// Runs this many frames, then holds. `shot` saves the last one.
         Step {
+            /// How many frames to run.
             frames: u32,
+            /// The name of the picture to save, without an extension.
             #[serde(default)]
             shot: Option<String>,
         },
         /// Sets named actions, moves the cursor and types text on the next frame.
         Input {
+            /// The actions to set.
             #[serde(default)]
             actions: Vec<ActionInput>,
+            /// Where to move the cursor, in window pixels.
             #[serde(default)]
             cursor: Option<[f32; 2]>,
+            /// Text to type.
             #[serde(default)]
             text: Option<String>,
         },
         /// The screen as an accessibility tree.
         Ui,
         /// Presses the control with this id from [`Op::Ui`].
-        Click { node: String },
+        Click {
+            /// The control's id.
+            node: String,
+        },
         /// The game's state, goals and legal moves.
         State,
         /// Plays one of the game's legal moves.
-        Act { action: String },
+        Act {
+            /// The move, as [`Op::State`] lists it.
+            action: String,
+        },
     }
+    /// One named action and its state.
     #[derive(Deserialize, Debug, Clone)]
     pub struct ActionInput {
+        /// The action's name in the game's input map.
         pub name: String,
+        /// Whether it is held down.
         #[serde(default)]
         pub held: bool,
+        /// Its two axis values. Both are zero for a button.
         #[serde(default)]
         pub axis: [f32; 2],
     }

@@ -19,7 +19,9 @@
    top-down and third-person starters need no feature edits. For a custom game, expose
    `webgpu` and `webgl2` Cargo features that select the client backends.
    Run `amper export web --release`. Serve `build/web` over localhost or HTTPS.
-   The launcher tries WebGPU first and falls back to WebGL2.
+   The launcher tries WebGPU first and falls back to WebGL2. The WebGPU
+   build uses SIMD. The WebGL2 build does not, so it also serves browsers
+   without SIMD.
 6. To package an existing build, use `--from path/to/executable` on desktop
    or `--from path/to/site` for a web folder containing `index.html`.
    A prebuilt site supplies all its own files. The exporter skips project assets.

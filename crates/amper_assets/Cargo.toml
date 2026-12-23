@@ -18,7 +18,7 @@ dev = ["dep:notify"]
 
 [dependencies]
 amper_edit.workspace = true
-amper_nav = { path = "../amper_nav", version = "0.3.17" }
+amper_nav = { path = "../amper_nav", version = "0.3.18" }
 half = "2.7"
 fdsm = "0.8"
 nalgebra = "0.34"

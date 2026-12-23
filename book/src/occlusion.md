@@ -19,7 +19,7 @@
    )?;
    scene.occluders.append(&proxies);
    ```
-6. Compare frame time and draw counts with and without the walls. Open landscapes can cost more to test than they save. `renderer.occlusion_view()` returns width, height and grayscale bytes. Black means unknown. High uses 160 by 90 cells, Medium and the WebGL2 fallback use 112 by 63, and Mobile uses 80 by 45. The buffer uses CPU memory only. Build wasm with `-C target-feature=+simd128` for vector operations.
+6. Compare frame time and draw counts with and without the walls. Open landscapes can cost more to test than they save. `renderer.occlusion_view()` returns width, height and grayscale bytes. Black means unknown. High uses 160 by 90 cells, Medium and the WebGL2 fallback use 112 by 63, and Mobile uses 80 by 45. The buffer uses CPU memory only. The exported WebGPU build uses SIMD for this test and the WebGL2 build is scalar. See [Building for the browser](browser.md#one-target-two-graphics-backends).
 
 Use forward depth with near at zero and far at one. The renderer keeps clipped bounds and skinned instances visible and tests shadows separately.
 
@@ -28,7 +28,7 @@ Use forward depth with near at zero and far at one. The renderer keeps clipped b
 1. If an object vanishes in a doorway, disable the proxy. Check its offset and shrink it inside the solid wall. Remove stale shapes after a model changes. Use the placement index in the bake callback to skip individual walls.
 2. If a wall saves few draws, check the debug view. Faces crossing the near plane and cells spanning triangle seams leave gaps. Try smaller quads. Keep the triangles of detailed props out of the bake.
 3. Check the material. Through-wall depth comparisons, stencil operations and depth bias bypass rejection. For custom vertex motion, declare enough vertex slack to enclose the whole effect.
-4. On browsers without SIMD support, ship a build without the SIMD flag. The same cell tests run on scalar targets.
+4. Ship the [launcher](web-launcher.md) with both builds. It sends a browser without SIMD to the scalar WebGL2 build, which runs the same cell tests.
 
 ## Bake a scene
 

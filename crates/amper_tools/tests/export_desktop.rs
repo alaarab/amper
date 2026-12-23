@@ -111,6 +111,14 @@ webgl2=[]
         r#"
 #[cfg(all(feature="webgpu",feature="webgl2"))]
 compile_error!("backends must be built separately");
+#[cfg(all(feature="webgpu",not(target_feature="simd128")))]
+compile_error!("the WebGPU build must use SIMD");
+#[cfg(all(feature="webgl2",target_feature="simd128"))]
+compile_error!("browsers without SIMD need a scalar WebGL2 build");
+#[cfg(target_feature="relaxed-simd")]
+compile_error!("relaxed SIMD results differ between CPUs");
+#[cfg(not(web_sys_unstable_apis))]
+compile_error!("missing web-sys flag");
 #[wasm_bindgen::prelude::wasm_bindgen]
 pub fn ready()->bool {true}
 fn main() {}

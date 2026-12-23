@@ -20,7 +20,7 @@ mod download;
 #[cfg(not(target_arch = "wasm32"))]
 mod native;
 #[cfg(target_arch = "wasm32")]
-pub use download::download;
+pub use download::{download, show_reload};
 #[cfg(target_arch = "wasm32")]
 pub(crate) mod web;
 

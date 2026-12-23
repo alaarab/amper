@@ -38,6 +38,8 @@ pub(crate) mod live;
 
 #[path = "velocity.rs"]
 mod velocity;
+mod world_chunks;
+
 fn prepare_batch(
     queue: &mut VecDeque<LazyPipeline>,
     max_pipelines: usize,
@@ -846,14 +848,14 @@ impl Renderer {
         // Chosen after the adapter may have forced Medium, so the game's Medium values apply.
         let mut settings = setup
             .shadow_settings(preset)
-            .clamped(preset, device.limits().max_texture_dimension_2d);
+            .clamped(preset, content_limit(device));
         if let Some((constant, slope_scale)) = setup.shadow_raster_bias {
             settings.raster_depth_bias = constant;
             settings.raster_slope_bias = slope_scale;
         }
         if let Some(quality) = quality {
             let count = settings.count as u32;
-            let adapter_limit = device.limits().max_texture_dimension_2d;
+            let adapter_limit = content_limit(device);
             settings.atlas_size = (quality.shadow_size.min(adapter_limit) / count).max(4) * count;
             settings.soft = quality.soft_shadows;
             // Medium client quality can retain HDR and MSAA. Keep its smaller
@@ -870,7 +872,7 @@ impl Renderer {
                 let tile = setup
                     .captured_shadows
                     .map_or(1024, |capture| capture.tile_size);
-                if tile == 0 || tile > device.limits().max_texture_dimension_2d / count as u32 {
+                if tile == 0 || tile > content_limit(device) / count as u32 {
                     return Err(
                         "captured shadow atlas exceeds this adapter's texture limits".into(),
                     );
@@ -3992,6 +3994,7 @@ impl Renderer {
             + vec_bytes(&self.world_jobs.slots)
             + vec_bytes(&self.world_jobs.jobs)
             + vec_bytes(&self.world_jobs.instances)
+            + self.world_jobs.chunks.heap_bytes()
             + vec_bytes(&self.jobs)
             + vec_bytes(&self.selectors)
             + vec_bytes(&self.picks)
@@ -4295,7 +4298,10 @@ impl Renderer {
             .peekable();
         if world.is_some() {
             let looks = &frame.scene.world_looks;
-            for (index, job) in self.world_jobs.jobs.iter().enumerate() {
+            let kept = &mut self.world_jobs;
+            kept.chunks.mark(visibility.as_ref(), cascades);
+            for index in kept.chunks.marked() {
+                let job = &kept.jobs[index];
                 let mode = frame
                     .scene
                     .world_modes
@@ -4750,6 +4756,7 @@ impl Renderer {
                 }
             }
             kept.jobs.sort_unstable_by_key(|job| (job.key, job.order));
+            kept.chunks.rebuild(&kept.jobs);
             kept.instances.clear();
             kept.instances
                 .extend(kept.jobs.iter().map(|job| job.instance));
@@ -5520,8 +5527,8 @@ impl std::ops::Deref for Models {
     }
 }
 
-/// The static world's primitives, resolved once and kept in batch order. A frame tests each
-/// one's bounds and appends the ones a view can see.
+/// The static world's primitives, resolved once and kept in batch order. A frame tests the
+/// bounds of those in the chunks a view can see and appends the ones that reach one.
 #[derive(Default)]
 struct WorldJobs {
     /// What `jobs` was resolved from: the world, the model generation and, per model the
@@ -5535,6 +5542,8 @@ struct WorldJobs {
     /// The index into `models` of each world mesh.
     slots: Vec<u32>,
     jobs: Vec<WorldJob>,
+    /// Which of `jobs` a frame has to test.
+    chunks: world_chunks::WorldChunks,
     /// `jobs`' instance data, in the same order, uploaded once when the world resolves.
     instances: Vec<Instance>,
 }
@@ -5737,16 +5746,32 @@ impl Visibility {
     /// by that distance. A pass draws the instance when its slack covers the shortfall.
     fn clearance(&self, center: Vec3, radius: f32) -> [f32; VIEWS] {
         let view_center = center.extend(1.0);
+        self.each_view(
+            |plane| plane.dot(view_center),
+            radius,
+            |eye| center.distance(eye),
+        )
+    }
+
+    /// The clearance of something `radius` thick, from how far it is inside a plane and how
+    /// far it is from the eye.
+    #[inline(always)]
+    fn each_view(
+        &self,
+        inside_plane: impl Fn(glam::Vec4) -> f32,
+        radius: f32,
+        eye_distance: impl Fn(Vec3) -> f32,
+    ) -> [f32; VIEWS] {
         let inside = |planes: &[glam::Vec4]| {
             planes
                 .iter()
-                .map(|plane| plane.dot(view_center))
+                .map(|&plane| inside_plane(plane))
                 .fold(f32::INFINITY, f32::min)
         };
         // A sphere past the draw distance leaves the main view even inside its frustum.
         let main = match (self.eye, self.draw_distance) {
             (Some(eye), Some(distance)) => {
-                (inside(&self.main) + radius).min(distance - (center.distance(eye) - radius))
+                (inside(&self.main) + radius).min(distance - (eye_distance(eye) - radius))
             }
             _ => inside(&self.main) + radius,
         };
@@ -6517,6 +6542,31 @@ impl PreviewWork {
             post_params,
         }
     }
+}
+
+/// The largest side of a texture or shadow atlas a game's content may use. GL devices allow
+/// larger render targets, for large windows, but content keeps to WebGL2's portable size.
+pub(crate) fn content_limit(device: &Device) -> u32 {
+    content_edge(
+        device.adapter_info().backend,
+        device.limits().max_texture_dimension_2d,
+    )
+}
+
+fn content_edge(backend: Backend, limit: u32) -> u32 {
+    if backend == Backend::Gl {
+        limit.min(2048)
+    } else {
+        limit
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn larger_gl_targets_do_not_enlarge_content() {
+    assert_eq!(content_edge(Backend::Gl, 16384), 2048);
+    assert_eq!(content_edge(Backend::Gl, 1024), 1024);
+    assert_eq!(content_edge(Backend::Vulkan, 16384), 16384);
 }
 
 /// Checks that a target size is representable by the device's textures.

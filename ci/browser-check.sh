@@ -131,8 +131,11 @@ status=0
 for backend in "${backends[@]}"; do
   site="$target/browser-check/$backend"
   if (( build )); then
+    # The launcher keeps WebGL2 as the build for browsers without SIMD.
+    simd=()
+    if [ "$backend" = webgpu ]; then simd=(--config .cargo/simd.toml); fi
     scripts/with-sccache cargo build --locked --release --target wasm32-unknown-unknown \
-      -p amper_client --features "net,$backend" --example browser_check
+      -p amper_client --features "net,$backend" --example browser_check "${simd[@]}"
     rm -rf "$site"
     mkdir -p "$site"
     wasm-bindgen --target web --no-typescript --out-dir "$site" \

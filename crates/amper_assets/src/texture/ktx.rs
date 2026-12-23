@@ -371,6 +371,7 @@ fn write_ktx(
 pub(super) fn downsample(mip: &Mip, usage: TextureUsage) -> Mip {
     let (width, height) = ((mip.width / 2).max(1), (mip.height / 2).max(1));
     let mut bytes = Vec::with_capacity(width as usize * height as usize * 4);
+    let (to_linear, to_srgb) = (&*LINEAR, &*SRGB);
     let stride = mip.width as usize * 4;
     let columns: Vec<_> = (0..width)
         .map(|x| {
@@ -389,7 +390,7 @@ pub(super) fn downsample(mip: &Mip, usage: TextureUsage) -> Mip {
                     let alpha = f32::from(pixel[3]) / 255.0;
                     for (c, &v) in pixel.iter().enumerate() {
                         sum[c] += if usage == TextureUsage::Color && c < 3 {
-                            linear_u8(v) * alpha
+                            to_linear[usize::from(v)] * alpha
                         } else {
                             f32::from(v) / 255.0
                         };
@@ -399,8 +400,8 @@ pub(super) fn downsample(mip: &Mip, usage: TextureUsage) -> Mip {
             }
             let pixel = match usage {
                 TextureUsage::Color => {
-                    let [r, g, b] =
-                        [sum[0], sum[1], sum[2]].map(|v| srgb_u8(v / sum[3].max(f32::EPSILON)));
+                    let [r, g, b] = [sum[0], sum[1], sum[2]]
+                        .map(|v| to_srgb.sample(v / sum[3].max(f32::EPSILON)));
                     bytes.extend([r, g, b, (sum[3] / count * 255.0).round() as u8]);
                     continue;
                 }
@@ -426,17 +427,20 @@ pub(super) fn downsample(mip: &Mip, usage: TextureUsage) -> Mip {
 /// conversion computed, so mips are bit-identical, without a `powf` per channel of every source
 /// pixel. On wasm `powf` is a software libm call: capping a menu's loose prop textures spent most
 /// of a 150 s synchronous startup task in it, long enough that the page stopped answering.
-fn linear_u8(v: u8) -> f32 {
-    static TABLE: std::sync::LazyLock<[f32; 256]> =
-        std::sync::LazyLock::new(|| std::array::from_fn(|i| linear(i as f32 / 255.0)));
-    TABLE[usize::from(v)]
+static LINEAR: std::sync::LazyLock<[f32; 256]> =
+    std::sync::LazyLock::new(|| std::array::from_fn(|i| linear(i as f32 / 255.0)));
+
+/// `srgb(linear)` as a rounded 8-bit sample, without its `powf`.
+struct SrgbTable {
+    /// The smallest input that gives each sample above zero.
+    smallest: [f32; 255],
+    /// The sample each 4096th of the input range starts with.
+    starts: [u8; 4097],
 }
 
-/// `srgb(linear)` as a rounded 8-bit sample, without its `powf`: the table holds the smallest
-/// input that gives each sample above zero.
-fn srgb_u8(linear: f32) -> u8 {
-    static TABLE: std::sync::LazyLock<[f32; 255]> = std::sync::LazyLock::new(|| {
-        std::array::from_fn(|i| {
+impl SrgbTable {
+    fn new() -> Self {
+        let smallest = std::array::from_fn(|i| {
             let (mut below, mut reaches) = (0, 1.0f32.to_bits());
             while reaches - below > 1 {
                 let middle = below + (reaches - below) / 2;
@@ -447,10 +451,23 @@ fn srgb_u8(linear: f32) -> u8 {
                 }
             }
             f32::from_bits(reaches)
-        })
-    });
-    TABLE.partition_point(|&smallest| smallest <= linear) as u8
+        });
+        let starts = std::array::from_fn(|i| {
+            smallest.partition_point(|&smallest| smallest <= i as f32 / 4096.0) as u8
+        });
+        Self { smallest, starts }
+    }
+
+    fn sample(&self, linear: f32) -> u8 {
+        let mut sample = self.starts[((linear * 4096.0) as usize).min(4096)];
+        while sample < u8::MAX && self.smallest[usize::from(sample)] <= linear {
+            sample += 1;
+        }
+        sample
+    }
 }
+
+static SRGB: std::sync::LazyLock<SrgbTable> = std::sync::LazyLock::new(SrgbTable::new);
 
 fn srgb_sample(linear: f32) -> u8 {
     (srgb(linear) * 255.0).round() as u8
@@ -602,7 +619,7 @@ mod tests {
             (edge - 40..edge + 40).map(f32::from_bits)
         });
         for value in steps.chain(near_edges) {
-            assert_eq!(srgb_u8(value), srgb_sample(value), "linear {value}");
+            assert_eq!(SRGB.sample(value), srgb_sample(value), "linear {value}");
         }
     }
 
@@ -610,7 +627,7 @@ mod tests {
     fn srgb_table_matches_powf_for_every_byte() {
         for v in 0..=u8::MAX {
             assert_eq!(
-                linear_u8(v).to_bits(),
+                LINEAR[usize::from(v)].to_bits(),
                 linear(f32::from(v) / 255.0).to_bits(),
                 "sample {v}"
             );

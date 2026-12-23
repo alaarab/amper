@@ -1,0 +1,8 @@
+# WebGPU browser builds add this with --config .cargo/simd.toml. The WebGL2 build
+# leaves it out and serves browsers without SIMD (scripts/web-launcher.js).
+[target.wasm32-unknown-unknown]
+rustflags = ["-Ctarget-feature=+simd128"]
+
+# Runs the rules tests with the same instruction set outside a browser.
+[target.wasm32-wasip1]
+rustflags = ["-Ctarget-feature=+simd128"]

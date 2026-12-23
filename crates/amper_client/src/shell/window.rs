@@ -520,15 +520,17 @@ impl<G: Game> Live<G> {
             return Ok(());
         }
         let collector = self.renderer.pipeline_collector().clone();
-        let renderer = Renderer::new_with_collector(
-            &self.surface.gpu,
-            self.surface.format(),
-            self.runtime.render_setup(),
-            Some(self.confirm.applied()),
-            collector,
-            crate::render::Warmup::Now,
-        )?;
-        self.install_scene(renderer)?;
+        crate::render::compile_aside(|| {
+            let renderer = Renderer::new_with_collector(
+                &self.surface.gpu,
+                self.surface.format(),
+                self.runtime.render_setup(),
+                Some(self.confirm.applied()),
+                collector,
+                crate::render::Warmup::Now,
+            )?;
+            self.install_scene(renderer)
+        })?;
         if !self.runtime.render_setup().has_pack_pipelines() {
             self.warm_gate = Some(WarmGate::new(&self.surface.gpu));
         }
@@ -1666,7 +1668,7 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
             };
             #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
             {
-                let scale = window.scale_factor() as f32;
+                let scale = display::window_scale(window) as f32;
                 self.intro_area = crate::ui::SafeArea {
                     left: area.left * scale,
                     right: area.right * scale,
@@ -1755,6 +1757,13 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
         }
         // A lost device draws nothing and cannot be revived. Stop with its message.
         live.surface.gpu.health.check()?;
+        #[cfg(target_arch = "wasm32")]
+        while let Some(shader) = crate::render::rejected() {
+            log::error!("the browser refused a shader: {shader}");
+            crate::assets::show_reload(
+                "This browser cannot draw part of the picture. Reload, or try another browser.",
+            );
+        }
         #[cfg(not(target_arch = "wasm32"))]
         live.menu_visibility(self.occluded || self.window_status.minimized);
         #[cfg(not(target_arch = "wasm32"))]
@@ -1830,6 +1839,7 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
                 live.warm_gate = Some(WarmGate::new(&live.surface.gpu));
             }
             if live.startup.stage() == StartupStage::Warming
+                && crate::render::compiled()
                 && let Some(elapsed) = live.warm_gate.as_ref().and_then(WarmGate::elapsed)
             {
                 live.renderer
@@ -1948,7 +1958,7 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
                 minimized,
                 focused: self.focused,
                 size: live.surface.size,
-                scale_factor: window.scale_factor() as f32,
+                scale_factor: display::window_scale(window) as f32,
                 #[cfg(target_arch = "wasm32")]
                 safe_area: live.safe_area,
                 #[cfg(target_os = "ios")]
@@ -2603,6 +2613,8 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> Applicat
         else {
             return;
         };
+        #[cfg(target_arch = "wasm32")]
+        shrink_event(&window, &mut event);
         let covered = self.config.intro == crate::Intro::Amperhall
             && self.live.as_ref().is_none_or(|live| live.surface.playing())
             && self
@@ -2649,7 +2661,8 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> Applicat
         }
         if let Some(live) = &mut self.live {
             if matches!(event, WindowEvent::Touch(_)) {
-                live.runtime.set_touch_scale(window.scale_factor() as f32);
+                live.runtime
+                    .set_touch_scale(display::window_scale(&window) as f32);
             }
             live.runtime.window_event(&event);
         }
@@ -3238,6 +3251,32 @@ fn export_heap_scopes() -> Result<(), Error> {
     .map_err(|_| "could not register window.amperHeapScopes")?;
     callback.forget();
     Ok(())
+}
+
+/// Moves a page event onto a canvas drawn smaller than the page's pixels.
+#[cfg(target_arch = "wasm32")]
+fn shrink_event(window: &Window, event: &mut WindowEvent) {
+    if let WindowEvent::Resized(size) = event {
+        let page: [u32; 2] = (*size).into();
+        *size = display::shrunk(page, display::canvas_shrink(page)).into();
+        return;
+    }
+    let by = display::canvas_shrink(window.inner_size().into());
+    if by >= 1.0 {
+        return;
+    }
+    match event {
+        WindowEvent::CursorMoved { position, .. } => {
+            position.x *= by;
+            position.y *= by;
+        }
+        WindowEvent::Touch(touch) => {
+            touch.location.x *= by;
+            touch.location.y *= by;
+        }
+        WindowEvent::ScaleFactorChanged { scale_factor, .. } => *scale_factor *= by,
+        _ => {}
+    }
 }
 
 /// The page's CSS `env(safe-area-inset-*)` values, clipped to the canvas, in logical

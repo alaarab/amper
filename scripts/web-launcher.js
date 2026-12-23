@@ -46,6 +46,15 @@ function stop(message, reasons) {
     return new Error(message);
 }
 
+// The WebGPU build uses fixed-width SIMD and the WebGL2 build does not. This
+// module splats an i32 into a vector and counts its bits.
+function hasSimd() {
+    return WebAssembly.validate(new Uint8Array([
+        0, 97, 115, 109, 1, 0, 0, 0, 1, 5, 1, 96, 0, 1, 123, 3, 2, 1, 0,
+        10, 10, 1, 8, 0, 65, 0, 253, 15, 253, 98, 11,
+    ]));
+}
+
 async function probe() {
     let timer;
     try {
@@ -83,7 +92,8 @@ export default async function init() {
         url.searchParams.delete(retryKey);
         history.replaceState(history.state, "", url);
     } else {
-        reason = url.searchParams.get("amper-backend") === "webgl2" ? "forced-webgl2" : await probe();
+        reason = url.searchParams.get("amper-backend") === "webgl2" ? "forced-webgl2"
+            : hasSimd() ? await probe() : "simd-unavailable";
     }
     const backend = reason ? "webgl2" : "webgpu";
     const reasons = reason ? [reason] : [];
