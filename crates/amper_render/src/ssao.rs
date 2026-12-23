@@ -60,12 +60,15 @@ pub enum SsaoNormals {
     DepthMedium,
     /// Nine taps, checking the extrapolated depth on each side.
     DepthHigh,
+    /// [`Prepass`](Self::Prepass) on High and [`DepthMedium`](Self::DepthMedium) below it. Unlike
+    /// `Prepass`, it keeps [`Ao::Ssao`](crate::Ao::Ssao) on at Medium and Low. Mobile has none.
+    PrepassOnHigh,
 }
 
 impl SsaoNormals {
     pub(crate) fn quality(self) -> u32 {
         match self {
-            Self::Prepass => 0,
+            Self::Prepass | Self::PrepassOnHigh => 0,
             Self::DepthLow => 1,
             Self::DepthMedium => 2,
             Self::DepthHigh => 3,
@@ -88,7 +91,11 @@ pub(crate) fn resolve(
     let override_ao = quality.and_then(|q| q.ao);
     let ao = override_ao.unwrap_or(setup.post.ao);
     let explicit = override_ao.is_some() || ao == Ao::Gtao;
-    let mut normals = setup.ssao_normals;
+    let mut normals = match setup.ssao_normals {
+        SsaoNormals::PrepassOnHigh if preset.is_high() => SsaoNormals::Prepass,
+        SsaoNormals::PrepassOnHigh => SsaoNormals::DepthMedium,
+        normals => normals,
+    };
     if preset == crate::Preset::Mobile || ao == Ao::Off {
         return (None, normals, None);
     }
