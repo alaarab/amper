@@ -29,6 +29,11 @@ change a JSON key.
 - Uploading a model with an outline takes about a third of the time, and registering an animated
   model with many clips less than half.
 
+### Fixed
+
+- Text on High and Medium quality is placed to a quarter of a pixel, as on the other presets. Each
+  letter was drawn at a whole pixel, which left uneven gaps.
+
 ## [0.3.18] - 2026-12-22
 
 ### Changed
