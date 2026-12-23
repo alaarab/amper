@@ -569,6 +569,7 @@ becomes an enum (see Changed).
   `Full`) instead of an `f32`. Use `f32::from(level)` or `.into()` for the old
   strength (0, 0.5 or 1). Saved files still hold a number: 0 loads as Off,
   up to 0.5 as Low and above 0.5 as Full.
+- Use `amper export --optimize-png` to shrink PNG files and images inside GLB models without changing their pixels.
 
 ## [0.3.5] - 2026-12-15
 
