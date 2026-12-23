@@ -9,6 +9,13 @@ change a JSON key.
 
 ### Added
 
+- A game update cut off by a bad connection continues inside the file it stopped in.
+  `amper_update::download_resumable` keeps what arrived and passes the byte to start at,
+  `amper_net::transport::fetch_from` asks for the rest over either transport, and
+  `HttpSource::fetch_from` does so for a plain HTTPS host. Game servers now answer
+  `Range: bytes=<offset>-` on release files. With an older server the file is sent whole and the known part
+  is dropped. The finished file is still checked against its size and SHA-256. `download` and `fetch` are
+  unchanged (#22).
 - A UI screen can set `max_scale`, the most logical pixels one layout unit takes. In a larger window its
   panels, buttons and text stop growing and the content gets the extra room. `Ui::screen_scale` reads the
   scale a screen uses (#8).

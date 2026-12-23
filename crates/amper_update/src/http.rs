@@ -74,11 +74,21 @@ impl HttpSource {
     /// partway it asks for the rest with `Range` and carries on, up to a few times; the caller's
     /// size and hash check still decides whether the file is good.
     pub fn fetch(&self, entry: &FileEntry, out: &mut dyn Write) -> io::Result<()> {
+        self.fetch_from(entry, 0, out)
+    }
+
+    /// [fetch](Self::fetch) from byte `offset` on, for [crate::download_resumable].
+    pub fn fetch_from(
+        &self,
+        entry: &FileEntry,
+        offset: u64,
+        out: &mut dyn Write,
+    ) -> io::Result<()> {
         let url = format!("{}/files/{}", self.base, encode_path(&entry.path));
-        let mut written = 0u64;
+        let mut written = offset;
         let mut resumes = 0;
         loop {
-            match self.fetch_from(&url, written, entry.size, out) {
+            match self.get_from(&url, written, entry.size, out) {
                 Ok(()) => return Ok(()),
                 Err(Fetch::Fatal(error)) => return Err(error),
                 Err(Fetch::Cut(error, now)) => {
@@ -97,13 +107,7 @@ impl HttpSource {
         }
     }
 
-    fn fetch_from(
-        &self,
-        url: &str,
-        from: u64,
-        size: u64,
-        out: &mut dyn Write,
-    ) -> Result<(), Fetch> {
+    fn get_from(&self, url: &str, from: u64, size: u64, out: &mut dyn Write) -> Result<(), Fetch> {
         let mut request = self.agent.get(url);
         if from > 0 {
             request = request.header("Range", &format!("bytes={from}-"));
@@ -260,6 +264,11 @@ mod tests {
         source.fetch(&entry, &mut out).unwrap();
         assert_eq!(out, body);
         assert_eq!(*seen.lock().unwrap(), vec![None, Some("100000".into())]);
+
+        let mut rest = Vec::new();
+        source.fetch_from(&entry, 250_000, &mut rest).unwrap();
+        assert_eq!(rest, body[250_000..]);
+        assert_eq!(seen.lock().unwrap().last(), Some(&Some("250000".into())));
     }
 
     #[test]

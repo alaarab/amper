@@ -365,6 +365,7 @@ mod tests {
 
     #[test]
     fn a_drag_is_saved_once_it_stops() {
+        // wall-clock: epoch the test passes in.
         let start = Instant::now();
         let mut placement = Placement::default();
         assert!(!placement.settled(start + SETTLE));

@@ -3,8 +3,9 @@
 //! updater uses it to read a release from the server it plays on.
 
 use super::{
-    TransportKind,
+    OFFSET_QUERY, TransportKind,
     client::{dev_pin_tls, parse_url, preferred, remember, wt_client, wt_failure},
+    header,
 };
 use crate::{
     status::{STATUS_LIMIT, STATUS_PATH, ServerStatus},
@@ -86,6 +87,22 @@ pub fn fetch(
     limit: u64,
     sink: &mut dyn io::Write,
 ) -> Result<u64, FetchError> {
+    fetch_from(authority, pin, path, 0, limit, sink)
+}
+
+/// [fetch] from byte `offset` on: `sink` receives only what follows, and the result counts only
+/// that. `limit` still bounds the whole file. A server too old to start partway sends the file
+/// from its beginning, and the bytes before `offset` are dropped here. Only for a file whose
+/// contents cannot have changed since the first part, such as one named by its hash. An offset
+/// past the end is `Status(416)`.
+pub fn fetch_from(
+    authority: &str,
+    pin: [u8; 32],
+    path: &str,
+    offset: u64,
+    limit: u64,
+    sink: &mut dyn io::Write,
+) -> Result<u64, FetchError> {
     let first = preferred(authority);
     let second = match first {
         TransportKind::WebTransport => TransportKind::WebSocket,
@@ -97,8 +114,10 @@ pub fn fetch(
     let mut roads = vec![first, second];
     while let Some(&kind) = roads.first() {
         let result = match kind {
-            TransportKind::WebTransport => webtransport_get(authority, pin, path, limit, &mut sink),
-            _ => https_get(authority, pin, path, limit, &mut sink),
+            TransportKind::WebTransport => {
+                webtransport_get_from(authority, pin, path, offset, limit, &mut sink)
+            }
+            _ => https_get_from(authority, pin, path, offset, limit, &mut sink),
         };
         match result {
             Ok(length) => {
@@ -125,6 +144,29 @@ pub fn fetch_status(authority: &str, pin: [u8; 32]) -> Result<ServerStatus, Fetc
     fetch(authority, pin, STATUS_PATH, STATUS_LIMIT as u64, &mut body)?;
     serde_json::from_slice(&body)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error).into())
+}
+
+/// Drops the first `skip` bytes: the part of a whole answer the caller already has.
+struct Rest<'a> {
+    sink: &'a mut dyn io::Write,
+    skip: u64,
+}
+
+impl io::Write for Rest<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.skip > 0 {
+            let count = buf
+                .len()
+                .min(usize::try_from(self.skip).unwrap_or(usize::MAX));
+            self.skip -= count as u64;
+            return Ok(count);
+        }
+        self.sink.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.sink.flush()
+    }
 }
 
 struct Counted<'a> {
@@ -161,6 +203,40 @@ fn check_agent(authority: &str) -> Result<(), FetchError> {
 /// body's length and the body on one stream, or refuses the session with a status. Blocks the
 /// calling thread and writes the body to `sink`; the limits are [https_get]'s.
 pub fn webtransport_get(
+    authority: &str,
+    pin: [u8; 32],
+    path: &str,
+    limit: u64,
+    sink: &mut dyn io::Write,
+) -> Result<u64, FetchError> {
+    webtransport_get_from(authority, pin, path, 0, limit, sink)
+}
+
+fn webtransport_get_from(
+    authority: &str,
+    pin: [u8; 32],
+    path: &str,
+    offset: u64,
+    limit: u64,
+    sink: &mut dyn io::Write,
+) -> Result<u64, FetchError> {
+    if offset == 0 {
+        return session_get(authority, pin, path, limit, sink);
+    }
+    let partway = format!("{path}?{OFFSET_QUERY}{offset}");
+    match session_get(authority, pin, &partway, limit.saturating_sub(offset), sink) {
+        // A server too old for the offset knows no path with a query. A file that is gone
+        // answers the same again.
+        Err(FetchError::Status(404)) => {
+            let mut rest = Rest { sink, skip: offset };
+            let length = session_get(authority, pin, path, limit, &mut rest)?;
+            length.checked_sub(offset).ok_or(FetchError::Status(416))
+        }
+        result => result,
+    }
+}
+
+fn session_get(
     authority: &str,
     pin: [u8; 32],
     path: &str,
@@ -262,15 +338,27 @@ pub fn https_get(
     limit: u64,
     sink: &mut dyn io::Write,
 ) -> Result<u64, FetchError> {
+    https_get_from(authority, pin, path, 0, limit, sink)
+}
+
+fn https_get_from(
+    authority: &str,
+    pin: [u8; 32],
+    path: &str,
+    offset: u64,
+    limit: u64,
+    sink: &mut dyn io::Write,
+) -> Result<u64, FetchError> {
     check_path(path)?;
     check_agent(authority)?;
-    super::runtime()?.block_on(get(authority, pin, path, limit, sink))
+    super::runtime()?.block_on(get(authority, pin, path, offset, limit, sink))
 }
 
 async fn get(
     authority: &str,
     pin: [u8; 32],
     path: &str,
+    offset: u64,
     limit: u64,
     sink: &mut dyn io::Write,
 ) -> Result<u64, FetchError> {
@@ -291,8 +379,13 @@ async fn get(
     let mut stream = timeout(CONNECT, connect)
         .await
         .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
+    let range = if offset > 0 {
+        format!("Range: bytes={offset}-\r\n")
+    } else {
+        String::new()
+    };
     let request = format!(
-        "GET {path} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\nUser-Agent: amper\r\n\r\n"
+        "GET {path} HTTP/1.1\r\nHost: {authority}\r\n{range}Connection: close\r\nUser-Agent: amper\r\n\r\n"
     );
     stalled(stream.write_all(request.as_bytes())).await?;
 
@@ -312,13 +405,20 @@ async fn get(
         }
     };
     let (status, length) = parse_head(&head[..end])?;
-    if status != 200 {
-        return Err(FetchError::Status(status));
-    }
+    let from = match status {
+        // The whole file: from a server that knows no ranges, when one was asked for.
+        200 => 0,
+        206 if offset > 0 && range_start(&head[..end]) == Some(offset) => offset,
+        206 => return Err(bad("response starts at another byte than asked").into()),
+        status => return Err(FetchError::Status(status)),
+    };
     let length = length.ok_or_else(|| bad("response without Content-Length"))?;
-    if length > limit {
+    if length > limit.saturating_sub(from) {
         return Err(bad("response larger than allowed").into());
     }
+    let skip = offset - from;
+    let rest = length.checked_sub(skip).ok_or(FetchError::Status(416))?;
+    let sink: &mut dyn io::Write = &mut Rest { sink, skip };
     let mut left = length;
     let early = &head[end..];
     let take = early.len().min(usize::try_from(left).unwrap_or(usize::MAX));
@@ -333,7 +433,7 @@ async fn get(
         sink.write_all(&chunk[..count])?;
         left -= count as u64;
     }
-    Ok(length)
+    Ok(rest)
 }
 
 async fn stalled<T>(io: impl Future<Output = io::Result<T>>) -> io::Result<T> {
@@ -345,27 +445,24 @@ async fn stalled<T>(io: impl Future<Output = io::Result<T>>) -> io::Result<T> {
 /// The status and `Content-Length` of an HTTP/1.x response head.
 fn parse_head(head: &[u8]) -> io::Result<(u16, Option<u64>)> {
     let text = std::str::from_utf8(head).map_err(|_| bad("response head is not text"))?;
-    let mut lines = text.split("\r\n");
-    let status = lines
+    let status = text
+        .split("\r\n")
         .next()
         .and_then(|line| line.strip_prefix("HTTP/1."))
         .and_then(|rest| rest.get(2..5))
         .and_then(|code| code.parse().ok())
         .ok_or_else(|| bad("bad response status line"))?;
-    let mut length = None;
-    for line in lines {
-        if let Some((name, value)) = line.split_once(':')
-            && name.trim().eq_ignore_ascii_case("content-length")
-        {
-            length = Some(
-                value
-                    .trim()
-                    .parse()
-                    .map_err(|_| bad("bad Content-Length"))?,
-            );
-        }
-    }
+    let length = header(text, "content-length")
+        .map(|value| value.parse().map_err(|_| bad("bad Content-Length")))
+        .transpose()?;
     Ok((status, length))
+}
+
+/// The first byte the `Content-Range` of a response head names.
+fn range_start(head: &[u8]) -> Option<u64> {
+    let range = header(std::str::from_utf8(head).ok()?, "content-range")?;
+    let (start, _) = range.strip_prefix("bytes ")?.split_once('-')?;
+    start.parse().ok()
 }
 
 fn bad(message: &str) -> io::Error {

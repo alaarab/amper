@@ -249,6 +249,106 @@ fn a_bad_download_changes_nothing() {
     assert!(!install.0.join(LOCAL_MANIFEST).exists());
 }
 
+/// A connection that sends at most `cut` bytes at a time and then drops, and the offsets asked.
+fn cut_fetch<'a>(
+    release: &'a Release,
+    cut: &'a mut usize,
+    asked: &'a mut Vec<(String, u64)>,
+) -> impl FnMut(&FileEntry, u64, &mut dyn Write) -> io::Result<()> + 'a {
+    move |entry, offset, out| {
+        asked.push((entry.path.clone(), offset));
+        let Some(Response::File { path, .. }) =
+            release.get(&format!("{FILES_PREFIX}{}", entry.sha256), &[])
+        else {
+            return Err(io::ErrorKind::NotFound.into());
+        };
+        let body = fs::read(path)?;
+        let rest = &body[offset as usize..];
+        let sent = rest.len().min(*cut);
+        out.write_all(&rest[..sent])?;
+        *cut -= sent;
+        if sent < rest.len() {
+            return Err(io::ErrorKind::ConnectionReset.into());
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn a_cut_download_continues_on_the_next_try() {
+    let (release_dir, _) = release(&[("a.pak", "0123456789"), ("b.pak", "abcdefghij")], "v2");
+    let install = Dir::new();
+    let release = Release::new(&release_dir.0);
+    let remote = release.manifest().unwrap();
+    let plan = plan(&install.0, &remote).unwrap();
+    let mut asked = Vec::new();
+    let mut totals = Vec::new();
+    // The first file and four bytes of the second, then three more, then the rest.
+    for mut cut in [14, 3, 100] {
+        let mut total = 0;
+        let mut fetch = cut_fetch(&release, &mut cut, &mut asked);
+        let result = download_resumable(&install.0, &plan, &mut fetch, &mut |n| total += n);
+        drop(fetch);
+        totals.push((result.is_ok(), total));
+    }
+    let asked: Vec<_> = asked
+        .iter()
+        .map(|(path, at)| (path.as_str(), *at))
+        .collect();
+    assert_eq!(
+        asked,
+        [("a.pak", 0), ("b.pak", 0), ("b.pak", 4), ("b.pak", 7)]
+    );
+    // Progress counts what was already here, so every try starts where the last one stopped.
+    assert_eq!(totals, [(false, 14), (false, 17), (true, 20)]);
+    apply(&install.0, &remote, &plan).unwrap();
+    assert_eq!(install.read("b.pak"), "abcdefghij");
+    assert!(!install.0.join(STAGING_DIR).exists());
+}
+
+#[test]
+fn a_kept_part_that_does_not_match_is_fetched_from_the_start() {
+    let (release_dir, manifest) = release(&[("a.pak", "0123456789")], "v2");
+    let install = Dir::new();
+    let release = Release::new(&release_dir.0);
+    let plan = plan(&install.0, &release.manifest().unwrap()).unwrap();
+    let sha = &manifest.files[0].sha256;
+    let (staged, part) = (
+        format!("{STAGING_DIR}/{sha}"),
+        format!("{STAGING_DIR}/{sha}.part"),
+    );
+    // A damaged part, a damaged finished file, one longer than listed, and another release's.
+    for (path, contents, offsets) in [
+        (&part, "01x", &[3, 0][..]),
+        (&staged, "0123456x89", &[0]),
+        (&part, "0123456789+", &[0]),
+        (&format!("{STAGING_DIR}/other.part"), "abc", &[0]),
+        // Whole, but the game stopped before it was checked.
+        (&part, "0123456789", &[]),
+    ] {
+        install.write(path, contents);
+        let (mut cut, mut asked, mut total) = (100, Vec::new(), 0);
+        let mut fetch = cut_fetch(&release, &mut cut, &mut asked);
+        download_resumable(&install.0, &plan, &mut fetch, &mut |n| total += n).unwrap();
+        drop(fetch);
+        let asked: Vec<u64> = asked.iter().map(|(_, at)| *at).collect();
+        assert_eq!(asked, offsets, "{path} {contents}");
+        assert_eq!(total, 10, "{path} {contents}");
+        let left: Vec<_> = fs::read_dir(install.0.join(STAGING_DIR))
+            .unwrap()
+            .map(|item| item.unwrap().file_name())
+            .collect();
+        assert_eq!(left, [sha.as_str()]);
+        assert_eq!(install.read(&staged), "0123456789");
+        fs::remove_dir_all(install.0.join(STAGING_DIR)).unwrap();
+    }
+    // A server that keeps sending the wrong bytes fails, and leaves nothing to continue.
+    let mut wrong = |_: &FileEntry, _: u64, out: &mut dyn Write| out.write_all(b"xxxxxxxxxx");
+    assert!(download_resumable(&install.0, &plan, &mut wrong, &mut |_| {}).is_err());
+    let staging = fs::read_dir(install.0.join(STAGING_DIR)).unwrap();
+    assert_eq!(staging.count(), 0);
+}
+
 #[test]
 fn a_swap_that_fails_partway_puts_every_file_back() {
     let (release_dir, _) = release(&[("a.exe", "a2"), ("b/c.json", "c2")], "v2");
