@@ -7,6 +7,8 @@ change a JSON key.
 
 ## [Unreleased]
 
+## [0.3.21] - 2026-12-23
+
 ### Added
 
 - `amper_net::transport::set_fallback_host` names a second host for a game's server. Native connections and downloads

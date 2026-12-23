@@ -197,6 +197,22 @@ and adding one `[patch.crates-io]` line for `wgpu-hal` to the root `Cargo.toml` 
   `AccessibilitySettings::screen_shake` is now a `ScreenShake` instead of an `f32`: use
   `f32::from(level)` for the old strength. Saved numbers load as the nearest level.
 
+## 0.3.21
+
+Tagged `v0.3.21`. Move from `v0.3.20` by changing the tag, **including** the `wgpu-hal` line under
+`[patch.crates-io]`.
+
+This tag compiles, for the desktop and for the browser. Its test suite has not been run yet; the games test it
+together with their own next versions. Fixes come in the next tag.
+
+- Three names in `amper_render` changed. The old ones still work and warn, so a build that treats warnings as errors
+  needs the new ones: `LightingFrame::unpack_sh`, `Cascade::from_source_atlas`, `bringup::SOURCE_TO_WORLD`. The field
+  `bringup::ShaderTime::source` has no old name.
+- Scenes with more lights than the quality level draws look different: the renderer picks lights by brightness, size
+  and place in the picture, and fades the last few.
+- A game can call `transport::set_fallback_host` so players still reach an old address while its server moves to a name.
+- Everything else that is new is off until a game turns it on.
+
 ## 0.3.20
 
 Tagged `v0.3.20`. Move from `v0.3.19` by changing the tag, **including** the `wgpu-hal` line under
