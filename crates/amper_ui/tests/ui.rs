@@ -523,6 +523,30 @@ fn a_safe_area_moves_the_screen_and_its_anchors_inside_the_usable_rect() {
 }
 
 #[test]
+fn a_backdrop_reaches_past_the_safe_area_to_the_windows_edge() {
+    let mut ui = Ui::default();
+    let pause = ui
+        .load_screen(&screen(
+            r#"{
+        "screen":"pause", "layer":"menu",
+        "root":{"box":{"style":{"size":["100%","100%"]},"children":[
+            {"button":{"id":"veil", "style":{
+                "position":"absolute", "left":-400, "top":-400, "size":[4400, 2600]}}}
+        ]}}
+    }"#,
+        ))
+        .unwrap();
+    ui.push(pause);
+    ui.set_safe_area(amper_ui::SafeArea::new(0.0, 62.0, 34.0, 62.0));
+    ui.layout([1280, 800]);
+    let veil = ui.node(pause, "veil");
+    assert!(veil.is_some());
+    for corner in [Vec2::new(2.0, 2.0), Vec2::new(1278.0, 798.0)] {
+        assert_eq!(ui.hit(corner), veil, "{corner:?}");
+    }
+}
+
+#[test]
 fn a_bottom_center_anchor_offsets_the_touch_bar_from_the_safe_edge() {
     let mut ui = Ui::default();
     let hud = ui

@@ -15,6 +15,8 @@ change a JSON key.
 
 ### Fixed
 
+- A node that reaches past the safe area is drawn, and can be pressed, up to the window's edge instead of being cut off,
+  so the dark veil behind a page covers a phone's whole screen.
 - A finger scrolls every list, also from one of its buttons, and then presses nothing. It scrolls after 10 logical
   pixels along the list instead of 4 physical pixels in any direction, so a shaky tap still presses.
 - A finger that goes down on a slider in a list scrolls the list and leaves the value alone. A tap or a sideways move
