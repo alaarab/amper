@@ -492,6 +492,8 @@ impl Session {
         local: Option<Action>,
     ) -> (Snapshot, Vec<Update>) {
         let name = &self.name;
+        // Older clients send a refresh as an action. It changes nothing.
+        let local = local.filter(|action| !matches!(action, Action::Refresh));
         let result = if local.is_some() {
             let list = std::panic::AssertUnwindSafe(list);
             rooms::edit(&self.server.0, move |world| {

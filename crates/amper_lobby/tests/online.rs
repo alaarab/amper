@@ -142,6 +142,23 @@ fn declined_invitation_and_removed_friend_lose_access() {
     rejected(&mut a, Invite("b".into()));
 }
 
+#[test]
+fn an_invitation_accepted_too_early_still_works_later() {
+    let (mut a, mut b) = friends(&Server::default());
+    a.send(CreateParty);
+    a.send(Invite("b".into()));
+    let token = social(&mut b).invites[0].1.clone();
+    let join = Respond {
+        token,
+        accept: true,
+    };
+    b.send(CreateParty);
+    rejected(&mut b, join.clone());
+    b.send(Leave);
+    b.send(join);
+    assert_eq!(social(&mut b).party.unwrap().leader, "a");
+}
+
 struct Seat(bool);
 impl amper_net::flow::SeatPolicy for Seat {
     fn can_resume(&self) -> bool {

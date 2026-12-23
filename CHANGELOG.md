@@ -44,6 +44,8 @@ change a JSON key.
 - A client that repeats its join after it is ready no longer takes a second seat in `SeatHost`.
 - The account service still answers new players when thousands have signed in within 15 minutes. One IPv6
   network now counts as one source, and the address that tried longest ago makes room.
+- A party invitation accepted while still in another party, or while the party is full, can be accepted again.
+- The guest lobby goes on when it cannot take one connection. It ended for everyone.
 - An error on a match server's admin port no longer ends the match without saving.
 - Streamed music on desktop no longer has a short gap at each loop. Vorbis tracks lost about 9 ms there and
   drifted behind the beat. Opus and browser music were not affected.

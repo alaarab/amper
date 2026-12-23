@@ -364,18 +364,23 @@ impl World {
                 );
             }
             Action::Respond { token, accept } => {
-                let Invitation {
-                    sender, party: key, ..
-                } = self
+                let invitation = self
                     .guest(id)
                     .invites
                     .remove(&token)
                     .ok_or("invalid invitation")?;
                 if accept {
-                    if !self.permits(&sender, id, Access::SameGame) {
+                    if !self.permits(&invitation.sender, id, Access::SameGame) {
                         return Err("invalid invitation");
                     }
-                    self.join(id, key)?;
+                    let key = invitation.party.clone();
+                    if let Err(error) = self.join(id, key) {
+                        // The guest can leave their party, or wait for a place, and accept again.
+                        if self.parties.contains_key(&invitation.party) {
+                            self.guest(id).invites.insert(token, invitation);
+                        }
+                        return Err(error);
+                    }
                 }
             }
             Action::Ready(ready) => {

@@ -78,19 +78,47 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .ok_or_else(|| io::Error::other("usage: amper_lobby ADDRESS:PORT"))?;
     let listener = TcpListener::bind(addr)?;
     let server = Server::default();
-    for incoming in listener.incoming() {
-        let socket = incoming?;
-        let server = server.clone();
-        std::thread::spawn(move || {
-            let _ = serve(server, socket);
-        });
-    }
+    accept(&server, listener.incoming());
     Ok(())
+}
+
+/// Serves every connection on its own thread. One that cannot be taken, for example when the process
+/// is out of file descriptors, is skipped and the others go on.
+fn accept(server: &Server, incoming: impl Iterator<Item = io::Result<TcpStream>>) {
+    for socket in incoming {
+        let server = server.clone();
+        let started = socket.and_then(|socket| {
+            std::thread::Builder::new().spawn(move || {
+                let _ = serve(server, socket);
+            })
+        });
+        if let Err(error) = started {
+            let _ = writeln!(io::stderr(), "connection refused: {error}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_connection_that_fails_does_not_stop_the_lobby() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let (peer, _) = listener.accept().unwrap();
+        let failed = io::Error::other("too many open files");
+        accept(&Server::default(), [Err(failed), Ok(peer)].into_iter());
+        client.write_all(b"sam\n").unwrap();
+        let mut line = String::new();
+        BufReader::new(client).read_line(&mut line).unwrap();
+        let updates: Vec<Update> = serde_json::from_str(&line).unwrap();
+        assert!(matches!(updates[..], [Update::Social(_)]), "{line}");
+    }
+
     #[test]
     fn guest_over_tcp() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
