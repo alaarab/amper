@@ -55,6 +55,12 @@ impl Ui {
             self.access_requests.push(request);
         }
     }
+    /// Whether a pointer press moved the focus to `focus`. The browser's keyboard then stays
+    /// on the canvas: taking it away would blur the canvas and cancel the press.
+    #[cfg(any(test, target_arch = "wasm32"))]
+    fn focused_by_pointer(&self, focus: NodeId) -> bool {
+        self.pointer_focus.map(id) == Some(focus)
+    }
     #[cfg(any(test, target_arch = "wasm32", target_os = "ios"))]
     pub(crate) fn editing_label(&self) -> &str {
         let Some(p) = self.focused() else {
@@ -1139,6 +1145,31 @@ mod tests {
         assert_eq!(ui.action_name(ui.actions()[0].name), Some("cancel"));
         ui.pop(crate::LayerName::Modal);
         assert!(!ui.accessibility_action(click()));
+    }
+    #[test]
+    fn only_a_pointer_press_leaves_the_browser_focus_on_the_canvas() {
+        let mut ui = dialog();
+        let focus = |ui: &Ui| ui.accessibility_tree().focus;
+        assert!(!ui.focused_by_pointer(focus(&ui)));
+
+        ui.input(UiInput::Tab { backwards: false });
+        let target = ui.focused().unwrap();
+        let (node, at) = (id(ui.instance(target).id), target.rect.center());
+        ui.input(UiInput::Tab { backwards: true });
+        assert_ne!(focus(&ui), node);
+        ui.input(UiInput::Pointer(at));
+        ui.input(UiInput::Press);
+        assert_eq!(focus(&ui), node);
+        assert!(ui.focused_by_pointer(node));
+        ui.input(UiInput::Release);
+        assert!(ui.focused_by_pointer(node));
+
+        // Keys that leave the control and come back announce it again.
+        ui.input(UiInput::Tab { backwards: true });
+        assert!(!ui.focused_by_pointer(focus(&ui)));
+        ui.input(UiInput::Tab { backwards: false });
+        assert_eq!(focus(&ui), node);
+        assert!(!ui.focused_by_pointer(node));
     }
     #[test]
     fn prefabs_load_and_seek() {

@@ -60,6 +60,7 @@ ci/browser-check.sh --allow keepalive-wss
 | `load` | The shell reports a presenting canvas and the game keeps presenting frames. |
 | `loader` | `fixture.zpak`, served in 1 KB chunks, streams to completion; progress matches the file; the streamed pixels are released; a screenshot shows the texture's colour on the quad. |
 | `audio` | No audio before a gesture; an untrusted event does not unlock it; a trusted click does; a cue reaches the output; after a suspend it runs again and a cue plays. |
+| `press` | A mouse or touch press on a button that a text field gives focus to activates it once on release. It sends the whole line, an unfinished composition included, and the game's keys work afterwards. |
 | `text` | A click on the field moves the keyboard to the hidden input; typing, Enter, paste, Tab and Escape do what they do natively; the game's key stays quiet while typing. |
 | `held-key` | A key held while the field takes the keyboard is released for the game (#100). |
 | `audio-typing` | A context suspended while the hidden input has the keyboard gets a resume request within 2 s of game time and actually runs again. The engine can request it through its periodic recovery or the typed key. |
