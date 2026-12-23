@@ -89,16 +89,16 @@ impl Audio {
         bank.validate(path)?;
         let names: Vec<String> = bank.sounds.iter().map(|(name, _)| name.clone()).collect();
         self.install(bank)?;
-        let mut held = Vec::new();
+        let mut on_demand = Vec::new();
         let mut now = Vec::new();
         for (name, jobs) in names.iter().zip(clips.uses) {
             let Some(sound) = self.sound(name) else {
                 continue;
             };
-            if self.sounds[name].bus != Bus::Music.into()
+            if self.sounds[name.as_str()].bus != Bus::Music.into()
                 && jobs.iter().all(|&job| clips.jobs[job].0.is_ok())
             {
-                held.push(HeldCue {
+                on_demand.push(HeldCue {
                     sound,
                     jobs,
                     used: self.now,
@@ -109,14 +109,14 @@ impl Audio {
             }
         }
         let mut encoded: Vec<Option<ClipBytes>> = vec![None; clips.jobs.len()];
-        for &job in held.iter().flat_map(|cue| &cue.jobs) {
+        for &job in on_demand.iter().flat_map(|cue| &cue.jobs) {
             encoded[job] = clips.jobs[job].0.as_ref().ok().cloned();
         }
-        if !held.is_empty() {
+        if !on_demand.is_empty() {
             self.held.push(Held {
                 path: path.clone(),
                 clips: encoded,
-                cues: held,
+                cues: on_demand,
             });
         }
         if now.is_empty() {
@@ -312,8 +312,7 @@ impl Audio {
 mod tests {
     use super::*;
     use crate::{Emit, PlayParams, tests::test_wave};
-    use amper_client_core::FrameTime;
-    use glam::Vec3;
+    use amper_client_core::{FrameTime, glam::Vec3};
 
     /// Bytes of one decoded clip of [`test_wave`]`(480)`.
     const CLIP: usize = 480 * size_of::<f32>();
