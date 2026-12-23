@@ -205,7 +205,6 @@ fn shared_state_keeps_no_half_change_and_no_poisoned_lock() {
         lobby.1.clear();
         panic!("half way");
     })
-    .map(|()| ())
     .unwrap_err();
     assert_eq!(failure.message, "half way");
     assert!(!lobby.is_poisoned());
@@ -237,7 +236,6 @@ fn a_contained_call_in_a_destructor_keeps_the_first_error_whole() {
         let _leaves = Leaves;
         panic!("first");
     })
-    .map(|()| ())
     .unwrap_err();
     assert_eq!(failure.message, "first");
     assert!(failure.place.is_some() && failure.backtrace.is_some());
