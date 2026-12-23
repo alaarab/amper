@@ -211,6 +211,7 @@ Tagged `v0.3.19`. Move from `v0.3.18` by changing the tag, **including** the `wg
 - **Ultra quality.** A level above High, for a game's own settings page.
 - **Sky reflections** in a game's own shaders. See [Environment](environment.md#reflect-the-sky-in-your-own-shader).
 - **Phones and tablets** start at 60 frames per second and drop to 30 when they are hot, in battery saver or too slow.
+  **No real phone has tried this yet.** A player can turn the drop off or pick 30 on the Video page.
 - **Text** at High and Medium quality is spaced more evenly.
 
 `CameraEffects` has a new field, `object_blur_only`, and `DisplaySettings` has `frame_cap_auto`. Code that lists every

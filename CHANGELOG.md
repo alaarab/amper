@@ -34,7 +34,8 @@ change a JSON key.
 ### Changed
 
 - Phones and tablets start at 60 frames per second instead of 30. A saved cap of 30 from an older
-  version rises to 60 once; a player who picks 30 again keeps it.
+  version rises to 60 once; a player who picks 30 again keeps it. No real phone
+  has tried this yet.
 - The Windows boot check no longer passes a graphics mode that ran on another backend. It shows
   the backend of every run, and `--settings FILE` starts from a game's current settings.
 - A window no longer uploads every model a frame draws at once. The main scene uploads up to
