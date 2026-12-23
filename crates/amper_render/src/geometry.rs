@@ -3740,7 +3740,7 @@ impl StreamTexture {
                 (layout.height >> shift).max(1),
             ]
         };
-        let max = gpu.device.limits().max_texture_dimension_2d;
+        let max = crate::renderer::content_limit(gpu.device);
         let base = (u32::from(without_bc && !half)..layout.levels)
             .find(|&level| dimensions(level).into_iter().all(|edge| edge <= max))
             .ok_or("stream has no mip that fits the adapter")?;
@@ -3891,7 +3891,7 @@ fn write_texture(
     let _timer = amper_assets::load_profile::Stage::Upload.time();
     amper_client_core::heap_scope!(TextureStream);
     let gpu = uploads.gpu;
-    let max = gpu.device.limits().max_texture_dimension_2d;
+    let max = crate::renderer::content_limit(gpu.device);
     let first_fitting = |texture: &amper_assets::Texture| {
         texture
             .mips

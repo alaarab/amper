@@ -37,6 +37,12 @@ change a JSON key.
 - Players on a touch screen can close the on-screen keyboard. A touch away from every
   control stops text entry, and so does closing the keyboard itself, which the browser
   build used to reopen at once. `Ui::end_editing` does the same from game code.
+- Browser WebGL2 draws canvases larger than 2048 pixels, as on large or high-density screens.
+  They stayed black. A canvas larger than the browser's own limit is drawn smaller and scaled up.
+  If the browser still refuses the canvas, the page shows a message with a reload button.
+- In browsers the first click or tap on a button that did not have focus was lost, so Send or
+  Sign in needed a second press after typing. The game's keys also stopped until the next press
+  on the canvas. The press now activates the button and the canvas keeps the keyboard.
 
 ## [0.3.17] - 2026-12-22
 

@@ -1614,6 +1614,8 @@ pub struct Ui {
     pointer: Option<Vec2>,
     hover: Option<NodeRef>,
     pressed: Option<NodeRef>,
+    /// The node a pointer press focused, until something else moves the focus.
+    pub(crate) pointer_focus: Option<NodeRef>,
     pointer_captured: bool,
     scroll_drag: Option<(NodeRef, f32)>,
     stats: UiStats,
@@ -1679,6 +1681,7 @@ impl Default for Ui {
             pointer: None,
             hover: None,
             pressed: None,
+            pointer_focus: None,
             pointer_captured: false,
             scroll_drag: None,
             stats: UiStats::default(),
@@ -3582,6 +3585,7 @@ impl Ui {
             self.feedback(p, SoundEvent::FocusMove);
         }
         self.screen_mut(p.screen).focus = Some(id);
+        self.pointer_focus = None;
     }
 
     fn focused(&self) -> Option<Placed> {
@@ -4163,10 +4167,11 @@ impl Ui {
                     },
                 );
                 if p.enabled {
+                    let id = self.instance(p).id;
                     if self.focusable(p) {
                         self.focus_placed(p);
+                        self.pointer_focus = Some(id);
                     }
-                    let id = self.instance(p).id;
                     self.pressed = Some(id);
                     if self.spec(p).kind == WidgetKind::Slider {
                         self.slider_at(p, self.pointer.unwrap());

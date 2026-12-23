@@ -51,7 +51,7 @@ whichever variable is in use.
 
 Leave `relaxed-simd` off. Its results can differ between processors. The exporter turns it off.
 
-WebGL2 has no compute, no storage buffers, 2048-pixel textures, 16 KB uniform buffers and no float render targets
+WebGL2 has no compute, no storage buffers, 2048-pixel content textures, 16 KB uniform buffers and no float render targets
 without an extension. In practice that means stateful particles simulate on the CPU, the skinning palette lives in
 a float texture, atlases stay at or below 2048, and Medium uses reduced bloom. Low skips bloom. Content is authored to the same limits on
 every backend so a game does not need a separate WebGL2 asset set.
@@ -118,6 +118,8 @@ these functions are already there. Do not paste them twice.
   `Audio::unlock` from a click or key press. Before unlock, one-shots are skipped and loops and music wait.
 - **Text input uses one hidden element.** When a text field is focused, the client positions a hidden `<input>` over
   the caret so the browser's IME and clipboard work. The canvas gets the keyboard back when editing stops.
+- **A press leaves the keyboard on the canvas.** Focus moved with keys goes to the control's HTML mirror, so a
+  screen reader announces it. Focus moved with a mouse or a finger stays on the canvas, so the game's keys keep working.
 - **Smaller budgets.** Particle and quad capacities default lower on wasm32. A release build with the
   `wasm-shipping` profile strips symbols and optimises for size; the engine's own budget is 6 MB compressed for the
   game build.
