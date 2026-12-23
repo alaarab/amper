@@ -262,6 +262,17 @@ fn software_changes_only_the_unsaved_desktop_default() {
 }
 
 impl GpuDevice {
+    /// The context rendering work on this device runs in, counting into `collector`.
+    fn cx(&self, collector: &crate::render::pipeline_stats::PipelineCollector) -> GpuCx<'_> {
+        GpuCx {
+            device: &self.device,
+            queue: &self.queue,
+            collector: collector.clone(),
+            cache: self.cache.as_ref(),
+            token: Some(&self.token),
+        }
+    }
+
     /// Request a device compatible with the optional surface, optionally forcing a fallback
     /// adapter.
     ///
@@ -726,13 +737,7 @@ impl Renderer {
             } else {
                 preset
             };
-            let cx = GpuCx {
-                device: &gpu.device,
-                queue: &gpu.queue,
-                collector: collector.clone(),
-                cache: gpu.cache.as_ref(),
-                token: Some(&gpu.token),
-            };
+            let cx = gpu.cx(&collector);
             Some(crate::render::Renderer::new_with_warmup(
                 &cx,
                 format,
@@ -782,13 +787,7 @@ impl Renderer {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn prepare_startup(&mut self, gpu: &GpuDevice) {
         if let Some(scene) = &mut self.scene {
-            let cx = GpuCx {
-                device: &gpu.device,
-                queue: &gpu.queue,
-                collector: self.collector.clone(),
-                cache: gpu.cache.as_ref(),
-                token: Some(&gpu.token),
-            };
+            let cx = gpu.cx(&self.collector);
             scene.prepare_step(&cx, usize::MAX);
         }
     }
@@ -798,13 +797,7 @@ impl Renderer {
         let Some(scene) = &mut self.scene else {
             return Ok(false);
         };
-        let cx = GpuCx {
-            device: &gpu.device,
-            queue: &gpu.queue,
-            collector: self.collector.clone(),
-            cache: gpu.cache.as_ref(),
-            token: Some(&gpu.token),
-        };
+        let cx = gpu.cx(&self.collector);
         scene.submit_warm_step(&cx, 4)
     }
 
@@ -839,13 +832,7 @@ impl Renderer {
         let Some(scene) = &mut self.scene else {
             return Ok(false);
         };
-        let cx = GpuCx {
-            device: &gpu.device,
-            queue: &gpu.queue,
-            collector: self.collector.clone(),
-            cache: gpu.cache.as_ref(),
-            token: Some(&gpu.token),
-        };
+        let cx = gpu.cx(&self.collector);
         vfx.submit_warmup(&cx, scene, self.output)?;
         Ok(true)
     }
@@ -859,17 +846,7 @@ impl Renderer {
         if !(cfg!(target_arch = "wasm32") && gpu.device.adapter_info().backend == Backend::Gl)
             && let Some(scene) = &mut self.scene
         {
-            vfx.warmup(
-                &GpuCx {
-                    device: &gpu.device,
-                    queue: &gpu.queue,
-                    collector: self.collector.clone(),
-                    cache: gpu.cache.as_ref(),
-                    token: Some(&gpu.token),
-                },
-                scene,
-                self.output,
-            )?;
+            vfx.warmup(&gpu.cx(&self.collector), scene, self.output)?;
         }
         Ok(())
     }
@@ -877,16 +854,7 @@ impl Renderer {
     /// Forward a content change to the renderer’s resource cache.
     pub fn asset_event(&mut self, gpu: &GpuDevice, event: crate::assets::AssetEvent) {
         if let Some(scene) = &mut self.scene
-            && let Err(error) = scene.asset_event(
-                &GpuCx {
-                    device: &gpu.device,
-                    queue: &gpu.queue,
-                    collector: self.collector.clone(),
-                    cache: gpu.cache.as_ref(),
-                    token: Some(&gpu.token),
-                },
-                event,
-            )
+            && let Err(error) = scene.asset_event(&gpu.cx(&self.collector), event)
         {
             log::warn!("could not upload streamed asset: {error}");
         }
@@ -911,16 +879,7 @@ impl Renderer {
     /// Moves model uploads from the previous renderer on this device.
     pub fn take_models(&mut self, gpu: &GpuDevice, previous: &mut Self) {
         if let (Some(scene), Some(previous)) = (&mut self.scene, &mut previous.scene) {
-            scene.take_models(
-                &GpuCx {
-                    device: &gpu.device,
-                    queue: &gpu.queue,
-                    collector: self.collector.clone(),
-                    cache: gpu.cache.as_ref(),
-                    token: Some(&gpu.token),
-                },
-                previous,
-            );
+            scene.take_models(&gpu.cx(&self.collector), previous);
         }
     }
 
@@ -936,13 +895,7 @@ impl Renderer {
         let Some(scene) = &mut self.scene else {
             return Ok(());
         };
-        let cx = GpuCx {
-            device: &gpu.device,
-            queue: &gpu.queue,
-            collector: self.collector.clone(),
-            cache: gpu.cache.as_ref(),
-            token: Some(&gpu.token),
-        };
+        let cx = gpu.cx(&self.collector);
         scene.upload_ahead(&cx, assets, queue, budget)
     }
 
@@ -978,13 +931,7 @@ impl Renderer {
         models: &[crate::render::ModelId],
     ) -> Result<(), Error> {
         if let Some(scene) = &mut self.scene {
-            let cx = GpuCx {
-                device: &gpu.device,
-                queue: &gpu.queue,
-                collector: self.collector.clone(),
-                cache: gpu.cache.as_ref(),
-                token: Some(&gpu.token),
-            };
+            let cx = gpu.cx(&self.collector);
             for &model in models {
                 scene.prepare_model(&cx, assets, model)?;
             }
@@ -1050,32 +997,8 @@ impl Renderer {
             eye: frame.eye,
             render_scale: frame.render_scale,
         };
-        let cx = GpuCx {
-            device: &gpu.device,
-            queue: &gpu.queue,
-            collector: self.collector.clone(),
-            cache: gpu.cache.as_ref(),
-            token: Some(&gpu.token),
-        };
-        let mut stats = FrameStats::default();
-        if let Some(triangle) = &self.triangle {
-            stats.uploads.uniform_bytes += size_of::<[f32; 16]>();
-            amper_client_core::heap_scope!(
-                Wgpu,
-                gpu.queue.write_buffer(
-                    &triangle.camera,
-                    0,
-                    bytemuck::bytes_of(&frame.view_projection.to_cols_array()),
-                )
-            );
-        }
-        let mut commands = amper_client_core::heap_scope!(
-            Wgpu,
-            gpu.device
-                .create_command_encoder(&CommandEncoderDescriptor {
-                    label: Some("client frame"),
-                })
-        );
+        let cx = gpu.cx(&self.collector);
+        let (stats, mut commands) = self.begin_frame(gpu, "client frame", &frame.view_projection);
         if let Some(scene) = &mut self.scene {
             scene.set_main_view_scale(frame.manual_scale);
             scene.set_draw_upload_budget(frame.model_upload_budget);
@@ -1194,45 +1117,7 @@ impl Renderer {
             }
             return Ok(sample);
         }
-        if let Some(ui) = &mut frame.ui {
-            let started = Instant::now();
-            stats.record_uploads(ui.upload_counted(&cx, |_| None));
-            stats.record_cpu(FrameStage::Ui, started.elapsed());
-        }
-        {
-            let desc = RenderPassDescriptor {
-                label: Some("client color"),
-                color_attachments: &[Some(RenderPassColorAttachment {
-                    view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: Operations {
-                        load: LoadOp::Clear(self.clear),
-                        store: StoreOp::Store,
-                    },
-                })],
-                ..Default::default()
-            };
-            let mut pass = stats.begin_pass(&mut commands, &desc, FrameStage::Opaque);
-            if let Some(triangle) = &self.triangle {
-                pass.set_pipeline(&triangle.pipeline);
-                pass.set_bind_group(0, &triangle.bind_group, &[]);
-                pass.draw(0..3, 0..1);
-            }
-            pass.stage(FrameStage::Vfx);
-            frame.vfx.draw_counted(PassId::Ground, &mut pass);
-            frame.vfx.draw_counted(PassId::Vfx, &mut pass);
-            if let Some(ui) = frame.ui {
-                pass.stage(FrameStage::Ui);
-                ui.draw_counted(PassId::WorldUi, &mut pass);
-                ui.draw_counted(PassId::Ui, &mut pass);
-            }
-        }
-        submit(gpu, commands, &mut stats);
-        Ok(RenderSample {
-            render: stats,
-            ..Default::default()
-        })
+        Ok(self.draw_without_scene(gpu, view, frame, commands, stats, false))
     }
 
     /// Encodes a clear + UI frame without a scene renderer or VFX overlays.
@@ -1241,16 +1126,20 @@ impl Renderer {
         gpu: &GpuDevice,
         view: &TextureView,
         _size: [u32; 2],
-        mut frame: FrameRender<'_>,
+        frame: FrameRender<'_>,
     ) -> Result<RenderSample, Error> {
         amper_client_core::heap_scope!(Render);
-        let cx = GpuCx {
-            device: &gpu.device,
-            queue: &gpu.queue,
-            collector: self.collector.clone(),
-            cache: gpu.cache.as_ref(),
-            token: Some(&gpu.token),
-        };
+        let (stats, commands) = self.begin_frame(gpu, "client first frame", &frame.view_projection);
+        Ok(self.draw_without_scene(gpu, view, frame, commands, stats, true))
+    }
+
+    /// Starts a frame's statistics and encoder, and uploads the diagnostic triangle's camera.
+    fn begin_frame(
+        &self,
+        gpu: &GpuDevice,
+        label: &str,
+        view_projection: &crate::glam::Mat4,
+    ) -> (FrameStats, CommandEncoder) {
         let mut stats = FrameStats::default();
         if let Some(triangle) = &self.triangle {
             stats.uploads.uniform_bytes += size_of::<[f32; 16]>();
@@ -1259,25 +1148,40 @@ impl Renderer {
                 gpu.queue.write_buffer(
                     &triangle.camera,
                     0,
-                    bytemuck::bytes_of(&frame.view_projection.to_cols_array()),
+                    bytemuck::bytes_of(&view_projection.to_cols_array()),
                 )
             );
         }
-        let mut commands = amper_client_core::heap_scope!(
+        let commands = amper_client_core::heap_scope!(
             Wgpu,
             gpu.device
-                .create_command_encoder(&CommandEncoderDescriptor {
-                    label: Some("client first frame"),
-                })
+                .create_command_encoder(&CommandEncoderDescriptor { label: Some(label) })
         );
+        (stats, commands)
+    }
+
+    /// Encodes and submits a frame that has no scene. The first one leaves the VFX out.
+    fn draw_without_scene(
+        &self,
+        gpu: &GpuDevice,
+        view: &TextureView,
+        mut frame: FrameRender<'_>,
+        mut commands: CommandEncoder,
+        mut stats: FrameStats,
+        first: bool,
+    ) -> RenderSample {
         if let Some(ui) = &mut frame.ui {
             let started = Instant::now();
-            stats.record_uploads(ui.upload_counted(&cx, |_| None));
+            stats.record_uploads(ui.upload_counted(&gpu.cx(&self.collector), |_| None));
             stats.record_cpu(FrameStage::Ui, started.elapsed());
         }
         {
             let desc = RenderPassDescriptor {
-                label: Some("client first frame color"),
+                label: Some(if first {
+                    "client first frame color"
+                } else {
+                    "client color"
+                }),
                 color_attachments: &[Some(RenderPassColorAttachment {
                     view,
                     depth_slice: None,
@@ -1295,6 +1199,11 @@ impl Renderer {
                 pass.set_bind_group(0, &triangle.bind_group, &[]);
                 pass.draw(0..3, 0..1);
             }
+            if !first {
+                pass.stage(FrameStage::Vfx);
+                frame.vfx.draw_counted(PassId::Ground, &mut pass);
+                frame.vfx.draw_counted(PassId::Vfx, &mut pass);
+            }
             if let Some(ui) = frame.ui {
                 pass.stage(FrameStage::Ui);
                 ui.draw_counted(PassId::WorldUi, &mut pass);
@@ -1302,10 +1211,10 @@ impl Renderer {
             }
         }
         submit(gpu, commands, &mut stats);
-        Ok(RenderSample {
+        RenderSample {
             render: stats,
             ..Default::default()
-        })
+        }
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1321,13 +1230,7 @@ impl Renderer {
     ///
     /// Propagates timing readback errors.
     pub fn read_timings(&self, gpu: &GpuDevice) -> Result<Vec<(&'static str, f64)>, Error> {
-        let cx = GpuCx {
-            device: &gpu.device,
-            queue: &gpu.queue,
-            collector: self.collector.clone(),
-            cache: gpu.cache.as_ref(),
-            token: Some(&gpu.token),
-        };
+        let cx = gpu.cx(&self.collector);
         self.scene
             .as_ref()
             .map_or_else(|| Ok(Vec::new()), |scene| scene.read_timings(&cx))
