@@ -9,6 +9,9 @@ change a JSON key.
 
 ### Added
 
+- A UI screen can set `max_scale`, the most logical pixels one layout unit takes. In a larger window its
+  panels, buttons and text stop growing and the content gets the extra room. `Ui::screen_scale` reads the
+  scale a screen uses (#8).
 - A windowed game opens where the player left it: the same size, position and maximized state, moved
   onto a connected screen when needed. The engine keeps this in `window.json` next to the settings. A
   size or screen chosen later in the settings wins. Games need no change (#23).

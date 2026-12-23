@@ -503,6 +503,9 @@ struct Document {
     exit: Option<Animation>,
     #[serde(default)]
     min_text_px: f32,
+    /// The most logical pixels one layout unit takes, before the player's own UI scale.
+    #[serde(default)]
+    max_scale: Option<f32>,
     #[serde(default)]
     no_truncation: bool,
     #[serde(default)]
@@ -1695,6 +1698,7 @@ impl Node {
 
 pub(crate) struct Compiled {
     pub(crate) min_text_px: f32,
+    pub(crate) max_scale: Option<f32>,
     pub(crate) no_truncation: bool,
     pub(crate) sounds: Sounds,
     pub(crate) label_styles: Vec<(String, LabelStyle)>,
@@ -1875,6 +1879,12 @@ impl Compiler<'_> {
         if !(0.0..=256.0).contains(&doc.min_text_px) {
             return Err(path.error("min_text_px must be between 0 and 256"));
         }
+        if doc
+            .max_scale
+            .is_some_and(|scale| !(0.1..=16.0).contains(&scale))
+        {
+            return Err(path.error("max_scale must be between 0.1 and 16"));
+        }
         let mut defaults = sounds(assets.tokens.get("ui_sounds").cloned().unwrap_or_default())
             .map_err(|e| path.error(e))?;
         defaults.extend(
@@ -1883,6 +1893,7 @@ impl Compiler<'_> {
         );
         Ok(Compiled {
             min_text_px: doc.min_text_px,
+            max_scale: doc.max_scale,
             no_truncation: doc.no_truncation,
             sounds: defaults,
             label_styles,

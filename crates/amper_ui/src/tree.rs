@@ -2342,10 +2342,23 @@ impl Ui {
         self.safe_area.physical(self.scale_factor).rect(size)
     }
 
-    /// Physical pixels per layout unit for the current window, policy and saved scale.
+    /// Physical pixels per layout unit for the current window, policy and saved scale. A
+    /// screen with a `max_scale` can use less: see [`screen_scale`](Self::screen_scale).
     pub fn layout_scale(&self) -> f32 {
+        self.capped_scale(None)
+    }
+
+    /// Physical pixels per layout unit on `screen`: [`layout_scale`](Self::layout_scale), held
+    /// to the screen's `max_scale`. `None` when the screen is not loaded.
+    pub fn screen_scale(&self, screen: ScreenId) -> Option<f32> {
+        Some(self.capped_scale(self.screen(screen)?.doc.max_scale))
+    }
+
+    /// The player's own scale applies on top of the cap, so larger text stays a choice.
+    fn capped_scale(&self, max_scale: Option<f32>) -> f32 {
         let viewport = self.viewport_rect().size;
-        self.scale_policy.base(viewport, self.scale_factor)
+        let base = self.scale_policy.base(viewport, self.scale_factor);
+        max_scale.map_or(base, |max| base.min(max * self.scale_factor))
             * self.scale_override.unwrap_or(self.user_scale)
     }
 
@@ -2638,14 +2651,15 @@ impl Ui {
     }
 
     fn build(&mut self) {
-        let scale = self.layout_scale();
         let safe = self.safe_rect();
-        let window = (self.viewport, scale, safe, self.scale_factor);
         self.text.scale_factor = self.scale_factor;
         self.placed.clear();
         self.stats.layout_passes = 0;
         let (viewport, scale_factor) = (self.viewport, self.scale_factor);
-        for &id in &self.stack {
+        for index in 0..self.stack.len() {
+            let id = self.stack[index];
+            let scale = self.screen_scale(id).unwrap();
+            let window = (viewport, scale, safe, scale_factor);
             let screen = self.screens.get_index_mut(id.0 as usize).unwrap().1;
             let class = screen.doc.pick(viewport, scale_factor);
             let restyled = screen.wear(class);
@@ -2698,7 +2712,7 @@ impl Ui {
         let Some(p) = self.focused() else {
             return;
         };
-        let scale = (p.scale / self.layout_scale()).max(0.01);
+        let scale = (p.scale / self.screen_scale(p.screen).unwrap()).max(0.01);
         let password = self.spec(p).password;
         let instance = &mut self.screen_mut(p.screen).dom.instances[p.i];
         let Some(edit) = &mut instance.edit else {
@@ -2772,6 +2786,8 @@ impl Ui {
         let focus_screen = self.focus_screen();
         for group in self.placed.chunk_by(|a, b| a.screen == b.screen) {
             for placed in group {
+                // Text is laid out at its own screen's scale.
+                let scale = self.screen_scale(placed.screen).unwrap();
                 let screen = self
                     .screens
                     .get_index_mut(placed.screen.0 as usize)
@@ -3758,7 +3774,7 @@ impl Ui {
         let p = self.focused()?;
         let instance = self.instance(p);
         let edit = instance.edit.as_ref()?;
-        let scale = p.scale / self.layout_scale();
+        let scale = p.scale / self.screen_scale(p.screen).unwrap();
         let x = p.rect.min.x
             + TEXT_INSET * p.scale
             + (instance

@@ -441,6 +441,22 @@ priority and selects just the family, keeping the usual 42-pixel size and submit
 `hello_window` includes Inter with the example and ships its SIL Open Font License next to it. A game needs a
 font file before any text can be laid out; that is why the constructor loads one first.
 
+### Stop a screen growing in a large window
+
+Every screen grows with the window, so a side panel takes the same share of a 4K window as of a small one.
+Set `max_scale` at the top of a screen to stop that. It is the most logical pixels one layout unit takes:
+
+```json
+{"screen":"library","layer":"menu","max_scale":0.75,
+ "root":{"box":{"style":{"size":["100%","100%"],"flex":"row"},"children":[
+   {"box":{"id":"friends","style":{"size":[600,"100%"]}}},
+   {"box":{"id":"games","style":{"size":["auto","100%"],"grow":1}}}]}}}
+```
+
+The friends panel never gets wider than 450 logical pixels, its text and buttons stop growing with it, and
+the games take the rest. The player's own UI scale still applies on top. The value goes from 0.1 to 16.
+Convert sizes on such a screen with `ui.screen_scale(screen)`, not `ui.layout_scale()`.
+
 ### Keep text readable on small screens
 
 At 1280×720 the default layout scale halves a 22-unit font to 11 physical pixels. Set
