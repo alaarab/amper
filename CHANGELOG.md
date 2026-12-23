@@ -9,6 +9,21 @@ change a JSON key.
 
 ### Added
 
+- `AppConfig::keep_model_clips` and `Assets::release_clips` drop the second copy of a model's animation
+  clips once its rig holds them. The default keeps them.
+- The `unit_crowd` example reports load time, memory and frame cost for a crowd of skinned models.
+
+### Fixed
+
+- An object between two detail levels keeps its own when others join or leave in front of it.
+- A skinned object without a motion ID is no longer blurred when one leaves as another joins.
+- Holding Enter as a browser menu opens no longer presses the menu's own button again and again.
+- Redo keeps the right nodes selected when a step moved a parent and its child apart.
+
+## [0.3.20] - Unreleased
+
+### Added
+
 - A game update cut off by a bad connection continues inside the file it stopped in.
   `amper_update::download_resumable` keeps what arrived and passes the byte to start at,
   `amper_net::transport::fetch_from` asks for the rest over either transport, and
