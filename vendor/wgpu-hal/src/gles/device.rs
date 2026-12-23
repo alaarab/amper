@@ -501,7 +501,7 @@ impl super::Device {
         #[cfg_attr(target_arch = "wasm32", allow(unused))] label: Option<&str>,
         multiview_mask: Option<NonZeroU32>,
         glsl_version: naga::back::glsl::Version,
-        #[cfg_attr(target_arch = "wasm32", allow(unused))] private_caps: PrivateCapabilities,
+        private_caps: PrivateCapabilities,
     ) -> Result<super::StartedProgram, crate::PipelineError> {
         let glsl_version = match glsl_version {
             naga::back::glsl::Version::Embedded { version, .. } => format!("{version} es"),
@@ -536,9 +536,7 @@ impl super::Device {
                 immediates_items: pc_item,
                 multiview_mask,
                 clip_distance_count: &mut clip_distance_count,
-                shadow_level_as_gradient: self
-                    .shared
-                    .private_caps
+                shadow_level_as_gradient: private_caps
                     .contains(PrivateCapabilities::SHADOW_LEVEL_AS_GRADIENT),
             };
 
