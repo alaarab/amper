@@ -9,7 +9,8 @@ bash scripts/anim-bench.sh
 
 The script builds the same `amper_anim` example in native release and in release
 for `wasm32-wasip1`. It runs each binary under a separate acquisition of the
-shared timing lock. Node's single-threaded WASI run is the browser CPU proxy.
+shared timing lock. Node's single-threaded WASI run is the browser CPU proxy. It is scalar, like the WebGL2 build.
+Build the example with `--config .cargo/simd.toml` to measure the instruction set of the WebGPU build.
 The release pipeline compiles the example and leaves measurements to local runs.
 
 The fixture generates a 59-joint humanoid in code so the workload travels with

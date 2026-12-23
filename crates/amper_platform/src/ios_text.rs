@@ -137,6 +137,8 @@ pub struct TextFields {
     read: String,
     frames: [Option<Rect>; 2],
     shown: bool,
+    /// The first field took the keyboard and nothing here has dropped it.
+    holds_keyboard: bool,
 }
 
 impl TextFields {
@@ -176,6 +178,7 @@ impl TextFields {
                 read: String::new(),
                 frames: [None; 2],
                 shown: false,
+                holds_keyboard: false,
             })
         }
     }
@@ -207,12 +210,13 @@ impl TextFields {
         self.frames = [None; 2];
         self.place(field.rect, partner.map(|partner| partner.rect));
         // SAFETY: as above.
-        let _: bool = unsafe { msg_send![&*self.fields[0], becomeFirstResponder] };
+        self.holds_keyboard = unsafe { msg_send![&*self.fields[0], becomeFirstResponder] };
         self.shown = true;
     }
 
     /// Empties and hides both fields and drops the keyboard.
     pub fn blur(&mut self) {
+        self.holds_keyboard = false;
         if !std::mem::take(&mut self.shown) {
             return;
         }
@@ -345,6 +349,15 @@ impl TextFields {
     /// Whether Return was pressed since the last call.
     pub fn take_return(&mut self) -> bool {
         RETURNS.replace(false)
+    }
+
+    /// Whether the player closed the keyboard since `focus`, such as with iPad's hide key.
+    pub fn dismissed(&mut self) -> bool {
+        // SAFETY: a UIResponder call on a live UITextField on the main thread.
+        let closed =
+            self.holds_keyboard && !unsafe { msg_send![&*self.fields[0], isFirstResponder] };
+        self.holds_keyboard &= !closed;
+        closed
     }
 
     /// Whether an input method is composing text it has not committed.

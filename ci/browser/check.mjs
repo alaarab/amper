@@ -759,6 +759,36 @@ check("held-key", async () => {
   return "a key released while the field had the keyboard is released for the game";
 });
 
+check("close-keyboard", async () => {
+  // A phone player closes the on-screen keyboard; the page must not take it back.
+  const empty = [800, 480];
+  const { value } = (await state()).text;
+  const left = async (how) => {
+    await until(`${how} leaves the field`, state, (now) => !now.text.editing);
+    await until("the canvas has the keyboard again", activeElement, (tag) => tag === "CANVAS");
+    for (let frame = 0; frame < 3; frame++) await nextFrame("the field stays closed");
+    expect(!(await state()).text.editing && (await activeElement()) === "CANVAS", `${how}: the keyboard came back`);
+    expect((await state()).text.value === value, `${how} changed the text`);
+  };
+  await focusField();
+  await evaluate(`document.activeElement.blur()`);
+  await left("closing the keyboard");
+
+  await focusField();
+  await send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x: empty[0], y: empty[1] }] });
+  await send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+  await left("a touch on empty space");
+
+  await focusField();
+  await click(...empty);
+  await nextFrame("the game sees the click");
+  await until("a mouse click leaves the field its keyboard", activeElement, (tag) => tag === "INPUT");
+  expect((await state()).text.editing, "a mouse click on empty space left the field");
+  await tap("Escape");
+  await left("Escape");
+  return "closing the keyboard or touching empty space stops editing; a mouse click does not";
+});
+
 check("audio-typing", async () => {
   await focusField();
   const resumed = await (async () => {

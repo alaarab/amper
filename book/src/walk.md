@@ -79,7 +79,9 @@ world.step(&mut events);
 3. Run the example with a WASI runtime. For example, run
    `wasmtime target/wasm32-wasip1/debug/examples/hash.wasm`.
    Use your Cargo target directory if you set one.
-4. Compare the two printed hashes. The Linux x86-64 debug test and
+   Add `--config .cargo/simd.toml` to step 2 to check the instruction set the
+   WebGPU build uses.
+4. Compare the printed hashes. The Linux x86-64 debug test and
    the WASI debug example under Node 24.14.0 both printed
    `f22a5ac87634e01a` for the stack and `1f4937de179b1be7` for the stairs.
    This checks these fixtures and locked dependencies.

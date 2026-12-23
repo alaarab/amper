@@ -16,12 +16,16 @@ import time
 import tomllib
 from datetime import date
 from pathlib import Path
-from statistics import median
+from statistics import median, quantiles
 
 METRICS = ("cold_first_present_ms", "warm_first_present_ms", "frame_p50_ms", "frame_p99_ms")
 ALIAS = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 NAME = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_-]*$")
 OPTIONS = ("dir", "bin", "ref")
+# A slowdown inside the spread passes as noise only up to this size; a larger one is inconclusive.
+NOISE_LIMIT = 0.25
+# Fewer launches than this do not measure a spread.
+MIN_SAMPLES = 3
 LIST_FORMAT = "ALIAS SOURCE PACKAGE [dir=DIR] [bin=BIN] [ref=REF] [ARGS...]"
 
 
@@ -153,10 +157,56 @@ def built_executable(build_log, engine, package, binary):
     return executable
 
 
+def parse_cpus(text):
+    """The CPUs in a taskset list such as `2,8-11`."""
+    cpus = set()
+    for part in text.split(","):
+        found = re.fullmatch(r"(\d+)(?:-(\d+))?", part.strip())
+        if not found or int(found[2] or found[1]) < int(found[1]):
+            raise ValueError(f"AMPER_GAME_PERF_CPUS: {text!r} is not a CPU list such as 2,8-11, or none")
+        cpus.update(range(int(found[1]), int(found[2] or found[1]) + 1))
+    return cpus
+
+
+def choose_cpus(requested, threads, available):
+    """The CPU list for every launch of a series and the reason it is empty.
+
+    `available` is the set this process may use, or None where the platform has no CPU affinity. The default
+    takes the rasteriser's threads plus two for the game's own threads from the top of that set, and pins
+    nothing unless a CPU is left over for the rest of the system."""
+    if requested == "none":
+        return "", "AMPER_GAME_PERF_CPUS=none"
+    if requested:
+        if available is None:
+            raise ValueError("AMPER_GAME_PERF_CPUS is set but this platform cannot pin a process")
+        cpus = parse_cpus(requested)
+        if missing := cpus - available:
+            raise ValueError(f"AMPER_GAME_PERF_CPUS: CPUs {sorted(missing)} are not available to this process")
+        if len(cpus) < threads:
+            raise ValueError(f"AMPER_GAME_PERF_CPUS has {len(cpus)} CPUs for {threads} rasteriser threads")
+        return requested, ""
+    if available is None:
+        return "", "this platform cannot pin a process"
+    want = threads + 2
+    if want >= len(available):
+        return "", f"{len(available)} CPUs available, pinning needs more than {want}"
+    top = sorted(available)[-want:]
+    if top[-1] - top[0] == want - 1:
+        return f"{top[0]}-{top[-1]}", ""
+    return ",".join(map(str, top)), ""
+
+
+def available_cpus():
+    if not hasattr(os, "sched_getaffinity") or not shutil.which("taskset"):
+        return None
+    return os.sched_getaffinity(0)
+
+
 def pinned(command, cpus):
     """The command run on a fixed CPU list, so the scheduler cannot move the game and its rasteriser threads
-    between cores (or onto a busy core) from one launch to the next."""
-    if not cpus:
+    between cores (or onto a busy core) from one launch to the next. The rasteriser runs inside the game's
+    process, so its threads inherit the list. Nothing already running is touched."""
+    if not cpus or cpus == "none":
         return command
     if not shutil.which("taskset"):
         raise ValueError("AMPER_GAME_PERF_CPUS is set but taskset is not installed")
@@ -280,24 +330,53 @@ def baseline(directory, version, platform):
     return json.loads(max(earlier)[1].read_text()) if earlier else None
 
 
-def separated(new, old):
-    """True when every new sample is slower than every old one: a shift beyond the run-to-run spread.
-    Unknown when either record predates per-launch samples."""
-    if not new or not old:
-        return True
-    return min(new) > max(old)
+def quartiles(samples):
+    low, _, high = quantiles(samples, n=4, method="inclusive")
+    return low, high
+
+
+def judge(new, old, new_samples, old_samples, threshold):
+    """(verdict, spread) for one metric; `new` and `old` are medians, `spread` a fraction of `old` or None.
+
+    The spread is the sum of both records' interquartile ranges, so one stray launch neither hides a
+    regression nor causes one.
+    - FAIL: slower by more than the threshold and by more than the spread.
+    - NOISY: slower by more than the threshold but within the spread, and by at most NOISE_LIMIT. Passes.
+    - INCONCLUSIVE: slower by more than the threshold and NOISE_LIMIT but within the spread; or too few
+      launches to measure a spread; or a baseline so uneven that its median says little, with this run more
+      than NOISE_LIMIT slower than the baseline's faster launches.
+    - PASS: anything else.
+    A record without per-launch samples has no spread, so the threshold alone decides."""
+    change = new / old - 1 if old else 0.0
+    slower = change > threshold
+    if not new_samples or not old_samples or not old:
+        return "FAIL" if slower else "PASS", None
+    if min(len(new_samples), len(old_samples)) < MIN_SAMPLES:
+        return "INCONCLUSIVE" if slower else "PASS", None
+    new_low, new_high = quartiles(new_samples)
+    old_low, old_high = quartiles(old_samples)
+    spread = (new_high - new_low + old_high - old_low) / old
+    if slower:
+        if change > spread:
+            return "FAIL", spread
+        return "INCONCLUSIVE" if change > NOISE_LIMIT else "NOISY", spread
+    if (old_high - old_low) / old > NOISE_LIMIT and new > old_low * (1 + NOISE_LIMIT):
+        return "INCONCLUSIVE", spread
+    return "PASS", spread
 
 
 def compare(record, base, threshold):
-    """Verdict lines and whether any metric regressed. A metric fails only when its median is more than
-    `threshold` slower and its samples do not overlap the baseline's; a slower median within the spread is
-    reported as NOISY."""
-    lines, failed = [], False
+    """Report lines and the set of verdicts in them. See `judge` for the rule."""
+    lines, verdicts = [], set()
     if base is None:
-        return [f"NOTE no earlier release record for {record['platform_key']}: nothing to compare"], False
+        return [f"NOTE no earlier release record for {record['platform_key']}: nothing to compare"], verdicts
     if base.get("platform") != record["platform"]:
         return [f"NOTE the last record ({base['engine_version']}) is from {base.get('platform')}, "
-                f"not {record['platform']}: nothing to compare"], False
+                f"not {record['platform']}: nothing to compare"], verdicts
+    if base.get("cpus") != record.get("cpus"):
+        lines.append(f"NOTE pinned to CPUs {record.get('cpus') or '(not pinned)'}, but the "
+                     f"{base['engine_version']} record to {base.get('cpus') or '(not pinned)'}: "
+                     "part of a change can come from that")
     for alias, game in sorted(record["games"].items()):
         old = base.get("games", {}).get(alias)
         if "error" in game:
@@ -311,17 +390,24 @@ def compare(record, base, threshold):
             change = game[key] / old[key] - 1 if old[key] else 0.0
             new_samples = game.get("samples", {}).get(key)
             old_samples = old.get("samples", {}).get(key)
-            slower = change > threshold
-            bad = slower and separated(new_samples, old_samples)
-            failed |= bad
-            verdict = "FAIL" if bad else "NOISY" if slower else "PASS"
-            spread = ""
+            verdict, spread = judge(game[key], old[key], new_samples, old_samples, threshold)
+            verdicts.add(verdict)
+            detail = f"; spread {spread:.1%}" if spread is not None else "; spread unknown"
             if new_samples and old_samples:
-                spread = (f"; now {min(new_samples):.3f}-{max(new_samples):.3f}, "
-                          f"was {min(old_samples):.3f}-{max(old_samples):.3f}")
+                detail += (f"; now {min(new_samples):.3f}-{max(new_samples):.3f}, "
+                           f"was {min(old_samples):.3f}-{max(old_samples):.3f}")
             lines.append(f"{verdict:4} {alias:12} {key:22} {game[key]:10.3f} "
-                         f"(was {old[key]:.3f} in {base['engine_version']}, {change:+.1%}{spread})")
-    return lines, failed
+                         f"(was {old[key]:.3f} in {base['engine_version']}, {change:+.1%}{detail})")
+    return lines, verdicts
+
+
+def series_cpus(root, platform):
+    """The CPU list the series was pinned to. Windows launches are never pinned."""
+    if platform != "linux":
+        return None
+    file = root / "cpus"
+    cpus = file.read_text().strip() if file.exists() else os.environ.get("AMPER_GAME_PERF_CPUS", "")
+    return cpus if cpus and cpus != "none" else None
 
 
 def report(args):
@@ -348,7 +434,7 @@ def report(args):
     label = platform_label(args.platform, adapters) if measured else f"{args.platform} (no measurement)"
     record = dict(engine_version=version, commit=commit, platform=label, platform_key=args.platform,
                   driver=", ".join(sorted(drivers)), date=date.today().isoformat(), window_s=args.window,
-                  cpus=os.environ.get("AMPER_GAME_PERF_CPUS") or None, games=games)
+                  cpus=series_cpus(root, args.platform), games=games)
     for alias, game in sorted(games.items()):
         if "error" in game:
             print(f"ERROR {alias}: {game['error']}")
@@ -356,7 +442,11 @@ def report(args):
             print(f"{alias:12} cold {game['cold_first_present_ms']:9.1f} ms  warm {game['warm_first_present_ms']:9.1f} ms"
                   f"  frame p50 {game['frame_p50_ms']:7.2f} ms  p99 {game['frame_p99_ms']:7.2f} ms  n={game['runs']}")
     (root / "record.json").write_text(json.dumps(record, indent=2) + "\n")
-    lines, failed = compare(record, baseline(args.record_dir, version, args.platform), args.threshold)
+    if args.baseline:
+        base = json.loads(Path(args.baseline).read_text())
+    else:
+        base = baseline(args.record_dir, version, args.platform)
+    lines, verdicts = compare(record, base, args.threshold)
     print("\n".join(lines))
     if args.record and measured:
         path = Path(args.record_dir) / f"{version}-{args.platform}.json"
@@ -368,13 +458,20 @@ def report(args):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(record, indent=2) + "\n")
         print(f"Recorded {path}")
-    if failed:
+    if "FAIL" in verdicts:
         print("RESULT FAIL: a game is more than {:.0%} slower than the last release, beyond the run-to-run "
               "spread".format(args.threshold))
         return 1
     if errors:
         print("RESULT INCOMPLETE: a game could not be built or measured")
         return 2
+    if "INCONCLUSIVE" in verdicts:
+        print("RESULT INCONCLUSIVE: the launches vary too much to rule out a regression; see docs/ci.md "
+              '"Game performance"')
+        return 3
+    if "NOISY" in verdicts:
+        print("RESULT PASS, with slower medians inside the run-to-run spread (NOISY above)")
+        return 0
     print("RESULT PASS")
     return 0
 
@@ -393,6 +490,8 @@ def main(argv=None):
     built.add_argument("engine")
     built.add_argument("package")
     built.add_argument("bin")
+    cpus = sub.add_parser("cpus", help="print the CPU list to pin a Linux series to, empty for none")
+    cpus.add_argument("--threads", type=int, required=True, help="software rasteriser threads")
     run = sub.add_parser("launch", help="launch a game once and keep its stderr")
     run.add_argument("--list", required=True)
     run.add_argument("--alias", required=True)
@@ -413,6 +512,7 @@ def main(argv=None):
     rep.add_argument("--engine", default=str(Path(__file__).resolve().parents[1]))
     rep.add_argument("--platform", choices=("linux", "windows"), default="linux")
     rep.add_argument("--record-dir", default=str(Path(__file__).resolve().parents[1] / "perf/games"))
+    rep.add_argument("--baseline", help="compare with this record.json instead of the last release's record")
     rep.add_argument("--no-record", dest="record", action="store_false")
     rep.add_argument("--threshold", type=float, default=0.10)
     rep.add_argument("--window", default="2+10")
@@ -427,6 +527,11 @@ def main(argv=None):
             print("\n".join(apply_patch(args.engine, args.workspace)))
         elif args.command == "built":
             print(built_executable(args.log, args.engine, args.package, args.bin))
+        elif args.command == "cpus":
+            chosen, reason = choose_cpus(os.environ.get("AMPER_GAME_PERF_CPUS", ""), args.threads, available_cpus())
+            if reason:
+                print(f"not pinned: {reason}", file=sys.stderr)
+            print(chosen)
         elif args.command == "launch":
             return launch(args)
         else:

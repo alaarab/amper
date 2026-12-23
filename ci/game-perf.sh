@@ -7,7 +7,7 @@
 # AMPER_GAME_PERF_LIST names a local, untracked list with one game per line:
 #   ALIAS SOURCE PACKAGE [dir=DIR] [bin=BIN] [ref=REF] [ARGS...]
 # Exit status: 0 pass, 1 a game is more than 10% slower than the last release, 2 a setup error or
-# a game that could not be built or measured, 75 the machine or Windows desktop is busy: retry later.
+# a game that could not be built or measured, 3 a slowdown the launches are too uneven to judge, 75 the machine or Windows desktop is busy: retry later.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 platform=linux runs=5 only= priority=normal
@@ -223,16 +223,12 @@ if [[ $platform == linux ]]; then
   printf 'pcm.!default { type null }\nctl.!default { type hw card 0 }\n' >"$out/asound.conf"
   export DISPLAY=:$xvfb_started ALSA_CONFIG_PATH=$out/asound.conf
   export VK_ICD_FILENAMES=$icd VK_DRIVER_FILES=$icd WGPU_BACKEND=vulkan LP_NUM_THREADS=${LP_NUM_THREADS:-4}
-  # Pin every launch to the same CPUs: the rasteriser threads plus two for the game's own threads, taken
-  # from the top of the CPU list. AMPER_GAME_PERF_CPUS sets another taskset list, or "none" to not pin.
-  cpus=${AMPER_GAME_PERF_CPUS:-}
-  if [[ -z $cpus ]] && command -v taskset >/dev/null; then
-    total=$(nproc --all) want=$(( LP_NUM_THREADS + 2 ))
-    (( want < total )) && cpus=$(( total - want ))-$(( total - 1 ))
-  fi
-  [[ $cpus == none ]] && cpus=
-  export AMPER_GAME_PERF_CPUS=$cpus
-  echo "pinned to CPUs ${cpus:-(not pinned)}" >>"$out/load"
+  # Pin every launch to the same CPUs: the rasteriser threads plus two for the game's own threads.
+  # AMPER_GAME_PERF_CPUS sets another taskset list, or "none" to not pin.
+  cpus=$(python3 "$helper" cpus --threads "$LP_NUM_THREADS") || exit 2
+  export AMPER_GAME_PERF_CPUS=${cpus:-none}
+  echo "$cpus" >"$out/cpus"
+  echo "pinned to CPUs ${cpus:-(not pinned)}" | tee -a "$out/load"
   unset PULSE_SERVER WAYLAND_DISPLAY WAYLAND_SOCKET
 else
   idle_gate
@@ -240,21 +236,29 @@ else
 fi
 
 echo "series start $(date -Is) $(cut -d' ' -f1 /proc/loadavg)" >>"$out/load"
+measured=() # built games, in order
+declare -A dirs=()
 for alias in $(printf '%s\n' "${!exe[@]}" | sort); do
-  dir=$(awk -F'\t' -v a="$alias" '$1 == a { print $3 }' <<< "$games")
+  measured+=("$alias")
+  dirs[$alias]=$(awk -F'\t' -v a="$alias" '$1 == a { print $3 }' <<< "$games")
   if [[ $platform == windows ]]; then
     # A Windows folder, as shipped: the executable with DXC beside it.
     mkdir -p "$win/$alias"
     cp "${exe[$alias]}" "$dxc/dxcompiler.dll" "$dxc/dxil.dll" "$win/$alias/"
   fi
-  for i in $(seq "$runs"); do
+done
+# One pair of each game per round, so a host that slows down for part of the series widens every game's
+# spread instead of shifting one game's median.
+for i in $(seq "$runs"); do
+  for alias in "${measured[@]}"; do
+    [[ ! -e $out/$alias/error ]] || continue
     if [[ $platform == windows ]]; then profile=$win/$alias/profile-$i; else profile=$out/$alias/profile-$i; fi
     rm -rf -- "$profile"; mkdir -p "$profile"
     # Cold starts with an empty profile; warm reuses the profile the cold launch left.
-    if ! launch "$alias" cold "$i" "$profile" "$dir" || ! launch "$alias" warm "$i" "$profile" "$dir"; then
+    if ! launch "$alias" cold "$i" "$profile" "${dirs[$alias]}" || ! launch "$alias" warm "$i" "$profile" "${dirs[$alias]}"; then
       echo "launch failed" >"$out/$alias/error"
       echo "$alias: launch failed, see $out/$alias" >&2
-      break
+      continue
     fi
     rm -rf -- "$profile"
   done

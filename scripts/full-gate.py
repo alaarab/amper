@@ -117,8 +117,10 @@ def native():
 
 def cross():
     for backend in ("webgpu", "webgl2"):
+        # The WebGPU build ships with SIMD, which selects other code in some crates.
+        simd = " --config .cargo/simd.toml" if backend == "webgpu" else ""
         cargo(backend, "check --locked -p amper_client --target wasm32-unknown-unknown "
-                       f"--features net,{backend}")
+                       f"--features net,{backend}{simd}")
     stage("windows", [*heavy, "bash", "ci/windows-build.sh"])
     gpu = "ci/windows-gpu-check.sh"
     # Binaries in a shared target may belong to a later tree. Refresh the
