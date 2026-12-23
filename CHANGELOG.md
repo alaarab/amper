@@ -47,6 +47,8 @@ change a JSON key.
 
 ### Fixed
 
+- A browser page saves what the game asks for as its tab is hidden, and calls `Game::suspended` when the tab
+  closes or goes to another address. Such a save was lost before.
 - A clip's first play on a rig with feet no longer allocates or samples the whole skeleton inside the frame.
   Since 0.3.19 that frame measured every joint's lowest point; now it follows only the two toes.
 - Motion blur and temporal anti-aliasing no longer make still objects jump when another object joins or
