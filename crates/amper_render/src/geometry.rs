@@ -935,8 +935,10 @@ impl LazyPipeline {
                 .asked
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if asked.is_some_and(|(_, last)| now - last < ASK_AGAIN) {
-                return false;
+            if let Some((first, last)) = *asked
+                && now - last < ASK_AGAIN
+            {
+                return now - first > COMPILING_LIMIT;
             }
             let first = asked.map_or(now, |(first, _)| first);
             *asked = Some((first, now));
@@ -1047,8 +1049,8 @@ struct MaterialVariants {
     checks: std::sync::Mutex<Vec<std::pin::Pin<Box<ShaderCheck>>>>,
     target: OnceLock<Option<RenderPipeline>>,
     diffusion: OnceLock<Option<RenderPipeline>>,
-    /// The browser's work on `target` and `diffusion`, in that order.
-    compiles: std::sync::Mutex<[Compile; 2]>,
+    /// The browser's work on `diffusion`.
+    compile: std::sync::Mutex<Compile>,
     debug: OnceLock<Option<RenderPipeline>>,
 }
 
@@ -1072,16 +1074,14 @@ impl MaterialVariants {
             .ok()
     }
 
-    /// The pipeline in `slot`, created on first use. None if it was rejected, and in a frame
-    /// that comes before the browser has finished compiling it.
-    fn get<'a>(
+    /// The pipeline for diffuse lighting, created on first use. None if it was rejected, and in
+    /// a frame that comes before the browser has finished compiling it.
+    fn diffusion(
         &self,
         device: &Device,
-        slot: &'a OnceLock<Option<RenderPipeline>>,
-        index: usize,
-        label: &str,
         create: impl FnOnce() -> RenderPipeline,
-    ) -> Option<&'a RenderPipeline> {
+    ) -> Option<&RenderPipeline> {
+        let (slot, label) = (&self.diffusion, "diffuse lighting");
         if let Some(pipeline) = slot.get() {
             return pipeline.as_ref();
         }
@@ -1091,9 +1091,9 @@ impl MaterialVariants {
                 .as_ref();
         }
         let result = self
-            .compiles
+            .compile
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)[index]
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .poll(create)?;
         slot.get_or_init(|| {
             result
@@ -1149,7 +1149,7 @@ impl Pipeline {
                     checks: Default::default(),
                     target: OnceLock::new(),
                     diffusion: OnceLock::new(),
-                    compiles: Default::default(),
+                    compile: Default::default(),
                     debug: OnceLock::new(),
                 })
             });
@@ -1173,7 +1173,8 @@ impl Pipeline {
             .variants
             .as_ref()
             .filter(|_| self.state.blend.is_none())?;
-        variants.get(device, &variants.target, 0, "target material", || {
+        // A game may draw a portrait once and keep the picture, so this one is waited for.
+        let create = || {
             material_pipeline(
                 crate::pipeline_stats::PipelineCtx::with_cache(device, collector, cache),
                 "target material",
@@ -1183,7 +1184,11 @@ impl Pipeline {
                 &self.state,
                 true,
             )
-        })
+        };
+        variants
+            .target
+            .get_or_init(|| variants.create(device, "target material", create))
+            .as_ref()
     }
 
     /// Lazily prepares a diffuse scattering pass for compatible forward shaders, otherwise
@@ -1214,13 +1219,7 @@ impl Pipeline {
                 false,
             )
         };
-        variants.get(
-            ctx.device,
-            &variants.diffusion,
-            1,
-            "diffuse lighting",
-            create,
-        )
+        variants.diffusion(ctx.device, create)
     }
 
     /// Selects the diagnostic variant on demand, falling back to the main pipeline when variants
@@ -2290,7 +2289,7 @@ impl Program {
                             checks: Default::default(),
                             target: OnceLock::new(),
                             diffusion: OnceLock::new(),
-                            compiles: Default::default(),
+                            compile: Default::default(),
                             debug: OnceLock::new(),
                         })
                     });
