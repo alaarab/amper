@@ -7,6 +7,11 @@ change a JSON key.
 
 ## [Unreleased]
 
+### Changed
+
+- The Windows boot check no longer passes a graphics mode that ran on another backend. It shows
+  the backend of every run, and `--settings FILE` starts from a game's current settings.
+
 ## [0.3.18] - 2026-12-22
 
 ### Changed
@@ -34,8 +39,6 @@ change a JSON key.
 
 ### Fixed
 
-- The Windows boot check no longer passes a graphics mode that ran on another backend. It shows
-  the backend of every run, and `--settings FILE` starts from a game's current settings.
 - Firefox on Windows refused the stock material on browser WebGL2, after almost a minute of
   waiting. Games must move their `wgpu-hal` line to this version too.
 - Players on a touch screen can close the on-screen keyboard. A touch away from every
