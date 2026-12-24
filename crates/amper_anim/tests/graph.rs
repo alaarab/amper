@@ -835,6 +835,84 @@ fn entering_an_empty_state_mid_transition_drops_the_transition() -> Result<(), E
 }
 
 #[test]
+fn immediate_transitions_cut_through_a_chain_once_per_update() -> Result<(), Error> {
+    let mut run = Run::new(
+        r#"{"graph":"cut","params":{"go":"bool"},"layers":[{"name":"base","timeline":"world",
+            "states":{"idle":{"clip":"idle","loop":true},"walk":{"clip":"walk","loop":true},
+                "run":{"clip":"run","loop":true}},
+            "transitions":[
+                {"from":"idle","to":"walk","when":"go","immediate":true},
+                {"from":"walk","to":"run","when":"go","immediate":true},
+                {"from":"run","to":"idle","when":"go","immediate":true},
+                {"from":"run","to":"walk","when":"!go","blend":0.2}]}]}"#,
+    )?;
+    run.step();
+    run.step();
+    assert_eq!(run.state("base").as_deref(), Some("idle"));
+    run.set("go", 1.0);
+    // The pose is the last state's at once, with nothing left of `idle`.
+    run.step();
+    assert_eq!(run.state("base").as_deref(), Some("run"));
+    assert!(near(run.translation(HIPS), Vec3::new(0.0, 0.42, 0.30)));
+    // All three conditions hold in a ring. An update enters no state twice and ends.
+    run.step();
+    assert_eq!(run.state("base").as_deref(), Some("walk"));
+    run.step();
+    assert_eq!(run.state("base").as_deref(), Some("idle"));
+    run.step();
+    assert_eq!(run.state("base").as_deref(), Some("run"));
+    // An ordinary transition out of the same state still blends.
+    run.set("go", 0.0);
+    run.step();
+    assert_eq!(run.state("base").as_deref(), Some("walk"));
+    assert!(near(run.translation(HIPS), Vec3::new(0.0, 0.42, 0.30)));
+    Ok(())
+}
+
+#[test]
+fn travel_walks_the_shortest_way_and_ignores_conditions() -> Result<(), Error> {
+    let mut run = Run::new(
+        r#"{"graph":"way","params":{"back":"bool"},"layers":[{"name":"base","timeline":"world",
+            "states":{"idle":{"clip":"idle","loop":true},
+                "walk":{"clip":"walk","loop":true,"min_seconds":0.5},
+                "wave":{"clip":"wave","loop":true},"run":{"clip":"run","loop":true}},
+            "transitions":[
+                {"from":"idle","to":"wave","when":"false","blend":0.1},
+                {"from":"wave","to":"walk","when":"false","blend":0.1},
+                {"from":"idle","to":"walk","when":"false","blend":0.1},
+                {"from":"walk","to":"run","when":"false","blend":0.1},
+                {"from":"walk","to":"idle","when":"back","blend":0.1},
+                {"from":"run","to":"walk","when":"back","blend":0.1}]}]}"#,
+    )?;
+    let base = run.layer("base");
+    run.step();
+    run.set("back", 1.0);
+    assert!(!run.anim.rig(run.rig).travel(base, "sit"));
+    assert!(run.anim.rig(run.rig).travel(base, "run"));
+    let mut seen = Vec::new();
+    for _ in 0..240 {
+        run.step();
+        let state = run.state("base").unwrap();
+        if seen.last().is_none_or(|(last, _)| *last != state) {
+            seen.push((state, 0));
+        }
+        seen.last_mut().unwrap().1 += 1;
+        let view = run.anim.layer_view(run.rig, base).unwrap();
+        if view.destination().is_none() {
+            break;
+        }
+        assert_eq!(view.destination(), Some("run"));
+    }
+    let names: Vec<_> = seen.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(names, ["walk", "run"]);
+    assert!((30..=32).contains(&seen[0].1), "{seen:?}");
+    // The graph's own conditions count again.
+    run.step();
+    assert_eq!(run.state("base").as_deref(), Some("walk"));
+    Ok(())
+}
+
+#[test]
 fn an_empty_state_keeps_its_clock_for_min_seconds() -> Result<(), Error> {
     let graph = GUARDS.replace(
         r#""none": { "empty": true }, "raise""#,
@@ -1055,6 +1133,8 @@ fn every_load_error_names_the_graph_the_place_and_the_rule() {
         (base_layer(&format!(r#"{{"idle":{{{idle}}},"walk":{{"clip":"walk"}}}}"#), "[]"), r#"layer "base""#, r#"state "walk" cannot be reached from the initial state "idle""#),
         // Transitions and their conditions.
         (when("alive").replace("0.2}", "0.05}"), "transition base.idle -> walk", "the shortest blend is 0.1"),
+        (when("alive").replace(r#","blend":0.2"#, ""), "transition base.idle -> walk", r#"give it "blend" in seconds, or "immediate": true"#),
+        (when("alive").replace("0.2}", r#"0.2,"immediate":true}"#), "transition base.idle -> walk", r#"an "immediate" transition takes no "blend""#),
         (when("alive").replace(r#""from":"idle""#, r#""from":"sit""#), "transition base.sit -> walk", r#""from": state "sit" is not in layer base"#),
         (when("alive").replace(r#""to":"walk""#, r#""to":"run""#), "transition base.idle -> run", r#""to": state "run" is not in layer base"#),
         (when("sped > 1"), r#"transition base.idle -> walk: condition "sped > 1""#, r#""sped" is not a parameter, a number, true or false"#),

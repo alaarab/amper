@@ -114,6 +114,8 @@ mod backend;
 pub(super) use backend::Gamepads;
 #[cfg(target_arch = "wasm32")]
 pub use backend::Gamepads as BrowserPads;
+#[cfg(not(target_arch = "wasm32"))]
+pub use backend::NativePads;
 
 #[cfg(test)]
 mod tests {
@@ -130,6 +132,71 @@ mod tests {
         assert_eq!(input.blocked_buttons, [(PadId(0), PadControl::South)]);
         PadControl::South.feed(&mut input, PadId(0), Vec2::ZERO);
         assert!(input.blocked_buttons.is_empty());
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn two_native_pads_drive_two_players() {
+        use super::PadSide;
+        use crate::controllers::Seats;
+        use std::collections::BTreeMap;
+
+        let [mut a, mut b] = [Input::default(), Input::default()];
+        for input in [&mut a, &mut b] {
+            input.load_actions(&DataPath::from_bytes("pad.json",br#"{"contexts":{"play":{"actions":{
+                "jump":{"kind":"button","bindings":[{"device":"gamepad","control":"South"}]},
+                "fire":{"kind":"button","bindings":[{"device":"gamepad","control":"RightTrigger2"}]},
+                "move":{"kind":"axis2","bindings":[{"device":"gamepad","control":"LeftStick"}]}}}}}"#.as_slice(),0)).unwrap();
+        }
+        let (jump, fire, movement) = (a.action("jump"), a.action("fire"), a.action("move"));
+        let mut players = [a, b];
+        let pads = [PadId(3), PadId(9)];
+        let mut frames: BTreeMap<_, _> =
+            pads.map(|pad| (pad, super::PadSnapshot::default())).into();
+        let mut seats = Seats::default();
+        seats.assign(0, Some(pads[0]));
+        seats.assign(1, Some(pads[1]));
+        seats.route(&mut players, &frames);
+        let button = |pad, pressed| PadEvent::Button {
+            pad,
+            control: PadControl::South,
+            pressed,
+        };
+        // The first player taps between two polls. The second pulls an axis-only trigger.
+        for event in [
+            button(pads[0], true),
+            PadEvent::Trigger {
+                pad: pads[1],
+                side: PadSide::Right,
+                value: 0.9,
+            },
+            button(pads[0], false),
+            PadEvent::Stick {
+                pad: pads[1],
+                side: PadSide::Left,
+                x: 0.,
+                y: 1.,
+            },
+        ] {
+            let frame = frames.get_mut(&event.pad()).unwrap();
+            assert!(frame.apply(event));
+            seats.route_transition(&mut players, event.pad(), *frame);
+        }
+        seats.route(&mut players, &frames);
+        for player in &mut players {
+            player.sample(FrameTime::default());
+        }
+        let [a, b] = players.each_ref().map(Input::state);
+        assert_eq!((a.pressed(jump), a.released(jump)), (1, 1));
+        assert!(!a.held(fire) && a.axis(movement) == Vec2::ZERO);
+        assert_eq!(b.pressed(jump), 0);
+        assert!(b.held(fire) && b.axis(movement).y < -0.9);
+        assert!(
+            !frames
+                .get_mut(&pads[0])
+                .unwrap()
+                .apply(button(pads[0], false))
+        );
     }
 
     #[test]

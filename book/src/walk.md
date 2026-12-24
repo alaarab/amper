@@ -21,8 +21,13 @@
    controller's extra impulse. Call `world.step` once per 60 Hz tick.
 
 7. Keep vertical speed and the previous floor flag in your game state.
-   Save both with the world for rollback. A jump leaves the platform
-   without inheriting its velocity. For upright capsules the controller
+   Save both with the world for rollback. With `move_and_slide` a jump
+   leaves the platform without inheriting its velocity. To take it along, keep a
+   `character::Ride::default()` per player and call
+   `player.move_and_ride(&mut world, handle, &mut velocity, &mut ride)`. On the tick the
+   player jumps or walks off a kinematic platform it adds the platform's speed to
+   `velocity`; carry that on while the player is in the air. Set `ride.on_leave` to
+   `AddUpwardVelocity` to drop a downward part or `DoNothing` to switch it off. For upright capsules the controller
    checks a flat footprint under the rounded foot for stair support.
 
 ```rust

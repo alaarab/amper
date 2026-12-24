@@ -38,7 +38,7 @@ impl World {
                 return;
             };
             let center = Vec2::from_array(set.grid.center(p)) * size;
-            for polygon in &tile.collision {
+            for (i, polygon) in tile.collision.iter().enumerate() {
                 let points = polygon
                     .iter()
                     .map(|&v| {
@@ -58,7 +58,8 @@ impl World {
                         if let Some([f, r]) = tile.material {
                             shape = shape.friction(f).restitution(r)
                         }
-                        shapes.push((shape.rotation(angle), tile.one_way))
+                        let one_way = tile.one_way || tile.one_way_polygons.contains(&i);
+                        shapes.push((shape.rotation(angle), one_way))
                     }
                     Err(e) => error = Some(e),
                 }
@@ -104,6 +105,46 @@ fn tilemap_transformed_collision() {
     assert_eq!((bounds.mins.x, bounds.maxs.y), (-0.5, 2.5));
     world.remove_body(body);
     assert!(world.colliders.is_empty());
+}
+
+#[test]
+fn one_polygon_of_a_tile_is_one_way() {
+    use super::{Body2D, CharacterBody2D, rapier::prelude::*};
+    // A thin ledge over the left cell half and a solid block in the right half.
+    let tile: amper_2d::tilemap::Tile = serde_json::from_str(
+        r#"{"atlas":0,"region":[0,0,16,16],"one_way_polygons":[0],"collision":[
+            [[-8,-8],[0,-8],[0,-6],[-8,-6]],[[0,-8],[8,-8],[8,8],[0,8]]]}"#,
+    )
+    .unwrap();
+    let mut set = TileSet {
+        size: [16; 2],
+        ..Default::default()
+    };
+    set.tiles.insert(1, tile);
+    let mut layer = Layer::default();
+    layer.set([0, 0], Some(1));
+    let mut world = World::new();
+    world
+        .attach_tiles(&layer, &set, [0, 0], [1, 1], 16.)
+        .unwrap()
+        .unwrap();
+    // Jump from below each half. The tile spans 0 to 1 metres.
+    let ends = [0.25, 0.75].map(|x| {
+        let (body, collider) = world.spawn(
+            Body2D::CharacterBody2D,
+            Isometry::translation(x, 1.5),
+            ColliderBuilder::ball(0.1),
+        );
+        world.sync_queries();
+        let mut player = CharacterBody2D::new(collider);
+        for _ in 0..30 {
+            player.velocity = vector![0., -6.];
+            player.move_and_slide(&mut world, |_| {}).unwrap();
+            world.step(&mut Vec::new());
+        }
+        world.bodies[body].translation().y
+    });
+    assert!(ends[0] < -0.5 && ends[1] > 1., "{ends:?}");
 }
 
 /// Tracks fixed bodies for a live layer. Edit through this handle to refresh

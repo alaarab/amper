@@ -1,4 +1,4 @@
-//! Kinematic movement and moving platform support at 60 Hz.
+//! Kinematic movement and moving platform support.
 use super::*;
 use amper_core::det::{max, min};
 use rapier::{
@@ -16,6 +16,149 @@ pub enum PlatformOnLeave {
     AddUpwardVelocity,
     /// Leave the character’s own velocity unchanged on departure.
     DoNothing,
+}
+
+/// How a move reads time and direction. The default is 60 ticks a second with negative Y up.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MoveOptions {
+    /// Ticks per second. Step the world with [`World::step_at`] at the same rate.
+    pub tick_rate: Real,
+    /// Direction away from the floor, of any length above zero. A one-way surface keeps its own:
+    /// it holds on the collider's local negative Y side.
+    pub up: Vector<Real>,
+}
+impl Default for MoveOptions {
+    fn default() -> Self {
+        Self {
+            tick_rate: 60.,
+            up: vector![0., -1.],
+        }
+    }
+}
+
+/// Turns vectors so that the floor lies towards positive Y. Holds that direction in the world,
+/// or nothing when it already is positive Y and vectors must pass through bit for bit.
+#[derive(Clone, Copy)]
+struct Upright(Option<Vector<Real>>);
+impl Upright {
+    fn new(up: Vector<Real>) -> Option<Self> {
+        let down = -up.try_normalize(1e-6)?;
+        Some(Self((down != Vector::y()).then_some(down)))
+    }
+    fn local(self, v: Vector<Real>) -> Vector<Real> {
+        self.0
+            .map_or(v, |down| vector![down.y * v.x - down.x * v.y, down.dot(&v)])
+    }
+    fn world(self, v: Vector<Real>) -> Vector<Real> {
+        self.0
+            .map_or(v, |down| vector![down.y, -down.x] * v.x + down * v.y)
+    }
+}
+
+/// Where a body will be after the next step.
+fn target_pose(body: &RigidBody, rate: Real) -> Isometry<Real> {
+    if body.body_type() == RigidBodyType::KinematicPositionBased {
+        *body.next_position()
+    } else {
+        body.predict_position_using_velocity(1. / rate)
+    }
+}
+
+/// The bodies that can move, sorted along X by the space each crosses in one tick, so a sweep
+/// looks only at those near it. Every character sees the ones moved before it.
+struct Crowd {
+    /// Bounds with the index in [`World::mobile`].
+    entries: Vec<(Aabb, usize)>,
+    /// The left edge of each collider's entry, or `None` for one in `always`.
+    left: Vec<Option<Real>>,
+    /// Turning bodies can hit from outside any straight path.
+    always: Vec<usize>,
+    index: std::collections::BTreeMap<(u32, u32), usize>,
+    width: Real,
+}
+impl Crowd {
+    fn new(world: &World, rate: Real) -> Self {
+        let mut crowd = Self {
+            entries: Vec::with_capacity(world.mobile.len()),
+            left: vec![None; world.mobile.len()],
+            always: Vec::new(),
+            index: std::collections::BTreeMap::new(),
+            width: 0.,
+        };
+        for (i, &h) in world.mobile.iter().enumerate() {
+            crowd.index.insert(h.into_raw_parts(), i);
+            match Self::bounds(world, h, rate) {
+                Some(bounds) => {
+                    crowd.left[i] = Some(bounds.mins.x);
+                    crowd.width = max(crowd.width, bounds.maxs.x - bounds.mins.x);
+                    crowd.entries.push((bounds, i));
+                }
+                None => crowd.always.push(i),
+            }
+        }
+        crowd
+            .entries
+            .sort_by(|(a, i), (b, j)| a.mins.x.total_cmp(&b.mins.x).then(i.cmp(j)));
+        crowd
+    }
+    /// Never smaller than the space the exact test sweeps. `None` if the body turns.
+    fn bounds(world: &World, h: ColliderHandle, rate: Real) -> Option<Aabb> {
+        let c = world.colliders.get(h)?;
+        let body = world.bodies.get(c.parent()?)?;
+        let end = target_pose(body, rate);
+        let change = end * body.position().inverse();
+        let target = change * c.position() * c.position().inverse() * body.position();
+        if body.rotation().angle_to(&target.rotation) != 0. {
+            return None;
+        }
+        let mut moved = *c.position();
+        moved.translation.vector += end.translation.vector - body.translation();
+        let swept = c.shape().compute_swept_aabb(c.position(), &moved);
+        let far = max(swept.mins.coords.amax(), swept.maxs.coords.amax());
+        far.is_finite().then(|| swept.loosened(0.01 + far * 1e-5))
+    }
+    fn slot(&self, left: Real, i: usize) -> usize {
+        self.entries
+            .partition_point(|(b, j)| b.mins.x.total_cmp(&left).then(j.cmp(&i)).is_lt())
+    }
+    /// Takes over where the body of `h` goes now.
+    fn update(&mut self, world: &World, h: ColliderHandle, rate: Real) {
+        let Some(body) = world.colliders.get(h).and_then(Collider::parent) else {
+            return;
+        };
+        for h in world.bodies[body].colliders() {
+            let Some(&i) = self.index.get(&h.into_raw_parts()) else {
+                continue;
+            };
+            if let Some(left) = self.left[i].take() {
+                self.entries.remove(self.slot(left, i));
+            } else {
+                self.always.retain(|j| *j != i);
+            }
+            if let Some(bounds) = Self::bounds(world, *h, rate) {
+                self.left[i] = Some(bounds.mins.x);
+                self.width = max(self.width, bounds.maxs.x - bounds.mins.x);
+                self.entries
+                    .insert(self.slot(bounds.mins.x, i), (bounds, i));
+            } else {
+                self.always.push(i);
+            }
+        }
+    }
+    /// Colliders that may cross `reach`, in the order of [`World::mobile`].
+    fn near(&self, reach: &Aabb) -> Vec<usize> {
+        let from = reach.mins.x - self.width;
+        let start = self.entries.partition_point(|(b, _)| b.mins.x < from);
+        let mut near: Vec<_> = self.entries[start..]
+            .iter()
+            .take_while(|(b, _)| b.mins.x <= reach.maxs.x)
+            .filter(|(b, _)| b.intersects(reach))
+            .map(|(_, i)| *i)
+            .chain(self.always.iter().copied())
+            .collect();
+        near.sort_unstable();
+        near
+    }
 }
 
 /// Controller state for a position-based kinematic body. Call [`Self::move_and_slide`] before stepping the world.
@@ -74,8 +217,58 @@ impl CharacterBody2D {
     pub fn move_and_slide(
         &mut self,
         world: &mut World,
+        hit: impl FnMut(CharacterCollision),
+    ) -> Option<Vector<Real>> {
+        self.move_and_slide_with(world, &MoveOptions::default(), hit)
+    }
+
+    /// Like [`Self::move_and_slide`] at another tick rate or with another direction up. Also
+    /// returns `None` for a tick rate that is not above zero or a zero `up`.
+    pub fn move_and_slide_with(
+        &mut self,
+        world: &mut World,
+        options: &MoveOptions,
+        hit: impl FnMut(CharacterCollision),
+    ) -> Option<Vector<Real>> {
+        self.slide(world, options, None, hit)
+    }
+
+    /// Moves many characters, each as [`Self::move_and_slide_with`] would in this order and with
+    /// the same result. It looks at every moving body once instead of once per character.
+    /// Call [`World::sync_queries`] first if a body was added or removed since the last step.
+    /// `hit` also gets the index of the character.
+    pub fn move_all(
+        world: &mut World,
+        characters: &mut [Self],
+        options: &MoveOptions,
+        mut hit: impl FnMut(usize, CharacterCollision),
+    ) -> Vec<Option<Vector<Real>>> {
+        let mut crowd = Crowd::new(world, options.tick_rate);
+        characters
+            .iter_mut()
+            .enumerate()
+            .map(|(i, character)| {
+                let moved = character.slide(world, options, Some(&crowd), |c| hit(i, c));
+                if moved.is_some() {
+                    crowd.update(world, character.collider, options.tick_rate);
+                }
+                moved
+            })
+            .collect()
+    }
+
+    fn slide(
+        &mut self,
+        world: &mut World,
+        options: &MoveOptions,
+        crowd: Option<&Crowd>,
         mut hit: impl FnMut(CharacterCollision),
     ) -> Option<Vector<Real>> {
+        let rate = options.tick_rate;
+        if !(rate.is_finite() && rate > 0.) {
+            return None;
+        }
+        let upright = Upright::new(options.up)?;
         let c = world.colliders.get(self.collider)?;
         let body = c.parent()?;
         let b = world.bodies.get(body)?;
@@ -94,8 +287,10 @@ impl CharacterBody2D {
         let mut pose = *c.position();
         let mut travel = Vector::zeros();
         let previous = self.platform.take();
-        let mut remaining = self.velocity / 60.;
-        let jumping = self.velocity.y < 0.;
+        let mut remaining = self.velocity / rate;
+        // Below, `own` and every other upright vector has the floor towards positive Y.
+        let mut own = upright.local(self.velocity);
+        let jumping = own.y < 0.;
         let rider = Point::from(*b.translation());
         // Position-driven platforms queue a target before the character tick.
         // Velocity-driven platforms integrate about their centre of mass.
@@ -105,17 +300,14 @@ impl CharacterBody2D {
             };
             let (end, velocity) = if p.body_type() == RigidBodyType::KinematicPositionBased {
                 let end = *p.next_position();
-                let omega = p.rotation().angle_to(&end.rotation) * 60.;
+                let omega = p.rotation().angle_to(&end.rotation) * rate;
                 let r = rider.coords - p.translation();
                 (
                     end,
-                    (end.translation.vector - p.translation()) * 60. + vector![-r.y, r.x] * omega,
+                    (end.translation.vector - p.translation()) * rate + vector![-r.y, r.x] * omega,
                 )
             } else {
-                (
-                    p.predict_position_using_velocity(1. / 60.),
-                    p.velocity_at_point(&rider),
-                )
+                (target_pose(p, rate), p.velocity_at_point(&rider))
             };
             let change = end * p.position().inverse();
             (change * rider - rider, velocity, change * other.position())
@@ -164,8 +356,9 @@ impl CharacterBody2D {
             if depth == 0. {
                 break;
             }
-            self.on_wall |= push.y.abs() < limit * push.norm();
-            self.on_ceiling |= push.y >= limit * push.norm();
+            let height = upright.local(push).y;
+            self.on_wall |= height.abs() < limit * push.norm();
+            self.on_ceiling |= height >= limit * push.norm();
             travel += push;
             pose.translation.vector += push;
         }
@@ -181,17 +374,19 @@ impl CharacterBody2D {
                             || p.rotation() != &p.next_position().rotation)
                 })
         };
-        let platforms = world
-            .mobile
-            .iter()
-            .filter_map(|&h| world.colliders.get(h).map(|c| (h, c)))
-            .filter(|(h, other)| {
-                other.is_enabled()
-                    && filter.test(&world.bodies, *h, other)
-                    && (!drop || !one_way(*h))
-                    && moving(other)
-            })
-            .collect::<Vec<_>>();
+        let platform = |&h: &ColliderHandle| {
+            let other = world.colliders.get(h)?;
+            (other.is_enabled()
+                && filter.test(&world.bodies, h, other)
+                && (!drop || !one_way(h))
+                && moving(other))
+            .then_some((h, other))
+        };
+        let platforms: Vec<_> = if crowd.is_none() {
+            world.mobile.iter().filter_map(platform).collect()
+        } else {
+            Vec::new()
+        };
         let mut elapsed = 0.;
         // Solid shapes use the broad phase. Moving platforms may enter the sweep
         // from outside its AABB, so test them in relative coordinates.
@@ -220,7 +415,7 @@ impl CharacterBody2D {
                 )
                 .ok()
                 .flatten()
-                .is_some_and(|hit| -(other.rotation() * hit.normal1).y >= limit)
+                .is_some_and(|hit| -upright.local(*(other.rotation() * hit.normal1)).y >= limit)
             };
             let mut best = if delta.norm_squared() > 1e-12 {
                 world
@@ -266,7 +461,13 @@ impl CharacterBody2D {
                 .shape()
                 .compute_swept_aabb(pose, &arrival)
                 .loosened(margin + 0.01);
-            for &(h, other) in platforms.iter().chain(&nearby) {
+            let close: Vec<_> = crowd.map_or_else(Vec::new, |crowd| {
+                let near = crowd.near(&reach);
+                near.iter()
+                    .filter_map(|&i| platform(&world.mobile[i]))
+                    .collect()
+            });
+            for &(h, other) in platforms.iter().chain(&close).chain(&nearby) {
                 let (shift, _, end) = motion(other);
                 let mut path =
                     NonlinearRigidMotion::new(*other.position(), Point::origin(), shift, 0.);
@@ -323,7 +524,7 @@ impl CharacterBody2D {
                     impact.normal1 = hit_pose.rotation * impact.normal1;
                     impact.witness1 = hit_pose * impact.witness1;
                     if (delta - movement).dot(&impact.normal1) >= 0.
-                        || (ground_only && -impact.normal1.y < limit)
+                        || (ground_only && -upright.local(*impact.normal1).y < limit)
                     {
                         return;
                     }
@@ -373,31 +574,34 @@ impl CharacterBody2D {
                 hit: impact,
             });
             let n = *impact.normal1;
+            let face = upright.local(n);
             remaining -= carry;
-            if -n.y >= limit {
+            let mut left = upright.local(remaining);
+            if -face.y >= limit {
                 self.floor_normal = Some(n);
                 self.platform = Some(handle);
                 // Horizontal input drives ascent. Gravity alone must not cause slope drift.
-                if remaining.y > 0. {
-                    remaining.y = 0.;
+                if left.y > 0. {
+                    left.y = 0.;
                 }
-                self.velocity.y = min(0., self.velocity.y);
-            } else if n.y >= limit {
+                own.y = min(0., own.y);
+            } else if face.y >= limit {
                 self.on_ceiling = true;
-                self.velocity.y = max(0., self.velocity.y);
+                own.y = max(0., own.y);
             } else {
                 self.on_wall = true;
-                self.velocity.x = 0.;
-                if n.y < 0. && remaining.y >= 0. {
-                    remaining.x = 0.;
+                own.x = 0.;
+                if face.y < 0. && left.y >= 0. {
+                    left.x = 0.;
                 }
             }
+            remaining = upright.world(left);
             remaining -= n * min(0., remaining.dot(&n));
             remaining += carry;
             // Floor snap is vertical. Separate along the same axis to avoid
             // accumulating downhill motion while standing still.
-            let separation = if -n.y >= limit && n.y < -0.001 {
-                Vector::y() / n.y
+            let separation = if -face.y >= limit && face.y < -0.001 {
+                upright.world(Vector::y() / face.y)
             } else {
                 n
             };
@@ -408,9 +612,10 @@ impl CharacterBody2D {
         self.floor_normal = None;
         self.platform = None;
         if !jumping {
-            let probe = Vector::y() * (snap + margin * 1.5);
+            let below = Vector::y() * (snap + margin * 1.5);
+            let probe = upright.world(below);
             if let Some((handle, floor, _)) = sweep(&pose, probe, true, 1.) {
-                let distance = probe.y * floor.time_of_impact;
+                let distance = below.y * floor.time_of_impact;
                 if distance <= snap + margin
                     && (distance <= margin
                         || sweep(&pose, probe, false, 1.).is_none_or(|(_, hit, _)| {
@@ -420,19 +625,22 @@ impl CharacterBody2D {
                     // A near-zero cast can stop just inside the target margin.
                     // Restore separation before the next one-way entry test.
                     let other = &world.colliders[handle];
+                    let mut settled = upright.local(travel);
                     if let Ok(Some(surface)) =
                         contact(&motion(other).2, other.shape(), &pose, c.shape(), margin)
-                        && -surface.normal1.y >= limit
-                        && surface.normal1.y < -0.001
+                        && let face = upright.local(*surface.normal1)
+                        && -face.y >= limit
+                        && face.y < -0.001
                         && surface.dist < margin
                     {
-                        travel.y += (margin - surface.dist) / surface.normal1.y;
+                        settled.y += (margin - surface.dist) / face.y;
                     } else if snap > 0. {
-                        travel.y += distance;
+                        settled.y += distance;
                     }
+                    travel = upright.world(settled);
                     self.floor_normal = Some(*floor.normal1);
                     self.platform = Some(handle);
-                    self.velocity.y = 0.;
+                    own.y = 0.;
                 }
             }
         }
@@ -451,12 +659,12 @@ impl CharacterBody2D {
                         let target = p.next_position();
                         (
                             target.translation.vector,
-                            (target.translation.vector - p.translation()) * 60.,
-                            p.rotation().angle_to(&target.rotation) * 60.,
+                            (target.translation.vector - p.translation()) * rate,
+                            p.rotation().angle_to(&target.rotation) * rate,
                         )
                     } else {
                         (
-                            p.center_of_mass().coords + p.linvel() / 60.,
+                            p.center_of_mass().coords + p.linvel() / rate,
                             *p.linvel(),
                             p.angvel(),
                         )
@@ -465,13 +673,15 @@ impl CharacterBody2D {
                 self.platform_velocity = linear + vector![-r.y, r.x] * omega;
             }
         } else {
+            let mut leave = upright.local(leave);
             match self.platform_on_leave {
                 PlatformOnLeave::DoNothing => leave = Vector::zeros(),
                 PlatformOnLeave::AddUpwardVelocity => leave.y = min(leave.y, 0.),
                 PlatformOnLeave::AddVelocity => {}
             }
-            self.velocity += leave;
+            own += leave;
         }
+        self.velocity = upright.world(own);
         let target = b.translation() + travel;
         world.bodies[body].set_next_kinematic_translation(target);
         Some(travel)
@@ -485,6 +695,79 @@ mod tests {
     std::thread_local! {
         /// Exact sweeps against tracked bodies and nearby one-way surfaces.
         pub static CASTS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn a_crowd_moved_together_ends_where_single_moves_end() {
+        let build = || {
+            let mut world = World::new();
+            world.spawn(
+                Body2D::StaticBody2D,
+                Isometry::translation(0., 1.1),
+                ColliderBuilder::cuboid(200., 0.1),
+            );
+            // A lift under the first characters and a wheel that turns beside the last.
+            let (lift, _) = world.spawn(
+                Body2D::CharacterBody2D,
+                Isometry::translation(1.5, 0.95),
+                ColliderBuilder::cuboid(1.5, 0.05),
+            );
+            let wheel = world.bodies.insert(
+                RigidBodyBuilder::kinematic_velocity_based()
+                    .translation(vector![24., 0.])
+                    .angvel(2.),
+            );
+            world.attach(wheel, ColliderBuilder::cuboid(1.2, 0.1));
+            let players: Vec<_> = (0..16)
+                .map(|i| {
+                    let (_, collider) = world.spawn(
+                        Body2D::CharacterBody2D,
+                        Isometry::translation(i as f32 * 1.5, 0.3),
+                        ColliderBuilder::capsule_y(0.3, 0.25),
+                    );
+                    CharacterBody2D::new(collider)
+                })
+                .collect();
+            world.sync_queries();
+            (world, players, lift)
+        };
+        let (mut a, mut one_by_one, lift) = build();
+        let (mut b, mut together, _) = build();
+        for tick in 0..120 {
+            let y = 0.95 - 0.01 * (tick as f32).min(60.);
+            for world in [&mut a, &mut b] {
+                world.bodies[lift].set_next_kinematic_translation(vector![1.5, y]);
+            }
+            for players in [&mut one_by_one, &mut together] {
+                for (i, player) in players.iter_mut().enumerate() {
+                    player.velocity.x = if (i + tick / 20) % 2 == 0 { 4. } else { -4. };
+                    player.velocity.y += if tick % 50 == 49 { -5. } else { 0.2 };
+                }
+            }
+            CASTS.set(0);
+            let mut hits = [0; 16];
+            let single: Vec<_> = one_by_one
+                .iter_mut()
+                .zip(&mut hits)
+                .map(|(player, hits)| player.move_and_slide(&mut a, |_| *hits += 1))
+                .collect();
+            let casts = CASTS.replace(0);
+            let batch = CharacterBody2D::move_all(
+                &mut b,
+                &mut together,
+                &MoveOptions::default(),
+                |i, _| {
+                    hits[i] -= 1;
+                },
+            );
+            assert_eq!(single, batch, "tick {tick}");
+            assert_eq!(hits, [0; 16], "tick {tick}");
+            assert_eq!(casts, CASTS.get(), "tick {tick}");
+            for world in [&mut a, &mut b] {
+                world.step(&mut Vec::new());
+            }
+            assert!(a.snapshot() == b.snapshot(), "tick {tick}");
+        }
     }
 
     #[test]

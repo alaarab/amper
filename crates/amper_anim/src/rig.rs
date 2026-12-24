@@ -161,6 +161,11 @@ impl Rig {
         })
     }
 
+    /// The state a layer is in, whether or not a played clip covers it.
+    pub(crate) fn state(&self, layer: usize) -> Option<usize> {
+        self.layers.get(layer).map(|layer| layer.state)
+    }
+
     pub(crate) fn take_motion(&mut self, layer: LayerId) -> Option<crate::RootMotion> {
         let motion = &mut self.layers.get_mut(layer.0 as usize)?.motion;
         if motion.applied {

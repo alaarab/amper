@@ -16,6 +16,7 @@ pub(crate) enum Command {
     Play(ClipId, Play),
     Stop(f32),
     Preview(usize),
+    Travel(usize),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,6 +75,10 @@ pub(crate) struct LayerState {
     fidget_index: usize,
     /// Seconds into the clip to sample on the next step, set by a tool or screenshot.
     seek: Option<f32>,
+    /// The states left to enter on the way to a destination, the next one last.
+    route: Vec<usize>,
+    /// The states one chain of immediate transitions has been in.
+    chain: Vec<usize>,
 }
 
 struct BlendPose {
@@ -114,6 +119,8 @@ impl LayerState {
             + vec_bytes(&self.events)
             + vec_bytes(&self.blend_weights)
             + vec_bytes(&self.blend_scratch)
+            + vec_bytes(&self.route)
+            + vec_bytes(&self.chain)
             + self
                 .blend_scratch
                 .iter()
@@ -199,7 +206,14 @@ impl LayerState {
             next_fidget: 6.0,
             fidget_index: 0,
             seek: None,
+            route: Vec::with_capacity(layer.states.len()),
+            chain: Vec::with_capacity(layer.states.len()),
         }
+    }
+
+    /// The state the layer is on its way to.
+    pub(crate) fn destination(&self) -> Option<usize> {
+        self.route.first().copied()
     }
 
     /// Samples the clip at `seconds` on the next step instead of advancing the clock.
@@ -231,6 +245,9 @@ impl LayerState {
         self.goal_weight = to;
         self.fade_age = 0.0;
         self.fade_duration = duration;
+        if duration == 0.0 {
+            self.weight = to;
+        }
     }
 
     pub(crate) fn step(
@@ -256,6 +273,20 @@ impl LayerState {
             index,
         } = step;
         let floor = |blend| blend_duration(blend, layer.additive && layer.flinch, idle);
+        let command = match command {
+            Some(Command::Travel(to)) => {
+                if let Some(route) = layer.route(self.state, to) {
+                    self.route.clear();
+                    self.route.extend(route);
+                }
+                None
+            }
+            Some(_) => {
+                self.route.clear();
+                command
+            }
+            None => None,
+        };
         let mut delta = Span::default();
         let seeking = self.seek.is_some();
         let mut changed = None;
@@ -324,7 +355,7 @@ impl LayerState {
                     changed = Some(duration);
                 }
             }
-            Some(Command::Preview(_)) | None => {}
+            Some(Command::Preview(_) | Command::Travel(_)) | None => {}
         }
 
         if command.is_none()
@@ -425,7 +456,16 @@ impl LayerState {
                 });
             // Travel bypasses predicates only for a real outgoing edge. Holding
             // the current state between hops prevents automatic interruptions.
-            let transition = if let Some(Command::Preview(to)) = command {
+            let hop = match command {
+                Some(Command::Preview(to)) => Some(to),
+                _ => self.route.last().copied(),
+            };
+            let transition = if command.is_none()
+                && hop.is_some()
+                && !(self.settled() && self.elapsed >= state.min_seconds)
+            {
+                None
+            } else if let Some(to) = hop {
                 layer
                     .transitions
                     .iter()
@@ -445,12 +485,40 @@ impl LayerState {
             } else {
                 transition
             };
-            if let Some((to, blend, destination_sync)) = transition {
-                let duration = floor(blend);
+            if let Some((mut to, mut blend, destination_sync)) = transition {
+                if hop.is_some() {
+                    self.route.pop();
+                } else {
+                    // Entering each state at most once per update bounds the chain.
+                    self.chain.clear();
+                    self.chain.push(self.state);
+                    while blend == 0.0 {
+                        self.chain.push(to);
+                        let applies = |tr: &&crate::graph::Transition| {
+                            !self.chain.contains(&tr.to) && tr.when.test(params)
+                        };
+                        let edges = || layer.transitions.iter();
+                        let Some(next) = edges()
+                            .filter(|tr| tr.from.is_none())
+                            .find(applies)
+                            .or_else(|| {
+                                edges()
+                                    .filter(|tr| {
+                                        tr.from == Some(to) && layer.states[to].min_seconds == 0.0
+                                    })
+                                    .find(applies)
+                            })
+                        else {
+                            break;
+                        };
+                        (to, blend) = (next.to, next.blend);
+                    }
+                }
+                let duration = if blend == 0.0 { 0.0 } else { floor(blend) };
                 changed = Some(duration);
                 if layer.states[to].is_empty() {
                     self.fade(0.0, duration);
-                } else if self.goal_weight == 0.0 {
+                } else if self.goal_weight == 0.0 || duration == 0.0 {
                     self.fade(1.0, duration);
                     self.playing = true;
                 }
@@ -1057,6 +1125,40 @@ fn collect_blend_weights(
             // At an exact tie choose the right leaf, as pose dominance does.
             collect_blend_weights(right, params, weight * mix, out).or(first)
         }
+    }
+}
+
+impl Layer {
+    /// The fewest transitions and exits from one state to another, the first state to enter
+    /// last. Edges found first in the graph win a tie.
+    pub(crate) fn route(&self, from: usize, to: usize) -> Option<Vec<usize>> {
+        let mut parent = vec![None; self.states.len()];
+        *parent.get_mut(from)? = Some(from);
+        let mut queue = std::collections::VecDeque::from([from]);
+        while let Some(at) = queue.pop_front() {
+            if at == to {
+                let mut route = Vec::new();
+                let mut state = to;
+                while state != from {
+                    route.push(state);
+                    state = parent[state]?;
+                }
+                return Some(route);
+            }
+            let edges = self
+                .transitions
+                .iter()
+                .filter(|tr| tr.from.is_none_or(|from| from == at))
+                .map(|tr| tr.to)
+                .chain(self.states[at].exits.iter().map(|exit| exit.to));
+            for next in edges {
+                if parent[next].is_none() {
+                    parent[next] = Some(at);
+                    queue.push_back(next);
+                }
+            }
+        }
+        None
     }
 }
 

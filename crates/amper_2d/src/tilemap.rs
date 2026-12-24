@@ -152,6 +152,10 @@ pub struct Tile {
     /// Allow passage through the platform from below.
     #[serde(default)]
     pub one_way: bool,
+    /// Indices into [`Self::collision`] of the polygons that let bodies pass from below while the
+    /// rest of the tile is solid. `one_way` covers all of them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub one_way_polygons: Vec<usize>,
     /// Optional collision membership and filter masks, in that order.
     #[serde(default)]
     pub groups: Option<[u32; 2]>,
@@ -548,6 +552,15 @@ impl TileMap {
                     .is_some_and(|[f, r]| !f.is_finite() || f < 0. || !(0.0..=1.0).contains(&r))
             {
                 return Err(format!("Tile {id} has invalid dimensions or material"));
+            }
+            if let Some(i) = tile
+                .one_way_polygons
+                .iter()
+                .find(|i| **i >= tile.collision.len())
+            {
+                return Err(format!(
+                    "Tile {id} has no collision polygon {i} for one_way_polygons"
+                ));
             }
             for polygon in &tile.collision {
                 let n = polygon.len();
