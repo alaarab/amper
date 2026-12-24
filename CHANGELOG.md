@@ -7,6 +7,17 @@ change a JSON key.
 
 ## [Unreleased]
 
+### Added
+
+- `ModuleTexture::from_source` takes a material texture as a name and a `TextureSource`. The source decodes it when it
+  uploads, one texture at a time, and the pixels are dropped right after, so a game no longer holds all of them at once
+  before the first upload.
+
+### Changed
+
+- `RenderSetup::upload_ahead`, and with it a page's startup, also uploads the textures a material module owns. They were
+  uploaded inside the renderer's constructor, in one long frame.
+
 ### Fixed
 
 - A page grows its memory to 256 MiB when it starts, and to 320 MiB before the scene renderer is built. Since 0.3.16 it

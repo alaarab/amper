@@ -1870,8 +1870,8 @@ impl RenderSetup {
         &mut self,
         id: ModelId,
         model: amper_assets::Model,
-        mut module: MaterialModule,
-        mut shared_textures: Vec<std::sync::Arc<amper_assets::Texture>>,
+        module: MaterialModule,
+        shared_textures: Vec<std::sync::Arc<amper_assets::Texture>>,
     ) {
         amper_client_core::heap_scope!(Render);
         self.models.retain(|(current, _)| *current != id);
@@ -1880,14 +1880,12 @@ impl RenderSetup {
         self.shader_paths.remove(&id.0);
         self.modules.retain(|entry| entry.id != id);
         self.static_models.retain(|model| model.id != id);
-        let mut textures: Vec<_> = module
-            .textures
-            .drain(..)
-            .map(|texture| std::sync::Arc::new(texture.texture))
-            .collect();
-        textures.append(&mut shared_textures);
-        self.static_models
-            .push(renderer::StaticModel::new(id, model, module, textures));
+        self.static_models.push(renderer::StaticModel::new(
+            id,
+            model,
+            module,
+            shared_textures,
+        ));
     }
 
     /// Sets the hook that registers every static model again, from wherever the game first
@@ -2012,7 +2010,8 @@ impl RenderSetup {
     /// A module-owned texture uploads once per device: every renderer this setup builds on
     /// that device binds the same GPU texture. One with a [`TextureSource`] drops its pixels
     /// after that upload; one without keeps them, and so does a shared texture
-    /// ([`retained_textures`](Self::retained_textures)).
+    /// ([`retained_textures`](Self::retained_textures)). [`ModuleTexture::from_source`] holds
+    /// pixels only while it uploads.
     pub fn set_material_module_with_textures(
         &mut self,
         id: ModelId,

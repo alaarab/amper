@@ -357,6 +357,7 @@ builds every renderer from these, so it decides how long their decoded pixels st
 | Registered as | Pixels in RAM | A renderer on the same device | A renderer on another device |
 | --- | --- | --- | --- |
 | `ModuleTexture::with_source(texture, source)` | until the first renderer uploads it | binds that upload | `source` decodes the pixels again, for that upload only |
+| `ModuleTexture::from_source(name, source)` | only while it uploads, one texture at a time | binds that upload | `source` decodes the pixels again, for that upload only |
 | a plain `Texture` (`.into()`) | for the life of the registration | binds that upload | uploads the kept pixels |
 | a shared `Arc<Texture>` | while registered; the game's own `Arc` too | uploads it again, once for every module sharing it | the same |
 | a static model's textures (`register_static_model`) | until the first renderer uploads them | binds that upload | `set_static_model_reload` registers them again |
@@ -364,11 +365,16 @@ builds every renderer from these, so it decides how long their decoded pixels st
 A `TextureSource` is a synchronous callback that yields the same texture. `TextureSource::file(path, usage)` reads a
 PNG or KTX2 and builds the missing levels of an uncompressed one, as `Texture::from_bytes` and `generate_mips` do; a
 `DataPath::from_bytes` path decodes the bytes it carries. Any other decode (a size cap, a channel the game rewrites)
-is `TextureSource::new(closure)`. The source runs only inside the constructor of a renderer on a device other than
-the one that uploaded the texture, as a host does when it replaces a lost device. The window shell, native and
-browser, ends the session on a lost device (the runtime's VFX batch keeps the first device's layouts), so there the
-source does not run; a display or preset change rebuilds on the same device and binds the upload it already has. A
-source that fails fails the renderer build with an error naming the texture, and a later build asks it again.
+is `TextureSource::new(closure)`. The source runs right before an upload the setup holds no pixels for: the first one
+of a `from_source` texture, and any on a device other than the one that uploaded the texture, as when a host replaces
+a lost device. The window shell, native and browser, ends the session on a lost device (the runtime's VFX batch keeps
+the first device's layouts), so there a source runs at most once; a display or preset change rebuilds on the same
+device and binds the upload it already has. A source that fails fails the upload with an error naming the texture,
+and a later one asks it again.
+
+`RenderSetup::upload_ahead(gpu, budget)` uploads what the modules and static models own or share before the renderer
+is built, and the renderer binds it. It starts no texture once `budget` is spent, so a call lasts at most one texture
+longer, its source included. A page does this over several frames.
 
 `RenderSetup::retained_textures()` lists the pixels the setup holds, largest first, by texture name (its file path
 for one read from a file), with whether they go at the first upload (`TextureHold::UntilUpload`) or stay for rebuilds
@@ -2022,6 +2028,8 @@ impl StaticWorlds {   // PresentCx::worlds and Headless, after init
 pub struct MaterialModule { pub label: String, pub source: Cow<'static, str>, pub passes: Vec<MaterialPass>,
                             pub textures: Vec<ModuleTexture> }
 pub struct ModuleTexture { pub texture: Texture, pub source: Option<TextureSource> }     // From<Texture>: kept
+impl ModuleTexture { pub fn with_source(texture: Texture, source: TextureSource) -> Self;
+                     pub fn from_source(name: impl Into<String>, source: TextureSource) -> Self; }          // 3.2
 pub trait PassContributor { fn prepare(&mut self, gpu: &GpuCx<'_>, frame: &FrameGpu<'_>);
                             fn draw<'p>(&'p self, pass: PassId, rp: &mut wgpu::RenderPass<'p>); }
 
