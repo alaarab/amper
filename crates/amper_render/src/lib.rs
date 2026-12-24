@@ -1869,6 +1869,15 @@ impl RenderSetup {
         self.models.retain(|(current, _)| *current != id);
         self.static_models.retain(|model| model.id != id);
         self.models.push((id, model));
+        self.textures_changed();
+    }
+
+    /// Call it with every change to `modules` or `static_models`.
+    fn textures_changed(&mut self) {
+        let ahead = self.ahead.get_mut();
+        if let Some(ahead) = ahead.unwrap_or_else(std::sync::PoisonError::into_inner) {
+            ahead.start_over();
+        }
     }
 
     /// Registers immutable geometry with a custom material and shared extra textures.
@@ -1895,6 +1904,7 @@ impl RenderSetup {
             module,
             shared_textures,
         ));
+        self.textures_changed();
     }
 
     /// Sets the hook that registers every static model again, from wherever the game first
@@ -1997,6 +2007,7 @@ impl RenderSetup {
     pub fn set_emissive_material(&mut self, id: ModelId) {
         amper_client_core::heap_scope!(Render);
         self.modules.retain(|entry| entry.id != id);
+        self.textures_changed();
         if !self.emissive_models.contains(&id) {
             self.emissive_models.push(id);
         }
@@ -2041,6 +2052,7 @@ impl RenderSetup {
             owned,
             shared: shared_textures,
         });
+        self.textures_changed();
     }
 
     /// Enables a sidecar mask and tags model pixels with an exact RGB capture class.

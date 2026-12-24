@@ -567,6 +567,16 @@ pub(crate) struct UploadedAhead {
     device: Device,
     token: Option<crate::DeviceToken>,
     textures: SharedTextures,
+    /// Registrations, modules first, whose textures are all on the device. The next call goes on
+    /// behind them.
+    finished: usize,
+}
+
+impl UploadedAhead {
+    /// The registrations changed, so the next call looks at all of them again.
+    pub(crate) fn start_over(&mut self) {
+        self.finished = 0;
+    }
 }
 
 impl crate::RenderSetup {
@@ -588,11 +598,13 @@ impl crate::RenderSetup {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut cache = ProgramCache::default();
+        let mut finished = 0;
         if let Some(ahead) = slot
             .take()
             .filter(|ahead| same_device(&ahead.device, ahead.token.as_ref(), gpu))
         {
             cache.take_ahead(ahead.textures);
+            finished = ahead.finished;
         }
         let limit = AssetUploadBudget::new(gpu.device);
         let uploads = AssetUploads::new(gpu, &limit);
@@ -607,11 +619,18 @@ impl crate::RenderSetup {
             Ok::<_, Error>(true)
         };
         let mut done = true;
-        for entry in &self.modules {
-            done =
-                done && upload_owned(&entry.owned, &uploads, time_left)? && upload(&entry.shared)?;
+        for entry in self.modules.iter().skip(finished) {
+            done = upload_owned(&entry.owned, &uploads, time_left)? && upload(&entry.shared)?;
+            if !done {
+                break;
+            }
+            finished += 1;
         }
-        for model in &self.static_models {
+        let models = finished.saturating_sub(self.modules.len());
+        for model in self.static_models.iter().skip(models) {
+            if !done {
+                break;
+            }
             let data = model
                 .data
                 .lock()
@@ -621,13 +640,15 @@ impl crate::RenderSetup {
             } = &*data
             {
                 let unread = unread.iter().map(|(_, texture)| texture);
-                done = done && upload_owned(unread, &uploads, time_left)? && upload(textures)?;
+                done = upload_owned(unread, &uploads, time_left)? && upload(textures)?;
             }
+            finished += usize::from(done);
         }
         *slot = Some(UploadedAhead {
             device: gpu.device.clone(),
             token: gpu.token.cloned(),
             textures: cache.into_textures(),
+            finished,
         });
         Ok(done)
     }
@@ -8632,6 +8653,48 @@ pub(crate) mod shared_texture_tests {
             2,
             "the static model let go of its sources, the module keeps its own"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_material_registered_after_an_upload_ahead_is_uploaded_too() -> Result<(), Error> {
+        use std::{
+            sync::atomic::{AtomicUsize, Ordering},
+            time::Duration,
+        };
+
+        use crate::{ModuleTexture, TextureSource};
+
+        let reads = Arc::new(AtomicUsize::new(0));
+        let module = || {
+            let reads = Arc::clone(&reads);
+            let source = TextureSource::new(move || {
+                reads.fetch_add(1, Ordering::Relaxed);
+                Ok(texture())
+            });
+            MaterialModule {
+                textures: vec![ModuleTexture::from_source("mask", source)],
+                ..sampled_module()
+            }
+        };
+        let (device, queue) = device()?;
+        let gpu = GpuCx::new(&device, &queue);
+        let mut setup = RenderSetup::default();
+        setup.set_material_module(ModelId(0xffa4), module());
+        setup.register_static_model(ModelId(0xffa5), quad(), module(), Vec::new());
+        assert!(setup.upload_ahead(&gpu, Duration::MAX)?);
+        assert_eq!(reads.load(Ordering::Relaxed), 2);
+        assert!(setup.upload_ahead(&gpu, Duration::ZERO)?, "none is left");
+
+        // A new material under the first ID, then one more model.
+        setup.set_material_module(ModelId(0xffa4), module());
+        assert!(!setup.upload_ahead(&gpu, Duration::ZERO)?);
+        assert!(setup.upload_ahead(&gpu, Duration::MAX)?);
+        assert_eq!(reads.load(Ordering::Relaxed), 3);
+        setup.register_static_model(ModelId(0xffa6), quad(), module(), Vec::new());
+        assert!(!setup.upload_ahead(&gpu, Duration::ZERO)?);
+        assert!(setup.upload_ahead(&gpu, Duration::MAX)?);
+        assert_eq!(reads.load(Ordering::Relaxed), 4);
         Ok(())
     }
 
