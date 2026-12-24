@@ -321,6 +321,8 @@ pub struct Instance {
     beam_lengths: [Option<BeamLength>; MAX_LAYERS],
     beam_length: Option<BeamLength>,
     trail: Trail,
+    /// Where the emitters with world-space particles were.
+    paths: Vec<gpu::Path>,
     fresh: bool,
     kept: bool,
     released: Option<f32>,
@@ -641,6 +643,7 @@ impl Instance {
             beam_lengths: [None; MAX_LAYERS],
             beam_length: None,
             trail: Trail::default(),
+            paths: Vec::new(),
             fresh: true,
             kept: true,
             released: None,
@@ -929,6 +932,18 @@ impl Vfx {
         use amper_client_core::{map_entry_bytes, vec_bytes};
 
         self.instances.reserved_bytes()
+            + self
+                .instances
+                .iter()
+                .map(|instance| {
+                    vec_bytes(&instance.paths)
+                        + instance
+                            .paths
+                            .iter()
+                            .map(gpu::Path::cpu_bytes)
+                            .sum::<usize>()
+                })
+                .sum::<usize>()
             + vec_bytes(&self.active)
             + vec_bytes(&self.centers)
             + self.retained.reserved_bytes()
@@ -1717,6 +1732,12 @@ fn advance(
                 }
             }
             Layer::Trail(_) => trail_moved_in_time |= delta > 0.0 || instance.fresh,
+            Layer::Burst(quad) | Layer::Emitter(quad) => {
+                if let Some(at) = instance.resolved {
+                    let age = instance.layer_ages[index];
+                    gpu::Path::record(&mut instance.paths, index, quad, instance.life, age, at);
+                }
+            }
             _ => {}
         }
     }
@@ -2048,7 +2069,7 @@ impl Vfx {
             for (index, layer) in recipe.layers.iter().enumerate() {
                 if self.compute.has_layer(index)
                     && let Some(f) = recipe.layer_frame(i, index)
-                    && let Some((lo, hi)) = gpu::bounds(layer, at, i, f)
+                    && let Some((lo, hi)) = gpu::bounds(layer, index, at, i, f)
                 {
                     bounds = Some(bounds.map_or((lo, hi), |(a, b)| (a.min(lo), b.max(hi))));
                 }

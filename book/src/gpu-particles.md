@@ -50,6 +50,12 @@
    Each parent can spawn up to 16 children once per cycle. Use `emitter`
    instead of `burst` to repeat. Each cycle gets a new seeded direction.
    Stream children restart at the next death. Particles follow their anchor.
+   Set `"world_space": true` inside `gpu` to leave them where they were emitted,
+   for smoke behind a vehicle or sparks from a swinging blade. A particle keeps
+   the position and rotation its emitter had when it left. A stream that was
+   already running at the spawn starts at the first pose. The recipe keeps 64
+   poses across the longest particle life, so a quick turn during a long life is
+   rounded a little. CPU simulation ignores this setting.
    Drag slows launch velocity. Gravity keeps accelerating the particle.
 5. Use `"blend": "alpha"` for smoke. This sorts within a layer by depth.
    Additive sparks skip sorting. Scene transparency uses the layer origin.

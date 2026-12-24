@@ -9,7 +9,7 @@ use amper_render::{
     pipeline_stats::FramePass,
     wgpu::{util::DeviceExt, *},
 };
-use glam::Vec3;
+use glam::{Quat, Vec3};
 use serde::Deserialize;
 use std::sync::{Arc, OnceLock};
 
@@ -33,6 +33,8 @@ pub(crate) struct Options {
     turbulence: f32,
     /// Time between the head and tail in seconds.
     trail: f32,
+    /// Particles stay where the emitter was when they left it, instead of following it.
+    world_space: bool,
     collision: bool,
     colors: Vec<[f32; 5]>,
     death: Option<Death>,
@@ -83,6 +85,81 @@ impl Options {
         }
         Ok(())
     }
+}
+
+/// Poses kept for a world-space emitter. The shader's rows for them are always all written.
+const PATH_POINTS: usize = 64;
+
+#[derive(Clone, Copy)]
+struct PathPoint {
+    /// The layer's age when the emitter was here.
+    age: f32,
+    position: Vec3,
+    rotation: Quat,
+}
+
+/// Where an emitter was during the longest life of its particles, oldest first.
+pub(super) struct Path {
+    layer: usize,
+    points: Vec<PathPoint>,
+}
+
+impl Path {
+    /// Notes the anchor of a world-space layer at `age`. Other layers keep nothing.
+    pub fn record(
+        paths: &mut Vec<Self>,
+        layer: usize,
+        l: &crate::recipe::QuadLayer,
+        life: f32,
+        age: f32,
+        at: crate::Anchored,
+    ) {
+        let Some(options) = l.gpu.as_ref().filter(|options| options.world_space) else {
+            return;
+        };
+        let path = match paths.iter().position(|path| path.layer == layer) {
+            Some(index) => &mut paths[index],
+            None => {
+                paths.push(Self {
+                    layer,
+                    points: Vec::with_capacity(PATH_POINTS + 1),
+                });
+                paths.last_mut().expect("just pushed")
+            }
+        };
+        let points = &mut path.points;
+        // A playhead that went back forgets what comes after it.
+        points.truncate(points.partition_point(|point| point.age < age));
+        // Spread the points over the longest life. The newest one moves until it is far enough
+        // from the one before it.
+        let [a, b] = l.life.unwrap_or([life; 2]);
+        let longest = a.max(b).max(0.001) + options.death.as_ref().map_or(0., |death| death.life);
+        let spacing = longest / (PATH_POINTS - 4) as f32;
+        if let [.., before, last] = points[..]
+            && last.age - before.age < spacing
+        {
+            points.pop();
+        }
+        points.push(PathPoint {
+            age,
+            position: at.position,
+            rotation: at.rotation,
+        });
+        if points.len() > PATH_POINTS {
+            points.remove(0);
+        }
+    }
+
+    pub fn cpu_bytes(&self) -> usize {
+        amper_client_core::vec_bytes(&self.points)
+    }
+}
+
+/// The point particles leave from. It is offset from the anchor.
+fn origin(l: &crate::recipe::QuadLayer, position: Vec3, rotation: Quat) -> Vec3 {
+    position
+        + rotation * Vec3::NEG_Z * l.forward.unwrap_or_default()
+        + Vec3::Y * l.height.unwrap_or_default()
 }
 
 type Row = [f32; 4];
@@ -150,8 +227,6 @@ impl Emitters {
     /// Claims eligible decorative layers for GPU processing, including budget drops. False asks
     /// the CPU to draw the layer.
     pub fn collect(&mut self, d: &Draw<'_>, layer: &Layer, f: LayerFrame, index: usize) -> bool {
-        #[cfg(not(feature = "dev"))]
-        let _ = index;
         if !self.enabled
             || f.queue >= OVERLAY_QUEUE
             || d.recipe.priority > Priority::Minor
@@ -222,9 +297,14 @@ impl Emitters {
             0
         };
         self.collisions -= cap;
-        let pos = d.at.position
-            + d.at.forward() * l.forward.unwrap_or_default()
-            + Vec3::Y * l.height.unwrap_or_default();
+        let pos = origin(l, d.at.position, d.at.rotation);
+        let path = d
+            .instance
+            .paths
+            .iter()
+            .find(|path| path.layer == index)
+            .filter(|path| o.world_space && !path.points.is_empty());
+        let path_points = path.map_or(0., |_| PATH_POINTS as f32);
         let mut data = d.view.vp.to_cols_array_2d().to_vec();
         data.push(pos.extend(f.age).to_array());
         data.push(d.at.rotation.to_array());
@@ -272,13 +352,13 @@ impl Emitters {
                 .to_array(),
         );
         if let Some(child) = &o.death {
-            data.push([child.speed, child.life, child.size, 0.]);
+            data.push([child.speed, child.life, child.size, path_points]);
             let mut color = child.color;
             color[3] *=
                 f.release * d.instance.tint_alpha * l.opacity.unwrap_or(1.) * l.common.tint_alpha;
             data.push(color);
         } else {
-            data.extend([[0.; 4]; 2]);
+            data.extend([[0., 0., 0., path_points], [0.; 4]]);
         }
         let shape = match &o.emission {
             Shape::Point => [0.; 4],
@@ -310,6 +390,20 @@ impl Emitters {
                 |s| s.sample(x),
             );
             data.push([size, 0., 0., 0.]);
+        }
+        if let Some(Path { points, .. }) = path {
+            let now = d.instance.layer_ages[index];
+            let newest = points[points.len() - 1];
+            // Repeat the newest point, so the buffer keeps its size while the path grows.
+            for point in points
+                .iter()
+                .chain(std::iter::repeat(&newest))
+                .take(PATH_POINTS)
+            {
+                let from = origin(l, point.position, point.rotation);
+                data.push(from.extend(now - point.age).to_array());
+                data.push(point.rotation.to_array());
+            }
         }
         // Cache immutable surface data across frames and instances. Hot reload
         // creates a new Arc, so unchanged surfaces require no transfer.
@@ -709,6 +803,7 @@ mod tests;
 #[cfg(feature = "dev")]
 pub(super) fn bounds(
     layer: &Layer,
+    index: usize,
     at: crate::Anchored,
     i: &crate::Instance,
     f: LayerFrame,
@@ -758,9 +853,15 @@ pub(super) fn bounds(
     });
     let extent =
         Vec3::splat(radius + (speed + velocity) * t + 2. * o.turbulence.abs() + size + child);
-    let center = at.position
-        + at.forward() * l.forward.unwrap_or_default()
-        + Vec3::Y * l.height.unwrap_or_default();
+    let mut low = origin(l, at.position, at.rotation);
+    let mut high = low;
+    for path in i.paths.iter().filter(|path| path.layer == index) {
+        for point in &path.points {
+            let from = origin(l, point.position, point.rotation);
+            low = low.min(from);
+            high = high.max(from);
+        }
+    }
     let gravity = l.gravity.unwrap_or(if l.motion.as_deref() == Some("drip") {
         -7.
     } else {
@@ -768,7 +869,7 @@ pub(super) fn bounds(
     });
     let fall = Vec3::Y * 0.5 * gravity * (t * t + o.death.as_ref().map_or(0., |d| d.life * d.life));
     Some((
-        center - extent + fall.min(Vec3::ZERO),
-        center + extent + fall.max(Vec3::ZERO),
+        low - extent + fall.min(Vec3::ZERO),
+        high + extent + fall.max(Vec3::ZERO),
     ))
 }
