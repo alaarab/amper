@@ -31,6 +31,14 @@ change a JSON key.
 - A page grows its memory to 256 MiB when it starts, and to 320 MiB before the scene renderer is built. Since 0.3.16 it
   grew by 256 MiB and then by up to 64 MiB more, so a page that already held 230 MiB took about 500. Past those totals
   it grows in pieces of 16 MiB. A phone that refuses the first step also gets pieces of 16 MiB, not of 64 KiB.
+- A page that draws slowly in Firefox 160 or newer sends its inputs on time again. That version renamed the setting for
+  the depth of the outgoing datagram queue, so the queue held one datagram.
+- Tapping a text field in a browser on an iPhone or iPad opens the keyboard. The browser opens it only for a focus given
+  during the touch, and the field got its focus one frame later.
+- In a browser the end of a touch and a click without a mouse also start the sound, as Safari and screen readers need.
+  A request for full screen waits for an event the browser accepts instead of being spent on one it refuses.
+- When the browser takes the WebGL context away, the canvas reports `failed` with the reason in `data-amper-error`, as
+  for a lost WebGPU device. The last picture used to stay without a word.
 
 ## [0.3.22] - 2026-12-24
 

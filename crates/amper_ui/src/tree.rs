@@ -1402,6 +1402,29 @@ struct Placed {
     mask: Option<Mask>,
 }
 
+/// Something a finger can land on, copied out of the layout for a browser event that comes
+/// between frames.
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) struct TouchTarget {
+    rect: Rect,
+    rotation: Rotation,
+    clip: Rect,
+    /// Whether it is a text field that takes focus, and then whether it masks its text.
+    field: Option<bool>,
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+impl TouchTarget {
+    /// The text field a press at `point` starts to edit: whether it masks its text. `targets`
+    /// are topmost first, so a button over a field hides the field.
+    pub(crate) fn field_at(targets: &[Self], point: Vec2) -> Option<bool> {
+        targets
+            .iter()
+            .find(|t| t.rect.contains(t.rotation.inverse(point)) && t.clip.contains(point))?
+            .field
+    }
+}
+
 struct Placement<'a> {
     shake: crate::ScreenShake,
     window: Vec2,
@@ -3574,11 +3597,47 @@ impl Ui {
             self.in_scope(p.screen)
                 && p.rect.contains(p.rotation.inverse(point))
                 && p.clip.contains(point)
-                && p.opacity > 0.0
-                && (self.spec(p).kind.focusable()
-                    || self.spec(p).interactive
-                    || self.spec(p).kind.scrolls())
+                && self.takes_pointer(p)
         })
+    }
+
+    fn takes_pointer(&self, p: Placed) -> bool {
+        p.opacity > 0.0
+            && (self.spec(p).kind.focusable()
+                || self.spec(p).interactive
+                || self.spec(p).kind.scrolls())
+    }
+
+    /// Fills `out` with what [Self::hit] tests, topmost first, or leaves it empty while no text
+    /// field can be pressed.
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn touch_targets(&self, out: &mut Vec<TouchTarget>) {
+        out.clear();
+        let field = |p: Placed| {
+            let spec = self.spec(p);
+            (spec.kind == WidgetKind::TextInput && self.focusable(p)).then_some(spec.password)
+        };
+        let in_reach = |p: &Placed| self.in_scope(p.screen) && self.takes_pointer(*p);
+        if self.blocked()
+            || !self
+                .placed
+                .iter()
+                .any(|p| in_reach(p) && field(*p).is_some())
+        {
+            return;
+        }
+        out.extend(
+            self.placed
+                .iter()
+                .rev()
+                .filter(|p| in_reach(p))
+                .map(|&p| TouchTarget {
+                    rect: p.rect,
+                    rotation: p.rotation,
+                    clip: p.clip,
+                    field: field(p),
+                }),
+        );
     }
 
     /// After layout, move focus off a disabled or missing control on the active screen.
@@ -5825,6 +5884,38 @@ mod skin_tests {
         assert_eq!(ui.hit(Vec2::new(2500.0, 180.0)), Some(entry));
         ui.focus(entry);
         assert_eq!(ui.editing_node(), Some(entry));
+    }
+
+    #[test]
+    fn a_finger_between_frames_finds_the_field_its_press_will_edit() {
+        let (mut ui, _) = fixture(
+            r#"{"box":{"style":{"size":["100%","100%"]},"children":[
+                {"text_input":{"id":"name","bind":"hue","style":{"anchor":"top_left","left":0,"top":0,"size":[200,40]}}},
+                {"text_input":{"id":"pin","password":true,"style":{"anchor":"top_left","left":0,"top":100,"size":[200,40]}}},
+                {"button":{"id":"clear","style":{"anchor":"top_left","left":160,"top":0,"size":[40,40]}}}]}}"#,
+        );
+        frame(&mut ui, 0.0);
+        let mut targets = Vec::new();
+        ui.touch_targets(&mut targets);
+        for (point, field) in [
+            (Vec2::new(20., 20.), Some(false)),
+            (Vec2::new(20., 120.), Some(true)),
+            (Vec2::new(180., 20.), None),
+            (Vec2::new(20., 70.), None),
+        ] {
+            assert_eq!(TouchTarget::field_at(&targets, point), field, "{point}");
+            // The next frame's press agrees.
+            ui.end_editing();
+            ui.input(UiInput::Pointer(point));
+            ui.input(UiInput::Press);
+            ui.input(UiInput::Release);
+            assert_eq!(ui.is_editing(), field.is_some(), "{point}");
+        }
+
+        ui.pop(LayerName::Hud);
+        frame(&mut ui, 0.0);
+        ui.touch_targets(&mut targets);
+        assert!(targets.is_empty(), "no field, nothing to keep");
     }
 
     /// The quads painted inside the node `name`, in paint order.
