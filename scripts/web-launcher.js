@@ -127,6 +127,8 @@ export default async function init() {
             restarting = true;
             const next = new URL(location.href);
             next.searchParams.set(retryKey, event);
+            // Listeners run before the page goes away, so a game can store what it must not lose.
+            window.dispatchEvent(new CustomEvent("amper-restart", {detail: {reason: event, backend: "webgl2"}}));
             location.replace(next);
         } else {
             const detail = canvas?.getAttribute("data-amper-error");

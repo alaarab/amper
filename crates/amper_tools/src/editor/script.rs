@@ -140,9 +140,34 @@ struct ScriptEdit {
     removed: usize,
     added: usize,
     lost: Vec<(usize, Option<String>)>,
+    /// Where the text changed, and how many bytes this record takes out and puts in.
+    at: usize,
+    bytes: [usize; 2],
+    /// Index and place of the call sites inside the text taken out.
+    lost_sites: Vec<(usize, usize)>,
 }
 
 impl ScriptEdit {
+    /// Keep the places F6 returns to on the text they were in.
+    fn move_sites(&mut self, callers: &mut [CallSite], resource: &str) {
+        let restored = std::mem::take(&mut self.lost_sites);
+        let [cut, put] = self.bytes;
+        for (i, site) in callers.iter_mut().enumerate() {
+            if site.resource != resource || site.pos < self.at {
+                continue;
+            }
+            let back = restored.iter().find(|(index, _)| *index == i);
+            if let Some(&(_, pos)) = back.filter(|_| site.pos == self.at) {
+                site.pos = pos;
+            } else if site.pos >= self.at + cut {
+                site.pos = site.pos - cut + put;
+            } else {
+                self.lost_sites.push((i, site.pos));
+                site.pos = self.at;
+            }
+        }
+        self.bytes = [put, cut];
+    }
     // Keep breakpoints on surviving lines live, including toggles made after
     // typing. Only the lines that disappear need storage in the undo record.
     fn remap(
@@ -886,18 +911,17 @@ impl Script {
             removed: self.source[start..end].matches('\n').count(),
             added: text.matches('\n').count(),
             lost: Vec::new(),
+            at: start,
+            bytes: [end - start, text.len()],
+            lost_sites: Vec::new(),
         };
         edit.remap(&mut self.breaks, &mut self.conditions);
+        edit.move_sites(&mut self.callers, &self.resource);
         self.undo.push(edit);
         self.redo.clear();
         self.publish_breaks();
         self.completion = 0;
         self.source.replace_range(start..end, text);
-        for site in &mut self.callers {
-            if site.resource == self.resource && site.pos >= end {
-                site.pos = site.pos - (end - start) + text.len();
-            }
-        }
         self.pos = start + text.len();
         self.status.clear();
     }
@@ -1136,6 +1160,7 @@ impl Script {
                     std::mem::swap(&mut self.source, &mut edit.source);
                     std::mem::swap(&mut self.pos, &mut edit.pos);
                     edit.remap(&mut self.breaks, &mut self.conditions);
+                    edit.move_sites(&mut self.callers, &self.resource);
                     dst.push(edit);
                     self.anchor = None;
                     self.publish_breaks();
@@ -1870,6 +1895,32 @@ mod tests {
         tab.key(&KeyStroke::text(F6, "", true), &mut cx);
         assert_eq!((tab.pos, tab.top), (call + "// é\n".len(), 3));
         assert!(tab.callers.is_empty());
+
+        // Undo and redo move it too, also when the call itself was deleted for a while.
+        let call = tab.pos;
+        tab.key(&KeyStroke::text(F12, "", true), &mut cx);
+        let source = tab.source.clone();
+        tab.edit(0, 0, "// more\n");
+        let site = |tab: &Script| tab.callers.last().unwrap().pos;
+        assert_eq!(site(&tab), call + 8);
+        tab.edit(call, source.len() + 8, "");
+        assert_eq!(site(&tab), call);
+        tab.ctrl = true;
+        for (code, pos) in [
+            (KeyZ, call + 8),
+            (KeyZ, call),
+            (KeyY, call + 8),
+            (KeyY, call),
+            (KeyZ, call + 8),
+            (KeyZ, call),
+        ] {
+            tab.key(&KeyStroke::text(code, "", true), &mut cx);
+            assert_eq!(site(&tab), pos);
+        }
+        assert_eq!(tab.source, source);
+        tab.ctrl = false;
+        tab.key(&KeyStroke::text(F6, "", true), &mut cx);
+        assert_eq!(tab.pos, call);
         Ok(())
     }
 

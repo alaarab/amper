@@ -41,6 +41,13 @@ in the self-update chapter.
 - GPU particles take `"world_space": true` in a recipe's `gpu` block. They stay where a moving emitter left them instead
   of following it, for smoke behind a vehicle or sparks from a swinging blade.
 - `Renderer::copy_model` gives an instance its own morph blend. The copy shares buffers and textures with the model.
+- `StringTable::get_plural` picks the right form for a count, such as `coins.one` or `coins.few`, by the plural rules
+  of the language. `PluralCategory::of` gives the rule by itself.
+- `RichText::set_align` centers a paragraph or aligns it to its end, and `set_line_spacing` widens its lines.
+- `SpriteClip2D` gives each frame of a 2D sprite its own time and an optional event. A scene node plays one as `clip`.
+- `CameraFollow2D` adds a dead zone and look-ahead to a 2D camera.
+- The browser launcher sends `amper-restart` to the page before it starts over on WebGL2, so a game can save first.
+- `amper export web --offline icon.png` makes the page installable and playable without a connection. `--title` names it.
 
 ### Changed
 
@@ -85,6 +92,7 @@ in the self-update chapter.
 - `Canvas::missing_atlases` lists the atlases a tilemap was drawn without. Each one is also logged once. Before this,
   their tiles were left out without a word.
 - Undo and redo shortcuts work in a text field on desktop. Before this, the field took the keys and did nothing.
+  Text the game clears with `Model::replace_text` cannot be brought back.
 - `Audio::play_window` applies fades to a window with a zero duration, which plays to the end of the sample.
 - Reflections and ambient light follow a jump of the sun in the same frame, as in a cut from night to noon. They
   showed the old hour for up to twelve frames.
@@ -110,6 +118,8 @@ in the self-update chapter.
   release can no longer list `update-manifest.json.tmp`, or one of the updater's files in other capitals.
 - `amper_update::apply` checks every download again before it changes a file. Two copies of a game that downloaded at the
   same time could install a file that was only half there.
+- Drawing a tilemap reads each tile's definition once per layer and frame. It did that for every visible cell.
+- Subtitles of a long film cost no more per caption than those of a short one. Each change went through all earlier ones.
 
 ## [0.3.22] - 2026-12-24
 

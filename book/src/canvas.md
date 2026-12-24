@@ -14,7 +14,8 @@
    half that size to put the origin at the top left. X grows right and Y grows
    down. Call `camera.follow(target, seconds, viewport)` each frame. Set
    `limits` to the minimum and maximum world corners. A positive smoothing
-   rate eases toward the target. Set `pixel_snap` for integer zoom, snapped
+   rate eases toward the target. See [Frame the player](#frame-the-player) for a
+   dead zone and look-ahead. Set `pixel_snap` for integer zoom, snapped
    quad origins and nearest sampling. Use whole texel regions and integer scales.
 
 4. Save this as scene.json. The two arrays in the region give its top left
@@ -44,6 +45,7 @@
    to get each absolute transform. To animate a sprite, replace its sprite
    field with an animation containing the sprite, columns, frames, fps and
    looping. Frames run across each row. Negative fps plays backward.
+   See [Time each frame](#time-each-frame) for uneven frames and events.
 
 6. Submit the scene each frame. A smaller scroll factor moves distant scenery
    more slowly. Set fixed for a HUD. Give each layer a unique order. Larger
@@ -82,6 +84,51 @@
    `--no-default-features --features webgl2` for a WebGL2 build.
    Run `cargo test -p amper_2d --example canvas batch_50k -- --nocapture`
    to measure packing and draw time on your machine.
+
+## Time each frame
+
+1. Give a node a `clip` instead of an animation. Each frame names a cell of the sheet, counted along the
+   rows from 0, and its time in milliseconds. A cell can appear more than once.
+
+   ```json
+   "clip": {
+     "sprite": { "region": [[0, 0], [16, 16]], "size": [16, 16], "pivot": [0.5, 0.5],
+                 "tint": [1, 1, 1, 1], "normals": false },
+     "columns": 4,
+     "frames": [
+       { "cell": 0, "ms": 250 },
+       { "cell": 1, "ms": 60, "event": "swing" },
+       { "cell": 2, "ms": 400 }
+     ],
+     "looping": false
+   }
+   ```
+
+2. Read the events in your update. Pass the clip's elapsed seconds before and after the step. A frame's event
+   is reported once when the frame starts, also when a long step skips the frame.
+
+   ```rust,ignore
+   for event in clip.events(before, now) {
+       if event == "swing" { play_swing(); }
+   }
+   ```
+
+3. Without a scene, draw `clip.at(seconds)` with `painter.sprite`. `clip.duration()` is the length of one pass.
+
+## Frame the player
+
+1. Keep a `CameraFollow2D` beside the canvas and call it instead of `camera.follow`.
+
+   ```rust,ignore
+   let mut framing = CameraFollow2D::new(Vec2::new(80., 48.), 0.4);
+   framing.update(&mut canvas.camera, player, seconds, canvas.viewport);
+   ```
+
+2. The first value is the dead zone in screen pixels. The camera stays still while the player moves inside this
+   box. The second value looks ahead: the camera shows where the player will be after 0.4 seconds.
+3. `look_ahead_limit` caps the distance at 128 world pixels on each axis. Set its Y to zero for a side view that
+   should not move with every jump. `look_ahead_smoothing` is the rate at which the view turns.
+4. The camera's `limits` and `smoothing` still apply. Call `framing.reset()` after a teleport.
 
 ## Check the browser build
 

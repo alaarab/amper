@@ -13,7 +13,7 @@ use cosmic_text::{
     fontdb,
 };
 use glam::Vec2;
-pub use rich::RichText;
+pub use rich::{RichText, TextAlign};
 use unicode_segmentation::UnicodeSegmentation;
 
 const FAST: &[u8] = b"0123456789 .,/:+-%kmsx";

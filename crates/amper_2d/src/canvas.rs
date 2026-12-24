@@ -55,7 +55,7 @@ impl Camera2D {
         };
         self.center = self.constrain(self.center.lerp(target, weight), viewport)
     }
-    fn scale(self) -> Vec2 {
+    pub(crate) fn scale(self) -> Vec2 {
         let z = self.zoom.abs().max(Vec2::splat(0.0001));
         let z = if self.pixel_snap {
             z.round().max(Vec2::ONE)
@@ -134,6 +134,14 @@ impl Sprite2D {
         self
     }
 
+    /// Moves the region from the first cell of a sheet to cell `index`, counted along the rows.
+    pub(crate) fn sheet_cell(mut self, index: u32, columns: u32) -> Self {
+        let columns = columns.max(1);
+        self.region[0] +=
+            self.region[1].abs() * Vec2::new((index % columns) as f32, (index / columns) as f32);
+        self
+    }
+
     /// Creates a centered, untinted sprite at one pixel per atlas texel.
     pub fn new(origin: Vec2, size: Vec2) -> Self {
         Self {
@@ -163,7 +171,6 @@ impl AnimatedSprite2D {
     /// Selects the sprite at elapsed seconds, treating negative time as zero.
     pub fn at(self, seconds: f32) -> Sprite2D {
         let n = self.frames.max(1);
-        let cols = self.columns.max(1);
         let tick = ((seconds.max(0.) * self.fps.abs()).floor()) as u64;
         let i = if self.looping {
             (tick % n as u64) as u32
@@ -171,9 +178,7 @@ impl AnimatedSprite2D {
             tick.min(u64::from(n - 1)) as u32
         };
         let i = if self.fps < 0. { n - 1 - i } else { i };
-        let mut s = self.sprite;
-        s.region[0] += s.region[1].abs() * Vec2::new((i % cols) as f32, (i / cols) as f32);
-        s
+        self.sprite.sheet_cell(i, self.columns)
     }
 }
 
@@ -547,7 +552,7 @@ impl Painter<'_> {
         } else if layer && !node.y_sort && previous.is_none() {
             self.sort_origin = Some((self.view * global).translation.y);
         }
-        if let Some(sprite) = node.animation.map(|a| a.at(seconds)).or(node.sprite) {
+        if let Some(sprite) = node.artwork(seconds) {
             self.sprite(global, sprite)
         }
         for child in &node.children {
