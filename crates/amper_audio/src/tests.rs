@@ -460,7 +460,7 @@ fn reused_decoders_decode_a_corpus_exactly_as_kira() {
         .values()
         .map(|&[start, length]| {
             let clip = ClipBytes::slice(Arc::clone(&shared), start..start + length).unwrap();
-            (Ok(clip), false)
+            bank::ClipJob::new(Ok(clip), false)
         })
         .collect();
     // wall-clock: real time
@@ -544,6 +544,88 @@ fn compact_clips_take_half_the_memory_and_keep_every_sample() {
             }
         }
     }
+}
+
+/// The 16-bit samples and the scale of a clip as the first, unhurried way to make them computed both.
+fn packed(clip: &bank::Clip) -> (Vec<i16>, f32) {
+    let stereo = matches!(clip.samples, bank::ClipSamples::Stereo(_));
+    let values: Vec<f32> = (0..clip.len())
+        .flat_map(|index| {
+            let frame = clip.frame(index);
+            [Some(frame.left), stereo.then_some(frame.right)]
+        })
+        .flatten()
+        .collect();
+    let low = values.iter().copied().fold(0.0_f32, f32::min);
+    let high = values.iter().copied().fold(0.0_f32, f32::max);
+    let scale = if low >= -1.0 && high <= 32_767.0 / 32_768.0 {
+        1.0 / 32_768.0
+    } else {
+        high.max(-low) / 32_767.0
+    };
+    let samples = values.iter().map(|value| (value / scale).round() as i16);
+    (samples.collect(), scale)
+}
+
+fn assert_packed(compact: &bank::Clip, whole: &bank::Clip) {
+    let bank::ClipSamples::Compact {
+        samples,
+        stereo,
+        scale,
+    } = &compact.samples
+    else {
+        panic!("not compact");
+    };
+    let expected = packed(whole);
+    assert_eq!(compact.sample_rate, whole.sample_rate);
+    assert_eq!(
+        *stereo,
+        matches!(whole.samples, bank::ClipSamples::Stereo(_))
+    );
+    assert_eq!(scale.to_bits(), expected.1.to_bits());
+    assert!(*samples == expected.0);
+}
+
+#[test]
+fn a_clip_packed_in_blocks_has_the_samples_of_one_packed_whole() {
+    let counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let waves = [1, 2].map(|channels| {
+        // More than two blocks and a bit.
+        let mut bytes = pcm_wave(20_001, channels);
+        for (index, sample) in bytes[44..].iter_mut().enumerate() {
+            *sample = (index * 37 % 251) as u8;
+        }
+        bytes
+    });
+    for file in [TONE, waves[0].as_slice(), waves[1].as_slice()] {
+        let whole = bank::Decoders::default().decode(file.into()).unwrap();
+        let job = bank::ClipJob {
+            compact: true,
+            ..bank::ClipJob::new(Ok(ClipBytes::from(Arc::<[u8]>::from(file))), false)
+        };
+        let eager = bank::decode_all(vec![job], false, Arc::clone(&counter));
+        assert_packed(eager[0].as_ref().unwrap().samples().unwrap(), &whole);
+    }
+    // Values that are rounded, within full scale and above it.
+    for gain in [0.7_f32, 1.9] {
+        let value = |index: usize| (index as f32 * 0.37).sin() * gain;
+        for samples in [
+            bank::ClipSamples::Mono((0..20_001).map(value).collect()),
+            bank::ClipSamples::Stereo(
+                (0..20_001)
+                    .map(|index| kira::Frame::new(value(index), -value(index + 7)))
+                    .collect(),
+            ),
+        ] {
+            let whole = bank::Clip::new(48_000, samples, Arc::clone(&counter));
+            assert_packed(&whole.compact().unwrap(), &whole);
+        }
+    }
+    assert_eq!(
+        counter.load(std::sync::atomic::Ordering::Relaxed),
+        0,
+        "dropped clips are no longer counted"
+    );
 }
 
 #[test]

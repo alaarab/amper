@@ -4,6 +4,7 @@ use std::{
     borrow::Cow,
     io::Cursor,
     mem::size_of_val,
+    ops::Range,
     path::Path,
     sync::{
         Arc, OnceLock,
@@ -168,7 +169,7 @@ enum Buffer {
 
 impl ClipBytes {
     /// The bytes of `bytes` in `range`, or `None` when the range does not lie inside the buffer.
-    pub fn slice(bytes: Arc<[u8]>, range: std::ops::Range<usize>) -> Option<Self> {
+    pub fn slice(bytes: Arc<[u8]>, range: Range<usize>) -> Option<Self> {
         (range.start <= range.end && range.end <= bytes.len()).then_some(Self {
             bytes: Buffer::Shared(bytes),
             start: range.start,
@@ -275,9 +276,9 @@ pub(crate) struct Clip {
 pub(crate) enum ClipSamples {
     Mono(Arc<[f32]>),
     Stereo(Arc<[Frame]>),
-    /// Either layout in half the memory ([`Clip::compact`]): `scale` times each value, stereo pairs interleaved.
+    /// Either layout in half the memory ([`Packing`]): `scale` times each value, stereo pairs interleaved.
     Compact {
-        samples: Arc<[i16]>,
+        samples: Vec<i16>,
         stereo: bool,
         scale: f32,
     },
@@ -288,7 +289,7 @@ impl ClipSamples {
         match self {
             Self::Mono(samples) => size_of_val(samples.as_ref()),
             Self::Stereo(frames) => size_of_val(frames.as_ref()),
-            Self::Compact { samples, .. } => size_of_val(samples.as_ref()),
+            Self::Compact { samples, .. } => size_of_val(samples.as_slice()),
         }
     }
 }
@@ -299,44 +300,18 @@ impl Clip {
         self.samples.bytes()
     }
 
-    /// The same clip with 16 bits a sample. Audio from a source of 16 bits or fewer keeps its exact values. Other
-    /// audio is rounded, and a clip above full scale is scaled down to fit, so its peaks are not cut off. `None`
-    /// for a clip that is compact already or has samples that are not finite.
+    /// The same clip as [`Compacting`] makes it. `None` for a clip that is compact already or has samples that are
+    /// not finite.
+    #[cfg(test)]
     pub fn compact(&self) -> Option<Self> {
-        let (stereo, values): (bool, Vec<f32>) = match &self.samples {
-            ClipSamples::Mono(samples) => (false, samples.to_vec()),
-            ClipSamples::Stereo(frames) => (
-                true,
-                frames
-                    .iter()
-                    .flat_map(|frame| [frame.left, frame.right])
-                    .collect(),
-            ),
+        let pcm = match &self.samples {
+            ClipSamples::Mono(samples) => Pcm::Mono(samples),
+            ClipSamples::Stereo(frames) => Pcm::Stereo(frames),
             ClipSamples::Compact { .. } => return None,
         };
-        const STEPS: f32 = 32_768.0;
-        let (mut low, mut high) = (0.0_f32, 0.0_f32);
-        for &value in &values {
-            if !value.is_finite() {
-                return None;
-            }
-            low = low.min(value);
-            high = high.max(value);
-        }
-        let scale = if low >= -1.0 && high <= (STEPS - 1.0) / STEPS {
-            1.0 / STEPS
-        } else {
-            high.max(-low) / (STEPS - 1.0)
-        };
-        let samples = values
-            .iter()
-            .map(|value| (value / scale).round() as i16)
-            .collect();
-        let samples = ClipSamples::Compact {
-            samples,
-            stereo,
-            scale,
-        };
+        let mut packing = Packing::default();
+        packing.run(pcm, &mut || false);
+        let samples = packing.finish(pcm)?;
         let charge = ByteCharge::new(samples.bytes(), Arc::clone(self.samples_charge.counter()));
         Some(Self::new_charged(self.sample_rate, samples, charge))
     }
@@ -427,8 +402,172 @@ impl Clip {
     }
 }
 
+/// Decoded samples, mono or stereo.
+#[derive(Clone, Copy)]
+enum Pcm<'a> {
+    Mono(&'a [f32]),
+    Stereo(&'a [Frame]),
+}
+
+impl Pcm<'_> {
+    /// The number of frames.
+    fn len(self) -> usize {
+        match self {
+            Self::Mono(samples) => samples.len(),
+            Self::Stereo(frames) => frames.len(),
+        }
+    }
+
+    /// The number of values: two for a stereo frame.
+    fn values(self) -> usize {
+        match self {
+            Self::Mono(samples) => samples.len(),
+            Self::Stereo(frames) => 2 * frames.len(),
+        }
+    }
+
+    /// Visits the values of a range of frames, stereo pairs interleaved.
+    fn each(self, range: Range<usize>, mut visit: impl FnMut(f32)) {
+        match self {
+            Self::Mono(samples) => samples[range].iter().copied().for_each(visit),
+            Self::Stereo(frames) => {
+                for frame in &frames[range] {
+                    visit(frame.left);
+                    visit(frame.right);
+                }
+            }
+        }
+    }
+}
+
+/// The making of [`ClipSamples::Compact`], 16 bits a sample, straight from the decoded samples and a block at a time.
+/// Audio from a source of 16 bits or fewer keeps its exact values. Other audio is rounded, and a clip above full scale
+/// is scaled down to fit, so its peaks are not cut off.
+#[derive(Default)]
+struct Packing {
+    /// Frames whose peaks are known.
+    scanned: usize,
+    low: f32,
+    high: f32,
+    /// Found a value that is not finite: the clip stays as it is.
+    refused: bool,
+    /// Frames in `samples`.
+    packed: usize,
+    samples: Vec<i16>,
+}
+
+impl Packing {
+    /// Frames between two looks at `pause`.
+    const BLOCK: usize = 8192;
+    const STEPS: f32 = 32_768.0;
+
+    /// Goes on with `pcm`, the same one every time, until it is done or `pause` says so, at least one block. Returns
+    /// whether it is done.
+    fn run(&mut self, pcm: Pcm<'_>, pause: &mut impl FnMut() -> bool) -> bool {
+        let len = pcm.len();
+        while self.scanned < len {
+            let end = len.min(self.scanned + Self::BLOCK);
+            let (mut low, mut high, mut finite) = (self.low, self.high, true);
+            pcm.each(self.scanned..end, |value| {
+                finite &= value.is_finite();
+                low = low.min(value);
+                high = high.max(value);
+            });
+            if !finite {
+                self.refused = true;
+                return true;
+            }
+            (self.low, self.high, self.scanned) = (low, high, end);
+            if pause() {
+                return false;
+            }
+        }
+        let scale = self.scale();
+        if self.packed == 0 {
+            self.samples.reserve_exact(pcm.values());
+        }
+        while self.packed < len {
+            let end = len.min(self.packed + Self::BLOCK);
+            let samples = &mut self.samples;
+            pcm.each(self.packed..end, |value| {
+                samples.push((value / scale).round() as i16);
+            });
+            self.packed = end;
+            if end < len && pause() {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn scale(&self) -> f32 {
+        if self.low >= -1.0 && self.high <= (Self::STEPS - 1.0) / Self::STEPS {
+            1.0 / Self::STEPS
+        } else {
+            self.high.max(-self.low) / (Self::STEPS - 1.0)
+        }
+    }
+
+    /// The samples made from `pcm`, once `run` is done. `None` when they cannot be kept in 16 bits.
+    fn finish(self, pcm: Pcm<'_>) -> Option<ClipSamples> {
+        if self.refused {
+            return None;
+        }
+        Some(ClipSamples::Compact {
+            scale: self.scale(),
+            samples: self.samples,
+            stereo: matches!(pcm, Pcm::Stereo(_)),
+        })
+    }
+}
+
+/// A decoded clip on its way to 16 bits a sample. The decoded samples go as soon as the new ones are complete.
+struct Compacting {
+    sample_rate: u32,
+    frames: DecodedFrames,
+    charge: ByteCharge,
+    packing: Packing,
+    packed_charge: ByteCharge,
+}
+
+impl Compacting {
+    fn new(sample_rate: u32, frames: DecodedFrames, charge: ByteCharge) -> Self {
+        let bytes = frames.pcm().values() * size_of::<i16>();
+        Self {
+            sample_rate,
+            packed_charge: ByteCharge::new(bytes, Arc::clone(charge.counter())),
+            frames,
+            charge,
+            packing: Packing::default(),
+        }
+    }
+
+    /// Goes on until it is done or `pause` says so. Returns whether it is done.
+    fn run(&mut self, pause: &mut impl FnMut() -> bool) -> bool {
+        self.packing.run(self.frames.pcm(), pause)
+    }
+
+    fn finish(self) -> Result<Clip, &'static str> {
+        let pcm = self.frames.pcm();
+        // `into_clip` has the errors for a clip without samples.
+        let samples = if self.sample_rate == 0 || pcm.len() == 0 {
+            None
+        } else {
+            self.packing.finish(pcm)
+        };
+        match samples {
+            Some(samples) => Ok(Clip::new_charged(
+                self.sample_rate,
+                samples,
+                self.packed_charge,
+            )),
+            None => self.frames.into_clip(self.sample_rate, self.charge),
+        }
+    }
+}
+
 /// A decoded clip before it becomes [`Media`]: decode threads return frames, and the loading thread builds the
-/// shared sample buffers the bank keeps.
+/// shared sample buffers the bank keeps. A clip in 16 bits a sample is finished on the thread.
 enum Decoded {
     Media(Media),
     /// Frames already charged to the owning `Audio`, so a finished decode stays counted until a clip takes over.
@@ -445,6 +584,13 @@ impl DecodedFrames {
         match self {
             Self::Mono(samples) => size_of_val(samples.as_slice()),
             Self::Stereo(frames) => size_of_val(frames.as_slice()),
+        }
+    }
+
+    fn pcm(&self) -> Pcm<'_> {
+        match self {
+            Self::Mono(samples) => Pcm::Mono(samples),
+            Self::Stereo(frames) => Pcm::Stereo(frames),
         }
     }
 
@@ -475,6 +621,18 @@ impl DecodedFrames {
 }
 
 impl Decoded {
+    /// Keeps the samples of a clip in half the memory. Streams are left as they are.
+    fn compact(self) -> Result<Self, &'static str> {
+        match self {
+            Self::Frames(sample_rate, frames, charge) => {
+                let mut clip = Compacting::new(sample_rate, frames, charge);
+                clip.run(&mut || false);
+                Ok(Self::Media(Media::Samples(Arc::new(clip.finish()?))))
+            }
+            media => Ok(media),
+        }
+    }
+
     fn into_media(self) -> Result<Media, String> {
         match self {
             Self::Media(media) => Ok(media),
@@ -486,14 +644,6 @@ impl Decoded {
 }
 
 impl Media {
-    /// Keeps a decoded clip in half the memory ([`Clip::compact`]). Streams are left as they are.
-    pub(crate) fn compact(self) -> Self {
-        match self {
-            Self::Samples(clip) => Self::Samples(clip.compact().map_or(clip, Arc::new)),
-            stream => stream,
-        }
-    }
-
     fn decode(
         bytes: ClipBytes,
         stream: bool,
@@ -768,6 +918,7 @@ pub(crate) struct PartialClip {
     clip: Box<ClipDecode>,
     /// Counts the samples decoded so far while the clip is paused.
     charge: Option<ByteCharge>,
+    compact: bool,
 }
 
 #[cfg(any(target_arch = "wasm32", test))]
@@ -777,7 +928,11 @@ impl PartialClip {
         job: ClipJob,
         decoders: &mut Decoders,
     ) -> Result<Self, Result<Media, String>> {
-        let (bytes, stream) = job;
+        let ClipJob {
+            bytes,
+            stream,
+            compact,
+        } = job;
         match bytes {
             Ok(bytes) if stream => Err(Media::web_stream(bytes).map_err(|error| error.to_string())),
             Ok(bytes) => decoders
@@ -785,6 +940,7 @@ impl PartialClip {
                 .map(|clip| Self {
                     clip: Box::new(clip),
                     charge: None,
+                    compact,
                 })
                 .map_err(|error| Err(error.to_string())),
             Err(error) => Err(Err(error.to_string())),
@@ -819,12 +975,35 @@ impl PartialClip {
         }
         let (sample_rate, frames) = decoders.finish(*self.clip);
         let charge = ByteCharge::new(frames.sample_bytes(), Arc::clone(byte_counter));
-        Ok(Decoded::Frames(sample_rate, frames, charge).into_media())
+        let mut decoded = Decoded::Frames(sample_rate, frames, charge);
+        if self.compact {
+            decoded = match decoded.compact() {
+                Ok(decoded) => decoded,
+                Err(error) => return Ok(Err(error.into())),
+            };
+        }
+        Ok(decoded.into_media())
     }
 }
 
-/// A clip to decode: the bytes read (or the read error) and whether it streams.
-pub(crate) type ClipJob = (Result<ClipBytes, Error>, bool);
+/// A clip to decode.
+pub(crate) struct ClipJob {
+    /// The bytes read, or the read error.
+    pub bytes: Result<ClipBytes, Error>,
+    pub stream: bool,
+    /// Whether to keep its samples in 16 bits ([`crate::Audio::set_compact_samples`]).
+    pub compact: bool,
+}
+
+impl ClipJob {
+    pub fn new(bytes: Result<ClipBytes, Error>, stream: bool) -> Self {
+        Self {
+            bytes,
+            stream,
+            compact: false,
+        }
+    }
+}
 
 /// Decodes each read clip with its own decoder cache per thread: up to 4 threads natively, one in the browser.
 pub(crate) fn decode_all(
@@ -847,10 +1026,13 @@ fn decode_jobs(
     let decode = |jobs: Vec<ClipJob>| {
         let mut decoders = Decoders::default();
         jobs.into_iter()
-            .map(|(bytes, stream)| {
-                bytes
+            .map(|job| {
+                job.bytes
                     .and_then(|bytes| {
-                        Media::decode(bytes, stream, web, &mut decoders, byte_counter)
+                        let clip =
+                            Media::decode(bytes, job.stream, web, &mut decoders, byte_counter)?;
+                        // Before the next clip, so only this one is held twice.
+                        Ok(if job.compact { clip.compact()? } else { clip })
                     })
                     .map_err(|error| error.to_string())
             })
@@ -986,9 +1168,13 @@ impl Bank {
         web: bool,
         byte_counter: Arc<AtomicUsize>,
         buses: &Buses,
+        compact: bool,
     ) -> Result<Self, Error> {
         amper_client_core::heap_scope!(Audio);
-        let (mut bank, clips) = Self::read(path, read, buses)?;
+        let (mut bank, mut clips) = Self::read(path, read, buses)?;
+        for job in &mut clips.jobs {
+            job.compact = compact;
+        }
         let decoded = decode_all(clips.jobs, web, byte_counter);
         bank.attach(path, &clips.uses, &decoded)?;
         Ok(bank)
@@ -1091,7 +1277,7 @@ impl Bank {
                         let Some(read) = &mut read else { continue };
                         let job = jobs.len();
                         clips.insert((file.as_str(), stream), job);
-                        jobs.push((read(&parent.join(relative)), stream));
+                        jobs.push(ClipJob::new(read(&parent.join(relative)), stream));
                         job
                     }
                 };
@@ -1142,30 +1328,6 @@ impl Bank {
             cue.media = files;
         }
         Ok(())
-    }
-
-    /// Keeps every decoded clip in half the memory. Cues that shared a clip share the new one.
-    pub fn compact(&mut self) {
-        // By the address of the old clip. All of them exist until the loop reaches them, so no address repeats.
-        let mut done: Vec<(*const Clip, Media)> = Vec::new();
-        for (_, cue) in self.sounds.iter_mut() {
-            for media in &mut cue.media {
-                let Media::Samples(clip) = &*media else {
-                    continue;
-                };
-                let old = Arc::as_ptr(clip);
-                let kept = done.iter().find(|(known, _)| *known == old);
-                let new = match kept {
-                    Some((_, new)) => new.clone(),
-                    None => {
-                        let new = media.clone().compact();
-                        done.push((old, new.clone()));
-                        new
-                    }
-                };
-                *media = new;
-            }
-        }
     }
 
     /// Checks every cue without attaching media.

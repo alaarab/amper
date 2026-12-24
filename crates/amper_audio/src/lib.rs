@@ -588,8 +588,6 @@ struct Decoding {
     #[cfg(target_arch = "wasm32")]
     decoded: Vec<Option<Result<Media, String>>>,
     #[cfg(target_arch = "wasm32")]
-    compact: bool,
-    #[cfg(target_arch = "wasm32")]
     decoders: bank::Decoders,
     /// The job whose clip the last decode pass left part way.
     #[cfg(target_arch = "wasm32")]
@@ -647,11 +645,7 @@ impl Decoding {
                 false
             }
             Ok(Ok(media)) | Err(media) => {
-                self.decoded[job] = Some(if self.compact {
-                    media.map(Media::compact)
-                } else {
-                    media
-                });
+                self.decoded[job] = Some(media);
                 true
             }
         }
@@ -984,6 +978,7 @@ impl Audio {
             cfg!(target_arch = "wasm32"),
             Arc::clone(&self.decoded_bytes),
             &self.buses,
+            self.compact,
         )?;
         self.install(bank)
     }
@@ -1012,16 +1007,14 @@ impl Audio {
         read: impl FnMut(&Path) -> Result<ClipBytes, Error>,
     ) -> Result<(), Error> {
         amper_client_core::heap_scope!(Audio);
-        let mut bank = Bank::load(
+        let bank = Bank::load(
             path,
             Some(read),
             cfg!(target_arch = "wasm32"),
             Arc::clone(&self.decoded_bytes),
             &self.buses,
+            self.compact,
         )?;
-        if self.compact {
-            bank.compact();
-        }
         self.install(bank)
     }
 
@@ -1082,22 +1075,17 @@ impl Audio {
 
     /// Hands the clips to a decode thread.
     #[cfg(not(target_arch = "wasm32"))]
-    fn decode_source(&mut self, jobs: Vec<bank::ClipJob>) -> Result<DecodeSource, Error> {
+    fn decode_source(&mut self, mut jobs: Vec<bank::ClipJob>) -> Result<DecodeSource, Error> {
+        for job in &mut jobs {
+            job.compact = self.compact;
+        }
         let (send, done) = std::sync::mpsc::channel();
         let decoded_bytes = Arc::clone(&self.decoded_bytes);
         #[cfg(test)]
         let gate = self.decode_gate.take();
-        let compact = self.compact;
         // One path for production and tests, so a test that drops the receiver exercises the real send too.
         let work = move || {
-            let mut decoded = bank::decode_all(jobs, false, decoded_bytes);
-            if compact {
-                decoded = decoded
-                    .into_iter()
-                    .map(|clip| clip.map(Media::compact))
-                    .collect();
-            }
-            let _ = send.send(decoded);
+            let _ = send.send(bank::decode_all(jobs, false, decoded_bytes));
         };
         std::thread::Builder::new()
             .name("amper-audio-decode".into())
@@ -1117,8 +1105,11 @@ impl Audio {
 
     /// The browser decodes the clips between frames.
     #[cfg(target_arch = "wasm32")]
-    #[allow(clippy::unnecessary_wraps, clippy::unused_self)] // The native twin can fail.
-    fn decode_source(&mut self, jobs: Vec<bank::ClipJob>) -> Result<DecodeSource, Error> {
+    #[allow(clippy::unnecessary_wraps)] // The native twin can fail.
+    fn decode_source(&mut self, mut jobs: Vec<bank::ClipJob>) -> Result<DecodeSource, Error> {
+        for job in &mut jobs {
+            job.compact = self.compact;
+        }
         Ok(jobs)
     }
 
@@ -1155,7 +1146,6 @@ impl Audio {
                 next_job: 0,
                 live,
                 logged: vec![false; job_count],
-                compact: self.compact,
                 decoders: bank::Decoders::default(),
                 partial: None,
             }

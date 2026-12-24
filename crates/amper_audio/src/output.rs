@@ -1152,7 +1152,7 @@ mod tests {
         let load = || {
             let mut audio = Audio::with_capacity(4);
             let read = Some(|_: &std::path::Path| Ok(bytes.clone().into()));
-            let bank = Bank::load(&bank, read, true, counter(), &Buses::default()).unwrap();
+            let bank = Bank::load(&bank, read, true, counter(), &Buses::default(), false).unwrap();
             audio.install(bank).unwrap();
             let theme = audio.sound("theme").unwrap();
             assert!(matches!(
@@ -1200,7 +1200,7 @@ mod tests {
             let copy: Arc<[u8]> = Arc::from(if bad_file { &bad[..] } else { &good[..] });
             Ok(copy.into())
         });
-        let bank = Bank::load(&bank, read, true, counter(), &Buses::default()).unwrap();
+        let bank = Bank::load(&bank, read, true, counter(), &Buses::default(), false).unwrap();
         audio.install(bank).unwrap();
         let sound = |audio: &Audio, name: &str| audio.sound(name).unwrap();
         let encoded = |audio: &Audio, name: &str| {
@@ -1270,6 +1270,7 @@ mod tests {
             true,
             counter(),
             &Buses::default(),
+            false,
         )
         .unwrap();
         for cue in bank.sounds.values() {
@@ -1312,6 +1313,7 @@ mod tests {
             true,
             counter(),
             &Buses::default(),
+            false,
         )
         .unwrap();
         let mut output = Output::<Render>::new(0, &[1.0; MAX_BUSES], &Buses::default()).unwrap();
