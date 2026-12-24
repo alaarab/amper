@@ -42,7 +42,7 @@ source ports are in [third-party.md](third-party.md); the licence policy is `den
 | MIT / Apache-2.0 | 3 |
 | MIT AND BSD-3-Clause | 1 |
 | MIT AND Zlib | 1 |
-| MIT OR Apache-2.0 | 375 |
+| MIT OR Apache-2.0 | 376 |
 | MIT OR Apache-2.0 OR BSD-1-Clause | 1 |
 | MIT OR Apache-2.0 OR LGPL-2.1-or-later | 2 |
 | MIT OR Apache-2.0 OR Zlib | 8 |
@@ -50,7 +50,6 @@ source ports are in [third-party.md](third-party.md); the licence policy is `den
 | MIT/Apache-2.0 | 39 |
 | MPL-2.0 | 13 |
 | MPL-2.0+ | 1 |
-| NONE DECLARED | 1 |
 | Unicode-3.0 | 18 |
 | Unlicense OR MIT | 6 |
 | Unlicense/MIT | 2 |
@@ -404,7 +403,7 @@ source ports are in [third-party.md](third-party.md); the licence policy is `den
 | jni-sys-macros | 0.4.1 | MIT OR Apache-2.0 | crates.io |
 | jobserver | 0.1.35 | MIT OR Apache-2.0 | crates.io |
 | js-sys | 0.3.107 | MIT OR Apache-2.0 | crates.io |
-| juice | 0.1.0 | NONE DECLARED | git+https://github.com/alaarab/juice?rev=ac991cc47fb3783876fcd819f396ecc770d29c0e#ac991cc47fb3783876fcd819f396ecc770d29c0e |
+| juice | 0.1.0 | MIT OR Apache-2.0 | git+https://github.com/alaarab/juice?rev=a0120fb2a3452a04843c1a9ab6d9696ab682e6fd#a0120fb2a3452a04843c1a9ab6d9696ab682e6fd |
 | khronos-egl | 6.0.0 | MIT/Apache-2.0 | crates.io |
 | khronos_api | 3.1.0 | Apache-2.0 | crates.io |
 | kio | 0.6.4 | MIT OR Apache-2.0 | crates.io |
