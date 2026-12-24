@@ -3,6 +3,8 @@
 # filter, including callers. Add --release for the release-only checks.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# A gate builds each commit once. Let sccache keep the workspace crates.
+export CARGO_INCREMENTAL=0
 if [[ ${1:-} == --full ]]; then
     (( $# == 1 )) || exit 2
     export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-"$HOME/.cache/amper-build/amper"}

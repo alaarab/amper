@@ -4,7 +4,15 @@ set -eu
 cache="$HOME/.cache/gitboy-sccache"
 client="$HOME/.local/share/gitboy-ci/sccache/v0.20.1/sccache"
 if [ -z "${RUSTC_WRAPPER:-}" ] && [ -x "$client" ] && [ -S "$cache/sccache.sock" ]; then
-    export RUSTC_WRAPPER="$client" CARGO_INCREMENTAL=0
+    export RUSTC_WRAPPER="$client"
+    # Cargo never compiles registry crates incrementally, so they stay cached either way. Workspace crates rebuild
+    # several times faster after an edit when incremental. One-shot builds set CARGO_INCREMENTAL=0 to cache those too.
+    # sccache refuses to run with CARGO_INCREMENTAL=1, which is the dev default anyway.
+    if [ -n "${CI:-}" ] || [ "${CARGO_INCREMENTAL:-}" = 0 ]; then
+        export CARGO_INCREMENTAL=0
+    else
+        unset CARGO_INCREMENTAL
+    fi
     export SCCACHE_SERVER_UDS="$cache/sccache.sock" SCCACHE_CLIENT_SIDE=1
     export SCCACHE_IGNORE_SERVER_IO_ERROR=1
 fi
