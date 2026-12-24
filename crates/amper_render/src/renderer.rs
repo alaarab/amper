@@ -1821,7 +1821,8 @@ impl Renderer {
     /// Draws the next `programs` material programs of a [`Warmup::Batched`] renderer once,
     /// with the built-in passes, in one submission. Returns the progress after this batch,
     /// or `None` once every program the first scene waits for has been drawn (the call that
-    /// finishes the last program of all records [`pipeline_warmup`](Self::pipeline_warmup)). A
+    /// finishes the last program of all records [`pipeline_warmup`](Self::pipeline_warmup)). It is
+    /// an error if the GPU takes longer than 10 seconds and one more for each program. A
     /// caller waits for each submission before the next batch, so a software GPU compiles a bounded number at a time.
     pub fn warm_step(
         &mut self,
@@ -2181,12 +2182,8 @@ impl Renderer {
         let submission = amper_client_core::heap_scope!(Wgpu, gpu.queue.submit([encoder.finish()]));
         #[cfg(not(target_arch = "wasm32"))]
         if wait {
-            let wait = Instant::now();
-            gpu.device.poll(PollType::Wait {
-                submission_index: Some(submission),
-                timeout: None,
-            })?;
-            self.collector.record_warmup_wait(wait.elapsed());
+            self.collector
+                .wait_for_warmup(gpu.device, submission, programs.len())?;
         }
         #[cfg(target_arch = "wasm32")]
         let _ = (submission, wait);

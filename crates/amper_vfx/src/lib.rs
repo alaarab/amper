@@ -1139,16 +1139,12 @@ impl Vfx {
         renderer: &mut Renderer,
         output_format: wgpu::TextureFormat,
     ) -> Result<(), Error> {
+        #[cfg(not(target_arch = "wasm32"))]
+        let shaders = self.batch.shader_count();
         self.warmup_with(gpu, renderer, output_format, |submission| {
             #[cfg(not(target_arch = "wasm32"))]
-            {
-                let wait = std::time::Instant::now();
-                gpu.device.poll(wgpu::PollType::Wait {
-                    submission_index: Some(submission),
-                    timeout: None,
-                })?;
-                gpu.collector.record_warmup_wait(wait.elapsed());
-            }
+            gpu.collector
+                .wait_for_warmup(gpu.device, submission, shaders)?;
             #[cfg(target_arch = "wasm32")]
             let _ = submission;
             Ok(())

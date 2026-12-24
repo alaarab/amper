@@ -192,6 +192,8 @@ in the self-update chapter.
   A request for full screen waits for an event the browser accepts instead of being spent on one it refuses.
 - When the browser takes the WebGL context away, the canvas reports `failed` with the reason in `data-amper-error`, as
   for a lost WebGPU device, also while the game is still starting. The last picture used to stay without a word.
+- A GPU that stalls while a new graphics preset is prepared no longer freezes the window for good. The wait ends after
+  10 seconds and one more for each material or effect, and the preset before stays.
 
 ## [0.3.22] - 2026-12-24
 
