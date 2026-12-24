@@ -15,6 +15,7 @@ change a JSON key.
 
 ### Fixed
 
+- Opening a party of your own no longer discards the party invitations you have. Leave it and you can still accept them.
 - On browser WebGPU a picture drawn once into a render target is complete. Since 0.3.16 an object whose material was
   still compiling stayed out of it for good. The first such draw of a material waits again.
 - On browser WebGL2 an object whose material the driver never reports as compiled appears after five seconds, as

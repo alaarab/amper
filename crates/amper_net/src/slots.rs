@@ -74,6 +74,7 @@ impl<T, const N: usize> Default for Packed<T, N> {
 }
 
 impl<T: Clone, const N: usize> Packed<T, N> {
+    /// Replaces what is packed with the taken slots of `table`.
     pub fn store(&mut self, table: Slots<T, N>) {
         self.entities.clear();
         let taken = table.entities.into_iter().enumerate();
@@ -83,6 +84,7 @@ impl<T: Clone, const N: usize> Packed<T, N> {
         self.despawned = table.despawned;
     }
 
+    /// Unpacks into a table equal to the one last stored.
     pub fn table(&self) -> Slots<T, N> {
         let mut table = Slots {
             entities: std::array::from_fn(|_| None),

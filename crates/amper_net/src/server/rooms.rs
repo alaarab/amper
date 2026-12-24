@@ -32,9 +32,11 @@ pub const ROOM_FAILED: &str = "This match had a problem and was closed. Please s
 /// A panic that [`contain`] stopped. Displays everything known about it.
 #[derive(Debug)]
 pub struct Failure {
+    /// What the panic said.
     pub message: String,
     /// File, line and column of the panic.
     pub place: Option<String>,
+    /// The calls that led to the panic, when they were captured.
     pub backtrace: Option<String>,
 }
 
@@ -170,9 +172,11 @@ pub fn read<S, T>(state: &Mutex<S>, look: impl FnOnce(&S) -> T + UnwindSafe) -> 
 /// A room that a panic closed.
 #[derive(Debug)]
 pub struct Failed<K> {
+    /// The code of the closed room.
     pub room: K,
     /// Everyone who was in it. They are in no room now.
     pub connections: Vec<ConnId>,
+    /// The panic that closed it.
     pub failure: Failure,
 }
 
@@ -228,10 +232,12 @@ impl<K, T> Default for Rooms<K, T> {
 }
 
 impl<K: Ord + Clone + fmt::Display, T> Rooms<K, T> {
+    /// How many rooms are open.
     pub fn len(&self) -> usize {
         self.rooms.len()
     }
 
+    /// Whether no room is open.
     pub fn is_empty(&self) -> bool {
         self.rooms.is_empty()
     }
@@ -241,6 +247,7 @@ impl<K: Ord + Clone + fmt::Display, T> Rooms<K, T> {
         self.rooms.iter()
     }
 
+    /// The codes of the open rooms, in order.
     pub fn keys(&self) -> impl Iterator<Item = &K> {
         self.rooms.keys()
     }
@@ -282,6 +289,7 @@ impl<K: Ord + Clone + fmt::Display, T> Rooms<K, T> {
         self.members.get(&conn)
     }
 
+    /// The connections that are in the room `code`.
     pub fn connections(&self, code: &K) -> impl Iterator<Item = ConnId> {
         self.members
             .iter()
