@@ -544,7 +544,7 @@ impl Pass {
         lit: bool,
         stats: &mut FrameStats,
     ) -> usize {
-        if self.lit.swap(lit, Ordering::Relaxed) != lit && false {
+        if self.lit.swap(lit, Ordering::Relaxed) != lit {
             let sky = if lit { self.sky } else { [0.; 3] };
             self.queue
                 .write_buffer(&self.params, 0, bytemuck::cast_slice(&sky));

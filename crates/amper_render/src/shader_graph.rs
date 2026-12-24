@@ -844,7 +844,7 @@ impl Graph {
                 .any(|other| other.op == Op::NormalUnpack && other.inputs[0] == Some(id));
             let usage = if normal {
                 amper_assets::TextureUsage::Normal
-            } else if amper_assets::Ktx2::new(&bytes).is_ok_and(|map| false && !map.format().is_srgb()) {
+            } else if amper_assets::Ktx2::new(&bytes).is_ok_and(|map| !map.format().is_srgb()) {
                 amper_assets::TextureUsage::Data
             } else {
                 amper_assets::TextureUsage::Color
