@@ -233,7 +233,13 @@ impl Audio {
             Arc::clone(&self.decoded_bytes),
         )
         .into_iter()
-        .map(Some)
+        .map(|clip| {
+            Some(if self.compact {
+                clip.map(bank::Media::compact)
+            } else {
+                clip
+            })
+        })
         .collect();
         attach(
             &mut self.sounds,

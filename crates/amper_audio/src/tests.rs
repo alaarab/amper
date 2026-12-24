@@ -492,6 +492,78 @@ fn reused_decoders_decode_a_corpus_exactly_as_kira() {
     );
 }
 
+/// Every way to load a bank, with a mono and a stereo clip that two cues share.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn compact_clips_take_half_the_memory_and_keep_every_sample() {
+    let document = br#"{"tone":{"files":["mono.wav","stereo.wav"],"bus":"sfx"},
+        "alias":{"files":["mono.wav","stereo.wav"],"bus":"ui"}}"#;
+    let clip = |file: &Path| -> Result<Arc<[u8]>, Error> {
+        let mut bytes = pcm_wave(480, if file.ends_with("mono.wav") { 1 } else { 2 });
+        for (index, sample) in bytes[44..].iter_mut().enumerate() {
+            // Both ends of the range too.
+            *sample = (index * 37 % 256) as u8;
+        }
+        Ok(bytes.into())
+    };
+    let load = |how: usize, compact: bool| {
+        let mut audio = Audio::with_capacity(4);
+        audio.wants_output = true;
+        audio.set_compact_samples(compact);
+        let bank = deferred_bank(document);
+        match how {
+            0 => audio.load_bank_with(&bank, clip).unwrap(),
+            1 => audio.load_bank_deferred(&bank, clip).unwrap(),
+            _ => {
+                audio.load_bank_on_demand(&bank, clip).unwrap();
+                let cues = ["tone", "alias"].map(|name| audio.sound(name).unwrap());
+                if how == 2 {
+                    audio.prepare(cues);
+                } else {
+                    cues.map(|cue| audio.decode_held(cue));
+                }
+            }
+        }
+        wait_decoded(&mut audio);
+        audio
+    };
+    for how in 0..4 {
+        let (whole, compact) = (load(how, false), load(how, true));
+        assert!(whole.sample_bytes() > 0);
+        assert_eq!(compact.sample_bytes() * 2, whole.sample_bytes(), "{how}");
+        for name in ["tone", "alias"] {
+            let media = |audio: &Audio| audio.sounds[name].media.clone();
+            for (whole, compact) in media(&whole).iter().zip(media(&compact)) {
+                let (whole, compact) = (whole.samples().unwrap(), compact.samples().unwrap());
+                assert_eq!((whole.len(), whole.sample_rate), (480, compact.sample_rate));
+                assert_eq!(compact.len(), 480);
+                for index in 0..480 {
+                    assert!(whole.frame(index) == compact.frame(index), "{how} {name}");
+                }
+                assert!(whole.music_frames().frames == compact.music_frames().frames);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_compact_clip_above_full_scale_keeps_its_peaks() {
+    let counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let clip = |samples: Vec<f32>| {
+        bank::Clip::new(
+            48_000,
+            bank::ClipSamples::Mono(samples.into()),
+            Arc::clone(&counter),
+        )
+    };
+    let compact = clip(vec![1.5, -0.25, 0.0, -1.2]).compact().unwrap();
+    for (index, expected) in [1.5, -0.25, 0.0, -1.2].into_iter().enumerate() {
+        assert!((compact.frame(index).left - expected).abs() < 1.5 / 32_767.0);
+    }
+    assert!(clip(vec![f32::NAN]).compact().is_none());
+    assert!(compact.compact().is_none());
+}
+
 #[test]
 fn decoded_bank_duration_and_seed_variation_drive_playback() {
     let mut audio = Audio::with_capacity(4);
