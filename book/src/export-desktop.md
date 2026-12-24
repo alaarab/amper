@@ -61,7 +61,10 @@ Without DXC the game uses Windows FXC.
 On Windows, Auto tries Direct3D 12 first and uses Vulkan only if it finds no
 compatible Direct3D 12 adapter. Set `WGPU_BACKEND=vulkan` to override Auto for
 a launch. Save `"backend": "vulkan"` to keep using Vulkan. Explicit settings
-take precedence over `WGPU_BACKEND`.
+take precedence over `WGPU_BACKEND`. The `amper:cache-init` line ends with
+`backend_source=saved` for an explicit setting, `backend_source=environment`
+when Auto uses `WGPU_BACKEND`, or `backend_source=default` for platform
+selection, including automatic fallback.
 
 ## Shipping builds
 

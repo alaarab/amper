@@ -30,6 +30,14 @@ change a JSON key.
 - A panic inside the engine names its source lines in the backtrace of a project made with `amper new`.
 - In the script editor F6 also returns from a definition in the same script, to the exact place F12 was pressed.
 - The release policy says that 0.3 patch releases do more than fix bugs, and `docs/ci.md` says what checks the starters.
+### Added
+
+- `settings::reduced_motion()` reports the system preference before startup. A request for less motion now defaults reduced motion to on and screen shake to Off.
+- The `amper:cache-init` line ends with `backend_source` to show whether the graphics API came from a saved setting, the environment or the platform default.
+
+### Fixed
+
+- Deserializing display settings with a preset and no quality block now uses the preset's options.
 
 ## [0.3.22] - 2026-12-24
 
