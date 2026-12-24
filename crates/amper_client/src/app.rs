@@ -86,6 +86,17 @@ impl Default for AppConfig {
     }
 }
 
+impl AppConfig {
+    /// Takes relative content roots from `folder` instead of the working directory.
+    #[cfg(any(test, target_os = "ios"))]
+    pub(crate) fn rooted_at(mut self, folder: &std::path::Path) -> Self {
+        for root in [&mut self.data, &mut self.assets] {
+            *root = DataRoot::new(folder.join(root.path("").as_path()));
+        }
+        self
+    }
+}
+
 /// Create the window, graphics device and shell, then run `game` until the window closes.
 /// On native this blocks; in a browser it returns after installing the frame callback.
 #[cfg(not(target_os = "android"))]
@@ -1622,6 +1633,10 @@ impl<G: Game> Runtime<G> {
         self.audio.set_suspended(suspended);
         #[cfg(target_arch = "wasm32")]
         self.audio.borrow_mut().set_suspended(suspended);
+        #[cfg(target_os = "ios")]
+        if !suspended {
+            amper_platform::ios::resume_audio();
+        }
     }
 
     /// Tells the game the app is going to the background. The shell has already released the
@@ -2449,6 +2464,23 @@ mod tests {
         assert_eq!(runtime.audio.bus_volume(crate::audio::Bus::Master), 1.);
         Ok(())
     }
+    #[test]
+    fn a_packaged_app_finds_relative_content_roots_in_its_folder() {
+        let bundle = std::path::Path::new("/container/Game.app");
+        let config = AppConfig {
+            data: DataRoot::new("/elsewhere/data"),
+            ..AppConfig::default()
+        }
+        .rooted_at(bundle);
+        let model = config.assets.path("models/crate.glb");
+        assert_eq!(model.as_path(), bundle.join("assets/models/crate.glb"));
+        let absolute = config.data.path("units.json");
+        assert_eq!(
+            absolute.as_path(),
+            std::path::Path::new("/elsewhere/data/units.json")
+        );
+    }
+
     #[test]
     fn a_suspend_silences_the_mixer_and_reaches_the_game_hooks() -> Result<(), Error> {
         let mut runtime = Runtime::new(

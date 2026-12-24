@@ -84,6 +84,15 @@ where
         intro: config.intro.enabled(),
         ..config
     };
+    // iOS starts an app in the root folder, not in the bundle that holds its packed content.
+    #[cfg(target_os = "ios")]
+    let config = match std::env::current_exe() {
+        Ok(executable) => config.rooted_at(executable.parent().unwrap_or(&executable)),
+        Err(error) => {
+            warn(&format!("could not find the app bundle: {error}"));
+            config
+        }
+    };
     #[cfg(target_arch = "wasm32")]
     {
         super::marks::mark("amper:start");
@@ -3327,7 +3336,7 @@ fn attributes(config: &AppConfig, display: &DisplaySettings) -> Result<WindowAtt
     #[cfg(target_os = "ios")]
     {
         let _ = display;
-        return Ok(attributes);
+        Ok(attributes)
     }
     // Windows paints a new window white until something is drawn on it. The window opens hidden
     // and `reveal` shows it with its first frame already presented.

@@ -440,12 +440,142 @@ mod keyboard {
     }
 }
 
+/// Sound that comes back after something else took the audio session. The output stream stops
+/// when an interruption begins and starts again only on a notice that it ended and the app
+/// should resume. iOS does not always send one, and never does when it ended the session itself
+/// because it suspended the app (iOS 15 and earlier). So an app in the foreground sends that
+/// notice for itself: the stream then activates the session and starts, or stays stopped if
+/// something still holds the session, such as a call. A running stream ignores it.
+#[cfg(target_os = "ios")]
+#[allow(unsafe_code)]
+mod interruption {
+    use objc2::{
+        MainThreadMarker, MainThreadOnly, define_class, msg_send,
+        rc::Retained,
+        runtime::{AnyObject, NSObject},
+        sel,
+    };
+    use objc2_avf_audio::{
+        AVAudioSession, AVAudioSessionInterruptionNotification,
+        AVAudioSessionInterruptionOptionKey, AVAudioSessionInterruptionOptions,
+        AVAudioSessionInterruptionType, AVAudioSessionInterruptionTypeKey,
+    };
+    use objc2_foundation::NSString;
+
+    define_class!(
+        // SAFETY: NSObject has no subclassing requirements, and the class adds no ivars.
+        #[unsafe(super(NSObject))]
+        #[name = "AmperInterruptionObserver"]
+        #[thread_kind = MainThreadOnly]
+        struct Observer;
+
+        impl Observer {
+            // SAFETY: the system posts this notification on the main thread with an
+            // NSNotification.
+            #[unsafe(method(interrupted:))]
+            fn interrupted(&self, note: &AnyObject) {
+                // SAFETY: userInfo is an NSDictionary or nil, and its values for these keys are
+                // NSNumbers. The app lives as long as the observer, which is never freed.
+                unsafe {
+                    let info: Option<Retained<AnyObject>> = msg_send![note, userInfo];
+                    let Some(info) = info else { return };
+                    // By name: these two exist only on some iOS versions.
+                    let suspended = [
+                        ("AVAudioSessionInterruptionWasSuspendedKey", 1_usize),
+                        // AVAudioSessionInterruptionReasonAppWasSuspended
+                        ("AVAudioSessionInterruptionReasonKey", 1),
+                    ]
+                    .into_iter()
+                    .any(|(key, expected)| {
+                        let key = NSString::from_str(key);
+                        let value: Option<Retained<AnyObject>> =
+                            msg_send![&*info, objectForKey: &*key];
+                        value.is_some_and(|value| {
+                            let value: usize = msg_send![&*value, unsignedIntegerValue];
+                            value == expected
+                        })
+                    });
+                    if suspended {
+                        // It arrives once the app runs again, perhaps after the resume, and
+                        // the stream may hear it after this. Answer on the next turn.
+                        let _: () = msg_send![self, performSelector: sel!(resume),
+                            withObject: std::ptr::null::<AnyObject>(), afterDelay: 0.0_f64];
+                    }
+                }
+            }
+
+            // SAFETY: a method without arguments or a result.
+            #[unsafe(method(resume))]
+            fn resume_now(&self) {
+                resume();
+            }
+        }
+    );
+
+    /// Starts listening for interruptions. Call once on the main thread.
+    pub(super) fn register() {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        // SAFETY: plain allocation and init of an NSObject subclass; the notification center
+        // keeps a weak reference, so the observer is leaked to live as long as the app.
+        unsafe {
+            let Some(name) = AVAudioSessionInterruptionNotification else {
+                return;
+            };
+            let observer: Retained<Observer> = msg_send![Observer::alloc(mtm), init];
+            let center: Retained<AnyObject> =
+                msg_send![objc2::class!(NSNotificationCenter), defaultCenter];
+            let _: () = msg_send![&*center, addObserver: &*observer,
+                selector: sel!(interrupted:), name: name,
+                object: std::ptr::null::<AnyObject>()];
+            std::mem::forget(observer);
+        }
+    }
+
+    pub(super) fn resume() {
+        // SAFETY: Foundation calls on live objects. The user info has the keys and NSNumber
+        // values the system sends with this notification.
+        unsafe {
+            let (Some(name), Some(kind), Some(option)) = (
+                AVAudioSessionInterruptionNotification,
+                AVAudioSessionInterruptionTypeKey,
+                AVAudioSessionInterruptionOptionKey,
+            ) else {
+                return;
+            };
+            let info: Retained<AnyObject> = msg_send![objc2::class!(NSMutableDictionary), new];
+            for (key, value) in [
+                (kind, AVAudioSessionInterruptionType::Ended.0),
+                (option, AVAudioSessionInterruptionOptions::ShouldResume.0),
+            ] {
+                let value: Retained<AnyObject> =
+                    msg_send![objc2::class!(NSNumber), numberWithUnsignedInteger: value];
+                let _: () = msg_send![&*info, setObject: &*value, forKey: key];
+            }
+            let center: Retained<AnyObject> =
+                msg_send![objc2::class!(NSNotificationCenter), defaultCenter];
+            let _: () = msg_send![&*center, postNotificationName: name,
+                object: &*AVAudioSession::sharedInstance(), userInfo: &*info];
+        }
+    }
+}
+
+/// Starts sound that an interruption stopped, if nothing holds the audio session any more. The
+/// client calls it on the main thread when the app is active again. It does nothing to sound
+/// that is playing.
+#[cfg(target_os = "ios")]
+pub fn resume_audio() {
+    interruption::resume();
+}
+
 /// Registers the scene delegate class the Info.plist names. Call it on the main thread before
 /// the event loop starts; the client's `app::run` does.
 #[cfg(target_os = "ios")]
 pub fn register_scene_delegate() {
     scene::register();
     keyboard::register();
+    interruption::register();
 }
 
 /// Puts a winit window in the app's window scene, now or as soon as UIKit connects it. The

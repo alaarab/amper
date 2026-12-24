@@ -104,6 +104,7 @@ web-transport-wasm = "0.8"
 web-transport-trait = "0.5"
 quinn = { version = "0.11", default-features = false, features = ["rustls-ring", "runtime-tokio", "bloom", "log", "platform-verifier"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rustls-platform-verifier = "0.7"
 rustls-acme = { version = "0.15", default-features = false, features = ["ring", "tls12", "webpki-roots"] }
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
 tokio = { version = "1", features = ["full"] }
