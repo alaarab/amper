@@ -2365,7 +2365,12 @@ fn randomized_frame_edits_match_fresh_load() -> std::io::Result<()> {
         for local in [true, false] {
             runtime.reset();
             moved_replacement(&mut runtime, local, sample() * 100. - 50.);
+            let parent = random_pose(&mut sample);
+            let angles = std::array::from_fn(|_| 0.3 + sample());
+            spun_replacement(&mut runtime, &mut fresh, local, parent, angles);
         }
+        new_nearest_parent(&mut runtime, &mut fresh, &mut sample);
+        nested_step(&mut runtime, &mut sample);
         for op in [
             "toggle", "scale", "rotate", "apply", "revert", "reload", "detach", "rebuild",
         ] {
@@ -2520,6 +2525,7 @@ fn spun_replacement(
     parent: amper_edit::Transform,
     angles: V,
 ) {
+    use amper_edit::{JsonScene, SceneAdapter};
     let id = "a/c";
     let mut doc = rotating_pair(true);
     doc.get_mut("a").unwrap().transform = parent;
@@ -2535,8 +2541,17 @@ fn spun_replacement(
         };
     };
     switch(&mut doc, local);
+    let show = |r: &mut super::Reload| {
+        for name in [id, "a/c/tip"] {
+            let entity = r.inspected(name).unwrap();
+            r.game
+                .apply(VISUAL, &mut request(entity, 0).at([1.; 3]))
+                .unwrap();
+        }
+    };
     r.reset();
     r.document(doc.clone()).unwrap();
+    show(r);
     let before = r.live_frame(id).unwrap();
     let body = r.inspected(id).unwrap();
     let handle = r.game.sim.entities[&body].handle;
@@ -2558,8 +2573,21 @@ fn spun_replacement(
     switch(&mut doc, !local);
     r.document(doc.clone()).unwrap();
     assert_eq!(r.game.sim.entities[&body].handle, handle);
+    // The reference loads the saved bytes, as a reopened project would.
+    let bytes = JsonScene::new("scene".into(), doc).encode().unwrap();
+    let saved = JsonScene::parse("scene".into(), &bytes).unwrap();
+    assert_eq!(saved.entities[id].local, !local);
     fresh.reset();
-    fresh.document(doc).unwrap();
+    fresh.document(saved.entities).unwrap();
+    show(fresh);
+    assert_eq!(r.visuals().count(), 2);
+    for (actual, expected) in r.visuals().zip(fresh.visuals()) {
+        let dot: f32 = (0..4)
+            .map(|i| actual.rotation[i] * expected.rotation[i])
+            .sum();
+        assert!(dot.abs() > 0.999999, "drawn rotation, local={local}");
+        assert!((0..3).all(|i| (actual.position[i] - expected.position[i]).abs() < 1e-4));
+    }
     for name in [id, "a/c/tip"] {
         let actual = r.live_frame(name).unwrap();
         let expected = fresh.live_frame(name).unwrap();
@@ -2584,4 +2612,82 @@ fn replaced_frame_resets_a_spun_body() {
             [0.3, 0.2, 0.7],
         );
     }
+}
+
+#[cfg(test)]
+fn random_pose(sample: &mut impl FnMut() -> f32) -> amper_edit::Transform {
+    let q = Rotation::from_euler_angles(sample() * 5., sample() * 5., sample() * 5.);
+    let mut pose = amper_edit::Transform {
+        rotation: serde_json::from_value(serde_json::json!([q.i, q.j, q.k, q.w])).unwrap(),
+        ..Default::default()
+    };
+    for i in 0..3 {
+        pose.translation[i] = sample() * 10. - 5.;
+        pose.scale[i] = 0.4 + 3. * sample();
+    }
+    pose
+}
+
+// A row inserted between a body and its old parent takes over the whole branch.
+#[cfg(test)]
+fn new_nearest_parent(
+    r: &mut super::Reload,
+    fresh: &mut super::Reload,
+    sample: &mut impl FnMut() -> f32,
+) {
+    let mut doc = rotating_pair(true);
+    let mut child = doc.remove("a/c").unwrap();
+    child.transform = random_pose(sample);
+    doc.insert("a/b/c".into(), child.clone());
+    child.components.clear();
+    doc.insert("a/b/c/tip".into(), child);
+    r.reset();
+    r.document(doc.clone()).unwrap();
+    let root = r.inspected("a").unwrap();
+    r.game
+        .place(root, [sample() * 9., sample() * 9., sample() * 9.])
+        .unwrap();
+    doc.entry("a/b".into()).or_default().transform = random_pose(sample);
+    r.document(doc.clone()).unwrap();
+    fresh.reset();
+    fresh.document(doc).unwrap();
+    for name in ["a/b/c", "a/b/c/tip"] {
+        let actual = r.live_frame(name).unwrap();
+        let expected = fresh.live_frame(name).unwrap();
+        assert!(
+            actual.translation.abs_diff_eq(expected.translation, 1e-3)
+                && actual.rotation.dot(expected.rotation).abs() > 0.99999,
+            "{name}: {actual:?} vs {expected:?}"
+        );
+    }
+}
+
+// Parent and child bodies both move in one step. The tip keeps its local pose.
+#[cfg(test)]
+fn nested_step(r: &mut super::Reload, sample: &mut impl FnMut() -> f32) {
+    let mut doc = rotating_pair(true);
+    doc.get_mut("a").unwrap().transform = random_pose(sample);
+    let mut tip = doc["a/c"].clone();
+    tip.components.clear();
+    let local = tip.transform;
+    doc.insert("a/c/tip".into(), tip);
+    r.reset();
+    r.document(doc).unwrap();
+    let before = r.live_frame("a/c").unwrap();
+    for name in ["a", "a/c"] {
+        let id = r.inspected(name).unwrap();
+        let body = &mut r.game.world.bodies[r.game.sim.entities[&id].handle.unwrap()];
+        body.set_linvel(vector![sample(), sample(), sample()] * 3., true);
+        body.set_angvel(vector![sample(), sample(), sample()] * 5., true);
+    }
+    r.game.finish(1. / 60., &mut []);
+    let parent = r.live_frame("a/c").unwrap();
+    assert_ne!(parent, before);
+    let expected = parent.compose(local);
+    let actual = r.live_frame("a/c/tip").unwrap();
+    assert!(
+        actual.translation.abs_diff_eq(expected.translation, 1e-4)
+            && actual.rotation.dot(expected.rotation).abs() > 0.99999,
+        "{actual:?} vs {expected:?}"
+    );
 }
