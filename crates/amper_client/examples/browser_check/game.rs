@@ -2,9 +2,12 @@ use amper_client::{
     DataPath, Error,
     app::{Game, InitCx, PresentCx, ShellCx, SimCx, UiCx},
     audio::{Bus, Emit, PlayParams, SoundId},
-    glam::{Affine3A, Mat4},
+    glam::{Affine3A, Mat4, Vec3, camera::rh},
     input::ActionId,
-    render::{Look, MaterialModule, MaterialPass, MaterialPhase, ModelId},
+    render::{
+        Look, MaterialModule, MaterialPass, MaterialPhase, ModelId, PointLight, TargetId,
+        TargetView, wgpu::Color,
+    },
     shell::ShellEvent,
     ui::{Kind, LayerName, MenuActions, ScreenId, SlotId},
 };
@@ -13,6 +16,13 @@ use serde_json::json;
 const BANK: &[u8] = br#"{"tone":{"files":["tone.ogg"],"bus":"ui","limit":4}}"#;
 const TONE: &[u8] = include_bytes!("../../../amper_audio/tests/fixtures/tone.ogg");
 const FONT: &[u8] = include_bytes!("../../../../tests/golden/ui-kit/fonts/Inter-Regular.ttf");
+
+const TARGET: TargetId = TargetId(0);
+const PREVIEW: &[u8] = br#"{
+    "screen": "preview", "layer": "hud",
+    "root": {"image": {"id": "lit", "image": "lit",
+        "style": {"anchor": "top_right", "right": 24, "top": 24, "size": [128, 128]}}}
+}"#;
 
 const SCREEN: &[u8] = br#"{
     "screen": "chat", "layer": "menu", "default_focus": "send",
@@ -60,6 +70,8 @@ pub struct Check {
     canvas: web_sys::Element,
     frames: u64,
     model: ModelId,
+    preview: ScreenId,
+    show_preview: bool,
     asset: serde_json::Value,
     tone: SoundId,
     plays: [u32; 2],
@@ -109,6 +121,10 @@ impl Check {
             .load_font(&DataPath::from_bytes("Inter-Regular.ttf", FONT, 0))?;
         let slot = cx.ui.model().declare("chat.input", Kind::Text);
         cx.ui.model().declare("chat.volume", Kind::Float);
+        cx.ui.register_target_image("lit", TARGET);
+        let preview = cx
+            .ui
+            .load_screen(&DataPath::from_bytes("preview.json", PREVIEW, 0))?;
         let screen = cx
             .ui
             .load_screen(&DataPath::from_bytes("chat.json", SCREEN, 0))?;
@@ -133,6 +149,9 @@ impl Check {
                 label: "browser check quad".into(),
                 source: r#"
                     @fragment fn pixel(v: Fragment) -> @location(0) vec4<f32> {
+                        if frame.point_meta.x > 0u {
+                            return vec4(point_illumination(v.world, v.normal), 1.0);
+                        }
                         return textureSample(base_map, surface_sampler, v.uv);
                     }
                 "#
@@ -144,6 +163,8 @@ impl Check {
         Ok(Self {
             canvas,
             frames: 0,
+            preview,
+            show_preview: false,
             model,
             asset: json!(null),
             tone,
@@ -195,6 +216,30 @@ impl Game for Check {
         cx.camera.set_view_projection(Mat4::IDENTITY);
         cx.scene
             .mesh(self.model, Affine3A::IDENTITY, &Look::default());
+        if self.show_preview {
+            let eye = Vec3::Z * 2.0;
+            let scene = cx.render_target(
+                TARGET,
+                [128; 2],
+                TargetView {
+                    view: rh::view::look_at_mat4(eye, Vec3::ZERO, Vec3::Y),
+                    projection: rh::proj::directx::orthographic(-0.5, 0.5, -0.5, 0.5, 0.1, 4.0),
+                    eye,
+                    clear: Color::TRANSPARENT,
+                    lighting: None,
+                },
+            );
+            let centre = Affine3A::from_translation(Vec3::new(0.0, -0.4, 0.0));
+            scene.mesh(self.model, centre, &Look::default());
+            for (x, intensity) in [(-0.6, 0.3), (0.6, 0.5)] {
+                scene.light(PointLight {
+                    position: Vec3::new(x, 0.0, 0.8),
+                    color: [1.0; 3],
+                    intensity,
+                    radius: 2.0,
+                });
+            }
+        }
         let progress = cx.assets.progress(self.model);
         self.asset = json!({
             "complete": cx.assets.model_complete(self.model),
@@ -210,6 +255,14 @@ impl Game for Check {
         if let Some(command) = self.canvas.get_attribute("data-cmd") {
             let _ = self.canvas.remove_attribute("data-cmd");
             match command.as_str() {
+                "preview" => {
+                    self.show_preview = true;
+                    cx.ui.push(self.preview);
+                }
+                "end-preview" => {
+                    self.show_preview = false;
+                    cx.ui.pop(LayerName::Hud);
+                }
                 "play" => {
                     let voice = cx.audio.play(self.tone, Emit::Ui, &PlayParams::default());
                     self.plays[usize::from(voice.is_none())] += 1;
@@ -286,11 +339,12 @@ impl Game for Check {
         let editing = cx.ui.is_editing();
         self.menu.set_contexts(cx.input, editing, &[]);
         let value = cx.ui.model().text(self.slot).unwrap_or_default().to_owned();
-        let rect = |id| {
-            let screen = cx.ui.top(LayerName::Menu)?;
+        let layer_rect = |layer, id| {
+            let screen = cx.ui.top(layer)?;
             let rect = cx.ui.node_rect(cx.ui.node(screen, id)?)?;
             Some([rect.min.x, rect.min.y, rect.size.x, rect.size.y])
         };
+        let rect = |id| layer_rect(LayerName::Menu, id);
         let stats = cx.audio.stats();
         #[cfg(feature = "net")]
         let net = self.session.as_ref().map(crate::session::Session::state);
@@ -302,6 +356,7 @@ impl Game for Check {
             "game_time": self.game_time,
             "resumed_frame": self.resumed_frame,
             "asset": self.asset,
+            "preview": layer_rect(LayerName::Hud, "lit"),
             "audio": {
                 "played": self.plays[0],
                 "refused": self.plays[1],
