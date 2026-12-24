@@ -1345,12 +1345,11 @@ impl Renderer {
         let bloom_enabled = bloom.is_some();
         let depth_normals = format.depth_normals;
         let capture_mask = format.capture_mask;
+        let initial_fog = setup.fog.as_ref().filter(|_| !setup.fog_disabled);
         let initial = crate::environment::Selection {
             bloom: bloom_enabled,
             exposure: post.exposure.is_some(),
-            grid: setup
-                .fog
-                .as_ref()
+            grid: initial_fog
                 .map(|_| setup.volumetric_fog && crate::fog::Fog::supports_grid(device, preset)),
             ao: screen_occlusion.then_some(crate::environment::Occlusion {
                 normals: ssao_normals,
@@ -1375,7 +1374,7 @@ impl Renderer {
                 .reflections
                 .as_ref()
                 .map(|r| crate::reflections::Pass::new(gpu, preset, r)),
-            fog: setup.fog.as_ref().map(|fog| {
+            fog: initial_fog.map(|fog| {
                 crate::fog::Fog::new(
                     PipelineCtx::with_cache(device, &collector, gpu.cache),
                     preset,
@@ -2964,22 +2963,18 @@ impl Renderer {
 
     /// Whether the last main view had all its supported environment passes ready.
     /// Keep submitting frames while a newly requested pipeline compiles.
+    /// A failed optional pass stays off until the selection changes.
     pub fn environment_ready(&self) -> bool {
         self.environment.ready
     }
 
-    fn switch_environment(
-        &mut self,
-        gpu: &GpuCx<'_>,
-        scene: &Scene,
-        size: [u32; 2],
-    ) -> Result<(), Error> {
+    fn switch_environment(&mut self, gpu: &GpuCx<'_>, scene: &Scene, size: [u32; 2]) {
         let want =
             self.environment
                 .select(scene, self.contact_cap > 0., self.settings.contact_length);
         let old = self.environment.active;
         if old == want && self.environment.idle() {
-            return Ok(());
+            return;
         }
         let device = gpu.device;
         let (next, passes) = self.environment.update(
@@ -2991,9 +2986,9 @@ impl Renderer {
                 token: gpu.token,
             },
             want,
-        )?;
+        );
         if next == old {
-            return Ok(());
+            return;
         }
         self.environment.active = next;
         if next.ao != old.ao || next.grid != old.grid {
@@ -3060,10 +3055,11 @@ impl Renderer {
             }
             if let Some(t) = targets {
                 // Diffusion reads the opaque resolve when SSIL owns it.
-                if t.ssao.as_ref().and_then(Ssao::resolve).is_some()
-                    || next.ao.and_then(|m| m.horizon).is_some_and(|h| h.ssgi)
+                if let Some(diffusion) = &mut t.diffusion
+                    && (t.ssao.as_ref().and_then(Ssao::resolve).is_some()
+                        || next.ao.and_then(|m| m.horizon).is_some_and(|h| h.ssgi))
                 {
-                    t.diffusion = None;
+                    diffusion.inputs = None;
                 }
                 t.ssao = self.ssao.as_ref().map(|ao| {
                     if reuse && let Some(previous) = t.ssao.take() {
@@ -3095,7 +3091,6 @@ impl Renderer {
             timings.active[9] = next.ao.is_some();
             timings.active[10] = next.ao.is_some();
         }
-        Ok(())
     }
 
     fn encode_main(
@@ -3128,7 +3123,7 @@ impl Renderer {
             .size
             .map(|edge| (edge as f32 * scale).round().max(1.0) as u32);
         if cascade.is_none() && !self.warming {
-            self.switch_environment(gpu, frame.scene, size)?;
+            self.switch_environment(gpu, frame.scene, size);
         }
         if cascade.is_none()
             && self
@@ -3507,24 +3502,32 @@ impl Renderer {
             });
         let targets = self.targets.as_mut().expect("targets allocated above");
         if diffuse && targets.diffusion.is_none() {
+            targets.diffusion = Some(crate::post::Diffusion::new(
+                ctx,
+                size,
+                self.reflections.as_ref().is_some_and(|r| r.samples_msaa()),
+            ));
+        }
+        if diffuse
+            && let Some(sss) = &mut targets.diffusion
+            && sss.inputs.is_none()
+        {
             let color = targets
                 .ssao
                 .as_ref()
                 .and_then(Ssao::resolve)
                 .unwrap_or(&targets.color);
-            targets.diffusion = Some(crate::post::Diffusion::new(
-                ctx,
-                size,
+            sss.bind(
+                gpu.device,
                 color,
-                targets.draw_color(),
+                targets.msaa.as_ref().unwrap_or(&targets.color),
                 &targets.depth.texture().create_view(&TextureViewDescriptor {
                     aspect: TextureAspect::DepthOnly,
                     ..Default::default()
                 }),
                 self.uniforms
                     .bind(self.uniforms.frame_offset(0), size_of::<Uniforms>()),
-                self.reflections.as_ref().is_some_and(|r| r.samples_msaa()),
-            ));
+            );
         }
         if !normal_frame && targets.debug.is_none() {
             let present = self
@@ -3631,6 +3634,7 @@ impl Renderer {
             );
         }
         if let Some(sss) = diffusion {
+            let [bind, vertical_bind] = sss.inputs.as_ref().expect("diffusion inputs");
             {
                 let desc = RenderPassDescriptor {
                     label: Some("horizontal scattering"),
@@ -3644,7 +3648,7 @@ impl Renderer {
                 let mut pass = stats.begin_pass(encoder, &desc, FrameStage::Opaque);
                 clip_scene(&mut pass, size);
                 pass.set_pipeline(&sss.horizontal);
-                pass.set_bind_group(0, &sss.bind, &[]);
+                pass.set_bind_group(0, bind, &[]);
                 pass.draw(0..3, 0..1);
                 total_draws += 1;
             }
@@ -3656,7 +3660,7 @@ impl Renderer {
             let mut pass = stats.begin_pass(encoder, &desc, FrameStage::Opaque);
             clip_scene(&mut pass, size);
             pass.set_pipeline(&sss.pipeline);
-            pass.set_bind_group(0, &sss.vertical_bind, &[]);
+            pass.set_bind_group(0, vertical_bind, &[]);
             pass.draw(0..3, 0..1);
             total_draws += 1;
         }
@@ -3756,13 +3760,13 @@ impl Renderer {
             total_draws += self.draw(gpu.cache, &mut pass, MaterialPhase::Silhouette);
         }
         if !self.warming
-            && !frame.scene.skip_fog
+            && !self.environment.skip_fog(frame.scene)
             && let Some((fog, inputs)) = self.fog.as_mut().zip(targets.fog.as_ref())
         {
             let hazy = frame.scene.sky.is_some() && !frame.scene.sky_reflections_only;
-            let previous = frame
-                .scene
-                .fog_override
+            let previous = self
+                .environment
+                .fog_override(frame.scene)
                 .or_else(|| hazy.then(|| fog.medium()))
                 .map(|(density, ambient)| {
                     if hazy && let Some(sky) = &self.sky {
@@ -7718,7 +7722,7 @@ impl Timings {
 }
 
 #[cfg(all(test, target_os = "linux"))]
-mod shared_texture_tests {
+pub(crate) mod shared_texture_tests {
     use std::sync::Arc;
 
     use amper_client_core::Error;
@@ -7729,7 +7733,7 @@ mod shared_texture_tests {
         wgpu::TextureView,
     };
 
-    pub(super) fn device() -> Result<(wgpu::Device, wgpu::Queue), Error> {
+    pub(crate) fn device() -> Result<(wgpu::Device, wgpu::Queue), Error> {
         let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
         descriptor.backends = wgpu::Backends::VULKAN;
         let instance = wgpu::Instance::new(descriptor);

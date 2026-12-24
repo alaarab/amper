@@ -947,21 +947,18 @@ pub struct CameraEffects {
 /// transparency so those passes see ordinary opaque colour and coverage.
 pub(crate) struct Diffusion {
     pub temp: TextureView,
-    pub vertical_bind: BindGroup,
+    vertical_layout: BindGroupLayout,
     pub horizontal: RenderPipeline,
     pub view: TextureView,
     pub pipeline: RenderPipeline,
-    pub bind: BindGroup,
+    layout: BindGroupLayout,
+    pub inputs: Option<[BindGroup; 2]>,
 }
 impl Diffusion {
     /// Creates the High-tier diffuse lighting targets and the two directional blur passes.
     pub fn new(
         ctx: crate::pipeline_stats::PipelineCtx<'_>,
         size: [u32; 2],
-        color: &TextureView,
-        samples: &TextureView,
-        depth: &TextureView,
-        frame: BindingResource,
         preserve_tags: bool,
     ) -> Self {
         let device = ctx.device;
@@ -1010,20 +1007,6 @@ impl Diffusion {
                 ),
             ],
         });
-        let bind = device.create_bind_group(&BindGroupDescriptor {
-            label: Some("diffusion inputs"),
-            layout: &layout,
-            entries: &[
-                view_entry(0, color),
-                view_entry(5, samples),
-                view_entry(1, &view),
-                view_entry(3, depth),
-                BindGroupEntry {
-                    binding: 4,
-                    resource: frame.clone(),
-                },
-            ],
-        });
         let vertical_layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
             label: Some("vertical diffusion"),
             entries: &[
@@ -1032,20 +1015,6 @@ impl Diffusion {
                 texture(2, TextureSampleType::Float { filterable: false }),
                 depth_entry,
                 camera,
-            ],
-        });
-        let vertical_bind = device.create_bind_group(&BindGroupDescriptor {
-            label: Some("vertical diffusion"),
-            layout: &vertical_layout,
-            entries: &[
-                view_entry(0, color),
-                view_entry(1, &view),
-                view_entry(2, &temp),
-                view_entry(3, depth),
-                BindGroupEntry {
-                    binding: 4,
-                    resource: frame,
-                },
             ],
         });
         let filter = |fragment, layout: &BindGroupLayout, samples| {
@@ -1074,9 +1043,49 @@ impl Diffusion {
             view,
             horizontal: filter("horizontal_scene", &layout, 1),
             pipeline: filter("diffuse_scene", &vertical_layout, preset.samples()),
-            vertical_bind,
+            vertical_layout,
             temp,
-            bind,
+            layout,
+            inputs: None,
         }
+    }
+
+    pub fn bind(
+        &mut self,
+        device: &Device,
+        color: &TextureView,
+        samples: &TextureView,
+        depth: &TextureView,
+        frame: BindingResource,
+    ) {
+        let bind = device.create_bind_group(&BindGroupDescriptor {
+            label: Some("diffusion inputs"),
+            layout: &self.layout,
+            entries: &[
+                view_entry(0, color),
+                view_entry(5, samples),
+                view_entry(1, &self.view),
+                view_entry(3, depth),
+                BindGroupEntry {
+                    binding: 4,
+                    resource: frame.clone(),
+                },
+            ],
+        });
+        let vertical_bind = device.create_bind_group(&BindGroupDescriptor {
+            label: Some("vertical diffusion"),
+            layout: &self.vertical_layout,
+            entries: &[
+                view_entry(0, color),
+                view_entry(1, &self.view),
+                view_entry(2, &self.temp),
+                view_entry(3, depth),
+                BindGroupEntry {
+                    binding: 4,
+                    resource: frame,
+                },
+            ],
+        });
+        self.inputs = Some([bind, vertical_bind]);
     }
 }
