@@ -885,7 +885,8 @@ impl Audio {
     /// the path joined to the bank's parent, URL-encoded on the browser.
     /// Failed reads or eager decodes leave previously loaded cues intact.
     /// Browser streaming music is decoded on demand by [Self::music].
-    /// Each clip is its own buffer; use [Self::load_bank_shared] when clips are ranges of one file.
+    /// Each clip is its own buffer; use [Self::load_bank_shared] when clips are ranges of one file or built into the
+    /// program.
     pub fn load_bank_with(
         &mut self,
         path: &DataPath,
@@ -896,7 +897,7 @@ impl Audio {
 
     /// [Self::load_bank_with] for clips that share buffers: the callback returns a whole buffer or
     /// [ClipBytes::slice] of one, and no clip is copied on the way to its decoder. Streamed music keeps its buffer
-    /// alive while the cue is installed.
+    /// alive while the cue is installed. Clips from `include_bytes!` need no buffer: return `ClipBytes::from(bytes)`.
     pub fn load_bank_shared(
         &mut self,
         path: &DataPath,

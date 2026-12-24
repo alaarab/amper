@@ -5,7 +5,7 @@ fn sounds(cx: &mut InitCx<'_>) -> Result<(), Error> {
         0,
     ))?;
     let bank = DataPath::from_bytes("bank.json", &include_bytes!("../assets/bank.json")[..], 0);
-    cx.audio.load_bank_with(&bank, |file| {
+    cx.audio.load_bank_shared(&bank, |file| {
         let bytes: &[u8] = match file.file_name().and_then(|s| s.to_str()) {
             Some("jump.wav") => include_bytes!("../assets/jump.wav"),
             Some("pickup.wav") => include_bytes!("../assets/pickup.wav"),

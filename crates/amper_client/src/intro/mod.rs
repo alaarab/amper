@@ -760,7 +760,7 @@ pub(crate) fn prepare(
         br#"{"amperhall.intro":{"files":["sting.wav"],"bus":"ui"}}"#.as_slice(),
         0,
     );
-    guard(|| audio.load_bank_with(&bank, |_| Ok(STING.into())))?;
+    guard(|| audio.load_bank_shared(&bank, |_| Ok(STING.into())))?;
     Ok(audio.sound("amperhall.intro"))
 }
 
