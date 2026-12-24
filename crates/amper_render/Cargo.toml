@@ -37,6 +37,7 @@ serde_json.workspace = true
 naga = { version = "30.0.2", features = ["wgsl-in", "hlsl-out"], optional = true }
 
 [dev-dependencies]
+wgpu = { workspace = true, features = ["noop"] }
 amper_anim.workspace = true
 pollster.workspace = true
 png.workspace = true

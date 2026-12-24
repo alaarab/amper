@@ -1285,6 +1285,8 @@ pub(crate) struct Program {
     /// shadow passes. Negative infinity where the program has no such pass.
     pub reach: [f32; 2],
     pub can_occlude: bool,
+    /// The shader sees `instance_index`, which a draw's first instance would shift.
+    pub reads_instance_index: bool,
     extra: Vec<TextureView>,
 }
 
@@ -2367,6 +2369,7 @@ impl Program {
             variants: false,
             material_layout: module.material_layout(),
             reach,
+            reads_instance_index: module.source.contains("instance_index"),
             // Depth-fail stencil operations and through-wall passes can contribute
             // even when their entire bounds are behind a solid surface.
             can_occlude: !module.source.contains("frag_depth")

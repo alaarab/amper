@@ -87,6 +87,14 @@ const SOURCE: &str = r#"
         out.clip = frame.view_projection * vec4(out.world, 1.0);
         return out;
     }
+    @vertex fn two_metres_east_per_index(
+        v: Vertex, @builtin(instance_index) index: u32
+    ) -> Fragment {
+        var out = world_vertex(v);
+        out.world.x += 2.0 * f32(index);
+        out.clip = frame.view_projection * vec4(out.world, 1.0);
+        return out;
+    }
 "#;
 
 fn module(label: &str, passes: Vec<MaterialPass>) -> MaterialModule {
@@ -436,6 +444,44 @@ fn an_off_screen_caster_keeps_its_shadow_and_loses_only_its_colour_draw() -> Res
         forwarded < calls,
         "draws sharing state forward it once per pass: {forwarded} of {calls} calls"
     );
+    Ok(())
+}
+
+/// Slabs of different models, each at its place along x.
+fn slabs(vertex: &'static str, places: &[f32]) -> Result<Frame, Error> {
+    let mut setup = setup();
+    let mut scene = Scene::default();
+    scene.mesh(GROUND, Affine3A::IDENTITY, &Look::default());
+    for (i, &x) in places.iter().enumerate() {
+        let id = ModelId(SLAB.0 + i as u32);
+        setup.register_model(id, square(0.1));
+        let pass = MaterialPass::new(MaterialPhase::Opaque, vertex, Some("black"));
+        setup.set_material_module(id, module("culling slabs", vec![pass]));
+        let at = Affine3A::from_translation(Vec3::new(x, 0.2, 0.0));
+        scene.mesh(id, at, &Look::default());
+    }
+    Stage::new(&setup)?.shoot(&scene, Vec3::ZERO)
+}
+
+#[test]
+fn draws_of_different_models_share_one_instance_binding() -> Result<(), Error> {
+    let two = slabs("mesh_vertex", &[-0.5, 0.0])?;
+    let three = slabs("mesh_vertex", &[-0.5, 0.0, 0.5])?;
+    for x in [-0.5, 0.0, 0.5] {
+        assert!(three.brightness(x, 0.05) < 1.0, "the slab at {x} is drawn");
+    }
+    assert_eq!(three.draws, two.draws + 1);
+    // Its material, two vertex buffers and indices. The instances are bound already.
+    assert_eq!(three.state_calls.1 - two.state_calls.1, 4);
+    Ok(())
+}
+
+#[test]
+fn a_shader_that_reads_the_instance_index_still_counts_from_zero() -> Result<(), Error> {
+    let places = [-0.5, 0.0, 0.5];
+    let plain = slabs("mesh_vertex", &places)?;
+    let indexed = slabs("two_metres_east_per_index", &places)?;
+    assert_eq!(indexed.image, plain.image);
     Ok(())
 }
 
