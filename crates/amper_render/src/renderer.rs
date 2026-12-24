@@ -1507,7 +1507,8 @@ impl Renderer {
     }
 
     /// Creates the pipelines of the next `programs` material programs of a [`Warmup::Batched`]
-    /// renderer, with their preview-target variants, without drawing anything. Returns how many
+    /// renderer, with their preview-target variants, without drawing anything. Outside the
+    /// browser several threads build them, and all are finished on return. Returns how many
     /// programs are prepared, or `None` when no warm-up is pending. Creating needs the GPU to
     /// answer each compile; drawing is what waits for a driver to finish the pipelines, so a
     /// browser prepares every program in short steps and then draws them all with
@@ -1519,7 +1520,10 @@ impl Renderer {
         let end = pending.prepared.saturating_add(programs).min(total);
         let range = pending.prepared..end;
         pending.prepared = end;
+        #[cfg(not(target_arch = "wasm32"))]
+        self.build_pipelines(gpu, range.clone(), true);
         self.resolve_programs(gpu, range.clone());
+        // What is left on native: the stock program of a material that was just rejected.
         for program in &self.programs[range] {
             for pipeline in &program.pipelines {
                 pipeline.gpu.get();
@@ -2244,8 +2248,42 @@ impl Renderer {
         Ok(())
     }
 
+    /// Builds the pipelines the pending programs in `range` are checked with side by side, and
+    /// with `loaded` those of the other programs there too.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn build_pipelines(&mut self, gpu: &GpuCx<'_>, range: std::ops::Range<usize>, loaded: bool) {
+        let gpu = &GpuCx {
+            collector: self.collector.clone(),
+            device: gpu.device,
+            queue: gpu.queue,
+            cache: gpu.cache,
+            token: gpu.token,
+        };
+        let mut pending: Vec<_> = self
+            .pending_programs
+            .iter_mut()
+            .filter(|pending| range.contains(&pending.index))
+            .collect();
+        // A pending program's place still holds its stock program, which may never be drawn.
+        let waiting: BTreeSet<usize> = pending.iter().map(|pending| pending.index).collect();
+        let programs = &self.programs;
+        let loaded: Vec<&Program> = range
+            .filter(|index| loaded && !waiting.contains(index))
+            .map(|index| &programs[index])
+            .collect();
+        crate::geometry::prepare_programs(
+            gpu,
+            &self.format,
+            &mut pending,
+            &loaded,
+            crate::pipeline_stats::warmup_threads(gpu.device),
+        );
+    }
+
     fn resolve_programs(&mut self, gpu: &GpuCx<'_>, range: std::ops::Range<usize>) {
         if !self.pending_programs.is_empty() {
+            #[cfg(not(target_arch = "wasm32"))]
+            self.build_pipelines(gpu, range.clone(), false);
             use std::task::{Context, Poll, Waker};
             let gpu = &GpuCx {
                 collector: self.collector.clone(),

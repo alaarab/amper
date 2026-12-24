@@ -357,12 +357,29 @@ pub fn pipeline_threads(device: &Device) -> usize {
     if cfg!(target_arch = "wasm32") {
         return 1;
     }
+    threads_beside(device, 0)
+}
+
+/// Threads that build pipelines while a menu is on screen: [`pipeline_threads`] for a machine
+/// with [`MENU_CORES`] fewer cores. A count asked for by name is taken as it is.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn warmup_threads(device: &Device) -> usize {
+    threads_beside(device, MENU_CORES)
+}
+
+/// Cores a warm-up leaves to the game's main thread and to audio.
+#[cfg(not(target_arch = "wasm32"))]
+const MENU_CORES: usize = 2;
+
+fn threads_beside(device: &Device, busy: usize) -> usize {
     pipeline_threads_for(
         device.adapter_info().backend,
         std::env::var("AMPER_PIPELINE_THREADS")
             .ok()
             .and_then(|threads| threads.parse().ok()),
-        std::thread::available_parallelism().map_or(1, usize::from),
+        std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .saturating_sub(busy),
     )
 }
 
@@ -774,6 +791,21 @@ mod tests {
         assert_eq!(pipeline_threads_for(Dx12, Some(1), 16), 1);
         assert_eq!(pipeline_threads_for(Vulkan, Some(6), 16), 6);
         assert_eq!(pipeline_threads_for(Dx12, Some(0), 16), 1);
+    }
+
+    #[test]
+    fn a_warm_up_leaves_cores_to_the_menu() {
+        use wgpu::Backend::{Dx12, Metal, Vulkan};
+        let beside = |backend, requested, cores: usize| {
+            pipeline_threads_for(backend, requested, cores.saturating_sub(MENU_CORES))
+        };
+        assert_eq!(beside(Vulkan, None, 1), 1);
+        assert_eq!(beside(Vulkan, None, 2), 1);
+        assert_eq!(beside(Vulkan, None, 4), 2);
+        assert_eq!(beside(Metal, None, 8), 4);
+        assert_eq!(beside(Dx12, None, 8), 6);
+        assert_eq!(beside(Dx12, None, 16), 8);
+        assert_eq!(beside(Dx12, Some(3), 4), 3);
     }
 
     #[test]

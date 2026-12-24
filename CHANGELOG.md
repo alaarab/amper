@@ -7,6 +7,12 @@ change a JSON key.
 
 ## [Unreleased]
 
+### Changed
+
+- With `InitCx::menu_first` the material pipelines are built on several threads behind the menu, as the effects
+  already were. They leave two cores to the game and to audio. `AMPER_PIPELINE_THREADS` sets the number, 1 builds them
+  one after another. Which materials are rejected, and the order of their warnings, stays the same.
+
 ## [0.3.22] - 2026-12-24
 
 ### Added

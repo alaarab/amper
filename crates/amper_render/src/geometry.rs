@@ -1191,6 +1191,16 @@ impl Pipeline {
             .as_ref()
     }
 
+    /// The entry point of this pass's diffuse scattering variant, if its shader has one.
+    fn diffusion_fragment(&self) -> Option<&'static str> {
+        let source = &self.variants.as_ref()?.source;
+        match self.state.fragment? {
+            "forward" if source.contains("fn stock_diffusion(") => Some("stock_diffusion"),
+            "studio_forward" if source.contains("fn studio_diffusion(") => Some("studio_diffusion"),
+            _ => None,
+        }
+    }
+
     /// Lazily prepares a diffuse scattering pass for compatible forward shaders, otherwise
     /// yielding none.
     pub fn diffusion(
@@ -1199,13 +1209,7 @@ impl Pipeline {
         format: &GeometryFormat,
     ) -> Option<&RenderPipeline> {
         let variants = self.variants.as_ref()?;
-        let fragment = match self.state.fragment? {
-            "forward" if variants.source.contains("fn stock_diffusion(") => "stock_diffusion",
-            "studio_forward" if variants.source.contains("fn studio_diffusion(") => {
-                "studio_diffusion"
-            }
-            _ => return None,
-        };
+        let fragment = self.diffusion_fragment()?;
         let create = || {
             let mut state = self.state.clone();
             state.fragment = Some(fragment);
@@ -1273,6 +1277,9 @@ impl Pipeline {
 }
 
 pub(crate) struct Program {
+    /// The module's WGSL, which tells [`prepare_programs`] what its pipelines share.
+    #[cfg(not(target_arch = "wasm32"))]
+    source: Arc<Cow<'static, str>>,
     pub emissive: bool,
     /// Base of a family ordered by alpha mode and sidedness.
     pub variants: bool,
@@ -2039,13 +2046,217 @@ impl PendingProgram {
         if self.needs_variants {
             let (_, variants) =
                 checked_creation(gpu.device, || self.program.validate_variants(gpu, format));
-            let check = self
-                .check
-                .get_mut()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let module = std::mem::replace(check, Box::pin(std::future::ready(None)));
-            *check = Box::pin(async move { module.await.or(variants.await) });
-            self.needs_variants = false;
+            self.prepared(variants);
+        }
+    }
+
+    /// Adds the answer for the pipelines to the one for the module, which counts first.
+    fn prepared(&mut self, variants: std::pin::Pin<Box<ShaderCheck>>) {
+        let check = self
+            .check
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let module = std::mem::replace(check, Box::pin(std::future::ready(None)));
+        *check = Box::pin(async move { module.await.or(variants.await) });
+        self.needs_variants = false;
+    }
+}
+
+/// What a material pass can be drawn as. Each is a pipeline of its own.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum PassVariant {
+    Main,
+    Debug,
+    Target,
+    Diffusion,
+}
+
+/// A pipeline [`prepare_programs`] has to build.
+#[cfg(not(target_arch = "wasm32"))]
+struct WarmupJob<'p> {
+    program: &'p Program,
+    pipeline: &'p Pipeline,
+    variant: PassVariant,
+    /// The pending program that is rejected if the device refuses this pipeline.
+    owner: Option<usize>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl<'p> WarmupJob<'p> {
+    /// Identifies the slot the pipeline goes into, or `None` if there is nothing to build.
+    /// Passes that share a pipeline share its slot.
+    fn slot(&self) -> Option<(usize, PassVariant)> {
+        let gpu = &self.pipeline.gpu;
+        if self.variant == PassVariant::Main {
+            return (!gpu.is_ready()).then(|| (Arc::as_ptr(&gpu.0) as usize, self.variant));
+        }
+        let variants = self.pipeline.variants.as_ref()?;
+        let missing = match self.variant {
+            PassVariant::Main => false,
+            PassVariant::Debug => variants.debug.get().is_none(),
+            PassVariant::Target => {
+                self.pipeline.state.blend.is_none() && variants.target.get().is_none()
+            }
+            PassVariant::Diffusion => {
+                self.pipeline.diffusion_fragment().is_some() && variants.diffusion.get().is_none()
+            }
+        };
+        missing.then(|| (Arc::as_ptr(variants) as usize, self.variant))
+    }
+
+    /// The shader stage that takes the time: the fragment stage, or the vertex stage of a pass
+    /// without one. A vertex stage beside a fragment stage is not named: holding every other
+    /// pass back until the first long fragment compile is over costs more than compiling the
+    /// small stage twice.
+    fn stage(&self) -> (Option<&'p str>, usize, &'p str) {
+        let state = &self.pipeline.state;
+        let source: &'p str = &self.program.source;
+        let entry = match self.variant {
+            // Its own module, made from this source and the hook.
+            PassVariant::Debug => {
+                let hook = state.debug_terms.unwrap_or("amper_debug");
+                return (Some(source), self.program.extra.len(), hook);
+            }
+            PassVariant::Diffusion => self.pipeline.diffusion_fragment(),
+            PassVariant::Main | PassVariant::Target => state.fragment,
+        }
+        .unwrap_or(state.vertex);
+        (
+            defines_function(source, entry).then_some(source),
+            self.program.extra.len(),
+            entry,
+        )
+    }
+
+    fn build(&self, ctx: crate::pipeline_stats::PipelineCtx<'_>, format: &GeometryFormat) {
+        match self.variant {
+            PassVariant::Main => {
+                self.pipeline.gpu.get();
+            }
+            PassVariant::Debug => {
+                self.pipeline.debug(ctx, format);
+            }
+            PassVariant::Target => {
+                self.pipeline
+                    .target(ctx.device, format, ctx.collector, ctx.cache);
+            }
+            PassVariant::Diffusion => {
+                self.pipeline.diffusion(ctx, format);
+            }
+        }
+    }
+}
+
+/// Does [`PendingProgram::prepare`] for all of `pending`, and builds the main and target
+/// pipelines of the `loaded` programs, on up to `workers` threads.
+///
+/// The pipelines and the answers are the ones that building in turn gives, for any number of
+/// threads: `pending` first, then `loaded`, each in order. A pipeline several programs share is
+/// built once, and an error in it belongs to the first of them. wgpu keeps error scopes per
+/// thread, so each pipeline has its own.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn prepare_programs(
+    gpu: &GpuCx<'_>,
+    format: &GeometryFormat,
+    pending: &mut [&mut PendingProgram],
+    loaded: &[&Program],
+    workers: usize,
+) {
+    use std::task::{Context, Poll, Waker};
+    let ctx = crate::pipeline_stats::PipelineCtx::with_cache(gpu.device, &gpu.collector, gpu.cache);
+    let programs = pending
+        .iter()
+        .enumerate()
+        .filter(|(_, pending)| pending.needs_variants)
+        .map(|(owner, pending)| (&pending.program, Some(owner)))
+        .chain(loaded.iter().map(|&program| (program, None)));
+    let mut slots = std::collections::BTreeSet::new();
+    let mut jobs = Vec::new();
+    for (program, owner) in programs {
+        for pipeline in &program.pipelines {
+            for variant in [
+                PassVariant::Main,
+                PassVariant::Debug,
+                PassVariant::Target,
+                PassVariant::Diffusion,
+            ] {
+                let wanted = match variant {
+                    PassVariant::Main | PassVariant::Target => true,
+                    PassVariant::Debug | PassVariant::Diffusion => owner.is_some(),
+                };
+                let job = WarmupJob {
+                    program,
+                    pipeline,
+                    variant,
+                    owner,
+                };
+                if wanted && job.slot().is_some_and(|slot| slots.insert(slot)) {
+                    jobs.push(job);
+                }
+            }
+        }
+    }
+    let mut stages = BTreeMap::new();
+    let order = jobs
+        .iter()
+        .map(|job| {
+            let next = stages.len();
+            [Some(*stages.entry(job.stage()).or_insert(next)), None]
+        })
+        .collect();
+    let queue = PrecompileQueue::with_stages(order, stages.len());
+    let built: Vec<OnceLock<Option<wgpu::Error>>> = jobs.iter().map(|_| OnceLock::new()).collect();
+    let build = || {
+        amper_client_core::heap_scope!(Render);
+        while let Some(taken) = queue.take() {
+            let job = &jobs[taken.index];
+            let error = if job.owner.is_some() {
+                let ((), mut check) = checked_creation(ctx.device, || job.build(ctx, format));
+                // Native devices answer at once.
+                match check.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+                    Poll::Ready(error) => error,
+                    Poll::Pending => None,
+                }
+            } else {
+                job.build(ctx, format);
+                None
+            };
+            let _ = built[taken.index].set(error);
+        }
+    };
+    // This thread builds too, so a system that refuses another thread only makes it slower. A
+    // panic in one leaves the others to finish, then reaches the caller.
+    std::thread::scope(|scope| {
+        for _ in 1..workers.min(jobs.len()) {
+            let thread = std::thread::Builder::new().name("pipelines".into());
+            if let Err(error) = thread.spawn_scoped(scope, build) {
+                log::warn!("could not start a pipeline thread: {error}");
+                break;
+            }
+        }
+        build();
+    });
+    let mut errors: Vec<Option<wgpu::Error>> = pending.iter().map(|_| None).collect();
+    for (job, built) in jobs.iter().zip(built) {
+        let error = built.into_inner().expect("every planned pipeline is built");
+        let (Some(owner), Some(error)) = (job.owner, error) else {
+            continue;
+        };
+        // As one scope around the whole program reports it: the first internal error, or the
+        // first validation error if there is none.
+        let internal = |error: &wgpu::Error| matches!(error, wgpu::Error::Internal { .. });
+        let first = &mut errors[owner];
+        if first
+            .as_ref()
+            .is_none_or(|first| internal(&error) && !internal(first))
+        {
+            *first = Some(error);
+        }
+    }
+    for (pending, error) in pending.iter_mut().zip(errors) {
+        if pending.needs_variants {
+            pending.prepared(Box::pin(std::future::ready(error)));
         }
     }
 }
@@ -2356,6 +2567,8 @@ impl Program {
             reach[view] = reach[view].max(cull_slack(pipeline.state.vertex_slack));
         }
         Ok(Self {
+            #[cfg(not(target_arch = "wasm32"))]
+            source: Arc::clone(compiled_material_source),
             layout,
             pipelines,
             has_transparent,
@@ -4773,6 +4986,141 @@ mod tests {
 
         assert!(precompiled.materials > 8);
         assert_eq!(gpu.collector.counts(), precompiled);
+        Ok(())
+    }
+
+    /// Programs as a batched warm-up finds them: nothing built, the custom ones waiting for
+    /// their check behind the stock program that holds their place.
+    struct Waiting {
+        loaded: Vec<Program>,
+        pending: Vec<PendingProgram>,
+    }
+
+    fn waiting(gpu: &GpuCx<'_>, modules: &[MaterialModule]) -> Result<Waiting, Error> {
+        let layouts = Layouts::new(gpu.device, false);
+        let format = format();
+        let mut cache = ProgramCache {
+            defer: true,
+            batched: true,
+            ..Default::default()
+        };
+        let mut loaded = Vec::new();
+        for module in [
+            Program::default_module(false, AlphaMode::Opaque),
+            Program::default_module(true, AlphaMode::Blend),
+        ] {
+            loaded.push(Program::with_textures(
+                gpu,
+                &layouts,
+                &format,
+                &module,
+                Vec::new(),
+                &mut cache,
+            )?);
+        }
+        for (index, module) in modules.iter().enumerate() {
+            Program::checked(
+                gpu,
+                &layouts,
+                &format,
+                module,
+                Vec::new(),
+                &mut cache,
+                index,
+                &module.fallback(),
+            )?;
+        }
+        assert_eq!(cache.pending.len(), modules.len());
+        assert_eq!(gpu.collector.counts().materials, 0, "nothing is built yet");
+        Ok(Waiting {
+            loaded,
+            pending: cache.pending,
+        })
+    }
+
+    /// Every pending program's name and the error it is rejected with.
+    fn answers(pending: Vec<PendingProgram>) -> Vec<(String, Option<String>)> {
+        pending
+            .into_iter()
+            .map(|pending| {
+                let error = pollster::block_on(pending.check.into_inner().unwrap());
+                (pending.label, error.map(|error| error.to_string()))
+            })
+            .collect()
+    }
+
+    /// Custom modules that share a source and pipelines, and two that a device rejects. The
+    /// second of those has two faults, so the order of its errors shows.
+    fn warmup_modules() -> Vec<MaterialModule> {
+        let mut modules: Vec<_> = modules()
+            .into_iter()
+            .filter(|(module, count)| *count == 0 && module.source != DEFAULT_MATERIAL_WGSL)
+            .map(|(module, _)| module)
+            .collect();
+        let mut missing = modules[0].clone();
+        missing.label = "missing fragment".into();
+        missing.source.to_mut().push_str("\n// its own source");
+        missing.passes[1].fragment = Some("absent");
+        let mut twice = modules[0].clone();
+        twice.label = "missing vertex and hook".into();
+        twice.source.to_mut().push_str("\n// another source");
+        twice.passes[0].vertex = "absent_vertex";
+        twice.passes[1].debug_terms = Some("absent_terms");
+        modules.insert(1, missing);
+        modules.push(twice);
+        modules
+    }
+
+    #[test]
+    fn a_warm_up_on_threads_is_the_one_in_turn() -> Result<(), Error> {
+        let (device, queue) = device()?;
+        let modules = warmup_modules();
+        let format = format();
+        let in_turn = {
+            let gpu = GpuCx::new(&device, &queue);
+            let mut waiting = waiting(&gpu, &modules)?;
+            for pending in &mut waiting.pending {
+                pending.prepare(&gpu, &format);
+            }
+            for pipeline in waiting.loaded.iter().flat_map(|program| &program.pipelines) {
+                pipeline.gpu.get();
+                pipeline.target(&device, &format, &gpu.collector, gpu.cache);
+            }
+            (gpu.collector.counts(), answers(waiting.pending))
+        };
+        let rejected: Vec<_> = in_turn
+            .1
+            .iter()
+            .filter(|(_, error)| error.is_some())
+            .map(|(label, _)| label.as_str())
+            .collect();
+        assert_eq!(rejected, ["missing fragment", "missing vertex and hook"]);
+
+        for workers in [1, 2, 4, 64] {
+            let gpu = GpuCx::new(&device, &queue);
+            let mut waiting = waiting(&gpu, &modules)?;
+            let loaded: Vec<_> = waiting.loaded.iter().collect();
+            let mut pending: Vec<_> = waiting.pending.iter_mut().collect();
+            prepare_programs(&gpu, &format, &mut pending, &loaded, workers);
+            let counts = gpu.collector.counts();
+            for pipeline in loaded.iter().flat_map(|program| &program.pipelines) {
+                assert!(pipeline.gpu.is_ready());
+            }
+            prepare_programs(&gpu, &format, &mut pending, &loaded, workers);
+            for pending in pending {
+                pending.prepare(&gpu, &format);
+            }
+            assert_eq!(
+                gpu.collector.counts(),
+                counts,
+                "{workers} threads: a pipeline was built twice"
+            );
+            assert_eq!(
+                (counts, answers(waiting.pending)),
+                in_turn,
+                "{workers} threads"
+            );
+        }
         Ok(())
     }
 
