@@ -17,6 +17,23 @@ cd "$work/game"
 git -c advice.detachedHead=false checkout -q --detach "${AMPER_GAME_REF:-HEAD}"
 git rev-parse HEAD
 # A downstream without a root workspace keeps its client manifest in a subdirectory.
+if [[ -z ${AMPER_GAME_DIR:-} && ! -f Cargo.toml ]]; then
+    AMPER_GAME_DIR=$(git ls-files '*Cargo.toml' | python3 -c '
+import sys, tomllib
+from pathlib import Path
+paths = [Path(line.rstrip("\n")) for line in sys.stdin]
+found = [p.parent for p in paths
+         if tomllib.loads(p.read_text()).get("package", {}).get("name") == sys.argv[1]]
+if len(found) != 1:
+    sys.exit(f"{len(found)} manifests define {sys.argv[1]}: set AMPER_GAME_DIR")
+# Prefer the workspace around the client.
+home = found[0]
+for parent in home.parents:
+    manifest = parent/"Cargo.toml"
+    if manifest.exists() and "workspace" in tomllib.loads(manifest.read_text()):
+        home = parent
+print(home)' "$client")
+fi
 cd "${AMPER_GAME_DIR:-.}"
 python3 - "$root" <<'PY'
 from pathlib import Path
