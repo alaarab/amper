@@ -258,12 +258,7 @@ impl Renderer {
     fn finish_programs(&mut self, gpu: &GpuCx<'_>, programs: &BTreeSet<usize>) {
         self.resolve_programs(gpu, programs);
         // What is left: the stock program of a material that was just rejected.
-        for &program in programs {
-            for pipeline in &self.programs[program].pipelines {
-                pipeline.gpu.get();
-                pipeline.target(gpu.device, &self.format, &self.collector, gpu.cache);
-            }
-        }
+        self.finish_pipelines(gpu, programs);
     }
 
     fn end_later(&mut self, programs: &[usize], draws: usize) {
@@ -553,6 +548,47 @@ mod gpu_tests {
         });
         assert!(renderer.pipeline_warmup().is_some());
         assert_eq!(renderer.pipeline_counts(), whole.pipeline_counts());
+        Ok(())
+    }
+
+    #[test]
+    fn a_game_that_shows_debug_views_has_their_pipelines_before_the_scene() -> Result<(), Error> {
+        let (device, queue) = shared_texture_tests::device()?;
+        let gpu = GpuCx::new(&device, &queue);
+        for asked in [false, true] {
+            for warmup in [Warmup::Now, Warmup::Batched] {
+                let mut setup = RenderSetup::default();
+                setup.preset = Preset::Medium;
+                setup.register_model(MODELS[0], crate::primitives::plane());
+                let material = crate::primitives::unlit_material([0.5, 0., 0.]);
+                setup.set_material_module(MODELS[0], material);
+                setup.prewarm(&[]);
+                if asked {
+                    setup.warm_debug_views();
+                }
+                let mut renderer = Renderer::new_with_warmup(
+                    &gpu,
+                    TextureFormat::Rgba8Unorm,
+                    Preset::Medium,
+                    &setup,
+                    None,
+                    PipelineCollector::default(),
+                    warmup,
+                )?;
+                if warmup == Warmup::Batched {
+                    renderer.leave_unused_variants(true);
+                    renderer.prepare_step(&gpu, usize::MAX);
+                    while renderer.warm_step(&gpu, usize::MAX)?.is_some() {}
+                }
+                let ready = renderer.pipeline_counts().materials;
+                let ctx = PipelineCtx::new(&device, &renderer.collector);
+                for pipeline in renderer.programs.iter().flat_map(|p| &p.pipelines) {
+                    pipeline.debug(ctx, &renderer.format);
+                }
+                let built = renderer.pipeline_counts().materials - ready;
+                assert_eq!(built == 0, asked, "{warmup:?}: {built} built on first use");
+            }
+        }
         Ok(())
     }
 

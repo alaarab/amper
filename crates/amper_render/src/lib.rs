@@ -1661,6 +1661,7 @@ pub struct RenderSetup {
     warm_first: Vec<ModelId>,
     pack_pipelines: Vec<ModelId>,
     pipelines_on_demand: Option<bool>,
+    warm_debug_views: bool,
     /// Enables GPU pass statistics when the adapter supports timestamp queries.
     pub profile_passes: bool,
     character_shading: Vec<(ModelId, [f32; 2])>,
@@ -1717,6 +1718,7 @@ impl Default for RenderSetup {
             warm_first: Vec::new(),
             pack_pipelines: Vec::new(),
             pipelines_on_demand: None,
+            warm_debug_views: false,
             profile_passes: false,
             character_shading: Vec::new(),
             emissive_models: Vec::new(),
@@ -2149,6 +2151,15 @@ impl RenderSetup {
         amper_client_core::heap_scope!(Render);
         self.warm_pipelines = true;
         self.pipelines.extend_from_slice(extra);
+    }
+
+    /// Declares that players can open a material [`DebugView`]. A warm-up
+    /// ([`prewarm`](Self::prewarm)) then builds the debug pipelines of every material, stock ones
+    /// included, also in a build without debug assertions. A game material whose debug hook the
+    /// device rejects draws as stock there. Without this call a release builds each one when a
+    /// frame first draws the view, which holds up that frame. Browsers ignore it.
+    pub fn warm_debug_views(&mut self) {
+        self.warm_debug_views = true;
     }
 
     /// Names the models of the first scene behind a desktop menu. A [`Warmup::Batched`] renderer

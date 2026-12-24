@@ -55,4 +55,7 @@ selection in an unused lane of the existing 1,792-byte frame uniform.
 They add zero uniform and texture bindings to the opaque shader. The
 shadow display uses one depth texture, one comparison sampler, and one
 16-byte uniform. Diagnostic pipelines are created on their first use,
-after startup prewarming.
+after startup prewarming, and that frame waits for them. A native game whose
+players can open a view calls `cx.render.warm_debug_views()` beside
+`cx.render.prewarm(&[])` in its constructor. The warm-up then builds the
+material ones.

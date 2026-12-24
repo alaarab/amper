@@ -58,6 +58,8 @@ in the self-update chapter.
   `Renderer::want_models` puts those a loading screen waits for first. A model whose material is not ready counts as
   missing (`Renderer::model_waits`). A frame that draws one anyway waits for it and is complete.
   `RenderSetup::material_models` lists the models with a material of their own, for a game that names all but some.
+- `RenderSetup::warm_debug_views` has a warm-up build the debug views of all materials, for a game whose players can open
+  one. Without it a release builds them when a view is first drawn, and that frame waits.
 - `RenderStatus::prepare_models` counts a model as ready only when its pipelines are too, and has them built next.
   `RenderStatus::prepare_pipelines` does the same for models that have nothing to load, such as the effect meshes
   `Vfx::recipe_models` lists. `RenderStatus::materials_left` says how many materials still wait.

@@ -376,6 +376,9 @@ pub struct Renderer {
     /// See [`Renderer::leave_unused_variants`].
     #[cfg(not(target_arch = "wasm32"))]
     variants_on_use: bool,
+    /// See [`RenderSetup::warm_debug_views`].
+    #[cfg(not(target_arch = "wasm32"))]
+    debug_views: bool,
     stock_programs: usize,
     staged_models: Vec<ModelId>,
     startup_materials: VecDeque<LazyPipeline>,
@@ -1626,6 +1629,8 @@ impl Renderer {
             pending_warmup: None,
             #[cfg(not(target_arch = "wasm32"))]
             variants_on_use: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            debug_views: setup.warm_debug_views,
             warming: false,
             collector: collector.clone(),
         };
@@ -1654,10 +1659,11 @@ impl Renderer {
     /// their first use, and on a preset that draws no diffuse scattering that variant too. Off
     /// by default, so a shader error in one of them is found while loading and the material is
     /// replaced. When on, it is a warning at the first use. The shell turns it on in builds
-    /// without debug assertions.
+    /// without debug assertions. It stays off for a game that called
+    /// [`RenderSetup::warm_debug_views`].
     #[cfg(not(target_arch = "wasm32"))]
     pub fn leave_unused_variants(&mut self, on: bool) {
-        self.variants_on_use = on;
+        self.variants_on_use = on && !self.debug_views;
     }
 
     /// Creates the pipelines of the next `programs` material programs the first scene of a
@@ -1682,13 +1688,35 @@ impl Renderer {
         self.build_pipelines(gpu, &chosen, true);
         self.resolve_programs(gpu, &chosen);
         // What is left on native: the stock program of a material that was just rejected.
-        for &program in &chosen {
+        self.finish_pipelines(gpu, &chosen);
+        Some(WarmupProgress { done: end, total })
+    }
+
+    /// Builds the pipelines these programs still lack.
+    fn finish_pipelines(&self, gpu: &GpuCx<'_>, programs: &BTreeSet<usize>) {
+        for &program in programs {
             for pipeline in &self.programs[program].pipelines {
                 pipeline.gpu.get();
                 pipeline.target(gpu.device, &self.format, &self.collector, gpu.cache);
             }
         }
-        Some(WarmupProgress { done: end, total })
+        #[cfg(not(target_arch = "wasm32"))]
+        self.finish_debug_views(gpu, programs);
+    }
+
+    /// Builds the debug pipelines a game asked for. Those of its own materials are there: they
+    /// were checked with the material.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn finish_debug_views(&self, gpu: &GpuCx<'_>, programs: &BTreeSet<usize>) {
+        if !self.debug_views {
+            return;
+        }
+        let ctx = PipelineCtx::with_cache(gpu.device, &self.collector, gpu.cache);
+        for &program in programs {
+            for pipeline in &self.programs[program].pipelines {
+                pipeline.debug(ctx, &self.format);
+            }
+        }
     }
 
     /// Draws the next `programs` material programs of a [`Warmup::Batched`] renderer once,
@@ -1739,7 +1767,10 @@ impl Renderer {
         }
         let done = pending.next.saturating_add(programs.max(1)).min(total);
         let chosen = pending.order[pending.next..done].to_vec();
-        self.resolve_programs(gpu, &chosen.iter().copied().collect());
+        let programs: BTreeSet<usize> = chosen.iter().copied().collect();
+        self.resolve_programs(gpu, &programs);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.finish_debug_views(gpu, &programs);
         let draws = self.draw_warm_batch(gpu, self.output, &chosen, wait)?;
         let pending = self.pending_warmup.as_mut().expect("pending warmup");
         pending.next = done;
