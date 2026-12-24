@@ -7,6 +7,15 @@ change a JSON key.
 
 ## [Unreleased]
 
+### Fixed
+
+- Turning off `Effects::reflected_light` also removes the constant sky of `Reflections`. It still brightened every
+  opaque surface, also with screen-space reflections alone.
+- A shader graph accepts a linear KTX2 file as a named map and keeps its values, for roughness, metallic and masks. Such
+  a file was refused before.
+- Submitting the same `MultiMesh` groups in another order, or adding and removing one, no longer uploads the unchanged
+  groups again.
+
 ## [0.3.22] - 2026-12-24
 
 ### Added

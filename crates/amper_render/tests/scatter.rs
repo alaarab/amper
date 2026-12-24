@@ -540,6 +540,76 @@ fn scatter_scene_pass() -> Result<(), Error> {
 }
 
 #[test]
+fn scatter_streams_survive_reordering() -> Result<(), Error> {
+    use amper_client_core::PaletteArena;
+    use amper_render::{FrameGpu, GpuCx, RenderSetup, Renderer, Scene, SceneOverlays};
+    let (d, q) = device()?;
+    let gpu = GpuCx::new(&d, &q);
+    let view = d
+        .create_texture(&TextureDescriptor {
+            label: None,
+            size: Extent3d {
+                width: SIDE,
+                height: SIDE,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: FORMAT,
+            usage: TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        })
+        .create_view(&Default::default());
+    let id = amper_render::ModelId(14);
+    let mut setup = RenderSetup::default();
+    setup.register_model(id, amper_render::primitives::cuboid());
+    let group = |count: usize| {
+        let item = Placement::new(Affine3A::IDENTITY, [1.; 4], [0.; 4]);
+        std::sync::Arc::new(MultiMesh::new(vec![item; count], 4., 1., 0.))
+    };
+    let [a, b, c] = [1, 2, 3].map(group);
+    let mut renderer = Renderer::new(&gpu, FORMAT, Preset::Medium, &setup)?;
+    let mut uploaded = |groups: &[&std::sync::Arc<MultiMesh>]| -> Result<usize, Error> {
+        let mut scene = Scene::default();
+        for group in groups {
+            group.submit(&mut scene, id, [0., 0.01, 0.03], None);
+        }
+        let mut encoder = d.create_command_encoder(&Default::default());
+        renderer.encode(
+            &gpu,
+            &mut encoder,
+            &view,
+            &FrameGpu {
+                time: Default::default(),
+                size: [SIDE; 2],
+                scene: &scene,
+                palettes: &PaletteArena::new(0, 0),
+                view_projection: Mat4::IDENTITY,
+                view: None,
+                eye: None,
+                render_scale: 1.,
+            },
+            &Default::default(),
+            SceneOverlays::default(),
+        )?;
+        q.submit([encoder.finish()]);
+        Ok(renderer.frame_stats().uploads.instance_bytes)
+    };
+    let one = uploaded(&[&a])?;
+    assert!(one > 0);
+    assert_eq!(uploaded(&[&a, &b])?, 2 * one);
+    assert_eq!(uploaded(&[&b, &a])?, 0, "swapped");
+    assert_eq!(uploaded(&[&c, &b, &a])?, 3 * one, "inserted first");
+    assert_eq!(uploaded(&[&b, &a])?, 0, "first removed");
+    assert_eq!(uploaded(&[&b, &c, &a])?, 3 * one, "c was dropped");
+    // The same group twice needs a stream for each, and keeps both.
+    assert_eq!(uploaded(&[&a, &b, &a])?, one);
+    assert_eq!(uploaded(&[&a, &a, &b])?, 0);
+    Ok(())
+}
+
+#[test]
 fn scatter_depth_tiles() {
     let mut grid = DepthTiles::new([32, 32], Mat4::IDENTITY);
     grid.triangle([

@@ -3497,7 +3497,8 @@ impl Renderer {
                 && let Some((r, inputs)) =
                     self.reflections.as_ref().zip(targets.reflections.as_ref())
             {
-                total_draws += r.draw(encoder, inputs, targets.draw_color(), stats);
+                let lit = (frame.scene.environment).is_none_or(|effects| effects.reflected_light);
+                total_draws += r.draw(encoder, inputs, targets.draw_color(), lit, stats);
             }
             if let Some((ssao, ao_targets)) = ao {
                 ssao.estimate(encoder, ao_targets, targets.draw_color(), timing(9), stats);
