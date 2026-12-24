@@ -1130,6 +1130,54 @@ fn reflection_respects_msaa_diagonal_coverage() -> Result<(), Error> {
 }
 
 #[test]
+fn reflected_light_switch_removes_the_reflection_sky() -> Result<(), Error> {
+    let (device, queue) = device()?;
+    let gpu = GpuCx::new(&device, &queue);
+    let id = ModelId(0xff05);
+    for preset in [Preset::High, Preset::Medium] {
+        for screen_space in [false, true] {
+            let mut setup = RenderSetup::default();
+            setup.post.ssao = None;
+            setup.register_model(id, crease());
+            let mut scene = Scene::default();
+            scene.mesh(id, Affine3A::IDENTITY, &Look::default());
+            let mut draw = |renderer: &mut Renderer, reflected_light| {
+                amper_render::environment::Effects {
+                    reflected_light,
+                    ..Default::default()
+                }
+                .apply(&mut scene, Default::default());
+                capture(&gpu, renderer, &scene, SceneOverlays::default())
+            };
+            let config = amper_render::Reflections {
+                strength: 0.8,
+                screen_space,
+                sky: [0., 0., 1.],
+                ..Default::default()
+            };
+            setup.reflections = Some(amper_render::Reflections {
+                sky: [0.; 3],
+                ..config.clone()
+            });
+            let mut renderer = Renderer::new(&gpu, FORMAT, preset, &setup)?;
+            let black = draw(&mut renderer, false)?;
+            setup.reflections = Some(config);
+            let mut renderer = Renderer::new(&gpu, FORMAT, preset, &setup)?;
+            let on = draw(&mut renderer, true)?;
+            let off = draw(&mut renderer, false)?;
+            let blue = |image: &[u8]| pixel(image, 24, 32)[2];
+            assert!(
+                blue(&on) > blue(&black) + 40,
+                "{preset:?} {screen_space} has no sky to remove"
+            );
+            assert!(off == black, "{preset:?} {screen_space} keeps the sky");
+            assert!(draw(&mut renderer, true)? == on, "the switch is not final");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn ssr_uses_the_nearest_covered_sample_color() -> Result<(), Error> {
     let (device, queue) = device()?;
     let gpu = GpuCx::new(&device, &queue);

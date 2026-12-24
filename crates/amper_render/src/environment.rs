@@ -36,7 +36,8 @@ impl WorldEnvironment {
 pub struct Effects {
     /// Ambient lighting multiplier from 0 to 4.
     pub ambient_energy: f32,
-    /// Whether to include reflected environment light.
+    /// Whether surfaces reflect the sky, including [`Reflections::sky`](crate::Reflections::sky).
+    /// Local reflection probes and screen-space hits stay.
     pub reflected_light: bool,
     /// Curve used to map scene brightness into display colours.
     pub tonemapper: Tonemapper,

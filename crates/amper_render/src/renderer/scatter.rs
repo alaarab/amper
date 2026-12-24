@@ -49,11 +49,14 @@ impl Renderer {
                     continue;
                 }
                 let key = (id.0, index, self.models.generation);
-                if self
-                    .scatter
-                    .get(slot)
-                    .is_none_or(|item| item.key != key || !Arc::ptr_eq(&item.mesh, &entry.mesh))
-                {
+                // Earlier slots already belong to this frame. Look past them, so a stream
+                // survives a change in the submission order.
+                let kept = self.scatter[slot..]
+                    .iter()
+                    .position(|item| item.key == key && Arc::ptr_eq(&item.mesh, &entry.mesh));
+                if let Some(ahead) = kept {
+                    self.scatter[slot..=slot + ahead].rotate_right(1);
+                } else {
                     let rgb = self.capture_classes.get(&id.0).copied().unwrap_or_default();
                     let instances: Vec<_> = entry
                         .mesh
@@ -80,16 +83,8 @@ impl Renderer {
                         instance_bytes: bytes.len(),
                         ..Default::default()
                     });
-                    let item = Cached {
-                        mesh: entry.mesh.clone(),
-                        key,
-                        buffer,
-                    };
-                    if slot == self.scatter.len() {
-                        self.scatter.push(item)
-                    } else {
-                        self.scatter[slot] = item
-                    }
+                    let mesh = entry.mesh.clone();
+                    self.scatter.insert(slot, Cached { mesh, key, buffer });
                 }
                 for (part, primitive) in mesh.primitives.iter().enumerate() {
                     let pipelines = &self.programs[primitive.program].pipelines;
