@@ -7,6 +7,10 @@ change a JSON key.
 
 ## [Unreleased]
 
+### Fixed
+
+- Mesh and shadow draws share the instance buffer binding even when another vertex entry point reads `instance_index`.
+
 ## [0.3.22] - 2026-12-24
 
 ### Added

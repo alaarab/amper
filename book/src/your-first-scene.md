@@ -119,6 +119,9 @@ The shadow pass writes depth only. The opaque pass uses the engine's `mesh_verte
 solids call `material(true)`. For stock lit primitives, use `primitives::lit_material_shadowed` on models that
 should cast shadows. Stock lit primitives still need a custom fragment to receive them.
 
+On backends that support a nonzero first instance, draws using `mesh_vertex` or `shadow_vertex` can share one
+instance buffer binding. A custom vertex entry point that reads `instance_index` still counts from zero per draw.
+
 ## Setup
 
 The constructor registers geometry, assigns materials, picks a quality preset and sets the lighting:

@@ -5163,7 +5163,11 @@ impl Renderer {
         });
         pass.set_bind_group(1, material, &[]);
         pass.set_vertex_buffer(0, part.vertices.slice(..));
-        let (offset, first) = if self.first_instance && !program.reads_instance_index {
+        // The stock entry points take only vertex attributes, even in a module
+        // that also defines a custom entry point with an instance index.
+        let reads_index = program.reads_instance_index
+            && !matches!(pipeline.state.vertex, "mesh_vertex" | "shadow_vertex");
+        let (offset, first) = if self.first_instance && !reads_index {
             (0, draw.instance)
         } else {
             let offset = u64::from(draw.instance) * size_of::<Instance>() as u64;

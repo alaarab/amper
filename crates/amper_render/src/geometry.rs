@@ -1285,7 +1285,7 @@ pub(crate) struct Program {
     /// shadow passes. Negative infinity where the program has no such pass.
     pub reach: [f32; 2],
     pub can_occlude: bool,
-    /// The shader sees `instance_index`, which a draw's first instance would shift.
+    /// A custom vertex entry point may read `instance_index`.
     pub reads_instance_index: bool,
     extra: Vec<TextureView>,
 }
