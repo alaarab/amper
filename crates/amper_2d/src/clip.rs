@@ -85,7 +85,7 @@ fn seconds_at(ms: f64) -> f32 {
 }
 
 fn milliseconds(seconds: f32) -> f64 {
-    let ms = f64::from(seconds.max(0.)) * 1000.;
+    let ms = f64::from(if seconds > 0. { seconds } else { 0. }) * 1000.;
     let boundary = ms.round();
     // Snap only the f32 representing the boundary. Its neighbours stay on their own sides.
     if seconds_at(boundary) == seconds {

@@ -1958,7 +1958,7 @@ fn a_full_quad_queue_gives_up_cosmetic_quads_for_gameplay_ones() {
 fn every_preset_can_receive_its_full_point_light_budget() {
     use amper_render::Preset;
 
-    let mut vfx = Vfx::with_capacity(1);
+    let vfx = Vfx::with_capacity(1);
     assert!(vfx.lights.capacity() >= Preset::High.point_light_budget());
     assert!(vfx.lights.capacity() >= Preset::Medium.point_light_budget());
 }
