@@ -1977,12 +1977,7 @@ impl ProgramCache {
         };
         // This thread builds too. A worker that panics takes the constructor down with it,
         // as the same failure does when the pipelines are built one after another.
-        std::thread::scope(|scope| {
-            for _ in 1..workers.min(planned.len()) {
-                scope.spawn(build);
-            }
-            build();
-        });
+        crate::pipeline_stats::drain_on_threads(workers.min(planned.len()), build);
         for (planned, pipeline) in planned.into_iter().zip(pipelines) {
             let gpu = LazyPipeline::ready(
                 pipeline
@@ -2371,18 +2366,7 @@ pub(crate) fn prepare_programs(
             let _ = built[taken.index].set(error);
         }
     };
-    // This thread builds too, so a system that refuses another thread only makes it slower. A
-    // panic in one leaves the others to finish, then reaches the caller.
-    std::thread::scope(|scope| {
-        for _ in 1..workers.min(jobs.len()) {
-            let thread = std::thread::Builder::new().name("pipelines".into());
-            if let Err(error) = thread.spawn_scoped(scope, build) {
-                log::warn!("could not start a pipeline thread: {error}");
-                break;
-            }
-        }
-        build();
-    });
+    crate::pipeline_stats::drain_on_threads(workers.min(jobs.len()), build);
     let mut errors: Vec<Option<wgpu::Error>> = pending.iter().map(|_| None).collect();
     for ((owner, _), error) in shaders.iter().zip(refused) {
         if let (Some(owner), Some(error)) = (*owner, error) {

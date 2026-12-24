@@ -1376,10 +1376,15 @@ impl Renderer {
         #[cfg(not(target_arch = "wasm32"))]
         let ahead = std::thread::scope(|scope| {
             let effects = (workers > 1).then(|| {
-                scope.spawn(|| {
-                    amper_client_core::heap_scope!(Render);
-                    (build_ssao(), build_effects())
-                })
+                // A system that refuses the thread leaves its part to this one, below.
+                std::thread::Builder::new()
+                    .name("effect pipelines".into())
+                    .spawn_scoped(scope, || {
+                        amper_client_core::heap_scope!(Render);
+                        (build_ssao(), build_effects())
+                    })
+                    .inspect_err(|error| log::warn!("could not start a pipeline thread: {error}"))
+                    .ok()
             });
             // Stock passes can be planned individually. Game materials
             // need validation scopes around a whole program below.
@@ -1393,7 +1398,7 @@ impl Renderer {
                     .map(|module| (module, 0)),
                 workers,
             );
-            effects.map(|effects| {
+            effects.flatten().map(|effects| {
                 effects
                     .join()
                     .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
@@ -1532,7 +1537,10 @@ impl Renderer {
             ..Default::default()
         });
         #[cfg(not(target_arch = "wasm32"))]
-        let (ssao, effects) = ahead.unwrap_or_else(|| (ssao, build_effects()));
+        let (ssao, effects) = ahead.unwrap_or_else(|| {
+            let ssao = if workers < 2 { ssao } else { build_ssao() };
+            (ssao, build_effects())
+        });
         #[cfg(target_arch = "wasm32")]
         let effects = build_effects();
         let (depth_copy, bloom, post, multiply, scene_multiply) = effects?;

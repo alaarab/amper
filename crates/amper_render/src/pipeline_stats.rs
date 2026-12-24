@@ -427,6 +427,32 @@ fn pipeline_threads_for(backend: wgpu::Backend, requested: Option<usize>, cores:
         .max(1)
 }
 
+/// Runs `work` on up to `threads` threads, this one among them. `work` returns when nothing is
+/// left to take, so if the system refuses a thread, those that run do its share. A panic in one
+/// panics here once the others are done.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn drain_on_threads(threads: usize, work: impl Fn() + Sync) {
+    drain_with(std::thread::Builder::new, threads, &work);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn drain_with(
+    builder: impl Fn() -> std::thread::Builder,
+    threads: usize,
+    work: &(impl Fn() + Sync),
+) {
+    std::thread::scope(|scope| {
+        for _ in 1..threads {
+            let thread = builder().name("pipelines".into());
+            if let Err(error) = thread.spawn_scoped(scope, work) {
+                log::warn!("could not start a pipeline thread: {error}");
+                break;
+            }
+        }
+        work();
+    });
+}
+
 /// Runs `build` for every index below `count` on up to `threads` threads, this one among
 /// them, and returns the results in index order. A build that panics panics here.
 #[cfg(not(target_arch = "wasm32"))]
@@ -448,12 +474,7 @@ pub fn build_on_threads<T: Send + Sync>(
             let _ = slot.set(build(index));
         }
     };
-    std::thread::scope(|scope| {
-        for _ in 1..threads.min(count) {
-            scope.spawn(work);
-        }
-        work();
-    });
+    drain_on_threads(threads.min(count), work);
     built
         .into_iter()
         .map(|slot| slot.into_inner().expect("every index is built"))
@@ -854,6 +875,23 @@ mod tests {
             assert_eq!(built, (0..9).map(|index| index * index).collect::<Vec<_>>());
         }
         assert!(build_on_threads(4, 0, |index| index).is_empty());
+    }
+
+    // A stack larger than the address space is refused like a thread too many.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_refused_thread_leaves_its_share_to_the_others() {
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+        let (next, done) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let work = || {
+            while next.fetch_add(1, Relaxed) < 9 {
+                done.fetch_add(1, Relaxed);
+            }
+        };
+        let refused = || std::thread::Builder::new().stack_size(1 << 60);
+        assert!(refused().spawn(|| ()).is_err());
+        drain_with(refused, 4, &work);
+        assert_eq!(done.load(Relaxed), 9);
     }
 
     #[test]
