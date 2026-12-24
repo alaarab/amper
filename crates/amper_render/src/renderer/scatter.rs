@@ -6,7 +6,8 @@ use wgpu::util::DeviceExt;
 
 pub(super) struct Cached {
     mesh: Arc<MultiMesh>,
-    key: (u32, usize, u64),
+    /// All that the stream takes from the model, which can change without it.
+    key: (Mat4, [u8; 3]),
     pub(super) buffer: Buffer,
 }
 
@@ -48,7 +49,8 @@ impl Renderer {
                 if !levels.contains(&Some(mesh.lod)) {
                     continue;
                 }
-                let key = (id.0, index, self.models.generation);
+                let rgb = self.capture_classes.get(&id.0).copied().unwrap_or_default();
+                let key = (mesh.transform, rgb);
                 // Earlier slots already belong to this frame. Look past them, so a stream
                 // survives a change in the submission order.
                 let kept = self.scatter[slot..]
@@ -57,7 +59,6 @@ impl Renderer {
                 if let Some(ahead) = kept {
                     self.scatter[slot..=slot + ahead].rotate_right(1);
                 } else {
-                    let rgb = self.capture_classes.get(&id.0).copied().unwrap_or_default();
                     let instances: Vec<_> = entry
                         .mesh
                         .data

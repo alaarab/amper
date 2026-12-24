@@ -284,6 +284,9 @@ pub struct Renderer {
     world_instances: Buffer,
     defaults: AssetDefaults,
     sky: Option<crate::sky::Pass>,
+    /// The main view's sky radiance, once a target with a sky takes turns in the cube that
+    /// materials sample. Before that the main view bakes into that cube itself.
+    main_sky: Option<TextureView>,
     asset_upload_budget: AssetUploadBudget,
     #[cfg(all(debug_assertions, feature = "dev", not(target_arch = "wasm32")))]
     live_shaders: Vec<live::Shader>,
@@ -293,6 +296,8 @@ pub struct Renderer {
     fallback_programs: Vec<(usize, Program)>,
     custom: BTreeMap<u32, ModelStyle>,
     models: Models,
+    /// Entries of `models` made by [`Self::copy_model`].
+    model_copies: std::collections::BTreeSet<u32>,
     variants: Vec<MaterialVariant>,
     variant_bindings: BTreeMap<(u32, MaterialVariantId), VariantBindings>,
     asset_unload_epoch: u64,
@@ -1382,6 +1387,7 @@ impl Renderer {
             world_instances,
             defaults,
             sky: None,
+            main_sky: None,
             asset_upload_budget,
             stock_programs: default_modules.len(),
             staged_models: if staged {
@@ -1416,6 +1422,7 @@ impl Renderer {
             fallback_programs,
             custom,
             models: Models::new(models),
+            model_copies: Default::default(),
             variants: setup.variants.clone(),
             variant_bindings: BTreeMap::new(),
             asset_unload_epoch: 0,
@@ -2361,19 +2368,21 @@ impl Renderer {
     /// Both renderers must serve the same `Assets` store, because uploads key only by model id.
     pub fn take_models(&mut self, gpu: &GpuCx<'_>, previous: &mut Self) {
         // The same setup assigns custom programs the same indices in both renderers.
-        for (id, (revision, mut model)) in previous
-            .models
-            .edit()
-            .extract_if(.., |_, (revision, _)| *revision != u64::MAX)
+        for (id, (revision, mut model)) in
+            previous.models.edit().extract_if(.., |id, (revision, _)| {
+                *revision != u64::MAX || previous.model_copies.contains(id)
+            })
         {
+            let copy = previous.model_copies.contains(&id);
             let streaming = model.is_streaming();
             model.rebind(gpu, &self.programs, &self.defaults, None);
             self.models.edit().insert(id, (revision, model));
             // The rebuilt renderer holds this upload too; streaming models report their own Ready.
-            if !streaming {
+            if !streaming && !copy {
                 self.uploads.push((ModelId(id), revision));
             }
         }
+        self.model_copies.append(&mut previous.model_copies);
         self.failed_models.append(&mut previous.failed_models);
         self.reload_requests.append(&mut previous.reload_requests);
         self.requested_reloads
@@ -2731,6 +2740,16 @@ impl Renderer {
             );
             let energy = frame.scene.environment.unwrap_or_default().ambient_energy;
             uniform.sh = sky.sh.map(|v| (v * energy).extend(0.).to_array());
+            if self.defaults.sky_slot() && gpu.device.adapter_info().backend != Backend::Gl {
+                if self.main_sky.is_none() {
+                    self.main_sky = Some(crate::sky::cube(gpu, preset));
+                    if let Some(sky) = &mut self.sky {
+                        sky.forget();
+                    }
+                }
+                crate::sky::copy_cube(encoder, cube, self.defaults.sky());
+                uniform.sh[0][3] = sky.lod;
+            }
         }
         if frame
             .scene
@@ -3061,7 +3080,7 @@ impl Renderer {
             self.ao_previous.2 = 0;
         }
         if let Some(source) = &frame.scene.sky {
-            let cube = self.defaults.sky();
+            let cube = self.main_sky.as_ref().unwrap_or(self.defaults.sky());
             let sky = self
                 .sky
                 .get_or_insert_with(|| crate::sky::Pass::new(gpu, preset, self.format.depth, cube));
@@ -3077,6 +3096,9 @@ impl Renderer {
                     .sun,
                 frame.view_projection.inverse(),
             );
+            if let Some(cube) = &self.main_sky {
+                crate::sky::copy_cube(encoder, cube, self.defaults.sky());
+            }
         }
         let gi_view = self.write_uniforms(gpu.queue, frame, size, stats)?;
         stats.record_uploads(FrameUploads {
@@ -3922,9 +3944,7 @@ impl Renderer {
             None
         };
         let strengths = match selected {
-            Some(lights) => {
-                crate::shadows::light_strengths(&lights[..frame.scene.lights.len()], budget)
-            }
+            Some(lights) => crate::shadows::light_strengths(lights, budget),
             None if target.is_some() => [1.; 32],
             None => self.local.strengths,
         };

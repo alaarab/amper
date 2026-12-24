@@ -36,6 +36,9 @@ in the self-update chapter.
 - `ClipBytes` can be made from a `&'static [u8]`, so sounds built in with `include_bytes!` are read where they are.
   Return `ClipBytes::from(bytes)` from `load_bank_shared` or `load_bank_deferred_shared`. Streamed music and clips
   loaded on demand no longer keep a second copy of their encoded bytes in memory. Projects made with `amper new` do so.
+- GPU particles take `"world_space": true` in a recipe's `gpu` block. They stay where a moving emitter left them instead
+  of following it, for smoke behind a vehicle or sparks from a swinging blade.
+- `Renderer::copy_model` gives an instance its own morph blend. The copy shares buffers and textures with the model.
 
 ### Fixed
 
@@ -52,6 +55,13 @@ in the self-update chapter.
 - In the script editor F6 also returns from a definition in the same script, to the exact place F12 was pressed.
 - The release policy says that 0.3 patch releases do more than fix bugs, and `docs/ci.md` says what checks the
   starters.
+- Bright lights outside the picture no longer push out visible ones when a scene has more than 256 lights, or more than
+  32 lights from effects. A scene now keeps every light and each view picks its own.
+- A smooth surface in an off-screen target mirrors the sky of its own scene as sharply as in the main view. It showed a
+  blurred approximation. WebGL2 still does.
+- Sky lighting is right at once when the sun jumps back past the hour it was baked for. It could first show the hour
+  before the jump.
+- Loading a model no longer uploads the placements of every `MultiMesh` group again.
 - Deserializing display settings with a preset and no quality block now uses the preset's options.
 - Reloading a scene that switches a spinning physics body between Local and World puts the body and its attached
   children at the new pose. The body kept its simulated rotation when its physics settings were unchanged.

@@ -569,13 +569,15 @@ fn scatter_streams_survive_reordering() -> Result<(), Error> {
         std::sync::Arc::new(MultiMesh::new(vec![item; count], 4., 1., 0.))
     };
     let [a, b, c] = [1, 2, 3].map(group);
-    let mut renderer = Renderer::new(&gpu, FORMAT, Preset::Medium, &setup)?;
-    let mut uploaded = |groups: &[&std::sync::Arc<MultiMesh>]| -> Result<usize, Error> {
+    let renderer = Renderer::new(&gpu, FORMAT, Preset::Medium, &setup)?;
+    let renderer = std::cell::RefCell::new(renderer);
+    let uploaded = |groups: &[&std::sync::Arc<MultiMesh>]| -> Result<usize, Error> {
         let mut scene = Scene::default();
         for group in groups {
             group.submit(&mut scene, id, [0., 0.01, 0.03], None);
         }
         let mut encoder = d.create_command_encoder(&Default::default());
+        let mut renderer = renderer.borrow_mut();
         renderer.encode(
             &gpu,
             &mut encoder,
@@ -606,6 +608,15 @@ fn scatter_streams_survive_reordering() -> Result<(), Error> {
     // The same group twice needs a stream for each, and keeps both.
     assert_eq!(uploaded(&[&a, &b, &a])?, one);
     assert_eq!(uploaded(&[&a, &a, &b])?, 0);
+    renderer.borrow_mut().asset_event(
+        &gpu,
+        amper_assets::AssetEvent::GeometryReady {
+            id: amper_render::ModelId(15),
+            revision: 1,
+            model: std::sync::Arc::new(amper_render::primitives::cuboid()),
+        },
+    )?;
+    assert_eq!(uploaded(&[&a, &a, &b])?, 0, "another model loaded");
     Ok(())
 }
 

@@ -9,7 +9,12 @@
    `renderer.set_morph_vertices(device, model, mesh, primitive, &vertices)`
    before encoding. Check that it returns true. Keep vertex order, joint
    weights and topology fixed. Set bounds large enough for every pose.
-   Use a separate model ID for each independent blend. This API takes
+   All draws of a model share its blend. For an instance with its own, call
+   `renderer.copy_model(model, copy)` once with an unused ID, submit the
+   instance as `copy` and morph that ID. Copies share buffers and textures, so
+   each costs only the primitives you morph. Capture classes and other setup
+   made for the first ID do not follow. Free a copy with
+   `renderer.remove_model_copy(copy)`. This API takes
    packed vertices directly. The glTF importer rejects
    files containing morph targets.
 4. Give each moving entity a stable ID. For example, call
