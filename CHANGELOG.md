@@ -25,6 +25,8 @@ change a JSON key.
 - `ModuleTexture::from_source` takes a material texture as a name and a `TextureSource`. The source decodes it when it
   uploads, one texture at a time, and the pixels are dropped right after, so a game no longer holds all of them at once
   before the first upload.
+- `Audio::set_compact_samples` keeps decoded clips with 16 bits a sample instead of 32, in half the memory, for a device
+  with little of it. It is off by default.
 
 ### Changed
 

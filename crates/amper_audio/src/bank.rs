@@ -242,7 +242,7 @@ pub(crate) struct MusicFrames {
 pub(crate) struct Clip {
     pub sample_rate: u32,
     pub samples: ClipSamples,
-    /// A mono clip expanded for Kira's static music resampler, filled on first music use.
+    /// A mono or compact clip expanded for Kira's static music resampler, filled on first music use.
     stereo: OnceLock<MusicFrames>,
     /// The charge for this clip's own sample buffer.
     samples_charge: Arc<ByteCharge>,
@@ -252,24 +252,76 @@ pub(crate) struct Clip {
 pub(crate) enum ClipSamples {
     Mono(Arc<[f32]>),
     Stereo(Arc<[Frame]>),
+    /// Either layout in half the memory ([`Clip::compact`]): `scale` times each value, stereo pairs interleaved.
+    Compact {
+        samples: Arc<[i16]>,
+        stereo: bool,
+        scale: f32,
+    },
+}
+
+impl ClipSamples {
+    fn bytes(&self) -> usize {
+        match self {
+            Self::Mono(samples) => size_of_val(samples.as_ref()),
+            Self::Stereo(frames) => size_of_val(frames.as_ref()),
+            Self::Compact { samples, .. } => size_of_val(samples.as_ref()),
+        }
+    }
 }
 
 impl Clip {
     /// The size of the clip's own sample buffer.
     pub fn buffer_bytes(&self) -> usize {
-        match &self.samples {
-            ClipSamples::Mono(samples) => size_of_val(samples.as_ref()),
-            ClipSamples::Stereo(frames) => size_of_val(frames.as_ref()),
+        self.samples.bytes()
+    }
+
+    /// The same clip with 16 bits a sample. Audio from a source of 16 bits or fewer keeps its exact values. Other
+    /// audio is rounded, and a clip above full scale is scaled down to fit, so its peaks are not cut off. `None`
+    /// for a clip that is compact already or has samples that are not finite.
+    pub fn compact(&self) -> Option<Self> {
+        let (stereo, values): (bool, Vec<f32>) = match &self.samples {
+            ClipSamples::Mono(samples) => (false, samples.to_vec()),
+            ClipSamples::Stereo(frames) => (
+                true,
+                frames
+                    .iter()
+                    .flat_map(|frame| [frame.left, frame.right])
+                    .collect(),
+            ),
+            ClipSamples::Compact { .. } => return None,
+        };
+        const STEPS: f32 = 32_768.0;
+        let (mut low, mut high) = (0.0_f32, 0.0_f32);
+        for &value in &values {
+            if !value.is_finite() {
+                return None;
+            }
+            low = low.min(value);
+            high = high.max(value);
         }
+        let scale = if low >= -1.0 && high <= (STEPS - 1.0) / STEPS {
+            1.0 / STEPS
+        } else {
+            high.max(-low) / (STEPS - 1.0)
+        };
+        let samples = values
+            .iter()
+            .map(|value| (value / scale).round() as i16)
+            .collect();
+        let samples = ClipSamples::Compact {
+            samples,
+            stereo,
+            scale,
+        };
+        let charge = ByteCharge::new(samples.bytes(), Arc::clone(self.samples_charge.counter()));
+        Some(Self::new_charged(self.sample_rate, samples, charge))
     }
 
     #[cfg(test)]
     /// Wraps PCM at the given sample rate in Hz and charges its storage to the shared byte counter.
     pub fn new(sample_rate: u32, samples: ClipSamples, byte_counter: Arc<AtomicUsize>) -> Self {
-        let bytes = match &samples {
-            ClipSamples::Mono(samples) => size_of_val(samples.as_ref()),
-            ClipSamples::Stereo(frames) => size_of_val(frames.as_ref()),
-        };
+        let bytes = samples.bytes();
         Self::new_charged(sample_rate, samples, ByteCharge::new(bytes, byte_counter))
     }
 
@@ -288,6 +340,9 @@ impl Clip {
         match &self.samples {
             ClipSamples::Mono(samples) => samples.len(),
             ClipSamples::Stereo(frames) => frames.len(),
+            ClipSamples::Compact {
+                samples, stereo, ..
+            } => samples.len() / if *stereo { 2 } else { 1 },
         }
     }
 
@@ -296,10 +351,23 @@ impl Clip {
         match &self.samples {
             ClipSamples::Mono(samples) => Frame::from_mono(samples[index]),
             ClipSamples::Stereo(frames) => frames[index],
+            ClipSamples::Compact {
+                samples,
+                stereo: false,
+                scale,
+            } => Frame::from_mono(f32::from(samples[index]) * scale),
+            ClipSamples::Compact {
+                samples,
+                stereo: true,
+                scale,
+            } => Frame::new(
+                f32::from(samples[2 * index]) * scale,
+                f32::from(samples[2 * index + 1]) * scale,
+            ),
         }
     }
 
-    /// Returns the stereo frames Kira's static music resampler needs, expanding a mono clip at most once.
+    /// Returns the stereo frames Kira's static music resampler needs, expanding a mono or compact clip at most once.
     /// Non-streamed music therefore costs stereo memory after it first plays, while streamed music keeps its
     /// bounded buffer and is unaffected. The frames keep the charge that counts their memory.
     pub fn music_frames(&self) -> MusicFrames {
@@ -308,11 +376,11 @@ impl Clip {
                 frames: Arc::clone(frames),
                 charge: Arc::clone(&self.samples_charge),
             },
-            ClipSamples::Mono(samples) => self
+            ClipSamples::Mono(_) | ClipSamples::Compact { .. } => self
                 .stereo
                 .get_or_init(|| {
                     let frames: Arc<[Frame]> =
-                        samples.iter().copied().map(Frame::from_mono).collect();
+                        (0..self.len()).map(|index| self.frame(index)).collect();
                     MusicFrames {
                         charge: Arc::new(ByteCharge::new(
                             size_of_val(frames.as_ref()),
@@ -328,11 +396,7 @@ impl Clip {
     /// Returns the size of the decoded PCM buffers this clip holds, including an expanded mono music copy.
     #[cfg(test)]
     pub fn sample_bytes(&self) -> usize {
-        let samples = match &self.samples {
-            ClipSamples::Mono(samples) => size_of_val(samples.as_ref()),
-            ClipSamples::Stereo(frames) => size_of_val(frames.as_ref()),
-        };
-        samples
+        self.samples.bytes()
             + self
                 .stereo
                 .get()
@@ -399,6 +463,14 @@ impl Decoded {
 }
 
 impl Media {
+    /// Keeps a decoded clip in half the memory ([`Clip::compact`]). Streams are left as they are.
+    pub(crate) fn compact(self) -> Self {
+        match self {
+            Self::Samples(clip) => Self::Samples(clip.compact().map_or(clip, Arc::new)),
+            stream => stream,
+        }
+    }
+
     fn decode(
         bytes: ClipBytes,
         stream: bool,
@@ -1047,6 +1119,30 @@ impl Bank {
             cue.media = files;
         }
         Ok(())
+    }
+
+    /// Keeps every decoded clip in half the memory. Cues that shared a clip share the new one.
+    pub fn compact(&mut self) {
+        // By the address of the old clip. All of them exist until the loop reaches them, so no address repeats.
+        let mut done: Vec<(*const Clip, Media)> = Vec::new();
+        for (_, cue) in self.sounds.iter_mut() {
+            for media in &mut cue.media {
+                let Media::Samples(clip) = &*media else {
+                    continue;
+                };
+                let old = Arc::as_ptr(clip);
+                let kept = done.iter().find(|(known, _)| *known == old);
+                let new = match kept {
+                    Some((_, new)) => new.clone(),
+                    None => {
+                        let new = media.clone().compact();
+                        done.push((old, new.clone()));
+                        new
+                    }
+                };
+                *media = new;
+            }
+        }
     }
 
     /// Checks every cue without attaching media.

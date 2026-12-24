@@ -572,6 +572,8 @@ struct Decoding {
     #[cfg(target_arch = "wasm32")]
     decoded: Vec<Option<Result<Media, String>>>,
     #[cfg(target_arch = "wasm32")]
+    compact: bool,
+    #[cfg(target_arch = "wasm32")]
     decoders: bank::Decoders,
     /// The job whose clip the last decode pass left part way.
     #[cfg(target_arch = "wasm32")]
@@ -629,7 +631,11 @@ impl Decoding {
                 false
             }
             Ok(Ok(media)) | Err(media) => {
-                self.decoded[job] = Some(media);
+                self.decoded[job] = Some(if self.compact {
+                    media.map(Media::compact)
+                } else {
+                    media
+                });
                 true
             }
         }
@@ -675,6 +681,7 @@ pub struct Audio {
     decoding: Vec<Decoding>,
     held: Vec<held::Held>,
     prepared_budget: Option<usize>,
+    compact: bool,
     voices: Pool<Voice>,
     /// Stopped voices still fading out, at most one per pool slot.
     fading: Vec<Fading>,
@@ -748,6 +755,7 @@ impl Audio {
             decoding: Vec::new(),
             held: Vec::new(),
             prepared_budget: None,
+            compact: false,
             voices: Pool::with_capacity(voices),
             fading: Vec::with_capacity(voices),
             capacity: voices,
@@ -848,6 +856,13 @@ impl Audio {
         Ok(())
     }
 
+    /// Keeps clips that decode from now on with 16 bits a sample instead of 32, in half the memory. Set it before
+    /// loading banks, for a device with little memory. Clips from sources of 16 bits or fewer sound exactly the same;
+    /// others, such as Opus, are rounded to 16 bits. Streams, and music that a cue plays as a voice, are not affected.
+    pub fn set_compact_samples(&mut self, compact: bool) {
+        self.compact = compact;
+    }
+
     /// Loads JSON on all targets. With output enabled on native, also loads
     /// referenced files from disk relative to the bank. Use [Self::load_bank_with]
     /// for packaged assets and browser audio.
@@ -892,13 +907,16 @@ impl Audio {
         read: impl FnMut(&Path) -> Result<ClipBytes, Error>,
     ) -> Result<(), Error> {
         amper_client_core::heap_scope!(Audio);
-        let bank = Bank::load(
+        let mut bank = Bank::load(
             path,
             Some(read),
             cfg!(target_arch = "wasm32"),
             Arc::clone(&self.decoded_bytes),
             &self.buses,
         )?;
+        if self.compact {
+            bank.compact();
+        }
         self.install(bank)
     }
 
@@ -964,9 +982,17 @@ impl Audio {
         let decoded_bytes = Arc::clone(&self.decoded_bytes);
         #[cfg(test)]
         let gate = self.decode_gate.take();
+        let compact = self.compact;
         // One path for production and tests, so a test that drops the receiver exercises the real send too.
         let work = move || {
-            let _ = send.send(bank::decode_all(jobs, false, decoded_bytes));
+            let mut decoded = bank::decode_all(jobs, false, decoded_bytes);
+            if compact {
+                decoded = decoded
+                    .into_iter()
+                    .map(|clip| clip.map(Media::compact))
+                    .collect();
+            }
+            let _ = send.send(decoded);
         };
         std::thread::Builder::new()
             .name("amper-audio-decode".into())
@@ -1024,6 +1050,7 @@ impl Audio {
                 next_job: 0,
                 live,
                 logged: vec![false; job_count],
+                compact: self.compact,
                 decoders: bank::Decoders::default(),
                 partial: None,
             }
