@@ -1,5 +1,6 @@
 mod assets;
 mod audio;
+mod offline;
 pub(crate) mod packs;
 mod png_opt;
 mod report;
@@ -24,6 +25,8 @@ pub(super) fn run(platform: &str, flags: &[String]) -> io::Result<()> {
     cargo.args(["build", "--message-format=json-render-diagnostics"]);
     let mut args = flags.iter();
     let mut background = super::LAUNCH_BACKGROUND;
+    let mut title = "Game";
+    let mut icon = None;
     let mut explicit_target = false;
     let mut seen = BTreeSet::new();
     let mut excluded = BTreeSet::new();
@@ -71,6 +74,8 @@ pub(super) fn run(platform: &str, flags: &[String]) -> io::Result<()> {
             "--launch-background" if platform == "web" => {
                 background = super::launch_background(value)?
             }
+            "--title" if platform == "web" => title = value,
+            "--offline" if platform == "web" => icon = Some(offline::read_icon(Path::new(value))?),
             "--dxc" if platform == "windows" => dxc = Some(value.into()),
             "--exclude-asset" => {
                 let path = PathBuf::from(value);
@@ -206,7 +211,10 @@ pub(super) fn run(platform: &str, flags: &[String]) -> io::Result<()> {
                 out.join("game.js"),
                 include_str!("../../../../scripts/web-launcher.js"),
             )?;
-            fs::write(out.join("index.html"), web_page(background))?;
+            fs::write(
+                out.join("index.html"),
+                web_page(background, title, icon.is_some()),
+            )?;
         }
     } else {
         if !explicit_target && platform != std::env::consts::OS {
@@ -258,6 +266,9 @@ pub(super) fn run(platform: &str, flags: &[String]) -> io::Result<()> {
         }
         // --exclude-asset paths name asset files only; they are all matched above.
         copy_tree(tuning, &destination, Path::new(""), &mut BTreeSet::new())?;
+    }
+    if let Some(icon) = icon {
+        offline::write(&out, title, background, &icon)?;
     }
     let marker = out.join(MARKER);
     if marker.try_exists()? {
@@ -681,12 +692,26 @@ fn export_excludes_only_explicit_asset_paths() -> io::Result<()> {
     Ok(())
 }
 
-fn web_page(background: &str) -> String {
-    r#"<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>Game</title><style>html,body,canvas{background:#120f0e}body{margin:0}canvas{display:block;width:100vw;height:100dvh}</style><canvas id="amper" tabindex="0"></canvas><p id="status"></p><script type="module">import init from './game.js';await init();</script>"#.replace("#120f0e",background)
+fn web_page(background: &str, title: &str, offline: bool) -> String {
+    let title = title
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+    let page =
+    r#"<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>Game</title><style>html,body,canvas{background:#120f0e}body{margin:0}canvas{display:block;width:100vw;height:100dvh}</style><canvas id="amper" tabindex="0"></canvas><p id="status"></p><script type="module">import init from './game.js';await init();</script>"#
+        .replace("#120f0e", background);
+    let page = if offline {
+        page.replace("<style>", offline::HEAD)
+            .replace("await init();", offline::START)
+    } else {
+        page
+    };
+    page.replace("<title>Game<", &format!("<title>{title}<"))
 }
 #[test]
 fn generated_page_uses_launch_background() {
     for color in [super::LAUNCH_BACKGROUND, "#427594"] {
-        assert!(web_page(color).contains(&format!("html,body,canvas{{background:{color}}}")));
+        let page = web_page(color, "Game", false);
+        assert!(page.contains(&format!("html,body,canvas{{background:{color}}}")));
     }
 }

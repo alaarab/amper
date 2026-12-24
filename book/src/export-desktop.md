@@ -30,6 +30,23 @@
    replaces the entire package marked by `.amper-export`. Reserve this name
    for the exporter.
 
+## Install a web game and play it offline
+
+```sh
+amper export web --release --title "Cat Garden" --offline art/icon.png
+```
+
+1. Give `--offline` a 512 by 512 PNG. The exporter copies it as `icon.png` and adds `game.webmanifest` and
+   the service worker `offline.js`. `--title` names the page and the installed game.
+2. Serve the folder over HTTPS or localhost. After the first start the browser downloads the whole export,
+   including both backends. When that is complete the game starts without a connection.
+3. Upload a new export over the old one to update. The browser downloads it in the background and uses it once
+   every tab of the old version is closed. The version comes from the content of the files.
+4. The browser limits storage for each site and may refuse a very large export. The game then keeps working
+   online. Requests to your own server and to other sites always use the network.
+
+These options need a page made by the exporter and do not work with `--from`.
+
 ## Leave source files out of a package
 
 By default every asset is copied. If your game already loads cooked assets,

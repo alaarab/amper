@@ -32,6 +32,7 @@ in the self-update chapter.
 - `SpriteClip2D` gives each frame of a 2D sprite its own time and an optional event. A scene node plays one as `clip`.
 - `CameraFollow2D` adds a dead zone and look-ahead to a 2D camera.
 - The browser launcher sends `amper-restart` to the page before it starts over on WebGL2, so a game can save first.
+- `amper export web --offline icon.png` makes the page installable and playable without a connection. `--title` names it.
 
 ### Fixed
 
