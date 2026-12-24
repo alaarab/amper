@@ -717,6 +717,157 @@ mod gpu_tests {
         Ok(())
     }
 
+    const GROUND: ModelId = ModelId(4);
+    const CASTER: ModelId = ModelId(5);
+
+    /// The main view from above: a box over a floor below a local light, and `shown` beside it.
+    fn picture(
+        renderer: &mut Renderer,
+        gpu: &GpuCx<'_>,
+        shown: &[ModelId],
+        shadow: bool,
+    ) -> Result<Vec<u8>, Error> {
+        use glam::{Affine3A, camera::rh};
+        const SIDE: u32 = 64;
+
+        let look = crate::Look::default();
+        let mut scene = Scene::default();
+        scene.mesh(GROUND, Affine3A::from_scale(Vec3::splat(8.)), &look);
+        scene.mesh(CASTER, Affine3A::from_translation(Vec3::Y), &look);
+        for (place, &id) in shown.iter().enumerate() {
+            let at = Vec3::new(place as f32 * 1.5 - 1.5, 0.2, 2.);
+            scene.mesh(id, Affine3A::from_translation(at), &look);
+        }
+        let light = crate::PointLight {
+            position: Vec3::new(1., 4., 0.),
+            color: [1.; 3],
+            intensity: 20.,
+            radius: 12.,
+        };
+        let down = Vec3::new(-0.25, -1., 0.);
+        if shadow {
+            scene.shadowed_spot_light(7, light, down, 0.8);
+        } else {
+            scene.spot_light(light, down, 0.8);
+        }
+        let eye = Vec3::new(0., 8., 5.);
+        let view = rh::view::look_at_mat4(eye, Vec3::ZERO, Vec3::Y);
+        let projection = rh::proj::directx::orthographic(-3., 3., -3., 3., 0.1, 30.);
+        let size = Extent3d {
+            width: SIDE,
+            height: SIDE,
+            depth_or_array_layers: 1,
+        };
+        let image = gpu.device.create_texture(&TextureDescriptor {
+            label: None,
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: renderer.output,
+            usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let buffer = gpu.device.create_buffer(&BufferDescriptor {
+            label: None,
+            size: u64::from(SIDE * SIDE * 4),
+            usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        renderer.encode(
+            gpu,
+            &mut encoder,
+            &image.create_view(&Default::default()),
+            &FrameGpu {
+                time: Default::default(),
+                size: [SIDE; 2],
+                scene: &scene,
+                palettes: &PaletteArena::new(0, 0),
+                view_projection: projection * view,
+                view: Some(view),
+                eye: Some(eye),
+                render_scale: 1.,
+            },
+            &Assets::default(),
+            SceneOverlays::default(),
+        )?;
+        encoder.copy_texture_to_buffer(
+            image.as_image_copy(),
+            TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(SIDE * 4),
+                    rows_per_image: Some(SIDE),
+                },
+            },
+            size,
+        );
+        gpu.queue.submit([encoder.finish()]);
+        let slice = buffer.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(MapMode::Read, move |result| {
+            let _ = tx.send(result);
+        });
+        gpu.device.poll(PollType::wait_indefinitely())?;
+        rx.recv()??;
+        Ok(slice.get_mapped_range()?.to_vec())
+    }
+
+    #[test]
+    fn a_warm_up_behind_the_scene_changes_no_picture() -> Result<(), Error> {
+        let (device, queue) = shared_texture_tests::device()?;
+        let gpu = GpuCx::new(&device, &queue);
+        let start = |first: &[ModelId]| {
+            behind_with(&gpu, first, |setup| {
+                setup.register_model(GROUND, crate::primitives::plane());
+                setup.register_model(CASTER, crate::primitives::cuboid());
+                setup.prewarm(&[]);
+            })
+        };
+        // The first frame shows what the start built, the others every material.
+        let models = MODELS;
+        let frames: [&[ModelId]; 3] = [&models[..1], &models, &models];
+        let mut whole = start(&[])?;
+        let mut expected = Vec::new();
+        for shown in frames {
+            expected.push(picture(&mut whole, &gpu, shown, true)?);
+        }
+        let mut unshadowed = start(&[])?;
+        assert!(
+            picture(&mut unshadowed, &gpu, frames[0], false)? != expected[0],
+            "the picture shows the local shadow"
+        );
+        assert!(expected[0] != expected[1], "and the materials");
+
+        // Hidden draws between the first two frames, then a frame that needs the materials
+        // before any thread or while one has them, with the hidden draws after it.
+        for (ahead, on_a_thread) in [(true, true), (false, false), (false, true)] {
+            let mut renderer = start(&MODELS[..1])?;
+            for (frame, shown) in frames.into_iter().enumerate() {
+                // Not assert_eq, which would print every pixel.
+                assert!(
+                    picture(&mut renderer, &gpu, shown, true)? == expected[frame],
+                    "frame {frame}, ahead {ahead}, on a thread {on_a_thread}"
+                );
+                if frame == 0 && !ahead {
+                    if on_a_thread {
+                        renderer.prepare_later(&gpu);
+                    }
+                    continue;
+                }
+                let owners = renderer.local.owners;
+                assert!(owners.iter().any(Option::is_some));
+                frames_until(&mut renderer, &gpu, |renderer| {
+                    renderer.programs_left() == 0
+                });
+                assert_eq!(renderer.local.owners, owners);
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn a_loading_screens_models_come_before_the_others() -> Result<(), Error> {
         let (device, queue) = shared_texture_tests::device()?;
