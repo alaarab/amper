@@ -366,8 +366,8 @@ impl Clip {
     }
 
     /// Returns the stereo frames Kira's static music resampler needs, expanding a mono or compact clip at most once.
-    /// Non-streamed music therefore costs stereo memory after it first plays, while streamed music keeps its
-    /// bounded buffer and is unaffected. The frames keep the charge that counts their memory.
+    /// Non-streamed mono music therefore costs stereo memory after it first plays, and so does a compact stereo clip
+    /// of a cue on another bus. Streamed music keeps its bounded buffer and is unaffected. The frames keep the charge that counts their memory.
     pub fn music_frames(&self) -> MusicFrames {
         match &self.samples {
             ClipSamples::Stereo(frames) => MusicFrames {
@@ -587,6 +587,11 @@ impl DecodedFrames {
         }
     }
 
+    /// Whether 16 bits a sample save memory, for [`ClipJob::music`] or another clip.
+    fn packs(&self, music: bool) -> bool {
+        !music || matches!(self, Self::Mono(_))
+    }
+
     fn pcm(&self) -> Pcm<'_> {
         match self {
             Self::Mono(samples) => Pcm::Mono(samples),
@@ -621,10 +626,11 @@ impl DecodedFrames {
 }
 
 impl Decoded {
-    /// Keeps the samples of a clip in half the memory. Streams are left as they are.
-    fn compact(self) -> Result<Self, &'static str> {
+    /// Keeps the samples of a clip in half the memory, unless `music` would then need more ([`ClipJob::music`]).
+    /// Streams are left as they are.
+    fn compact(self, music: bool) -> Result<Self, &'static str> {
         match self {
-            Self::Frames(sample_rate, frames, charge) => {
+            Self::Frames(sample_rate, frames, charge) if frames.packs(music) => {
                 let mut clip = Compacting::new(sample_rate, frames, charge);
                 clip.run(&mut || false);
                 Ok(Self::Media(Media::Samples(Arc::new(clip.finish()?))))
@@ -923,6 +929,7 @@ enum Stage {
         /// Counts the samples decoded so far while the clip is paused.
         charge: Option<ByteCharge>,
         compact: bool,
+        music: bool,
     },
     Packing(Compacting),
 }
@@ -938,6 +945,7 @@ impl PartialClip {
             bytes,
             stream,
             compact,
+            music,
         } = job;
         match bytes {
             Ok(bytes) if stream => Err(Media::web_stream(bytes).map_err(|error| error.to_string())),
@@ -948,6 +956,7 @@ impl PartialClip {
                         clip: Box::new(clip),
                         charge: None,
                         compact,
+                        music,
                     })
                 })
                 .map_err(|error| Err(error.to_string())),
@@ -969,6 +978,7 @@ impl PartialClip {
                 mut clip,
                 charge,
                 compact,
+                music,
             } => {
                 loop {
                     match clip.step() {
@@ -981,6 +991,7 @@ impl PartialClip {
                                 clip,
                                 charge,
                                 compact,
+                                music,
                             }));
                         }
                         Ok(true) => {}
@@ -990,7 +1001,7 @@ impl PartialClip {
                 }
                 let (sample_rate, frames) = decoders.finish(*clip);
                 let charge = ByteCharge::new(frames.sample_bytes(), Arc::clone(byte_counter));
-                if !compact {
+                if !compact || !frames.packs(music) {
                     return Ok(Decoded::Frames(sample_rate, frames, charge).into_media());
                 }
                 Compacting::new(sample_rate, frames, charge)
@@ -1013,6 +1024,9 @@ pub(crate) struct ClipJob {
     pub stream: bool,
     /// Whether to keep its samples in 16 bits ([`crate::Audio::set_compact_samples`]).
     pub compact: bool,
+    /// Whether a cue on the music bus uses it. The mixer plays music from whole stereo frames, so a stereo clip would
+    /// need those beside its 16-bit samples: it stays as it is.
+    pub music: bool,
 }
 
 impl ClipJob {
@@ -1021,6 +1035,7 @@ impl ClipJob {
             bytes,
             stream,
             compact: false,
+            music: false,
         }
     }
 }
@@ -1052,7 +1067,11 @@ fn decode_jobs(
                         let clip =
                             Media::decode(bytes, job.stream, web, &mut decoders, byte_counter)?;
                         // Before the next clip, so only this one is held twice.
-                        Ok(if job.compact { clip.compact()? } else { clip })
+                        Ok(if job.compact {
+                            clip.compact(job.music)?
+                        } else {
+                            clip
+                        })
                     })
                     .map_err(|error| error.to_string())
             })
@@ -1275,7 +1294,7 @@ impl Bank {
         // same order, so the first failure reported is the one a cue-by-cue load would hit.
         let parent = path.as_path().parent().unwrap_or_else(|| Path::new(""));
         let mut clips = IdMap::new();
-        let mut jobs = Vec::new();
+        let mut jobs: Vec<ClipJob> = Vec::new();
         let mut uses = Vec::new();
         for (name, cue) in &sounds {
             if name.is_empty() || !cue.valid() {
@@ -1301,6 +1320,7 @@ impl Bank {
                         job
                     }
                 };
+                jobs[job].music |= cue.bus == Bus::Music.into();
                 used.push(job);
             }
             uses.push(used);

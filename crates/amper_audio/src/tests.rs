@@ -649,6 +649,30 @@ fn a_clip_packed_in_blocks_has_the_samples_of_one_packed_whole() {
     );
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn compact_samples_leave_predecoded_stereo_music_as_it_is() {
+    let document = br#"{"song":{"files":["stereo.wav","mono.wav"],"bus":"music","stream":false},
+        "hit":{"files":["other.wav"],"bus":"sfx"}}"#;
+    let mut audio = Audio::with_capacity(4);
+    audio.wants_output = true;
+    audio.set_compact_samples(true);
+    audio
+        .load_bank_with(&deferred_bank(document), |file| {
+            Ok(pcm_wave(480, if file.ends_with("mono.wav") { 1 } else { 2 }).into())
+        })
+        .unwrap();
+    let clip = |name: &str, at: usize| Arc::clone(audio.sounds[name].media[at].samples().unwrap());
+    let is_compact = |clip: &bank::Clip| matches!(clip.samples, bank::ClipSamples::Compact { .. });
+    let song = clip("song", 0);
+    assert!(!is_compact(&song));
+    let before = audio.sample_bytes();
+    song.music_frames();
+    assert_eq!(audio.sample_bytes(), before, "playing it needs no copy");
+    assert!(is_compact(&clip("song", 1)), "mono music");
+    assert!(is_compact(&clip("hit", 0)), "a stereo effect");
+}
+
 #[test]
 fn a_compact_clip_above_full_scale_keeps_its_peaks() {
     let counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));

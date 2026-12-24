@@ -956,7 +956,8 @@ impl Audio {
 
     /// Keeps clips that decode from now on with 16 bits a sample instead of 32, in half the memory. Set it before
     /// loading banks, for a device with little memory. Clips from sources of 16 bits or fewer sound exactly the same;
-    /// others, such as Opus, are rounded to 16 bits. Streams, and music that a cue plays as a voice, are not affected.
+    /// others, such as Opus, are rounded to 16 bits. Streams, stereo clips of cues on the music bus, and music that a
+    /// cue plays as a voice, are not affected.
     pub fn set_compact_samples(&mut self, compact: bool) {
         self.compact = compact;
     }
