@@ -54,6 +54,46 @@ amper_update::download_resumable(
 
 The finished file is checked whole against its size and hash. If a continued file does not match, it is fetched once more from its first byte.
 
+## Finish or repair an update at the start
+
+Call `recover` at the top of `main`, before the game reads any of its files, opens a window or takes a lock:
+
+```rust,ignore
+match amper_update::recover(&install) {
+    Ok(amper_update::Recovered::Undone) => log::warn!("the last update did not finish; the old version is back"),
+    Ok(_) => {}
+    // Another copy is updating the game right now: exit without a message.
+    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return Ok(()),
+    // Files of two releases may be mixed: show the message and stop. The next start tries again.
+    // The kind `InvalidData` means that it cannot be repaired, and the game has to be installed again.
+    Err(error) => return Err(format!("could not repair the last update: {error}").into()),
+}
+```
+
+`apply` writes a journal before it changes the first file and replaces the running program last, in one rename. If the process stops halfway, `recover` puts the old files back, or finishes the new release if every file was already in place. Without an unfinished update it only looks for one file.
+
+Windows cannot replace a program that runs. There `apply` leaves the new one beside it as `<name>.update-new`, and the old program and manifest stay until the game restarts:
+
+1. `relaunch`, or `recover` at the next start, starts the new program under its waiting name. The old one exits.
+2. `recover` in the new program waits up to a minute for the old one to close, takes its name and starts it with the same arguments.
+3. If that fails, for example because a second copy of the game stays open, the old release comes back and starts. `apply` then refuses in that run, so a game that relaunches by itself does not go round in circles. A new program that never gets that far is tried once more at the next start, and then the old release comes back. `plan` then finds nothing to do for that release for a day, so the player keeps playing the old one. A newer release is offered as usual.
+
+**Every game that updates itself has to make this call.** `plan` logs a warning once when the program that runs is part of the install and never called `recover`.
+
+To go back to a release made with an engine that has no `recover`, build that version of the game again with the current engine and publish the new build. The old program does not know the waiting name.
+
+A program that never calls `recover` is not left waiting: `apply` renames the running one away and puts the new one in its place, and a stop between those two renames leaves no program.
+
+Windows can only rename a loaded library too. If a release changes a DLL that the program loads at its start, a stop between those two renames leaves the DLL missing, and the program cannot start to repair it. The game then has to be installed again. Load such a library on demand to avoid that.
+
+`cleanup` also repairs an update that was cut short, but it never starts or ends a program, and it leaves a new program that waits alone. It is no replacement for `recover`.
+
+`recover` can also start the game again when another copy finished the update in the meantime, or when it put back the file of the very program that runs.
+
+Installing the game again over an unfinished update is safe: `recover` sees the other manifest and leaves the new files alone.
+
+`apply` finds the running program by itself when it is inside the install directory. A launcher that updates another folder has no running program there, so its files are placed in the order of the manifest.
+
 ## Turn updates off for a test
 
 Set `AMPER_NO_UPDATE=1` to keep the build that is running. `plan` then returns an empty plan, so the game reports its build as current, and `download` and `apply` fail without changing the install. An empty value or `0` leaves updates on. The [Windows boot check](windows-boot-check.md) sets the variable, so a staged build cannot update itself to the release the server still offers. A game that never calls `plan` needs its own check: read `amper_update::updates_off()`.

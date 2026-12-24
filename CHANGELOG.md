@@ -7,6 +7,11 @@ change a JSON key.
 
 ## [Unreleased]
 
+**A game that updates itself with `amper_update` must call `amper_update::recover(&install)` as the first thing in
+`main`.** Without that call an update that is cut short can still leave the game broken or, on Windows, without its
+program. `plan` logs a warning once when the running game never called it. See "Finish or repair an update at the start"
+in the self-update chapter.
+
 ### Added
 
 - `amper new` records the engine revision in `starter.json` and pins the exact engine version in `Cargo.toml`, so
@@ -58,6 +63,22 @@ change a JSON key.
 - Submitting the same `MultiMesh` groups in another order, or adding and removing one, no longer uploads the unchanged
   groups again.
 - Mesh and shadow draws share the instance buffer binding even when another vertex entry point reads `instance_index`.
+- `amper_update::recover` finishes an update, or puts the old release back when a crash or a power cut stopped it
+  halfway. Call it at the top of `main`, before the game reads its files. On Windows it may start the game again and end
+  the process. `cleanup` repairs too, but never starts or ends a program, so it does not replace `recover`.
+
+### Fixed
+
+- An update that stops halfway no longer leaves files of two releases, or no program, in a game that calls `recover`. The running program is replaced
+  last and in one rename. On Windows the new one waits as `<name>.update-new` until the game has closed, so after `apply`
+  the program and `update-manifest.json` are still the old ones until `relaunch` or the next start. Only a program that
+  has called `recover` is updated that way.
+- `amper_update::apply` refuses a plan that no longer fits the install, for example after another copy of the game updated
+  it. One lock file, `update-manifest.json.lock`, keeps copies apart; it stays in the install directory.
+- `amper_update::apply` refuses a release that does not contain the running program; it deleted that program before. A
+  release can no longer list `update-manifest.json.tmp`, or one of the updater's files in other capitals.
+- `amper_update::apply` checks every download again before it changes a file. Two copies of a game that downloaded at the
+  same time could install a file that was only half there.
 
 ## [0.3.22] - 2026-12-24
 

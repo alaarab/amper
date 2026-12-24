@@ -1,16 +1,23 @@
 use crate::{
-    FileEntry, LOCAL_MANIFEST, Manifest, NO_UPDATE_ENV, OLD_SUFFIX, STAGING_DIR, hash_file,
+    FileEntry, LOCAL_MANIFEST, Manifest, NO_UPDATE_ENV, STAGING_DIR, hash_file,
     manifest::{hex, invalid},
-    safe_path, updates_off,
+    safe_path,
+    swap::{
+        JOURNAL_TEMP, LOCK_TRIES, Recovered, Swap, away_paths, can_wait, check_staged,
+        hand_over_failed, interrupted, lock, new_path, old_path, refused, repair_unless_waiting,
+        running_program, undo_waiting, unprotected,
+    },
+    updates_off,
 };
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
     ffi::OsStr,
     fs,
     io::{self, Read, Write},
-    path::{Path, PathBuf},
+    path::Path,
     process::Command,
+    sync::Once,
 };
 
 /// The files a client lacks for a release.
@@ -36,9 +43,19 @@ impl Plan {
 /// contents hash the same, so only an install without that manifest reads every file. A file
 /// that manifest lists and `remote` does not is one an earlier release put there, and goes;
 /// anything else in the directory is not the updater's and stays. With updates off
-/// ([updates_off]) the plan is empty.
+/// ([updates_off]) the plan is empty. So it is for a day when the program of `remote` ended
+/// twice before it could take over ([recover](crate::recover)): the player keeps the old one.
 pub fn plan(dir: &Path, remote: &Manifest) -> io::Result<Plan> {
-    if updates_off() {
+    static WARNED: Once = Once::new();
+    if unprotected(dir) {
+        WARNED.call_once(|| {
+            log::warn!(
+                "this game never called amper_update::recover: an update that is cut short can \
+                 leave it broken. Call it at the top of main"
+            );
+        });
+    }
+    if updates_off() || refused(dir, remote) {
         return Ok(Plan {
             version: remote.version.clone(),
             files: Vec::new(),
@@ -290,101 +307,74 @@ impl Write for Checked<'_> {
     }
 }
 
-/// Moves the staged files into place and records `remote` as the applied manifest. Each file it
-/// replaces is first renamed aside, which Windows allows for a running executable; on any
-/// failure every file already moved is put back and the install is as it was. Once the
-/// release is recorded, the files it no longer lists are deleted, with any directory that
-/// empties; one that cannot be deleted is left behind. Fails with updates off ([updates_off]).
+/// Moves the staged files into place and records `remote` as the applied manifest. The files it
+/// replaces are kept beside the new ones (`<name>.update-old`) until [cleanup]; on any failure
+/// they are put back and the install is as it was. Once the release is recorded, the files it no
+/// longer lists are deleted, with any directory that empties; one that cannot be deleted is left
+/// behind. Fails with updates off ([updates_off]).
+///
+/// A process that stops halfway leaves a journal, and the next start repairs the install
+/// ([recover](crate::recover)). The program that runs this is placed last, when it is in `dir`,
+/// so until everything else is in place the old one starts. On Windows it cannot be replaced
+/// while it runs: the new one waits beside it, and [relaunch] or the next start puts it in
+/// place. That needs a program that calls [recover](crate::recover); for any other the running
+/// one is renamed away.
+///
+/// Fails without changing anything when the install no longer fits `plan`, because another copy
+/// of the game updated it.
 pub fn apply(dir: &Path, remote: &Manifest, plan: &Plan) -> io::Result<()> {
     refuse_when_off()?;
-    let staging = dir.join(STAGING_DIR);
-    let mut uses = BTreeMap::<&str, usize>::new();
-    for entry in &plan.files {
-        *uses.entry(&entry.sha256).or_default() += 1;
+    if hand_over_failed() {
+        return Err(io::Error::other(
+            "the update could not replace the running game; close every copy and start it again",
+        ));
     }
-    let mut placed: Vec<(PathBuf, bool)> = Vec::new();
-    let result = (|| {
-        for entry in &plan.files {
-            let target = dir.join(safe_path(&entry.path).ok_or_else(|| invalid("unsafe path"))?);
-            let left = uses.get_mut(entry.sha256.as_str()).expect("counted above");
-            *left -= 1;
-            let had = place(&staging.join(&entry.sha256), &target, *left == 0)?;
-            placed.push((target, had));
-        }
-        let temp = dir.join(format!("{LOCAL_MANIFEST}.tmp"));
-        fs::write(&temp, remote.to_json())?;
-        fs::rename(&temp, dir.join(LOCAL_MANIFEST))
-    })();
-    if result.is_err() {
-        for (target, had) in placed.iter().rev() {
-            let _ = fs::remove_file(target);
-            if *had {
-                let _ = fs::rename(old_path(target), target);
-            }
-        }
+    let _held = lock(dir, LOCK_TRIES)?;
+    if undo_waiting(dir)? != Recovered::Nothing || self::plan(dir, remote)? != *plan {
+        return Err(io::Error::other(
+            "the installed files have changed; check for updates again",
+        ));
     }
-    let _ = fs::remove_dir_all(&staging);
-    if result.is_ok() {
-        for path in plan.removed.iter().filter_map(|path| safe_path(path)) {
-            let _ = fs::remove_file(dir.join(&path));
-            // remove_dir only removes an empty directory.
-            let mut parent = path.parent();
-            while let Some(inner) = parent.filter(|p| !p.as_os_str().is_empty()) {
-                if fs::remove_dir(dir.join(inner)).is_err() {
-                    break;
-                }
-                parent = inner.parent();
-            }
-        }
-    }
+    let program = running_program(dir);
+    let steps = &mut || Ok(());
+    let result = check_staged(dir, plan)
+        .and_then(|()| Swap::begin(dir, remote, plan, program.as_deref(), can_wait(), steps))
+        .and_then(|swap| match swap.place(dir, &mut || Ok(())) {
+            Ok(()) if swap.waits() => Ok(()),
+            Ok(()) => swap.finish(dir, &mut || Ok(())).map_err(|error| {
+                io::Error::other(format!(
+                    "the update is in place but could not be recorded ({error}); \
+                         close the game and start it again"
+                ))
+            }),
+            Err(error) => Err(match swap.undo(dir, &mut || Ok(())) {
+                Ok(()) => error,
+                Err(undo) => io::Error::other(format!(
+                    "the update failed ({error}) and is not fully undone ({undo}); \
+                         close the game and start it again"
+                )),
+            }),
+        });
+    let _ = fs::remove_dir_all(dir.join(STAGING_DIR));
     result
 }
 
-/// Puts one staged file at `target`, renaming what was there aside. Returns whether there was
-/// one. `last` moves the staged copy; earlier uses of the same contents copy it.
-fn place(staged: &Path, target: &Path, last: bool) -> io::Result<bool> {
-    if let Some(parent) = target.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let old = old_path(target);
-    let previous = fs::symlink_metadata(target).ok();
-    let had = previous.is_some();
-    // The new copy keeps the permissions of the file it replaces: an executable stays one.
-    if let Some(previous) = previous.filter(fs::Metadata::is_file) {
-        fs::set_permissions(staged, previous.permissions())?;
-    }
-    if had {
-        match fs::remove_file(&old) {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
-            _ => {}
-        }
-        fs::rename(target, &old)?;
-    }
-    let moved = if last {
-        fs::rename(staged, target)
-    } else {
-        fs::copy(staged, target).map(drop)
-    };
-    if let Err(error) = moved {
-        if had {
-            let _ = fs::rename(&old, target);
-        }
-        return Err(error);
-    }
-    Ok(had)
-}
-
-fn old_path(target: &Path) -> PathBuf {
-    let mut name = target.file_name().unwrap_or(OsStr::new("")).to_os_string();
-    name.push(OLD_SUFFIX);
-    target.with_file_name(name)
-}
-
-/// Removes what an earlier update left behind: the staging directory and the renamed-aside
-/// copies of every file the applied manifest lists. A copy still in use (the previous process
-/// has not exited yet) stays until a later start.
+/// Removes what an update left behind: the staging directory and the kept copies of every file
+/// the applied manifest lists. A copy still in use (the previous process has not exited yet)
+/// stays until a later start. An update that was cut short is repaired first, as
+/// [recover](crate::recover) does, but this never starts or ends a program: a new one that waits
+/// is left alone. When the repair fails or another copy is updating, everything stays.
 pub fn cleanup(dir: &Path) {
+    if !interrupted(dir) && !dir.join(LOCAL_MANIFEST).exists() {
+        return;
+    }
+    // Half a second: this must not wait for a whole update.
+    let Ok(_held) = lock(dir, 5) else { return };
+    if !repair_unless_waiting(dir).unwrap_or(false) {
+        return;
+    }
     let _ = fs::remove_dir_all(dir.join(STAGING_DIR));
+    let _ = fs::remove_file(dir.join(JOURNAL_TEMP));
     let Some(local) = fs::read(dir.join(LOCAL_MANIFEST))
         .ok()
         .and_then(|bytes| Manifest::parse(&bytes).ok())
@@ -393,18 +383,28 @@ pub fn cleanup(dir: &Path) {
     };
     for entry in &local.files {
         if let Some(path) = safe_path(&entry.path) {
-            let _ = fs::remove_file(old_path(&dir.join(path)));
+            let target = dir.join(path);
+            let _ = fs::remove_file(old_path(&target));
+            let _ = fs::remove_file(new_path(&target));
+            for away in away_paths(&target) {
+                let _ = fs::remove_file(away);
+            }
         }
     }
 }
 
-/// Starts `exe` again with `args` and the extra environment. The caller exits next.
+/// Starts `exe` again with `args` and the extra environment. The caller exits next, within a
+/// minute. When [apply] left the new program waiting beside `exe`, that one starts; it takes the
+/// name once the caller has closed.
 pub fn relaunch<I, S>(exe: &Path, args: I, env: &[(&str, &str)]) -> io::Result<()>
 where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    Command::new(exe)
+    let new = new_path(exe);
+    // Without a journal it is left over from an update that was undone.
+    let waits = new.is_file() && exe.ancestors().skip(1).any(interrupted);
+    Command::new(if waits { &new } else { exe })
         .args(args)
         .envs(env.iter().copied())
         .spawn()
