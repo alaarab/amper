@@ -7,11 +7,21 @@ change a JSON key.
 
 ## [Unreleased]
 
+### Added
+
+- `amper new` records the engine revision in `starter.json` and pins the exact engine version in `Cargo.toml`, so Cargo
+  refuses a checkout of another version. Linking a checkout at another revision prints a note.
+- `scripts/collect-notices` prints each licence text once, uses the engine's licence for its own crates and the standard
+  text for crates that offer Apache-2.0 but ship no file. It used to stop at all of them.
+
 ### Fixed
 
 - A project made with `amper new` compiles again and keeps compiled Direct3D 12 shaders between launches. Since 0.3.15 its
   `Cargo.toml` lacked the engine's `wgpu-hal` patch. [Share a starter](book/src/share-starter.md) has the two lines an
   older project needs.
+- A panic inside the engine names its source lines in the backtrace of a project made with `amper new`.
+- In the script editor F6 also returns from a definition in the same script, to the exact place F12 was pressed.
+- The release policy says that 0.3 patch releases do more than fix bugs, and `docs/ci.md` says what checks the starters.
 
 ## [0.3.22] - 2026-12-24
 
