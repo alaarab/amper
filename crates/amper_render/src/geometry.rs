@@ -801,6 +801,26 @@ fn create_checked(
     }
 }
 
+/// Creates a pipeline for the slot that is being filled, and keeps the device's error in `refused`.
+/// `failed` is set before the slot shows the pipeline, so another thread that finds it there
+/// never takes a refused one for a good one.
+#[cfg(not(target_arch = "wasm32"))]
+fn create_noting(
+    device: &Device,
+    failed: &OnceLock<()>,
+    refused: &mut Option<wgpu::Error>,
+    create: impl FnOnce() -> RenderPipeline,
+) -> RenderPipeline {
+    use std::task::{Context, Poll, Waker};
+    let (pipeline, mut check) = checked_creation(device, create);
+    // Native devices answer at once.
+    if let Poll::Ready(Some(error)) = check.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+        let _ = failed.set(());
+        *refused = Some(error);
+    }
+    pipeline
+}
+
 impl PipelineBuild {
     fn rejected(&self, error: &str) {
         if self.checked {
@@ -967,13 +987,7 @@ impl LazyPipeline {
     /// The pipeline, created now if this is its first use.
     pub fn get(&self) -> &RenderPipeline {
         self.0.pipeline.get_or_init(|| {
-            let build = self
-                .0
-                .build
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .take()
-                .expect("a deferred pipeline keeps its build until created");
+            let build = self.take_build();
             create_checked(&build.device, build.checked, &build.label, || {
                 build.create()
             })
@@ -982,6 +996,28 @@ impl LazyPipeline {
                 rejected
             })
         })
+    }
+
+    /// Creates the pipeline unless it is there, and returns the error if the device refuses it.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn get_noting(&self) -> Option<wgpu::Error> {
+        let mut refused = None;
+        self.0.pipeline.get_or_init(|| {
+            let build = self.take_build();
+            create_noting(&build.device, &self.0.failed, &mut refused, || {
+                build.create()
+            })
+        });
+        refused
+    }
+
+    fn take_build(&self) -> PipelineBuild {
+        self.0
+            .build
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+            .expect("a deferred pipeline keeps its build until created")
     }
 }
 
@@ -1089,9 +1125,15 @@ impl MaterialVariants {
                 .push(check);
             return Some(pipeline);
         }
-        let checked = self.checked || self.on_use.get().is_some();
-        create_checked(device, checked, label, create)
-            .map_err(|_| self.failed.set(()))
+        let on_use = self.on_use.get().is_some();
+        create_checked(device, self.checked || on_use, label, create)
+            .map_err(|_| {
+                // The material was accepted without this variant. Another one that shares it and
+                // is checked later must be accepted too.
+                if !on_use {
+                    let _ = self.failed.set(());
+                }
+            })
             .ok()
     }
 
@@ -1195,22 +1237,30 @@ impl Pipeline {
             .variants
             .as_ref()
             .filter(|_| self.state.blend.is_none())?;
-        // A game may draw a portrait once and keep the picture, so this one is waited for.
-        let create = || {
-            material_pipeline(
-                crate::pipeline_stats::PipelineCtx::with_cache(device, collector, cache),
-                "target material",
-                variants.shader.module.get(),
-                &variants.layout,
-                format,
-                &self.state,
-                true,
-            )
-        };
+        let ctx = crate::pipeline_stats::PipelineCtx::with_cache(device, collector, cache);
+        let create = || self.create_target(variants, ctx, format);
         variants
             .target
             .get_or_init(|| variants.create(device, "target material", create))
             .as_ref()
+    }
+
+    fn create_target(
+        &self,
+        variants: &MaterialVariants,
+        ctx: crate::pipeline_stats::PipelineCtx<'_>,
+        format: &GeometryFormat,
+    ) -> RenderPipeline {
+        // A game may draw a portrait once and keep the picture, so this one is waited for.
+        material_pipeline(
+            ctx,
+            "target material",
+            variants.shader.module.get(),
+            &variants.layout,
+            format,
+            &self.state,
+            true,
+        )
     }
 
     /// The entry point of this pass's diffuse scattering variant, if its shader has one.
@@ -1232,20 +1282,28 @@ impl Pipeline {
     ) -> Option<&RenderPipeline> {
         let variants = self.variants.as_ref()?;
         let fragment = self.diffusion_fragment()?;
-        let create = || {
-            let mut state = self.state.clone();
-            state.fragment = Some(fragment);
-            material_pipeline(
-                ctx,
-                "diffuse lighting",
-                variants.shader.module.get(),
-                &variants.layout,
-                format,
-                &state,
-                false,
-            )
-        };
+        let create = || self.create_diffusion(variants, fragment, ctx, format);
         variants.diffusion(ctx.device, create)
+    }
+
+    fn create_diffusion(
+        &self,
+        variants: &MaterialVariants,
+        fragment: &'static str,
+        ctx: crate::pipeline_stats::PipelineCtx<'_>,
+        format: &GeometryFormat,
+    ) -> RenderPipeline {
+        let mut state = self.state.clone();
+        state.fragment = Some(fragment);
+        material_pipeline(
+            ctx,
+            "diffuse lighting",
+            variants.shader.module.get(),
+            &variants.layout,
+            format,
+            &state,
+            false,
+        )
     }
 
     /// Selects the diagnostic variant on demand, falling back to the main pipeline when variants
@@ -1260,41 +1318,50 @@ impl Pipeline {
         };
         let debug = variants.debug.get_or_init(|| {
             variants.create(ctx.device, "debug material", || {
-                let mut state = self.state.clone();
-                let separate;
-                let shader = if let Some(entry) = variants.shader.debug
-                    && entry.hook == state.debug_terms
-                {
-                    state.fragment = Some(entry.fragment);
-                    variants.shader.module.get()
-                } else {
-                    let (source, fragment) = ctx.collector.assemble(|| {
-                        debug_material_wgsl_source(
-                            &variants.source,
-                            format.preset,
-                            format.texture_palette,
-                            state.debug_terms,
-                        )
-                    });
-                    state.fragment = Some(fragment);
-                    separate = ctx.create_shader_module(ShaderModuleDescriptor {
-                        label: Some("debug material"),
-                        source: ShaderSource::Wgsl(Cow::Owned(source)),
-                    });
-                    &separate
-                };
-                material_pipeline(
-                    ctx,
-                    "debug material",
-                    shader,
-                    &variants.layout,
-                    format,
-                    &state,
-                    false,
-                )
+                self.create_debug(variants, ctx, format)
             })
         });
         debug.as_ref().unwrap_or_else(|| self.gpu.get())
+    }
+
+    fn create_debug(
+        &self,
+        variants: &MaterialVariants,
+        ctx: crate::pipeline_stats::PipelineCtx<'_>,
+        format: &GeometryFormat,
+    ) -> RenderPipeline {
+        let mut state = self.state.clone();
+        let separate;
+        let shader = if let Some(entry) = variants.shader.debug
+            && entry.hook == state.debug_terms
+        {
+            state.fragment = Some(entry.fragment);
+            variants.shader.module.get()
+        } else {
+            let (source, fragment) = ctx.collector.assemble(|| {
+                debug_material_wgsl_source(
+                    &variants.source,
+                    format.preset,
+                    format.texture_palette,
+                    state.debug_terms,
+                )
+            });
+            state.fragment = Some(fragment);
+            separate = ctx.create_shader_module(ShaderModuleDescriptor {
+                label: Some("debug material"),
+                source: ShaderSource::Wgsl(Cow::Owned(source)),
+            });
+            &separate
+        };
+        material_pipeline(
+            ctx,
+            "debug material",
+            shader,
+            &variants.layout,
+            format,
+            &state,
+            false,
+        )
     }
 }
 
@@ -2154,32 +2221,51 @@ impl<'p> WarmupJob<'p> {
         )
     }
 
-    /// Notes that the device refused this pipeline, for every program that shares it.
-    fn reject(&self) {
-        let failed = match (&self.pipeline.variants, self.variant) {
-            (_, PassVariant::Main) => &self.pipeline.gpu.0.failed,
-            (Some(variants), _) => &variants.failed,
-            (None, _) => return,
+    /// Builds the pipeline unless its slot was filled by now, and returns the error if the device
+    /// refuses it. The refusal stays with the slot, for every program that shares it now or later.
+    /// An error in a pipeline without an owner goes to the device's handler.
+    fn build(
+        &self,
+        ctx: crate::pipeline_stats::PipelineCtx<'_>,
+        format: &GeometryFormat,
+    ) -> Option<wgpu::Error> {
+        let pipeline = self.pipeline;
+        if self.owner.is_none() {
+            if self.variant == PassVariant::Target {
+                pipeline.target(ctx.device, format, ctx.collector, ctx.cache);
+            } else {
+                pipeline.gpu.get();
+            }
+            return None;
+        }
+        if self.variant == PassVariant::Main {
+            return pipeline.gpu.get_noting();
+        }
+        let variants = pipeline.variants.as_deref()?;
+        let mut refused = None;
+        let mut fill = |slot: &OnceLock<Option<RenderPipeline>>,
+                        create: &dyn Fn() -> RenderPipeline| {
+            slot.get_or_init(|| {
+                let made = create_noting(ctx.device, &variants.failed, &mut refused, create);
+                refused.is_none().then_some(made)
+            });
         };
-        let _ = failed.set(());
-    }
-
-    fn build(&self, ctx: crate::pipeline_stats::PipelineCtx<'_>, format: &GeometryFormat) {
         match self.variant {
-            PassVariant::Main => {
-                self.pipeline.gpu.get();
-            }
-            PassVariant::Debug => {
-                self.pipeline.debug(ctx, format);
-            }
-            PassVariant::Target => {
-                self.pipeline
-                    .target(ctx.device, format, ctx.collector, ctx.cache);
-            }
+            PassVariant::Main => {}
+            PassVariant::Debug => fill(&variants.debug, &|| {
+                pipeline.create_debug(variants, ctx, format)
+            }),
+            PassVariant::Target => fill(&variants.target, &|| {
+                pipeline.create_target(variants, ctx, format)
+            }),
             PassVariant::Diffusion => {
-                self.pipeline.diffusion(ctx, format);
+                let fragment = pipeline.diffusion_fragment()?;
+                fill(&variants.diffusion, &|| {
+                    pipeline.create_diffusion(variants, fragment, ctx, format)
+                });
             }
         }
+        refused
     }
 }
 
@@ -2281,9 +2367,7 @@ pub(crate) fn prepare_programs(
         amper_client_core::heap_scope!(Render);
         while let Some(taken) = queue.take() {
             let job = &jobs[taken.index];
-            let error = crate::pipeline_stats::beside_frames(beside, || {
-                answer(job.owner, &|| job.build(ctx, format))
-            });
+            let error = crate::pipeline_stats::beside_frames(beside, || job.build(ctx, format));
             let _ = built[taken.index].set(error);
         }
     };
@@ -2310,7 +2394,6 @@ pub(crate) fn prepare_programs(
         let (Some(owner), Some(error)) = (job.owner, error) else {
             continue;
         };
-        job.reject();
         // As one scope around the whole program reports it: the first internal error, or the
         // first validation error if there is none.
         let internal = |error: &wgpu::Error| matches!(error, wgpu::Error::Internal { .. });
@@ -2423,7 +2506,7 @@ impl Program {
                     check: std::sync::Mutex::new(check),
                 });
                 // Later materials with this source take its shader and pipelines, as they do from
-                // a checked one. A refusal reaches them all: see `WarmupJob::reject`.
+                // a checked one. A refusal reaches them all: see `WarmupJob::build`.
                 if cache.batched && cfg!(not(target_arch = "wasm32")) {
                     return Ok(None);
                 }
@@ -5255,6 +5338,50 @@ mod tests {
     }
 
     #[test]
+    fn a_shader_module_that_fails_refuses_every_material_that_shares_it() -> Result<(), Error> {
+        let (device, queue) = device()?;
+        let gpu = GpuCx::new(&device, &queue);
+        let mut broken = warmup_modules().swap_remove(0);
+        let source = broken.source.to_mut();
+        source.push_str("\nfn broken() -> f32 { return true; }");
+        let mut waiting = waiting(&gpu, &[broken.clone(), broken.clone(), broken])?;
+        let mut pending: Vec<_> = waiting.pending.iter_mut().collect();
+        prepare_programs(&gpu, &format(), &mut pending[..2], &[], false, 4);
+        prepare_programs(&gpu, &format(), &mut pending[2..], &[], false, 4);
+        assert!(waiting.pending.iter().all(|p| p.program.failed()));
+        Ok(())
+    }
+
+    #[test]
+    fn a_refused_pipeline_is_known_as_such_once_it_shows() -> Result<(), Error> {
+        let (device, queue) = device()?;
+        let gpu = GpuCx::new(&device, &queue);
+        let mut refused = warmup_modules().swap_remove(0);
+        refused.passes[1].fragment = Some("absent");
+        let mut waiting = waiting(&gpu, &[refused])?;
+        let shared = (waiting.pending[0].program.pipelines.iter())
+            .find(|pipeline| pipeline.state.fragment == Some("absent"))
+            .map(|pipeline| pipeline.gpu.clone())
+            .unwrap();
+        std::thread::scope(|scope| {
+            // A frame that shares the pipeline looks at it while the threads build.
+            let frame = scope.spawn(move || {
+                // wall-clock: hang guard for the build.
+                let start = Instant::now();
+                while !shared.is_ready() {
+                    assert!(start.elapsed().as_secs() < 60);
+                    std::thread::yield_now();
+                }
+                shared.failed()
+            });
+            let mut pending: Vec<_> = waiting.pending.iter_mut().collect();
+            prepare_programs(&gpu, &format(), &mut pending, &[], false, 2);
+            assert!(frame.join().unwrap());
+        });
+        Ok(())
+    }
+
+    #[test]
     fn a_refused_pass_on_the_stock_shader_is_checked_for_each_material() -> Result<(), Error> {
         let (device, queue) = device()?;
         let gpu = GpuCx::new(&device, &queue);
@@ -5297,6 +5424,7 @@ mod tests {
             // An unchecked error would panic in wgpu's own handler here.
             let drawn = pipeline.debug(ctx, &format);
             assert_eq!(std::ptr::eq(drawn, pipeline.gpu.get()), !valid);
+            assert!(!pending.program.failed(), "the material stays");
         }
         for (label, error) in answers(waiting.pending) {
             assert_eq!(error, None, "{label}");
