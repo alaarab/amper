@@ -166,6 +166,33 @@ impl DeviceHealth {
     }
 }
 
+/// Whether the browser took the WebGL context away. That can happen while the device is still
+/// being made, so a loss is kept until there is one to report it to.
+#[cfg(any(target_arch = "wasm32", test))]
+#[derive(Default)]
+pub(super) struct ContextState {
+    lost: std::cell::Cell<bool>,
+    device: std::cell::RefCell<Option<DeviceHealth>>,
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+impl ContextState {
+    pub(super) fn lose(&self) {
+        self.lost.set(true);
+        if let Some(health) = &*self.device.borrow() {
+            health.lose_context();
+        }
+    }
+
+    /// The device that draws with the context.
+    pub(super) fn set_device(&self, health: &DeviceHealth) {
+        self.device.replace(Some(health.clone()));
+        if self.lost.get() {
+            health.lose_context();
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Compiler {
     Other,
@@ -1758,6 +1785,22 @@ mod tests {
             .to_string();
         assert!(error.contains("graphics device was lost"), "{error}");
         assert!(error.contains("WebGL context"), "{error}");
+    }
+
+    #[test]
+    fn a_context_lost_before_its_device_is_known_is_reported_with_it() {
+        let state = ContextState::default();
+        let health = DeviceHealth::default();
+        state.lose();
+        state.set_device(&health);
+        assert!(health.check().is_err());
+
+        let state = ContextState::default();
+        let health = DeviceHealth::default();
+        state.set_device(&health);
+        assert!(health.check().is_ok());
+        state.lose();
+        assert!(health.check().is_err());
     }
 
     #[test]
