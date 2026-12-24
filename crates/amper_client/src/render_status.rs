@@ -67,7 +67,7 @@ struct Models {
     materials_left: usize,
     /// Models the game asked for since the renderer last looked, and what it found then.
     asking: BTreeSet<u32>,
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(any(test, not(target_arch = "wasm32")))]
     asked: BTreeSet<u32>,
 }
 
@@ -251,7 +251,7 @@ impl RenderStatus {
 
     /// The models the game asked for last. A loading screen asks every frame, the renderer may
     /// look more often.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(any(test, not(target_arch = "wasm32")))]
     pub(crate) fn asked_models(&self) -> Vec<ModelId> {
         let mut models = self.models();
         if !models.asking.is_empty() {
@@ -260,7 +260,7 @@ impl RenderStatus {
         models.asked.iter().map(|&id| ModelId(id)).collect()
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(any(test, not(target_arch = "wasm32")))]
     pub(crate) fn set_materials(&self, left: usize, waiting: impl Iterator<Item = ModelId>) {
         let mut models = self.models();
         models.materials_left = left;
