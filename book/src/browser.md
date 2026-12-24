@@ -118,6 +118,9 @@ these functions are already there. Do not paste them twice.
   `Audio::unlock` from a click or key press. Before unlock, one-shots are skipped and loops and music wait.
 - **Text input uses one hidden element.** When a text field is focused, the client positions a hidden `<input>` over
   the caret so the browser's IME and clipboard work. The canvas gets the keyboard back when editing stops.
+  On an iPhone or iPad the element takes focus as the finger leaves the field, before the frame that starts editing,
+  because the browser opens its keyboard for nothing later. So the keyboard does not open there when a game focuses a
+  field by itself: let the player tap it.
 - **A press leaves the keyboard on the canvas.** Focus moved with keys goes to the control's HTML mirror, so a
   screen reader announces it. Focus moved with a mouse or a finger stays on the canvas, so the game's keys keep working.
 - **Smaller budgets.** Particle and quad capacities default lower on wasm32. A release build with the
