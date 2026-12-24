@@ -130,7 +130,7 @@ impl TextureDecoder {
                     Stage::Rows(rows)
                 }
             }
-            Stage::Mips { mut texture, next } => match build_mips(&mut texture, next) {
+            Stage::Mips { mut texture, next } => match build_mips(&mut texture, next)? {
                 Some(next) => Stage::Mips { texture, next },
                 None => Stage::Last(texture),
             },
@@ -214,14 +214,24 @@ impl Rows {
 
 /// Adds rows to `next`, the level below the last one of `texture`, and the level to the texture
 /// once it has all of them. Returns the rows so far, or `None` when no level is missing.
-fn build_mips(texture: &mut Texture, mut next: Vec<u8>) -> Option<Vec<u8>> {
+fn build_mips(texture: &mut Texture, mut next: Vec<u8>) -> Result<Option<Vec<u8>>, Error> {
     if texture.format.is_block_compressed() {
-        return None;
+        return Ok(None);
     }
-    let mip = texture
-        .mips
-        .last()
-        .filter(|mip| mip.width > 1 || mip.height > 1)?;
+    let Some(mip) = (texture.mips.last()).filter(|mip| mip.width > 1 || mip.height > 1) else {
+        return Ok(None);
+    };
+    // The game may have made this one, or let go of its pixels.
+    let pixels = u64::from(mip.width) * u64::from(mip.height);
+    if pixels == 0 || mip.bytes.len() as u64 != pixels * 4 {
+        return Err(format!(
+            "a level of {} by {} pixels has {} bytes",
+            mip.width,
+            mip.height,
+            mip.bytes.len()
+        )
+        .into());
+    }
     let [width, height] = ktx::next_size(mip);
     let row_bytes = width as usize * 4;
     if next.is_empty() {
@@ -238,7 +248,7 @@ fn build_mips(texture: &mut Texture, mut next: Vec<u8>) -> Option<Vec<u8>> {
             bytes: std::mem::take(&mut next),
         });
     }
-    Some(next)
+    Ok(Some(next))
 }
 
 #[cfg(test)]
@@ -366,6 +376,24 @@ mod tests {
             };
             assert_eq!(error, format!("map: {expected}"));
             assert!(decoder.step().is_err(), "it stays failed");
+        }
+    }
+
+    #[test]
+    fn a_level_without_its_pixels_is_an_error() {
+        for (width, height, bytes) in [(2, 2, 0), (2, 2, 15), (0, 2, 0), (2, 0, 0)] {
+            let texture = Texture {
+                name: "map".into(),
+                usage: TextureUsage::Data,
+                format: rgba8(TextureUsage::Data),
+                mips: vec![Mip {
+                    width,
+                    height,
+                    bytes: vec![0; bytes],
+                }],
+            };
+            let error = TextureDecoder::with_mips(texture).finish().unwrap_err();
+            assert!(error.to_string().starts_with("map: a level of"), "{error}");
         }
     }
 
