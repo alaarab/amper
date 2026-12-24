@@ -1792,12 +1792,16 @@ mod tests {
         let mut run = Run::default();
         text.layout(0, &style, 1., None, "11", &mut run);
         assert_eq!(run.size, Vec2::new(52., 48.));
+        // Each digit takes 25.75 pixels, so they start at 3.5 and 29.25.
         assert_eq!(
             run.glyphs
                 .iter()
-                .map(|g| (g.key.glyph_id, g.at.x))
+                .map(|g| (g.key.glyph_id, g.at.x, g.key.x_bin))
                 .collect::<Vec<_>>(),
-            [(1295, 4.), (1295, 30.)]
+            [
+                (1295, 3., cosmic_text::SubpixelBin::Two),
+                (1295, 29., cosmic_text::SubpixelBin::One)
+            ]
         );
         assert_eq!(text.fast.len(), 1);
         style.features = crate::data::font_features(Some(&serde_json::json!({"tnum":1}))).unwrap();

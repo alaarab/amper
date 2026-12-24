@@ -197,6 +197,22 @@ and adding one `[patch.crates-io]` line for `wgpu-hal` to the root `Cargo.toml` 
   `AccessibilitySettings::screen_shake` is now a `ScreenShake` instead of an `f32`: use
   `f32::from(level)` for the old strength. Saved numbers load as the nearest level.
 
+## 0.3.22
+
+Tagged `v0.3.22`. Move from `v0.3.21` by changing the tag, **including** the `wgpu-hal` line under
+`[patch.crates-io]`.
+
+- Lists follow a finger through `MenuActions::dispatch`, also from one of their buttons, and a finger that scrolls
+  presses nothing. Remove any scrolling of your own, or a finger counts twice.
+- A finger that scrolls from a slider leaves its value alone. A tap or a sideways move sets it.
+- A node that reaches past the safe area is drawn, and can be pressed, up to the window's edge. A backdrop can cover
+  the whole screen of a phone with a notch. Look for other nodes that stick out.
+- `RenderStatus::warmup_progress` tells a loading screen how far the warm-up is. Start the game on
+  `pipelines_warm`, not on this.
+- `Input::pointer_touch` returns the finger that stands in for the mouse.
+- Browser fixes: pictures drawn once are complete on WebGPU, objects no longer stay missing on WebGL2, and a page
+  starts on a phone that refuses a large memory reservation.
+
 ## 0.3.21
 
 Tagged `v0.3.21`. Move from `v0.3.20` by changing the tag, **including** the `wgpu-hal` line under

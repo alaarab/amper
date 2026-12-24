@@ -589,6 +589,8 @@ fn a_layer_told_to_stop_every_frame_fades_out() -> Result<(), Error> {
     run.anim.rig(run.rig).play(base, wave, &Play::default());
     run.step();
     run.step_by(0.3);
+    // A step shows the fade as the steps before it left it.
+    run.step();
     let full = run.weight("base");
     assert!(full > 0.0);
     for _ in 0..3 {

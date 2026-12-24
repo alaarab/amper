@@ -192,6 +192,8 @@ impl Audience {
     pub fn verify(&self, ticket: &str, now: i64) -> Result<Player, TicketError> {
         self.0.verify(ticket, &self.1, now)
     }
+    /// [`verify`](Self::verify) that also returns the sign-in the ticket names, as
+    /// [`Verifier::verify_login`] does.
     pub fn verify_login(
         &self,
         ticket: &str,

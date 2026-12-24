@@ -122,14 +122,17 @@ impl<F, U, X, const NU: usize, const NX: usize> Default for SentViews<F, U, X, N
 }
 
 impl<F: Clone, U: Clone, X: Clone, const NU: usize, const NX: usize> SentViews<F, U, X, NU, NX> {
+    /// Forgets every view, as for a connection that starts over.
     pub fn clear(&mut self) {
         self.sent.clear();
     }
 
+    /// The tick of the newest view kept, `None` before the first.
     pub fn newest_tick(&self) -> Option<Tick> {
         self.sent.newest().map(|sent| sent.tick)
     }
 
+    /// Keeps a view that was just sent. It takes the place of the oldest one.
     pub fn insert(&mut self, entry: Baseline<Frame<F, U, X, NU, NX>>) {
         let place = usize::from(entry.seq) % BASELINES;
         let Frame {
@@ -149,6 +152,7 @@ impl<F: Clone, U: Clone, X: Clone, const NU: usize, const NX: usize> SentViews<F
         }
     }
 
+    /// Marks the views `ack` names and calls `newly_acked` for each one it had not named before.
     pub fn acknowledge(
         &mut self,
         ack: Ack,
