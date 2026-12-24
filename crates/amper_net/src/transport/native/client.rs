@@ -269,7 +269,7 @@ pub(super) fn wt_client(cert_hash: Option<[u8; 32]>) -> Result<Client, Error> {
 }
 
 /// The QUIC settings and trust of [wt_client], for a connection made outside it.
-fn wt_config(cert_hash: Option<[u8; 32]>) -> Result<quinn::ClientConfig, Error> {
+pub(super) fn wt_config(cert_hash: Option<[u8; 32]>) -> Result<quinn::ClientConfig, Error> {
     let mut tls = if let Some(hash) = cert_hash {
         // Our own pin verifier, so a hash mismatch reports as UnknownIssuer like the WSS path.
         dev_pin_tls(hash, false)?
@@ -305,20 +305,72 @@ pub(super) async fn wt_connect(
     let host = request.url.host_str().unwrap_or_default().to_owned();
     let port = request.url.port().unwrap_or(443);
     let gateway = nat64::through_gateway(&host, port).await;
-    let Some(&remote) = gateway.first() else {
+    if gateway.is_empty() {
         let session = client.connect(request).await?;
         return Ok((client, session));
-    };
+    }
     // The client would dial the literal in the URL, so this connection is made for it.
     let failed = |error| ClientError::IoError(Arc::new(error));
     let config = wt_config(cert_hash).map_err(|error| failed(io::Error::other(error)))?;
     let endpoint =
         quinn::Endpoint::client((std::net::Ipv6Addr::UNSPECIFIED, 0).into()).map_err(failed)?;
-    let connection = endpoint
-        .connect_with(config.clone(), remote, &host)?
-        .await?;
+    let connection = dial_first(&endpoint, &config, &gateway, &host).await?;
     let session = Session::connect(connection, request).await?;
     Ok((Client::new(endpoint, config), session))
+}
+
+/// How long one address may take before the next is dialled beside it.
+const NEXT_ADDRESS: Duration = Duration::from_millis(250);
+
+/// The first connection that opens to one of `addresses`, which are all the same server. Each
+/// is dialled when the one before failed or did not answer for [NEXT_ADDRESS], so an address
+/// out of reach does not use up the caller's deadline. Fails as the first that failed.
+pub(super) async fn dial_first(
+    endpoint: &quinn::Endpoint,
+    config: &quinn::ClientConfig,
+    addresses: &[SocketAddr],
+    host: &str,
+) -> Result<quinn::Connection, ClientError> {
+    let mut addresses = addresses.iter();
+    let mut dialling = tokio::task::JoinSet::new();
+    let mut failure = None;
+    loop {
+        if let Some(&address) = addresses.next() {
+            match endpoint.connect_with(config.clone(), address, host) {
+                Ok(connecting) => {
+                    dialling.spawn(connecting);
+                }
+                Err(error) => {
+                    failure.get_or_insert(ClientError::from(error));
+                    continue;
+                }
+            }
+        }
+        let next = async {
+            if addresses.len() == 0 {
+                std::future::pending::<()>().await;
+            }
+            // wall-clock: how long an address may stay silent
+            time::sleep(NEXT_ADDRESS).await;
+        };
+        tokio::select! {
+            opened = dialling.join_next() => match opened {
+                Some(Ok(Ok(connection))) => return Ok(connection),
+                Some(Ok(Err(error))) => {
+                    failure.get_or_insert(ClientError::from(error));
+                }
+                Some(Err(error)) => {
+                    let error = Arc::new(io::Error::other(error));
+                    failure.get_or_insert(ClientError::IoError(error));
+                }
+                None => {
+                    let none = || ClientError::IoError(Arc::new(io::ErrorKind::NotFound.into()));
+                    return Err(failure.unwrap_or_else(none));
+                }
+            },
+            () = next => {}
+        }
+    }
 }
 
 // The WebTransport crate exposes its URL type through the request field.

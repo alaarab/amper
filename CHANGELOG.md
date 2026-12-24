@@ -42,7 +42,8 @@ in the self-update chapter.
 ### Fixed
 
 - A server given as an IPv4 address, also as the second host of `set_fallback_host`, is reached from a network that
-  has only IPv6 and a NAT64 gateway. Match connections and downloads timed out there.
+  has only IPv6 and a NAT64 gateway. Match connections and downloads timed out there. If the network names several
+  gateways, one that does not answer no longer matters.
 - On iOS relative `assets` and `data` roots in `AppConfig` are taken from the app bundle, where `amper export ios`
   puts the assets. The default root was looked up in the device's root folder and found nothing.
 - On iOS sound returns when the player comes back to the app after an interruption whose end iOS does not report, or
