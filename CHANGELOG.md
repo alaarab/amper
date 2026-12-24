@@ -13,6 +13,11 @@ change a JSON key.
   materials and the stock ones are ready. All others are built on other threads while it is on screen, and
   `Renderer::want_models` puts those a loading screen waits for first. A model whose material is not ready counts as
   missing (`Renderer::model_waits`). A frame that draws one anyway waits for it and is complete.
+- `RenderStatus::prepare_models` counts a model as ready only when its pipelines are too, and has them built next.
+  `RenderStatus::prepare_pipelines` does the same for models that have nothing to load, such as the effect meshes
+  `Vfx::recipe_models` lists. `RenderStatus::materials_left` says how many materials still wait.
+- The start-up mark `amper:pipelines-ready` on the desktop: every pipeline behind the first scene is built.
+  `amper:first-scene` carries the pipeline counts of that moment.
 
 ### Changed
 
@@ -22,6 +27,8 @@ change a JSON key.
 - Behind `InitCx::menu_first` game materials with the same shader and pass state share one shader module and one set of
   pipelines, as they do without it. Until now each compiled its own. If the device rejects one, every material that
   shares it falls back to stock. The modules are made on the same threads instead of one after another.
+- A game that calls `RenderSetup::warm_first` changes its graphics preset the same way: the window stands still for the
+  materials of the first scene and of the models it last asked for, not for all.
 - In a build without debug assertions `InitCx::menu_first` no longer builds the debug views of game materials while
   loading, nor their diffuse scattering outside High. They are built on first use. A broken debug hook is then a
   warning and the material stays. Development builds and tests check them all while loading, as before.

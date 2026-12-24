@@ -44,6 +44,30 @@ fn present(&mut self, cx: &mut PresentCx<'_>) {
 }
 ```
 
+A game with many materials names the models of its first scene, and that scene opens without
+the others:
+
+```rust,ignore
+cx.render.warm_first(&[self.hero, self.floor]);
+```
+
+Their materials and the stock ones are ready when `pipelines_warm` turns true. The rest is
+built on other threads while the scene is on screen, with half the threads as long as nothing
+waits for it. Do not draw another model before it is ready. Ask on the loading screen, every
+frame, with everything the match can show:
+
+```rust,ignore
+let (ready, total) = cx.render.prepare_models(cx.assets, self.match_models());
+let (effects, all) = cx.render.prepare_pipelines(self.match_effects());
+self.start = ready == total && effects == all;
+```
+
+What you ask for is built next, before everything else. `Vfx::recipe_models` lists the models
+of an effect. A frame that draws a model too early is still complete: it waits for the
+pipelines and says so in the log. A change of the graphics preset works the same way and also
+takes the models you last asked for with the first ones. `amper:pipelines-ready` in the
+start-up log marks the end.
+
 Before Warm, `present`, animation, `after_anim`, VFX updates and `ui` still run.
 The renderer skips scene encoding, scene targets, VFX overlays, scene profiling
 and capture masks. UI cannot sample a scene target yet. Submit the whole scene

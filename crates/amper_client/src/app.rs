@@ -1953,6 +1953,31 @@ impl<G: Game> Runtime<G> {
         self.sync_model_pixels(renderer, keep_pixels);
     }
 
+    /// Tells the renderer which models the game waits for, lets it go on with the materials
+    /// behind the first scene, and tells the game which models still wait. Returns how many
+    /// materials do.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn prepare_later(&self, gpu: &GpuDevice, renderer: &mut Renderer) -> usize {
+        if renderer.materials_left() > 0 {
+            renderer.want_models(&self.render_status.asked_models());
+            renderer.prepare_later(gpu);
+            self.report_materials(renderer);
+        }
+        renderer.materials_left()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn report_materials(&self, renderer: &Renderer) {
+        self.render_status
+            .set_materials(renderer.materials_left(), renderer.waiting_models());
+    }
+
+    /// The models the game asked to have ready, for a renderer that takes over.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn asked_models(&self) -> Vec<crate::render::ModelId> {
+        self.render_status.asked_models()
+    }
+
     pub(crate) fn sync_model_pixels(&mut self, renderer: &mut Renderer, keep_pixels: bool) {
         for id in renderer.take_reload_requests() {
             if let Err(error) = self.assets.reload_released(id) {

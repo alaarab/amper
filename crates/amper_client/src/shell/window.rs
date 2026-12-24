@@ -284,6 +284,9 @@ struct Live<G> {
     first_present_marked: bool,
     #[cfg(not(target_arch = "wasm32"))]
     first_scene_marked: bool,
+    /// The mark for the last pipeline behind the first scene is written.
+    #[cfg(not(target_arch = "wasm32"))]
+    pipelines_marked: bool,
     cursor: CursorPresenter,
 }
 
@@ -461,6 +464,23 @@ impl<G: Game> Live<G> {
             self.startup
                 .status()
                 .set_waiting(self.renderer.warmup_waiting());
+        }
+    }
+
+    /// Goes on with the materials the first scene did not wait for, and marks the end of it.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn prepare_later(&mut self) {
+        if self.startup.stage() != super::startup::StartupStage::Warm {
+            return;
+        }
+        let left = self
+            .runtime
+            .prepare_later(&self.surface.gpu, &mut self.renderer);
+        if left == 0 && self.first_scene_marked && !self.pipelines_marked {
+            self.pipelines_marked = true;
+            if self.startup.staged() {
+                super::timing::mark("pipelines-ready", &pipeline_marks(&self.renderer));
+            }
         }
     }
 
@@ -792,14 +812,29 @@ struct DisplayApplier<'a, G> {
 impl<G: Game> DisplayApplier<'_, G> {
     fn quality_renderer(&mut self, display: &DisplaySettings) -> Result<Renderer, Error> {
         let collector = self.renderer.pipeline_collector().clone();
+        // As at the start: what is on screen first, the rest behind it.
+        #[cfg(not(target_arch = "wasm32"))]
+        let first = self.startup.staged()
+            && Compiling::supported(self.surface)
+            && self.runtime.render_setup().has_warm_first();
+        #[cfg(target_arch = "wasm32")]
+        let first = false;
         let mut renderer = Renderer::new_with_collector(
             &self.surface.gpu,
             self.surface.format(),
             self.runtime.render_setup(),
             Some(display),
             collector,
-            crate::render::Warmup::Now,
+            if first {
+                crate::render::Warmup::Batched
+            } else {
+                crate::render::Warmup::Now
+            },
         )?;
+        #[cfg(not(target_arch = "wasm32"))]
+        if first {
+            renderer.prepare_first(&self.surface.gpu, &self.runtime.asked_models())?;
+        }
         // The VFX warmup is the fallible half. Do it before moving models so a failure keeps the old
         // renderer whole, then hand over the uploads and prewarm models that were not resident yet.
         self.runtime
@@ -882,6 +917,8 @@ impl<G: Game> DisplayHost for DisplayApplier<'_, G> {
                 return Err(error);
             }
             *self.renderer = renderer;
+            #[cfg(not(target_arch = "wasm32"))]
+            self.runtime.report_materials(self.renderer);
         }
         if self.reverting
             && let Some(status) = self.runtime.display_mut().applied.as_mut()
@@ -1674,6 +1711,8 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
             first_present_marked: false,
             #[cfg(not(target_arch = "wasm32"))]
             first_scene_marked: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            pipelines_marked: false,
             cursor: CursorPresenter::default(),
         };
         live.runtime.shell_event(ShellEvent::Focused(self.focused));
@@ -1884,6 +1923,8 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
             )?
         {
             live.menu.as_ref().unwrap().check(live.startup.stage())?;
+            // Before the game may draw, so it never takes a waiting model for a ready one.
+            live.runtime.report_materials(&live.renderer);
             live.startup.stage_b_warm();
             super::startup::StageBHandoff::replay(&mut StageBHandoff {
                 runtime: &mut live.runtime,
@@ -1893,6 +1934,8 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
             })?;
             live.prewarm_deferred();
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        live.prepare_later();
         #[cfg(target_arch = "wasm32")]
         {
             use super::startup::StartupStage;
@@ -2231,7 +2274,14 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
                 // Use the ordinary end-of-frame dispatch exactly once.
                 live.runtime.finish_menu_display();
                 // Save once at exit, including pipelines created after the first scene.
-                super::timing::mark("first-scene", "");
+                super::timing::mark(
+                    "first-scene",
+                    &format!(
+                        "{} materials_left={}",
+                        pipeline_marks(&live.renderer),
+                        live.renderer.materials_left()
+                    ),
+                );
             } else {
                 let started = Instant::now();
                 match live.surface.gpu.save_pipeline_cache() {

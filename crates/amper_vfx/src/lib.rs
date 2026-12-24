@@ -1080,6 +1080,25 @@ impl Vfx {
         Ok((next_model_id, missing))
     }
 
+    /// The models [`prepare_meshes`](Self::prepare_meshes) registered for an effect, one per
+    /// material slot of its meshes. Effects that look the same share them, so an id can come up
+    /// more than once.
+    pub fn recipe_models(
+        &self,
+        recipe: RecipeId,
+    ) -> impl Iterator<Item = amper_render::ModelId> + '_ {
+        self.recipes
+            .get_index(recipe.0 as usize)
+            .into_iter()
+            .flat_map(|(_, recipe)| &recipe.layers)
+            .filter_map(|layer| match layer {
+                Layer::Mesh(mesh) => Some(&mesh.models),
+                _ => None,
+            })
+            .flatten()
+            .copied()
+    }
+
     /// Registers an sRGB, tightly packed RGBA8 atlas or decal at load time.
     pub fn register_texture(
         &mut self,

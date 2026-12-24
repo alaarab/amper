@@ -794,6 +794,55 @@ impl Renderer {
         }
     }
 
+    /// Builds and draws the materials of the first scene and of `models`, and leaves the others
+    /// to [`prepare_later`](Self::prepare_later). Returns once the first are ready.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn prepare_first(
+        &mut self,
+        gpu: &GpuDevice,
+        models: &[crate::render::ModelId],
+    ) -> Result<(), Error> {
+        if let Some(scene) = &mut self.scene {
+            scene.warm_with_first(models);
+        }
+        self.prepare_startup(gpu);
+        if let Some(scene) = &mut self.scene {
+            let cx = gpu.cx(&self.collector);
+            while scene.warm_step(&cx, usize::MAX)?.is_some() {}
+        }
+        Ok(())
+    }
+
+    /// See [`prepare_later`](crate::render::Renderer::prepare_later).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn prepare_later(&mut self, gpu: &GpuDevice) {
+        if let Some(scene) = &mut self.scene {
+            scene.prepare_later(&gpu.cx(&self.collector));
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn want_models(&mut self, models: &[crate::render::ModelId]) {
+        if let Some(scene) = &mut self.scene {
+            scene.want_models(models);
+        }
+    }
+
+    /// Materials whose pipelines are not ready.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn materials_left(&self) -> usize {
+        self.scene.as_ref().map_or(0, |scene| scene.programs_left())
+    }
+
+    /// Models with such a material.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn waiting_models(&self) -> impl Iterator<Item = crate::render::ModelId> + '_ {
+        self.scene
+            .as_ref()
+            .into_iter()
+            .flat_map(|scene| scene.waiting_models())
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn submit_startup_batch(&mut self, gpu: &GpuDevice) -> Result<bool, Error> {
         let Some(scene) = &mut self.scene else {
