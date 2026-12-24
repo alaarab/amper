@@ -821,8 +821,20 @@ mod gpu_tests {
         let gpu = GpuCx::new(&device, &queue);
         let start = |first: &[ModelId]| {
             behind_with(&gpu, first, |setup| {
-                setup.register_model(GROUND, crate::primitives::plane());
-                setup.register_model(CASTER, crate::primitives::cuboid());
+                // Dark, because a plain material shows its full colour without any lamp: on white
+                // neither the lamp nor its shadow would be seen.
+                for (id, mut model) in [
+                    (GROUND, crate::primitives::plane()),
+                    (CASTER, crate::primitives::cuboid()),
+                ] {
+                    model.meshes[0].primitives[0].material = Some(0);
+                    model.materials.push(amper_assets::Material {
+                        shading: amper_assets::Shading::Stylized,
+                        base_color: [0.3, 0.3, 0.3, 1.],
+                        ..Default::default()
+                    });
+                    setup.register_model(id, model);
+                }
                 setup.prewarm(&[]);
             })
         };
@@ -835,9 +847,15 @@ mod gpu_tests {
             expected.push(picture(&mut whole, &gpu, shown, true)?);
         }
         let mut unshadowed = start(&[])?;
+        let lit = picture(&mut unshadowed, &gpu, frames[0], false)?;
+        let shadowed = lit
+            .chunks(4)
+            .zip(expected[0].chunks(4))
+            .filter(|(lit, shown)| lit[0] >= shown[0].saturating_add(12))
+            .count();
         assert!(
-            picture(&mut unshadowed, &gpu, frames[0], false)? != expected[0],
-            "the picture shows the local shadow"
+            shadowed >= 50,
+            "the picture shows the local shadow: {shadowed} darker pixels"
         );
         assert!(expected[0] != expected[1], "and the materials");
 

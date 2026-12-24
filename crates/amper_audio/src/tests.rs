@@ -520,7 +520,9 @@ fn compact_clips_take_half_the_memory_and_keep_every_sample() {
                 if how == 2 {
                     audio.prepare(cues);
                 } else {
-                    cues.map(|cue| audio.decode_held(cue));
+                    for cue in cues {
+                        audio.decode_held(cue);
+                    }
                 }
             }
         }

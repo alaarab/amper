@@ -1446,7 +1446,7 @@ type MaterialLayouts = BTreeMap<(usize, MaterialLayout), BindGroupLayout>;
 pub(crate) struct ProgramCache {
     #[cfg(test)]
     warnings: Vec<String>,
-    #[cfg(test)]
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
     parallel_groups: usize,
     pub pending: Vec<PendingProgram>,
     /// Leave each new material pipeline to its first draw (see [`LazyPipeline`]).
@@ -2131,7 +2131,7 @@ impl ProgramCache {
                     (local, built)
                 });
                 let mut results: Vec<_> = jobs.iter().map(|_| None).collect();
-                #[cfg(test)]
+                #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
                 {
                     self.parallel_groups = batches.len();
                 }
