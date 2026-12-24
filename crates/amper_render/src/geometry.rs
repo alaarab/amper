@@ -2133,6 +2133,16 @@ impl<'p> WarmupJob<'p> {
         )
     }
 
+    /// Notes that the device refused this pipeline, for every program that shares it.
+    fn reject(&self) {
+        let failed = match (&self.pipeline.variants, self.variant) {
+            (_, PassVariant::Main) => &self.pipeline.gpu.0.failed,
+            (Some(variants), _) => &variants.failed,
+            (None, _) => return,
+        };
+        let _ = failed.set(());
+    }
+
     fn build(&self, ctx: crate::pipeline_stats::PipelineCtx<'_>, format: &GeometryFormat) {
         match self.variant {
             PassVariant::Main => {
@@ -2157,8 +2167,8 @@ impl<'p> WarmupJob<'p> {
 ///
 /// The pipelines and the answers are the ones that building in turn gives, for any number of
 /// threads: `pending` first, then `loaded`, each in order. A pipeline several programs share is
-/// built once, and an error in it belongs to the first of them. wgpu keeps error scopes per
-/// thread, so each pipeline has its own.
+/// built once. An error in it belongs to the first of them, and [`Program::failed`] is then true
+/// for them all. wgpu keeps error scopes per thread, so each pipeline has its own.
 ///
 /// With `on_use` a pending program's debug variant, and a diffusion variant this preset never
 /// draws, are left to their first use. An error in one is then a warning at that point, and
@@ -2255,6 +2265,7 @@ pub(crate) fn prepare_programs(
         let (Some(owner), Some(error)) = (job.owner, error) else {
             continue;
         };
+        job.reject();
         // As one scope around the whole program reports it: the first internal error, or the
         // first validation error if there is none.
         let internal = |error: &wgpu::Error| matches!(error, wgpu::Error::Internal { .. });
@@ -2360,6 +2371,11 @@ impl Program {
                     needs_variants: cache.batched,
                     check: std::sync::Mutex::new(check),
                 });
+                // Later materials with this source take its shader and pipelines, as they do from
+                // a checked one. A refusal reaches them all: see `WarmupJob::reject`.
+                if cache.batched && cfg!(not(target_arch = "wasm32")) {
+                    return Ok(None);
+                }
                 Ok(None)
             }
             (Err(error), _) => Err(error),
@@ -2411,7 +2427,8 @@ impl Program {
         })
     }
 
-    /// Whether the device rejected a pipeline of this program that was built on first use.
+    /// Whether the device rejected a pipeline of this program, built on first use or shared with
+    /// a program that was checked before.
     pub(crate) fn failed(&self) -> bool {
         self.pipelines.iter().any(|pipeline| {
             pipeline.gpu.failed()
@@ -5141,6 +5158,35 @@ mod tests {
                 "{workers} threads"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn waiting_materials_share_their_pipelines_and_a_refusal() -> Result<(), Error> {
+        let (device, queue) = device()?;
+        let gpu = GpuCx::new(&device, &queue);
+        let format = format();
+        let first = warmup_modules().swap_remove(0);
+        let mut refused = first.clone();
+        refused.source.to_mut().push_str("\n// its own source");
+        refused.passes[1].fragment = Some("absent");
+        let modules = [first.clone(), first, refused.clone(), refused];
+        let mut waiting = waiting(&gpu, &modules)?;
+        let mut pending: Vec<_> = waiting.pending.iter_mut().collect();
+        // The last one comes in a later batch, when its pipelines are already refused.
+        prepare_programs(&gpu, &format, &mut pending[..3], &[], false, 4);
+        let counts = gpu.collector.counts();
+        prepare_programs(&gpu, &format, &mut pending[3..], &[], false, 4);
+        assert_eq!(gpu.collector.counts(), counts, "nothing is built twice");
+
+        let programs: Vec<_> = waiting.pending.iter().map(|p| &p.program).collect();
+        for pair in programs.chunks(2) {
+            for (one, other) in pair[0].pipelines.iter().zip(&pair[1].pipelines) {
+                assert!(one.gpu == other.gpu);
+            }
+        }
+        let failed: Vec<_> = programs.iter().map(|program| program.failed()).collect();
+        assert_eq!(failed, [false, false, true, true]);
         Ok(())
     }
 
