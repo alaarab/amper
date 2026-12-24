@@ -671,8 +671,10 @@ impl Pass {
                 }
         });
         // A cut to another hour shows at once. A moving sun stays spread over frames.
-        let cut =
-            source.pixels.is_none() && self.current.as_ref().is_some_and(|m| sun_cut(m.sun, sun));
+        // A bake under way counts too: a jump back past the lighting in use can be far from it.
+        let baked = self.current.iter();
+        let mut baked = baked.chain(self.pending.as_ref().map(|bake| &bake.model));
+        let cut = source.pixels.is_none() && baked.any(|m| sun_cut(m.sun, sun));
         if changed || cut {
             self.pending = None;
         }
@@ -741,7 +743,7 @@ impl Pass {
     }
 }
 
-/// Whether the sun moved over 15 degrees since the lighting in use was baked. A whole day in half
+/// Whether the sun is over 15 degrees from where it was for a bake. A whole day in half
 /// a minute moves it less than that in the frames one bake takes.
 fn sun_cut(baked: Vec3, sun: Vec3) -> bool {
     baked.dot(sun) < 0.9659
@@ -757,6 +759,43 @@ mod tests {
         assert!(!sun_cut(sun(9.), sun(9. + fast)));
         assert!(sun_cut(sun(9.), sun(12.)));
         assert!(sun_cut(sun(0.), sun(12.)));
+    }
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_reversal_drops_the_bake_under_way() -> Result<(), amper_client_core::Error> {
+        let mut desc = InstanceDescriptor::new_without_display_handle_from_env();
+        desc.backends = Backends::VULKAN;
+        let instance = Instance::new(desc);
+        let adapter = pollster::block_on(instance.request_adapter(&RequestAdapterOptions {
+            force_fallback_adapter: true,
+            ..Default::default()
+        }))?;
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&DeviceDescriptor::default()))?;
+        let gpu = GpuCx::new(&device, &queue);
+        let preset = Preset::Mobile;
+        let cube = cube(&gpu, preset);
+        let mut pass = Pass::new(&gpu, preset, TextureFormat::Depth32Float, &cube);
+        let source = Sky::default().load(|_| unreachable!())?;
+        let mut update = |hour, lit_for: f32, what: &str| {
+            let light = crate::DirectionalLight {
+                direction: sun(hour),
+                ..Default::default()
+            };
+            pass.update(&gpu, &cube, &source, light, glam::Mat4::IDENTITY);
+            let baked = pass.current.as_ref().unwrap().sun;
+            assert!(baked.abs_diff_eq(sun(lit_for), 1e-5), "{what}: {baked}");
+        };
+        update(12., 12., "first bake");
+        // Both hours are 13.5 degrees from noon, and 27 from each other.
+        update(12.9, 12., "a small step is spread over frames");
+        update(11.1, 11.1, "a jump shows at once");
+        // A sun that keeps moving is still baked over six frames, for where it was at first.
+        for frame in 1..=6 {
+            let lit_for = if frame < 6 { 11.1 } else { 11.11 };
+            update(11.1 + frame as f32 * 0.01, lit_for, "a moving sun");
+        }
+        Ok(())
     }
     #[test]
     fn hdr_sh_and_prefilter_preserve_constant_light() {

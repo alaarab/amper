@@ -49,6 +49,8 @@ in the self-update chapter.
   32 lights from effects. A scene now keeps every light and each view picks its own.
 - A smooth surface in an off-screen target mirrors the sky of its own scene as sharply as in the main view. It showed a
   blurred approximation. WebGL2 still does.
+- Sky lighting is right at once when the sun jumps back past the hour it was baked for. It could first show the hour
+  before the jump.
 - Deserializing display settings with a preset and no quality block now uses the preset's options.
 - Reloading a scene that switches a spinning physics body between Local and World puts the body and its attached
   children at the new pose. The body kept its simulated rotation when its physics settings were unchanged.
