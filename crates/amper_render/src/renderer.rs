@@ -8868,7 +8868,7 @@ pub(crate) mod shared_texture_tests {
 
     /// Every level of `view`'s texture, tightly packed. Only these builds can copy from it.
     #[cfg(all(debug_assertions, feature = "dev"))]
-    fn levels(gpu: &GpuCx<'_>, view: &TextureView) -> Result<Vec<Vec<u8>>, Error> {
+    pub(crate) fn levels(gpu: &GpuCx<'_>, view: &TextureView) -> Result<Vec<Vec<u8>>, Error> {
         let texture = view.texture();
         let mut levels = Vec::new();
         for level in 0..texture.mip_level_count() {

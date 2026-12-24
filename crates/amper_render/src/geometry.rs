@@ -5515,6 +5515,48 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(all(debug_assertions, feature = "dev"))]
+    #[test]
+    fn a_large_level_uploads_in_steps_and_goes_on_at_its_next_row() -> Result<(), Error> {
+        use crate::renderer::shared_texture_tests::levels;
+
+        let (device, queue) = device()?;
+        let gpu = GpuCx::new(&device, &queue);
+        let budget = AssetUploadBudget::new(&device);
+        let uploads = AssetUploads::new(&gpu, &budget);
+        // Just above the 4 MiB of one step, then a small level. No byte is zero.
+        let (width, height) = (1024, 1100);
+        let mip = |width: u32, height: u32| amper_assets::Mip {
+            width,
+            height,
+            bytes: (0..width * height * 4)
+                .map(|i| (i.wrapping_mul(0x9E37_79B1) >> 24) as u8 | 1)
+                .collect(),
+        };
+        let source = amper_assets::Texture {
+            name: "map".into(),
+            usage: amper_assets::TextureUsage::Data,
+            format: amper_assets::TextureFormat::Rgba8,
+            mips: vec![mip(width, height), mip(width / 2, height / 2)],
+        };
+        let expected: Vec<_> = source.mips.iter().map(|mip| mip.bytes.clone()).collect();
+        let mut upload = TextureUpload::new(&uploads, source)?;
+
+        assert!(upload.step(&uploads).is_none());
+        assert_eq!((upload.level, upload.row), (0, 1024));
+        let written = 4 * 1024 * 1024;
+        let half = levels(&gpu, &upload.image.create_view(&Default::default()))?;
+        // Not assert_eq, which would print every pixel.
+        assert!(half[0][..written] == expected[0][..written]);
+        assert!(half[0][written..].iter().all(|&byte| byte == 0));
+
+        assert!(upload.step(&uploads).is_none());
+        assert_eq!((upload.level, upload.row), (1, 0));
+        let view = upload.step(&uploads).expect("the last level");
+        assert!(levels(&gpu, &view)? == expected);
+        Ok(())
+    }
+
     #[test]
     fn a_refused_shader_is_known_as_such_once_it_shows() -> Result<(), Error> {
         let (device, queue) = device()?;
