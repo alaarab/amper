@@ -904,6 +904,18 @@ impl LazyPipeline {
         self.0.pipeline.get().is_some()
     }
 
+    /// The shader a pipeline that is not built yet waits for, if that is not made yet either.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn missing_shader(&self) -> Option<LazyShader> {
+        self.0
+            .build
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map(|build| build.shader.clone())
+            .filter(|shader| !shader.is_ready())
+    }
+
     /// Whether the device rejected this pipeline. Such a pipeline must not be drawn.
     pub fn failed(&self) -> bool {
         self.0.failed.get().is_some()
@@ -1004,6 +1016,11 @@ impl LazyShader {
 
     fn deferred(build: ShaderBuild) -> Self {
         Self(Arc::new((OnceLock::new(), Some(build))))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn is_ready(&self) -> bool {
+        self.0.0.get().is_some()
     }
 
     fn get(&self) -> &ShaderModule {
@@ -1563,7 +1580,8 @@ impl ProgramCache {
         plain: bool,
     ) -> &mut CompiledMaterial {
         let device = gpu.device;
-        let on_use = self.shaders_on_use;
+        // A warm-up on threads makes the module there: see `prepare_programs`.
+        let on_use = self.shaders_on_use || (self.batched && cfg!(not(target_arch = "wasm32")));
         self.shader_cache(plain)
             .entry(module.source.clone())
             .or_insert_with(|| {
@@ -2163,7 +2181,8 @@ impl<'p> WarmupJob<'p> {
 }
 
 /// Does [`PendingProgram::prepare`] for all of `pending`, and builds the main and target
-/// pipelines of the `loaded` programs, on up to `workers` threads.
+/// pipelines of the `loaded` programs, on up to `workers` threads. The shader modules come first,
+/// so an error in one is the one reported, whichever thread is faster.
 ///
 /// The pipelines and the answers are the ones that building in turn gives, for any number of
 /// threads: `pending` first, then `loaded`, each in order. A pipeline several programs share is
@@ -2219,6 +2238,31 @@ pub(crate) fn prepare_programs(
             }
         }
     }
+    let answer = |owner: Option<usize>, create: &dyn Fn()| {
+        if owner.is_none() {
+            create();
+            return None;
+        }
+        let ((), mut check) = checked_creation(ctx.device, create);
+        // Native devices answer at once.
+        match check.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+            Poll::Ready(error) => error,
+            Poll::Pending => None,
+        }
+    };
+    let mut modules = std::collections::BTreeSet::new();
+    let shaders: Vec<_> = jobs
+        .iter()
+        .filter_map(|job| Some((job.owner, job.pipeline.gpu.missing_shader()?)))
+        .filter(|(_, shader)| modules.insert(Arc::as_ptr(&shader.0) as usize))
+        .collect();
+    let refused = crate::pipeline_stats::build_on_threads(workers, shaders.len(), |index| {
+        amper_client_core::heap_scope!(Render);
+        let (owner, shader) = &shaders[index];
+        answer(*owner, &|| {
+            shader.get();
+        })
+    });
     let mut stages = BTreeMap::new();
     let order = jobs
         .iter()
@@ -2233,18 +2277,7 @@ pub(crate) fn prepare_programs(
         amper_client_core::heap_scope!(Render);
         while let Some(taken) = queue.take() {
             let job = &jobs[taken.index];
-            let error = if job.owner.is_some() {
-                let ((), mut check) = checked_creation(ctx.device, || job.build(ctx, format));
-                // Native devices answer at once.
-                match check.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
-                    Poll::Ready(error) => error,
-                    Poll::Pending => None,
-                }
-            } else {
-                job.build(ctx, format);
-                None
-            };
-            let _ = built[taken.index].set(error);
+            let _ = built[taken.index].set(answer(job.owner, &|| job.build(ctx, format)));
         }
     };
     // This thread builds too, so a system that refuses another thread only makes it slower. A
@@ -2260,6 +2293,11 @@ pub(crate) fn prepare_programs(
         build();
     });
     let mut errors: Vec<Option<wgpu::Error>> = pending.iter().map(|_| None).collect();
+    for ((owner, _), error) in shaders.iter().zip(refused) {
+        if let (Some(owner), Some(error)) = (*owner, error) {
+            errors[owner].get_or_insert(error);
+        }
+    }
     for (job, built) in jobs.iter().zip(built) {
         let error = built.into_inner().expect("every planned pipeline is built");
         let (Some(owner), Some(error)) = (job.owner, error) else {

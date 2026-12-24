@@ -14,7 +14,7 @@ change a JSON key.
   one after another. Which materials are rejected, and the order of their warnings, stays the same.
 - Behind `InitCx::menu_first` game materials with the same shader and pass state share one shader module and one set of
   pipelines, as they do without it. Until now each compiled its own. If the device rejects one, every material that
-  shares it falls back to stock.
+  shares it falls back to stock. The modules are made on the same threads instead of one after another.
 - In a build without debug assertions `InitCx::menu_first` no longer builds the debug views of game materials while
   loading, nor their diffuse scattering outside High. They are built on first use. A broken debug hook is then a
   warning and the material stays. Development builds and tests check them all while loading, as before.
