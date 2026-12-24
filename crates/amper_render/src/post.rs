@@ -414,9 +414,28 @@ impl Post {
         queue.write_buffer(buffer, 0, bytemuck::bytes_of(&data));
     }
 
+    pub fn set_exposure(&mut self, queue: &Queue, exposure: Option<crate::exposure::Exposure>) {
+        self.exposure = exposure;
+        self.defaults.automatic = u32::from(self.exposure.is_some());
+        queue.write_buffer(
+            &self.uniform,
+            std::mem::offset_of!(PostParams, automatic) as u64,
+            bytemuck::bytes_of(&self.defaults.automatic),
+        );
+    }
+
     /// Writes changed exposure and tone mapping parameters for the main view.
-    pub fn environment(&mut self, queue: &Queue, effects: Option<crate::environment::Effects>) {
-        let values = self.values(effects);
+    pub fn environment(
+        &mut self,
+        queue: &Queue,
+        effects: Option<crate::environment::Effects>,
+        bloom_pending: bool,
+    ) {
+        let mut values = self.values(effects);
+        if bloom_pending {
+            // The placeholder binding is scene colour. Adding it would brighten linear input.
+            values[2] = 0.;
+        }
         if self.current != values {
             queue.write_buffer(
                 &self.uniform,
@@ -462,7 +481,8 @@ impl Post {
         color: &TextureView,
         bloom: Option<&TextureView>,
     ) -> BindGroup {
-        self.bind_uniform(device, color, bloom, &self.uniform)
+        let exposure = self.exposure.as_ref().map_or(&self.lut, |e| &e.output);
+        self.bind_uniform(device, color, bloom, exposure, &self.uniform)
     }
 
     /// Binds off-screen colour with an independent uniform buffer for this camera.
@@ -473,7 +493,11 @@ impl Post {
             usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        (self.bind_uniform(device, color, None, &uniform), uniform)
+        // A preview never meters. Its bind group can outlive the main view's meter.
+        (
+            self.bind_uniform(device, color, None, &self.lut, &uniform),
+            uniform,
+        )
     }
 
     fn bind_uniform(
@@ -481,6 +505,7 @@ impl Post {
         device: &Device,
         color: &TextureView,
         bloom: Option<&TextureView>,
+        exposure: &TextureView,
         params: &Buffer,
     ) -> BindGroup {
         device.create_bind_group(&BindGroupDescriptor {
@@ -498,7 +523,7 @@ impl Post {
                     resource: params.as_entire_binding(),
                 },
                 view_entry(4, bloom.unwrap_or(color)),
-                view_entry(5, self.exposure.as_ref().map_or(&self.lut, |e| &e.output)),
+                view_entry(5, exposure),
             ],
         })
     }

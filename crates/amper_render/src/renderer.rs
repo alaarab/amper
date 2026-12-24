@@ -362,6 +362,7 @@ pub struct Renderer {
     shadow_debug: Option<ShadowDebug>,
     target_pass: Option<TargetPass>,
     reflections: Option<crate::reflections::Pass>,
+    environment: crate::environment::Live,
     fog: Option<crate::fog::Fog>,
     bloom: Option<Bloom>,
     ssao: Option<Ssao>,
@@ -1344,7 +1345,29 @@ impl Renderer {
         let bloom_enabled = bloom.is_some();
         let depth_normals = format.depth_normals;
         let capture_mask = format.capture_mask;
+        let initial = crate::environment::Selection {
+            bloom: bloom_enabled,
+            exposure: post.exposure.is_some(),
+            grid: setup
+                .fog
+                .as_ref()
+                .map(|_| setup.volumetric_fog && crate::fog::Fog::supports_grid(device, preset)),
+            ao: screen_occlusion.then_some(crate::environment::Occlusion {
+                normals: ssao_normals,
+                horizon,
+                sampling: ssao_settings.is_some(),
+            }),
+        };
         let mut renderer = Self {
+            environment: crate::environment::Live::new(
+                setup,
+                quality,
+                preset,
+                device,
+                workers,
+                initial,
+                ssao_settings,
+            ),
             manual_scale: None,
             // The first light that casts a shadow brings the atlas.
             local_depth: local_shadow_atlas(device, [1; 2], format.shadow),
@@ -2934,6 +2957,142 @@ impl Renderer {
         result
     }
 
+    /// Whether the last main view had all its supported environment passes ready.
+    /// Keep submitting frames while a newly requested pipeline compiles.
+    pub fn environment_ready(&self) -> bool {
+        self.environment.ready
+    }
+
+    fn switch_environment(
+        &mut self,
+        gpu: &GpuCx<'_>,
+        scene: &Scene,
+        size: [u32; 2],
+    ) -> Result<(), Error> {
+        let want =
+            self.environment
+                .select(scene, self.contact_cap > 0., self.settings.contact_length);
+        let old = self.environment.active;
+        if old == want && self.environment.idle() {
+            return Ok(());
+        }
+        let device = gpu.device;
+        let (next, passes) = self.environment.update(
+            &GpuCx {
+                device,
+                queue: gpu.queue,
+                collector: self.collector.clone(),
+                cache: gpu.cache,
+                token: gpu.token,
+            },
+            want,
+        )?;
+        if next == old {
+            return Ok(());
+        }
+        self.environment.active = next;
+        if next.ao != old.ao || next.grid != old.grid {
+            self.reset_camera_history();
+        }
+        // On a resize Targets::new below will bind everything at the new size.
+        let mut targets = self.targets.as_mut().filter(|t| t.size == size);
+        if next.bloom != old.bloom {
+            self.bloom = passes.bloom;
+            if let Some(t) = &mut targets {
+                t.bloom = self
+                    .bloom
+                    .as_ref()
+                    .map(|b| b.targets(device, &t.color, size, false));
+            }
+        }
+        if next.exposure != old.exposure {
+            self.post.set_exposure(gpu.queue, passes.exposure);
+            if let Some(t) = &mut targets {
+                t.meter = self
+                    .post
+                    .exposure
+                    .as_ref()
+                    .map(|e| e.bind(device, &t.color));
+            }
+        }
+        if (next.bloom != old.bloom || next.exposure != old.exposure)
+            && let Some(t) = &mut targets
+        {
+            t.post = self
+                .post
+                .bind(device, &t.color, t.bloom.as_ref().map(|b| &b.result));
+        }
+        if next.grid != old.grid {
+            self.fog = passes.fog;
+            if let Some(t) = &mut targets {
+                t.fog = self.fog.as_ref().map(|fog| {
+                    fog.bind(
+                        device,
+                        size,
+                        self.uniforms
+                            .bind(self.uniforms.frame_offset(0), size_of::<Uniforms>()),
+                        &t.scene_depth,
+                        &self.shadow,
+                        &self.shadow_sampler,
+                    )
+                });
+            }
+        }
+        if next.ao != old.ao {
+            self.ao_previous.2 = 0;
+            let reuse = passes.ao.is_none();
+            if let Some(mode) = next.ao {
+                self.ssao_settings = mode.sampling.then_some(self.environment.sampling);
+                self.ssao_normals = mode.normals;
+                if let Some(ao) = passes.ao {
+                    self.ssao = Some(ao);
+                } else if let Some(ao) = &mut self.ssao {
+                    ao.horizon = mode.horizon;
+                }
+            } else {
+                self.ssao = None;
+                self.ssao_settings = None;
+            }
+            if let Some(t) = targets {
+                // Diffusion reads the opaque resolve when SSIL owns it.
+                if t.ssao.as_ref().and_then(Ssao::resolve).is_some()
+                    || next.ao.and_then(|m| m.horizon).is_some_and(|h| h.ssgi)
+                {
+                    t.diffusion = None;
+                }
+                t.ssao = self.ssao.as_ref().map(|ao| {
+                    if reuse && let Some(previous) = t.ssao.take() {
+                        if ao.horizon.is_none() {
+                            return previous;
+                        }
+                        return ao.switch_bounce(
+                            device,
+                            previous,
+                            &t.color,
+                            self.uniforms.effects_binding(),
+                        );
+                    }
+                    ao.targets(
+                        device,
+                        size,
+                        &t.scene_depth,
+                        &t.color,
+                        self.format.shadow,
+                        self.uniforms.effects_binding(),
+                    )
+                });
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(timings) = &mut self.timings {
+            timings.active[7] = next.bloom;
+            timings.active[8] = next.ao.is_some_and(|m| m.normals == SsaoNormals::Prepass);
+            timings.active[9] = next.ao.is_some();
+            timings.active[10] = next.ao.is_some();
+        }
+        Ok(())
+    }
+
     fn encode_main(
         &mut self,
         gpu: &GpuCx<'_>,
@@ -2963,6 +3122,9 @@ impl Renderer {
         let size = frame
             .size
             .map(|edge| (edge as f32 * scale).round().max(1.0) as u32);
+        if cascade.is_none() && !self.warming {
+            self.switch_environment(gpu, frame.scene, size)?;
+        }
         if cascade.is_none()
             && self
                 .targets
@@ -3736,7 +3898,11 @@ impl Renderer {
         } else {
             None
         };
-        self.post.environment(gpu.queue, frame.scene.environment);
+        self.post.environment(
+            gpu.queue,
+            frame.scene.environment,
+            self.environment.bloom_pending,
+        );
         self.post.update_grain(gpu.queue, frame.time.now);
         blit(
             encoder,

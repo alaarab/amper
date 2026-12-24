@@ -2,6 +2,7 @@
 
 use amper_assets::{Assets, Bounds, Indices, Mesh, Model, Primitive, Vertex};
 use amper_client_core::{Error, PaletteArena};
+use amper_render::environment::Effects;
 use amper_render::{
     FilmGrain, FrameGpu, GpuCx, Look, MaterialModule, MaterialPass, MaterialPhase, ModelId,
     PassContributor, PassId, Preset, RenderSetup, Renderer, Scene, SceneOverlays, ScreenMultiply,
@@ -325,6 +326,168 @@ fn corner_with_receiver(gray: f32) -> (RenderSetup, Scene) {
         ..Default::default()
     });
     (setup, scene)
+}
+
+fn switch_environment(before: Effects, after: Effects) -> Result<(), Error> {
+    let (device, queue) = device()?;
+    let gpu = GpuCx::new(&device, &queue);
+    let (mut setup, mut scene) = corner();
+    setup.post.input = amper_render::PostInput::Linear;
+    before.configure(&mut setup);
+    let mut live = Renderer::new(&gpu, FORMAT, Preset::High, &setup)?;
+    after.configure(&mut setup);
+    let mut fresh = Renderer::new(&gpu, FORMAT, Preset::High, &setup)?;
+
+    // Compare the first complete frame and the next history sample. Compilation can
+    // take any number of frames, so waiting must not advance a new effect's history.
+    let mut draw =
+        |renderer: &mut Renderer, effects: Effects, fallback: Option<&[u8]>| -> Result<_, Error> {
+            effects.apply(&mut scene, [0.15, 0.35, 0.85]);
+            // wall-clock: hang guard for a background pipeline that never finishes.
+            let start = std::time::Instant::now();
+            let first = loop {
+                let image = capture(&gpu, renderer, &scene, SceneOverlays::default())?;
+                if renderer.environment_ready() {
+                    break image;
+                }
+                if let Some(clear) = fallback {
+                    assert!(image == clear, "unfinished effect changed the picture");
+                }
+                assert!(
+                    start.elapsed().as_secs() < 60,
+                    "environment pipeline stalled"
+                );
+            };
+            let counts = renderer.pipeline_counts();
+            let second = capture(&gpu, renderer, &scene, SceneOverlays::default())?;
+            assert_eq!(renderer.pipeline_counts(), counts);
+            Ok([first, second])
+        };
+    let original = draw(&mut live, before, None)?;
+    let original_passes = live.frame_stats().passes;
+    let expected = draw(&mut fresh, after, None)?;
+    assert!(original != expected, "effect made no visible change");
+    let counts = live.pipeline_counts();
+    let clear = (before.ao == amper_render::Ao::Off && before.fog_density.is_none())
+        .then_some(original[0].as_slice());
+    let switched = draw(&mut live, after, clear)?;
+    assert!(switched == expected, "switch differs from fresh setup");
+    assert_eq!(live.frame_stats().passes, fresh.frame_stats().passes);
+    if before.ao == after.ao && before.ssil != after.ssil {
+        assert_eq!(
+            live.pipeline_counts(),
+            counts,
+            "SSIL uses the GTAO pipelines"
+        );
+    }
+    assert!(
+        draw(&mut live, before, None)? == original,
+        "switch back differs"
+    );
+    assert_eq!(live.frame_stats().passes, original_passes);
+    Ok(())
+}
+
+#[test]
+fn a_setup_made_by_hand_keeps_its_effects() -> Result<(), Error> {
+    let (device, queue) = device()?;
+    let gpu = GpuCx::new(&device, &queue);
+    let (mut setup, mut scene) = corner();
+    setup.post.bloom = Some(amper_render::BloomSettings::default());
+    setup.post.ssao = Some(Default::default());
+    let mut renderer = Renderer::new(&gpu, FORMAT, Preset::High, &setup)?;
+    capture(&gpu, &mut renderer, &scene, SceneOverlays::default())?;
+    let passes = renderer.frame_stats().passes;
+    // The defaults ask for no bloom and no occlusion.
+    Effects::default().apply(&mut scene, Default::default());
+    capture(&gpu, &mut renderer, &scene, SceneOverlays::default())?;
+    assert!(renderer.environment_ready());
+    assert_eq!(renderer.frame_stats().passes, passes);
+    Ok(())
+}
+
+#[test]
+fn environment_switches_auto_exposure() -> Result<(), Error> {
+    switch_environment(
+        Effects::default(),
+        Effects {
+            auto_exposure: true,
+            ..Default::default()
+        },
+    )
+}
+
+#[test]
+fn environment_switches_bloom() -> Result<(), Error> {
+    switch_environment(
+        Effects::default(),
+        Effects {
+            glow: 0.8,
+            ..Default::default()
+        },
+    )
+}
+
+#[test]
+fn environment_switches_ssao() -> Result<(), Error> {
+    switch_environment(
+        Effects::default(),
+        Effects {
+            ao: amper_render::Ao::Ssao,
+            ..Default::default()
+        },
+    )
+}
+
+#[test]
+fn environment_switches_gtao() -> Result<(), Error> {
+    switch_environment(
+        Effects::default(),
+        Effects {
+            ao: amper_render::Ao::Gtao,
+            ..Default::default()
+        },
+    )
+}
+
+#[test]
+fn environment_switches_ssil_on_existing_gtao() -> Result<(), Error> {
+    let ao = Effects {
+        ao: amper_render::Ao::Gtao,
+        ..Default::default()
+    };
+    switch_environment(ao, Effects { ssil: true, ..ao })
+}
+
+#[test]
+fn environment_adds_a_fog_medium() -> Result<(), Error> {
+    let clear = Effects {
+        volumetric_fog: false,
+        ..Default::default()
+    };
+    switch_environment(
+        clear,
+        Effects {
+            fog_density: Some(0.12),
+            ..clear
+        },
+    )
+}
+
+#[test]
+fn environment_switches_volumetric_fog() -> Result<(), Error> {
+    let analytic = Effects {
+        fog_density: Some(0.12),
+        volumetric_fog: false,
+        ..Default::default()
+    };
+    switch_environment(
+        analytic,
+        Effects {
+            volumetric_fog: true,
+            ..analytic
+        },
+    )
 }
 
 #[test]
