@@ -1351,7 +1351,7 @@ impl SurfaceGpu {
         before_present()?;
         #[cfg(target_arch = "wasm32")]
         if !self.first_present_marked {
-            // GL submits the first scene here. Browser WebGPU first presents in stage A.
+            // A direct start submits the first scene here. A staged one first presents its UI.
             let counts = renderer.pipeline_collector().counts();
             super::marks::mark_counts("amper:pipelines-ready", counts);
             super::marks::mark_counts("amper:pipelines-warm", counts);

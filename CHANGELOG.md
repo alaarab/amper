@@ -73,7 +73,7 @@ in the self-update chapter.
   uploads, one texture at a time, and the pixels are dropped right after, so a game no longer holds all of them at once
   before the first upload.
 - `Audio::set_compact_samples` keeps decoded clips with 16 bits a sample instead of 32, in half the memory, for a device
-  with little of it. It is off by default.
+  with little of it. It is off by default. Stereo clips of cues on the music bus stay at 32 bits.
 
 ### Changed
 
@@ -187,11 +187,11 @@ in the self-update chapter.
 - A page that draws slowly in Firefox 160 or newer sends its inputs on time again. That version renamed the setting for
   the depth of the outgoing datagram queue, so the queue held one datagram.
 - Tapping a text field in a browser on an iPhone or iPad opens the keyboard. The browser opens it only for a focus given
-  during the touch, and the field got its focus one frame later.
+  during the touch, and the field got its focus one frame later. A finger that scrolls from a field does not open it.
 - In a browser the end of a touch and a click without a mouse also start the sound, as Safari and screen readers need.
   A request for full screen waits for an event the browser accepts instead of being spent on one it refuses.
 - When the browser takes the WebGL context away, the canvas reports `failed` with the reason in `data-amper-error`, as
-  for a lost WebGPU device. The last picture used to stay without a word.
+  for a lost WebGPU device, also while the game is still starting. The last picture used to stay without a word.
 
 ## [0.3.22] - 2026-12-24
 

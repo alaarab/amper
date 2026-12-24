@@ -65,9 +65,11 @@ struct Models {
     /// Models whose pipelines are not ready, and how many materials in all are not.
     waiting: BTreeSet<u32>,
     materials_left: usize,
-    /// Models the game asked for since the renderer last looked, and what it found then.
+    /// Models the game asks for in this frame, and those of the last frame that asked for any.
+    /// A browser builds every pipeline before the scene, so nothing reads them there.
+    #[cfg(any(test, not(target_arch = "wasm32")))]
     asking: BTreeSet<u32>,
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(any(test, not(target_arch = "wasm32")))]
     asked: BTreeSet<u32>,
 }
 
@@ -96,8 +98,9 @@ impl RenderStatus {
     /// [`prepare_pipelines`](Self::prepare_pipelines) for its own.
     ///
     /// On default native, `Headless` and default WebGL2 this starts true. With desktop
-    /// [`menu_first`](crate::app::InitCx::menu_first), browser pack warmup or WebGPU it is
-    /// false during the two-stage startup and true when the shell opens the scene gate.
+    /// [`menu_first`](crate::app::InitCx::menu_first), browser pack warmup, textures a browser
+    /// decodes from a source or WebGPU it is false during the two-stage startup and true when the
+    /// shell opens the scene gate.
     pub fn pipelines_warm(&self) -> bool {
         self.shared.warm.load(Ordering::Acquire)
     }
@@ -244,23 +247,31 @@ impl RenderStatus {
 
     /// Whether this model draws without waiting for a pipeline. Asks for them to be next.
     fn pipelines_ready(&self, id: ModelId) -> bool {
-        let mut models = self.models();
-        models.asking.insert(id.0);
-        !models.waiting.contains(&id.0)
+        #[cfg(any(test, not(target_arch = "wasm32")))]
+        self.models().asking.insert(id.0);
+        !self.models().waiting.contains(&id.0)
     }
 
     /// The models the game asked for last. A loading screen asks every frame, the renderer may
     /// look more often.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(any(test, not(target_arch = "wasm32")))]
     pub(crate) fn asked_models(&self) -> Vec<ModelId> {
+        self.begin_frame();
+        let models = self.models();
+        models.asked.iter().map(|&id| ModelId(id)).collect()
+    }
+
+    /// A game frame starts: what it asks for replaces what the frames before it asked for, also
+    /// while nobody reads it.
+    #[cfg(any(test, not(target_arch = "wasm32")))]
+    pub(crate) fn begin_frame(&self) {
         let mut models = self.models();
         if !models.asking.is_empty() {
             models.asked = std::mem::take(&mut models.asking);
         }
-        models.asked.iter().map(|&id| ModelId(id)).collect()
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(any(test, not(target_arch = "wasm32")))]
     pub(crate) fn set_materials(&self, left: usize, waiting: impl Iterator<Item = ModelId>) {
         let mut models = self.models();
         models.materials_left = left;
@@ -485,6 +496,19 @@ mod tests {
         status.set_materials(0, [].into_iter());
         assert_eq!(status.prepare_pipelines([effect]), (1, 1));
         assert_eq!(status.asked_models(), [effect]);
+    }
+
+    #[test]
+    fn models_an_earlier_frame_asked_for_are_forgotten_while_nothing_compiles() {
+        let status = RenderStatus::default();
+        for round in 1..4 {
+            status.begin_frame();
+            status.prepare_pipelines([ModelId(round), ModelId(100)]);
+        }
+        // Frames of the match itself, which ask for nothing.
+        status.begin_frame();
+        status.begin_frame();
+        assert_eq!(status.asked_models(), [ModelId(3), ModelId(100)]);
     }
 
     #[test]

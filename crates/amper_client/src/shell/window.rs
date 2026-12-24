@@ -1483,7 +1483,10 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
                 let mut surface = ready?;
                 #[cfg(target_arch = "wasm32")]
                 {
-                    self.context_loss = Some(ContextLoss::new(window, &surface.gpu.health)?);
+                    if let Some(loss) = &self.context_loss {
+                        loss.state.set_device(&surface.gpu.health);
+                    }
+                    surface.gpu.health.check()?;
                 }
                 surface.resize(display::drawable_size(window), window);
                 #[cfg(not(target_arch = "wasm32"))]
@@ -1591,6 +1594,9 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
         } else {
             None
         };
+        // The context can go between the two halves as well.
+        #[cfg(target_arch = "wasm32")]
+        surface.gpu.health.check()?;
         // A resize between the two halves found no live game to tell.
         surface.resize(display::drawable_size(window), window);
         let collector = crate::render::pipeline_stats::PipelineCollector::default();
@@ -2530,6 +2536,16 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
         let descriptor = display::descriptor(event_loop);
         self.window = Some(Arc::clone(&window));
         self.surface_requested = true;
+        // Before the surface makes the context, which can be lost while the device is made.
+        #[cfg(target_arch = "wasm32")]
+        match ContextLoss::new(&window) {
+            Ok(loss) => self.context_loss = Some(loss),
+            Err(error) => {
+                *self.pending.borrow_mut() = Some(Err(error));
+                window.request_redraw();
+                return;
+            }
+        }
         #[cfg(target_arch = "wasm32")]
         let proxy = self.present_proxy.clone();
         let pending = Rc::clone(&self.pending);
@@ -3294,6 +3310,7 @@ impl Drop for VisibilityWake {
 /// buffers, textures and programs, so the shell does not ask for it.
 #[cfg(target_arch = "wasm32")]
 struct ContextLoss {
+    state: Rc<super::gpu::ContextState>,
     canvas: web_sys::HtmlCanvasElement,
     callback: wasm_bindgen::closure::Closure<dyn FnMut()>,
 }
@@ -3302,20 +3319,25 @@ struct ContextLoss {
 impl ContextLoss {
     const EVENT: &str = "webglcontextlost";
 
-    fn new(window: &Arc<Window>, health: &super::gpu::DeviceHealth) -> Result<Self, Error> {
+    fn new(window: &Arc<Window>) -> Result<Self, Error> {
         use wasm_bindgen::{JsCast, closure::Closure};
         use winit::platform::web::WindowExtWebSys;
 
         let canvas = window.canvas().ok_or("missing application canvas")?;
-        let (window, health) = (Arc::clone(window), health.clone());
+        let state = Rc::<super::gpu::ContextState>::default();
+        let (window, lost) = (Arc::clone(window), Rc::clone(&state));
         let callback = Closure::new(move || {
-            health.lose_context();
+            lost.lose();
             window.request_redraw();
         });
         canvas
             .add_event_listener_with_callback(Self::EVENT, callback.as_ref().unchecked_ref())
             .map_err(|error| format!("registering context listener: {error:?}"))?;
-        Ok(Self { canvas, callback })
+        Ok(Self {
+            state,
+            canvas,
+            callback,
+        })
     }
 }
 
