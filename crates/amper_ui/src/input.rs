@@ -532,7 +532,7 @@ fn function_key(key: &web_sys::KeyboardEvent) -> bool {
 mod web {
     use super::*;
     use crate::{
-        tree::TouchTarget,
+        tree::{TouchField, TouchTarget},
         utf16::{from_utf16, utf16_len},
     };
     use std::{
@@ -570,8 +570,14 @@ mod web {
         stale_repeat: Cell<bool>,
         /// What a finger can land on in the last layout. Filled only where `opens_in_touch`.
         targets: RefCell<Vec<TouchTarget>>,
-        /// The finger that went down on a text field, and whether the field masks its text.
-        finger: Cell<Option<(i32, bool)>>,
+        /// The finger that went down on a text field.
+        finger: RefCell<Option<Finger>>,
+        /// The field whose text the input element holds.
+        field: Cell<Option<crate::NodeRef>>,
+        /// The field a finger set the element up for, until the UI edits it.
+        tapped: RefCell<Option<TouchField>>,
+        /// What was typed into `tapped`. `events` can still hold edits of the field before it.
+        ahead: RefCell<Vec<Edit>>,
         /// Frames left in which the field a finger took the keyboard for may start being edited.
         early: Cell<u8>,
         /// The input gives up the keyboard only to take it again at once.
@@ -579,6 +585,11 @@ mod web {
         /// The input is being given the keyboard: the canvas has lost it, and the document does
         /// not name the input as its active element yet.
         taking: Cell<bool>,
+    }
+
+    struct Finger {
+        id: i32,
+        field: TouchField,
     }
 
     type Handler = (&'static str, Closure<dyn FnMut(Event)>);
@@ -623,6 +634,7 @@ mod web {
                 .append_child(&input)?;
             let shared = Rc::new(Shared::default());
             shared.events.borrow_mut().reserve(16);
+            shared.ahead.borrow_mut().reserve(16);
             let mut ime = Self {
                 input,
                 canvas,
@@ -660,7 +672,8 @@ mod web {
         }
 
         /// Focuses the input while the browser still handles the finger that pressed a field.
-        /// The UI sees that press only in its next frame, too late for [opens_in_touch].
+        /// The UI sees that press only in its next frame, too late for [opens_in_touch]. What is
+        /// typed until then waits for the pressed field.
         fn listen_to_finger(&mut self, name: &'static str) -> Result<(), JsValue> {
             let shared = Rc::clone(&self.shared);
             let input = self.input.clone();
@@ -674,7 +687,7 @@ mod web {
                 };
                 if name == "touchstart" {
                     // A second finger is no tap.
-                    shared.finger.set(None);
+                    shared.finger.replace(None);
                     if event.touches().length() == 1 {
                         let bounds = canvas.get_bounding_client_rect();
                         let scale = |at: i32, start: f64, pixels: u32, length: f64| {
@@ -689,27 +702,42 @@ mod web {
                                 bounds.height(),
                             ),
                         );
-                        let field = TouchTarget::field_at(&shared.targets.borrow(), point);
-                        shared
-                            .finger
-                            .set(field.map(|password| (touch.identifier(), password)));
+                        let finger =
+                            TouchTarget::field_at(&shared.targets.borrow(), point).map(|field| {
+                                Finger {
+                                    id: touch.identifier(),
+                                    field: field.clone(),
+                                }
+                            });
+                        shared.finger.replace(finger);
                     }
                     return;
                 }
-                let Some((_, password)) = shared
-                    .finger
-                    .take()
-                    .filter(|&(id, _)| name == "touchend" && id == touch.identifier())
+                let finger = shared.finger.take();
+                let Some(Finger { field, .. }) =
+                    finger.filter(|finger| name == "touchend" && finger.id == touch.identifier())
                 else {
                     return;
                 };
                 // The click made from this touch would hand the keyboard back to the canvas.
                 event.prevent_default();
-                input.set_type(if password { "password" } else { "text" });
                 // An input that already has focus opens nothing: a frame gave it, not the finger.
+                // This also ends a composition in the field before.
                 shared.refocusing.set(true);
                 let _ = input.blur();
                 shared.refocusing.set(false);
+                if shared.field.get() != Some(field.node) {
+                    shared.field.set(Some(field.node));
+                    shared.composing.set(false);
+                    shared.ahead.borrow_mut().clear();
+                    // Clear the text of a password before its type changes.
+                    input.set_value("");
+                    input.set_type(if field.password { "password" } else { "text" });
+                    input.set_value(&field.text);
+                    let end = utf16_len(&field.text);
+                    let _ = input.set_selection_range(end, end);
+                    shared.tapped.replace(Some(field));
+                }
                 // The canvas blurs inside `focus`, and its handlers may run a whole frame there.
                 shared.early.set(EARLY_FRAMES);
                 shared.taking.set(true);
@@ -859,6 +887,40 @@ mod web {
         pub fn discard_edits(&mut self) {
             self.shared.events.borrow_mut().clear();
             self.shared.composing.set(false);
+            self.forget_tap();
+        }
+
+        /// Drops what a finger set the element up for, so the next `sync` sets it up again for the
+        /// field that is edited then.
+        fn forget_tap(&mut self) {
+            if self.shared.tapped.take().is_some() {
+                self.shared.ahead.borrow_mut().clear();
+                self.shared.field.set(None);
+                self.shared.composing.set(false);
+                self.input.set_value("");
+                self.focused = None;
+            }
+        }
+
+        /// The UI edits the field the finger pressed: applies what was typed since.
+        fn adopt(
+            &mut self,
+            field: TouchField,
+            ui: &mut Ui,
+            input: &mut Input,
+        ) -> Result<(), JsValue> {
+            self.focused = Some(field.node);
+            self.held = false;
+            self.batch = Default::default();
+            self.input.set_attribute("data-amper-ime", "true")?;
+            self.input.set_attribute("aria-label", ui.editing_label())?;
+            let end = utf16_len(&field.text);
+            self.selection = (end, end);
+            self.mirror = field.text;
+            // `drain` has emptied `events`.
+            self.shared.events.swap(&self.shared.ahead);
+            self.drain(ui, input);
+            Ok(())
         }
 
         /// Drain browser edits before sampling input and dispatching the frame's UI.
@@ -917,22 +979,37 @@ mod web {
                 return Ok(());
             }
             let focused = ui.editing_node();
+            let tapped = self.shared.tapped.borrow().as_ref().map(|field| field.node);
             let early = self.shared.early.get();
             if early > 0 {
-                if focused.is_some() {
+                if focused.is_some() && (tapped.is_none() || tapped == focused) {
                     self.shared.early.set(0);
                     // The canvas gets no key-up from here on.
                     input.release_keyboard();
                 } else {
                     self.shared.early.set(early - 1);
-                    if early == 1 && self.has_focus() {
+                    if early > 1 && tapped.is_some() {
+                        // The element already belongs to a field the UI does not edit yet.
+                        return Ok(());
+                    }
+                    if early == 1 {
                         // The press started no editing after all.
-                        self.canvas.focus()?;
+                        self.forget_tap();
+                        if focused.is_none() && self.has_focus() {
+                            self.canvas.focus()?;
+                        }
                     }
                 }
             }
+            let tapped = self.shared.tapped.take();
+            if let Some(field) = tapped {
+                self.adopt(field, ui, input)?;
+            }
+            // Again: a Tab typed ahead has moved on.
+            let focused = ui.editing_node();
             if focused != self.focused {
                 self.focused = focused;
+                self.shared.field.set(focused);
                 self.held = false;
                 self.batch = Default::default();
                 self.input.set_attribute("data-amper-ime", "true")?;
@@ -1070,7 +1147,12 @@ mod web {
     }
 
     fn push(shared: &Shared, value: Edit) {
-        let mut events = shared.events.borrow_mut();
+        let queue = if shared.tapped.borrow().is_some() {
+            &shared.ahead
+        } else {
+            &shared.events
+        };
+        let mut events = queue.borrow_mut();
         if events.len() == events.capacity() {
             events.remove(0);
         }
