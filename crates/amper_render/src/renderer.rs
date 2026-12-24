@@ -1565,7 +1565,7 @@ impl Renderer {
     /// with the built-in passes, in one submission. Returns the progress after this batch,
     /// or `None` once every program the first scene waits for has been drawn (the call that
     /// finishes the last program of all records [`pipeline_warmup`](Self::pipeline_warmup)). A
-    /// caller waits for each submission the next batch, so a software GPU compiles a bounded number at a time.
+    /// caller waits for each submission before the next batch, so a software GPU compiles a bounded number at a time.
     pub fn warm_step(
         &mut self,
         gpu: &GpuCx<'_>,
