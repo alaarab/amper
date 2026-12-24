@@ -1,4 +1,7 @@
 use super::*;
+
+/// Cargo applies patches only from the root manifest, so every project repeats the engine's own.
+const PATCH: &str = "[patch.crates-io]\nwgpu-hal = { path = \".amper/vendor/wgpu-hal\" }\n";
 pub const TEMPLATES: [&str; 6] = [
     "blank",
     "third-person",
@@ -301,6 +304,8 @@ rustflags = ["--cfg=web_sys_unstable_apis"]
 "#,
         )?;
     }
+    cargo.push('\n');
+    cargo.push_str(PATCH);
     cargo.push_str(include_str!("../../../../templates/profiles.toml"));
     fs::write(src.join("main.rs"), main)?;
     fs::write(dir.join("Cargo.toml"), cargo)?;
@@ -498,6 +503,52 @@ fn generated_settings_keys_are_stable_and_distinct() -> io::Result<()> {
             } else {
                 assert!(keys.insert(key));
             }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn generated_projects_patch_what_the_engine_vendors() -> io::Result<()> {
+    let read = |path: PathBuf| -> io::Result<toml_edit::Document<String>> {
+        Ok(toml_edit::Document::parse(fs::read_to_string(path)?).unwrap())
+    };
+    let engine = engine().canonicalize()?;
+    let workspace = read(engine.join("Cargo.toml"))?;
+    let patches = workspace["patch"]["crates-io"].as_table_like().unwrap();
+    // The engine's crates name these by path, which also works from a game.
+    let mut by_path = Vec::new();
+    for entry in fs::read_dir(engine.join("crates"))? {
+        let folder = entry?.path();
+        let Ok(manifest) = read(folder.join("Cargo.toml")) else {
+            continue;
+        };
+        if let Some(needs) = manifest.get("dependencies").and_then(|v| v.as_table_like()) {
+            for (_, need) in needs.iter() {
+                if let Some(path) = need.get("path").and_then(|v| v.as_str()) {
+                    by_path.push(folder.join(path).canonicalize()?);
+                }
+            }
+        }
+    }
+    for entry in fs::read_dir(engine.join("vendor"))? {
+        let folder = entry?.path();
+        let name = folder.file_name().unwrap().to_str().unwrap();
+        assert!(
+            patches.contains_key(name) || by_path.contains(&folder),
+            "no engine crate uses vendor/{name}"
+        );
+    }
+    let dir = tempfile::tempdir()?;
+    for template in TEMPLATES {
+        let project = create(dir.path(), template, template, "medium")?;
+        let doc = read(project.root.join("Cargo.toml"))?;
+        let generated = doc["patch"]["crates-io"].as_table_like().unwrap();
+        assert_eq!(generated.len(), patches.len());
+        for (name, patch) in patches.iter() {
+            let path = generated.get(name).unwrap()["path"].as_str().unwrap();
+            assert_eq!(path, format!(".amper/{}", patch["path"].as_str().unwrap()));
+            assert!(project.root.join(path).join("Cargo.toml").is_file());
         }
     }
     Ok(())

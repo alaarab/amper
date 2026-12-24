@@ -7,6 +7,12 @@ change a JSON key.
 
 ## [Unreleased]
 
+### Fixed
+
+- A project made with `amper new` compiles again and keeps compiled Direct3D 12 shaders between launches. Since 0.3.15 its
+  `Cargo.toml` lacked the engine's `wgpu-hal` patch. [Share a starter](book/src/share-starter.md) has the two lines an
+  older project needs.
+
 ## [0.3.22] - 2026-12-24
 
 ### Added

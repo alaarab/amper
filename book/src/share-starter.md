@@ -16,6 +16,16 @@
    On Windows use `cmd /c mklink /J .amper "%AMPER_ENGINE%"` from Command Prompt.
    Run `cargo check --locked`.
 
+## Repair an older starter
+
+Starters made before 0.3.23 lack the engine's `wgpu-hal` patch and do not
+compile against 0.3.15 or newer. Add this to their `Cargo.toml`:
+
+```toml
+[patch.crates-io]
+wgpu-hal = { path = ".amper/vendor/wgpu-hal" }
+```
+
 ## Check edits in the workspace
 
 1. Key a property in F8. Close the timeline and rename its entity or a
