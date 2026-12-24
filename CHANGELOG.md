@@ -17,8 +17,9 @@ change a JSON key.
 
 ### Fixed
 
-- Objects with the stock lit material are drawn again on Apple's M3, M4 and M5 and on an iPhone with an A17 Pro or newer,
-  under macOS or iOS 26 and 27. Since 0.3.21 Apple's shader compiler crashed on that material's shader.
+- Objects with the stock lit material are drawn again in High and Medium quality on Apple's M3, M4 and M5 and on an
+  iPhone with an A17 Pro or newer, under macOS or iOS 26 and 27. Since 0.3.21 Apple's shader compiler crashed on that
+  material's shader. Mobile quality was not affected.
 - Opening a party of your own no longer discards the party invitations you have. Leave it and you can still accept them.
 - On browser WebGPU a picture drawn once into a render target is complete. Since 0.3.16 an object whose material was
   still compiling stayed out of it for good. The first such draw of a material waits again.

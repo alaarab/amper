@@ -387,3 +387,13 @@ A game test built with `amper_render/fxc` can also call `fxc::material_shaders`,
 The `fxc` job runs the script on every train, over amper's shaders ([jobs on the Windows host](#jobs-on-the-windows-host)). A game's shaders are checked from the game's side, as above.
 
 The full CI lane runs `cargo test -p amper_render --features fxc --test d3d12_fxc` in Docker. That writes the HLSL for every module and so proves naga can translate it. FXC-specific failures require the native FXC check.
+
+## Metal shaders
+
+Apple compiles a shader for its chip when the pipeline is built, and that compiler can abort on source that naga and every other backend accept. Two tests of the box around the local lights in one lit shader were enough on M3, M4 and M5 and on the A17 Pro and newer, under macOS and iOS 26 and 27; M1, M2, A15 and A16 compiled it. Only the High and Medium forms failed, so a check of the Mobile form alone would have passed.
+
+`ci/metal-check.sh` compiles the fragment shaders of the stock, emissive and golden stand-in materials for each preset. Every heavy run has it as the jobs `metal-source` (Linux, writes the Metal source) and `metal` (a Mac, compiles it), and `gitboy ci run --lane metal` starts those two alone. The Mac builds each pipeline with its own driver, optimized for speed as wgpu does. With the Metal toolchain installed it then compiles each one for the chips in `AMPER_METAL_CHIPS`, by default M3, M4, M5, A17 Pro, A18 and A19.
+
+Exit statuses are 0 when everything compiles, 1 when a shader fails, 2 for a setup error and 77 when the host is not a Mac.
+
+When a shader fails, empty one function after another in the file named in the report until it compiles; `Failed to encode` in the message is the compiler giving up on an instruction, not an error in the source.
