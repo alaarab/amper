@@ -443,9 +443,11 @@ fn an_update_stopped_at_any_step_is_repaired_at_the_next_start() {
     assert_ne!(old, new);
 
     // Replaced while it runs, and on Windows, where the new program waits for it to close.
-    for waits in [false, true] {
+    // Each stop has an install of its own, so the workers share them out.
+    const WORKERS: usize = 8;
+    let try_stops = |waits: bool, first: usize| {
         let (mut undone, mut finished) = (0, 0);
-        'stops: for stop in 0.. {
+        'stops: for stop in (first..).step_by(WORKERS) {
             // The repair can be stopped as well, at each of its own steps.
             for stop_repair in 0.. {
                 let at = format!("waits {waits}, stopped at {stop}, repair at {stop_repair}");
@@ -497,6 +499,19 @@ fn an_update_stopped_at_any_step_is_repaired_at_the_next_start() {
                 }
             }
         }
+        (undone, finished)
+    };
+    for waits in [false, true] {
+        let (undone, finished) = std::thread::scope(|scope| {
+            let try_stops = &try_stops;
+            let workers: Vec<_> = (0..WORKERS)
+                .map(|first| scope.spawn(move || try_stops(waits, first)))
+                .collect();
+            workers
+                .into_iter()
+                .map(|worker| worker.join().unwrap())
+                .fold((0, 0), |sum, one| (sum.0 + one.0, sum.1 + one.1))
+        });
         assert!(undone > 0 && finished > 0);
     }
 }
@@ -815,8 +830,8 @@ fn a_release_whose_program_never_takes_over_is_not_offered_again_that_day() {
         .write(true)
         .open(dir.join("update-manifest.json.refused"))
         .unwrap();
-    // wall-clock: epoch, the age of a file is measured against the system clock
-    let yesterday = std::time::SystemTime::now() - std::time::Duration::from_secs(25 * 60 * 60);
+    let written = refused.metadata().unwrap().modified().unwrap();
+    let yesterday = written - std::time::Duration::from_secs(25 * 60 * 60);
     refused.set_modified(yesterday).unwrap();
     assert_eq!(plan(dir, &v2).unwrap().files.len(), 2);
 }
