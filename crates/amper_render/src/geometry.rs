@@ -2239,7 +2239,7 @@ impl<'p> WarmupJob<'p> {
     fn slot(&self) -> Option<(usize, PassVariant)> {
         let gpu = &self.pipeline.gpu;
         if self.variant == PassVariant::Main {
-            return (!gpu.is_ready()).then(|| (Arc::as_ptr(&gpu.0) as usize, self.variant));
+            return (!gpu.is_ready()).then_some((Arc::as_ptr(&gpu.0) as usize, self.variant));
         }
         let variants = self.pipeline.variants.as_ref()?;
         let missing = match self.variant {
@@ -2252,7 +2252,7 @@ impl<'p> WarmupJob<'p> {
                 self.pipeline.diffusion_fragment().is_some() && variants.diffusion.get().is_none()
             }
         };
-        missing.then(|| (Arc::as_ptr(variants) as usize, self.variant))
+        missing.then_some((Arc::as_ptr(variants) as usize, self.variant))
     }
 
     /// The shader stage that takes the time: the fragment stage, or the vertex stage of a pass

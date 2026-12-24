@@ -966,6 +966,8 @@ impl PartialClip {
 
     /// Decodes packets, and then packs blocks of samples for a compact clip, until the clip is done or `pause` says
     /// so, at least one. Returns the clip when it is done, or itself to go on with later.
+    // The unfinished clip is moved back once a frame. A box would allocate every time.
+    #[allow(clippy::result_large_err)]
     pub(crate) fn run(
         self,
         mut pause: impl FnMut() -> bool,
