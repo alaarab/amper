@@ -7,7 +7,10 @@ use sha2::{Digest, Sha256};
 use std::{
     fs,
     path::PathBuf,
-    sync::atomic::{AtomicUsize, Ordering::Relaxed},
+    sync::{
+        Mutex, PoisonError,
+        atomic::{AtomicUsize, Ordering::Relaxed},
+    },
 };
 
 const MAGIC: &[u8; 8] = b"AMPDX12S";
@@ -20,6 +23,9 @@ pub(crate) struct Store {
     dir: PathBuf,
     hits: AtomicUsize,
     misses: AtomicUsize,
+    /// Held while a shader is written. Pipelines are built on several threads, and the lock
+    /// file turns away a second writer instead of making it wait.
+    saving: Mutex<()>,
 }
 
 impl Store {
@@ -28,6 +34,7 @@ impl Store {
             dir: policy.directory()?.join("shader-cache-dx12"),
             hits: AtomicUsize::new(0),
             misses: AtomicUsize::new(0),
+            saving: Mutex::new(()),
         })
     }
 
@@ -81,6 +88,7 @@ impl Store {
         if payload.is_empty() || payload.len() > FILE_LIMIT - HEADER {
             return Ok(());
         }
+        let _saving = self.saving.lock().unwrap_or_else(PoisonError::into_inner);
         create_private_dir(&self.dir)?;
         // Serialize the budget check and atomic write across concurrent game instances.
         let lock = fs::File::options()
@@ -185,6 +193,28 @@ mod tests {
         assert_eq!(reopened.stats(), (1, 0));
         assert_eq!(store.stats(), (0, 1));
         Ok(())
+    }
+
+    #[test]
+    fn shaders_finished_at_the_same_time_are_all_kept() {
+        let (_root, store) = fixture();
+        let start = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for thread in 0..8u8 {
+                let (store, start) = (&store, &start);
+                scope.spawn(move || {
+                    start.wait();
+                    for shader in 0..8u8 {
+                        store.save(&[thread, shader], b"bytecode").unwrap();
+                    }
+                });
+            }
+        });
+        for thread in 0..8u8 {
+            for shader in 0..8u8 {
+                assert!(store.load(&[thread, shader]).is_some());
+            }
+        }
     }
 
     #[test]
