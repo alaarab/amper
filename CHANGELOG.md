@@ -79,6 +79,7 @@ in the self-update chapter.
   release can no longer list `update-manifest.json.tmp`, or one of the updater's files in other capitals.
 - `amper_update::apply` checks every download again before it changes a file. Two copies of a game that downloaded at the
   same time could install a file that was only half there.
+- Drawing a tilemap reads each tile's definition once per layer and frame. It did that for every visible cell.
 - Subtitles of a long film cost no more per caption than those of a short one. Each change went through all earlier ones.
 
 ## [0.3.22] - 2026-12-24
