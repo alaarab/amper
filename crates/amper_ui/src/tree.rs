@@ -1534,6 +1534,12 @@ impl TouchTarget {
             .field
             .as_ref()
     }
+
+    /// Whether a finger that went down at `start` has moved too far for a tap, by the measure
+    /// `amper_input` has for a drag. Both are in CSS pixels, its logical pixels in a browser.
+    pub(crate) fn dragged(start: Vec2, at: Vec2) -> bool {
+        start.distance(at) > amper_input::DRAG_SLOP
+    }
 }
 
 struct Placement<'a> {
@@ -6239,6 +6245,11 @@ mod skin_tests {
             ui.input(UiInput::Press);
             ui.input(UiInput::Release);
             assert_eq!(ui.editing_node(), field.map(|field| field.node), "{point}");
+        }
+
+        let start = Vec2::new(20., 20.);
+        for (by, dragged) in [(Vec2::new(6., -8.), false), (Vec2::new(0., -11.), true)] {
+            assert_eq!(TouchTarget::dragged(start, start + by), dragged, "{by}");
         }
 
         ui.pop(LayerName::Hud);

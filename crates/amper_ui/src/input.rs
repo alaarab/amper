@@ -589,7 +589,13 @@ mod web {
 
     struct Finger {
         id: i32,
+        /// Where it went down, in CSS pixels.
+        start: Vec2,
         field: TouchField,
+    }
+
+    fn client(touch: &web_sys::Touch) -> Vec2 {
+        Vec2::new(touch.client_x() as f32, touch.client_y() as f32)
     }
 
     type Handler = (&'static str, Closure<dyn FnMut(Event)>);
@@ -664,7 +670,7 @@ mod web {
                 ime.listen(name)?;
             }
             if opens_in_touch() {
-                for name in ["touchstart", "touchend", "touchcancel"] {
+                for name in ["touchstart", "touchmove", "touchend", "touchcancel"] {
                     ime.listen_to_finger(name)?;
                 }
             }
@@ -673,7 +679,7 @@ mod web {
 
         /// Focuses the input while the browser still handles the finger that pressed a field.
         /// The UI sees that press only in its next frame, too late for [opens_in_touch]. What is
-        /// typed until then waits for the pressed field.
+        /// typed until then waits for the pressed field. A finger that scrolls opens nothing.
         fn listen_to_finger(&mut self, name: &'static str) -> Result<(), JsValue> {
             let shared = Rc::clone(&self.shared);
             let input = self.input.clone();
@@ -706,6 +712,7 @@ mod web {
                             TouchTarget::field_at(&shared.targets.borrow(), point).map(|field| {
                                 Finger {
                                     id: touch.identifier(),
+                                    start: client(&touch),
                                     field: field.clone(),
                                 }
                             });
@@ -713,10 +720,15 @@ mod web {
                     }
                     return;
                 }
-                let finger = shared.finger.take();
-                let Some(Finger { field, .. }) =
-                    finger.filter(|finger| name == "touchend" && finger.id == touch.identifier())
-                else {
+                let finger = shared.finger.take().filter(|finger| {
+                    finger.id == touch.identifier()
+                        && !TouchTarget::dragged(finger.start, client(&touch))
+                });
+                if name == "touchmove" {
+                    shared.finger.replace(finger);
+                    return;
+                }
+                let Some(Finger { field, .. }) = finger.filter(|_| name == "touchend") else {
                     return;
                 };
                 // The click made from this touch would hand the keyboard back to the canvas.
