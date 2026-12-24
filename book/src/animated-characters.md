@@ -310,7 +310,7 @@ Read it from the top:
   clip in a blend runs on one shared clock, so walk and run stay in step as the mix changes.
 - **Transitions** are checked every update in file order, those from `"*"` (any state) first. The first whose
   `from` is the current state and whose `when` holds moves the layer to `to`, blending over `blend` seconds (0.1
-  at least). Here `idle` gives way to
+  at least). Write `"immediate": true` instead of `blend` to cut without a blend. Here `idle` gives way to
   `move` as soon as the figure moves faster than 0.1, and back.
 - **`loop`** matters. A clip loops only when the model's animation sidecar marks it so or the state says
   `"loop": true`. A state that does not loop plays its clip once, and what follows depends on what leads out of
@@ -323,6 +323,9 @@ Read it from the top:
   in over 0.15 seconds playing the `wave` clip on the masked bones only. The `exits` entry leaves `wave` for `none`
   the moment the clip passes its `release` marker (a name from the model's animation sidecar), not at the clip's
   end, and the layer fades out again.
+
+To send a layer somewhere without setting parameters, call `rig.travel(layer, "move")`. It walks the shortest way
+through the graph and ignores the conditions on it.
 
 The game loads the file once, looks up the parameters by name and sets them every frame:
 

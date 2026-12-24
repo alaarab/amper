@@ -269,18 +269,3 @@ fn tap_between_polls() {
     assert_eq!(players[0].state().pressed(id), 1);
     assert_eq!(players[0].state().released(id), 1);
 }
-
-impl Seats {
-    fn route_transition(&mut self, players: &mut [Input], pad: PadId, frame: PadSnapshot) {
-        if let Some((&i, _)) = self.assigned.iter().find(|(_, id)| **id == pad)
-            && let Some(input) = players.get_mut(i)
-        {
-            input.set_external_gamepads(true);
-            // Events queued before a seat change belong to neither new assignment.
-            if self.last.get(&i) != Some(&pad) {
-                return;
-            }
-            input.replay_pad_snapshots(&[Some(frame)]);
-        }
-    }
-}

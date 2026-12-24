@@ -314,7 +314,7 @@ interpolation rule. There is no `blend2d` field.
 { "from": "idle", "to": "move", "when": "speed > 0.1", "blend": 0.2 }
 ```
 
-All four fields are required. A transition that always applies says `"when": "true"`.
+`from`, `to` and `when` are required, and either `blend` or `immediate`. A transition that always applies says `"when": "true"`.
 
 | Field | Type | Meaning |
 | --- | --- | --- |
@@ -322,6 +322,13 @@ All four fields are required. A transition that always applies says `"when": "tr
 | `to` | state name | The state it enters. |
 | `when` | [condition](#conditions) | When it applies. |
 | `blend` | seconds | How long the change blends. At least 0.1 (0.05 on an additive flinch layer); a shorter blend is an error at load, not a clamp. On a flinch layer a 0.05 blend is raised to 0.1 while the locomotion layer is idle (see `flinch`). |
+| `immediate` | `true` | Cut to the state instead: it shows in the same update with no blend. Leave out `blend`. |
+
+After an immediate transition the layer looks again in the same update: transitions from `"*"` first, then those
+from the state it cut to when that state has no `min_seconds`. So a row of immediate transitions passes through
+several states at once. The states in between show nothing, fire no markers and give no root motion. An ordinary
+transition ends the row, and blends from the last pose shown. The row enters each state at most once per update,
+also the one it started in, so conditions that hold in a ring cannot hang it.
 
 Each update, a layer that is not overridden by a played clip looks for one change, in this order:
 
@@ -333,8 +340,16 @@ The first that applies is taken. A transition never re-enters the state it is in
 itself; a one-shot that must replay goes out to another state and back. Nothing changes on an update with no
 elapsed time, on the update that a play or stop command arrives, or on the update that a played clip ends.
 
-While a layer is showing, every state change and every play starts an inertial blend: the layer's pose eases
-from where it was over the blend time, so a change does not pop.
+While a layer is showing, every play and every state change but an immediate one starts an inertial blend: the
+layer's pose eases from where it was over the blend time, so a change does not pop.
+
+### Travelling to a state
+
+`RigMut::travel(layer, "state")` sends a layer to a state over the fewest transitions and exits. It ignores their
+conditions and uses their blends. Each state on the way shows for its `min_seconds` and until the blend into it has
+ended, and the layer takes no other transition before it arrives, not even one from `"*"`. `travel` returns false when
+no way leads there. `LayerView::destination()` names the goal until the layer reaches it. A play, a stop or another
+`travel` ends the journey.
 
 ## Exits
 
