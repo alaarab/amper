@@ -332,9 +332,8 @@ pub fn apply(dir: &Path, remote: &Manifest, plan: &Plan) -> io::Result<()> {
 }
 
 /// Finishes or repairs the last update ([recover](crate::recover), which may start the program
-/// again and end this process), then removes what an earlier
-/// one left behind: the staging directory and the kept copies of every file the applied manifest
-/// lists. A copy still in use (the previous process has not exited yet) stays until a later
+/// again and end this process), then removes what an earlier one left behind: the staging
+/// directory and the kept copies of every file the applied manifest lists. A copy still in use (the previous process has not exited yet) stays until a later
 /// start. When the repair fails everything stays, for the next start to try again.
 pub fn cleanup(dir: &Path) {
     if recover(dir).is_err() {

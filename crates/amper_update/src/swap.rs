@@ -19,6 +19,7 @@ use std::{
     fs::{self, File, TryLockError},
     io::{self, Read, Write},
     path::{Path, PathBuf},
+    process::Command,
     thread,
     time::Duration,
 };
@@ -324,7 +325,9 @@ pub fn recover(dir: &Path) -> io::Result<Recovered> {
         let took = take_name(dir, 600, &mut |from, to| fs::rename(from, to), &mut || {
             Ok(())
         });
-        let started = relaunch(&program, args(), &[]);
+        // Not relaunch: that would start this waiting program again when the old release came
+        // back, because Windows cannot delete a file that runs.
+        let started = Command::new(&program).args(args()).spawn();
         std::process::exit(i32::from(took.is_err() || started.is_err()));
     }
     match repair(dir, !updates_off(), &mut || Ok(()))? {
