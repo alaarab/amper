@@ -58,6 +58,7 @@ in the self-update chapter.
 - `Canvas::missing_atlases` lists the atlases a tilemap was drawn without. Each one is also logged once. Before this,
   their tiles were left out without a word.
 - Undo and redo shortcuts work in a text field on desktop. Before this, the field took the keys and did nothing.
+  Text the game clears with `Model::replace_text` cannot be brought back.
 - `Audio::play_window` applies fades to a window with a zero duration, which plays to the end of the sample.
 - Reflections and ambient light follow a jump of the sun in the same frame, as in a cut from night to noon. They
   showed the old hour for up to twelve frames.

@@ -653,6 +653,7 @@ fn copy(edit: &Edit) -> Edit {
         anchor: edit.anchor,
         initialized: edit.initialized,
         replaced: edit.replaced,
+        echoed: edit.echoed,
         scroll: edit.scroll,
         history: edit.history.clone(),
     }

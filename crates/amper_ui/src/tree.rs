@@ -381,6 +381,8 @@ struct Edit {
     initialized: bool,
     /// The bound slot's `Model::replace_text` count this field has taken.
     replaced: u32,
+    /// Whether that count had moved at the last sync too: the game writes the slot every frame.
+    echoed: bool,
     /// Horizontal text offset in run units that keeps the caret inside the field.
     scroll: f32,
     history: History,
@@ -1121,6 +1123,12 @@ impl Dom {
                 None => 0,
             };
             let written = std::mem::replace(&mut edit.replaced, replaced) != replaced;
+            // A game that clears a field the player already emptied wants the old text gone, a password
+            // above all. One that writes the field's own value back every frame does not.
+            if written && !edit.echoed && bound.is_empty() {
+                edit.history = History::default();
+            }
+            edit.echoed = written;
             if (!edit.initialized || (spec.bind.is_some() && (!focused || written)))
                 && edit.value != bound
             {
@@ -1235,6 +1243,7 @@ impl Dom {
             edit.select(0, false);
             edit.rejected = false;
             edit.initialized = false;
+            edit.echoed = false;
             edit.history = History::default();
         }
         for place in instance.children.clone() {
@@ -5765,6 +5774,44 @@ mod skin_tests {
         ui.edit(ImeEdit::Delete { backwards: true });
         ui.undo_edit(false);
         assert_eq!(ui.edit_value(), Some(("abcd", 0..4)));
+    }
+
+    #[test]
+    fn a_field_the_game_clears_forgets_its_text() {
+        let (mut ui, screen) =
+            fixture(r#"{"text_input":{"id":"entry","bind":"hue","password":true}}"#);
+        let slot = ui.model().find("hue").unwrap();
+        frame(&mut ui, 0.);
+        ui.focus(ui.node(screen, "entry").unwrap());
+        let empty_it = |ui: &mut Ui| {
+            ui.edit(ImeEdit::Commit("secret"));
+            ui.edit(ImeEdit::SelectAll);
+            ui.edit(ImeEdit::Delete { backwards: true });
+        };
+        empty_it(&mut ui);
+        frame(&mut ui, 1.);
+        ui.undo_edit(false);
+        assert_eq!(ui.edit_value(), Some(("secret", 0..6)));
+        ui.edit(ImeEdit::Delete { backwards: true });
+        // The field is empty already, so the value does not change.
+        ui.model().replace_text(slot, "");
+        frame(&mut ui, 2.);
+        ui.undo_edit(false);
+        assert_eq!(ui.edit_value(), Some(("", 0..0)));
+
+        // A game that writes the current value back every frame keeps the history.
+        let echo = |ui: &mut Ui, seconds| {
+            let value = ui.edit_value().unwrap().0.to_owned();
+            ui.model().replace_text(slot, &value);
+            frame(ui, seconds);
+        };
+        echo(&mut ui, 3.);
+        empty_it(&mut ui);
+        echo(&mut ui, 4.);
+        echo(&mut ui, 5.);
+        ui.undo_edit(false);
+        echo(&mut ui, 6.);
+        assert_eq!(ui.edit_value(), Some(("secret", 0..6)));
     }
 
     #[test]
