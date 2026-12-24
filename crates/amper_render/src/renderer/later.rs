@@ -494,6 +494,7 @@ mod gpu_tests {
         let start = Instant::now();
         while !done(renderer) {
             assert!(start.elapsed().as_secs() < 60);
+            // wall-clock: poll backoff while the threads build materials.
             std::thread::sleep(std::time::Duration::from_millis(1));
             renderer.prepare_later(gpu);
             for id in MODELS {
