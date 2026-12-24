@@ -479,6 +479,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "amper_juice_built"
+version = "0.3.22"
+dependencies = [
+ "amper_edit",
+ "amper_juice",
+ "amper_juice_build",
+ "amper_physics",
+]
+
+[[package]]
 name = "amper_lobby"
 version = "0.3.22"
 dependencies = [
@@ -4206,6 +4216,7 @@ dependencies = [
 [[package]]
 name = "juice"
 version = "0.1.0"
+source = "git+https://github.com/alaarab/juice?rev=5cf952a4f077d22f2c36db743eda1a04e769df27#5cf952a4f077d22f2c36db743eda1a04e769df27"
 dependencies = [
  "ab_glyph",
  "blake3",

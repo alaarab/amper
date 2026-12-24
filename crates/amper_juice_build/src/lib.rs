@@ -1,11 +1,8 @@
 //! Builds a game's rules in Juice into the game, for browsers, phones and every game that ships.
-//! They become C, which clang or gcc compiles for the game's target.
+//! They become C, which clang or gcc compiles for the game's target. The `main` of build.rs says:
 //!
 //! ```no_run
-//! // build.rs
-//! fn main() {
-//!     amper_juice_build::rules("rules");
-//! }
+//! amper_juice_build::rules("rules");
 //! ```
 //!
 //! The game opens them with `Rules::open(amper_juice::code!("rules"))`.

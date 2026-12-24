@@ -64,7 +64,46 @@ never("a score goes down", (before: State, now: State) => now.score < before.sco
 `juice test FOLDER`, from [Juice's repository](https://github.com/alaarab/juice), lets a bot play up to 1,000 games.
 The bot is a function `bot(state: State, seed: int): Input` beside `start` and `step` or `update`. When a rule
 breaks, the game is cut down to the input that matters and saved in `replays`, and every later `juice test`
-plays it again. `amper_juice`'s `examples/practice/rules` has three such rules.
+plays it again. `examples/practice-juice/rules` has three such rules.
+
+## Ship a game with its rules
+
+Browsers and phones don't let a game compile rules while it runs. Its build script makes them a part of the game
+instead:
+
+1. Add the build script's half to `Cargo.toml`:
+
+   ```toml
+   [build-dependencies]
+   amper_juice_build = { path = "../amper/crates/amper_juice_build" }
+   ```
+
+2. Build the rules in from `build.rs`. A mistake in them stops the build with the file and line:
+
+   ```rust
+   fn main() {
+       amper_juice_build::rules("rules");
+   }
+   ```
+
+3. Open them with `code!` and the same folder:
+
+   ```rust
+   let mut rules = amper_juice::Rules::open(amper_juice::code!("rules"))?;
+   ```
+
+A debug build on a computer still loads the folder, so `Rules::poll` takes in changes as before. A release build and
+every build for a browser or a phone uses the rules inside the game, and `poll` finds nothing new. Both do the same,
+down to the last bit. `code!("rules").built()` uses the ones inside in a debug build too.
+
+The rules become C, so the build needs a C compiler for the game's target: Xcode for iOS, the NDK for Android, and
+clang for a browser. Apple's clang can't build for browsers. On a Mac, install Homebrew's `llvm` and set
+`CC_wasm32_unknown_unknown` to its `clang`. A Windows build with Microsoft's tools needs LLVM's `clang-cl`.
+
+To leave the compiler out of a shipped desktop game too, depend on `amper_juice` with `default-features = false`.
+Then add a feature of your own that turns on `amper_juice/live` while you write the game.
+
+`scripts/web practice_juice` builds the practice game for the browser.
 
 ## Change rules while the game runs
 
@@ -73,11 +112,11 @@ field starts as what `start` or `newEnemy` gives it. After a mistake the old rul
 has the file and line.
 
 For [`amper agent`](agent.md), implement `Game::agent_reload`. The agent's `reload` tool calls it on a game that
-is held, and gets the compiler's error if there is one. `amper_juice`'s `practice-juice` example does this:
+is held, and gets the compiler's error if there is one. `examples/practice-juice`, the practice game with its movement in Juice, does this:
 
 ```sh
-cargo build -p amper_juice --example practice-juice --features agent
-amper agent -- target/debug/examples/practice-juice --agent
+cargo build -p practice_juice --features agent
+amper agent -- target/debug/practice_juice --agent
 ```
 
 ## Mistakes and going back
@@ -94,5 +133,4 @@ that keeps all of its objects in the World.
 
 ## Limits
 
-Rules in Juice need a 64-bit x86 desktop with Linux for now. They don't run in a browser or on a phone, and the
-editor's script panel and debugger only know Rhai.
+The editor's script panel and debugger only know Rhai.

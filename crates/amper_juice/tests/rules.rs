@@ -6,44 +6,7 @@ use amper_juice::{Effect, Host, Physics, Rules};
 use amper_physics::rapier::prelude::*;
 use std::sync::{Arc, Mutex};
 
-const RULES: &str = r#"
-const FLOAT_BITS = 32
-interface Ship { thing: int, speed: number, hull: int, label: string, heat: number }
-interface Shot { thing: int, left: int }
-interface World { scene: Scene, out: Command[], ships: Ship[], shots: Shot[], score: int, mode: string }
-
-function newShip(): Ship { return { thing: 0, speed: 1, hull: 3, label: "new", heat: 0 } }
-function start(): World {
-  return { scene: Amper.scene(), out: [], ships: [], shots: [], score: 0, mode: "play" }
-}
-function update(world: World, actions: Actions, seconds: number): World uses Engine {
-  if (Amper.heard(world.scene, "hit")) world.score += 10
-  for (const s of world.ships) {
-    s.heat += Amper.random(world.scene, s.thing)
-    world.scene.places[s.thing].position.x += s.speed * Amper.value(actions, "right")
-    if (Amper.held(actions, "fire")) {
-      world.scene = Amper.add(world.scene, world.scene.places[s.thing].position)
-      world.shots.push({ thing: world.scene.last, left: 2 })
-      world.out.push(Amper.play(world.scene.last, "fly"))
-      s.hull--
-    }
-    if (Amper.held(actions, "slide")) {
-      const by = Amper.slide(s.thing, { x: 300, y: 0, z: 0 })
-      world.scene.places[s.thing].position.x += by.x
-      s.heat = Amper.raycast({ x: 0, y: 0, z: 0 }, { x: 1, y: 0, z: 0 }, 100)
-    }
-    if (s.hull < 0) s.hull = [1][s.thing + 1]
-  }
-  for (const s of world.shots) {
-    s.left--
-    if (s.left == 0) {
-      world.scene = Amper.remove(world.scene, s.thing)
-      world.out.push(Amper.signal(s.thing, "hit"))
-    }
-  }
-  return world
-}
-"#;
+const RULES: &str = include_str!("built/rules/rules.juice");
 
 #[derive(Default)]
 struct Player(Vec<(&'static str, i64)>, Vec<(String, Effect)>);
@@ -134,7 +97,7 @@ fn a_mistake_changes_nothing() {
     }
     let (entities, effects) = (scene.entities.clone(), host.1.len());
     let e = rules.tick(&mut scene, &mut host).unwrap_err();
-    assert!(e.0.contains("rules.juice:27: there is no item 2"), "{e}");
+    assert!(e.0.contains("rules.juice:26: there is no item 2"), "{e}");
     assert_eq!((&scene.entities, host.1.len()), (&entities, effects));
     assert_eq!(rules.world().get("scene.tick").unwrap().int(), 3);
 }
@@ -168,6 +131,12 @@ fn going_back_and_again_is_the_same() {
         assert_eq!(scene.entities, entities);
     }
     assert!(ends[0] == ends[1] && ends[1] == ends[2]);
+    // A shot that is still there wasn't at that moment.
+    host.0 = vec![("fire", 1)];
+    rules.tick(&mut scene, &mut host).unwrap();
+    assert_eq!(scene.entities.len(), entities.len() + 1);
+    rules.restore(&moment, &mut scene).unwrap();
+    assert_eq!(scene.entities, entities);
 }
 
 #[test]

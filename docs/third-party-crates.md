@@ -403,7 +403,7 @@ source ports are in [third-party.md](third-party.md); the licence policy is `den
 | jni-sys-macros | 0.4.1 | MIT OR Apache-2.0 | crates.io |
 | jobserver | 0.1.35 | MIT OR Apache-2.0 | crates.io |
 | js-sys | 0.3.107 | MIT OR Apache-2.0 | crates.io |
-| juice | 0.1.0 | MIT OR Apache-2.0 | git+https://github.com/alaarab/juice?rev=a0120fb2a3452a04843c1a9ab6d9696ab682e6fd#a0120fb2a3452a04843c1a9ab6d9696ab682e6fd |
+| juice | 0.1.0 | MIT OR Apache-2.0 | git+https://github.com/alaarab/juice?rev=5cf952a4f077d22f2c36db743eda1a04e769df27#5cf952a4f077d22f2c36db743eda1a04e769df27 |
 | khronos-egl | 6.0.0 | MIT/Apache-2.0 | crates.io |
 | khronos_api | 3.1.0 | Apache-2.0 | crates.io |
 | kio | 0.6.4 | MIT OR Apache-2.0 | crates.io |
