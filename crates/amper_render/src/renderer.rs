@@ -3810,6 +3810,32 @@ impl Renderer {
         Ok(game_uniform)
     }
 
+    /// The main view's shadow cascades.
+    fn fitted_shadows(&self, frame: &FrameGpu<'_>) -> ShadowFrame {
+        let inputs = &frame.scene.frame_inputs;
+        // Cascades fitted for more tiles than this renderer draws (a High fit on a
+        // renderer forced to Medium) would leave the far ones unsampled, so refit.
+        inputs
+            .shadows
+            .or(self.inputs.shadows)
+            .filter(|shadows| shadows.count() <= self.settings.count)
+            .unwrap_or_else(|| {
+                let sun = inputs.lighting.unwrap_or(self.lighting).sun;
+                let light = sun.direction.try_normalize().unwrap_or(Vec3::Y);
+                match self.settings.world_box {
+                    Some([a, b]) if self.settings.world_box_in_view => {
+                        let view = frame.view_projection;
+                        ShadowFrame::fit_box_in_view(a, b, light, self.settings, view)
+                    }
+                    Some([a, b]) => ShadowFrame::fit_box(a, b, light, self.settings),
+                    None => {
+                        let view = self.frame_view(frame).unwrap_or(Mat4::IDENTITY);
+                        ShadowFrame::fit(frame.view_projection, view, light, self.settings)
+                    }
+                }
+            })
+    }
+
     fn frame_uniform(
         &self,
         frame: &FrameGpu<'_>,
@@ -3854,20 +3880,7 @@ impl Renderer {
         let shadow = if target.is_some() {
             ShadowFrame::default()
         } else {
-            // Cascades fitted for more tiles than this renderer draws (a High fit on a
-            // renderer forced to Medium) would leave the far ones unsampled, so refit.
-            inputs
-                .shadows
-                .or(self.inputs.shadows)
-                .filter(|shadows| shadows.count() <= self.settings.count)
-                .unwrap_or_else(|| match self.settings.world_box {
-                    Some([a, b]) if self.settings.world_box_in_view => {
-                        let view = frame.view_projection;
-                        ShadowFrame::fit_box_in_view(a, b, light, self.settings, view)
-                    }
-                    Some([a, b]) => ShadowFrame::fit_box(a, b, light, self.settings),
-                    None => ShadowFrame::fit(frame.view_projection, view, light, self.settings),
-                })
+            self.fitted_shadows(frame)
         };
         let settings = self.settings;
         let mut uniform = Uniforms {
@@ -4241,7 +4254,7 @@ impl Renderer {
                     None,
                 );
             }
-            let (_, shadow) = self.frame_uniform(frame, frame.size, None);
+            let shadow = self.fitted_shadows(frame);
             Visibility::new(
                 frame.view_projection,
                 &shadow,
