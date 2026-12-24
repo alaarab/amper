@@ -931,7 +931,8 @@ mod web {
             self.mirror = field.text;
             // `drain` has emptied `events`.
             self.shared.events.swap(&self.shared.ahead);
-            self.drain(ui, input);
+            // The game has already read this pass's actions, so the change belongs to the next one.
+            ui.host_input(|ui| self.drain(ui, input));
             Ok(())
         }
 
