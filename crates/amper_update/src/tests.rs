@@ -586,14 +586,17 @@ fn executable(path: &Path) {
 /// Another test that starts a program at the same moment holds every open file for an instant,
 /// also a copied program that was just written.
 fn start(command: &mut std::process::Command) -> std::process::Child {
-    loop {
+    // A file that stays busy ends in the panic below.
+    for _ in 0..2000 {
         match command.spawn() {
             Err(error) if error.kind() == io::ErrorKind::ExecutableFileBusy => {
+                // wall-clock: poll backoff, the system has no signal for a file that is free again
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
             result => return result.unwrap(),
         }
     }
+    panic!("the program is still busy");
 }
 
 const STARTS: &str = "starts.txt";
@@ -812,6 +815,7 @@ fn a_release_whose_program_never_takes_over_is_not_offered_again_that_day() {
         .write(true)
         .open(dir.join("update-manifest.json.refused"))
         .unwrap();
+    // wall-clock: epoch, the age of a file is measured against the system clock
     let yesterday = std::time::SystemTime::now() - std::time::Duration::from_secs(25 * 60 * 60);
     refused.set_modified(yesterday).unwrap();
     assert_eq!(plan(dir, &v2).unwrap().files.len(), 2);
@@ -970,6 +974,7 @@ fn a_file_in_use_is_replaced_and_put_back() {
             if fs::read_dir(dir).unwrap().count() == 4 {
                 break;
             }
+            // wall-clock: poll backoff, a virus scanner lets go without a signal
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
         let mut left: Vec<_> = fs::read_dir(dir)
