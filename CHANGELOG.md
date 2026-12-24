@@ -33,6 +33,7 @@ in the self-update chapter.
 - A frame without outlines or silhouettes has no pass for them, and multisampled colour and depth are not written back
   after their last use. On a GPU that draws in tiles, such as Apple's and most phones', that is about 144 bytes per
   pixel less memory traffic on High.
+- The atlas for shadows of lamps, 12 MiB on High and 2 MiB on Medium, is allocated when a light first casts one.
 
 ### Fixed
 

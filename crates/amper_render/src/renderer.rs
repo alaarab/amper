@@ -1341,14 +1341,8 @@ impl Renderer {
         let capture_mask = format.capture_mask;
         let mut renderer = Self {
             manual_scale: None,
-            local_depth: target(
-                device,
-                "local shadows",
-                local.extent(),
-                format.shadow,
-                1,
-                TextureUsages::TEXTURE_BINDING,
-            ),
+            // The first light that casts a shadow brings the atlas.
+            local_depth: local_shadow_atlas(device, [1; 2], format.shadow),
             reflections: setup
                 .reflections
                 .as_ref()
@@ -2968,6 +2962,7 @@ impl Renderer {
             if self.warming { 0 } else { self.point_lights },
             frame.view_projection,
         );
+        self.allocate_local_shadows(gpu.device);
         if normal_frame {
             if let Some(effects) = frame.scene.camera_effects
                 && effects != self.camera_effects
@@ -3792,6 +3787,23 @@ impl Renderer {
             timings.resolve(encoder);
         }
         Ok(total_draws + 1)
+    }
+
+    /// Allocates the local shadow atlas once a light has tiles in it. Most scenes never do, and
+    /// without tiles the shaders do not read the texture.
+    fn allocate_local_shadows(&mut self, device: &Device) {
+        let extent = self.local.extent();
+        if self.local.owners.iter().all(Option::is_none)
+            || self.local_depth.texture().width() == extent[0]
+        {
+            return;
+        }
+        self.local_depth = local_shadow_atlas(device, extent, self.format.shadow);
+        if let Some(mut targets) = self.targets.take() {
+            (targets.samples, targets.transparent_samples) =
+                sample_groups(device, self, &targets.scene_depth);
+            self.targets = Some(targets);
+        }
     }
 
     fn game_uniform<'a>(
@@ -7081,6 +7093,46 @@ impl MaskTarget {
     }
 }
 
+fn local_shadow_atlas(device: &Device, extent: [u32; 2], format: TextureFormat) -> TextureView {
+    target(
+        device,
+        "local shadows",
+        extent,
+        format,
+        1,
+        TextureUsages::TEXTURE_BINDING,
+    )
+}
+
+/// The shadow maps the scene's materials read, then the same with the scene depth.
+fn sample_groups(
+    device: &Device,
+    renderer: &Renderer,
+    scene_depth: &TextureView,
+) -> (BindGroup, BindGroup) {
+    let entries = [
+        view_entry(3, &renderer.local_depth),
+        view_entry(0, &renderer.shadow),
+        BindGroupEntry {
+            binding: 1,
+            resource: BindingResource::Sampler(&renderer.shadow_sampler),
+        },
+        view_entry(2, scene_depth),
+    ];
+    let group = |layout, entries| {
+        device.create_bind_group(&BindGroupDescriptor {
+            label: Some("scene sample inputs"),
+            layout,
+            entries,
+        })
+    };
+    let first = usize::from(renderer.format.texture_palette);
+    (
+        group(&renderer.layouts.samples, &entries[first..3]),
+        group(&renderer.layouts.transparent_samples, &entries[first..]),
+    )
+}
+
 impl Targets {
     fn new(device: &Device, renderer: &Renderer, size: [u32; 2]) -> Self {
         let preset = renderer.format.preset;
@@ -7143,26 +7195,7 @@ impl Targets {
             1,
             TextureUsages::COPY_SRC | TextureUsages::TEXTURE_BINDING,
         );
-        let entries = [
-            view_entry(3, &renderer.local_depth),
-            view_entry(0, &renderer.shadow),
-            BindGroupEntry {
-                binding: 1,
-                resource: BindingResource::Sampler(&renderer.shadow_sampler),
-            },
-            view_entry(2, &scene_depth),
-        ];
-        let sample_group = |layout, entries| {
-            device.create_bind_group(&BindGroupDescriptor {
-                label: Some("scene sample inputs"),
-                layout,
-                entries,
-            })
-        };
-        let first = usize::from(renderer.format.texture_palette);
-        let samples = sample_group(&renderer.layouts.samples, &entries[first..3]);
-        let transparent_samples =
-            sample_group(&renderer.layouts.transparent_samples, &entries[first..]);
+        let (samples, transparent_samples) = sample_groups(device, renderer, &scene_depth);
         let depth_copy = renderer.depth_copy.as_ref().map(|copy| {
             copy.bind(
                 device,
@@ -7981,6 +8014,37 @@ mod shared_texture_tests {
             first, second,
             "two constructors on one setup share one GPU texture per shared Arc"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn the_local_shadow_atlas_waits_for_a_light_that_casts() -> Result<(), Error> {
+        let (device, queue) = device()?;
+        let gpu = GpuCx::new(&device, &queue);
+        let mut renderer = Renderer::new(
+            &gpu,
+            wgpu::TextureFormat::Rgba8Unorm,
+            Preset::High,
+            &RenderSetup::default(),
+        )?;
+        let light = crate::PointLight {
+            position: glam::Vec3::ZERO,
+            color: [1.; 3],
+            intensity: 1.,
+            radius: 1.,
+        };
+        let mut edge = |scene: &crate::Scene| {
+            renderer.local.update(scene, 32, glam::Mat4::IDENTITY);
+            renderer.allocate_local_shadows(&device);
+            let atlas = renderer.local_depth.texture();
+            [atlas.width(), atlas.height()]
+        };
+        let mut scene = crate::Scene::default();
+        scene.light(light);
+        assert_eq!(edge(&scene), [1, 1], "a light without shadows needs none");
+        scene.shadowed_point_light(1, light);
+        assert_eq!(edge(&scene), [2048, 1536]);
+        assert_eq!(edge(&crate::Scene::default()), [2048, 1536], "kept after");
         Ok(())
     }
 
