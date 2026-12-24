@@ -2374,9 +2374,15 @@ impl Program {
                 .and_then(|s| s.passes.get(&0))
             && pass_states(module, format).iter().all(|pass| {
                 let state = shared_state(pass);
+                // A pass that another material still waits to have checked is not proven yet.
+                let unchecked = |p: &Pipeline| {
+                    let mut waiting = cache.pending.iter().flat_map(|w| &w.program.pipelines);
+                    waiting.any(|other| other.gpu == p.gpu)
+                };
                 stock.iter().any(|p| {
-                    p.state == state
-                        || (state.debug_terms.is_none() && shares_pipeline(&p.state, &state))
+                    (p.state == state
+                        || (state.debug_terms.is_none() && shares_pipeline(&p.state, &state)))
+                        && !unchecked(p)
                 })
             })
         {
@@ -5241,6 +5247,20 @@ mod tests {
         }
         let failed: Vec<_> = programs.iter().map(|program| program.failed()).collect();
         assert_eq!(failed, [false, false, true, true]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_refused_pass_on_the_stock_shader_is_checked_for_each_material() -> Result<(), Error> {
+        let (device, queue) = device()?;
+        let gpu = GpuCx::new(&device, &queue);
+        let mut refused = MaterialModule::stock_opaque();
+        refused.passes.last_mut().unwrap().fragment = Some("absent");
+        // Both wait for the check, though the second shares every pipeline of the first.
+        let mut waiting = waiting(&gpu, &[refused.clone(), refused])?;
+        let mut pending: Vec<_> = waiting.pending.iter_mut().collect();
+        prepare_programs(&gpu, &format(), &mut pending, &[], false, 4);
+        assert!(waiting.pending.iter().all(|p| p.program.failed()));
         Ok(())
     }
 
