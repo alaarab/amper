@@ -17,6 +17,8 @@ change a JSON key.
 
 - Undo and redo shortcuts work in a text field on desktop. Before this, the field took the keys and did nothing.
 - `Audio::play_window` applies fades to a window with a zero duration, which plays to the end of the sample.
+- Reflections and ambient light follow a jump of the sun in the same frame, as in a cut from night to noon. They showed
+  the old hour for up to twelve frames.
 - A browser screen reader is told when a change is urgent. Before this, every announcement waited for a pause.
 
 ## [0.3.22] - 2026-12-24

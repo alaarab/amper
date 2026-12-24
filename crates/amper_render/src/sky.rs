@@ -642,7 +642,10 @@ impl Pass {
                     _ => true,
                 }
         });
-        if changed {
+        // A cut to another hour shows at once. A moving sun stays spread over frames.
+        let cut =
+            source.pixels.is_none() && self.current.as_ref().is_some_and(|m| sun_cut(m.sun, sun));
+        if changed || cut {
             self.pending = None;
         }
         if self.pending.is_none() {
@@ -667,7 +670,7 @@ impl Pass {
             self.pending = Some(Bake::new(model, size));
         }
         let bake = self.pending.as_mut().unwrap();
-        for _ in 0..if changed { 6 } else { 1 } {
+        for _ in 0..if changed || cut { 6 } else { 1 } {
             bake.step()
         }
         if bake.face != 6 {
@@ -710,9 +713,23 @@ impl Pass {
     }
 }
 
+/// Whether the sun moved over 15 degrees since the lighting in use was baked. A whole day in half
+/// a minute moves it less than that in the frames one bake takes.
+fn sun_cut(baked: Vec3, sun: Vec3) -> bool {
+    baked.dot(sun) < 0.9659
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_a_cut_to_another_hour_skips_the_spread_bake() {
+        // Two bakes in a row at 60 frames per second, with a day of 30 seconds.
+        let fast = 12. / 60. * 24. / 30.;
+        assert!(!sun_cut(sun(9.), sun(9. + fast)));
+        assert!(sun_cut(sun(9.), sun(12.)));
+        assert!(sun_cut(sun(0.), sun(12.)));
+    }
     #[test]
     fn hdr_sh_and_prefilter_preserve_constant_light() {
         let mut bytes = vec![];
