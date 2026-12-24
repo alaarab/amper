@@ -284,6 +284,9 @@ pub struct Renderer {
     world_instances: Buffer,
     defaults: AssetDefaults,
     sky: Option<crate::sky::Pass>,
+    /// The main view's sky radiance, once a target with a sky takes turns in the cube that
+    /// materials sample. Before that the main view bakes into that cube itself.
+    main_sky: Option<TextureView>,
     asset_upload_budget: AssetUploadBudget,
     #[cfg(all(debug_assertions, feature = "dev", not(target_arch = "wasm32")))]
     live_shaders: Vec<live::Shader>,
@@ -1382,6 +1385,7 @@ impl Renderer {
             world_instances,
             defaults,
             sky: None,
+            main_sky: None,
             asset_upload_budget,
             stock_programs: default_modules.len(),
             staged_models: if staged {
@@ -2731,6 +2735,16 @@ impl Renderer {
             );
             let energy = frame.scene.environment.unwrap_or_default().ambient_energy;
             uniform.sh = sky.sh.map(|v| (v * energy).extend(0.).to_array());
+            if self.defaults.sky_slot() && gpu.device.adapter_info().backend != Backend::Gl {
+                if self.main_sky.is_none() {
+                    self.main_sky = Some(crate::sky::cube(gpu, preset));
+                    if let Some(sky) = &mut self.sky {
+                        sky.forget();
+                    }
+                }
+                crate::sky::copy_cube(encoder, cube, self.defaults.sky());
+                uniform.sh[0][3] = sky.lod;
+            }
         }
         if frame
             .scene
@@ -3061,7 +3075,7 @@ impl Renderer {
             self.ao_previous.2 = 0;
         }
         if let Some(source) = &frame.scene.sky {
-            let cube = self.defaults.sky();
+            let cube = self.main_sky.as_ref().unwrap_or(self.defaults.sky());
             let sky = self
                 .sky
                 .get_or_insert_with(|| crate::sky::Pass::new(gpu, preset, self.format.depth, cube));
@@ -3077,6 +3091,9 @@ impl Renderer {
                     .sun,
                 frame.view_projection.inverse(),
             );
+            if let Some(cube) = &self.main_sky {
+                crate::sky::copy_cube(encoder, cube, self.defaults.sky());
+            }
         }
         let gi_view = self.write_uniforms(gpu.queue, frame, size, stats)?;
         stats.record_uploads(FrameUploads {

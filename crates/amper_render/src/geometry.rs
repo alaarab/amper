@@ -2826,6 +2826,7 @@ impl AssetDefaults {
     pub(crate) fn sky(&self) -> &TextureView {
         self.environment.sky.as_ref().unwrap()
     }
+    /// Whether a material samples the cube of [`Self::sky`]. Four local probes take its place.
     pub(crate) fn sky_slot(&self) -> bool {
         self.environment.cubes.len() < 4
     }

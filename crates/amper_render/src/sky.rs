@@ -414,13 +414,36 @@ pub(crate) fn cube(gpu: &GpuCx<'_>, preset: Preset) -> TextureView {
             sample_count: 1,
             dimension: TextureDimension::D2,
             format: TextureFormat::Rgba16Float,
-            usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
+            usage: TextureUsages::TEXTURE_BINDING
+                | TextureUsages::COPY_DST
+                | TextureUsages::COPY_SRC,
             view_formats: &[],
         })
         .create_view(&TextureViewDescriptor {
             dimension: Some(TextureViewDimension::Cube),
             ..Default::default()
         })
+}
+
+/// Materials bind one sky cube. A view with its own sky copies that in before it draws.
+pub(crate) fn copy_cube(encoder: &mut CommandEncoder, from: &TextureView, to: &TextureView) {
+    let (from, to) = (from.texture(), to.texture());
+    for mip_level in 0..from.mip_level_count() {
+        let level = |texture| TexelCopyTextureInfo {
+            mip_level,
+            ..Texture::as_image_copy(texture)
+        };
+        let edge = from.width() >> mip_level;
+        encoder.copy_texture_to_texture(
+            level(from),
+            level(to),
+            Extent3d {
+                width: edge,
+                height: edge,
+                depth_or_array_layers: 6,
+            },
+        );
+    }
 }
 // Average linear radiance before decimation. Nearest point decimation can lose a
 // one-pixel HDR emitter even when it supplies most of the illumination.
@@ -580,6 +603,11 @@ impl Pass {
                 },
             ],
         }));
+    }
+    /// Bakes again at the next update, for a cube that never received the current sky.
+    pub fn forget(&mut self) {
+        self.current = None;
+        self.pending = None;
     }
     /// Refreshes sky lighting and uploads the current camera and sun parameters.
     pub fn update(

@@ -46,6 +46,8 @@ in the self-update chapter.
   starters.
 - Bright lights outside the picture no longer push out visible ones when a scene has more than 256 lights, or more than
   32 lights from effects. A scene now keeps every light and each view picks its own.
+- A smooth surface in an off-screen target mirrors the sky of its own scene as sharply as in the main view. It showed a
+  blurred approximation. WebGL2 still does.
 - Deserializing display settings with a preset and no quality block now uses the preset's options.
 - Reloading a scene that switches a spinning physics body between Local and World puts the body and its attached
   children at the new pose. The body kept its simulated rotation when its physics settings were unchanged.
