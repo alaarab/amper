@@ -174,9 +174,11 @@ in the self-update chapter.
 - Subtitles of a long film cost no more per caption than those of a short one. Each change went through all earlier ones.
 - On D3D12 a compiled shader is kept for the next launch also when another thread finishes one at the same moment.
   Until now the second one was thrown away and compiled again at the next start.
-- A page grows its memory to 256 MiB when it starts, and to 320 MiB before the scene renderer is built. Since 0.3.16 it
-  grew by 256 MiB and then by up to 64 MiB more, so a page that already held 230 MiB took about 500. Past those totals
-  it grows in pieces of 16 MiB. A phone that refuses the first step also gets pieces of 16 MiB, not of 64 KiB.
+- A page aims for 256 MiB of memory when it starts, and for 320 MiB before the scene renderer is built. It does not grow
+  as long as it has that room free. Since 0.3.16 it grew by 256 MiB and then by up to 64 MiB more, so a page that
+  already held 230 MiB took about 500. Past those targets, and on a phone that refuses the first step, the shell asks
+  for pieces of 16 MiB between frames where the browser grants them. A frame that needs more than the free piece still
+  grows the page by 64 KiB at a time.
 - A page that draws slowly in Firefox 160 or newer sends its inputs on time again. That version renamed the setting for
   the depth of the outgoing datagram queue, so the queue held one datagram.
 - Tapping a text field in a browser on an iPhone or iPad opens the keyboard. The browser opens it only for a focus given

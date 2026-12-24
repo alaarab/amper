@@ -4,14 +4,16 @@
 //! each step takes a good part of a millisecond. So the shell asks for larger pieces ahead of
 //! time. A page's memory never shrinks, so it asks for little more than the page will use.
 
-/// All the memory a page should hold before the game loads. Many games load within it.
+/// Target for all the memory a page holds before the game loads. Many games load within it.
 pub(crate) const LOADING: usize = 256 << 20;
 
-/// All the memory a page should hold before the scene renderer is built.
+/// Target for all the memory a page holds before the scene renderer is built. A page with enough
+/// free memory stays below it.
 pub(crate) const SCENE: usize = 320 << 20;
 
-/// The piece a page grows by once it holds more than those totals: 256 of the smallest steps
-/// in one, and little to leave unused.
+/// The piece the shell asks for once a page holds more than those targets: 256 of the smallest
+/// steps in one, and little to leave unused. Between two looks the allocator can still take small
+/// steps, when a frame needs more than the free piece.
 const PIECE: usize = 16 << 20;
 
 /// A page's memory, as far as the shell can see it.
@@ -43,8 +45,8 @@ impl Reservation {
     /// Grows `page` to about `total` in one step, by no more than it lacks. A page that lacks
     /// less than one [`PIECE`], or holds more than `total`, gets one free piece instead.
     ///
-    /// A phone that refuses the whole step gets one piece, and [`follow`](Self::follow) adds
-    /// the others as the page needs them.
+    /// A phone that refuses the whole step is asked for one piece, and [`follow`](Self::follow)
+    /// asks for the others as the page needs them.
     pub(crate) fn reserve(&mut self, page: &mut impl Page, total: usize) {
         if !self.refused {
             let bytes = missing(page.held(), total);
@@ -53,8 +55,8 @@ impl Reservation {
         self.seen = page.held();
     }
 
-    /// Adds a free piece when the page grew since the last look, because then its free memory
-    /// has run out. Call it once a frame.
+    /// Asks for a free piece when the page grew since the last look, because then its free memory
+    /// has run out. Call it once a frame. Growth within the frame is not seen until then.
     pub(crate) fn follow(&mut self, page: &mut impl Page) {
         if page.held() > self.seen {
             self.reserve(page, 0);
