@@ -139,6 +139,11 @@ Scroll and list nodes can coast after a wheel or drag gesture. Reduced motion sk
 The optional scrollbar shows the visible fraction and position in the node's text colour.
 Use wheel or drag on content to move it.
 
+On a touch screen every scroll and list node follows a finger, also one that goes down on a button. A finger that
+moves more than 10 logical pixels along the list scrolls it and presses nothing. One that stays, or moves sideways,
+presses when it lifts. A slider in such a list keeps its value while the finger scrolls; a tap or a sideways
+move sets it. This needs `MenuActions::dispatch`; a mouse still drags rows only in a list with `momentum`.
+
 Load `amper_ui::DIALOG_SCREEN` with `DataPath::from_bytes("dialog.json", DIALOG_SCREEN, 0)`.
 Push it to dim the screen and trap focus, initially on Cancel. Handle `apply` or `cancel`
 and pop the modal layer. Copy `crates/amper_ui/src/dialog.json` to customize the text or actions.
@@ -352,7 +357,8 @@ meta for those values to be non-zero:
 ```
 
 Screens lay out inside the rectangle that is left, so a HUD stays clear of a notch and a home indicator without
-any per-node work. `Ui::safe_area` and `Ui::safe_rect` report the same rectangle for custom drawing, and
+any per-node work. A node placed past that rectangle still shows, and can be pressed, up to the window's edge, so a
+backdrop can cover the whole screen. `Ui::safe_area` and `Ui::safe_rect` report the same rectangle for custom drawing, and
 `PresentCx::safe_area` makes it available in the render pass. `Ui::orientation` is `Portrait` when the window is
 taller than wide, and `Ui::orientation_changed` is true on the frame a rotation lands, so a layout can switch
 between its portrait and landscape arrangements.

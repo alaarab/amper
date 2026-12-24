@@ -7,6 +7,29 @@ change a JSON key.
 
 ## [Unreleased]
 
+### Added
+
+- `Input::pointer_touch` returns the finger that stands in for the mouse.
+- `RenderStatus::warmup_progress` tells a loading screen how many steps of the renderer's warm-up are finished, of how
+  many.
+
+### Fixed
+
+- On browser WebGPU a picture drawn once into a render target is complete. Since 0.3.16 an object whose material was
+  still compiling stayed out of it for good. The first such draw of a material waits again.
+- On browser WebGL2 an object whose material the driver never reports as compiled appears after five seconds, as
+  intended.
+- `flow::Failure` says that a failed room had a problem and leads back to the menu. It said the connection was lost
+  and offered to try again.
+- A pinned certificate that names only the fallback host is also accepted from a first host given as an IPv6 address.
+- A page starts on a phone whose browser refuses 256 MiB of memory in one step. Since 0.3.16 it would have stopped.
+- A node that reaches past the safe area is drawn, and can be pressed, up to the window's edge instead of being cut off,
+  so the dark veil behind a page covers a phone's whole screen.
+- A finger scrolls every list, also from one of its buttons, and then presses nothing. It scrolls after 10 logical
+  pixels along the list instead of 4 physical pixels in any direction, so a shaky tap still presses.
+- A finger that goes down on a slider in a list scrolls the list and leaves the value alone. A tap or a sideways move
+  sets it.
+
 ## [0.3.21] - 2026-12-23
 
 ### Added

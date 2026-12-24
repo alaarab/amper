@@ -1585,6 +1585,19 @@ impl Renderer {
         Ok(None)
     }
 
+    /// How many steps of the start-up warm-up are left: in a browser the pipelines
+    /// [`prepare_pack_pipelines`](Self::prepare_pack_pipelines) waits for, elsewhere the
+    /// material programs a [`Warmup::Batched`] renderer has not drawn yet.
+    pub fn warmup_waiting(&self) -> usize {
+        if cfg!(target_arch = "wasm32") {
+            self.startup_materials.len()
+        } else {
+            self.pending_warmup.as_ref().map_or(0, |pending| {
+                self.programs.len().saturating_sub(pending.next)
+            })
+        }
+    }
+
     /// Compile declared main-view pipelines while the page keeps drawing, or in bounded batches
     /// where the browser cannot. True when they are all ready. Each individual call can exceed budget.
     pub fn prepare_pack_pipelines(&mut self, limit: usize, budget: std::time::Duration) -> bool {

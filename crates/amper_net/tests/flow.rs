@@ -14,6 +14,8 @@ fn every_code_has_specific_advice() {
         (IDLE, Retry),
         (RECEIVE_QUEUE_OVERFLOW, Retry),
         (INCOMPATIBLE, Update),
+        (ROOM_FAILED, Back),
+        (FULL, Retry),
     ];
     let mut sentences = std::collections::BTreeSet::new();
     for (code, action) in expected {

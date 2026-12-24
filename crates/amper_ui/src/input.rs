@@ -121,7 +121,23 @@ impl MenuActions {
     /// While a field is edited only Accept, Back and Tab reach the UI, so a pad or a
     /// bound key can leave the field for the next or previous control.
     pub fn dispatch(&self, input: &Input, ui: &mut Ui) -> bool {
-        let mut consumed = ui.input(
+        let edges = input.state().get(self.pointer).edges;
+        let finger = input.pointer_touch();
+        ui.set_finger(finger);
+        // A finger presses where it went down, also when it has moved on within the frame.
+        let landed = finger.filter(|finger| {
+            edges.pressed > 0
+                && input
+                    .touches_started()
+                    .iter()
+                    .any(|touch| touch.id == finger.id)
+        });
+        let mut consumed = false;
+        if let Some(finger) = landed {
+            consumed |= ui.input(UiInput::Pointer(finger.start));
+            consumed |= ui.input(UiInput::Press);
+        }
+        consumed |= ui.input(
             input
                 .cursor_pixels()
                 .map_or(UiInput::PointerLeft, UiInput::Pointer),
@@ -131,8 +147,7 @@ impl MenuActions {
         if wheel != 0.0 {
             consumed |= ui.input(UiInput::Scroll(wheel));
         }
-        let edges = input.state().get(self.pointer).edges;
-        if edges.pressed > 0 {
+        if edges.pressed > 0 && landed.is_none() {
             consumed |= ui.input(UiInput::Press);
         }
         if edges.released > 0 {
@@ -938,3 +953,111 @@ mod web {
 
 #[cfg(target_arch = "wasm32")]
 pub use web::WebIme;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use amper_client_core::{DataPath, FrameTime};
+    use glam::Vec2;
+    use winit::event::TouchPhase;
+
+    /// Moves one finger through `path` on a list of `kind`, a frame for each place, and lifts
+    /// it at the last. Returns how far the first row moved up, and the values of the actions
+    /// while the finger was down and when it lifted.
+    fn gesture(
+        kind: &str,
+        momentum: bool,
+        path: &[Vec2],
+    ) -> (f32, Vec<Option<f32>>, Vec<Option<f32>>) {
+        let rows: Vec<_> = (0..12)
+            .map(|row| {
+                format!(
+                    r#"{{"{kind}":{{"id":"row_{row}","on":{{"activate":"pick"}},"style":{{"size":["100%",400]}}}}}}"#
+                )
+            })
+            .collect();
+        let doc = format!(
+            r#"{{"screen":"rows","layer":"menu","root":{{"scroll":{{"momentum":{momentum},"style":{{"size":["100%","100%"]}},"children":[{{"box":{{"style":{{"size":["100%","auto"]}},"children":[{}]}}}}]}}}}}}"#,
+            rows.join(",")
+        );
+        let mut ui = Ui::default();
+        let screen = ui
+            .load_screen(&DataPath::from_bytes("rows.json", doc.into_bytes(), 0))
+            .unwrap();
+        ui.push(screen);
+        ui.layout([1280, 720]);
+        let mut input = Input::default();
+        input
+            .load_actions(&DataPath::from_bytes(
+                "actions.json",
+                &br#"{"contexts":{"menu":{"actions":{"ui_pointer":{"kind":"button","bindings":[{"device":"keyboard_mouse","control":"MouseLeft"}]}}}}}"#[..],
+                0,
+            ))
+            .unwrap();
+        let actions = MenuActions::new(&input);
+        actions.set_contexts(&mut input, false, &[]);
+        let top = |ui: &Ui| {
+            let row = ui.node(screen, "row_0").unwrap();
+            ui.node_rect(row).unwrap().min.y
+        };
+        let before = top(&ui);
+        let mut frame = |ui: &mut Ui, phase, at| {
+            input.queue_touch(7, phase, at);
+            input.sample(FrameTime::default());
+            actions.dispatch(&input, ui);
+            ui.layout([1280, 720]);
+        };
+        let values = |ui: &Ui| ui.actions().iter().map(|a| a.value).collect::<Vec<_>>();
+        let mut down = Vec::new();
+        for (i, &at) in path.iter().enumerate() {
+            let phase = if i == 0 {
+                TouchPhase::Started
+            } else {
+                TouchPhase::Moved
+            };
+            frame(&mut ui, phase, at);
+            down = values(&ui);
+        }
+        frame(&mut ui, TouchPhase::Ended, *path.last().unwrap());
+        (before - top(&ui), down, values(&ui))
+    }
+
+    #[test]
+    fn a_finger_scrolls_along_a_list_and_presses_a_row_only_when_it_stays() {
+        let start = Vec2::new(200., 60.);
+        let up = |pixels: f32| start - Vec2::new(0., pixels);
+        for momentum in [false, true] {
+            let button = |path: &[Vec2]| {
+                let (moved, down, lifted) = gesture("button", momentum, path);
+                assert!(down.is_empty(), "nothing is pressed on touch");
+                (moved, lifted.len())
+            };
+            assert_eq!(button(&[start]), (0., 1), "a tap");
+            assert_eq!(button(&[start, up(6.)]), (0., 1), "a shaky tap");
+            let (moved, pressed) = button(&[start, up(6.), up(30.), up(50.)]);
+            assert_eq!(pressed, 0, "a drag presses nothing");
+            assert!((moved - 44.).abs() < 1.5, "the row follows: {moved}");
+            let sideways = start + Vec2::new(30., 4.);
+            assert_eq!(button(&[start, sideways]), (0., 1), "sideways");
+        }
+    }
+
+    #[test]
+    fn a_finger_that_scrolls_from_a_slider_keeps_its_value() {
+        let start = Vec2::new(320., 60.);
+        let up = |pixels: f32| start - Vec2::new(0., pixels);
+        let (moved, down, lifted) = gesture("slider", false, &[start, up(6.), up(30.), up(50.)]);
+        assert!(moved > 40., "the list follows: {moved}");
+        assert!(down.is_empty() && lifted.is_empty(), "the value stays");
+
+        let (moved, down, lifted) = gesture("slider", false, &[start, up(6.)]);
+        assert_eq!(moved, 0.);
+        assert!(down.is_empty(), "a tap waits until the finger lifts");
+        assert_eq!(lifted.last(), Some(&Some(0.25)), "a tap sets the value");
+
+        let sideways = start + Vec2::new(320., 4.);
+        let (moved, down, _) = gesture("slider", false, &[start, sideways]);
+        assert_eq!(moved, 0.);
+        assert_eq!(down.last(), Some(&Some(0.5)), "sideways moves the slider");
+    }
+}

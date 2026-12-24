@@ -204,7 +204,7 @@ impl Failure {
     pub fn recovery(self) -> Option<Recovery> {
         match self {
             Self::Closed(Close {
-                code: NORMAL | SHUTDOWN,
+                code: NORMAL | SHUTDOWN | ROOM_FAILED,
                 ..
             }) => Some(Recovery::HostLeft),
             _ => match self.advice().1 {
@@ -221,6 +221,9 @@ impl Failure {
         match self {
             Self::Closed(Close { code: NORMAL, .. }) => ("The room has closed.", Back),
             Self::Closed(Close { code: FULL, .. }) => (SERVER_FULL, Retry),
+            Self::Closed(Close {
+                code: ROOM_FAILED, ..
+            }) => (crate::server::rooms::ROOM_FAILED, Back),
             Self::Closed(Close { code: REFUSED, .. }) => ("The room declined your request.", Back),
             Self::Closed(Close {
                 code: PROTOCOL_ERROR,

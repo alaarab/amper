@@ -144,8 +144,8 @@ nothing more.
 Compiling goes on while frames do. A draw whose pipeline is not ready yet is left out of the frame, so an object can
 appear a moment late, but the page does not wait for it.
 
-On WebGPU the browser compiles on its own threads. The same goes for render targets there: draw a picture again each
-frame while it is on screen, because the first one can lack an object.
+On WebGPU the browser compiles on its own threads. The first draw into a render target waits for its materials, so a
+picture drawn once is complete. Draw one of each during loading to keep that wait out of the game.
 
 On WebGL2 the driver compiles the materials on screen together, and those of loaded models one at a time, with a pause
 after each to protect the frame rate. This needs the browser's `KHR_parallel_shader_compile`. Without it, each creation
@@ -170,6 +170,7 @@ In the game constructor, after requesting the scene packs, call
 Calls accumulate. An empty list leaves the existing startup policy intact.
 On WebGL2 and WebGPU this selects staged startup and overrides eager material
 warmup. Wait for both asset readiness and `cx.render.pipelines_warm()` to play.
+`cx.render.warmup_progress()` gives the finished steps and all of them for the loading screen, once they can be counted.
 
 The shell shows UI while it creates up to four main-view material pipelines per
 turn. It stops starting calls after 2 ms. One synchronous driver call can take
