@@ -499,6 +499,10 @@ impl Artwork {
         }
         Ok(parent.inverse().transform_point2(xy * FLIP) * FLIP)
     }
+    /// Turn a step along the entity's own coordinates into a view-space offset.
+    pub fn world_step(&self, id: &str, step: Vec2) -> Vec2 {
+        self.parent(id).transform_vector2(step * FLIP) * FLIP
+    }
 }
 
 impl Artwork {

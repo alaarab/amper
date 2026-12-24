@@ -11,6 +11,8 @@ change a JSON key.
 
 - Reloading a scene that switches a spinning physics body between Local and World puts the body and its attached
   children at the new pose. The body kept its simulated rotation when its physics settings were unchanged.
+- The X and Y buttons in the 2D view move a Local object by one grid step of the value they show. Under a rotated or
+  scaled parent they changed the other axis or moved by the wrong amount.
 
 ## [0.3.22] - 2026-12-24
 
