@@ -59,6 +59,9 @@ change a JSON key.
   a file was refused before.
 - Submitting the same `MultiMesh` groups in another order, or adding and removing one, no longer uploads the unchanged
   groups again.
+### Fixed
+
+- Mesh and shadow draws share the instance buffer binding even when another vertex entry point reads `instance_index`.
 
 ## [0.3.22] - 2026-12-24
 

@@ -376,6 +376,9 @@ pub struct Renderer {
     startup_materials: VecDeque<LazyPipeline>,
     /// Material pipelines wait for a draw or for background preparation.
     on_demand: bool,
+    /// Draws name their first instance and share one instance buffer binding. OpenGL has no
+    /// first instance: there each draw binds the buffer at its own offset.
+    first_instance: bool,
     /// The browser compiles on its own threads and frames leave out what is not ready.
     compiles_aside: bool,
     /// Unbuilt pipelines of uploaded models, and the model generation they were listed at.
@@ -1402,6 +1405,7 @@ impl Renderer {
             #[cfg(all(debug_assertions, feature = "dev", not(target_arch = "wasm32")))]
             live_shaders,
             on_demand,
+            first_instance: device.adapter_info().backend != Backend::Gl,
             compiles_aside: on_demand && Compile::supported(device),
             deferred_materials: VecDeque::new(),
             compiling_material: None,
@@ -5109,8 +5113,8 @@ impl Renderer {
         };
         let (model, mesh, primitive, variant, level) = draw.key;
         let part = &self.models[&model].1.meshes[mesh].primitives[primitive];
-        let pipeline = &self.programs[part.program].pipelines[draw.pipeline];
-        let offset = u64::from(draw.instance) * size_of::<Instance>() as u64;
+        let program = &self.programs[part.program];
+        let pipeline = &program.pipelines[draw.pipeline];
         let gpu = match view {
             DrawView::Main => {
                 if !pipeline.gpu.drawable() {
@@ -5160,6 +5164,16 @@ impl Renderer {
         });
         pass.set_bind_group(1, material, &[]);
         pass.set_vertex_buffer(0, part.vertices.slice(..));
+        // The stock entry points take only vertex attributes, even in a module
+        // that also defines a custom entry point with an instance index.
+        let reads_index = program.reads_instance_index
+            && !matches!(pipeline.state.vertex, "mesh_vertex" | "shadow_vertex");
+        let (offset, first) = if self.first_instance && !reads_index {
+            (0, draw.instance)
+        } else {
+            let offset = u64::from(draw.instance) * size_of::<Instance>() as u64;
+            (offset, 0)
+        };
         pass.set_vertex_buffer(1, instances.slice(offset..));
         pass.set_vertex_buffer(2, part.normals.slice(..));
         pass.set_index_buffer(part.indices.slice(..), part.index_format);
@@ -5168,7 +5182,7 @@ impl Renderer {
         } else {
             part.levels[level as usize - 1].indices.clone()
         };
-        pass.draw_indexed(indices, 0, 0..draw.count);
+        pass.draw_indexed(indices, 0, first..first + draw.count);
         true
     }
 
