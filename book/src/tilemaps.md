@@ -32,7 +32,7 @@ For the shared WebGPU canvas, call `map.draw(&mut canvas, elapsed_ms, &origins, 
 
 Call `map.validate()` after deserializing. Give each terrain distinct IDs. For corner variants on square and diamond grids, add 16 for the lower right, 32 for the lower left, 64 for the upper left and 128 for the upper right. A missing corner combination falls back to the side mask. Terrain and Erase update neighbors. The other tools preserve the exact tile you select. Bucket stops at 65,536 cells. Click Stamp again to cycle saved patterns.
 
-Set `disable_collision` on a layer to skip its shapes. A tile can specify `"groups": [1, 3]` for membership and filter bits, `"material": [0.5, 0.1]` for friction and restitution, or `"one_way": true` for platforms.
+Set `disable_collision` on a layer to skip its shapes. A tile can specify `"groups": [1, 3]` for membership and filter bits, `"material": [0.5, 0.1]` for friction and restitution, or `"one_way": true` for platforms. To make only some polygons one-way, list their indices in `collision`: `"one_way_polygons": [0]`.
 
 For art that extends above its cell, give the tile a `visual_size` in pixels and a signed `visual_offset` from its center. A 16 by 32 tree on a 16 by 16 grid uses `[16,32]` and `[0,-8]`. Collision stays relative to the cell. At distant zoom, tiles smaller than one pixel that share the same screen pixel use the tile whose center is nearest the center of that pixel. The first in chunk order wins a tie. The shared projection tables use 24 KiB. Draw memory grows with the number of visible tiles.
 
