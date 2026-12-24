@@ -1,5 +1,9 @@
 # Development loop measurements
 
+These numbers are for this repository's own editor and examples, built from its workspace with its cache wrapper.
+They do not describe the first build of a project made with `amper new`. That one compiles the engine and every
+dependency once, without a shared cache, and takes minutes. Nobody has published a measurement of it.
+
 ## Round two native rebuilds and editor timing
 
 On this shared Linux x86-64 machine, Cargo 1.100 used the dev-fast profile and the sccache wrapper. The wrapper disables Rust incremental compilation when its daemon is available. These are warm source-touch rebuilds. Cargo elapsed times exclude the outer job queue.

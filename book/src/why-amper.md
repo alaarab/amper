@@ -117,5 +117,5 @@ cross-builds it, and the numbers above come from a real Windows desktop. Browser
 fallback and run single-threaded. macOS is unverified.
 
 APIs, data formats and the network protocol can change between minor releases. Each minor release ships a
-migration guide, and patch releases fix bugs only. Read [Status and roadmap](status.md) and the
+migration guide, and patch releases are meant to fix bugs only, which the 0.3 line [does not follow](release-policy.md#versions). Read [Status and roadmap](status.md) and the
 [0.3 release notes](release-notes-0.3.md) before you choose a version.

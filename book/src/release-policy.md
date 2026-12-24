@@ -6,6 +6,9 @@ Games built on amper pin one engine version and keep it. They don't track every 
 
 - **Minor releases (0.2, 0.3, ...)** add features and may change APIs. Each one ships with a migration page in this book, with before and after code for every change.
 - **Patch releases (0.2.1, 0.2.2, ...)** fix bugs only. They don't add, remove or change a public API, a file format or a default. Moving to a patch release is a version bump and nothing else.
+  **The 0.3 line does not follow this rule.** Its patch releases have added API, renamed a few items and changed some
+  defaults and behaviour. Read every changelog section between your version and the new one before you move, and plan
+  time to test, as for a minor release.
 - Minor releases land on a published schedule. Patch releases ship when a fix is ready.
 
 ## How a game uses a version
