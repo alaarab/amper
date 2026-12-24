@@ -788,6 +788,8 @@ impl Renderer {
     pub(crate) fn prepare_startup(&mut self, gpu: &GpuDevice) {
         if let Some(scene) = &mut self.scene {
             let cx = gpu.cx(&self.collector);
+            // Development builds and tests check every shader variant of the game while loading.
+            scene.leave_unused_variants(!cfg!(debug_assertions));
             scene.prepare_step(&cx, usize::MAX);
         }
     }

@@ -12,6 +12,9 @@ change a JSON key.
 - With `InitCx::menu_first` the material pipelines are built on several threads behind the menu, as the effects
   already were. They leave two cores to the game and to audio. `AMPER_PIPELINE_THREADS` sets the number, 1 builds them
   one after another. Which materials are rejected, and the order of their warnings, stays the same.
+- In a build without debug assertions `InitCx::menu_first` no longer builds the debug views of game materials while
+  loading, nor their diffuse scattering outside High. They are built on first use. A broken debug hook is then a
+  warning and the material stays. Development builds and tests check them all while loading, as before.
 
 ### Fixed
 

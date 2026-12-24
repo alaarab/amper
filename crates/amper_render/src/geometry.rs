@@ -1044,6 +1044,8 @@ struct MaterialVariants {
     layout: PipelineLayout,
     /// Built on first use, so a rejected variant leaves `None` here and sets `failed`.
     checked: bool,
+    /// The debug or diffusion variant was left to its first use, which then checks it.
+    on_use: OnceLock<()>,
     failed: OnceLock<()>,
     /// Variants the browser has not answered for yet.
     checks: std::sync::Mutex<Vec<std::pin::Pin<Box<ShaderCheck>>>>,
@@ -1069,7 +1071,8 @@ impl MaterialVariants {
                 .push(check);
             return Some(pipeline);
         }
-        create_checked(device, self.checked, label, create)
+        let checked = self.checked || self.on_use.get().is_some();
+        create_checked(device, checked, label, create)
             .map_err(|_| self.failed.set(()))
             .ok()
     }
@@ -1145,6 +1148,7 @@ impl Pipeline {
                     source: Arc::clone(source),
                     layout,
                     checked,
+                    on_use: OnceLock::new(),
                     failed: OnceLock::new(),
                     checks: Default::default(),
                     target: OnceLock::new(),
@@ -2155,12 +2159,17 @@ impl<'p> WarmupJob<'p> {
 /// threads: `pending` first, then `loaded`, each in order. A pipeline several programs share is
 /// built once, and an error in it belongs to the first of them. wgpu keeps error scopes per
 /// thread, so each pipeline has its own.
+///
+/// With `on_use` a pending program's debug variant, and a diffusion variant this preset never
+/// draws, are left to their first use. An error in one is then a warning at that point, and
+/// the material stays.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn prepare_programs(
     gpu: &GpuCx<'_>,
     format: &GeometryFormat,
     pending: &mut [&mut PendingProgram],
     loaded: &[&Program],
+    on_use: bool,
     workers: usize,
 ) {
     use std::task::{Context, Poll, Waker};
@@ -2171,6 +2180,8 @@ pub(crate) fn prepare_programs(
         .filter(|(_, pending)| pending.needs_variants)
         .map(|(owner, pending)| (&pending.program, Some(owner)))
         .chain(loaded.iter().map(|&program| (program, None)));
+    // The scene is drawn with diffusion as soon as a model scatters light, on these presets.
+    let diffuses = format.preset.is_high() && !format.texture_palette;
     let mut slots = std::collections::BTreeSet::new();
     let mut jobs = Vec::new();
     for (program, owner) in programs {
@@ -2183,7 +2194,8 @@ pub(crate) fn prepare_programs(
             ] {
                 let wanted = match variant {
                     PassVariant::Main | PassVariant::Target => true,
-                    PassVariant::Debug | PassVariant::Diffusion => owner.is_some(),
+                    PassVariant::Debug => owner.is_some() && !on_use,
+                    PassVariant::Diffusion => owner.is_some() && (!on_use || diffuses),
                 };
                 let job = WarmupJob {
                     program,
@@ -2256,6 +2268,13 @@ pub(crate) fn prepare_programs(
     }
     for (pending, error) in pending.iter_mut().zip(errors) {
         if pending.needs_variants {
+            if on_use {
+                for pipeline in &pending.program.pipelines {
+                    if let Some(variants) = &pipeline.variants {
+                        let _ = variants.on_use.set(());
+                    }
+                }
+            }
             pending.prepared(Box::pin(std::future::ready(error)));
         }
     }
@@ -2496,6 +2515,7 @@ impl Program {
                             source: Arc::clone(&shared.source),
                             layout: shared.layout.clone(),
                             checked: shared.checked,
+                            on_use: OnceLock::new(),
                             failed: OnceLock::new(),
                             checks: Default::default(),
                             target: OnceLock::new(),
@@ -5101,12 +5121,12 @@ mod tests {
             let mut waiting = waiting(&gpu, &modules)?;
             let loaded: Vec<_> = waiting.loaded.iter().collect();
             let mut pending: Vec<_> = waiting.pending.iter_mut().collect();
-            prepare_programs(&gpu, &format, &mut pending, &loaded, workers);
+            prepare_programs(&gpu, &format, &mut pending, &loaded, false, workers);
             let counts = gpu.collector.counts();
             for pipeline in loaded.iter().flat_map(|program| &program.pipelines) {
                 assert!(pipeline.gpu.is_ready());
             }
-            prepare_programs(&gpu, &format, &mut pending, &loaded, workers);
+            prepare_programs(&gpu, &format, &mut pending, &loaded, false, workers);
             for pending in pending {
                 pending.prepare(&gpu, &format);
             }
@@ -5120,6 +5140,42 @@ mod tests {
                 in_turn,
                 "{workers} threads"
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_debug_view_left_to_its_first_use_is_checked_there() -> Result<(), Error> {
+        let (device, queue) = device()?;
+        let gpu = GpuCx::new(&device, &queue);
+        let format = format();
+        let mut modules = warmup_modules();
+        modules.truncate(2);
+        modules[1] = modules[0].clone();
+        modules[1].label = "missing hook".into();
+        modules[1].source.to_mut().push_str("\n// its own source");
+        modules[1].passes[1].debug_terms = Some("absent_terms");
+        let mut waiting = waiting(&gpu, &modules)?;
+        let mut pending: Vec<_> = waiting.pending.iter_mut().collect();
+        prepare_programs(&gpu, &format, &mut pending, &[], true, 4);
+
+        let ctx = crate::pipeline_stats::PipelineCtx::new(&device, &gpu.collector);
+        for (pending, valid) in waiting.pending.iter().zip([true, false]) {
+            let pipeline = pending
+                .program
+                .pipelines
+                .iter()
+                .find(|pipeline| pipeline.state.phase == MaterialPhase::Opaque)
+                .unwrap();
+            let variants = pipeline.variants.as_ref().unwrap();
+            assert!(pipeline.gpu.is_ready() && variants.target.get().is_some());
+            assert!(variants.debug.get().is_none(), "not built during loading");
+            // An unchecked error would panic in wgpu's own handler here.
+            let drawn = pipeline.debug(ctx, &format);
+            assert_eq!(std::ptr::eq(drawn, pipeline.gpu.get()), !valid);
+        }
+        for (label, error) in answers(waiting.pending) {
+            assert_eq!(error, None, "{label}");
         }
         Ok(())
     }

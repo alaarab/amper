@@ -371,6 +371,9 @@ pub struct Renderer {
     warmup: Option<(usize, std::time::Duration)>,
     /// A batched warm-up still in progress: see [`Renderer::warm_step`].
     pending_warmup: Option<PendingWarmup>,
+    /// See [`Renderer::leave_unused_variants`].
+    #[cfg(not(target_arch = "wasm32"))]
+    variants_on_use: bool,
     stock_programs: usize,
     staged_models: Vec<ModelId>,
     startup_materials: VecDeque<LazyPipeline>,
@@ -1489,6 +1492,8 @@ impl Renderer {
                 .flatten(),
             warmup: None,
             pending_warmup: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            variants_on_use: false,
             warming: false,
             collector: collector.clone(),
         };
@@ -1504,6 +1509,16 @@ impl Renderer {
             }
         }
         Ok(renderer)
+    }
+
+    /// Whether [`prepare_step`](Self::prepare_step) leaves the debug views of game materials to
+    /// their first use, and on a preset that draws no diffuse scattering that variant too. Off
+    /// by default, so a shader error in one of them is found while loading and the material is
+    /// replaced. When on, it is a warning at the first use. The shell turns it on in builds
+    /// without debug assertions.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn leave_unused_variants(&mut self, on: bool) {
+        self.variants_on_use = on;
     }
 
     /// Creates the pipelines of the next `programs` material programs of a [`Warmup::Batched`]
@@ -2276,6 +2291,7 @@ impl Renderer {
             &self.format,
             &mut pending,
             &loaded,
+            self.variants_on_use,
             crate::pipeline_stats::warmup_threads(gpu.device),
         );
     }
