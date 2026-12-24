@@ -3,7 +3,9 @@ use crate::{
     manifest::{hex, invalid},
     safe_path,
     swap::{
-        JOURNAL_TEMP, Recovered, Swap, new_path, old_path, recover, running_program, undo_waiting,
+        JOURNAL_TEMP, LOCK_TRIES, Recovered, Swap, away_paths, can_wait, hand_over_failed,
+        interrupted, lock, new_path, old_path, repair_unless_waiting, running_program,
+        undo_waiting,
     },
     updates_off,
 };
@@ -304,39 +306,55 @@ impl Write for Checked<'_> {
 /// ([recover](crate::recover)). The program that runs this is placed last, when it is in `dir`,
 /// so until everything else is in place the old one starts. On Windows it cannot be replaced
 /// while it runs: the new one waits beside it, and [relaunch] or the next start puts it in
-/// place.
+/// place. That needs a program that calls [recover](crate::recover); for any other the running
+/// one is renamed away.
+///
+/// Fails without changing anything when the install no longer fits `plan`, because another copy
+/// of the game updated it.
 pub fn apply(dir: &Path, remote: &Manifest, plan: &Plan) -> io::Result<()> {
     refuse_when_off()?;
-    if undo_waiting(dir)? != Recovered::Nothing {
-        // The plan was made from files that have just changed.
+    if hand_over_failed() {
         return Err(io::Error::other(
-            "repaired an update that was cut short; check for updates again",
+            "the update could not replace the running game; close every copy and start it again",
+        ));
+    }
+    let _held = lock(dir, LOCK_TRIES)?;
+    if undo_waiting(dir)? != Recovered::Nothing || self::plan(dir, remote)? != *plan {
+        return Err(io::Error::other(
+            "the installed files have changed; check for updates again",
         ));
     }
     let program = running_program(dir);
     let steps = &mut || Ok(());
     let result =
-        Swap::begin(dir, remote, plan, program.as_deref(), cfg!(windows), steps).and_then(|swap| {
+        Swap::begin(dir, remote, plan, program.as_deref(), can_wait(), steps).and_then(|swap| {
             match swap.place(dir, &mut || Ok(())) {
                 Ok(()) if swap.waits() => Ok(()),
                 Ok(()) => swap.finish(dir, &mut || Ok(())),
-                Err(error) => {
-                    // What cannot be put back now is tried again at the next start.
-                    let _ = swap.undo(dir, &mut || Ok(()));
-                    Err(error)
-                }
+                Err(error) => Err(match swap.undo(dir, &mut || Ok(())) {
+                    Ok(()) => error,
+                    Err(undo) => io::Error::other(format!(
+                        "the update failed ({error}) and is not fully undone ({undo}); \
+                         close the game and start it again"
+                    )),
+                }),
             }
         });
     let _ = fs::remove_dir_all(dir.join(STAGING_DIR));
     result
 }
 
-/// Finishes or repairs the last update ([recover](crate::recover), which may start the program
-/// again and end this process), then removes what an earlier one left behind: the staging
-/// directory and the kept copies of every file the applied manifest lists. A copy still in use (the previous process has not exited yet) stays until a later
-/// start. When the repair fails everything stays, for the next start to try again.
+/// Removes what an update left behind: the staging directory and the kept copies of every file
+/// the applied manifest lists. A copy still in use (the previous process has not exited yet)
+/// stays until a later start. An update that was cut short is repaired first, as
+/// [recover](crate::recover) does, but this never starts or ends a program: a new one that waits
+/// is left alone. When the repair fails or another copy is updating, everything stays.
 pub fn cleanup(dir: &Path) {
-    if recover(dir).is_err() {
+    if !interrupted(dir) && !dir.join(LOCAL_MANIFEST).exists() {
+        return;
+    }
+    let Ok(_held) = lock(dir, 0) else { return };
+    if !repair_unless_waiting(dir).unwrap_or(false) {
         return;
     }
     let _ = fs::remove_dir_all(dir.join(STAGING_DIR));
@@ -352,6 +370,9 @@ pub fn cleanup(dir: &Path) {
             let target = dir.join(path);
             let _ = fs::remove_file(old_path(&target));
             let _ = fs::remove_file(new_path(&target));
+            for away in away_paths(&target) {
+                let _ = fs::remove_file(away);
+            }
         }
     }
 }

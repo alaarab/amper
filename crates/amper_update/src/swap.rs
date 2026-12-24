@@ -6,26 +6,31 @@
 //!
 //! Windows refuses to replace a program that runs. There the new one waits beside it under
 //! another name ([NEW_SUFFIX]) and is started under that name. It waits until the old one has
-//! closed, takes its name and starts again as itself ([recover]).
+//! closed, takes its name and starts again as itself ([recover]). Any other file in use there,
+//! such as a loaded library, is renamed away first ([put]).
+//!
+//! Everything here runs under one lock file that is never renamed or deleted ([lock]).
 
 use crate::{
     LOCAL_MANIFEST, Manifest, NEW_SUFFIX, OLD_SUFFIX, Plan, STAGING_DIR, hash_file,
-    manifest::invalid, relaunch, safe_path, updates_off,
+    manifest::{hex, invalid},
+    relaunch, safe_path, updates_off,
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
     fs::{self, File, TryLockError},
-    io::{self, Read, Write},
+    io::{self, Write},
     path::{Path, PathBuf},
     process::Command,
+    sync::atomic::{AtomicBool, Ordering},
     thread,
     time::Duration,
 };
 
-/// Lists the swap under way, in the install directory. The process working on it keeps the file
-/// locked; the lock goes when that process does.
+/// Lists the swap under way, in the install directory.
 pub(crate) const JOURNAL: &str = "update-manifest.json.pending";
 
 /// The journal while it is written; nothing has changed yet.
@@ -33,7 +38,20 @@ pub(crate) const JOURNAL_TEMP: &str = "update-manifest.json.pending.tmp";
 
 /// Left when a start handed over to the waiting program, so that one that does not work is tried
 /// once and the start after that goes back to the old release.
-const TRIED: &str = "update-manifest.json.tried";
+pub(crate) const TRIED: &str = "update-manifest.json.tried";
+
+/// Held by the process that changes the install; the lock goes when that process does.
+pub(crate) const LOCK: &str = "update-manifest.json.lock";
+
+/// Suffix of a file that was in use when another took its name (Windows), after a number.
+pub(crate) const AWAY_SUFFIX: &str = ".update-away";
+
+/// Set for the program that starts after a hand-over failed. An update would fail the same way
+/// again, and a game that starts itself again after one would never stop.
+const FAILED_ENV: &str = "AMPER_UPDATE_FAILED";
+
+/// Whether this program calls [recover], so that a new one can be left waiting.
+static RECOVERS: AtomicBool = AtomicBool::new(false);
 
 /// What [recover] did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,6 +70,9 @@ pub(crate) type Step<'a> = &'a mut dyn FnMut() -> io::Result<()>;
 #[derive(Serialize, Deserialize)]
 struct Journal {
     release: Manifest,
+    /// The hash of the manifest in place when the swap began. Another one means that the game
+    /// was installed again since.
+    before: Option<String>,
     /// In the order they are placed.
     files: Vec<Placed>,
     /// The last file is the running program and waits for it to close.
@@ -68,10 +89,9 @@ struct Placed {
     program: bool,
 }
 
-/// A swap this process holds the lock of.
+/// The swap in `dir`. Whoever has one holds the [lock].
 pub(crate) struct Swap {
     journal: Journal,
-    lock: File,
 }
 
 impl Swap {
@@ -85,6 +105,8 @@ impl Swap {
         step: Step,
     ) -> io::Result<Self> {
         let is_program = |path: &str| program.is_some_and(|p| path.eq_ignore_ascii_case(p));
+        step()?;
+        remove(&dir.join(TRIED))?;
         let mut files = Vec::new();
         for entry in &plan.files {
             let target = target(dir, &entry.path)?;
@@ -101,52 +123,45 @@ impl Swap {
         files.sort_by_key(|file| file.program);
         let journal = Journal {
             release: release.clone(),
+            before: manifest_hash(dir)?,
             waits: waits && files.last().is_some_and(|file| file.program),
             files,
             removed: plan.removed.clone(),
         };
         let temp = dir.join(JOURNAL_TEMP);
         step()?;
-        let mut lock = File::create(&temp)?;
-        lock.try_lock()?;
-        lock.write_all(&serde_json::to_vec(&journal)?)?;
-        lock.sync_all()?;
+        write_synced(&temp, &serde_json::to_vec(&journal)?)?;
         step()?;
-        fs::rename(&temp, dir.join(JOURNAL))?;
-        sync_dir(dir)?;
-        Ok(Self { journal, lock })
+        put(&temp, &dir.join(JOURNAL))?;
+        sync_dir(dir);
+        Ok(Self { journal })
     }
 
-    /// The swap an earlier process left, once no other process works on it. `None` when there is
-    /// none, also after a journal that cannot be read was dealt with ([without_journal]).
+    /// The swap an earlier process left. `None` when there is none, also after a journal that
+    /// cannot be read was dealt with ([without_journal]) and when the game was installed again
+    /// over it: those files are not this swap's to change.
     fn open(dir: &Path) -> io::Result<Option<Self>> {
-        let mut lock = match File::options()
-            .read(true)
-            .write(true)
-            .open(dir.join(JOURNAL))
-        {
+        let bytes = match patient(|| fs::read(dir.join(JOURNAL))) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             result => result?,
         };
-        // Another running copy of the game may be placing files. That takes a moment.
-        let mut tries = 100;
-        loop {
-            match lock.try_lock() {
-                Ok(()) => break,
-                Err(TryLockError::WouldBlock) if tries > 0 => tries -= 1,
-                Err(error) => return Err(error.into()),
-            }
-            thread::sleep(PAUSE);
-        }
-        let mut bytes = Vec::new();
-        lock.read_to_end(&mut bytes)?;
-        let Ok(journal) = serde_json::from_slice(&bytes) else {
+        let Ok(journal) = serde_json::from_slice::<Journal>(&bytes) else {
             without_journal(dir)?;
-            remove(&dir.join(TRIED))?;
-            remove(&dir.join(JOURNAL))?;
+            close(dir)?;
             return Ok(None);
         };
-        Ok(Some(Self { journal, lock }))
+        let now = manifest_hash(dir)?;
+        let new = hex(&Sha256::digest(journal.release.to_json()));
+        if now != journal.before && now.as_ref() != Some(&new) {
+            for file in &journal.files {
+                let target = target(dir, &file.path)?;
+                let _ = remove(&old_path(&target));
+                let _ = remove(&new_path(&target));
+            }
+            close(dir)?;
+            return Ok(None);
+        }
+        Ok(Some(Self { journal }))
     }
 
     /// Places every staged file, or leaves the program waiting beside the running one.
@@ -181,24 +196,28 @@ impl Swap {
                     fs::set_permissions(&staged, previous.permissions())?;
                 }
                 // The program needs no backup: it is last, and once it is new nothing goes back.
-                if !file.program {
+                // Only where it may have to be renamed away can a stop leave none.
+                if !file.program || (cfg!(windows) && !self.journal.waits) {
                     let old = old_path(&target);
                     step()?;
-                    // With a second name for the old file, the rename below replaces the first
-                    // one in a single step. Windows cannot do that to a file in use, only rename
-                    // it away, and neither can a file system without links.
-                    if cfg!(windows) || fs::hard_link(&target, &old).is_err() {
-                        fs::rename(&target, &old)?;
+                    // With a second name for the old file, the next step replaces the first one
+                    // at once. A file system without links can only rename it away.
+                    if fs::hard_link(&target, &old).is_err() && !file.program {
+                        patient(|| fs::rename(&target, &old))?;
                     }
                 }
             }
+            if file.program {
+                self.sync(dir);
+            }
             step()?;
             if file.program && self.journal.waits {
-                fs::rename(&staged, new_path(&target))?;
+                put(&staged, &new_path(&target))?;
             } else {
-                fs::rename(&staged, &target)?;
+                put(&staged, &target)?;
             }
         }
+        self.sync(dir);
         Ok(())
     }
 
@@ -207,35 +226,42 @@ impl Swap {
     }
 
     /// The running program's path, when the new one beside it is all that is left to place.
-    fn waiting(&self, dir: &Path) -> Option<PathBuf> {
-        let (program, rest) = self.journal.files.split_last()?;
-        let target = target(dir, &program.path).ok()?;
-        (self.journal.waits
-            && hash_file(&new_path(&target)).is_ok_and(|hash| hash == program.sha256)
-            && rest.iter().all(|file| file.is_new(dir)))
-        .then_some(target)
+    fn waiting(&self, dir: &Path) -> io::Result<Option<PathBuf>> {
+        let Some((program, rest)) = self.journal.files.split_last() else {
+            return Ok(None);
+        };
+        let target = target(dir, &program.path)?;
+        if !self.journal.waits || !holds(&new_path(&target), &program.sha256)? {
+            return Ok(None);
+        }
+        for file in rest {
+            if !file.is_new(dir)? {
+                return Ok(None);
+            }
+        }
+        Ok(Some(target))
     }
 
     /// Whether the last file is the new one, so all of them were placed.
-    fn settled(&self, dir: &Path) -> bool {
+    fn settled(&self, dir: &Path) -> io::Result<bool> {
         self.journal
             .files
             .last()
-            .is_none_or(|file| file.is_new(dir))
+            .map_or(Ok(true), |file| file.is_new(dir))
     }
 
-    /// [Swap::finish] for a swap that was interrupted after its last file.
-    fn settle(self, dir: &Path, step: Step) -> io::Result<Recovered> {
-        if self.journal.files.iter().all(|file| file.is_new(dir)) {
-            self.finish(dir, step)?;
-        } else {
-            // Something else changed a file since. Without the manifest the next plan reads
-            // them all and fetches it again.
-            step()?;
-            remove(&dir.join(LOCAL_MANIFEST))?;
-            step()?;
-            self.close(dir)?;
+    /// [Swap::finish] for a swap that was interrupted after its last file. A file that something
+    /// else changed since is left out of the manifest, so the next plan fetches it again.
+    fn settle(mut self, dir: &Path, step: Step) -> io::Result<Recovered> {
+        let mut changed = BTreeSet::new();
+        for file in &self.journal.files {
+            if !file.is_new(dir)? {
+                changed.insert(file.path.clone());
+            }
         }
+        let listed = &mut self.journal.release.files;
+        listed.retain(|entry| !changed.contains(&entry.path));
+        self.finish(dir, step)?;
         Ok(Recovered::Finished)
     }
 
@@ -243,9 +269,9 @@ impl Swap {
     pub(crate) fn finish(self, dir: &Path, step: Step) -> io::Result<()> {
         let temp = dir.join(format!("{LOCAL_MANIFEST}.tmp"));
         step()?;
-        fs::write(&temp, self.journal.release.to_json())?;
+        write_synced(&temp, self.journal.release.to_json().as_bytes())?;
         step()?;
-        fs::rename(&temp, dir.join(LOCAL_MANIFEST))?;
+        put(&temp, &dir.join(LOCAL_MANIFEST))?;
         for path in self
             .journal
             .removed
@@ -253,11 +279,12 @@ impl Swap {
             .filter_map(|path| safe_path(path))
         {
             step()?;
-            let _ = fs::remove_file(dir.join(&path));
+            let _ = remove(&dir.join(&path));
             remove_empty_parents(dir, &path);
         }
+        sync_dir(dir);
         step()?;
-        self.close(dir)
+        close(dir)
     }
 
     /// Puts the old files back. When one cannot be restored the others are, and the journal and
@@ -265,51 +292,69 @@ impl Swap {
     pub(crate) fn undo(self, dir: &Path, step: Step) -> io::Result<()> {
         let mut result = Ok(());
         for file in self.journal.files.iter().rev() {
-            step()?;
-            result = result.and(file.undo(dir));
+            result = result.and(file.undo(dir, step));
         }
         result?;
+        self.sync(dir);
         step()?;
-        self.close(dir)
+        close(dir)
     }
 
-    fn close(self, dir: &Path) -> io::Result<()> {
-        remove(&dir.join(TRIED))?;
-        remove(&dir.join(JOURNAL))?;
-        drop(self.lock);
-        Ok(())
+    /// Makes what happened to the files last through a power cut before the next step.
+    fn sync(&self, dir: &Path) {
+        let parents: BTreeSet<_> = self
+            .journal
+            .files
+            .iter()
+            .filter_map(|file| Some(target(dir, &file.path).ok()?.parent()?.to_owned()))
+            .collect();
+        for parent in parents {
+            sync_dir(&parent);
+        }
     }
 }
 
 impl Placed {
-    fn is_new(&self, dir: &Path) -> bool {
-        target(dir, &self.path)
-            .and_then(|path| hash_file(&path))
-            .is_ok_and(|hash| hash == self.sha256)
+    fn is_new(&self, dir: &Path) -> io::Result<bool> {
+        holds(&target(dir, &self.path)?, &self.sha256)
     }
 
-    fn undo(&self, dir: &Path) -> io::Result<()> {
+    fn undo(&self, dir: &Path, step: Step) -> io::Result<()> {
         let target = target(dir, &self.path)?;
         if self.program {
             // The new one cannot be deleted while it is the program that runs this; cleanup does
             // it later.
-            let _ = remove(&new_path(&target));
+            step()?;
+            let _ = fs::remove_file(new_path(&target));
         }
         if !self.replaces {
-            remove(&target)?;
+            step()?;
+            if remove(&target).is_err() {
+                put_away(&target)?;
+            }
             remove_empty_parents(dir, Path::new(&self.path));
             return Ok(());
         }
         let old = old_path(&target);
-        match fs::rename(&old, &target) {
-            // Its turn had not come.
-            Err(error) if error.kind() == io::ErrorKind::NotFound && !self.is_new(dir) => {
-                fs::symlink_metadata(&target).map(drop)
+        if fs::symlink_metadata(&old).is_ok() {
+            let hash = patient(|| hash_file(&old))?;
+            // Its turn had not come when both are the same; the file may be in use.
+            if !holds(&target, &hash)? {
+                step()?;
+                put(&old, &target)?;
             }
-            Err(error) => Err(error),
-            // Renaming between two names of one file leaves both.
-            Ok(()) => remove(&old),
+            step()?;
+            return remove(&old);
         }
+        if self.is_new(dir)? || fs::symlink_metadata(&target).is_err() {
+            return Err(invalid(format!(
+                "the last update was cut short and the backup of {} is gone; \
+                 install the game again",
+                self.path
+            )));
+        }
+        // Its turn had not come, or it was put back already.
+        Ok(())
     }
 }
 
@@ -320,13 +365,18 @@ impl Placed {
 /// Call it at the top of `main`, before anything reads the game's files, opens a window or
 /// takes a lock. On Windows it may start the program again and end this process: the new program
 /// first runs beside the old one, under `<name>.update-new`, and takes its name here once the
-/// old one has closed. [cleanup](crate::cleanup) calls this too, but often too late, and it
-/// cannot say when it failed. After an error files of two releases may be mixed, so show it and
-/// do not start the game; the next call tries again. [`io::ErrorKind::InvalidData`] means that
-/// trying again will not help: the journal is damaged, the files cannot be told apart, and the
-/// game has to be installed again. While another process applies an update this waits
-/// for it, for up to ten seconds.
+/// old one has closed. Only a program that calls this is updated that way.
+///
+/// After an error files of two releases may be mixed, so do not start the game. The kind says
+/// what to tell the player:
+///
+/// - [`io::ErrorKind::WouldBlock`]: another copy is updating the game right now. Exit without a
+///   message; an open one keeps this program in use, and that can make the update fail.
+/// - [`io::ErrorKind::InvalidData`]: trying again will not help. The game has to be installed
+///   again, which works over this install.
+/// - any other: show it. The next start tries again.
 pub fn recover(dir: &Path) -> io::Result<Recovered> {
+    RECOVERS.store(true, Ordering::Relaxed);
     let args = || std::env::args_os().skip(1);
     if let Some(program) = waiting_name() {
         // Closing can take a game a while: up to a minute.
@@ -335,27 +385,64 @@ pub fn recover(dir: &Path) -> io::Result<Recovered> {
         });
         // Not relaunch: that would start this waiting program again when the old release came
         // back, because Windows cannot delete a file that runs.
-        let started = Command::new(&program).args(args()).spawn();
+        let mut start = Command::new(&program);
+        if !matches!(took, Ok(Recovered::Finished | Recovered::Nothing)) {
+            start.env(FAILED_ENV, "1");
+        }
+        let started = start.args(args()).spawn();
         std::process::exit(i32::from(took.is_err() || started.is_err()));
     }
-    match repair(dir, !updates_off(), &mut || Ok(()))? {
+    if !interrupted(dir) {
+        return Ok(Recovered::Nothing);
+    }
+    let held = lock(dir, LOCK_TRIES)?;
+    let running = running_program(dir).filter(|_| !updates_off());
+    match repair(dir, running.as_deref(), &mut || Ok(()))? {
         Repair::Done(done) => Ok(done),
         Repair::HandOver(program) => {
+            drop(held);
             if relaunch(&program, args(), &[]).is_ok() {
                 std::process::exit(0);
             }
+            let _held = lock(dir, LOCK_TRIES)?;
             undo_waiting(dir)
         }
     }
 }
 
+/// Whether a swap was left in `dir`. Needs no lock, so an install that cannot be written starts.
+pub(crate) fn interrupted(dir: &Path) -> bool {
+    fs::symlink_metadata(dir.join(JOURNAL)).is_ok()
+}
+
+/// Whether [apply](crate::apply) may leave the new program waiting for this one to close.
+pub(crate) fn can_wait() -> bool {
+    cfg!(windows) && RECOVERS.load(Ordering::Relaxed)
+}
+
+/// Whether this program was started because a hand-over failed ([FAILED_ENV]).
+pub(crate) fn hand_over_failed() -> bool {
+    std::env::var_os(FAILED_ENV).is_some()
+}
+
 /// Puts the old release back when the new program is still waiting; otherwise like [recover],
-/// without ever starting a program.
+/// without ever starting a program. The caller holds the [lock].
 pub(crate) fn undo_waiting(dir: &Path) -> io::Result<Recovered> {
-    match repair(dir, false, &mut || Ok(()))? {
+    match repair(dir, None, &mut || Ok(()))? {
         Repair::Done(done) => Ok(done),
-        Repair::HandOver(_) => unreachable!("not allowed to hand over"),
+        Repair::HandOver(_) => unreachable!("no program to hand over from"),
     }
+}
+
+/// [undo_waiting], but a new program that waits is left alone. False when one does.
+pub(crate) fn repair_unless_waiting(dir: &Path) -> io::Result<bool> {
+    if let Some(swap) = Swap::open(dir)?
+        && !swap.settled(dir)?
+        && swap.waiting(dir)?.is_some()
+    {
+        return Ok(false);
+    }
+    undo_waiting(dir).map(|_| true)
 }
 
 #[derive(Debug)]
@@ -365,17 +452,22 @@ pub(crate) enum Repair {
     HandOver(PathBuf),
 }
 
-pub(crate) fn repair(dir: &Path, may_hand_over: bool, step: Step) -> io::Result<Repair> {
+/// `running` is the path in the release of the program that runs this: only that one can hand
+/// over to its successor. The caller holds the [lock].
+pub(crate) fn repair(dir: &Path, running: Option<&str>, step: Step) -> io::Result<Repair> {
     let Some(swap) = Swap::open(dir)? else {
         return Ok(Repair::Done(Recovered::Nothing));
     };
-    if swap.settled(dir) {
+    if swap.settled(dir)? {
         return swap.settle(dir, step).map(Repair::Done);
     }
+    let program = swap.journal.files.last().map(|file| file.path.as_str());
     let tried = dir.join(TRIED);
-    if may_hand_over
+    if running
+        .zip(program)
+        .is_some_and(|(running, program)| running.eq_ignore_ascii_case(program))
         && !tried.exists()
-        && let Some(program) = swap.waiting(dir)
+        && let Some(program) = swap.waiting(dir)?
     {
         step()?;
         File::create(&tried)?;
@@ -393,24 +485,27 @@ pub(crate) fn take_name(
     replace: &mut dyn FnMut(&Path, &Path) -> io::Result<()>,
     step: Step,
 ) -> io::Result<Recovered> {
+    let _held = lock(dir, LOCK_TRIES)?;
     let Some(swap) = Swap::open(dir)? else {
         return Ok(Recovered::Nothing);
     };
-    if let Some(program) = swap.waiting(dir) {
-        step()?;
-        while replace(&new_path(&program), &program).is_err() {
-            if tries == 0 {
-                return swap.undo(dir, step).map(|()| Recovered::Undone);
-            }
-            tries -= 1;
-            thread::sleep(PAUSE);
+    if swap.settled(dir)? {
+        return swap.settle(dir, step);
+    }
+    let Some(program) = swap.waiting(dir)? else {
+        return swap.undo(dir, step).map(|()| Recovered::Undone);
+    };
+    step()?;
+    while replace(&new_path(&program), &program).is_err() {
+        if tries == 0 {
+            return swap.undo(dir, step).map(|()| Recovered::Undone);
         }
+        tries -= 1;
+        thread::sleep(PAUSE);
     }
-    if swap.settled(dir) {
-        swap.settle(dir, step)
-    } else {
-        swap.undo(dir, step).map(|()| Recovered::Undone)
-    }
+    sync_dir(program.parent().unwrap_or(dir));
+    // From here on nothing goes back, whatever fails.
+    swap.settle(dir, step)
 }
 
 /// Goes by the applied manifest and the backups when the journal is damaged. The files go back
@@ -426,23 +521,137 @@ fn without_journal(dir: &Path) -> io::Result<()> {
     let mut back = Vec::new();
     for entry in &release.files {
         let target = target(dir, &entry.path)?;
-        let holds = |path: &Path| hash_file(path).is_ok_and(|hash| hash == entry.sha256);
-        if !holds(&target) {
+        if !holds(&target, &entry.sha256)? {
             let old = old_path(&target);
-            if !holds(&old) {
+            if !holds(&old, &entry.sha256)? {
                 return Err(damaged());
             }
             back.push((old, target));
         }
     }
     for (old, target) in back {
-        fs::rename(old, target)?;
+        put(&old, &target)?;
     }
     Ok(())
 }
 
 /// Between two tries at something another process is about to let go of.
 const PAUSE: Duration = Duration::from_millis(100);
+
+/// Placing files takes a moment, so a start waits ten seconds for another copy that does.
+pub(crate) const LOCK_TRIES: u32 = 100;
+
+/// Keeps every other process from changing the install until the file is dropped. Fails with
+/// [`io::ErrorKind::WouldBlock`] when another one holds it through all `tries`.
+pub(crate) fn lock(dir: &Path, mut tries: u32) -> io::Result<File> {
+    let file = patient(|| {
+        File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(dir.join(LOCK))
+    })?;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            // This file system has no locks; an update there works as long as one copy runs.
+            Err(TryLockError::Error(error)) if error.kind() == io::ErrorKind::Unsupported => {
+                return Ok(file);
+            }
+            Err(TryLockError::WouldBlock) if tries > 0 => tries -= 1,
+            Err(error) => return Err(error.into()),
+        }
+        thread::sleep(PAUSE);
+    }
+}
+
+/// The swap is over.
+fn close(dir: &Path) -> io::Result<()> {
+    remove(&dir.join(JOURNAL))?;
+    remove(&dir.join(TRIED))
+}
+
+/// Tries again for two seconds on Windows, where a virus scanner can hold any file for a moment.
+fn patient<T>(mut action: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    let mut tries = if cfg!(windows) { 20 } else { 0 };
+    loop {
+        match action() {
+            Err(error)
+                if tries > 0
+                    && !matches!(
+                        error.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                    ) =>
+            {
+                tries -= 1;
+                thread::sleep(PAUSE);
+            }
+            result => return result,
+        }
+    }
+}
+
+/// Renames `from` over `to`. Windows cannot replace a file in use, such as a loaded library, but
+/// it can rename it: that file then keeps running under another name until [cleanup] deletes it.
+/// Between those two renames the name is free, for as long as one rename takes.
+///
+/// [cleanup]: crate::cleanup
+fn put(from: &Path, to: &Path) -> io::Result<()> {
+    patient(|| match fs::rename(from, to) {
+        Err(_) if cfg!(windows) && from.is_file() && to.is_file() => {
+            let away = put_away(to)?;
+            fs::rename(from, to).inspect_err(|_| {
+                let _ = fs::rename(&away, to);
+            })
+        }
+        result => result,
+    })
+}
+
+/// Frees the name of a file in use.
+fn put_away(path: &Path) -> io::Result<PathBuf> {
+    // An earlier one may still be in use as well.
+    let away = away_paths(path)
+        .find(|away| fs::remove_file(away).is_ok() || !away.exists())
+        .ok_or(io::ErrorKind::ResourceBusy)?;
+    fs::rename(path, &away)?;
+    Ok(away)
+}
+
+pub(crate) fn away_paths(target: &Path) -> impl Iterator<Item = PathBuf> {
+    (0..4).map(|n| beside(target, &format!(".{n}{AWAY_SUFFIX}")))
+}
+
+/// Whether `path` is a file with this hash. A file that cannot be read is an error, not a no:
+/// what follows would undo or finish the wrong release.
+fn holds(path: &Path, sha256: &str) -> io::Result<bool> {
+    match fs::metadata(path) {
+        Ok(meta) if meta.is_file() => Ok(patient(|| hash_file(path))? == sha256),
+        Ok(_) => Ok(false),
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(false)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn manifest_hash(dir: &Path) -> io::Result<Option<String>> {
+    match patient(|| hash_file(&dir.join(LOCAL_MANIFEST))) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        result => result.map(Some),
+    }
+}
+
+fn write_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut file = patient(|| File::create(path))?;
+    file.write_all(bytes)?;
+    file.sync_all()
+}
 
 /// The name this program is to take, when it was started under the waiting one.
 fn waiting_name() -> Option<PathBuf> {
@@ -479,7 +688,7 @@ fn beside(target: &Path, suffix: &str) -> PathBuf {
 
 /// Deletes a file that may not be there, or whose directory may not be.
 fn remove(path: &Path) -> io::Result<()> {
-    match fs::remove_file(path) {
+    match patient(|| fs::remove_file(path)) {
         Err(error)
             if matches!(
                 error.kind(),
@@ -504,10 +713,11 @@ fn remove_empty_parents(dir: &Path, path: &Path) {
     }
 }
 
-/// Makes a rename in `dir` last through a power cut. Windows has no such call.
-fn sync_dir(dir: &Path) -> io::Result<()> {
-    if cfg!(unix) {
-        File::open(dir)?.sync_all()?;
+/// Makes renames in `dir` last through a power cut, where the system can. Windows has no such call.
+fn sync_dir(dir: &Path) {
+    if cfg!(unix)
+        && let Ok(dir) = File::open(dir)
+    {
+        let _ = dir.sync_all();
     }
-    Ok(())
 }

@@ -14,7 +14,7 @@
 //! - [`download_resumable`]: the same, but a try that fails keeps its bytes for the next one.
 //! - [`apply`]: swap staged files into place, keeping a backup until the next start.
 //! - [`recover`]: at every start, finish an update or repair one that stopped halfway.
-//! - [`cleanup`]: the same, then remove backups and staging left by an earlier run.
+//! - [`cleanup`]: remove backups and staging left by an earlier run.
 //! - [`relaunch`]: start the new executable and exit the current one.
 //! - [`Region`]: a server address with its certificate pin, for the client's server list.
 //!
