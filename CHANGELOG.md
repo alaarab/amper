@@ -42,25 +42,18 @@ change a JSON key.
 - `Ui::dropped_actions` counts the UI actions lost because a frame's buffer was full. The first one is also logged.
 - `Canvas::missing_atlases` lists the atlases a tilemap was drawn without. Each one is also logged once. Before this,
   their tiles were left out without a word.
-
-### Fixed
-
 - Undo and redo shortcuts work in a text field on desktop. Before this, the field took the keys and did nothing.
 - `Audio::play_window` applies fades to a window with a zero duration, which plays to the end of the sample.
-- Reflections and ambient light follow a jump of the sun in the same frame, as in a cut from night to noon. They showed
-  the old hour for up to twelve frames.
+- Reflections and ambient light follow a jump of the sun in the same frame, as in a cut from night to noon. They
+  showed the old hour for up to twelve frames.
 - 2D lights no longer pop when a view shows more of them than its preset draws. The last few places fade, as in 3D.
 - A browser screen reader is told when a change is urgent. Before this, every announcement waited for a pause.
-### Fixed
-
 - Turning off `Effects::reflected_light` also removes the constant sky of `Reflections`. It still brightened every
   opaque surface, also with screen-space reflections alone.
-- A shader graph accepts a linear KTX2 file as a named map and keeps its values, for roughness, metallic and masks. Such
-  a file was refused before.
+- A shader graph accepts a linear KTX2 file as a named map and keeps its values, for roughness, metallic and masks.
+  Such a file was refused before.
 - Submitting the same `MultiMesh` groups in another order, or adding and removing one, no longer uploads the unchanged
   groups again.
-### Fixed
-
 - Mesh and shadow draws share the instance buffer binding even when another vertex entry point reads `instance_index`.
 
 ## [0.3.22] - 2026-12-24
