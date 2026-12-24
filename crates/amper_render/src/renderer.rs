@@ -471,6 +471,10 @@ impl crate::RenderSetup {
 }
 
 impl ModuleEntry {
+    pub(crate) fn has_unread(&self) -> bool {
+        self.owned.iter().any(OwnedTexture::unread)
+    }
+
     pub(crate) fn cpu_bytes(
         &self,
         count_textures: impl FnOnce(&[Arc<amper_assets::Texture>]) -> usize,
@@ -742,6 +746,15 @@ impl StaticModel {
                     .map(|texture| shared_retained(texture, TextureHold::UntilUpload)),
             );
         }
+    }
+
+    pub(crate) fn has_unread(&self) -> bool {
+        let data = self
+            .data
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        matches!(&*data, StaticModelData::Pending { unread, .. }
+            if unread.iter().any(|(_, texture)| texture.unread()))
     }
 
     /// Reuses this model's already uploaded views in a new renderer's cache, when it runs on
@@ -8659,8 +8672,10 @@ pub(crate) mod shared_texture_tests {
         let gpu = GpuCx::new(&device, &queue);
         assert!(!setup.upload_ahead(&gpu, Duration::ZERO)?);
         assert_eq!(reads.load(Ordering::Relaxed), 0);
+        assert!(setup.has_textures_to_decode());
         assert!(setup.upload_ahead(&gpu, Duration::MAX)?);
         assert_eq!(reads.load(Ordering::Relaxed), 3);
+        assert!(!setup.has_textures_to_decode());
 
         for _ in 0..2 {
             let renderer =

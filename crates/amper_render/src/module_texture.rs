@@ -196,6 +196,12 @@ impl<U: Clone> OwnedTexture<U> {
         }
     }
 
+    /// Whether the first upload is still to come and has to ask the source for the pixels.
+    pub(crate) fn unread(&self) -> bool {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.pixels.is_none() && state.upload.is_none()
+    }
+
     #[cfg(all(debug_assertions, feature = "dev", not(target_arch = "wasm32")))]
     pub(crate) fn file_source(&self) -> Option<(&std::path::Path, &TextureSource)> {
         let source = self.source.as_ref()?;

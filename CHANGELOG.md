@@ -100,7 +100,9 @@ in the self-update chapter.
   loading, nor their diffuse scattering outside High. They are built on first use. A broken debug hook is then a
   warning and the material stays. Development builds and tests check them all while loading, as before.
 - `RenderSetup::upload_ahead`, and with it a page's startup, also uploads the textures a material module owns. They were
-  uploaded inside the renderer's constructor, in one long frame.
+  uploaded inside the renderer's constructor, in one long frame. A WebGL2 page with a `ModuleTexture::from_source` starts
+  with its interface like a WebGPU one, so its textures are decoded over several frames too: draw the scene once
+  `cx.render.pipelines_warm()` is true. One texture is still decoded in one piece, however long that takes.
 
 ### Fixed
 

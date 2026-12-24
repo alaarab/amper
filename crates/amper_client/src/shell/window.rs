@@ -588,12 +588,14 @@ impl<G: Game> Live<G> {
         }
     }
 
-    /// Uploads some of the scene's textures. True once the renderer finds all of them ready.
-    /// Inside its constructor they would hold up the page for seconds.
+    /// Uploads some of the scene's textures. True once the renderer finds all of them ready and
+    /// this frame has time left to build it. Inside its constructor they would hold up the page
+    /// for seconds. The last texture of a frame can outlast the frame's budget by its own decode.
     #[cfg(target_arch = "wasm32")]
     fn textures_ahead(&mut self) -> Result<bool, Error> {
         let gpu = &self.surface.gpu;
-        self.runtime.render_setup().upload_ahead(
+        let started = Instant::now();
+        let done = self.runtime.render_setup().upload_ahead(
             &crate::render::GpuCx {
                 device: &gpu.device,
                 queue: &gpu.queue,
@@ -602,7 +604,9 @@ impl<G: Game> Live<G> {
                 token: Some(&gpu.token),
             },
             TEXTURES_AHEAD,
-        )
+        )?;
+        // The next call finds them all uploaded, which takes no time.
+        Ok(done && started.elapsed() < TEXTURES_AHEAD)
     }
 
     /// Installs the scene renderer. Pack compilation can span later UI frames.
@@ -1432,7 +1436,12 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
         // Loading must not freeze the window, so models drawn at once appear over a few frames.
         runtime.set_draw_uploads(crate::render_status::DrawUploads::Spread);
         #[cfg(target_arch = "wasm32")]
-        let staged = runtime.render_setup().has_pack_pipelines();
+        let staged = {
+            // Decoding every texture in the renderer's constructor would hold up the page, so
+            // they are uploaded over several frames first, which only a staged start has.
+            let setup = runtime.render_setup();
+            setup.has_pack_pipelines() || setup.has_textures_to_decode()
+        };
         #[cfg(not(target_arch = "wasm32"))]
         let staged = menu_first && Compiling::supported(&surface);
         if !surface.playing() {
@@ -1608,7 +1617,10 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
                 )
             };
             #[cfg(target_arch = "wasm32")]
-            let mut renderer = build()?;
+            let mut renderer = {
+                super::memory::reserve(super::memory::SCENE);
+                build()?
+            };
             #[cfg(not(target_arch = "wasm32"))]
             let mut renderer = match compiled {
                 Some((_, renderer)) => Box::new(renderer),

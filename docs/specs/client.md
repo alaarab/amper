@@ -374,7 +374,9 @@ and a later one asks it again.
 
 `RenderSetup::upload_ahead(gpu, budget)` uploads what the modules and static models own or share before the renderer
 is built, and the renderer binds it. It starts no texture once `budget` is spent, so a call lasts at most one texture
-longer, its source included. A page does this over several frames.
+longer, its source included. A page does this over several frames, on WebGPU always and on WebGL2 when the setup has a
+texture to decode (`RenderSetup::has_textures_to_decode`) or names pack pipelines. Any other WebGL2 page builds the
+renderer directly, which then uploads the pixels the setup holds.
 
 `RenderSetup::retained_textures()` lists the pixels the setup holds, largest first, by texture name (its file path
 for one read from a file), with whether they go at the first upload (`TextureHold::UntilUpload`) or stay for rebuilds

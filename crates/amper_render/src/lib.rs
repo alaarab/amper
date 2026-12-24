@@ -2196,6 +2196,13 @@ impl RenderSetup {
         self.pack_pipelines.extend_from_slice(models);
     }
 
+    /// Whether a registered texture has yet to be decoded by its [`TextureSource`]. The browser
+    /// shell then uploads the textures over several frames before it builds the renderer.
+    pub fn has_textures_to_decode(&self) -> bool {
+        self.modules.iter().any(|entry| entry.has_unread())
+            || self.static_models.iter().any(|model| model.has_unread())
+    }
+
     /// Whether the browser shell should stage pack material compilation.
     pub fn has_pack_pipelines(&self) -> bool {
         !self.pack_pipelines.is_empty()
