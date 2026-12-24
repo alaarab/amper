@@ -7,6 +7,11 @@ change a JSON key.
 
 ## [Unreleased]
 
+### Fixed
+
+- A page that draws slowly in Firefox 160 or newer sends its inputs on time again. That version renamed the setting for
+  the depth of the outgoing datagram queue, so the queue held one datagram.
+
 ## [0.3.22] - 2026-12-24
 
 ### Added
