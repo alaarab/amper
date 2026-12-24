@@ -812,6 +812,8 @@ impl<G: Game> Runtime<G> {
             recorder,
             interactive,
             None,
+            #[cfg(not(target_arch = "wasm32"))]
+            None,
             make,
         )
         .map(|runtime| *runtime)
@@ -826,6 +828,7 @@ impl<G: Game> Runtime<G> {
         recorder: Option<&Recorder>,
         interactive: bool,
         render_status: Option<RenderStatus>,
+        #[cfg(not(target_arch = "wasm32"))] opening: Option<crate::audio::OpeningOutput>,
         make: impl FnOnce(&mut InitCx<'_>) -> Result<G, Error>,
     ) -> Result<Box<Self>, Error> {
         let c = config.capacities;
@@ -846,7 +849,14 @@ impl<G: Game> Runtime<G> {
         {
             log::warn!("could not set the audio session: {error}");
         }
-        if interactive && let Err(error) = audio.enable_output() {
+        #[cfg(target_arch = "wasm32")]
+        let enable = Audio::enable_output;
+        #[cfg(not(target_arch = "wasm32"))]
+        let enable = |audio: &mut Audio| match opening {
+            Some(opening) => audio.enable_opened_output(opening),
+            None => audio.enable_output(),
+        };
+        if interactive && let Err(error) = enable(&mut audio) {
             log::warn!("could not enable audio output: {error}");
         }
         let mut ui = Ui::default();
