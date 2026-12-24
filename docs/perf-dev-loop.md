@@ -2,7 +2,7 @@
 
 ## Round two native rebuilds and editor timing
 
-On this shared Linux x86-64 machine, Cargo 1.100 used the dev-fast profile and the sccache wrapper. The wrapper disables Rust incremental compilation when its daemon is available. These are warm source-touch rebuilds. Cargo elapsed times exclude the outer job queue.
+On this shared Linux x86-64 machine, Cargo 1.100 used the dev-fast profile and the sccache wrapper. At the time, the wrapper disabled Rust incremental compilation when its daemon was available. These are warm source-touch rebuilds. Cargo elapsed times exclude the outer job queue.
 
 | Target | Five rebuilds in seconds | Median |
 | --- | --- | --- |
