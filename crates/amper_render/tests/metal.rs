@@ -18,7 +18,7 @@ use naga::{
 fn resources(module: &Module) -> msl::EntryPointResources {
     let mut out = msl::EntryPointResources::default();
     let (mut buffers, mut textures, mut samplers) = (0, 0, 0);
-    let mut next = |slot: &mut u8| {
+    let next = |slot: &mut u8| {
         *slot += 1;
         *slot - 1
     };
