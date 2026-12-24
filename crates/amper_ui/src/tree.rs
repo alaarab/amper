@@ -383,9 +383,91 @@ struct Edit {
     replaced: u32,
     /// Horizontal text offset in run units that keeps the caret inside the field.
     scroll: f32,
+    history: History,
+}
+
+/// A field's text with its selection anchor and caret.
+type EditState = (String, usize, usize);
+
+/// The states an undo or redo shortcut returns to, oldest first.
+#[derive(Clone, Default)]
+struct History {
+    undo: Vec<EditState>,
+    redo: Vec<EditState>,
+    /// The caret after the last edit, and whether that edit deleted. The next edit of the same
+    /// kind at this place joins its step.
+    run: Option<(usize, bool)>,
+}
+
+impl History {
+    /// Older steps are forgotten, so a field holds at most this many copies of its text.
+    const STEPS: usize = 64;
 }
 
 impl Edit {
+    fn state(&self) -> EditState {
+        (self.value.clone(), self.anchor, self.cursor)
+    }
+
+    /// Records the state before `range` is replaced with `text`. Typing makes one step a word,
+    /// and a run of Backspace or Delete makes one step.
+    fn remember(&mut self, range: &Range<usize>, text: &str) {
+        let delete = text.is_empty();
+        let single = |s: &str| s.graphemes(true).nth(1).is_none();
+        let joins = match self.history.run {
+            Some((at, true)) => {
+                delete
+                    && single(&self.value[range.clone()])
+                    && (range.end == at || range.start == at)
+            }
+            Some((at, false)) => {
+                let starts_word = !text.starts_with(char::is_whitespace)
+                    && self.value[..range.start].ends_with(char::is_whitespace);
+                !delete && range.is_empty() && range.start == at && single(text) && !starts_word
+            }
+            None => false,
+        };
+        if !joins {
+            if self.history.undo.len() == History::STEPS {
+                self.history.undo.remove(0);
+            }
+            let state = self.state();
+            self.history.undo.push(state);
+        }
+        self.history.redo.clear();
+        let one = if delete {
+            single(&self.value[range.clone()])
+        } else {
+            single(text)
+        };
+        self.history.run = one.then_some((range.start + text.len(), delete));
+    }
+
+    /// Returns to the state before the last step, or to the one an undo left. Whether the
+    /// value may have changed.
+    fn step(&mut self, redo: bool) -> bool {
+        let state = if redo {
+            self.history.redo.pop()
+        } else {
+            self.history.undo.pop()
+        };
+        let Some(state) = state else {
+            return false;
+        };
+        let current = self.state();
+        if redo {
+            self.history.undo.push(current);
+        } else {
+            self.history.redo.push(current);
+        }
+        self.history.run = None;
+        (self.value, self.anchor, self.cursor) = state;
+        self.preedit.clear();
+        self.composition_cursor = None;
+        self.rejected = false;
+        true
+    }
+
     /// Whether the committed value may have changed.
     fn input(&mut self, input: ImeEdit<'_>) -> bool {
         self.initialized = true;
@@ -502,6 +584,9 @@ impl Edit {
         let room = CLIPBOARD_CAPACITY.saturating_sub(self.value.len() - range.len());
         let replacement = &text[..text.floor_char_boundary(room.min(text.len()))];
         self.rejected = replacement.len() != text.len();
+        if self.value[range.clone()] != *replacement {
+            self.remember(&range, replacement);
+        }
         self.value.replace_range(range.clone(), replacement);
         self.select(range.start + replacement.len(), false);
         self.preedit.clear();
@@ -1040,6 +1125,7 @@ impl Dom {
                 edit.value.clear();
                 edit.value.push_str(bound);
                 edit.select(edit.value.len(), false);
+                edit.history = History::default();
             }
             if !focused {
                 edit.scroll = 0.0;
@@ -1146,6 +1232,7 @@ impl Dom {
             edit.select(0, false);
             edit.rejected = false;
             edit.initialized = false;
+            edit.history = History::default();
         }
         for place in instance.children.clone() {
             self.recycle(self.children[place], next);
@@ -1621,6 +1708,7 @@ pub struct Ui {
     access_requests: Vec<accesskit::ActionRequest>,
     actions: Vec<UiAction>,
     host_actions: Vec<UiAction>,
+    dropped_actions: u64,
     rejected_input: bool,
     pointer: Option<Vec2>,
     hover: Option<NodeRef>,
@@ -1692,6 +1780,7 @@ impl Default for Ui {
             // Reserve a full dispatch budget even after publishing a full host batch.
             actions: Vec::with_capacity(2 * MAX_ACTIONS),
             host_actions: Vec::with_capacity(MAX_ACTIONS),
+            dropped_actions: 0,
             rejected_input: false,
             pointer: None,
             hover: None,
@@ -2584,6 +2673,12 @@ impl Ui {
 
     pub fn actions(&self) -> &[UiAction] {
         &self.actions
+    }
+
+    /// Actions lost since this `Ui` was made because the buffer was full. The first one is also
+    /// logged. A game that calls [`Self::clear_actions`] once a frame should always read 0.
+    pub fn dropped_actions(&self) -> u64 {
+        self.dropped_actions
     }
 
     pub fn intern_action(&mut self, name: &str) -> TextRef {
@@ -3666,6 +3761,7 @@ impl Ui {
         }
         let mut edit = Edit::default();
         edit.insert(&draft.lock().unwrap().value);
+        edit.history = History::default();
         self.panel_edit = Some((edit, rect, draft));
     }
     #[cfg(all(feature = "dev", not(target_arch = "wasm32")))]
@@ -3920,9 +4016,20 @@ impl Ui {
     }
 
     pub fn edit(&mut self, input: ImeEdit<'_>) -> bool {
+        self.apply_edit(|edit| edit.input(input))
+    }
+
+    /// Undoes the last step of the field being edited, or redoes the one last undone. Returns
+    /// whether a field is being edited.
+    pub(crate) fn undo_edit(&mut self, redo: bool) -> bool {
+        self.apply_edit(|edit| edit.step(redo))
+    }
+
+    /// Changes the text being edited. `change` returns whether the committed value may differ.
+    fn apply_edit(&mut self, change: impl FnOnce(&mut Edit) -> bool) -> bool {
         #[cfg(all(feature = "dev", not(target_arch = "wasm32")))]
         if let Some((e, _, draft)) = &mut self.panel_edit {
-            e.input(input);
+            change(e);
             let mut display = e.value.clone();
             if !e.preedit.is_empty() {
                 display.insert_str(e.cursor, &e.preedit);
@@ -3943,7 +4050,7 @@ impl Ui {
         }
         #[cfg(all(feature = "dev", not(target_arch = "wasm32")))]
         if let Some(e) = self.hud_input_mut() {
-            e.input(input);
+            change(e);
             return true;
         }
         amper_client_core::heap_scope!(Ui);
@@ -3954,7 +4061,7 @@ impl Ui {
         let Some(edit) = &mut instance.edit else {
             return false;
         };
-        if !edit.input(input) {
+        if !change(edit) {
             return true;
         }
         self.edited(p);
@@ -4013,9 +4120,23 @@ impl Ui {
             pointer,
             value,
         };
+        self.push_action(action);
+    }
+
+    /// The buffer never grows during a frame. An action that does not fit is counted.
+    fn push_action(&mut self, action: UiAction) {
         if self.actions.len() < self.actions.capacity() {
             self.actions.push(action);
+            return;
         }
+        if self.dropped_actions == 0 {
+            log::warn!(
+                "UI action {:?} dropped: {} actions are waiting. Call Ui::clear_actions once a frame",
+                self.action_name(action.name).unwrap_or_default(),
+                self.actions.len()
+            );
+        }
+        self.dropped_actions += 1;
     }
 
     fn change(&mut self, p: Placed, value: f32, pointer: Option<Vec2>) {
@@ -4116,9 +4237,7 @@ impl Ui {
                 UiInput::Pointer(_) | UiInput::Press | UiInput::Release => self.pointer,
                 _ => None,
             };
-            if self.actions.len() < self.actions.capacity() {
-                self.actions.push(action);
-            }
+            self.push_action(action);
         }
     }
 
@@ -5480,6 +5599,27 @@ mod skin_tests {
         assert!(ui.input(UiInput::Press));
         assert!(ui.input(UiInput::Release));
         assert_eq!(ui.actions().last().unwrap().node, node);
+    }
+
+    #[test]
+    fn actions_that_do_not_fit_the_buffer_are_counted() {
+        let (mut ui, screen) =
+            fixture(r#"{"button":{"id":"tap","on":{"activate":"tap"},"style":{"size":[100,40]}}}"#);
+        frame(&mut ui, 0.0);
+        let node = ui.node(screen, "tap").unwrap();
+        ui.focus(node);
+        let room = 2 * MAX_ACTIONS;
+        for _ in 0..room {
+            ui.input(UiInput::Accept);
+        }
+        assert_eq!((ui.actions().len(), ui.dropped_actions()), (room, 0));
+        for _ in 0..3 {
+            ui.input(UiInput::Accept);
+        }
+        assert_eq!((ui.actions().len(), ui.dropped_actions()), (room, 3));
+        ui.clear_actions();
+        ui.input(UiInput::Accept);
+        assert_eq!((ui.actions().len(), ui.dropped_actions()), (1, 3));
     }
 
     #[test]
