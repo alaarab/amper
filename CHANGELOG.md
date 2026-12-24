@@ -15,7 +15,8 @@ in the self-update chapter.
 ### Added
 
 - An animation transition with `"immediate": true` cuts to its state in the same update, also through several states
-  in a row. `RigMut::travel` sends a layer to a state over the shortest way through the graph.
+  in a row. A blend after a cut starts from the cut pose on the next update. `RigMut::travel` sends a layer
+  to a state over the shortest way through the graph.
 - `controllers::NativePads` gives each local player a controller on desktop without the `sdl2` feature.
 - `Character::move_and_ride` takes the speed of a moving platform along when the character leaves it, and `Ride::on_leave`
   sets how much of it. `move_and_slide` still leaves without it.
@@ -51,6 +52,9 @@ in the self-update chapter.
 
 ### Changed
 
+- **Rust source change.** Exhaustive struct literals for `Node2D` and `Tile` no longer compile without the new
+  fields. Add `clip: None` to `Node2D` and `one_way_polygons: Vec::new()` to `Tile` to keep the previous
+  behaviour. Existing JSON needs no changes.
 - On Windows, macOS and Linux the audio device opens while the window and the graphics device are made. The start
   waited for it before the game could load.
 - A frame without outlines or silhouettes has no pass for them, and multisampled colour and depth are not written back
@@ -61,6 +65,10 @@ in the self-update chapter.
 
 ### Fixed
 
+- `NativePads` releases a player's seat and held actions even when a controller reconnects with the same ID
+  during one poll.
+- At a whole millisecond boundary `SpriteClip2D` now selects the new frame and reports its event in the
+  interval starting there, including when the clip loops.
 - A server given as an IPv4 address, also as the second host of `set_fallback_host`, is reached from a network that
   has only IPv6 and a NAT64 gateway. Match connections and downloads timed out there. If the network names several
   gateways, one that does not answer no longer matters.
@@ -92,7 +100,9 @@ in the self-update chapter.
 - `Canvas::missing_atlases` lists the atlases a tilemap was drawn without. Each one is also logged once. Before this,
   their tiles were left out without a word.
 - Undo and redo shortcuts work in a text field on desktop. Before this, the field took the keys and did nothing.
-  Text the game clears with `Model::replace_text` cannot be brought back.
+  Game writes to masked fields clear undo and redo. Use `Model::reset_text` to do the same for ordinary fields
+  even when the text is unchanged. Undo after Backspace or Delete in browser and iOS input restores the caret
+  without selecting the deleted text.
 - `Audio::play_window` applies fades to a window with a zero duration, which plays to the end of the sample.
 - Reflections and ambient light follow a jump of the sun in the same frame, as in a cut from night to noon. They
   showed the old hour for up to twelve frames.

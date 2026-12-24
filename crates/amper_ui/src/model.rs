@@ -10,13 +10,20 @@ pub(crate) enum Value {
     List { visible: usize, items: Vec<Model> },
 }
 
+/// Game writes since declaration. Player edits update the value without advancing these counts.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct TextWrites {
+    pub(crate) all: u32,
+    pub(crate) replacements: u32,
+    pub(crate) resets: u32,
+}
+
 /// Typed values bound into a screen's template slots: numbers, booleans, text and lists of
 /// item models. The game writes it; layout reads it.
 #[derive(Default)]
 pub struct Model {
     slots: IdMap<String, Value>,
-    /// Per slot, how many times `replace_text` wrote it.
-    replaced: Vec<u32>,
+    writes: Vec<TextWrites>,
     pub(crate) key: Option<u64>,
 }
 
@@ -41,7 +48,7 @@ impl Model {
                 items: Vec::new(),
             },
         };
-        self.replaced.push(0);
+        self.writes.push(TextWrites::default());
         SlotId(self.slots.insert_full(name.to_owned(), value).0 as u32)
     }
 
@@ -86,18 +93,34 @@ impl Model {
 
     /// Like `set_text`, and a field being edited takes it too, replacing what the player
     /// typed: clearing a chat line once it is sent. A list item's field takes it through
-    /// `item(list, i).replace_text`.
+    /// `item(list, i).replace_text`. Writing back the same value preserves undo in ordinary
+    /// fields. Masked fields forget their history on every game write.
     pub fn replace_text(&mut self, s: SlotId, v: &str) {
         self.set_text(s, v);
-        if let Some(count) = self.replaced.get_mut(s.0 as usize) {
-            *count = count.wrapping_add(1);
+        if let Some(writes) = self.writes.get_mut(s.0 as usize) {
+            writes.replacements = writes.replacements.wrapping_add(1);
         }
     }
 
-    pub(crate) fn replaced(&self, s: SlotId) -> u32 {
-        self.replaced.get(s.0 as usize).copied().unwrap_or(0)
+    /// Replace even a focused field and forget undo and redo, including when the value is unchanged.
+    pub fn reset_text(&mut self, s: SlotId, v: &str) {
+        self.replace_text(s, v);
+        if let Some(writes) = self.writes.get_mut(s.0 as usize) {
+            writes.resets = writes.resets.wrapping_add(1);
+        }
+    }
+
+    pub(crate) fn writes(&self, s: SlotId) -> TextWrites {
+        self.writes.get(s.0 as usize).copied().unwrap_or_default()
     }
     pub fn set_fmt(&mut self, s: SlotId, args: fmt::Arguments<'_>) {
+        if let Some(writes) = self.writes.get_mut(s.0 as usize) {
+            writes.all = writes.all.wrapping_add(1);
+        }
+        self.write_text(s, args);
+    }
+
+    pub(crate) fn write_text(&mut self, s: SlotId, args: fmt::Arguments<'_>) {
         if let Some(Value::Text(value)) = self.value_mut(s) {
             value.clear();
             let _ = GrowingText(value).write_fmt(args);

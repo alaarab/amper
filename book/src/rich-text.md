@@ -77,7 +77,7 @@
 2. Call `table.get_plural("coins", 3, "pl", "en").replace("{n}", "3")`. This gives `3 monety`.
    A missing form uses `coins.other` of the same language. Next comes the default locale with its
    own rule, and last the row `coins`.
-3. The rules take whole numbers. They cover the European languages, Arabic, Hebrew, Hindi and its
+3. The rules follow Unicode CLDR 48 for whole numbers. They cover the European languages, Arabic, Hebrew, Hindi and its
    neighbours, Filipino, and languages without plural forms such as Chinese, Japanese, Korean,
    Thai, Vietnamese and Indonesian. Any other language uses the English rule.
    `amper_ui::PluralCategory::of("ru", 21)` returns the category by itself.

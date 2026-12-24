@@ -19,7 +19,10 @@
 5. Edit a row and tab to the next one. Read the new name from
    `ui.model().item(items, index).text(name_slot)`. Scroll away and back.
    The name stays with its row. Use `replace_text` to change a focused field
-   from game code.
+   from game code. Writing back the current value keeps undo and redo in an
+   ordinary field. Use `reset_text(slot, "")` to forget both even when the
+   player already emptied the field. Every game write to a masked field
+   clears both histories.
 6. Mark sign-in fields so the platform can fill them. Set `"autofill"` on a
    `text_input` to `"username"`, `"password"` or `"new_password"` (a password
    being chosen, on a create-account form). A field with `"password": true`

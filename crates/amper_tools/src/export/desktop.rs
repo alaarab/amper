@@ -269,6 +269,8 @@ pub(super) fn run(platform: &str, flags: &[String]) -> io::Result<()> {
     }
     if let Some(icon) = icon {
         offline::write(&out, title, background, &icon)?;
+    } else if platform == "web" && !site {
+        offline::retire(&out)?;
     }
     let marker = out.join(MARKER);
     if marker.try_exists()? {

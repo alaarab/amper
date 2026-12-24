@@ -14,6 +14,11 @@ pub(super) const START: &str =
     "try{await init()}finally{navigator.serviceWorker?.register('offline.js').catch(console.warn)}";
 const WORKER: &str = "offline.js";
 
+/// An existing registration still checks this URL even after the page stops registering it.
+pub(super) fn retire(out: &Path) -> io::Result<()> {
+    fs::write(out.join(WORKER), include_str!("retire.js"))
+}
+
 /// Browsers want a 512 pixel icon before they offer to install a page.
 pub(super) fn read_icon(path: &Path) -> io::Result<Vec<u8>> {
     let bytes =
@@ -48,9 +53,15 @@ pub(super) fn write(out: &Path, title: &str, background: &str, icon: &[u8]) -> i
     list(out, "", &mut files)?;
     files.sort();
     let mut hash = Sha256::new();
+    let mut integrity = std::collections::BTreeMap::new();
     for file in &files {
         let bytes = fs::read(out.join(file))?;
         hash.update(format!("{file}\n{}\n", bytes.len()));
+        let digest = format!("sha256-{}", crate::agent::base64(&Sha256::digest(&bytes)));
+        if file == "index.html" {
+            integrity.insert("./".to_owned(), digest.clone());
+        }
+        integrity.insert(url(file), digest);
         hash.update(bytes);
     }
     let mut version = String::new();
@@ -61,8 +72,9 @@ pub(super) fn write(out: &Path, title: &str, background: &str, icon: &[u8]) -> i
         .chain(files.iter().map(|file| url(file)))
         .collect();
     let worker = format!(
-        "const VERSION = \"{version}\";\nconst FILES = {};\n{}",
+        "const VERSION = \"{version}\";\nconst FILES = {};\nconst INTEGRITY = {};\n{}",
         serde_json::to_string_pretty(&urls)?,
+        serde_json::to_string_pretty(&integrity)?,
         include_str!("offline.js")
     );
     fs::write(out.join(WORKER), worker)
@@ -151,5 +163,42 @@ fn offline_export_lists_and_versions_every_file() -> io::Result<()> {
     assert!(page.contains(HEAD) && page.contains(START));
     let plain = super::web_page("#102030", "Game", false);
     assert!(!plain.contains("manifest") && plain.contains("await init();"));
+    Ok(())
+}
+
+#[test]
+fn retirement_only_targets_the_registered_export() -> io::Result<()> {
+    let out = tempfile::tempdir()?;
+    retire(out.path())?;
+    assert_eq!(fs::read_dir(out.path())?.count(), 1);
+    let worker = fs::read_to_string(out.path().join("offline.js"))?;
+    assert!(worker.contains("self.skipWaiting()"));
+    assert!(worker.contains("const prefix = `amper ${self.registration.scope} `;"));
+    assert!(worker.contains("keys.filter(key => key.startsWith(prefix))"));
+    assert!(worker.contains("self.registration.unregister()"));
+    assert!(!worker.contains("fetch"));
+    Ok(())
+}
+
+#[test]
+fn installation_checks_every_url_including_the_start_page() -> io::Result<()> {
+    let out = tempfile::tempdir()?;
+    fs::write(out.path().join("index.html"), "abc")?;
+    fs::write(out.path().join("a b.wasm"), "")?;
+    write(out.path(), "", "#000000", &[])?;
+    let worker = fs::read_to_string(out.path().join(WORKER))?;
+    let json = worker.split_once("const INTEGRITY = ").unwrap().1;
+    let hashes: serde_json::Value = serde_json::from_str(json.split_once(';').unwrap().0)?;
+    assert_eq!(hashes.as_object().unwrap().len(), 5);
+    assert_eq!(
+        hashes["./"],
+        "sha256-ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0="
+    );
+    assert_eq!(hashes["./index.html"], hashes["./"]);
+    assert_eq!(
+        hashes["./a%20b.wasm"],
+        "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="
+    );
+    assert!(worker.contains("integrity: INTEGRITY[file]"));
     Ok(())
 }

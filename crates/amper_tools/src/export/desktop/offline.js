@@ -4,7 +4,7 @@ const prefix = `amper ${self.registration.scope} `;
 const cache = prefix + VERSION;
 
 self.addEventListener("install", event => event.waitUntil(caches.open(cache).then(store =>
-    store.addAll(FILES.map(file => new Request(file, {cache: "no-cache"}))))));
+    store.addAll(FILES.map(file => new Request(file, {cache: "no-cache", integrity: INTEGRITY[file]}))))));
 
 self.addEventListener("activate", event => event.waitUntil(caches.keys().then(keys =>
     Promise.all(keys.filter(key => key.startsWith(prefix) && key !== cache).map(key => caches.delete(key))))));

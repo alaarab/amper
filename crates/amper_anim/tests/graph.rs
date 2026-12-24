@@ -870,6 +870,27 @@ fn immediate_transitions_cut_through_a_chain_once_per_update() -> Result<(), Err
 }
 
 #[test]
+fn a_blend_after_a_cut_starts_from_the_cut_pose() -> Result<(), Error> {
+    let mut run = Run::new(
+        r#"{"graph":"cut","params":{"go":"bool"},"layers":[{"name":"base","timeline":"world",
+            "states":{"idle":{"clip":"idle","loop":true},"walk":{"clip":"walk","loop":true},
+                "run":{"clip":"run","loop":true}},
+            "transitions":[
+                {"from":"idle","to":"walk","when":"go","immediate":true},
+                {"from":"walk","to":"run","when":"go","blend":0.2}]}]}"#,
+    )?;
+    run.step();
+    run.step();
+    run.set("go", 1.0);
+    for state in ["walk", "run"] {
+        run.step();
+        assert_eq!(run.state("base").as_deref(), Some(state));
+        assert!(near(run.translation(HIPS), Vec3::new(0.0, 0.46, 0.10)));
+    }
+    Ok(())
+}
+
+#[test]
 fn travel_walks_the_shortest_way_and_ignores_conditions() -> Result<(), Error> {
     let mut run = Run::new(
         r#"{"graph":"way","params":{"back":"bool"},"layers":[{"name":"base","timeline":"world",

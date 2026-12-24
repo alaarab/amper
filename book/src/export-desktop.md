@@ -41,7 +41,9 @@ amper export web --release --title "Cat Garden" --offline art/icon.png
 2. Serve the folder over HTTPS or localhost. After the first start the browser downloads the whole export,
    including both backends. When that is complete the game starts without a connection.
 3. Upload a new export over the old one to update. The browser downloads it in the background and uses it once
-   every tab of the old version is closed. The version comes from the content of the files.
+   every tab of the old version is closed. The browser checks each file against its
+   export hash before installing the update. To turn off offline play, upload the ordinary generated export
+   including its `offline.js`. It removes this game's caches and unregisters the old worker.
 4. The browser limits storage for each site and may refuse a very large export. The game then keeps working
    online. Requests to your own server and to other sites always use the network.
 

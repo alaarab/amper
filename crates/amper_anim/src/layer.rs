@@ -485,14 +485,14 @@ impl LayerState {
             } else {
                 transition
             };
-            if let Some((mut to, mut blend, destination_sync)) = transition {
+            if let Some((mut to, blend, destination_sync)) = transition {
                 if hop.is_some() {
                     self.route.pop();
-                } else {
+                } else if blend == 0.0 {
                     // Entering each state at most once per update bounds the chain.
                     self.chain.clear();
                     self.chain.push(self.state);
-                    while blend == 0.0 {
+                    loop {
                         self.chain.push(to);
                         let applies = |tr: &&crate::graph::Transition| {
                             !self.chain.contains(&tr.to) && tr.when.test(params)
@@ -511,7 +511,11 @@ impl LayerState {
                         else {
                             break;
                         };
-                        (to, blend) = (next.to, next.blend);
+                        // A blend needs the pose of the state we just cut to.
+                        if next.blend != 0.0 {
+                            break;
+                        }
+                        to = next.to;
                     }
                 }
                 let duration = if blend == 0.0 { 0.0 } else { floor(blend) };
