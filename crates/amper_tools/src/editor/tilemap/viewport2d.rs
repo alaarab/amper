@@ -496,10 +496,7 @@ impl Tiles {
         ) -> amper_2d::Node2D {
             let item = &tiles.nodes.items[i];
             let mut node = item.node.clone();
-            if let Some(sprite) = node
-                .animation
-                .map(|a| a.at(ms as f32 / 1000.))
-                .or(node.sprite)
+            if let Some(sprite) = node.artwork(ms as f32 / 1000.)
                 && sprite.region[1].x != 0.
                 && sprite.region[1].y != 0.
             {
@@ -653,7 +650,8 @@ impl Tiles {
                         .iter()
                         .enumerate()
                         .find(|(i, n)| {
-                            n.node.animation.is_none()
+                            n.node.clip.is_none()
+                                && n.node.animation.is_none()
                                 && n.node.sprite.is_none()
                                 && (camera * self.nodes.world(*i)).translation.distance(m) < 8.
                         })

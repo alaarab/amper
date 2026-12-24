@@ -44,6 +44,7 @@
    to get each absolute transform. To animate a sprite, replace its sprite
    field with an animation containing the sprite, columns, frames, fps and
    looping. Frames run across each row. Negative fps plays backward.
+   See [Time each frame](#time-each-frame) for uneven frames and events.
 
 6. Submit the scene each frame. A smaller scroll factor moves distant scenery
    more slowly. Set fixed for a HUD. Give each layer a unique order. Larger
@@ -82,6 +83,36 @@
    `--no-default-features --features webgl2` for a WebGL2 build.
    Run `cargo test -p amper_2d --example canvas batch_50k -- --nocapture`
    to measure packing and draw time on your machine.
+
+## Time each frame
+
+1. Give a node a `clip` instead of an animation. Each frame names a cell of the sheet, counted along the
+   rows from 0, and its time in milliseconds. A cell can appear more than once.
+
+   ```json
+   "clip": {
+     "sprite": { "region": [[0, 0], [16, 16]], "size": [16, 16], "pivot": [0.5, 0.5],
+                 "tint": [1, 1, 1, 1], "normals": false },
+     "columns": 4,
+     "frames": [
+       { "cell": 0, "ms": 250 },
+       { "cell": 1, "ms": 60, "event": "swing" },
+       { "cell": 2, "ms": 400 }
+     ],
+     "looping": false
+   }
+   ```
+
+2. Read the events in your update. Pass the clip's elapsed seconds before and after the step. A frame's event
+   is reported once when the frame starts, also when a long step skips the frame.
+
+   ```rust,ignore
+   for event in clip.events(before, now) {
+       if event == "swing" { play_swing(); }
+   }
+   ```
+
+3. Without a scene, draw `clip.at(seconds)` with `painter.sprite`. `clip.duration()` is the length of one pass.
 
 ## Check the browser build
 

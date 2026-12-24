@@ -128,7 +128,9 @@ fn project_pose(t: amper_edit::Transform, node: &mut Node2D) {
 // their owning entity, regardless of duplicate or empty serialized names.
 fn embedded(node: &mut Node2D, tint: [f32; 4], atlas: bool, warning: &mut String) {
     node.name.clear();
-    node.sprite = node.animation.take().map(|a| a.at(0.)).or(node.sprite);
+    node.sprite = node.artwork(0.);
+    node.animation = None;
+    node.clip = None;
     if let Some(sprite) = &mut node.sprite {
         if atlas && sprite.region[1].abs().min_element() > 0. {
             sprite.tint = multiply(sprite.tint, tint);
@@ -266,7 +268,9 @@ impl Artwork {
             }
             self.origins.insert(id.clone(), global.translation * FLIP);
             node.name = id.clone();
-            node.sprite = node.animation.take().map(|a| a.at(0.)).or(node.sprite);
+            node.sprite = node.artwork(0.);
+            node.animation = None;
+            node.clip = None;
             if sprite.is_some() || node.sprite.is_some() {
                 let raw = node.sprite.take();
                 if let Some(path) = texture(d, sprite)

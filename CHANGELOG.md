@@ -29,6 +29,7 @@ in the self-update chapter.
 - `StringTable::get_plural` picks the right form for a count, such as `coins.one` or `coins.few`, by the plural rules
   of the language. `PluralCategory::of` gives the rule by itself.
 - `RichText::set_align` centers a paragraph or aligns it to its end, and `set_line_spacing` widens its lines.
+- `SpriteClip2D` gives each frame of a 2D sprite its own time and an optional event. A scene node plays one as `clip`.
 
 ### Fixed
 
