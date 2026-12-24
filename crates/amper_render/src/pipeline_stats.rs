@@ -831,6 +831,7 @@ mod tests {
         assert_eq!(pipeline_threads_for(Dx12, Some(0), 16), 1);
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn a_warm_up_leaves_cores_to_the_menu() {
         use wgpu::Backend::{Dx12, Metal, Vulkan};
