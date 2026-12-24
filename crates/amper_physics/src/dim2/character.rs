@@ -260,6 +260,12 @@ impl CharacterBody2D {
                     });
                 nearby.sort_by_key(|(h, _)| h.into_raw_parts());
             }
+            let mut arrival = *pose;
+            arrival.translation.vector += delta;
+            let reach = c
+                .shape()
+                .compute_swept_aabb(pose, &arrival)
+                .loosened(margin + 0.01);
             for &(h, other) in platforms.iter().chain(&nearby) {
                 let (shift, _, end) = motion(other);
                 let mut path =
@@ -283,6 +289,17 @@ impl CharacterBody2D {
                 if relative.norm_squared() < 1e-12 && path.angvel == 0. {
                     continue;
                 }
+                // Straight paths whose bounds stay apart cannot meet. This skips the exact test for
+                // most of a crowd. A turning body always gets it.
+                if path.angvel == 0. {
+                    let mut end = start;
+                    end.translation.vector += movement;
+                    if !reach.intersects(&other.shape().compute_swept_aabb(&start, &end)) {
+                        continue;
+                    }
+                }
+                #[cfg(test)]
+                tests::CASTS.set(tests::CASTS.get() + 1);
                 let mut consider = |shape: &dyn Shape| {
                     let result = if path.angvel == 0. {
                         cast_shapes(&start, &movement, shape, pose, &delta, c.shape(), options)
@@ -458,5 +475,48 @@ impl CharacterBody2D {
         let target = b.translation() + travel;
         world.bodies[body].set_next_kinematic_translation(target);
         Some(travel)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    std::thread_local! {
+        /// Exact sweeps against tracked bodies and nearby one-way surfaces.
+        pub static CASTS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn distant_moving_bodies_are_not_swept_exactly() {
+        let mut world = World::new();
+        world.spawn(
+            Body2D::StaticBody2D,
+            Isometry::translation(0., 1.1),
+            ColliderBuilder::cuboid(200., 0.1),
+        );
+        let mut players: Vec<_> = (0..40)
+            .map(|i| {
+                let (_, collider) = world.spawn(
+                    Body2D::CharacterBody2D,
+                    Isometry::translation(i as f32 * 1.5, 0.3),
+                    ColliderBuilder::capsule_y(0.3, 0.25),
+                );
+                CharacterBody2D::new(collider)
+            })
+            .collect();
+        world.sync_queries();
+        CASTS.set(0);
+        for tick in 0..60 {
+            for (i, player) in players.iter_mut().enumerate() {
+                let side = if (i + tick / 20) % 2 == 0 { 2. } else { -2. };
+                player.velocity = vector![side, player.velocity.y + 0.2];
+                player.move_and_slide(&mut world, |_| {}).unwrap();
+            }
+            world.step(&mut Vec::new());
+        }
+        assert!(players.iter().all(|p| p.floor_normal.is_some()));
+        // Without the bounds check this takes 0 sweeps.
+        assert_eq!(CASTS.get(), 1);
     }
 }
