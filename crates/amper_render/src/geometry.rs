@@ -801,24 +801,24 @@ fn create_checked(
     }
 }
 
-/// Creates a pipeline for the slot that is being filled, and keeps the device's error in `refused`.
-/// `failed` is set before the slot shows the pipeline, so another thread that finds it there
+/// Creates a pipeline or shader for the slot that is being filled, and keeps the device's error in
+/// `refused`. `failed` is set before the slot shows it, so another thread that finds it there
 /// never takes a refused one for a good one.
 #[cfg(not(target_arch = "wasm32"))]
-fn create_noting(
+fn create_noting<T>(
     device: &Device,
     failed: &OnceLock<()>,
     refused: &mut Option<wgpu::Error>,
-    create: impl FnOnce() -> RenderPipeline,
-) -> RenderPipeline {
+    create: impl FnOnce() -> T,
+) -> T {
     use std::task::{Context, Poll, Waker};
-    let (pipeline, mut check) = checked_creation(device, create);
+    let (created, mut check) = checked_creation(device, create);
     // Native devices answer at once.
     if let Poll::Ready(Some(error)) = check.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
         let _ = failed.set(());
         *refused = Some(error);
     }
-    pipeline
+    created
 }
 
 impl PipelineBuild {
@@ -1039,7 +1039,8 @@ struct LazyShader(Arc<ShaderSlot>);
 struct ShaderSlot {
     module: OnceLock<ShaderModule>,
     build: Option<ShaderBuild>,
-    /// The device refused the module.
+    /// The device refused the module. Set before `module`, so whoever finds a module there
+    /// knows whether it is a good one.
     #[cfg(not(target_arch = "wasm32"))]
     refused: OnceLock<()>,
 }
@@ -1078,23 +1079,40 @@ impl LazyShader {
     }
 
     fn get(&self) -> &ShaderModule {
+        self.0.module.get_or_init(|| self.build().create())
+    }
+
+    /// Makes the module unless it is there, and returns the error if the device refuses it.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn get_noting(&self) -> Option<wgpu::Error> {
+        let mut refused = None;
         self.0.module.get_or_init(|| {
-            let build = self
-                .0
-                .build
-                .as_ref()
-                .expect("a deferred shader keeps its source");
-            let source = build.collector.assemble(|| {
-                material_wgsl_source(&build.source, build.preset, build.texture_palette)
-            });
-            build.collector.create_shader_module(
-                &build.device,
-                ShaderModuleDescriptor {
-                    label: Some(&build.label),
-                    source: ShaderSource::Wgsl(Cow::Owned(source)),
-                },
-            )
-        })
+            let build = self.build();
+            create_noting(&build.device, &self.0.refused, &mut refused, || {
+                build.create()
+            })
+        });
+        refused
+    }
+
+    fn build(&self) -> &ShaderBuild {
+        let build = self.0.build.as_ref();
+        build.expect("a deferred shader keeps its source")
+    }
+}
+
+impl ShaderBuild {
+    fn create(&self) -> ShaderModule {
+        let source = self
+            .collector
+            .assemble(|| material_wgsl_source(&self.source, self.preset, self.texture_palette));
+        self.collector.create_shader_module(
+            &self.device,
+            ShaderModuleDescriptor {
+                label: Some(&self.label),
+                source: ShaderSource::Wgsl(Cow::Owned(source)),
+            },
+        )
     }
 }
 
@@ -2330,7 +2348,6 @@ pub(crate) fn prepare_programs(
     on_use: bool,
     workers: usize,
 ) {
-    use std::task::{Context, Poll, Waker};
     let ctx = crate::pipeline_stats::PipelineCtx::with_cache(gpu.device, &gpu.collector, gpu.cache);
     let programs = pending
         .iter()
@@ -2367,18 +2384,6 @@ pub(crate) fn prepare_programs(
             }
         }
     }
-    let answer = |owner: Option<usize>, create: &dyn Fn()| {
-        if owner.is_none() {
-            create();
-            return None;
-        }
-        let ((), mut check) = checked_creation(ctx.device, create);
-        // Native devices answer at once.
-        match check.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
-            Poll::Ready(error) => error,
-            Poll::Pending => None,
-        }
-    };
     let mut modules = std::collections::BTreeSet::new();
     // A pending program's own shader first: it has no job if the preset draws none of its passes.
     let shaders: Vec<_> = pending
@@ -2397,9 +2402,11 @@ pub(crate) fn prepare_programs(
     let refused = crate::pipeline_stats::build_on_threads(workers, shaders.len(), |index| {
         amper_client_core::heap_scope!(Render);
         let (owner, shader) = &shaders[index];
-        answer(*owner, &|| {
+        if owner.is_none() {
             shader.get();
-        })
+            return None;
+        }
+        shader.get_noting()
     });
     let mut stages = BTreeMap::new();
     let order = jobs
@@ -2421,9 +2428,8 @@ pub(crate) fn prepare_programs(
     };
     crate::pipeline_stats::drain_on_threads(workers.min(jobs.len()), build);
     let mut errors: Vec<Option<wgpu::Error>> = pending.iter().map(|_| None).collect();
-    for ((owner, shader), error) in shaders.iter().zip(refused) {
+    for ((owner, _), error) in shaders.iter().zip(refused) {
         if let (Some(owner), Some(error)) = (*owner, error) {
-            let _ = shader.0.refused.set(());
             errors[owner].get_or_insert(error);
         }
     }
@@ -5506,6 +5512,32 @@ mod tests {
             .into_iter()
             .map(|(_, e)| e.is_some());
         assert_eq!(errors.collect::<Vec<_>>(), [false, true, false, false]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_refused_shader_is_known_as_such_once_it_shows() -> Result<(), Error> {
+        let (device, queue) = device()?;
+        let gpu = GpuCx::new(&device, &queue);
+        let mut broken = warmup_modules().swap_remove(0);
+        let source = broken.source.to_mut();
+        source.push_str("\nfn broken() -> f32 { return true; }");
+        let mut waiting = waiting(&gpu, &[broken])?;
+        let shared = waiting.pending[0].shader.clone().unwrap();
+        std::thread::scope(|scope| {
+            let frame = scope.spawn(move || {
+                // wall-clock: hang guard for the build.
+                let start = Instant::now();
+                while !shared.is_ready() {
+                    assert!(start.elapsed().as_secs() < 60);
+                    std::thread::yield_now();
+                }
+                shared.0.refused.get().is_some()
+            });
+            let mut pending: Vec<_> = waiting.pending.iter_mut().collect();
+            prepare_programs(&gpu, &format(), &mut pending, &[], false, 2);
+            assert!(frame.join().unwrap());
+        });
         Ok(())
     }
 
