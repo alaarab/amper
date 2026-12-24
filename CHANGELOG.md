@@ -7,40 +7,34 @@ change a JSON key.
 
 ## [Unreleased]
 
+### Added
+
+- `amper new` records the engine revision in `starter.json` and pins the exact engine version in `Cargo.toml`, so
+  Cargo refuses a checkout of another version. Linking a checkout at another revision prints a note.
+- `scripts/collect-notices` prints each licence text once, uses the engine's licence for its own crates and the
+  standard text for crates that offer Apache-2.0 but ship no file. It used to stop at all of them.
+- `settings::reduced_motion()` reports the system preference before startup. A request for less motion now defaults
+  reduced motion to on and screen shake to Off.
+- The `amper:cache-init` line ends with `backend_source` to show whether the graphics API came from a saved setting,
+  the environment or the platform default.
+- The debug stream shows measured CPU stages inside the `render` scope.
+
 ### Fixed
 
-- A server given as an IPv4 address, also as the second host of `set_fallback_host`, is reached from a network that has
-  only IPv6 and a NAT64 gateway. Match connections and downloads timed out there.
-- On iOS relative `assets` and `data` roots in `AppConfig` are taken from the app bundle, where `amper export ios` puts
-  the assets. The default root was looked up in the device's root folder and found nothing.
+- A server given as an IPv4 address, also as the second host of `set_fallback_host`, is reached from a network that
+  has only IPv6 and a NAT64 gateway. Match connections and downloads timed out there.
+- On iOS relative `assets` and `data` roots in `AppConfig` are taken from the app bundle, where `amper export ios`
+  puts the assets. The default root was looked up in the device's root folder and found nothing.
 - On iOS sound returns when the app is active again after an interruption whose end iOS does not report. It stayed
   silent until the app was restarted.
-### Added
-
-- `amper new` records the engine revision in `starter.json` and pins the exact engine version in `Cargo.toml`, so Cargo
-  refuses a checkout of another version. Linking a checkout at another revision prints a note.
-- `scripts/collect-notices` prints each licence text once, uses the engine's licence for its own crates and the standard
-  text for crates that offer Apache-2.0 but ship no file. It used to stop at all of them.
-
-### Fixed
-
-- A project made with `amper new` compiles again and keeps compiled Direct3D 12 shaders between launches. Since 0.3.15 its
-  `Cargo.toml` lacked the engine's `wgpu-hal` patch. [Share a starter](book/src/share-starter.md) has the two lines an
-  older project needs.
+- A project made with `amper new` compiles again and keeps compiled Direct3D 12 shaders between launches. Since 0.3.15
+  its `Cargo.toml` lacked the engine's `wgpu-hal` patch. [Share a starter](book/src/share-starter.md) has the two
+  lines an older project needs.
 - A panic inside the engine names its source lines in the backtrace of a project made with `amper new`.
 - In the script editor F6 also returns from a definition in the same script, to the exact place F12 was pressed.
-- The release policy says that 0.3 patch releases do more than fix bugs, and `docs/ci.md` says what checks the starters.
-### Added
-
-- `settings::reduced_motion()` reports the system preference before startup. A request for less motion now defaults reduced motion to on and screen shake to Off.
-- The `amper:cache-init` line ends with `backend_source` to show whether the graphics API came from a saved setting, the environment or the platform default.
-
-### Fixed
-
+- The release policy says that 0.3 patch releases do more than fix bugs, and `docs/ci.md` says what checks the
+  starters.
 - Deserializing display settings with a preset and no quality block now uses the preset's options.
-### Added
-
-- The debug stream shows measured CPU stages inside the `render` scope.
 - Reloading a scene that switches a spinning physics body between Local and World puts the body and its attached
   children at the new pose. The body kept its simulated rotation when its physics settings were unchanged.
 - The X and Y buttons in the 2D view move a Local object by one grid step of the value they show. Under a rotated or
