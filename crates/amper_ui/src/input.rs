@@ -576,6 +576,9 @@ mod web {
         early: Cell<u8>,
         /// The input gives up the keyboard only to take it again at once.
         refocusing: Cell<bool>,
+        /// The input is being given the keyboard: the canvas has lost it, and the document does
+        /// not name the input as its active element yet.
+        taking: Cell<bool>,
     }
 
     type Handler = (&'static str, Closure<dyn FnMut(Event)>);
@@ -707,8 +710,11 @@ mod web {
                 shared.refocusing.set(true);
                 let _ = input.blur();
                 shared.refocusing.set(false);
-                let _ = input.focus();
+                // The canvas blurs inside `focus`, and its handlers may run a whole frame there.
                 shared.early.set(EARLY_FRAMES);
+                shared.taking.set(true);
+                let _ = input.focus();
+                shared.taking.set(false);
             }) as Box<dyn FnMut(Event)>);
             self.canvas
                 .add_event_listener_with_callback(name, callback.as_ref().unchecked_ref())?;
@@ -818,16 +824,18 @@ mod web {
             &self.input
         }
 
-        /// Whether the input element holds the keyboard. The canvas's blur when it takes
-        /// the keyboard is not the page losing focus.
+        /// Whether the input element holds the keyboard or is just taking it. The canvas's blur
+        /// when it takes the keyboard is not the page losing focus.
         pub fn has_focus(&self) -> bool {
-            self.input
-                .owner_document()
-                .and_then(|document| document.active_element())
-                .is_some_and(|active| {
-                    let input: &web_sys::Node = &self.input;
-                    active.is_same_node(Some(input))
-                })
+            self.shared.taking.get()
+                || self
+                    .input
+                    .owner_document()
+                    .and_then(|document| document.active_element())
+                    .is_some_and(|active| {
+                        let input: &web_sys::Node = &self.input;
+                        active.is_same_node(Some(input))
+                    })
         }
 
         /// Whether the player closed the on-screen keyboard: the input lost focus to nothing at
