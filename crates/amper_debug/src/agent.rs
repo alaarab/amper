@@ -83,6 +83,8 @@ mod live {
             /// The move, as [`Op::State`] lists it.
             action: String,
         },
+        /// Takes in rules or scripts that changed on disk.
+        Reload,
     }
     /// One named action and its state.
     #[derive(Deserialize, Debug, Clone)]

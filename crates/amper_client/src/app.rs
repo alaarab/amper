@@ -143,6 +143,11 @@ pub trait Game: 'static {
     fn agent_act(&mut self, _action: &str) -> Result<(), String> {
         Err("this game offers no agent moves".into())
     }
+    /// Takes in rules or scripts that changed on disk, and goes on with the same state. Returns
+    /// what happened, for the agent. After an error the old rules stay in use.
+    fn agent_reload(&mut self) -> Result<String, String> {
+        Err("this game has no rules that it can reload".into())
+    }
 
     /// Return false to defer a native close request until the game requests quit.
     fn allow_close(&mut self) -> bool {
@@ -2062,6 +2067,7 @@ fn agent_op(
             }
             game.agent_act(action).map(|()| serde_json::Value::Null)
         }
+        Op::Reload => game.agent_reload().map(serde_json::Value::String),
         Op::Step { .. } => Err("the session answers steps".into()),
     }
 }

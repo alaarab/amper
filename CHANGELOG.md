@@ -11,6 +11,10 @@ change a JSON key.
 
 ### Added
 
+- `amper_juice` runs a game's rules in Juice, a compiled language with the syntax of TypeScript. `Rules::poll` takes in
+  a change while the game runs and keeps its state. See the book's "Write a game's rules in Juice".
+- `amper agent` has a `reload` tool, which calls the new `Game::agent_reload` on a game that it holds.
+- `SceneAdapter::move_many` sets many poses at once.
 - `Input::pointer_touch` returns the finger that stands in for the mouse.
 - `RenderStatus::warmup_progress` tells a loading screen how many steps of the renderer's warm-up are finished, of how
   many.

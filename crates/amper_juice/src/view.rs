@@ -1,0 +1,339 @@
+//! What the scene had when it was last the same as the rules' world.
+use crate::{
+    Effect, Error,
+    table::{Edits, Table},
+};
+use amper_edit::{Document, Entity, History, SceneAdapter, Transform};
+use glam::{Quat, Vec3};
+use juice::{Case, Script, Value};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Position, rotation and scale, one after another, as a `Place` has them.
+pub type Pose = [f32; 10];
+fn pose(t: &Transform) -> Pose {
+    let ([x, y, z], [a, b, c, d]) = (t.translation.to_array(), t.rotation.to_array());
+    let [i, j, k] = t.scale.to_array();
+    [x, y, z, a, b, c, d, i, j, k]
+}
+fn transform([x, y, z, a, b, c, d, i, j, k]: Pose) -> Transform {
+    Transform {
+        translation: Vec3::new(x, y, z),
+        rotation: Quat::from_xyzw(a, b, c, d),
+        scale: Vec3::new(i, j, k),
+    }
+}
+
+/// Removed objects are kept, in case the rules go back to before that.
+const REMOVED: usize = 4096;
+
+#[derive(Default)]
+pub(crate) struct View {
+    /// The objects' names by number, which are "" for a number that is free.
+    names: Vec<String>,
+    /// The numbers of all objects, in the order of their names.
+    order: Vec<usize>,
+    poses: Vec<Pose>,
+    started: bool,
+    removed: BTreeMap<String, Entity>,
+}
+
+/// The scene's entities. Most scenes can lend them, and others have to copy them.
+macro_rules! document {
+    ($scene:expr, $copy:ident) => {
+        if let Some(document) = $scene.reflected_document() {
+            document
+        } else {
+            let ids = $scene.ids().into_iter();
+            $copy = ids
+                .filter_map(|id| Some((id.clone(), $scene.read(&id)?)))
+                .collect();
+            &$copy
+        }
+    };
+}
+
+impl View {
+    pub fn names(&self) -> Vec<String> {
+        self.names.clone()
+    }
+
+    /// Brings what else changed in the scene into the world. Returns whether other objects are
+    /// there now.
+    pub fn pull(
+        &mut self,
+        world: &mut Value,
+        tables: &mut [Table],
+        scene: &mut dyn SceneAdapter,
+        script: &Script,
+    ) -> Result<bool, Error> {
+        if !self.started {
+            // Objects that `start` made.
+            let names = settle(world, tables)?;
+            self.publish(world, names, tables, scene)?;
+            self.started = true;
+        }
+        let copy: Document;
+        let document = document!(scene, copy);
+        let known = self.order.iter().map(|&n| &self.names[n]);
+        let renamed = !document.keys().eq(known);
+        if renamed {
+            self.number(document);
+        }
+        let mut moved = renamed;
+        let mut found = vec![vec![]; tables.len()];
+        for (e, &n) in document.values().zip(&self.order) {
+            let now = pose(&e.transform);
+            if self.poses[n] != now {
+                self.poses[n] = now;
+                moved = true;
+            }
+            for (table, found) in tables.iter().zip(&mut found) {
+                if let Some(component) = e.components.get(&table.row) {
+                    found.push((n as i64, component));
+                }
+            }
+        }
+        if renamed {
+            world.write("scene.names", "", self.names.clone())?;
+            let free = (0..self.names.len()).rev();
+            let free = free.filter(|&n| self.names[n].is_empty());
+            world.write("scene.free", "", free.map(|n| n as i64).collect())?;
+        }
+        if moved {
+            world.write("scene.places", "", self.poses.clone())?;
+        }
+        for (table, found) in tables.iter_mut().zip(&found) {
+            table.pull(world, found, script)?;
+        }
+        Ok(renamed)
+    }
+
+    /// Gives each new object the lowest free number, and frees those of objects that are gone.
+    fn number(&mut self, document: &Document) {
+        let mut old: BTreeMap<String, usize> = self
+            .order
+            .iter()
+            .map(|&n| (std::mem::take(&mut self.names[n]), n))
+            .collect();
+        let known: Vec<_> = document.keys().map(|id| old.remove(id)).collect();
+        for (id, n) in document.keys().zip(&known) {
+            if let Some(n) = n {
+                self.names[*n].clone_from(id);
+            }
+        }
+        let mut free = 0;
+        self.order.clear();
+        for (id, n) in document.keys().zip(known) {
+            let n = n.unwrap_or_else(|| {
+                while self.names.get(free).is_some_and(|name| !name.is_empty()) {
+                    free += 1;
+                }
+                if free == self.names.len() {
+                    self.names.push(String::new());
+                    self.poses.push([0.; 10]);
+                }
+                self.names[free].clone_from(id);
+                free
+            });
+            self.order.push(n);
+        }
+    }
+
+    /// Changes the scene to what the world has. If that fails, nothing changes. `names` are the
+    /// world's names, if they may differ from the scene's.
+    pub fn publish(
+        &mut self,
+        world: &Value,
+        names: Option<Vec<String>>,
+        tables: &mut [Table],
+        scene: &mut dyn SceneAdapter,
+    ) -> Result<(), Error> {
+        let poses: Vec<Pose> = world.read("scene.places", "")?;
+        let names = names.filter(|names| *names != self.names);
+        let mut changes: BTreeMap<String, Option<Entity>> = BTreeMap::new();
+        if let Some(names) = &names {
+            if poses.len() != names.len() {
+                return Err(Error(format!(
+                    "the scene has {} places and {} names",
+                    poses.len(),
+                    names.len()
+                )));
+            }
+            let new = |n: &usize| names.get(*n).map_or("", String::as_str);
+            let old = |n: &usize| self.names.get(*n).map_or("", String::as_str);
+            let all = 0..names.len().max(self.names.len());
+            for n in all.filter(|n| new(n) != old(n)) {
+                if !old(&n).is_empty() {
+                    changes.entry(old(&n).into()).or_insert(None);
+                }
+                if !new(&n).is_empty() {
+                    let kept = self.removed.get(new(&n)).cloned().unwrap_or_default();
+                    let e = Entity {
+                        transform: transform(poses[n]),
+                        ..kept
+                    };
+                    changes.insert(new(&n).into(), Some(e));
+                }
+            }
+        } else if poses.len() != self.names.len() {
+            return Err(Error(
+                "the rules changed how many places there are. Use `Amper.add` and `Amper.remove`"
+                    .into(),
+            ));
+        }
+        let all = names.as_deref().unwrap_or(&self.names);
+        let name_of = |n: i64| usize::try_from(n).ok().and_then(|n| all.get(n));
+        let mut next = vec![];
+        let mut edits = vec![];
+        for (k, table) in tables.iter().enumerate() {
+            if let Some(new) = table.publish(world, &mut edits)? {
+                next.push((k, new));
+            }
+        }
+        for (thing, component, edit) in edits {
+            let Some(name) = name_of(thing).filter(|name| !name.is_empty()) else {
+                if matches!(edit, Edits::Gone) {
+                    continue;
+                }
+                return Err(Error(format!(
+                    "a row of {component} belongs to object {thing}, which doesn't exist"
+                )));
+            };
+            if !changes.contains_key(name) {
+                let mut e = scene
+                    .read(name)
+                    .ok_or_else(|| Error(format!("{name} is gone")))?;
+                e.transform = transform(poses[thing as usize]);
+                changes.insert(name.clone(), Some(e));
+            }
+            if let Some(Some(e)) = changes.get_mut(name) {
+                edit.apply(&component, &mut e.components);
+            }
+        }
+        let moved: Vec<(&str, Transform)> = if poses == self.poses {
+            vec![]
+        } else {
+            let order = self
+                .order
+                .iter()
+                .filter(|&&n| poses[n] != self.poses[n] && !changes.contains_key(&self.names[n]));
+            order
+                .map(|&n| (self.names[n].as_str(), transform(poses[n])))
+                .collect()
+        };
+        let mut removed = vec![];
+        for (name, e) in &changes {
+            if e.is_none() {
+                removed.extend(scene.read(name).map(|e| (name.clone(), e)));
+            }
+        }
+        write(scene, changes, &moved)?;
+
+        self.poses = poses;
+        self.removed.extend(removed);
+        while self.removed.len() > REMOVED {
+            self.removed.pop_first();
+        }
+        if let Some(names) = names {
+            let all: BTreeSet<_> = names.iter().zip(0..).filter(|n| !n.0.is_empty()).collect();
+            self.order = all.into_iter().map(|n| n.1).collect();
+            self.names = names;
+        }
+        for (k, table) in next {
+            tables[k] = table;
+        }
+        Ok(())
+    }
+}
+
+/// A `Command` of the rules, field by field.
+pub(crate) type Command = (Case, i64, String, f64, [f32; 3]);
+
+/// What a command is for the engine, and the number of the object that it is for.
+pub(crate) fn effect((act, thing, name, value, at): Command) -> Option<(i64, Effect)> {
+    // In the order of the type `Act`.
+    let effect = match act.0 {
+        0 => Effect::Animate(name),
+        1 => Effect::Blend(name, value),
+        2 => Effect::Audio(name),
+        3 => Effect::Spatial(name, Vec3::from_array(at)),
+        4 => Effect::Stop(name),
+        5 => Effect::Scene(name),
+        6 => Effect::Signal(name),
+        _ => {
+            let axis = ["x", "y", "z"].iter().position(|axis| *axis == name)?;
+            Effect::Impulse(axis, value as i64)
+        }
+    };
+    Some((thing, effect))
+}
+
+/// Writes all of it or nothing.
+fn write(
+    scene: &mut dyn SceneAdapter,
+    changes: BTreeMap<String, Option<Entity>>,
+    moved: &[(&str, Transform)],
+) -> Result<(), Error> {
+    let mut history = History::default();
+    let first = !changes.is_empty();
+    if first {
+        history.batch(scene, changes, false)?;
+    }
+    if moved.is_empty() || scene.move_many(moved) {
+        return Ok(());
+    }
+    let mut rest = BTreeMap::new();
+    for (name, pose) in moved {
+        let mut e = scene
+            .read(name)
+            .ok_or_else(|| Error(format!("{name} is gone")))?;
+        e.transform = *pose;
+        rest.insert((*name).to_owned(), Some(e));
+    }
+    if let Err(e) = history.batch(scene, rest, false) {
+        if first {
+            history.undo(scene)?;
+        }
+        return Err(e.into());
+    }
+    Ok(())
+}
+
+/// Names the objects that the rules added, and takes out the ones that they removed. Returns
+/// all names if there were any.
+pub(crate) fn settle(world: &mut Value, tables: &[Table]) -> Result<Option<Vec<String>>, Error> {
+    let changed = world.len_at("scene.added")? + world.len_at("scene.removed")?;
+    if changed == 0 {
+        return Ok(None);
+    }
+    let tick = world.get("scene.tick")?.int();
+    let mut names: Vec<String> = world.read("scene.names", "")?;
+    let exists = |names: &[String], n: i64| {
+        usize::try_from(n).is_ok_and(|n| names.get(n).is_some_and(|name| !name.is_empty()))
+    };
+    for n in world.read::<i64>("scene.added", "")? {
+        // The same step gives the same names, also when it runs again after going back.
+        let slot = usize::try_from(n).ok().and_then(|n| names.get_mut(n));
+        let slot = slot.ok_or_else(|| Error(format!("there is no place {n} to add")))?;
+        *slot = format!("made-{tick}-{n}");
+    }
+    let mut gone: Vec<i64> = world.read("scene.removed", "")?;
+    gone.sort_unstable();
+    gone.dedup();
+    gone.retain(|&n| exists(&names, n));
+    let mut free: Vec<i64> = world.read("scene.free", "")?;
+    for &n in &gone {
+        names[n as usize].clear();
+        free.push(n);
+    }
+    world.arrange("scene.added", &[])?;
+    world.arrange("scene.removed", &[])?;
+    world.write("scene.names", "", names.clone())?;
+    world.write("scene.free", "", free)?;
+    if !gone.is_empty() {
+        for table in tables {
+            table.drop_rows(world, &gone)?;
+        }
+    }
+    Ok(Some(names))
+}

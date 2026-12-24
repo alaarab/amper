@@ -1,0 +1,38 @@
+[package]
+name = "amper_juice"
+description = "Game rules in Juice for Amper"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[features]
+# These belong to examples/practice, which runs Amper's own practice game on rules in Juice.
+agent = ["amper_client/agent"]
+example-window-only = []
+
+[dependencies]
+amper_edit.workspace = true
+amper_physics = { path = "../amper_physics" }
+amper_script = { path = "../amper_script" }
+glam.workspace = true
+
+[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
+juice = { git = "https://github.com/alaarab/juice", rev = "ac991cc47fb3783876fcd819f396ecc770d29c0e" }
+
+[dev-dependencies]
+tempfile = "3"
+amper_client = { path = "../amper_client", features = ["net"] }
+amper_core.workspace = true
+amper_derive.workspace = true
+amper_net.workspace = true
+serde_json.workspace = true
+
+[[example]]
+name = "practice-juice"
+path = "examples/practice/main.rs"
+
+[lints]
+workspace = true
