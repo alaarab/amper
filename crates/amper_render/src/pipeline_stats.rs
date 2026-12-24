@@ -868,6 +868,7 @@ mod tests {
         assert_eq!(beside(Dx12, Some(3), 4), 3);
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn builds_on_threads_come_back_in_index_order() {
         for threads in [1, 3, 16] {
