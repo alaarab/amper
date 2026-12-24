@@ -449,7 +449,8 @@ store.
 
 A shipped game should dial a name, so a server can move without a new build. If players may still need its old
 address, call `transport::set_fallback_host("play.example.com", "192.0.2.7")` once at startup. A native client then
-dials the second host when the first cannot be resolved or does not answer.
+dials the second host when the first cannot be resolved or does not answer. An IPv4 address works on an IPv6-only
+phone network too, if the network has a NAT64 gateway.
 
 The one-call join blocks, so it is native-only. A browser drives `Join::poll` from its own frame loop, and a game
 that reads more than the seat out of its welcome drives `Join` and passes the connection to `MatchLink::connect`.

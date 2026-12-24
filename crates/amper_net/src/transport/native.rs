@@ -14,6 +14,8 @@ mod client;
 mod fallback;
 #[cfg(feature = "client-native")]
 mod fetch;
+#[cfg(feature = "client-native")]
+mod nat64;
 #[cfg(feature = "server")]
 mod server;
 mod ws;

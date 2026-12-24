@@ -7,6 +7,11 @@ change a JSON key.
 
 ## [Unreleased]
 
+### Fixed
+
+- A server given as an IPv4 address, also as the second host of `set_fallback_host`, is reached from a network that has
+  only IPv6 and a NAT64 gateway. Match connections and downloads timed out there.
+
 ## [0.3.22] - 2026-12-24
 
 ### Added

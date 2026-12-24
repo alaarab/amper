@@ -501,6 +501,7 @@ dependencies = [
  "rusqlite",
  "rustls",
  "rustls-acme",
+ "rustls-platform-verifier",
  "serde",
  "serde_json",
  "sha2",

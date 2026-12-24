@@ -110,10 +110,17 @@ stream through cpal.
 
 ## Networking
 
-Name servers by hostname, never by an IPv4 literal. The native transport
-resolves a hostname through the system resolver, which on an IPv6-only
-network returns NAT64 addresses for an IPv4-only server, and binds its
-socket to the family of the address it dials.
+Name servers by hostname where you can. The native transport resolves a
+hostname through the system resolver, which on an IPv6-only network returns
+NAT64 addresses for an IPv4-only server, and binds its socket to the family of
+the address it dials.
+
+Match connections and `amper_net` downloads also reach a server given as an
+IPv4 literal there, such as the second address of `set_fallback_host`. Without
+an IPv4 route they look up the network's NAT64 prefix (RFC 7050) and dial the
+literal behind it. The certificate is still checked against the literal. The
+HTTP clients of `amper_accounts`, `amper_lobby`, `amper_update` and
+`amper_crash` do not do this, so give those a hostname.
 
 ## Type-checking on Linux
 
