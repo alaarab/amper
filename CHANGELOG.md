@@ -7,6 +7,15 @@ change a JSON key.
 
 ## [Unreleased]
 
+### Added
+
+- `settings::reduced_motion()` reports the system preference before startup. A request for less motion now defaults reduced motion to on and screen shake to Off.
+- The `amper:cache-init` line ends with `backend_source` to show whether the graphics API came from a saved setting, the environment or the platform default.
+
+### Fixed
+
+- Deserializing display settings with a preset and no quality block now uses the preset's options.
+
 ## [0.3.22] - 2026-12-24
 
 ### Added

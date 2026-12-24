@@ -178,7 +178,7 @@ impl Default for Resolution {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(from = "SavedDisplay")]
 /// Requested window, presentation and scene quality preferences.
 pub struct DisplaySettings {
     /// Graphics API preference at device startup.
@@ -214,7 +214,32 @@ pub struct DisplaySettings {
     pub quality: Quality,
 }
 
-impl Default for DisplaySettings {
+// Keep an omitted block distinct from a partial block, which uses Quality's
+// own field defaults. Settings::parse_with handles legacy saves separately.
+#[derive(Deserialize)]
+#[serde(default, rename = "DisplaySettings")]
+struct SavedDisplay {
+    backend: Backend,
+    window_mode: WindowMode,
+    monitor: Option<usize>,
+    monitor_name: Option<String>,
+    resolution: Option<Resolution>,
+    present_mode: PresentMode,
+    frame_cap: Option<u32>,
+    frame_cap_auto: bool,
+    cap_unfocused: bool,
+    frame_latency: u32,
+    render_scale: Option<f32>,
+    preset: QualityPreset,
+    #[serde(deserialize_with = "present_quality")]
+    quality: Option<Quality>,
+}
+
+fn present_quality<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Quality>, D::Error> {
+    Quality::deserialize(d).map(Some)
+}
+
+impl Default for SavedDisplay {
     fn default() -> Self {
         use crate::platform::{Desktop, Platform};
         let deck = Desktop.is_steam_deck();
@@ -245,8 +270,34 @@ impl Default for DisplaySettings {
             frame_latency: 1,
             render_scale: None,
             preset,
-            quality: preset.quality(),
+            quality: None,
         }
+    }
+}
+
+impl From<SavedDisplay> for DisplaySettings {
+    fn from(saved: SavedDisplay) -> Self {
+        Self {
+            backend: saved.backend,
+            window_mode: saved.window_mode,
+            monitor: saved.monitor,
+            monitor_name: saved.monitor_name,
+            resolution: saved.resolution,
+            present_mode: saved.present_mode,
+            frame_cap: saved.frame_cap,
+            frame_cap_auto: saved.frame_cap_auto,
+            cap_unfocused: saved.cap_unfocused,
+            frame_latency: saved.frame_latency,
+            render_scale: saved.render_scale,
+            preset: saved.preset,
+            quality: saved.quality.unwrap_or_else(|| saved.preset.quality()),
+        }
+    }
+}
+
+impl Default for DisplaySettings {
+    fn default() -> Self {
+        SavedDisplay::default().into()
     }
 }
 
@@ -547,20 +598,44 @@ fn shake_default(reduced: bool) -> ScreenShake {
     }
 }
 
-fn reduced_motion() -> bool {
+/// The system preference for motion in visual effects.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MotionPreference {
+    /// The system requests less motion.
+    Reduce,
+    /// The system reports no preference.
+    NoPreference,
+    /// The preference is unavailable or the query failed.
+    Unknown,
+}
+
+/// Read the system preference without loading or creating player settings.
+/// On Linux the first query is cached for the process.
+pub fn reduced_motion() -> MotionPreference {
+    match query_reduced_motion() {
+        Some(true) => MotionPreference::Reduce,
+        Some(false) => MotionPreference::NoPreference,
+        None => MotionPreference::Unknown,
+    }
+}
+
+fn query_reduced_motion() -> Option<bool> {
     #[cfg(target_arch = "wasm32")]
     {
-        web_sys::window()
-            .and_then(|w| {
-                w.match_media("(prefers-reduced-motion: reduce)")
-                    .ok()
-                    .flatten()
-            })
-            .is_some_and(|m| m.matches())
+        let window = web_sys::window()?;
+        for (query, reduced) in [
+            ("(prefers-reduced-motion: reduce)", true),
+            ("(prefers-reduced-motion: no-preference)", false),
+        ] {
+            if window.match_media(query).ok()??.matches() {
+                return Some(reduced);
+            }
+        }
+        None
     }
     #[cfg(target_os = "macos")]
     {
-        objc2_app_kit::NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion()
+        Some(objc2_app_kit::NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion())
     }
     #[cfg(target_os = "windows")]
     {
@@ -578,13 +653,13 @@ fn reduced_motion() -> bool {
                 0,
             )
         };
-        ok != 0 && enabled == 0
+        (ok != 0).then_some(enabled == 0)
     }
     #[cfg(target_os = "linux")]
     {
-        static REDUCED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        static REDUCED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
         *REDUCED.get_or_init(|| {
-            std::process::Command::new("timeout")
+            let output = std::process::Command::new("timeout")
                 .args([
                     "0.3",
                     "gsettings",
@@ -593,7 +668,12 @@ fn reduced_motion() -> bool {
                     "enable-animations",
                 ])
                 .output()
-                .is_ok_and(|o| o.status.success() && o.stdout == b"false\n")
+                .ok()?;
+            match output.stdout.as_slice() {
+                b"false\n" if output.status.success() => Some(true),
+                b"true\n" if output.status.success() => Some(false),
+                _ => None,
+            }
         })
     }
     #[cfg(not(any(
@@ -603,7 +683,7 @@ fn reduced_motion() -> bool {
         target_os = "windows"
     )))]
     {
-        false
+        None
     }
 }
 
@@ -630,11 +710,34 @@ fn shake_preferences() {
 
 impl Default for AccessibilitySettings {
     fn default() -> Self {
+        Self::from_motion_preference(reduced_motion())
+    }
+}
+
+impl AccessibilitySettings {
+    fn from_motion_preference(preference: MotionPreference) -> Self {
+        let reduce_motion = preference == MotionPreference::Reduce;
         Self {
-            reduce_motion: false,
-            screen_shake: shake_default(reduced_motion()),
+            reduce_motion,
+            screen_shake: shake_default(reduce_motion),
             flash_intensity: 1.0,
         }
+    }
+}
+
+#[test]
+fn system_motion_sets_both_first_run_defaults() {
+    use MotionPreference::*;
+    for (preference, reduced, shake) in [
+        (Reduce, true, ScreenShake::Off),
+        (NoPreference, false, ScreenShake::Full),
+        (Unknown, false, ScreenShake::Full),
+    ] {
+        let settings = AccessibilitySettings::from_motion_preference(preference);
+        assert_eq!(
+            (settings.reduce_motion, settings.screen_shake),
+            (reduced, shake)
+        );
     }
 }
 
@@ -1572,6 +1675,22 @@ mod tests {
         );
         assert_ne!(desktop.preset, QualityPreset::Mobile);
         assert_ne!(desktop.render_profile().0, crate::render::Preset::Mobile);
+    }
+
+    #[test]
+    fn only_missing_quality_inherits_the_preset() -> Result<(), Error> {
+        let settings: Settings = serde_json::from_str(r#"{"display":{"preset":"low"}}"#)?;
+        assert_eq!(settings.display.quality, QualityPreset::Low.quality());
+        let display: DisplaySettings =
+            serde_json::from_str(r#"{"preset":"low","quality":{"shadow_size":512}}"#)?;
+        assert_eq!(
+            display.quality,
+            Quality {
+                shadow_size: 512,
+                ..Quality::default()
+            }
+        );
+        Ok(())
     }
 
     #[test]
