@@ -1,5 +1,5 @@
 //! Decoding one texture in steps short enough to run between frames.
-use std::{io::Cursor, sync::Arc};
+use std::{collections::VecDeque, io::Cursor, sync::Arc};
 
 use amper_client_core::Error;
 
@@ -21,7 +21,8 @@ type Then = Box<dyn FnOnce(Texture) -> Result<Texture, Error> + Send>;
 pub struct TextureDecoder {
     name: String,
     stage: Stage,
-    then: Option<Then>,
+    /// The callbacks still to run, the next first.
+    then: VecDeque<Then>,
 }
 
 enum Stage {
@@ -35,7 +36,7 @@ enum Stage {
         texture: Texture,
         next: Vec<u8>,
     },
-    /// Only the callback of [`TextureDecoder::then`] is left.
+    /// Only the callbacks of [`TextureDecoder::then`] are left.
     Last(Texture),
     Done(Texture),
     Failed,
@@ -51,7 +52,7 @@ impl TextureDecoder {
                 usage,
                 bytes: bytes.into(),
             },
-            then: None,
+            then: VecDeque::new(),
         }
     }
 
@@ -64,7 +65,7 @@ impl TextureDecoder {
                 texture,
                 next: Vec::new(),
             },
-            then: None,
+            then: VecDeque::new(),
         }
     }
 
@@ -73,21 +74,22 @@ impl TextureDecoder {
         Self {
             name: texture.name.clone(),
             stage: Stage::Last(texture),
-            then: None,
+            then: VecDeque::new(),
         }
     }
 
     /// Changes the finished texture, such as dropping its largest level. The callback is one
-    /// step, however long it takes. A second one runs on the result of the first.
+    /// step, however long it takes. A second one runs on the result of the first, in a step of
+    /// its own. One added to a texture that is already complete runs in the next step.
     #[must_use]
     pub fn then(
         mut self,
         change: impl FnOnce(Texture) -> Result<Texture, Error> + Send + 'static,
     ) -> Self {
-        self.then = Some(match self.then.take() {
-            Some(first) => Box::new(move |texture| change(first(texture)?)),
-            None => Box::new(change),
-        });
+        self.then.push_back(Box::new(change));
+        if let Stage::Done(texture) = self.stage {
+            self.stage = Stage::Last(texture);
+        }
         self
     }
 
@@ -134,10 +136,16 @@ impl TextureDecoder {
                 Some(next) => Stage::Mips { texture, next },
                 None => Stage::Last(texture),
             },
-            Stage::Last(texture) => Stage::Done(match self.then.take() {
-                Some(change) => change(texture)?,
-                None => texture,
-            }),
+            Stage::Last(mut texture) => {
+                if let Some(change) = self.then.pop_front() {
+                    texture = change(texture)?;
+                }
+                if self.then.is_empty() {
+                    Stage::Done(texture)
+                } else {
+                    Stage::Last(texture)
+                }
+            }
             Stage::Done(texture) => Stage::Done(texture),
             Stage::Failed => return Err("decoding has already failed".into()),
         })
@@ -416,6 +424,21 @@ mod tests {
                 Ok(texture)
             });
         assert!(halved.finish()? == expected);
+
+        // Each callback has its step, also one that comes after the last.
+        let rename = |name: &'static str| {
+            move |mut texture: Texture| {
+                texture.name.push_str(name);
+                Ok::<_, Error>(texture)
+            }
+        };
+        let mut decoder = TextureDecoder::decoded(expected)
+            .then(rename(" a"))
+            .then(rename(" b"));
+        assert_eq!([decoder.step()?, decoder.step()?], [false, true]);
+        let mut decoder = decoder.then(rename(" c"));
+        assert!(decoder.step()?);
+        assert_eq!(decoder.finish()?.name, "half a b c");
         Ok(())
     }
 }
