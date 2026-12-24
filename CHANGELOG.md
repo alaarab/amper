@@ -21,6 +21,8 @@ change a JSON key.
   has called `recover` is updated that way.
 - `amper_update::apply` refuses a plan that no longer fits the install, for example after another copy of the game updated
   it. One lock file, `update-manifest.json.lock`, keeps copies apart; it stays in the install directory.
+- `amper_update::apply` checks every download again before it changes a file. Two copies of a game that downloaded at the
+  same time could install a file that was only half there.
 
 ## [0.3.22] - 2026-12-24
 

@@ -573,6 +573,29 @@ fn a_damaged_journal_goes_by_the_manifest_and_the_backups() {
     assert!(!dir.join(JOURNAL).exists());
 }
 
+fn executable(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
+/// Another test that starts a program at the same moment holds every open file for an instant,
+/// also a copied program that was just written.
+fn start(command: &mut std::process::Command) -> std::process::Child {
+    loop {
+        match command.spawn() {
+            Err(error) if error.kind() == io::ErrorKind::ExecutableFileBusy => {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            result => return result.unwrap(),
+        }
+    }
+}
+
 const STARTS: &str = "starts.txt";
 const GAME: &str = if cfg!(windows) { "game.exe" } else { "game" };
 
@@ -599,6 +622,9 @@ fn the_game_a_test_starts() {
     assert!(starts.lines().count() < 10, "{starts}");
     let recovered = recover(exe.parent().unwrap());
     note(&format!("{recovered:?}"));
+    if std::env::var_os("AMPER_UPDATE_FAILED").is_some() {
+        note("no update in this run");
+    }
 }
 
 /// This test program stands in for the game, so both releases of it run. The new one has a byte
@@ -608,7 +634,7 @@ fn the_real_recover_starts_the_right_program_and_never_twice() {
     let game = fs::read(std::env::current_exe().unwrap()).unwrap();
     let releases = ["1", "2"].map(|version| {
         let dir = Dir::new();
-        dir.write("files/a.pak", version);
+        dir.write("files/z.pak", version);
         let mut program = game.clone();
         program.resize(game.len() + usize::from(version == "2"), 0);
         fs::write(dir.0.join("files").join(GAME), program).unwrap();
@@ -622,14 +648,15 @@ fn the_real_recover_starts_the_right_program_and_never_twice() {
     // Starts `program` and returns every start and result, once the last program has ended: all
     // of them hold the pipe that this reads to its end.
     let run = |install: &Dir, program: &str| {
-        std::process::Command::new(install.0.join(program))
+        let mut command = std::process::Command::new(install.0.join(program));
+        command
             .args([
                 "--exact",
                 "tests::the_game_a_test_starts",
                 "--test-threads=1",
             ])
-            .output()
-            .unwrap();
+            .stdout(std::process::Stdio::piped());
+        start(&mut command).wait_with_output().unwrap();
         let starts = install.read(STARTS);
         fs::remove_file(install.0.join(STARTS)).unwrap();
         starts.lines().map(str::to_owned).collect::<Vec<_>>()
@@ -637,12 +664,7 @@ fn the_real_recover_starts_the_right_program_and_never_twice() {
     let waiting = || {
         let install = Dir::new();
         update(&install.0, &releases[0].0).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = fs::Permissions::from_mode(0o755);
-            fs::set_permissions(install.0.join(GAME), mode).unwrap();
-        }
+        executable(&install.0.join(GAME));
         let remote = v2.manifest().unwrap();
         let plan = plan(&install.0, &remote).unwrap();
         download(&install.0, &plan, &mut fetch_from(&v2), &mut |_| {}).unwrap();
@@ -659,7 +681,7 @@ fn the_real_recover_starts_the_right_program_and_never_twice() {
     let starts = run(&install, GAME);
     assert_eq!(starts, [GAME, waiting_name, GAME, "Ok(Nothing)"]);
     assert_eq!(
-        (install.read("a.pak").as_str(), size(&install)),
+        (install.read("z.pak").as_str(), size(&install)),
         ("2", new_size)
     );
 
@@ -670,13 +692,30 @@ fn the_real_recover_starts_the_right_program_and_never_twice() {
 
     // The hand-over fails: the old release comes back, and it is what starts.
     let install = waiting();
-    install.write("a.pak", "damaged");
+    install.write("z.pak", "damaged");
     let starts = run(&install, waiting_name);
-    assert_eq!(starts, [waiting_name, GAME, "Ok(Nothing)"]);
+    let refuses = "no update in this run";
+    assert_eq!(starts, [waiting_name, GAME, "Ok(Nothing)", refuses]);
     assert_eq!(
-        (install.read("a.pak").as_str(), size(&install)),
+        (install.read("z.pak").as_str(), size(&install)),
         ("1", new_size - 1)
     );
+
+    // Another program placed the files and stopped before the last one. The new program puts the
+    // old one back, so it must not go on itself.
+    let install = Dir::new();
+    update(&install.0, &releases[0].0).unwrap();
+    executable(&install.0.join(GAME));
+    let remote = v2.manifest().unwrap();
+    let plan = plan(&install.0, &remote).unwrap();
+    download(&install.0, &plan, &mut fetch_from(&v2), &mut |_| {}).unwrap();
+    let swap = Swap::begin(&install.0, &remote, &plan, None, false, &mut || Ok(())).unwrap();
+    swap.place(&install.0, &mut || Ok(())).unwrap();
+    let last = install.0.join("z.pak");
+    fs::rename(install.0.join("z.pak.update-old"), last).unwrap();
+    let starts = run(&install, GAME);
+    assert_eq!(starts, [GAME, GAME, "Ok(Nothing)"]);
+    assert_eq!(size(&install), new_size - 1);
 }
 
 /// An install of v1 whose update to v2 stopped with everything new but the program.
@@ -697,7 +736,7 @@ fn a_game_installed_again_over_a_cut_update_stays_as_installed() {
     let (_, v3) = release(&[("a.pak", "a3"), ("game.exe", "exe v3")], "v3");
     install.write("a.pak", "a3");
     install.write("game.exe", "exe v3");
-    install.write(LOCAL_MANIFEST, &v3.to_json());
+    fs::write(install.0.join(LOCAL_MANIFEST), v3.to_json()).unwrap();
     assert_eq!(recover(&install.0).unwrap(), Recovered::Nothing);
     assert_eq!(install.read("a.pak"), "a3");
     assert_eq!(install.read("game.exe"), "exe v3");
@@ -717,6 +756,79 @@ fn a_file_changed_after_the_last_step_is_fetched_by_the_next_update() {
     let paths: Vec<_> = plan(dir, &v2).unwrap().files;
     assert_eq!(paths.len(), 1);
     assert_eq!(paths[0].path, "a.pak");
+}
+
+#[test]
+fn a_download_that_another_copy_cut_short_is_not_installed() {
+    let (v1, _) = release(&[("a.pak", "a1"), ("game.exe", "exe v1")], "v1");
+    let (v2, _) = release(&[("a.pak", "a2"), ("game.exe", "exe v2")], "v2");
+    let (install, remote, plan) = ready_to_swap(&v1.0, &Release::new(&v2.0));
+    let staged = &plan
+        .files
+        .iter()
+        .find(|f| f.path == "game.exe")
+        .unwrap()
+        .sha256;
+    install.write(&format!("{STAGING_DIR}/{staged}"), "exe");
+    assert!(apply(&install.0, &remote, &plan).is_err());
+    assert_eq!(install.read("game.exe"), "exe v1");
+    assert_eq!(install.read("a.pak"), "a1");
+}
+
+#[test]
+fn an_update_whose_manifest_went_missing_is_still_finished_or_undone() {
+    for whole in [false, true] {
+        let (install, (_, v2), _) = interrupted_before_the_program();
+        let dir = &install.0;
+        if whole {
+            fs::rename(dir.join("game.exe.update-new"), dir.join("game.exe")).unwrap();
+        }
+        fs::remove_file(dir.join(LOCAL_MANIFEST)).unwrap();
+        let recovered = recover(dir).unwrap();
+        if whole {
+            assert_eq!(recovered, Recovered::Finished);
+            assert_eq!(fs::read(dir.join(LOCAL_MANIFEST)).unwrap(), v2.to_json());
+        } else {
+            assert_eq!(recovered, Recovered::Undone);
+            assert_eq!(install.read("a.pak"), "a1");
+        }
+    }
+}
+
+#[test]
+fn a_release_whose_program_never_takes_over_is_not_offered_again_that_day() {
+    let (install, (_, mut v2), _) = interrupted_before_the_program();
+    let dir = &install.0;
+    let start = || repair(dir, Some("game.exe"), &mut || Ok(())).unwrap();
+    assert!(matches!(start(), Repair::HandOver(_)));
+    assert!(matches!(start(), Repair::Done(Recovered::Undone)));
+    // Another server gives the same release with a pin of its own.
+    v2.pins = vec!["0".repeat(64)];
+    assert!(plan(dir, &v2).unwrap().is_empty());
+    let (_, v3) = release(&[("a.pak", "a3"), ("game.exe", "exe v3")], "v3");
+    assert_eq!(plan(dir, &v3).unwrap().files.len(), 2);
+
+    let refused = fs::File::options()
+        .write(true)
+        .open(dir.join("update-manifest.json.refused"))
+        .unwrap();
+    let yesterday = std::time::SystemTime::now() - std::time::Duration::from_secs(25 * 60 * 60);
+    refused.set_modified(yesterday).unwrap();
+    assert_eq!(plan(dir, &v2).unwrap().files.len(), 2);
+}
+
+#[test]
+fn a_file_in_place_of_a_directory_can_be_undone() {
+    let (v1, _) = release(&[("game.exe", "exe v1"), ("maps/one", "1")], "v1");
+    let (v2, _) = release(&[("game.exe", "exe v2"), ("maps", "packed")], "v2");
+    let (install, remote, plan) = ready_to_swap(&v1.0, &Release::new(&v2.0));
+    let dir = &install.0;
+    let swap = Swap::begin(dir, &remote, &plan, Some("game.exe"), true, &mut || Ok(())).unwrap();
+    swap.place(dir, &mut || Ok(())).unwrap();
+    assert_eq!(install.read("maps"), "packed");
+    assert_eq!(undo_waiting(dir).unwrap(), Recovered::Undone);
+    assert_eq!(install.read("maps/one"), "1");
+    assert_eq!(install.read("game.exe"), "exe v1");
 }
 
 #[test]
@@ -762,6 +874,16 @@ fn two_copies_of_the_game_leave_each_others_update_alone() {
     assert_eq!(install.read("a.pak.update-old"), "a1");
     assert_eq!(install.read("game.exe.update-new"), "exe v2");
 
+    // One that is half done, with nothing waiting, would be undone if the lock did not hold.
+    let (half, _, _) = interrupted_before_the_program();
+    fs::remove_file(half.0.join("game.exe.update-new")).unwrap();
+    let held = lock(&half.0, 0).unwrap();
+    cleanup(&half.0);
+    assert_eq!(half.read("a.pak"), "a2");
+    drop(held);
+    cleanup(&half.0);
+    assert_eq!(half.read("a.pak"), "a1");
+
     // Once it is done, a plan the second copy made before no longer fits.
     let mut rename = |from: &Path, to: &Path| fs::rename(from, to);
     take_name(dir, 0, &mut rename, &mut || Ok(())).unwrap();
@@ -799,22 +921,19 @@ fn a_file_in_use_is_replaced_and_put_back() {
     let (v2, _) = release(&[(used, "new"), ("z.exe", "exe v2")], "v2");
     let v2 = Release::new(&v2.0);
 
-    for whole in [false, true] {
+    // Stopped before the file's turn, stopped after it, and not stopped.
+    for (placed, whole) in [(false, false), (true, false), (true, true)] {
         let (install, remote, plan) = ready_to_swap(&v1.0, &v2);
         let dir = &install.0;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(dir.join(used), fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        executable(&dir.join(used));
         let before = hash_file(&dir.join(used)).unwrap();
-        let mut running = std::process::Command::new(dir.join(used))
+        let mut command = std::process::Command::new(dir.join(used));
+        command
             .args(["--exact", "tests::the_file_a_test_keeps_in_use"])
             .args(["--nocapture", "--test-threads=1"])
             .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
+            .stdout(Stdio::piped());
+        let mut running = start(&mut command);
         let mut seen = String::new();
         let out = running.stdout.as_mut().unwrap();
         while !seen.contains("running") {
@@ -824,8 +943,12 @@ fn a_file_in_use_is_replaced_and_put_back() {
         }
 
         let swap = Swap::begin(dir, &remote, &plan, Some("z.exe"), true, &mut || Ok(())).unwrap();
-        swap.place(dir, &mut || Ok(())).unwrap();
-        assert_eq!(install.read(used), "new");
+        if placed {
+            swap.place(dir, &mut || Ok(())).unwrap();
+            assert_eq!(install.read(used), "new");
+        } else {
+            fs::hard_link(dir.join(used), dir.join("used.exe.update-old")).unwrap();
+        }
         let result = if whole {
             let mut rename = |from: &Path, to: &Path| fs::rename(from, to);
             take_name(dir, 0, &mut rename, &mut || Ok(()))
@@ -841,8 +964,14 @@ fn a_file_in_use_is_replaced_and_put_back() {
             assert_eq!(result.unwrap(), Recovered::Undone);
             assert_eq!(hash_file(&dir.join(used)).unwrap(), before);
         }
-        // Nothing uses the copies any more.
-        cleanup(dir);
+        // Nothing uses the copies any more, except perhaps a virus scanner for a moment.
+        for _ in 0..20 {
+            cleanup(dir);
+            if fs::read_dir(dir).unwrap().count() == 4 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
         let mut left: Vec<_> = fs::read_dir(dir)
             .unwrap()
             .map(|item| item.unwrap().file_name().into_string().unwrap())

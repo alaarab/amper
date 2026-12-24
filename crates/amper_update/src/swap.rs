@@ -50,8 +50,15 @@ pub(crate) const AWAY_SUFFIX: &str = ".update-away";
 /// again, and a game that starts itself again after one would never stop.
 const FAILED_ENV: &str = "AMPER_UPDATE_FAILED";
 
+/// Names the release whose program ended twice before it could take its name. It is not offered
+/// again for a day ([refused]).
+pub(crate) const REFUSED: &str = "update-manifest.json.refused";
+
 /// Whether this program calls [recover], so that a new one can be left waiting.
 static RECOVERS: AtomicBool = AtomicBool::new(false);
+
+/// Like [FAILED_ENV], when this process itself could not hand over.
+static FAILED: AtomicBool = AtomicBool::new(false);
 
 /// What [recover] did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -92,6 +99,8 @@ struct Placed {
 /// The swap in `dir`. Whoever has one holds the [lock].
 pub(crate) struct Swap {
     journal: Journal,
+    /// The new manifest is in place, which comes after every file.
+    recorded: bool,
 }
 
 impl Swap {
@@ -112,7 +121,11 @@ impl Swap {
             let target = target(dir, &entry.path)?;
             // A copy left by an update before this one must not pass for this one's backup.
             step()?;
-            remove(&old_path(&target))?;
+            let old = old_path(&target);
+            if remove(&old).is_err() {
+                // It may be in use, or a directory.
+                move_away(&old, &target)?;
+            }
             files.push(Placed {
                 program: is_program(&entry.path),
                 path: entry.path.clone(),
@@ -134,7 +147,10 @@ impl Swap {
         step()?;
         put(&temp, &dir.join(JOURNAL))?;
         sync_dir(dir);
-        Ok(Self { journal })
+        Ok(Self {
+            journal,
+            recorded: false,
+        })
     }
 
     /// The swap an earlier process left. `None` when there is none, also after a journal that
@@ -152,7 +168,8 @@ impl Swap {
         };
         let now = manifest_hash(dir)?;
         let new = hex(&Sha256::digest(journal.release.to_json()));
-        if now != journal.before && now.as_ref() != Some(&new) {
+        // A missing manifest is not a new install: a stop while it was replaced can leave none.
+        if now.is_some() && now != journal.before && now.as_ref() != Some(&new) {
             for file in &journal.files {
                 let target = target(dir, &file.path)?;
                 let _ = remove(&old_path(&target));
@@ -161,7 +178,8 @@ impl Swap {
             close(dir)?;
             return Ok(None);
         }
-        Ok(Some(Self { journal }))
+        let recorded = now.as_ref() == Some(&new) && now != journal.before;
+        Ok(Some(Self { journal, recorded }))
     }
 
     /// Places every staged file, or leaves the program waiting beside the running one.
@@ -171,7 +189,7 @@ impl Swap {
         for file in &self.journal.files {
             *uses.entry(&file.sha256).or_default() += 1;
         }
-        for file in &self.journal.files {
+        for (n, file) in self.journal.files.iter().enumerate() {
             let target = target(dir, &file.path)?;
             let mut staged = staging.join(&file.sha256);
             let left = uses.get_mut(file.sha256.as_str()).expect("counted above");
@@ -207,7 +225,8 @@ impl Swap {
                     }
                 }
             }
-            if file.program {
+            if n + 1 == self.journal.files.len() {
+                // The last one says that the others are there.
                 self.sync(dir);
             }
             step()?;
@@ -244,6 +263,9 @@ impl Swap {
 
     /// Whether the last file is the new one, so all of them were placed.
     fn settled(&self, dir: &Path) -> io::Result<bool> {
+        if self.recorded {
+            return Ok(true);
+        }
         self.journal
             .files
             .last()
@@ -265,13 +287,8 @@ impl Swap {
         Ok(Recovered::Finished)
     }
 
-    /// Records the new release, deletes the files it dropped and closes the journal.
+    /// Deletes the files the new release dropped, records it and closes the journal.
     pub(crate) fn finish(self, dir: &Path, step: Step) -> io::Result<()> {
-        let temp = dir.join(format!("{LOCAL_MANIFEST}.tmp"));
-        step()?;
-        write_synced(&temp, self.journal.release.to_json().as_bytes())?;
-        step()?;
-        put(&temp, &dir.join(LOCAL_MANIFEST))?;
         for path in self
             .journal
             .removed
@@ -282,6 +299,11 @@ impl Swap {
             let _ = remove(&dir.join(&path));
             remove_empty_parents(dir, &path);
         }
+        let temp = dir.join(format!("{LOCAL_MANIFEST}.tmp"));
+        step()?;
+        write_synced(&temp, &self.journal.release.to_json())?;
+        step()?;
+        put(&temp, &dir.join(LOCAL_MANIFEST))?;
         sync_dir(dir);
         step()?;
         close(dir)
@@ -336,15 +358,25 @@ impl Placed {
             return Ok(());
         }
         let old = old_path(&target);
-        if fs::symlink_metadata(&old).is_ok() {
-            let hash = patient(|| hash_file(&old))?;
-            // Its turn had not come when both are the same; the file may be in use.
-            if !holds(&target, &hash)? {
-                step()?;
-                put(&old, &target)?;
+        if old.is_dir() {
+            // The release has a file where a directory was.
+            step()?;
+            if self.is_new(dir)? {
+                remove(&target)?;
             }
             step()?;
-            return remove(&old);
+            return patient(|| fs::rename(&old, &target));
+        }
+        if fs::symlink_metadata(&old).is_ok() {
+            let hash = patient(|| hash_file(&old))?;
+            step()?;
+            if holds(&target, &hash)? {
+                // Its turn had not come. Both names can be of one file in use, which Windows may
+                // not delete; cleanup does it later.
+                let _ = remove(&old);
+                return Ok(());
+            }
+            return put(&old, &target);
         }
         if self.is_new(dir)? || fs::symlink_metadata(&target).is_err() {
             return Err(invalid(format!(
@@ -385,8 +417,10 @@ pub fn recover(dir: &Path) -> io::Result<Recovered> {
         });
         // Not relaunch: that would start this waiting program again when the old release came
         // back, because Windows cannot delete a file that runs.
-        let mut start = Command::new(&program);
-        if !matches!(took, Ok(Recovered::Finished | Recovered::Nothing)) {
+        let mut start = Command::new(program);
+        if matches!(took, Ok(Recovered::Finished | Recovered::Nothing)) {
+            start.env_remove(FAILED_ENV);
+        } else {
             start.env(FAILED_ENV, "1");
         }
         let started = start.args(args()).spawn();
@@ -395,19 +429,64 @@ pub fn recover(dir: &Path) -> io::Result<Recovered> {
     if !interrupted(dir) {
         return Ok(Recovered::Nothing);
     }
+    // Both before anything moves: afterwards the system may name this program differently.
+    let exe = std::env::current_exe()?;
+    let running = running_program(dir);
+    // The file this process was started from may be of the other release by the end.
+    let start_again = || -> io::Result<Recovered> {
+        Command::new(&exe).args(args()).spawn()?;
+        std::process::exit(0)
+    };
     let held = lock(dir, LOCK_TRIES)?;
-    let running = running_program(dir).filter(|_| !updates_off());
-    match repair(dir, running.as_deref(), &mut || Ok(()))? {
-        Repair::Done(done) => Ok(done),
-        Repair::HandOver(program) => {
+    if !interrupted(dir) {
+        // Another copy finished it while this one waited.
+        drop(held);
+        return if running.is_some() {
+            start_again()
+        } else {
+            Ok(Recovered::Nothing)
+        };
+    }
+    let before = match &running {
+        Some(path) => Some(patient(|| hash_file(&target(dir, path)?))?),
+        None => None,
+    };
+    let may_hand_over = running.as_deref().filter(|_| !updates_off());
+    let done = match repair(dir, may_hand_over, &mut || Ok(())) {
+        Ok(Repair::Done(done)) => done,
+        Ok(Repair::HandOver(program)) => {
             drop(held);
             if relaunch(&program, args(), &[]).is_ok() {
                 std::process::exit(0);
             }
+            FAILED.store(true, Ordering::Relaxed);
             let _held = lock(dir, LOCK_TRIES)?;
-            undo_waiting(dir)
+            return undo_waiting(dir);
+        }
+        // Every file is new and only the record is missing, for example on a full disk. That is
+        // no reason not to play; the next start tries again.
+        Err(_) if complete(dir).unwrap_or(false) => Recovered::Finished,
+        Err(error) => return Err(error),
+    };
+    if let (Recovered::Undone, Some(path), Some(before)) = (done, &running, before)
+        && !holds(&target(dir, path)?, &before)?
+    {
+        drop(held);
+        return start_again();
+    }
+    Ok(done)
+}
+
+fn complete(dir: &Path) -> io::Result<bool> {
+    let Some(swap) = Swap::open(dir)? else {
+        return Ok(false);
+    };
+    for file in &swap.journal.files {
+        if !file.is_new(dir)? {
+            return Ok(false);
         }
     }
+    Ok(true)
 }
 
 /// Whether a swap was left in `dir`. Needs no lock, so an install that cannot be written starts.
@@ -420,9 +499,31 @@ pub(crate) fn can_wait() -> bool {
     cfg!(windows) && RECOVERS.load(Ordering::Relaxed)
 }
 
-/// Whether this program was started because a hand-over failed ([FAILED_ENV]).
+/// Whether a hand-over failed for this process, or for the one that started it ([FAILED_ENV]).
 pub(crate) fn hand_over_failed() -> bool {
-    std::env::var_os(FAILED_ENV).is_some()
+    FAILED.load(Ordering::Relaxed) || std::env::var_os(FAILED_ENV).is_some()
+}
+
+/// Whether the program of `release` ended before it could take its name, less than a day ago.
+/// After that it gets another chance, because something passing may have stopped it.
+pub(crate) fn refused(dir: &Path, release: &Manifest) -> bool {
+    let path = dir.join(REFUSED);
+    let recent = fs::metadata(&path)
+        .and_then(|meta| meta.modified())
+        .is_ok_and(|at| {
+            at.elapsed()
+                .is_ok_and(|age| age < Duration::from_secs(24 * 60 * 60))
+        });
+    recent && fs::read_to_string(&path).is_ok_and(|id| id == release_id(release))
+}
+
+/// The same for one release from every server: they fill in their own pins and regions.
+fn release_id(release: &Manifest) -> String {
+    let mut release = release.clone();
+    release.pins.clear();
+    release.regions.clear();
+    release.signature = Default::default();
+    hex(&Sha256::digest(release.to_json()))
 }
 
 /// Puts the old release back when the new program is still waiting; otherwise like [recover],
@@ -466,10 +567,15 @@ pub(crate) fn repair(dir: &Path, running: Option<&str>, step: Step) -> io::Resul
     if running
         .zip(program)
         .is_some_and(|(running, program)| running.eq_ignore_ascii_case(program))
-        && !tried.exists()
         && let Some(program) = swap.waiting(dir)?
     {
         step()?;
+        if tried.exists() {
+            fs::write(dir.join(REFUSED), release_id(&swap.journal.release))?;
+            return swap
+                .undo(dir, step)
+                .map(|()| Repair::Done(Recovered::Undone));
+        }
         File::create(&tried)?;
         return Ok(Repair::HandOver(program));
     }
@@ -486,8 +592,14 @@ pub(crate) fn take_name(
     step: Step,
 ) -> io::Result<Recovered> {
     let _held = lock(dir, LOCK_TRIES)?;
+    let left = interrupted(dir);
     let Some(swap) = Swap::open(dir)? else {
-        return Ok(Recovered::Nothing);
+        // With a journal this program cannot read, the old release stays.
+        return Ok(if left {
+            Recovered::Undone
+        } else {
+            Recovered::Nothing
+        });
     };
     if swap.settled(dir)? {
         return swap.settle(dir, step);
@@ -555,7 +667,11 @@ pub(crate) fn lock(dir: &Path, mut tries: u32) -> io::Result<File> {
         match file.try_lock() {
             Ok(()) => return Ok(file),
             // This file system has no locks; an update there works as long as one copy runs.
-            Err(TryLockError::Error(error)) if error.kind() == io::ErrorKind::Unsupported => {
+            // Linux says ENOLCK for some network drives.
+            Err(TryLockError::Error(error))
+                if error.kind() == io::ErrorKind::Unsupported
+                    || cfg!(target_os = "linux") && error.raw_os_error() == Some(37) =>
+            {
                 return Ok(file);
             }
             Err(TryLockError::WouldBlock) if tries > 0 => tries -= 1,
@@ -610,16 +726,38 @@ fn put(from: &Path, to: &Path) -> io::Result<()> {
 
 /// Frees the name of a file in use.
 fn put_away(path: &Path) -> io::Result<PathBuf> {
+    move_away(path, path)
+}
+
+/// Renames `path` to a free name that [cleanup](crate::cleanup) clears for `target`.
+fn move_away(path: &Path, target: &Path) -> io::Result<PathBuf> {
     // An earlier one may still be in use as well.
-    let away = away_paths(path)
-        .find(|away| fs::remove_file(away).is_ok() || !away.exists())
+    let away = away_paths(target)
+        .find(|away| fs::remove_file(away).is_ok() || fs::symlink_metadata(away).is_err())
         .ok_or(io::ErrorKind::ResourceBusy)?;
     fs::rename(path, &away)?;
     Ok(away)
 }
 
 pub(crate) fn away_paths(target: &Path) -> impl Iterator<Item = PathBuf> {
-    (0..4).map(|n| beside(target, &format!(".{n}{AWAY_SUFFIX}")))
+    (0..4).map(move |n| beside(target, &format!(".{n}{AWAY_SUFFIX}")))
+}
+
+/// Checks the downloads again under the [lock]: another copy that downloads at the same time
+/// uses the same names, and can have put a part of a file there.
+pub(crate) fn check_staged(dir: &Path, plan: &Plan) -> io::Result<()> {
+    let staging = dir.join(STAGING_DIR);
+    for sha256 in plan
+        .files
+        .iter()
+        .map(|file| &file.sha256)
+        .collect::<BTreeSet<_>>()
+    {
+        if !holds(&staging.join(sha256), sha256)? {
+            return Err(invalid("a download is missing or damaged; update again"));
+        }
+    }
+    Ok(())
 }
 
 /// Whether `path` is a file with this hash. A file that cannot be read is an error, not a no:

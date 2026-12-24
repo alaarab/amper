@@ -3,9 +3,9 @@ use crate::{
     manifest::{hex, invalid},
     safe_path,
     swap::{
-        JOURNAL_TEMP, LOCK_TRIES, Recovered, Swap, away_paths, can_wait, hand_over_failed,
-        interrupted, lock, new_path, old_path, repair_unless_waiting, running_program,
-        undo_waiting,
+        JOURNAL_TEMP, LOCK_TRIES, Recovered, Swap, away_paths, can_wait, check_staged,
+        hand_over_failed, interrupted, lock, new_path, old_path, refused, repair_unless_waiting,
+        running_program, undo_waiting,
     },
     updates_off,
 };
@@ -42,9 +42,10 @@ impl Plan {
 /// contents hash the same, so only an install without that manifest reads every file. A file
 /// that manifest lists and `remote` does not is one an earlier release put there, and goes;
 /// anything else in the directory is not the updater's and stays. With updates off
-/// ([updates_off]) the plan is empty.
+/// ([updates_off]) the plan is empty. So it is for a day when the program of `remote` ended
+/// twice before it could take over ([recover](crate::recover)): the player keeps the old one.
 pub fn plan(dir: &Path, remote: &Manifest) -> io::Result<Plan> {
-    if updates_off() {
+    if updates_off() || refused(dir, remote) {
         return Ok(Plan {
             version: remote.version.clone(),
             files: Vec::new(),
@@ -326,19 +327,23 @@ pub fn apply(dir: &Path, remote: &Manifest, plan: &Plan) -> io::Result<()> {
     }
     let program = running_program(dir);
     let steps = &mut || Ok(());
-    let result =
-        Swap::begin(dir, remote, plan, program.as_deref(), can_wait(), steps).and_then(|swap| {
-            match swap.place(dir, &mut || Ok(())) {
-                Ok(()) if swap.waits() => Ok(()),
-                Ok(()) => swap.finish(dir, &mut || Ok(())),
-                Err(error) => Err(match swap.undo(dir, &mut || Ok(())) {
-                    Ok(()) => error,
-                    Err(undo) => io::Error::other(format!(
-                        "the update failed ({error}) and is not fully undone ({undo}); \
+    let result = check_staged(dir, plan)
+        .and_then(|()| Swap::begin(dir, remote, plan, program.as_deref(), can_wait(), steps))
+        .and_then(|swap| match swap.place(dir, &mut || Ok(())) {
+            Ok(()) if swap.waits() => Ok(()),
+            Ok(()) => swap.finish(dir, &mut || Ok(())).map_err(|error| {
+                io::Error::other(format!(
+                    "the update is in place but could not be recorded ({error}); \
                          close the game and start it again"
-                    )),
-                }),
-            }
+                ))
+            }),
+            Err(error) => Err(match swap.undo(dir, &mut || Ok(())) {
+                Ok(()) => error,
+                Err(undo) => io::Error::other(format!(
+                    "the update failed ({error}) and is not fully undone ({undo}); \
+                         close the game and start it again"
+                )),
+            }),
         });
     let _ = fs::remove_dir_all(dir.join(STAGING_DIR));
     result
@@ -353,7 +358,8 @@ pub fn cleanup(dir: &Path) {
     if !interrupted(dir) && !dir.join(LOCAL_MANIFEST).exists() {
         return;
     }
-    let Ok(_held) = lock(dir, 0) else { return };
+    // Half a second: this must not wait for a whole update.
+    let Ok(_held) = lock(dir, 5) else { return };
     if !repair_unless_waiting(dir).unwrap_or(false) {
         return;
     }

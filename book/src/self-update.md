@@ -76,13 +76,15 @@ Windows cannot replace a program that runs. There `apply` leaves the new one bes
 
 1. `relaunch`, or `recover` at the next start, starts the new program under its waiting name. The old one exits.
 2. `recover` in the new program waits up to a minute for the old one to close, takes its name and starts it with the same arguments.
-3. If that fails, for example because a second copy of the game stays open, the old release comes back and starts. `apply` then refuses in that run, so a game that relaunches by itself does not go round in circles. A new program that never gets that far is tried once more at the next start, and then the old release comes back.
+3. If that fails, for example because a second copy of the game stays open, the old release comes back and starts. `apply` then refuses in that run, so a game that relaunches by itself does not go round in circles. A new program that never gets that far is tried once more at the next start, and then the old release comes back. `plan` then finds nothing to do for that release for a day, so the player keeps playing the old one. A newer release is offered as usual.
 
 A program that never calls `recover` is not left waiting: `apply` renames the running one away and puts the new one in its place, and a stop between those two renames leaves no program.
 
 Windows can only rename a loaded library too. If a release changes a DLL that the program loads at its start, a stop between those two renames leaves the DLL missing, and the program cannot start to repair it. The game then has to be installed again. Load such a library on demand to avoid that.
 
 `cleanup` also repairs an update that was cut short, but it never starts or ends a program, and it leaves a new program that waits alone. It is no replacement for `recover`.
+
+`recover` can also start the game again when another copy finished the update in the meantime, or when it put back the file of the very program that runs.
 
 Installing the game again over an unfinished update is safe: `recover` sees the other manifest and leaves the new files alone.
 
