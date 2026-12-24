@@ -440,12 +440,41 @@ mod keyboard {
     }
 }
 
+/// Whether an interruption of the audio session began and sound has not resumed since.
+#[cfg(any(target_os = "ios", test))]
+#[derive(Default)]
+struct Outstanding(std::cell::Cell<bool>);
+
+#[cfg(any(target_os = "ios", test))]
+impl Outstanding {
+    fn began(&self) {
+        self.0.set(true);
+    }
+
+    /// iOS reported the end. Sound resumes by itself only if iOS says so and `activate` gets the
+    /// session back, which it cannot in the background.
+    fn ended(&self, should_resume: bool, activate: impl FnOnce() -> bool) {
+        if should_resume && self.0.get() && activate() {
+            self.0.set(false);
+        }
+    }
+
+    /// The player is back in the app. Runs `post`, which makes the stream start, unless there is
+    /// nothing to resume or something still holds the session.
+    fn recover(&self, activate: impl FnOnce() -> bool, post: impl FnOnce()) {
+        if self.0.get() && activate() {
+            self.0.set(false);
+            post();
+        }
+    }
+}
+
 /// Sound that comes back after something else took the audio session. The output stream stops
 /// when an interruption begins and starts again only on a notice that it ended and the app
 /// should resume. iOS does not always send one, and never does when it ended the session itself
-/// because it suspended the app (iOS 15 and earlier). So an app in the foreground sends that
-/// notice for itself: the stream then activates the session and starts, or stays stopped if
-/// something still holds the session, such as a call. A running stream ignores it.
+/// because it suspended the app (iOS 15 and earlier). Or it says not to resume, which asks the app
+/// to wait for the player. So when the player returns to an app whose sound has not resumed, the
+/// app sends that notice for itself, once nothing else holds the session, such as a call.
 #[cfg(target_os = "ios")]
 #[allow(unsafe_code)]
 mod interruption {
@@ -461,6 +490,11 @@ mod interruption {
         AVAudioSessionInterruptionType, AVAudioSessionInterruptionTypeKey,
     };
     use objc2_foundation::NSString;
+
+    thread_local! {
+        // Everything here runs on the main thread.
+        static OUTSTANDING: super::Outstanding = super::Outstanding::default();
+    }
 
     define_class!(
         // SAFETY: NSObject has no subclassing requirements, and the class adds no ivars.
@@ -479,6 +513,26 @@ mod interruption {
                 unsafe {
                     let info: Option<Retained<AnyObject>> = msg_send![note, userInfo];
                     let Some(info) = info else { return };
+                    if let Some(key) = AVAudioSessionInterruptionTypeKey {
+                        let kind: Option<Retained<AnyObject>> =
+                            msg_send![&*info, objectForKey: key];
+                        let kind: Option<usize> =
+                            kind.map(|kind| msg_send![&*kind, unsignedIntegerValue]);
+                        if kind == Some(AVAudioSessionInterruptionType::Began.0) {
+                            OUTSTANDING.with(super::Outstanding::began);
+                        } else if kind == Some(AVAudioSessionInterruptionType::Ended.0) {
+                            let options: Option<Retained<AnyObject>> =
+                                match AVAudioSessionInterruptionOptionKey {
+                                    Some(key) => msg_send![&*info, objectForKey: key],
+                                    None => None,
+                                };
+                            let options: usize = options
+                                .map_or(0, |value| msg_send![&*value, unsignedIntegerValue]);
+                            let resume = AVAudioSessionInterruptionOptions(options)
+                                .contains(AVAudioSessionInterruptionOptions::ShouldResume);
+                            OUTSTANDING.with(|state| state.ended(resume, activate));
+                        }
+                    }
                     // By name: these two exist only on some iOS versions.
                     let suspended = [
                         ("AVAudioSessionInterruptionWasSuspendedKey", 1_usize),
@@ -533,7 +587,18 @@ mod interruption {
         }
     }
 
+    /// Resumes sound that an interruption stopped, if nothing did yet.
     pub(super) fn resume() {
+        OUTSTANDING.with(|state| state.recover(activate, post_end));
+    }
+
+    /// Whether the app has the audio session again.
+    fn activate() -> bool {
+        // SAFETY: the shared session lives as long as the app.
+        unsafe { AVAudioSession::sharedInstance().setActive_error(true) }.is_ok()
+    }
+
+    fn post_end() {
         // SAFETY: Foundation calls on live objects. The user info has the keys and NSNumber
         // values the system sends with this notification.
         unsafe {
@@ -561,9 +626,9 @@ mod interruption {
     }
 }
 
-/// Starts sound that an interruption stopped, if nothing holds the audio session any more. The
-/// client calls it on the main thread when the app is active again. It does nothing to sound
-/// that is playing.
+/// Starts sound that an interruption stopped and that has not resumed since, if nothing holds the
+/// audio session any more. The client calls it on the main thread when the app is active again.
+/// Without such an interruption it does nothing.
 #[cfg(target_os = "ios")]
 pub fn resume_audio() {
     interruption::resume();
@@ -700,6 +765,41 @@ mod tests {
             insets([1688, 780], [1500, 738], [94, 0], 2.),
             [0., 47., 21., 47.]
         );
+    }
+
+    #[test]
+    fn the_player_returning_resumes_only_sound_that_is_still_interrupted() {
+        let state = Outstanding::default();
+        let recovers = |activates: bool| {
+            let mut sent = false;
+            state.recover(
+                || activates,
+                || {
+                    sent = true;
+                    // The observer hears the notice it sends.
+                    state.ended(true, || true);
+                },
+            );
+            sent
+        };
+        assert!(!recovers(true), "nothing was interrupted");
+
+        state.began();
+        assert!(!recovers(false), "a call still holds the session");
+        assert!(recovers(true), "iOS reported no end");
+        assert!(!recovers(true), "sound is back");
+
+        state.began();
+        state.ended(false, || panic!("iOS said not to resume"));
+        assert!(recovers(true), "the player came back");
+
+        state.began();
+        state.ended(true, || true);
+        assert!(!recovers(true), "sound resumed at the end");
+
+        state.began();
+        state.ended(true, || false);
+        assert!(recovers(true), "the session was out of reach at the end");
     }
 
     #[test]

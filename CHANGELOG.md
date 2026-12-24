@@ -45,8 +45,8 @@ in the self-update chapter.
   has only IPv6 and a NAT64 gateway. Match connections and downloads timed out there.
 - On iOS relative `assets` and `data` roots in `AppConfig` are taken from the app bundle, where `amper export ios`
   puts the assets. The default root was looked up in the device's root folder and found nothing.
-- On iOS sound returns when the app is active again after an interruption whose end iOS does not report. It stayed
-  silent until the app was restarted.
+- On iOS sound returns when the player comes back to the app after an interruption whose end iOS does not report, or
+  after which iOS says not to resume. It stayed silent until the app was restarted.
 - A project made with `amper new` compiles again and keeps compiled Direct3D 12 shaders between launches. Since 0.3.15
   its `Cargo.toml` lacked the engine's `wgpu-hal` patch. [Share a starter](book/src/share-starter.md) has the two
   lines an older project needs.
