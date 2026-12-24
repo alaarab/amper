@@ -16,8 +16,8 @@ GIT_LFS_SKIP_SMUDGE=1 git clone -q --shared --no-checkout "$src" "$work/game"
 cd "$work/game"
 git -c advice.detachedHead=false checkout -q --detach "${AMPER_GAME_REF:-HEAD}"
 git rev-parse HEAD
-# A downstream without a root workspace keeps its client manifest in a subdirectory.
-if [[ -z ${AMPER_GAME_DIR:-} && ! -f Cargo.toml ]]; then
+# The client can sit in a subdirectory, also outside the workspace of a root manifest.
+if [[ -z ${AMPER_GAME_DIR:-} ]]; then
     AMPER_GAME_DIR=$(git ls-files '*Cargo.toml' | python3 -c '
 import sys, tomllib
 from pathlib import Path
@@ -26,15 +26,11 @@ found = [p.parent for p in paths
          if tomllib.loads(p.read_text()).get("package", {}).get("name") == sys.argv[1]]
 if len(found) != 1:
     sys.exit(f"{len(found)} manifests define {sys.argv[1]}: set AMPER_GAME_DIR")
-# Prefer the workspace around the client.
-home = found[0]
-for parent in home.parents:
-    manifest = parent/"Cargo.toml"
-    if manifest.exists() and "workspace" in tomllib.loads(manifest.read_text()):
-        home = parent
-print(home)' "$client")
+print(found[0])' "$client")
 fi
 cd "${AMPER_GAME_DIR:-.}"
+# Cargo knows which workspace the client belongs to, also when an outer one excludes it.
+cd "$(dirname "$(cargo locate-project --workspace --message-format plain)")"
 python3 - "$root" <<'PY'
 from pathlib import Path
 import json, re, sys, tomllib
@@ -74,12 +70,15 @@ PY
 )
 if (( ${#locked[@]} )); then cargo update "${locked[@]}"; fi
 cargo metadata --format-version 1 > "$work/meta"
-python3 - "$root" "$work/meta" <<'PY'
+python3 - "$root" "$work/meta" "$client" <<'PY'
 import json, sys, tomllib
 from pathlib import Path
 root = Path(sys.argv[1])/'crates'
 names = {tomllib.loads(p.read_text()).get('package', {}).get('name') for p in root.rglob('Cargo.toml')}
-paths = [Path(p['manifest_path']).resolve() for p in json.load(open(sys.argv[2]))['packages'] if p['name'] in names]
+meta = json.load(open(sys.argv[2]))
+if not any(p['name'] == sys.argv[3] and p['id'] in meta['workspace_members'] for p in meta['packages']):
+    sys.exit(f"{sys.argv[3]} is not in this workspace: set AMPER_GAME_DIR")
+paths = [Path(p['manifest_path']).resolve() for p in meta['packages'] if p['name'] in names]
 if not paths or any(root not in path.parents for path in paths):
     sys.exit("downstream did not resolve the local engine")
 PY

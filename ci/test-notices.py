@@ -43,10 +43,18 @@ class Notices(unittest.TestCase):
             self.assertIn("Used under Apache-2.0, which it offers. Authors: Ada.", result.stdout)
             self.assertIn("END OF TERMS AND CONDITIONS", result.stdout)
             for name, license in (("mit", "MIT"), ("both", "MIT AND Apache-2.0"),
-                                  ("nested", "(MIT OR Apache-2.0) AND BSD-3-Clause")):
+                                  ("nested", "(MIT OR Apache-2.0) AND BSD-3-Clause"),
+                                  ("inner", "(MIT OR Apache-2.0 OR ISC) AND BSD-3-Clause")):
                 result = collect(dual, self.crate(folder, name, license))
                 self.assertNotEqual(result.returncode, 0, license)
                 self.assertIn(f"{name} 1.0.0", result.stderr)
+
+    def test_other_projects_in_the_checkout_keep_their_own_licence(self):
+        with tempfile.TemporaryDirectory(dir=root / "crates") as folder:
+            result = collect(self.crate(folder, "guest", "MIT"))
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("guest 1.0.0", result.stderr)
+            self.assertNotIn("The Amper Authors", result.stdout.split("## guest", 1)[1])
 
     def test_different_notices_all_appear(self):
         with tempfile.TemporaryDirectory() as folder:

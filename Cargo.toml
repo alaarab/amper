@@ -1,5 +1,5 @@
 [workspace]
-exclude = ["vendor/wgpu-hal"]
+exclude = ["vendor/wgpu-hal", ".scratch"]
 resolver = "3"
 members = [
     "crates/amper_core",
