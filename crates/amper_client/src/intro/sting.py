@@ -116,3 +116,6 @@ assert rate == R and data.shape == (N,2) and data.dtype == np.int16
 assert abs(hit/R-.850) <= .005 and peak <= -1 and abs(lufs+16)<.5
 assert not data[:240].any() and not data[-240:].any()
 assert abs(dc).max() < 1e-6
+# The engine ships this copy. sting.wav stays as the master.
+ff('-map_metadata','-1','-fflags','+bitexact','-flags:a','+bitexact',
+   '-c:a','libvorbis','-q:a','10','sting.ogg')

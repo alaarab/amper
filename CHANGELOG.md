@@ -52,6 +52,8 @@ in the self-update chapter.
 
 ### Changed
 
+- The startup intro's sound is stored as Ogg Vorbis, 105 KB instead of 499 KB. It sounds the same: the difference is more
+  than 30 dB below the sound in every range. The `intro_capture` example writes it as `sting.ogg`.
 - On Windows, macOS and Linux the audio device opens while the window and the graphics device are made. The start
   waited for it before the game could load.
 - A frame without outlines or silhouettes has no pass for them, and multisampled colour and depth are not written back
