@@ -3336,7 +3336,7 @@ fn attributes(config: &AppConfig, display: &DisplaySettings) -> Result<WindowAtt
     #[cfg(target_os = "ios")]
     {
         let _ = display;
-        return Ok(attributes);
+        Ok(attributes)
     }
     // Windows paints a new window white until something is drawn on it. The window opens hidden
     // and `reveal` shows it with its first frame already presented.
