@@ -10,7 +10,8 @@ change a JSON key.
 ### Added
 
 - `amper_update::recover` repairs an update that a crash or a power cut stopped halfway, and says whether it finished the
-  new release or put the old one back. `cleanup` calls it, so a game that calls `cleanup` at the start needs no change.
+  new release or put the old one back. Call it at the top of `main`, before the game reads its files. `cleanup` calls it
+  too, but a game that runs `cleanup` on its update thread may already be loading by then.
 
 ### Fixed
 

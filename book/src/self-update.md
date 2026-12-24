@@ -56,7 +56,7 @@ The finished file is checked whole against its size and hash. If a continued fil
 
 ## Recover from a crash during the swap
 
-`apply` writes a journal before it changes the first file, and it places the running program last. If the process stops halfway, the next start puts the old files back, or finishes the new release if every file was already in place. `cleanup` does this, so call it at the start, before the game reads any of its files. Call `recover` first if you want to know the result:
+`apply` writes a journal before it changes the first file, and it places the running program last. If the process stops halfway, `recover` puts the old files back, or finishes the new release if every file was already in place. Call it at the top of `main`, before the game reads any of its files:
 
 ```rust,ignore
 match amper_update::recover(&install) {
@@ -65,8 +65,9 @@ match amper_update::recover(&install) {
     // Files of two releases may be mixed. The next start tries again.
     Err(error) => log::error!("could not repair the last update: {error}"),
 }
-amper_update::cleanup(&install);
 ```
+
+`cleanup` makes the same repair, but that is too late if your game runs `cleanup` on its update thread while it loads. Without an unfinished update, `recover` only looks for one file.
 
 On Linux and macOS each file is replaced in one rename, so there is always a program to start. Windows cannot replace a program that runs, only rename it away first. If the computer stops between those two renames, the program is left as `<name>.update-old`: rename it back, or let your launcher do it.
 
