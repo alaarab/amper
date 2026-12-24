@@ -3,6 +3,8 @@ workflow:
     - if: '$AMPER_HEAVY_CI == "true" && ($GITBOY_PIPELINE_SOURCE == "api" || $GITBOY_PIPELINE_SOURCE == "manual")'
     # A run started by hand in the ios lane builds and launches the iOS sample (docs/platforms/ios.md).
     - if: '$GITBOY_LANE == "ios"'
+    # The metal lane compiles the lit shaders with Apple's compiler (docs/ci.md "Metal shaders").
+    - if: '$GITBOY_LANE == "metal"'
     - when: never
 
 default:
@@ -17,10 +19,10 @@ variables:
 
 stages: [start, gate, hardware, downstream, report]
 
-# Every heavy job stays out of the ios lane.
+# Every heavy job stays out of the ios and metal lanes.
 .heavy:
   rules:
-    - if: '$GITBOY_LANE != "ios"'
+    - if: '$GITBOY_LANE != "ios" && $GITBOY_LANE != "metal"'
 
 .github-status:
   checkout: none
@@ -38,7 +40,7 @@ stages: [start, gate, hardware, downstream, report]
 github-status-pending:
   extends: .github-status
   rules:
-    - if: '$GITBOY_LANE != "ios"'
+    - if: '$GITBOY_LANE != "ios" && $GITBOY_LANE != "metal"'
   stage: start
   variables: {STATE: pending}
 
@@ -81,6 +83,29 @@ fxc:
     - bash ci/fxc-check.sh
     - cargo test --locked -p amper_render --features fxc --test d3d12_fxc
 
+# The lit materials' shaders through Apple's compiler: a Linux job writes them, a Mac compiles them. Part of every heavy
+# run, and alone in the metal lane.
+metal-source:
+  stage: gate
+  rules:
+    - if: '$GITBOY_LANE != "ios"'
+  script:
+    - bash ci/docker-gates.sh bash ci/metal-check.sh --prepare
+  artifacts:
+    paths: [metal-check]
+    expire_in: 1 day
+
+metal:
+  stage: hardware
+  needs: [metal-source]
+  tags: [macos]
+  resources: [xcode-build]
+  timeout: 20 minutes
+  rules:
+    - if: '$GITBOY_LANE != "ios"'
+  script:
+    - bash ci/metal-check.sh --run
+
 game:
   extends: .heavy
   stage: downstream
@@ -95,7 +120,7 @@ game-perf:
   timeout: 240 minutes
   reuse: false
   rules:
-    - if: '$GITBOY_LANE == "ios"'
+    - if: '$GITBOY_LANE == "ios" || $GITBOY_LANE == "metal"'
       when: never
     - if: '$AMPER_GAME_PERF == "true" || $GITBOY_REF_NAME =~ /^release\//'
   script:
@@ -108,7 +133,7 @@ github-status-success:
   extends: .github-status
   stage: report
   rules:
-    - if: '$GITBOY_LANE != "ios"'
+    - if: '$GITBOY_LANE != "ios" && $GITBOY_LANE != "metal"'
       when: on_success
   variables: {STATE: success}
 
@@ -116,7 +141,7 @@ github-status-failure:
   extends: .github-status
   stage: report
   rules:
-    - if: '$GITBOY_LANE != "ios"'
+    - if: '$GITBOY_LANE != "ios" && $GITBOY_LANE != "metal"'
       when: on_failure
   variables: {STATE: failure}
 

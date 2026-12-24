@@ -477,7 +477,6 @@ fn pbr_terms(v: Fragment, front: bool, albedo: vec4<f32>) -> DebugTerms {
         var attenuation = shadow;
         var transmitted = sunlight;
         if slot >= 5u {
-            if outside_local_lights(v.world) { break; }
             let i = slot - 5u;
             let light = frame.point_geometry[i];
             let delta = light.xyz - v.world;

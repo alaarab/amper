@@ -8,7 +8,7 @@ crates) that runs natively on Linux and Windows and in the browser through WebGP
 game-agnostic. A game supplies its rules, its replicated view and its presentation code, and the engine supplies
 the simulation contracts, the network path, the renderer, animation, UI, audio, input and the verification tools.
 
-**Early access · v0.3.21.** See the [0.3 release notes](book/src/release-notes-0.3.md).
+**Early access · v0.3.22.** See the [0.3 release notes](book/src/release-notes-0.3.md).
 Try the [scene editor](book/src/editor.md), [physics](book/src/physics.md) and
 [self-hosted lobby](book/src/self-hosting.md). APIs may change before release.
 See [status](book/src/status.md) for distribution and limitations.
