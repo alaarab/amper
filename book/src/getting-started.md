@@ -35,16 +35,35 @@ rendering; the examples that open a window need a real display.
 
 ## 3. Get the source
 
-Use the `engine` branch for this 0.3 development tutorial. The default branch lacks `amper_client`.
+Use `engine`, the default branch.
 
 ```sh
 git clone --branch engine https://github.com/alaarab/amper.git
 cd amper
 ```
 
-## 4. Run the starter examples
+## 4. Make a game you can play
 
-Four programs in `crates/amper_client/examples/` are the shortest way to see the client work.
+The shortest way to a game of your own is a starter project. Build the `amper` command and create one next to
+the checkout:
+
+```sh
+cargo build -p amper_tools --bin amper
+target/debug/amper new Orbit --template third-person --folder ..
+cd ../Orbit
+cargo run
+```
+
+Move with WASD, hold the left mouse button to run and press Space to jump. The code is in `src/main.rs` and the
+level in `scenes/main.json`. The first build compiles the whole engine and takes a few minutes. The other templates
+are in [Start a project](project-manager.md).
+
+## 5. Run the engine's examples
+
+Examples are small programs inside the engine repository. Each shows one part of the engine. They are not projects
+to copy: a starter or the crate in the next section is.
+
+Four programs in `crates/amper_client/examples/` show the client at work.
 
 `hello_window` opens a window, clears it to a dark blue and draws the words "Hello, Amper":
 
@@ -104,9 +123,10 @@ cargo build --locked -p amper_client --features net-server \
 
 This is the command that was run when writing this chapter; it finishes without errors.
 
-## 5. Make your own game crate
+## 6. Write a game crate by hand
 
-Create a normal binary crate next to the engine clone:
+Starters link to an engine checkout. A crate that names a released engine instead needs no checkout. Create a normal
+binary crate:
 
 ```text
 my-game/

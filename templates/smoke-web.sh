@@ -79,11 +79,15 @@ RS
 if (( $# == 0 )); then set -- export manual settings; fi
 for mode in "$@"; do
   dir=$root
-  for template in blank top-down third-person; do
+  templates=(blank top-down third-person)
+  # The platformer draws with its own web page and has no engine backend to choose.
+  if [[ $mode == manual ]]; then templates+=(platformer); fi
+  for template in "${templates[@]}"; do
     case $template in
       blank) name='Saffron Station' ;;
       top-down) name='Studio.Game' ;;
       third-person) name='Étoile' ;;
+      platformer) name='Ledge' ;;
     esac
     root="$dir/$mode-$template"
     mkdir "$root"

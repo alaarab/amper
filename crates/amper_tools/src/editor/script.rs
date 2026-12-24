@@ -94,10 +94,16 @@ impl amper_script::Host for Inputs {
         }
     }
 }
+/// Where F12 was pressed.
+struct CallSite {
+    resource: String,
+    pos: usize,
+    top: usize,
+}
 pub struct Script {
     last_scan: Option<std::time::Instant>,
     breaks: BTreeSet<usize>,
-    callers: Vec<String>,
+    callers: Vec<CallSite>,
     documents: std::collections::BTreeMap<String, Box<Script>>,
     watches: BTreeSet<String>,
     conditions: std::collections::BTreeMap<usize, String>,
@@ -785,6 +791,13 @@ impl Script {
             "Only occurrence".into()
         };
     }
+    fn call_site(&self) -> CallSite {
+        CallSite {
+            resource: self.resource.clone(),
+            pos: self.pos,
+            top: self.top,
+        }
+    }
     fn word(&self) -> usize {
         self.source[..self.pos]
             .rfind(|c: char| !c.is_alphanumeric() && c != '_' && c != '.')
@@ -880,6 +893,11 @@ impl Script {
         self.publish_breaks();
         self.completion = 0;
         self.source.replace_range(start..end, text);
+        for site in &mut self.callers {
+            if site.resource == self.resource && site.pos >= end {
+                site.pos = site.pos - (end - start) + text.len();
+            }
+        }
         self.pos = start + text.len();
         self.status.clear();
     }
@@ -1041,13 +1059,24 @@ impl Script {
                 self.running = !self.running;
             }
             F6 => {
-                if self.unsaved() {
+                let elsewhere = self
+                    .callers
+                    .last()
+                    .is_none_or(|site| site.resource != self.resource);
+                if elsewhere && self.unsaved() {
                     self.status = "Save before switching scripts".into();
                     return;
                 }
-                // Cached documents retain the cursor and scroll position at the call.
-                if let Some(caller) = self.callers.pop() {
-                    self.switch(caller);
+                if let Some(site) = self.callers.pop() {
+                    self.switch(site.resource.clone());
+                    if self.resource != site.resource {
+                        // The file could not be read. Keep the way back.
+                        self.callers.push(site);
+                        return;
+                    }
+                    self.pos = self.source.floor_char_boundary(site.pos);
+                    self.top = site.top;
+                    self.anchor = None;
                     return;
                 }
                 let mut keys = vec![String::new(), "enemy".into()];
@@ -1135,12 +1164,12 @@ impl Script {
                     if self.unsaved() {
                         self.definition = Some((format!("{name}.rhai"), text, i));
                     } else {
-                        let caller = self.resource.clone();
+                        let site = self.call_site();
                         self.switch(name);
-                        if self.resource == caller {
+                        if self.resource == site.resource {
                             return;
                         }
-                        self.callers.push(caller);
+                        self.callers.push(site);
                         self.pos = self
                             .source
                             .split_inclusive('\n')
@@ -1161,7 +1190,13 @@ impl Script {
                         && matches!(words.next(), Some("fn" | "let" | "const"))
                         && words.next() == token
                     {
+                        let line = offset..offset + line.len();
+                        if !line.contains(&self.pos) {
+                            let site = self.call_site();
+                            self.callers.push(site);
+                        }
                         self.pos = offset;
+                        self.anchor = None;
                         return;
                     }
                     offset += line.len();
@@ -1789,6 +1824,52 @@ mod tests {
             tab.key(&KeyStroke::text(F6, "", true), &mut cx);
             assert_eq!((tab.resource.clone(), tab.pos, tab.top), site);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_definition_in_the_same_script_returns_to_the_call() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("scene.json");
+        std::fs::write(
+            path.with_extension("amp"),
+            "fn near() {}\nimport \"one\" as a;\na::first();\nnear();\n",
+        )?;
+        std::fs::write(dir.path().join("one.rhai"), "fn first() {}")?;
+        let mut tab = Script::new(Default::default(), &path);
+        let mut scene = JsonScene::new(path, Default::default());
+        let mut cx = PanelCx {
+            resource_bounds: None,
+            scene: &mut scene,
+            editor: &mut Default::default(),
+            frame: &mut Default::default(),
+            cursor: None,
+            pressed: false,
+            held: false,
+            released: false,
+            focused: &mut true,
+            keys: &[],
+            wheel: 0.,
+        };
+        // Through the import first, so its call site waits below the local one.
+        tab.pos = tab.source.find("first").unwrap() + 1;
+        let import = tab.pos;
+        tab.key(&KeyStroke::text(F12, "", true), &mut cx);
+        tab.key(&KeyStroke::text(F6, "", true), &mut cx);
+        assert_eq!((tab.resource.as_str(), tab.pos), ("", import));
+
+        let call = tab.source.rfind("near").unwrap() + 1;
+        (tab.pos, tab.top) = (call, 3);
+        tab.key(&KeyStroke::text(F12, "", true), &mut cx);
+        assert_eq!(tab.pos, 0);
+        // A second press on the definition itself is no new call.
+        tab.key(&KeyStroke::text(F12, "", true), &mut cx);
+        // An edit above the call moves it, and unsaved changes do not block the way back.
+        tab.edit(0, 0, "// é\n");
+        tab.top = 0;
+        tab.key(&KeyStroke::text(F6, "", true), &mut cx);
+        assert_eq!((tab.pos, tab.top), (call + "// é\n".len(), 3));
+        assert!(tab.callers.is_empty());
         Ok(())
     }
 

@@ -1,4 +1,8 @@
 use super::*;
+use std::collections::BTreeSet;
+
+/// Cargo applies patches only from the root manifest, so every project repeats the engine's own.
+const PATCH: &str = "[patch.crates-io]\nwgpu-hal = { path = \".amper/vendor/wgpu-hal\" }\n";
 pub const TEMPLATES: [&str; 6] = [
     "blank",
     "third-person",
@@ -70,9 +74,83 @@ pub(super) fn link_engine(root: &Path) -> io::Result<()> {
                 "The existing .amper link points to a different checkout. Remove the link or unset AMPER_ENGINE.",
             ));
         }
+        advise(root, &link);
         return Ok(());
     }
-    link_checkout(&link, &engine())
+    link_checkout(&link, &engine())?;
+    advise(root, &link);
+    Ok(())
+}
+
+fn advise(root: &Path, engine: &Path) {
+    for line in mismatches(root, revision(engine).as_deref()) {
+        eprintln!("{line}");
+    }
+}
+
+/// What may keep a project from building against the linked checkout. Cargo itself refuses another
+/// engine version, so these are hints.
+fn mismatches(root: &Path, linked: Option<&str>) -> Vec<String> {
+    let mut found = Vec::new();
+    let manifest = fs::read_to_string(root.join("Cargo.toml")).unwrap_or_default();
+    if !manifest.contains("wgpu-hal") {
+        found.push(format!(
+            "Add these lines to Cargo.toml, or the engine will not compile:\n{PATCH}"
+        ));
+    }
+    let meta: serde_json::Value = fs::read(root.join("starter.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default();
+    if let (Some(recorded), Some(linked)) = (meta["revision"].as_str(), linked)
+        && recorded != linked
+    {
+        found.push(format!(
+            "This project was made with engine revision {recorded}. The linked checkout is at {linked}. \
+             Check out the first one, or set \"revision\" in starter.json after testing the new one."
+        ));
+    }
+    found
+}
+
+/// The commit an engine checkout is at. None without Git or outside a clone.
+fn revision(engine: &Path) -> Option<String> {
+    // An unpacked archive inside another repository must not report that repository's commit.
+    if !engine.join(".git").exists() {
+        return None;
+    }
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(engine)
+        .args(["rev-parse", "--verify", "HEAD"])
+        .output()
+        .ok()?;
+    let text = String::from_utf8(output.stdout).ok()?;
+    output.status.success().then(|| text.trim().to_owned())
+}
+
+fn parse(path: &Path) -> io::Result<toml_edit::Document<String>> {
+    toml_edit::Document::parse(fs::read_to_string(path)?)
+        .map_err(|e| io::Error::other(format!("{}: {e}", path.display())))
+}
+
+/// The engine crates a project always builds: the ones it names and what those need.
+fn engine_crates(engine: &Path, direct: &[&str]) -> io::Result<BTreeSet<String>> {
+    let mut found = BTreeSet::new();
+    let mut open: Vec<String> = direct.iter().map(|name| name.to_string()).collect();
+    while let Some(name) = open.pop() {
+        let manifest = parse(&engine.join("crates").join(&name).join("Cargo.toml"))?;
+        if let Some(needs) = manifest.get("dependencies").and_then(|v| v.as_table_like()) {
+            for (need, value) in needs.iter() {
+                let optional = value.get("optional").and_then(|v| v.as_bool()) == Some(true);
+                if need.starts_with("amper_") && !optional && !found.contains(need) {
+                    open.push(need.to_owned());
+                }
+            }
+        }
+        found.insert(name);
+    }
+    Ok(found)
 }
 
 fn link_checkout(link: &Path, checkout: &Path) -> io::Result<()> {
@@ -156,11 +234,13 @@ pub(super) fn create(parent: &Path, name: &str, template: &str, tier: &str) -> i
             }
         }
     }
+    let mut meta = serde_json::json!({"name":name,"template":template,"renderer":tier});
+    if let Some(revision) = revision(&engine) {
+        meta["revision"] = revision.into();
+    }
     fs::write(
         dir.join("starter.json"),
-        serde_json::to_string_pretty(
-            &serde_json::json!({"name":name,"template":template,"renderer":tier}),
-        )? + "\n",
+        serde_json::to_string_pretty(&meta)? + "\n",
     )?;
     let examples = engine.join("crates/amper_client/examples");
     let mut cargo = String::from(
@@ -270,7 +350,11 @@ pub(super) fn create(parent: &Path, name: &str, template: &str, tier: &str) -> i
             )
         }
     };
-    for dep in crates {
+    let manifest = parse(&engine.join("Cargo.toml"))?;
+    let version = manifest["workspace"]["package"]["version"]
+        .as_str()
+        .ok_or_else(|| io::Error::other("The Amper checkout names no version"))?;
+    for &dep in &crates {
         let path = crate_dir(&engine, dep)?;
         let features = if dep == "amper_client" && template == "multiplayer" {
             ", features = [\"net-server\"]"
@@ -278,7 +362,7 @@ pub(super) fn create(parent: &Path, name: &str, template: &str, tier: &str) -> i
             ""
         };
         cargo += &format!(
-            "{dep} = {{ path = {}{features} }}\n",
+            "{dep} = {{ version = \"={version}\", path = {}{features} }}\n",
             serde_json::to_string(&path)?
         );
     }
@@ -301,7 +385,13 @@ rustflags = ["--cfg=web_sys_unstable_apis"]
 "#,
         )?;
     }
+    cargo.push('\n');
+    cargo.push_str(PATCH);
     cargo.push_str(include_str!("../../../../templates/profiles.toml"));
+    // The last table in the profiles is [profile.dev.package]. Keep engine lines in backtraces.
+    for name in engine_crates(&engine, &crates)? {
+        cargo += &format!("{name} = {{ debug = \"line-tables-only\" }}\n");
+    }
     fs::write(src.join("main.rs"), main)?;
     fs::write(dir.join("Cargo.toml"), cargo)?;
     // Seed dependency resolution with the versions validated by this checkout.
@@ -498,6 +588,103 @@ fn generated_settings_keys_are_stable_and_distinct() -> io::Result<()> {
             } else {
                 assert!(keys.insert(key));
             }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn generated_projects_build_the_engine_they_were_made_with() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    for template in TEMPLATES {
+        let project = create(dir.path(), template, template, "medium")?;
+        let doc = parse(&project.root.join("Cargo.toml"))?;
+        let patch = doc["patch"]["crates-io"]["wgpu-hal"]["path"]
+            .as_str()
+            .unwrap();
+        assert!(project.root.join(patch).join("Cargo.toml").is_file());
+        let lines = &doc["profile"]["dev"]["package"];
+        assert_eq!(lines["*"]["debug"].as_bool(), Some(false));
+        for (name, dep) in doc["dependencies"].as_table_like().unwrap().iter() {
+            if name.starts_with("amper_") {
+                assert_eq!(
+                    dep["version"].as_str(),
+                    Some(concat!("=", env!("CARGO_PKG_VERSION")))
+                );
+                assert_eq!(lines[name]["debug"].as_str(), Some("line-tables-only"));
+            }
+        }
+        // A crate the project reaches only through another one.
+        if template == "blank" {
+            assert_eq!(
+                lines["amper_render"]["debug"].as_str(),
+                Some("line-tables-only")
+            );
+        }
+        assert!(mismatches(&project.root, revision(&engine()).as_deref()).is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn linking_names_a_different_revision_and_a_missing_patch() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    fs::write(dir.path().join("starter.json"), r#"{"revision":"aaaa"}"#)?;
+    fs::write(dir.path().join("Cargo.toml"), PATCH)?;
+    assert!(mismatches(dir.path(), Some("aaaa")).is_empty());
+    assert!(mismatches(dir.path(), None).is_empty());
+    let other = mismatches(dir.path(), Some("bbbb"));
+    assert_eq!(other.len(), 1);
+    assert!(other[0].contains("aaaa") && other[0].contains("bbbb"));
+    fs::write(dir.path().join("Cargo.toml"), "[dependencies]\n")?;
+    fs::write(dir.path().join("starter.json"), "{}")?;
+    let old = mismatches(dir.path(), Some("bbbb"));
+    assert_eq!(old.len(), 1);
+    assert!(old[0].contains(PATCH));
+    Ok(())
+}
+
+#[test]
+fn generated_projects_patch_what_the_engine_vendors() -> io::Result<()> {
+    let read = |path: PathBuf| -> io::Result<toml_edit::Document<String>> {
+        Ok(toml_edit::Document::parse(fs::read_to_string(path)?).unwrap())
+    };
+    let engine = engine().canonicalize()?;
+    let workspace = read(engine.join("Cargo.toml"))?;
+    let patches = workspace["patch"]["crates-io"].as_table_like().unwrap();
+    // The engine's crates name these by path, which also works from a game.
+    let mut by_path = Vec::new();
+    for entry in fs::read_dir(engine.join("crates"))? {
+        let folder = entry?.path();
+        let Ok(manifest) = read(folder.join("Cargo.toml")) else {
+            continue;
+        };
+        if let Some(needs) = manifest.get("dependencies").and_then(|v| v.as_table_like()) {
+            for (_, need) in needs.iter() {
+                if let Some(path) = need.get("path").and_then(|v| v.as_str()) {
+                    by_path.push(folder.join(path).canonicalize()?);
+                }
+            }
+        }
+    }
+    for entry in fs::read_dir(engine.join("vendor"))? {
+        let folder = entry?.path();
+        let name = folder.file_name().unwrap().to_str().unwrap();
+        assert!(
+            patches.contains_key(name) || by_path.contains(&folder),
+            "no engine crate uses vendor/{name}"
+        );
+    }
+    let dir = tempfile::tempdir()?;
+    for template in TEMPLATES {
+        let project = create(dir.path(), template, template, "medium")?;
+        let doc = read(project.root.join("Cargo.toml"))?;
+        let generated = doc["patch"]["crates-io"].as_table_like().unwrap();
+        assert_eq!(generated.len(), patches.len());
+        for (name, patch) in patches.iter() {
+            let path = generated.get(name).unwrap()["path"].as_str().unwrap();
+            assert_eq!(path, format!(".amper/{}", patch["path"].as_str().unwrap()));
+            assert!(project.root.join(path).join("Cargo.toml").is_file());
         }
     }
     Ok(())

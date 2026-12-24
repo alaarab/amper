@@ -4,6 +4,7 @@ set -euo pipefail
 read -r -a queue <<< "${AMPER_HEAVY:-}"
 if (( ${#queue[@]} )); then queue+=(--); fi
 amper=$(realpath "${AMPER_BIN:-target/debug/amper}")
+mkdir -p .scratch
 root=$(mktemp -d "$PWD/.scratch/relocate.XXXXXXXX")
 trap 'rm -rf "$root"' EXIT
 "$amper" new race --template multiplayer --folder "$root"

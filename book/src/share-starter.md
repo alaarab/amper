@@ -3,9 +3,11 @@
 1. Create a project with the manager or `amper new`. Run `cargo check`
    in the new folder. Commit the project, including `Cargo.lock`.
    Leave the ignored `.amper` directory link out of Git.
-2. Record the engine revision with `git rev-parse HEAD` in the engine checkout.
-   Give your teammate that revision along with the project.
-3. On the second machine, check out the same engine revision and build the
+2. `starter.json` records the engine revision the project was made with, and
+   `Cargo.toml` names the exact engine version. Cargo refuses to build against
+   a checkout of another version. Within one version, linking prints a note
+   when the checkout is at another revision.
+3. On the second machine, check out the recorded revision and build the
    editor. Set `AMPER_ENGINE` to the checkout folder if you moved it after
    building the editor. To switch checkouts, remove the old `.amper` link first.
    On Windows, enable Developer Mode to allow directory symlinks.
@@ -15,6 +17,24 @@
    checkout path. Run `amper new --link .` from the project. Without the CLI, run `ln -s "$AMPER_ENGINE" .amper` in the project.
    On Windows use `cmd /c mklink /J .amper "%AMPER_ENGINE%"` from Command Prompt.
    Run `cargo check --locked`.
+
+## Move to a newer engine
+
+1. Check out the new engine version in your engine folder. Rebuild the editor.
+2. Change every `=` version of the Amper crates in `Cargo.toml` to the new one.
+   Run `cargo check`, which updates `Cargo.lock`, and test the game.
+3. Put the output of `git rev-parse HEAD` from the engine folder in
+   `"revision"` in `starter.json`.
+
+## Repair an older starter
+
+Starters made before 0.3.23 lack the engine's `wgpu-hal` patch and do not
+compile against 0.3.15 or newer. Add this to their `Cargo.toml`:
+
+```toml
+[patch.crates-io]
+wgpu-hal = { path = ".amper/vendor/wgpu-hal" }
+```
 
 ## Check edits in the workspace
 

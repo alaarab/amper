@@ -29,7 +29,7 @@
 
 5. Press **Ctrl+S**. The next tick keeps variables with matching names and
    types. Inspect `Runtime::warnings` for discarded fields. Use **Tab** to
-   complete a name, **Ctrl+Space** to cycle matches and **F12** to open an imported definition. Use **F6** to return. If you have unsaved changes, **F12** shows a read-only preview and **Esc** returns. Hover over an API
+   complete a name, **Ctrl+Space** to cycle matches and **F12** to jump to a definition in this script or an imported one. Press **F6** to go back, one jump at a time. If you have unsaved changes, **F12** shows an imported definition as a read-only preview and **Esc** returns. Hover over an API
    name to see the signature. Select with Shift and the arrow keys.
    Use Ctrl+C, Ctrl+X and Ctrl+V to copy, cut and paste.
    Ctrl+F selects the next match for the selection. Correct problems before running.

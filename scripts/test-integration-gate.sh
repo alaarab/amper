@@ -120,6 +120,7 @@ grep -q 'cargo doc ' steps
 grep -q 'ci/windows-build.sh' steps
 grep -q 'ci/fxc-check.sh' steps
 grep -q 'gate-game.sh' steps
+grep -q 'gate-starter.sh' steps
 [[ $(grep -c '^lock capture' steps) == 2 ]]
 full
 grep -Eq '^tests +cached .*7/0/2' .scratch/summary
