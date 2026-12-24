@@ -7,6 +7,13 @@ change a JSON key.
 
 ## [Unreleased]
 
+### Added
+
+- `RenderSetup::warm_first` names the models of the scene behind a desktop menu. The scene opens as soon as their
+  materials and the stock ones are ready. All others are built on other threads while it is on screen, and
+  `Renderer::want_models` puts those a loading screen waits for first. A model whose material is not ready counts as
+  missing (`Renderer::model_waits`). A frame that draws one anyway waits for it and is complete.
+
 ### Changed
 
 - With `InitCx::menu_first` the material pipelines are built on several threads behind the menu, as the effects

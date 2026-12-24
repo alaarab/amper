@@ -1653,6 +1653,7 @@ pub struct RenderSetup {
     /// Game shadow settings for High, Medium and Mobile, in that order.
     shadow_settings: [Option<ShadowSettings>; 3],
     warm_pipelines: bool,
+    warm_first: Vec<ModelId>,
     pack_pipelines: Vec<ModelId>,
     pipelines_on_demand: Option<bool>,
     /// Enables GPU pass statistics when the adapter supports timestamp queries.
@@ -1706,6 +1707,7 @@ impl Default for RenderSetup {
             effect_light_settings: [None; 3],
             shadow_settings: [None; 3],
             warm_pipelines: false,
+            warm_first: Vec::new(),
             pack_pipelines: Vec::new(),
             pipelines_on_demand: None,
             profile_passes: false,
@@ -2129,6 +2131,23 @@ impl RenderSetup {
         amper_client_core::heap_scope!(Render);
         self.warm_pipelines = true;
         self.pipelines.extend_from_slice(extra);
+    }
+
+    /// Names the models of the first scene behind a desktop menu. A [`Warmup::Batched`] renderer
+    /// then builds and draws their materials, and the stock ones, before it opens the scene,
+    /// and all others while the scene is on screen. Repeated calls add to the set. Without a
+    /// call the scene opens once every material is ready. Every other start ignores this.
+    ///
+    /// A model whose material is not ready must not be drawn yet: ask for it on the loading
+    /// screen ([`Renderer::want_models`], [`Renderer::model_waits`]). A frame that draws one
+    /// anyway is complete, and waits for it.
+    pub fn warm_first(&mut self, models: &[ModelId]) {
+        self.warm_first.extend_from_slice(models);
+    }
+
+    /// Whether the renderer opens its first scene before every material is ready.
+    pub fn has_warm_first(&self) -> bool {
+        !self.warm_first.is_empty()
     }
 
     /// During browser startup, compile main-view materials for these asset IDs

@@ -171,6 +171,8 @@ impl PipelineStartupStats {
 pub struct PipelineCollector {
     stats: Arc<Mutex<PipelineStartupStats>>,
     shader_times: Arc<Mutex<(std::time::Duration, std::time::Duration)>>,
+    /// Pipelines made on other threads while frames go on, and the time that took.
+    beside: Arc<Mutex<(usize, std::time::Duration)>>,
 }
 
 impl PipelineCollector {
@@ -210,7 +212,23 @@ impl PipelineCollector {
         }
     }
 
+    /// Pipelines a frame waited for or start-up made, and the milliseconds that took: all but
+    /// those made on other threads while frames went on.
+    pub(crate) fn in_frames(&self) -> (usize, f64) {
+        // Held until the totals are read, so the two agree.
+        let beside = self.beside.lock().unwrap_or_else(|e| e.into_inner());
+        let made = self.startup_stats().creation_ms - beside.1.as_secs_f64() * 1_000.0;
+        (self.counts().total() - beside.0, made)
+    }
+
     fn record_render(&self, origin: PipelineOrigin, elapsed: std::time::Duration) {
+        let mut beside = BESIDE_FRAMES
+            .get()
+            .then(|| self.beside.lock().unwrap_or_else(|e| e.into_inner()));
+        if let Some(beside) = &mut beside {
+            beside.0 += 1;
+            beside.1 += elapsed;
+        }
         let mut state = self.state();
         state.creation_ms += elapsed.as_secs_f64() * 1_000.0;
         let counts = state.current_counts();
@@ -328,6 +346,22 @@ pub(crate) fn without_waiting<T>(create: impl FnOnce() -> T) -> (T, bool) {
 
 thread_local! {
     static UNCOUNTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static BESIDE_FRAMES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether this thread runs inside [`beside_frames`].
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn is_beside_frames() -> bool {
+    BESIDE_FRAMES.get()
+}
+
+/// With `on`, no frame waits for the pipelines `create` makes, so none counts them as its own.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn beside_frames<T>(on: bool, create: impl FnOnce() -> T) -> T {
+    let before = BESIDE_FRAMES.replace(on);
+    let result = create();
+    BESIDE_FRAMES.set(before);
+    result
 }
 
 /// Runs `create` without counting the pipelines it only starts.

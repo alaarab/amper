@@ -1,0 +1,596 @@
+//! Material programs built on other threads while the first scene is already on screen.
+//!
+//! [`RenderSetup::warm_first`](crate::RenderSetup::warm_first) names the models the first scene
+//! needs. Their programs are the warm-up's own; every other program waits here. A few at a time
+//! leave the renderer, get their pipelines on threads and come back between two frames, whole:
+//! until then the renderer counts them as missing ([`Renderer::model_waits`]).
+
+use std::thread::JoinHandle;
+
+use super::*;
+use crate::geometry::PendingProgram;
+
+/// Programs with pipelines to build that leave the renderer together. Few, so that what a
+/// loading screen asks for is soon next.
+const TOGETHER: usize = 16;
+
+/// Programs that leave together at most, those that share every pipeline included.
+const TOGETHER_SHARED: usize = 128;
+
+#[derive(Default)]
+pub(super) struct Later {
+    /// Programs no thread has yet, the next first.
+    queue: VecDeque<usize>,
+    /// Every program that is not ready, those of `job` included.
+    left: BTreeSet<usize>,
+    /// Those the game waits for. They are at the front of `queue`.
+    wanted: BTreeSet<usize>,
+    // Dropping the renderer leaves the thread to finish by itself, like the start-up thread:
+    // closing the window must not wait for a driver.
+    job: Option<Job>,
+}
+
+struct Job {
+    programs: Vec<usize>,
+    /// Those of `programs` with a pipeline that nothing else had built.
+    fresh: Vec<usize>,
+    thread: JoinHandle<Vec<PendingProgram>>,
+}
+
+impl Later {
+    pub fn new(programs: impl Iterator<Item = usize>) -> Self {
+        let queue: VecDeque<_> = programs.collect();
+        Self {
+            left: queue.iter().copied().collect(),
+            queue,
+            ..Self::default()
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.left.len()
+    }
+
+    /// Takes the programs in `chosen` out, unless a thread has them.
+    fn remove(&mut self, chosen: &BTreeSet<usize>) -> Vec<usize> {
+        let (taken, queue): (Vec<_>, Vec<_>) = self
+            .queue
+            .drain(..)
+            .partition(|program| chosen.contains(program));
+        self.queue = queue.into();
+        self.finished(&taken);
+        taken
+    }
+
+    fn finished(&mut self, programs: &[usize]) {
+        for program in programs {
+            self.left.remove(program);
+            self.wanted.remove(program);
+        }
+    }
+
+    /// Puts what the game waits for first. Both groups keep their order.
+    fn want(&mut self, mut wanted: BTreeSet<usize>) {
+        wanted.retain(|program| self.left.contains(program));
+        if wanted == self.wanted {
+            return;
+        }
+        let (mut queue, rest): (VecDeque<_>, VecDeque<_>) = self
+            .queue
+            .drain(..)
+            .partition(|program| wanted.contains(program));
+        queue.extend(rest);
+        self.queue = queue;
+        self.wanted = wanted;
+    }
+
+    /// The programs that leave next. A wanted one does not wait for others in its company.
+    fn next(&mut self, unbuilt: &BTreeSet<usize>) -> Vec<usize> {
+        let mut programs = Vec::new();
+        let mut building = 0;
+        let wanted = self
+            .queue
+            .front()
+            .is_some_and(|program| self.wanted.contains(program));
+        while let Some(&program) = self.queue.front() {
+            if building == TOGETHER
+                || programs.len() == TOGETHER_SHARED
+                || self.wanted.contains(&program) != wanted
+            {
+                break;
+            }
+            self.queue.pop_front();
+            building += usize::from(unbuilt.contains(&program));
+            programs.push(program);
+        }
+        programs
+    }
+}
+
+impl Renderer {
+    /// Goes on with the material programs behind the first scene: takes those the threads have
+    /// finished, draws each new pipeline once in a small picture nobody sees, and hands the
+    /// threads the next few. Call it between two frames, with nothing recorded and not
+    /// submitted. It waits for nothing, and does nothing before the first scene's own programs
+    /// are drawn or once every program is ready.
+    pub fn prepare_later(&mut self, gpu: &GpuCx<'_>) {
+        amper_client_core::heap_scope!(Render);
+        let Some(pending) = &self.pending_warmup else {
+            return;
+        };
+        if pending.next < pending.order.len() {
+            return;
+        }
+        if let Some(job) = &pending.later.job {
+            if !job.thread.is_finished() {
+                return;
+            }
+            self.take_job(gpu, true);
+        }
+        self.start_job(gpu);
+    }
+
+    /// Puts the materials of these models before all others that are not ready, in place of the
+    /// models named before. Ready ones cost nothing.
+    pub fn want_models(&mut self, ids: &[ModelId]) {
+        if self.pending_warmup.is_none() {
+            return;
+        }
+        let programs = self.programs_of(ids);
+        if let Some(pending) = &mut self.pending_warmup {
+            pending.later.want(programs);
+        }
+    }
+
+    /// Adds the materials of these models to those the first scene waits for. Call it before the
+    /// first [`prepare_step`](Self::prepare_step).
+    pub fn warm_with_first(&mut self, ids: &[ModelId]) {
+        let programs = self.programs_of(ids);
+        if let Some(pending) = &mut self.pending_warmup {
+            let programs = pending.later.remove(&programs);
+            pending.order.extend(programs);
+        }
+    }
+
+    /// Whether a material of this model is not ready. Drawing the model then waits for it.
+    pub fn model_waits(&self, id: ModelId) -> bool {
+        self.pending_warmup.as_ref().is_some_and(|pending| {
+            model_programs(self.custom.get(&id.0), self.stock_programs, |i| {
+                self.programs[i].variants
+            })
+            .any(|program| pending.later.left.contains(&program))
+        })
+    }
+
+    /// The models with a material of their own that is not ready.
+    pub fn waiting_models(&self) -> impl Iterator<Item = ModelId> + '_ {
+        self.custom
+            .keys()
+            .map(|&id| ModelId(id))
+            .filter(|&id| self.model_waits(id))
+    }
+
+    /// Material programs that are not ready: what the first scene waits for, and the rest.
+    pub fn programs_left(&self) -> usize {
+        self.pending_warmup.as_ref().map_or(0, |pending| {
+            pending.order.len() - pending.next + pending.later.len()
+        })
+    }
+
+    /// The programs a warm-up starts with, and those that follow behind the scene.
+    pub(super) fn split_warmup(&self, warmup: Warmup, first: &[ModelId]) -> (Vec<usize>, Later) {
+        let all = 0..self.programs.len();
+        if warmup == Warmup::Now || first.is_empty() {
+            return (all.collect(), Later::default());
+        }
+        let first = self.programs_of(first);
+        // Only a program that waits for its check can be built away from the renderer. Any model
+        // without a material of its own draws with the stock ones.
+        let later: BTreeSet<_> = self
+            .pending_programs
+            .iter()
+            .map(|pending| pending.index)
+            .filter(|program| *program >= self.stock_programs && !first.contains(program))
+            .collect();
+        (
+            all.filter(|program| !later.contains(program)).collect(),
+            Later::new(later.into_iter()),
+        )
+    }
+
+    fn programs_of(&self, ids: &[ModelId]) -> BTreeSet<usize> {
+        pack_programs(ids, &self.custom, self.stock_programs, |i| {
+            self.programs[i].variants
+        })
+    }
+
+    /// Finishes the materials this scene draws, if any is not ready: a complete picture late,
+    /// never one with a stock material or a part missing. A game that asks for its models before
+    /// it draws them never waits here.
+    pub(super) fn finish_drawn(&mut self, gpu: &GpuCx<'_>, scene: &Scene) {
+        let Some(pending) = self.pending_warmup.as_ref().filter(|_| !self.warming) else {
+            return;
+        };
+        let mut ids: BTreeSet<u32> = scene
+            .instances
+            .iter()
+            .filter(|draw| draw.occlusion != crate::OcclusionMode::OccluderOnly)
+            .map(|draw| draw.model.0)
+            .chain(scene.multimeshes.iter().map(|entry| entry.model.0))
+            .collect();
+        if let Some(world) = scene
+            .world
+            .and_then(|id| self.worlds.get(id.0 as usize)?.as_ref())
+        {
+            ids.extend(world.meshes.iter().map(|(id, ..)| id.0));
+        }
+        let ids: Vec<_> = ids.into_iter().map(ModelId).collect();
+        let mut drawn = self.programs_of(&ids);
+        let in_job = pending
+            .later
+            .job
+            .as_ref()
+            .is_some_and(|job| job.programs.iter().any(|program| drawn.contains(program)));
+        let held: BTreeSet<_> = self.pending_programs.iter().map(|p| p.index).collect();
+        drawn.retain(|program| held.contains(program) || pending.later.left.contains(program));
+        if drawn.is_empty() {
+            return;
+        }
+        let started = Instant::now();
+        if in_job {
+            // An encoder may be open, so nothing is drawn here.
+            self.take_job(gpu, false);
+        }
+        let programs = self
+            .pending_warmup
+            .as_mut()
+            .map_or_else(Vec::new, |pending| pending.later.remove(&drawn));
+        self.finish_programs(gpu, &drawn);
+        self.end_later(&programs, 0);
+        log::warn!(
+            "{} materials were drawn before their pipelines were ready, the frame waited {:.1} ms",
+            drawn.len(),
+            started.elapsed().as_secs_f64() * 1000.0
+        );
+    }
+
+    /// Builds what these programs still lack and puts them in their places.
+    fn finish_programs(&mut self, gpu: &GpuCx<'_>, programs: &BTreeSet<usize>) {
+        self.resolve_programs(gpu, programs);
+        // What is left: the stock program of a material that was just rejected.
+        for &program in programs {
+            for pipeline in &self.programs[program].pipelines {
+                pipeline.gpu.get();
+                pipeline.target(gpu.device, &self.format, &self.collector, gpu.cache);
+            }
+        }
+    }
+
+    fn end_later(&mut self, programs: &[usize], draws: usize) {
+        let Some(pending) = &mut self.pending_warmup else {
+            return;
+        };
+        pending.draws += draws;
+        pending.later.finished(programs);
+        if pending.next == pending.order.len() && pending.later.left.is_empty() {
+            self.warmup = Some((pending.draws, pending.started.elapsed()));
+            self.pending_warmup = None;
+        }
+    }
+
+    /// Waits for the threads if they are not finished, and takes their programs.
+    fn take_job(&mut self, gpu: &GpuCx<'_>, draw: bool) {
+        let Some(job) = self
+            .pending_warmup
+            .as_mut()
+            .and_then(|pending| pending.later.job.take())
+        else {
+            return;
+        };
+        match job.thread.join() {
+            Ok(built) => self.pending_programs.extend(built),
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
+        let fresh = if draw { job.fresh } else { Vec::new() };
+        self.finish_and_draw(gpu, &job.programs, &fresh);
+    }
+
+    fn finish_and_draw(&mut self, gpu: &GpuCx<'_>, programs: &[usize], draw: &[usize]) {
+        self.finish_programs(gpu, &programs.iter().copied().collect());
+        let drawn = if draw.is_empty() {
+            Ok(0)
+        } else {
+            self.draw_warm_batch(gpu, self.output, draw, false)
+        };
+        // The pipelines are there without it.
+        let draws = drawn.unwrap_or_else(|error| {
+            log::warn!("could not draw new pipelines once: {error}");
+            0
+        });
+        self.end_later(programs, draws);
+    }
+
+    fn start_job(&mut self, gpu: &GpuCx<'_>) {
+        let Some(pending) = &mut self.pending_warmup else {
+            return;
+        };
+        let unbuilt: BTreeSet<_> = self
+            .pending_programs
+            .iter()
+            .filter(|pending| !pending.program.is_built())
+            .map(|pending| pending.index)
+            .collect();
+        let programs = pending.later.next(&unbuilt);
+        let Some(first) = programs.first() else {
+            return;
+        };
+        // A loading screen has the machine to itself. A scene in motion keeps half of it.
+        let workers = crate::pipeline_stats::warmup_threads(gpu.device);
+        let workers = if pending.later.wanted.contains(first) {
+            workers
+        } else {
+            workers.div_ceil(2)
+        };
+        let fresh: Vec<_> = programs
+            .iter()
+            .copied()
+            .filter(|program| unbuilt.contains(program))
+            .collect();
+        let chosen: BTreeSet<_> = programs.iter().copied().collect();
+        let (mut taken, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending_programs)
+            .into_iter()
+            .partition(|pending| chosen.contains(&pending.index));
+        self.pending_programs = kept;
+        let (device, queue) = (gpu.device.clone(), gpu.queue.clone());
+        let (collector, cache) = (self.collector.clone(), gpu.cache.cloned());
+        let (format, on_use) = (self.format.clone(), self.variants_on_use);
+        // Handed over once the thread runs, so a system that refuses one loses nothing.
+        let (send, receive) = std::sync::mpsc::channel::<Vec<PendingProgram>>();
+        let thread = std::thread::Builder::new()
+            .name("later pipelines".into())
+            .spawn(move || {
+                let mut taken = receive.recv().unwrap_or_default();
+                let gpu = GpuCx {
+                    collector,
+                    device: &device,
+                    queue: &queue,
+                    cache: cache.as_ref(),
+                    token: None,
+                };
+                let mut pending: Vec<_> = taken.iter_mut().collect();
+                crate::pipeline_stats::beside_frames(true, || {
+                    crate::geometry::prepare_programs(
+                        &gpu,
+                        &format,
+                        &mut pending,
+                        &[],
+                        on_use,
+                        workers,
+                    );
+                });
+                taken
+            });
+        match thread {
+            Ok(thread) => {
+                let _ = send.send(taken);
+                pending.later.job = Some(Job {
+                    programs,
+                    fresh,
+                    thread,
+                });
+            }
+            Err(error) => {
+                log::warn!("could not start a pipeline thread: {error}");
+                self.pending_programs.append(&mut taken);
+                self.finish_and_draw(gpu, &programs, &fresh);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_the_game_waits_for_leaves_first_and_alone() {
+        let mut later = Later::new(3..60);
+        let unbuilt = (0..60).collect();
+        assert_eq!(later.next(&unbuilt), (3..19).collect::<Vec<_>>());
+
+        // 5 is on its way already, 1 was never missing.
+        later.want(BTreeSet::from([1, 5, 40, 50]));
+        assert_eq!(later.next(&unbuilt), [40, 50]);
+        assert_eq!(later.next(&unbuilt), (19..35).collect::<Vec<_>>());
+        assert_eq!(later.len(), 57, "none is ready before it comes back");
+        later.finished(&[5, 40, 50]);
+        assert!(later.wanted.is_empty());
+        assert_eq!(later.len(), 54);
+    }
+
+    #[test]
+    fn no_program_is_lost_or_built_twice() {
+        let mut later = Later::new(0..200);
+        // Most share their pipelines with an earlier one.
+        let unbuilt = (0..200).filter(|program| program % 9 == 0).collect();
+        let mut seen = Vec::new();
+        for round in 0.. {
+            later.want([(round * 37) % 200, (round * 61) % 200].into());
+            let next = later.next(&unbuilt);
+            if next.is_empty() {
+                break;
+            }
+            seen.extend(next);
+        }
+        seen.sort_unstable();
+        assert_eq!(seen, (0..200).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_program_taken_out_does_not_come_again() {
+        let mut later = Later::new(0..6);
+        assert_eq!(later.remove(&BTreeSet::from([4, 1, 9])), [1, 4]);
+        assert_eq!(later.next(&BTreeSet::new()), [0, 2, 3, 5]);
+        assert_eq!(later.len(), 4);
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod gpu_tests {
+    use super::*;
+    use crate::pipeline_stats::PipelineCollector;
+
+    const MODELS: [ModelId; 3] = [ModelId(1), ModelId(2), ModelId(3)];
+
+    /// A renderer with three game materials behind its first scene, which is drawn already.
+    fn behind(gpu: &GpuCx<'_>, first: &[ModelId]) -> Result<Renderer, Error> {
+        let mut setup = RenderSetup::default();
+        setup.preset = Preset::Medium;
+        for (id, red) in MODELS.into_iter().zip([0.25, 0.5, 0.75]) {
+            setup.register_model(id, crate::primitives::plane());
+            setup.set_material_module(id, crate::primitives::unlit_material([red, 0., 0.]));
+        }
+        setup.prewarm(&[]);
+        setup.warm_first(first);
+        let mut renderer = Renderer::new_with_warmup(
+            gpu,
+            TextureFormat::Rgba8Unorm,
+            Preset::Medium,
+            &setup,
+            None,
+            PipelineCollector::default(),
+            Warmup::Batched,
+        )?;
+        let step = renderer.prepare_step(gpu, usize::MAX).expect("a warm-up");
+        assert_eq!(step.done, step.total);
+        let left = renderer.programs_left();
+        renderer.prepare_later(gpu);
+        assert_eq!(
+            renderer.programs_left(),
+            left,
+            "the first scene is not drawn"
+        );
+        assert!(renderer.warm_step(gpu, usize::MAX)?.is_none());
+        assert_eq!(renderer.warmup_waiting(), 0);
+        Ok(renderer)
+    }
+
+    fn has_own_material(renderer: &Renderer, id: ModelId) -> bool {
+        renderer.programs[renderer.custom[&id.0].program.unwrap()]
+            .pipelines
+            .iter()
+            .any(|pipeline| pipeline.state.fragment == Some("primitive_unlit"))
+    }
+
+    /// Lets the threads work until `done`, and checks each frame that a model counts as ready
+    /// exactly when it has its own material.
+    fn frames_until(
+        renderer: &mut Renderer,
+        gpu: &GpuCx<'_>,
+        mut done: impl FnMut(&Renderer) -> bool,
+    ) {
+        // wall-clock: hang guard for the threads.
+        let start = Instant::now();
+        while !done(renderer) {
+            assert!(start.elapsed().as_secs() < 60);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            renderer.prepare_later(gpu);
+            for id in MODELS {
+                assert_ne!(renderer.model_waits(id), has_own_material(renderer, id));
+            }
+        }
+    }
+
+    fn draw(renderer: &mut Renderer, gpu: &GpuCx<'_>, id: ModelId) -> Result<usize, Error> {
+        let mut scene = Scene::default();
+        scene.mesh(id, glam::Affine3A::IDENTITY, &crate::Look::default());
+        let mut target = renderer.create_target(gpu, [32; 2])?;
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        let draws = renderer.encode_target(
+            gpu,
+            &mut encoder,
+            &mut target,
+            &TargetFrame {
+                view: TargetView {
+                    view: Mat4::IDENTITY,
+                    projection: Mat4::IDENTITY,
+                    eye: Vec3::ZERO,
+                    clear: Color::TRANSPARENT,
+                    lighting: None,
+                },
+                time: Default::default(),
+                scene: &scene,
+                palettes: &PaletteArena::new(0, 0),
+            },
+            &Assets::default(),
+        )?;
+        gpu.queue.submit([encoder.finish()]);
+        Ok(draws)
+    }
+
+    #[test]
+    fn the_scene_opens_with_its_own_materials_and_the_rest_follows() -> Result<(), Error> {
+        let (device, queue) = shared_texture_tests::device()?;
+        let gpu = GpuCx::new(&device, &queue);
+        let whole = behind(&gpu, &[])?;
+        assert_eq!(whole.programs_left(), 0);
+        assert!(whole.pipeline_warmup().is_some());
+
+        let mut renderer = behind(&gpu, &MODELS[..1])?;
+        assert_eq!(
+            MODELS.map(|id| renderer.model_waits(id)),
+            [false, true, true]
+        );
+        assert_eq!(renderer.waiting_models().collect::<Vec<_>>(), MODELS[1..]);
+        assert_eq!(renderer.programs_left(), 2);
+        assert!(renderer.pipeline_warmup().is_none());
+        assert!(renderer.pipeline_counts().materials < whole.pipeline_counts().materials);
+
+        frames_until(&mut renderer, &gpu, |renderer| {
+            renderer.programs_left() == 0
+        });
+        assert!(renderer.pipeline_warmup().is_some());
+        assert_eq!(renderer.pipeline_counts(), whole.pipeline_counts());
+        Ok(())
+    }
+
+    #[test]
+    fn a_loading_screens_models_come_before_the_others() -> Result<(), Error> {
+        let (device, queue) = shared_texture_tests::device()?;
+        let gpu = GpuCx::new(&device, &queue);
+        let mut renderer = behind(&gpu, &MODELS[..1])?;
+        renderer.want_models(&[MODELS[0], MODELS[2]]);
+        frames_until(&mut renderer, &gpu, |renderer| {
+            !renderer.model_waits(MODELS[2])
+        });
+        assert!(renderer.model_waits(MODELS[1]));
+        frames_until(&mut renderer, &gpu, |renderer| {
+            renderer.programs_left() == 0
+        });
+        Ok(())
+    }
+
+    #[test]
+    fn a_model_drawn_too_early_has_its_own_material() -> Result<(), Error> {
+        let (device, queue) = shared_texture_tests::device()?;
+        let gpu = GpuCx::new(&device, &queue);
+        for on_a_thread in [false, true] {
+            let mut renderer = behind(&gpu, &MODELS[..1])?;
+            if on_a_thread {
+                renderer.prepare_later(&gpu);
+            }
+            assert_eq!(
+                draw(&mut renderer, &gpu, MODELS[1])?,
+                2,
+                "the model and the post pass"
+            );
+            assert!(has_own_material(&renderer, MODELS[1]));
+            assert!(!renderer.model_waits(MODELS[1]));
+            frames_until(&mut renderer, &gpu, |renderer| {
+                renderer.programs_left() == 0
+            });
+            draw(&mut renderer, &gpu, MODELS[2])?;
+        }
+        Ok(())
+    }
+}

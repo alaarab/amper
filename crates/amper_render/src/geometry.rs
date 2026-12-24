@@ -2256,6 +2256,7 @@ pub(crate) fn prepare_programs(
         .filter_map(|job| Some((job.owner, job.pipeline.gpu.missing_shader()?)))
         .filter(|(_, shader)| modules.insert(Arc::as_ptr(&shader.0) as usize))
         .collect();
+    let beside = crate::pipeline_stats::is_beside_frames();
     let refused = crate::pipeline_stats::build_on_threads(workers, shaders.len(), |index| {
         amper_client_core::heap_scope!(Render);
         let (owner, shader) = &shaders[index];
@@ -2277,7 +2278,10 @@ pub(crate) fn prepare_programs(
         amper_client_core::heap_scope!(Render);
         while let Some(taken) = queue.take() {
             let job = &jobs[taken.index];
-            let _ = built[taken.index].set(answer(job.owner, &|| job.build(ctx, format)));
+            let error = crate::pipeline_stats::beside_frames(beside, || {
+                answer(job.owner, &|| job.build(ctx, format))
+            });
+            let _ = built[taken.index].set(error);
         }
     };
     // This thread builds too, so a system that refuses another thread only makes it slower. A
@@ -2462,6 +2466,17 @@ impl Program {
                 program
             }
             None => stock,
+        })
+    }
+
+    /// Whether the main view and a render target need no new pipeline for this program.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn is_built(&self) -> bool {
+        self.pipelines.iter().all(|pipeline| {
+            pipeline.gpu.is_ready()
+                && pipeline.variants.as_ref().is_none_or(|variants| {
+                    pipeline.state.blend.is_some() || variants.target.get().is_some()
+                })
         })
     }
 

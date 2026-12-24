@@ -1,5 +1,7 @@
 //! View preparation, resource management and draw pass encoding.
 
+#[cfg(not(target_arch = "wasm32"))]
+mod later;
 mod scatter;
 use std::{
     borrow::Cow,
@@ -88,12 +90,6 @@ fn model_programs(
 fn upload_bytes(model: &amper_assets::Model) -> usize {
     let clips: usize = model.clips.iter().map(amper_assets::Clip::heap_bytes).sum();
     model.heap_bytes() - clips
-}
-
-/// Pipelines made so far, and the milliseconds that took.
-fn pipeline_totals(collector: &crate::pipeline_stats::PipelineCollector) -> (usize, f64) {
-    let made = collector.startup_stats();
-    (collector.counts().total(), made.creation_ms)
 }
 
 /// A posed bound: (model, LOD, palette base) and the sphere that holds every skinned vertex.
@@ -767,11 +763,17 @@ pub struct WarmupProgress {
 }
 
 struct PendingWarmup {
-    /// Programs whose pipelines [`Renderer::prepare_step`] has created.
+    /// The programs the first scene waits for, in the order they are built and drawn.
+    order: Vec<usize>,
+    /// Those of `order` whose pipelines [`Renderer::prepare_step`] has created.
     prepared: usize,
+    /// Those of `order` that are drawn.
     next: usize,
     draws: usize,
     started: Instant,
+    /// Every other program.
+    #[cfg(not(target_arch = "wasm32"))]
+    later: later::Later,
 }
 
 impl Renderer {
@@ -1435,7 +1437,7 @@ impl Renderer {
             model_upload_bytes: 0,
             draw_upload_budget: None,
             // Setup made these, not a frame.
-            counted_pipelines: pipeline_totals(&collector),
+            counted_pipelines: collector.in_frames(),
             point_lights: quality.map_or(preset.point_light_budget(), |q| q.point_lights.min(32)),
             capture_classes: setup
                 .capture_classes
@@ -1498,11 +1500,18 @@ impl Renderer {
             collector: collector.clone(),
         };
         if let Some(started) = warmup_started {
+            #[cfg(not(target_arch = "wasm32"))]
+            let (order, later) = renderer.split_warmup(warmup, &setup.warm_first);
+            #[cfg(target_arch = "wasm32")]
+            let order = (0..renderer.programs.len()).collect();
             renderer.pending_warmup = Some(PendingWarmup {
+                order,
                 prepared: 0,
                 next: 0,
                 draws: 0,
                 started,
+                #[cfg(not(target_arch = "wasm32"))]
+                later,
             });
             if warmup == Warmup::Now {
                 while renderer.warm_step(gpu, usize::MAX)?.is_some() {}
@@ -1521,8 +1530,9 @@ impl Renderer {
         self.variants_on_use = on;
     }
 
-    /// Creates the pipelines of the next `programs` material programs of a [`Warmup::Batched`]
-    /// renderer, with their preview-target variants, without drawing anything. Outside the
+    /// Creates the pipelines of the next `programs` material programs the first scene of a
+    /// [`Warmup::Batched`] renderer waits for (all of them unless [`RenderSetup::warm_first`]
+    /// names some), with their preview-target variants, without drawing anything. Outside the
     /// browser several threads build them, and all are finished on return. Returns how many
     /// programs are prepared, or `None` when no warm-up is pending. Creating needs the GPU to
     /// answer each compile; drawing is what waits for a driver to finish the pipelines, so a
@@ -1531,16 +1541,19 @@ impl Renderer {
     pub fn prepare_step(&mut self, gpu: &GpuCx<'_>, programs: usize) -> Option<WarmupProgress> {
         amper_client_core::heap_scope!(Render);
         let pending = self.pending_warmup.as_mut()?;
-        let total = self.programs.len();
+        let total = pending.order.len();
         let end = pending.prepared.saturating_add(programs).min(total);
-        let range = pending.prepared..end;
+        let chosen: BTreeSet<usize> = pending.order[pending.prepared..end]
+            .iter()
+            .copied()
+            .collect();
         pending.prepared = end;
         #[cfg(not(target_arch = "wasm32"))]
-        self.build_pipelines(gpu, range.clone(), true);
-        self.resolve_programs(gpu, range.clone());
+        self.build_pipelines(gpu, &chosen, true);
+        self.resolve_programs(gpu, &chosen);
         // What is left on native: the stock program of a material that was just rejected.
-        for program in &self.programs[range] {
-            for pipeline in &program.pipelines {
+        for &program in &chosen {
+            for pipeline in &self.programs[program].pipelines {
                 pipeline.gpu.get();
                 pipeline.target(gpu.device, &self.format, &self.collector, gpu.cache);
             }
@@ -1550,9 +1563,9 @@ impl Renderer {
 
     /// Draws the next `programs` material programs of a [`Warmup::Batched`] renderer once,
     /// with the built-in passes, in one submission. Returns the progress after this batch,
-    /// or `None` once every program has been drawn (the call that finishes records
-    /// [`pipeline_warmup`](Self::pipeline_warmup)). A caller waits for each submission
-    /// before the next batch, so a software GPU compiles a bounded number at a time.
+    /// or `None` once every program the first scene waits for has been drawn (the call that
+    /// finishes the last program of all records [`pipeline_warmup`](Self::pipeline_warmup)). A
+    /// caller waits for each submission the next batch, so a software GPU compiles a bounded number at a time.
     pub fn warm_step(
         &mut self,
         gpu: &GpuCx<'_>,
@@ -1569,7 +1582,11 @@ impl Renderer {
     /// Returns a rendering error if the batch could not be encoded.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn submit_warm_step(&mut self, gpu: &GpuCx<'_>, programs: usize) -> Result<bool, Error> {
-        if self.pending_warmup.is_none() {
+        if self
+            .pending_warmup
+            .as_ref()
+            .is_none_or(|pending| pending.next == pending.order.len())
+        {
             return Ok(false);
         }
         self.warm_batch(gpu, programs, false)?;
@@ -1586,18 +1603,23 @@ impl Renderer {
         let Some(pending) = &self.pending_warmup else {
             return Ok(None);
         };
-        let total = self.programs.len();
-        let range = pending.next..pending.next.saturating_add(programs.max(1)).min(total);
-        self.resolve_programs(gpu, range.clone());
-        let draws = self.draw_warm_batch(gpu, self.output, range.clone(), wait)?;
+        let total = pending.order.len();
+        if pending.next == total {
+            return Ok(None);
+        }
+        let done = pending.next.saturating_add(programs.max(1)).min(total);
+        let chosen = pending.order[pending.next..done].to_vec();
+        self.resolve_programs(gpu, &chosen.iter().copied().collect());
+        let draws = self.draw_warm_batch(gpu, self.output, &chosen, wait)?;
         let pending = self.pending_warmup.as_mut().expect("pending warmup");
-        pending.next = range.end;
+        pending.next = done;
         pending.draws += draws;
-        if range.end < total {
-            return Ok(Some(WarmupProgress {
-                done: range.end,
-                total,
-            }));
+        if done < total {
+            return Ok(Some(WarmupProgress { done, total }));
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if pending.later.len() > 0 {
+            return Ok(None);
         }
         let pending = self.pending_warmup.take().expect("pending warmup");
         self.warmup = Some((pending.draws, pending.started.elapsed()));
@@ -1606,14 +1628,14 @@ impl Renderer {
 
     /// How many steps of the start-up warm-up are left: in a browser the pipelines
     /// [`prepare_pack_pipelines`](Self::prepare_pack_pipelines) waits for, elsewhere the
-    /// material programs a [`Warmup::Batched`] renderer has not drawn yet.
+    /// material programs the first scene of a [`Warmup::Batched`] renderer waits for.
     pub fn warmup_waiting(&self) -> usize {
         if cfg!(target_arch = "wasm32") {
             self.startup_materials.len()
         } else {
-            self.pending_warmup.as_ref().map_or(0, |pending| {
-                self.programs.len().saturating_sub(pending.next)
-            })
+            self.pending_warmup
+                .as_ref()
+                .map_or(0, |pending| pending.order.len() - pending.next)
         }
     }
 
@@ -1750,14 +1772,14 @@ impl Renderer {
         output: TextureFormat,
         programs: std::ops::Range<usize>,
     ) -> Result<usize, Error> {
-        self.draw_warm_batch(gpu, output, programs, true)
+        self.draw_warm_batch(gpu, output, &programs.collect::<Vec<_>>(), true)
     }
 
     fn draw_warm_batch(
         &mut self,
         gpu: &GpuCx<'_>,
         output: TextureFormat,
-        programs: std::ops::Range<usize>,
+        programs: &[usize],
         wait: bool,
     ) -> Result<usize, Error> {
         let output = target(
@@ -1777,7 +1799,8 @@ impl Renderer {
             .filter(|id| !self.models.contains_key(id));
         let ids: Vec<_> = available_ids.by_ref().take(programs.len()).collect();
         let uploads = AssetUploads::new(gpu, &self.asset_upload_budget);
-        for (program, &id) in programs.zip(&ids) {
+        let generation = self.models.generation;
+        for (&program, &id) in programs.iter().zip(&ids) {
             let model = GpuModel::upload(
                 &uploads,
                 &dummy,
@@ -1799,8 +1822,11 @@ impl Renderer {
                 [[1.0; 4], [1.0, 0.0, 0.0, 0.0]],
             );
         }
+        // Keep the baked light the scene in view has uploaded.
+        scene.baked_gi = (self.uniforms.bake.as_ref()).and_then(std::sync::Weak::upgrade);
+        let time = FrameTime::default();
         let frame = FrameGpu {
-            time: Default::default(),
+            time,
             size: [if self.format.preset.reduced() { 75 } else { 64 }; 2],
             scene: &scene,
             palettes: &poses,
@@ -1816,6 +1842,17 @@ impl Renderer {
                     label: Some("pipeline warmup"),
                 })
         );
+        // Frames can go on around this picture. Set aside what it would start again.
+        let targets = self.targets.take();
+        let fog = self.fog.take();
+        let gi = std::mem::take(&mut self.gi);
+        let timings = self.timings.take();
+        let ao_previous = self.ao_previous;
+        let stats = (
+            self.frame_stats,
+            self.counted_pipelines,
+            self.model_upload_ms,
+        );
         self.warming = true;
         let draws = self.encode(
             gpu,
@@ -1825,6 +1862,7 @@ impl Renderer {
             &Assets::default(),
             SceneOverlays::default(),
         );
+        scene.baked_gi = None;
         // Preview targets use their own opaque variants and post pipeline. Draw the same
         // scene into a small target in this submission so the first preview compiles nothing.
         let target_draws = draws.is_ok().then(|| {
@@ -1842,7 +1880,7 @@ impl Renderer {
                             clear: Color::TRANSPARENT,
                             lighting: None,
                         },
-                        time: frame.time,
+                        time,
                         scene: &scene,
                         palettes: &poses,
                     },
@@ -1853,10 +1891,21 @@ impl Renderer {
             )
         });
         self.warming = false;
+        self.targets = targets;
+        self.fog = fog;
+        self.gi = gi;
+        self.timings = timings;
+        self.ao_previous = ao_previous;
+        (
+            self.frame_stats,
+            self.counted_pipelines,
+            self.model_upload_ms,
+        ) = stats;
         for id in ids {
             self.models.edit().remove(&id);
         }
-        self.targets = None;
+        // The models are the ones they were, so what was resolved from them still holds.
+        self.models.generation = generation;
         let draws = draws?;
         target_draws.transpose()?;
         // The warmup uses exactly two bloom levels, which exercise both pipelines once.
@@ -2263,10 +2312,10 @@ impl Renderer {
         Ok(())
     }
 
-    /// Builds the pipelines the pending programs in `range` are checked with side by side, and
+    /// Builds the pipelines the pending programs in `chosen` are checked with side by side, and
     /// with `loaded` those of the other programs there too.
     #[cfg(not(target_arch = "wasm32"))]
-    fn build_pipelines(&mut self, gpu: &GpuCx<'_>, range: std::ops::Range<usize>, loaded: bool) {
+    fn build_pipelines(&mut self, gpu: &GpuCx<'_>, chosen: &BTreeSet<usize>, loaded: bool) {
         let gpu = &GpuCx {
             collector: self.collector.clone(),
             device: gpu.device,
@@ -2277,14 +2326,15 @@ impl Renderer {
         let mut pending: Vec<_> = self
             .pending_programs
             .iter_mut()
-            .filter(|pending| range.contains(&pending.index))
+            .filter(|pending| chosen.contains(&pending.index))
             .collect();
         // A pending program's place still holds its stock program, which may never be drawn.
         let waiting: BTreeSet<usize> = pending.iter().map(|pending| pending.index).collect();
         let programs = &self.programs;
-        let loaded: Vec<&Program> = range
+        let loaded: Vec<&Program> = chosen
+            .iter()
             .filter(|index| loaded && !waiting.contains(index))
-            .map(|index| &programs[index])
+            .map(|&index| &programs[index])
             .collect();
         crate::geometry::prepare_programs(
             gpu,
@@ -2296,10 +2346,10 @@ impl Renderer {
         );
     }
 
-    fn resolve_programs(&mut self, gpu: &GpuCx<'_>, range: std::ops::Range<usize>) {
+    fn resolve_programs(&mut self, gpu: &GpuCx<'_>, chosen: &BTreeSet<usize>) {
         if !self.pending_programs.is_empty() {
             #[cfg(not(target_arch = "wasm32"))]
-            self.build_pipelines(gpu, range.clone(), false);
+            self.build_pipelines(gpu, chosen, false);
             use std::task::{Context, Poll, Waker};
             let gpu = &GpuCx {
                 collector: self.collector.clone(),
@@ -2308,11 +2358,11 @@ impl Renderer {
                 cache: gpu.cache,
                 token: gpu.token,
             };
-            let mut changed = false;
+            let mut changed = BTreeSet::new();
             // The browser compiles variants after this check, so keep stock for one it rejects.
             let keep_stock = gpu.device.adapter_info().backend == Backend::BrowserWebGpu;
             for mut pending in std::mem::take(&mut self.pending_programs) {
-                if !range.contains(&pending.index) {
+                if !chosen.contains(&pending.index) {
                     self.pending_programs.push(pending);
                     continue;
                 }
@@ -2344,20 +2394,35 @@ impl Renderer {
                             self.fallback_programs
                                 .push((pending.index, pending.program));
                         }
-                        changed = true;
+                        changed.insert(pending.index);
                     }
                 }
             }
-            if changed {
-                self.rebind_models(gpu);
-            }
+            self.rebind_models(gpu, &changed);
         }
     }
 
-    fn rebind_models(&mut self, gpu: &GpuCx<'_>) {
-        self.variant_bindings.clear();
-        for (_, model) in self.models.edit().values_mut() {
-            model.rebind(gpu, &self.programs, &self.defaults, None);
+    /// Binds the materials of every model that draws with one of these programs again.
+    fn rebind_models(&mut self, gpu: &GpuCx<'_>, programs: &BTreeSet<usize>) {
+        let models: Vec<u32> = self
+            .models
+            .iter()
+            .filter(|(_, (_, model))| {
+                (model.meshes.iter().flat_map(|mesh| &mesh.primitives))
+                    .any(|part| programs.contains(&part.program))
+            })
+            .map(|(&id, _)| id)
+            .collect();
+        if models.is_empty() {
+            return;
+        }
+        self.variant_bindings
+            .retain(|(id, _), _| models.binary_search(id).is_err());
+        let loaded = self.models.edit();
+        for id in &models {
+            if let Some((_, model)) = loaded.get_mut(id) {
+                model.rebind(gpu, &self.programs, &self.defaults, None);
+            }
         }
     }
 
@@ -2365,7 +2430,7 @@ impl Renderer {
     /// skipped in the frame that found out.
     fn replace_failed_programs(&mut self, gpu: &GpuCx<'_>) {
         let programs = &mut self.programs;
-        let before = self.fallback_programs.len();
+        let mut changed = BTreeSet::new();
         self.fallback_programs.retain_mut(|(index, stock)| {
             let program = &mut programs[*index];
             if !program.failed() {
@@ -2374,17 +2439,22 @@ impl Renderer {
             stock.variants = program.variants;
             stock.emissive = program.emissive;
             std::mem::swap(program, stock);
+            changed.insert(*index);
             false
         });
-        if self.fallback_programs.len() != before {
-            self.rebind_models(gpu);
+        if !changed.is_empty() {
+            self.rebind_models(gpu, &changed);
         }
     }
 
     /// Applies queued streamed events until the frame's upload or decode budget is spent.
     /// The next mip can cross the budget, which lets large authored mips make progress.
     fn pump_stream(&mut self, gpu: &GpuCx<'_>) {
-        self.resolve_programs(gpu, 0..self.programs.len());
+        // Behind a warm-up `prepare_later` and `finish_drawn` do this.
+        let waits = cfg!(not(target_arch = "wasm32")) && self.pending_warmup.is_some();
+        if !waits && !self.pending_programs.is_empty() {
+            self.resolve_programs(gpu, &(0..self.programs.len()).collect());
+        }
         self.replace_failed_programs(gpu);
         #[cfg(all(debug_assertions, feature = "dev", not(target_arch = "wasm32")))]
         self.poll_shaders(gpu);
@@ -2746,6 +2816,8 @@ impl Renderer {
     ) -> Result<usize, Error> {
         let prep = Instant::now();
         self.target_pass(target)?;
+        #[cfg(not(target_arch = "wasm32"))]
+        self.finish_drawn(gpu, frame.scene);
         let view = &frame.view;
         let frame = FrameGpu {
             time: frame.time,
@@ -2986,6 +3058,8 @@ impl Renderer {
         stats: &mut FrameStats,
     ) -> Result<usize, Error> {
         let prep = Instant::now();
+        #[cfg(not(target_arch = "wasm32"))]
+        self.finish_drawn(gpu, frame.scene);
         let resized = self
             .uniforms
             .grid
@@ -4224,10 +4298,10 @@ impl Renderer {
 
     fn finish_stats(&mut self, mut stats: FrameStats) {
         stats.model_upload_ms = std::mem::take(&mut self.model_upload_ms);
-        let now = pipeline_totals(&self.collector);
+        let now = self.collector.in_frames();
         let before = std::mem::replace(&mut self.counted_pipelines, now);
         stats.pipelines = now.0 - before.0;
-        stats.pipeline_ms = now.1 - before.1;
+        stats.pipeline_ms = (now.1 - before.1).max(0.0);
         self.frame_stats = stats;
     }
 
