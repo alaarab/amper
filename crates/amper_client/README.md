@@ -21,7 +21,8 @@ On the web the shell marks the game's canvas so a blank page cannot pass silentl
 `data-amper-status` attribute holds one of:
 
 - `starting`: the window and canvas exist and the GPU surface is still being created.
-- `failed`: creating the GPU, adapter, device or surface failed. `data-amper-error` holds the error text.
+- `failed`: creating the GPU, adapter, device or surface failed, or the browser took the device or the WebGL context
+  away later. Nothing more is drawn until the page is loaded again. `data-amper-error` holds the error text.
 - `presenting`: the browser presents an opaque canvas; a readback of the canvas centre shows a painted surface.
 - `not-presenting`: the canvas renders frames but the browser never presents them, so readbacks stay transparent.
 - `unchecked`: WebGL2 (whose drawing buffer may be transparent), a non-WebGPU backend, or a failed readback, so presentation was not checked.

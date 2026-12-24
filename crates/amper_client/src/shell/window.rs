@@ -147,6 +147,8 @@ where
         #[cfg(target_arch = "wasm32")]
         _visibility: visibility,
         #[cfg(target_arch = "wasm32")]
+        context_loss: None,
+        #[cfg(target_arch = "wasm32")]
         present_proxy,
         settings: Some(settings),
         saved_display,
@@ -1205,6 +1207,8 @@ struct App<G, F> {
     #[cfg(target_arch = "wasm32")]
     _visibility: VisibilityWake,
     #[cfg(target_arch = "wasm32")]
+    context_loss: Option<ContextLoss>,
+    #[cfg(target_arch = "wasm32")]
     present_proxy: EventLoopProxy<Wake>,
     settings: Option<Settings>,
     saved_display: bool,
@@ -1402,6 +1406,10 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
                     return Ok(());
                 };
                 let mut surface = ready?;
+                #[cfg(target_arch = "wasm32")]
+                {
+                    self.context_loss = Some(ContextLoss::new(window, &surface.gpu.health)?);
+                }
                 surface.resize(display::drawable_size(window), window);
                 #[cfg(not(target_arch = "wasm32"))]
                 let mut first = None;
@@ -3179,6 +3187,47 @@ impl Drop for VisibilityWake {
         use wasm_bindgen::JsCast;
         let _ = self.document.remove_event_listener_with_callback(
             "visibilitychange",
+            self.callback.as_ref().unchecked_ref(),
+        );
+    }
+}
+
+/// Reports a WebGL context the browser took away, after a driver reset or for want of memory. The
+/// next frame then fails like any other lost device. A context given back would come without its
+/// buffers, textures and programs, so the shell does not ask for it.
+#[cfg(target_arch = "wasm32")]
+struct ContextLoss {
+    canvas: web_sys::HtmlCanvasElement,
+    callback: wasm_bindgen::closure::Closure<dyn FnMut()>,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl ContextLoss {
+    const EVENT: &str = "webglcontextlost";
+
+    fn new(window: &Arc<Window>, health: &super::gpu::DeviceHealth) -> Result<Self, Error> {
+        use wasm_bindgen::{JsCast, closure::Closure};
+        use winit::platform::web::WindowExtWebSys;
+
+        let canvas = window.canvas().ok_or("missing application canvas")?;
+        let (window, health) = (Arc::clone(window), health.clone());
+        let callback = Closure::new(move || {
+            health.lose_context();
+            window.request_redraw();
+        });
+        canvas
+            .add_event_listener_with_callback(Self::EVENT, callback.as_ref().unchecked_ref())
+            .map_err(|error| format!("registering context listener: {error:?}"))?;
+        Ok(Self { canvas, callback })
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+impl Drop for ContextLoss {
+    fn drop(&mut self) {
+        use wasm_bindgen::JsCast;
+        let _ = self.canvas.remove_event_listener_with_callback(
+            Self::EVENT,
             self.callback.as_ref().unchecked_ref(),
         );
     }
