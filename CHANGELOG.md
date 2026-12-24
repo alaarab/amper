@@ -30,6 +30,7 @@ in the self-update chapter.
   of the language. `PluralCategory::of` gives the rule by itself.
 - `RichText::set_align` centers a paragraph or aligns it to its end, and `set_line_spacing` widens its lines.
 - `SpriteClip2D` gives each frame of a 2D sprite its own time and an optional event. A scene node plays one as `clip`.
+- `CameraFollow2D` adds a dead zone and look-ahead to a 2D camera.
 
 ### Fixed
 

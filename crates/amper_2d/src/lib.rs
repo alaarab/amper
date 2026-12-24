@@ -101,6 +101,8 @@ impl Node2D {
 
 mod navigation;
 pub use navigation::*;
+mod camera;
+pub use camera::*;
 mod clip;
 pub use clip::*;
 mod canvas;

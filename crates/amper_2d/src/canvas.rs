@@ -55,7 +55,7 @@ impl Camera2D {
         };
         self.center = self.constrain(self.center.lerp(target, weight), viewport)
     }
-    fn scale(self) -> Vec2 {
+    pub(crate) fn scale(self) -> Vec2 {
         let z = self.zoom.abs().max(Vec2::splat(0.0001));
         let z = if self.pixel_snap {
             z.round().max(Vec2::ONE)

@@ -14,7 +14,8 @@
    half that size to put the origin at the top left. X grows right and Y grows
    down. Call `camera.follow(target, seconds, viewport)` each frame. Set
    `limits` to the minimum and maximum world corners. A positive smoothing
-   rate eases toward the target. Set `pixel_snap` for integer zoom, snapped
+   rate eases toward the target. See [Frame the player](#frame-the-player) for a
+   dead zone and look-ahead. Set `pixel_snap` for integer zoom, snapped
    quad origins and nearest sampling. Use whole texel regions and integer scales.
 
 4. Save this as scene.json. The two arrays in the region give its top left
@@ -113,6 +114,21 @@
    ```
 
 3. Without a scene, draw `clip.at(seconds)` with `painter.sprite`. `clip.duration()` is the length of one pass.
+
+## Frame the player
+
+1. Keep a `CameraFollow2D` beside the canvas and call it instead of `camera.follow`.
+
+   ```rust,ignore
+   let mut framing = CameraFollow2D::new(Vec2::new(80., 48.), 0.4);
+   framing.update(&mut canvas.camera, player, seconds, canvas.viewport);
+   ```
+
+2. The first value is the dead zone in screen pixels. The camera stays still while the player moves inside this
+   box. The second value looks ahead: the camera shows where the player will be after 0.4 seconds.
+3. `look_ahead_limit` caps the distance at 128 world pixels on each axis. Set its Y to zero for a side view that
+   should not move with every jump. `look_ahead_smoothing` is the rate at which the view turns.
+4. The camera's `limits` and `smoothing` still apply. Call `framing.reset()` after a teleport.
 
 ## Check the browser build
 
