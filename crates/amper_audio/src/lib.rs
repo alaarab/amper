@@ -673,9 +673,9 @@ pub(crate) struct DecodeGate {
     pub finished: std::sync::mpsc::Sender<()>,
 }
 
-/// Browser decoding between frames stops once this many milliseconds of the frame have gone to decoding, part way
-/// through a long clip if need be (at least one packet per frame), so frames stay fast; a cue played before its turn
-/// still decodes its own clips at once.
+/// Browser decoding between frames stops once this many milliseconds of the frame have gone to it, part way through a
+/// long clip if need be (at least one packet, or one block of a clip being made compact, per frame), so frames stay
+/// fast; a cue played before its turn still decodes its own clips at once.
 #[cfg(target_arch = "wasm32")]
 const DECODE_BUDGET_MS: f64 = 3.0;
 

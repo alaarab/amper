@@ -599,12 +599,33 @@ fn a_clip_packed_in_blocks_has_the_samples_of_one_packed_whole() {
     });
     for file in [TONE, waves[0].as_slice(), waves[1].as_slice()] {
         let whole = bank::Decoders::default().decode(file.into()).unwrap();
-        let job = bank::ClipJob {
+        let job = || bank::ClipJob {
             compact: true,
             ..bank::ClipJob::new(Ok(ClipBytes::from(Arc::<[u8]>::from(file))), false)
         };
-        let eager = bank::decode_all(vec![job], false, Arc::clone(&counter));
+        let eager = bank::decode_all(vec![job()], false, Arc::clone(&counter));
         assert_packed(eager[0].as_ref().unwrap().samples().unwrap(), &whole);
+
+        // The browser's way: it stops after every packet and every block.
+        let mut decoders = bank::Decoders::default();
+        let count = |compact: bool, decoders: &mut bank::Decoders| {
+            let job = bank::ClipJob { compact, ..job() };
+            let mut part =
+                bank::PartialClip::start(job, decoders).unwrap_or_else(|_| panic!("not a clip"));
+            let mut pauses = 0;
+            loop {
+                match part.run(|| true, decoders, &counter) {
+                    Ok(media) => return (media.unwrap(), pauses),
+                    Err(rest) => part = rest,
+                }
+                pauses += 1;
+            }
+        };
+        let (_, decoding) = count(false, &mut decoders);
+        let (slow, pauses) = count(true, &mut decoders);
+        assert_packed(slow.samples().unwrap(), &whole);
+        let blocks = whole.len().div_ceil(8192);
+        assert_eq!(pauses - decoding, 2 * blocks - 1, "both passes stop");
     }
     // Values that are rounded, within full scale and above it.
     for gain in [0.7_f32, 1.9] {

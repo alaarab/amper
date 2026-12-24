@@ -914,11 +914,17 @@ impl ClipDecode {
 
 /// A browser clip decoded over several frames, so a long one does not hold up the frame its turn comes in.
 #[cfg(any(target_arch = "wasm32", test))]
-pub(crate) struct PartialClip {
-    clip: Box<ClipDecode>,
-    /// Counts the samples decoded so far while the clip is paused.
-    charge: Option<ByteCharge>,
-    compact: bool,
+pub(crate) struct PartialClip(Stage);
+
+#[cfg(any(target_arch = "wasm32", test))]
+enum Stage {
+    Decoding {
+        clip: Box<ClipDecode>,
+        /// Counts the samples decoded so far while the clip is paused.
+        charge: Option<ByteCharge>,
+        compact: bool,
+    },
+    Packing(Compacting),
 }
 
 #[cfg(any(target_arch = "wasm32", test))]
@@ -937,52 +943,66 @@ impl PartialClip {
             Ok(bytes) if stream => Err(Media::web_stream(bytes).map_err(|error| error.to_string())),
             Ok(bytes) => decoders
                 .open(bytes)
-                .map(|clip| Self {
-                    clip: Box::new(clip),
-                    charge: None,
-                    compact,
+                .map(|clip| {
+                    Self(Stage::Decoding {
+                        clip: Box::new(clip),
+                        charge: None,
+                        compact,
+                    })
                 })
                 .map_err(|error| Err(error.to_string())),
             Err(error) => Err(Err(error.to_string())),
         }
     }
 
-    /// Decodes packets until the clip is done or `pause` says so, at least one. Returns the clip when it is done,
-    /// or itself to go on with later.
+    /// Decodes packets, and then packs blocks of samples for a compact clip, until the clip is done or `pause` says
+    /// so, at least one. Returns the clip when it is done, or itself to go on with later.
     pub(crate) fn run(
-        mut self,
+        self,
         mut pause: impl FnMut() -> bool,
         decoders: &mut Decoders,
         byte_counter: &Arc<AtomicUsize>,
     ) -> Result<Result<Media, String>, Self> {
-        loop {
-            match self.clip.step() {
-                Ok(true) if pause() => {
-                    // Out of the old charge first: the new one covers those samples too.
-                    self.charge = None;
-                    let bytes = self
-                        .clip
-                        .frames
-                        .as_ref()
-                        .map_or(0, DecodedFrames::sample_bytes);
-                    self.charge = Some(ByteCharge::new(bytes, Arc::clone(byte_counter)));
-                    return Err(self);
+        let mut packing = match self.0 {
+            Stage::Packing(clip) => clip,
+            Stage::Decoding {
+                mut clip,
+                charge,
+                compact,
+            } => {
+                loop {
+                    match clip.step() {
+                        Ok(true) if pause() => {
+                            // Out of the old charge first: the new one covers those samples too.
+                            drop(charge);
+                            let bytes = clip.frames.as_ref().map_or(0, DecodedFrames::sample_bytes);
+                            let charge = Some(ByteCharge::new(bytes, Arc::clone(byte_counter)));
+                            return Err(Self(Stage::Decoding {
+                                clip,
+                                charge,
+                                compact,
+                            }));
+                        }
+                        Ok(true) => {}
+                        Ok(false) => break,
+                        Err(error) => return Ok(Err(error.to_string())),
+                    }
                 }
-                Ok(true) => {}
-                Ok(false) => break,
-                Err(error) => return Ok(Err(error.to_string())),
+                let (sample_rate, frames) = decoders.finish(*clip);
+                let charge = ByteCharge::new(frames.sample_bytes(), Arc::clone(byte_counter));
+                if !compact {
+                    return Ok(Decoded::Frames(sample_rate, frames, charge).into_media());
+                }
+                Compacting::new(sample_rate, frames, charge)
             }
+        };
+        if !packing.run(&mut pause) {
+            return Err(Self(Stage::Packing(packing)));
         }
-        let (sample_rate, frames) = decoders.finish(*self.clip);
-        let charge = ByteCharge::new(frames.sample_bytes(), Arc::clone(byte_counter));
-        let mut decoded = Decoded::Frames(sample_rate, frames, charge);
-        if self.compact {
-            decoded = match decoded.compact() {
-                Ok(decoded) => decoded,
-                Err(error) => return Ok(Err(error.into())),
-            };
-        }
-        Ok(decoded.into_media())
+        Ok(packing
+            .finish()
+            .map(|clip| Media::Samples(Arc::new(clip)))
+            .map_err(Into::into))
     }
 }
 
