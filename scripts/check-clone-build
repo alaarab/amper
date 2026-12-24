@@ -53,6 +53,7 @@ def check(repo, port, options):
     # Ignore personal source replacements and cached private dependencies.
     env["CARGO_HOME"] = str(repo.parent / "cargo-home")
     env["CARGO_TARGET_DIR"] = str(repo.parent / "target")
+    env["CARGO_INCREMENTAL"] = "0"
     for command in options.step or ("build", "test"):
         packages = options.package
         if command == "test" and not packages:

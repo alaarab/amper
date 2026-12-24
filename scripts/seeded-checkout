@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+# Start a checkout from a finished build, so its first build only compiles what differs.
+#
+#   scripts/seeded-checkout new DEST BRANCH     copy this checkout and its target/, on a new branch
+#   scripts/seeded-checkout run DEST COMMAND... run a command in the copy
+#
+# Cargo ties compiled workspace crates to the path of their checkout. `run` shows the copy at the path of the original,
+# in a mount only that command and its children can see. Copies can run at the same time.
+# Without mount permission, build in DEST directly: registry crates are still reused. Linux only.
+set -euo pipefail
+
+usage() { sed -n '4,5s/^# *//p' "$0" >&2; exit 2; }
+mode=${1:-}
+[[ $# -ge 3 ]] || usage
+dest=$(realpath -m -- "$2")
+
+case $mode in
+new)
+  [[ $# == 3 ]] || usage
+  base=$(cd "$(dirname "$0")/.." && pwd -P)
+  # A linked worktree shares its index with the copy.
+  [[ -d $base/.git ]] || { echo "run this from a full clone, not a linked worktree" >&2; exit 1; }
+  [[ ! -e $dest ]] || { echo "$dest already exists" >&2; exit 1; }
+  case $dest/ in "$base"/*) echo "choose a folder outside $base" >&2; exit 1 ;; esac
+  [[ -d $base/target ]] || { echo "build once in $base first, into its own target folder" >&2; exit 1; }
+  [[ -z $(git -C "$base" status --porcelain) ]] || { echo "commit or stash the changes in $base first" >&2; exit 1; }
+  git -C "$base" check-ref-format --branch "$3" >/dev/null
+  if git -C "$base" show-ref --verify --quiet "refs/heads/$3"; then echo "branch $3 already exists" >&2; exit 1; fi
+  mkdir -p "$(dirname "$dest")"
+  # Timestamps must survive: Cargo compares them. Filesystems with reflinks share the blocks.
+  cp -a --reflink=auto -- "$base" "$dest"
+  printf '%s\n' "$base" >"$dest/.git/seeded-from"
+  git -C "$dest" switch --quiet -c "$3"
+  echo "$dest"
+  ;;
+run)
+  shift 2
+  [[ -f $dest/.git/seeded-from ]] || { echo "$dest was not made by seeded-checkout" >&2; exit 1; }
+  base=$(<"$dest/.git/seeded-from")
+  [[ -d $base ]] || { echo "$base is gone; build in $dest directly" >&2; exit 1; }
+  flags=(--mount)
+  if ((EUID)); then flags=(--map-current-user --keep-caps --mount); fi
+  # An inherited target folder would mix the copies again.
+  unset CARGO_TARGET_DIR
+  exec unshare "${flags[@]}" bash -c '
+    set -e
+    mount --bind -- "$1" "$2"
+    cd -- "$2"
+    shift 2
+    exec "$@"' seeded-checkout "$dest" "$base" "$@"
+  ;;
+*) usage ;;
+esac

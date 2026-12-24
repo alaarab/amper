@@ -18,6 +18,7 @@ else
   cargo fmt --all -- --check
 fi
 bash ci/test-clock.sh
+if [[ $(uname) == Linux ]]; then bash scripts/test-seeded-checkout.sh; fi
 bash ci/game-names.sh
 python3 ci/test-game-perf.py
 python3 ci/test-boot-matrix.py
@@ -26,6 +27,7 @@ while IFS= read -r -d '' script; do
   bash -n "$script"
 done < <(git ls-files -z -- '*.sh' scripts/precheck)
 bash -n scripts/android-apk
+bash -n scripts/seeded-checkout
 bash -n scripts/ios-app
 
 # Keep the remaining checks useful before the first registry release.
