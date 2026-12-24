@@ -7,6 +7,8 @@ change a JSON key.
 
 ## [Unreleased]
 
+## [0.3.22] - 2026-12-24
+
 ### Added
 
 - `Input::pointer_touch` returns the finger that stands in for the mouse.
