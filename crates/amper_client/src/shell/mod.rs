@@ -98,6 +98,8 @@ mod display;
 mod frame_pacer;
 #[cfg(any(test, target_arch = "wasm32"))]
 mod fullscreen;
+#[cfg(any(test, target_arch = "wasm32"))]
+mod gesture;
 pub(crate) mod gpu;
 mod lifecycle;
 #[cfg(not(target_arch = "wasm32"))]

@@ -13,6 +13,8 @@ change a JSON key.
   the depth of the outgoing datagram queue, so the queue held one datagram.
 - Tapping a text field in a browser on an iPhone or iPad opens the keyboard. The browser opens it only for a focus given
   during the touch, and the field got its focus one frame later.
+- In a browser the end of a touch and a click without a mouse also start the sound, as Safari and screen readers need.
+  A request for full screen waits for an event the browser accepts instead of being spent on one it refuses.
 
 ## [0.3.22] - 2026-12-24
 
