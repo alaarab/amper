@@ -1377,6 +1377,38 @@ fn clips_cut_from_one_shared_buffer_load_without_being_copied() {
 }
 
 #[test]
+fn clips_built_into_the_program_are_read_in_place() {
+    const VOICE: &[u8] = include_bytes!("../tests/fixtures/tone-stereo.opus");
+    let bank = DataPath::from_bytes(
+        "bank.json",
+        br#"{
+            "voice":{"files":["voice.opus"],"bus":"sfx"},
+            "theme":{"files":["voice.opus"],"bus":"music"}
+        }"#
+        .as_slice(),
+        0,
+    );
+    let mut built_in = Audio::with_capacity(4);
+    built_in.wants_output = true;
+    built_in
+        .load_bank_shared(&bank, |_| Ok(VOICE.into()))
+        .unwrap();
+    let Media::Stream { bytes, .. } = &built_in.sounds["theme"].media[0] else {
+        panic!("music streams from its encoded bytes");
+    };
+    assert!(std::ptr::eq(bytes.as_ref(), VOICE));
+
+    let mut copied = Audio::with_capacity(4);
+    copied.wants_output = true;
+    copied.load_bank_with(&bank, |_| Ok(VOICE.into())).unwrap();
+    let clip = |audio: &Audio| audio.sounds["voice"].media[0].samples().unwrap().clone();
+    let (built_in, copied) = (clip(&built_in), clip(&copied));
+    assert_ne!(built_in.len(), 0);
+    assert_eq!(built_in.len(), copied.len());
+    assert!((0..built_in.len()).all(|frame| built_in.frame(frame) == copied.frame(frame)));
+}
+
+#[test]
 fn bus_registration_rejects_invalid_parents_duplicates_and_overflow() {
     let mut audio = Audio::with_capacity(8);
     let mut other = Audio::with_capacity(8);
