@@ -155,17 +155,16 @@ impl Renderer {
     /// Whether a material of this model is not ready. Drawing the model then waits for it.
     pub fn model_waits(&self, id: ModelId) -> bool {
         self.pending_warmup.as_ref().is_some_and(|pending| {
-            model_programs(self.custom.get(&id.0), self.stock_programs, |i| {
-                self.programs[i].variants
-            })
-            .any(|program| pending.later.left.contains(&program))
+            self.programs_drawn_by(id)
+                .any(|program| pending.later.left.contains(&program))
         })
     }
 
-    /// The models with a material of their own that is not ready.
+    /// The models with a material of their own that is not ready, and the copies of such models.
     pub fn waiting_models(&self) -> impl Iterator<Item = ModelId> + '_ {
         self.custom
             .keys()
+            .chain(&self.model_copies)
             .map(|&id| ModelId(id))
             .filter(|&id| self.model_waits(id))
     }
@@ -199,9 +198,31 @@ impl Renderer {
     }
 
     fn programs_of(&self, ids: &[ModelId]) -> BTreeSet<usize> {
-        pack_programs(ids, &self.custom, self.stock_programs, |i| {
-            self.programs[i].variants
-        })
+        ids.iter()
+            .flat_map(|&id| self.programs_drawn_by(id))
+            .collect()
+    }
+
+    /// A copy made by [`copy_model`](Self::copy_model) has no material registered under its ID.
+    /// Its primitives name the programs of the model it came from.
+    fn programs_drawn_by(&self, id: ModelId) -> impl Iterator<Item = usize> + '_ {
+        let copy = self
+            .model_copies
+            .contains(&id.0)
+            .then(|| self.models.get(&id.0))
+            .flatten();
+        let registered = if copy.is_some() {
+            0..0
+        } else {
+            model_programs(self.custom.get(&id.0), self.stock_programs, |i| {
+                self.programs[i].variants
+            })
+        };
+        copy.into_iter()
+            .flat_map(|(_, model)| &model.meshes)
+            .flat_map(|mesh| &mesh.primitives)
+            .map(|part| part.program)
+            .chain(registered)
     }
 
     /// Finishes the materials this scene draws, if any is not ready: a complete picture late,
@@ -602,6 +623,35 @@ mod gpu_tests {
         let output = renderer.output;
         renderer.draw_warm_batch(&gpu, output, &[0], false)?;
         assert_eq!(renderer.local.owners, owners);
+        Ok(())
+    }
+
+    #[test]
+    fn a_copy_waits_for_the_material_of_its_model() -> Result<(), Error> {
+        const COPY: ModelId = ModelId(90);
+        let (device, queue) = shared_texture_tests::device()?;
+        let gpu = GpuCx::new(&device, &queue);
+        for on_a_thread in [false, true] {
+            let mut renderer = behind(&gpu, &MODELS[..1])?;
+            assert!(renderer.copy_model(MODELS[1], COPY));
+            assert!(renderer.model_waits(COPY));
+            assert!(renderer.waiting_models().any(|id| id == COPY));
+            renderer.want_models(&[COPY]);
+            if on_a_thread {
+                renderer.prepare_later(&gpu);
+            }
+            assert_eq!(
+                draw(&mut renderer, &gpu, COPY)?,
+                2,
+                "the copy and the post pass"
+            );
+            assert!(has_own_material(&renderer, MODELS[1]));
+            assert!(!renderer.model_waits(COPY));
+            assert!(
+                renderer.model_waits(MODELS[2]),
+                "only the copy was asked for"
+            );
+        }
         Ok(())
     }
 
