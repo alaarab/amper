@@ -85,6 +85,10 @@ def files():
 def audit():
     errors = texts = large = 0
     leaks = shutil.which("gitleaks")
+    # A version manager can leave a launcher behind with no version selected.
+    if leaks and subprocess.run([leaks, "version"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode:
+        print("gitleaks is installed but does not start")
+        leaks = None
     with tempfile.TemporaryDirectory() as temp:
         source = root if args.directory else Path(temp)
         for file in files():
@@ -113,7 +117,7 @@ def audit():
             print(f"gitleaks exit {result.returncode}")
             errors += int(result.returncode != 0)
         else:
-            print("gitleaks not installed, skipping secret detection")
+            print("no working gitleaks, skipping secret detection")
     print(f"{texts} text files, {large} large binaries, {errors} violations")
     return int(bool(errors))
 
