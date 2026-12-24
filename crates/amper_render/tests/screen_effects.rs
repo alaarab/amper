@@ -396,13 +396,122 @@ fn a_setup_made_by_hand_keeps_its_effects() -> Result<(), Error> {
     setup.post.bloom = Some(amper_render::BloomSettings::default());
     setup.post.ssao = Some(Default::default());
     let mut renderer = Renderer::new(&gpu, FORMAT, Preset::High, &setup)?;
-    capture(&gpu, &mut renderer, &scene, SceneOverlays::default())?;
+    let before = capture(&gpu, &mut renderer, &scene, SceneOverlays::default())?;
     let passes = renderer.frame_stats().passes;
+    // The reference starts with the same glow, then uses the legacy zero gain
+    // directly from its setup, with the same two GTAO history samples.
+    let bloom = setup.post.bloom.as_mut().unwrap();
+    let glow = bloom.intensity;
+    bloom.intensity = 0.;
+    let mut reference = Renderer::new(&gpu, FORMAT, Preset::High, &setup)?;
+    let (_, mut initial) = corner();
+    Effects {
+        glow,
+        ..Default::default()
+    }
+    .apply(&mut initial, Default::default());
+    assert!(before == capture(&gpu, &mut reference, &initial, SceneOverlays::default())?);
+    let expected = capture(&gpu, &mut reference, &scene, SceneOverlays::default())?;
     // The defaults ask for no bloom and no occlusion.
     Effects::default().apply(&mut scene, Default::default());
-    capture(&gpu, &mut renderer, &scene, SceneOverlays::default())?;
+    let after = capture(&gpu, &mut renderer, &scene, SceneOverlays::default())?;
+    assert!(after == expected);
     assert!(renderer.environment_ready());
     assert_eq!(renderer.frame_stats().passes, passes);
+    Ok(())
+}
+
+#[test]
+fn explicit_fog_survives_inheritance() -> Result<(), Error> {
+    let (device, queue) = device()?;
+    let gpu = GpuCx::new(&device, &queue);
+    let inherit = Effects {
+        volumetric_fog: false,
+        ..Default::default()
+    };
+    let (mut setup, mut scene) = corner();
+    setup.fog = Some(Default::default());
+    setup.volumetric_fog = false;
+    let (_, mut reference) = corner();
+    let blue = [0., 0., 1.];
+    reference.set_fog_medium(0.1, blue);
+    Effects {
+        fog_density: Some(0.1),
+        ..inherit
+    }
+    .apply(&mut scene, [1., 0., 0.]);
+    scene.set_fog_medium(0.1, blue);
+    inherit.apply(&mut scene, [0.; 3]);
+    for live in [false, true] {
+        if live {
+            inherit.configure(&mut setup);
+        }
+        let mut renderer = Renderer::new(&gpu, FORMAT, Preset::High, &setup)?;
+        let mut matched = Renderer::new(&gpu, FORMAT, Preset::High, &setup)?;
+        let expected = capture(&gpu, &mut matched, &reference, SceneOverlays::default())?;
+        assert!(capture(&gpu, &mut renderer, &scene, SceneOverlays::default())? == expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn skipping_fog_keeps_the_pass() -> Result<(), Error> {
+    let (device, queue) = device()?;
+    let gpu = GpuCx::new(&device, &queue);
+    let (mut setup, mut scene) = corner();
+    let fog = Effects {
+        fog_density: Some(0.12),
+        volumetric_fog: false,
+        ..Default::default()
+    };
+    fog.configure(&mut setup);
+    fog.apply(&mut scene, [0., 0., 1.]);
+    let mut renderer = Renderer::new(&gpu, FORMAT, Preset::High, &setup)?;
+    let hazy = capture(&gpu, &mut renderer, &scene, SceneOverlays::default())?;
+    let counts = renderer.pipeline_counts();
+    let (_, mut skipped) = corner();
+    fog.apply(&mut skipped, [0., 0., 1.]);
+    skipped.skip_fog();
+    assert!(capture(&gpu, &mut renderer, &skipped, SceneOverlays::default())? != hazy);
+    assert!(capture(&gpu, &mut renderer, &scene, SceneOverlays::default())? == hazy);
+    assert!(renderer.environment_ready());
+    assert_eq!(renderer.pipeline_counts(), counts);
+    Ok(())
+}
+
+#[test]
+fn ssil_reuses_diffusion_pipelines() -> Result<(), Error> {
+    let (device, queue) = device()?;
+    let gpu = GpuCx::new(&device, &queue);
+    let mut setup = RenderSetup::default();
+    let mut model = crease();
+    model.meshes[0].primitives[0].material = Some(0);
+    model.materials.push(amper_assets::Material {
+        shading: amper_assets::Shading::Pbr,
+        lobes: amper_assets::Lobes {
+            scattering: 1.,
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let id = ModelId(0xff01);
+    setup.register_model(id, model);
+    setup.ssao_normals = SsaoNormals::DepthMedium;
+    let mut scene = Scene::default();
+    scene.mesh(id, Affine3A::IDENTITY, &Look::default());
+    let ao = Effects {
+        ao: amper_render::Ao::Gtao,
+        ..Default::default()
+    };
+    ao.configure(&mut setup);
+    let mut renderer = Renderer::new(&gpu, FORMAT, Preset::High, &setup)?;
+    let before = capture(&gpu, &mut renderer, &scene, SceneOverlays::default())?;
+    let counts = renderer.pipeline_counts();
+    Effects { ssil: true, ..ao }.apply(&mut scene, [0.; 3]);
+    capture(&gpu, &mut renderer, &scene, SceneOverlays::default())?;
+    ao.apply(&mut scene, [0.; 3]);
+    assert!(capture(&gpu, &mut renderer, &scene, SceneOverlays::default())? == before);
+    assert_eq!(renderer.pipeline_counts(), counts);
     Ok(())
 }
 

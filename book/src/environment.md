@@ -10,9 +10,10 @@
 
 ## Switch the main view
 
-Submit the new environment on the same renderer. This needs a setup that went through `effects.configure`; a setup made by hand keeps its own passes. While a requested pipeline compiles in the background, the view keeps drawing without that effect. For a capture, keep drawing until `Renderer::environment_ready()` returns true after encoding. Turning an effect off releases its targets. Changing bloom strength above zero reuses the filter.
+Submit the new environment on the same renderer. This needs a setup that went through `effects.configure`; a setup made by hand keeps its own passes. While a requested pipeline compiles in the background, the view keeps drawing without that effect. For a capture, keep drawing until `Renderer::environment_ready()` returns true after encoding. If an optional pipeline fails, the renderer logs a warning once and reports the view ready without that effect. Changing the pass selection allows a retry. Turning an effect off releases its targets. Changing bloom strength above zero reuses the filter.
 
 - SSAO and GTAO can switch when normals come from depth. For a High view that starts with occlusion off, set `setup.ssao_normals = amper_render::SsaoNormals::DepthMedium` before construction if you want to enable it later. High's default normal prepass can switch algorithms and turn off and back on if the renderer started with it. Otherwise reopen the scene to build the missing material passes.
+- Zero fog density disables the pass and keeps the authored medium for cameras that inherit it. Use `Scene::skip_fog()` to bypass fog for a frame and keep the pass ready.
 - SSIL switches with GTAO and starts fresh history. Host quality overrides and contact shading still take precedence.
 - Reopen the scene after changing SSR. Opaque materials must write roughness for screen tracing, and multisampling needs matching receiver data. GI and SDFGI store intent for future backends.
 

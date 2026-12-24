@@ -530,6 +530,8 @@ pub struct Scene {
     clear_override: Option<wgpu::Color>,
     arena_ev: Option<[f32; 2]>,
     fog_override: Option<(f32, Rgb)>,
+    environment_fog: Option<(f32, Rgb)>,
+    environment_skip_fog: bool,
     skip_fog: bool,
     debug_view: DebugView,
     multiply: ScreenMultiply,
@@ -633,6 +635,8 @@ impl Scene {
             clear_override: None,
             arena_ev: None,
             fog_override: None,
+            environment_fog: None,
+            environment_skip_fog: false,
             skip_fog: false,
             debug_view: DebugView::Off,
             multiply: ScreenMultiply::default(),
@@ -1168,6 +1172,7 @@ impl Scene {
     /// Override the configured medium for the current view without rebuilding its grid.
     pub fn set_fog_medium(&mut self, density: f32, ambient: Rgb) {
         self.fog_override = Some((density, ambient));
+        self.environment_fog = None;
     }
     /// Bypass the configured fog for this frame.
     pub fn skip_fog(&mut self) {
@@ -1307,6 +1312,8 @@ impl Scene {
         self.camera_cut = false;
         self.arena_ev = None;
         self.fog_override = None;
+        self.environment_fog = None;
+        self.environment_skip_fog = false;
         self.skip_fog = false;
         self.debug_view = DebugView::Off;
         self.multiply = ScreenMultiply::default();
@@ -1601,6 +1608,7 @@ pub struct RenderSetup {
     pipelines: Vec<PipelineKey>,
     /// Set by `Effects::configure`. Only then do the effects of a scene replace this setup's passes.
     pub(crate) live_environment: bool,
+    fog_disabled: bool,
     clear_color: [f64; 4],
     diagnostic_triangle: bool,
     /// Local, prefiltered specular radiance for stock PBR materials. Uncovered
@@ -1673,6 +1681,7 @@ impl Default for RenderSetup {
             lighting: Lighting::default(),
             pipelines: Vec::new(),
             live_environment: false,
+            fog_disabled: false,
             clear_color: [0.02, 0.025, 0.04, 1.0],
             diagnostic_triangle: false,
             pbr_probes: Default::default(),
