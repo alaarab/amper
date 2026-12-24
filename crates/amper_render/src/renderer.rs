@@ -296,6 +296,8 @@ pub struct Renderer {
     fallback_programs: Vec<(usize, Program)>,
     custom: BTreeMap<u32, ModelStyle>,
     models: Models,
+    /// Entries of `models` made by [`Self::copy_model`].
+    model_copies: std::collections::BTreeSet<u32>,
     variants: Vec<MaterialVariant>,
     variant_bindings: BTreeMap<(u32, MaterialVariantId), VariantBindings>,
     asset_unload_epoch: u64,
@@ -1420,6 +1422,7 @@ impl Renderer {
             fallback_programs,
             custom,
             models: Models::new(models),
+            model_copies: Default::default(),
             variants: setup.variants.clone(),
             variant_bindings: BTreeMap::new(),
             asset_unload_epoch: 0,
@@ -2365,19 +2368,21 @@ impl Renderer {
     /// Both renderers must serve the same `Assets` store, because uploads key only by model id.
     pub fn take_models(&mut self, gpu: &GpuCx<'_>, previous: &mut Self) {
         // The same setup assigns custom programs the same indices in both renderers.
-        for (id, (revision, mut model)) in previous
-            .models
-            .edit()
-            .extract_if(.., |_, (revision, _)| *revision != u64::MAX)
+        for (id, (revision, mut model)) in
+            previous.models.edit().extract_if(.., |id, (revision, _)| {
+                *revision != u64::MAX || previous.model_copies.contains(id)
+            })
         {
+            let copy = previous.model_copies.contains(&id);
             let streaming = model.is_streaming();
             model.rebind(gpu, &self.programs, &self.defaults, None);
             self.models.edit().insert(id, (revision, model));
             // The rebuilt renderer holds this upload too; streaming models report their own Ready.
-            if !streaming {
+            if !streaming && !copy {
                 self.uploads.push((ModelId(id), revision));
             }
         }
+        self.model_copies.append(&mut previous.model_copies);
         self.failed_models.append(&mut previous.failed_models);
         self.reload_requests.append(&mut previous.reload_requests);
         self.requested_reloads

@@ -2570,6 +2570,55 @@ fn custom_materials_reflect_the_scene_sky() -> Result<(), Error> {
 }
 
 #[test]
+fn a_model_copy_has_its_own_morph() -> Result<(), Error> {
+    let (device, queue) = device()?;
+    let gpu = GpuCx::new(&device, &queue);
+    let mut setup = RenderSetup::default();
+    unlit(
+        &mut setup,
+        "@fragment fn bar(v: Fragment) -> @location(0) vec4<f32> { return vec4(1.0); }",
+    );
+    let (model, copy) = (ModelId(0xfe00), ModelId(0xfe01));
+    let mut scene = Scene::default();
+    for (id, x) in [(model, -0.5), (copy, 0.5)] {
+        let place = Affine3A::from_scale_rotation_translation(
+            Vec3::new(0.25, 1.2, 0.1),
+            glam::Quat::IDENTITY,
+            Vec3::new(x, -0.6, 0.),
+        );
+        scene.mesh(id, place, &Look::default());
+    }
+    let shape = amper_render::primitives::cuboid().meshes[0].primitives[0]
+        .vertices
+        .clone();
+    let mut away = shape.clone();
+    for vertex in &mut away {
+        vertex.position[1] += 5.;
+    }
+    let shown = |r: &mut Renderer| -> Result<[bool; 2], Error> {
+        let image = capture(&gpu, r, &scene, SceneOverlays::default())?;
+        Ok([16, 48].map(|x| pixel(&image, x, 32)[0] > 200))
+    };
+    let mut r = Renderer::new(&gpu, FORMAT, Preset::Medium, &setup)?;
+    assert!(!r.copy_model(ModelId(0xfe02), copy) && !r.copy_model(model, model));
+    assert_eq!(shown(&mut r)?, [true, false]);
+    assert!(r.copy_model(model, copy) && !r.copy_model(copy, model));
+    assert_eq!(shown(&mut r)?, [true, true]);
+    assert!(r.set_morph_vertices(&device, copy, 0, 0, &away));
+    assert_eq!(shown(&mut r)?, [true, false]);
+    assert!(r.set_morph_vertices(&device, copy, 0, 0, &shape));
+    assert!(r.set_morph_vertices(&device, model, 0, 0, &away));
+    assert_eq!(shown(&mut r)?, [false, true]);
+    // A renderer rebuilt for new settings keeps the copy.
+    let mut rebuilt = Renderer::new(&gpu, FORMAT, Preset::High, &setup)?;
+    rebuilt.take_models(&gpu, &mut r);
+    assert_eq!(shown(&mut rebuilt)?, [true, true]);
+    assert!(rebuilt.remove_model_copy(copy) && !rebuilt.remove_model_copy(model));
+    assert_eq!(shown(&mut rebuilt)?, [true, false]);
+    Ok(())
+}
+
+#[test]
 fn a_still_draw_stays_sharp_when_another_joins_before_it() -> Result<(), Error> {
     let (device, queue) = device()?;
     let gpu = GpuCx::new(&device, &queue);

@@ -28,6 +28,7 @@ in the self-update chapter.
   loaded on demand no longer keep a second copy of their encoded bytes in memory. Projects made with `amper new` do so.
 - GPU particles take `"world_space": true` in a recipe's `gpu` block. They stay where a moving emitter left them instead
   of following it, for smoke behind a vehicle or sparks from a swinging blade.
+- `Renderer::copy_model` gives an instance its own morph blend. The copy shares buffers and textures with the model.
 
 ### Fixed
 
