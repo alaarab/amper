@@ -40,8 +40,10 @@ iPad. It needs the Rust sources at build time.
    Include local dependencies. No signing keys go in the export.
 4. Embed startup files with `include_bytes!` or put resources under
    `assets/` in the package. The build copies that directory into the app.
-   Resolve it relative to `std::env::current_exe()?.parent().unwrap()`.
-   Save progress in the app container outside the read-only bundle.
+   Relative `assets` and `data` roots in `AppConfig` are taken from the bundle.
+   Resolve other files relative to `std::env::current_exe()?.parent().unwrap()`.
+   Save progress under `amper_client::settings::config_dir()`, outside the
+   read-only bundle.
 
 ## Build on a Mac
 

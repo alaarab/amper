@@ -11,6 +11,8 @@ change a JSON key.
 
 - A server given as an IPv4 address, also as the second host of `set_fallback_host`, is reached from a network that has
   only IPv6 and a NAT64 gateway. Match connections and downloads timed out there.
+- On iOS relative `assets` and `data` roots in `AppConfig` are taken from the app bundle, where `amper export ios` puts
+  the assets. The default root was looked up in the device's root folder and found nothing.
 
 ## [0.3.22] - 2026-12-24
 

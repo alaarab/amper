@@ -84,6 +84,15 @@ where
         intro: config.intro.enabled(),
         ..config
     };
+    // iOS starts an app in the root folder, not in the bundle that holds its packed content.
+    #[cfg(target_os = "ios")]
+    let config = match std::env::current_exe() {
+        Ok(executable) => config.rooted_at(executable.parent().unwrap_or(&executable)),
+        Err(error) => {
+            warn(&format!("could not find the app bundle: {error}"));
+            config
+        }
+    };
     #[cfg(target_arch = "wasm32")]
     {
         super::marks::mark("amper:start");

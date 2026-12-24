@@ -148,9 +148,20 @@ Use the game's suspend hook to save progress. `cx.shell.save_settings = true` sa
 settings before the hook's caller returns to iOS, which may end a suspended app without
 another event.
 
-Settings and the pipeline cache resolve
-their root through `dirs` to the app container's `Library/Application Support`.
-Use `DataPath::from_bytes` for embedded startup assets as in the starter.
+## Files
+
+`settings::config_dir()` and `settings::data_local_dir()` are both the app
+container's `Library/Application Support`, which iOS backs up. Settings go there.
+Put saves there too: give `amper_save::Slots::open` a folder under `config_dir()`,
+since it writes wherever it is told. The engine writes no pipeline cache on iOS,
+because Metal keeps its own.
+
+`amper export ios` copies the package's `assets/` folder into the app bundle.
+Relative `assets` and `data` roots in `AppConfig` are taken from the bundle, so
+the default finds that folder. The bundle is read-only, and an app's working
+directory is not the bundle. For a file you open yourself, start from
+`std::env::current_exe()`. `scripts/ios-app` packs no assets. Its samples use
+`DataPath::from_bytes` for embedded startup assets.
 
 The `ios` CI lane links the samples with the iOS 27 SDK, installs them on an
 iPhone simulator, checks the first Metal frame and the safe-area insets, and
