@@ -403,6 +403,40 @@ mod tests {
     }
 
     #[test]
+    fn cpu_scatter_uses_the_world_space_birth_pose() {
+        let mut fx = Vfx::with_capacity(1);
+        let recipe = br#"{
+            "recipe":"wake","life":2,"anchor":"point","clock":"world","priority":"minor",
+            "layers":[{"burst":{"forward":1,"speed":[0,0],"gpu":{"world_space":true}}},
+                      {"emitter":{"count":8,"speed":[0,0],"gpu":{"world_space":true}}}]
+        }"#;
+        fx.load_recipes(&crate::DataPath::from_bytes(
+            "wake.json",
+            recipe.as_slice(),
+            0,
+        ))
+        .unwrap();
+        let handle = fx.spawn(
+            fx.recipe("wake").unwrap(),
+            Anchor::Point(Vec3::ZERO),
+            &SpawnParams::default(),
+        );
+        run(&mut fx, 0, 1);
+        fx.keep(
+            handle,
+            Anchor::Velocity {
+                pos: Vec3::X * 100.,
+                vel: Vec3::X,
+            },
+            &Default::default(),
+        );
+        let quads = run(&mut fx, 1, 1);
+        assert_eq!(quads.len(), 9);
+        assert_eq!(quads[0].0, Vec3::NEG_Z);
+        assert!(quads[1..].iter().all(|q| q.0 == Vec3::ZERO));
+    }
+
+    #[test]
     fn a_burst_defined_in_code_spreads_from_its_anchor_and_ends_with_its_life() {
         let mut fx = Vfx::with_capacity(4);
         let sparks = Particles {

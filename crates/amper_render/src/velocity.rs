@@ -131,7 +131,7 @@ impl Renderer {
             return false;
         };
         let source = source.clone();
-        self.variant_bindings.retain(|(id, _), _| *id != copy.0);
+        self.forget_copy(copy);
         self.model_copies.insert(copy.0);
         self.models.edit().insert(copy.0, (u64::MAX, source));
         true
@@ -142,8 +142,17 @@ impl Renderer {
         if !self.model_copies.remove(&copy.0) {
             return false;
         }
-        self.variant_bindings.retain(|(id, _), _| *id != copy.0);
+        self.forget_copy(copy);
         self.models.edit().remove(&copy.0).is_some()
+    }
+
+    fn forget_copy(&mut self, copy: ModelId) {
+        self.variant_bindings.retain(|(id, _), _| *id != copy.0);
+        if let Some(t) = &mut self.targets
+            && let Some(lens) = t.lens.get_mut().unwrap()
+        {
+            lens.roots.retain(|(draw, ..), _| draw.0 != copy.0);
+        }
     }
 
     /// Animate focus or exposure duration without rebuilding the pass graph.

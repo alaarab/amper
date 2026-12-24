@@ -2735,6 +2735,69 @@ fn custom_materials_reflect_the_scene_sky() -> Result<(), Error> {
 }
 
 #[test]
+fn a_preview_preserves_the_main_sky_and_pending_bake() -> Result<(), Error> {
+    use amper_render::{FrameInputs, LightingFrame, TargetFrame, TargetView, sky};
+    let (device, queue) = device()?;
+    let gpu = GpuCx::new(&device, &queue);
+    let mut setup = RenderSetup::default();
+    setup.post.ssao = None;
+    unlit(
+        &mut setup,
+        "@fragment fn bar(v: Fragment) -> @location(0) vec4<f32> { return vec4(image_reflection(vec3(0., 1., 0.), 0.), 1.); }",
+    );
+    let mut r = Renderer::new(&gpu, FORMAT, Preset::Medium, &setup)?;
+    let mut scene = bars(0.);
+    scene.set_sky(
+        &sky::Sky::Procedural {
+            zenith: Vec3::ONE,
+            horizon: Vec3::ONE,
+            ground: Vec3::ONE,
+            radius_degrees: 0.01,
+        }
+        .load(|_| unreachable!())?,
+    );
+    let mut light = LightingFrame::default();
+    for frame in 0..=6 {
+        light.sun.color = if frame == 0 { Vec3::X } else { Vec3::Z };
+        scene.set_frame_inputs(FrameInputs {
+            lighting: Some(light),
+            ..Default::default()
+        });
+        if frame == 2 {
+            let mut target = r.create_target(&gpu, [SIDE; 2])?;
+            let mut encoder = device.create_command_encoder(&Default::default());
+            r.encode_target(
+                &gpu,
+                &mut encoder,
+                &mut target,
+                &TargetFrame {
+                    view: TargetView {
+                        view: Mat4::IDENTITY,
+                        projection: Mat4::IDENTITY,
+                        eye: Vec3::ZERO,
+                        clear: Color::TRANSPARENT,
+                        lighting: None,
+                    },
+                    time: Default::default(),
+                    scene: &scene,
+                    palettes: &PaletteArena::new(0, 0),
+                },
+                &Assets::default(),
+            )?;
+            queue.submit([encoder.finish()]);
+        }
+        let image = capture(&gpu, &mut r, &scene, SceneOverlays::default())?;
+        let [red, _, blue, _] = pixel(&image, 16, 32);
+        if frame < 6 {
+            assert!(red > blue, "frame {frame}");
+        } else {
+            assert!(blue > red);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn a_model_copy_has_its_own_morph() -> Result<(), Error> {
     let (device, queue) = device()?;
     let gpu = GpuCx::new(&device, &queue);
@@ -2780,6 +2843,53 @@ fn a_model_copy_has_its_own_morph() -> Result<(), Error> {
     assert_eq!(shown(&mut rebuilt)?, [true, true]);
     assert!(rebuilt.remove_model_copy(copy) && !rebuilt.remove_model_copy(model));
     assert_eq!(shown(&mut rebuilt)?, [true, false]);
+    Ok(())
+}
+
+#[test]
+fn replacing_a_copy_discards_its_motion() -> Result<(), Error> {
+    let (device, queue) = device()?;
+    let gpu = GpuCx::new(&device, &queue);
+    let mut setup = RenderSetup::default();
+    unlit(
+        &mut setup,
+        "@fragment fn bar(v: Fragment) -> @location(0) vec4<f32> { return vec4(1.0); }",
+    );
+    let mut r = Renderer::new(&gpu, FORMAT, Preset::High, &setup)?;
+    capture(&gpu, &mut r, &bars(0.), SceneOverlays::default())?;
+    let (model, copy) = (ModelId(0xfe00), ModelId(0xfe01));
+    let shot = |r: &mut Renderer, x| {
+        let mut scene = Scene::default();
+        scene.with_motion_id(1, |s| {
+            s.mesh(
+                copy,
+                Affine3A::from_scale_rotation_translation(
+                    Vec3::new(0.25, 1.2, 0.1),
+                    glam::Quat::IDENTITY,
+                    Vec3::new(x, -0.6, 0.),
+                ),
+                &Look::default(),
+            );
+        });
+        scene.set_camera_effects(amper_render::CameraEffects {
+            shutter_angle: 360.,
+            object_blur_only: true,
+            ..Default::default()
+        });
+        capture(&gpu, r, &scene, SceneOverlays::default())
+    };
+    assert!(r.copy_model(model, copy));
+    let sharp = shot(&mut r, 0.)?;
+    shot(&mut r, 0.25)?;
+    assert!(shot(&mut r, 0.)? != sharp);
+    for remove in [false, true] {
+        shot(&mut r, 0.25)?;
+        if remove {
+            assert!(r.remove_model_copy(copy));
+        }
+        assert!(r.copy_model(model, copy));
+        assert!(shot(&mut r, 0.)? == sharp);
+    }
     Ok(())
 }
 

@@ -288,6 +288,11 @@ impl Default for Buses {
 }
 
 impl Buses {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn routing(&self) -> impl Iterator<Item = (Option<BusId>, Option<f32>)> + '_ {
+        self.0.iter().map(|b| (b.spec.parent, b.spec.low_pass_hz))
+    }
+
     fn find(&self, name: &str) -> Option<BusId> {
         self.0
             .iter()
@@ -683,8 +688,10 @@ const RESUME_RETRY: f64 = 1.0;
 pub struct OpeningOutput {
     capacity: usize,
     applied: [f32; MAX_BUSES],
-    buses: usize,
+    routing: Vec<(Option<BusId>, Option<f32>)>,
     ready: std::sync::mpsc::Receiver<Result<Box<Output>, Error>>,
+    #[cfg(test)]
+    worker: std::thread::JoinHandle<()>,
 }
 
 /// The audio runtime: loaded banks, the voice pool, the music track and bus volumes. Start
@@ -859,29 +866,38 @@ impl Audio {
     pub fn open_output(&self) -> Result<OpeningOutput, Error> {
         let (capacity, applied, buses) = (self.capacity, self.applied, self.buses.clone());
         let (send, ready) = std::sync::mpsc::sync_channel(1);
-        std::thread::Builder::new()
+        let _worker = std::thread::Builder::new()
             .name("audio output".into())
             .spawn(move || {
                 amper_client_core::heap_scope!(Audio);
-                let _ = send.send(Output::new(capacity, &applied, &buses).map(Box::new));
-                // The system's audio objects live in the COM apartment of the thread that asked
-                // for them first. Keep it, also when no device was found and a game asks again.
-                #[cfg(windows)]
-                loop {
-                    std::thread::park();
-                }
+                let output = Output::new(capacity, &applied, &buses).map(Box::new);
+                drop(buses);
+                // Keep the Windows COM apartment alive until the device has been dropped.
+                #[cfg(any(windows, test))]
+                let (hold, done) = std::sync::mpsc::channel();
+                #[cfg(any(windows, test))]
+                let output = output.map(|mut output| {
+                    output._opener = Some(hold);
+                    output
+                });
+                let _ = send.send(output);
+                drop(send);
+                #[cfg(any(windows, test))]
+                let _ = done.recv();
             })?;
         Ok(OpeningOutput {
             capacity,
             applied,
-            buses: self.buses.0.len(),
+            routing: self.buses.routing().collect(),
             ready,
+            #[cfg(test)]
+            worker: _worker,
         })
     }
 
     /// [`Self::enable_output`] with a device [`Self::open_output`] began to open, waiting for it
-    /// if it is not ready yet. Volumes may have changed since. An output for another number of
-    /// voices or buses does not fit, so it is dropped and a new one opened.
+    /// if it is not ready yet. Volumes may have changed since. A different voice capacity,
+    /// bus routing or low-pass setting requires a new output.
     ///
     /// # Errors
     /// Fails as [`Self::enable_output`] does.
@@ -890,7 +906,7 @@ impl Audio {
         amper_client_core::heap_scope!(Audio);
         if self.wants_output
             || opening.capacity != self.capacity
-            || opening.buses != self.buses.0.len()
+            || self.buses.routing().ne(opening.routing.iter().copied())
             || !self.sounds.is_empty()
             || !self.voices.is_empty()
             || self.current_music.is_some()
@@ -901,7 +917,7 @@ impl Audio {
             .ready
             .recv()
             .map_err(|_| "the audio output thread stopped")??;
-        for (i, &gain) in self.applied.iter().enumerate().take(opening.buses) {
+        for (i, &gain) in self.applied.iter().enumerate().take(opening.routing.len()) {
             if gain != opening.applied[i] {
                 output.set_volume(BusId(i as u16), gain);
             }

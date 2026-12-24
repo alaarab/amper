@@ -361,6 +361,49 @@ fn mesh_gradient_and_death_on_device() -> Result<(), Error> {
 }
 
 #[test]
+fn paused_birth_keeps_its_first_pose() {
+    let layer = crate::recipe::QuadLayer {
+        gpu: Some(Box::new(Options {
+            world_space: true,
+            ..Default::default()
+        })),
+        ..Default::default()
+    };
+    let mut paths = Vec::new();
+    for position in [Vec3::X, Vec3::Y] {
+        Path::record(&mut paths, 0, &layer, 1., 0., Anchored::point(position));
+    }
+    assert_eq!(paths[0].points.len(), 1);
+    assert_eq!(paths[0].points[0].position, Vec3::X);
+}
+
+#[test]
+fn a_teleport_holds_the_old_pose_until_the_jump() {
+    let layer = crate::recipe::QuadLayer {
+        gpu: Some(Box::new(Options {
+            world_space: true,
+            ..Default::default()
+        })),
+        ..Default::default()
+    };
+    let mut paths = Vec::new();
+    // Closer than the normal thinning interval on both sides of the jump.
+    for (age, x) in [(0., 0.), (1., 1.), (2., 101.), (3., 102.)] {
+        Path::record(
+            &mut paths,
+            0,
+            &layer,
+            120.,
+            age,
+            Anchored::point(Vec3::X * x),
+        );
+    }
+    for (birth, x) in [(0.5, 0.5), (1.5, 1.), (2., 101.), (2.5, 101.5)] {
+        assert_eq!(paths[0].sample(&layer, 3., 3. - birth).0.x, x);
+    }
+}
+
+#[test]
 fn world_space_particles_stay_where_the_emitter_left_them() -> Result<(), Error> {
     use amper_client_core::{FrameTime, RigId, SocketId, Sockets, Timelines};
     struct NoRigs;

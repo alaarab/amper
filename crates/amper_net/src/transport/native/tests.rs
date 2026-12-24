@@ -496,7 +496,18 @@ async fn a_silent_address_does_not_keep_the_next_from_being_dialled() {
             super::client::dial_first(endpoint, settings, &addresses, &host).await
         }
     };
-    let opened = timeout(WAIT, dial(vec![silent.0, invalid, address]))
+    // Poll the dialler before the deadline, without waiting for either handshake.
+    time::pause();
+    let attempts = dial(vec![silent.0, invalid, address]);
+    tokio::pin!(attempts);
+    assert!(futures_util::poll!(&mut attempts).is_pending());
+    assert_eq!(endpoint.open_connections(), 1);
+    // wall-clock: paused clock, let the stagger timer fire before polling again
+    time::sleep(CONNECT_TIMEOUT / 2).await;
+    assert!(futures_util::poll!(&mut attempts).is_pending());
+    assert_eq!(endpoint.open_connections(), 2);
+    time::resume();
+    let opened = timeout(WAIT, attempts)
         .await
         .expect("the server's address is dialled while the first is silent");
     assert_eq!(opened.unwrap().remote_address(), address);

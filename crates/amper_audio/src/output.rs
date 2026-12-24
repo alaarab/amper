@@ -63,6 +63,9 @@ pub(crate) struct Output<B: kira::backend::Backend = DeviceBackend> {
     /// Feeds `web_music` between frames. Started with the first streamed track.
     #[cfg(target_arch = "wasm32")]
     music_timer: Option<web::MusicTimer>,
+    // Last so the device is gone before the opening thread exits.
+    #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
+    pub(super) _opener: Option<std::sync::mpsc::Sender<()>>,
 }
 
 impl<B: kira::backend::Backend> Output<B>
@@ -110,6 +113,8 @@ where
             web_music: Arc::default(),
             #[cfg(target_arch = "wasm32")]
             music_timer: None,
+            #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
+            _opener: None,
         };
         for (bus, &gain) in buses.0.iter().zip(volumes).skip(1) {
             output.add_bus(capacity, bus, gain)?;
@@ -785,6 +790,50 @@ mod tests {
         let mut audio = Audio::with_capacity(3);
         audio.enable_opened_output(opening).unwrap();
         assert!(audio.render_offline(&mut [[0.0; 2]; 128]));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn the_opener_exits_when_the_output_is_dropped_or_abandoned() {
+        let audio = Audio::with_capacity(1);
+        let opening = audio.open_output().unwrap();
+        let output = opening.ready.recv().unwrap().unwrap();
+        assert!(output._opener.is_some() && !opening.worker.is_finished());
+        drop(output);
+        opening.worker.join().unwrap();
+
+        let opening = audio.open_output().unwrap();
+        drop(opening.ready);
+        opening.worker.join().unwrap();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn different_bus_parents_or_filters_reopen_the_output() {
+        let mixer = |parent, hz| {
+            let mut audio = Audio::with_capacity(1);
+            audio
+                .register_bus(crate::BusSpec::new("room").parent(parent).low_pass_hz(hz))
+                .unwrap();
+            audio
+        };
+        let source = mixer(Bus::Sfx, 800.);
+        for (parent, hz, reuse) in [
+            (Bus::Ui, 800., false),
+            (Bus::Sfx, 900., false),
+            (Bus::Sfx, 800., true),
+        ] {
+            let mut audio = mixer(parent, hz);
+            audio
+                .enable_opened_output(source.open_output().unwrap())
+                .unwrap();
+            let output = audio.output.unwrap();
+            assert_eq!(output._opener.is_some(), reuse);
+            assert_eq!(
+                output.cutoffs.last().unwrap().load(Ordering::Relaxed),
+                hz.to_bits()
+            );
+        }
     }
 
     fn constant_clip(level: f32) -> Arc<Clip> {
