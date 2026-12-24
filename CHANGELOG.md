@@ -14,6 +14,16 @@ in the self-update chapter.
 
 ### Added
 
+- An animation transition with `"immediate": true` cuts to its state in the same update, also through several states
+  in a row. `RigMut::travel` sends a layer to a state over the shortest way through the graph.
+- `controllers::NativePads` gives each local player a controller on desktop without the `sdl2` feature.
+- `Character::move_and_ride` takes the speed of a moving platform along when the character leaves it, and `Ride::on_leave`
+  sets how much of it. `move_and_slide` still leaves without it.
+- `CharacterBody2D::move_and_slide_with` and `dim2::World::step_at` take a tick rate, and the character a direction up.
+- `CharacterBody2D::move_all` moves many characters with the same result as one by one, and its cost no longer grows
+  with the square of their number.
+- `one_way_polygons` makes single collision polygons of a tile one-way.
+- `Slots::menu` lists saves from a small file beside each slot instead of reading every complete save.
 - `amper new` records the engine revision in `starter.json` and pins the exact engine version in `Cargo.toml`, so
   Cargo refuses a checkout of another version. Linking a checkout at another revision prints a note.
 - `scripts/collect-notices` prints each licence text once, uses the engine's licence for its own crates and the
