@@ -5236,10 +5236,23 @@ mod tests {
     /// Custom modules that share a source and pipelines, and two that a device rejects. The
     /// second of those has two faults, so the order of its errors shows.
     fn warmup_modules() -> Vec<MaterialModule> {
+        // The stock hook needs the stock material's source, which these do not have.
+        const HOOK: &str = "
+            fn shade_terms(v: Fragment, front: bool) -> DebugTerms {
+                return DebugTerms(
+                    v.normal, v.normal, 1.0, vec3(0.0), vec3(0.0), vec3(0.0), vec3(0.0), 1.0,
+                );
+            }";
         let mut modules: Vec<_> = modules()
             .into_iter()
             .filter(|(module, count)| *count == 0 && module.source != DEFAULT_MATERIAL_WGSL)
-            .map(|(module, _)| module)
+            .map(|(mut module, _)| {
+                module.source.to_mut().push_str(HOOK);
+                for pass in &mut module.passes {
+                    pass.debug_terms = pass.debug_terms.map(|_| "shade_terms");
+                }
+                module
+            })
             .collect();
         let mut missing = modules[0].clone();
         missing.label = "missing fragment".into();
