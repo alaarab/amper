@@ -4338,59 +4338,10 @@ fn write_texture(
     let _timer = amper_assets::load_profile::Stage::Upload.time();
     amper_client_core::heap_scope!(TextureStream);
     let gpu = uploads.gpu;
-    let max = crate::renderer::content_limit(gpu.device);
-    let first_fitting = |texture: &amper_assets::Texture| {
-        texture
-            .mips
-            .iter()
-            .position(|mip| mip.width <= max && mip.height <= max)
-    };
-    let decoded;
-    let source = if source.format.is_block_compressed() {
-        if !gpu
-            .device
-            .features()
-            .contains(Features::TEXTURE_COMPRESSION_BC)
-        {
-            decoded = source.to_rgba8_half()?;
-            &decoded
-        } else if first_fitting(source).is_some_and(|index| {
-            let mip = &source.mips[index];
-            !mip.width.is_multiple_of(4) || !mip.height.is_multiple_of(4)
-        }) {
-            // WebGPU requires the top-level BC dimensions to be block-aligned.
-            decoded = source.to_rgba8_full()?;
-            &decoded
-        } else {
-            source
-        }
-    } else {
-        source
-    };
+    let (source, first) = uploadable(gpu.device, Cow::Borrowed(source))?;
     let format = gpu_texture_format(source.format);
-    let first = first_fitting(source)
-        .ok_or_else(|| format!("{} has no mip that fits the adapter", source.name))?;
     let mips = &source.mips[first..];
     let base = &mips[0];
-    let (bw, bh) = format.block_dimensions();
-    let block_bytes = format.block_copy_size(None).expect("color block size");
-    if base.width == 0
-        || base.height == 0
-        || mips.len() > base.width.max(base.height).ilog2() as usize + 1
-    {
-        return Err(format!("{} has invalid mip dimensions", source.name).into());
-    }
-    for (level, mip) in mips.iter().enumerate() {
-        if (base.width >> level).max(1) != mip.width
-            || (base.height >> level).max(1) != mip.height
-            || u64::from(mip.width.div_ceil(bw))
-                * u64::from(mip.height.div_ceil(bh))
-                * u64::from(block_bytes)
-                != mip.bytes.len() as u64
-        {
-            return Err(format!("{} has invalid mip {level}", source.name).into());
-        }
-    }
     #[cfg(all(debug_assertions, feature = "dev", not(target_arch = "wasm32")))]
     if let Some(view) = existing {
         let image = view.texture();
@@ -4427,6 +4378,115 @@ fn write_texture(
         view: image.create_view(&Default::default()),
         format,
     })
+}
+
+/// The texture in a format `device` takes, with its first level that fits, once the whole chain
+/// below that level is valid.
+fn uploadable<'a>(
+    device: &Device,
+    mut source: Cow<'a, amper_assets::Texture>,
+) -> Result<(Cow<'a, amper_assets::Texture>, usize), Error> {
+    let max = crate::renderer::content_limit(device);
+    let first_fitting = |mips: &[amper_assets::Mip]| {
+        mips.iter()
+            .position(|mip| mip.width <= max && mip.height <= max)
+    };
+    if source.format.is_block_compressed() {
+        if !device.features().contains(Features::TEXTURE_COMPRESSION_BC) {
+            source = Cow::Owned(source.to_rgba8_half()?);
+        } else if first_fitting(&source.mips).is_some_and(|index| {
+            let mip = &source.mips[index];
+            !mip.width.is_multiple_of(4) || !mip.height.is_multiple_of(4)
+        }) {
+            // WebGPU requires the top-level BC dimensions to be block-aligned.
+            source = Cow::Owned(source.to_rgba8_full()?);
+        }
+    }
+    let first = first_fitting(&source.mips)
+        .ok_or_else(|| format!("{} has no mip that fits the adapter", source.name))?;
+    let mips = &source.mips[first..];
+    let base = &mips[0];
+    let format = gpu_texture_format(source.format);
+    let (bw, bh) = format.block_dimensions();
+    let block_bytes = format.block_copy_size(None).expect("color block size");
+    if base.width == 0
+        || base.height == 0
+        || mips.len() > base.width.max(base.height).ilog2() as usize + 1
+    {
+        return Err(format!("{} has invalid mip dimensions", source.name).into());
+    }
+    for (level, mip) in mips.iter().enumerate() {
+        if (base.width >> level).max(1) != mip.width
+            || (base.height >> level).max(1) != mip.height
+            || u64::from(mip.width.div_ceil(bw))
+                * u64::from(mip.height.div_ceil(bh))
+                * u64::from(block_bytes)
+                != mip.bytes.len() as u64
+        {
+            return Err(format!("{} has invalid mip {level}", source.name).into());
+        }
+    }
+    Ok((source, first))
+}
+
+/// A decoded texture on its way to the GPU, at most 4 MiB a step. It gives the texture
+/// [`upload_view`] gives, and lets go of each level's pixels once they are written.
+pub(crate) struct TextureUpload {
+    source: amper_assets::Texture,
+    /// The level of `source` that is level zero of `image`.
+    first: usize,
+    image: Texture,
+    level: u32,
+    /// Block rows of `level` that are written.
+    row: u32,
+}
+
+impl TextureUpload {
+    pub fn new(uploads: &AssetUploads<'_>, source: amper_assets::Texture) -> Result<Self, Error> {
+        amper_client_core::heap_scope!(TextureStream);
+        let device = uploads.gpu.device;
+        let (source, first) = uploadable(device, Cow::Owned(source))?;
+        let source = source.into_owned();
+        let base = &source.mips[first];
+        let image = create_model_texture(
+            device,
+            &source.name,
+            [base.width, base.height],
+            (source.mips.len() - first) as u32,
+            gpu_texture_format(source.format),
+        );
+        Ok(Self {
+            source,
+            first,
+            image,
+            level: 0,
+            row: 0,
+        })
+    }
+
+    /// Writes the next rows. Returns the view with the last ones, and is not called again then.
+    pub fn step(&mut self, uploads: &AssetUploads<'_>) -> Option<TextureView> {
+        #[cfg(all(target_arch = "wasm32", feature = "load-profile"))]
+        let _timer = amper_assets::load_profile::Stage::Upload.time();
+        amper_client_core::heap_scope!(TextureStream);
+        let mip = &mut self.source.mips[self.first + self.level as usize];
+        let format = self.image.format();
+        let (bw, bh) = format.block_dimensions();
+        let row_bytes = mip.width.div_ceil(bw) * format.block_copy_size(None).unwrap();
+        let rows = mip.height.div_ceil(bh);
+        let step = (AssetUploads::MAX_STAGING_BYTES as u32 / row_bytes).max(1);
+        let end = rows.min(self.row + step);
+        uploads.mip_rows(&self.image, self.level, mip, self.row..end);
+        if end < rows {
+            self.row = end;
+            return None;
+        }
+        mip.bytes = Vec::new();
+        self.level += 1;
+        self.row = 0;
+        (self.first + self.level as usize == self.source.mips.len())
+            .then(|| self.image.create_view(&Default::default()))
+    }
 }
 
 fn create_model_texture(
@@ -4533,19 +4593,31 @@ impl<'a> AssetUploads<'a> {
     }
 
     fn mip(&self, image: &Texture, level: u32, mip: &amper_assets::Mip) {
+        let (_, bh) = image.format().block_dimensions();
+        self.mip_rows(image, level, mip, 0..mip.height.div_ceil(bh));
+    }
+
+    /// Writes some block rows of a level.
+    fn mip_rows(
+        &self,
+        image: &Texture,
+        level: u32,
+        mip: &amper_assets::Mip,
+        block_rows: std::ops::Range<u32>,
+    ) {
         amper_client_core::heap_scope!(Wgpu);
         let format = image.format();
         let (bw, bh) = format.block_dimensions();
         let bytes_per_row = mip.width.div_ceil(bw) * format.block_copy_size(None).unwrap();
-        let rows = mip.height.div_ceil(bh);
         let stage_row_bytes = (bytes_per_row as usize).next_multiple_of(4);
         let chunk_rows = if self.budget.0.is_some() {
             (Self::MAX_STAGING_BYTES / stage_row_bytes).max(1) as u32
         } else {
-            rows
+            block_rows.len() as u32
         };
-        for (i, chunk) in mip
-            .bytes
+        let [start, end] =
+            [block_rows.start, block_rows.end].map(|row| (row * bytes_per_row) as usize);
+        for (i, chunk) in mip.bytes[start..end]
             .chunks((chunk_rows * bytes_per_row) as usize)
             .enumerate()
         {
@@ -4557,7 +4629,7 @@ impl<'a> AssetUploads<'a> {
                     mip_level: level,
                     origin: Origin3d {
                         x: 0,
-                        y: i as u32 * chunk_rows * bh,
+                        y: (block_rows.start + i as u32 * chunk_rows) * bh,
                         z: 0,
                     },
                     aspect: TextureAspect::All,

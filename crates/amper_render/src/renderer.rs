@@ -26,10 +26,10 @@ use crate::{
     geometry::{
         AssetDefaults, AssetUploadBudget, AssetUploads, GeometryFormat, GpuModel, GpuPrimitive,
         Instance, InstanceFilter, Layouts, LazyPipeline, MaterialBuild, MaterialModule,
-        MaterialPass, MaterialPhase, ModelStyle, Program, ProgramCache, SharedTextures, cull_slack,
-        upload_view, view_entry,
+        MaterialPass, MaterialPhase, ModelStyle, Program, ProgramCache, SharedTextures,
+        TextureUpload, cull_slack, upload_view, view_entry,
     },
-    module_texture::{OwnedTexture, RetainedTexture, TextureHold, upload_while},
+    module_texture::{OwnedTexture, RetainedTexture, Step, TextureHold, upload_while},
     pipeline_stats::{FramePass, FrameStage, FrameStats, FrameUploads, PipelineCtx},
     post::{DepthCopy, Multiply, Post, SceneMultiplyPass},
     ssao::{Ssao, SsaoTargets},
@@ -417,12 +417,12 @@ pub(crate) struct ModuleUpload {
 }
 
 impl ModuleUpload {
-    fn new(uploads: &AssetUploads<'_>, pixels: &amper_assets::Texture) -> Result<Self, Error> {
-        Ok(Self {
-            device: uploads.gpu.device.clone(),
-            token: uploads.gpu.token.cloned(),
-            view: upload_view(uploads, pixels)?,
-        })
+    fn new(gpu: &GpuCx<'_>, view: TextureView) -> Self {
+        Self {
+            device: gpu.device.clone(),
+            token: gpu.token.cloned(),
+            view,
+        }
     }
 
     fn is_on(&self, gpu: &GpuCx<'_>) -> bool {
@@ -435,23 +435,68 @@ impl OwnedTexture<ModuleUpload> {
     fn view(&self, uploads: &AssetUploads<'_>) -> Result<TextureView, Error> {
         self.upload(
             |made| made.is_on(uploads.gpu),
-            |pixels| ModuleUpload::new(uploads, pixels),
+            |pixels| {
+                Ok(ModuleUpload::new(
+                    uploads.gpu,
+                    upload_view(uploads, pixels)?,
+                ))
+            },
         )
         .map(|made| made.view)
     }
+
+    /// The next step of an upload to `uploads`' device. Pixels the setup holds go in one.
+    fn step(
+        &self,
+        half: Option<HalfDone>,
+        uploads: &AssetUploads<'_>,
+    ) -> Result<Step<HalfDone>, Error> {
+        Ok(Step::Part(match half {
+            None => match self.open()? {
+                Some(decoder) => HalfDone::Decoding(decoder),
+                None => {
+                    self.view(uploads)?;
+                    return Ok(Step::Done);
+                }
+            },
+            Some(HalfDone::Decoding(mut decoder)) => {
+                if decoder.step().map_err(|error| self.source_failed(error))? {
+                    HalfDone::Uploading(TextureUpload::new(uploads, decoder.finish()?)?)
+                } else {
+                    HalfDone::Decoding(decoder)
+                }
+            }
+            Some(HalfDone::Uploading(mut upload)) => match upload.step(uploads) {
+                Some(view) => {
+                    self.set_upload(ModuleUpload::new(uploads.gpu, view));
+                    return Ok(Step::Done);
+                }
+                None => HalfDone::Uploading(upload),
+            },
+        }))
+    }
+}
+
+/// A module texture between two calls of `RenderSetup::upload_ahead`. There is one at most, so
+/// only one texture's pixels are in memory.
+enum HalfDone {
+    Decoding(amper_assets::TextureDecoder),
+    Uploading(TextureUpload),
 }
 
 /// [`upload_while`] on `uploads`' device.
 fn upload_owned<'a>(
     textures: impl IntoIterator<Item = &'a OwnedTexture<ModuleUpload>>,
+    half: &mut Option<(usize, HalfDone)>,
     uploads: &AssetUploads<'_>,
     time_left: impl Fn() -> bool,
 ) -> Result<bool, Error> {
     upload_while(
         textures,
+        half,
         time_left,
         |made| made.is_on(uploads.gpu),
-        |pixels| ModuleUpload::new(uploads, pixels),
+        |texture, half| texture.step(half, uploads),
     )
 }
 
@@ -577,12 +622,16 @@ pub(crate) struct UploadedAhead {
     /// Registrations, modules first, whose textures are all on the device. The next call goes on
     /// behind them.
     finished: usize,
+    /// The texture the last call stopped in, with its place among those the first unfinished
+    /// registration owns.
+    half: Option<(usize, HalfDone)>,
 }
 
 impl UploadedAhead {
     /// The registrations changed, so the next call looks at all of them again.
     pub(crate) fn start_over(&mut self) {
         self.finished = 0;
+        self.half = None;
     }
 }
 
@@ -590,8 +639,14 @@ impl crate::RenderSetup {
     /// Uploads the textures of the game's materials before the renderer is built, for about
     /// `budget` a call. True once none are left. Building then binds these views.
     ///
-    /// A call starts no texture after `budget`, but finishes the one it is at, including the
-    /// [`TextureSource`](crate::TextureSource) that decodes it.
+    /// A call takes no step after `budget`, but finishes the one it is at. The next call goes on
+    /// in the same texture. One step is a slice of about 65,000 pixels of a PNG or of a smaller
+    /// level, or up to 4 MiB of one level's upload. Some steps cannot be split and take as long
+    /// as they take: the callback of [`TextureSource::new`](crate::TextureSource::new), a KTX2 or
+    /// an interlaced PNG, and the upload of a texture whose pixels the setup holds or shares.
+    ///
+    /// Another registration or another device drops a texture that is half done, and so does
+    /// building the renderer: its source is then read again.
     /// # Errors
     /// Propagates texture upload failures, including invalid mip data and failed sources.
     pub fn upload_ahead(
@@ -600,22 +655,31 @@ impl crate::RenderSetup {
         budget: std::time::Duration,
     ) -> Result<bool, Error> {
         let started = Instant::now();
+        self.upload_ahead_while(gpu, || started.elapsed() < budget)
+    }
+
+    fn upload_ahead_while(
+        &self,
+        gpu: &GpuCx<'_>,
+        time_left: impl Fn() -> bool,
+    ) -> Result<bool, Error> {
         let mut slot = self
             .ahead
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut cache = ProgramCache::default();
         let mut finished = 0;
+        let mut half = None;
         if let Some(ahead) = slot
             .take()
             .filter(|ahead| same_device(&ahead.device, ahead.token.as_ref(), gpu))
         {
             cache.take_ahead(ahead.textures);
             finished = ahead.finished;
+            half = ahead.half;
         }
         let limit = AssetUploadBudget::new(gpu.device);
         let uploads = AssetUploads::new(gpu, &limit);
-        let time_left = || started.elapsed() < budget;
         let mut upload = |textures: &[Arc<amper_assets::Texture>]| {
             for texture in textures {
                 if !time_left() {
@@ -627,10 +691,12 @@ impl crate::RenderSetup {
         };
         let mut done = true;
         for entry in self.modules.iter().skip(finished) {
-            done = upload_owned(&entry.owned, &uploads, time_left)? && upload(&entry.shared)?;
+            done = upload_owned(&entry.owned, &mut half, &uploads, &time_left)?
+                && upload(&entry.shared)?;
             if !done {
                 break;
             }
+            half = None;
             finished += 1;
         }
         let models = finished.saturating_sub(self.modules.len());
@@ -647,15 +713,19 @@ impl crate::RenderSetup {
             } = &*data
             {
                 let unread = unread.iter().map(|(_, texture)| texture);
-                done = upload_owned(unread, &uploads, time_left)? && upload(textures)?;
+                done = upload_owned(unread, &mut half, &uploads, &time_left)? && upload(textures)?;
             }
-            finished += usize::from(done);
+            if done {
+                finished += 1;
+                half = None;
+            }
         }
         *slot = Some(UploadedAhead {
             device: gpu.device.clone(),
             token: gpu.token.cloned(),
             textures: cache.into_textures(),
             finished,
+            half,
         });
         Ok(done)
     }
@@ -8741,6 +8811,159 @@ pub(crate) mod shared_texture_tests {
         assert!(!setup.upload_ahead(&gpu, Duration::ZERO)?);
         assert!(setup.upload_ahead(&gpu, Duration::MAX)?);
         assert_eq!(reads.load(Ordering::Relaxed), 4);
+        Ok(())
+    }
+
+    /// Every level of `view`'s texture, tightly packed. Only these builds can copy from it.
+    #[cfg(all(debug_assertions, feature = "dev"))]
+    fn levels(gpu: &GpuCx<'_>, view: &TextureView) -> Result<Vec<Vec<u8>>, Error> {
+        let texture = view.texture();
+        let mut levels = Vec::new();
+        for level in 0..texture.mip_level_count() {
+            let [width, height] =
+                [texture.width(), texture.height()].map(|side| (side >> level).max(1));
+            let stride = (width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+            let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size: u64::from(stride * height),
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let mut encoder = gpu.device.create_command_encoder(&Default::default());
+            encoder.copy_texture_to_buffer(
+                wgpu::TexelCopyTextureInfo {
+                    mip_level: level,
+                    ..texture.as_image_copy()
+                },
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &buffer,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(stride),
+                        rows_per_image: None,
+                    },
+                },
+                extent([width, height]),
+            );
+            gpu.queue.submit([encoder.finish()]);
+            let (tx, rx) = std::sync::mpsc::channel();
+            let slice = buffer.slice(..);
+            slice.map_async(wgpu::MapMode::Read, move |result| {
+                let _ = tx.send(result);
+            });
+            gpu.device.poll(wgpu::PollType::wait_indefinitely())?;
+            rx.recv()??;
+            let bytes = slice.get_mapped_range()?;
+            let rows = bytes.chunks(stride as usize);
+            levels.push(
+                rows.flat_map(|row| &row[..width as usize * 4])
+                    .copied()
+                    .collect(),
+            );
+        }
+        Ok(levels)
+    }
+
+    #[cfg(all(debug_assertions, feature = "dev"))]
+    #[test]
+    fn a_texture_uploaded_a_step_a_call_equals_one_uploaded_at_once() -> Result<(), Error> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use amper_assets::{Texture, TextureDecoder, TextureUsage};
+
+        use crate::{ModuleTexture, TextureSource};
+
+        // Odd sides, and a first level above the 4 MiB one step uploads.
+        let (width, height) = (1333, 801);
+        let mut png = Vec::new();
+        let mut encoder = png::Encoder::new(&mut png, width, height);
+        encoder.set_color(png::ColorType::Rgb);
+        let pixels: Vec<u8> = (0..width * height * 3)
+            .map(|i| (i.wrapping_mul(0x9E37_79B1) >> 24) as u8)
+            .collect();
+        encoder.write_header()?.write_image_data(&pixels)?;
+        let png: Arc<[u8]> = png.into();
+
+        let opened = Arc::new(AtomicUsize::new(0));
+        let in_steps = {
+            let (png, opened) = (Arc::clone(&png), Arc::clone(&opened));
+            TextureSource::in_steps(move || {
+                opened.fetch_add(1, Ordering::Relaxed);
+                Ok(TextureDecoder::new(
+                    "map",
+                    TextureUsage::Color,
+                    Arc::clone(&png),
+                ))
+            })
+        };
+        let decode = move || {
+            let mut texture = Texture::from_bytes("map".into(), TextureUsage::Color, &png)?;
+            texture.generate_mips();
+            Ok::<_, Error>(texture)
+        };
+        let expected: Vec<Vec<u8>> = decode()?.mips.into_iter().map(|mip| mip.bytes).collect();
+        let setup = |source| {
+            let mut setup = RenderSetup::default();
+            setup.register_model(ModelId(0xffa7), quad());
+            setup.set_material_module(
+                ModelId(0xffa7),
+                MaterialModule {
+                    textures: vec![ModuleTexture::from_source("map", source)],
+                    ..sampled_module()
+                },
+            );
+            setup
+        };
+        let view = |setup: &RenderSetup, gpu: &GpuCx<'_>| {
+            setup
+                .material_texture(gpu.device, ModelId(0xffa7), 0)
+                .expect("uploaded")
+        };
+
+        let (device, queue) = device()?;
+        let token = crate::DeviceToken::new();
+        let gpu = GpuCx::new(&device, &queue).with_token(&token);
+        let at_once = setup(TextureSource::new(decode));
+        let output = wgpu::TextureFormat::Rgba8Unorm;
+        let _renderer = Renderer::new(&gpu, output, Preset::High, &at_once)?;
+        // Not assert_eq, which would print every pixel.
+        assert!(levels(&gpu, &view(&at_once, &gpu))? == expected);
+
+        let mut stepped = setup(in_steps);
+        let step = |setup: &RenderSetup, gpu: &GpuCx<'_>| {
+            let left = std::cell::Cell::new(true);
+            setup.upload_ahead_while(gpu, || left.replace(false))
+        };
+        let mut calls = 1;
+        while !step(&stepped, &gpu)? {
+            calls += 1;
+        }
+        assert!(calls > 2 * expected.len(), "{calls} calls");
+        assert_eq!(opened.load(Ordering::Relaxed), 1, "it went on each time");
+        assert!(levels(&gpu, &view(&stepped, &gpu))? == expected);
+
+        // Another device begins again, and so does a changed registration, half way through.
+        let (other_device, other_queue) = self::device()?;
+        let other_token = crate::DeviceToken::new();
+        let other = GpuCx::new(&other_device, &other_queue).with_token(&other_token);
+        for reads in [2, 3] {
+            for _ in 0..calls / 2 {
+                assert!(!step(&stepped, &other)?);
+            }
+            assert_eq!(opened.load(Ordering::Relaxed), reads);
+            stepped.set_material_module(ModelId(0xffa8), sampled_module());
+        }
+        // A third device while the second one's texture is half done.
+        for _ in 0..calls / 2 {
+            assert!(!step(&stepped, &other)?);
+        }
+        assert_eq!(opened.load(Ordering::Relaxed), 4);
+        let (last_device, last_queue) = self::device()?;
+        let last_token = crate::DeviceToken::new();
+        let last = GpuCx::new(&last_device, &last_queue).with_token(&last_token);
+        while !step(&stepped, &last)? {}
+        assert_eq!(opened.load(Ordering::Relaxed), 5);
+        assert!(levels(&last, &view(&stepped, &last))? == expected);
         Ok(())
     }
 

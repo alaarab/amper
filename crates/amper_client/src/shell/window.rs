@@ -590,7 +590,7 @@ impl<G: Game> Live<G> {
 
     /// Uploads some of the scene's textures. True once the renderer finds all of them ready and
     /// this frame has time left to build it. Inside its constructor they would hold up the page
-    /// for seconds. The last texture of a frame can outlast the frame's budget by its own decode.
+    /// for seconds. The last step of a frame can outlast the frame's budget, see `upload_ahead`.
     #[cfg(target_arch = "wasm32")]
     fn textures_ahead(&mut self) -> Result<bool, Error> {
         let gpu = &self.surface.gpu;

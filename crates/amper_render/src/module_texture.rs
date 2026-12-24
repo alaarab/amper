@@ -13,7 +13,7 @@ use std::{
     sync::{Arc, Mutex, PoisonError},
 };
 
-use amper_assets::{Texture, TextureFormat, TextureUsage};
+use amper_assets::{Texture, TextureDecoder, TextureFormat, TextureUsage};
 use amper_client_core::{DataPath, Error};
 
 /// Decodes a module texture whose pixels the setup does not hold.
@@ -25,9 +25,12 @@ use amper_client_core::{DataPath, Error};
 /// do: a file read, bytes the game kept, or a texture the game builds. The window shell, native
 /// and browser, ends the session on a lost device today, so there it runs at most for the first
 /// upload.
+///
+/// [`file`](Self::file) and [`in_steps`](Self::in_steps) let `upload_ahead` pause inside the
+/// texture when its time is up. The callback of [`new`](Self::new) always runs to its end.
 #[derive(Clone)]
 pub struct TextureSource {
-    decode: Arc<dyn Fn() -> Result<Texture, Error> + Send + Sync>,
+    open: Arc<dyn Fn() -> Result<TextureDecoder, Error> + Send + Sync>,
     #[cfg(all(debug_assertions, feature = "dev", not(target_arch = "wasm32")))]
     path: Option<std::path::PathBuf>,
 }
@@ -36,8 +39,17 @@ impl TextureSource {
     /// Stores a synchronous decoder without calling it. The upload that calls it propagates
     /// its errors.
     pub fn new(decode: impl Fn() -> Result<Texture, Error> + Send + Sync + 'static) -> Self {
+        Self::in_steps(move || Ok(TextureDecoder::decoded(decode()?)))
+    }
+
+    /// Like [`new`](Self::new), but `open` only starts the work, and an upload before the renderer
+    /// is built spreads the [`TextureDecoder`]'s steps over as many frames as it needs. What
+    /// `open` does itself is not split, so keep it to getting the bytes.
+    pub fn in_steps(
+        open: impl Fn() -> Result<TextureDecoder, Error> + Send + Sync + 'static,
+    ) -> Self {
         Self {
-            decode: Arc::new(decode),
+            open: Arc::new(open),
             #[cfg(all(debug_assertions, feature = "dev", not(target_arch = "wasm32")))]
             path: None,
         }
@@ -57,19 +69,20 @@ impl TextureSource {
         Self {
             #[cfg(all(debug_assertions, feature = "dev", not(target_arch = "wasm32")))]
             path: file,
-            decode: Arc::new(move || {
-                let bytes = path.read()?;
-                let mut texture =
-                    Texture::from_bytes(path.as_path().display().to_string(), usage, &bytes)
-                        .map_err(|error| path.error(error))?;
-                texture.generate_mips();
-                Ok(texture)
+            open: Arc::new(move || {
+                let bytes: Arc<[u8]> = match path.embedded_bytes() {
+                    Some(bytes) => Arc::clone(bytes),
+                    None => path.read()?.into(),
+                };
+                let name = path.as_path().display().to_string();
+                Ok(TextureDecoder::new(name, usage, bytes))
             }),
         }
     }
 
+    /// The whole texture at once.
     pub(crate) fn decode(&self) -> Result<Texture, Error> {
-        (self.decode)()
+        (self.open)()?.finish()
     }
 }
 
@@ -227,17 +240,46 @@ impl<U: Clone> OwnedTexture<U> {
                     .source
                     .as_ref()
                     .expect("only a texture with a source goes without pixels");
-                let decoded = source.decode().map_err(|error| {
-                    format!("module texture {}: its source failed: {error}", self.name)
-                })?;
+                let decoded = source.decode().map_err(|error| self.source_failed(error))?;
                 upload(&decoded)?
             }
         };
-        state.upload = Some(made.clone());
+        self.uploaded_as(&mut state, made.clone());
+        Ok(made)
+    }
+
+    /// Starts reading the source for an upload in steps, or `None` while the pixels are held:
+    /// those need no decoding. [`set_upload`](Self::set_upload) ends it.
+    pub(crate) fn open(&self) -> Result<Option<TextureDecoder>, Error> {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.pixels.is_some() {
+            return Ok(None);
+        }
+        drop(state);
+        let source = self
+            .source
+            .as_ref()
+            .expect("only a texture with a source goes without pixels");
+        (source.open)()
+            .map(Some)
+            .map_err(|error| self.source_failed(error))
+    }
+
+    /// Records an upload made in steps.
+    pub(crate) fn set_upload(&self, made: U) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        self.uploaded_as(&mut state, made);
+    }
+
+    fn uploaded_as(&self, state: &mut State<U>, made: U) {
+        state.upload = Some(made);
         if self.source.is_some() {
             state.pixels = None;
         }
-        Ok(made)
+    }
+
+    pub(crate) fn source_failed(&self, error: Error) -> Error {
+        format!("module texture {}: its source failed: {error}", self.name).into()
     }
 
     /// The pixels this texture holds now, if any.
@@ -261,22 +303,41 @@ impl<U: Clone> OwnedTexture<U> {
     }
 }
 
-/// Uploads the `textures` that have no upload `current` accepts, one after the other, and starts
-/// none once `time_left` is false. True when all of them are uploaded.
-pub(crate) fn upload_while<'a, U: Clone + 'a>(
+/// What one step of an upload leaves behind.
+pub(crate) enum Step<P> {
+    /// The texture is half done. The next step takes this.
+    Part(P),
+    /// The texture has its upload.
+    Done,
+}
+
+/// Uploads the `textures` that have no upload `current` accepts, one after the other, and takes no
+/// `step` once `time_left` is false. True when all of them are uploaded.
+///
+/// A texture that is half done by then stays in `half` with its place among `textures`. The next
+/// call goes on with it. A failed step drops it.
+pub(crate) fn upload_while<'a, U: Clone + 'a, P>(
     textures: impl IntoIterator<Item = &'a OwnedTexture<U>>,
+    half: &mut Option<(usize, P)>,
     time_left: impl Fn() -> bool,
     current: impl Fn(&U) -> bool,
-    upload: impl Fn(&Texture) -> Result<U, Error>,
+    step: impl Fn(&OwnedTexture<U>, Option<P>) -> Result<Step<P>, Error>,
 ) -> Result<bool, Error> {
-    for texture in textures {
+    for (place, texture) in textures.into_iter().enumerate() {
+        let mut part = half.take_if(|(at, _)| *at == place).map(|(_, part)| part);
         if texture.uploaded().is_some_and(|made| current(&made)) {
             continue;
         }
-        if !time_left() {
-            return Ok(false);
+        loop {
+            if !time_left() {
+                *half = part.map(|part| (place, part));
+                return Ok(false);
+            }
+            match step(texture, part.take())? {
+                Step::Part(next) => part = Some(next),
+                Step::Done => break,
+            }
         }
-        texture.upload(&current, &upload)?;
     }
     Ok(true)
 }
@@ -313,6 +374,22 @@ mod tests {
 
     fn device(device: u32) -> impl Fn(&Upload) -> bool {
         move |upload| upload.0 == device
+    }
+
+    /// Uploads each texture in one step, as a source that returns it whole does.
+    fn upload_while<'a>(
+        textures: impl IntoIterator<Item = &'a OwnedTexture<Upload>>,
+        time_left: impl Fn() -> bool,
+        current: impl Fn(&Upload) -> bool,
+        upload: impl Fn(&Texture) -> Result<Upload, Error>,
+    ) -> Result<bool, Error> {
+        super::upload_while(
+            textures,
+            &mut None::<(usize, ())>,
+            time_left,
+            &current,
+            |texture, _| texture.upload(&current, &upload).map(|_| Step::Done),
+        )
     }
 
     fn counted_source(calls: &Arc<AtomicUsize>, fail: bool) -> TextureSource {
@@ -480,6 +557,72 @@ mod tests {
             upload_while(&textures, || false, device(1), |_| Ok((1, 0)))?,
             "finding them uploaded takes no time"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_half_done_texture_is_continued_and_a_failed_step_drops_it() -> Result<(), Error> {
+        let textures = unread(&Arc::default());
+        let mut half = None;
+        let log = Mutex::new(Vec::new());
+        // Three steps a texture, `left` steps a call.
+        let run = |half: &mut Option<(usize, u32)>, left: usize, fail: bool| {
+            let left = std::cell::Cell::new(left);
+            super::upload_while(
+                &textures,
+                half,
+                || left.replace(left.get().saturating_sub(1)) > 0,
+                device(1),
+                |texture, part| {
+                    if fail {
+                        return Err("the step failed".into());
+                    }
+                    let part = part.unwrap_or(0) + 1;
+                    log.lock().unwrap().push(format!("{}{part}", texture.name));
+                    if part < 3 {
+                        return Ok(Step::Part(part));
+                    }
+                    texture.set_upload((1, 0));
+                    Ok(Step::Done)
+                },
+            )
+        };
+        assert!(!run(&mut half, 2, false)?);
+        assert_eq!(half, Some((0, 2)));
+        assert!(!run(&mut half, 0, false)?);
+        assert_eq!(half, Some((0, 2)), "no time changes nothing");
+        assert!(!run(&mut half, 2, false)?);
+        assert_eq!(
+            half,
+            Some((1, 1)),
+            "the next texture begins in the same call"
+        );
+        assert!(run(&mut half, 1, true).is_err());
+        assert_eq!(half, None);
+        assert!(run(&mut half, 6, false)?);
+        assert_eq!(half, None);
+        assert_eq!(
+            *log.lock().unwrap(),
+            ["a1", "a2", "a3", "b1", "b1", "b2", "b3", "c1", "c2", "c3"]
+        );
+
+        // Another caller uploaded the texture meanwhile: what is left of it must not reach the next.
+        let textures = unread(&Arc::default());
+        textures[0].set_upload((1, 0));
+        let mut half = Some((0, 2));
+        let done = super::upload_while(
+            &textures[..2],
+            &mut half,
+            || true,
+            device(1),
+            |texture, part| {
+                assert_eq!(part, None, "{}", texture.name);
+                texture.set_upload((1, 0));
+                Ok(Step::Done)
+            },
+        )?;
+        assert!(done);
+        assert_eq!(half, None);
         Ok(())
     }
 
