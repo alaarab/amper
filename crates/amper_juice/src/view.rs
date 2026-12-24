@@ -214,10 +214,11 @@ impl View {
         let moved: Vec<(&str, Transform)> = if poses == self.poses {
             vec![]
         } else {
-            let order = self
-                .order
-                .iter()
-                .filter(|&&n| poses[n] != self.poses[n] && !changes.contains_key(&self.names[n]));
+            // An older moment can have fewer places. What had the others is gone.
+            let order = self.order.iter().filter(|&&n| {
+                poses.get(n).is_some_and(|pose| *pose != self.poses[n])
+                    && !changes.contains_key(&self.names[n])
+            });
             order
                 .map(|&n| (self.names[n].as_str(), transform(poses[n])))
                 .collect()

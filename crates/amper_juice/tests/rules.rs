@@ -168,6 +168,12 @@ fn going_back_and_again_is_the_same() {
         assert_eq!(scene.entities, entities);
     }
     assert!(ends[0] == ends[1] && ends[1] == ends[2]);
+    // A shot that is still there wasn't at that moment.
+    host.0 = vec![("fire", 1)];
+    rules.tick(&mut scene, &mut host).unwrap();
+    assert_eq!(scene.entities.len(), entities.len() + 1);
+    rules.restore(&moment, &mut scene).unwrap();
+    assert_eq!(scene.entities, entities);
 }
 
 #[test]
