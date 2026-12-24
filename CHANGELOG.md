@@ -23,9 +23,16 @@ in the self-update chapter.
 - The `amper:cache-init` line ends with `backend_source` to show whether the graphics API came from a saved setting,
   the environment or the platform default.
 - The debug stream shows measured CPU stages inside the `render` scope.
+- `FrameStats::passes` counts the render passes of a frame.
 - `ClipBytes` can be made from a `&'static [u8]`, so sounds built in with `include_bytes!` are read where they are.
   Return `ClipBytes::from(bytes)` from `load_bank_shared` or `load_bank_deferred_shared`. Streamed music and clips
   loaded on demand no longer keep a second copy of their encoded bytes in memory. Projects made with `amper new` do so.
+
+### Changed
+
+- A frame without outlines or silhouettes has no pass for them, and multisampled colour and depth are not written back
+  after their last use. On a GPU that draws in tiles, such as Apple's and most phones', that is about 144 bytes per
+  pixel less memory traffic on High.
 
 ### Fixed
 

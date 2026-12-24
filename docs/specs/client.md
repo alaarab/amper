@@ -1824,7 +1824,8 @@ For matched runs, use the same steady frame range from one replay. Read `draws` 
 `instanced_draws` as draw-call counts. `pipeline_switches` and `bind_group_switches` include initial binds per pass.
 `state_calls` counts the pipeline, bind group, vertex buffer, index buffer and stencil reference calls the draw
 recorders make; `state_calls_forwarded` counts those that reach wgpu, because a pass skips a call that repeats what
-it already has bound.
+it already has bound. `FrameStats::passes`, which has no column, counts the render passes of a frame. One without
+outlines or silhouettes has no pass for them.
 `uniform_bytes` and `instance_bytes` cover frame buffer writes, while `palette_bytes` covers skin matrices.
 The `render_*_ms` columns measure CPU preparation and command encoding. Depth and outlines count toward opaque,
 and fullscreen effects count toward post. `render_finish_ms` is closing the frame's command encoder and

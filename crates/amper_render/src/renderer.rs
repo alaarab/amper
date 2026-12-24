@@ -3168,7 +3168,15 @@ impl Renderer {
         if recording && self.timings.is_none() {
             self.timings = Timings::new(gpu.device, false, false, false, false);
         }
+        // An empty pass still loads and stores the multisampled colour and depth.
+        let outlined = self.draws.iter().any(|draw| {
+            matches!(
+                draw.phase,
+                MaterialPhase::Outline | MaterialPhase::Silhouette
+            )
+        });
         if let Some(t) = &mut self.timings {
+            t.outlined = outlined;
             t.limit = match preset {
                 Preset::Mobile => 2,
                 Preset::Medium => 3,
@@ -3548,7 +3556,7 @@ impl Renderer {
             );
             return Ok(total_draws + 1);
         }
-        {
+        if outlined {
             let desc = RenderPassDescriptor {
                 label: Some("outline and silhouette"),
                 color_attachments: &[attachment(targets.draw_color(), None, LoadOp::Load)],
@@ -3638,14 +3646,27 @@ impl Renderer {
                     break;
                 }
             }
+            let mut color = attachment(targets.draw_color(), targets.resolve(), LoadOp::Load);
+            let mut depth = targets.depth(false);
+            // Later passes read the resolved colour and the encoded depth, so the last use of
+            // the attachments themselves need not write them back to memory.
+            if index == 1 || split == self.transparent.len() {
+                if targets.msaa.is_some()
+                    && let Some(color) = &mut color
+                {
+                    color.ops.store = StoreOp::Discard;
+                }
+                if let Some(ops) = &mut depth.depth_ops {
+                    ops.store = StoreOp::Discard;
+                }
+                if let Some(ops) = &mut depth.stencil_ops {
+                    ops.store = StoreOp::Discard;
+                }
+            }
             let desc = RenderPassDescriptor {
                 label: Some("transparents and resolve"),
-                color_attachments: &[attachment(
-                    targets.draw_color(),
-                    targets.resolve(),
-                    LoadOp::Load,
-                )],
-                depth_stencil_attachment: Some(targets.depth(false)),
+                color_attachments: &[color],
+                depth_stencil_attachment: Some(depth),
                 timestamp_writes: if index == 0 { timing(4) } else { None },
                 ..Default::default()
             };
@@ -5227,6 +5248,7 @@ impl Renderer {
         let staging = std::mem::replace(&mut t.staging, next);
         let mapped = staging.clone();
         let pool = t.pool.clone();
+        let outlined = t.outlined;
         let period = f64::from(gpu.queue.get_timestamp_period());
         staging.slice(..).map_async(MapMode::Read, move |result| {
             if result.is_ok() {
@@ -5235,7 +5257,7 @@ impl Renderer {
                         .into_iter()
                         .zip(bytemuck::cast_slice::<_, u64>(&data).as_chunks::<2>().0)
                     {
-                        if pair[1] != 0 && pair[0] != 0 {
+                        if pair[1] != 0 && pair[0] != 0 && (outlined || name != OUTLINE_PASS) {
                             amper_debug::pass(
                                 frame,
                                 name,
@@ -7328,11 +7350,12 @@ pub(crate) fn blit(
     pass.draw(0..3, 0..1);
 }
 
+const OUTLINE_PASS: &str = "Outline/silhouette";
 const PASS_NAMES: [&str; 13] = [
     "Shadow",
     "Opaque",
     "Scene depth",
-    "Outline/silhouette",
+    OUTLINE_PASS,
     "Transparent/resolve",
     "Post",
     "UI",
@@ -7349,6 +7372,8 @@ struct Timings {
     allocated: usize,
     limit: usize,
     live: bool,
+    /// Whether the frame had an outline pass. Its slot keeps an older frame's times otherwise.
+    outlined: bool,
     query: QuerySet,
     buffer: Buffer,
     staging: Buffer,
@@ -7391,6 +7416,7 @@ impl Timings {
                 allocated: 1,
                 limit: 4,
                 live: false,
+                outlined: true,
                 query: device.create_query_set(&QuerySetDescriptor {
                     label: Some("scene pass timestamps"),
                     ty: QueryType::Timestamp,
@@ -7444,7 +7470,7 @@ impl Timings {
             .into_iter()
             .zip(query.as_chunks::<2>().0)
             .zip(self.active)
-            .filter(|(_, enabled)| *enabled)
+            .filter(|((label, _), enabled)| *enabled && (self.outlined || *label != OUTLINE_PASS))
             .map(|((label, times), _)| {
                 (
                     label,
