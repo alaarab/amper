@@ -42,6 +42,16 @@ impl Layout {
     }
 }
 
+/// Where the lines of a paragraph sit in its rectangle. Start is the left edge for text that reads left to
+/// right and the right edge for Arabic or Hebrew.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TextAlign {
+    #[default]
+    Start,
+    Center,
+    End,
+}
+
 /// A reusable paragraph. Keep it across frames, including while its effects animate.
 #[derive(Default)]
 pub struct RichText {
@@ -57,6 +67,9 @@ pub struct RichText {
     height: f32,
     revision: u64,
     layout: Arc<Layout>,
+    align: TextAlign,
+    /// Added to the normal line height, as a fraction of it.
+    leading: f32,
 }
 impl RichText {
     pub fn new(markup: impl Into<String>, font: impl Into<String>, pixels: u16) -> Self {
@@ -77,6 +90,25 @@ impl RichText {
         self.features = crate::data::font_features(Some(map))?;
         self.revision = 0;
         Ok(())
+    }
+    /// Align every line inside the width of the rectangle.
+    pub fn set_align(&mut self, align: TextAlign) {
+        if self.align != align {
+            self.align = align;
+            self.revision = 0;
+        }
+    }
+    /// Multiply the distance between lines. The normal spacing is 1 and the range is 0.8 to 3.
+    pub fn set_line_spacing(&mut self, factor: f32) {
+        let leading = if factor.is_finite() {
+            factor.clamp(0.8, 3.) - 1.
+        } else {
+            0.
+        };
+        if self.leading != leading {
+            self.leading = leading;
+            self.revision = 0;
+        }
     }
     pub fn set_markup(&mut self, text: &str) {
         if self.source != text {
@@ -206,7 +238,8 @@ impl Text {
             let mut layout = Layout::default();
             let primary = attributes(&self.aliases, &paragraph.font);
             let size = paragraph.pixels.max(1) as f32;
-            self.shaping.set_metrics(Metrics::new(size, size * 1.25));
+            let metrics = |px: f32| Metrics::new(px, px * 1.25 * (1. + paragraph.leading));
+            self.shaping.set_metrics(metrics(size));
             self.shaping.set_size(Some(width), None);
             self.shaping.set_wrap(Wrap::WordOrGlyph);
             let mut spans = Vec::new();
@@ -228,7 +261,7 @@ impl Text {
                             attrs = attrs.style(fontdb::Style::Italic)
                         }
                         if let Some(px) = ink.size {
-                            attrs = attrs.metrics(Metrics::new(px as f32, px as f32 * 1.25))
+                            attrs = attrs.metrics(metrics(px as f32))
                         }
                         attrs
                     },
@@ -236,8 +269,13 @@ impl Text {
                 );
                 layout.inks.push(ink);
             }
+            let align = match paragraph.align {
+                TextAlign::Start => None,
+                TextAlign::Center => Some(cosmic_text::Align::Center),
+                TextAlign::End => Some(cosmic_text::Align::End),
+            };
             self.shaping
-                .set_rich_text(spans, &primary, Shaping::Advanced, None);
+                .set_rich_text(spans, &primary, Shaping::Advanced, align);
             self.shaping.shape_until_scroll(&mut self.fonts, false);
             for line in self.shaping.layout_runs() {
                 layout.size.x = layout.size.x.max(line.line_w);
@@ -419,6 +457,38 @@ mod tests {
         images.register("a", [2, 2], &[255; 16]).unwrap();
         text.flush_rich(&images, &mut paint);
         assert!(paint.instances.iter().any(|q| q.is_image()));
+    }
+    #[test]
+    fn alignment_and_line_spacing() {
+        let mut text = super::super::tests::inter();
+        let mut p = RichText::new("[url=a]Hi[/url]\nlonger line", "display", 20);
+        let rect = Rect::new(Vec2::ZERO, Vec2::new(300., 200.));
+        let size = text.queue_rich(&mut p, rect, 0.);
+        let edges = |p: &RichText| {
+            let first = &p.layout.glyphs[0].bounds;
+            let last = &p.layout.glyphs[1].bounds;
+            (first.min.x, last.max().x)
+        };
+        assert_eq!(edges(&p).0, 0.);
+        p.set_align(TextAlign::Center);
+        assert_eq!(text.queue_rich(&mut p, rect, 0.), size);
+        let (left, right) = edges(&p);
+        assert!((left - (300. - right)).abs() < 0.1, "{left} {right}");
+        assert_eq!(p.link_at(p.layout.glyphs[0].bounds.center(), 0.), Some("a"));
+        p.set_align(TextAlign::End);
+        text.queue_rich(&mut p, rect, 0.);
+        assert!((edges(&p).1 - 300.).abs() < 0.1);
+        p.set_line_spacing(2.);
+        assert_eq!(text.queue_rich(&mut p, rect, 0.).y, size.y * 2.);
+        // Hebrew starts at the right, so its end is the left edge.
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/text/fixtures");
+        text.load_font_as("he", &DataPath::new(dir.join("notosanshebrew.ttf")))
+            .unwrap();
+        let mut p = RichText::new("אבג", "he", 20);
+        p.set_align(TextAlign::End);
+        text.queue_rich(&mut p, rect, 0.);
+        let left = p.layout.glyphs.iter().map(|g| g.bounds.min.x);
+        assert!(left.fold(f32::INFINITY, f32::min).abs() < 0.1);
     }
     #[test]
     fn cached_chat() {

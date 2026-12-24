@@ -28,6 +28,7 @@ in the self-update chapter.
   loaded on demand no longer keep a second copy of their encoded bytes in memory. Projects made with `amper new` do so.
 - `StringTable::get_plural` picks the right form for a count, such as `coins.one` or `coins.few`, by the plural rules
   of the language. `PluralCategory::of` gives the rule by itself.
+- `RichText::set_align` centers a paragraph or aligns it to its end, and `set_line_spacing` widens its lines.
 
 ### Fixed
 

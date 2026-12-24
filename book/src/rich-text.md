@@ -29,6 +29,10 @@
    `[size=32]large[/size]` and `[shake]alarm[/shake]`. Nest tags and
    close the inner tag first. Escape user input with `input.replace('[', "[[")`.
    Links return metadata. Handle only actions your game recognizes.
+   Center a paragraph with `message.set_align(amper_ui::TextAlign::Center)`.
+   `End` is the right edge, or the left edge for Arabic and Hebrew. Widen the lines with
+   `message.set_line_spacing(1.3)`. An image is as large as the text around
+   it, so `[size=32][img=coin][/size]` draws a larger icon.
 5. For scalable screen and world labels call
    `ui.set_text_quality(amper_render::Preset::High)`. High uses 48 texels
    per em and Medium uses 32. The first draw converts outlines on the CPU.

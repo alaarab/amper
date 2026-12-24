@@ -84,7 +84,7 @@ pub use mobile::{
 use model::Value;
 pub use model::{ItemModel, Model};
 pub use text::locale::{PluralCategory, StringTable, pseudo_localize};
-pub use text::{RichText, TextMetrics};
+pub use text::{RichText, TextAlign, TextMetrics};
 #[cfg(feature = "dev")]
 #[doc(hidden)]
 pub use tree::AtlasUsage;
