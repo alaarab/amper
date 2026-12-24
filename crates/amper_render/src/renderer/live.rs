@@ -104,6 +104,11 @@ impl Renderer {
     }
 
     pub(super) fn poll_shaders(&mut self, gpu: &GpuCx<'_>) {
+        // A material that still waits would replace the new program with its old one. An edit
+        // stays queued until all are ready.
+        if self.pending_warmup.is_some() {
+            return;
+        }
         // Bound simultaneous compilation after a directory-wide save. A
         // dirty entry stays queued until it can start with the newest file.
         let mut busy = self
