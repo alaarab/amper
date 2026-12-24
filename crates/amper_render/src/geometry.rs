@@ -1481,7 +1481,16 @@ struct CompiledMaterial {
 impl ProgramCache {
     /// Takes views that were uploaded before this cache existed.
     pub fn take_ahead(&mut self, textures: SharedTextures) {
-        self.textures.extend(textures);
+        if self.textures.is_empty() {
+            self.textures = textures;
+        } else {
+            self.textures.extend(textures);
+        }
+    }
+
+    /// Whether the views hold `texture`, so binding it uploads nothing.
+    pub fn holds(&self, texture: &Arc<amper_assets::Texture>) -> bool {
+        self.textures.contains_key(&(Arc::as_ptr(texture) as usize))
     }
 
     /// Uploads `texture` for a later cache, unless this one has it. The caller keeps it alive.

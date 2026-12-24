@@ -639,11 +639,12 @@ impl crate::RenderSetup {
     /// Uploads the textures of the game's materials before the renderer is built, for about
     /// `budget` a call. True once none are left. Building then binds these views.
     ///
-    /// A call takes no step after `budget`, but finishes the one it is at. The next call goes on
-    /// in the same texture. One step is a slice of about 65,000 pixels of a PNG or of a smaller
-    /// level, or up to 4 MiB of one level's upload. Some steps cannot be split and take as long
-    /// as they take: the callback of [`TextureSource::new`](crate::TextureSource::new), a KTX2 or
-    /// an interlaced PNG, and the upload of a texture whose pixels the setup holds or shares.
+    /// A call takes no step after `budget`, but finishes the one it is at. Any budget above zero
+    /// is enough for one step. The next call goes on in the same texture. One step is a slice of
+    /// about 65,000 pixels of a PNG or of a smaller level, or up to 4 MiB of one level's upload.
+    /// Some steps cannot be split and take as long as they take: the callback of
+    /// [`TextureSource::new`](crate::TextureSource::new), a KTX2 or an interlaced PNG, and the
+    /// upload of a texture whose pixels the setup holds or shares.
     ///
     /// Another registration or another device drops a texture that is half done, and so does
     /// building the renderer: its source is then read again.
@@ -655,7 +656,8 @@ impl crate::RenderSetup {
         budget: std::time::Duration,
     ) -> Result<bool, Error> {
         let started = Instant::now();
-        self.upload_ahead_while(gpu, || started.elapsed() < budget)
+        let first = std::cell::Cell::new(!budget.is_zero());
+        self.upload_ahead_while(gpu, || first.replace(false) || started.elapsed() < budget)
     }
 
     fn upload_ahead_while(
@@ -682,6 +684,9 @@ impl crate::RenderSetup {
         let uploads = AssetUploads::new(gpu, &limit);
         let mut upload = |textures: &[Arc<amper_assets::Texture>]| {
             for texture in textures {
+                if cache.holds(texture) {
+                    continue;
+                }
                 if !time_left() {
                     return Ok(false);
                 }
@@ -8782,6 +8787,34 @@ pub(crate) mod shared_texture_tests {
             2,
             "the static model let go of its sources, the module keeps its own"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_call_goes_on_behind_the_shared_textures_that_are_there() -> Result<(), Error> {
+        let (device, queue) = device()?;
+        let gpu = GpuCx::new(&device, &queue);
+        let setup = || {
+            let mut setup = RenderSetup::default();
+            setup.register_static_model(
+                ModelId(0xffa9),
+                quad(),
+                sampled_module(),
+                (0..4).map(|_| Arc::new(texture())).collect(),
+            );
+            setup
+        };
+        let (stepped, short) = (setup(), setup());
+        for call in 1..=4 {
+            let left = std::cell::Cell::new(true);
+            let done = stepped.upload_ahead_while(&gpu, || left.replace(false))?;
+            assert_eq!(done, call == 4);
+        }
+        // However short the time, a call takes a step.
+        let calls = (0..4)
+            .map(|_| short.upload_ahead(&gpu, std::time::Duration::from_nanos(1)))
+            .collect::<Result<Vec<_>, Error>>()?;
+        assert!(calls.contains(&true));
         Ok(())
     }
 
