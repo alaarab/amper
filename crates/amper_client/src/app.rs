@@ -821,6 +821,7 @@ impl<G: Game> Runtime<G> {
 
     /// Boxed, so startup never moves the runtime by value: the iOS main thread has 1 MB.
     #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new_with_status(
         config: &AppConfig,
         mut settings: Settings,

@@ -1114,10 +1114,18 @@ impl Scene {
             && light.position.is_finite()
             && Vec3::from_array(light.color).is_finite()
         {
-            self.cone_widths.push(width);
-            self.shadow_ids.push(id);
-            self.cones.push(cone);
-            self.lights.push(light);
+            // Resolve ties before a view applies its preset cap.
+            let start = self
+                .lights
+                .partition_point(|other| other.intensity > light.intensity);
+            let end = self
+                .lights
+                .partition_point(|other| other.intensity >= light.intensity);
+            let index = start + self.shadow_ids[start..end].partition_point(|other| *other <= id);
+            self.cone_widths.insert(index, width);
+            self.shadow_ids.insert(index, id);
+            self.cones.insert(index, cone);
+            self.lights.insert(index, light);
         }
         self.observer.emit(SceneCall::Light(light));
     }
