@@ -43,9 +43,9 @@ Use `Anim::register_retargeted` on a ready asset before graph binding to add a s
 Clip names stay as authored on the source. Masks, sockets, look chains and foot presets still
 use **target** names. The sidecar’s clip contacts use mapped target names. The normal graph
 checker sees only clips in its model file. For an offline check, use a merged pack or
-`Anim::validate_graph` after registration. See [runtime retargeting](../retarget.md#loading-at-runtime).
+`Anim::validate_graph` after registration. See [runtime retargeting](https://github.com/alaarab/amper/blob/engine/docs/retarget.md#loading-at-runtime).
 
-The [playback proof](../retarget.md#checking-two-targets) binds the same `single_clip_graph`
+The [playback proof](https://github.com/alaarab/amper/blob/engine/docs/retarget.md#checking-two-targets) binds the same `single_clip_graph`
 to two mapped targets, then compares published joint directions at equal times. A separate
 test compares every palette matrix for a local clip before and after adding shared clips.
 
@@ -409,7 +409,7 @@ not scale this value. The game chooses which layers to apply and handles collisi
 
 ## Strike windows and reactions
 
-[The humanoid graph](../../tests/motion/humanoid.graph.json) uses the sidecar’s `strike` pair
+[The humanoid graph](https://github.com/alaarab/amper/blob/engine/tests/motion/humanoid.graph.json) uses the sidecar’s `strike` pair
 on the attack clip. Both endpoints are inclusive zero-based frames at sidecar fps. After an update
 `Anim::motion(rig).unwrap().strike` is true if any playing layer samples inside its interval.
 This is a sampled flag. A large step can skip a short interval. Use a marker for a crossing event.

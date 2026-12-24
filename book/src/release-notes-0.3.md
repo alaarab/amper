@@ -202,6 +202,8 @@ and adding one `[patch.crates-io]` line for `wgpu-hal` to the root `Cargo.toml` 
 Tagged `v0.3.22`. Move from `v0.3.21` by changing the tag, **including** the `wgpu-hal` line under
 `[patch.crates-io]`.
 
+- Apple M3, M4 and M5, and iPhones with an A17 Pro or newer, draw objects with the stock lit material again. On 0.3.21
+  they were missing in High and Medium quality.
 - Lists follow a finger through `MenuActions::dispatch`, also from one of their buttons, and a finger that scrolls
   presses nothing. Remove any scrolling of your own, or a finger counts twice.
 - A finger that scrolls from a slider leaves its value alone. A tap or a sideways move sets it.
@@ -218,8 +220,8 @@ Tagged `v0.3.22`. Move from `v0.3.21` by changing the tag, **including** the `wg
 Tagged `v0.3.21`. Move from `v0.3.20` by changing the tag, **including** the `wgpu-hal` line under
 `[patch.crates-io]`.
 
-This tag compiles, for the desktop and for the browser. Its test suite has not been run yet; the games test it
-together with their own next versions. Fixes come in the next tag.
+This tag was checked by compiling it for the desktop and the browser. 0.3.22 ran the tests for the parts that
+changed and fixes what they and the games found; use that version.
 
 - Three names in `amper_render` changed. The old ones still work and warn, so a build that treats warnings as errors
   needs the new ones: `LightingFrame::unpack_sh`, `Cascade::from_source_atlas`, `bringup::SOURCE_TO_WORLD`. The field
@@ -259,7 +261,7 @@ Tagged `v0.3.19`. Move from `v0.3.18` by changing the tag, **including** the `wg
 - **Ultra quality.** A level above High, for a game's own settings page.
 - **Sky reflections** in a game's own shaders. See [Environment](environment.md#reflect-the-sky-in-your-own-shader).
 - **Phones and tablets** start at 60 frames per second and drop to 30 when they are hot, in battery saver or too slow.
-  **No real phone has tried this yet.** A player can turn the drop off or pick 30 on the Video page.
+  At this tag it had been tried in tests only, not on a phone. A player can turn the drop off or pick 30 on the Video page.
 - **Text** at High and Medium quality is spaced more evenly.
 
 `CameraEffects` has a new field, `object_blur_only`, and `DisplaySettings` has `frame_cap_auto`. Code that lists every
@@ -353,7 +355,7 @@ kilobytes.
 ## 0.3.11
 
 Tagged `v0.3.11` on 2026-12-22. Move from `v0.3.10` by changing the tag, including the `wgpu-hal` line
-under `[patch.crates-io]`. Tests skipped by owner decision; the full CI runs after the tag.
+under `[patch.crates-io]`. This tag was made before its full test run.
 
 - **Startup intro.** With the `intro` Cargo feature, `AppConfig::intro = Intro::Amperhall` plays the
   Amperhall gate and sound while the game loads. Struct literals that list every field need

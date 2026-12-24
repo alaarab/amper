@@ -437,8 +437,8 @@ in the self-update chapter.
 
 A browser game keeps its sound when a click moves focus to a page control. An
 agent can run and playtest a game on your PC. Games move from `v0.3.13` by
-changing the tag, including the `wgpu-hal` patch line. Remaining release checks
-were skipped by owner decision; they run together at the end of the build phase.
+changing the tag, including the `wgpu-hal` patch line. The remaining
+release checks were left for the end of the build phase.
 
 ### Added
 
@@ -499,8 +499,7 @@ project that already turned off the defaults of `amper_client`, `amper_anim` or
 
 A game with a large state no longer overflows the iOS main thread's 1 MB stack
 at launch. Games move from `v0.3.11` by changing the tag, including the
-`wgpu-hal` patch line. The full release tests were skipped by owner decision;
-the full CI runs after the tag.
+`wgpu-hal` patch line. This tag was made before its full test run.
 
 ### Fixed
 
