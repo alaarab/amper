@@ -98,7 +98,7 @@ impl PluralCategory {
         }
     }
 
-    /// The CLDR cardinal rule for a whole number. A language not listed here uses the English rule:
+    /// The CLDR 48 cardinal rule for a whole number. A language not listed here uses the English rule:
     /// one for 1, other for the rest.
     pub fn of(locale: &str, n: u64) -> Self {
         use PluralCategory::*;
@@ -308,6 +308,7 @@ fn plural_rows_follow_each_language() {
         ),
         ("xx", [Other, One, Other, Other, Other, Other, Other, Other]),
         ("ja", [Other; 8]),
+        ("vi", [Other; 8]),
         ("fr", [One, One, Other, Other, Other, Other, Other, Many]),
         ("pt-BR", [One, One, Other, Other, Other, Other, Other, Many]),
         (

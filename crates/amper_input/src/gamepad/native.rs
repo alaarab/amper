@@ -197,7 +197,7 @@ fn stop(effect: &mut Option<Effect>) {
 pub struct NativePads {
     backend: Gilrs,
     frames: BTreeMap<PadId, PadSnapshot>,
-    edges: Vec<(PadId, PadSnapshot)>,
+    changes: Changes,
     effects: BTreeMap<PadId, Option<Effect>>,
 }
 
@@ -210,7 +210,7 @@ impl NativePads {
         Ok(Self {
             backend: open()?,
             frames: BTreeMap::new(),
-            edges: Vec::new(),
+            changes: Changes::default(),
             effects: BTreeMap::new(),
         })
     }
@@ -218,15 +218,12 @@ impl NativePads {
     /// Reads what happened since the last call. Call once per frame, also while unfocused.
     /// The result has one snapshot for each connected pad.
     pub fn poll(&mut self) -> &BTreeMap<PadId, PadSnapshot> {
-        self.edges.clear();
+        self.changes.edges.clear();
         while let Some(event) = next_event(&mut self.backend) {
-            let pad = event.pad();
-            if let PadEvent::Disconnected(_) = event {
-                self.frames.remove(&pad);
+            if let PadEvent::Disconnected(pad) = event {
                 self.effects.remove(&pad);
-            } else if self.frames.entry(pad).or_default().apply(event) {
-                self.edges.push((pad, self.frames[&pad]));
             }
+            self.changes.apply(&mut self.frames, event);
         }
         // Pads that were there before the first poll report no connection.
         for (id, _) in self.backend.gamepads() {
@@ -241,15 +238,12 @@ impl NativePads {
     /// Each change since the last poll in order, for join and capture presses shorter than a
     /// frame. [`Self::route`] drains them.
     pub fn transitions(&self) -> &[(PadId, PadSnapshot)] {
-        &self.edges
+        &self.changes.edges
     }
 
     /// Gives every seated player the changes of their pad and then its held state.
     pub fn route(&mut self, seats: &mut Seats, players: &mut [Input]) {
-        for (pad, frame) in self.edges.drain(..) {
-            seats.route_transition(players, pad, frame);
-        }
-        seats.route(players, &self.frames);
+        self.changes.route(seats, players, &self.frames);
     }
 
     /// Prompt labels for a connected pad.
@@ -265,6 +259,41 @@ impl NativePads {
         }
         let effect = self.effects.entry(id).or_default();
         rumble(&mut self.backend, effect, id, [strong, weak], duration)
+    }
+}
+
+#[derive(Default)]
+struct Changes {
+    edges: Vec<(PadId, PadSnapshot)>,
+    disconnected: Vec<PadId>,
+}
+
+impl Changes {
+    fn apply(&mut self, frames: &mut BTreeMap<PadId, PadSnapshot>, event: PadEvent) {
+        let pad = event.pad();
+        if let PadEvent::Disconnected(_) = event {
+            frames.remove(&pad);
+            self.edges.retain(|(id, _)| *id != pad);
+            self.disconnected.push(pad);
+        } else if frames.entry(pad).or_default().apply(event) {
+            self.edges.push((pad, frames[&pad]));
+        }
+    }
+
+    fn route(
+        &mut self,
+        seats: &mut Seats,
+        players: &mut [Input],
+        frames: &BTreeMap<PadId, PadSnapshot>,
+    ) {
+        // The backend can reuse a disconnected ID before this poll finishes.
+        for pad in self.disconnected.drain(..) {
+            seats.disconnect(players, pad);
+        }
+        for (pad, frame) in self.edges.drain(..) {
+            seats.route_transition(players, pad, frame);
+        }
+        seats.route(players, frames);
     }
 }
 
@@ -308,4 +337,48 @@ impl Input {
         let pads = self.gamepads.as_ref()?;
         family(&pads.backend, pads.mapper.pad?)
     }
+}
+
+#[test]
+fn reconnect_in_one_poll_releases_the_old_seat() {
+    use amper_client_core::{DataPath, FrameTime};
+    let mut players = [Input::default()];
+    let actions = br#"{"contexts":{"play":{"actions":{
+        "jump":{"kind":"button","bindings":[{"device":"gamepad","control":"South"}]}
+    }}}}"#;
+    players[0]
+        .load_actions(&DataPath::from_bytes("pad.json", actions.as_slice(), 0))
+        .unwrap();
+    let jump = players[0].action("jump");
+    let mut changes = Changes::default();
+    let mut frames = BTreeMap::new();
+    let mut seats = Seats::default();
+    let pad = PadId(7);
+    let button = |pressed| PadEvent::Button {
+        pad,
+        control: PadControl::South,
+        pressed,
+    };
+    seats.assign(0, Some(pad));
+    changes.apply(&mut frames, button(true));
+    changes.route(&mut seats, &mut players, &frames);
+    players[0].sample(FrameTime::default());
+    assert!(players[0].state().held(jump));
+
+    for event in [
+        button(false),
+        button(true),
+        PadEvent::Disconnected(pad),
+        PadEvent::Connected(pad),
+        button(true),
+    ] {
+        changes.apply(&mut frames, event);
+    }
+    assert_eq!(changes.edges, [(pad, frames[&pad])]);
+    changes.route(&mut seats, &mut players, &frames);
+    players[0].sample(FrameTime::default());
+    assert_eq!(seats.pad(0), None);
+    let state = players[0].state();
+    assert!(!state.held(jump));
+    assert_eq!((state.pressed(jump), state.released(jump)), (0, 1));
 }

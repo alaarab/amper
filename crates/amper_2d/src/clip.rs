@@ -33,7 +33,7 @@ impl SpriteClip2D {
     }
     /// Length of one pass in seconds.
     pub fn duration(&self) -> f32 {
-        self.period() as f32 / 1000.
+        seconds_at(self.period() as f64)
     }
     /// Selects the sprite at elapsed seconds, treating negative time as zero.
     pub fn at(&self, seconds: f32) -> Sprite2D {
@@ -80,8 +80,19 @@ impl SpriteClip2D {
         })
     }
 }
+fn seconds_at(ms: f64) -> f32 {
+    (ms / 1000.) as f32
+}
+
 fn milliseconds(seconds: f32) -> f64 {
-    f64::from(seconds.max(0.)) * 1000.
+    let ms = f64::from(seconds.max(0.)) * 1000.;
+    let boundary = ms.round();
+    // Snap only the f32 representing the boundary. Its neighbours stay on their own sides.
+    if seconds_at(boundary) == seconds {
+        boundary
+    } else {
+        ms
+    }
 }
 
 #[cfg(test)]
@@ -118,6 +129,29 @@ mod tests {
         }
         assert_eq!(origin(&swing(false), 1.5), Vec2::new(16., 0.));
         assert_eq!(origin(&swing(true), 1.5), Vec2::new(16., 8.));
+    }
+    #[test]
+    fn millisecond_boundaries_agree_for_frames_and_events() {
+        for period in [30, 100] {
+            let mut clip = swing(true);
+            clip.frames[0].ms = 10;
+            clip.frames[0].event = Some("start".into());
+            clip.frames[1].ms = 10;
+            clip.frames[2].ms = period - 20;
+            let end = clip.duration();
+            assert_ne!(clip.at(end.next_down()).region, clip.at(0.).region);
+            assert_eq!(clip.at(end).region, clip.at(0.).region);
+            assert_eq!(clip.at(0.01).region[0], Vec2::new(16., 8.));
+            assert_eq!(
+                clip.events(0., end).collect::<Vec<_>>(),
+                ["start", "hit", "step"]
+            );
+            assert_eq!(
+                clip.events(end, end.next_up()).collect::<Vec<_>>(),
+                ["start"]
+            );
+            assert!(clip.events(end.next_down(), end).next().is_none());
+        }
     }
     #[test]
     fn events_fire_once_per_pass() {

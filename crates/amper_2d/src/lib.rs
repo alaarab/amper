@@ -111,6 +111,21 @@ mod gpu;
 pub use gpu::*;
 
 #[test]
+fn older_nodes_and_tiles_keep_their_defaults() {
+    let node: Node2D = serde_json::from_str("{}").unwrap();
+    let tile: tilemap::Tile = serde_json::from_str(r#"{"atlas":0,"region":[0,0,8,8]}"#).unwrap();
+    assert!(node.clip.is_none());
+    assert!(tile.one_way_polygons.is_empty());
+    assert!(serde_json::to_value(node).unwrap().get("clip").is_none());
+    assert!(
+        serde_json::to_value(tile)
+            .unwrap()
+            .get("one_way_polygons")
+            .is_none()
+    );
+}
+
+#[test]
 fn scene_round_trip() {
     let scene:Scene2D=serde_json::from_str(r#"{"nodes":[{"transform":{"position":[2,3],"scale":[2,1]},"children":[{"transform":{"position":[4,5]}}]}]}"#).unwrap();
     let mut points = vec![];

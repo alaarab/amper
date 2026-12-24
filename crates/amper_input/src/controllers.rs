@@ -199,6 +199,19 @@ impl Seats {
         }
     }
     #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn disconnect(&mut self, players: &mut [Input], pad: PadId) {
+        let Some((&i, _)) = self.last.iter().find(|(_, id)| **id == pad) else {
+            return;
+        };
+        self.last.remove(&i);
+        if self.pad(i) == Some(pad) {
+            self.assign(i, None);
+        }
+        if let Some(input) = players.get_mut(i) {
+            input.replay_pad_snapshots(&[]);
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn route_transition(
         &mut self,
         players: &mut [Input],
