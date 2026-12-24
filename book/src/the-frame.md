@@ -119,7 +119,9 @@ exit, just as on the default path.
 Native timings run from shell initialization to presentation bookkeeping.
 `amper:first-present` excludes the placeholder. On the default path it also
 measures the first scene. Menu-first adds `amper:first-scene` for the first
-presentation with scene drawing enabled. In the `practice` example,
+presentation with scene drawing enabled, and `amper:pipelines-ready` once the
+last material behind that scene is built. These three carry `pipelines=`, the
+number built by then. `amper:window` is the moment the window shows. In the `practice` example,
 set `AMPER_FIRST_FRAME_PROBE=1` to show the test panel and
 `AMPER_PRACTICE_MENU_FIRST=1` to opt in. Unset the latter for the baseline.
 

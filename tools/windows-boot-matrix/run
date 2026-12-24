@@ -5,7 +5,7 @@
 #
 #   tools/windows-boot-matrix/run --exe 'C:\path\Game.exe' --key game [--key other] \
 #       [--modes auto,d3d12,vulkan] [--out DIR] [--warm-limit 20] [--cold-limit 60] [--busy REGEX] \
-#       [--env NAME=VALUE]... [--updates] [--settings FILE]
+#       [--env NAME=VALUE]... [--updates] [--settings FILE] [--watch SECONDS]
 #   tools/windows-boot-matrix/run --zip URL-or-path --exe-name Game.exe --key game ...
 #
 # Profile safety: every launch gets AMPER_PROFILE_DIR (and APPDATA, LOCALAPPDATA) pointing at a
@@ -28,6 +28,8 @@
 # AMPER_FRAME_HEARTBEAT). A mode passes when it reaches the menu within the cold
 # limit with a fresh profile and within the warm limit on the next launch. A window that stops
 # answering for 5 s is a hang.
+# --watch SECONDS keeps each run open for up to SECONDS after the menu, until the engine has built every
+# pipeline (`amper:pipelines-ready`), so a slow machine records its first scene too. A freeze then counts too.
 # Exit status: 0 all pass, 1 a failure, 2 a usage or setup error, 3 a game is running.
 set -euo pipefail
 
@@ -36,6 +38,7 @@ modes=auto,d3d12,vulkan
 warm_limit=20
 cold_limit=60
 keys=()
+watch=0
 exe= zip= exe_name= out= host= label= busy_extra= settings=
 game_args=()
 game_env=()
@@ -58,8 +61,11 @@ while [ $# -gt 0 ]; do
             game_env+=("$2"); shift 2 ;;
         --settings) settings=$2; shift 2 ;;
         --updates) updates=on; shift ;;
+        --watch)
+            [[ $2 =~ ^[0-9]+$ ]] || { echo "--watch takes whole seconds: $2" >&2; exit 2; }
+            watch=$2; shift 2 ;;
         --) shift; game_args=("$@"); break ;;
-        -h|--help) sed -n 2,31p "$0"; exit 0 ;;
+        -h|--help) sed -n 2,33p "$0"; exit 0 ;;
         *) echo "unknown argument: $1" >&2; exit 2 ;;
     esac
 done
@@ -86,6 +92,7 @@ if [ -n "$host" ]; then
     [ -n "$busy_extra" ] && args+=(--busy "$busy_extra")
     for kv in ${game_env[@]+"${game_env[@]}"}; do args+=(--env "$kv"); done
     [ "$updates" = on ] && args+=(--updates)
+    [ "$watch" = 0 ] || args+=(--watch "$watch")
     # Results go on the Windows drive: the game writes its standard error there.
     remote_out=$(ssh "$host" 'd=$(wslpath "$(cd /mnt/c && /mnt/c/Windows/System32/cmd.exe /c "echo %TEMP%" | tr -d "\r")")/amper-boot-out-$$ && mkdir -p "$d" && echo "$d"')
     args+=(--modes "$modes" --warm-limit "$warm_limit" --cold-limit "$cold_limit" --out "$remote_out")
@@ -212,7 +219,7 @@ for mode in "${mode_list[@]}"; do
             AMPER_PROFILE_DIR=$(wslpath -w "$profile") APPDATA=$(wslpath -w "$profile/config") \
             LOCALAPPDATA=$(wslpath -w "$profile/local") AMPER_FRAME_HEARTBEAT=1 WSLENV=$env_names \
             run_ps -NoProfile -ExecutionPolicy Bypass -File "$ps_boot" -Exe "$exe" -OutDir "$ps_out" -Name "$tag" \
-                -MaxWait $((cold_limit + 30)) -HangAfter "$cold_limit" ${game_args[@]+-GameArgs "${game_args[@]}"} | tr -d '\r' | tail -1)
+                -MaxWait $((cold_limit + 30 + watch)) -Watch "$watch" -HangAfter "$cold_limit" ${game_args[@]+-GameArgs "${game_args[@]}"} | tr -d '\r' | tail -1)
         echo "$json" >> "$out/runs.jsonl"
         IFS=$'\t' read -r window menu backend result < <(python3 "$here/judge.py" verdict "$mode" "$limit" "$cold_limit" "$json")
         [ "$result" = pass ] || fail=1

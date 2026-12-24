@@ -2452,6 +2452,9 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
         self.accessibility = Some(crate::ui::accessibility::Bridge::new(event_loop, &window));
         #[cfg(not(any(target_os = "windows", target_arch = "wasm32")))]
         window.set_visible(true);
+        // On Windows it opens hidden and `reveal` shows it.
+        #[cfg(not(any(target_os = "windows", target_arch = "wasm32")))]
+        super::timing::mark("window", "");
         Ok(window)
     }
 
@@ -3364,6 +3367,7 @@ const REVEAL_WITHOUT_FRAME: std::time::Duration = std::time::Duration::from_secs
 fn reveal(hidden_since: &mut Option<Instant>, window: &Window, maximized: bool) {
     if hidden_since.take().is_some() {
         window.set_visible(true);
+        super::timing::mark("window", "");
         if maximized {
             window.set_maximized(true);
         }

@@ -18,6 +18,9 @@ change a JSON key.
   `Vfx::recipe_models` lists. `RenderStatus::materials_left` says how many materials still wait.
 - The start-up mark `amper:pipelines-ready` on the desktop: every pipeline behind the first scene is built.
   `amper:first-scene` carries the pipeline counts of that moment.
+  `amper:window` marks the moment the window shows.
+- `tools/windows-boot-matrix/run --watch SECONDS` keeps a run open until those pipelines are built, and `runs.jsonl`
+  has `pipelines_ready_s`.
 
 ### Changed
 
