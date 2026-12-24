@@ -1142,10 +1142,11 @@ fn reflected_light_switch_removes_the_reflection_sky() -> Result<(), Error> {
             let mut scene = Scene::default();
             scene.mesh(id, Affine3A::IDENTITY, &Look::default());
             let mut draw = |renderer: &mut Renderer, reflected_light| {
-                scene.environment = Some(amper_render::environment::Effects {
+                amper_render::environment::Effects {
                     reflected_light,
                     ..Default::default()
-                });
+                }
+                .apply(&mut scene, Default::default());
                 capture(&gpu, renderer, &scene, SceneOverlays::default())
             };
             let config = amper_render::Reflections {
