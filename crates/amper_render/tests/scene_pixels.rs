@@ -3552,7 +3552,7 @@ fn each_target_reflects_its_own_sky() -> Result<(), Error> {
             eye,
             ..
         } = preview_camera();
-        let mut capture = |renderer: &mut Renderer, main: &Scene, targets: &[Scene]| {
+        let capture = |renderer: &mut Renderer, main: &Scene, targets: &[Scene]| {
             let mut views = [
                 renderer.create_target(&gpu, [SIDE; 2])?,
                 renderer.create_target(&gpu, [SIDE; 2])?,
