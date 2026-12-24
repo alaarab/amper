@@ -26,6 +26,8 @@ in the self-update chapter.
 - `ClipBytes` can be made from a `&'static [u8]`, so sounds built in with `include_bytes!` are read where they are.
   Return `ClipBytes::from(bytes)` from `load_bank_shared` or `load_bank_deferred_shared`. Streamed music and clips
   loaded on demand no longer keep a second copy of their encoded bytes in memory. Projects made with `amper new` do so.
+- `StringTable::get_plural` picks the right form for a count, such as `coins.one` or `coins.few`, by the plural rules
+  of the language. `PluralCategory::of` gives the rule by itself.
 
 ### Fixed
 

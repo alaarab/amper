@@ -83,7 +83,7 @@ pub use mobile::{
 };
 use model::Value;
 pub use model::{ItemModel, Model};
-pub use text::locale::{StringTable, pseudo_localize};
+pub use text::locale::{PluralCategory, StringTable, pseudo_localize};
 pub use text::{RichText, TextMetrics};
 #[cfg(feature = "dev")]
 #[doc(hidden)]
