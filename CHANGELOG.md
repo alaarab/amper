@@ -9,15 +9,15 @@ change a JSON key.
 
 ### Added
 
-- `amper_update::recover` repairs an update that a crash or a power cut stopped halfway, and says whether it finished the
-  new release or put the old one back. Call it at the top of `main`, before the game reads its files. `cleanup` calls it
-  too, but a game that runs `cleanup` on its update thread may already be loading by then.
+- `amper_update::recover` finishes an update, or puts the old release back when a crash or a power cut stopped it
+  halfway. Call it at the top of `main`, before the game reads its files. On Windows it may start the game again and end
+  the process. `cleanup` calls it too, but a game that runs `cleanup` on its update thread may already be loading by then.
 
 ### Fixed
 
-- An update that stops halfway no longer leaves files of two releases, or no program. On Linux and macOS a new file
-  replaces the old one in one rename. The running program is placed last. On Windows its name is still missing for a
-  moment between two renames at the very end.
+- An update that stops halfway no longer leaves files of two releases, or no program. The running program is replaced
+  last and in one rename. On Windows the new one waits as `<name>.update-new` until the game has closed, so after `apply`
+  the program and `update-manifest.json` are still the old ones until `relaunch` or the next start.
 
 ## [0.3.22] - 2026-12-24
 

@@ -2,7 +2,9 @@ use crate::{
     FileEntry, LOCAL_MANIFEST, Manifest, NO_UPDATE_ENV, OLD_SUFFIX, STAGING_DIR, hash_file,
     manifest::{hex, invalid},
     safe_path,
-    swap::{JOURNAL_TEMP, Recovered, Swap, old_path, recover, running_program},
+    swap::{
+        JOURNAL_TEMP, Recovered, Swap, new_path, old_path, recover, running_program, undo_waiting,
+    },
     updates_off,
 };
 use sha2::{Digest, Sha256};
@@ -300,19 +302,23 @@ impl Write for Checked<'_> {
 ///
 /// A process that stops halfway leaves a journal, and the next start repairs the install
 /// ([recover](crate::recover)). The program that runs this is placed last, when it is in `dir`,
-/// so until everything else is in place the old one starts.
+/// so until everything else is in place the old one starts. On Windows it cannot be replaced
+/// while it runs: the new one waits beside it, and [relaunch] or the next start puts it in
+/// place.
 pub fn apply(dir: &Path, remote: &Manifest, plan: &Plan) -> io::Result<()> {
     refuse_when_off()?;
-    if recover(dir)? != Recovered::Nothing {
+    if undo_waiting(dir)? != Recovered::Nothing {
         // The plan was made from files that have just changed.
         return Err(io::Error::other(
             "repaired an update that was cut short; check for updates again",
         ));
     }
     let program = running_program(dir);
+    let steps = &mut || Ok(());
     let result =
-        Swap::begin(dir, remote, plan, program.as_deref(), &mut || Ok(())).and_then(|swap| {
+        Swap::begin(dir, remote, plan, program.as_deref(), cfg!(windows), steps).and_then(|swap| {
             match swap.place(dir, &mut || Ok(())) {
+                Ok(()) if swap.waits() => Ok(()),
                 Ok(()) => swap.finish(dir, &mut || Ok(())),
                 Err(error) => {
                     // What cannot be put back now is tried again at the next start.
@@ -325,7 +331,8 @@ pub fn apply(dir: &Path, remote: &Manifest, plan: &Plan) -> io::Result<()> {
     result
 }
 
-/// Repairs an update that was cut short ([recover](crate::recover)), then removes what an earlier
+/// Finishes or repairs the last update ([recover](crate::recover), which may start the program
+/// again and end this process), then removes what an earlier
 /// one left behind: the staging directory and the kept copies of every file the applied manifest
 /// lists. A copy still in use (the previous process has not exited yet) stays until a later
 /// start. When the repair fails everything stays, for the next start to try again.
@@ -343,18 +350,23 @@ pub fn cleanup(dir: &Path) {
     };
     for entry in &local.files {
         if let Some(path) = safe_path(&entry.path) {
-            let _ = fs::remove_file(old_path(&dir.join(path)));
+            let target = dir.join(path);
+            let _ = fs::remove_file(old_path(&target));
+            let _ = fs::remove_file(new_path(&target));
         }
     }
 }
 
-/// Starts `exe` again with `args` and the extra environment. The caller exits next.
+/// Starts `exe` again with `args` and the extra environment. The caller exits next, within a
+/// minute. When [apply] left the new program waiting beside `exe`, that one starts; it takes the
+/// name once the caller has closed.
 pub fn relaunch<I, S>(exe: &Path, args: I, env: &[(&str, &str)]) -> io::Result<()>
 where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    Command::new(exe)
+    let new = new_path(exe);
+    Command::new(if new.is_file() { &new } else { exe })
         .args(args)
         .envs(env.iter().copied())
         .spawn()

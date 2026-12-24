@@ -1,5 +1,5 @@
 use crate::{
-    swap::{Swap, recover_steps},
+    swap::{Recovered, Repair, Swap, repair, take_name, undo_waiting},
     *,
 };
 use std::{
@@ -442,51 +442,110 @@ fn an_update_stopped_at_any_step_is_repaired_at_the_next_start() {
     });
     assert_ne!(old, new);
 
-    let (mut undone, mut finished) = (0, 0);
-    for stop in 0.. {
-        // The repair can be stopped as well, at each of its own steps.
-        for stop_repair in 0.. {
-            let (install, remote, plan) = ready_to_swap(&v1.0, &v2);
-            let dir = &install.0;
-            let mut step = stop_after(stop);
-            let whole = Swap::begin(dir, &remote, &plan, Some("game.exe"), &mut step)
-                .and_then(|swap| {
-                    swap.place(dir, &mut step)?;
-                    swap.finish(dir, &mut step)
-                })
-                .is_ok();
-            let at = format!("stopped at {stop}, repair at {stop_repair}");
-            // The program that starts next is always whole, and is not the new one before the
-            // rest is in place. Only Windows has a moment without it, just before the end.
-            match fs::read_to_string(dir.join("game.exe")).as_deref() {
-                Ok("exe v1") => {}
-                Ok("exe v2") => assert_eq!(install.read("z.pak"), "z2", "{at}"),
-                Err(_) if cfg!(windows) => {
-                    assert_eq!(install.read("game.exe.update-old"), "exe v1", "{at}");
-                }
-                other => panic!("{at}: {other:?}"),
-            }
-            let repaired = recover_steps(dir, &mut stop_after(stop_repair)).is_ok();
-            assert!(cfg!(windows) || dir.join("game.exe").is_file(), "{at}");
+    // Replaced while it runs, and on Windows, where the new program waits for it to close.
+    for waits in [false, true] {
+        let (mut undone, mut finished) = (0, 0);
+        'stops: for stop in 0.. {
+            // The repair can be stopped as well, at each of its own steps.
+            for stop_repair in 0.. {
+                let at = format!("waits {waits}, stopped at {stop}, repair at {stop_repair}");
+                let (install, remote, plan) = ready_to_swap(&v1.0, &v2);
+                let dir = &install.0;
+                // The program is always whole, and new only once the rest is in place.
+                let check = || match install.read("game.exe").as_str() {
+                    "exe v1" => {}
+                    "exe v2" => assert_eq!(install.read("z.pak"), "z2", "{at}"),
+                    other => panic!("{at}: {other}"),
+                };
+                let rename = &mut |from: &Path, to: &Path| fs::rename(from, to);
 
-            cleanup(dir);
-            let after = contents(dir);
-            if after == old {
-                undone += 1;
-            } else {
-                assert_eq!(after, new, "{at}");
-                finished += 1;
-            }
-            if whole {
-                assert_eq!(after, new, "{at}");
-                assert!(undone > 0 && finished > 0);
-                return;
-            }
-            if repaired {
-                break;
+                let mut step = stop_after(stop);
+                let whole = Swap::begin(dir, &remote, &plan, Some("game.exe"), waits, &mut step)
+                    .and_then(|swap| {
+                        swap.place(dir, &mut step)?;
+                        if swap.waits() {
+                            drop(swap);
+                            take_name(dir, 0, rename, &mut step).map(drop)
+                        } else {
+                            swap.finish(dir, &mut step)
+                        }
+                    })
+                    .is_ok();
+                check();
+                let mut step = stop_after(stop_repair);
+                let repaired = match repair(dir, true, &mut step) {
+                    Ok(Repair::HandOver(_)) => take_name(dir, 0, rename, &mut step).is_ok(),
+                    result => result.is_ok(),
+                };
+                check();
+
+                undo_waiting(dir).unwrap();
+                cleanup(dir);
+                let after = contents(dir);
+                if after == old {
+                    assert!(!whole, "{at}");
+                    undone += 1;
+                } else {
+                    assert_eq!(after, new, "{at}");
+                    finished += 1;
+                }
+                if whole {
+                    break 'stops;
+                }
+                if repaired {
+                    break;
+                }
             }
         }
+        assert!(undone > 0 && finished > 0);
     }
+}
+
+#[test]
+fn a_waiting_program_is_handed_over_to_once_and_waits_for_the_old_one_to_close() {
+    let (v1, _) = release(&[("a.pak", "a1"), ("game.exe", "exe v1")], "v1");
+    let (v2, _) = release(&[("a.pak", "a2"), ("game.exe", "exe v2")], "v2");
+    let v2 = Release::new(&v2.0);
+    let waiting = || {
+        let (install, remote, plan) = ready_to_swap(&v1.0, &v2);
+        let dir = &install.0;
+        let swap =
+            Swap::begin(dir, &remote, &plan, Some("game.exe"), true, &mut || Ok(())).unwrap();
+        swap.place(dir, &mut || Ok(())).unwrap();
+        assert_eq!(install.read("game.exe"), "exe v1");
+        assert_eq!(install.read("game.exe.update-new"), "exe v2");
+        install
+    };
+
+    // The old program takes a moment to close.
+    let install = waiting();
+    let mut refusals = 2;
+    let mut replace = |from: &Path, to: &Path| {
+        if refusals > 0 {
+            refusals -= 1;
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        fs::rename(from, to)
+    };
+    let took = take_name(&install.0, 5, &mut replace, &mut || Ok(())).unwrap();
+    assert_eq!((took, refusals), (Recovered::Finished, 0));
+    assert_eq!(install.read("game.exe"), "exe v2");
+
+    // It never does.
+    let install = waiting();
+    let mut refuse = |_: &Path, _: &Path| Err(io::ErrorKind::PermissionDenied.into());
+    let took = take_name(&install.0, 1, &mut refuse, &mut || Ok(())).unwrap();
+    assert_eq!(took, Recovered::Undone);
+    assert_eq!(install.read("game.exe"), "exe v1");
+    assert_eq!(install.read("a.pak"), "a1");
+
+    // The new program was started but never got as far as taking the name.
+    let install = waiting();
+    let start = || repair(&install.0, true, &mut || Ok(())).unwrap();
+    assert!(matches!(start(), Repair::HandOver(program) if program.ends_with("game.exe")));
+    assert!(matches!(start(), Repair::Done(Recovered::Undone)));
+    assert_eq!(install.read("a.pak"), "a1");
+    assert!(!install.0.join("game.exe.update-new").exists());
 }
 
 #[test]
@@ -497,11 +556,11 @@ fn a_repair_that_fails_keeps_the_backups_for_the_next_start() {
     let (install, remote, plan) = ready_to_swap(&v1.0, &v2);
     let dir = &install.0;
     let before = contents(dir);
-    let swap = Swap::begin(dir, &remote, &plan, Some("game.exe"), &mut || Ok(())).unwrap();
+    let swap = Swap::begin(dir, &remote, &plan, Some("game.exe"), true, &mut || Ok(())).unwrap();
     swap.place(dir, &mut || Ok(())).unwrap();
     drop(swap);
-    // The program did not make it, and a directory stands where a.pak has to go back.
-    fs::rename(dir.join("game.exe.update-old"), dir.join("game.exe")).unwrap();
+    // The new program is gone, and a directory stands where a.pak has to go back.
+    fs::remove_file(dir.join("game.exe.update-new")).unwrap();
     fs::remove_file(dir.join("a.pak")).unwrap();
     install.write("a.pak/x", "in the way");
     cleanup(dir);

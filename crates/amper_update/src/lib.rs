@@ -13,7 +13,7 @@
 //! - [`download`]: fetch those files into a staging directory, checking size and hash.
 //! - [`download_resumable`]: the same, but a try that fails keeps its bytes for the next one.
 //! - [`apply`]: swap staged files into place, keeping a backup until the next start.
-//! - [`recover`]: repair an update that a crash or a power cut stopped halfway.
+//! - [`recover`]: at every start, finish an update or repair one that stopped halfway.
 //! - [`cleanup`]: the same, then remove backups and staging left by an earlier run.
 //! - [`relaunch`]: start the new executable and exit the current one.
 //! - [`Region`]: a server address with its certificate pin, for the client's server list.
@@ -25,11 +25,11 @@
 //!
 //! # Platform notes
 //!
-//! On Linux and macOS [`apply`] replaces each file in one rename (on a file system with hard
-//! links), so a program is always there under its name. Windows cannot replace a running executable, only rename it away first: there
-//! its name is missing between two renames, which [`apply`] makes the last of the swap. A stop
-//! exactly then leaves the program as `<name>.update-old`, for a launcher or the player to
-//! rename back.
+//! The program always has a whole file under its name. On Linux and macOS [`apply`] replaces it
+//! in one rename. Windows refuses that while it runs: there the new program waits as
+//! `<name>.update-new`, [`relaunch`] starts it under that name, and [`recover`] in the new
+//! program takes the old name, in one rename, once the old program has closed. So a game calls
+//! [`recover`] at the top of `main`.
 //!
 //! # Example
 //!
@@ -115,6 +115,8 @@ pub fn updates_off() -> bool {
 pub const LOCAL_MANIFEST: &str = "update-manifest.json";
 /// Downloads wait here, in the install directory, until every one has been checked.
 pub const STAGING_DIR: &str = "update-staging";
+/// Suffix of a new program that waits for the running one to close (Windows).
+pub const NEW_SUFFIX: &str = ".update-new";
 /// Suffix of a replaced file kept until the next start.
 pub const OLD_SUFFIX: &str = ".update-old";
 /// The largest manifest a client accepts.
