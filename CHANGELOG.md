@@ -14,6 +14,7 @@ in the self-update chapter.
 
 ### Added
 
+- Main views can switch auto exposure, bloom, depth-based SSAO and GTAO, SSIL and fog without rebuilding the renderer.
 - An animation transition with `"immediate": true` cuts to its state in the same update, also through several states
   in a row. `RigMut::travel` sends a layer to a state over the shortest way through the graph.
 - `controllers::NativePads` gives each local player a controller on desktop without the `sdl2` feature.

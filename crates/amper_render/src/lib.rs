@@ -1607,6 +1607,8 @@ pub struct RenderSetup {
     variants: Vec<MaterialVariant>,
     lighting: Lighting,
     pipelines: Vec<PipelineKey>,
+    /// Set by `Effects::configure`. Only then do the effects of a scene replace this setup's passes.
+    pub(crate) live_environment: bool,
     clear_color: [f64; 4],
     diagnostic_triangle: bool,
     /// Local, prefiltered specular radiance for stock PBR materials. Uncovered
@@ -1678,6 +1680,7 @@ impl Default for RenderSetup {
             variants: Vec::new(),
             lighting: Lighting::default(),
             pipelines: Vec::new(),
+            live_environment: false,
             clear_color: [0.02, 0.025, 0.04, 1.0],
             diagnostic_triangle: false,
             pbr_probes: Default::default(),
