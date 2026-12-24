@@ -191,12 +191,13 @@ impl PipelineCollector {
     }
 
     /// Waits until the GPU has finished a submission that draws `count` materials or effects for
-    /// the first time, and records the time. A driver may compile each of them now, so the limit
-    /// grows with `count`: 10 seconds, and one more for each.
+    /// the first time, and records the time. Before the first presented frame it waits as long as
+    /// that takes: a software GPU can be slow, and there is no picture yet to go back to.
     ///
     /// # Errors
-    /// Returns an error if the GPU is not done by then. The wait holds up the caller's thread, and
-    /// a stalled GPU must not hold it for good.
+    /// Once a frame was presented, returns an error if the GPU is not done in time. The wait holds
+    /// up the caller's thread, and a stalled GPU must not hold it for good. A driver may compile
+    /// each of the `count` now, so the limit is 10 seconds and one more for each.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn wait_for_warmup(
         &self,
@@ -205,11 +206,14 @@ impl PipelineCollector {
         count: usize,
     ) -> Result<(), amper_client_core::Error> {
         let started = std::time::Instant::now();
-        let limit = std::time::Duration::from_secs(10 + count as u64);
+        let limit = self
+            .startup_stats()
+            .first_presented
+            .then(|| std::time::Duration::from_secs(10 + count as u64));
         device
             .poll(wgpu::PollType::Wait {
                 submission_index: Some(submission),
-                timeout: Some(limit),
+                timeout: limit,
             })
             .map_err(|error| format!("the GPU did not finish a warm-up of {count}: {error}"))?;
         self.record_warmup_wait(started.elapsed());
