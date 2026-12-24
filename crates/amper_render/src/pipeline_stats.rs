@@ -879,7 +879,7 @@ mod tests {
     }
 
     // A stack larger than the address space is refused like a thread too many.
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
     #[test]
     fn a_refused_thread_leaves_its_share_to_the_others() {
         use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
