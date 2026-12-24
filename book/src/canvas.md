@@ -66,8 +66,9 @@
    layer to see shadows. Pass a closed outline to `world.occluder` without
    repeating the first point. Lights affect the whole canvas. Use a separate
    canvas for an unlit overlay. Use uniform camera zoom for circular lights.
-   High takes the first 16 lights and 128 edges. Medium takes 8 and 32.
-   Low takes 4 lights and skips shadows. Check the counts returned by draw.
+   High takes 16 lights and 128 edges, Medium 8 and 32.
+   Low takes 4 lights and skips shadows. The lights that cover most of the view win. When
+   some are left out, the last few that are drawn fade. Check the counts returned by draw.
 
 8. Use `nine_patch` for panels. Margins run left, top, right, bottom.
    Use `polygon` for simple closed outlines and `line` for thick

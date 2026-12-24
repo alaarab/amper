@@ -19,6 +19,7 @@ change a JSON key.
 - `Audio::play_window` applies fades to a window with a zero duration, which plays to the end of the sample.
 - Reflections and ambient light follow a jump of the sun in the same frame, as in a cut from night to noon. They showed
   the old hour for up to twelve frames.
+- 2D lights no longer pop when a view shows more of them than its preset draws. The last few places fade, as in 3D.
 - A browser screen reader is told when a change is urgent. Before this, every announcement waited for a pause.
 
 ## [0.3.22] - 2026-12-24
