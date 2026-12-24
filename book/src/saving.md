@@ -51,8 +51,11 @@
    ```
 
    Restore all types into a fresh world before replacing the live one.
-   Call `slots.list()?` on a worker when opening the menu. It reads complete
-   saves and returns a metadata result per slot. Set `unix_seconds` yourself.
+   Call `slots.menu()?` when opening the menu. It returns a metadata result per slot
+   and reads only the small `slot-<name>.card` file that each save writes beside it.
+   A slot without a matching card is read in full, so the first menu after an update of
+   the game can take longer. `slots.list()?` reads and checks every complete save; call
+   it on a worker. Set `unix_seconds` yourself.
    Use a small PNG. The engine stores its bytes unchanged.
 
 4. Pick `Format::Json` to inspect fields or `Format::Binary` for a zlib-compressed
