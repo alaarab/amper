@@ -742,6 +742,49 @@ mod tests {
         assert!(render(&mut output).into_iter().any(|sample| sample != 0.0));
     }
 
+    #[test]
+    fn an_output_opened_ahead_follows_the_volumes_set_since() {
+        let volumes = |ui| crate::BusVolumes {
+            ui,
+            ..Default::default()
+        };
+        let heard = |ahead: bool| {
+            let mut audio = Audio::with_capacity(3);
+            audio.set_bus_volumes(volumes(1.0));
+            let opening = audio.open_output().unwrap();
+            audio.set_bus_volumes(volumes(0.5));
+            if ahead {
+                audio.enable_opened_output(opening).unwrap();
+            } else {
+                audio.enable_output().unwrap();
+            }
+            let bank = amper_client_core::DataPath::from_bytes(
+                "bank.json",
+                br#"{"click":{"files":["click.wav"],"bus":"ui"}}"#.as_slice(),
+                0,
+            );
+            audio
+                .load_bank_with(&bank, |_| Ok(pcm_wave(4800, 1).into()))
+                .unwrap();
+            // Past the 5 ms ramp of a volume change.
+            assert!(audio.render_offline(&mut [[0.0; 2]; 1024]));
+            let click = audio.sound("click").unwrap();
+            audio.play(click, Emit::Ui, &PlayParams::default()).unwrap();
+            let mut frames = [[0.0; 2]; 512];
+            assert!(audio.render_offline(&mut frames));
+            frames
+        };
+        let ahead = heard(true);
+        assert!(ahead.iter().any(|frame| frame[0] != 0.0));
+        assert_eq!(ahead, heard(false));
+
+        // An output for fewer voices is replaced instead of losing sounds.
+        let opening = Audio::with_capacity(1).open_output().unwrap();
+        let mut audio = Audio::with_capacity(3);
+        audio.enable_opened_output(opening).unwrap();
+        assert!(audio.render_offline(&mut [[0.0; 2]; 128]));
+    }
+
     fn constant_clip(level: f32) -> Arc<Clip> {
         Arc::new(Clip::new(
             48_000,

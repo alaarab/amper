@@ -33,8 +33,9 @@
 5. Check your lowest preset. High refreshes up to 12 faces at 512 pixels
    per side each frame. Medium refreshes six at 256 pixels. A point needs
    six faces together. A spot needs one face below about 89.43 degrees
-   and six for wider cones. The atlas uses up to 12 MiB on High and
-   2 MiB on Medium at four bytes per texel. Other lamps still
+   and six for wider cones. The atlas takes 12 MiB on High and
+   2 MiB on Medium, from the first frame a light casts a shadow. A game
+   without such lights never allocates it. Other lamps still
    shine within the light limit. Mobile and GL skip local shadows.
    The default light limits are 32 on High, eight on Medium and four on Mobile.
 

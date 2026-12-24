@@ -448,6 +448,9 @@ pub struct FrameUploads {
 /// Work recorded for the last encode, including any preview targets in the batch.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct FrameStats {
+    /// Render passes begun for the frame. On a tiled GPU each one that loads the scene moves the
+    /// whole picture between memory and the tiles.
+    pub passes: usize,
     /// Tracked draw commands including indexed and instanced draws.
     pub draws: usize,
     /// Subset of draws whose instance range contains more than one instance.
@@ -517,6 +520,7 @@ impl FrameStats {
         stage: FrameStage,
     ) -> FramePass<'a, 'p> {
         let start = web_time::Instant::now();
+        self.passes += 1;
         FramePass {
             raw: Some(PassInner::Owned(encoder.begin_render_pass(desc))),
             stats: Some(self),

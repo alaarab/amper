@@ -1346,14 +1346,8 @@ impl Renderer {
         let capture_mask = format.capture_mask;
         let mut renderer = Self {
             manual_scale: None,
-            local_depth: target(
-                device,
-                "local shadows",
-                local.extent(),
-                format.shadow,
-                1,
-                TextureUsages::TEXTURE_BINDING,
-            ),
+            // The first light that casts a shadow brings the atlas.
+            local_depth: local_shadow_atlas(device, [1; 2], format.shadow),
             reflections: setup
                 .reflections
                 .as_ref()
@@ -2987,6 +2981,7 @@ impl Renderer {
             if self.warming { 0 } else { self.point_lights },
             frame.view_projection,
         );
+        self.allocate_local_shadows(gpu.device);
         if normal_frame {
             if let Some(effects) = frame.scene.camera_effects
                 && effects != self.camera_effects
@@ -3190,7 +3185,15 @@ impl Renderer {
         if recording && self.timings.is_none() {
             self.timings = Timings::new(gpu.device, false, false, false, false);
         }
+        // An empty pass still loads and stores the multisampled colour and depth.
+        let outlined = self.draws.iter().any(|draw| {
+            matches!(
+                draw.phase,
+                MaterialPhase::Outline | MaterialPhase::Silhouette
+            )
+        });
         if let Some(t) = &mut self.timings {
+            t.outlined = outlined;
             t.limit = match preset {
                 Preset::Mobile => 2,
                 Preset::Medium => 3,
@@ -3570,7 +3573,7 @@ impl Renderer {
             );
             return Ok(total_draws + 1);
         }
-        {
+        if outlined {
             let desc = RenderPassDescriptor {
                 label: Some("outline and silhouette"),
                 color_attachments: &[attachment(targets.draw_color(), None, LoadOp::Load)],
@@ -3660,14 +3663,27 @@ impl Renderer {
                     break;
                 }
             }
+            let mut color = attachment(targets.draw_color(), targets.resolve(), LoadOp::Load);
+            let mut depth = targets.depth(false);
+            // Later passes read the resolved colour and the encoded depth, so the last use of
+            // the attachments themselves need not write them back to memory.
+            if index == 1 || split == self.transparent.len() {
+                if targets.msaa.is_some()
+                    && let Some(color) = &mut color
+                {
+                    color.ops.store = StoreOp::Discard;
+                }
+                if let Some(ops) = &mut depth.depth_ops {
+                    ops.store = StoreOp::Discard;
+                }
+                if let Some(ops) = &mut depth.stencil_ops {
+                    ops.store = StoreOp::Discard;
+                }
+            }
             let desc = RenderPassDescriptor {
                 label: Some("transparents and resolve"),
-                color_attachments: &[attachment(
-                    targets.draw_color(),
-                    targets.resolve(),
-                    LoadOp::Load,
-                )],
-                depth_stencil_attachment: Some(targets.depth(false)),
+                color_attachments: &[color],
+                depth_stencil_attachment: Some(depth),
                 timestamp_writes: if index == 0 { timing(4) } else { None },
                 ..Default::default()
             };
@@ -3795,6 +3811,23 @@ impl Renderer {
         Ok(total_draws + 1)
     }
 
+    /// Allocates the local shadow atlas once a light has tiles in it. Most scenes never do, and
+    /// without tiles the shaders do not read the texture.
+    fn allocate_local_shadows(&mut self, device: &Device) {
+        let extent = self.local.extent();
+        if self.local.owners.iter().all(Option::is_none)
+            || self.local_depth.texture().width() == extent[0]
+        {
+            return;
+        }
+        self.local_depth = local_shadow_atlas(device, extent, self.format.shadow);
+        if let Some(mut targets) = self.targets.take() {
+            (targets.samples, targets.transparent_samples) =
+                sample_groups(device, self, &targets.scene_depth);
+            self.targets = Some(targets);
+        }
+    }
+
     fn game_uniform<'a>(
         setup: &'a FrameInputs,
         size: usize,
@@ -3809,6 +3842,32 @@ impl Renderer {
             return Err("invalid game uniform update size or alignment".into());
         }
         Ok(game_uniform)
+    }
+
+    /// The main view's shadow cascades.
+    fn fitted_shadows(&self, frame: &FrameGpu<'_>) -> ShadowFrame {
+        let inputs = &frame.scene.frame_inputs;
+        // Cascades fitted for more tiles than this renderer draws (a High fit on a
+        // renderer forced to Medium) would leave the far ones unsampled, so refit.
+        inputs
+            .shadows
+            .or(self.inputs.shadows)
+            .filter(|shadows| shadows.count() <= self.settings.count)
+            .unwrap_or_else(|| {
+                let sun = inputs.lighting.unwrap_or(self.lighting).sun;
+                let light = sun.direction.try_normalize().unwrap_or(Vec3::Y);
+                match self.settings.world_box {
+                    Some([a, b]) if self.settings.world_box_in_view => {
+                        let view = frame.view_projection;
+                        ShadowFrame::fit_box_in_view(a, b, light, self.settings, view)
+                    }
+                    Some([a, b]) => ShadowFrame::fit_box(a, b, light, self.settings),
+                    None => {
+                        let view = self.frame_view(frame).unwrap_or(Mat4::IDENTITY);
+                        ShadowFrame::fit(frame.view_projection, view, light, self.settings)
+                    }
+                }
+            })
     }
 
     fn frame_uniform(
@@ -3855,20 +3914,7 @@ impl Renderer {
         let shadow = if target.is_some() {
             ShadowFrame::default()
         } else {
-            // Cascades fitted for more tiles than this renderer draws (a High fit on a
-            // renderer forced to Medium) would leave the far ones unsampled, so refit.
-            inputs
-                .shadows
-                .or(self.inputs.shadows)
-                .filter(|shadows| shadows.count() <= self.settings.count)
-                .unwrap_or_else(|| match self.settings.world_box {
-                    Some([a, b]) if self.settings.world_box_in_view => {
-                        let view = frame.view_projection;
-                        ShadowFrame::fit_box_in_view(a, b, light, self.settings, view)
-                    }
-                    Some([a, b]) => ShadowFrame::fit_box(a, b, light, self.settings),
-                    None => ShadowFrame::fit(frame.view_projection, view, light, self.settings),
-                })
+            self.fitted_shadows(frame)
         };
         let settings = self.settings;
         let mut uniform = Uniforms {
@@ -4240,7 +4286,7 @@ impl Renderer {
                     None,
                 );
             }
-            let (_, shadow) = self.frame_uniform(frame, frame.size, None);
+            let shadow = self.fitted_shadows(frame);
             Visibility::new(
                 frame.view_projection,
                 &shadow,
@@ -5247,6 +5293,7 @@ impl Renderer {
         let staging = std::mem::replace(&mut t.staging, next);
         let mapped = staging.clone();
         let pool = t.pool.clone();
+        let outlined = t.outlined;
         let period = f64::from(gpu.queue.get_timestamp_period());
         staging.slice(..).map_async(MapMode::Read, move |result| {
             if result.is_ok() {
@@ -5255,7 +5302,7 @@ impl Renderer {
                         .into_iter()
                         .zip(bytemuck::cast_slice::<_, u64>(&data).as_chunks::<2>().0)
                     {
-                        if pair[1] != 0 && pair[0] != 0 {
+                        if pair[1] != 0 && pair[0] != 0 && (outlined || name != OUTLINE_PASS) {
                             amper_debug::pass(
                                 frame,
                                 name,
@@ -7066,6 +7113,46 @@ impl MaskTarget {
     }
 }
 
+fn local_shadow_atlas(device: &Device, extent: [u32; 2], format: TextureFormat) -> TextureView {
+    target(
+        device,
+        "local shadows",
+        extent,
+        format,
+        1,
+        TextureUsages::TEXTURE_BINDING,
+    )
+}
+
+/// The shadow maps the scene's materials read, then the same with the scene depth.
+fn sample_groups(
+    device: &Device,
+    renderer: &Renderer,
+    scene_depth: &TextureView,
+) -> (BindGroup, BindGroup) {
+    let entries = [
+        view_entry(3, &renderer.local_depth),
+        view_entry(0, &renderer.shadow),
+        BindGroupEntry {
+            binding: 1,
+            resource: BindingResource::Sampler(&renderer.shadow_sampler),
+        },
+        view_entry(2, scene_depth),
+    ];
+    let group = |layout, entries| {
+        device.create_bind_group(&BindGroupDescriptor {
+            label: Some("scene sample inputs"),
+            layout,
+            entries,
+        })
+    };
+    let first = usize::from(renderer.format.texture_palette);
+    (
+        group(&renderer.layouts.samples, &entries[first..3]),
+        group(&renderer.layouts.transparent_samples, &entries[first..]),
+    )
+}
+
 impl Targets {
     fn new(device: &Device, renderer: &Renderer, size: [u32; 2]) -> Self {
         let preset = renderer.format.preset;
@@ -7128,26 +7215,7 @@ impl Targets {
             1,
             TextureUsages::COPY_SRC | TextureUsages::TEXTURE_BINDING,
         );
-        let entries = [
-            view_entry(3, &renderer.local_depth),
-            view_entry(0, &renderer.shadow),
-            BindGroupEntry {
-                binding: 1,
-                resource: BindingResource::Sampler(&renderer.shadow_sampler),
-            },
-            view_entry(2, &scene_depth),
-        ];
-        let sample_group = |layout, entries| {
-            device.create_bind_group(&BindGroupDescriptor {
-                label: Some("scene sample inputs"),
-                layout,
-                entries,
-            })
-        };
-        let first = usize::from(renderer.format.texture_palette);
-        let samples = sample_group(&renderer.layouts.samples, &entries[first..3]);
-        let transparent_samples =
-            sample_group(&renderer.layouts.transparent_samples, &entries[first..]);
+        let (samples, transparent_samples) = sample_groups(device, renderer, &scene_depth);
         let depth_copy = renderer.depth_copy.as_ref().map(|copy| {
             copy.bind(
                 device,
@@ -7348,11 +7416,12 @@ pub(crate) fn blit(
     pass.draw(0..3, 0..1);
 }
 
+const OUTLINE_PASS: &str = "Outline/silhouette";
 const PASS_NAMES: [&str; 13] = [
     "Shadow",
     "Opaque",
     "Scene depth",
-    "Outline/silhouette",
+    OUTLINE_PASS,
     "Transparent/resolve",
     "Post",
     "UI",
@@ -7369,6 +7438,8 @@ struct Timings {
     allocated: usize,
     limit: usize,
     live: bool,
+    /// Whether the frame had an outline pass. Its slot keeps an older frame's times otherwise.
+    outlined: bool,
     query: QuerySet,
     buffer: Buffer,
     staging: Buffer,
@@ -7411,6 +7482,7 @@ impl Timings {
                 allocated: 1,
                 limit: 4,
                 live: false,
+                outlined: true,
                 query: device.create_query_set(&QuerySetDescriptor {
                     label: Some("scene pass timestamps"),
                     ty: QueryType::Timestamp,
@@ -7464,7 +7536,7 @@ impl Timings {
             .into_iter()
             .zip(query.as_chunks::<2>().0)
             .zip(self.active)
-            .filter(|(_, enabled)| *enabled)
+            .filter(|((label, _), enabled)| *enabled && (self.outlined || *label != OUTLINE_PASS))
             .map(|((label, times), _)| {
                 (
                     label,
@@ -7962,6 +8034,58 @@ mod shared_texture_tests {
             first, second,
             "two constructors on one setup share one GPU texture per shared Arc"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn the_local_shadow_atlas_waits_for_a_light_that_casts() -> Result<(), Error> {
+        let (device, queue) = device()?;
+        let gpu = GpuCx::new(&device, &queue);
+        let mut renderer = Renderer::new(
+            &gpu,
+            wgpu::TextureFormat::Rgba8Unorm,
+            Preset::High,
+            &RenderSetup::default(),
+        )?;
+        let light = crate::PointLight {
+            position: glam::Vec3::ZERO,
+            color: [1.; 3],
+            intensity: 1.,
+            radius: 1.,
+        };
+        let mut edge = |scene: &crate::Scene| {
+            renderer.local.update(scene, 32, glam::Mat4::IDENTITY);
+            renderer.allocate_local_shadows(&device);
+            let atlas = renderer.local_depth.texture();
+            [atlas.width(), atlas.height()]
+        };
+        let mut scene = crate::Scene::default();
+        scene.light(light);
+        assert_eq!(edge(&scene), [1, 1], "a light without shadows needs none");
+        scene.shadowed_point_light(1, light);
+        assert_eq!(edge(&scene), [2048, 1536]);
+        assert_eq!(edge(&crate::Scene::default()), [2048, 1536], "kept after");
+        Ok(())
+    }
+
+    #[test]
+    fn the_decal_grid_writes_only_what_changed() -> Result<(), Error> {
+        let (device, queue) = device()?;
+        let gpu = GpuCx::new(&device, &queue);
+        let mut grid = crate::decal::Grid::new(&device, Vec::new());
+        let decals = [crate::Decal::default()];
+        let upload = |grid: &mut crate::decal::Grid, x: f32| {
+            let clip = glam::Mat4::from_translation(glam::Vec3::X * x);
+            grid.upload(&queue, &decals, clip, Preset::High, glam::Vec3::ZERO)
+        };
+        assert!(upload(&mut grid, 0.));
+        assert!(!upload(&mut grid, 0.), "a still camera writes nothing");
+        assert!(upload(&mut grid, 0.5));
+        assert!(!upload(&mut grid, 0.5));
+        // Graph parameters share the texture. A larger one starts empty.
+        assert!(grid.upload_parameters(&gpu, &[[1.; 4]])?);
+        assert!(!grid.upload_parameters(&gpu, &[[1.; 4]])?);
+        assert!(upload(&mut grid, 0.5), "the new texture has no decals yet");
         Ok(())
     }
 

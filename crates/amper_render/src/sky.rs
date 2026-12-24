@@ -470,6 +470,8 @@ pub(crate) struct Pass {
     sampler: Sampler,
     original: Option<Arc<image::Rgb32FImage>>,
     inv: Buffer,
+    /// The view and parameters `inv` holds.
+    sent: Option<[glam::Vec4; 10]>,
     current: Option<Model>,
     pending: Option<Bake>,
     pub sh: [Vec3; 9],
@@ -528,6 +530,7 @@ impl Pass {
             sampler,
             original: None,
             inv,
+            sent: None,
             current: None,
             pending: None,
             sh: [Vec3::ZERO; 9],
@@ -647,10 +650,14 @@ impl Pass {
             Sky::Panorama { .. } => {}
         }
         params[4].w = if self.target { 0. } else { 1. };
-        gpu.queue
-            .write_buffer(&self.inv, 0, bytemuck::bytes_of(&inv));
-        gpu.queue
-            .write_buffer(&self.inv, 64, bytemuck::cast_slice(&params));
+        let mut view = [glam::Vec4::ZERO; 10];
+        view[..4].copy_from_slice(&[inv.x_axis, inv.y_axis, inv.z_axis, inv.w_axis]);
+        view[4..].copy_from_slice(&params);
+        if self.sent != Some(view) {
+            gpu.queue
+                .write_buffer(&self.inv, 0, bytemuck::cast_slice(&view));
+            self.sent = Some(view);
+        }
     }
     fn refresh(
         &mut self,

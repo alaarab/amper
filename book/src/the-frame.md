@@ -90,6 +90,10 @@ The startup deadline covers the engine’s own waits, but a device that stops
 completing work can still block inside the graphics driver during resize or
 exit, just as on the default path.
 
+On Windows, macOS and Linux the audio device opens on a thread of its own from the
+start of the shell, while the window and the graphics device are made. The constructor
+gets an `audio` with its output running, as before.
+
 Native timings run from shell initialization to presentation bookkeeping.
 `amper:first-present` excludes the placeholder. On the default path it also
 measures the first scene. Menu-first adds `amper:first-scene` for the first

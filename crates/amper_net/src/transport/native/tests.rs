@@ -476,6 +476,37 @@ async fn an_ipv4_address_is_reached_through_the_gateway_of_an_ipv6_network() {
     }
 }
 
+/// A network can name several gateways. One that never answers, or answers with something else,
+/// leaves the others their turn.
+#[tokio::test]
+async fn a_silent_address_does_not_keep_the_next_from_being_dialled() {
+    let server = QuicServer::bind(config(CertificateConfig::dev())).unwrap();
+    let address = server.local_addr();
+    let settings = super::client::wt_config(server.cert_hash()).unwrap();
+    let endpoint = quinn::Endpoint::client((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+    // It takes the packets and says nothing.
+    let silent = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let silent = silent.local_addr().map(|at| (at, silent)).unwrap();
+    // Port 0 is refused before a packet is sent.
+    let invalid = (Ipv4Addr::LOCALHOST, 0).into();
+    let dial = |addresses: Vec<std::net::SocketAddr>| {
+        let (endpoint, settings) = (&endpoint, &settings);
+        async move {
+            let host = Ipv4Addr::LOCALHOST.to_string();
+            super::client::dial_first(endpoint, settings, &addresses, &host).await
+        }
+    };
+    let opened = timeout(WAIT, dial(vec![silent.0, invalid, address]))
+        .await
+        .expect("the server's address is dialled while the first is silent");
+    assert_eq!(opened.unwrap().remote_address(), address);
+    let failed = timeout(WAIT, dial(vec![invalid])).await.unwrap();
+    assert!(matches!(
+        failed,
+        Err(web_transport_quinn::ClientError::QuinnError(_))
+    ));
+}
+
 /// The IO thread sends the game's keepalive on both transports while the game
 /// thread sends nothing and does not poll. When it is due is pinned on a
 /// virtual clock by `the_keepalive_is_due_only_while_the_game_is_silent_and_polling`.

@@ -1318,6 +1318,17 @@ unsafe impl std::alloc::GlobalAlloc for CountingAllocator {
     }
 }
 
+/// The encoded bytes a music cue streams from.
+fn streamed(media: &Media) -> &ClipBytes {
+    match media {
+        #[cfg(not(target_arch = "wasm32"))]
+        Media::Stream { bytes, .. } => bytes,
+        #[cfg(target_arch = "wasm32")]
+        Media::WebStream(bytes, _) => bytes,
+        _ => panic!("music streams from its encoded bytes"),
+    }
+}
+
 #[test]
 fn clips_cut_from_one_shared_buffer_load_without_being_copied() {
     let (first, second) = (pcm_wave(240, 1), pcm_wave(480, 2));
@@ -1347,8 +1358,7 @@ fn clips_cut_from_one_shared_buffer_load_without_being_copied() {
         .unwrap();
     // The decoded clips released the buffer; the streamed cue reads from it in place.
     assert_eq!(Arc::strong_count(&shared), 2);
-    let stream = &ranged.sounds["theme"].media[0];
-    assert!(matches!(stream, Media::Stream { bytes, .. } if bytes.shares(&shared)));
+    assert!(streamed(&ranged.sounds["theme"].media[0]).shares(&shared));
 
     // The same bank from one buffer per clip decodes to the same samples.
     let mut copied = Audio::with_capacity(4);
@@ -1393,9 +1403,7 @@ fn clips_built_into_the_program_are_read_in_place() {
     built_in
         .load_bank_shared(&bank, |_| Ok(VOICE.into()))
         .unwrap();
-    let Media::Stream { bytes, .. } = &built_in.sounds["theme"].media[0] else {
-        panic!("music streams from its encoded bytes");
-    };
+    let bytes = streamed(&built_in.sounds["theme"].media[0]);
     assert!(std::ptr::eq(bytes.as_ref(), VOICE));
 
     let mut copied = Audio::with_capacity(4);

@@ -106,9 +106,10 @@ category: the game mixes with music from other apps and goes quiet with the
 silent switch. A game whose sound carries the play calls
 `amper_platform::ios::set_audio_session(AudioSession::Playback)` from its
 init hook. An interruption such as a phone call stops the output stream. The
-stream starts again when iOS reports the end of the interruption, and also when
-the app becomes active again, since iOS does not always report an end. While
-something else still holds the session, the game stays silent.
+stream starts again when iOS reports the end of the interruption and says that
+the app should resume. If iOS reports no end, or says not to resume, the stream
+waits until the player returns to the app and starts then. While something else
+still holds the session, the game stays silent.
 
 ## Networking
 

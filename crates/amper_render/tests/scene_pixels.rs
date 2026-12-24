@@ -3795,3 +3795,36 @@ fn bright_ui_has_no_bloom_halo() -> Result<(), Error> {
     assert_eq!(pixels.iter().filter(|p| p[0] > 0).count(), 64);
     Ok(())
 }
+
+#[test]
+fn a_frame_without_outlines_skips_their_pass_and_repeats_exactly() -> Result<(), Error> {
+    const OUTLINED: ModelId = ModelId(0xffa0);
+    let (device, queue) = device()?;
+    let gpu = GpuCx::new(&device, &queue);
+    for preset in [Preset::Medium, Preset::High] {
+        let mut setup = setup();
+        setup.register_static_model(
+            OUTLINED,
+            primitives::sphere(16, 8),
+            amper_render::MaterialModule::stock_opaque().with_screen_outline(2., [1., 0., 0.]),
+            Vec::new(),
+        );
+        let mut renderer = Renderer::new(&gpu, FORMAT, preset, &setup)?;
+        let plain = ground(Look::default());
+        let mut outlined = ground(Look::default());
+        outlined.mesh(
+            OUTLINED,
+            Affine3A::from_translation(Vec3::Y),
+            &Look::default(),
+        );
+        let first = frame(&gpu, &mut renderer, &plain, 0.)?;
+        let passes = renderer.frame_stats().passes;
+        let other = frame(&gpu, &mut renderer, &outlined, 0.)?;
+        assert_eq!(renderer.frame_stats().passes, passes + 1);
+        assert!(first != other);
+        // The attachments are not written back, so nothing of the last frame can show.
+        assert!(first == frame(&gpu, &mut renderer, &plain, 0.)?);
+        assert_eq!(renderer.frame_stats().passes, passes);
+    }
+    Ok(())
+}

@@ -33,6 +33,8 @@ in the self-update chapter.
 - The `amper:cache-init` line ends with `backend_source` to show whether the graphics API came from a saved setting,
   the environment or the platform default.
 - The debug stream shows measured CPU stages inside the `render` scope.
+- `FrameStats::passes` counts the render passes of a frame.
+- `Audio::open_output` opens the audio device on a thread of its own and `Audio::enable_opened_output` takes it over.
 - `ClipBytes` can be made from a `&'static [u8]`, so sounds built in with `include_bytes!` are read where they are.
   Return `ClipBytes::from(bytes)` from `load_bank_shared` or `load_bank_deferred_shared`. Streamed music and clips
   loaded on demand no longer keep a second copy of their encoded bytes in memory. Projects made with `amper new` do so.
@@ -40,18 +42,30 @@ in the self-update chapter.
   of following it, for smoke behind a vehicle or sparks from a swinging blade.
 - `Renderer::copy_model` gives an instance its own morph blend. The copy shares buffers and textures with the model.
 
+### Changed
+
+- On Windows, macOS and Linux the audio device opens while the window and the graphics device are made. The start
+  waited for it before the game could load.
+- A frame without outlines or silhouettes has no pass for them, and multisampled colour and depth are not written back
+  after their last use. On a GPU that draws in tiles, such as Apple's and most phones', that is about 144 bytes per
+  pixel less memory traffic on High.
+- The atlas for shadows of lamps, 12 MiB on High and 2 MiB on Medium, is allocated when a light first casts one.
+- Decal tables, shader graph parameters, the sky and plain fog are uploaded only when they changed.
+
 ### Fixed
 
 - A server given as an IPv4 address, also as the second host of `set_fallback_host`, is reached from a network that
-  has only IPv6 and a NAT64 gateway. Match connections and downloads timed out there.
+  has only IPv6 and a NAT64 gateway. Match connections and downloads timed out there. If the network names several
+  gateways, one that does not answer no longer matters.
 - On iOS relative `assets` and `data` roots in `AppConfig` are taken from the app bundle, where `amper export ios`
   puts the assets. The default root was looked up in the device's root folder and found nothing.
-- On iOS sound returns when the app is active again after an interruption whose end iOS does not report. It stayed
-  silent until the app was restarted.
+- On iOS sound returns when the player comes back to the app after an interruption whose end iOS does not report, or
+  after which iOS says not to resume. It stayed silent until the app was restarted.
 - A project made with `amper new` compiles again and keeps compiled Direct3D 12 shaders between launches. Since 0.3.15
   its `Cargo.toml` lacked the engine's `wgpu-hal` patch. [Share a starter](book/src/share-starter.md) has the two
   lines an older project needs.
-- A panic inside the engine names its source lines in the backtrace of a project made with `amper new`.
+- A panic inside the engine, physics included, names its source lines in the backtrace of a project made with
+  `amper new`.
 - In the script editor F6 also returns from a definition in the same script, to the exact place F12 was pressed.
 - The release policy says that 0.3 patch releases do more than fix bugs, and `docs/ci.md` says what checks the
   starters.

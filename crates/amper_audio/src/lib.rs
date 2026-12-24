@@ -678,6 +678,15 @@ const DECODE_BUDGET_MS: f64 = 3.0;
 #[cfg(target_arch = "wasm32")]
 const RESUME_RETRY: f64 = 1.0;
 
+/// An audio device being opened on its own thread, from [`Audio::open_output`].
+#[cfg(not(target_arch = "wasm32"))]
+pub struct OpeningOutput {
+    capacity: usize,
+    applied: [f32; MAX_BUSES],
+    buses: usize,
+    ready: std::sync::mpsc::Receiver<Result<Box<Output>, Error>>,
+}
+
 /// The audio runtime: loaded banks, the voice pool, the music track and bus volumes. Start
 /// the output with [`Audio::enable_output`] (or [`Audio::null`] for a headless run), load a
 /// bank, then play sounds by [`SoundId`] each frame.
@@ -803,6 +812,10 @@ impl Audio {
 
     fn create_output(&mut self) -> Result<(), Error> {
         let output = Box::new(Output::new(self.capacity, &self.applied, &self.buses)?);
+        self.install_output(output)
+    }
+
+    fn install_output(&mut self, output: Box<Output>) -> Result<(), Error> {
         // Browser unlock can happen midway through a snapshot, before the next frame.
         if let Some(transition) = &self.transition {
             for i in 0..self.buses.0.len() {
@@ -832,6 +845,70 @@ impl Audio {
             self.ready = true;
             self.unlocked = true;
         }
+        self.wants_output = true;
+        Ok(())
+    }
+
+    /// Starts opening the output [`Self::enable_output`] would open, on a thread of its own. The
+    /// system can take a while to hand out a device, and a game has a window and a graphics
+    /// device to make meanwhile. Give the result to [`Self::enable_opened_output`].
+    ///
+    /// # Errors
+    /// Fails if the thread cannot start.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn open_output(&self) -> Result<OpeningOutput, Error> {
+        let (capacity, applied, buses) = (self.capacity, self.applied, self.buses.clone());
+        let (send, ready) = std::sync::mpsc::sync_channel(1);
+        std::thread::Builder::new()
+            .name("audio output".into())
+            .spawn(move || {
+                amper_client_core::heap_scope!(Audio);
+                let _ = send.send(Output::new(capacity, &applied, &buses).map(Box::new));
+                // The system's audio objects live in the COM apartment of the thread that asked
+                // for them first. Keep it, also when no device was found and a game asks again.
+                #[cfg(windows)]
+                loop {
+                    std::thread::park();
+                }
+            })?;
+        Ok(OpeningOutput {
+            capacity,
+            applied,
+            buses: self.buses.0.len(),
+            ready,
+        })
+    }
+
+    /// [`Self::enable_output`] with a device [`Self::open_output`] began to open, waiting for it
+    /// if it is not ready yet. Volumes may have changed since. An output for another number of
+    /// voices or buses does not fit, so it is dropped and a new one opened.
+    ///
+    /// # Errors
+    /// Fails as [`Self::enable_output`] does.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn enable_opened_output(&mut self, opening: OpeningOutput) -> Result<(), Error> {
+        amper_client_core::heap_scope!(Audio);
+        if self.wants_output
+            || opening.capacity != self.capacity
+            || opening.buses != self.buses.0.len()
+            || !self.sounds.is_empty()
+            || !self.voices.is_empty()
+            || self.current_music.is_some()
+        {
+            return self.enable_output();
+        }
+        let mut output = opening
+            .ready
+            .recv()
+            .map_err(|_| "the audio output thread stopped")??;
+        for (i, &gain) in self.applied.iter().enumerate().take(opening.buses) {
+            if gain != opening.applied[i] {
+                output.set_volume(BusId(i as u16), gain);
+            }
+        }
+        self.install_output(output)?;
+        self.ready = true;
+        self.unlocked = true;
         self.wants_output = true;
         Ok(())
     }
