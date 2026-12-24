@@ -742,6 +742,8 @@ mod tests {
         assert!(render(&mut output).into_iter().any(|sample| sample != 0.0));
     }
 
+    // Only native outputs open ahead of the game.
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn an_output_opened_ahead_follows_the_volumes_set_since() {
         let volumes = |ui| crate::BusVolumes {

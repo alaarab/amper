@@ -8073,7 +8073,10 @@ mod shared_texture_tests {
         let (device, queue) = device()?;
         let gpu = GpuCx::new(&device, &queue);
         let mut grid = crate::decal::Grid::new(&device, Vec::new());
-        let decals = [crate::Decal::default()];
+        let decals = [crate::Decal {
+            albedo: Some(glam::Vec3::ONE),
+            ..Default::default()
+        }];
         let upload = |grid: &mut crate::decal::Grid, x: f32| {
             let clip = glam::Mat4::from_translation(glam::Vec3::X * x);
             grid.upload(&queue, &decals, clip, Preset::High, glam::Vec3::ZERO)

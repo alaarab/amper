@@ -864,7 +864,7 @@ pub(crate) fn rank_lights(
     // Rank the candidates before truncating to the preset. Otherwise
     // two near-tied lights can evict one another at the last list slot.
     let mut ranking = Ranking {
-        lights: Default::default(),
+        lights: std::array::from_fn(|_| Default::default()),
         len: 0,
     };
 

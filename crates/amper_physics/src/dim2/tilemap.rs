@@ -128,8 +128,8 @@ fn one_polygon_of_a_tile_is_one_way() {
         .attach_tiles(&layer, &set, [0, 0], [1, 1], 16.)
         .unwrap()
         .unwrap();
-    // Jump from below each half. The tile spans 0 to 1 metres.
-    let ends = [0.25, 0.75].map(|x| {
+    // Jump from below each half. The tile is centred on the origin, one metre wide.
+    let ends = [-0.25, 0.25].map(|x| {
         let (body, collider) = world.spawn(
             Body2D::CharacterBody2D,
             Isometry::translation(x, 1.5),
@@ -144,7 +144,7 @@ fn one_polygon_of_a_tile_is_one_way() {
         }
         world.bodies[body].translation().y
     });
-    assert!(ends[0] < -0.5 && ends[1] > 1., "{ends:?}");
+    assert!(ends[0] < -0.5 && ends[1] > 0.5, "{ends:?}");
 }
 
 /// Tracks fixed bodies for a live layer. Edit through this handle to refresh

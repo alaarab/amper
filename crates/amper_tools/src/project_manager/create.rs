@@ -686,13 +686,11 @@ fn generated_projects_build_the_engine_they_were_made_with() -> io::Result<()> {
         }
         // Crates the project reaches only through others, physics through a default feature.
         if template == "blank" {
-            for name in ["amper_render", "amper_physics", "amper_2d"] {
+            for name in ["amper_render", "amper_physics", "amper_2d", "amper_edit"] {
                 assert_eq!(lines[name]["debug"].as_str(), Some("line-tables-only"));
             }
             // Cargo warns about a profile for a crate that is not in the build.
-            for name in ["amper_net", "amper_edit"] {
-                assert!(lines.get(name).is_none(), "{name} is not built");
-            }
+            assert!(lines.get("amper_net").is_none());
         }
         assert!(mismatches(&project.root, revision(&engine()).as_deref()).is_empty());
     }

@@ -7,7 +7,7 @@ use rapier::{
 };
 
 /// Controls how a departing character inherits platform motion.
-#[derive(Clone, Copy, Default, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PlatformOnLeave {
     /// Carry both components of the platform velocity into the character’s motion.
     #[default]
