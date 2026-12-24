@@ -208,7 +208,7 @@ cx.scene.light(PointLight {
 });
 ```
 
-A scene can submit up to 256 lights. Each view draws as many as its preset allows: 32 on High, 8 on Medium and 4 on
+A scene can submit any number of lights. Each view draws as many as its preset allows: 32 on High, 8 on Medium and 4 on
 Mobile. It picks the lights that are bright, large and well inside the picture, so submit every lamp of a level and
 leave the choice to the renderer. When it has to leave some out, the last few it draws fade, so lamps do not jump on
 and off as the camera moves.

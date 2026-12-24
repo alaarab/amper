@@ -42,6 +42,8 @@ in the self-update chapter.
 - In the script editor F6 also returns from a definition in the same script, to the exact place F12 was pressed.
 - The release policy says that 0.3 patch releases do more than fix bugs, and `docs/ci.md` says what checks the
   starters.
+- Bright lights outside the picture no longer push out visible ones when a scene has more than 256 lights, or more than
+  32 lights from effects. A scene now keeps every light and each view picks its own.
 - Deserializing display settings with a preset and no quality block now uses the preset's options.
 - Reloading a scene that switches a spinning physics body between Local and World puts the body and its attached
   children at the new pose. The body kept its simulated rotation when its physics settings were unchanged.

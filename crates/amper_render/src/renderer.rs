@@ -3922,9 +3922,7 @@ impl Renderer {
             None
         };
         let strengths = match selected {
-            Some(lights) => {
-                crate::shadows::light_strengths(&lights[..frame.scene.lights.len()], budget)
-            }
+            Some(lights) => crate::shadows::light_strengths(lights, budget),
             None if target.is_some() => [1.; 32],
             None => self.local.strengths,
         };
