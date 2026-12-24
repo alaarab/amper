@@ -11,10 +11,11 @@
    To choose another scene, run `amper editor project.json levels/one.json`
    from the project folder.
 4. Open the new folder in a terminal. Read `README.md` and run `cargo run`.
-   Run `cargo run -- --headless` to check the first frame without opening a window.
-   The three arena starters step the CPU simulation and submit a frame.
-   The platformer checks drawing commands. The match draws text. Only VR
-   reads back GPU pixels in this check.
+   Run `cargo run -- --headless` to check the project without opening a window.
+   The blank, third-person and top-down starters step the game once without a GPU.
+   The platformer builds its drawing commands. The race connects both clients.
+   Only VR draws pixels in this check. In the first three, add
+   `--screenshot frame.png` in place of `--headless` to draw and save a frame.
    Cargo finds the engine through a local link. See [Share a starter](share-starter.md)
    to set up a second machine.
 5. Use **Import** for a folder containing `project.json`. Use **Scan** for a
