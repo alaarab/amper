@@ -72,7 +72,7 @@ and bottom insets in physical pixels.
 
 ```sh
 cargo run --locked -p amper_client --features intro,capture --example intro_capture -- frames 1920 1080 60 0
-ffmpeg -framerate 60 -i frames/%05d.png -i frames/sting.wav -c:v libx264 -pix_fmt yuv420p -c:a aac intro.mp4
+ffmpeg -framerate 60 -i frames/%05d.png -i frames/sting.ogg -c:v libx264 -pix_fmt yuv420p -c:a aac intro.mp4
 ```
 
 Capture uses the live shader with a fixed clock and a coal stand-in for the

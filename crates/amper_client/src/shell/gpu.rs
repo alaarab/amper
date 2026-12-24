@@ -365,7 +365,7 @@ impl GpuDevice {
         instance: &Instance,
         adapter: Adapter,
         policy: Option<CachePolicy>,
-        window: Option<(&mut crate::settings::DisplaySettings, bool)>,
+        window: Option<(&mut crate::settings::DisplaySettings, bool, &'static str)>,
         dxc: bool,
     ) -> Result<Self, Error> {
         #[cfg(target_arch = "wasm32")]
@@ -471,7 +471,7 @@ impl GpuDevice {
                 info.driver_info,
                 compiler.status(),
             );
-            if let Some((display, saved)) = window {
+            if let Some((display, saved, backend_source)) = window {
                 use std::fmt::Write;
                 let (preset, source) = startup_preset(saved, info.device_type, display.preset);
                 if preset != display.preset {
@@ -479,7 +479,7 @@ impl GpuDevice {
                 }
                 let _ = write!(
                     detail,
-                    " adapter_type={:?} preset={preset:?} preset_source={source}",
+                    " adapter_type={:?} preset={preset:?} preset_source={source} backend_source={backend_source}",
                     info.device_type
                 );
             }

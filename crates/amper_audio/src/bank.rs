@@ -150,18 +150,27 @@ impl Cue {
 
 /// A clip's encoded bytes: a whole buffer, or a range of a buffer that several clips share. A game that keeps its
 /// effects in one file hands each clip out as a range of it, so loading a bank copies none of them.
+///
+/// Bytes built into the program with `include_bytes!` convert with `ClipBytes::from` and are read in place, while an
+/// `Arc<[u8]>` made from them is a second copy in memory.
 #[derive(Clone, Debug)]
 pub struct ClipBytes {
-    bytes: Arc<[u8]>,
+    bytes: Buffer,
     start: usize,
     end: usize,
+}
+
+#[derive(Clone, Debug)]
+enum Buffer {
+    Shared(Arc<[u8]>),
+    Static(&'static [u8]),
 }
 
 impl ClipBytes {
     /// The bytes of `bytes` in `range`, or `None` when the range does not lie inside the buffer.
     pub fn slice(bytes: Arc<[u8]>, range: std::ops::Range<usize>) -> Option<Self> {
         (range.start <= range.end && range.end <= bytes.len()).then_some(Self {
-            bytes,
+            bytes: Buffer::Shared(bytes),
             start: range.start,
             end: range.end,
         })
@@ -169,7 +178,7 @@ impl ClipBytes {
 
     /// Whether this clip reads from `buffer` itself, not from a copy of it.
     pub fn shares(&self, buffer: &Arc<[u8]>) -> bool {
-        Arc::ptr_eq(&self.bytes, buffer)
+        matches!(&self.bytes, Buffer::Shared(bytes) if Arc::ptr_eq(bytes, buffer))
     }
 }
 
@@ -177,16 +186,30 @@ impl From<Arc<[u8]>> for ClipBytes {
     fn from(bytes: Arc<[u8]>) -> Self {
         let end = bytes.len();
         Self {
-            bytes,
+            bytes: Buffer::Shared(bytes),
             start: 0,
             end,
         }
     }
 }
 
+impl From<&'static [u8]> for ClipBytes {
+    fn from(bytes: &'static [u8]) -> Self {
+        Self {
+            bytes: Buffer::Static(bytes),
+            start: 0,
+            end: bytes.len(),
+        }
+    }
+}
+
 impl AsRef<[u8]> for ClipBytes {
     fn as_ref(&self) -> &[u8] {
-        &self.bytes[self.start..self.end]
+        let bytes = match &self.bytes {
+            Buffer::Shared(bytes) => bytes,
+            Buffer::Static(bytes) => *bytes,
+        };
+        &bytes[self.start..self.end]
     }
 }
 

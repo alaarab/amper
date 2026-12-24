@@ -29,6 +29,10 @@
    `[size=32]large[/size]` and `[shake]alarm[/shake]`. Nest tags and
    close the inner tag first. Escape user input with `input.replace('[', "[[")`.
    Links return metadata. Handle only actions your game recognizes.
+   Center a paragraph with `message.set_align(amper_ui::TextAlign::Center)`.
+   `End` is the right edge, or the left edge for Arabic and Hebrew. Widen the lines with
+   `message.set_line_spacing(1.3)`. An image is as large as the text around
+   it, so `[size=32][img=coin][/size]` draws a larger icon.
 5. For scalable screen and world labels call
    `ui.set_text_quality(amper_render::Preset::High)`. High uses 48 texels
    per em and Medium uses 32. The first draw converts outlines on the CPU.
@@ -55,6 +59,28 @@
    French and English in order. A missing translation shows its ID.
    Use `amper_ui::pseudo_localize` before replacing named fields like
    `{player}`. Call `message.set_markup` when the language changes.
+
+## Count things
+
+1. Add a row for each form a language needs. The suffix is a plural category of Unicode CLDR:
+   `zero`, `one`, `two`, `few`, `many` or `other`. Always add `other`.
+
+   ```json
+   {
+     "coins.one": {"en": "{n} coin", "pl": "{n} moneta"},
+     "coins.few": {"pl": "{n} monety"},
+     "coins.many": {"pl": "{n} monet"},
+     "coins.other": {"en": "{n} coins", "pl": "{n} monety"}
+   }
+   ```
+
+2. Call `table.get_plural("coins", 3, "pl", "en").replace("{n}", "3")`. This gives `3 monety`.
+   A missing form uses `coins.other` of the same language. Next comes the default locale with its
+   own rule, and last the row `coins`.
+3. The rules follow Unicode CLDR 48 for whole numbers. They cover the European languages, Arabic, Hebrew, Hindi and its
+   neighbours, Filipino, and languages without plural forms such as Chinese, Japanese, Korean,
+   Thai, Vietnamese and Indonesian. Any other language uses the English rule.
+   `amper_ui::PluralCategory::of("ru", 21)` returns the category by itself.
 
 ## Prepare a font cache
 

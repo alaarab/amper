@@ -318,7 +318,8 @@ impl NativeIme {
     /// Forward each window event before the action map sees it. Returns true when text
     /// entry consumed it; the host then keeps it from the game's actions. Releases are
     /// never consumed, and Enter and Escape stay with the action map as Accept and Back.
-    /// Paste, copy and cut shortcuts use the host's clipboard.
+    /// Paste, copy and cut shortcuts use the host's clipboard. Undo and redo shortcuts step
+    /// through the field's own edits.
     pub fn event(
         &mut self,
         ui: &mut Ui,
@@ -415,6 +416,8 @@ impl NativeIme {
             Key::Named(NamedKey::Paste) => return paste(ui, clipboard),
             Key::Named(NamedKey::Copy) => return copy(ui, clipboard, false),
             Key::Named(NamedKey::Cut) => return copy(ui, clipboard, true),
+            Key::Named(NamedKey::Undo) => return ui.undo_edit(false),
+            Key::Named(NamedKey::Redo) => return ui.undo_edit(true),
             Key::Character(c) if shortcut => {
                 // Non-Latin layouts keep the shortcut on the Latin key's position.
                 let is = |letter: &str, code| {
@@ -429,6 +432,10 @@ impl NativeIme {
                     return copy(ui, clipboard, false);
                 } else if is("x", KeyCode::KeyX) {
                     return copy(ui, clipboard, true);
+                } else if is("z", KeyCode::KeyZ) {
+                    return ui.undo_edit(extend);
+                } else if is("y", KeyCode::KeyY) {
+                    return ui.undo_edit(true);
                 } else {
                     // Other shortcuts belong to the field, not to game actions.
                     return true;

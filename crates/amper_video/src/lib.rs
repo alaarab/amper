@@ -123,6 +123,8 @@ pub struct VideoPlayer {
     /// Seek back to the beginning at the end of playback and emit [`Event::Looped`].
     pub looping: bool,
     cues: Vec<Cue>,
+    /// The latest end among each cue and those before it.
+    ends: Vec<f64>,
     next: usize,
     caption: String,
     held_caption: Option<String>,
@@ -151,6 +153,7 @@ impl VideoPlayer {
             speed: 1.,
             looping: false,
             cues: Vec::new(),
+            ends: Vec::new(),
             next: 0,
             caption: String::new(),
             held_caption: None,
@@ -266,6 +269,7 @@ impl VideoPlayer {
     /// Invalid WebVTT leaves the previous track in place.
     pub fn set_subtitles(&mut self, text: &str) -> Result<(), Error> {
         self.cues = webvtt(text)?;
+        self.ends = subtitles::latest_ends(&self.cues);
         self.reset_cues();
         Ok(())
     }
@@ -288,12 +292,7 @@ impl VideoPlayer {
     fn refresh(&mut self) {
         self.caption.clear();
         self.refresh_at = f64::INFINITY;
-        for cue in self
-            .cues
-            .iter()
-            .take_while(|c| c.start <= self.position)
-            .filter(|c| self.position < c.end)
-        {
+        for cue in subtitles::active(&self.cues, &self.ends, self.position) {
             if cue.end < self.refresh_at {
                 self.refresh_at = cue.end;
             }

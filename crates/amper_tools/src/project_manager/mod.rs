@@ -177,8 +177,17 @@ impl Library {
             .create(true)
             .truncate(false)
             .open(path.with_extension("lock"))?;
-        lock.try_lock()
-            .map_err(|_| io::Error::other("Library busy. Retry the change."))?;
+        // A write takes milliseconds, and a program started meanwhile can hold a released lock until it runs.
+        let start = std::time::Instant::now();
+        while let Err(e) = lock.try_lock() {
+            if let fs::TryLockError::Error(e) = e {
+                return Err(e);
+            }
+            if start.elapsed() > std::time::Duration::from_secs(1) {
+                return Err(io::Error::other("Library busy. Retry the change."));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         let current = match fs::read(path) {
             Ok(bytes) => Some(bytes),
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,

@@ -68,6 +68,9 @@ pub struct Node2D {
     /// Sprite sheet to sample with [`AnimatedSprite2D::at`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub animation: Option<AnimatedSprite2D>,
+    /// Frames with their own durations and events. It is drawn instead of `animation` and `sprite`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clip: Option<SpriteClip2D>,
     /// Descendants one level down, in traversal order.
     pub children: Vec<Node2D>,
 }
@@ -78,6 +81,14 @@ pub struct Scene2D {
     pub nodes: Vec<Node2D>,
 }
 impl Node2D {
+    /// The sprite this node draws at elapsed seconds, without its children.
+    pub fn artwork(&self, seconds: f32) -> Option<Sprite2D> {
+        self.clip
+            .as_ref()
+            .map(|clip| clip.at(seconds))
+            .or(self.animation.map(|a| a.at(seconds)))
+            .or(self.sprite)
+    }
     /// Visits this node before its children, passing each accumulated transform starting from `parent`.
     pub fn visit(&self, parent: Affine2, visit: &mut impl FnMut(&Self, Affine2)) {
         let global = parent * self.transform.affine();
@@ -90,10 +101,29 @@ impl Node2D {
 
 mod navigation;
 pub use navigation::*;
+mod camera;
+pub use camera::*;
+mod clip;
+pub use clip::*;
 mod canvas;
 pub use canvas::*;
 mod gpu;
 pub use gpu::*;
+
+#[test]
+fn older_nodes_and_tiles_keep_their_defaults() {
+    let node: Node2D = serde_json::from_str("{}").unwrap();
+    let tile: tilemap::Tile = serde_json::from_str(r#"{"atlas":0,"region":[0,0,8,8]}"#).unwrap();
+    assert!(node.clip.is_none());
+    assert!(tile.one_way_polygons.is_empty());
+    assert!(serde_json::to_value(node).unwrap().get("clip").is_none());
+    assert!(
+        serde_json::to_value(tile)
+            .unwrap()
+            .get("one_way_polygons")
+            .is_none()
+    );
+}
 
 #[test]
 fn scene_round_trip() {

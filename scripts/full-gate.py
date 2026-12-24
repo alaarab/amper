@@ -99,6 +99,8 @@ def native():
     flags = "-D rustdoc::broken_intra_doc_links -D rustdoc::private_intra_doc_links"
     cargo("doc", "doc --locked --workspace --no-deps", env=dict(os.environ, RUSTDOCFLAGS=flags))
     cargo("notices", "run --locked -p amper_tools --bin amper -- third-party --check")
+    # The project a new user gets. Its manifest is generated, so no workspace check compiles it.
+    stage("starter", [*heavy, "bash", "scripts/gate-starter.sh"])
     # Freeze the downstream commit before looking up its result.
     game_env = os.environ.copy()
     try:

@@ -515,10 +515,11 @@ pub struct Scene {
     world_decal_masks: std::collections::BTreeMap<usize, u8>,
     watches: Vec<(Vec3, f32)>,
     effect_light_stats: effect_lights::EffectLightStats,
+    /// Brightest first. The three lists after it hold the rest of each light.
     lights: Vec<PointLight>,
-    shadow_ids: [Option<u64>; shadows::CANDIDATES],
-    cone_widths: [f32; shadows::CANDIDATES],
-    cones: [[f32; 4]; shadows::CANDIDATES],
+    shadow_ids: Vec<Option<u64>>,
+    cone_widths: Vec<f32>,
+    cones: Vec<[f32; 4]>,
     frame_inputs: FrameInputs,
     has_game_uniform: bool,
     sky: Option<sky::Source>,
@@ -529,6 +530,8 @@ pub struct Scene {
     clear_override: Option<wgpu::Color>,
     arena_ev: Option<[f32; 2]>,
     fog_override: Option<(f32, Rgb)>,
+    environment_fog: Option<(f32, Rgb)>,
+    environment_skip_fog: bool,
     skip_fog: bool,
     debug_view: DebugView,
     multiply: ScreenMultiply,
@@ -619,9 +622,9 @@ impl Scene {
             watches: Vec::with_capacity(6),
             effect_light_stats: Default::default(),
             lights: Vec::with_capacity(shadows::CANDIDATES),
-            shadow_ids: [None; shadows::CANDIDATES],
-            cone_widths: [0.; shadows::CANDIDATES],
-            cones: [[0.; 4]; shadows::CANDIDATES],
+            shadow_ids: Vec::with_capacity(shadows::CANDIDATES),
+            cone_widths: Vec::with_capacity(shadows::CANDIDATES),
+            cones: Vec::with_capacity(shadows::CANDIDATES),
             frame_inputs: FrameInputs::default(),
             has_game_uniform: false,
             sky: None,
@@ -632,6 +635,8 @@ impl Scene {
             clear_override: None,
             arena_ev: None,
             fog_override: None,
+            environment_fog: None,
+            environment_skip_fog: false,
             skip_fog: false,
             debug_view: DebugView::Off,
             multiply: ScreenMultiply::default(),
@@ -1042,10 +1047,11 @@ impl Scene {
         }
         self.observer.emit(SceneCall::Watch(pos, radius));
     }
-    /// Submits a point light. A scene holds up to 256, and keeps the brightest beyond that. Each
+    /// Submits a point light. A scene keeps every light, with room for 256 before it grows. Each
     /// view draws as many as its preset allows: the ones that are bright, large and well inside
-    /// the picture. When some are left out, the last few that are drawn fade. Lights with nonfinite inputs or nonpositive intensity or radius are left
-    /// out. The observer receives every submission.
+    /// the picture, so a light outside the picture never takes the place of one in it. When some
+    /// are left out, the last few that are drawn fade. Lights with nonfinite inputs or
+    /// nonpositive intensity or radius are left out. The observer receives every submission.
     pub fn light(&mut self, light: PointLight) {
         self.local_light(light, [0.; 4], 0., None);
     }
@@ -1112,7 +1118,7 @@ impl Scene {
             && light.position.is_finite()
             && Vec3::from_array(light.color).is_finite()
         {
-            // Resolve ties before applying either the scene or preset cap.
+            // Resolve ties before a view applies its preset cap.
             let start = self
                 .lights
                 .partition_point(|other| other.intensity > light.intensity);
@@ -1120,20 +1126,10 @@ impl Scene {
                 .lights
                 .partition_point(|other| other.intensity >= light.intensity);
             let index = start + self.shadow_ids[start..end].partition_point(|other| *other <= id);
-            if index < self.lights.capacity() {
-                if self.lights.len() == self.lights.capacity() {
-                    self.lights.pop();
-                }
-                self.cones.copy_within(index..self.lights.len(), index + 1);
-                self.shadow_ids
-                    .copy_within(index..self.lights.len(), index + 1);
-                self.cone_widths
-                    .copy_within(index..self.lights.len(), index + 1);
-                self.cone_widths[index] = width;
-                self.shadow_ids[index] = id;
-                self.cones[index] = cone;
-                self.lights.insert(index, light);
-            }
+            self.cone_widths.insert(index, width);
+            self.shadow_ids.insert(index, id);
+            self.cones.insert(index, cone);
+            self.lights.insert(index, light);
         }
         self.observer.emit(SceneCall::Light(light));
     }
@@ -1184,6 +1180,7 @@ impl Scene {
     /// Override the configured medium for the current view without rebuilding its grid.
     pub fn set_fog_medium(&mut self, density: f32, ambient: Rgb) {
         self.fog_override = Some((density, ambient));
+        self.environment_fog = None;
     }
     /// Bypass the configured fog for this frame.
     pub fn skip_fog(&mut self) {
@@ -1304,6 +1301,9 @@ impl Scene {
         self.watches.clear();
         self.effect_light_stats = Default::default();
         self.lights.clear();
+        self.shadow_ids.clear();
+        self.cone_widths.clear();
+        self.cones.clear();
         self.decals.clear();
         self.decal_mask = 255;
         let mut game_uniform = core::mem::take(&mut self.frame_inputs.game_uniform);
@@ -1320,6 +1320,8 @@ impl Scene {
         self.camera_cut = false;
         self.arena_ev = None;
         self.fog_override = None;
+        self.environment_fog = None;
+        self.environment_skip_fog = false;
         self.skip_fog = false;
         self.debug_view = DebugView::Off;
         self.multiply = ScreenMultiply::default();
@@ -1612,6 +1614,9 @@ pub struct RenderSetup {
     variants: Vec<MaterialVariant>,
     lighting: Lighting,
     pipelines: Vec<PipelineKey>,
+    /// Set by `Effects::configure`. Only then do the effects of a scene replace this setup's passes.
+    pub(crate) live_environment: bool,
+    fog_disabled: bool,
     clear_color: [f64; 4],
     diagnostic_triangle: bool,
     /// Local, prefiltered specular radiance for stock PBR materials. Uncovered
@@ -1684,6 +1689,8 @@ impl Default for RenderSetup {
             variants: Vec::new(),
             lighting: Lighting::default(),
             pipelines: Vec::new(),
+            live_environment: false,
+            fog_disabled: false,
             clear_color: [0.02, 0.025, 0.04, 1.0],
             diagnostic_triangle: false,
             pbr_probes: Default::default(),

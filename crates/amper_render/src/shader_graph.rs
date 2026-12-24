@@ -828,12 +828,15 @@ impl Graph {
     }
 
     /// Resolve named PNG/KTX2 assets using the caller's project or pack.
+    /// A map that feeds `NormalUnpack` is linear. Any other PNG is sRGB colour, and any other
+    /// KTX2 file keeps the transfer function it was written with.
     pub fn material_with(
         &self,
         mut read: impl FnMut(u32, &str) -> Result<Vec<u8>, String>,
     ) -> Result<MaterialModule, String> {
         let mut module = self.module()?;
         for (id, n) in self.maps() {
+            let bytes = read(id, &n.name).map_err(|e| format!("Node {id}: {e}"))?;
             let normal = self
                 .connected()
                 .into_iter()
@@ -841,10 +844,11 @@ impl Graph {
                 .any(|other| other.op == Op::NormalUnpack && other.inputs[0] == Some(id));
             let usage = if normal {
                 amper_assets::TextureUsage::Normal
+            } else if amper_assets::Ktx2::new(&bytes).is_ok_and(|map| !map.format().is_srgb()) {
+                amper_assets::TextureUsage::Data
             } else {
                 amper_assets::TextureUsage::Color
             };
-            let bytes = read(id, &n.name).map_err(|e| format!("Node {id}: {e}"))?;
             let texture = amper_assets::Texture::from_bytes(n.name.clone(), usage, &bytes)
                 .map_err(|e| format!("Node {id}: {e}"))?;
             module.textures.push(texture.into());
@@ -1036,6 +1040,38 @@ mod tests {
                 .unwrap(),
             json
         );
+    }
+    #[test]
+    fn linear_ktx2_maps_stay_linear() {
+        use amper_assets::{Mip, Texture, TextureFormat, TextureUsage};
+        let mut graph = sample();
+        let mut map = Node::new(Op::Texture, [0; 2]);
+        map.name = "rough.ktx2".into();
+        graph.nodes.insert(8, map);
+        // Roughness.
+        graph.nodes.get_mut(&7).unwrap().inputs[2] = Some(8);
+        for (usage, format) in [
+            (TextureUsage::Data, TextureFormat::Rgba8),
+            (TextureUsage::Color, TextureFormat::Rgba8Srgb),
+        ] {
+            let source = Texture {
+                name: String::new(),
+                usage,
+                format,
+                mips: vec![Mip {
+                    width: 1,
+                    height: 1,
+                    bytes: vec![128; 4],
+                }],
+            };
+            let bytes =
+                amper_assets::encode_texture(&source, 1, &amper_assets::TexturePacking::Bc7)
+                    .unwrap();
+            let material = graph.material_with(|_, _| Ok(bytes.clone())).unwrap();
+            let texture = &material.textures[0].texture;
+            assert_eq!(texture.usage, usage);
+            assert_eq!(texture.format.is_srgb(), format.is_srgb());
+        }
     }
     fn validate(g: &Graph) {
         for preset in [

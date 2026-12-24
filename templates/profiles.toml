@@ -3,9 +3,6 @@
 split-debuginfo = "unpacked"
 debug = "line-tables-only"
 
-[profile.dev.package."*"]
-debug = false
-
 [profile.dev-fast]
 inherits = "dev"
 debug = false
@@ -24,3 +21,8 @@ opt-level = "s"
 panic = "abort"
 lto = "fat"
 codegen-units = 1
+
+# Panics in the engine name their source lines. Other dependencies carry no debug
+# information, to keep the build directory small.
+[profile.dev.package]
+"*" = { debug = false }

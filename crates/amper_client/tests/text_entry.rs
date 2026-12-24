@@ -412,6 +412,62 @@ fn paste_copy_and_cut_use_the_clipboard_through_the_shortcuts() {
 }
 
 #[test]
+fn undo_and_redo_step_through_the_fields_edits() {
+    let mut client = chat(TEXT_CONTEXT);
+    let undo = |client: &mut Headless<Chat>| {
+        ctrl(client, KeyCode::KeyZ, "z");
+        client.step(1);
+    };
+    let redo = |client: &mut Headless<Chat>| {
+        ctrl(client, KeyCode::KeyY, "y");
+        client.step(1);
+    };
+    client.type_text("one two");
+    ctrl(&mut client, KeyCode::KeyA, "a");
+    ctrl(&mut client, KeyCode::KeyX, "x");
+    client.step(1);
+    assert_eq!(client.game().copy, "");
+    // The cut comes back selected, so typing replaces it.
+    undo(&mut client);
+    assert_eq!(client.game().copy, "one two");
+    client.type_text("no");
+    undo(&mut client);
+    assert_eq!(client.game().copy, "one two");
+    // Typing goes back a word at a time, and no further than the empty field.
+    for expected in ["one ", "", ""] {
+        undo(&mut client);
+        assert_eq!(client.game().copy, expected);
+    }
+    for expected in ["one ", "one two", "no", "no"] {
+        redo(&mut client);
+        assert_eq!(client.game().copy, expected);
+    }
+    // Shift+Ctrl+Z redoes too, and a new edit forgets what was undone.
+    undo(&mut client);
+    client.window_event(&WindowEvent::ModifiersChanged(
+        (ModifiersState::CONTROL | ModifiersState::SHIFT).into(),
+    ));
+    tap(&mut client, KeyStroke::text(KeyCode::KeyZ, "Z", true));
+    client.window_event(&WindowEvent::ModifiersChanged(
+        ModifiersState::empty().into(),
+    ));
+    client.step(1);
+    assert_eq!(client.game().copy, "no");
+    undo(&mut client);
+    tap(&mut client, named(KeyCode::Backspace, NamedKey::Backspace));
+    redo(&mut client);
+    assert_eq!(client.game().copy, "");
+    // The game replaces the text: a sent line cannot be undone back into the field.
+    client.type_text("sent");
+    tap(&mut client, named(KeyCode::Enter, NamedKey::Enter));
+    client.step(2);
+    assert_eq!(client.game().sent, ["sent"]);
+    undo(&mut client);
+    assert_eq!(client.game().copy, "");
+    assert_eq!(client.game().casts, 0);
+}
+
+#[test]
 fn window_edits_reach_the_game_once_with_the_row_index() {
     struct Form {
         menu: MenuActions,

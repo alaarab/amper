@@ -30,6 +30,25 @@
    replaces the entire package marked by `.amper-export`. Reserve this name
    for the exporter.
 
+## Install a web game and play it offline
+
+```sh
+amper export web --release --title "Cat Garden" --offline art/icon.png
+```
+
+1. Give `--offline` a 512 by 512 PNG. The exporter copies it as `icon.png` and adds `game.webmanifest` and
+   the service worker `offline.js`. `--title` names the page and the installed game.
+2. Serve the folder over HTTPS or localhost. After the first start the browser downloads the whole export,
+   including both backends. When that is complete the game starts without a connection.
+3. Upload a new export over the old one to update. The browser downloads it in the background and uses it once
+   every tab of the old version is closed. The browser checks each file against its
+   export hash before installing the update. To turn off offline play, upload the ordinary generated export
+   including its `offline.js`. It removes this game's caches and unregisters the old worker.
+4. The browser limits storage for each site and may refuse a very large export. The game then keeps working
+   online. Requests to your own server and to other sites always use the network.
+
+These options need a page made by the exporter and do not work with `--from`.
+
 ## Leave source files out of a package
 
 By default every asset is copied. If your game already loads cooked assets,
@@ -61,7 +80,10 @@ Without DXC the game uses Windows FXC.
 On Windows, Auto tries Direct3D 12 first and uses Vulkan only if it finds no
 compatible Direct3D 12 adapter. Set `WGPU_BACKEND=vulkan` to override Auto for
 a launch. Save `"backend": "vulkan"` to keep using Vulkan. Explicit settings
-take precedence over `WGPU_BACKEND`.
+take precedence over `WGPU_BACKEND`. The `amper:cache-init` line ends with
+`backend_source=saved` for an explicit setting, `backend_source=environment`
+when Auto uses `WGPU_BACKEND`, or `backend_source=default` for platform
+selection, including automatic fallback.
 
 ## Shipping builds
 
@@ -80,6 +102,20 @@ strip = "symbols"
 Fat link-time optimization and a single codegen unit take longer to build.
 In one game, the Windows executable shrank from 100.3 MB to 67.9 MB and CPU
 time per frame dropped by 5–8%. Results vary by game.
+
+## Ship the licence notices
+
+The exporter does not write a notices file. Build the profile you ship and collect the texts from the
+engine checkout's script:
+
+```sh
+cargo build --profile shipping --locked --message-format=json | .amper/scripts/collect-notices > NOTICES.md
+```
+
+Starters link the checkout as `.amper`. In another project use the script's own path. It names every crate
+whose text you still have to add by hand. Then follow
+[Shipping a binary](https://github.com/alaarab/amper/blob/engine/docs/third-party.md#shipping-a-binary) for
+fonts, art and SDK terms, and put the file beside the game.
 
 ## Reduce texture memory
 

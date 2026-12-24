@@ -77,6 +77,9 @@ pub enum NavigationObstacle3D {
 }
 use NavigationObstacle3D as Obstacle;
 type Pair = [i32; 2];
+/// Contacts this tick, overlap, predicted collisions and their urgency, then distance from the
+/// wanted velocity and the passing side. Lower is better.
+type Score = (i32, i128, i32, i64, i64, i64);
 fn cross(a: [i64; 2], b: [i64; 2]) -> i128 {
     i128::from(a[0]) * i128::from(b[1]) - i128::from(a[1]) * i128::from(b[0])
 }
@@ -316,7 +319,10 @@ pub(super) fn solve(
         } else {
             a.preferred
         };
-        let score = |v: [i32; 2]| {
+        // The nearest bodies decide most candidates. The sums below do not depend on this order.
+        neighbours.sort_unstable_by_key(|&(delta, _, j, _)| (dot(delta, delta), j));
+        // Every term adds to its sum, so a candidate is worse as soon as its sums so far are.
+        let score = |v: [i32; 2], best: Option<&Score>| -> Option<Score> {
             let error = sub(v, desired);
             let mut collisions = 0;
             let mut penalty = 0;
@@ -332,6 +338,13 @@ pub(super) fn solve(
                 }
             }
             for &(delta, b, j, reciprocal) in &neighbours {
+                if best.is_some_and(|b| {
+                    (imminent, penetration, collisions, penalty) > (b.0, b.1, b.2, b.3)
+                }) {
+                    return None;
+                }
+                #[cfg(test)]
+                tests::TERMS.set(tests::TERMS.get() + 1);
                 let velocity = if j < n && !reciprocal {
                     chosen[j].unwrap_or(b.velocity)
                 } else {
@@ -378,21 +391,21 @@ pub(super) fn solve(
                 }
             }
             let change = sub(v, a.velocity);
-            (
+            Some((
                 imminent,
                 penetration,
                 collisions,
                 penalty,
                 dot(error, error) * 4 + dot(change, change) * i64::from(profile.smoothing),
                 i64::from(a.preferred[0]) * error[1] - i64::from(a.preferred[1]) * error[0],
-            )
+            ))
         };
         let s = a.speed;
         let weight = i32::from(profile.smoothing);
         let smooth =
             std::array::from_fn(|k| (4 * a.preferred[k] + weight * a.velocity[k]) / (4 + weight));
         let choices = (-4..=4).flat_map(|x| (-4..=4).map(move |z| [x * s / 4, z * s / 4]));
-        a.velocity = [smooth, a.preferred, a.velocity, desired]
+        let candidates = [smooth, a.preferred, a.velocity, desired]
             .into_iter()
             // The coarse speed grid can skip every small acceleration.
             // Always offer a one-unit change on either axis, even at high speed.
@@ -414,18 +427,31 @@ pub(super) fn solve(
                 }
                 let v = v.map(i64::from);
                 dot(v, v) <= i64::from(s).pow(2)
-            })
-            .min_by_key(|&v| score(v))
-            .unwrap_or_default();
+            });
+        // The first of equal candidates wins.
+        let mut best: Option<(Score, Pair)> = None;
+        for v in candidates {
+            if let Some(score) = score(v, best.as_ref().map(|b| &b.0))
+                && best.as_ref().is_none_or(|b| score < b.0)
+            {
+                best = Some((score, v));
+            }
+        }
+        a.velocity = best.map_or([0; 2], |b| b.1);
         chosen[i] = Some(a.velocity);
     }
 
     // Reciprocal predictions can disagree. Validate the joint sweep before
     // integration. A newly stopped agent can invalidate another trajectory,
     // so repeat until no velocity changes. Each pass stops at least one.
+    // After the first pass only a pair with a newly stopped agent can give a new answer.
+    let mut changed = vec![true; agents.len()];
     for _ in 0..agents.len() {
         let mut stop = vec![false; agents.len()];
         for &(i, j, first, second) in &pairs {
+            if !changed[i] && !changed[j] {
+                continue;
+            }
             let (a, b) = (agents[i], agents[j]);
             let d = sub(b.position, a.position);
             let v = sub(a.velocity, b.velocity);
@@ -446,10 +472,50 @@ pub(super) fn solve(
         if !stop.iter().any(|&s| s) {
             break;
         }
-        for (a, halt) in agents.iter_mut().zip(stop) {
+        for (a, &halt) in agents.iter_mut().zip(&stop) {
             if halt {
                 a.velocity = [0, 0];
             }
         }
+        changed = stop;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    std::thread_local! {
+        /// Neighbours examined for a candidate velocity.
+        pub static TERMS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+
+    /// 400 agents 12 units apart, all walking to the middle.
+    #[test]
+    fn a_packed_crowd_skips_lost_candidates_and_moves_as_before() {
+        let mut agents: Vec<_> = (0..400)
+            .map(|i| Agent {
+                position: [i % 20 * 12, i / 20 * 12],
+                preferred: [(10 - i % 20).signum() * 3, (10 - i / 20).signum() * 3],
+                velocity: [0; 2],
+                radius: 8,
+                speed: 5,
+                layers: 1,
+            })
+            .collect();
+        let profiles = vec![Avoidance::default(); agents.len()];
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        TERMS.set(0);
+        for _ in 0..60 {
+            avoid_with(&mut agents, &profiles, &[], 30);
+            for a in &mut agents {
+                for k in 0..2 {
+                    a.position[k] += a.velocity[k];
+                    hash = (hash ^ u64::from(a.position[k] as u32)).wrapping_mul(0x100_0000_01b3);
+                }
+            }
+        }
+        // The solver that examined every neighbour ends at the same hash after 643,232,296 terms.
+        assert_eq!((hash, TERMS.get()), (15120855125413105137, 79302300));
     }
 }

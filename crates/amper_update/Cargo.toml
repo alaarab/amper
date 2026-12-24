@@ -12,6 +12,7 @@ keywords = ["gamedev", "game-engine", "assets"]
 categories = ["game-development"]
 
 [dependencies]
+log.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

@@ -104,8 +104,8 @@ pool. WebGL2 has no compute, no storage buffers and no float render targets with
 particles run on the CPU and bloom uses a reduced pass. A WebGPU browser gets the full renderer.
 
 **The asset pipeline is narrow.** It reads glTF and `.glb`, KTX2 textures and `.zpak` packs. It does not import
-FBX, Blender files, sprite sheets or audio authoring formats beyond what Kira's decoders read. There is no
-material graph; a material is WGSL.
+FBX, Blender files, sprite sheets or audio authoring formats beyond what Kira's decoders read. Custom
+materials are WGSL or a [visual shader](visual-shader.md) graph, which the engine turns into WGSL.
 
 **The engine ships no fonts, sounds or textures.** A game supplies its own licensed content. `hello_window`
 includes one font for its example, and the UI needs a font before it can lay out text.

@@ -28,6 +28,16 @@ fn option_id(node: crate::NodeRef, index: usize) -> NodeId {
 fn id(node: crate::NodeRef) -> NodeId {
     NodeId(u64::from(node.0) + 1)
 }
+/// How soon a screen reader in the browser speaks a change to this node.
+#[cfg(any(test, target_arch = "wasm32"))]
+fn aria_live(live: accesskit::Live) -> &'static str {
+    match live {
+        accesskit::Live::Off => "off",
+        accesskit::Live::Polite => "polite",
+        accesskit::Live::Assertive => "assertive",
+    }
+}
+
 impl Ui {
     /// Dispatch after clearing last frame's actions. MenuActions does this automatically.
     pub fn dispatch_accessibility(&mut self) -> bool {
@@ -933,6 +943,18 @@ mod tests {
     use super::*;
     use crate::{Direction, UiInput};
     use amper_client_core::DataPath;
+    #[test]
+    fn a_browser_live_region_keeps_its_urgency() {
+        use accesskit::Live;
+        for (live, attribute) in [
+            (Live::Off, "off"),
+            (Live::Polite, "polite"),
+            (Live::Assertive, "assertive"),
+        ] {
+            assert_eq!(aria_live(live), attribute);
+        }
+    }
+
     #[test]
     fn custom_action_uses_the_advertised_target() {
         struct Dial(bool);

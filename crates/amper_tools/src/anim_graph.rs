@@ -358,13 +358,17 @@ fn describe_graph(out: &mut String, spec: &Spec) {
             let _ = writeln!(out, "  state {name}{mark}: {}", compact(state));
         }
         for transition in &layer.transitions {
+            let how = if transition["immediate"] == true {
+                "immediate".into()
+            } else {
+                format!("blend {}", transition["blend"])
+            };
             let _ = writeln!(
                 out,
-                "  {} -> {} when {} blend {}",
+                "  {} -> {} when {} {how}",
                 transition["from"].as_str().unwrap_or("?"),
                 transition["to"].as_str().unwrap_or("?"),
                 transition["when"].as_str().unwrap_or("?"),
-                transition["blend"]
             );
         }
     }

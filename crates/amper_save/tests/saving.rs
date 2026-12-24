@@ -309,3 +309,52 @@ fn regression_damaged_json_format_recovers_backup() -> io::Result<()> {
     assert_eq!(slots.load("a")?.tick, 3);
     Ok(())
 }
+
+#[test]
+fn menu_reads_the_small_copy_and_never_a_stale_one() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let file = |name: &str| dir.path().join(name);
+    let store = Slots::open(dir.path())?;
+    let titled = |title: &str| {
+        let mut state = snapshot(1);
+        state.metadata.title = title.into();
+        state
+    };
+    for format in [Format::Json, Format::Binary] {
+        store.save("a", &titled("new"), format)?;
+        let title = || -> io::Result<String> {
+            let mut menu = store.menu()?;
+            assert_eq!(menu.len(), 1);
+            menu.remove("a").unwrap().map(|metadata| metadata.title)
+        };
+        // Damage far into the save shows that the menu did not read that far.
+        let saved = fs::read(file("slot-a.sav"))?;
+        let mut long = titled("long");
+        long.metadata.thumbnail_png = (0..4096).map(|i| (i * 37 % 251) as u8).collect();
+        store.save("a", &long, format)?;
+        let mut damaged = fs::read(file("slot-a.sav"))?;
+        *damaged.last_mut().unwrap() ^= 1;
+        fs::write(file("slot-a.sav"), &damaged)?;
+        assert_eq!(title()?, "long");
+        assert_eq!(store.load("a")?.metadata.title, "new");
+        // An older version replaces the save and leaves the copy.
+        fs::write(file("slot-a.sav"), &saved)?;
+        assert_eq!(title()?, "new");
+        for card in [None, Some(&b"{"[..])] {
+            match card {
+                Some(text) => fs::write(file("slot-a.card"), text)?,
+                None => fs::remove_file(file("slot-a.card"))?,
+            }
+            assert_eq!(title()?, "new");
+        }
+        // Without the save the previous generation counts, not the copy.
+        store.save("a", &titled("last"), format)?;
+        fs::remove_file(file("slot-a.sav"))?;
+        assert_eq!(title()?, "new");
+        for name in ["slot-a.bak", "slot-a.card"] {
+            fs::remove_file(file(name))?;
+        }
+        assert!(store.menu()?.is_empty());
+    }
+    Ok(())
+}

@@ -202,6 +202,7 @@ dependencies = [
  "amper_vfx",
  "bytemuck",
  "glam 0.34.3",
+ "log",
  "png",
  "pollster",
  "serde",
@@ -501,6 +502,7 @@ dependencies = [
  "rusqlite",
  "rustls",
  "rustls-acme",
+ "rustls-platform-verifier",
  "serde",
  "serde_json",
  "sha2",
@@ -735,6 +737,7 @@ name = "amper_update"
 version = "0.3.22"
 dependencies = [
  "ed25519-dalek",
+ "log",
  "serde",
  "serde_json",
  "sha2",

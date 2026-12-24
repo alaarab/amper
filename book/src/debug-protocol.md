@@ -112,6 +112,13 @@
    Sort scopes by thread and start offset in nanoseconds. Durations include
    children. Scopes crossing a frame boundary are omitted. Each frame stores
    up to 8192 scopes and counts excess scopes in dropped.
+
+   The client reports CPU stage totals as children of `render` on the same
+   thread. It omits stages with no measured time. The offsets lay out
+   `prep`, `shadow`, `opaque`, `transparent`, `vfx`, `ui`, `post`, `finish`
+   and `submit` from the start of `render` in that order. Each duration
+   combines all work for that stage. Use the offsets for display only.
+   Totals can overlap and are clipped to the parent interval.
 6. Join each pass by its own frame ID. WebGPU timestamp results can arrive
    in later packets. A delayed batch uses
    `{"v":1,"type":"passes","passes":[{"frame":41,"name":"Post","source":"gpu","ms":0.5}]}`.

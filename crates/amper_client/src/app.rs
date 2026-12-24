@@ -86,6 +86,17 @@ impl Default for AppConfig {
     }
 }
 
+impl AppConfig {
+    /// Takes relative content roots from `folder` instead of the working directory.
+    #[cfg(any(test, target_os = "ios"))]
+    pub(crate) fn rooted_at(mut self, folder: &std::path::Path) -> Self {
+        for root in [&mut self.data, &mut self.assets] {
+            *root = DataRoot::new(folder.join(root.path("").as_path()));
+        }
+        self
+    }
+}
+
 /// Create the window, graphics device and shell, then run `game` until the window closes.
 /// On native this blocks; in a browser it returns after installing the frame callback.
 #[cfg(not(target_os = "android"))]
@@ -801,6 +812,8 @@ impl<G: Game> Runtime<G> {
             recorder,
             interactive,
             None,
+            #[cfg(not(target_arch = "wasm32"))]
+            None,
             make,
         )
         .map(|runtime| *runtime)
@@ -808,6 +821,7 @@ impl<G: Game> Runtime<G> {
 
     /// Boxed, so startup never moves the runtime by value: the iOS main thread has 1 MB.
     #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new_with_status(
         config: &AppConfig,
         mut settings: Settings,
@@ -815,6 +829,7 @@ impl<G: Game> Runtime<G> {
         recorder: Option<&Recorder>,
         interactive: bool,
         render_status: Option<RenderStatus>,
+        #[cfg(not(target_arch = "wasm32"))] opening: Option<crate::audio::OpeningOutput>,
         make: impl FnOnce(&mut InitCx<'_>) -> Result<G, Error>,
     ) -> Result<Box<Self>, Error> {
         let c = config.capacities;
@@ -835,7 +850,14 @@ impl<G: Game> Runtime<G> {
         {
             log::warn!("could not set the audio session: {error}");
         }
-        if interactive && let Err(error) = audio.enable_output() {
+        #[cfg(target_arch = "wasm32")]
+        let enable = Audio::enable_output;
+        #[cfg(not(target_arch = "wasm32"))]
+        let enable = |audio: &mut Audio| match opening {
+            Some(opening) => audio.enable_opened_output(opening),
+            None => audio.enable_output(),
+        };
+        if interactive && let Err(error) = enable(&mut audio) {
             log::warn!("could not enable audio output: {error}");
         }
         let mut ui = Ui::default();
@@ -1407,7 +1429,7 @@ impl<G: Game> Runtime<G> {
             } else {
                 visible.legacy_scale()
             };
-            let _render = amper_debug::scope("render");
+            let render_scope = amper_debug::scope("render");
             let result = render(
                 target,
                 FrameRender {
@@ -1427,6 +1449,16 @@ impl<G: Game> Runtime<G> {
                     ui: options.draw_ui.then_some(&mut self.ui),
                 },
             );
+            if let Some(scope) = &render_scope
+                && let Ok(sample) = &result
+            {
+                scope.children(&crate::capture::trace::RENDER_STAGES.map(|(name, stage)| {
+                    (
+                        name,
+                        (sample.render.cpu_ms(stage) * 1_000_000.0).round() as u64,
+                    )
+                }));
+            }
             if let (Some(span), Ok(sample)) = (&mut span, &result) {
                 span.row.render = sample.render;
                 span.row.draws = sample.render.draws;
@@ -1622,6 +1654,10 @@ impl<G: Game> Runtime<G> {
         self.audio.set_suspended(suspended);
         #[cfg(target_arch = "wasm32")]
         self.audio.borrow_mut().set_suspended(suspended);
+        #[cfg(target_os = "ios")]
+        if !suspended {
+            amper_platform::ios::resume_audio();
+        }
     }
 
     /// Tells the game the app is going to the background. The shell has already released the
@@ -2305,6 +2341,17 @@ mod tests {
                     .iter()
                     .any(|s| s["name"] == "inner")
             );
+            let scopes = f["data"]["scopes"].as_array().unwrap();
+            let render = scopes.iter().find(|s| s["name"] == "render").unwrap();
+            let start = render["start_ns"].as_u64().unwrap();
+            for (name, offset, ns) in [("shadow", 0, 2), ("submit", 2, 3)] {
+                let child = scopes.iter().find(|s| s["name"] == name).unwrap();
+                assert_eq!(child["thread"], render["thread"]);
+                assert_eq!(child["depth"], render["depth"].as_u64().unwrap() + 1);
+                assert_eq!(child["start_ns"], start + offset);
+                assert_eq!(child["ns"], ns);
+            }
+            assert!(!scopes.iter().any(|s| s["name"] == "opaque"));
             for (command, fail) in [
                 (json!({"op":"pause"}), false),
                 (json!({"op":"edit","id":"bad","path":"/x","value":20}), true),
@@ -2336,7 +2383,17 @@ mod tests {
                 frame_options(false),
                 &mut (),
                 |(), _| (),
-                |(), _| Ok(RenderSample::default()),
+                |(), _| {
+                    use crate::render::pipeline_stats::FrameStage;
+                    let mut sample = RenderSample::default();
+                    sample
+                        .render
+                        .record_cpu(FrameStage::Shadow, Duration::from_nanos(2));
+                    sample
+                        .render
+                        .record_cpu(FrameStage::Submit, Duration::from_nanos(3));
+                    Ok(sample)
+                },
             )?;
             // wall-clock: poll backoff for the loopback panel.
             std::thread::sleep(Duration::from_millis(1));
@@ -2478,6 +2535,23 @@ mod tests {
         assert_eq!(runtime.audio.bus_volume(crate::audio::Bus::Master), 1.);
         Ok(())
     }
+    #[test]
+    fn a_packaged_app_finds_relative_content_roots_in_its_folder() {
+        let bundle = std::path::Path::new("/container/Game.app");
+        let config = AppConfig {
+            data: DataRoot::new("/elsewhere/data"),
+            ..AppConfig::default()
+        }
+        .rooted_at(bundle);
+        let model = config.assets.path("models/crate.glb");
+        assert_eq!(model.as_path(), bundle.join("assets/models/crate.glb"));
+        let absolute = config.data.path("units.json");
+        assert_eq!(
+            absolute.as_path(),
+            std::path::Path::new("/elsewhere/data/units.json")
+        );
+    }
+
     #[test]
     fn a_suspend_silences_the_mixer_and_reaches_the_game_hooks() -> Result<(), Error> {
         let mut runtime = Runtime::new(

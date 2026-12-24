@@ -6,6 +6,9 @@ use crate::{
         prelude::*,
     },
 };
+use serde::{Deserialize, Serialize};
+
+pub use crate::dim2::PlatformOnLeave;
 
 pub struct Character {
     /// Radians from vertical.
@@ -26,6 +29,15 @@ impl Default for Character {
         }
     }
 }
+/// What a character keeps between ticks to leave moving platforms with their speed. Save it
+/// with the world for rollback.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Ride {
+    /// What the character takes along when it jumps or walks off, with positive Y up.
+    pub on_leave: PlatformOnLeave,
+    /// Whether the last move ended on a floor.
+    pub floor: bool,
+}
 #[derive(Default, Debug, PartialEq)]
 pub struct Motion {
     pub translation: Vector<f32>,
@@ -40,7 +52,30 @@ impl Character {
         &self,
         w: &mut World,
         handle: ColliderHandle,
-        velocity: Vector<f32>,
+        mut velocity: Vector<f32>,
+    ) -> Motion {
+        self.slide(w, handle, &mut velocity, None)
+    }
+    /// Like [`Self::move_and_slide`], and adds the speed of a kinematic platform to `velocity`
+    /// on the tick the character leaves it, as [`Ride::on_leave`] says. Keep that velocity while
+    /// the character is in the air.
+    pub fn move_and_ride(
+        &self,
+        w: &mut World,
+        handle: ColliderHandle,
+        velocity: &mut Vector<f32>,
+        ride: &mut Ride,
+    ) -> Motion {
+        let motion = self.slide(w, handle, velocity, Some(ride));
+        ride.floor = motion.floor;
+        motion
+    }
+    fn slide(
+        &self,
+        w: &mut World,
+        handle: ColliderHandle,
+        velocity: &mut Vector<f32>,
+        ride: Option<&Ride>,
     ) -> Motion {
         const DT: f32 = 1. / 60.;
         const GAP: f32 = 0.005;
@@ -92,30 +127,52 @@ impl Character {
             .is_none()
             .then(|| tread_contact(Vector::zeros()))
             .flatten();
-        let edge = velocity.y <= 0. && sole_hit.is_some();
-        let grounded = velocity.y <= 0. && (initial.is_some() || edge);
-        // Work in the supporting platform's frame. Excluding just its top
-        // collider avoids applying Rapier's contact friction a second time.
-        let mut desired = velocity * DT;
-        if edge {
-            desired.y = 0.;
-        }
-        let mut sweep_filter = filter;
-        let mut carry = Vector::zeros();
-        if grounded
-            && let Some((floor, hit)) = initial.or(sole_hit)
-            && (edge || hit.normal1.y > 0.9999)
-            && let Some(parent) = w.colliders[floor].parent()
-            && w.bodies[parent].is_kinematic()
-        {
-            let platform = &w.bodies[parent];
-            carry = if platform.body_type() == RigidBodyType::KinematicPositionBased {
+        let falling = velocity.y <= 0.;
+        let edge = falling && sole_hit.is_some();
+        let grounded = falling && (initial.is_some() || edge);
+        // The kinematic platform underfoot and how far it takes the contact this tick.
+        let platform = initial.or(sole_hit).and_then(|(floor, hit)| {
+            if sole_hit.is_none() && hit.normal1.y <= 0.9999 {
+                return None;
+            }
+            let platform = &w.bodies[w.colliders[floor].parent()?];
+            if !platform.is_kinematic() {
+                return None;
+            }
+            let carry = if platform.body_type() == RigidBodyType::KinematicPositionBased {
                 platform.next_position()
                     * platform.position().inverse_transform_point(&hit.witness1)
                     - hit.witness1
             } else {
                 platform.velocity_at_point(&hit.witness1) * DT
             };
+            Some((floor, carry))
+        });
+        let leave = |carry: Vector<f32>| {
+            let mut speed = carry / DT;
+            match ride.map_or(PlatformOnLeave::DoNothing, |ride| ride.on_leave) {
+                PlatformOnLeave::AddVelocity => {}
+                PlatformOnLeave::AddUpwardVelocity => speed.y = amper_core::det::max(speed.y, 0.),
+                PlatformOnLeave::DoNothing => return None,
+            }
+            Some(speed)
+        };
+        if !falling
+            && ride.is_some_and(|ride| ride.floor)
+            && let Some(speed) = platform.and_then(|(_, carry)| leave(carry))
+        {
+            *velocity += speed;
+        }
+        // Work in the supporting platform's frame. Excluding just its top
+        // collider avoids applying Rapier's contact friction a second time.
+        let mut desired = *velocity * DT;
+        if edge {
+            desired.y = 0.;
+        }
+        let mut sweep_filter = filter;
+        let mut carry = Vector::zeros();
+        if grounded && let Some((floor, motion)) = platform {
+            carry = motion;
             desired.y = 0.;
             desired += carry;
             sweep_filter = filter.exclude_collider(floor);
@@ -209,13 +266,20 @@ impl Character {
             }
         }
         let reach = if grounded { near + self.snap } else { near };
-        if velocity.y <= 0. && on_tread(motion.translation - carry) {
+        if falling && on_tread(motion.translation - carry) {
             motion.floor = true;
         } else if let Some(d) = support(motion.translation - carry, reach) {
-            motion.floor = velocity.y <= 0.;
+            motion.floor = falling;
             if motion.floor && d > near {
                 motion.translation.y -= d - GAP;
             }
+        }
+        if grounded
+            && !motion.floor
+            && platform.is_some()
+            && let Some(speed) = leave(carry)
+        {
+            *velocity += speed;
         }
         if self.push_mass > 0. && !stepped {
             k.solve_character_collision_impulses(

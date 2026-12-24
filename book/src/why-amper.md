@@ -5,7 +5,7 @@ WebGPU with a WebGL2 fallback. The engine is game-agnostic. Your game supplies i
 its presentation code. The engine supplies rules and netcode, rendering, animation, UI, audio, input, an editor and
 the tools that check a game behaves the same everywhere.
 
-Amper is in early access. The current release is 0.3.9. The code is on
+Amper is in early access. The current release is 0.3.22. The code is on
 [GitHub](https://github.com/alaarab/amper) under MIT or Apache-2.0.
 
 ## Three pieces that fit together
@@ -101,10 +101,10 @@ the two tags the same:
 
 ```toml
 [dependencies]
-amper_client = { git = "https://github.com/alaarab/amper.git", tag = "v0.3.9" }
+amper_client = { git = "https://github.com/alaarab/amper.git", tag = "v0.3.22" }
 
 [patch.crates-io]
-wgpu-hal = { git = "https://github.com/alaarab/amper.git", tag = "v0.3.9" }
+wgpu-hal = { git = "https://github.com/alaarab/amper.git", tag = "v0.3.22" }
 ```
 
 The patched `wgpu-hal` lets Direct3D 12 keep compiled shaders between launches. Without it a Windows build does not
@@ -117,5 +117,5 @@ cross-builds it, and the numbers above come from a real Windows desktop. Browser
 fallback and run single-threaded. macOS is unverified.
 
 APIs, data formats and the network protocol can change between minor releases. Each minor release ships a
-migration guide, and patch releases fix bugs only. Read [Status and roadmap](status.md) and the
+migration guide, and patch releases are meant to fix bugs only, which the 0.3 line [does not follow](release-policy.md#versions). Read [Status and roadmap](status.md) and the
 [0.3 release notes](release-notes-0.3.md) before you choose a version.

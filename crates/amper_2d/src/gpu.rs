@@ -137,7 +137,8 @@ impl Renderer2D {
             Preset::High => (16, 128),
         };
         // Rank by projected coverage, keeping submission order for ties.
-        let mut visible = Vec::with_capacity(lights);
+        // The first light left out decides how far the last ones fade.
+        let mut visible = Vec::with_capacity(lights + 1);
         for light in &canvas.lights {
             let pos = light.position;
             let radius = light.radius;
@@ -148,13 +149,18 @@ impl Renderer2D {
             let size = (pos + radius).min(canvas.viewport) - (pos - radius).max(Vec2::ZERO);
             let area = size.x * size.y;
             let at = visible.partition_point(|(score, _)| *score >= area);
-            if at < lights {
-                if visible.len() == lights {
+            if at <= lights {
+                if visible.len() > lights {
                     visible.pop();
                 }
                 visible.insert(at, (area, light));
             }
         }
+        let strengths = strengths(
+            &visible.iter().map(|(area, _)| *area).collect::<Vec<_>>(),
+            lights,
+        );
+        visible.truncate(lights);
         let lights = visible.len();
         // Only whole polygons that can shadow a chosen light consume slots.
         let mut selected = [[Vec2::ZERO; 2]; 128];
@@ -185,7 +191,7 @@ impl Renderer2D {
         data[1][..3].copy_from_slice(&canvas.ambient);
         for (i, (_, l)) in visible.iter().enumerate() {
             data[2 + i * 2] = [l.position.x, l.position.y, l.radius, l.height];
-            data[3 + i * 2][..3].copy_from_slice(&l.rgb);
+            data[3 + i * 2][..3].copy_from_slice(&l.rgb.map(|c| c * strengths[i]));
             // A ray ending inside the light cannot intersect edges outside its disk.
             let mut count = 0;
             for (index, edge) in selected[..edges].iter().enumerate() {
@@ -283,4 +289,37 @@ fn in_range(&[a, b]: &[Vec2; 2], light: &Light2D) -> bool {
     let v = b - a;
     let t = ((light.position - a).dot(v) / v.length_squared()).clamp(0., 1.);
     (a + t * v).distance_squared(light.position) <= light.radius * light.radius
+}
+
+/// How strongly each of the first `limit` lights shines, from their coverage in falling order.
+/// The last quarter of the places fades towards the first light left out, so lights change
+/// places in the dark. Nothing fades while every light has a place.
+#[allow(clippy::disallowed_methods, reason = "presentation-only light fading")]
+fn strengths(areas: &[f32], limit: usize) -> [f32; 16] {
+    let mut strengths = [1.; 16];
+    if let Some(&cut) = areas.get(limit) {
+        let full = (1.25 * cut).min(areas[limit - 1 - limit / 4]);
+        if full > cut {
+            for (strength, area) in strengths.iter_mut().zip(&areas[..limit]) {
+                *strength = ((area - cut) / (full - cut)).clamp(0., 1.);
+            }
+        }
+    }
+    strengths
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lights_change_places_in_the_dark() {
+        let faded = |areas: &[f32]| strengths(areas, 4)[..4].to_vec();
+        assert_eq!(faded(&[9., 8., 7., 6.]), [1.; 4], "all have a place");
+        assert_eq!(faded(&[5.; 6]), [1.; 4], "equal lights keep their order");
+        let before = faded(&[100., 90., 80., 10.1, 10.]);
+        assert_eq!(before[..3], [1.; 3]);
+        assert!(before[3] < 0.05, "about to lose its place: {before:?}");
+        assert_eq!(faded(&[100., 90., 80., 20., 10.]), [1.; 4]);
+    }
 }

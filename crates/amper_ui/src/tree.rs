@@ -379,13 +379,100 @@ struct Edit {
     cursor: usize,
     anchor: usize,
     initialized: bool,
-    /// The bound slot's `Model::replace_text` count this field has taken.
-    replaced: u32,
+    writes: crate::model::TextWrites,
     /// Horizontal text offset in run units that keeps the caret inside the field.
     scroll: f32,
+    history: History,
+}
+
+/// A field's text with its selection anchor and caret.
+type EditState = (String, usize, usize);
+
+/// The states an undo or redo shortcut returns to, oldest first.
+#[derive(Clone, Default)]
+struct History {
+    undo: Vec<EditState>,
+    redo: Vec<EditState>,
+    /// The caret after the last edit, and whether that edit deleted. The next edit of the same
+    /// kind at this place joins its step.
+    run: Option<(usize, bool)>,
+}
+
+impl History {
+    /// Older steps are forgotten, so a field holds at most this many copies of its text.
+    const STEPS: usize = 64;
 }
 
 impl Edit {
+    fn check_history(&mut self, writes: crate::model::TextWrites, password: bool) {
+        if writes.resets != self.writes.resets || (password && writes.all != self.writes.all) {
+            self.history = History::default();
+        }
+    }
+
+    fn state(&self) -> EditState {
+        (self.value.clone(), self.anchor, self.cursor)
+    }
+
+    /// Records the state before `range` is replaced with `text`. Typing makes one step a word,
+    /// and a run of Backspace or Delete makes one step.
+    fn remember(&mut self, range: &Range<usize>, text: &str) {
+        let delete = text.is_empty();
+        let single = |s: &str| s.graphemes(true).nth(1).is_none();
+        let joins = match self.history.run {
+            Some((at, true)) => {
+                delete
+                    && single(&self.value[range.clone()])
+                    && (range.end == at || range.start == at)
+            }
+            Some((at, false)) => {
+                let starts_word = !text.starts_with(char::is_whitespace)
+                    && self.value[..range.start].ends_with(char::is_whitespace);
+                !delete && range.is_empty() && range.start == at && single(text) && !starts_word
+            }
+            None => false,
+        };
+        if !joins {
+            if self.history.undo.len() == History::STEPS {
+                self.history.undo.remove(0);
+            }
+            let state = self.state();
+            self.history.undo.push(state);
+        }
+        self.history.redo.clear();
+        let one = if delete {
+            single(&self.value[range.clone()])
+        } else {
+            single(text)
+        };
+        self.history.run = one.then_some((range.start + text.len(), delete));
+    }
+
+    /// Returns to the state before the last step, or to the one an undo left. Whether the
+    /// value may have changed.
+    fn step(&mut self, redo: bool) -> bool {
+        let state = if redo {
+            self.history.redo.pop()
+        } else {
+            self.history.undo.pop()
+        };
+        let Some(state) = state else {
+            return false;
+        };
+        let current = self.state();
+        if redo {
+            self.history.undo.push(current);
+        } else {
+            self.history.redo.push(current);
+        }
+        self.history.run = None;
+        (self.value, self.anchor, self.cursor) = state;
+        self.preedit.clear();
+        self.composition_cursor = None;
+        self.rejected = false;
+        true
+    }
+
     /// Whether the committed value may have changed.
     fn input(&mut self, input: ImeEdit<'_>) -> bool {
         self.initialized = true;
@@ -408,9 +495,7 @@ impl Edit {
                     self.cursor = s.floor_char_boundary(end.min(s.len()));
                     return false;
                 }
-                self.anchor = 0;
-                self.cursor = self.value.len();
-                self.insert(s);
+                self.replace(0..self.value.len(), s);
                 self.anchor = self.value.floor_char_boundary(start.min(self.value.len()));
                 self.cursor = self.value.floor_char_boundary(end.min(self.value.len()));
             }
@@ -498,10 +583,17 @@ impl Edit {
     }
 
     fn insert(&mut self, text: &str) {
-        let range = self.selection();
+        self.replace(self.selection(), text);
+    }
+
+    /// Replaces `range`. An undo returns to the selection the player had, which can differ from it.
+    fn replace(&mut self, range: Range<usize>, text: &str) {
         let room = CLIPBOARD_CAPACITY.saturating_sub(self.value.len() - range.len());
         let replacement = &text[..text.floor_char_boundary(room.min(text.len()))];
         self.rejected = replacement.len() != text.len();
+        if self.value[range.clone()] != *replacement {
+            self.remember(&range, replacement);
+        }
         self.value.replace_range(range.clone(), replacement);
         self.select(range.start + replacement.len(), false);
         self.preedit.clear();
@@ -509,14 +601,15 @@ impl Edit {
     }
 
     fn delete(&mut self, backwards: bool) {
-        if self.cursor == self.anchor {
-            self.anchor = if backwards {
-                previous(&self.value, self.cursor)
+        let mut range = self.selection();
+        if range.is_empty() {
+            range = if backwards {
+                previous(&self.value, self.cursor)..self.cursor
             } else {
-                next(&self.value, self.cursor)
+                self.cursor..next(&self.value, self.cursor)
             };
         }
-        self.insert("");
+        self.replace(range, "");
     }
 }
 
@@ -1025,14 +1118,17 @@ impl Dom {
             let bound = &bound_text
                 [..bound_text.floor_char_boundary(bound_text.len().min(CLIPBOARD_CAPACITY))];
             // A focused field keeps its text, except for a `replace_text` of its slot.
-            let replaced = match &spec.bind {
-                Some(crate::data::Binding::Root(slot)) => cx.model.replaced(*slot),
-                Some(crate::data::Binding::Item(field)) => {
-                    item.find(&field.name).map_or(0, |slot| item.replaced(slot))
-                }
-                None => 0,
+            let writes = match &spec.bind {
+                Some(crate::data::Binding::Root(slot)) => cx.model.writes(*slot),
+                Some(crate::data::Binding::Item(field)) => item
+                    .find(&field.name)
+                    .map(|slot| item.writes(slot))
+                    .unwrap_or_default(),
+                None => Default::default(),
             };
-            let written = std::mem::replace(&mut edit.replaced, replaced) != replaced;
+            edit.check_history(writes, spec.password);
+            let written = writes.replacements != edit.writes.replacements;
+            edit.writes = writes;
             if (!edit.initialized || (spec.bind.is_some() && (!focused || written)))
                 && edit.value != bound
             {
@@ -1040,6 +1136,7 @@ impl Dom {
                 edit.value.clear();
                 edit.value.push_str(bound);
                 edit.select(edit.value.len(), false);
+                edit.history = History::default();
             }
             if !focused {
                 edit.scroll = 0.0;
@@ -1146,6 +1243,8 @@ impl Dom {
             edit.select(0, false);
             edit.rejected = false;
             edit.initialized = false;
+            edit.writes = Default::default();
+            edit.history = History::default();
         }
         for place in instance.children.clone() {
             self.recycle(self.children[place], next);
@@ -1644,6 +1743,7 @@ pub struct Ui {
     access_requests: Vec<accesskit::ActionRequest>,
     actions: Vec<UiAction>,
     host_actions: Vec<UiAction>,
+    dropped_actions: u64,
     rejected_input: bool,
     pointer: Option<Vec2>,
     hover: Option<NodeRef>,
@@ -1715,6 +1815,7 @@ impl Default for Ui {
             // Reserve a full dispatch budget even after publishing a full host batch.
             actions: Vec::with_capacity(2 * MAX_ACTIONS),
             host_actions: Vec::with_capacity(MAX_ACTIONS),
+            dropped_actions: 0,
             rejected_input: false,
             pointer: None,
             hover: None,
@@ -2607,6 +2708,12 @@ impl Ui {
 
     pub fn actions(&self) -> &[UiAction] {
         &self.actions
+    }
+
+    /// Actions lost since this `Ui` was made because the buffer was full. The first one is also
+    /// logged. A game that calls [`Self::clear_actions`] once a frame should always read 0.
+    pub fn dropped_actions(&self) -> u64 {
+        self.dropped_actions
     }
 
     pub fn intern_action(&mut self, name: &str) -> TextRef {
@@ -3725,6 +3832,7 @@ impl Ui {
         }
         let mut edit = Edit::default();
         edit.insert(&draft.lock().unwrap().value);
+        edit.history = History::default();
         self.panel_edit = Some((edit, rect, draft));
     }
     #[cfg(all(feature = "dev", not(target_arch = "wasm32")))]
@@ -3954,9 +4062,12 @@ impl Ui {
         let removed = left..previous.len() - right;
         let inserted = &text[left..text.len() - right];
         let base = batch.offset(left);
-        edit.anchor = base;
-        edit.cursor = batch.offset(removed.end);
-        self.edit(ImeEdit::Commit(inserted));
+        // The changed span can be larger than the player's selection, as with Backspace.
+        self.apply_edit(|edit| {
+            edit.initialized = true;
+            edit.replace(base..batch.offset(removed.end), inserted);
+            true
+        });
         let edit = self.screen_mut(p.screen).dom.instances[p.i]
             .edit
             .as_mut()
@@ -3979,9 +4090,36 @@ impl Ui {
     }
 
     pub fn edit(&mut self, input: ImeEdit<'_>) -> bool {
+        self.apply_edit(|edit| edit.input(input))
+    }
+
+    /// Undoes the last step of the field being edited, or redoes the one last undone. Returns
+    /// whether a field is being edited.
+    pub(crate) fn undo_edit(&mut self, redo: bool) -> bool {
+        // A shortcut can arrive after a game write but before the next layout takes it.
+        if let Some(p) = self.focused() {
+            let screen = self.screens.get_index_mut(p.screen.0 as usize).unwrap().1;
+            let spec = &screen.doc.nodes[screen.dom.instances[p.i].def];
+            let writes = match &spec.bind {
+                Some(crate::data::Binding::Root(slot)) => Some(self.model.writes(*slot)),
+                Some(crate::data::Binding::Item(field)) => row_model(screen, p.i, &mut self.model)
+                    .and_then(|(row, _)| row.find(&field.name).map(|slot| row.writes(slot))),
+                None => None,
+            };
+            if let Some(writes) = writes
+                && let Some(edit) = &mut screen.dom.instances[p.i].edit
+            {
+                edit.check_history(writes, spec.password);
+            }
+        }
+        self.apply_edit(|edit| edit.step(redo))
+    }
+
+    /// Changes the text being edited. `change` returns whether the committed value may differ.
+    fn apply_edit(&mut self, change: impl FnOnce(&mut Edit) -> bool) -> bool {
         #[cfg(all(feature = "dev", not(target_arch = "wasm32")))]
         if let Some((e, _, draft)) = &mut self.panel_edit {
-            e.input(input);
+            change(e);
             let mut display = e.value.clone();
             if !e.preedit.is_empty() {
                 display.insert_str(e.cursor, &e.preedit);
@@ -4002,7 +4140,7 @@ impl Ui {
         }
         #[cfg(all(feature = "dev", not(target_arch = "wasm32")))]
         if let Some(e) = self.hud_input_mut() {
-            e.input(input);
+            change(e);
             return true;
         }
         amper_client_core::heap_scope!(Ui);
@@ -4013,7 +4151,7 @@ impl Ui {
         let Some(edit) = &mut instance.edit else {
             return false;
         };
-        if !edit.input(input) {
+        if !change(edit) {
             return true;
         }
         self.edited(p);
@@ -4033,7 +4171,9 @@ impl Ui {
         let text = &instance.edit.as_ref().unwrap().value;
         let mut index = instance.repeated;
         match &node.bind {
-            Some(crate::data::Binding::Root(slot)) => self.model.set_text(*slot, text),
+            Some(crate::data::Binding::Root(slot)) => {
+                self.model.write_text(*slot, format_args!("{text}"))
+            }
             Some(crate::data::Binding::Item(field)) => {
                 let Some((item, current)) = row_model(screen, p.i, &mut self.model) else {
                     // A removed row no longer has a valid change action target.
@@ -4043,7 +4183,7 @@ impl Ui {
                 let slot = item
                     .find(&field.name)
                     .unwrap_or_else(|| item.declare(&field.name, crate::Kind::Text));
-                item.set_text(slot, text);
+                item.write_text(slot, format_args!("{text}"));
             }
             None => {}
         }
@@ -4072,9 +4212,23 @@ impl Ui {
             pointer,
             value,
         };
+        self.push_action(action);
+    }
+
+    /// The buffer never grows during a frame. An action that does not fit is counted.
+    fn push_action(&mut self, action: UiAction) {
         if self.actions.len() < self.actions.capacity() {
             self.actions.push(action);
+            return;
         }
+        if self.dropped_actions == 0 {
+            log::warn!(
+                "UI action {:?} dropped: {} actions are waiting. Call Ui::clear_actions once a frame",
+                self.action_name(action.name).unwrap_or_default(),
+                self.actions.len()
+            );
+        }
+        self.dropped_actions += 1;
     }
 
     fn change(&mut self, p: Placed, value: f32, pointer: Option<Vec2>) {
@@ -4175,9 +4329,7 @@ impl Ui {
                 UiInput::Pointer(_) | UiInput::Press | UiInput::Release => self.pointer,
                 _ => None,
             };
-            if self.actions.len() < self.actions.capacity() {
-                self.actions.push(action);
-            }
+            self.push_action(action);
         }
     }
 
@@ -5542,6 +5694,27 @@ mod skin_tests {
     }
 
     #[test]
+    fn actions_that_do_not_fit_the_buffer_are_counted() {
+        let (mut ui, screen) =
+            fixture(r#"{"button":{"id":"tap","on":{"activate":"tap"},"style":{"size":[100,40]}}}"#);
+        frame(&mut ui, 0.0);
+        let node = ui.node(screen, "tap").unwrap();
+        ui.focus(node);
+        let room = 2 * MAX_ACTIONS;
+        for _ in 0..room {
+            ui.input(UiInput::Accept);
+        }
+        assert_eq!((ui.actions().len(), ui.dropped_actions()), (room, 0));
+        for _ in 0..3 {
+            ui.input(UiInput::Accept);
+        }
+        assert_eq!((ui.actions().len(), ui.dropped_actions()), (room, 3));
+        ui.clear_actions();
+        ui.input(UiInput::Accept);
+        assert_eq!((ui.actions().len(), ui.dropped_actions()), (1, 3));
+    }
+
+    #[test]
     fn logical_floor_precedes_wrapping_and_zero_restores_reference_sizes() {
         let mut ui = Ui::default();
         ui.load_font(&font("Inter-Regular.ttf")).unwrap();
@@ -5651,6 +5824,133 @@ mod skin_tests {
             let clip = metrics("clip");
             assert!(clip.measured.x > clip.available.x && clip.truncated);
         }
+    }
+
+    #[test]
+    fn undoing_a_deletion_returns_the_caret_without_a_selection() {
+        let (mut ui, screen) = fixture(r#"{"text_input":{"id":"entry","bind":"hue"}}"#);
+        frame(&mut ui, 0.);
+        ui.focus(ui.node(screen, "entry").unwrap());
+        for c in ["a", "b", "c"] {
+            ui.edit(ImeEdit::Commit(c));
+        }
+        ui.edit(ImeEdit::Delete { backwards: true });
+        ui.undo_edit(false);
+        assert_eq!(ui.edit_value(), Some(("abc", 3..3)));
+        ui.edit(ImeEdit::Commit("d"));
+        assert_eq!(ui.edit_value(), Some(("abcd", 4..4)));
+
+        ui.edit(ImeEdit::Move {
+            direction: Direction::Up,
+            extend: false,
+        });
+        ui.edit(ImeEdit::Delete { backwards: false });
+        ui.edit(ImeEdit::Delete { backwards: false });
+        assert_eq!(ui.edit_value(), Some(("cd", 0..0)));
+        ui.undo_edit(false);
+        assert_eq!(ui.edit_value(), Some(("abcd", 0..0)));
+        // A selection the player made comes back.
+        ui.edit(ImeEdit::SelectAll);
+        ui.edit(ImeEdit::Delete { backwards: true });
+        ui.undo_edit(false);
+        assert_eq!(ui.edit_value(), Some(("abcd", 0..4)));
+    }
+
+    #[test]
+    fn a_field_the_game_clears_forgets_its_text() {
+        let (mut ui, screen) =
+            fixture(r#"{"text_input":{"id":"entry","bind":"hue","password":true}}"#);
+        let slot = ui.model().find("hue").unwrap();
+        frame(&mut ui, 0.);
+        ui.focus(ui.node(screen, "entry").unwrap());
+        let empty_it = |ui: &mut Ui| {
+            ui.edit(ImeEdit::Commit("secret"));
+            ui.edit(ImeEdit::SelectAll);
+            ui.edit(ImeEdit::Delete { backwards: true });
+        };
+        empty_it(&mut ui);
+        frame(&mut ui, 1.);
+        ui.undo_edit(false);
+        assert_eq!(ui.edit_value(), Some(("secret", 0..6)));
+        ui.edit(ImeEdit::Delete { backwards: true });
+        // The field is empty already, so the value does not change.
+        ui.model().replace_text(slot, "");
+        frame(&mut ui, 2.);
+        ui.undo_edit(false);
+        assert_eq!(ui.edit_value(), Some(("", 0..0)));
+
+        // A game that writes an ordinary field's current value back every frame keeps the history.
+        let (mut ui, screen) = fixture(r#"{"text_input":{"id":"entry","bind":"hue"}}"#);
+        let slot = ui.model().find("hue").unwrap();
+        frame(&mut ui, 0.);
+        ui.focus(ui.node(screen, "entry").unwrap());
+        let echo = |ui: &mut Ui, seconds| {
+            let value = ui.edit_value().unwrap().0.to_owned();
+            ui.model().replace_text(slot, &value);
+            frame(ui, seconds);
+        };
+        echo(&mut ui, 3.);
+        empty_it(&mut ui);
+        echo(&mut ui, 4.);
+        echo(&mut ui, 5.);
+        ui.undo_edit(false);
+        echo(&mut ui, 6.);
+        assert_eq!(ui.edit_value(), Some(("secret", 0..6)));
+    }
+
+    #[test]
+    fn password_writes_and_explicit_resets_forget_both_stacks() {
+        for (masked, before_layout) in [(true, false), (true, true), (false, false), (false, true)]
+        {
+            let (mut ui, screen) = fixture(&format!(
+                r#"{{"text_input":{{"id":"entry","bind":"hue","password":{masked}}}}}"#
+            ));
+            let slot = ui.model().find("hue").unwrap();
+            ui.model().replace_text(slot, "secret");
+            frame(&mut ui, 0.);
+            ui.focus(ui.node(screen, "entry").unwrap());
+            ui.edit(ImeEdit::SelectAll);
+            ui.edit(ImeEdit::Delete { backwards: true });
+            ui.edit(ImeEdit::Commit("new"));
+            ui.undo_edit(false);
+            assert_eq!(ui.edit_value(), Some(("", 0..0)));
+            if masked {
+                ui.model().replace_text(slot, "");
+            } else {
+                ui.model().reset_text(slot, "");
+            }
+            if before_layout {
+                ui.undo_edit(false);
+                assert_eq!(ui.edit_value(), Some(("", 0..0)));
+            }
+            frame(&mut ui, 1.);
+            ui.undo_edit(false);
+            assert_eq!(ui.edit_value(), Some(("", 0..0)));
+            ui.undo_edit(true);
+            assert_eq!(ui.edit_value(), Some(("", 0..0)));
+        }
+    }
+
+    #[test]
+    fn browser_deletion_remembers_the_original_caret() {
+        let (mut ui, screen) = fixture(r#"{"text_input":{"id":"entry","bind":"hue"}}"#);
+        frame(&mut ui, 0.);
+        ui.focus(ui.node(screen, "entry").unwrap());
+        ui.edit(ImeEdit::Commit("a界b"));
+        for caret in [4, 1] {
+            let mut batch = BrowserBatch::default();
+            ui.browser_input(&mut batch, "a界b", "a界b", (caret, caret), false);
+            ui.browser_input(&mut batch, "a界b", "ab", (1, 1), true);
+            assert_eq!(ui.edit_value(), Some(("ab", 1..1)));
+            ui.undo_edit(false);
+            assert_eq!(ui.edit_value(), Some(("a界b", caret..caret)));
+        }
+        // An actual selection still comes back.
+        let mut batch = BrowserBatch::default();
+        ui.browser_input(&mut batch, "a界b", "a界b", (1, 4), false);
+        ui.browser_input(&mut batch, "a界b", "ab", (1, 1), true);
+        ui.undo_edit(false);
+        assert_eq!(ui.edit_value(), Some(("a界b", 1..4)));
     }
 
     #[test]

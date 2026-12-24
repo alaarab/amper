@@ -12,7 +12,7 @@ use std::{io::Write, path::Path};
 /// Number of timed phases stored per frame.
 pub const PHASES: usize = 9;
 
-const RENDER_STAGES: [(&str, FrameStage); 9] = [
+pub(crate) const RENDER_STAGES: [(&str, FrameStage); 9] = [
     ("prep", FrameStage::Prep),
     ("shadow", FrameStage::Shadow),
     ("opaque", FrameStage::Opaque),

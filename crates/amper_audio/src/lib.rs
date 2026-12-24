@@ -288,6 +288,11 @@ impl Default for Buses {
 }
 
 impl Buses {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn routing(&self) -> impl Iterator<Item = (Option<BusId>, Option<f32>)> + '_ {
+        self.0.iter().map(|b| (b.spec.parent, b.spec.low_pass_hz))
+    }
+
     fn find(&self, name: &str) -> Option<BusId> {
         self.0
             .iter()
@@ -411,6 +416,7 @@ pub struct CueWindow {
     pub offset: f32,
     pub duration: f32,
     pub fade_in: f32,
+    /// Length of the fade that ends with the excerpt, or with the sample when `duration` is zero.
     pub fade_out: f32,
     /// Additional linear fades, multiplied together at each sample.
     pub fades: Vec<CueFade>,
@@ -427,20 +433,30 @@ pub struct CueFade {
     pub incoming: bool,
 }
 impl CueWindow {
-    /// The combined gain of every fade `elapsed` seconds into the excerpt. A zero duration
-    /// has no fades: the gain is 1 from the start.
+    /// The combined gain of every fade `elapsed` seconds into the excerpt. With a zero duration
+    /// the end depends on the sample, so this leaves `fade_out` to the mixer.
     pub fn gain_at(&self, elapsed: f32) -> f32 {
-        if elapsed < 0. || (self.duration > 0. && elapsed >= self.duration) {
+        let left = if self.duration > 0. {
+            self.duration - elapsed
+        } else {
+            f32::INFINITY
+        };
+        self.gain(elapsed, left)
+    }
+
+    fn faded(&self) -> bool {
+        self.fade_in > 0. || self.fade_out > 0. || !self.fades.is_empty()
+    }
+
+    /// The gain `elapsed` seconds into the excerpt, `left` seconds before its end.
+    fn gain(&self, elapsed: f32, left: f32) -> f32 {
+        if elapsed < 0. || left <= 0. {
             return 0.;
-        }
-        if self.duration == 0. {
-            return 1.;
         }
         let mut gain = 1.;
         if elapsed < self.fade_in {
             gain *= elapsed / self.fade_in;
         }
-        let left = self.duration - elapsed;
         if left < self.fade_out {
             gain *= left / self.fade_out;
         }
@@ -673,6 +689,17 @@ const DECODE_BUDGET_MS: f64 = 3.0;
 #[cfg(target_arch = "wasm32")]
 const RESUME_RETRY: f64 = 1.0;
 
+/// An audio device being opened on its own thread, from [`Audio::open_output`].
+#[cfg(not(target_arch = "wasm32"))]
+pub struct OpeningOutput {
+    capacity: usize,
+    applied: [f32; MAX_BUSES],
+    routing: Vec<(Option<BusId>, Option<f32>)>,
+    ready: std::sync::mpsc::Receiver<Result<Box<Output>, Error>>,
+    #[cfg(test)]
+    worker: std::thread::JoinHandle<()>,
+}
+
 /// The audio runtime: loaded banks, the voice pool, the music track and bus volumes. Start
 /// the output with [`Audio::enable_output`] (or [`Audio::null`] for a headless run), load a
 /// bank, then play sounds by [`SoundId`] each frame.
@@ -800,6 +827,10 @@ impl Audio {
 
     fn create_output(&mut self) -> Result<(), Error> {
         let output = Box::new(Output::new(self.capacity, &self.applied, &self.buses)?);
+        self.install_output(output)
+    }
+
+    fn install_output(&mut self, output: Box<Output>) -> Result<(), Error> {
         // Browser unlock can happen midway through a snapshot, before the next frame.
         if let Some(transition) = &self.transition {
             for i in 0..self.buses.0.len() {
@@ -829,6 +860,79 @@ impl Audio {
             self.ready = true;
             self.unlocked = true;
         }
+        self.wants_output = true;
+        Ok(())
+    }
+
+    /// Starts opening the output [`Self::enable_output`] would open, on a thread of its own. The
+    /// system can take a while to hand out a device, and a game has a window and a graphics
+    /// device to make meanwhile. Give the result to [`Self::enable_opened_output`].
+    ///
+    /// # Errors
+    /// Fails if the thread cannot start.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn open_output(&self) -> Result<OpeningOutput, Error> {
+        let (capacity, applied, buses) = (self.capacity, self.applied, self.buses.clone());
+        let (send, ready) = std::sync::mpsc::sync_channel(1);
+        let _worker = std::thread::Builder::new()
+            .name("audio output".into())
+            .spawn(move || {
+                amper_client_core::heap_scope!(Audio);
+                let output = Output::new(capacity, &applied, &buses).map(Box::new);
+                drop(buses);
+                // Keep the Windows COM apartment alive until the device has been dropped.
+                #[cfg(any(windows, test))]
+                let (hold, done) = std::sync::mpsc::channel();
+                #[cfg(any(windows, test))]
+                let output = output.map(|mut output| {
+                    output._opener = Some(hold);
+                    output
+                });
+                let _ = send.send(output);
+                drop(send);
+                #[cfg(any(windows, test))]
+                let _ = done.recv();
+            })?;
+        Ok(OpeningOutput {
+            capacity,
+            applied,
+            routing: self.buses.routing().collect(),
+            ready,
+            #[cfg(test)]
+            worker: _worker,
+        })
+    }
+
+    /// [`Self::enable_output`] with a device [`Self::open_output`] began to open, waiting for it
+    /// if it is not ready yet. Volumes may have changed since. A different voice capacity,
+    /// bus routing or low-pass setting requires a new output.
+    ///
+    /// # Errors
+    /// Fails as [`Self::enable_output`] does.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn enable_opened_output(&mut self, opening: OpeningOutput) -> Result<(), Error> {
+        amper_client_core::heap_scope!(Audio);
+        if self.wants_output
+            || opening.capacity != self.capacity
+            || self.buses.routing().ne(opening.routing.iter().copied())
+            || !self.sounds.is_empty()
+            || !self.voices.is_empty()
+            || self.current_music.is_some()
+        {
+            return self.enable_output();
+        }
+        let mut output = opening
+            .ready
+            .recv()
+            .map_err(|_| "the audio output thread stopped")??;
+        for (i, &gain) in self.applied.iter().enumerate().take(opening.routing.len()) {
+            if gain != opening.applied[i] {
+                output.set_volume(BusId(i as u16), gain);
+            }
+        }
+        self.install_output(output)?;
+        self.ready = true;
+        self.unlocked = true;
         self.wants_output = true;
         Ok(())
     }
@@ -889,7 +993,8 @@ impl Audio {
     /// the path joined to the bank's parent, URL-encoded on the browser.
     /// Failed reads or eager decodes leave previously loaded cues intact.
     /// Browser streaming music is decoded on demand by [Self::music].
-    /// Each clip is its own buffer; use [Self::load_bank_shared] when clips are ranges of one file.
+    /// Each clip is its own buffer; use [Self::load_bank_shared] when clips are ranges of one file or built into the
+    /// program.
     pub fn load_bank_with(
         &mut self,
         path: &DataPath,
@@ -900,7 +1005,7 @@ impl Audio {
 
     /// [Self::load_bank_with] for clips that share buffers: the callback returns a whole buffer or
     /// [ClipBytes::slice] of one, and no clip is copied on the way to its decoder. Streamed music keeps its buffer
-    /// alive while the cue is installed.
+    /// alive while the cue is installed. Clips from `include_bytes!` need no buffer: return `ClipBytes::from(bytes)`.
     pub fn load_bank_shared(
         &mut self,
         path: &DataPath,

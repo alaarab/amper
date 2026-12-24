@@ -77,7 +77,7 @@ pub enum PadEvent {
 }
 
 impl PadEvent {
-    fn pad(self) -> PadId {
+    pub(super) fn pad(self) -> PadId {
         match self {
             Self::Connected(pad)
             | Self::Disconnected(pad)

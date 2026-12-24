@@ -423,6 +423,101 @@ async fn clients_join_over_ipv6_alone_on_both_transports() {
     }
 }
 
+/// On such a network a server given as an IPv4 address is reached through the network's NAT64
+/// gateway. The gateway here has the prefix `::/96`, so `::1` stands for the IPv4 address with
+/// the value 1. The certificate names only that IPv4 address, and WSS checks it.
+#[tokio::test]
+async fn an_ipv4_address_is_reached_through_the_gateway_of_an_ipv6_network() {
+    let address = SocketAddr::from((Ipv6Addr::LOCALHOST, 0));
+    if let Err(error) = UdpSocket::bind(address) {
+        eprintln!("skipped: this host has no IPv6 loopback: {error}");
+        return;
+    }
+    let literal = Ipv4Addr::new(0, 0, 0, 1);
+    let answer = Ipv4Addr::new(192, 0, 0, 170).to_ipv6_compatible();
+    nat64::tests::behind_gateway(literal, vec![answer]);
+    super::set_fallback_host("moved-behind-nat64.invalid", &literal.to_string());
+
+    let pem = PemFixture::new("nat64");
+    pem.replace_for(vec![literal.to_string()]);
+    let mut settings = config(pem.config());
+    settings.bind = address;
+    settings.files = Some(FileRoutes::new(|_| {
+        Some(FileReply::Bytes {
+            body: b"hi".to_vec(),
+            content_type: "text/plain",
+        })
+    }));
+    let mut server = QuicServer::bind(settings).unwrap();
+    let port = server.local_addr().port();
+    let pin = pem.hash();
+
+    let mut connected = Vec::new();
+    for host in [literal.to_string(), "moved-behind-nat64.invalid".into()] {
+        for kind in [TransportKind::WebTransport, TransportKind::WebSocket] {
+            let mut dial = ConnectConfig::new(format!("{host}:{port}"));
+            dial.cert_hash = Some(pin);
+            let mut client = match kind {
+                TransportKind::WebTransport => connect_webtransport(&dial),
+                _ => connect_websocket(&dial),
+            };
+            open(&mut client, kind).await;
+            let conn = join(&mut server, &mut client).await;
+            round_trip(&mut server, &mut client, conn).await;
+            connected.push(client);
+        }
+    }
+    for get in [webtransport_get as Get, https_get] {
+        let body = tokio::task::spawn_blocking(move || {
+            let mut body = Vec::new();
+            get(&format!("{literal}:{port}"), pin, "/hello", 16, &mut body).map(|_| body)
+        });
+        assert_eq!(body.await.unwrap().unwrap(), b"hi");
+    }
+}
+
+/// A network can name several gateways. One that never answers, or answers with something else,
+/// leaves the others their turn.
+#[tokio::test]
+async fn a_silent_address_does_not_keep_the_next_from_being_dialled() {
+    let server = QuicServer::bind(config(CertificateConfig::dev())).unwrap();
+    let address = server.local_addr();
+    let settings = super::client::wt_config(server.cert_hash()).unwrap();
+    let endpoint = quinn::Endpoint::client((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+    // It takes the packets and says nothing.
+    let silent = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let silent = silent.local_addr().map(|at| (at, silent)).unwrap();
+    // Port 0 is refused before a packet is sent.
+    let invalid = (Ipv4Addr::LOCALHOST, 0).into();
+    let dial = |addresses: Vec<std::net::SocketAddr>| {
+        let (endpoint, settings) = (&endpoint, &settings);
+        async move {
+            let host = Ipv4Addr::LOCALHOST.to_string();
+            super::client::dial_first(endpoint, settings, &addresses, &host).await
+        }
+    };
+    // Poll the dialler before the deadline, without waiting for either handshake.
+    time::pause();
+    let attempts = dial(vec![silent.0, invalid, address]);
+    tokio::pin!(attempts);
+    assert!(futures_util::poll!(&mut attempts).is_pending());
+    assert_eq!(endpoint.open_connections(), 1);
+    // wall-clock: paused clock, let the stagger timer fire before polling again
+    time::sleep(CONNECT_TIMEOUT / 2).await;
+    assert!(futures_util::poll!(&mut attempts).is_pending());
+    assert_eq!(endpoint.open_connections(), 2);
+    time::resume();
+    let opened = timeout(WAIT, attempts)
+        .await
+        .expect("the server's address is dialled while the first is silent");
+    assert_eq!(opened.unwrap().remote_address(), address);
+    let failed = timeout(WAIT, dial(vec![invalid])).await.unwrap();
+    assert!(matches!(
+        failed,
+        Err(web_transport_quinn::ClientError::QuinnError(_))
+    ));
+}
+
 /// The IO thread sends the game's keepalive on both transports while the game
 /// thread sends nothing and does not poll. When it is due is pinned on a
 /// virtual clock by `the_keepalive_is_due_only_while_the_game_is_silent_and_polling`.

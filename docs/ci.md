@@ -10,6 +10,34 @@ Actions also runs the `amper_core` tests as a release `wasm32-wasip1` module in 
 instruction set of the WebGPU browser build. `crates/amper_core/tests/simd_parity.rs` pins loops the compiler
 vectorises to the bits of the native build. The WebGL2 browser build has no SIMD, so browsers without it can still play.
 
+## Starter projects
+
+`scripts/integration-gate --full` creates the third-person starter with `amper new`, compiles it and steps it without
+a window (`scripts/gate-starter.sh`). The workspace tests create every template and check its files, but never compile
+one, and nothing builds the other five. Before a release, and after a change to `templates/`, `amper new` or the engine's own
+Cargo patches, run these from the repository root. They need the `amper` command, Python 3 and Node:
+
+```sh
+cargo build -p amper_tools --bin amper
+bash templates/smoke.sh        # native: run, draw, test and break all six templates
+bash templates/smoke-web.sh    # browser: needs wasm-bindgen, Playwright and Chromium
+bash templates/smoke-relocate.sh  # Linux: export the race and run it from another folder
+```
+
+`smoke.sh` needs a Vulkan adapter, a software one is enough. `AMPER_HEAVY`, `AMPER_LOCK_RUNNER` and `FANOUT` only
+matter on a shared machine. Leave them unset elsewhere.
+
+The two scripts do not cover the same templates:
+
+| Template | `smoke.sh` | `smoke-web.sh` |
+| --- | --- | --- |
+| blank, third-person, top-down | one step, a drawn picture | built and started on WebGPU and WebGL2, saved settings |
+| platformer | one step, drawing commands, its tests | built, not started |
+| multiplayer | both clients join over QUIC, its tests | not run: `smoke.sh` runs its separate page's script in Node |
+| vr | one frame for two eyes, its tests | not run: `smoke.sh` runs its separate page's script in Node |
+
+No script opens a window, plays a starter to its end or checks the sound.
+
 ## The CI image
 
 `ci/Dockerfile` pins every input: the Ubuntu base by digest, apt by a `snapshot.ubuntu.com` timestamp, Mesa by a

@@ -1,6 +1,8 @@
 //! Standard button ordering and snapshot replay for polled controllers.
 
 use super::{Input, PadControl, PadId, Vec2, select_pad};
+#[cfg(not(target_arch = "wasm32"))]
+use super::{PadEvent, PadSide};
 
 /// The Gamepad API's standard button order.
 const BUTTONS: [PadControl; 17] = [
@@ -138,6 +140,38 @@ impl SnapshotPads {
 }
 
 impl PadSnapshot {
+    /// Takes over one event of this pad. Returns whether it changed the snapshot.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn apply(&mut self, event: PadEvent) -> bool {
+        let before = *self;
+        let index = |side| usize::from(side == PadSide::Right);
+        match event {
+            PadEvent::Button {
+                control, pressed, ..
+            } => {
+                if let Some(i) = BUTTONS.iter().position(|button| *button == control) {
+                    self.buttons[i] = pressed;
+                }
+            }
+            PadEvent::TriggerPressure { side, value, .. } => {
+                self.triggers[index(side)] = value.clamp(0.0, 1.0);
+            }
+            PadEvent::Trigger { side, value, .. } => {
+                let button = &mut self.buttons[6 + index(side)];
+                *button = value > if *button { 0.65 } else { 0.75 };
+                self.triggers[index(side)] = value.clamp(0.0, 1.0);
+            }
+            PadEvent::Stick { side, x, y, .. } => {
+                *match side {
+                    PadSide::Left => &mut self.left_stick,
+                    PadSide::Right => &mut self.right_stick,
+                } = Vec2::new(x, -y);
+            }
+            PadEvent::Connected(_) | PadEvent::Disconnected(_) => *self = Self::default(),
+        }
+        *self != before
+    }
+
     /// Fresh physical presses in standard order, useful for join and remapping.
     pub fn pressed_since(&self, previous: &Self) -> impl Iterator<Item = PadControl> {
         BUTTONS

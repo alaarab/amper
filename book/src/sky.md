@@ -48,8 +48,8 @@
 
    For a scene with its own light and background, call `scene.set_reflection_sky(&source)` instead. Surfaces mirror the sky; the ambient light, background and fog stay yours. Extra views with their own target still show it as a normal sky.
 
-6. Enable fog in the render setup for aerial perspective. Put a smooth metallic sphere against the horizon. Leave one of the four PBR probe slots free for the sky. With four local probes or a secondary camera, reflected sky uses spherical harmonics.
+6. Enable fog in the render setup for aerial perspective. Put a smooth metallic sphere against the horizon. Leave one of the four PBR probe slots free for the sky. With four local probes reflected sky uses spherical harmonics. An extra view with its own target reflects the sky of its own scene, on WebGL2 also through spherical harmonics.
 
 High uses 64-pixel faces and up to 256 KiB for radiance. Medium uses 32 and 64 KiB. Mobile and WebGL2 use 16 and 16 KiB and evaluate scattering without the optical table. Panoramas use a separate background texture up to 4096, 2048 or 1024 pixels wide respectively. Large HDR images can use hundreds of MiB during import.
 
-A new resource bakes immediately. For animation, set the sun direction each frame with `amper_render::sky::sun(hour)`. The background follows immediately. Reflections and ambient light update together after six frames.
+A new resource bakes immediately. For animation, set the sun direction each frame with `amper_render::sky::sun(hour)`. The background follows immediately. Reflections and ambient light update together after six frames. When the sun moves over 15 degrees at once, as in a cut to another hour, they update in the same frame.

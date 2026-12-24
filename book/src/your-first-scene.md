@@ -119,6 +119,9 @@ The shadow pass writes depth only. The opaque pass uses the engine's `mesh_verte
 solids call `material(true)`. For stock lit primitives, use `primitives::lit_material_shadowed` on models that
 should cast shadows. Stock lit primitives still need a custom fragment to receive them.
 
+On backends that support a nonzero first instance, draws using `mesh_vertex` or `shadow_vertex` can share one
+instance buffer binding. A custom vertex entry point that reads `instance_index` still counts from zero per draw.
+
 ## Setup
 
 The constructor registers geometry, assigns materials, picks a quality preset and sets the lighting:
@@ -205,7 +208,7 @@ cx.scene.light(PointLight {
 });
 ```
 
-A scene can submit up to 256 lights. Each view draws as many as its preset allows: 32 on High, 8 on Medium and 4 on
+A scene can submit any number of lights. Each view draws as many as its preset allows: 32 on High, 8 on Medium and 4 on
 Mobile. It picks the lights that are bright, large and well inside the picture, so submit every lamp of a level and
 leave the choice to the renderer. When it has to leave some out, the last few it draws fade, so lamps do not jump on
 and off as the camera moves.

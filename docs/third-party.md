@@ -31,7 +31,10 @@ Run your actual game build with `--message-format=json`, for example
 `cargo build --release --locked --message-format=json | scripts/collect-notices > NOTICES.md`.
 Run the script from this checkout or use its absolute path. It collects top-level
 licence files, common licence directories and notices from compiled crates, including build tools, and the
-[math notices](third-party-math.md). It exits unsuccessfully for missing files.
+[math notices](third-party-math.md). Each text appears once and later crates point back to it. An engine crate
+without its own copy gets the engine's licence. A crate that ships no file but offers Apache-2.0 is listed under
+that licence with the standard text. For any other crate without a file, such as an MIT-only one, the script names
+the crate and exits unsuccessfully: copy the notice from its repository.
 Review the output before shipping. Add nested notices, assets and separately
 distributed SDK terms, resolve missing texts, and remove unused build tools.
 

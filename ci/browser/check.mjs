@@ -576,6 +576,35 @@ check("loader", async () => {
   return `${size} bytes in ${served.packChunks} chunks, pixels released (${settled.asset.cpu_texture_bytes} CPU texture bytes), quad rgb(${image.at(480, 162)})`;
 });
 
+check("target-light", async () => {
+  await command("preview");
+  try {
+    const { preview } = await until("the lit image has a layout", state, (value) => value.preview?.[2] > 0);
+    const [cx, cy] = (await centre(preview)).map(Math.round);
+    const [x, y, w, h] = preview;
+    const corner = (await centre([x, y, w / 8, h / 8])).map(Math.round);
+    // At the centre (0.3 + 0.5) * 0.8 * (1 - 1/4)^2 / 2 = 0.18 linear, or 118 sRGB.
+    // Allow four codes for the shallow gradient, filtering and 8-bit rounding.
+    const mean = await until("the lit quad appears", async () => {
+      const image = await screenshot("target-light");
+      let sum = 0;
+      for (let row = cy - 8; row < cy + 8; row++) {
+        for (let col = cx - 8; col < cx + 8; col++) {
+          const [r, g, b] = image.at(col, row);
+          sum += r + g + b;
+        }
+      }
+      return { brightness: sum / (16 * 16 * 3), clear: image.at(...corner) };
+    }, (sample) => Math.abs(sample.brightness - 38) > 12, 10000);
+    expect(Math.abs(mean.brightness - 118) <= 4, `lit target mean is ${mean.brightness.toFixed(2)}, expected 118 ± 4`);
+    expect(near(mean.clear, [38, 38, 38], 12), `transparent corner is rgb(${mean.clear}), expected the dark clear colour`);
+    return `lit target mean ${mean.brightness.toFixed(2)}, corner rgb(${mean.clear})`;
+  } finally {
+    await command("end-preview");
+    await until("the preview closes", state, (value) => !value.preview);
+  }
+});
+
 check("audio", async () => {
   const before = await audio();
   expect(!before.states.includes("running"), `audio runs before any gesture: ${before.states}`);

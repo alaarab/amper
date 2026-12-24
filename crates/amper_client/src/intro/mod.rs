@@ -44,7 +44,7 @@ fn atlas_pixels() -> Result<Vec<u8>, crate::Error> {
 #[cfg(not(feature = "intro"))]
 pub(crate) const STING: &[u8] = &[];
 #[cfg(feature = "intro")]
-pub(crate) const STING: &[u8] = include_bytes!("sting.wav");
+pub(crate) const STING: &[u8] = include_bytes!("sting.ogg");
 
 #[derive(Default)]
 struct Timeline {
@@ -290,7 +290,7 @@ pub fn capture(
     let view = target.create_view(&Default::default());
     let mut copy = Staging::new(&gpu.device, size)?;
     std::fs::create_dir_all(out)?;
-    std::fs::write(out.join("sting.wav"), STING)?;
+    std::fs::write(out.join("sting.ogg"), STING)?;
     let timeline = Timeline {
         ready: Some(ready),
         skip: None,
@@ -757,10 +757,10 @@ pub(crate) fn prepare(
     }
     let bank = crate::DataPath::from_bytes(
         "intro.json",
-        br#"{"amperhall.intro":{"files":["sting.wav"],"bus":"ui"}}"#.as_slice(),
+        br#"{"amperhall.intro":{"files":["sting.ogg"],"bus":"ui"}}"#.as_slice(),
         0,
     );
-    guard(|| audio.load_bank_with(&bank, |_| Ok(STING.into())))?;
+    guard(|| audio.load_bank_shared(&bank, |_| Ok(STING.into())))?;
     Ok(audio.sound("amperhall.intro"))
 }
 

@@ -2,6 +2,7 @@
 """Collect candidate notices from Cargo's JSON build output for manual review."""
 import json
 from pathlib import Path
+import re
 import sys
 import tomllib
 
@@ -19,6 +20,29 @@ if not finished or not manifests:
 
 print((root / "docs/third-party-math.md").read_text())
 missing = []
+seen = {}
+
+
+def show(name, text, label):
+    """Print a text once. Hundreds of crates repeat the same licence."""
+    print(f"### {name}\n")
+    first = seen.setdefault(text.strip(), f"{name} of {label}")
+    print(text if first == f"{name} of {label}" else f"Same text as {first}, above.\n")
+
+
+def offers_apache(package):
+    """True when Apache-2.0 alone is enough to use the crate. Compound expressions count as no."""
+    expression = package.get("license", "")
+    if not isinstance(expression, str) or re.search(r"[()]|\bAND\b", expression):
+        return False
+    return "Apache-2.0" in re.split(r"\s+OR\s+|\s*/\s*", expression)
+
+
+def engine_crate(package, folder):
+    """True for the engine's own crates, which inherit its licence. A game may live in the checkout too."""
+    return folder.resolve().is_relative_to(root / "crates") and package.get("license") == {"workspace": True}
+
+
 for identifier, manifest in sorted(manifests.items()):
     package = tomllib.loads(manifest.read_text())["package"]
     folder = manifest.parent
@@ -37,12 +61,20 @@ for identifier, manifest in sorted(manifests.items()):
             files.update(path for path in nested.rglob("*") if path.is_file())
     if "license-file" in package:
         files.add(folder / package["license-file"])
-    if not files:
+    if not files and engine_crate(package, folder):
+        # An engine crate without its own copy is under the engine's licence.
+        files = {root / "LICENSE-APACHE", root / "LICENSE-MIT"}
+    if not files and offers_apache(package):
+        # This licence names no copyright holder, so the standard text is the whole text.
+        authors = package.get("authors")
+        by = f" Authors: {', '.join(authors)}." if isinstance(authors, list) and authors else ""
+        print(f"The crate ships no licence file. Used under Apache-2.0, which it offers.{by}\n")
+        show("LICENSE-APACHE", (root / "LICENSE-APACHE").read_text(encoding="utf-8"), label)
+    elif not files:
         missing.append(label)
     for path in sorted(files):
-        print(f"### {path.name}\n")
         try:
-            print(path.read_text(encoding="utf-8"))
+            show(path.name, path.read_text(encoding="utf-8"), label)
         except (UnicodeDecodeError, OSError):
             missing.append(f"{label} ({path.name})")
 

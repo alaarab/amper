@@ -180,7 +180,9 @@ struct TransitionSpec {
     from: String,
     to: String,
     when: String,
-    blend: f32,
+    blend: Option<f32>,
+    #[serde(default)]
+    immediate: bool,
 }
 
 #[derive(Clone, Deserialize)]
@@ -347,6 +349,7 @@ pub(crate) struct Transition {
     pub from: Option<usize>,
     pub to: usize,
     pub when: Condition,
+    /// Seconds, or zero for an immediate transition.
     pub blend: f32,
 }
 
@@ -1292,15 +1295,28 @@ impl LayerSpec {
         } else {
             POSE_BLEND_FLOOR
         };
-        if !tr.blend.is_finite() || tr.blend < floor {
+        let blend = match tr.blend {
+            None | Some(0.0) if tr.immediate => 0.0,
+            Some(_) if tr.immediate => {
+                return Err(fail(
+                    "an \"immediate\" transition takes no \"blend\"".into(),
+                ));
+            }
+            Some(blend) => blend,
+            None => {
+                return Err(fail(
+                    "give it \"blend\" in seconds, or \"immediate\": true".into(),
+                ));
+            }
+        };
+        if !tr.immediate && (!blend.is_finite() || blend < floor) {
             let layer = if flinch {
                 " on an additive flinch layer"
             } else {
                 ""
             };
             return Err(fail(format!(
-                "\"blend\" is {} seconds; the shortest blend{layer} is {floor}",
-                tr.blend
+                "\"blend\" is {blend} seconds; the shortest blend{layer} is {floor}"
             )));
         }
         let from = (tr.from != "*")
@@ -1316,7 +1332,7 @@ impl LayerSpec {
             from,
             to,
             when,
-            blend: tr.blend,
+            blend,
         })
     }
 }

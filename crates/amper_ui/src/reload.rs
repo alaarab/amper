@@ -652,8 +652,9 @@ fn copy(edit: &Edit) -> Edit {
         cursor: edit.cursor,
         anchor: edit.anchor,
         initialized: edit.initialized,
-        replaced: edit.replaced,
+        writes: edit.writes,
         scroll: edit.scroll,
+        history: edit.history.clone(),
     }
 }
 

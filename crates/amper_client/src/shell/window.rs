@@ -84,6 +84,15 @@ where
         intro: config.intro.enabled(),
         ..config
     };
+    // iOS starts an app in the root folder, not in the bundle that holds its packed content.
+    #[cfg(target_os = "ios")]
+    let config = match std::env::current_exe() {
+        Ok(executable) => config.rooted_at(executable.parent().unwrap_or(&executable)),
+        Err(error) => {
+            warn(&format!("could not find the app bundle: {error}"));
+            config
+        }
+    };
     #[cfg(target_arch = "wasm32")]
     {
         super::marks::mark("amper:start");
@@ -121,6 +130,21 @@ where
         }
         settings
     };
+    // Opening the device needs nothing the window or the graphics device provide, so it runs
+    // beside them. Mobile systems want their audio session set up first.
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+    let opening_audio = {
+        let mut audio = crate::audio::Audio::with_capacity(config.capacities.voices);
+        audio.set_bus_volumes(settings.audio.volumes());
+        audio.open_output().ok()
+    };
+    #[cfg(not(any(
+        target_arch = "wasm32",
+        target_os = "windows",
+        target_os = "macos",
+        target_os = "linux"
+    )))]
+    let opening_audio = None;
     let trace_capacity = trace_capacity();
     let traces =
         amper_client_core::heap_scope!(Render, Rc::new(RefCell::new(Traces::new(trace_capacity))));
@@ -151,6 +175,8 @@ where
         present_proxy,
         settings: Some(settings),
         saved_display,
+        #[cfg(not(target_arch = "wasm32"))]
+        opening_audio,
         #[cfg(target_arch = "wasm32")]
         fullscreen: Rc::default(),
         display_status: None,
@@ -1248,6 +1274,9 @@ struct App<G, F> {
     present_proxy: EventLoopProxy<Wake>,
     settings: Option<Settings>,
     saved_display: bool,
+    /// The audio device, opening since before the window. The game's runtime takes it.
+    #[cfg(not(target_arch = "wasm32"))]
+    opening_audio: Option<crate::audio::OpeningOutput>,
     #[cfg(target_arch = "wasm32")]
     fullscreen: Rc<super::fullscreen::Fullscreen>,
     /// Outputs and the fitted startup mode, handed to the runtime when it starts.
@@ -1362,6 +1391,8 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
             None,
             true,
             Some(startup.status()),
+            #[cfg(not(target_arch = "wasm32"))]
+            self.opening_audio.take(),
             #[cfg(target_arch = "wasm32")]
             make,
             #[cfg(not(target_arch = "wasm32"))]
@@ -3433,7 +3464,7 @@ fn attributes(config: &AppConfig, display: &DisplaySettings) -> Result<WindowAtt
     #[cfg(target_os = "ios")]
     {
         let _ = display;
-        return Ok(attributes);
+        Ok(attributes)
     }
     // Windows paints a new window white until something is drawn on it. The window opens hidden
     // and `reveal` shows it with its first frame already presented.

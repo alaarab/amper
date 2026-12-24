@@ -84,7 +84,8 @@ fn pair_draws(old: &[(usize, Mat4)], new: &[(usize, Mat4)], rigid: bool) -> BTre
 impl Renderer {
     /// Replace a primitive with a blended pose before skinning. Keep topology,
     /// joint indices, weights and conservative animation bounds unchanged.
-    /// All draws of this model share the blend. Returns false on a size or ID mismatch.
+    /// All draws of this model share the blend: give an instance that needs its own a copy from
+    /// [`Self::copy_model`]. Returns false on a size or ID mismatch.
     pub fn set_morph_vertices(
         &mut self,
         device: &Device,
@@ -111,6 +112,47 @@ impl Renderer {
             usage: BufferUsages::VERTEX,
         });
         true
+    }
+
+    /// Makes `copy` draw what `model` draws now, for an instance with its own morph blend.
+    /// The two share their GPU buffers and textures. Only primitives that
+    /// [`Self::set_morph_vertices`] changes take more memory.
+    ///
+    /// Choose an ID that nothing else uses. The copy stays as it is when `model` reloads or
+    /// unloads, until [`Self::remove_model_copy`] or another call for the same ID. Returns false
+    /// if `model` is not uploaded yet or still streaming, or if `copy` names another model.
+    pub fn copy_model(&mut self, model: ModelId, copy: ModelId) -> bool {
+        if model == copy
+            || self.models.contains_key(&copy.0) && !self.model_copies.contains(&copy.0)
+        {
+            return false;
+        }
+        let Some((_, source)) = self.models.get(&model.0).filter(|(_, m)| !m.is_streaming()) else {
+            return false;
+        };
+        let source = source.clone();
+        self.forget_copy(copy);
+        self.model_copies.insert(copy.0);
+        self.models.edit().insert(copy.0, (u64::MAX, source));
+        true
+    }
+
+    /// Frees a copy made by [`Self::copy_model`]. Returns false if there is none.
+    pub fn remove_model_copy(&mut self, copy: ModelId) -> bool {
+        if !self.model_copies.remove(&copy.0) {
+            return false;
+        }
+        self.forget_copy(copy);
+        self.models.edit().remove(&copy.0).is_some()
+    }
+
+    fn forget_copy(&mut self, copy: ModelId) {
+        self.variant_bindings.retain(|(id, _), _| *id != copy.0);
+        if let Some(t) = &mut self.targets
+            && let Some(lens) = t.lens.get_mut().unwrap()
+        {
+            lens.roots.retain(|(draw, ..), _| draw.0 != copy.0);
+        }
     }
 
     /// Animate focus or exposure duration without rebuilding the pass graph.

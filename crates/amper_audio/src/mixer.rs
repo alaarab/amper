@@ -376,6 +376,15 @@ impl Playing {
                 }
                 mixed *= self.window.gain_at(t);
                 self.elapsed += dt;
+            } else if self.window.faded() {
+                // Without a duration the excerpt ends with the sample, at the rate it plays now.
+                let left = if self.sample.looped {
+                    f32::INFINITY
+                } else {
+                    ((len as f64 - self.cursor) / (step * f64::from(self.rate.value()))) as f32
+                };
+                mixed *= self.window.gain(self.elapsed as f32, left);
+                self.elapsed += dt;
             }
             *frame += mixed * self.gain.value();
             self.gain.advance(dt);

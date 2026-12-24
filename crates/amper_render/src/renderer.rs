@@ -280,6 +280,9 @@ pub struct Renderer {
     world_instances: Buffer,
     defaults: AssetDefaults,
     sky: Option<crate::sky::Pass>,
+    /// The main view's sky radiance, once a target with a sky takes turns in the cube that
+    /// materials sample. Before that the main view bakes into that cube itself.
+    main_sky: Option<TextureView>,
     asset_upload_budget: AssetUploadBudget,
     #[cfg(all(debug_assertions, feature = "dev", not(target_arch = "wasm32")))]
     live_shaders: Vec<live::Shader>,
@@ -289,6 +292,8 @@ pub struct Renderer {
     fallback_programs: Vec<(usize, Program)>,
     custom: BTreeMap<u32, ModelStyle>,
     models: Models,
+    /// Entries of `models` made by [`Self::copy_model`].
+    model_copies: std::collections::BTreeSet<u32>,
     variants: Vec<MaterialVariant>,
     variant_bindings: BTreeMap<(u32, MaterialVariantId), VariantBindings>,
     asset_unload_epoch: u64,
@@ -353,6 +358,7 @@ pub struct Renderer {
     shadow_debug: Option<ShadowDebug>,
     target_pass: Option<TargetPass>,
     reflections: Option<crate::reflections::Pass>,
+    environment: crate::environment::Live,
     fog: Option<crate::fog::Fog>,
     bloom: Option<Bloom>,
     ssao: Option<Ssao>,
@@ -375,6 +381,9 @@ pub struct Renderer {
     startup_materials: VecDeque<LazyPipeline>,
     /// Material pipelines wait for a draw or for background preparation.
     on_demand: bool,
+    /// Draws name their first instance and share one instance buffer binding. OpenGL has no
+    /// first instance: there each draw binds the buffer at its own offset.
+    first_instance: bool,
     /// The browser compiles on its own threads and frames leave out what is not ready.
     compiles_aside: bool,
     /// Unbuilt pipelines of uploaded models, and the model generation they were listed at.
@@ -1404,21 +1413,36 @@ impl Renderer {
         let bloom_enabled = bloom.is_some();
         let depth_normals = format.depth_normals;
         let capture_mask = format.capture_mask;
+        let initial_fog = setup.fog.as_ref().filter(|_| !setup.fog_disabled);
+        let initial = crate::environment::Selection {
+            bloom: bloom_enabled,
+            exposure: post.exposure.is_some(),
+            grid: initial_fog
+                .map(|_| setup.volumetric_fog && crate::fog::Fog::supports_grid(device, preset)),
+            ao: screen_occlusion.then_some(crate::environment::Occlusion {
+                normals: ssao_normals,
+                horizon,
+                sampling: ssao_settings.is_some(),
+            }),
+        };
         let mut renderer = Self {
-            manual_scale: None,
-            local_depth: target(
+            environment: crate::environment::Live::new(
+                setup,
+                quality,
+                preset,
                 device,
-                "local shadows",
-                local.extent(),
-                format.shadow,
-                1,
-                TextureUsages::TEXTURE_BINDING,
+                workers,
+                initial,
+                ssao_settings,
             ),
+            manual_scale: None,
+            // The first light that casts a shadow brings the atlas.
+            local_depth: local_shadow_atlas(device, [1; 2], format.shadow),
             reflections: setup
                 .reflections
                 .as_ref()
                 .map(|r| crate::reflections::Pass::new(gpu, preset, r)),
-            fog: setup.fog.as_ref().map(|fog| {
+            fog: initial_fog.map(|fog| {
                 crate::fog::Fog::new(
                     PipelineCtx::with_cache(device, &collector, gpu.cache),
                     preset,
@@ -1447,6 +1471,7 @@ impl Renderer {
             world_instances,
             defaults,
             sky: None,
+            main_sky: None,
             asset_upload_budget,
             stock_programs: default_modules.len(),
             staged_models: if staged {
@@ -1470,6 +1495,7 @@ impl Renderer {
             #[cfg(all(debug_assertions, feature = "dev", not(target_arch = "wasm32")))]
             live_shaders,
             on_demand,
+            first_instance: device.adapter_info().backend != Backend::Gl,
             compiles_aside: on_demand && Compile::supported(device),
             deferred_materials: VecDeque::new(),
             compiling_material: None,
@@ -1480,6 +1506,7 @@ impl Renderer {
             fallback_programs,
             custom,
             models: Models::new(models),
+            model_copies: Default::default(),
             variants: setup.variants.clone(),
             variant_bindings: BTreeMap::new(),
             asset_unload_epoch: 0,
@@ -2552,19 +2579,21 @@ impl Renderer {
     /// Both renderers must serve the same `Assets` store, because uploads key only by model id.
     pub fn take_models(&mut self, gpu: &GpuCx<'_>, previous: &mut Self) {
         // The same setup assigns custom programs the same indices in both renderers.
-        for (id, (revision, mut model)) in previous
-            .models
-            .edit()
-            .extract_if(.., |_, (revision, _)| *revision != u64::MAX)
+        for (id, (revision, mut model)) in
+            previous.models.edit().extract_if(.., |id, (revision, _)| {
+                *revision != u64::MAX || previous.model_copies.contains(id)
+            })
         {
+            let copy = previous.model_copies.contains(&id);
             let streaming = model.is_streaming();
             model.rebind(gpu, &self.programs, &self.defaults, None);
             self.models.edit().insert(id, (revision, model));
             // The rebuilt renderer holds this upload too; streaming models report their own Ready.
-            if !streaming {
+            if !streaming && !copy {
                 self.uploads.push((ModelId(id), revision));
             }
         }
+        self.model_copies.append(&mut previous.model_copies);
         self.failed_models.append(&mut previous.failed_models);
         self.reload_requests.append(&mut previous.reload_requests);
         self.requested_reloads
@@ -2924,6 +2953,21 @@ impl Renderer {
             );
             let energy = frame.scene.environment.unwrap_or_default().ambient_energy;
             uniform.sh = sky.sh.map(|v| (v * energy).extend(0.).to_array());
+            if self.defaults.sky_slot() && gpu.device.adapter_info().backend != Backend::Gl {
+                if self.main_sky.is_none() {
+                    let main = crate::sky::cube(gpu, preset);
+                    if self.sky.is_some() {
+                        // Save the last complete bake before the main view can queue a
+                        // newer one. Queue writes precede copies in the frame encoder.
+                        let mut save = gpu.device.create_command_encoder(&Default::default());
+                        crate::sky::copy_cube(&mut save, self.defaults.sky(), &main);
+                        gpu.queue.submit([save.finish()]);
+                    }
+                    self.main_sky = Some(main);
+                }
+                crate::sky::copy_cube(encoder, cube, self.defaults.sky());
+                uniform.sh[0][3] = sky.lod;
+            }
         }
         if frame
             .scene
@@ -3114,6 +3158,138 @@ impl Renderer {
         result
     }
 
+    /// Whether the last main view had all its supported environment passes ready.
+    /// Keep submitting frames while a newly requested pipeline compiles.
+    /// A failed optional pass stays off until the selection changes.
+    pub fn environment_ready(&self) -> bool {
+        self.environment.ready
+    }
+
+    fn switch_environment(&mut self, gpu: &GpuCx<'_>, scene: &Scene, size: [u32; 2]) {
+        let want =
+            self.environment
+                .select(scene, self.contact_cap > 0., self.settings.contact_length);
+        let old = self.environment.active;
+        if old == want && self.environment.idle() {
+            return;
+        }
+        let device = gpu.device;
+        let (next, passes) = self.environment.update(
+            &GpuCx {
+                device,
+                queue: gpu.queue,
+                collector: self.collector.clone(),
+                cache: gpu.cache,
+                token: gpu.token,
+            },
+            want,
+        );
+        if next == old {
+            return;
+        }
+        self.environment.active = next;
+        if next.ao != old.ao || next.grid != old.grid {
+            self.reset_camera_history();
+        }
+        // On a resize Targets::new below will bind everything at the new size.
+        let mut targets = self.targets.as_mut().filter(|t| t.size == size);
+        if next.bloom != old.bloom {
+            self.bloom = passes.bloom;
+            if let Some(t) = &mut targets {
+                t.bloom = self
+                    .bloom
+                    .as_ref()
+                    .map(|b| b.targets(device, &t.color, size, false));
+            }
+        }
+        if next.exposure != old.exposure {
+            self.post.set_exposure(gpu.queue, passes.exposure);
+            if let Some(t) = &mut targets {
+                t.meter = self
+                    .post
+                    .exposure
+                    .as_ref()
+                    .map(|e| e.bind(device, &t.color));
+            }
+        }
+        if (next.bloom != old.bloom || next.exposure != old.exposure)
+            && let Some(t) = &mut targets
+        {
+            t.post = self
+                .post
+                .bind(device, &t.color, t.bloom.as_ref().map(|b| &b.result));
+        }
+        if next.grid != old.grid {
+            self.fog = passes.fog;
+            if let Some(t) = &mut targets {
+                t.fog = self.fog.as_ref().map(|fog| {
+                    fog.bind(
+                        device,
+                        size,
+                        self.uniforms
+                            .bind(self.uniforms.frame_offset(0), size_of::<Uniforms>()),
+                        &t.scene_depth,
+                        &self.shadow,
+                        &self.shadow_sampler,
+                    )
+                });
+            }
+        }
+        if next.ao != old.ao {
+            self.ao_previous.2 = 0;
+            let reuse = passes.ao.is_none();
+            if let Some(mode) = next.ao {
+                self.ssao_settings = mode.sampling.then_some(self.environment.sampling);
+                self.ssao_normals = mode.normals;
+                if let Some(ao) = passes.ao {
+                    self.ssao = Some(ao);
+                } else if let Some(ao) = &mut self.ssao {
+                    ao.horizon = mode.horizon;
+                }
+            } else {
+                self.ssao = None;
+                self.ssao_settings = None;
+            }
+            if let Some(t) = targets {
+                // Diffusion reads the opaque resolve when SSIL owns it.
+                if let Some(diffusion) = &mut t.diffusion
+                    && (t.ssao.as_ref().and_then(Ssao::resolve).is_some()
+                        || next.ao.and_then(|m| m.horizon).is_some_and(|h| h.ssgi))
+                {
+                    diffusion.inputs = None;
+                }
+                t.ssao = self.ssao.as_ref().map(|ao| {
+                    if reuse && let Some(previous) = t.ssao.take() {
+                        if ao.horizon.is_none() {
+                            return previous;
+                        }
+                        return ao.switch_bounce(
+                            device,
+                            previous,
+                            &t.color,
+                            self.uniforms.effects_binding(),
+                        );
+                    }
+                    ao.targets(
+                        device,
+                        size,
+                        &t.scene_depth,
+                        &t.color,
+                        self.format.shadow,
+                        self.uniforms.effects_binding(),
+                    )
+                });
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(timings) = &mut self.timings {
+            timings.active[7] = next.bloom;
+            timings.active[8] = next.ao.is_some_and(|m| m.normals == SsaoNormals::Prepass);
+            timings.active[9] = next.ao.is_some();
+            timings.active[10] = next.ao.is_some();
+        }
+    }
+
     fn encode_main(
         &mut self,
         gpu: &GpuCx<'_>,
@@ -3145,6 +3321,9 @@ impl Renderer {
         let size = frame
             .size
             .map(|edge| (edge as f32 * scale).round().max(1.0) as u32);
+        if cascade.is_none() && !self.warming {
+            self.switch_environment(gpu, frame.scene, size);
+        }
         if cascade.is_none()
             && self
                 .targets
@@ -3163,6 +3342,7 @@ impl Renderer {
             if self.warming { 0 } else { self.point_lights },
             frame.view_projection,
         );
+        self.allocate_local_shadows(gpu.device);
         if normal_frame {
             if let Some(effects) = frame.scene.camera_effects
                 && effects != self.camera_effects
@@ -3256,7 +3436,7 @@ impl Renderer {
             self.ao_previous.2 = 0;
         }
         if let Some(source) = &frame.scene.sky {
-            let cube = self.defaults.sky();
+            let cube = self.main_sky.as_ref().unwrap_or(self.defaults.sky());
             let sky = self
                 .sky
                 .get_or_insert_with(|| crate::sky::Pass::new(gpu, preset, self.format.depth, cube));
@@ -3272,6 +3452,9 @@ impl Renderer {
                     .sun,
                 frame.view_projection.inverse(),
             );
+            if let Some(cube) = &self.main_sky {
+                crate::sky::copy_cube(encoder, cube, self.defaults.sky());
+            }
         }
         let gi_view = self.write_uniforms(gpu.queue, frame, size, stats)?;
         stats.record_uploads(FrameUploads {
@@ -3363,7 +3546,15 @@ impl Renderer {
         if recording && self.timings.is_none() {
             self.timings = Timings::new(gpu.device, false, false, false, false);
         }
+        // An empty pass still loads and stores the multisampled colour and depth.
+        let outlined = self.draws.iter().any(|draw| {
+            matches!(
+                draw.phase,
+                MaterialPhase::Outline | MaterialPhase::Silhouette
+            )
+        });
         if let Some(t) = &mut self.timings {
+            t.outlined = outlined;
             t.limit = match preset {
                 Preset::Mobile => 2,
                 Preset::Medium => 3,
@@ -3510,24 +3701,32 @@ impl Renderer {
             });
         let targets = self.targets.as_mut().expect("targets allocated above");
         if diffuse && targets.diffusion.is_none() {
+            targets.diffusion = Some(crate::post::Diffusion::new(
+                ctx,
+                size,
+                self.reflections.as_ref().is_some_and(|r| r.samples_msaa()),
+            ));
+        }
+        if diffuse
+            && let Some(sss) = &mut targets.diffusion
+            && sss.inputs.is_none()
+        {
             let color = targets
                 .ssao
                 .as_ref()
                 .and_then(Ssao::resolve)
                 .unwrap_or(&targets.color);
-            targets.diffusion = Some(crate::post::Diffusion::new(
-                ctx,
-                size,
+            sss.bind(
+                gpu.device,
                 color,
-                targets.draw_color(),
+                targets.msaa.as_ref().unwrap_or(&targets.color),
                 &targets.depth.texture().create_view(&TextureViewDescriptor {
                     aspect: TextureAspect::DepthOnly,
                     ..Default::default()
                 }),
                 self.uniforms
                     .bind(self.uniforms.frame_offset(0), size_of::<Uniforms>()),
-                self.reflections.as_ref().is_some_and(|r| r.samples_msaa()),
-            ));
+            );
         }
         if !normal_frame && targets.debug.is_none() {
             let present = self
@@ -3634,6 +3833,7 @@ impl Renderer {
             );
         }
         if let Some(sss) = diffusion {
+            let [bind, vertical_bind] = sss.inputs.as_ref().expect("diffusion inputs");
             {
                 let desc = RenderPassDescriptor {
                     label: Some("horizontal scattering"),
@@ -3647,7 +3847,7 @@ impl Renderer {
                 let mut pass = stats.begin_pass(encoder, &desc, FrameStage::Opaque);
                 clip_scene(&mut pass, size);
                 pass.set_pipeline(&sss.horizontal);
-                pass.set_bind_group(0, &sss.bind, &[]);
+                pass.set_bind_group(0, bind, &[]);
                 pass.draw(0..3, 0..1);
                 total_draws += 1;
             }
@@ -3659,7 +3859,7 @@ impl Renderer {
             let mut pass = stats.begin_pass(encoder, &desc, FrameStage::Opaque);
             clip_scene(&mut pass, size);
             pass.set_pipeline(&sss.pipeline);
-            pass.set_bind_group(0, &sss.vertical_bind, &[]);
+            pass.set_bind_group(0, vertical_bind, &[]);
             pass.draw(0..3, 0..1);
             total_draws += 1;
         }
@@ -3696,7 +3896,8 @@ impl Renderer {
                 && let Some((r, inputs)) =
                     self.reflections.as_ref().zip(targets.reflections.as_ref())
             {
-                total_draws += r.draw(encoder, inputs, targets.draw_color(), stats);
+                let lit = (frame.scene.environment).is_none_or(|effects| effects.reflected_light);
+                total_draws += r.draw(encoder, inputs, targets.draw_color(), lit, stats);
             }
             if let Some((ssao, ao_targets)) = ao {
                 ssao.estimate(encoder, ao_targets, targets.draw_color(), timing(9), stats);
@@ -3742,7 +3943,7 @@ impl Renderer {
             );
             return Ok(total_draws + 1);
         }
-        {
+        if outlined {
             let desc = RenderPassDescriptor {
                 label: Some("outline and silhouette"),
                 color_attachments: &[attachment(targets.draw_color(), None, LoadOp::Load)],
@@ -3758,13 +3959,13 @@ impl Renderer {
             total_draws += self.draw(gpu.cache, &mut pass, MaterialPhase::Silhouette);
         }
         if !self.warming
-            && !frame.scene.skip_fog
+            && !self.environment.skip_fog(frame.scene)
             && let Some((fog, inputs)) = self.fog.as_mut().zip(targets.fog.as_ref())
         {
             let hazy = frame.scene.sky.is_some() && !frame.scene.sky_reflections_only;
-            let previous = frame
-                .scene
-                .fog_override
+            let previous = self
+                .environment
+                .fog_override(frame.scene)
                 .or_else(|| hazy.then(|| fog.medium()))
                 .map(|(density, ambient)| {
                     if hazy && let Some(sky) = &self.sky {
@@ -3832,14 +4033,27 @@ impl Renderer {
                     break;
                 }
             }
+            let mut color = attachment(targets.draw_color(), targets.resolve(), LoadOp::Load);
+            let mut depth = targets.depth(false);
+            // Later passes read the resolved colour and the encoded depth, so the last use of
+            // the attachments themselves need not write them back to memory.
+            if index == 1 || split == self.transparent.len() {
+                if targets.msaa.is_some()
+                    && let Some(color) = &mut color
+                {
+                    color.ops.store = StoreOp::Discard;
+                }
+                if let Some(ops) = &mut depth.depth_ops {
+                    ops.store = StoreOp::Discard;
+                }
+                if let Some(ops) = &mut depth.stencil_ops {
+                    ops.store = StoreOp::Discard;
+                }
+            }
             let desc = RenderPassDescriptor {
                 label: Some("transparents and resolve"),
-                color_attachments: &[attachment(
-                    targets.draw_color(),
-                    targets.resolve(),
-                    LoadOp::Load,
-                )],
-                depth_stencil_attachment: Some(targets.depth(false)),
+                color_attachments: &[color],
+                depth_stencil_attachment: Some(depth),
                 timestamp_writes: if index == 0 { timing(4) } else { None },
                 ..Default::default()
             };
@@ -3892,7 +4106,11 @@ impl Renderer {
         } else {
             None
         };
-        self.post.environment(gpu.queue, frame.scene.environment);
+        self.post.environment(
+            gpu.queue,
+            frame.scene.environment,
+            self.environment.bloom_pending,
+        );
         self.post.update_grain(gpu.queue, frame.time.now);
         blit(
             encoder,
@@ -3967,6 +4185,23 @@ impl Renderer {
         Ok(total_draws + 1)
     }
 
+    /// Allocates the local shadow atlas once a light has tiles in it. Most scenes never do, and
+    /// without tiles the shaders do not read the texture.
+    fn allocate_local_shadows(&mut self, device: &Device) {
+        let extent = self.local.extent();
+        if self.local.owners.iter().all(Option::is_none)
+            || self.local_depth.texture().width() == extent[0]
+        {
+            return;
+        }
+        self.local_depth = local_shadow_atlas(device, extent, self.format.shadow);
+        if let Some(mut targets) = self.targets.take() {
+            (targets.samples, targets.transparent_samples) =
+                sample_groups(device, self, &targets.scene_depth);
+            self.targets = Some(targets);
+        }
+    }
+
     fn game_uniform<'a>(
         setup: &'a FrameInputs,
         size: usize,
@@ -3981,6 +4216,32 @@ impl Renderer {
             return Err("invalid game uniform update size or alignment".into());
         }
         Ok(game_uniform)
+    }
+
+    /// The main view's shadow cascades.
+    fn fitted_shadows(&self, frame: &FrameGpu<'_>) -> ShadowFrame {
+        let inputs = &frame.scene.frame_inputs;
+        // Cascades fitted for more tiles than this renderer draws (a High fit on a
+        // renderer forced to Medium) would leave the far ones unsampled, so refit.
+        inputs
+            .shadows
+            .or(self.inputs.shadows)
+            .filter(|shadows| shadows.count() <= self.settings.count)
+            .unwrap_or_else(|| {
+                let sun = inputs.lighting.unwrap_or(self.lighting).sun;
+                let light = sun.direction.try_normalize().unwrap_or(Vec3::Y);
+                match self.settings.world_box {
+                    Some([a, b]) if self.settings.world_box_in_view => {
+                        let view = frame.view_projection;
+                        ShadowFrame::fit_box_in_view(a, b, light, self.settings, view)
+                    }
+                    Some([a, b]) => ShadowFrame::fit_box(a, b, light, self.settings),
+                    None => {
+                        let view = self.frame_view(frame).unwrap_or(Mat4::IDENTITY);
+                        ShadowFrame::fit(frame.view_projection, view, light, self.settings)
+                    }
+                }
+            })
     }
 
     fn frame_uniform(
@@ -4027,20 +4288,7 @@ impl Renderer {
         let shadow = if target.is_some() {
             ShadowFrame::default()
         } else {
-            // Cascades fitted for more tiles than this renderer draws (a High fit on a
-            // renderer forced to Medium) would leave the far ones unsampled, so refit.
-            inputs
-                .shadows
-                .or(self.inputs.shadows)
-                .filter(|shadows| shadows.count() <= self.settings.count)
-                .unwrap_or_else(|| match self.settings.world_box {
-                    Some([a, b]) if self.settings.world_box_in_view => {
-                        let view = frame.view_projection;
-                        ShadowFrame::fit_box_in_view(a, b, light, self.settings, view)
-                    }
-                    Some([a, b]) => ShadowFrame::fit_box(a, b, light, self.settings),
-                    None => ShadowFrame::fit(frame.view_projection, view, light, self.settings),
-                })
+            self.fitted_shadows(frame)
         };
         let settings = self.settings;
         let mut uniform = Uniforms {
@@ -4108,23 +4356,17 @@ impl Renderer {
         };
         let budget = self.point_lights;
         // Previews have their own frustum and no resident shadow tiles.
-        let ranked;
-        let selected = if target.is_some() && frame.scene.lights.len() > budget {
-            ranked = crate::shadows::rank_lights(frame.scene, frame.view_projection, &[]);
-            Some(&ranked)
-        } else {
-            None
-        };
-        let strengths = match selected {
-            Some(lights) => {
-                crate::shadows::light_strengths(&lights[..frame.scene.lights.len()], budget)
-            }
-            None if target.is_some() => [1.; 32],
+        let selected = target.map(|_| {
+            let camera = (frame.scene.lights.len() > budget).then_some(frame.view_projection);
+            crate::shadows::rank_lights(frame.scene, camera, &[])
+        });
+        let strengths = match &selected {
+            Some(lights) => crate::shadows::light_strengths(lights, budget),
             None => self.local.strengths,
         };
         for index in 0..budget.min(frame.scene.lights.len()) {
-            let source = if target.is_some() {
-                selected.map_or(index, |lights| lights[index].index)
+            let source = if let Some(lights) = &selected {
+                lights[index].index
             } else {
                 self.local.selected[index]
             };
@@ -4414,7 +4656,7 @@ impl Renderer {
                     None,
                 );
             }
-            let (_, shadow) = self.frame_uniform(frame, frame.size, None);
+            let shadow = self.fitted_shadows(frame);
             Visibility::new(
                 frame.view_projection,
                 &shadow,
@@ -5307,8 +5549,8 @@ impl Renderer {
         };
         let (model, mesh, primitive, variant, level) = draw.key;
         let part = &self.models[&model].1.meshes[mesh].primitives[primitive];
-        let pipeline = &self.programs[part.program].pipelines[draw.pipeline];
-        let offset = u64::from(draw.instance) * size_of::<Instance>() as u64;
+        let program = &self.programs[part.program];
+        let pipeline = &program.pipelines[draw.pipeline];
         let gpu = match view {
             DrawView::Main => {
                 if !pipeline.gpu.drawable() {
@@ -5358,6 +5600,16 @@ impl Renderer {
         });
         pass.set_bind_group(1, material, &[]);
         pass.set_vertex_buffer(0, part.vertices.slice(..));
+        // The stock entry points take only vertex attributes, even in a module
+        // that also defines a custom entry point with an instance index.
+        let reads_index = program.reads_instance_index
+            && !matches!(pipeline.state.vertex, "mesh_vertex" | "shadow_vertex");
+        let (offset, first) = if self.first_instance && !reads_index {
+            (0, draw.instance)
+        } else {
+            let offset = u64::from(draw.instance) * size_of::<Instance>() as u64;
+            (offset, 0)
+        };
         pass.set_vertex_buffer(1, instances.slice(offset..));
         pass.set_vertex_buffer(2, part.normals.slice(..));
         pass.set_index_buffer(part.indices.slice(..), part.index_format);
@@ -5366,7 +5618,7 @@ impl Renderer {
         } else {
             part.levels[level as usize - 1].indices.clone()
         };
-        pass.draw_indexed(indices, 0, 0..draw.count);
+        pass.draw_indexed(indices, 0, first..first + draw.count);
         true
     }
 
@@ -5411,6 +5663,7 @@ impl Renderer {
         let staging = std::mem::replace(&mut t.staging, next);
         let mapped = staging.clone();
         let pool = t.pool.clone();
+        let outlined = t.outlined;
         let period = f64::from(gpu.queue.get_timestamp_period());
         staging.slice(..).map_async(MapMode::Read, move |result| {
             if result.is_ok() {
@@ -5419,7 +5672,7 @@ impl Renderer {
                         .into_iter()
                         .zip(bytemuck::cast_slice::<_, u64>(&data).as_chunks::<2>().0)
                     {
-                        if pair[1] != 0 && pair[0] != 0 {
+                        if pair[1] != 0 && pair[0] != 0 && (outlined || name != OUTLINE_PASS) {
                             amper_debug::pass(
                                 frame,
                                 name,
@@ -7230,6 +7483,46 @@ impl MaskTarget {
     }
 }
 
+fn local_shadow_atlas(device: &Device, extent: [u32; 2], format: TextureFormat) -> TextureView {
+    target(
+        device,
+        "local shadows",
+        extent,
+        format,
+        1,
+        TextureUsages::TEXTURE_BINDING,
+    )
+}
+
+/// The shadow maps the scene's materials read, then the same with the scene depth.
+fn sample_groups(
+    device: &Device,
+    renderer: &Renderer,
+    scene_depth: &TextureView,
+) -> (BindGroup, BindGroup) {
+    let entries = [
+        view_entry(3, &renderer.local_depth),
+        view_entry(0, &renderer.shadow),
+        BindGroupEntry {
+            binding: 1,
+            resource: BindingResource::Sampler(&renderer.shadow_sampler),
+        },
+        view_entry(2, scene_depth),
+    ];
+    let group = |layout, entries| {
+        device.create_bind_group(&BindGroupDescriptor {
+            label: Some("scene sample inputs"),
+            layout,
+            entries,
+        })
+    };
+    let first = usize::from(renderer.format.texture_palette);
+    (
+        group(&renderer.layouts.samples, &entries[first..3]),
+        group(&renderer.layouts.transparent_samples, &entries[first..]),
+    )
+}
+
 impl Targets {
     fn new(device: &Device, renderer: &Renderer, size: [u32; 2]) -> Self {
         let preset = renderer.format.preset;
@@ -7292,26 +7585,7 @@ impl Targets {
             1,
             TextureUsages::COPY_SRC | TextureUsages::TEXTURE_BINDING,
         );
-        let entries = [
-            view_entry(3, &renderer.local_depth),
-            view_entry(0, &renderer.shadow),
-            BindGroupEntry {
-                binding: 1,
-                resource: BindingResource::Sampler(&renderer.shadow_sampler),
-            },
-            view_entry(2, &scene_depth),
-        ];
-        let sample_group = |layout, entries| {
-            device.create_bind_group(&BindGroupDescriptor {
-                label: Some("scene sample inputs"),
-                layout,
-                entries,
-            })
-        };
-        let first = usize::from(renderer.format.texture_palette);
-        let samples = sample_group(&renderer.layouts.samples, &entries[first..3]);
-        let transparent_samples =
-            sample_group(&renderer.layouts.transparent_samples, &entries[first..]);
+        let (samples, transparent_samples) = sample_groups(device, renderer, &scene_depth);
         let depth_copy = renderer.depth_copy.as_ref().map(|copy| {
             copy.bind(
                 device,
@@ -7512,11 +7786,12 @@ pub(crate) fn blit(
     pass.draw(0..3, 0..1);
 }
 
+const OUTLINE_PASS: &str = "Outline/silhouette";
 const PASS_NAMES: [&str; 13] = [
     "Shadow",
     "Opaque",
     "Scene depth",
-    "Outline/silhouette",
+    OUTLINE_PASS,
     "Transparent/resolve",
     "Post",
     "UI",
@@ -7533,6 +7808,8 @@ struct Timings {
     allocated: usize,
     limit: usize,
     live: bool,
+    /// Whether the frame had an outline pass. Its slot keeps an older frame's times otherwise.
+    outlined: bool,
     query: QuerySet,
     buffer: Buffer,
     staging: Buffer,
@@ -7575,6 +7852,7 @@ impl Timings {
                 allocated: 1,
                 limit: 4,
                 live: false,
+                outlined: true,
                 query: device.create_query_set(&QuerySetDescriptor {
                     label: Some("scene pass timestamps"),
                     ty: QueryType::Timestamp,
@@ -7628,7 +7906,7 @@ impl Timings {
             .into_iter()
             .zip(query.as_chunks::<2>().0)
             .zip(self.active)
-            .filter(|(_, enabled)| *enabled)
+            .filter(|((label, _), enabled)| *enabled && (self.outlined || *label != OUTLINE_PASS))
             .map(|((label, times), _)| {
                 (
                     label,
@@ -7643,7 +7921,7 @@ impl Timings {
 }
 
 #[cfg(all(test, target_os = "linux"))]
-mod shared_texture_tests {
+pub(crate) mod shared_texture_tests {
     use std::sync::Arc;
 
     use amper_client_core::Error;
@@ -7654,7 +7932,7 @@ mod shared_texture_tests {
         wgpu::TextureView,
     };
 
-    pub(super) fn device() -> Result<(wgpu::Device, wgpu::Queue), Error> {
+    pub(crate) fn device() -> Result<(wgpu::Device, wgpu::Queue), Error> {
         let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
         descriptor.backends = wgpu::Backends::VULKAN;
         let instance = wgpu::Instance::new(descriptor);
@@ -8126,6 +8404,61 @@ mod shared_texture_tests {
             first, second,
             "two constructors on one setup share one GPU texture per shared Arc"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn the_local_shadow_atlas_waits_for_a_light_that_casts() -> Result<(), Error> {
+        let (device, queue) = device()?;
+        let gpu = GpuCx::new(&device, &queue);
+        let mut renderer = Renderer::new(
+            &gpu,
+            wgpu::TextureFormat::Rgba8Unorm,
+            Preset::High,
+            &RenderSetup::default(),
+        )?;
+        let light = crate::PointLight {
+            position: glam::Vec3::ZERO,
+            color: [1.; 3],
+            intensity: 1.,
+            radius: 1.,
+        };
+        let mut edge = |scene: &crate::Scene| {
+            renderer.local.update(scene, 32, glam::Mat4::IDENTITY);
+            renderer.allocate_local_shadows(&device);
+            let atlas = renderer.local_depth.texture();
+            [atlas.width(), atlas.height()]
+        };
+        let mut scene = crate::Scene::default();
+        scene.light(light);
+        assert_eq!(edge(&scene), [1, 1], "a light without shadows needs none");
+        scene.shadowed_point_light(1, light);
+        assert_eq!(edge(&scene), [2048, 1536]);
+        assert_eq!(edge(&crate::Scene::default()), [2048, 1536], "kept after");
+        Ok(())
+    }
+
+    #[test]
+    fn the_decal_grid_writes_only_what_changed() -> Result<(), Error> {
+        let (device, queue) = device()?;
+        let gpu = GpuCx::new(&device, &queue);
+        let mut grid = crate::decal::Grid::new(&device, Vec::new());
+        let decals = [crate::Decal {
+            albedo: Some(glam::Vec3::ONE),
+            ..Default::default()
+        }];
+        let upload = |grid: &mut crate::decal::Grid, x: f32| {
+            let clip = glam::Mat4::from_translation(glam::Vec3::X * x);
+            grid.upload(&queue, &decals, clip, Preset::High, glam::Vec3::ZERO)
+        };
+        assert!(upload(&mut grid, 0.));
+        assert!(!upload(&mut grid, 0.), "a still camera writes nothing");
+        assert!(upload(&mut grid, 0.5));
+        assert!(!upload(&mut grid, 0.5));
+        // Graph parameters share the texture. A larger one starts empty.
+        assert!(grid.upload_parameters(&gpu, &[[1.; 4]])?);
+        assert!(!grid.upload_parameters(&gpu, &[[1.; 4]])?);
+        assert!(upload(&mut grid, 0.5), "the new texture has no decals yet");
         Ok(())
     }
 

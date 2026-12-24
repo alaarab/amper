@@ -50,6 +50,14 @@
    Each parent can spawn up to 16 children once per cycle. Use `emitter`
    instead of `burst` to repeat. Each cycle gets a new seeded direction.
    Stream children restart at the next death. Particles follow their anchor.
+   Set `"world_space": true` inside `gpu` to leave them where they were emitted,
+   for smoke behind a vehicle or sparks from a swinging blade. A particle keeps
+   the position and rotation its emitter had when it left. A stream that was
+   already running at the spawn starts at the first pose. The recipe keeps 64
+   poses across the longest particle life, so a quick turn during a long life is
+   rounded a little. Pausing the layer freezes its recorded pose. A move of
+   more than 10 metres in one update counts as a teleport. Particles born
+   before the jump stay on the old path.
    Drag slows launch velocity. Gravity keeps accelerating the particle.
 5. Use `"blend": "alpha"` for smoke. This sorts within a layer by depth.
    Additive sparks skip sorting. Scene transparency uses the layer origin.
@@ -63,7 +71,8 @@
    CPU. WebGL2, volumes, custom shaders and textures use the CPU path too.
    Swirl, pulse, area streams and explicit silhouettes other than core or
    glow also use CPU simulation. CPU bursts and streams keep up to 64
-   particles and ignore the GPU block and extra velocity. CPU volumes
+   particles and respect `world_space`. They ignore the rest of the GPU
+   block and extra velocity. CPU volumes ignore `world_space` and
    support up to 1,024 particles.
 
 The shared slot budgets are 32,768 on Mobile, 262,144 on Medium and
