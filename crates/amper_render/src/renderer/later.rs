@@ -28,6 +28,9 @@ pub(super) struct Later {
     // Dropping the renderer leaves the thread to finish by itself, like the start-up thread:
     // closing the window must not wait for a driver.
     job: Option<Job>,
+    /// Ready programs whose new pipelines still need their hidden first draw, because a frame
+    /// took them from the threads.
+    undrawn: Vec<usize>,
 }
 
 struct Job {
@@ -126,6 +129,8 @@ impl Renderer {
                 return;
             }
             self.take_job(gpu, true);
+        } else if !pending.later.undrawn.is_empty() {
+            self.draw_undrawn(gpu, &[]);
         }
         self.start_job(gpu);
     }
@@ -171,10 +176,12 @@ impl Renderer {
             .filter(|&id| self.model_waits(id))
     }
 
-    /// Material programs that are not ready: what the first scene waits for, and the rest.
+    /// Material programs that are not ready: what the first scene waits for, and the rest. One
+    /// that a frame needed early counts until [`prepare_later`](Self::prepare_later) is done
+    /// with it.
     pub fn programs_left(&self) -> usize {
         self.pending_warmup.as_ref().map_or(0, |pending| {
-            pending.order.len() - pending.next + pending.later.len()
+            pending.order.len() - pending.next + pending.later.len() + pending.later.undrawn.len()
         })
     }
 
@@ -290,13 +297,17 @@ impl Renderer {
         };
         pending.draws += draws;
         pending.later.finished(programs);
-        if pending.next == pending.order.len() && pending.later.left.is_empty() {
+        if pending.next == pending.order.len()
+            && pending.later.left.is_empty()
+            && pending.later.undrawn.is_empty()
+        {
             self.warmup = Some((pending.draws, pending.started.elapsed()));
             self.pending_warmup = None;
         }
     }
 
-    /// Waits for the threads if they are not finished, and takes their programs.
+    /// Waits for the threads if they are not finished, and takes their programs. Without `draw`
+    /// the next [`prepare_later`](Self::prepare_later) draws their pipelines.
     fn take_job(&mut self, gpu: &GpuCx<'_>, draw: bool) {
         let Some(job) = self
             .pending_warmup
@@ -309,16 +320,29 @@ impl Renderer {
             Ok(built) => self.pending_programs.extend(built),
             Err(panic) => std::panic::resume_unwind(panic),
         }
-        let fresh = if draw { job.fresh } else { Vec::new() };
-        self.finish_and_draw(gpu, &job.programs, &fresh);
+        if let Some(pending) = &mut self.pending_warmup {
+            pending.later.undrawn.extend(job.fresh);
+        }
+        self.finish_programs(gpu, &job.programs.iter().copied().collect());
+        if draw {
+            self.draw_undrawn(gpu, &job.programs);
+        } else {
+            self.end_later(&job.programs, 0);
+        }
     }
 
-    fn finish_and_draw(&mut self, gpu: &GpuCx<'_>, programs: &[usize], draw: &[usize]) {
-        self.finish_programs(gpu, &programs.iter().copied().collect());
-        let drawn = if draw.is_empty() {
+    /// Draws every pipeline that waits for it once, and counts `programs` as ready.
+    fn draw_undrawn(&mut self, gpu: &GpuCx<'_>, programs: &[usize]) {
+        let undrawn = self
+            .pending_warmup
+            .as_mut()
+            .map_or_else(Vec::new, |pending| {
+                std::mem::take(&mut pending.later.undrawn)
+            });
+        let drawn = if undrawn.is_empty() {
             Ok(0)
         } else {
-            self.draw_warm_batch(gpu, self.output, draw, false)
+            self.draw_warm_batch(gpu, self.output, &undrawn, false)
         };
         // The pipelines are there without it.
         let draws = drawn.unwrap_or_else(|error| {
@@ -400,7 +424,9 @@ impl Renderer {
             Err(error) => {
                 log::warn!("could not start a pipeline thread: {error}");
                 self.pending_programs.append(&mut taken);
-                self.finish_and_draw(gpu, &programs, &fresh);
+                pending.later.undrawn.extend(fresh);
+                self.finish_programs(gpu, &chosen);
+                self.draw_undrawn(gpu, &programs);
             }
         }
     }
@@ -708,6 +734,10 @@ mod gpu_tests {
             );
             assert!(has_own_material(&renderer, MODELS[1]));
             assert!(!renderer.model_waits(MODELS[1]));
+            // From the threads both materials came back, and neither had its hidden draw yet.
+            assert_eq!(renderer.model_waits(MODELS[2]), !on_a_thread);
+            assert_eq!(renderer.programs_left(), if on_a_thread { 2 } else { 1 });
+            assert!(renderer.pipeline_warmup().is_none());
             frames_until(&mut renderer, &gpu, |renderer| {
                 renderer.programs_left() == 0
             });
