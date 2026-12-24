@@ -6,24 +6,27 @@ name=${1:-lit_scene}
 site=${2:-"${CARGO_TARGET_DIR:-target}/web/$name"}
 package=amper_client
 features=
+kind=--example built=examples/
 case "$name" in
     browser_check|practice|online_flow) features=net, ;;
     feature_tour|lit_scene|preview|reference) ;;
+    practice_juice) package=practice_juice kind=--bin built= ;;
     stream_web|terrain_web) package=amper_render ;;
     *) echo "Unknown web example: $name" >&2; exit 2 ;;
 esac
 src="crates/$package/examples/$name"
+if [[ $name == practice_juice ]]; then src=examples/practice-juice; fi
 if [[ $name == reference ]]; then
     export AMPER_REFERENCE_REV="${AMPER_REFERENCE_REV:-$(git describe --always --dirty --abbrev=12 2>/dev/null || echo unknown)}"
 fi
 for backend in webgpu webgl2; do
     simd=()
     if [[ $backend == webgpu ]]; then simd=(--config .cargo/simd.toml); fi
-    scripts/with-sccache cargo build --locked --release -p "$package" --example "$name" \
+    scripts/with-sccache cargo build --locked --release -p "$package" "$kind" "$name" \
         --target wasm32-unknown-unknown --features "$features$backend" ${simd[@]+"${simd[@]}"}
     mkdir -p "$site/$backend"
     wasm-bindgen --target web --no-typescript --out-dir "$site/$backend" \
-        "${CARGO_TARGET_DIR:-target}/wasm32-unknown-unknown/release/examples/$name.wasm"
+        "${CARGO_TARGET_DIR:-target}/wasm32-unknown-unknown/release/$built$name.wasm"
 done
 cp "$src/index.html" "$site/"
 cp scripts/web-launcher.js "$site/$name.js"

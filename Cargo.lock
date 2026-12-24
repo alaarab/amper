@@ -463,17 +463,19 @@ dependencies = [
 name = "amper_juice"
 version = "0.3.22"
 dependencies = [
- "amper_client",
- "amper_core",
- "amper_derive",
  "amper_edit",
- "amper_net",
  "amper_physics",
  "amper_script",
  "glam 0.34.3",
  "juice",
- "serde_json",
  "tempfile",
+]
+
+[[package]]
+name = "amper_juice_build"
+version = "0.3.22"
+dependencies = [
+ "juice",
 ]
 
 [[package]]
@@ -4204,7 +4206,6 @@ dependencies = [
 [[package]]
 name = "juice"
 version = "0.1.0"
-source = "git+https://github.com/alaarab/juice?rev=a0120fb2a3452a04843c1a9ab6d9696ab682e6fd#a0120fb2a3452a04843c1a9ab6d9696ab682e6fd"
 dependencies = [
  "ab_glyph",
  "blake3",
@@ -4214,10 +4215,12 @@ dependencies = [
  "cranelift-jit",
  "cranelift-module",
  "cranelift-native",
+ "js-sys",
  "notify",
  "resvg",
  "serde_json",
  "tiny-skia 0.12.0",
+ "wasm-bindgen",
 ]
 
 [[package]]
@@ -5935,6 +5938,21 @@ name = "powerfmt"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4a6394b9e965e73d0a289ee54f589087e2c676aedf60885baf52c76b771e4958"
+
+[[package]]
+name = "practice_juice"
+version = "0.3.22"
+dependencies = [
+ "amper_client",
+ "amper_core",
+ "amper_derive",
+ "amper_juice",
+ "amper_juice_build",
+ "amper_net",
+ "log",
+ "serde_json",
+ "web-sys",
+]
 
 [[package]]
 name = "presser"

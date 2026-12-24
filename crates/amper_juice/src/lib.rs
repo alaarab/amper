@@ -6,7 +6,7 @@
 //! #     scene: &mut dyn amper_edit::SceneAdapter,
 //! #     host: &mut dyn amper_juice::Host,
 //! # ) -> Result<(), amper_juice::Error> {
-//! let mut rules = amper_juice::Rules::open("rules")?;
+//! let mut rules = amper_juice::Rules::open("rules")?; // or `amper_juice::code!("rules")`
 //! loop {
 //!     if let Err(mistake) = rules.poll() {
 //!         eprintln!("{mistake}"); // The rules from before the mistake go on.
@@ -18,8 +18,10 @@
 //!
 //! `amper.juice` says what the rules get and what they can call.
 //!
-//! Juice compiles for 64-bit x86 Linux for now, so this crate is empty on every other target.
-#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
+//! [`code!`] needs a build script that calls `amper_juice_build::rules("rules")`. The rules are
+//! then a part of the game, on every system. While you write the game on a computer, it loads
+//! them from their folder instead, and [`Rules::poll`] takes in each change.
+mod code;
 mod table;
 mod view;
 use amper_edit::{Component, SceneAdapter};
@@ -29,10 +31,13 @@ use amper_physics::{
     rapier::prelude::{QueryFilter, Ray, RigidBodyType},
 };
 pub use amper_script::{Effect, Host, Physics};
-use juice::{Engine, Script, Value};
+pub use code::Code;
+#[doc(hidden)]
+pub use juice;
+pub use juice::{Engine, Quick, Script, Value};
 use std::{
     collections::BTreeSet,
-    path::{Path, PathBuf},
+    path::Path,
     sync::{Arc, Mutex},
 };
 use table::Table;
@@ -40,7 +45,7 @@ pub use view::Pose;
 use view::View;
 
 /// What the rules get from Amper. [`Rules::open`] puts it beside them.
-pub const TYPES: &str = include_str!("amper.juice");
+pub const TYPES: &str = include_str!("../../amper_juice_build/src/amper.juice");
 const SECONDS: f64 = 1.0 / 60.0;
 
 /// What went wrong, with the file and line if it was in the rules.
@@ -151,15 +156,18 @@ fn slide(reach: &mut Reach, thing: i64, velocity: [f32; 3]) -> Option<[f32; 3]> 
 }
 
 impl Rules {
-    /// Compiles the rules in a folder and calls their `start`.
+    /// Opens rules and calls their `start`. `code!("rules")` works on every system. The path of
+    /// a folder does too, on a computer with the feature `live`.
     ///
     /// # Errors
     /// Says what is wrong in the rules, and where.
-    pub fn open(folder: impl Into<PathBuf>) -> Result<Self, Error> {
-        let folder = folder.into();
-        write_types(&folder)?;
+    pub fn open(code: impl Into<Code>) -> Result<Self, Error> {
+        let code = code.into();
+        if let Some(folder) = code.folder() {
+            write_types(folder)?;
+        }
         let reach = Arc::<Mutex<Reach>>::default();
-        let script = Script::load_with(folder, engine(&reach))?;
+        let script = code.script(engine(&reach))?;
         Ok(Self {
             tables: tables(&script)?,
             world: script.call("start", [])?,
@@ -171,7 +179,7 @@ impl Rules {
     }
 
     /// Compiles again if a file has changed, and goes on with the same state. Returns whether it
-    /// did. A field that is new starts as what `start` gives it, or `newEnemy` in a row.
+    /// did, which rules that are built in never do. A field that is new starts as what `start` gives it, or `newEnemy` in a row.
     ///
     /// # Errors
     /// Says what is wrong in the new rules. The old ones stay in use.

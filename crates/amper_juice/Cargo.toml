@@ -9,30 +9,20 @@ authors.workspace = true
 repository.workspace = true
 
 [features]
-# These belong to examples/practice, which runs Amper's own practice game on rules in Juice.
-agent = ["amper_client/agent"]
-example-window-only = []
+default = ["live"]
+# The compiler, which takes in changes while the game runs. Phones and browsers leave it out by
+# themselves, and a game that ships can do so too.
+live = ["juice/compiler"]
 
 [dependencies]
 amper_edit.workspace = true
 amper_physics = { path = "../amper_physics" }
 amper_script = { path = "../amper_script" }
 glam.workspace = true
-
-[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
-juice = { git = "https://github.com/alaarab/juice", rev = "a0120fb2a3452a04843c1a9ab6d9696ab682e6fd" }
+juice.workspace = true
 
 [dev-dependencies]
 tempfile = "3"
-amper_client = { path = "../amper_client", features = ["net"] }
-amper_core.workspace = true
-amper_derive.workspace = true
-amper_net.workspace = true
-serde_json.workspace = true
-
-[[example]]
-name = "practice-juice"
-path = "examples/practice/main.rs"
 
 [lints]
 workspace = true

@@ -11,6 +11,8 @@ members = [
     "crates/amper_edit",
     "crates/amper_script",
     "crates/amper_juice",
+    "crates/amper_juice_build",
+    "examples/practice-juice",
     "crates/amper_net",
     "crates/amper_server",
     "crates/amper_lobby",
@@ -62,6 +64,7 @@ sha2 = "0.11"
 amper_derive = { version = "0.3.22", path = "crates/amper_derive" }
 amper_edit = { version = "0.3.22", path = "crates/amper_edit" }
 amper_net = { version = "0.3.22", path = "crates/amper_net" }
+juice = { path = "/home/user/juice", default-features = false }
 # M2 client (docs/specs/client.md)
 amper_client_core = { version = "0.3.22", path = "crates/amper_client_core" }
 amper_assets = { version = "0.3.22", path = "crates/amper_assets" }

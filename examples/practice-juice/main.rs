@@ -4,11 +4,11 @@
 //! `--check` compares these rules with the ones in Rust.
 #![allow(clippy::disallowed_methods, reason = "an example that reads its rules")]
 #[allow(dead_code, reason = "its own `main` runs the rules in Rust")]
-#[path = "../../../amper_client/examples/practice/main.rs"]
+#[path = "../../crates/amper_client/examples/practice/main.rs"]
 mod practice;
 
-use juice::{Quick, Script};
-use practice::rules::{BUILT_IN, Checkpoint, Command, Held, Moves};
+use amper_juice::{Engine, Quick, Script};
+use practice::rules::{Checkpoint, Command, Moves};
 use std::sync::{LazyLock, Mutex};
 
 /// The fields of a `Checkpoint` and a `Command`, in the order that the rules have.
@@ -18,11 +18,10 @@ type Step = Quick<(Actor, Order), Actor>;
 
 /// The code, and its `step`. The predicting client and the authority share them.
 static RULES: LazyLock<Mutex<(Script, Step)>> = LazyLock::new(|| {
-    let folder = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/practice/rules");
     let load = || {
-        let script = Script::load(folder)?;
+        let script = amper_juice::code!("rules").script(Engine::default())?;
         let step = script.quick("step")?;
-        Ok::<_, String>((script, step))
+        Ok::<_, amper_juice::Error>((script, step))
     };
     Mutex::new(load().unwrap_or_else(|e| panic!("{e}")))
 });
@@ -58,7 +57,7 @@ fn step(actor: Checkpoint, command: Command) -> Checkpoint {
         },
         Err(e) => {
             // The actor waits where it is until the rules are right again.
-            eprintln!("{e}");
+            log::error!("{e}");
             actor
         }
     }
@@ -77,7 +76,9 @@ fn reload() -> Result<String, String> {
 }
 
 /// Plays both rules side by side with random commands, and times them.
+#[cfg(not(target_arch = "wasm32"))]
 fn check() {
+    use practice::rules::{BUILT_IN, Held};
     let mut random = 1u64;
     let mut next = |n: u64| {
         random = random
@@ -120,6 +121,7 @@ fn check() {
 }
 
 pub fn main() {
+    #[cfg(not(target_arch = "wasm32"))]
     if std::env::args().nth(1).as_deref() == Some("--check") {
         return check();
     }

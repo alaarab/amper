@@ -1,5 +1,5 @@
 //! Rules in a scene: objects that come and go, mistakes, going back, physics and reloading.
-#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#![cfg(feature = "live")]
 #![allow(clippy::disallowed_methods, reason = "tests write their own rules")]
 use amper_edit::{Component, Entity, JsonScene, Value};
 use amper_juice::{Effect, Host, Physics, Rules};
