@@ -93,3 +93,52 @@ pub fn webvtt(input: &str) -> Result<Vec<Cue>, Error> {
     cues.sort_by(|a, b| a.start.total_cmp(&b.start));
     Ok(cues)
 }
+
+/// The latest end among each cue and those before it, for [`active`].
+pub(crate) fn latest_ends(cues: &[Cue]) -> Vec<f64> {
+    cues.iter()
+        .scan(0., |latest: &mut f64, cue| {
+            if cue.end > *latest {
+                *latest = cue.end;
+            }
+            Some(*latest)
+        })
+        .collect()
+}
+
+/// The cues shown at `position`, in time order. It starts at the first cue that can still be showing, so
+/// the cost does not grow with the length of the film.
+pub(crate) fn active<'a>(
+    cues: &'a [Cue],
+    ends: &[f64],
+    position: f64,
+) -> impl Iterator<Item = &'a Cue> {
+    let last = cues.partition_point(|c| c.start <= position);
+    let first = ends[..last].partition_point(|&end| end <= position);
+    cues[first..last].iter().filter(move |c| position < c.end)
+}
+
+#[test]
+fn active_cues_skip_the_finished_part_of_a_long_track() {
+    use std::fmt::Write;
+    let mut track = String::from("WEBVTT\n\n00:00:00.000 --> 00:00:30.000\nlong\n");
+    for i in 0..3000 {
+        let stamp = |s: u32| format!("{:02}:{:02}:{:02}.000", s / 3600, s / 60 % 60, s % 60);
+        write!(track, "\n{} --> {}\n{i}\n", stamp(i * 2), stamp(i * 2 + 3)).unwrap();
+    }
+    let cues = webvtt(&track).unwrap();
+    let ends = latest_ends(&cues);
+    for tick in 0..2_410 {
+        let position = f64::from(tick) * 2.5;
+        let found: Vec<_> = active(&cues, &ends, position).map(|c| &c.text).collect();
+        let expected: Vec<_> = cues
+            .iter()
+            .filter(|c| c.start <= position && position < c.end)
+            .map(|c| &c.text)
+            .collect();
+        assert_eq!(found, expected, "{position}");
+    }
+    // Two hours in, only the current cues are looked at.
+    let position = 5000.5;
+    assert!(ends.partition_point(|&end| end <= position) >= 2499);
+}
