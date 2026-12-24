@@ -1,5 +1,5 @@
 use crate::{
-    FileEntry, LOCAL_MANIFEST, Manifest, NO_UPDATE_ENV, OLD_SUFFIX, STAGING_DIR, hash_file,
+    FileEntry, LOCAL_MANIFEST, Manifest, NO_UPDATE_ENV, STAGING_DIR, hash_file,
     manifest::{hex, invalid},
     safe_path,
     swap::{
