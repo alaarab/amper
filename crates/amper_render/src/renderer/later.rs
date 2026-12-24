@@ -460,6 +460,14 @@ mod gpu_tests {
 
     /// A renderer with three game materials behind its first scene, which is drawn already.
     fn behind(gpu: &GpuCx<'_>, first: &[ModelId]) -> Result<Renderer, Error> {
+        behind_with(gpu, first, |setup| setup.prewarm(&[]))
+    }
+
+    fn behind_with(
+        gpu: &GpuCx<'_>,
+        first: &[ModelId],
+        configure: impl FnOnce(&mut RenderSetup),
+    ) -> Result<Renderer, Error> {
         let mut setup = RenderSetup::default();
         setup.preset = Preset::Medium;
         for (id, red) in MODELS.into_iter().zip([0.25, 0.5, 0.75]) {
@@ -467,7 +475,7 @@ mod gpu_tests {
             setup.set_material_module(id, crate::primitives::unlit_material([red, 0., 0.]));
         }
         assert_eq!(setup.material_models().collect::<Vec<_>>(), MODELS);
-        setup.prewarm(&[]);
+        configure(&mut setup);
         setup.warm_first(first);
         let mut renderer = Renderer::new_with_warmup(
             gpu,
@@ -569,6 +577,16 @@ mod gpu_tests {
         });
         assert!(renderer.pipeline_warmup().is_some());
         assert_eq!(renderer.pipeline_counts(), whole.pipeline_counts());
+        Ok(())
+    }
+
+    #[test]
+    fn naming_the_first_models_is_enough_for_a_warm_up() -> Result<(), Error> {
+        let (device, queue) = shared_texture_tests::device()?;
+        let gpu = GpuCx::new(&device, &queue);
+        let renderer = behind_with(&gpu, &MODELS[..1], |_| ())?;
+        assert_eq!(renderer.waiting_models().collect::<Vec<_>>(), MODELS[1..]);
+        assert!(has_own_material(&renderer, MODELS[0]));
         Ok(())
     }
 

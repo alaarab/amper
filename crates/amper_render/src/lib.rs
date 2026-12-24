@@ -2164,8 +2164,9 @@ impl RenderSetup {
 
     /// Names the models of the first scene behind a desktop menu. A [`Warmup::Batched`] renderer
     /// then builds and draws their materials, and the stock ones, before it opens the scene,
-    /// and all others while the scene is on screen. Repeated calls add to the set. Without a
-    /// call the scene opens once every material is ready. Every other start ignores this.
+    /// and all others while the scene is on screen, whether [`prewarm`](Self::prewarm) was called
+    /// or not. Repeated calls add to the set. Without a call a prewarmed scene opens once every
+    /// material is ready. Every other start ignores this.
     ///
     /// A model whose material is not ready must not be drawn yet: ask for it on the loading
     /// screen ([`Renderer::want_models`], [`Renderer::model_waits`]). A frame that draws one

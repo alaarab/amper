@@ -1058,7 +1058,10 @@ impl Renderer {
             || setup
                 .pipelines_on_demand
                 .unwrap_or(cfg!(target_arch = "wasm32"));
-        let warmup_started = (setup.warm_pipelines && !on_demand).then(Instant::now);
+        // Naming the first scene's models asks for the warm-up in front of that scene.
+        let names_first = warmup == Warmup::Batched && setup.has_warm_first();
+        let warmup_started =
+            ((setup.warm_pipelines || names_first) && !on_demand).then(Instant::now);
         let features = device.features();
         let texture_palette = device.limits().max_storage_buffers_per_shader_stage == 0;
         if texture_palette {
