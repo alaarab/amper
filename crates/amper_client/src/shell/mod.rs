@@ -98,12 +98,17 @@ mod display;
 mod frame_pacer;
 #[cfg(any(test, target_arch = "wasm32"))]
 mod fullscreen;
+#[cfg(any(test, target_arch = "wasm32"))]
+mod gesture;
 pub(crate) mod gpu;
 mod lifecycle;
 #[cfg(not(target_arch = "wasm32"))]
 mod limiter;
 #[cfg(target_arch = "wasm32")]
 mod marks;
+// Growing a page's memory; the arithmetic is unit-tested on the host too.
+#[cfg(any(target_arch = "wasm32", test))]
+mod memory;
 mod outputs;
 mod phone_rate;
 #[cfg(not(target_arch = "wasm32"))]

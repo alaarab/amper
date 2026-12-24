@@ -6,7 +6,8 @@ engine's `amper:first-present` mark (the first frame with the scene, not the pla
 keeps watching for $Settle seconds: a window that stops answering for 5 s is hung, which catches a
 game that freezes while it loads. With `AMPER_FRAME_HEARTBEAT` set, the engine prints a presented
 frame count every second; a count that stops for 5 s is a frozen picture, even while Windows still
-reports the window as responding. Then it screenshots the window and closes it.
+reports the window as responding. -Watch goes on for up to that many seconds after the menu, until the engine
+has built every pipeline. Then it screenshots the window and closes it.
 Prints one JSON object on standard output. The caller owns profile isolation.
 #>
 param(
@@ -16,7 +17,8 @@ param(
     [string[]] $GameArgs = @(),
     [int] $MaxWait = 90,
     [int] $HangAfter = 60,
-    [int] $Settle = 15
+    [int] $Settle = 15,
+    [int] $Watch = 0
 )
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Drawing
@@ -82,6 +84,14 @@ function Mark([string] $name) {
     return $null
 }
 
+# A build without `amper:pipelines-ready` has every pipeline once its first scene is there. Its line
+# then does not count the materials left.
+function AllBuilt {
+    if (Mark 'pipelines-ready') { return $true }
+    if (-not (Mark 'first-scene')) { return $false }
+    return -not (Select-String -Path $err -Pattern '^amper:first-scene .* materials_left=' -Quiet -ErrorAction SilentlyContinue)
+}
+
 $wd = Split-Path -Parent $Exe
 $sw = [Diagnostics.Stopwatch]::StartNew()
 $startArgs = @{ FilePath = $Exe; WorkingDirectory = $wd; PassThru = $true; RedirectStandardError = $err; RedirectStandardOutput = $out }
@@ -124,7 +134,7 @@ while ($sw.Elapsed.TotalSeconds -lt $MaxWait) {
         }
     }
     # Keep watching after the first scene frame: a game that freezes while it loads stops answering.
-    if ($menu -and $now -ge $menu + $Settle -and $p.Responding) { $settled = $true; break }
+    if ($menu -and $now -ge $menu + $Settle -and $p.Responding -and ($now -ge $menu + $Watch -or (AllBuilt))) { $settled = $true; break }
     if ($now -ge $HangAfter -and -not $present) { $hung = $true; $hangCpu = [math]::Round($cpuCores, 2); break }
 }
 
@@ -167,6 +177,7 @@ if (Test-Path $err) {
     settled = $settled
     first_present_s = Mark 'first-present'
     first_scene_s = Mark 'first-scene'
+    pipelines_ready_s = Mark 'pipelines-ready'
     responding = $responding
     hung = $hung
     frozen = $frozen

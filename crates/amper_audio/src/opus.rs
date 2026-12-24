@@ -312,7 +312,7 @@ fn io_error(error: Error) -> std::io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bank::{ClipBytes, Decoders, Media, PartialClip, decode_all};
+    use crate::bank::{ClipBytes, ClipJob, Decoders, Media, PartialClip, decode_all};
     use kira::sound::streaming::Decoder;
     use std::sync::{Arc, atomic::AtomicUsize};
 
@@ -371,8 +371,9 @@ mod tests {
     fn a_browser_clip_decodes_over_several_frames_with_others_between() {
         let bytes = Arc::new(AtomicUsize::new(0));
         let mut decoders = Decoders::default();
-        let job =
-            |clip: &'static [u8], stream| (Ok(ClipBytes::from(Arc::<[u8]>::from(clip))), stream);
+        let job = |clip: &'static [u8], stream| {
+            ClipJob::new(Ok(ClipBytes::from(Arc::<[u8]>::from(clip))), stream)
+        };
         let start = |clip, decoders: &mut Decoders| {
             PartialClip::start(job(clip, false), decoders).unwrap_or_else(|_| panic!("not a clip"))
         };
@@ -410,7 +411,7 @@ mod tests {
             Err(Ok(Media::WebStream(..)))
         ));
         assert!(matches!(
-            PartialClip::start((Err("missing".into()), false), &mut decoders),
+            PartialClip::start(ClipJob::new(Err("missing".into()), false), &mut decoders),
             Err(Err(_))
         ));
     }
@@ -418,7 +419,7 @@ mod tests {
     #[test]
     fn opus_decodes_on_the_bank_decode_threads_and_streams() {
         let jobs = (0..40)
-            .map(|index| (Ok(ClipBytes::from(Arc::<[u8]>::from(MONO))), index == 0))
+            .map(|index| ClipJob::new(Ok(ClipBytes::from(Arc::<[u8]>::from(MONO))), index == 0))
             .collect();
         let media = decode_all(jobs, false, Arc::new(AtomicUsize::new(0)));
         assert!(matches!(&media[0], Ok(Media::Stream { duration, .. }) if *duration == 0.5));
@@ -427,7 +428,10 @@ mod tests {
         }
         // Browser music stays encoded, to be decoded a little at a time as it plays.
         let web = decode_all(
-            vec![(Ok(ClipBytes::from(Arc::<[u8]>::from(MONO))), true)],
+            vec![ClipJob::new(
+                Ok(ClipBytes::from(Arc::<[u8]>::from(MONO))),
+                true,
+            )],
             true,
             Arc::new(AtomicUsize::new(0)),
         );

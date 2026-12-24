@@ -989,6 +989,8 @@ impl<G: Game> Runtime<G> {
         mut on_asset: impl FnMut(&mut T, AssetEvent),
         render: impl FnOnce(&mut T, FrameRender<'_>) -> Result<RenderSample, Error>,
     ) -> Result<(), Error> {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.render_status.begin_frame();
         let mut stepping = false;
         if let Some(debug) = &mut self.debug {
             let action = debug.begin(|edit| self.game.debug_edit(edit));
@@ -1987,6 +1989,35 @@ impl<G: Game> Runtime<G> {
             log::warn!("could not upload a model ahead of its first draw: {error}");
         }
         self.sync_model_pixels(renderer, keep_pixels);
+    }
+
+    /// Tells the renderer which models the game waits for, lets it go on with the materials
+    /// behind the first scene, and tells the game which models still wait. Returns how many
+    /// materials do.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn prepare_later(&self, gpu: &GpuDevice, renderer: &mut Renderer) -> usize {
+        let waiting = renderer.materials_left() > 0;
+        if waiting {
+            renderer.want_models(&self.render_status.asked_models());
+            renderer.prepare_later(gpu);
+        }
+        // A frame that drew the last materials early finished them itself.
+        if waiting || self.render_status.materials_left() > 0 {
+            self.report_materials(renderer);
+        }
+        renderer.materials_left()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn report_materials(&self, renderer: &Renderer) {
+        self.render_status
+            .set_materials(renderer.materials_left(), renderer.waiting_models());
+    }
+
+    /// The models the game asked to have ready, for a renderer that takes over.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn asked_models(&self) -> Vec<crate::render::ModelId> {
+        self.render_status.asked_models()
     }
 
     pub(crate) fn sync_model_pixels(&mut self, renderer: &mut Renderer, keep_pixels: bool) {

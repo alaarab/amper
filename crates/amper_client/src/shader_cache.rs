@@ -6,6 +6,7 @@ use crate::{
 use sha2::{Digest, Sha256};
 use std::{
     fs,
+    io::ErrorKind,
     path::PathBuf,
     sync::atomic::{AtomicUsize, Ordering::Relaxed},
 };
@@ -77,21 +78,24 @@ impl Store {
         payload
     }
 
+    /// Pipelines are built on several threads, and another copy of the game may use the same
+    /// directory. Nobody waits for anyone: each shader has a file of its own, written under a
+    /// name nobody else uses and then renamed. Shaders written at the same moment do not count
+    /// each other, so the directory can end up over its limit by those few.
     fn save(&self, key: &[u8], payload: &[u8]) -> Result<(), Error> {
         if payload.is_empty() || payload.len() > FILE_LIMIT - HEADER {
             return Ok(());
         }
         create_private_dir(&self.dir)?;
-        // Serialize the budget check and atomic write across concurrent game instances.
-        let lock = fs::File::options()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(self.dir.join(".lock"))?;
-        lock.try_lock()?;
         let mut total = (HEADER + payload.len()) as u64;
         for entry in fs::read_dir(&self.dir)? {
-            total = total.saturating_add(entry?.metadata()?.len());
+            let size = match entry?.metadata() {
+                Ok(metadata) => metadata.len(),
+                // Renamed or removed since the directory was read.
+                Err(error) if error.kind() == ErrorKind::NotFound => 0,
+                Err(error) => return Err(error.into()),
+            };
+            total = total.saturating_add(size);
             if total > DIR_LIMIT {
                 return Ok(());
             }
@@ -184,6 +188,53 @@ mod tests {
         );
         assert_eq!(reopened.stats(), (1, 0));
         assert_eq!(store.stats(), (0, 1));
+        Ok(())
+    }
+
+    #[test]
+    fn shaders_finished_at_the_same_time_are_all_kept() {
+        let (root, store) = fixture();
+        // As a second copy of the game has it: its own store on the same directory.
+        let other = Store::new(&Policy::with_root("game", root.0.clone())).unwrap();
+        assert_eq!(store.dir, other.dir);
+        let stores = [&store, &other];
+        let start = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for thread in 0..8u8 {
+                let (store, start) = (stores[usize::from(thread % 2)], &start);
+                scope.spawn(move || {
+                    start.wait();
+                    for shader in 0..8u8 {
+                        store.save(&[thread, shader], b"bytecode").unwrap();
+                    }
+                });
+            }
+        });
+        for thread in 0..8u8 {
+            for shader in 0..8u8 {
+                assert!(store.load(&[thread, shader]).is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn a_store_that_hangs_holds_nothing_up() -> Result<(), Error> {
+        let (_root, store) = fixture();
+        store.save(b"first", b"bytecode")?;
+        // As an older version does while it writes.
+        let lock = fs::File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(store.dir.join(".lock"))?;
+        lock.lock()?;
+        for key in [b"second".as_slice(), b"third"] {
+            store.save(key, b"bytecode")?;
+            assert!(store.load(key).is_some());
+        }
+        lock.unlock()?;
+        store.save(b"fourth", b"bytecode")?;
+        assert!(store.load(b"fourth").is_some());
         Ok(())
     }
 

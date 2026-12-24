@@ -1,5 +1,7 @@
 //! View preparation, resource management and draw pass encoding.
 
+#[cfg(not(target_arch = "wasm32"))]
+mod later;
 mod scatter;
 use std::{
     borrow::Cow,
@@ -24,10 +26,10 @@ use crate::{
     geometry::{
         AssetDefaults, AssetUploadBudget, AssetUploads, GeometryFormat, GpuModel, GpuPrimitive,
         Instance, InstanceFilter, Layouts, LazyPipeline, MaterialBuild, MaterialModule,
-        MaterialPass, MaterialPhase, ModelStyle, Program, ProgramCache, SharedTextures, cull_slack,
-        upload_view, view_entry,
+        MaterialPass, MaterialPhase, ModelStyle, Program, ProgramCache, SharedTextures,
+        TextureUpload, cull_slack, upload_view, view_entry,
     },
-    module_texture::{OwnedTexture, RetainedTexture, TextureHold},
+    module_texture::{OwnedTexture, RetainedTexture, Step, TextureHold, upload_while},
     pipeline_stats::{FramePass, FrameStage, FrameStats, FrameUploads, PipelineCtx},
     post::{DepthCopy, Multiply, Post, SceneMultiplyPass},
     ssao::{Ssao, SsaoTargets},
@@ -88,12 +90,6 @@ fn model_programs(
 fn upload_bytes(model: &amper_assets::Model) -> usize {
     let clips: usize = model.clips.iter().map(amper_assets::Clip::heap_bytes).sum();
     model.heap_bytes() - clips
-}
-
-/// Pipelines made so far, and the milliseconds that took.
-fn pipeline_totals(collector: &crate::pipeline_stats::PipelineCollector) -> (usize, f64) {
-    let made = collector.startup_stats();
-    (collector.counts().total(), made.creation_ms)
 }
 
 /// A posed bound: (model, LOD, palette base) and the sphere that holds every skinned vertex.
@@ -377,6 +373,12 @@ pub struct Renderer {
     warmup: Option<(usize, std::time::Duration)>,
     /// A batched warm-up still in progress: see [`Renderer::warm_step`].
     pending_warmup: Option<PendingWarmup>,
+    /// See [`Renderer::leave_unused_variants`].
+    #[cfg(not(target_arch = "wasm32"))]
+    variants_on_use: bool,
+    /// See [`RenderSetup::warm_debug_views`].
+    #[cfg(not(target_arch = "wasm32"))]
+    debug_views: bool,
     stock_programs: usize,
     staged_models: Vec<ModelId>,
     startup_materials: VecDeque<LazyPipeline>,
@@ -414,6 +416,90 @@ pub(crate) struct ModuleUpload {
     view: TextureView,
 }
 
+impl ModuleUpload {
+    fn new(gpu: &GpuCx<'_>, view: TextureView) -> Self {
+        Self {
+            device: gpu.device.clone(),
+            token: gpu.token.cloned(),
+            view,
+        }
+    }
+
+    fn is_on(&self, gpu: &GpuCx<'_>) -> bool {
+        same_device(&self.device, self.token.as_ref(), gpu)
+    }
+}
+
+impl OwnedTexture<ModuleUpload> {
+    /// This texture's view on `uploads`' device, uploaded now if that device lacks it.
+    fn view(&self, uploads: &AssetUploads<'_>) -> Result<TextureView, Error> {
+        self.upload(
+            |made| made.is_on(uploads.gpu),
+            |pixels| {
+                Ok(ModuleUpload::new(
+                    uploads.gpu,
+                    upload_view(uploads, pixels)?,
+                ))
+            },
+        )
+        .map(|made| made.view)
+    }
+
+    /// The next step of an upload to `uploads`' device. Pixels the setup holds go in one.
+    fn step(
+        &self,
+        half: Option<HalfDone>,
+        uploads: &AssetUploads<'_>,
+    ) -> Result<Step<HalfDone>, Error> {
+        Ok(Step::Part(match half {
+            None => match self.open()? {
+                Some(decoder) => HalfDone::Decoding(decoder),
+                None => {
+                    self.view(uploads)?;
+                    return Ok(Step::Done);
+                }
+            },
+            Some(HalfDone::Decoding(mut decoder)) => {
+                if decoder.step().map_err(|error| self.source_failed(error))? {
+                    HalfDone::Uploading(TextureUpload::new(uploads, decoder.finish()?)?)
+                } else {
+                    HalfDone::Decoding(decoder)
+                }
+            }
+            Some(HalfDone::Uploading(mut upload)) => match upload.step(uploads) {
+                Some(view) => {
+                    self.set_upload(ModuleUpload::new(uploads.gpu, view));
+                    return Ok(Step::Done);
+                }
+                None => HalfDone::Uploading(upload),
+            },
+        }))
+    }
+}
+
+/// A module texture between two calls of `RenderSetup::upload_ahead`. There is one at most, so
+/// only one texture's pixels are in memory.
+enum HalfDone {
+    Decoding(amper_assets::TextureDecoder),
+    Uploading(TextureUpload),
+}
+
+/// [`upload_while`] on `uploads`' device.
+fn upload_owned<'a>(
+    textures: impl IntoIterator<Item = &'a OwnedTexture<ModuleUpload>>,
+    half: &mut Option<(usize, HalfDone)>,
+    uploads: &AssetUploads<'_>,
+    time_left: impl Fn() -> bool,
+) -> Result<bool, Error> {
+    upload_while(
+        textures,
+        half,
+        time_left,
+        |made| made.is_on(uploads.gpu),
+        |texture, half| texture.step(half, uploads),
+    )
+}
+
 impl crate::RenderSetup {
     /// The current device's module-owned texture, for streaming updates after renderer creation.
     /// Index zero is group 1 binding 6. Reacquire when rebuilding on another device.
@@ -430,6 +516,10 @@ impl crate::RenderSetup {
 }
 
 impl ModuleEntry {
+    pub(crate) fn has_unread(&self) -> bool {
+        self.owned.iter().any(OwnedTexture::unread)
+    }
+
     pub(crate) fn cpu_bytes(
         &self,
         count_textures: impl FnOnce(&[Arc<amper_assets::Texture>]) -> usize,
@@ -469,24 +559,10 @@ impl ModuleEntry {
         uploads: &AssetUploads<'_>,
         cache: &mut ProgramCache,
     ) -> Result<Vec<TextureView>, Error> {
-        let gpu = uploads.gpu;
         let mut views = self
             .owned
             .iter()
-            .map(|texture| {
-                texture
-                    .upload(
-                        |made| same_device(&made.device, made.token.as_ref(), gpu),
-                        |pixels| {
-                            Ok(ModuleUpload {
-                                device: gpu.device.clone(),
-                                token: gpu.token.cloned(),
-                                view: upload_view(uploads, pixels)?,
-                            })
-                        },
-                    )
-                    .map(|made| made.view)
-            })
+            .map(|texture| texture.view(uploads))
             .collect::<Result<Vec<_>, Error>>()?;
         views.extend(cache.shared_textures(uploads, &self.shared)?);
         Ok(views)
@@ -508,7 +584,14 @@ pub(crate) struct StaticModel {
 }
 
 enum StaticModelData {
-    Pending(Box<amper_assets::Model>, Vec<Arc<amper_assets::Texture>>),
+    /// Dropped by the upload, with the sources and the bytes they hold.
+    Pending {
+        model: Box<amper_assets::Model>,
+        textures: Vec<Arc<amper_assets::Texture>>,
+        /// Textures read from their source at the upload, each with its place among the
+        /// bindings, in order.
+        unread: Vec<(usize, OwnedTexture<ModuleUpload>)>,
+    },
     Uploaded {
         device: Device,
         /// The uploading device's identity, when its context named one.
@@ -516,7 +599,8 @@ enum StaticModelData {
         model: GpuModel,
         extra: Vec<TextureView>,
         /// Identity of each extra texture's source, so a same-device rebuild can seed a
-        /// new renderer's cache before its modules upload the same `Arc`s again.
+        /// new renderer's cache before its modules upload the same `Arc`s again. Empty for a
+        /// texture that came from a [`TextureSource`](crate::TextureSource).
         sources: Vec<std::sync::Weak<amper_assets::Texture>>,
     },
 }
@@ -535,35 +619,75 @@ pub(crate) struct UploadedAhead {
     device: Device,
     token: Option<crate::DeviceToken>,
     textures: SharedTextures,
+    /// Registrations, modules first, whose textures are all on the device. The next call goes on
+    /// behind them.
+    finished: usize,
+    /// The texture the last call stopped in, with its place among those the first unfinished
+    /// registration owns.
+    half: Option<(usize, HalfDone)>,
+}
+
+impl UploadedAhead {
+    /// The registrations changed, so the next call looks at all of them again.
+    pub(crate) fn start_over(&mut self) {
+        self.finished = 0;
+        self.half = None;
+    }
 }
 
 impl crate::RenderSetup {
     /// Uploads the textures of the game's materials before the renderer is built, for about
     /// `budget` a call. True once none are left. Building then binds these views.
+    ///
+    /// A call takes no step after `budget`, but finishes the one it is at. Any budget above zero
+    /// is enough for one step. The next call goes on in the same texture. One step is a slice of
+    /// about 65,000 pixels of a PNG or of a smaller level, or up to 4 MiB of one level's upload.
+    /// Some steps cannot be split and take as long as they take: the callback of
+    /// [`TextureSource::new`](crate::TextureSource::new), a KTX2 or an interlaced PNG, and the
+    /// upload of a texture whose pixels the setup holds or shares.
+    ///
+    /// Another registration or another device drops a texture that is half done, and so does
+    /// building the renderer: its source is then read again.
     /// # Errors
-    /// Propagates texture upload failures, including invalid mip data.
+    /// Propagates texture upload failures, including invalid mip data and failed sources.
     pub fn upload_ahead(
         &self,
         gpu: &GpuCx<'_>,
         budget: std::time::Duration,
     ) -> Result<bool, Error> {
         let started = Instant::now();
+        let first = std::cell::Cell::new(!budget.is_zero());
+        self.upload_ahead_while(gpu, || first.replace(false) || started.elapsed() < budget)
+    }
+
+    fn upload_ahead_while(
+        &self,
+        gpu: &GpuCx<'_>,
+        time_left: impl Fn() -> bool,
+    ) -> Result<bool, Error> {
         let mut slot = self
             .ahead
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut cache = ProgramCache::default();
+        let mut finished = 0;
+        let mut half = None;
         if let Some(ahead) = slot
             .take()
             .filter(|ahead| same_device(&ahead.device, ahead.token.as_ref(), gpu))
         {
             cache.take_ahead(ahead.textures);
+            finished = ahead.finished;
+            half = ahead.half;
         }
         let limit = AssetUploadBudget::new(gpu.device);
         let uploads = AssetUploads::new(gpu, &limit);
         let mut upload = |textures: &[Arc<amper_assets::Texture>]| {
             for texture in textures {
-                if started.elapsed() >= budget {
+                if cache.holds(texture) {
+                    continue;
+                }
+                if !time_left() {
                     return Ok(false);
                 }
                 cache.upload_ahead(&uploads, texture)?;
@@ -571,39 +695,74 @@ impl crate::RenderSetup {
             Ok::<_, Error>(true)
         };
         let mut done = true;
-        for entry in &self.modules {
-            done = done && upload(&entry.shared)?;
+        for entry in self.modules.iter().skip(finished) {
+            done = upload_owned(&entry.owned, &mut half, &uploads, &time_left)?
+                && upload(&entry.shared)?;
+            if !done {
+                break;
+            }
+            half = None;
+            finished += 1;
         }
-        for model in &self.static_models {
+        let models = finished.saturating_sub(self.modules.len());
+        for model in self.static_models.iter().skip(models) {
+            if !done {
+                break;
+            }
             let data = model
                 .data
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let StaticModelData::Pending(_, textures) = &*data {
-                done = done && upload(textures)?;
+            if let StaticModelData::Pending {
+                textures, unread, ..
+            } = &*data
+            {
+                let unread = unread.iter().map(|(_, texture)| texture);
+                done = upload_owned(unread, &mut half, &uploads, &time_left)? && upload(textures)?;
+            }
+            if done {
+                finished += 1;
+                half = None;
             }
         }
         *slot = Some(UploadedAhead {
             device: gpu.device.clone(),
             token: gpu.token.cloned(),
             textures: cache.into_textures(),
+            finished,
+            half,
         });
         Ok(done)
     }
 }
 
 impl StaticModel {
-    /// Packages a model, shader module and shared textures under an existing model ID.
+    /// Packages a model and shader module under an existing model ID. The module's own textures
+    /// bind first, then the shared ones.
     pub fn new(
         id: ModelId,
         model: amper_assets::Model,
-        module: MaterialModule,
-        textures: Vec<Arc<amper_assets::Texture>>,
+        mut module: MaterialModule,
+        mut shared: Vec<Arc<amper_assets::Texture>>,
     ) -> Self {
+        let mut unread = Vec::new();
+        let mut textures = Vec::new();
+        for (place, texture) in module.textures.drain(..).enumerate() {
+            if texture.unread() {
+                unread.push((place, OwnedTexture::new(texture)));
+            } else {
+                textures.push(Arc::new(texture.texture));
+            }
+        }
+        textures.append(&mut shared);
         Self {
             id,
             module,
-            data: Mutex::new(StaticModelData::Pending(Box::new(model), textures)),
+            data: Mutex::new(StaticModelData::Pending {
+                model: Box::new(model),
+                textures,
+                unread,
+            }),
         }
     }
 
@@ -619,11 +778,20 @@ impl StaticModel {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.module.cpu_bytes()
             + match &*data {
-                StaticModelData::Pending(model, textures) => {
+                StaticModelData::Pending {
+                    model,
+                    textures,
+                    unread,
+                } => {
                     size_of_val(model.as_ref())
                         + model.heap_bytes()
                         + vec_bytes(textures)
                         + count_textures(textures)
+                        + vec_bytes(unread)
+                        + unread
+                            .iter()
+                            .map(|(_, texture)| texture.cpu_bytes())
+                            .sum::<usize>()
                 }
                 StaticModelData::Uploaded {
                     model,
@@ -645,7 +813,7 @@ impl StaticModel {
             .data
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let StaticModelData::Pending(_, textures) = &*data {
+        if let StaticModelData::Pending { textures, .. } = &*data {
             retained.extend(
                 textures
                     .iter()
@@ -653,6 +821,15 @@ impl StaticModel {
                     .map(|texture| shared_retained(texture, TextureHold::UntilUpload)),
             );
         }
+    }
+
+    pub(crate) fn has_unread(&self) -> bool {
+        let data = self
+            .data
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        matches!(&*data, StaticModelData::Pending { unread, .. }
+            if unread.iter().any(|(_, texture)| texture.unread()))
     }
 
     /// Reuses this model's already uploaded views in a new renderer's cache, when it runs on
@@ -695,7 +872,16 @@ impl StaticModel {
             .lock()
             .map_err(|_| "static model upload did not finish")?;
         let extra = match &*data {
-            StaticModelData::Pending(_, textures) => cache.shared_textures(uploads, textures)?,
+            StaticModelData::Pending {
+                textures, unread, ..
+            } => {
+                let mut views = cache.shared_textures(uploads, textures)?;
+                // In order, so each one moves the views behind it to their place.
+                for (place, texture) in unread {
+                    views.insert(*place, texture.view(uploads)?);
+                }
+                views
+            }
             StaticModelData::Uploaded {
                 device,
                 token,
@@ -723,8 +909,15 @@ impl StaticModel {
             &self.module.fallback(),
         )?);
         match &*data {
-            StaticModelData::Pending(model, textures) => {
-                let sources = textures.iter().map(Arc::downgrade).collect();
+            StaticModelData::Pending {
+                model,
+                textures,
+                unread,
+            } => {
+                let mut sources: Vec<_> = textures.iter().map(Arc::downgrade).collect();
+                for (place, _) in unread {
+                    sources.insert(*place, std::sync::Weak::new());
+                }
                 let model = GpuModel::upload(
                     uploads,
                     model,
@@ -773,11 +966,17 @@ pub struct WarmupProgress {
 }
 
 struct PendingWarmup {
-    /// Programs whose pipelines [`Renderer::prepare_step`] has created.
+    /// The programs the first scene waits for, in the order they are built and drawn.
+    order: Vec<usize>,
+    /// Those of `order` whose pipelines [`Renderer::prepare_step`] has created.
     prepared: usize,
+    /// Those of `order` that are drawn.
     next: usize,
     draws: usize,
     started: Instant,
+    /// Every other program.
+    #[cfg(not(target_arch = "wasm32"))]
+    later: later::Later,
 }
 
 impl Renderer {
@@ -864,7 +1063,10 @@ impl Renderer {
             || setup
                 .pipelines_on_demand
                 .unwrap_or(cfg!(target_arch = "wasm32"));
-        let warmup_started = (setup.warm_pipelines && !on_demand).then(Instant::now);
+        // Naming the first scene's models asks for the warm-up in front of that scene.
+        let names_first = warmup == Warmup::Batched && setup.has_warm_first();
+        let warmup_started =
+            ((setup.warm_pipelines || names_first) && !on_demand).then(Instant::now);
         let features = device.features();
         let texture_palette = device.limits().max_storage_buffers_per_shader_stage == 0;
         if texture_palette {
@@ -1182,10 +1384,15 @@ impl Renderer {
         #[cfg(not(target_arch = "wasm32"))]
         let ahead = std::thread::scope(|scope| {
             let effects = (workers > 1).then(|| {
-                scope.spawn(|| {
-                    amper_client_core::heap_scope!(Render);
-                    (build_ssao(), build_effects())
-                })
+                // A system that refuses the thread leaves its part to this one, below.
+                std::thread::Builder::new()
+                    .name("effect pipelines".into())
+                    .spawn_scoped(scope, || {
+                        amper_client_core::heap_scope!(Render);
+                        (build_ssao(), build_effects())
+                    })
+                    .inspect_err(|error| log::warn!("could not start a pipeline thread: {error}"))
+                    .ok()
             });
             // Stock passes can be planned individually. Game materials
             // need validation scopes around a whole program below.
@@ -1199,7 +1406,7 @@ impl Renderer {
                     .map(|module| (module, 0)),
                 workers,
             );
-            effects.map(|effects| {
+            effects.flatten().map(|effects| {
                 effects
                     .join()
                     .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
@@ -1338,7 +1545,10 @@ impl Renderer {
             ..Default::default()
         });
         #[cfg(not(target_arch = "wasm32"))]
-        let (ssao, effects) = ahead.unwrap_or_else(|| (ssao, build_effects()));
+        let (ssao, effects) = ahead.unwrap_or_else(|| {
+            let ssao = if workers < 2 { ssao } else { build_ssao() };
+            (ssao, build_effects())
+        });
         #[cfg(target_arch = "wasm32")]
         let effects = build_effects();
         let (depth_copy, bloom, post, multiply, scene_multiply) = effects?;
@@ -1459,7 +1669,7 @@ impl Renderer {
             model_upload_bytes: 0,
             draw_upload_budget: None,
             // Setup made these, not a frame.
-            counted_pipelines: pipeline_totals(&collector),
+            counted_pipelines: collector.in_frames(),
             point_lights: quality.map_or(preset.point_light_budget(), |q| q.point_lights.min(32)),
             capture_classes: setup
                 .capture_classes
@@ -1516,15 +1726,26 @@ impl Renderer {
                 .flatten(),
             warmup: None,
             pending_warmup: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            variants_on_use: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            debug_views: setup.warm_debug_views,
             warming: false,
             collector: collector.clone(),
         };
         if let Some(started) = warmup_started {
+            #[cfg(not(target_arch = "wasm32"))]
+            let (order, later) = renderer.split_warmup(warmup, &setup.warm_first);
+            #[cfg(target_arch = "wasm32")]
+            let order = (0..renderer.programs.len()).collect();
             renderer.pending_warmup = Some(PendingWarmup {
+                order,
                 prepared: 0,
                 next: 0,
                 draws: 0,
                 started,
+                #[cfg(not(target_arch = "wasm32"))]
+                later,
             });
             if warmup == Warmup::Now {
                 while renderer.warm_step(gpu, usize::MAX)?.is_some() {}
@@ -1533,8 +1754,21 @@ impl Renderer {
         Ok(renderer)
     }
 
-    /// Creates the pipelines of the next `programs` material programs of a [`Warmup::Batched`]
-    /// renderer, with their preview-target variants, without drawing anything. Returns how many
+    /// Whether [`prepare_step`](Self::prepare_step) leaves the debug views of game materials to
+    /// their first use, and on a preset that draws no diffuse scattering that variant too. Off
+    /// by default, so a shader error in one of them is found while loading and the material is
+    /// replaced. When on, it is a warning at the first use. The shell turns it on in builds
+    /// without debug assertions. It stays off for a game that called
+    /// [`RenderSetup::warm_debug_views`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn leave_unused_variants(&mut self, on: bool) {
+        self.variants_on_use = on && !self.debug_views;
+    }
+
+    /// Creates the pipelines of the next `programs` material programs the first scene of a
+    /// [`Warmup::Batched`] renderer waits for (all of them unless [`RenderSetup::warm_first`]
+    /// names some), with their preview-target variants, without drawing anything. Outside the
+    /// browser several threads build them, and all are finished on return. Returns how many
     /// programs are prepared, or `None` when no warm-up is pending. Creating needs the GPU to
     /// answer each compile; drawing is what waits for a driver to finish the pipelines, so a
     /// browser prepares every program in short steps and then draws them all with
@@ -1542,25 +1776,54 @@ impl Renderer {
     pub fn prepare_step(&mut self, gpu: &GpuCx<'_>, programs: usize) -> Option<WarmupProgress> {
         amper_client_core::heap_scope!(Render);
         let pending = self.pending_warmup.as_mut()?;
-        let total = self.programs.len();
+        let total = pending.order.len();
         let end = pending.prepared.saturating_add(programs).min(total);
-        let range = pending.prepared..end;
+        let chosen: BTreeSet<usize> = pending.order[pending.prepared..end]
+            .iter()
+            .copied()
+            .collect();
         pending.prepared = end;
-        self.resolve_programs(gpu, range.clone());
-        for program in &self.programs[range] {
-            for pipeline in &program.pipelines {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.build_pipelines(gpu, &chosen, true);
+        self.resolve_programs(gpu, &chosen);
+        // What is left on native: the stock program of a material that was just rejected.
+        self.finish_pipelines(gpu, &chosen);
+        Some(WarmupProgress { done: end, total })
+    }
+
+    /// Builds the pipelines these programs still lack.
+    fn finish_pipelines(&self, gpu: &GpuCx<'_>, programs: &BTreeSet<usize>) {
+        for &program in programs {
+            for pipeline in &self.programs[program].pipelines {
                 pipeline.gpu.get();
                 pipeline.target(gpu.device, &self.format, &self.collector, gpu.cache);
             }
         }
-        Some(WarmupProgress { done: end, total })
+        #[cfg(not(target_arch = "wasm32"))]
+        self.finish_debug_views(gpu, programs);
+    }
+
+    /// Builds the debug pipelines a game asked for. Those of its own materials are there: they
+    /// were checked with the material.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn finish_debug_views(&self, gpu: &GpuCx<'_>, programs: &BTreeSet<usize>) {
+        if !self.debug_views {
+            return;
+        }
+        let ctx = PipelineCtx::with_cache(gpu.device, &self.collector, gpu.cache);
+        for &program in programs {
+            for pipeline in &self.programs[program].pipelines {
+                pipeline.debug(ctx, &self.format);
+            }
+        }
     }
 
     /// Draws the next `programs` material programs of a [`Warmup::Batched`] renderer once,
     /// with the built-in passes, in one submission. Returns the progress after this batch,
-    /// or `None` once every program has been drawn (the call that finishes records
-    /// [`pipeline_warmup`](Self::pipeline_warmup)). A caller waits for each submission
-    /// before the next batch, so a software GPU compiles a bounded number at a time.
+    /// or `None` once every program the first scene waits for has been drawn (the call that
+    /// finishes the last program of all records [`pipeline_warmup`](Self::pipeline_warmup)). Once
+    /// a frame was presented, it is an error if the GPU takes longer than 10 seconds and one more for each program. A
+    /// caller waits for each submission before the next batch, so a software GPU compiles a bounded number at a time.
     pub fn warm_step(
         &mut self,
         gpu: &GpuCx<'_>,
@@ -1577,7 +1840,11 @@ impl Renderer {
     /// Returns a rendering error if the batch could not be encoded.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn submit_warm_step(&mut self, gpu: &GpuCx<'_>, programs: usize) -> Result<bool, Error> {
-        if self.pending_warmup.is_none() {
+        if self
+            .pending_warmup
+            .as_ref()
+            .is_none_or(|pending| pending.next == pending.order.len())
+        {
             return Ok(false);
         }
         self.warm_batch(gpu, programs, false)?;
@@ -1594,18 +1861,26 @@ impl Renderer {
         let Some(pending) = &self.pending_warmup else {
             return Ok(None);
         };
-        let total = self.programs.len();
-        let range = pending.next..pending.next.saturating_add(programs.max(1)).min(total);
-        self.resolve_programs(gpu, range.clone());
-        let draws = self.draw_warm_batch(gpu, self.output, range.clone(), wait)?;
+        let total = pending.order.len();
+        if pending.next == total {
+            return Ok(None);
+        }
+        let done = pending.next.saturating_add(programs.max(1)).min(total);
+        let chosen = pending.order[pending.next..done].to_vec();
+        let programs: BTreeSet<usize> = chosen.iter().copied().collect();
+        self.resolve_programs(gpu, &programs);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.finish_debug_views(gpu, &programs);
+        let draws = self.draw_warm_batch(gpu, self.output, &chosen, wait)?;
         let pending = self.pending_warmup.as_mut().expect("pending warmup");
-        pending.next = range.end;
+        pending.next = done;
         pending.draws += draws;
-        if range.end < total {
-            return Ok(Some(WarmupProgress {
-                done: range.end,
-                total,
-            }));
+        if done < total {
+            return Ok(Some(WarmupProgress { done, total }));
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if pending.later.len() > 0 {
+            return Ok(None);
         }
         let pending = self.pending_warmup.take().expect("pending warmup");
         self.warmup = Some((pending.draws, pending.started.elapsed()));
@@ -1614,14 +1889,14 @@ impl Renderer {
 
     /// How many steps of the start-up warm-up are left: in a browser the pipelines
     /// [`prepare_pack_pipelines`](Self::prepare_pack_pipelines) waits for, elsewhere the
-    /// material programs a [`Warmup::Batched`] renderer has not drawn yet.
+    /// material programs the first scene of a [`Warmup::Batched`] renderer waits for.
     pub fn warmup_waiting(&self) -> usize {
         if cfg!(target_arch = "wasm32") {
             self.startup_materials.len()
         } else {
-            self.pending_warmup.as_ref().map_or(0, |pending| {
-                self.programs.len().saturating_sub(pending.next)
-            })
+            self.pending_warmup
+                .as_ref()
+                .map_or(0, |pending| pending.order.len() - pending.next)
         }
     }
 
@@ -1758,14 +2033,14 @@ impl Renderer {
         output: TextureFormat,
         programs: std::ops::Range<usize>,
     ) -> Result<usize, Error> {
-        self.draw_warm_batch(gpu, output, programs, true)
+        self.draw_warm_batch(gpu, output, &programs.collect::<Vec<_>>(), true)
     }
 
     fn draw_warm_batch(
         &mut self,
         gpu: &GpuCx<'_>,
         output: TextureFormat,
-        programs: std::ops::Range<usize>,
+        programs: &[usize],
         wait: bool,
     ) -> Result<usize, Error> {
         let output = target(
@@ -1785,7 +2060,8 @@ impl Renderer {
             .filter(|id| !self.models.contains_key(id));
         let ids: Vec<_> = available_ids.by_ref().take(programs.len()).collect();
         let uploads = AssetUploads::new(gpu, &self.asset_upload_budget);
-        for (program, &id) in programs.zip(&ids) {
+        let generation = self.models.generation;
+        for (&program, &id) in programs.iter().zip(&ids) {
             let model = GpuModel::upload(
                 &uploads,
                 &dummy,
@@ -1807,8 +2083,11 @@ impl Renderer {
                 [[1.0; 4], [1.0, 0.0, 0.0, 0.0]],
             );
         }
+        // Keep the baked light the scene in view has uploaded.
+        scene.baked_gi = (self.uniforms.bake.as_ref()).and_then(std::sync::Weak::upgrade);
+        let time = FrameTime::default();
         let frame = FrameGpu {
-            time: Default::default(),
+            time,
             size: [if self.format.preset.reduced() { 75 } else { 64 }; 2],
             scene: &scene,
             palettes: &poses,
@@ -1824,6 +2103,21 @@ impl Renderer {
                     label: Some("pipeline warmup"),
                 })
         );
+        // Frames can go on around this picture. Set aside what it would start again.
+        let targets = self.targets.take();
+        let fog = self.fog.take();
+        let gi = std::mem::take(&mut self.gi);
+        let timings = self.timings.take();
+        let ao_previous = self.ao_previous;
+        let shadow_owners = self.local.owners;
+        let stats = (
+            self.frame_stats,
+            self.counted_pipelines,
+            self.model_upload_ms,
+            self.model_uploads,
+            self.model_upload_bytes,
+            self.palette_upload_bytes,
+        );
         self.warming = true;
         let draws = self.encode(
             gpu,
@@ -1833,6 +2127,7 @@ impl Renderer {
             &Assets::default(),
             SceneOverlays::default(),
         );
+        scene.baked_gi = None;
         // Preview targets use their own opaque variants and post pipeline. Draw the same
         // scene into a small target in this submission so the first preview compiles nothing.
         let target_draws = draws.is_ok().then(|| {
@@ -1850,7 +2145,7 @@ impl Renderer {
                             clear: Color::TRANSPARENT,
                             lighting: None,
                         },
-                        time: frame.time,
+                        time,
                         scene: &scene,
                         palettes: &poses,
                     },
@@ -1861,10 +2156,25 @@ impl Renderer {
             )
         });
         self.warming = false;
+        self.targets = targets;
+        self.fog = fog;
+        self.gi = gi;
+        self.timings = timings;
+        self.ao_previous = ao_previous;
+        self.local.owners = shadow_owners;
+        (
+            self.frame_stats,
+            self.counted_pipelines,
+            self.model_upload_ms,
+            self.model_uploads,
+            self.model_upload_bytes,
+            self.palette_upload_bytes,
+        ) = stats;
         for id in ids {
             self.models.edit().remove(&id);
         }
-        self.targets = None;
+        // The models are the ones they were, so what was resolved from them still holds.
+        self.models.generation = generation;
         let draws = draws?;
         target_draws.transpose()?;
         // The warmup uses exactly two bloom levels, which exercise both pipelines once.
@@ -1872,12 +2182,8 @@ impl Renderer {
         let submission = amper_client_core::heap_scope!(Wgpu, gpu.queue.submit([encoder.finish()]));
         #[cfg(not(target_arch = "wasm32"))]
         if wait {
-            let wait = Instant::now();
-            gpu.device.poll(PollType::Wait {
-                submission_index: Some(submission),
-                timeout: None,
-            })?;
-            self.collector.record_warmup_wait(wait.elapsed());
+            self.collector
+                .wait_for_warmup(gpu.device, submission, programs.len())?;
         }
         #[cfg(target_arch = "wasm32")]
         let _ = (submission, wait);
@@ -2271,8 +2577,44 @@ impl Renderer {
         Ok(())
     }
 
-    fn resolve_programs(&mut self, gpu: &GpuCx<'_>, range: std::ops::Range<usize>) {
+    /// Builds the pipelines the pending programs in `chosen` are checked with side by side, and
+    /// with `loaded` those of the other programs there too.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn build_pipelines(&mut self, gpu: &GpuCx<'_>, chosen: &BTreeSet<usize>, loaded: bool) {
+        let gpu = &GpuCx {
+            collector: self.collector.clone(),
+            device: gpu.device,
+            queue: gpu.queue,
+            cache: gpu.cache,
+            token: gpu.token,
+        };
+        let mut pending: Vec<_> = self
+            .pending_programs
+            .iter_mut()
+            .filter(|pending| chosen.contains(&pending.index))
+            .collect();
+        // A pending program's place still holds its stock program, which may never be drawn.
+        let waiting: BTreeSet<usize> = pending.iter().map(|pending| pending.index).collect();
+        let programs = &self.programs;
+        let loaded: Vec<&Program> = chosen
+            .iter()
+            .filter(|index| loaded && !waiting.contains(index))
+            .map(|&index| &programs[index])
+            .collect();
+        crate::geometry::prepare_programs(
+            gpu,
+            &self.format,
+            &mut pending,
+            &loaded,
+            self.variants_on_use,
+            crate::pipeline_stats::warmup_threads(gpu.device),
+        );
+    }
+
+    fn resolve_programs(&mut self, gpu: &GpuCx<'_>, chosen: &BTreeSet<usize>) {
         if !self.pending_programs.is_empty() {
+            #[cfg(not(target_arch = "wasm32"))]
+            self.build_pipelines(gpu, chosen, false);
             use std::task::{Context, Poll, Waker};
             let gpu = &GpuCx {
                 collector: self.collector.clone(),
@@ -2281,11 +2623,11 @@ impl Renderer {
                 cache: gpu.cache,
                 token: gpu.token,
             };
-            let mut changed = false;
+            let mut changed = BTreeSet::new();
             // The browser compiles variants after this check, so keep stock for one it rejects.
             let keep_stock = gpu.device.adapter_info().backend == Backend::BrowserWebGpu;
             for mut pending in std::mem::take(&mut self.pending_programs) {
-                if !range.contains(&pending.index) {
+                if !chosen.contains(&pending.index) {
                     self.pending_programs.push(pending);
                     continue;
                 }
@@ -2303,6 +2645,12 @@ impl Renderer {
                         pending.label,
                         self.format.preset
                     ),
+                    // The error was reported for the material that built it.
+                    Poll::Ready(None) if pending.failed() => log::warn!(
+                        "material {} ({:?}): shares a rejected shader, keeping stock material",
+                        pending.label,
+                        self.format.preset
+                    ),
                     Poll::Ready(None) => {
                         pending.program.variants = self.programs[pending.index].variants;
                         pending.program.emissive = self.programs[pending.index].emissive;
@@ -2311,20 +2659,35 @@ impl Renderer {
                             self.fallback_programs
                                 .push((pending.index, pending.program));
                         }
-                        changed = true;
+                        changed.insert(pending.index);
                     }
                 }
             }
-            if changed {
-                self.rebind_models(gpu);
-            }
+            self.rebind_models(gpu, &changed);
         }
     }
 
-    fn rebind_models(&mut self, gpu: &GpuCx<'_>) {
-        self.variant_bindings.clear();
-        for (_, model) in self.models.edit().values_mut() {
-            model.rebind(gpu, &self.programs, &self.defaults, None);
+    /// Binds the materials of every model that draws with one of these programs again.
+    fn rebind_models(&mut self, gpu: &GpuCx<'_>, programs: &BTreeSet<usize>) {
+        let models: Vec<u32> = self
+            .models
+            .iter()
+            .filter(|(_, (_, model))| {
+                (model.meshes.iter().flat_map(|mesh| &mesh.primitives))
+                    .any(|part| programs.contains(&part.program))
+            })
+            .map(|(&id, _)| id)
+            .collect();
+        if models.is_empty() {
+            return;
+        }
+        self.variant_bindings
+            .retain(|(id, _), _| models.binary_search(id).is_err());
+        let loaded = self.models.edit();
+        for id in &models {
+            if let Some((_, model)) = loaded.get_mut(id) {
+                model.rebind(gpu, &self.programs, &self.defaults, None);
+            }
         }
     }
 
@@ -2332,7 +2695,7 @@ impl Renderer {
     /// skipped in the frame that found out.
     fn replace_failed_programs(&mut self, gpu: &GpuCx<'_>) {
         let programs = &mut self.programs;
-        let before = self.fallback_programs.len();
+        let mut changed = BTreeSet::new();
         self.fallback_programs.retain_mut(|(index, stock)| {
             let program = &mut programs[*index];
             if !program.failed() {
@@ -2341,17 +2704,22 @@ impl Renderer {
             stock.variants = program.variants;
             stock.emissive = program.emissive;
             std::mem::swap(program, stock);
+            changed.insert(*index);
             false
         });
-        if self.fallback_programs.len() != before {
-            self.rebind_models(gpu);
+        if !changed.is_empty() {
+            self.rebind_models(gpu, &changed);
         }
     }
 
     /// Applies queued streamed events until the frame's upload or decode budget is spent.
     /// The next mip can cross the budget, which lets large authored mips make progress.
     fn pump_stream(&mut self, gpu: &GpuCx<'_>) {
-        self.resolve_programs(gpu, 0..self.programs.len());
+        // Behind a warm-up `prepare_later` and `finish_drawn` do this.
+        let waits = cfg!(not(target_arch = "wasm32")) && self.pending_warmup.is_some();
+        if !waits && !self.pending_programs.is_empty() {
+            self.resolve_programs(gpu, &(0..self.programs.len()).collect());
+        }
         self.replace_failed_programs(gpu);
         #[cfg(all(debug_assertions, feature = "dev", not(target_arch = "wasm32")))]
         self.poll_shaders(gpu);
@@ -2398,6 +2766,8 @@ impl Renderer {
                 self.uploads.push((ModelId(id), revision));
             }
         }
+        #[cfg(all(debug_assertions, feature = "dev", not(target_arch = "wasm32")))]
+        self.take_edits(previous);
         self.model_copies.append(&mut previous.model_copies);
         self.failed_models.append(&mut previous.failed_models);
         self.reload_requests.append(&mut previous.reload_requests);
@@ -2715,6 +3085,8 @@ impl Renderer {
     ) -> Result<usize, Error> {
         let prep = Instant::now();
         self.target_pass(target)?;
+        #[cfg(not(target_arch = "wasm32"))]
+        self.finish_drawn(gpu, frame.scene);
         let view = &frame.view;
         let frame = FrameGpu {
             time: frame.time,
@@ -3102,6 +3474,8 @@ impl Renderer {
         stats: &mut FrameStats,
     ) -> Result<usize, Error> {
         let prep = Instant::now();
+        #[cfg(not(target_arch = "wasm32"))]
+        self.finish_drawn(gpu, frame.scene);
         let resized = self
             .uniforms
             .grid
@@ -4406,10 +4780,10 @@ impl Renderer {
 
     fn finish_stats(&mut self, mut stats: FrameStats) {
         stats.model_upload_ms = std::mem::take(&mut self.model_upload_ms);
-        let now = pipeline_totals(&self.collector);
+        let now = self.collector.in_frames();
         let before = std::mem::replace(&mut self.counted_pipelines, now);
         stats.pipelines = now.0 - before.0;
-        stats.pipeline_ms = now.1 - before.1;
+        stats.pipeline_ms = (now.1 - before.1).max(0.0);
         self.frame_stats = stats;
     }
 
@@ -8337,6 +8711,337 @@ pub(crate) mod shared_texture_tests {
         );
         // The hook stays set for the next loss.
         assert!(setup.reload_static_models()?);
+        Ok(())
+    }
+
+    /// Textures known by source alone are read when they upload ahead, in time slices, and the
+    /// renderer binds those uploads in the order the modules list them.
+    #[test]
+    fn textures_known_by_source_upload_ahead_and_bind_in_order() -> Result<(), Error> {
+        use std::{
+            sync::atomic::{AtomicUsize, Ordering},
+            time::Duration,
+        };
+
+        use crate::{ModuleTexture, TextureSource};
+
+        let reads = Arc::new(AtomicUsize::new(0));
+        let sized = |name: &str, size: u32| {
+            let reads = Arc::clone(&reads);
+            let source = TextureSource::new(move || {
+                reads.fetch_add(1, Ordering::Relaxed);
+                let mut texture = texture();
+                texture.mips[0] = amper_assets::Mip {
+                    width: size,
+                    height: size,
+                    bytes: vec![255; (size * size * 4) as usize],
+                };
+                Ok(texture)
+            });
+            ModuleTexture::from_source(name, source)
+        };
+        let mut setup = RenderSetup::default();
+        setup.register_model(ModelId(0xffa1), quad());
+        setup.set_material_module(
+            ModelId(0xffa1),
+            MaterialModule {
+                textures: vec![sized("first", 8), texture().into()],
+                ..sampled_module()
+            },
+        );
+        setup.register_static_model(
+            ModelId(0xffa2),
+            quad(),
+            MaterialModule {
+                textures: vec![texture().into(), sized("second", 16), sized("third", 32)],
+                ..sampled_module()
+            },
+            vec![Arc::new(texture())],
+        );
+
+        let (device, queue) = device()?;
+        let gpu = GpuCx::new(&device, &queue);
+        assert!(!setup.upload_ahead(&gpu, Duration::ZERO)?);
+        assert_eq!(reads.load(Ordering::Relaxed), 0);
+        assert!(setup.has_textures_to_decode());
+        assert!(setup.upload_ahead(&gpu, Duration::MAX)?);
+        assert_eq!(reads.load(Ordering::Relaxed), 3);
+        assert!(!setup.has_textures_to_decode());
+
+        for _ in 0..2 {
+            let renderer =
+                Renderer::new(&gpu, wgpu::TextureFormat::Rgba8Unorm, Preset::High, &setup)?;
+            let widths = renderer
+                .programs
+                .iter()
+                .map(|program| program.extra().iter().map(|view| view.texture().width()))
+                .map(Iterator::collect::<Vec<u32>>)
+                .filter(|widths| !widths.is_empty())
+                .collect::<Vec<_>>();
+            assert_eq!(widths, [vec![8, 2], vec![2, 16, 32, 2]]);
+        }
+        assert_eq!(
+            reads.load(Ordering::Relaxed),
+            3,
+            "a renderer reads none again"
+        );
+        assert_eq!(
+            Arc::strong_count(&reads),
+            2,
+            "the static model let go of its sources, the module keeps its own"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_call_goes_on_behind_the_shared_textures_that_are_there() -> Result<(), Error> {
+        let (device, queue) = device()?;
+        let gpu = GpuCx::new(&device, &queue);
+        let setup = || {
+            let mut setup = RenderSetup::default();
+            setup.register_static_model(
+                ModelId(0xffa9),
+                quad(),
+                sampled_module(),
+                (0..4).map(|_| Arc::new(texture())).collect(),
+            );
+            setup
+        };
+        let (stepped, short) = (setup(), setup());
+        for call in 1..=4 {
+            let left = std::cell::Cell::new(true);
+            let done = stepped.upload_ahead_while(&gpu, || left.replace(false))?;
+            assert_eq!(done, call == 4);
+        }
+        // However short the time, a call takes a step.
+        let calls = (0..4)
+            .map(|_| short.upload_ahead(&gpu, std::time::Duration::from_nanos(1)))
+            .collect::<Result<Vec<_>, Error>>()?;
+        assert!(calls.contains(&true));
+        Ok(())
+    }
+
+    #[test]
+    fn a_material_registered_after_an_upload_ahead_is_uploaded_too() -> Result<(), Error> {
+        use std::{
+            sync::atomic::{AtomicUsize, Ordering},
+            time::Duration,
+        };
+
+        use crate::{ModuleTexture, TextureSource};
+
+        let reads = Arc::new(AtomicUsize::new(0));
+        let module = || {
+            let reads = Arc::clone(&reads);
+            let source = TextureSource::new(move || {
+                reads.fetch_add(1, Ordering::Relaxed);
+                Ok(texture())
+            });
+            MaterialModule {
+                textures: vec![ModuleTexture::from_source("mask", source)],
+                ..sampled_module()
+            }
+        };
+        let (device, queue) = device()?;
+        let gpu = GpuCx::new(&device, &queue);
+        let mut setup = RenderSetup::default();
+        setup.set_material_module(ModelId(0xffa4), module());
+        setup.register_static_model(ModelId(0xffa5), quad(), module(), Vec::new());
+        assert!(setup.upload_ahead(&gpu, Duration::MAX)?);
+        assert_eq!(reads.load(Ordering::Relaxed), 2);
+        assert!(setup.upload_ahead(&gpu, Duration::ZERO)?, "none is left");
+
+        // A new material under the first ID, then one more model.
+        setup.set_material_module(ModelId(0xffa4), module());
+        assert!(!setup.upload_ahead(&gpu, Duration::ZERO)?);
+        assert!(setup.upload_ahead(&gpu, Duration::MAX)?);
+        assert_eq!(reads.load(Ordering::Relaxed), 3);
+        setup.register_static_model(ModelId(0xffa6), quad(), module(), Vec::new());
+        assert!(!setup.upload_ahead(&gpu, Duration::ZERO)?);
+        assert!(setup.upload_ahead(&gpu, Duration::MAX)?);
+        assert_eq!(reads.load(Ordering::Relaxed), 4);
+        Ok(())
+    }
+
+    /// Every level of `view`'s texture, tightly packed. Only these builds can copy from it.
+    #[cfg(all(debug_assertions, feature = "dev"))]
+    pub(crate) fn levels(gpu: &GpuCx<'_>, view: &TextureView) -> Result<Vec<Vec<u8>>, Error> {
+        let texture = view.texture();
+        let mut levels = Vec::new();
+        for level in 0..texture.mip_level_count() {
+            let [width, height] =
+                [texture.width(), texture.height()].map(|side| (side >> level).max(1));
+            let stride = (width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+            let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size: u64::from(stride * height),
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let mut encoder = gpu.device.create_command_encoder(&Default::default());
+            encoder.copy_texture_to_buffer(
+                wgpu::TexelCopyTextureInfo {
+                    mip_level: level,
+                    ..texture.as_image_copy()
+                },
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &buffer,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(stride),
+                        rows_per_image: None,
+                    },
+                },
+                extent([width, height]),
+            );
+            gpu.queue.submit([encoder.finish()]);
+            let (tx, rx) = std::sync::mpsc::channel();
+            let slice = buffer.slice(..);
+            slice.map_async(wgpu::MapMode::Read, move |result| {
+                let _ = tx.send(result);
+            });
+            gpu.device.poll(wgpu::PollType::wait_indefinitely())?;
+            rx.recv()??;
+            let bytes = slice.get_mapped_range()?;
+            let rows = bytes.chunks(stride as usize);
+            levels.push(
+                rows.flat_map(|row| &row[..width as usize * 4])
+                    .copied()
+                    .collect(),
+            );
+        }
+        Ok(levels)
+    }
+
+    #[cfg(all(debug_assertions, feature = "dev"))]
+    #[test]
+    fn a_texture_uploaded_a_step_a_call_equals_one_uploaded_at_once() -> Result<(), Error> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use amper_assets::{Texture, TextureDecoder, TextureUsage};
+
+        use crate::{ModuleTexture, TextureSource};
+
+        // Odd sides, and a first level above the 4 MiB one step uploads.
+        let (width, height) = (1333, 801);
+        let mut png = Vec::new();
+        let mut encoder = png::Encoder::new(&mut png, width, height);
+        encoder.set_color(png::ColorType::Rgb);
+        let pixels: Vec<u8> = (0..width * height * 3)
+            .map(|i| (i.wrapping_mul(0x9E37_79B1) >> 24) as u8)
+            .collect();
+        encoder.write_header()?.write_image_data(&pixels)?;
+        let png: Arc<[u8]> = png.into();
+
+        let opened = Arc::new(AtomicUsize::new(0));
+        let in_steps = {
+            let (png, opened) = (Arc::clone(&png), Arc::clone(&opened));
+            TextureSource::in_steps(move || {
+                opened.fetch_add(1, Ordering::Relaxed);
+                Ok(TextureDecoder::new(
+                    "map",
+                    TextureUsage::Color,
+                    Arc::clone(&png),
+                ))
+            })
+        };
+        let decode = move || {
+            let mut texture = Texture::from_bytes("map".into(), TextureUsage::Color, &png)?;
+            texture.generate_mips();
+            Ok::<_, Error>(texture)
+        };
+        let expected: Vec<Vec<u8>> = decode()?.mips.into_iter().map(|mip| mip.bytes).collect();
+        let setup = |source| {
+            let mut setup = RenderSetup::default();
+            setup.register_model(ModelId(0xffa7), quad());
+            setup.set_material_module(
+                ModelId(0xffa7),
+                MaterialModule {
+                    textures: vec![ModuleTexture::from_source("map", source)],
+                    ..sampled_module()
+                },
+            );
+            setup
+        };
+        let view = |setup: &RenderSetup, gpu: &GpuCx<'_>| {
+            setup
+                .material_texture(gpu.device, ModelId(0xffa7), 0)
+                .expect("uploaded")
+        };
+
+        let (device, queue) = device()?;
+        let token = crate::DeviceToken::new();
+        let gpu = GpuCx::new(&device, &queue).with_token(&token);
+        let at_once = setup(TextureSource::new(decode));
+        let output = wgpu::TextureFormat::Rgba8Unorm;
+        let _renderer = Renderer::new(&gpu, output, Preset::High, &at_once)?;
+        // Not assert_eq, which would print every pixel.
+        assert!(levels(&gpu, &view(&at_once, &gpu))? == expected);
+
+        let mut stepped = setup(in_steps);
+        let step = |setup: &RenderSetup, gpu: &GpuCx<'_>| {
+            let left = std::cell::Cell::new(true);
+            setup.upload_ahead_while(gpu, || left.replace(false))
+        };
+        let mut calls = 1;
+        while !step(&stepped, &gpu)? {
+            calls += 1;
+        }
+        assert!(calls > 2 * expected.len(), "{calls} calls");
+        assert_eq!(opened.load(Ordering::Relaxed), 1, "it went on each time");
+        assert!(levels(&gpu, &view(&stepped, &gpu))? == expected);
+
+        // Another device begins again, and so does a changed registration, half way through.
+        let (other_device, other_queue) = self::device()?;
+        let other_token = crate::DeviceToken::new();
+        let other = GpuCx::new(&other_device, &other_queue).with_token(&other_token);
+        for reads in [2, 3] {
+            for _ in 0..calls / 2 {
+                assert!(!step(&stepped, &other)?);
+            }
+            assert_eq!(opened.load(Ordering::Relaxed), reads);
+            stepped.set_material_module(ModelId(0xffa8), sampled_module());
+        }
+        // A third device while the second one's texture is half done.
+        for _ in 0..calls / 2 {
+            assert!(!step(&stepped, &other)?);
+        }
+        assert_eq!(opened.load(Ordering::Relaxed), 4);
+        let (last_device, last_queue) = self::device()?;
+        let last_token = crate::DeviceToken::new();
+        let last = GpuCx::new(&last_device, &last_queue).with_token(&last_token);
+        while !step(&stepped, &last)? {}
+        assert_eq!(opened.load(Ordering::Relaxed), 5);
+        assert!(levels(&last, &view(&stepped, &last))? == expected);
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_source_is_an_error_ahead_and_in_the_constructor() -> Result<(), Error> {
+        use crate::{ModuleTexture, TextureSource};
+
+        let source = TextureSource::new(|| Err("the file is gone".into()));
+        let mut setup = RenderSetup::default();
+        setup.register_model(ModelId(0xffa3), quad());
+        setup.set_material_module(
+            ModelId(0xffa3),
+            MaterialModule {
+                textures: vec![ModuleTexture::from_source("structure mask", source)],
+                ..sampled_module()
+            },
+        );
+        let (device, queue) = device()?;
+        let gpu = GpuCx::new(&device, &queue);
+        let ahead = setup.upload_ahead(&gpu, std::time::Duration::MAX).err();
+        let output = wgpu::TextureFormat::Rgba8Unorm;
+        let built = Renderer::new(&gpu, output, Preset::High, &setup).err();
+        for error in [ahead, built] {
+            let error = error.expect("the source failed").to_string();
+            assert!(
+                error.contains("structure mask") && error.contains("gone"),
+                "{error}"
+            );
+        }
         Ok(())
     }
 

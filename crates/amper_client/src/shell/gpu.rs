@@ -63,6 +63,21 @@ impl HealthState {
         drop(first);
         self.failed.store(true, Ordering::Release);
     }
+
+    fn lose(&self, cause: &str) {
+        self.lost.store(true, std::sync::atomic::Ordering::Release);
+        let action = if cfg!(target_arch = "wasm32") {
+            "Reload the page."
+        } else {
+            "Restart the game."
+        };
+        let mut first = self
+            .message
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // The loss explains any error recorded just before it.
+        *first = Some(format!("the graphics device was lost: {cause}. {action}"));
+    }
 }
 
 impl DeviceHealth {
@@ -77,24 +92,12 @@ impl DeviceHealth {
             // unless someone keeps drawing with it, and then the frame loop reports it.
             #[cfg(all(target_arch = "wasm32", feature = "webgpu"))]
             amper_graphics("device-lost");
-            state.lost.store(true, Ordering::Release);
             let message = message.trim();
-            let cause = match reason {
+            state.lose(match reason {
                 DeviceLostReason::Destroyed => "it was destroyed",
                 DeviceLostReason::Unknown if message.is_empty() => "the driver stopped it",
                 DeviceLostReason::Unknown => message,
-            };
-            let action = if cfg!(target_arch = "wasm32") {
-                "Reload the page."
-            } else {
-                "Restart the game."
-            };
-            let mut first = state
-                .message
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            // The loss explains any error recorded just before it.
-            *first = Some(format!("the graphics device was lost: {cause}. {action}"));
+            });
         });
         let state = std::sync::Arc::clone(&health.0);
         device.on_uncaptured_error(std::sync::Arc::new(move |error: wgpu::Error| {
@@ -137,6 +140,13 @@ impl DeviceHealth {
         health
     }
 
+    /// Marks the device lost because the browser took the canvas's WebGL context away. wgpu is
+    /// not told of that, and every call on the context then does nothing.
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(super) fn lose_context(&self) {
+        self.0.lose("the browser took the WebGL context away");
+    }
+
     /// The device's first unrecoverable error, if it has one. Costs two atomic loads while healthy.
     pub fn check(&self) -> Result<(), Error> {
         use std::sync::atomic::Ordering;
@@ -153,6 +163,33 @@ impl DeviceHealth {
         Err(message
             .unwrap_or_else(|| "the graphics device was lost".into())
             .into())
+    }
+}
+
+/// Whether the browser took the WebGL context away. That can happen while the device is still
+/// being made, so a loss is kept until there is one to report it to.
+#[cfg(any(target_arch = "wasm32", test))]
+#[derive(Default)]
+pub(super) struct ContextState {
+    lost: std::cell::Cell<bool>,
+    device: std::cell::RefCell<Option<DeviceHealth>>,
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+impl ContextState {
+    pub(super) fn lose(&self) {
+        self.lost.set(true);
+        if let Some(health) = &*self.device.borrow() {
+            health.lose_context();
+        }
+    }
+
+    /// The device that draws with the context.
+    pub(super) fn set_device(&self, health: &DeviceHealth) {
+        self.device.replace(Some(health.clone()));
+        if self.lost.get() {
+            health.lose_context();
+        }
     }
 }
 
@@ -788,8 +825,59 @@ impl Renderer {
     pub(crate) fn prepare_startup(&mut self, gpu: &GpuDevice) {
         if let Some(scene) = &mut self.scene {
             let cx = gpu.cx(&self.collector);
+            // Development builds and tests check every shader variant of the game while loading.
+            scene.leave_unused_variants(!cfg!(debug_assertions));
             scene.prepare_step(&cx, usize::MAX);
         }
+    }
+
+    /// Builds and draws the materials of the first scene and of `models`, and leaves the others
+    /// to [`prepare_later`](Self::prepare_later). Returns once the first are ready.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn prepare_first(
+        &mut self,
+        gpu: &GpuDevice,
+        models: &[crate::render::ModelId],
+    ) -> Result<(), Error> {
+        if let Some(scene) = &mut self.scene {
+            scene.warm_with_first(models);
+        }
+        self.prepare_startup(gpu);
+        if let Some(scene) = &mut self.scene {
+            let cx = gpu.cx(&self.collector);
+            while scene.warm_step(&cx, usize::MAX)?.is_some() {}
+        }
+        Ok(())
+    }
+
+    /// See [`prepare_later`](crate::render::Renderer::prepare_later).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn prepare_later(&mut self, gpu: &GpuDevice) {
+        if let Some(scene) = &mut self.scene {
+            scene.prepare_later(&gpu.cx(&self.collector));
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn want_models(&mut self, models: &[crate::render::ModelId]) {
+        if let Some(scene) = &mut self.scene {
+            scene.want_models(models);
+        }
+    }
+
+    /// Materials whose pipelines are not ready.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn materials_left(&self) -> usize {
+        self.scene.as_ref().map_or(0, |scene| scene.programs_left())
+    }
+
+    /// Models with such a material.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn waiting_models(&self) -> impl Iterator<Item = crate::render::ModelId> + '_ {
+        self.scene
+            .as_ref()
+            .into_iter()
+            .flat_map(|scene| scene.waiting_models())
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1684,6 +1772,35 @@ mod tests {
             error.to_string(),
             "the graphics device failed: out of memory"
         );
+    }
+
+    #[test]
+    fn a_lost_webgl_context_is_a_lost_device() {
+        let health = DeviceHealth::default();
+        health.0.fail("an error the loss caused".into());
+        health.lose_context();
+        let error = health
+            .check()
+            .expect_err("nothing can be drawn")
+            .to_string();
+        assert!(error.contains("graphics device was lost"), "{error}");
+        assert!(error.contains("WebGL context"), "{error}");
+    }
+
+    #[test]
+    fn a_context_lost_before_its_device_is_known_is_reported_with_it() {
+        let state = ContextState::default();
+        let health = DeviceHealth::default();
+        state.lose();
+        state.set_device(&health);
+        assert!(health.check().is_err());
+
+        let state = ContextState::default();
+        let health = DeviceHealth::default();
+        state.set_device(&health);
+        assert!(health.check().is_ok());
+        state.lose();
+        assert!(health.check().is_err());
     }
 
     #[test]

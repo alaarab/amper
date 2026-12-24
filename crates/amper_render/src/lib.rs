@@ -1658,8 +1658,10 @@ pub struct RenderSetup {
     /// Game shadow settings for High, Medium and Mobile, in that order.
     shadow_settings: [Option<ShadowSettings>; 3],
     warm_pipelines: bool,
+    warm_first: Vec<ModelId>,
     pack_pipelines: Vec<ModelId>,
     pipelines_on_demand: Option<bool>,
+    warm_debug_views: bool,
     /// Enables GPU pass statistics when the adapter supports timestamp queries.
     pub profile_passes: bool,
     character_shading: Vec<(ModelId, [f32; 2])>,
@@ -1713,8 +1715,10 @@ impl Default for RenderSetup {
             effect_light_settings: [None; 3],
             shadow_settings: [None; 3],
             warm_pipelines: false,
+            warm_first: Vec::new(),
             pack_pipelines: Vec::new(),
             pipelines_on_demand: None,
+            warm_debug_views: false,
             profile_passes: false,
             character_shading: Vec::new(),
             emissive_models: Vec::new(),
@@ -1867,6 +1871,15 @@ impl RenderSetup {
         self.models.retain(|(current, _)| *current != id);
         self.static_models.retain(|model| model.id != id);
         self.models.push((id, model));
+        self.textures_changed();
+    }
+
+    /// Call it with every change to `modules` or `static_models`.
+    fn textures_changed(&mut self) {
+        let ahead = self.ahead.get_mut();
+        if let Some(ahead) = ahead.unwrap_or_else(std::sync::PoisonError::into_inner) {
+            ahead.start_over();
+        }
     }
 
     /// Registers immutable geometry with a custom material and shared extra textures.
@@ -1877,8 +1890,8 @@ impl RenderSetup {
         &mut self,
         id: ModelId,
         model: amper_assets::Model,
-        mut module: MaterialModule,
-        mut shared_textures: Vec<std::sync::Arc<amper_assets::Texture>>,
+        module: MaterialModule,
+        shared_textures: Vec<std::sync::Arc<amper_assets::Texture>>,
     ) {
         amper_client_core::heap_scope!(Render);
         self.models.retain(|(current, _)| *current != id);
@@ -1887,14 +1900,13 @@ impl RenderSetup {
         self.shader_paths.remove(&id.0);
         self.modules.retain(|entry| entry.id != id);
         self.static_models.retain(|model| model.id != id);
-        let mut textures: Vec<_> = module
-            .textures
-            .drain(..)
-            .map(|texture| std::sync::Arc::new(texture.texture))
-            .collect();
-        textures.append(&mut shared_textures);
-        self.static_models
-            .push(renderer::StaticModel::new(id, model, module, textures));
+        self.static_models.push(renderer::StaticModel::new(
+            id,
+            model,
+            module,
+            shared_textures,
+        ));
+        self.textures_changed();
     }
 
     /// Sets the hook that registers every static model again, from wherever the game first
@@ -1997,6 +2009,7 @@ impl RenderSetup {
     pub fn set_emissive_material(&mut self, id: ModelId) {
         amper_client_core::heap_scope!(Render);
         self.modules.retain(|entry| entry.id != id);
+        self.textures_changed();
         if !self.emissive_models.contains(&id) {
             self.emissive_models.push(id);
         }
@@ -2019,7 +2032,8 @@ impl RenderSetup {
     /// A module-owned texture uploads once per device: every renderer this setup builds on
     /// that device binds the same GPU texture. One with a [`TextureSource`] drops its pixels
     /// after that upload; one without keeps them, and so does a shared texture
-    /// ([`retained_textures`](Self::retained_textures)).
+    /// ([`retained_textures`](Self::retained_textures)). [`ModuleTexture::from_source`] holds
+    /// pixels only while it uploads.
     pub fn set_material_module_with_textures(
         &mut self,
         id: ModelId,
@@ -2040,6 +2054,7 @@ impl RenderSetup {
             owned,
             shared: shared_textures,
         });
+        self.textures_changed();
     }
 
     /// Enables a sidecar mask and tags model pixels with an exact RGB capture class.
@@ -2138,11 +2153,55 @@ impl RenderSetup {
         self.pipelines.extend_from_slice(extra);
     }
 
+    /// Declares that players can open a material [`DebugView`]. A warm-up
+    /// ([`prewarm`](Self::prewarm)) then builds the debug pipelines of every material, stock ones
+    /// included, also in a build without debug assertions. A game material whose debug hook the
+    /// device rejects draws as stock there. Without this call a release builds each one when a
+    /// frame first draws the view, which holds up that frame. Browsers ignore it.
+    pub fn warm_debug_views(&mut self) {
+        self.warm_debug_views = true;
+    }
+
+    /// Names the models of the first scene behind a desktop menu. A [`Warmup::Batched`] renderer
+    /// then builds and draws their materials, and the stock ones, before it opens the scene,
+    /// and all others while the scene is on screen, whether [`prewarm`](Self::prewarm) was called
+    /// or not. Repeated calls add to the set. Without a call a prewarmed scene opens once every
+    /// material is ready. Every other start ignores this.
+    ///
+    /// A model whose material is not ready must not be drawn yet: ask for it on the loading
+    /// screen ([`Renderer::want_models`], [`Renderer::model_waits`]). A frame that draws one
+    /// anyway is complete, and waits for it.
+    pub fn warm_first(&mut self, models: &[ModelId]) {
+        self.warm_first.extend_from_slice(models);
+    }
+
+    /// The models registered so far that draw with a material of their own, in no fixed order.
+    /// A game with many effects names all but those in [`warm_first`](Self::warm_first).
+    pub fn material_models(&self) -> impl Iterator<Item = ModelId> + '_ {
+        let modules = self.modules.iter().map(|entry| entry.id);
+        let models = self.static_models.iter().map(|model| model.id);
+        modules
+            .chain(models)
+            .chain(self.emissive_models.iter().copied())
+    }
+
+    /// Whether the renderer opens its first scene before every material is ready.
+    pub fn has_warm_first(&self) -> bool {
+        !self.warm_first.is_empty()
+    }
+
     /// During browser startup, compile main-view materials for these asset IDs
     /// over UI frames before opening the scene. Repeated calls add to the set.
     /// Stock and emissive models include all alpha and sidedness combinations.
     pub fn warm_pack_pipelines(&mut self, models: &[ModelId]) {
         self.pack_pipelines.extend_from_slice(models);
+    }
+
+    /// Whether a registered texture has yet to be decoded by its [`TextureSource`]. The browser
+    /// shell then uploads the textures over several frames before it builds the renderer.
+    pub fn has_textures_to_decode(&self) -> bool {
+        self.modules.iter().any(|entry| entry.has_unread())
+            || self.static_models.iter().any(|model| model.has_unread())
     }
 
     /// Whether the browser shell should stage pack material compilation.

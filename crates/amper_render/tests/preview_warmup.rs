@@ -218,6 +218,55 @@ fn batched_warmup_creates_the_same_pipelines_as_the_eager_one() -> Result<(), Er
     Ok(())
 }
 
+#[test]
+fn warm_up_progress_counts_every_program_once() -> Result<(), Error> {
+    let (device, queue) = device()?;
+    let gpu = GpuCx::new(&device, &queue);
+    let unit = ModelId(0xff40);
+    let mut setup = RenderSetup::default();
+    setup.preset = Preset::Medium;
+    setup.register_model(unit, plane());
+    setup.set_material_module(unit, unit_module());
+    setup.prewarm(&[]);
+    let batched = || {
+        let collector = PipelineCollector::default();
+        Renderer::new_with_warmup(
+            &gpu,
+            FORMAT,
+            Preset::Medium,
+            &setup,
+            None,
+            collector,
+            Warmup::Batched,
+        )
+    };
+
+    let mut whole = batched()?;
+    let total = whole.warmup_waiting();
+    assert!(total > 1);
+    let step = whole.prepare_step(&gpu, usize::MAX).expect("a warm-up");
+    assert_eq!((step.done, step.total), (total, total));
+    assert_eq!(whole.warmup_waiting(), total, "nothing is drawn yet");
+
+    let mut stepped = batched()?;
+    let mut done = 0;
+    while done < total {
+        let step = stepped.prepare_step(&gpu, 3).expect("a warm-up");
+        assert_eq!((step.done, step.total), ((done + 3).min(total), total));
+        done = step.done;
+    }
+    assert_eq!(stepped.pipeline_counts(), whole.pipeline_counts());
+
+    let mut waiting = total;
+    while stepped.submit_warm_step(&gpu, 4)? {
+        waiting = waiting.saturating_sub(4);
+        assert_eq!(stepped.warmup_waiting(), waiting);
+        device.poll(PollType::wait_indefinitely())?;
+    }
+    assert_eq!(waiting, 0);
+    Ok(())
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn native_renderer_stays_send_and_sync() {

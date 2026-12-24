@@ -130,7 +130,7 @@ The browser already caches thumbnail pixels by content. Overwrites of indexed fi
 
 The desktop editor subscribes the scene to resolved prefab files. A malformed replacement leaves the previous scene intact. Reload is deferred during an active gesture or field edit. Conflicts retry on the next edit or external notification. Undoing local changes allows the external version to load. See [the reload measurements](#measuring-reload-and-interaction) for the observed endpoints. The audio probe excludes speaker latency. Data notifications require a consumer that knows how to apply each asset.
 
-Native pipeline cache reads overlap device initialization. Vulkan warmup uses up to four workers by default. GL retains the serial default. Warmup still joins the workers before publishing the renderer. No frame-time guarantee has been established for new material variants during play.
+Native pipeline cache reads overlap device initialization. Vulkan warmup uses up to four workers by default. GL retains the serial default. Warmup still joins the workers before publishing the renderer. The warm-up behind a menu uses the same rule with two cores fewer. The draws that follow stay at four programs a submission, because the menu is on screen all that time and shares the GPU queue. No frame-time guarantee has been established for new material variants during play.
 
 ## Native gameplay reload
 

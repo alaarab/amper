@@ -2,10 +2,12 @@
 mod bc;
 mod bc7;
 mod ktx;
+mod steps;
 
 pub use bc::{BlockEncoder, RustBlockEncoder, TexturePacking};
 pub use ktx::{Ktx2, encode_texture};
 pub(crate) use ktx::{MipHeader, MipIndex, validate_dfd};
+pub use steps::TextureDecoder;
 
 use amper_client_core::Error;
 use serde::{Deserialize, Serialize};
@@ -154,46 +156,23 @@ impl Texture {
         bytes: &[u8],
         budget: usize,
     ) -> Result<Self, Error> {
-        let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
-        decoder.set_transformations(png::Transformations::normalize_to_color8());
-        let mut reader = decoder.read_info()?;
-        let (width, height) = (reader.info().width, reader.info().height);
-        let decoded = TextureFormat::Rgba8.byte_len(width, height)?;
-        if decoded > budget {
-            return Err("PNG exceeds the decoded size limit".into());
-        }
+        let (mut reader, decoded) = png_reader(std::io::Cursor::new(bytes), budget)?;
+        let (width, height) = reader.info().size();
         let mut bytes = vec![0; reader.output_buffer_size().ok_or("PNG is too large")?];
         let info = reader.next_frame(&mut bytes)?;
         bytes.truncate(info.buffer_size());
-        let bytes = match info.color_type {
-            png::ColorType::Rgba => bytes,
-            png::ColorType::Rgb => bytes
-                .as_chunks::<3>()
-                .0
-                .iter()
-                .flat_map(|c| [c[0], c[1], c[2], 255])
-                .collect(),
-            png::ColorType::GrayscaleAlpha => bytes
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .flat_map(|c| [c[0], c[0], c[0], c[1]])
-                .collect(),
-            png::ColorType::Grayscale => bytes.into_iter().flat_map(|v| [v, v, v, 255]).collect(),
-            png::ColorType::Indexed => return Err("PNG palette was not expanded".into()),
-        };
+        if info.color_type != png::ColorType::Rgba {
+            let mut rgba = Vec::with_capacity(decoded);
+            push_rgba(&mut rgba, info.color_type, &bytes)?;
+            bytes = rgba;
+        }
         if bytes.len() != decoded {
             return Err("unexpected decoded PNG size".into());
         }
-        let format = if usage == TextureUsage::Color {
-            TextureFormat::Rgba8Srgb
-        } else {
-            TextureFormat::Rgba8
-        };
         Ok(Self {
             name,
             usage,
-            format,
+            format: rgba8(usage),
             mips: vec![Mip {
                 width,
                 height,
@@ -303,6 +282,55 @@ impl Texture {
         }
         Ok(self.decoded(mips))
     }
+}
+
+/// The format decoded pixels of `usage` have.
+fn rgba8(usage: TextureUsage) -> TextureFormat {
+    if usage == TextureUsage::Color {
+        TextureFormat::Rgba8Srgb
+    } else {
+        TextureFormat::Rgba8
+    }
+}
+
+/// A PNG up to its first row, and the size of its pixels as RGBA8, which `budget` bounds.
+fn png_reader<R: std::io::BufRead + std::io::Seek>(
+    input: R,
+    budget: usize,
+) -> Result<(png::Reader<R>, usize), Error> {
+    let mut decoder = png::Decoder::new(input);
+    decoder.set_transformations(png::Transformations::normalize_to_color8());
+    let reader = decoder.read_info()?;
+    let (width, height) = reader.info().size();
+    let decoded = TextureFormat::Rgba8.byte_len(width, height)?;
+    if decoded > budget {
+        return Err("PNG exceeds the decoded size limit".into());
+    }
+    Ok((reader, decoded))
+}
+
+/// Appends decoded PNG pixels of `color` to `out` as RGBA8.
+fn push_rgba(out: &mut Vec<u8>, color: png::ColorType, pixels: &[u8]) -> Result<(), Error> {
+    match color {
+        png::ColorType::Rgba => out.extend_from_slice(pixels),
+        png::ColorType::Rgb => out.extend(
+            pixels
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .flat_map(|c| [c[0], c[1], c[2], 255]),
+        ),
+        png::ColorType::GrayscaleAlpha => out.extend(
+            pixels
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .flat_map(|c| [c[0], c[0], c[0], c[1]]),
+        ),
+        png::ColorType::Grayscale => out.extend(pixels.iter().flat_map(|&v| [v, v, v, 255])),
+        png::ColorType::Indexed => return Err("PNG palette was not expanded".into()),
+    }
+    Ok(())
 }
 
 impl TextureFormat {

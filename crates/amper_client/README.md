@@ -21,7 +21,8 @@ On the web the shell marks the game's canvas so a blank page cannot pass silentl
 `data-amper-status` attribute holds one of:
 
 - `starting`: the window and canvas exist and the GPU surface is still being created.
-- `failed`: creating the GPU, adapter, device or surface failed. `data-amper-error` holds the error text.
+- `failed`: creating the GPU, adapter, device or surface failed, or the browser took the device or the WebGL context
+  away later. Nothing more is drawn until the page is loaded again. `data-amper-error` holds the error text.
 - `presenting`: the browser presents an opaque canvas; a readback of the canvas centre shows a painted surface.
 - `not-presenting`: the canvas renders frames but the browser never presents them, so readbacks stay transparent.
 - `unchecked`: WebGL2 (whose drawing buffer may be transparent), a non-WebGPU backend, or a failed readback, so presentation was not checked.
@@ -49,15 +50,20 @@ Each phase is marked at most once per page, so reload to measure again.
 - `amper:adapter`: an adapter was obtained.
 - `amper:device`: the device and queue were created.
 - `amper:surface`: the surface is configured.
-- `amper:renderer` marks scene renderer creation. On browser WebGPU this is the full stage-B renderer.
-- `amper:pipelines-ready` and `amper:pipelines-warm` mark completion of the stage-B warm-up on browser
-  WebGPU. On WebGL2 they mark submission of the first scene and the material pipelines it used.
-- `amper:first-present` marks the return of the first `queue.present` call. On browser WebGPU this is the
-  clear + UI stage-A frame. On WebGL2 this is the first scene frame. The mark carries pipeline counts.
+- `amper:renderer` marks scene renderer creation. In a staged start this is the full stage-B renderer.
+- `amper:first-present` marks the return of the first `queue.present` call. In a staged start this is the
+  clear + UI stage-A frame, in a direct start the first scene frame. The mark carries pipeline counts.
+- `amper:pipelines-ready` and `amper:pipelines-warm` mark the end of the stage-B warm-up in a staged start,
+  when the gate opens and before a scene is submitted. In a direct start they mark submission of the first
+  scene and the material pipelines it used, just before `amper:first-present`.
 
-The canvas exposes cumulative creation counts and times in `data-amper-pipelines`. WebGL2 also includes the
-initial counts in `data-amper-progress` while preparing the first frame. Game code reads the same counters
-through `RenderStatus::pipeline_stats`.
+Browser WebGPU always starts staged. WebGL2 starts staged when the game warms pack materials or registers a
+texture with a source (`ModuleTexture::from_source`), and directly otherwise.
+
+The canvas exposes cumulative creation counts and times in `data-amper-pipelines`. A direct start also shows the
+initial counts in `data-amper-progress` until the first frame is presented; a staged one never sets it. Game code
+reads the same counters through `RenderStatus::pipeline_stats`, and the progress of a staged warm-up through
+`RenderStatus::warmup_progress`.
 
 The `amper:first-present`, `amper:pipelines-ready` and `amper:pipelines-warm` detail counts pipelines and shader
 modules created by the shell's startup collector, including stage A's UI pipelines and stage B's full renderer,

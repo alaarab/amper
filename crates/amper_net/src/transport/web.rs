@@ -907,17 +907,23 @@ fn start_wt(config: &ConnectConfig, url: &str) -> Result<web_sys::WebTransport, 
 }
 
 /// Chrome settles a datagram write only when its outgoing queue has room, and the
-/// default `outgoingHighWaterMark` of 1 held each write until the previous datagram
+/// default depth of 1 held each write until the previous datagram
 /// had left, about one main-thread turn. A client busy for most of each frame then
 /// sent about one datagram per frame, so at 15-30 fps its inputs reached the server
 /// late (all substituted) and its acks too late to stop keyframe resends. A queue as
-/// deep as ours settles writes at once. Browsers without the attribute ignore it.
+/// deep as ours settles writes at once.
+///
+/// The attribute was `outgoingHighWaterMark` until the standard renamed it. Firefox 160 knows
+/// only the new name and older browsers only the old one.
 fn deepen_outgoing_datagrams(transport: &web_sys::WebTransport) {
-    let _ = Reflect::set(
-        &transport.datagrams(),
-        &"outgoingHighWaterMark".into(),
-        &JsValue::from(DATAGRAM_QUEUE as u32),
-    );
+    let datagrams = transport.datagrams();
+    let renamed = JsValue::from("outgoingMaxBufferedDatagrams");
+    let name = if Reflect::has(&datagrams, &renamed).unwrap_or(false) {
+        renamed
+    } else {
+        "outgoingHighWaterMark".into()
+    };
+    let _ = Reflect::set(&datagrams, &name, &JsValue::from(DATAGRAM_QUEUE as u32));
 }
 
 async fn run_wt(

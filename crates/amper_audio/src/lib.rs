@@ -673,9 +673,9 @@ pub(crate) struct DecodeGate {
     pub finished: std::sync::mpsc::Sender<()>,
 }
 
-/// Browser decoding between frames stops once this many milliseconds of the frame have gone to decoding, part way
-/// through a long clip if need be (at least one packet per frame), so frames stay fast; a cue played before its turn
-/// still decodes its own clips at once.
+/// Browser decoding between frames stops once this many milliseconds of the frame have gone to it, part way through a
+/// long clip if need be (at least one packet, or one block of a clip being made compact, per frame), so frames stay
+/// fast; a cue played before its turn still decodes its own clips at once.
 #[cfg(target_arch = "wasm32")]
 const DECODE_BUDGET_MS: f64 = 3.0;
 
@@ -702,6 +702,7 @@ pub struct Audio {
     decoding: Vec<Decoding>,
     held: Vec<held::Held>,
     prepared_budget: Option<usize>,
+    compact: bool,
     voices: Pool<Voice>,
     /// Stopped voices still fading out, at most one per pool slot.
     fading: Vec<Fading>,
@@ -775,6 +776,7 @@ impl Audio {
             decoding: Vec::new(),
             held: Vec::new(),
             prepared_budget: None,
+            compact: false,
             voices: Pool::with_capacity(voices),
             fading: Vec::with_capacity(voices),
             capacity: voices,
@@ -952,6 +954,14 @@ impl Audio {
         Ok(())
     }
 
+    /// Keeps clips that decode from now on with 16 bits a sample instead of 32, in half the memory. Set it before
+    /// loading banks, for a device with little memory. Clips from sources of 16 bits or fewer sound exactly the same;
+    /// others, such as Opus, are rounded to 16 bits. Streams, stereo clips of cues on the music bus, and music that a
+    /// cue plays as a voice, are not affected.
+    pub fn set_compact_samples(&mut self, compact: bool) {
+        self.compact = compact;
+    }
+
     /// Loads JSON on all targets. With output enabled on native, also loads
     /// referenced files from disk relative to the bank. Use [Self::load_bank_with]
     /// for packaged assets and browser audio.
@@ -969,6 +979,7 @@ impl Audio {
             cfg!(target_arch = "wasm32"),
             Arc::clone(&self.decoded_bytes),
             &self.buses,
+            self.compact,
         )?;
         self.install(bank)
     }
@@ -1003,6 +1014,7 @@ impl Audio {
             cfg!(target_arch = "wasm32"),
             Arc::clone(&self.decoded_bytes),
             &self.buses,
+            self.compact,
         )?;
         self.install(bank)
     }
@@ -1064,7 +1076,10 @@ impl Audio {
 
     /// Hands the clips to a decode thread.
     #[cfg(not(target_arch = "wasm32"))]
-    fn decode_source(&mut self, jobs: Vec<bank::ClipJob>) -> Result<DecodeSource, Error> {
+    fn decode_source(&mut self, mut jobs: Vec<bank::ClipJob>) -> Result<DecodeSource, Error> {
+        for job in &mut jobs {
+            job.compact = self.compact;
+        }
         let (send, done) = std::sync::mpsc::channel();
         let decoded_bytes = Arc::clone(&self.decoded_bytes);
         #[cfg(test)]
@@ -1091,8 +1106,11 @@ impl Audio {
 
     /// The browser decodes the clips between frames.
     #[cfg(target_arch = "wasm32")]
-    #[allow(clippy::unnecessary_wraps, clippy::unused_self)] // The native twin can fail.
-    fn decode_source(&mut self, jobs: Vec<bank::ClipJob>) -> Result<DecodeSource, Error> {
+    #[allow(clippy::unnecessary_wraps)] // The native twin can fail.
+    fn decode_source(&mut self, mut jobs: Vec<bank::ClipJob>) -> Result<DecodeSource, Error> {
+        for job in &mut jobs {
+            job.compact = self.compact;
+        }
         Ok(jobs)
     }
 

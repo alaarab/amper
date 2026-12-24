@@ -53,6 +53,27 @@ in the self-update chapter.
 - `CameraFollow2D` adds a dead zone and look-ahead to a 2D camera.
 - The browser launcher sends `amper-restart` to the page before it starts over on WebGL2, so a game can save first.
 - `amper export web --offline icon.png` makes the page installable and playable without a connection. `--title` names it.
+- `RenderSetup::warm_first` names the models of the scene behind a desktop menu. The scene opens as soon as their
+  materials and the stock ones are ready. All others are built on other threads while it is on screen, and
+  `Renderer::want_models` puts those a loading screen waits for first. A model whose material is not ready counts as
+  missing (`Renderer::model_waits`). A frame that draws one anyway waits for it and is complete.
+  `RenderSetup::material_models` lists the models with a material of their own, for a game that names all but some.
+  It works without a `prewarm` call. A copy made with `Renderer::copy_model` waits for the material of its model.
+- `RenderSetup::warm_debug_views` has a warm-up build the debug views of all materials, for a game whose players can open
+  one. Without it a release builds them when a view is first drawn, and that frame waits.
+- `RenderStatus::prepare_models` counts a model as ready only when its pipelines are too, and has them built next.
+  `RenderStatus::prepare_pipelines` does the same for models that have nothing to load, such as the effect meshes
+  `Vfx::recipe_models` lists. `RenderStatus::materials_left` says how many materials still wait.
+- The start-up mark `amper:pipelines-ready` on the desktop: every pipeline behind the first scene is built.
+  `amper:first-scene` carries the pipeline counts of that moment.
+  `amper:window` marks the moment the window shows.
+- `tools/windows-boot-matrix/run --watch SECONDS` keeps a run open until those pipelines are built, and `runs.jsonl`
+  has `pipelines_ready_s`.
+- `ModuleTexture::from_source` takes a material texture as a name and a `TextureSource`. The source decodes it when it
+  uploads, one texture at a time, and the pixels are dropped right after, so a game no longer holds all of them at once
+  before the first upload.
+- `Audio::set_compact_samples` keeps decoded clips with 16 bits a sample instead of 32, in half the memory, for a device
+  with little of it. It is off by default. Stereo clips of cues on the music bus stay at 32 bits.
 
 ### Changed
 
@@ -68,6 +89,26 @@ in the self-update chapter.
   pixel less memory traffic on High.
 - The atlas for shadows of lamps, 12 MiB on High and 2 MiB on Medium, is allocated when a light first casts one.
 - Decal tables, shader graph parameters, the sky and plain fog are uploaded only when they changed.
+- With `InitCx::menu_first` the material pipelines are built on several threads behind the menu, as the effects
+  already were. They leave two cores to the game and to audio. `AMPER_PIPELINE_THREADS` sets the number, 1 builds them
+  one after another. Which materials are rejected, and the order of their warnings, stays the same.
+- Behind `InitCx::menu_first` game materials with the same shader and pass state share one shader module and one set of
+  pipelines, as they do without it. Until now each compiled its own. If the device rejects one, every material that
+  shares it falls back to stock. The modules are made on the same threads instead of one after another.
+- A game that calls `RenderSetup::warm_first` changes its graphics preset the same way: the window stands still for the
+  materials of the first scene and of the models it last asked for, not for all.
+- In a build without debug assertions `InitCx::menu_first` no longer builds the debug views of game materials while
+  loading, nor their diffuse scattering outside High. They are built on first use. A broken debug hook is then a
+  warning and the material stays, also when the player changes the graphics preset. Development builds and tests check
+  them all while loading, as before.
+- `RenderSetup::upload_ahead`, and with it a page's startup, also uploads the textures a material module owns. They were
+  uploaded inside the renderer's constructor, in one long frame. A WebGL2 page with a `ModuleTexture::from_source` starts
+  with its interface like a WebGPU one, so its textures are decoded over several frames too: draw the scene once
+  `cx.render.pipelines_warm()` is true.
+- One large texture no longer holds up a frame of a page's startup when it is a PNG: its rows, its smaller levels and
+  their upload are spread over as many frames as they need. `TextureSource::file` does this by itself. A game that
+  decodes in its own callback changes from `TextureSource::new` to `TextureSource::in_steps` and returns a
+  `TextureDecoder`. A callback of `TextureSource::new` still runs in one piece, and so does a KTX2 or an interlaced PNG.
 
 ### Fixed
 
@@ -136,6 +177,23 @@ in the self-update chapter.
   same time could install a file that was only half there.
 - Drawing a tilemap reads each tile's definition once per layer and frame. It did that for every visible cell.
 - Subtitles of a long film cost no more per caption than those of a short one. Each change went through all earlier ones.
+- On D3D12 a compiled shader is kept for the next launch also when another thread, or another copy of the game, finishes
+  one at the same moment. Until now the second one was thrown away and compiled again at the next start.
+- A page aims for 256 MiB of memory when it starts, and for 320 MiB before the scene renderer is built. It does not grow
+  as long as it has that room free. Since 0.3.16 it grew by 256 MiB and then by up to 64 MiB more, so a page that
+  already held 230 MiB took about 500. Past those targets, and on a phone that refuses the first step, the shell asks
+  for pieces of 16 MiB between frames where the browser grants them. A frame that needs more than the free piece still
+  grows the page by 64 KiB at a time.
+- A page that draws slowly in Firefox 160 or newer sends its inputs on time again. That version renamed the setting for
+  the depth of the outgoing datagram queue, so the queue held one datagram.
+- Tapping a text field in a browser on an iPhone or iPad opens the keyboard. The browser opens it only for a focus given
+  during the touch, and the field got its focus one frame later. A finger that scrolls from a field does not open it.
+- In a browser the end of a touch and a click without a mouse also start the sound, as Safari and screen readers need.
+  A request for full screen waits for an event the browser accepts instead of being spent on one it refuses.
+- When the browser takes the WebGL context away, the canvas reports `failed` with the reason in `data-amper-error`, as
+  for a lost WebGPU device, also while the game is still starting. The last picture used to stay without a word.
+- A GPU that stalls while a new graphics preset is prepared no longer freezes the window for good. The wait ends after
+  10 seconds and one more for each material or effect, and the preset before stays.
 
 ## [0.3.22] - 2026-12-24
 
