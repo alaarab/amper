@@ -4216,7 +4216,7 @@ dependencies = [
 [[package]]
 name = "juice"
 version = "0.1.0"
-source = "git+https://github.com/alaarab/juice?rev=5cf952a4f077d22f2c36db743eda1a04e769df27#5cf952a4f077d22f2c36db743eda1a04e769df27"
+source = "git+https://github.com/alaarab/juice?rev=f4dcb633072e50c75735e3888b9a783735ec1e66#f4dcb633072e50c75735e3888b9a783735ec1e66"
 dependencies = [
  "ab_glyph",
  "blake3",
