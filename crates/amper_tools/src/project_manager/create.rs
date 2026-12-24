@@ -1,5 +1,5 @@
 use super::*;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Cargo applies patches only from the root manifest, so every project repeats the engine's own.
 const PATCH: &str = "[patch.crates-io]\nwgpu-hal = { path = \".amper/vendor/wgpu-hal\" }\n";
@@ -134,23 +134,90 @@ fn parse(path: &Path) -> io::Result<toml_edit::Document<String>> {
         .map_err(|e| io::Error::other(format!("{}: {e}", path.display())))
 }
 
-/// The engine crates a project always builds: the ones it names and what those need.
-fn engine_crates(engine: &Path, direct: &[&str]) -> io::Result<BTreeSet<String>> {
-    let mut found = BTreeSet::new();
-    let mut open: Vec<String> = direct.iter().map(|name| name.to_string()).collect();
-    while let Some(name) = open.pop() {
-        let manifest = parse(&engine.join("crates").join(&name).join("Cargo.toml"))?;
-        if let Some(needs) = manifest.get("dependencies").and_then(|v| v.as_table_like()) {
-            for (need, value) in needs.iter() {
-                let optional = value.get("optional").and_then(|v| v.as_bool()) == Some(true);
-                if need.starts_with("amper_") && !optional && !found.contains(need) {
-                    open.push(need.to_owned());
+/// The engine crates a project builds: the ones it names and what those need, with the features
+/// that are on. `direct` holds each named crate and the features asked for beside its defaults.
+fn engine_crates(engine: &Path, direct: &[(&str, &[&str])]) -> io::Result<BTreeSet<String>> {
+    let shared = parse(&engine.join("Cargo.toml"))?;
+    let shared = &shared["workspace"]["dependencies"];
+    let mut manifests = BTreeMap::new();
+    let mut seen = BTreeSet::new();
+    // A crate with one of its features, or with `None` for the crate itself.
+    let mut open: Vec<(String, Option<String>)> = Vec::new();
+    for (name, features) in direct {
+        let features = features
+            .iter()
+            .chain(&["default"])
+            .map(|f| Some(f.to_string()));
+        open.extend(
+            [None]
+                .into_iter()
+                .chain(features)
+                .map(|f| (name.to_string(), f)),
+        );
+    }
+    while let Some((name, feature)) = open.pop() {
+        if !seen.insert((name.clone(), feature.clone())) {
+            continue;
+        }
+        if !manifests.contains_key(&name) {
+            let manifest = parse(&engine.join("crates").join(&name).join("Cargo.toml"))?;
+            manifests.insert(name.clone(), manifest);
+        }
+        let manifest = &manifests[&name];
+        let targets = manifest.get("target").and_then(|v| v.as_table_like());
+        let targets = targets.into_iter().flat_map(|t| t.iter()).map(|(_, t)| t);
+        let needs: Vec<_> = std::iter::once(manifest.as_item())
+            .chain(targets)
+            .filter_map(|table| table.get("dependencies")?.as_table_like())
+            .flat_map(|table| table.iter())
+            .filter(|(need, _)| need.starts_with("amper_"))
+            .collect();
+        let flag = |value: &toml_edit::Item, key| value.get(key).and_then(|v| v.as_bool());
+        // The crate behind a dependency, with the features the manifest turns on.
+        let turn_on = |open: &mut Vec<_>, need: &str, value: &toml_edit::Item| {
+            open.push((need.to_owned(), None));
+            let inherited = (flag(value, "workspace") == Some(true)).then(|| &shared[need]);
+            let default = flag(value, "default-features")
+                .or_else(|| flag(inherited?, "default-features"))
+                .unwrap_or(true);
+            if default {
+                open.push((need.to_owned(), Some("default".into())));
+            }
+            for source in [Some(value), inherited].into_iter().flatten() {
+                let features = source.get("features").and_then(|v| v.as_array());
+                for feature in features.into_iter().flatten().filter_map(|v| v.as_str()) {
+                    open.push((need.to_owned(), Some(feature.to_owned())));
                 }
             }
+        };
+        let Some(feature) = feature else {
+            for (need, value) in needs {
+                if flag(value, "optional") != Some(true) {
+                    turn_on(&mut open, need, value);
+                }
+            }
+            continue;
+        };
+        let listed = manifest
+            .get("features")
+            .and_then(|v| v.get(&feature)?.as_array());
+        for item in listed.into_iter().flatten().filter_map(|v| v.as_str()) {
+            let (need, inner) = match (item.strip_prefix("dep:"), item.split_once('/')) {
+                (Some(need), _) => (need, None),
+                (_, Some((need, inner))) => (need, Some(inner)),
+                _ => {
+                    open.push((name.clone(), Some(item.to_owned())));
+                    continue;
+                }
+            };
+            // `need?/inner` does not turn `need` on. No such feature brings in another crate.
+            for (_, value) in needs.iter().filter(|(name, _)| *name == need) {
+                turn_on(&mut open, need, value);
+                open.extend(inner.map(|inner| (need.to_owned(), Some(inner.to_owned()))));
+            }
         }
-        found.insert(name);
     }
-    Ok(found)
+    Ok(seen.into_iter().map(|(name, _)| name).collect())
 }
 
 fn link_checkout(link: &Path, checkout: &Path) -> io::Result<()> {
@@ -354,13 +421,16 @@ pub(super) fn create(parent: &Path, name: &str, template: &str, tier: &str) -> i
     let version = manifest["workspace"]["package"]["version"]
         .as_str()
         .ok_or_else(|| io::Error::other("The Amper checkout names no version"))?;
+    let mut built = vec![];
     for &dep in &crates {
         let path = crate_dir(&engine, dep)?;
-        let features = if dep == "amper_client" && template == "multiplayer" {
-            ", features = [\"net-server\"]"
-        } else {
-            ""
-        };
+        let (features, enabled): (_, &[&str]) =
+            if dep == "amper_client" && template == "multiplayer" {
+                (", features = [\"net-server\"]", &["net-server"])
+            } else {
+                ("", &[])
+            };
+        built.push((dep, enabled));
         cargo += &format!(
             "{dep} = {{ version = \"={version}\", path = {}{features} }}\n",
             serde_json::to_string(&path)?
@@ -389,7 +459,7 @@ rustflags = ["--cfg=web_sys_unstable_apis"]
     cargo.push_str(PATCH);
     cargo.push_str(include_str!("../../../../templates/profiles.toml"));
     // The last table in the profiles is [profile.dev.package]. Keep engine lines in backtraces.
-    for name in engine_crates(&engine, &crates)? {
+    for name in engine_crates(&engine, &built)? {
         cargo += &format!("{name} = {{ debug = \"line-tables-only\" }}\n");
     }
     fs::write(src.join("main.rs"), main)?;
@@ -614,12 +684,15 @@ fn generated_projects_build_the_engine_they_were_made_with() -> io::Result<()> {
                 assert_eq!(lines[name]["debug"].as_str(), Some("line-tables-only"));
             }
         }
-        // A crate the project reaches only through another one.
+        // Crates the project reaches only through others, physics through a default feature.
         if template == "blank" {
-            assert_eq!(
-                lines["amper_render"]["debug"].as_str(),
-                Some("line-tables-only")
-            );
+            for name in ["amper_render", "amper_physics", "amper_2d"] {
+                assert_eq!(lines[name]["debug"].as_str(), Some("line-tables-only"));
+            }
+            // Cargo warns about a profile for a crate that is not in the build.
+            for name in ["amper_net", "amper_edit"] {
+                assert!(lines.get(name).is_none(), "{name} is not built");
+            }
         }
         assert!(mismatches(&project.root, revision(&engine()).as_deref()).is_empty());
     }

@@ -51,7 +51,8 @@ in the self-update chapter.
 - A project made with `amper new` compiles again and keeps compiled Direct3D 12 shaders between launches. Since 0.3.15
   its `Cargo.toml` lacked the engine's `wgpu-hal` patch. [Share a starter](book/src/share-starter.md) has the two
   lines an older project needs.
-- A panic inside the engine names its source lines in the backtrace of a project made with `amper new`.
+- A panic inside the engine, physics included, names its source lines in the backtrace of a project made with
+  `amper new`.
 - In the script editor F6 also returns from a definition in the same script, to the exact place F12 was pressed.
 - The release policy says that 0.3 patch releases do more than fix bugs, and `docs/ci.md` says what checks the
   starters.
