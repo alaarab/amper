@@ -23,7 +23,7 @@ let mut player = CharacterBody2D::new(collider);
 world.sync_queries();
 ```
 
-3. Run this code once per 60 Hz tick. Set a negative Y velocity to jump. Hold `drop_through` until the player clears a one-way floor. Use `floor_normal` to check for ground. The default slope limit is 45 degrees. The player snaps down steps up to 0.1 m.
+3. Run this code once per 60 Hz tick. The controller and `World::step` both use that rate. The controller treats positive Y as down and does not read `world.gravity`, so keep gravity on that axis. Set a negative Y velocity to jump. Hold `drop_through` until the player clears a one-way floor. Use `floor_normal` to check for ground. The default slope limit is 45 degrees. The player snaps down steps up to 0.1 m.
 
 ```rust
 player.velocity.x = 2.;

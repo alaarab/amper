@@ -220,6 +220,7 @@ pub struct Canvas {
     pub(crate) polygon_ends: Vec<usize>,
     items: Vec<Item>,
     pub(crate) packed: Vec<Quad>,
+    pub(crate) missing_atlases: std::collections::BTreeSet<u32>,
 }
 impl Canvas {
     /// Starts an empty batch with white ambient light for a viewport measured in pixels.
@@ -234,7 +235,13 @@ impl Canvas {
             polygon_ends: vec![],
             items: vec![],
             packed: vec![],
+            missing_atlases: Default::default(),
         }
+    }
+    /// Atlas IDs that [`TileMap::draw`](crate::tilemap::TileMap::draw) had tiles for but no origin, since this
+    /// canvas was made. Their tiles are not drawn. Each ID is also logged once.
+    pub fn missing_atlases(&self) -> impl Iterator<Item = u32> + '_ {
+        self.missing_atlases.iter().copied()
     }
     /// Discards submitted geometry and lighting while keeping the camera and rendering settings.
     pub fn clear(&mut self) {

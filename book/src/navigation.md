@@ -110,7 +110,11 @@ Repeated edits replace queued geometry for that tile.
 The call returns the number published. Superseded results count
 against the budget and cannot overwrite later edits or unloads. Queries
 see the previous tile until publication. `pending_tiles()` counts current
-requests. Worker completion depends on scheduling. For lockstep games,
+requests. Each waiting tile keeps its geometry in memory and the queue has no
+limit of its own. When you stream a large world, queue the nearest tiles
+first and add more only while `pending_tiles()` is below a limit you choose,
+such as 64. Call `unload` for a tile you no longer need. It frees the queued
+geometry at once. Worker completion depends on scheduling. For lockstep games,
 synchronize the publication tick across peers or bake synchronously.
 
 ## Routes and signals

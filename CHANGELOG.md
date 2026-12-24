@@ -7,6 +7,18 @@ change a JSON key.
 
 ## [Unreleased]
 
+### Added
+
+- `Ui::dropped_actions` counts the UI actions lost because a frame's buffer was full. The first one is also logged.
+- `Canvas::missing_atlases` lists the atlases a tilemap was drawn without. Each one is also logged once. Before this,
+  their tiles were left out without a word.
+
+### Fixed
+
+- Undo and redo shortcuts work in a text field on desktop. Before this, the field took the keys and did nothing.
+- `Audio::play_window` applies fades to a window with a zero duration, which plays to the end of the sample.
+- A browser screen reader is told when a change is urgent. Before this, every announcement waited for a pause.
+
 ## [0.3.22] - 2026-12-24
 
 ### Added
