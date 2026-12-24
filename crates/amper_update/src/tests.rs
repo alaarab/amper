@@ -1,4 +1,7 @@
-use crate::*;
+use crate::{
+    swap::{Swap, recover_steps},
+    *,
+};
 use std::{
     fs,
     io::{self, Write},
@@ -211,7 +214,7 @@ fn an_update_downloads_only_changed_files_and_records_the_release() {
     assert_eq!(install.read("game.exe"), "exe v2");
     assert_eq!(install.read("data/new.json"), "new");
     assert_eq!(install.read("server.txt"), "kept: not in the release");
-    // The running exe was renamed aside, not overwritten; the next start removes it.
+    // The old exe is kept beside the new one; the next start removes it.
     assert_eq!(install.read("game.exe.update-old"), "exe v1");
     assert!(!install.0.join(STAGING_DIR).exists());
     cleanup(&install.0);
@@ -366,6 +369,151 @@ fn a_swap_that_fails_partway_puts_every_file_back() {
     assert_eq!(install.read("b"), "in the way");
     assert!(!install.0.join("a.exe.update-old").exists());
     assert!(!install.0.join(LOCAL_MANIFEST).exists());
+}
+
+/// Every file under `dir` with its contents, sorted.
+fn contents(dir: &Path) -> Vec<(String, String)> {
+    let mut files = Vec::new();
+    let mut pending = vec![dir.to_owned()];
+    while let Some(next) = pending.pop() {
+        for item in fs::read_dir(next).unwrap() {
+            let path = item.unwrap().path();
+            if path.is_dir() {
+                pending.push(path);
+            } else {
+                let name = path.strip_prefix(dir).unwrap().to_str().unwrap();
+                files.push((name.replace('\\', "/"), fs::read_to_string(&path).unwrap()));
+            }
+        }
+    }
+    files.sort();
+    files
+}
+
+/// Fails at the `count`-th step, as if the process stopped there.
+fn stop_after(mut count: usize) -> impl FnMut() -> io::Result<()> {
+    move || {
+        count = count.checked_sub(1).ok_or(io::ErrorKind::Interrupted)?;
+        Ok(())
+    }
+}
+
+/// An install of v1 with v2 downloaded, and the plan between them.
+fn ready_to_swap(v1: &Path, release: &Release) -> (Dir, std::sync::Arc<Manifest>, Plan) {
+    let install = Dir::new();
+    update(&install.0, v1).unwrap();
+    cleanup(&install.0);
+    let remote = release.manifest().unwrap();
+    let plan = plan(&install.0, &remote).unwrap();
+    download(&install.0, &plan, &mut fetch_from(release), &mut |_| {}).unwrap();
+    (install, remote, plan)
+}
+
+#[test]
+fn an_update_stopped_at_any_step_is_repaired_at_the_next_start() {
+    let (v1, _) = release(
+        &[
+            ("a.pak", "a1"),
+            ("game.exe", "exe v1"),
+            ("gone/old.pak", "dropped"),
+            ("z.pak", "z1"),
+        ],
+        "v1",
+    );
+    let (v2, _) = release(
+        &[
+            ("a.pak", "a2"),
+            ("game.exe", "exe v2"),
+            ("new/one.pak", "same"),
+            ("new/two.pak", "same"),
+            ("z.pak", "z2"),
+        ],
+        "v2",
+    );
+    let v2 = Release::new(&v2.0);
+    // The whole install as either release leaves it, with nothing beside it.
+    let [old, new] = [false, true].map(|swapped| {
+        let (install, remote, plan) = ready_to_swap(&v1.0, &v2);
+        if swapped {
+            apply(&install.0, &remote, &plan).unwrap();
+        }
+        cleanup(&install.0);
+        contents(&install.0)
+    });
+    assert_ne!(old, new);
+
+    let (mut undone, mut finished) = (0, 0);
+    for stop in 0.. {
+        // The repair can be stopped as well, at each of its own steps.
+        for stop_repair in 0.. {
+            let (install, remote, plan) = ready_to_swap(&v1.0, &v2);
+            let dir = &install.0;
+            let mut step = stop_after(stop);
+            let whole = Swap::begin(dir, &remote, &plan, Some("game.exe"), &mut step)
+                .and_then(|swap| {
+                    swap.place(dir, &mut step)?;
+                    swap.finish(dir, &mut step)
+                })
+                .is_ok();
+            let at = format!("stopped at {stop}, repair at {stop_repair}");
+            // The program that starts next is always whole, and is not the new one before the
+            // rest is in place. Only Windows has a moment without it, just before the end.
+            match fs::read_to_string(dir.join("game.exe")).as_deref() {
+                Ok("exe v1") => {}
+                Ok("exe v2") => assert_eq!(install.read("z.pak"), "z2", "{at}"),
+                Err(_) if cfg!(windows) => {
+                    assert_eq!(install.read("game.exe.update-old"), "exe v1", "{at}");
+                }
+                other => panic!("{at}: {other:?}"),
+            }
+            let repaired = recover_steps(dir, &mut stop_after(stop_repair)).is_ok();
+            assert!(cfg!(windows) || dir.join("game.exe").is_file(), "{at}");
+
+            cleanup(dir);
+            let after = contents(dir);
+            if after == old {
+                undone += 1;
+            } else {
+                assert_eq!(after, new, "{at}");
+                finished += 1;
+            }
+            if whole {
+                assert_eq!(after, new, "{at}");
+                assert!(undone > 0 && finished > 0);
+                return;
+            }
+            if repaired {
+                break;
+            }
+        }
+    }
+}
+
+#[test]
+fn a_repair_that_fails_keeps_the_backups_for_the_next_start() {
+    let (v1, _) = release(&[("a.pak", "a1"), ("game.exe", "exe v1")], "v1");
+    let (v2, _) = release(&[("a.pak", "a2"), ("game.exe", "exe v2")], "v2");
+    let v2 = Release::new(&v2.0);
+    let (install, remote, plan) = ready_to_swap(&v1.0, &v2);
+    let dir = &install.0;
+    let before = contents(dir);
+    let swap = Swap::begin(dir, &remote, &plan, Some("game.exe"), &mut || Ok(())).unwrap();
+    swap.place(dir, &mut || Ok(())).unwrap();
+    drop(swap);
+    // The program did not make it, and a directory stands where a.pak has to go back.
+    fs::rename(dir.join("game.exe.update-old"), dir.join("game.exe")).unwrap();
+    fs::remove_file(dir.join("a.pak")).unwrap();
+    install.write("a.pak/x", "in the way");
+    cleanup(dir);
+    assert_eq!(install.read("a.pak.update-old"), "a1");
+    assert!(recover(dir).is_err());
+
+    fs::remove_dir_all(dir.join("a.pak")).unwrap();
+    assert_eq!(recover(dir).unwrap(), Recovered::Undone);
+    cleanup(dir);
+    let staged = |(path, _): &(String, String)| path.starts_with(STAGING_DIR);
+    let before: Vec<_> = before.into_iter().filter(|file| !staged(file)).collect();
+    assert_eq!(contents(dir), before);
 }
 
 #[test]

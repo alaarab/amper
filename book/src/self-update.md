@@ -54,6 +54,24 @@ amper_update::download_resumable(
 
 The finished file is checked whole against its size and hash. If a continued file does not match, it is fetched once more from its first byte.
 
+## Recover from a crash during the swap
+
+`apply` writes a journal before it changes the first file, and it places the running program last. If the process stops halfway, the next start puts the old files back, or finishes the new release if every file was already in place. `cleanup` does this, so call it at the start, before the game reads any of its files. Call `recover` first if you want to know the result:
+
+```rust,ignore
+match amper_update::recover(&install) {
+    Ok(amper_update::Recovered::Undone) => log::warn!("the last update stopped halfway; the old version is back"),
+    Ok(_) => {}
+    // Files of two releases may be mixed. The next start tries again.
+    Err(error) => log::error!("could not repair the last update: {error}"),
+}
+amper_update::cleanup(&install);
+```
+
+On Linux and macOS each file is replaced in one rename, so there is always a program to start. Windows cannot replace a program that runs, only rename it away first. If the computer stops between those two renames, the program is left as `<name>.update-old`: rename it back, or let your launcher do it.
+
+`apply` finds the running program by itself when it is inside the install directory. A launcher that updates another folder has no running program there, so its files are placed in the order of the manifest.
+
 ## Turn updates off for a test
 
 Set `AMPER_NO_UPDATE=1` to keep the build that is running. `plan` then returns an empty plan, so the game reports its build as current, and `download` and `apply` fail without changing the install. An empty value or `0` leaves updates on. The [Windows boot check](windows-boot-check.md) sets the variable, so a staged build cannot update itself to the release the server still offers. A game that never calls `plan` needs its own check: read `amper_update::updates_off()`.

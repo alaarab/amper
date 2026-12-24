@@ -13,7 +13,8 @@
 //! - [`download`]: fetch those files into a staging directory, checking size and hash.
 //! - [`download_resumable`]: the same, but a try that fails keeps its bytes for the next one.
 //! - [`apply`]: swap staged files into place, keeping a backup until the next start.
-//! - [`cleanup`]: remove backups and staging left by an earlier run.
+//! - [`recover`]: repair an update that a crash or a power cut stopped halfway.
+//! - [`cleanup`]: the same, then remove backups and staging left by an earlier run.
 //! - [`relaunch`]: start the new executable and exit the current one.
 //! - [`Region`]: a server address with its certificate pin, for the client's server list.
 //!
@@ -24,9 +25,11 @@
 //!
 //! # Platform notes
 //!
-//! On Windows a running executable cannot be overwritten, so [`apply`] renames each replaced
-//! file to `<name>.update-old` and restores it if a later step fails. Other platforms use the
-//! same path, which makes one code path testable everywhere.
+//! On Linux and macOS [`apply`] replaces each file in one rename (on a file system with hard
+//! links), so a program is always there under its name. Windows cannot replace a running executable, only rename it away first: there
+//! its name is missing between two renames, which [`apply`] makes the last of the swap. A stop
+//! exactly then leaves the program as `<name>.update-old`, for a launcher or the player to
+//! rename back.
 //!
 //! # Example
 //!
@@ -45,10 +48,10 @@
 //! `GET /update/files/<sha256>`. Files are found by hash through the manifest, so a request can
 //! never name a path. A client compares the server's manifest with what it has ([plan]),
 //! downloads only the files that differ into a staging directory, checks each one's size and hash
-//! while writing it ([download]), then swaps them in ([apply]). On Windows a running executable
-//! can be renamed but not overwritten, so every replaced file is first renamed aside
-//! (`<name>.update-old`) and put back if any later step fails. The caller then starts the new
-//! executable ([relaunch]) and exits; the next start removes the old copies ([cleanup]).
+//! while writing it ([download]), then swaps them in ([apply]). Every replaced file is kept as
+//! `<name>.update-old` and put back if any later step fails, or at the next start if the process
+//! stopped halfway. The caller then starts the new executable ([relaunch]) and exits; the next
+//! start removes the old copies ([cleanup]).
 //! A file an earlier release installed and the new one no longer lists is deleted.
 //!
 //! A game whose builds differ by platform keeps one release per platform ([Releases]), and each
@@ -67,11 +70,13 @@ pub mod http;
 mod manifest;
 mod regions;
 mod release;
+mod swap;
 
 pub use client::{Plan, apply, cleanup, download, download_resumable, plan, relaunch};
 pub use manifest::{FileEntry, Manifest, hash_file, safe_path};
 pub use regions::{MAX_REGIONS, Region, check_regions, parse_regions, regions_json};
 pub use release::{Release, Releases, Response};
+pub use swap::{Recovered, recover};
 
 /// Where the server answers with the manifest.
 pub const MANIFEST_PATH: &str = "/update/manifest.json";
@@ -110,7 +115,7 @@ pub fn updates_off() -> bool {
 pub const LOCAL_MANIFEST: &str = "update-manifest.json";
 /// Downloads wait here, in the install directory, until every one has been checked.
 pub const STAGING_DIR: &str = "update-staging";
-/// Suffix of a replaced file renamed aside until the next start.
+/// Suffix of a replaced file kept until the next start.
 pub const OLD_SUFFIX: &str = ".update-old";
 /// The largest manifest a client accepts.
 pub const MAX_MANIFEST: u64 = 4 << 20;

@@ -7,6 +7,17 @@ change a JSON key.
 
 ## [Unreleased]
 
+### Added
+
+- `amper_update::recover` repairs an update that a crash or a power cut stopped halfway, and says whether it finished the
+  new release or put the old one back. `cleanup` calls it, so a game that calls `cleanup` at the start needs no change.
+
+### Fixed
+
+- An update that stops halfway no longer leaves files of two releases, or no program. On Linux and macOS a new file
+  replaces the old one in one rename. The running program is placed last. On Windows its name is still missing for a
+  moment between two renames at the very end.
+
 ## [0.3.22] - 2026-12-24
 
 ### Added

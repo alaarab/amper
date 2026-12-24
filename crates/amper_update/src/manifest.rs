@@ -1,4 +1,6 @@
-use crate::{LOCAL_MANIFEST, MAX_FILE, MAX_FILES, MAX_MANIFEST, OLD_SUFFIX, STAGING_DIR};
+use crate::{
+    LOCAL_MANIFEST, MAX_FILE, MAX_FILES, MAX_MANIFEST, OLD_SUFFIX, STAGING_DIR, swap::JOURNAL,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -185,6 +187,7 @@ impl Manifest {
 /// The updater's own files, which a release never lists.
 fn reserved(path: &str) -> bool {
     path == LOCAL_MANIFEST
+        || path == JOURNAL
         || path == STAGING_DIR
         || path.starts_with(&format!("{STAGING_DIR}/"))
         || path.ends_with(OLD_SUFFIX)
