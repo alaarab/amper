@@ -38,6 +38,9 @@ change a JSON key.
 ### Fixed
 
 - Deserializing display settings with a preset and no quality block now uses the preset's options.
+### Added
+
+- The debug stream shows measured CPU stages inside the `render` scope.
 
 ## [0.3.22] - 2026-12-24
 

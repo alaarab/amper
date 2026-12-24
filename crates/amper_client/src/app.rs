@@ -1418,7 +1418,7 @@ impl<G: Game> Runtime<G> {
             } else {
                 visible.legacy_scale()
             };
-            let _render = amper_debug::scope("render");
+            let render_scope = amper_debug::scope("render");
             let result = render(
                 target,
                 FrameRender {
@@ -1438,6 +1438,16 @@ impl<G: Game> Runtime<G> {
                     ui: options.draw_ui.then_some(&mut self.ui),
                 },
             );
+            if let Some(scope) = &render_scope
+                && let Ok(sample) = &result
+            {
+                scope.children(&crate::capture::trace::RENDER_STAGES.map(|(name, stage)| {
+                    (
+                        name,
+                        (sample.render.cpu_ms(stage) * 1_000_000.0).round() as u64,
+                    )
+                }));
+            }
             if let (Some(span), Ok(sample)) = (&mut span, &result) {
                 span.row.render = sample.render;
                 span.row.draws = sample.render.draws;
@@ -2291,6 +2301,17 @@ mod tests {
                     .iter()
                     .any(|s| s["name"] == "inner")
             );
+            let scopes = f["data"]["scopes"].as_array().unwrap();
+            let render = scopes.iter().find(|s| s["name"] == "render").unwrap();
+            let start = render["start_ns"].as_u64().unwrap();
+            for (name, offset, ns) in [("shadow", 0, 2), ("submit", 2, 3)] {
+                let child = scopes.iter().find(|s| s["name"] == name).unwrap();
+                assert_eq!(child["thread"], render["thread"]);
+                assert_eq!(child["depth"], render["depth"].as_u64().unwrap() + 1);
+                assert_eq!(child["start_ns"], start + offset);
+                assert_eq!(child["ns"], ns);
+            }
+            assert!(!scopes.iter().any(|s| s["name"] == "opaque"));
             for (command, fail) in [
                 (json!({"op":"pause"}), false),
                 (json!({"op":"edit","id":"bad","path":"/x","value":20}), true),
@@ -2322,7 +2343,17 @@ mod tests {
                 frame_options(false),
                 &mut (),
                 |(), _| (),
-                |(), _| Ok(RenderSample::default()),
+                |(), _| {
+                    use crate::render::pipeline_stats::FrameStage;
+                    let mut sample = RenderSample::default();
+                    sample
+                        .render
+                        .record_cpu(FrameStage::Shadow, Duration::from_nanos(2));
+                    sample
+                        .render
+                        .record_cpu(FrameStage::Submit, Duration::from_nanos(3));
+                    Ok(sample)
+                },
             )?;
             // wall-clock: poll backoff for the loopback panel.
             std::thread::sleep(Duration::from_millis(1));

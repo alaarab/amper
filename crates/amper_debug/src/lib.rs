@@ -133,6 +133,7 @@ pub struct Frame {
     passes: Vec<Pass>,
     dropped: usize,
 }
+const MAX_SCOPES: usize = 8192;
 static ACTIVE: AtomicU64 = AtomicU64::new(0);
 static OWNED: AtomicBool = AtomicBool::new(false);
 static THREADS: AtomicU64 = AtomicU64::new(1);
@@ -173,6 +174,39 @@ pub fn scope(name: &'static str) -> Option<Scope> {
         thread: THREAD.with(|t| *t),
     })
 }
+impl Scope {
+    /// Lay out CPU stage totals in nanoseconds from this scope's start.
+    /// Zero durations are omitted. Overlapping totals stay inside the parent.
+    pub fn children(&self, stages: &[(&'static str, u64)]) {
+        let elapsed = self.start.elapsed().as_nanos() as u64;
+        if let Some((base, f)) = CURRENT.lock().unwrap().as_mut()
+            && self.id == f.frame
+        {
+            let start = self.start.saturating_duration_since(*base).as_nanos() as u64;
+            let mut offset = 0_u64;
+            for &(name, ns) in stages {
+                if ns == 0 {
+                    continue;
+                }
+                // Leave room for the enclosing scope.
+                if f.scopes.len() >= MAX_SCOPES - 1 {
+                    f.dropped += 1;
+                    continue;
+                }
+                let ns = ns.min(elapsed);
+                offset = offset.min(elapsed - ns);
+                f.scopes.push(Span {
+                    depth: self.depth + 1,
+                    thread: self.thread,
+                    name,
+                    start_ns: start + offset,
+                    ns,
+                });
+                offset += ns;
+            }
+        }
+    }
+}
 impl Drop for Scope {
     fn drop(&mut self) {
         DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
@@ -180,7 +214,7 @@ impl Drop for Scope {
         if let Some((base, f)) = CURRENT.lock().unwrap().as_mut()
             && self.id == f.frame
         {
-            if f.scopes.len() < 8192 {
+            if f.scopes.len() < MAX_SCOPES {
                 f.scopes.push(Span {
                     depth: self.depth,
                     thread: self.thread,
