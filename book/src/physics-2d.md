@@ -23,7 +23,7 @@ let mut player = CharacterBody2D::new(collider);
 world.sync_queries();
 ```
 
-3. Run this code once per 60 Hz tick. The controller and `World::step` both use that rate. The controller treats positive Y as down and does not read `world.gravity`, so keep gravity on that axis. Set a negative Y velocity to jump. Hold `drop_through` until the player clears a one-way floor. Use `floor_normal` to check for ground. The default slope limit is 45 degrees. The player snaps down steps up to 0.1 m.
+3. Run this code once per 60 Hz tick. The controller and `World::step` both use that rate, and the controller treats positive Y as down. It does not read `world.gravity`. For another rate or direction see [below](#other-tick-rates-and-directions). Set a negative Y velocity to jump. Hold `drop_through` until the player clears a one-way floor. Use `floor_normal` to check for ground. The default slope limit is 45 degrees. The player snaps down steps up to 0.1 m.
 
 ```rust
 player.velocity.x = 2.;
@@ -42,6 +42,14 @@ let transform = canvas_transform(&world.bodies[body], 64.);
 8. For Amper editor documents, import `scene::PhysicsComponent` and `dim2::gizmo::{CollisionShape2D, ShapeSelection}` from `amper_physics`. Store `CollisionShape2D::new(shape).fields()` under `CollisionShape2D::NAME`. Use `ShapeSelection::gizmo` to read the current selection. Send each pointer sample to `ShapeSelection::drag` and call `history.end_drag()` on release. Undo restores the original shape.
 
 9. Run `cargo run -p amper_physics --example gizmos2d` to print the draw lists for all six shapes. Each line holds an index and a canvas draw list. Draw the filled polygon, then the line pairs, then the circular handles in screen pixels. Concave shapes are hollow edge sets. Dragging a shared vertex updates both connected edges.
+
+## Other tick rates and directions
+
+Call `player.move_and_slide_with(&mut world, &options, |_| {})` with `MoveOptions { tick_rate: 120., up: vector![-1., 0.] }`. `up` points away from the floor, here for gravity to the right. Step the world with `world.step_at(120., &mut events)`, set `world.gravity` to match and divide it by the same rate. A one-way surface still holds on its own local negative Y side, so turn the collider with the floor. Keep one rate for the life of a world: replays depend on it.
+
+## Many characters
+
+`CharacterBody2D::move_all(&mut world, &mut players, &MoveOptions::default(), |index, hit| {})` moves a slice of characters in order. The result equals calling `move_and_slide` on each, bit for bit, but the work no longer grows with the square of their number. Call `sync_queries` first if you added or removed bodies since the last step. Run `cargo run --release -p amper_physics --example characters2d` to compare both.
 
 ## Play Lantern Run
 

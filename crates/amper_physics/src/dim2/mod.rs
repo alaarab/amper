@@ -14,7 +14,7 @@ pub mod gizmo;
 pub use gizmo::{Shape2D, canvas_transform, rigid_pose};
 use std::collections::BTreeSet;
 
-/// A 60 Hz simulation of bodies and colliders in metres, with positive Y pointing down.
+/// A fixed-tick simulation of bodies and colliders in metres, with positive Y pointing down.
 #[derive(Default, Serialize, Deserialize)]
 pub struct World {
     one_way: BTreeSet<(u32, u32)>,
@@ -169,11 +169,23 @@ impl World {
     }
     /// Advance one 60 Hz Rules tick. Sensor events report trigger transitions.
     pub fn step(&mut self, out: &mut Vec<CollisionEvent>) {
+        self.step_at(60., out);
+    }
+    /// Advance one tick of `1 / tick_rate` seconds. Use one rate for the whole life of a world,
+    /// and give characters the same one in [`MoveOptions`].
+    ///
+    /// # Panics
+    /// Panics if the rate is not a finite number above zero.
+    pub fn step_at(&mut self, tick_rate: Real, out: &mut Vec<CollisionEvent>) {
+        assert!(
+            tick_rate.is_finite() && tick_rate > 0.,
+            "invalid physics tick rate {tick_rate}"
+        );
         let events = Events::default();
         self.pipeline.step(
             &self.gravity,
             &IntegrationParameters {
-                dt: 1. / 60.,
+                dt: 1. / tick_rate,
                 ..Default::default()
             },
             &mut self.islands,

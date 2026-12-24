@@ -2,7 +2,9 @@
 #![allow(clippy::disallowed_methods, reason = "benchmark clock")]
 use amper_2d::Vec2;
 use amper_core::Hasher64;
-use amper_physics::dim2::{Body2D, CharacterBody2D, Shape2D, World, rapier::prelude::*};
+use amper_physics::dim2::{
+    Body2D, CharacterBody2D, MoveOptions, Shape2D, World, rapier::prelude::*,
+};
 use std::time::Instant;
 
 fn movement_hash(world: &World, players: &[CharacterBody2D]) -> u64 {
@@ -16,7 +18,10 @@ fn movement_hash(world: &World, players: &[CharacterBody2D]) -> u64 {
 }
 
 fn main() {
-    for n in [50, 200, 400] {
+    for (n, together) in [50, 200, 400, 1600]
+        .into_iter()
+        .flat_map(|n| [(n, false), (n, true)])
+    {
         let mut world = World::new();
         world.spawn(
             Body2D::StaticBody2D,
@@ -46,7 +51,17 @@ fn main() {
             for (i, player) in players.iter_mut().enumerate() {
                 player.velocity.x = if (i + tick / 20) % 2 == 0 { 2. } else { -2. };
                 player.velocity.y += world.gravity.y / 60.;
-                player.move_and_slide(&mut world, |_| {}).unwrap();
+                if !together {
+                    player.move_and_slide(&mut world, |_| {}).unwrap();
+                }
+            }
+            if together {
+                CharacterBody2D::move_all(
+                    &mut world,
+                    &mut players,
+                    &MoveOptions::default(),
+                    |_, _| {},
+                );
             }
             times.push(start.elapsed());
             events.clear();
@@ -54,7 +69,8 @@ fn main() {
         }
         times.sort();
         println!(
-            "{n} characters: p50 {:?} p99 {:?} a tick, hash {:016x}",
+            "{n} characters {}: p50 {:?} p99 {:?} a tick, hash {:016x}",
+            if together { "together" } else { "one by one" },
             times[30],
             times[59],
             movement_hash(&world, &players)

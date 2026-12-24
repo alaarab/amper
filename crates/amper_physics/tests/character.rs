@@ -205,3 +205,53 @@ fn standing_on_capsule_rim_inherits_platform_motion() {
     let m = Character::default().move_and_slide(&mut w, h, Vector::zeros());
     assert!(m.floor && (m.translation.z - 0.05).abs() < 0.001, "{m:?}");
 }
+
+#[test]
+fn leaving_a_platform_takes_its_speed_along_as_configured() {
+    use amper_physics::character::{PlatformOnLeave::*, Ride};
+    // The platform moves sideways and down, so only `AddVelocity` keeps the downward part.
+    let speed = vector![0., -1., 3.];
+    for (on_leave, taken) in [
+        (AddVelocity, speed),
+        (AddUpwardVelocity, vector![0., 0., 3.]),
+        (DoNothing, Vector::zeros()),
+    ] {
+        for jump in [true, false] {
+            let (mut w, h) = level();
+            let b = w
+                .bodies
+                .insert(RigidBodyBuilder::kinematic_velocity_based().linvel(speed));
+            w.attach(
+                b,
+                ColliderBuilder::cuboid(0.5, 0.1, 3.).translation(vector![0., -0.1, 0.]),
+            );
+            w.sync_queries();
+            let k = Character::default();
+            let mut ride = Ride {
+                on_leave,
+                ..Ride::default()
+            };
+            let mut left = None;
+            for tick in 0..60 {
+                let own = if jump && tick == 5 {
+                    vector![0., 5., 0.]
+                } else if jump {
+                    vector![0., -0.1, 0.]
+                } else {
+                    vector![3., -0.1, 0.]
+                };
+                let mut velocity = own;
+                let m = k.move_and_ride(&mut w, h, &mut velocity, &mut ride);
+                w.step(&mut vec![]);
+                if !m.floor {
+                    left = Some(velocity - own);
+                    break;
+                }
+                assert_eq!(velocity, own);
+            }
+            let left = left.expect("the character left the platform");
+            assert!((left - taken).norm() < 0.001, "{on_leave:?} {jump}: {left}");
+            assert!(!ride.floor);
+        }
+    }
+}
