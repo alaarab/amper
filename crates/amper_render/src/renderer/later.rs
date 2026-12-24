@@ -450,6 +450,7 @@ mod gpu_tests {
             setup.register_model(id, crate::primitives::plane());
             setup.set_material_module(id, crate::primitives::unlit_material([red, 0., 0.]));
         }
+        assert_eq!(setup.material_models().collect::<Vec<_>>(), MODELS);
         setup.prewarm(&[]);
         setup.warm_first(first);
         let mut renderer = Renderer::new_with_warmup(

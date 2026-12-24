@@ -2145,6 +2145,16 @@ impl RenderSetup {
         self.warm_first.extend_from_slice(models);
     }
 
+    /// The models registered so far that draw with a material of their own, in no fixed order.
+    /// A game with many effects names all but those in [`warm_first`](Self::warm_first).
+    pub fn material_models(&self) -> impl Iterator<Item = ModelId> + '_ {
+        let modules = self.modules.iter().map(|entry| entry.id);
+        let models = self.static_models.iter().map(|model| model.id);
+        modules
+            .chain(models)
+            .chain(self.emissive_models.iter().copied())
+    }
+
     /// Whether the renderer opens its first scene before every material is ready.
     pub fn has_warm_first(&self) -> bool {
         !self.warm_first.is_empty()
