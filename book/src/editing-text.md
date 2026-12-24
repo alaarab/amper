@@ -7,6 +7,9 @@
    removing the selection. Any part that does not fit stays out of the field.
    Check `ui.take_edit_rejected()` to tell the player when an insertion was cut short.
    On desktop, hold Ctrl (Option on Mac) and press Left or Right to move by word.
+   Press Ctrl+Z (Command+Z on Mac) to undo and Ctrl+Y or Ctrl+Shift+Z to redo.
+   Typing goes back a word at a time. The field remembers 64 steps and forgets
+   them when game code changes its text.
 3. Load a value with line breaks. Each separator appears as a space.
    A carriage return followed by a newline takes two spaces.
    Edit the next word in a browser. The model keeps the original separators.

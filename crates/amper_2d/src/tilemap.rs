@@ -617,7 +617,8 @@ impl TileMap {
         Ok(())
     }
 
-    /// Submit to the shared canvas. Supply each source's origin in the packed texture.
+    /// Submit to the shared canvas. Supply each source's origin in the packed texture. A tile whose atlas has no
+    /// origin is not drawn: see [`Canvas::missing_atlases`](crate::Canvas::missing_atlases).
     /// Low quality (also suitable for WebGL2) uses static artwork.
     pub fn draw(
         &self,
@@ -637,6 +638,15 @@ impl TileMap {
         for quad in scratch {
             if let Some(origin) = origins.get(&quad.atlas) {
                 quad.submit(canvas, *origin);
+            } else if canvas.missing_atlases.insert(quad.atlas) {
+                log::warn!(
+                    "tiles of atlas {} ({}) are not drawn: no origin was supplied for it",
+                    quad.atlas,
+                    self.set
+                        .atlases
+                        .get(&quad.atlas)
+                        .map_or("undefined", String::as_str)
+                );
             }
         }
     }
@@ -933,6 +943,62 @@ mod tests {
         let s = serde_json::to_string_pretty(&map).unwrap();
         let copy: TileMap = serde_json::from_str(&s).unwrap();
         assert_eq!(s, serde_json::to_string_pretty(&copy).unwrap());
+    }
+    #[test]
+    fn an_atlas_without_an_origin_is_reported() {
+        let mut map = TileMap::default();
+        map.set.size = [16; 2];
+        let mut layer = Layer::default();
+        for atlas in [0, 7] {
+            let tile = Tile {
+                atlas,
+                region: [0, 0, 16, 16],
+                ..Default::default()
+            };
+            map.set.tiles.insert(atlas, tile);
+            layer.set([atlas as i32, 0], Some(atlas));
+        }
+        map.layers.push(layer);
+        let mut canvas = crate::Canvas::new(Vec2::splat(512.));
+        let origins = BTreeMap::from([(0, Vec2::ZERO)]);
+        for _ in 0..2 {
+            canvas.clear();
+            map.draw(&mut canvas, 0, &origins, &mut Vec::new());
+            assert_eq!(canvas.missing_atlases().collect::<Vec<_>>(), [7]);
+        }
+    }
+    #[test]
+    fn distant_tiles_sample_the_cell_nearest_the_pixel_centre() {
+        let mut map = TileMap::default();
+        map.set.size = [16; 2];
+        for id in 0..4 {
+            map.set.tiles.insert(
+                id,
+                Tile {
+                    region: [id, 0, 1, 1],
+                    ..Default::default()
+                },
+            );
+        }
+        let mut layer = Layer::default();
+        // Four cells to a pixel, with centres at 1/8, 3/8, 5/8 and 7/8 of it.
+        for id in 0..4 {
+            layer.set([id, 0], Some(id as Id));
+        }
+        map.layers.push(layer);
+        let camera =
+            Affine2::from_scale_angle_translation(Vec2::splat(1. / 64.), 0., Vec2::new(4.125, 4.5));
+        let mut out = Vec::new();
+        let mut picked = |map: &TileMap| {
+            out.clear();
+            map.render(camera, Vec2::splat(8.), 0, &mut out);
+            assert_eq!(out.len(), 1);
+            out[0].region[0]
+        };
+        // Cells 1 and 2 are equally near, so the first in chunk order wins.
+        assert_eq!(picked(&map), 1);
+        map.layers[0].set([1, 0], None);
+        assert_eq!(picked(&map), 2);
     }
     #[test]
     fn pick_centers() {

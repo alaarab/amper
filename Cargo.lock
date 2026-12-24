@@ -202,6 +202,7 @@ dependencies = [
  "amper_vfx",
  "bytemuck",
  "glam 0.34.3",
+ "log",
  "png",
  "pollster",
  "serde",

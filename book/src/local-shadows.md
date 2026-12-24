@@ -40,7 +40,7 @@
 
 ## When a shadow is missing
 
-1. Check the light list first. The scene keeps the 64 brightest candidates. Lower IDs win
+1. Check the light list first. The scene keeps the 256 brightest candidates, and each view draws those that matter most in it. Lower IDs win
    ties between shadow requests. Only one request per ID gets a shadow.
 2. Check the range. The atlas skips lights whose range misses the camera
    frustum. Existing shadows get a 10% priority advantage before the preset limit applies.

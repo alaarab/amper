@@ -17,6 +17,7 @@ amper_vfx.workspace = true
 bytemuck.workspace = true
 wgpu.workspace = true
 glam.workspace = true
+log.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 

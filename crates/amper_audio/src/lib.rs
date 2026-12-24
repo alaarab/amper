@@ -411,6 +411,7 @@ pub struct CueWindow {
     pub offset: f32,
     pub duration: f32,
     pub fade_in: f32,
+    /// Length of the fade that ends with the excerpt, or with the sample when `duration` is zero.
     pub fade_out: f32,
     /// Additional linear fades, multiplied together at each sample.
     pub fades: Vec<CueFade>,
@@ -427,20 +428,30 @@ pub struct CueFade {
     pub incoming: bool,
 }
 impl CueWindow {
-    /// The combined gain of every fade `elapsed` seconds into the excerpt. A zero duration
-    /// has no fades: the gain is 1 from the start.
+    /// The combined gain of every fade `elapsed` seconds into the excerpt. With a zero duration
+    /// the end depends on the sample, so this leaves `fade_out` to the mixer.
     pub fn gain_at(&self, elapsed: f32) -> f32 {
-        if elapsed < 0. || (self.duration > 0. && elapsed >= self.duration) {
+        let left = if self.duration > 0. {
+            self.duration - elapsed
+        } else {
+            f32::INFINITY
+        };
+        self.gain(elapsed, left)
+    }
+
+    fn faded(&self) -> bool {
+        self.fade_in > 0. || self.fade_out > 0. || !self.fades.is_empty()
+    }
+
+    /// The gain `elapsed` seconds into the excerpt, `left` seconds before its end.
+    fn gain(&self, elapsed: f32, left: f32) -> f32 {
+        if elapsed < 0. || left <= 0. {
             return 0.;
-        }
-        if self.duration == 0. {
-            return 1.;
         }
         let mut gain = 1.;
         if elapsed < self.fade_in {
             gain *= elapsed / self.fade_in;
         }
-        let left = self.duration - elapsed;
         if left < self.fade_out {
             gain *= left / self.fade_out;
         }

@@ -39,6 +39,18 @@ change a JSON key.
   children at the new pose. The body kept its simulated rotation when its physics settings were unchanged.
 - The X and Y buttons in the 2D view move a Local object by one grid step of the value they show. Under a rotated or
   scaled parent they changed the other axis or moved by the wrong amount.
+- `Ui::dropped_actions` counts the UI actions lost because a frame's buffer was full. The first one is also logged.
+- `Canvas::missing_atlases` lists the atlases a tilemap was drawn without. Each one is also logged once. Before this,
+  their tiles were left out without a word.
+
+### Fixed
+
+- Undo and redo shortcuts work in a text field on desktop. Before this, the field took the keys and did nothing.
+- `Audio::play_window` applies fades to a window with a zero duration, which plays to the end of the sample.
+- Reflections and ambient light follow a jump of the sun in the same frame, as in a cut from night to noon. They showed
+  the old hour for up to twelve frames.
+- 2D lights no longer pop when a view shows more of them than its preset draws. The last few places fade, as in 3D.
+- A browser screen reader is told when a change is urgent. Before this, every announcement waited for a pause.
 
 ## [0.3.22] - 2026-12-24
 
