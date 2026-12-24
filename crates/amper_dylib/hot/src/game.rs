@@ -1156,6 +1156,10 @@ impl super::Reload {
             let (checked, handles) = scene::load(&bodies)?;
             let world = &mut self.game.world;
             // Keep unchanged handles and their contact and joint solver state.
+            // These bodies skip every pose write in this block. A frame change
+            // can resolve to the same definition, so `replaced` rows were
+            // reset above and Local rows are rebound below. A verified toggle
+            // keeps its simulated pose.
             let mut bound = Map::new();
             let mut previous = Map::new();
             for (name, old) in &self.physical {
