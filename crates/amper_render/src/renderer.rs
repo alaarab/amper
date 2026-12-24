@@ -29,7 +29,7 @@ use crate::{
         MaterialPass, MaterialPhase, ModelStyle, Program, ProgramCache, SharedTextures, cull_slack,
         upload_view, view_entry,
     },
-    module_texture::{OwnedTexture, RetainedTexture, TextureHold},
+    module_texture::{OwnedTexture, RetainedTexture, TextureHold, upload_while},
     pipeline_stats::{FramePass, FrameStage, FrameStats, FrameUploads, PipelineCtx},
     post::{DepthCopy, Multiply, Post, SceneMultiplyPass},
     ssao::{Ssao, SsaoTargets},
@@ -404,6 +404,45 @@ pub(crate) struct ModuleUpload {
     view: TextureView,
 }
 
+impl ModuleUpload {
+    fn new(uploads: &AssetUploads<'_>, pixels: &amper_assets::Texture) -> Result<Self, Error> {
+        Ok(Self {
+            device: uploads.gpu.device.clone(),
+            token: uploads.gpu.token.cloned(),
+            view: upload_view(uploads, pixels)?,
+        })
+    }
+
+    fn is_on(&self, gpu: &GpuCx<'_>) -> bool {
+        same_device(&self.device, self.token.as_ref(), gpu)
+    }
+}
+
+impl OwnedTexture<ModuleUpload> {
+    /// This texture's view on `uploads`' device, uploaded now if that device lacks it.
+    fn view(&self, uploads: &AssetUploads<'_>) -> Result<TextureView, Error> {
+        self.upload(
+            |made| made.is_on(uploads.gpu),
+            |pixels| ModuleUpload::new(uploads, pixels),
+        )
+        .map(|made| made.view)
+    }
+}
+
+/// [`upload_while`] on `uploads`' device.
+fn upload_owned<'a>(
+    textures: impl IntoIterator<Item = &'a OwnedTexture<ModuleUpload>>,
+    uploads: &AssetUploads<'_>,
+    time_left: impl Fn() -> bool,
+) -> Result<bool, Error> {
+    upload_while(
+        textures,
+        time_left,
+        |made| made.is_on(uploads.gpu),
+        |pixels| ModuleUpload::new(uploads, pixels),
+    )
+}
+
 impl crate::RenderSetup {
     /// The current device's module-owned texture, for streaming updates after renderer creation.
     /// Index zero is group 1 binding 6. Reacquire when rebuilding on another device.
@@ -459,24 +498,10 @@ impl ModuleEntry {
         uploads: &AssetUploads<'_>,
         cache: &mut ProgramCache,
     ) -> Result<Vec<TextureView>, Error> {
-        let gpu = uploads.gpu;
         let mut views = self
             .owned
             .iter()
-            .map(|texture| {
-                texture
-                    .upload(
-                        |made| same_device(&made.device, made.token.as_ref(), gpu),
-                        |pixels| {
-                            Ok(ModuleUpload {
-                                device: gpu.device.clone(),
-                                token: gpu.token.cloned(),
-                                view: upload_view(uploads, pixels)?,
-                            })
-                        },
-                    )
-                    .map(|made| made.view)
-            })
+            .map(|texture| texture.view(uploads))
             .collect::<Result<Vec<_>, Error>>()?;
         views.extend(cache.shared_textures(uploads, &self.shared)?);
         Ok(views)
@@ -494,6 +519,9 @@ fn shared_retained(texture: &amper_assets::Texture, hold: TextureHold) -> Retain
 pub(crate) struct StaticModel {
     pub id: ModelId,
     module: MaterialModule,
+    /// Textures read from their source at the upload, each with its place among the bindings,
+    /// in order. The others are part of `data`.
+    unread: Vec<(usize, OwnedTexture<ModuleUpload>)>,
     data: Mutex<StaticModelData>,
 }
 
@@ -506,7 +534,8 @@ enum StaticModelData {
         model: GpuModel,
         extra: Vec<TextureView>,
         /// Identity of each extra texture's source, so a same-device rebuild can seed a
-        /// new renderer's cache before its modules upload the same `Arc`s again.
+        /// new renderer's cache before its modules upload the same `Arc`s again. Empty for a
+        /// texture that came from a [`TextureSource`](crate::TextureSource).
         sources: Vec<std::sync::Weak<amper_assets::Texture>>,
     },
 }
@@ -530,8 +559,11 @@ pub(crate) struct UploadedAhead {
 impl crate::RenderSetup {
     /// Uploads the textures of the game's materials before the renderer is built, for about
     /// `budget` a call. True once none are left. Building then binds these views.
+    ///
+    /// A call starts no texture after `budget`, but finishes the one it is at, including the
+    /// [`TextureSource`](crate::TextureSource) that decodes it.
     /// # Errors
-    /// Propagates texture upload failures, including invalid mip data.
+    /// Propagates texture upload failures, including invalid mip data and failed sources.
     pub fn upload_ahead(
         &self,
         gpu: &GpuCx<'_>,
@@ -551,9 +583,10 @@ impl crate::RenderSetup {
         }
         let limit = AssetUploadBudget::new(gpu.device);
         let uploads = AssetUploads::new(gpu, &limit);
+        let time_left = || started.elapsed() < budget;
         let mut upload = |textures: &[Arc<amper_assets::Texture>]| {
             for texture in textures {
-                if started.elapsed() >= budget {
+                if !time_left() {
                     return Ok(false);
                 }
                 cache.upload_ahead(&uploads, texture)?;
@@ -562,7 +595,8 @@ impl crate::RenderSetup {
         };
         let mut done = true;
         for entry in &self.modules {
-            done = done && upload(&entry.shared)?;
+            done =
+                done && upload_owned(&entry.owned, &uploads, time_left)? && upload(&entry.shared)?;
         }
         for model in &self.static_models {
             let data = model
@@ -570,7 +604,8 @@ impl crate::RenderSetup {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let StaticModelData::Pending(_, textures) = &*data {
-                done = done && upload(textures)?;
+                let unread = model.unread.iter().map(|(_, texture)| texture);
+                done = done && upload_owned(unread, &uploads, time_left)? && upload(textures)?;
             }
         }
         *slot = Some(UploadedAhead {
@@ -583,16 +618,28 @@ impl crate::RenderSetup {
 }
 
 impl StaticModel {
-    /// Packages a model, shader module and shared textures under an existing model ID.
+    /// Packages a model and shader module under an existing model ID. The module's own textures
+    /// bind first, then the shared ones.
     pub fn new(
         id: ModelId,
         model: amper_assets::Model,
-        module: MaterialModule,
-        textures: Vec<Arc<amper_assets::Texture>>,
+        mut module: MaterialModule,
+        mut shared: Vec<Arc<amper_assets::Texture>>,
     ) -> Self {
+        let mut unread = Vec::new();
+        let mut textures = Vec::new();
+        for (place, texture) in module.textures.drain(..).enumerate() {
+            if texture.unread() {
+                unread.push((place, OwnedTexture::new(texture)));
+            } else {
+                textures.push(Arc::new(texture.texture));
+            }
+        }
+        textures.append(&mut shared);
         Self {
             id,
             module,
+            unread,
             data: Mutex::new(StaticModelData::Pending(Box::new(model), textures)),
         }
     }
@@ -608,6 +655,12 @@ impl StaticModel {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.module.cpu_bytes()
+            + vec_bytes(&self.unread)
+            + self
+                .unread
+                .iter()
+                .map(|(_, texture)| texture.cpu_bytes())
+                .sum::<usize>()
             + match &*data {
                 StaticModelData::Pending(model, textures) => {
                     size_of_val(model.as_ref())
@@ -685,7 +738,14 @@ impl StaticModel {
             .lock()
             .map_err(|_| "static model upload did not finish")?;
         let extra = match &*data {
-            StaticModelData::Pending(_, textures) => cache.shared_textures(uploads, textures)?,
+            StaticModelData::Pending(_, textures) => {
+                let mut views = cache.shared_textures(uploads, textures)?;
+                // In order, so each one moves the views behind it to their place.
+                for (place, texture) in &self.unread {
+                    views.insert(*place, texture.view(uploads)?);
+                }
+                views
+            }
             StaticModelData::Uploaded {
                 device,
                 token,
@@ -714,7 +774,10 @@ impl StaticModel {
         )?);
         match &*data {
             StaticModelData::Pending(model, textures) => {
-                let sources = textures.iter().map(Arc::downgrade).collect();
+                let mut sources: Vec<_> = textures.iter().map(Arc::downgrade).collect();
+                for (place, _) in &self.unread {
+                    sources.insert(*place, std::sync::Weak::new());
+                }
                 let model = GpuModel::upload(
                     uploads,
                     model,
@@ -8138,6 +8201,107 @@ mod shared_texture_tests {
         );
         // The hook stays set for the next loss.
         assert!(setup.reload_static_models()?);
+        Ok(())
+    }
+
+    /// Textures known by source alone are read when they upload ahead, in time slices, and the
+    /// renderer binds those uploads in the order the modules list them.
+    #[test]
+    fn textures_known_by_source_upload_ahead_and_bind_in_order() -> Result<(), Error> {
+        use std::{
+            sync::atomic::{AtomicUsize, Ordering},
+            time::Duration,
+        };
+
+        use crate::{ModuleTexture, TextureSource};
+
+        let reads = Arc::new(AtomicUsize::new(0));
+        let sized = |name: &str, size: u32| {
+            let reads = Arc::clone(&reads);
+            let source = TextureSource::new(move || {
+                reads.fetch_add(1, Ordering::Relaxed);
+                let mut texture = texture();
+                texture.mips[0] = amper_assets::Mip {
+                    width: size,
+                    height: size,
+                    bytes: vec![255; (size * size * 4) as usize],
+                };
+                Ok(texture)
+            });
+            ModuleTexture::from_source(name, source)
+        };
+        let mut setup = RenderSetup::default();
+        setup.register_model(ModelId(0xffa1), quad());
+        setup.set_material_module(
+            ModelId(0xffa1),
+            MaterialModule {
+                textures: vec![sized("first", 8), texture().into()],
+                ..sampled_module()
+            },
+        );
+        setup.register_static_model(
+            ModelId(0xffa2),
+            quad(),
+            MaterialModule {
+                textures: vec![texture().into(), sized("second", 16), sized("third", 32)],
+                ..sampled_module()
+            },
+            vec![Arc::new(texture())],
+        );
+
+        let (device, queue) = device()?;
+        let gpu = GpuCx::new(&device, &queue);
+        assert!(!setup.upload_ahead(&gpu, Duration::ZERO)?);
+        assert_eq!(reads.load(Ordering::Relaxed), 0);
+        assert!(setup.upload_ahead(&gpu, Duration::MAX)?);
+        assert_eq!(reads.load(Ordering::Relaxed), 3);
+
+        for _ in 0..2 {
+            let renderer =
+                Renderer::new(&gpu, wgpu::TextureFormat::Rgba8Unorm, Preset::High, &setup)?;
+            let widths = renderer
+                .programs
+                .iter()
+                .map(|program| program.extra().iter().map(|view| view.texture().width()))
+                .map(Iterator::collect::<Vec<u32>>)
+                .filter(|widths| !widths.is_empty())
+                .collect::<Vec<_>>();
+            assert_eq!(widths, [vec![8, 2], vec![2, 16, 32, 2]]);
+        }
+        assert_eq!(
+            reads.load(Ordering::Relaxed),
+            3,
+            "a renderer reads none again"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_source_is_an_error_ahead_and_in_the_constructor() -> Result<(), Error> {
+        use crate::{ModuleTexture, TextureSource};
+
+        let source = TextureSource::new(|| Err("the file is gone".into()));
+        let mut setup = RenderSetup::default();
+        setup.register_model(ModelId(0xffa3), quad());
+        setup.set_material_module(
+            ModelId(0xffa3),
+            MaterialModule {
+                textures: vec![ModuleTexture::from_source("structure mask", source)],
+                ..sampled_module()
+            },
+        );
+        let (device, queue) = device()?;
+        let gpu = GpuCx::new(&device, &queue);
+        let ahead = setup.upload_ahead(&gpu, std::time::Duration::MAX).err();
+        let output = wgpu::TextureFormat::Rgba8Unorm;
+        let built = Renderer::new(&gpu, output, Preset::High, &setup).err();
+        for error in [ahead, built] {
+            let error = error.expect("the source failed").to_string();
+            assert!(
+                error.contains("structure mask") && error.contains("gone"),
+                "{error}"
+            );
+        }
         Ok(())
     }
 

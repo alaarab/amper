@@ -87,8 +87,7 @@ where
     #[cfg(target_arch = "wasm32")]
     {
         super::marks::mark("amper:start");
-        // Loading a game takes about this much.
-        super::marks::reserve_memory(256 << 20);
+        super::memory::reserve(super::memory::LOADING);
     }
     #[cfg(all(target_arch = "wasm32", feature = "load-profile"))]
     crate::assets::load_profile::start();
@@ -146,6 +145,8 @@ where
         platform: Some(platform),
         #[cfg(target_arch = "wasm32")]
         _visibility: visibility,
+        #[cfg(target_arch = "wasm32")]
+        context_loss: None,
         #[cfg(target_arch = "wasm32")]
         present_proxy,
         settings: Some(settings),
@@ -581,7 +582,7 @@ impl<G: Game> Live<G> {
     /// Installs the scene renderer. Pack compilation can span later UI frames.
     #[cfg(target_arch = "wasm32")]
     fn build_stage_b(&mut self) -> Result<(), Error> {
-        super::marks::reserve_memory(64 << 20);
+        super::memory::reserve(super::memory::SCENE);
         if !self.startup.begin_stage_b() {
             return Ok(());
         }
@@ -1242,6 +1243,8 @@ struct App<G, F> {
     #[cfg(target_arch = "wasm32")]
     _visibility: VisibilityWake,
     #[cfg(target_arch = "wasm32")]
+    context_loss: Option<ContextLoss>,
+    #[cfg(target_arch = "wasm32")]
     present_proxy: EventLoopProxy<Wake>,
     settings: Option<Settings>,
     saved_display: bool,
@@ -1439,6 +1442,10 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
                     return Ok(());
                 };
                 let mut surface = ready?;
+                #[cfg(target_arch = "wasm32")]
+                {
+                    self.context_loss = Some(ContextLoss::new(window, &surface.gpu.health)?);
+                }
                 surface.resize(display::drawable_size(window), window);
                 #[cfg(not(target_arch = "wasm32"))]
                 let mut first = None;
@@ -1752,7 +1759,10 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
 
     fn frame(&mut self, event_loop: &ActiveEventLoop, window: &Arc<Window>) -> Result<(), Error> {
         #[cfg(target_arch = "wasm32")]
-        self.sync_page_focus();
+        {
+            super::memory::follow();
+            self.sync_page_focus();
+        }
         // A backgrounded app draws nothing until `resumed` rebuilds its surface.
         if self.lifecycle.is_suspended() {
             return Ok(());
@@ -3237,6 +3247,47 @@ impl Drop for VisibilityWake {
     }
 }
 
+/// Reports a WebGL context the browser took away, after a driver reset or for want of memory. The
+/// next frame then fails like any other lost device. A context given back would come without its
+/// buffers, textures and programs, so the shell does not ask for it.
+#[cfg(target_arch = "wasm32")]
+struct ContextLoss {
+    canvas: web_sys::HtmlCanvasElement,
+    callback: wasm_bindgen::closure::Closure<dyn FnMut()>,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl ContextLoss {
+    const EVENT: &str = "webglcontextlost";
+
+    fn new(window: &Arc<Window>, health: &super::gpu::DeviceHealth) -> Result<Self, Error> {
+        use wasm_bindgen::{JsCast, closure::Closure};
+        use winit::platform::web::WindowExtWebSys;
+
+        let canvas = window.canvas().ok_or("missing application canvas")?;
+        let (window, health) = (Arc::clone(window), health.clone());
+        let callback = Closure::new(move || {
+            health.lose_context();
+            window.request_redraw();
+        });
+        canvas
+            .add_event_listener_with_callback(Self::EVENT, callback.as_ref().unchecked_ref())
+            .map_err(|error| format!("registering context listener: {error:?}"))?;
+        Ok(Self { canvas, callback })
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+impl Drop for ContextLoss {
+    fn drop(&mut self) {
+        use wasm_bindgen::JsCast;
+        let _ = self.canvas.remove_event_listener_with_callback(
+            Self::EVENT,
+            self.callback.as_ref().unchecked_ref(),
+        );
+    }
+}
+
 #[cfg(target_arch = "wasm32")]
 struct WebGestures {
     fullscreen: Rc<super::fullscreen::Fullscreen>,
@@ -3248,14 +3299,14 @@ struct WebGestures {
 #[cfg(target_arch = "wasm32")]
 impl WebGestures {
     // Winit cancels pointerdown, which suppresses the compatibility mousedown event.
-    const EVENTS: [&str; 3] = ["keydown", "pointerdown", "pointerup"];
+    const EVENTS: [&str; 5] = ["keydown", "pointerdown", "pointerup", "touchend", "click"];
 
     fn new(
         window: &Window,
         audio: std::rc::Weak<RefCell<crate::audio::Audio>>,
         fullscreen: Rc<super::fullscreen::Fullscreen>,
     ) -> Result<Self, Error> {
-        use wasm_bindgen::{JsCast, closure::Closure};
+        use wasm_bindgen::closure::Closure;
         use winit::platform::web::WindowExtWebSys;
 
         let canvas = window.canvas().ok_or("missing application canvas")?;
@@ -3266,29 +3317,19 @@ impl WebGestures {
             if !event.is_trusted() {
                 return;
             }
-            // Mouse activation starts on press. Touch and pen activation start on release.
-            let activates = match event.type_().as_str() {
-                // Escape is trusted but does not grant transient user activation.
-                // Keep the one-shot fullscreen request for the next real gesture.
-                "keydown" => event.unchecked_ref::<web_sys::KeyboardEvent>().key() != "Escape",
-                "pointerdown" => {
-                    event
-                        .unchecked_ref::<web_sys::PointerEvent>()
-                        .pointer_type()
-                        == "mouse"
-                }
-                "pointerup" => {
-                    event
-                        .unchecked_ref::<web_sys::PointerEvent>()
-                        .pointer_type()
-                        != "mouse"
-                }
-                _ => false,
+            let field = |name: &str| {
+                js_sys::Reflect::get(&event, &name.into())
+                    .ok()
+                    .and_then(|value| value.as_string())
             };
-            if !activates {
+            let (key, pointer) = (field("key"), field("pointerType"));
+            if !super::gesture::counts(&event.type_(), key.as_deref(), pointer.as_deref()) {
                 return;
             }
-            pending.activate(&target);
+            // Fullscreen is asked for once, so not in an event this browser grants nothing for.
+            if user_active() != Some(false) {
+                pending.activate(&target);
+            }
             if let Some(audio) = audio.upgrade()
                 && let Ok(mut audio) = audio.try_borrow_mut()
             {
@@ -3331,6 +3372,17 @@ impl WebGestures {
         self.listening.push((target.clone(), event));
         Ok(())
     }
+}
+
+/// Whether the browser holds the page's user activation right now. `None` before Safari 16.4 and
+/// Firefox 120, which cannot say.
+#[cfg(target_arch = "wasm32")]
+fn user_active() -> Option<bool> {
+    let navigator = web_sys::window()?.navigator();
+    let activation = js_sys::Reflect::get(&navigator, &"userActivation".into()).ok()?;
+    js_sys::Reflect::get(&activation, &"isActive".into())
+        .ok()?
+        .as_bool()
 }
 
 #[cfg(target_arch = "wasm32")]

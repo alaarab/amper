@@ -186,7 +186,8 @@ pub struct MaterialModule {
     /// Additional material textures at group 1, binding 6 onward. A plain
     /// [`Texture`](amper_assets::Texture) converts with `.into()` and keeps its pixels;
     /// [`ModuleTexture::with_source`](crate::ModuleTexture::with_source) lets the setup drop them
-    /// after upload.
+    /// after upload, and [`ModuleTexture::from_source`](crate::ModuleTexture::from_source) decodes
+    /// them only for it.
     pub textures: Vec<crate::ModuleTexture>,
 }
 
