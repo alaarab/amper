@@ -80,3 +80,65 @@ fn warm_start() -> Result<(), Error> {
     }
     Ok(())
 }
+
+/// Measures the warm-up behind a menu: every pipeline of 36 game materials, then the draws.
+/// Compare runs with `AMPER_PIPELINE_THREADS=1` and without it, each in its own process and
+/// with the driver's shader cache off. The materials' colours change with every run, so a cache
+/// that cannot be turned off holds none of their shaders.
+#[test]
+#[ignore = "builds a High renderer on a headless GPU"]
+fn menu_warm_up() -> Result<(), Error> {
+    let instance = Instance::new(InstanceDescriptor::new_without_display_handle_from_env());
+    let adapter = block_on(instance.request_adapter(&RequestAdapterOptions::default()))?;
+    let (device, queue) = block_on(adapter.request_device(&DeviceDescriptor::default()))?;
+    let gpu = GpuCx::new(&device, &queue);
+    for (build, unused) in [(0, "built"), (1, "left out")] {
+        // Neither the previous process nor the previous build made these shaders.
+        let run = (std::process::id() % 50_000 + build * 50_000) as f32 / 100_000.;
+        let mut setup = RenderSetup::default();
+        setup.preset = Preset::High;
+        for i in 0..36 {
+            let id = ModelId(i);
+            setup.register_model(id, primitives::plane());
+            let flash = [i as f32 / 40., run, 1.];
+            let material = match i % 3 {
+                0 => primitives::lit_material_shadowed(flash),
+                1 => primitives::unlit_material(flash),
+                _ => primitives::lit_material(flash),
+            };
+            setup.set_material_module(id, material);
+        }
+        setup.prewarm(&[]);
+        let collector = PipelineCollector::default();
+        let mut renderer = Renderer::new_with_warmup(
+            &gpu,
+            TextureFormat::Rgba8Unorm,
+            Preset::High,
+            &setup,
+            None,
+            collector.clone(),
+            Warmup::Batched,
+        )?;
+        renderer.leave_unused_variants(unused == "left out");
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "measure the warm-up in the ignored benchmark"
+        )]
+        let start = Instant::now(); // wall-clock: real time
+        let step = renderer.prepare_step(&gpu, usize::MAX).expect("a warm-up");
+        let prepare = start.elapsed().as_secs_f64() * 1000.;
+        assert_eq!(step.done, step.total);
+        assert!(renderer.warm_step(&gpu, usize::MAX)?.is_none());
+        let all = start.elapsed().as_secs_f64() * 1000.;
+        println!(
+            "{:?} threads={} unused_variants={unused:?} programs={} materials={} prepare_ms={prepare:.3} pipelines_ms={:.3} draws_ms={:.3}",
+            adapter.get_info().backend,
+            std::env::var("AMPER_PIPELINE_THREADS").unwrap_or_else(|_| "default".into()),
+            step.total,
+            collector.counts().materials,
+            collector.startup_stats().creation_ms,
+            all - prepare,
+        );
+    }
+    Ok(())
+}
