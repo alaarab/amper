@@ -2758,6 +2758,8 @@ impl Renderer {
                 self.uploads.push((ModelId(id), revision));
             }
         }
+        #[cfg(all(debug_assertions, feature = "dev", not(target_arch = "wasm32")))]
+        self.take_edits(previous);
         self.model_copies.append(&mut previous.model_copies);
         self.failed_models.append(&mut previous.failed_models);
         self.reload_requests.append(&mut previous.reload_requests);
