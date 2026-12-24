@@ -89,6 +89,8 @@ impl Options {
 
 /// Poses kept for a world-space emitter. The shader's rows for them are always all written.
 const PATH_POINTS: usize = 64;
+/// A displacement above this many metres in one update breaks the path.
+const TELEPORT: f32 = 10.;
 
 #[derive(Clone, Copy)]
 struct PathPoint {
@@ -122,20 +124,30 @@ impl Path {
             None => {
                 paths.push(Self {
                     layer,
-                    points: Vec::with_capacity(PATH_POINTS + 1),
+                    points: Vec::with_capacity(PATH_POINTS + 2),
                 });
                 paths.last_mut().expect("just pushed")
             }
         };
         let points = &mut path.points;
         // A playhead that went back forgets what comes after it.
-        points.truncate(points.partition_point(|point| point.age < age));
+        points.truncate(points.partition_point(|point| point.age <= age));
+        if points.last().is_some_and(|point| point.age == age) {
+            return;
+        }
         // Spread the points over the longest life. The newest one moves until it is far enough
         // from the one before it.
         let [a, b] = l.life.unwrap_or([life; 2]);
         let longest = a.max(b).max(0.001) + options.death.as_ref().map_or(0., |death| death.life);
         let spacing = longest / (PATH_POINTS - 4) as f32;
-        if let [.., before, last] = points[..]
+        if let Some(&last) = points.last()
+            && last.position.distance_squared(at.position) > TELEPORT * TELEPORT
+        {
+            // Hold the old pose right up to the jump. The second pose at this age
+            // wins for births at the jump, and neither endpoint may be thinned.
+            points.push(PathPoint { age, ..last });
+        } else if let [.., before, last] = points[..]
+            && last.age > before.age
             && last.age - before.age < spacing
         {
             points.pop();
@@ -146,8 +158,34 @@ impl Path {
             rotation: at.rotation,
         });
         if points.len() > PATH_POINTS {
-            points.remove(0);
+            points.drain(..points.len() - PATH_POINTS);
         }
+    }
+
+    pub fn for_layer<'a>(
+        paths: &'a [Self],
+        index: usize,
+        l: &crate::recipe::QuadLayer,
+    ) -> Option<&'a Self> {
+        l.gpu.as_ref().filter(|options| options.world_space)?;
+        paths
+            .iter()
+            .find(|p| p.layer == index && !p.points.is_empty())
+    }
+
+    /// Match the shader's interpolation of emission origins and shortest-arc rotations.
+    pub fn sample(&self, l: &crate::recipe::QuadLayer, now: f32, ago: f32) -> (Vec3, Quat) {
+        let points = &self.points;
+        let i = points.partition_point(|p| now - p.age >= ago);
+        let a = points[i.saturating_sub(1)];
+        let from = origin(l, a.position, a.rotation);
+        if i == 0 || i == points.len() {
+            return (from, a.rotation);
+        }
+        let b = points[i];
+        let t = ((now - a.age - ago) / (b.age - a.age).max(1e-6)).clamp(0., 1.);
+        let to = origin(l, b.position, b.rotation);
+        (from.lerp(to, t), a.rotation.lerp(b.rotation, t))
     }
 
     pub fn cpu_bytes(&self) -> usize {
@@ -298,12 +336,7 @@ impl Emitters {
         };
         self.collisions -= cap;
         let pos = origin(l, d.at.position, d.at.rotation);
-        let path = d
-            .instance
-            .paths
-            .iter()
-            .find(|path| path.layer == index)
-            .filter(|path| o.world_space && !path.points.is_empty());
+        let path = Path::for_layer(&d.instance.paths, index, l);
         let path_points = path.map_or(0., |_| PATH_POINTS as f32);
         let mut data = d.view.vp.to_cols_array_2d().to_vec();
         data.push(pos.extend(f.age).to_array());

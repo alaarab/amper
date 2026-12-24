@@ -19,16 +19,16 @@ struct Pose { at: vec3f, turn: vec4f }
 fn emitter(ago:f32)->Pose {
     let points=u32(p[15].w);
     if points==0u {return Pose(p[4].xyz,p[5]);}
-    // The first point that is not older than the particle.
+    // Find the first newer pose. At a jump the last pose at the birth time wins.
     var lo=0u;
     var hi=points-1u;
     while lo<hi {
         let mid=(lo+hi)/2u;
-        if p[148u+2u*mid].w>ago {lo=mid+1u;} else {hi=mid;}
+        if p[148u+2u*mid].w>=ago {lo=mid+1u;} else {hi=mid;}
     }
     let b=p[148u+2u*lo];
     let turn=p[149u+2u*lo];
-    if lo==0u {return Pose(b.xyz,turn);}
+    if lo==0u || b.w>=ago {return Pose(b.xyz,turn);}
     let a=p[146u+2u*lo];
     let from_turn=p[147u+2u*lo];
     let t=saturate((a.w-ago)/max(a.w-b.w,1e-6));

@@ -855,12 +855,12 @@ impl std::ops::Deref for Ranking {
 
 pub(crate) fn rank_lights(
     scene: &crate::Scene,
-    camera: Mat4,
+    camera: Option<Mat4>,
     owners: &[Option<(u64, usize)>],
 ) -> Ranking {
     // Keep an incumbent through small intensity oscillations. Only spheres
     // intersecting the camera frustum can illuminate a visible receiver.
-    let planes = frustum(camera);
+    let view = camera.map(|camera| (camera, frustum(camera)));
     // Rank the candidates before truncating to the preset. Otherwise
     // two near-tied lights can evict one another at the last list slot.
     let mut ranking = Ranking {
@@ -869,18 +869,27 @@ pub(crate) fn rank_lights(
     };
 
     for (i, l) in scene.lights.iter().enumerate() {
-        let visible = planes
-            .iter()
-            .all(|p| p.dot(l.position.extend(1.)) >= -l.radius);
         let resident = scene.shadow_ids[i].is_some_and(|id| owners.contains(&Some((id, 0))));
-        let weight = if visible {
-            l.intensity * light_weight(l, &planes, camera)
+        let weight = if let Some((camera, planes)) = &view
+            && planes
+                .iter()
+                .all(|p| p.dot(l.position.extend(1.)) >= -l.radius)
+        {
+            l.intensity * light_weight(l, planes, *camera)
         } else {
             0.
         };
         let priority = if resident { weight } else { weight / 1.1 };
-        // Equal lights keep the scene's order. Whatever falls off the end cannot be drawn.
-        let place = ranking.partition_point(|other| other.priority >= priority);
+        // Ties (and previews that fit every light) keep the old scene order:
+        // brighter first, then smaller shadow ID, then submission order.
+        let place = ranking.partition_point(|other| {
+            let intensity = scene.lights[other.index].intensity;
+            other.priority > priority
+                || other.priority == priority
+                    && (intensity > l.intensity
+                        || intensity == l.intensity
+                            && scene.shadow_ids[other.index] <= scene.shadow_ids[i])
+        });
         if place < ranking.lights.len() {
             ranking.len = (ranking.len + 1).min(ranking.lights.len());
             let end = ranking.len;
@@ -988,7 +997,7 @@ impl LocalAtlas {
         // Even without shadow tiles, surfaces and particles need visible lights first.
         let mut chosen = [None; 12];
         let mut count = 0;
-        let ranking = rank_lights(scene, camera, &self.owners);
+        let ranking = rank_lights(scene, Some(camera), &self.owners);
         self.strengths = light_strengths(&ranking, limit);
         for (dst, light) in ranking.iter().take(limit).enumerate() {
             let i = light.index;
@@ -1078,6 +1087,36 @@ mod local_tests {
             radius: 4.,
             color: [1.; 3],
             intensity: 1.,
+        }
+    }
+    #[test]
+    fn light_submission_appends_and_views_break_ties_stably() {
+        let mut scene = Scene::default();
+        for i in 1..=1024 {
+            scene.light(PointLight {
+                intensity: i as f32,
+                ..lamp(100.)
+            });
+        }
+        assert_eq!(scene.lights[0].intensity, 1.);
+        let ranked = rank_lights(&scene, Some(Mat4::IDENTITY), &[]);
+        assert_eq!((ranked[0].index, ranked[32].index), (1023, 991));
+
+        scene.clear();
+        scene.shadowed_point_light(9, lamp(0.));
+        scene.light(lamp(0.));
+        scene.shadowed_point_light(2, lamp(0.));
+        scene.light(lamp(0.));
+        scene.light(PointLight {
+            intensity: 2.,
+            ..lamp(1.)
+        });
+        for camera in [None, Some(Mat4::IDENTITY)] {
+            let ranked = rank_lights(&scene, camera, &[]);
+            assert_eq!(
+                ranked.iter().map(|l| l.index).collect::<Vec<_>>(),
+                [4, 1, 3, 2, 0]
+            );
         }
     }
     #[test]

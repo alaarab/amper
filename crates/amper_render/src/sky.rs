@@ -607,11 +607,6 @@ impl Pass {
             ],
         }));
     }
-    /// Bakes again at the next update, for a cube that never received the current sky.
-    pub fn forget(&mut self) {
-        self.current = None;
-        self.pending = None;
-    }
     /// Refreshes sky lighting and uploads the current camera and sun parameters.
     pub fn update(
         &mut self,

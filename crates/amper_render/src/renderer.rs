@@ -2736,10 +2736,15 @@ impl Renderer {
             uniform.sh = sky.sh.map(|v| (v * energy).extend(0.).to_array());
             if self.defaults.sky_slot() && gpu.device.adapter_info().backend != Backend::Gl {
                 if self.main_sky.is_none() {
-                    self.main_sky = Some(crate::sky::cube(gpu, preset));
-                    if let Some(sky) = &mut self.sky {
-                        sky.forget();
+                    let main = crate::sky::cube(gpu, preset);
+                    if self.sky.is_some() {
+                        // Save the last complete bake before the main view can queue a
+                        // newer one. Queue writes precede copies in the frame encoder.
+                        let mut save = gpu.device.create_command_encoder(&Default::default());
+                        crate::sky::copy_cube(&mut save, self.defaults.sky(), &main);
+                        gpu.queue.submit([save.finish()]);
                     }
+                    self.main_sky = Some(main);
                 }
                 crate::sky::copy_cube(encoder, cube, self.defaults.sky());
                 uniform.sh[0][3] = sky.lod;
@@ -3982,21 +3987,17 @@ impl Renderer {
         };
         let budget = self.point_lights;
         // Previews have their own frustum and no resident shadow tiles.
-        let ranked;
-        let selected = if target.is_some() && frame.scene.lights.len() > budget {
-            ranked = crate::shadows::rank_lights(frame.scene, frame.view_projection, &[]);
-            Some(&ranked)
-        } else {
-            None
-        };
-        let strengths = match selected {
+        let selected = target.map(|_| {
+            let camera = (frame.scene.lights.len() > budget).then_some(frame.view_projection);
+            crate::shadows::rank_lights(frame.scene, camera, &[])
+        });
+        let strengths = match &selected {
             Some(lights) => crate::shadows::light_strengths(lights, budget),
-            None if target.is_some() => [1.; 32],
             None => self.local.strengths,
         };
         for index in 0..budget.min(frame.scene.lights.len()) {
-            let source = if target.is_some() {
-                selected.map_or(index, |lights| lights[index].index)
+            let source = if let Some(lights) = &selected {
+                lights[index].index
             } else {
                 self.local.selected[index]
             };

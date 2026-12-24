@@ -35,12 +35,15 @@ in the self-update chapter.
 - The debug stream shows measured CPU stages inside the `render` scope.
 - `FrameStats::passes` counts the render passes of a frame.
 - `Audio::open_output` opens the audio device on a thread of its own and `Audio::enable_opened_output` takes it over.
+  On Windows the thread exits when the device is dropped or fails to open. Different bus parents or low-pass
+  settings cause the receiving mixer to open a new output.
 - `ClipBytes` can be made from a `&'static [u8]`, so sounds built in with `include_bytes!` are read where they are.
   Return `ClipBytes::from(bytes)` from `load_bank_shared` or `load_bank_deferred_shared`. Streamed music and clips
   loaded on demand no longer keep a second copy of their encoded bytes in memory. Projects made with `amper new` do so.
 - GPU particles take `"world_space": true` in a recipe's `gpu` block. They stay where a moving emitter left them instead
-  of following it, for smoke behind a vehicle or sparks from a swinging blade.
+  of following it, including during pauses and on CPU fallback for bursts and streams.
 - `Renderer::copy_model` gives an instance its own morph blend. The copy shares buffers and textures with the model.
+  Replacing or removing a copy clears its motion history.
 - `StringTable::get_plural` picks the right form for a count, such as `coins.one` or `coins.few`, by the plural rules
   of the language. `PluralCategory::of` gives the rule by itself.
 - `RichText::set_align` centers a paragraph or aligns it to its end, and `set_line_spacing` widens its lines.
@@ -77,9 +80,9 @@ in the self-update chapter.
 - The release policy says that 0.3 patch releases do more than fix bugs, and `docs/ci.md` says what checks the
   starters.
 - Bright lights outside the picture no longer push out visible ones when a scene has more than 256 lights, or more than
-  32 lights from effects. A scene now keeps every light and each view picks its own.
+  32 lights from effects. A scene keeps every light without sorting on submission. Each view picks its own.
 - A smooth surface in an off-screen target mirrors the sky of its own scene as sharply as in the main view. It showed a
-  blurred approximation. WebGL2 still does.
+  blurred approximation. WebGL2 still does. Opening a preview keeps the main sky and any lighting bake in progress.
 - Sky lighting is right at once when the sun jumps back past the hour it was baked for. It could first show the hour
   before the jump.
 - Loading a model no longer uploads the placements of every `MultiMesh` group again.
