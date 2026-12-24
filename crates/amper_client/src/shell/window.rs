@@ -843,27 +843,26 @@ struct DisplayApplier<'a, G> {
 impl<G: Game> DisplayApplier<'_, G> {
     fn quality_renderer(&mut self, display: &DisplaySettings) -> Result<Renderer, Error> {
         let collector = self.renderer.pipeline_collector().clone();
-        // As at the start: what is on screen first, the rest behind it.
+        // As at the start: what is on screen first, the rest behind it. The checks are the same
+        // too, so a material the start accepted is never replaced by stock here.
         #[cfg(not(target_arch = "wasm32"))]
-        let first = self.startup.staged()
-            && Compiling::supported(self.surface)
-            && self.runtime.render_setup().has_warm_first();
+        let batched = self.startup.staged() && Compiling::supported(self.surface);
         #[cfg(target_arch = "wasm32")]
-        let first = false;
+        let batched = false;
         let mut renderer = Renderer::new_with_collector(
             &self.surface.gpu,
             self.surface.format(),
             self.runtime.render_setup(),
             Some(display),
             collector,
-            if first {
+            if batched {
                 crate::render::Warmup::Batched
             } else {
                 crate::render::Warmup::Now
             },
         )?;
         #[cfg(not(target_arch = "wasm32"))]
-        if first {
+        if batched {
             renderer.prepare_first(&self.surface.gpu, &self.runtime.asked_models())?;
         }
         // The VFX warmup is the fallible half. Do it before moving models so a failure keeps the old

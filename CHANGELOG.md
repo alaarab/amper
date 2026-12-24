@@ -98,7 +98,8 @@ in the self-update chapter.
   materials of the first scene and of the models it last asked for, not for all.
 - In a build without debug assertions `InitCx::menu_first` no longer builds the debug views of game materials while
   loading, nor their diffuse scattering outside High. They are built on first use. A broken debug hook is then a
-  warning and the material stays. Development builds and tests check them all while loading, as before.
+  warning and the material stays, also when the player changes the graphics preset. Development builds and tests check
+  them all while loading, as before.
 - `RenderSetup::upload_ahead`, and with it a page's startup, also uploads the textures a material module owns. They were
   uploaded inside the renderer's constructor, in one long frame. A WebGL2 page with a `ModuleTexture::from_source` starts
   with its interface like a WebGPU one, so its textures are decoded over several frames too: draw the scene once
