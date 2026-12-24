@@ -7,6 +7,12 @@ change a JSON key.
 
 ## [Unreleased]
 
+### Fixed
+
+- A page grows its memory to 256 MiB when it starts, and to 320 MiB before the scene renderer is built. Since 0.3.16 it
+  grew by 256 MiB and then by up to 64 MiB more, so a page that already held 230 MiB took about 500. Past those totals
+  it grows in pieces of 16 MiB. A phone that refuses the first step also gets pieces of 16 MiB, not of 64 KiB.
+
 ## [0.3.22] - 2026-12-24
 
 ### Added
