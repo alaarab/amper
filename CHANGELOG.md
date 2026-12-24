@@ -103,7 +103,11 @@ in the self-update chapter.
 - `RenderSetup::upload_ahead`, and with it a page's startup, also uploads the textures a material module owns. They were
   uploaded inside the renderer's constructor, in one long frame. A WebGL2 page with a `ModuleTexture::from_source` starts
   with its interface like a WebGPU one, so its textures are decoded over several frames too: draw the scene once
-  `cx.render.pipelines_warm()` is true. One texture is still decoded in one piece, however long that takes.
+  `cx.render.pipelines_warm()` is true.
+- One large texture no longer holds up a frame of a page's startup when it is a PNG: its rows, its smaller levels and
+  their upload are spread over as many frames as they need. `TextureSource::file` does this by itself. A game that
+  decodes in its own callback changes from `TextureSource::new` to `TextureSource::in_steps` and returns a
+  `TextureDecoder`. A callback of `TextureSource::new` still runs in one piece, and so does a KTX2 or an interlaced PNG.
 
 ### Fixed
 
