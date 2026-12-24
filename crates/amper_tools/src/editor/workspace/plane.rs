@@ -102,6 +102,24 @@ impl Plane {
         self.transform(d, (xy - pos) * mask, 0., 1.)
     }
 
+    /// Adds to the stored translation of every selected entity, whatever its parents do to it.
+    fn step(&self, d: &mut Desktop, step: Vec2) -> Result<(), Error> {
+        let mut changes = std::collections::BTreeMap::new();
+        for id in d.editor.selection() {
+            if d.editor.locked.contains(id) {
+                return Err("Selection includes a locked entity".into());
+            }
+            let mut entity = d.scene.read(id).ok_or("Unknown entity")?;
+            if entity.local && inherits_selection(d, id) {
+                continue;
+            }
+            entity.transform.translation += step.extend(0.);
+            changes.insert(id.clone(), Some(entity));
+        }
+        d.editor.history.batch(d.scene.as_mut(), changes, false)?;
+        Ok(())
+    }
+
     fn transform(
         &self,
         d: &mut Desktop,
@@ -408,18 +426,14 @@ impl Workspace {
                     ui.text(12., y + 4., 103., &format!("{label} {value:.2}"), ACCENT);
                     for (x, sign, label) in [(119., -1_f32, "-"), (157., 1., "+")] {
                         if ui.button(x, y, 34., label, false) {
-                            let (offset, angle, factor) = match i {
+                            let result = match i {
                                 // The row shows the stored value, so step that value.
-                                0 => (p.art.world_step(&id, Vec2::X * sign * step), 0., 1.),
-                                1 => (p.art.world_step(&id, Vec2::Y * sign * step), 0., 1.),
-                                2 => (Vec2::ZERO, (sign * 5.).to_radians(), 1.),
-                                _ => (Vec2::ZERO, 0., 1.1_f32.powf(sign)),
+                                0 => p.step(d, Vec2::X * sign * step),
+                                1 => p.step(d, Vec2::Y * sign * step),
+                                2 => p.transform(d, Vec2::ZERO, (sign * 5.).to_radians(), 1.),
+                                _ => p.transform(d, Vec2::ZERO, 0., 1.1_f32.powf(sign)),
                             };
-                            self.message = p
-                                .transform(d, offset, angle, factor)
-                                .err()
-                                .map(|e| e.to_string())
-                                .unwrap_or_default();
+                            self.message = result.err().map(|e| e.to_string()).unwrap_or_default();
                         }
                     }
                 }
@@ -1263,11 +1277,19 @@ fn scaled_parent_child_return_drag() -> Result<(), Error> {
 
 #[test]
 fn position_buttons_step_the_shown_local_value() -> Result<(), Error> {
+    use std::f32::consts::{FRAC_PI_2, FRAC_PI_3};
+    press_position_buttons(glam::Quat::from_rotation_z(FRAC_PI_2))?;
+    // The flat view cannot show this turn.
+    press_position_buttons(glam::Quat::from_rotation_y(FRAC_PI_3))
+}
+
+#[cfg(test)]
+fn press_position_buttons(parent_rotation: glam::Quat) -> Result<(), Error> {
     use amper_client::headless::{Headless, HeadlessConfig, ScriptAction, ScriptFrame};
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/editor/project.json");
     let project = EditorProject::load(&manifest)?;
     let mut parent = amper_edit::Entity::default();
-    parent.transform.rotation = glam::Quat::from_rotation_z(std::f32::consts::FRAC_PI_2);
+    parent.transform.rotation = parent_rotation;
     parent.transform.scale = Vec3::new(2., 3., 1.);
     let mut child = amper_edit::Entity {
         local: true,
