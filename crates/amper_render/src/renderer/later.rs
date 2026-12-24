@@ -668,8 +668,23 @@ mod gpu_tests {
         renderer.local.owners[1] = Some((7, 0));
         let owners = renderer.local.owners;
         let output = renderer.output;
+        // What the last visible frame uploaded, too.
+        let uploads = [3, 5, 7];
+        [
+            renderer.model_uploads,
+            renderer.model_upload_bytes,
+            renderer.palette_upload_bytes,
+        ] = uploads;
         renderer.draw_warm_batch(&gpu, output, &[0], false)?;
         assert_eq!(renderer.local.owners, owners);
+        assert_eq!(
+            [
+                renderer.model_uploads(),
+                renderer.model_upload_bytes,
+                renderer.palette_upload_bytes(),
+            ],
+            uploads
+        );
         Ok(())
     }
 

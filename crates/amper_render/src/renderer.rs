@@ -2113,6 +2113,9 @@ impl Renderer {
             self.frame_stats,
             self.counted_pipelines,
             self.model_upload_ms,
+            self.model_uploads,
+            self.model_upload_bytes,
+            self.palette_upload_bytes,
         );
         self.warming = true;
         let draws = self.encode(
@@ -2162,6 +2165,9 @@ impl Renderer {
             self.frame_stats,
             self.counted_pipelines,
             self.model_upload_ms,
+            self.model_uploads,
+            self.model_upload_bytes,
+            self.palette_upload_bytes,
         ) = stats;
         for id in ids {
             self.models.edit().remove(&id);
