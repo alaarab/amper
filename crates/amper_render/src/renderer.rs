@@ -2638,7 +2638,7 @@ impl Renderer {
                         self.format.preset
                     ),
                     // The error was reported for the material that built it.
-                    Poll::Ready(None) if pending.program.failed() => log::warn!(
+                    Poll::Ready(None) if pending.failed() => log::warn!(
                         "material {} ({:?}): shares a rejected shader, keeping stock material",
                         pending.label,
                         self.format.preset

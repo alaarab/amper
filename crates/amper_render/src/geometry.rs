@@ -1034,7 +1034,15 @@ type SharedMaterialVariants = Arc<MaterialVariants>;
 
 /// A material's shader, made at once or when its first pipeline is. Clones share one module.
 #[derive(Clone)]
-struct LazyShader(Arc<(OnceLock<ShaderModule>, Option<ShaderBuild>)>);
+struct LazyShader(Arc<ShaderSlot>);
+
+struct ShaderSlot {
+    module: OnceLock<ShaderModule>,
+    build: Option<ShaderBuild>,
+    /// The device refused the module.
+    #[cfg(not(target_arch = "wasm32"))]
+    refused: OnceLock<()>,
+}
 
 struct ShaderBuild {
     device: Device,
@@ -1048,22 +1056,34 @@ struct ShaderBuild {
 #[cfg_attr(target_arch = "wasm32", allow(clippy::arc_with_non_send_sync))]
 impl LazyShader {
     fn ready(module: ShaderModule) -> Self {
-        Self(Arc::new((OnceLock::from(module), None)))
+        Self::new(OnceLock::from(module), None)
     }
 
     fn deferred(build: ShaderBuild) -> Self {
-        Self(Arc::new((OnceLock::new(), Some(build))))
+        Self::new(OnceLock::new(), Some(build))
+    }
+
+    fn new(module: OnceLock<ShaderModule>, build: Option<ShaderBuild>) -> Self {
+        Self(Arc::new(ShaderSlot {
+            module,
+            build,
+            #[cfg(not(target_arch = "wasm32"))]
+            refused: OnceLock::new(),
+        }))
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     fn is_ready(&self) -> bool {
-        self.0.0.get().is_some()
+        self.0.module.get().is_some()
     }
 
     fn get(&self) -> &ShaderModule {
-        let (module, build) = &*self.0;
-        module.get_or_init(|| {
-            let build = build.as_ref().expect("a deferred shader keeps its source");
+        self.0.module.get_or_init(|| {
+            let build = self
+                .0
+                .build
+                .as_ref()
+                .expect("a deferred shader keeps its source");
             let source = build.collector.assemble(|| {
                 material_wgsl_source(&build.source, build.preset, build.texture_palette)
             });
@@ -1435,6 +1455,8 @@ pub(crate) struct PendingProgram {
     pub label: String,
     pub index: usize,
     pub program: Program,
+    /// Checked by itself, because a preset can draw none of the material's passes.
+    shader: Option<LazyShader>,
     needs_variants: bool,
     // Only polled through `&mut`; the mutex keeps the renderer `Sync` without locking.
     pub check: std::sync::Mutex<std::pin::Pin<Box<ShaderCheck>>>,
@@ -2131,10 +2153,24 @@ impl PendingProgram {
     /// batches, so constructing a renderer builds no pipelines.
     pub fn prepare(&mut self, gpu: &GpuCx<'_>, format: &GeometryFormat) {
         if self.needs_variants {
-            let (_, variants) =
-                checked_creation(gpu.device, || self.program.validate_variants(gpu, format));
+            let (_, variants) = checked_creation(gpu.device, || {
+                if let Some(shader) = &self.shader {
+                    shader.get();
+                }
+                self.program.validate_variants(gpu, format);
+            });
             self.prepared(variants);
         }
+    }
+
+    /// Whether the device rejected a pipeline of the program, or its shader for a program that
+    /// was prepared before.
+    pub fn failed(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        let refused = (self.shader.as_ref()).is_some_and(|shader| shader.0.refused.get().is_some());
+        #[cfg(target_arch = "wasm32")]
+        let refused = false;
+        refused || self.program.failed()
     }
 
     /// Adds the answer for the pipelines to the one for the module, which counts first.
@@ -2335,9 +2371,17 @@ pub(crate) fn prepare_programs(
         }
     };
     let mut modules = std::collections::BTreeSet::new();
-    let shaders: Vec<_> = jobs
+    // A pending program's own shader first: it has no job if the preset draws none of its passes.
+    let shaders: Vec<_> = pending
         .iter()
-        .filter_map(|job| Some((job.owner, job.pipeline.gpu.missing_shader()?)))
+        .enumerate()
+        .filter(|(_, pending)| pending.needs_variants)
+        .filter_map(|(owner, pending)| Some((Some(owner), pending.shader.clone()?)))
+        .filter(|(_, shader)| !shader.is_ready())
+        .chain(
+            jobs.iter()
+                .filter_map(|job| Some((job.owner, job.pipeline.gpu.missing_shader()?))),
+        )
         .filter(|(_, shader)| modules.insert(Arc::as_ptr(&shader.0) as usize))
         .collect();
     let beside = crate::pipeline_stats::is_beside_frames();
@@ -2368,8 +2412,9 @@ pub(crate) fn prepare_programs(
     };
     crate::pipeline_stats::drain_on_threads(workers.min(jobs.len()), build);
     let mut errors: Vec<Option<wgpu::Error>> = pending.iter().map(|_| None).collect();
-    for ((owner, _), error) in shaders.iter().zip(refused) {
+    for ((owner, shader), error) in shaders.iter().zip(refused) {
         if let (Some(owner), Some(error)) = (*owner, error) {
+            let _ = shader.0.refused.set(());
             errors[owner].get_or_insert(error);
         }
     }
@@ -2482,7 +2527,12 @@ impl Program {
         let outcome = match (result, status) {
             (Ok(program), Poll::Ready(None)) => return Ok(Some(program)),
             (Ok(program), Poll::Pending) => {
+                let shader = cache
+                    .shader_cache(needs_plain_shader(&pass_states(module, format)))
+                    .get(&module.source)
+                    .map(|compiled| compiled.shader.module.clone());
                 cache.pending.push(PendingProgram {
+                    shader,
                     label: module.label.clone(),
                     index,
                     program,
@@ -5418,6 +5468,35 @@ mod tests {
         prepare_programs(&gpu, &format(), &mut pending[..2], &[], false, 4);
         prepare_programs(&gpu, &format(), &mut pending[2..], &[], false, 4);
         assert!(waiting.pending.iter().all(|p| p.program.failed()));
+        Ok(())
+    }
+
+    #[test]
+    fn a_shader_is_checked_though_the_preset_draws_none_of_its_passes() -> Result<(), Error> {
+        let (device, queue) = device()?;
+        let gpu = GpuCx::new(&device, &queue);
+        let mut idle = warmup_modules().swap_remove(0);
+        idle.passes = vec![MaterialPass::new(
+            MaterialPhase::VfxCoverage,
+            "mesh_vertex",
+            Some("absent"),
+        )];
+        let mut broken = idle.clone();
+        let source = broken.source.to_mut();
+        source.push_str("\nfn broken() -> f32 { return true; }");
+        let mut waiting = waiting(&gpu, &[idle, broken.clone(), broken.clone(), broken])?;
+        let format = format();
+        assert!(!format.capture_vfx);
+        assert!((waiting.pending.iter()).all(|p| p.program.pipelines.is_empty()));
+        let mut pending: Vec<_> = waiting.pending.iter_mut().collect();
+        prepare_programs(&gpu, &format, &mut pending[..3], &[], false, 4);
+        prepare_programs(&gpu, &format, &mut pending[3..], &[], false, 4);
+        let failed: Vec<_> = waiting.pending.iter().map(|p| p.failed()).collect();
+        assert_eq!(failed, [false, true, true, true]);
+        let errors = answers(waiting.pending)
+            .into_iter()
+            .map(|(_, e)| e.is_some());
+        assert_eq!(errors.collect::<Vec<_>>(), [false, true, false, false]);
         Ok(())
     }
 
