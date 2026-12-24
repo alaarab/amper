@@ -7,6 +7,11 @@ change a JSON key.
 
 ## [Unreleased]
 
+### Fixed
+
+- Reloading a scene that switches a spinning physics body between Local and World puts the body and its attached
+  children at the new pose. The body kept its simulated rotation when its physics settings were unchanged.
+
 ## [0.3.22] - 2026-12-24
 
 ### Added

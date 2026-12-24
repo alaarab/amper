@@ -68,7 +68,7 @@ Scale multiplies along each axis. Rotation composes as quaternions. The transfor
 
 ## Arrange a group
 
-> **Local (experimental in 0.3).** World space is the default. Parent-relative placement has two known gaps. Hot reloading physics bodies during play can leave them out of sync, and 2D transform increments can be incorrect under rotated parents. See [Attach a child](#attach-a-child) to opt in.
+> **Local (experimental in 0.3).** World space is the default. Parent-relative placement has a known gap. 2D transform increments can be incorrect under rotated parents. See [Attach a child](#attach-a-child) to opt in.
 
 Click the chevron beside **sides** to fold its children. The tree groups stable IDs at slashes, and only local children follow their parent. Click **Filter nodes** and type `left` to reveal matches even in folded branches. Backspace clears characters and Enter returns to shortcuts. Double-click a row’s icon or press F to frame the active object. The example consumes `editor.frame_request.take()` before setting the camera each frame.
 

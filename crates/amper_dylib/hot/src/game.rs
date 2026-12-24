@@ -1106,11 +1106,14 @@ impl super::Reload {
             }
             // A detached gameplay body keeps its absolute live quaternion.
             // Replace that quaternion on the next authored World rotation.
-            if changed_rotation
-                && e.absolute_body_rotation
-                && e.imported.is_none()
-                && let Some(h) = e.handle
-            {
+            // A replaced frame also resets an imported body here, because an
+            // unchanged physical definition keeps its handle below.
+            let reset = if e.imported.is_some() {
+                replaced.contains(name.as_str())
+            } else {
+                changed_rotation && e.absolute_body_rotation
+            };
+            if reset && let Some(h) = e.handle {
                 set_body_rotation(&mut self.game.world.bodies[h], pose.rotation.to_array());
                 self.game.world.sync_queries();
             }
@@ -2501,4 +2504,80 @@ fn moved_replacement(r: &mut super::Reload, local: bool, shift: f32) {
 fn round6_world_replacement() {
     let (_dir, mut r) = super::tests::fixture();
     moved_replacement(&mut r, true, 10.);
+}
+
+// Both documents resolve to the same world pose, so the physical definition is
+// unchanged and the body keeps its handle.
+#[cfg(test)]
+fn spun_replacement(
+    r: &mut super::Reload,
+    fresh: &mut super::Reload,
+    local: bool,
+    parent: amper_edit::Transform,
+    angles: V,
+) {
+    let id = "a/c";
+    let mut doc = rotating_pair(true);
+    doc.get_mut("a").unwrap().transform = parent;
+    doc.insert("a/c/tip".into(), doc[id].clone());
+    let authored = doc[id].transform;
+    let switch = |doc: &mut amper_edit::Document, local: bool| {
+        let row = doc.get_mut(id).unwrap();
+        row.local = local;
+        row.transform = if local {
+            authored
+        } else {
+            parent.compose(authored)
+        };
+    };
+    switch(&mut doc, local);
+    r.reset();
+    r.document(doc.clone()).unwrap();
+    let before = r.live_frame(id).unwrap();
+    let body = r.inspected(id).unwrap();
+    let handle = r.game.sim.entities[&body].handle;
+    r.game
+        .transform_group(body, before.translation.to_array(), angles, [1.; 3])
+        .unwrap();
+    r.game.rotate_child(
+        body,
+        Rotation::from_euler_angles(angles[0], angles[1], angles[2]),
+    );
+    assert!(
+        r.live_frame(id)
+            .unwrap()
+            .rotation
+            .dot(before.rotation)
+            .abs()
+            < 0.999
+    );
+    switch(&mut doc, !local);
+    r.document(doc.clone()).unwrap();
+    assert_eq!(r.game.sim.entities[&body].handle, handle);
+    fresh.reset();
+    fresh.document(doc).unwrap();
+    for name in [id, "a/c/tip"] {
+        let actual = r.live_frame(name).unwrap();
+        let expected = fresh.live_frame(name).unwrap();
+        assert!(
+            actual.translation.abs_diff_eq(expected.translation, 1e-4)
+                && actual.rotation.dot(expected.rotation).abs() > 0.999999,
+            "{name} local={local}: {actual:?} vs {expected:?}"
+        );
+    }
+}
+
+#[test]
+fn replaced_frame_resets_a_spun_body() {
+    let (_dir, mut r) = super::tests::fixture();
+    let (_reference, mut fresh) = super::tests::fixture();
+    for local in [true, false] {
+        spun_replacement(
+            &mut r,
+            &mut fresh,
+            local,
+            Default::default(),
+            [0.3, 0.2, 0.7],
+        );
+    }
 }

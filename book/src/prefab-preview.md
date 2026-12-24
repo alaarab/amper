@@ -10,7 +10,7 @@
 
 ## Preview a branch
 
-> **Local (experimental in 0.3).** World space is the default. Parent-relative placement has two known gaps. Hot reloading physics bodies during play can leave them out of sync, and 2D transform increments can be incorrect under rotated parents.
+> **Local (experimental in 0.3).** World space is the default. Parent-relative placement has a known gap. 2D transform increments can be incorrect under rotated parents.
 
 1. Attach each moving child with Ctrl-click on **Transform** before saving a branch as a prefab. The file contains a `root` entity and a `children` object. Each child key is a relative path such as `frame/beam`. Older children use world coordinates and keep the original placement offset.
 2. Select the prefab. The picture fits the whole branch. Scroll past the root fields to find each child. Choose **Edit prefab** to change scale, translation, rotation and numeric component fields.
