@@ -152,6 +152,8 @@ impl FogSettings {
 
 pub(crate) struct Fog {
     params: Params,
+    /// The bytes `buffer` holds.
+    sent: Vec<u8>,
     buffer: Buffer,
     pipeline: RenderPipeline,
     compute: Option<ComputePipeline>,
@@ -259,6 +261,7 @@ impl Fog {
         });
         Self {
             params: settings.params(preset),
+            sent: Vec::new(),
             buffer,
             pipeline,
             compute,
@@ -376,7 +379,13 @@ impl Fog {
     ) {
         self.params.control[1] = if self.frame == 0 { 0. } else { self.weight };
         self.params.control[2] = ((self.frame % 256) as f32 * 0.618034).fract();
-        queue.write_buffer(&self.buffer, 0, bytemuck::bytes_of(&self.params));
+        // Without the volumetric grid nothing in here follows the camera.
+        let params = bytemuck::bytes_of(&self.params);
+        if self.sent != params {
+            queue.write_buffer(&self.buffer, 0, params);
+            self.sent.clear();
+            self.sent.extend_from_slice(params);
+        }
         if let Some((compute, (groups, [x, y]))) = self.compute.as_ref().zip(inputs.grid.as_ref()) {
             let mut pass = encoder.begin_compute_pass(&ComputePassDescriptor {
                 label: Some("froxel lighting"),

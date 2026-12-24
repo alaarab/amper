@@ -259,7 +259,12 @@ const TILES: usize = 16 * 9;
 pub(crate) struct Grid {
     pub view: w::TextureView,
     pub usages: Vec<TextureUsage>,
+    /// The decal table and graph parameters the texture holds. What has not changed since the
+    /// last frame is not written again.
     data: Vec<[f32; 40]>,
+    values: Vec<[f32; 4]>,
+    /// The table before `data`, kept for its allocation.
+    previous: Vec<[f32; 40]>,
     selected: Vec<usize>,
 }
 impl Grid {
@@ -269,6 +274,8 @@ impl Grid {
             view: Self::texture(device, 10, (TILES + Preset::High.decal_budget()) as u32),
             usages,
             data: Vec::new(),
+            values: Vec::new(),
+            previous: Vec::new(),
             selected: Vec::new(),
         }
     }
@@ -321,7 +328,12 @@ impl Grid {
                 return Err("Graph parameters exceed the device texture size".into());
             }
             self.view = Self::texture(gpu.device, width + 10, height);
+            self.data.clear();
+        } else if self.values == values {
+            return Ok(false);
         }
+        self.values.clear();
+        self.values.extend_from_slice(values);
         let rows = count / width;
         for (y, w, h) in [(0, width, rows), (rows, count % width, 1)] {
             if w == 0 || h == 0 {
@@ -347,6 +359,7 @@ impl Grid {
     }
 
     /// Projects selected stamps into screen tiles and writes their lookup data for this view.
+    /// Reports whether the texture had to change.
     pub fn upload(
         &mut self,
         queue: &w::Queue,
@@ -354,10 +367,11 @@ impl Grid {
         clip: Mat4,
         preset: Preset,
         eye: Vec3,
-    ) {
+    ) -> bool {
         if decals.is_empty() {
-            return;
+            return false;
         }
+        std::mem::swap(&mut self.data, &mut self.previous);
         pack(
             &mut self.data,
             &mut self.selected,
@@ -367,6 +381,9 @@ impl Grid {
             eye,
             &self.usages,
         );
+        if self.data == self.previous {
+            return false;
+        }
         queue.write_texture(
             self.view.texture().as_image_copy(),
             bytemuck::cast_slice(self.data.as_flattened()),
@@ -380,6 +397,7 @@ impl Grid {
                 depth_or_array_layers: 1,
             },
         );
+        true
     }
 }
 fn pack(

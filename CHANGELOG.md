@@ -34,6 +34,7 @@ in the self-update chapter.
   after their last use. On a GPU that draws in tiles, such as Apple's and most phones', that is about 144 bytes per
   pixel less memory traffic on High.
 - The atlas for shadows of lamps, 12 MiB on High and 2 MiB on Medium, is allocated when a light first casts one.
+- Decal tables, shader graph parameters, the sky and plain fog are uploaded only when they changed.
 
 ### Fixed
 

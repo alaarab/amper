@@ -8048,6 +8048,27 @@ mod shared_texture_tests {
         Ok(())
     }
 
+    #[test]
+    fn the_decal_grid_writes_only_what_changed() -> Result<(), Error> {
+        let (device, queue) = device()?;
+        let gpu = GpuCx::new(&device, &queue);
+        let mut grid = crate::decal::Grid::new(&device, Vec::new());
+        let decals = [crate::Decal::default()];
+        let upload = |grid: &mut crate::decal::Grid, x: f32| {
+            let clip = glam::Mat4::from_translation(glam::Vec3::X * x);
+            grid.upload(&queue, &decals, clip, Preset::High, glam::Vec3::ZERO)
+        };
+        assert!(upload(&mut grid, 0.));
+        assert!(!upload(&mut grid, 0.), "a still camera writes nothing");
+        assert!(upload(&mut grid, 0.5));
+        assert!(!upload(&mut grid, 0.5));
+        // Graph parameters share the texture. A larger one starts empty.
+        assert!(grid.upload_parameters(&gpu, &[[1.; 4]])?);
+        assert!(!grid.upload_parameters(&gpu, &[[1.; 4]])?);
+        assert!(upload(&mut grid, 0.5), "the new texture has no decals yet");
+        Ok(())
+    }
+
     /// A lost device is replaced by one from a fresh instance, whose wgpu id can repeat.
     #[test]
     fn static_models_rebuild_on_a_fresh_device_after_a_reload() -> Result<(), Error> {
