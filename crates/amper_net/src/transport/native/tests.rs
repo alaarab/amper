@@ -469,6 +469,8 @@ async fn a_host_without_an_answer_gives_way_to_its_fallback() {
     let pin = server.cert_hash().unwrap();
     let mut dial = ConnectConfig::new(&authority);
     dial.cert_hash = Some(pin);
+    // Both stay connected: the end of the first must not reach the server during the second.
+    let mut connected = Vec::new();
     for kind in [TransportKind::WebTransport, TransportKind::WebSocket] {
         let mut client = match kind {
             TransportKind::WebTransport => connect_webtransport(&dial),
@@ -477,6 +479,7 @@ async fn a_host_without_an_answer_gives_way_to_its_fallback() {
         open(&mut client, kind).await;
         let conn = join(&mut server, &mut client).await;
         round_trip(&mut server, &mut client, conn).await;
+        connected.push(client);
     }
 }
 

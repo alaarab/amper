@@ -416,6 +416,10 @@ mod tests {
         // A playing voice keeps its cue, over the budget. Once it has ended the cue can go.
         audio.set_prepared_budget(Some(0));
         assert!(play(&mut audio, ann));
+        // No mixer takes the sample here, and a voice that still waits for one never ends.
+        for voice in audio.voices.iter_mut() {
+            voice.pending = None;
+        }
         tick(&mut audio, 1.0);
         assert_eq!(audio.prepared_bytes(), CLIP);
         tick(&mut audio, 5.0);

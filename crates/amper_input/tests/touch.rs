@@ -253,6 +253,8 @@ fn a_tap_on_a_button_control_presses_and_releases_within_one_frame() {
 fn a_stick_clamps_and_applies_its_dead_zone() {
     let mut input = actions();
     let movement = input.action("move");
+    // Movement goes on after its context was off. Without this it would wait for a new touch.
+    input.set_handoff(movement, Handoff::Carry).unwrap();
     let mut controls = TouchControls::new();
     let stick = controls.stick(
         movement,

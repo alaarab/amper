@@ -291,7 +291,6 @@ impl World {
         party.members.push((id.into(), false));
         let guest = self.guest(id);
         guest.party = Some(key);
-        guest.invites.clear();
         Ok(())
     }
     #[allow(clippy::disallowed_methods)] // Ticket expiry uses server time.
@@ -354,6 +353,7 @@ impl World {
                     return Err("party unavailable");
                 }
                 self.join(id, key)?;
+                self.guest(id).invites.clear();
             }
             Action::Invite(to) => {
                 let key = party.ok_or("no party")?;
@@ -392,6 +392,7 @@ impl World {
                         }
                         return Err(error);
                     }
+                    self.guest(id).invites.clear();
                 }
             }
             Action::Ready(ready) => {

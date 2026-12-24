@@ -1025,8 +1025,9 @@ fn menu_first_last_value_and_immediate_saves() -> Result<(), Error> {
         .join("../../.scratch")
         .join(format!("menu-display-{}", std::process::id()));
     let previous = TEST_CONFIG.replace(Some(dir.clone()));
-    let start = || -> Result<Case, Error> {
-        let mut c = Case::new(Defaults, Init::Unchanged, false)?;
+    // Boxed: this test keeps many runtimes, and together they outgrow a test thread's 2 MB stack.
+    let start = || -> Result<Box<Case>, Error> {
+        let mut c = Box::new(Case::new(Defaults, Init::Unchanged, false)?);
         c.public(
             |cx| {
                 cx.shell.window_mode = Some(Windowed);
