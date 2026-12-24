@@ -1633,6 +1633,10 @@ impl<G: Game> Runtime<G> {
         self.audio.set_suspended(suspended);
         #[cfg(target_arch = "wasm32")]
         self.audio.borrow_mut().set_suspended(suspended);
+        #[cfg(target_os = "ios")]
+        if !suspended {
+            amper_platform::ios::resume_audio();
+        }
     }
 
     /// Tells the game the app is going to the background. The shell has already released the

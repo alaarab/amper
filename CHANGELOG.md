@@ -13,6 +13,8 @@ change a JSON key.
   only IPv6 and a NAT64 gateway. Match connections and downloads timed out there.
 - On iOS relative `assets` and `data` roots in `AppConfig` are taken from the app bundle, where `amper export ios` puts
   the assets. The default root was looked up in the device's root folder and found nothing.
+- On iOS sound returns when the app is active again after an interruption whose end iOS does not report. It stayed
+  silent until the app was restarted.
 
 ## [0.3.22] - 2026-12-24
 

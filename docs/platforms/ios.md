@@ -105,8 +105,10 @@ Before it opens audio output the client sets the Ambient audio session
 category: the game mixes with music from other apps and goes quiet with the
 silent switch. A game whose sound carries the play calls
 `amper_platform::ios::set_audio_session(AudioSession::Playback)` from its
-init hook. Interruptions such as a phone call stop and restart the output
-stream through cpal.
+init hook. An interruption such as a phone call stops the output stream. The
+stream starts again when iOS reports the end of the interruption, and also when
+the app becomes active again, since iOS does not always report an end. While
+something else still holds the session, the game stays silent.
 
 ## Networking
 
