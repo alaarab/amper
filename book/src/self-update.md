@@ -62,7 +62,8 @@ Call `recover` at the top of `main`, before the game reads any of its files, ope
 match amper_update::recover(&install) {
     Ok(amper_update::Recovered::Undone) => log::warn!("the last update did not finish; the old version is back"),
     Ok(_) => {}
-    // Files of two releases may be mixed: say so and stop. The next start tries again.
+    // Files of two releases may be mixed: show the message and stop. The next start tries again.
+    // The kind `InvalidData` means that it cannot be repaired, and the game has to be installed again.
     Err(error) => return Err(format!("could not repair the last update: {error}").into()),
 }
 ```

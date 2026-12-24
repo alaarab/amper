@@ -117,7 +117,8 @@ impl Swap {
         Ok(Self { journal, lock })
     }
 
-    /// The swap an earlier process left, once no other process works on it.
+    /// The swap an earlier process left, once no other process works on it. `None` when there is
+    /// none, also after a journal that cannot be read was dealt with ([without_journal]).
     fn open(dir: &Path) -> io::Result<Option<Self>> {
         let mut lock = match File::options()
             .read(true)
@@ -139,7 +140,12 @@ impl Swap {
         }
         let mut bytes = Vec::new();
         lock.read_to_end(&mut bytes)?;
-        let journal: Journal = serde_json::from_slice(&bytes)?;
+        let Ok(journal) = serde_json::from_slice(&bytes) else {
+            without_journal(dir)?;
+            remove(&dir.join(TRIED))?;
+            remove(&dir.join(JOURNAL))?;
+            return Ok(None);
+        };
         Ok(Some(Self { journal, lock }))
     }
 
@@ -315,8 +321,10 @@ impl Placed {
 /// takes a lock. On Windows it may start the program again and end this process: the new program
 /// first runs beside the old one, under `<name>.update-new`, and takes its name here once the
 /// old one has closed. [cleanup](crate::cleanup) calls this too, but often too late, and it
-/// cannot say when it failed. After an error files of two releases may be mixed, so do not
-/// start the game; the next call tries again. While another process applies an update this waits
+/// cannot say when it failed. After an error files of two releases may be mixed, so show it and
+/// do not start the game; the next call tries again. [`io::ErrorKind::InvalidData`] means that
+/// trying again will not help: the journal is damaged, the files cannot be told apart, and the
+/// game has to be installed again. While another process applies an update this waits
 /// for it, for up to ten seconds.
 pub fn recover(dir: &Path) -> io::Result<Recovered> {
     let args = || std::env::args_os().skip(1);
@@ -403,6 +411,34 @@ pub(crate) fn take_name(
     } else {
         swap.undo(dir, step).map(|()| Recovered::Undone)
     }
+}
+
+/// Goes by the applied manifest and the backups when the journal is damaged. The files go back
+/// only when that gives every file the manifest lists; otherwise nothing changes and the player
+/// has to install the game again. That also works over this install: files that match the
+/// manifest beside them are all this asks for.
+fn without_journal(dir: &Path) -> io::Result<()> {
+    let damaged =
+        || invalid("the last update was cut short and cannot be repaired; install the game again");
+    let release = fs::read(dir.join(LOCAL_MANIFEST))
+        .and_then(|bytes| Manifest::parse(&bytes))
+        .map_err(|_| damaged())?;
+    let mut back = Vec::new();
+    for entry in &release.files {
+        let target = target(dir, &entry.path)?;
+        let holds = |path: &Path| hash_file(path).is_ok_and(|hash| hash == entry.sha256);
+        if !holds(&target) {
+            let old = old_path(&target);
+            if !holds(&old) {
+                return Err(damaged());
+            }
+            back.push((old, target));
+        }
+    }
+    for (old, target) in back {
+        fs::rename(old, target)?;
+    }
+    Ok(())
 }
 
 /// Between two tries at something another process is about to let go of.

@@ -1,5 +1,5 @@
 use crate::{
-    swap::{Recovered, Repair, Swap, repair, take_name, undo_waiting},
+    swap::{JOURNAL, Recovered, Repair, Swap, repair, take_name, undo_waiting},
     *,
 };
 use std::{
@@ -546,6 +546,137 @@ fn a_waiting_program_is_handed_over_to_once_and_waits_for_the_old_one_to_close()
     assert!(matches!(start(), Repair::Done(Recovered::Undone)));
     assert_eq!(install.read("a.pak"), "a1");
     assert!(!install.0.join("game.exe.update-new").exists());
+}
+
+#[test]
+fn a_damaged_journal_goes_by_the_manifest_and_the_backups() {
+    let (v1, _) = release(&[("a.pak", "a1"), ("game.exe", "exe v1")], "v1");
+    let (v2, _) = release(&[("a.pak", "a2"), ("game.exe", "exe v2")], "v2");
+    let v2 = Release::new(&v2.0);
+    let (install, remote, plan) = ready_to_swap(&v1.0, &v2);
+    let dir = &install.0;
+    let swap = Swap::begin(dir, &remote, &plan, Some("game.exe"), true, &mut || Ok(())).unwrap();
+    swap.place(dir, &mut || Ok(())).unwrap();
+    drop(swap);
+    install.write(JOURNAL, "");
+
+    // Without the backup nothing can be put back, and nothing changes.
+    let backup = install.read("a.pak.update-old");
+    install.write("a.pak.update-old", "damaged");
+    assert_eq!(recover(dir).unwrap_err().kind(), io::ErrorKind::InvalidData);
+    assert_eq!(install.read("a.pak"), "a2");
+
+    install.write("a.pak.update-old", &backup);
+    recover(dir).unwrap();
+    assert_eq!(install.read("a.pak"), "a1");
+    assert_eq!(install.read("game.exe"), "exe v1");
+    assert!(!dir.join(JOURNAL).exists());
+}
+
+const STARTS: &str = "starts.txt";
+const GAME: &str = if cfg!(windows) { "game.exe" } else { "game" };
+
+/// The game in [the_real_recover_starts_the_right_program_and_never_twice]: notes its name,
+/// calls the real [recover] as the first thing, and notes what that returned.
+#[test]
+fn the_game_a_test_starts() {
+    let exe = std::env::current_exe().unwrap();
+    let name = exe.file_name().unwrap().to_str().unwrap().to_owned();
+    if !name.starts_with("game") {
+        return; // Run by the test suite itself.
+    }
+    let note = |line: &str| {
+        let mut starts = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(exe.with_file_name(STARTS))
+            .unwrap();
+        writeln!(starts, "{line}").unwrap();
+    };
+    note(&name);
+    let starts = fs::read_to_string(exe.with_file_name(STARTS)).unwrap();
+    // An endless restart has to end in the test.
+    assert!(starts.lines().count() < 10, "{starts}");
+    let recovered = recover(exe.parent().unwrap());
+    note(&format!("{recovered:?}"));
+}
+
+/// This test program stands in for the game, so both releases of it run. The new one has a byte
+/// more, which changes its hash and nothing else.
+#[test]
+fn the_real_recover_starts_the_right_program_and_never_twice() {
+    let game = fs::read(std::env::current_exe().unwrap()).unwrap();
+    let releases = ["1", "2"].map(|version| {
+        let dir = Dir::new();
+        dir.write("files/a.pak", version);
+        let mut program = game.clone();
+        program.resize(game.len() + usize::from(version == "2"), 0);
+        fs::write(dir.0.join("files").join(GAME), program).unwrap();
+        let manifest = Manifest::scan(&dir.0.join("files"), version, |_| false).unwrap();
+        fs::write(dir.0.join("manifest.json"), manifest.to_json()).unwrap();
+        dir
+    });
+    let v2 = Release::new(&releases[1].0);
+    let waiting_name = format!("{GAME}{NEW_SUFFIX}");
+    let waiting_name = waiting_name.as_str();
+    // Starts `program` and returns every start and result, once the last program has ended: all
+    // of them hold the pipe that this reads to its end.
+    let run = |install: &Dir, program: &str| {
+        std::process::Command::new(install.0.join(program))
+            .args([
+                "--exact",
+                "tests::the_game_a_test_starts",
+                "--test-threads=1",
+            ])
+            .output()
+            .unwrap();
+        let starts = install.read(STARTS);
+        fs::remove_file(install.0.join(STARTS)).unwrap();
+        starts.lines().map(str::to_owned).collect::<Vec<_>>()
+    };
+    let waiting = || {
+        let install = Dir::new();
+        update(&install.0, &releases[0].0).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::Permissions::from_mode(0o755);
+            fs::set_permissions(install.0.join(GAME), mode).unwrap();
+        }
+        let remote = v2.manifest().unwrap();
+        let plan = plan(&install.0, &remote).unwrap();
+        download(&install.0, &plan, &mut fetch_from(&v2), &mut |_| {}).unwrap();
+        let swap =
+            Swap::begin(&install.0, &remote, &plan, Some(GAME), true, &mut || Ok(())).unwrap();
+        swap.place(&install.0, &mut || Ok(())).unwrap();
+        install
+    };
+    let size = |install: &Dir| fs::metadata(install.0.join(GAME)).unwrap().len();
+    let new_size = game.len() as u64 + 1;
+
+    // The old game starts, hands over, and the new one ends up running under its own name.
+    let install = waiting();
+    let starts = run(&install, GAME);
+    assert_eq!(starts, [GAME, waiting_name, GAME, "Ok(Nothing)"]);
+    assert_eq!(
+        (install.read("a.pak").as_str(), size(&install)),
+        ("2", new_size)
+    );
+
+    // A waiting program without a journal only starts the game.
+    fs::copy(install.0.join(GAME), install.0.join(waiting_name)).unwrap();
+    let starts = run(&install, waiting_name);
+    assert_eq!(starts, [waiting_name, GAME, "Ok(Nothing)"]);
+
+    // The hand-over fails: the old release comes back, and it is what starts.
+    let install = waiting();
+    install.write("a.pak", "damaged");
+    let starts = run(&install, waiting_name);
+    assert_eq!(starts, [waiting_name, GAME, "Ok(Nothing)"]);
+    assert_eq!(
+        (install.read("a.pak").as_str(), size(&install)),
+        ("1", new_size - 1)
+    );
 }
 
 #[test]
