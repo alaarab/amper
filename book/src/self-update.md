@@ -54,6 +54,31 @@ amper_update::download_resumable(
 
 The finished file is checked whole against its size and hash. If a continued file does not match, it is fetched once more from its first byte.
 
+## Finish or repair an update at the start
+
+Call `recover` at the top of `main`, before the game reads any of its files, opens a window or takes a lock:
+
+```rust,ignore
+match amper_update::recover(&install) {
+    Ok(amper_update::Recovered::Undone) => log::warn!("the last update did not finish; the old version is back"),
+    Ok(_) => {}
+    // Files of two releases may be mixed: say so and stop. The next start tries again.
+    Err(error) => return Err(format!("could not repair the last update: {error}").into()),
+}
+```
+
+`apply` writes a journal before it changes the first file and replaces the running program last, in one rename. If the process stops halfway, `recover` puts the old files back, or finishes the new release if every file was already in place. Without an unfinished update it only looks for one file.
+
+Windows cannot replace a program that runs. There `apply` leaves the new one beside it as `<name>.update-new`, and the old program and manifest stay until the game restarts:
+
+1. `relaunch`, or `recover` at the next start, starts the new program under its waiting name. The old one exits.
+2. `recover` in the new program waits up to a minute for the old one to close, takes its name and starts it with the same arguments.
+3. If that fails, the old release comes back. A new program that never gets that far is tried once more at the next start, and then the old release comes back.
+
+`cleanup` calls `recover` as well. That is too late if your game runs `cleanup` on its update thread while it loads.
+
+`apply` finds the running program by itself when it is inside the install directory. A launcher that updates another folder has no running program there, so its files are placed in the order of the manifest.
+
 ## Turn updates off for a test
 
 Set `AMPER_NO_UPDATE=1` to keep the build that is running. `plan` then returns an empty plan, so the game reports its build as current, and `download` and `apply` fail without changing the install. An empty value or `0` leaves updates on. The [Windows boot check](windows-boot-check.md) sets the variable, so a staged build cannot update itself to the release the server still offers. A game that never calls `plan` needs its own check: read `amper_update::updates_off()`.
