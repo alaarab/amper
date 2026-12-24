@@ -12,8 +12,9 @@ vectorises to the bits of the native build. The WebGL2 browser build has no SIMD
 
 ## Starter projects
 
-No pipeline and no gate builds the starter projects. The workspace tests create every template and check its
-files, but never compile one. Before a release, and after a change to `templates/`, `amper new` or the engine's own
+`scripts/integration-gate --full` creates the third-person starter with `amper new`, compiles it and steps it without
+a window (`scripts/gate-starter.sh`). The workspace tests create every template and check its files, but never compile
+one, and nothing builds the other five. Before a release, and after a change to `templates/`, `amper new` or the engine's own
 Cargo patches, run these from the repository root. They need the `amper` command, Python 3 and Node:
 
 ```sh
