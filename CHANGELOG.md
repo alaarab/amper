@@ -172,8 +172,8 @@ in the self-update chapter.
   same time could install a file that was only half there.
 - Drawing a tilemap reads each tile's definition once per layer and frame. It did that for every visible cell.
 - Subtitles of a long film cost no more per caption than those of a short one. Each change went through all earlier ones.
-- On D3D12 a compiled shader is kept for the next launch also when another thread finishes one at the same moment.
-  Until now the second one was thrown away and compiled again at the next start.
+- On D3D12 a compiled shader is kept for the next launch also when another thread, or another copy of the game, finishes
+  one at the same moment. Until now the second one was thrown away and compiled again at the next start.
 - A page aims for 256 MiB of memory when it starts, and for 320 MiB before the scene renderer is built. It does not grow
   as long as it has that room free. Since 0.3.16 it grew by 256 MiB and then by up to 64 MiB more, so a page that
   already held 230 MiB took about 500. Past those targets, and on a phone that refuses the first step, the shell asks

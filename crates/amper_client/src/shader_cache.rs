@@ -11,6 +11,7 @@ use std::{
         Mutex, PoisonError,
         atomic::{AtomicUsize, Ordering::Relaxed},
     },
+    time::{Duration, Instant},
 };
 
 const MAGIC: &[u8; 8] = b"AMPDX12S";
@@ -18,14 +19,20 @@ const VERSION: u32 = 1;
 const HEADER: usize = 8 + 4 + 32 + 32 + 4;
 const FILE_LIMIT: usize = 8 * 1024 * 1024;
 const DIR_LIMIT: u64 = 128 * 1024 * 1024;
+/// How long a shader waits for another store on the same directory. Writing one takes a few
+/// milliseconds, so only a store that hangs holds the lock this long.
+const LOCK_WAIT: Duration = Duration::from_secs(5);
 
 pub(crate) struct Store {
     dir: PathBuf,
     hits: AtomicUsize,
     misses: AtomicUsize,
-    /// Held while a shader is written. Pipelines are built on several threads, and the lock
-    /// file turns away a second writer instead of making it wait.
-    saving: Mutex<()>,
+    /// Held while a shader is written, because pipelines are built on several threads. The lock
+    /// file does the same between stores. True once a wait for that file was in vain: later
+    /// shaders then do not wait until one gets it again.
+    saving: Mutex<bool>,
+    /// [`LOCK_WAIT`], or less in a test.
+    wait: Duration,
 }
 
 impl Store {
@@ -34,7 +41,8 @@ impl Store {
             dir: policy.directory()?.join("shader-cache-dx12"),
             hits: AtomicUsize::new(0),
             misses: AtomicUsize::new(0),
-            saving: Mutex::new(()),
+            saving: Mutex::new(false),
+            wait: LOCK_WAIT,
         })
     }
 
@@ -88,7 +96,7 @@ impl Store {
         if payload.is_empty() || payload.len() > FILE_LIMIT - HEADER {
             return Ok(());
         }
-        let _saving = self.saving.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut given_up = self.saving.lock().unwrap_or_else(PoisonError::into_inner);
         create_private_dir(&self.dir)?;
         // Serialize the budget check and atomic write across concurrent game instances.
         let lock = fs::File::options()
@@ -96,7 +104,10 @@ impl Store {
             .truncate(false)
             .write(true)
             .open(self.dir.join(".lock"))?;
-        lock.try_lock()?;
+        let wait = if *given_up { Duration::ZERO } else { self.wait };
+        *given_up = true;
+        lock_within(&lock, wait)?;
+        *given_up = false;
         let mut total = (HEADER + payload.len()) as u64;
         for entry in fs::read_dir(&self.dir)? {
             total = total.saturating_add(entry?.metadata()?.len());
@@ -113,6 +124,22 @@ impl Store {
         bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());
         bytes.extend_from_slice(payload);
         write_path(&self.path(&digest), &bytes)
+    }
+}
+
+/// Locks `file`, or fails once another holder has kept it for `wait`.
+fn lock_within(file: &fs::File, wait: Duration) -> Result<(), Error> {
+    let start = Instant::now();
+    loop {
+        match file.try_lock() {
+            Err(fs::TryLockError::WouldBlock) if start.elapsed() < wait => {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            result => {
+                result?;
+                return Ok(());
+            }
+        }
     }
 }
 
@@ -197,11 +224,15 @@ mod tests {
 
     #[test]
     fn shaders_finished_at_the_same_time_are_all_kept() {
-        let (_root, store) = fixture();
+        let (root, store) = fixture();
+        // As a second copy of the game has it: its own store on the same directory.
+        let other = Store::new(&Policy::with_root("game", root.0.clone())).unwrap();
+        assert_eq!(store.dir, other.dir);
+        let stores = [&store, &other];
         let start = std::sync::Barrier::new(8);
         std::thread::scope(|scope| {
             for thread in 0..8u8 {
-                let (store, start) = (&store, &start);
+                let (store, start) = (stores[usize::from(thread % 2)], &start);
                 scope.spawn(move || {
                     start.wait();
                     for shader in 0..8u8 {
@@ -215,6 +246,25 @@ mod tests {
                 assert!(store.load(&[thread, shader]).is_some());
             }
         }
+    }
+
+    #[test]
+    fn a_store_that_hangs_is_waited_for_once() -> Result<(), Error> {
+        let (_root, mut store) = fixture();
+        store.wait = Duration::from_millis(20);
+        store.save(b"first", b"bytecode")?;
+        let lock = fs::File::options()
+            .write(true)
+            .open(store.dir.join(".lock"))?;
+        lock.lock()?;
+        assert!(store.save(b"second", b"bytecode").is_err());
+        assert!(*store.saving.lock().unwrap(), "the next one does not wait");
+        assert!(store.save(b"third", b"bytecode").is_err());
+        lock.unlock()?;
+        store.save(b"fourth", b"bytecode")?;
+        assert!(!*store.saving.lock().unwrap());
+        assert!(store.load(b"fourth").is_some());
+        Ok(())
     }
 
     #[test]
