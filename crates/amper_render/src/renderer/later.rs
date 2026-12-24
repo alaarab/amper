@@ -556,6 +556,19 @@ mod gpu_tests {
     }
 
     #[test]
+    fn a_picture_nobody_sees_keeps_the_scenes_shadow_tiles() -> Result<(), Error> {
+        let (device, queue) = shared_texture_tests::device()?;
+        let gpu = GpuCx::new(&device, &queue);
+        let mut renderer = behind(&gpu, &[])?;
+        renderer.local.owners[1] = Some((7, 0));
+        let owners = renderer.local.owners;
+        let output = renderer.output;
+        renderer.draw_warm_batch(&gpu, output, &[0], false)?;
+        assert_eq!(renderer.local.owners, owners);
+        Ok(())
+    }
+
+    #[test]
     fn a_loading_screens_models_come_before_the_others() -> Result<(), Error> {
         let (device, queue) = shared_texture_tests::device()?;
         let gpu = GpuCx::new(&device, &queue);
