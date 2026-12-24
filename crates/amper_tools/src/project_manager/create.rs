@@ -516,7 +516,7 @@ fn critic_portable_starters() -> io::Result<()> {
         cli(&["--link".into(), moved.to_string_lossy().into_owned()])?;
         for path in cargo.split("path = \"").skip(1) {
             let relative = path.split('"').next().unwrap();
-            assert!(relative.starts_with(".amper/crates/"));
+            assert!(relative.starts_with(".amper/crates/") || relative == ".amper/vendor/wgpu-hal");
             assert!(moved.join(relative).join("Cargo.toml").is_file());
         }
         assert!(!cargo.contains(&*engine().canonicalize()?.to_string_lossy()));

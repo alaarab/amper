@@ -294,6 +294,7 @@ fn in_range(&[a, b]: &[Vec2; 2], light: &Light2D) -> bool {
 /// How strongly each of the first `limit` lights shines, from their coverage in falling order.
 /// The last quarter of the places fades towards the first light left out, so lights change
 /// places in the dark. Nothing fades while every light has a place.
+#[allow(clippy::disallowed_methods, reason = "presentation-only light fading")]
 fn strengths(areas: &[f32], limit: usize) -> [f32; 16] {
     let mut strengths = [1.; 16];
     if let Some(&cut) = areas.get(limit) {

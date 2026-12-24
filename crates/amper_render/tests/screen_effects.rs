@@ -1138,6 +1138,12 @@ fn reflected_light_switch_removes_the_reflection_sky() -> Result<(), Error> {
         for screen_space in [false, true] {
             let mut setup = RenderSetup::default();
             setup.post.ssao = None;
+            // A dim surface, so the blue sky does not saturate.
+            setup.set_lighting(&amper_render::Lighting {
+                sun_intensity: 0.,
+                ambient: [0.02; 3],
+                ..Default::default()
+            });
             setup.register_model(id, crease());
             let mut scene = Scene::default();
             scene.mesh(id, Affine3A::IDENTITY, &Look::default());
@@ -1165,10 +1171,12 @@ fn reflected_light_switch_removes_the_reflection_sky() -> Result<(), Error> {
             let mut renderer = Renderer::new(&gpu, FORMAT, preset, &setup)?;
             let on = draw(&mut renderer, true)?;
             let off = draw(&mut renderer, false)?;
-            let blue = |image: &[u8]| pixel(image, 24, 32)[2];
+            let blue = |image: &[u8]| i32::from(pixel(image, 24, 32)[2]);
             assert!(
                 blue(&on) > blue(&black) + 40,
-                "{preset:?} {screen_space} has no sky to remove"
+                "{preset:?} {screen_space} has no sky to remove: {} {}",
+                blue(&on),
+                blue(&black)
             );
             assert!(off == black, "{preset:?} {screen_space} keeps the sky");
             assert!(draw(&mut renderer, true)? == on, "the switch is not final");

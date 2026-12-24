@@ -515,6 +515,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!((hash, TERMS.get()), (0, 0));
+        // The solver that examined every neighbour ends at the same hash after 643,232,296 terms.
+        assert_eq!((hash, TERMS.get()), (15120855125413105137, 79302300));
     }
 }

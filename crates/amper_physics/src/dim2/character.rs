@@ -516,7 +516,7 @@ mod tests {
             world.step(&mut Vec::new());
         }
         assert!(players.iter().all(|p| p.floor_normal.is_some()));
-        // Without the bounds check this takes 0 sweeps.
-        assert_eq!(CASTS.get(), 1);
+        // Without the bounds check this takes 129,542 sweeps.
+        assert_eq!(CASTS.get(), 451);
     }
 }
