@@ -117,6 +117,7 @@ pub(crate) enum Edits {
     Set(Vec<(String, &'static str, Edit)>),
 }
 impl Edits {
+    /// Makes these changes to the component `name`.
     pub fn apply(self, name: &str, components: &mut BTreeMap<String, Component>) {
         let Self::Set(fields) = self else {
             components.remove(name);

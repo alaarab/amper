@@ -53,6 +53,7 @@ macro_rules! document {
 }
 
 impl View {
+    /// The objects' ids, by the number that the rules use.
     pub fn names(&self) -> Vec<String> {
         self.names.clone()
     }
