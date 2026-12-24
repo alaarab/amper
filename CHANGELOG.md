@@ -7,6 +7,10 @@ change a JSON key.
 
 ## [Unreleased]
 
+### Added
+
+- The debug stream shows measured CPU stages inside the `render` scope.
+
 ## [0.3.22] - 2026-12-24
 
 ### Added
