@@ -91,7 +91,7 @@ in the self-update chapter.
 - The release policy says that 0.3 patch releases do more than fix bugs, and `docs/ci.md` says what checks the
   starters.
 - Bright lights outside the picture no longer push out visible ones when a scene has more than 256 lights, or more than
-  32 lights from effects. A scene keeps every light without sorting on submission. Each view picks its own.
+  32 lights from effects. A scene keeps every light and each view picks its own.
 - A smooth surface in an off-screen target mirrors the sky of its own scene as sharply as in the main view. It showed a
   blurred approximation. WebGL2 still does. Opening a preview keeps the main sky and any lighting bake in progress.
 - Sky lighting is right at once when the sun jumps back past the hour it was baked for. It could first show the hour
