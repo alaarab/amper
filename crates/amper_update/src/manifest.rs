@@ -160,11 +160,10 @@ impl Manifest {
                     if safe_path(&path).is_none() {
                         return Err(invalid(format!("unsafe file name: {path}")));
                     }
-                    files.push(FileEntry {
-                        size: entry.metadata()?.len(),
-                        sha256: hash_file(&entry.path())?,
-                        path,
-                    });
+                    // Not the size in the directory: Windows leaves an old one there while a
+                    // program has the file open.
+                    let (sha256, size) = hash_and_size(&entry.path())?;
+                    files.push(FileEntry { size, sha256, path });
                 }
             }
         }
@@ -251,14 +250,20 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
 
 /// Lowercase hex SHA-256 of a file's contents.
 pub fn hash_file(path: &Path) -> io::Result<String> {
+    Ok(hash_and_size(path)?.0)
+}
+
+fn hash_and_size(path: &Path) -> io::Result<(String, u64)> {
+    let mut size = 0;
     let mut file = fs::File::open(path)?;
     let mut hasher = Sha256::new();
     let mut buffer = vec![0; 1 << 16];
     loop {
         let count = file.read(&mut buffer)?;
         if count == 0 {
-            return Ok(hex(&hasher.finalize()));
+            return Ok((hex(&hasher.finalize()), size));
         }
+        size += count as u64;
         hasher.update(&buffer[..count]);
     }
 }

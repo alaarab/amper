@@ -278,6 +278,19 @@ fn cut_fetch<'a>(
 }
 
 #[test]
+fn a_release_lists_the_size_of_a_file_that_is_still_open() {
+    let dir = Dir::new();
+    fs::write(dir.0.join("game"), "0123456789").unwrap();
+    let mut open = fs::File::options()
+        .append(true)
+        .open(dir.0.join("game"))
+        .unwrap();
+    open.write_all(b"more").unwrap();
+    let manifest = Manifest::scan(&dir.0, "v1", |_| false).unwrap();
+    assert_eq!(manifest.get("game").unwrap().size, 14);
+}
+
+#[test]
 fn a_cut_download_continues_on_the_next_try() {
     let (release_dir, _) = release(&[("a.pak", "0123456789"), ("b.pak", "abcdefghij")], "v2");
     let install = Dir::new();
