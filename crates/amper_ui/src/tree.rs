@@ -490,9 +490,7 @@ impl Edit {
                     self.cursor = s.floor_char_boundary(end.min(s.len()));
                     return false;
                 }
-                self.anchor = 0;
-                self.cursor = self.value.len();
-                self.insert(s);
+                self.replace(0..self.value.len(), s);
                 self.anchor = self.value.floor_char_boundary(start.min(self.value.len()));
                 self.cursor = self.value.floor_char_boundary(end.min(self.value.len()));
             }
@@ -580,7 +578,11 @@ impl Edit {
     }
 
     fn insert(&mut self, text: &str) {
-        let range = self.selection();
+        self.replace(self.selection(), text);
+    }
+
+    /// Replaces `range`. An undo returns to the selection the player had, which can differ from it.
+    fn replace(&mut self, range: Range<usize>, text: &str) {
         let room = CLIPBOARD_CAPACITY.saturating_sub(self.value.len() - range.len());
         let replacement = &text[..text.floor_char_boundary(room.min(text.len()))];
         self.rejected = replacement.len() != text.len();
@@ -594,14 +596,15 @@ impl Edit {
     }
 
     fn delete(&mut self, backwards: bool) {
-        if self.cursor == self.anchor {
-            self.anchor = if backwards {
-                previous(&self.value, self.cursor)
+        let mut range = self.selection();
+        if range.is_empty() {
+            range = if backwards {
+                previous(&self.value, self.cursor)..self.cursor
             } else {
-                next(&self.value, self.cursor)
+                self.cursor..next(&self.value, self.cursor)
             };
         }
-        self.insert("");
+        self.replace(range, "");
     }
 }
 
@@ -5732,6 +5735,36 @@ mod skin_tests {
             let clip = metrics("clip");
             assert!(clip.measured.x > clip.available.x && clip.truncated);
         }
+    }
+
+    #[test]
+    fn undoing_a_deletion_returns_the_caret_without_a_selection() {
+        let (mut ui, screen) = fixture(r#"{"text_input":{"id":"entry","bind":"hue"}}"#);
+        frame(&mut ui, 0.);
+        ui.focus(ui.node(screen, "entry").unwrap());
+        for c in ["a", "b", "c"] {
+            ui.edit(ImeEdit::Commit(c));
+        }
+        ui.edit(ImeEdit::Delete { backwards: true });
+        ui.undo_edit(false);
+        assert_eq!(ui.edit_value(), Some(("abc", 3..3)));
+        ui.edit(ImeEdit::Commit("d"));
+        assert_eq!(ui.edit_value(), Some(("abcd", 4..4)));
+
+        ui.edit(ImeEdit::Move {
+            direction: Direction::Up,
+            extend: false,
+        });
+        ui.edit(ImeEdit::Delete { backwards: false });
+        ui.edit(ImeEdit::Delete { backwards: false });
+        assert_eq!(ui.edit_value(), Some(("cd", 0..0)));
+        ui.undo_edit(false);
+        assert_eq!(ui.edit_value(), Some(("abcd", 0..0)));
+        // A selection the player made comes back.
+        ui.edit(ImeEdit::SelectAll);
+        ui.edit(ImeEdit::Delete { backwards: true });
+        ui.undo_edit(false);
+        assert_eq!(ui.edit_value(), Some(("abcd", 0..4)));
     }
 
     #[test]
