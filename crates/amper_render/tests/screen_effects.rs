@@ -1138,13 +1138,14 @@ fn reflected_light_switch_removes_the_reflection_sky() -> Result<(), Error> {
         for screen_space in [false, true] {
             let mut setup = RenderSetup::default();
             setup.post.ssao = None;
-            // A dim surface, so the blue sky does not saturate.
-            setup.set_lighting(&amper_render::Lighting {
-                sun_intensity: 0.,
-                ambient: [0.02; 3],
-                ..Default::default()
-            });
             setup.register_model(id, crease());
+            // A black surface, so the picture holds nothing but the reflected sky.
+            setup.set_material_module(id,MaterialModule{
+                label:"black fold".into(),
+                source:"@fragment fn black(v: Fragment) -> @location(0) vec4<f32> { return vec4(0.0,0.0,0.0,1.0); }".into(),
+                passes:vec![MaterialPass::new(MaterialPhase::Opaque,"mesh_vertex",Some("black"))],
+                textures:vec![],
+            });
             let mut scene = Scene::default();
             scene.mesh(id, Affine3A::IDENTITY, &Look::default());
             let mut draw = |renderer: &mut Renderer, reflected_light| {
@@ -1158,7 +1159,8 @@ fn reflected_light_switch_removes_the_reflection_sky() -> Result<(), Error> {
             let config = amper_render::Reflections {
                 strength: 0.8,
                 screen_space,
-                sky: [0., 0., 1.],
+                // Bright: with screen tracing the opposite wall hides most of it.
+                sky: [0., 0., 4.],
                 ..Default::default()
             };
             setup.reflections = Some(amper_render::Reflections {
