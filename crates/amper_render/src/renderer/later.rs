@@ -152,11 +152,13 @@ impl Renderer {
         }
     }
 
-    /// Whether a material of this model is not ready. Drawing the model then waits for it.
+    /// Whether a material of this model is not ready, one the first scene waits for included.
+    /// Drawing the model then waits for it.
     pub fn model_waits(&self, id: ModelId) -> bool {
         self.pending_warmup.as_ref().is_some_and(|pending| {
+            let first = &pending.order[pending.next..];
             self.programs_drawn_by(id)
-                .any(|program| pending.later.left.contains(&program))
+                .any(|program| pending.later.left.contains(&program) || first.contains(&program))
         })
     }
 
@@ -486,6 +488,7 @@ mod gpu_tests {
             PipelineCollector::default(),
             Warmup::Batched,
         )?;
+        assert!(MODELS.iter().all(|&id| renderer.model_waits(id)));
         let step = renderer.prepare_step(gpu, usize::MAX).expect("a warm-up");
         assert_eq!(step.done, step.total);
         let left = renderer.programs_left();
