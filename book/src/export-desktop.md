@@ -81,6 +81,20 @@ Fat link-time optimization and a single codegen unit take longer to build.
 In one game, the Windows executable shrank from 100.3 MB to 67.9 MB and CPU
 time per frame dropped by 5–8%. Results vary by game.
 
+## Ship the licence notices
+
+The exporter does not write a notices file. Build the profile you ship and collect the texts from the
+engine checkout's script:
+
+```sh
+cargo build --profile shipping --locked --message-format=json | .amper/scripts/collect-notices > NOTICES.md
+```
+
+Starters link the checkout as `.amper`. In another project use the script's own path. It names every crate
+whose text you still have to add by hand. Then follow
+[Shipping a binary](https://github.com/alaarab/amper/blob/engine/docs/third-party.md#shipping-a-binary) for
+fonts, art and SDK terms, and put the file beside the game.
+
 ## Reduce texture memory
 
 Add the same flags to the editor's export preset or the desktop or web command.
