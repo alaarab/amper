@@ -528,14 +528,18 @@ fn shared_retained(texture: &amper_assets::Texture, hold: TextureHold) -> Retain
 pub(crate) struct StaticModel {
     pub id: ModelId,
     module: MaterialModule,
-    /// Textures read from their source at the upload, each with its place among the bindings,
-    /// in order. The others are part of `data`.
-    unread: Vec<(usize, OwnedTexture<ModuleUpload>)>,
     data: Mutex<StaticModelData>,
 }
 
 enum StaticModelData {
-    Pending(Box<amper_assets::Model>, Vec<Arc<amper_assets::Texture>>),
+    /// Dropped by the upload, with the sources and the bytes they hold.
+    Pending {
+        model: Box<amper_assets::Model>,
+        textures: Vec<Arc<amper_assets::Texture>>,
+        /// Textures read from their source at the upload, each with its place among the
+        /// bindings, in order.
+        unread: Vec<(usize, OwnedTexture<ModuleUpload>)>,
+    },
     Uploaded {
         device: Device,
         /// The uploading device's identity, when its context named one.
@@ -612,8 +616,11 @@ impl crate::RenderSetup {
                 .data
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let StaticModelData::Pending(_, textures) = &*data {
-                let unread = model.unread.iter().map(|(_, texture)| texture);
+            if let StaticModelData::Pending {
+                textures, unread, ..
+            } = &*data
+            {
+                let unread = unread.iter().map(|(_, texture)| texture);
                 done = done && upload_owned(unread, &uploads, time_left)? && upload(textures)?;
             }
         }
@@ -648,8 +655,11 @@ impl StaticModel {
         Self {
             id,
             module,
-            unread,
-            data: Mutex::new(StaticModelData::Pending(Box::new(model), textures)),
+            data: Mutex::new(StaticModelData::Pending {
+                model: Box::new(model),
+                textures,
+                unread,
+            }),
         }
     }
 
@@ -664,18 +674,21 @@ impl StaticModel {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.module.cpu_bytes()
-            + vec_bytes(&self.unread)
-            + self
-                .unread
-                .iter()
-                .map(|(_, texture)| texture.cpu_bytes())
-                .sum::<usize>()
             + match &*data {
-                StaticModelData::Pending(model, textures) => {
+                StaticModelData::Pending {
+                    model,
+                    textures,
+                    unread,
+                } => {
                     size_of_val(model.as_ref())
                         + model.heap_bytes()
                         + vec_bytes(textures)
                         + count_textures(textures)
+                        + vec_bytes(unread)
+                        + unread
+                            .iter()
+                            .map(|(_, texture)| texture.cpu_bytes())
+                            .sum::<usize>()
                 }
                 StaticModelData::Uploaded {
                     model,
@@ -697,7 +710,7 @@ impl StaticModel {
             .data
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let StaticModelData::Pending(_, textures) = &*data {
+        if let StaticModelData::Pending { textures, .. } = &*data {
             retained.extend(
                 textures
                     .iter()
@@ -747,10 +760,12 @@ impl StaticModel {
             .lock()
             .map_err(|_| "static model upload did not finish")?;
         let extra = match &*data {
-            StaticModelData::Pending(_, textures) => {
+            StaticModelData::Pending {
+                textures, unread, ..
+            } => {
                 let mut views = cache.shared_textures(uploads, textures)?;
                 // In order, so each one moves the views behind it to their place.
-                for (place, texture) in &self.unread {
+                for (place, texture) in unread {
                     views.insert(*place, texture.view(uploads)?);
                 }
                 views
@@ -782,9 +797,13 @@ impl StaticModel {
             &self.module.fallback(),
         )?);
         match &*data {
-            StaticModelData::Pending(model, textures) => {
+            StaticModelData::Pending {
+                model,
+                textures,
+                unread,
+            } => {
                 let mut sources: Vec<_> = textures.iter().map(Arc::downgrade).collect();
-                for (place, _) in &self.unread {
+                for (place, _) in unread {
                     sources.insert(*place, std::sync::Weak::new());
                 }
                 let model = GpuModel::upload(
@@ -8607,6 +8626,11 @@ pub(crate) mod shared_texture_tests {
             reads.load(Ordering::Relaxed),
             3,
             "a renderer reads none again"
+        );
+        assert_eq!(
+            Arc::strong_count(&reads),
+            2,
+            "the static model let go of its sources, the module keeps its own"
         );
         Ok(())
     }
