@@ -989,6 +989,8 @@ impl<G: Game> Runtime<G> {
         mut on_asset: impl FnMut(&mut T, AssetEvent),
         render: impl FnOnce(&mut T, FrameRender<'_>) -> Result<RenderSample, Error>,
     ) -> Result<(), Error> {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.render_status.begin_frame();
         let mut stepping = false;
         if let Some(debug) = &mut self.debug {
             let action = debug.begin(|edit| self.game.debug_edit(edit));
