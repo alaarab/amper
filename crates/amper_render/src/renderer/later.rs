@@ -494,6 +494,7 @@ mod gpu_tests {
         let start = Instant::now();
         while !done(renderer) {
             assert!(start.elapsed().as_secs() < 60);
+            // wall-clock: poll backoff while the threads build materials.
             std::thread::sleep(std::time::Duration::from_millis(1));
             renderer.prepare_later(gpu);
             for id in MODELS {
@@ -552,6 +553,19 @@ mod gpu_tests {
         });
         assert!(renderer.pipeline_warmup().is_some());
         assert_eq!(renderer.pipeline_counts(), whole.pipeline_counts());
+        Ok(())
+    }
+
+    #[test]
+    fn a_picture_nobody_sees_keeps_the_scenes_shadow_tiles() -> Result<(), Error> {
+        let (device, queue) = shared_texture_tests::device()?;
+        let gpu = GpuCx::new(&device, &queue);
+        let mut renderer = behind(&gpu, &[])?;
+        renderer.local.owners[1] = Some((7, 0));
+        let owners = renderer.local.owners;
+        let output = renderer.output;
+        renderer.draw_warm_batch(&gpu, output, &[0], false)?;
+        assert_eq!(renderer.local.owners, owners);
         Ok(())
     }
 

@@ -1958,9 +1958,13 @@ impl<G: Game> Runtime<G> {
     /// materials do.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn prepare_later(&self, gpu: &GpuDevice, renderer: &mut Renderer) -> usize {
-        if renderer.materials_left() > 0 {
+        let waiting = renderer.materials_left() > 0;
+        if waiting {
             renderer.want_models(&self.render_status.asked_models());
             renderer.prepare_later(gpu);
+        }
+        // A frame that drew the last materials early finished them itself.
+        if waiting || self.render_status.materials_left() > 0 {
             self.report_materials(renderer);
         }
         renderer.materials_left()

@@ -1911,6 +1911,7 @@ impl Renderer {
         let gi = std::mem::take(&mut self.gi);
         let timings = self.timings.take();
         let ao_previous = self.ao_previous;
+        let shadow_owners = self.local.owners;
         let stats = (
             self.frame_stats,
             self.counted_pipelines,
@@ -1959,6 +1960,7 @@ impl Renderer {
         self.gi = gi;
         self.timings = timings;
         self.ao_previous = ao_previous;
+        self.local.owners = shadow_owners;
         (
             self.frame_stats,
             self.counted_pipelines,
