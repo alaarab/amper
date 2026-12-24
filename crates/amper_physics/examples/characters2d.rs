@@ -1,8 +1,19 @@
 //! Time many moving 2D characters on one floor. Run with --release.
 #![allow(clippy::disallowed_methods, reason = "benchmark clock")]
 use amper_2d::Vec2;
+use amper_core::Hasher64;
 use amper_physics::dim2::{Body2D, CharacterBody2D, Shape2D, World, rapier::prelude::*};
 use std::time::Instant;
+
+fn movement_hash(world: &World, players: &[CharacterBody2D]) -> u64 {
+    let mut hash = Hasher64::new();
+    for player in players {
+        let p = world.colliders[player.collider].translation();
+        // Hasher64 mixes a word in little-endian order, x then y.
+        hash.u64(u64::from(p.x.to_bits()) | (u64::from(p.y.to_bits()) << 32));
+    }
+    hash.finish()
+}
 
 fn main() {
     for n in [50, 200, 400] {
@@ -46,7 +57,21 @@ fn main() {
             "{n} characters: p50 {:?} p99 {:?} a tick, hash {:016x}",
             times[30],
             times[59],
-            world.hash()
+            movement_hash(&world, &players)
         );
     }
+}
+
+#[test]
+fn movement_hash_uses_both_coordinates_in_player_order() {
+    let mut world = World::new();
+    let players = [(1., -2.), (3., 4.)].map(|(x, y)| {
+        let (_, collider) = world.spawn(
+            Body2D::CharacterBody2D,
+            Isometry::translation(x, y),
+            ColliderBuilder::ball(0.25),
+        );
+        CharacterBody2D::new(collider)
+    });
+    assert_eq!(movement_hash(&world, &players), 0xd719_5b4e_aa92_c918);
 }
