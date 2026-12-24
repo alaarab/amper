@@ -87,8 +87,7 @@ where
     #[cfg(target_arch = "wasm32")]
     {
         super::marks::mark("amper:start");
-        // Loading a game takes about this much.
-        super::marks::reserve_memory(256 << 20);
+        super::memory::reserve(super::memory::LOADING);
     }
     #[cfg(all(target_arch = "wasm32", feature = "load-profile"))]
     crate::assets::load_profile::start();
@@ -561,7 +560,7 @@ impl<G: Game> Live<G> {
     /// Installs the scene renderer. Pack compilation can span later UI frames.
     #[cfg(target_arch = "wasm32")]
     fn build_stage_b(&mut self) -> Result<(), Error> {
-        super::marks::reserve_memory(64 << 20);
+        super::memory::reserve(super::memory::SCENE);
         if !self.startup.begin_stage_b() {
             return Ok(());
         }
@@ -1713,7 +1712,10 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
 
     fn frame(&mut self, event_loop: &ActiveEventLoop, window: &Arc<Window>) -> Result<(), Error> {
         #[cfg(target_arch = "wasm32")]
-        self.sync_page_focus();
+        {
+            super::memory::follow();
+            self.sync_page_focus();
+        }
         // A backgrounded app draws nothing until `resumed` rebuilds its surface.
         if self.lifecycle.is_suspended() {
             return Ok(());
