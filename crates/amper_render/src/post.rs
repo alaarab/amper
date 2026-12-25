@@ -702,7 +702,11 @@ impl DepthCopy {
         let pipeline = fullscreen(
             crate::pipeline_stats::PipelineCtx::with_cache(device, collector, cache),
             "scene depth copy",
-            if msaa { DEPTH_COPY_WGSL } else { DEPTH_PACK_WGSL },
+            if msaa {
+                DEPTH_COPY_WGSL
+            } else {
+                DEPTH_PACK_WGSL
+            },
             "copy",
             &layout,
             if msaa {
