@@ -21,7 +21,8 @@
    1.5 and Mobile 2. Detail drops below 80% of the budget and returns above
    the full budget. Keep instance submission order stable so the main
    camera can reuse its last choice. Preview cameras choose independently
-   without history. Shadow draws use the camera's level.
+   without history. Shadow draws and motion vectors use the camera's
+   level. Changing detail keeps the object's motion history.
 5. Inspect `model.lods.get(&(0, 0))` for the first mesh's first primitive.
    Each entry has an error in local units and an index list. Divide its
    length by three to count triangles. Clear `model.lods` before upload to
