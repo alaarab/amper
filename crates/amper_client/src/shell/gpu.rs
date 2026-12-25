@@ -820,6 +820,18 @@ impl Renderer {
         }
     }
 
+    // A window without a menu still waits for every material. Keep the draws
+    // batched so the window can handle events between submissions.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn prepare_eager_startup(&mut self, gpu: &GpuDevice, setup: &RenderSetup) {
+        if let Some(scene) = &mut self.scene {
+            if setup.has_warm_first() {
+                scene.warm_with_first(&setup.material_models().collect::<Vec<_>>());
+            }
+            scene.prepare_step(&gpu.cx(&self.collector), usize::MAX);
+        }
+    }
+
     // Desktop worker. Resolve all deferred program pipelines without drawing.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn prepare_startup(&mut self, gpu: &GpuDevice) {

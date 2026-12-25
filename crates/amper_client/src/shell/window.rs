@@ -188,6 +188,8 @@ where
         lifecycle: Lifecycle::default(),
         #[cfg(not(target_arch = "wasm32"))]
         compiling: None,
+        #[cfg(not(target_arch = "wasm32"))]
+        warming: None,
         started: None,
         live: None,
         focused: true,
@@ -384,11 +386,37 @@ fn save_display<G: Game>(runtime: &mut Runtime<G>, key: &str, display: DisplaySe
 #[derive(Default)]
 struct MenuWarmup {
     pending: Option<Arc<std::sync::OnceLock<()>>>,
+    submitted: Option<std::time::Instant>,
     vfx_submitted: bool,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+struct EagerWarmup {
+    since: std::time::Instant,
+    renderer: Box<Renderer>,
+    batches: MenuWarmup,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 impl MenuWarmup {
+    fn completed(&self, now: std::time::Instant, eager: bool) -> Result<bool, Error> {
+        if self
+            .pending
+            .as_ref()
+            .is_none_or(|done| done.get().is_some())
+        {
+            return Ok(true);
+        }
+        if eager
+            && self.submitted.is_some_and(|start| {
+                now.duration_since(start) > std::time::Duration::from_secs(120)
+            })
+        {
+            return Err("renderer startup timed out (stage Warming)".into());
+        }
+        Ok(false)
+    }
+
     // Submit at most one batch per event-loop turn, including a final VFX draw even
     // when the game requested no material prewarm.
     fn step<G: Game>(
@@ -399,10 +427,18 @@ impl MenuWarmup {
         deadline: Option<&mut FirstSceneDeadline>,
     ) -> Result<bool, Error> {
         let gpu = &surface.gpu;
-        if let Some(done) = &self.pending {
+        if self.pending.is_some() {
             gpu.device.poll(crate::render::wgpu::PollType::Poll)?;
-            if done.get().is_none() {
+            gpu.health.check()?;
+            if !self.completed(std::time::Instant::now(), deadline.is_none())? {
                 return Ok(false);
+            }
+            if deadline.is_none()
+                && let Some(start) = self.submitted.take()
+            {
+                renderer
+                    .pipeline_collector()
+                    .record_warmup_wait(start.elapsed());
             }
             self.pending = None;
         }
@@ -421,6 +457,7 @@ impl MenuWarmup {
             timer.progress(super::startup::StartupStage::Warming)?;
         }
         let done = Arc::new(std::sync::OnceLock::new());
+        self.submitted = Some(std::time::Instant::now());
         self.pending = Some(done.clone());
         gpu.queue.on_submitted_work_done(move || {
             let _ = done.set(());
@@ -1038,7 +1075,10 @@ fn boxed_renderer(
         setup,
         Some(display),
         collector,
+        #[cfg(target_arch = "wasm32")]
         crate::render::Warmup::Now,
+        #[cfg(not(target_arch = "wasm32"))]
+        crate::render::Warmup::Batched,
     )?))
 }
 
@@ -1296,6 +1336,8 @@ struct App<G, F> {
     lifecycle: Lifecycle,
     #[cfg(not(target_arch = "wasm32"))]
     compiling: Option<Compiling>,
+    #[cfg(not(target_arch = "wasm32"))]
+    warming: Option<EagerWarmup>,
     started: Option<Started<G>>,
     live: Option<Live<G>>,
     focused: bool,
@@ -1557,7 +1599,11 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
             )
         });
         #[cfg(not(target_arch = "wasm32"))]
-        let compiled = if let Some(mut job) = self.compiling.take() {
+        surface.gpu.health.check()?;
+        #[cfg(not(target_arch = "wasm32"))]
+        let compiled = if self.warming.is_some() {
+            None
+        } else if let Some(mut job) = self.compiling.take() {
             if let Some((setup, renderer)) = job.poll(std::time::Instant::now)? {
                 *runtime.setup_for_startup() = setup;
                 Some((job.since, renderer))
@@ -1602,9 +1648,12 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
         surface.resize(display::drawable_size(window), window);
         let collector = crate::render::pipeline_stats::PipelineCollector::default();
         #[cfg(not(target_arch = "wasm32"))]
-        let renderer_started = compiled
+        let renderer_started = self
+            .warming
             .as_ref()
-            .map_or_else(std::time::Instant::now, |(since, _)| *since);
+            .map(|warm| warm.since)
+            .or_else(|| compiled.as_ref().map(|(since, _)| *since))
+            .unwrap_or_else(std::time::Instant::now);
         let renderer = if stage_a {
             Box::new(Renderer::ui_only(
                 &surface.gpu,
@@ -1628,13 +1677,46 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
                 build()?
             };
             #[cfg(not(target_arch = "wasm32"))]
-            let mut renderer = match compiled {
-                Some((_, renderer)) => Box::new(renderer),
-                None => build()?,
+            let renderer = {
+                let mut warm = if let Some(warm) = self.warming.take() {
+                    warm
+                } else {
+                    let mut renderer = match compiled {
+                        Some((_, renderer)) => Box::new(renderer),
+                        None => {
+                            let mut renderer = build()?;
+                            renderer.prepare_eager_startup(&surface.gpu, runtime.render_setup());
+                            renderer
+                        }
+                    };
+                    runtime.prewarm_renderer_models(&surface.gpu, &mut renderer)?;
+                    EagerWarmup {
+                        since: renderer_started,
+                        renderer,
+                        batches: MenuWarmup::default(),
+                    }
+                };
+                if !warm
+                    .batches
+                    .step(&surface, &mut runtime, &mut warm.renderer, None)?
+                {
+                    self.warming = Some(warm);
+                    self.started = Some(Started {
+                        surface,
+                        runtime,
+                        startup,
+                        confirmed,
+                        stage_a,
+                    });
+                    return Ok(());
+                }
+                warm.renderer
             };
-            runtime.prepare_renderer(&surface.gpu, &mut renderer)?;
             #[cfg(target_arch = "wasm32")]
-            super::marks::mark("amper:renderer");
+            {
+                runtime.prepare_renderer(&surface.gpu, &mut renderer)?;
+                super::marks::mark("amper:renderer");
+            }
             renderer
         };
         #[cfg(not(target_arch = "wasm32"))]
@@ -1892,7 +1974,7 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
             }
         }
         #[cfg(not(target_arch = "wasm32"))]
-        if self.compiling.is_some() && self.live.is_none() {
+        if (self.compiling.is_some() || self.warming.is_some()) && self.live.is_none() {
             if let Some(started) = &mut self.started
                 && started.surface.playing()
             {
@@ -3757,6 +3839,26 @@ mod tests {
             job.poll(|| since).err().unwrap().to_string(),
             "renderer worker stopped"
         );
+    }
+
+    #[test]
+    fn eager_startup_yields_until_the_gpu_finishes_or_stalls() {
+        use std::time::{Duration, Instant};
+        // wall-clock: epoch for simulated GPU completions.
+        let start = Instant::now();
+        let done = Arc::new(std::sync::OnceLock::new());
+        let batch = MenuWarmup {
+            pending: Some(done.clone()),
+            submitted: Some(start),
+            vfx_submitted: true,
+        };
+        assert!(!batch.completed(start, true).unwrap());
+        let late = start + Duration::from_secs(121);
+        assert!(batch.completed(late, true).is_err());
+        // Menu startup has its own drawable-time deadline.
+        assert!(!batch.completed(late, false).unwrap());
+        done.set(()).unwrap();
+        assert!(batch.completed(late, true).unwrap());
     }
 
     #[test]

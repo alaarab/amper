@@ -98,7 +98,11 @@ and an unkept change starts the normal trial. A quality change can pause
 the next frame while the renderer rebuilds. See [Video](video-options.md)
 for the controls and save behavior.
 
-One deadline runs from stage A until the first scene presents. Only drawable
+On native startup without a menu, the window keeps processing events while
+the GPU finishes its warm-up draws. A submission that stalls for more than
+120 seconds ends startup with an error.
+
+With menu-first startup, one deadline runs from stage A until the first scene presents. Only drawable
 time counts. Hiding, minimizing, occluding or suspending the window pauses both
 limits. The shell allows 120 seconds without progress. On FXC, completed
 initial pipelines and submitted warm-up batches reset that interval.
