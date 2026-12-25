@@ -88,7 +88,8 @@ impl View {
         scene: &mut dyn SceneAdapter,
         script: &Script,
     ) -> Result<bool, Error> {
-        if !self.started {
+        let starting = !self.started;
+        if starting {
             // Objects that `start` made.
             let names = settle(world, tables, scene.ids())?;
             self.publish(world, names, tables, scene, None)?;
@@ -132,7 +133,7 @@ impl View {
         for (table, found) in tables.iter_mut().zip(&found) {
             table.pull(world, found, script)?;
         }
-        Ok(renamed)
+        Ok(starting || renamed)
     }
 
     /// Gives each new object the lowest free number, and frees those of objects that are gone.

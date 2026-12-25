@@ -393,3 +393,22 @@ fn only_a_successful_reload_invalidates_a_saved_moment() {
     assert_eq!((rules.world().hash(), scene.entities), before);
     assert_eq!(rules.world().get("lives").unwrap().int(), 5);
 }
+
+#[test]
+fn startup_effects_keep_their_target_in_an_empty_scene() {
+    let source = with_start_object().replace(
+        "return world",
+        "world.out.push(Amper.play(0, \"idle\"))\n  return world",
+    );
+    let (_folder, mut rules, mut scene) = setup(&source);
+    scene.entities.clear();
+    let mut host = Player::default();
+    for _ in 0..2 {
+        rules.tick(&mut scene, &mut host).unwrap();
+    }
+    assert!(scene.entities.contains_key("made-0-0"));
+    assert_eq!(
+        host.1,
+        vec![("made-0-0".into(), Effect::Animate("idle".into())); 2]
+    );
+}
