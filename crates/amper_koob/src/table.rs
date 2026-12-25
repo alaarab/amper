@@ -205,7 +205,7 @@ impl Table {
             && self.things.iter().zip(found).all(|(a, b)| *a == b.0)
     }
 
-    // Leave shared checkpoints alone on the common path with no scene edits.
+    /// Whether the scene still holds what the table does. Then shared checkpoints stay alone.
     pub fn matches(&self, found: &[(i64, &Component)]) -> bool {
         self.same_rows(found)
             && self.columns.iter().all(|c| {
@@ -303,8 +303,8 @@ impl Table {
         }
         Ok(())
     }
-    // A new object may already have the same number. Invalidate the
-    // cached order too, even when every number stayed in the same place.
+    /// Forgets the rows of objects that are gone. A new object may already have the same number,
+    /// so the cached order goes too, even when every number stayed in the same place.
     pub fn retire(&mut self, world: &mut Value, gone: &[i64]) -> Result<(), Error> {
         self.drop_rows(world, gone)?;
         self.stale = true;

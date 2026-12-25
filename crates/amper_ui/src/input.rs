@@ -122,6 +122,7 @@ impl MenuActions {
     /// bound key can leave the field for the next or previous control.
     pub fn dispatch(&self, input: &Input, ui: &mut Ui) -> bool {
         let mut edges = input.state().get(self.pointer).edges;
+        let was_editing = ui.is_editing();
         let mut consumed = false;
         let mut starts = input.touches_started().iter();
         // Moves only matter through the edge or the sampled position after them. One by one they
@@ -181,7 +182,12 @@ impl MenuActions {
             consumed |= ui.input(UiInput::Release);
         }
         let editing = ui.is_editing();
+        // Return belonged to the field that a tap has just closed. It must not open one again.
+        let closed = was_editing && !editing;
         for (id, event) in self.map {
+            if closed && matches!(event, UiInput::Accept) {
+                continue;
+            }
             if (!editing || matches!(event, UiInput::Accept | UiInput::Back | UiInput::Tab { .. }))
                 && input.state().pressed(id) > 0
             {
@@ -304,7 +310,6 @@ impl Clipboard for () {
 /// Text entry from winit window events: typed text, editing keys, key repeat and IME
 /// composition reach the field being edited. On the web the canvas only has the keyboard
 /// until `WebIme` takes it, and winit has no IME there.
-#[derive(Default)]
 pub struct NativeIme {
     modifiers: ModifiersState,
     allowed: bool,
@@ -314,6 +319,20 @@ pub struct NativeIme {
     passed: Vec<KeyCode>,
     /// A field had the keyboard at the last `take_keyboard`.
     editing: bool,
+}
+
+impl Default for NativeIme {
+    fn default() -> Self {
+        Self {
+            modifiers: ModifiersState::default(),
+            allowed: false,
+            composing: false,
+            area: None,
+            // Playing must not allocate, so there is room for every key a hand holds.
+            passed: Vec::with_capacity(16),
+            editing: false,
+        }
+    }
 }
 
 impl NativeIme {
@@ -1386,8 +1405,8 @@ mod tests {
         let mut ui = Ui::default();
         let screen = ui.load_screen(&DataPath::from_bytes(
             "list.json",
-            &br#"{"screen":"list","layer":"menu","root":{"scroll":{"momentum":true,"style":{"size":[200,100]},"children":[
-                {"box":{"id":"long","style":{"size":[200,2000]}}}
+            &br#"{"screen":"list","layer":"menu","root":{"scroll":{"momentum":true,"style":{"size":[1000,1000]},"children":[
+                {"box":{"id":"long","style":{"size":[1000,9000]}}}
             ]}}}"#[..], 0)).unwrap();
         ui.push(screen);
         ui.layout([1280, 720]);

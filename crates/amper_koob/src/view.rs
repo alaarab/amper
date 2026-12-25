@@ -86,6 +86,7 @@ impl View {
         }
     }
 
+    /// Goes back to a checkpoint and keeps the cache of removed entities.
     pub fn go_back(&mut self, before: Self) {
         let removed = std::mem::take(&mut self.removed);
         *self = Self { removed, ..before };

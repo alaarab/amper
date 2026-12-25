@@ -280,6 +280,7 @@ mod tests {
         let mut unit = fixture("pixels");
         unit.config.clips.clear();
         unit.config.skeleton = Default::default();
+        unit.config.budgets.bones = 0;
         unit.config.pack.color_encoding = "rgba8".into();
         fs::create_dir_all(unit.export_dir()).unwrap();
         // One textured triangle, with just the image outside the GLB.
