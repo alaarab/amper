@@ -197,6 +197,15 @@ and adding one `[patch.crates-io]` line for `wgpu-hal` to the root `Cargo.toml` 
   `AccessibilitySettings::screen_shake` is now a `ScreenShake` instead of an `f32`: use
   `f32::from(level)` for the old strength. Saved numbers load as the nearest level.
 
+## 0.3.24
+
+Tagged `v0.3.24`. Move from `v0.3.23` by changing the tag, **including** the `wgpu-hal` line under
+`[patch.crates-io]`. This version changes one thing, and most games need no change of their own.
+
+- Medium and Mobile draw solid objects once instead of twice. A scene with many objects gains the most.
+- A material that stores a different depth through its own `MaterialPhase::SceneDepth` pass now gets the depth it is
+  drawn with, as on High. An opaque pass with `depth_write` off is not in the scene depth.
+
 ## 0.3.23
 
 Tagged `v0.3.23`. Move from `v0.3.22` by changing the tag, **including** the `wgpu-hal` line under

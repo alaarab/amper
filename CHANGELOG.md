@@ -7,6 +7,20 @@ change a JSON key.
 
 ## [Unreleased]
 
+## [0.3.24] - 2026-12-25
+
+### Changed
+
+- Medium and Mobile no longer draw every solid object a second time to store the scene depth. One full-screen pass copies
+  it from the depth buffer, as High already did. Soft particles, ambient occlusion and transparent materials read it as
+  before. A material's own `MaterialPhase::SceneDepth` pass is no longer drawn, and an opaque pass that writes no depth
+  is not in the scene depth, on any preset.
+
+### Fixed
+
+- On Medium and Mobile, holes that an opaque material cuts with its own `discard` no longer count as solid in the scene
+  depth.
+
 ## [0.3.23] - 2026-12-24
 
 **A game that updates itself with `amper_update` must call `amper_update::recover(&install)` as the first thing in

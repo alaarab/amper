@@ -307,7 +307,7 @@ them (white where not given), and `Look::flash_color`, `rim_color` and `dissolve
 | `color` | the surface colour, linear light |
 | `flash` | mixes the shaded colour towards `Accents::flash`, after lighting |
 | `rim` | lit only: light in `Accents::rim` on edges that turn away from the eye (`(1 - abs(n·v))³`) |
-| `dissolve` | eats the surface away from 0 (whole) to 1 (gone) in a noise anchored to the world, glowing in `Accents::dissolve_edge` along the eaten edge. The materials carry their own scene-depth and depth-normals passes, so SSAO and soft depth see the same holes |
+| `dissolve` | eats the surface away from 0 (whole) to 1 (gone) in a noise anchored to the world, glowing in `Accents::dissolve_edge` along the eaten edge. The materials clip in the opaque pass and in their own depth-normals pass, so SSAO and soft depth see the same holes |
 | `pulse` | adds the surface's own colour as light, breathing once a second |
 | `opacity`, `silhouette` | nothing: the materials are opaque |
 
