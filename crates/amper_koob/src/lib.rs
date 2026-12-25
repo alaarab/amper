@@ -203,7 +203,11 @@ impl Rules {
                 table.adopt(old, &mut world, script)?;
             }
             Ok((world, Arc::<[Table]>::from(tables)))
-        })?;
+        });
+        // Constructors run speculatively to supply defaults. Their physics
+        // queries must never advance the live simulation.
+        self.undo_physics();
+        let next = next?;
         let changed = next.is_some();
         if let Some(next) = next {
             (self.world, self.tables) = next;
@@ -254,7 +258,7 @@ impl Rules {
         self.view.publish(
             &world,
             Some(names),
-            Arc::make_mut(&mut self.tables),
+            &mut self.tables,
             scene,
             Some(&moment.tables),
         )?;
@@ -271,41 +275,35 @@ impl Rules {
     /// Says where the rules failed. The scene, the physics and the rules' state are then as they
     /// were before, and the host got no effects.
     pub fn tick(&mut self, scene: &mut dyn SceneAdapter, host: &mut dyn Host) -> Result<(), Error> {
+        let before = (self.world.clone(), self.view.clone(), self.tables.clone());
         let result = if self.view.started {
             self.prepare(scene, host)
         } else {
-            let before = self.save();
             let mut staged = view::stage(scene);
-            let result = self.prepare(&mut staged, host).and_then(|step| {
+            self.prepare(&mut staged, host).and_then(|step| {
                 view::commit(staged, scene)?;
                 Ok(step)
-            });
-            if result.is_err() {
-                self.view = View::default();
-                self.world = before.world;
-                self.tables = before.tables;
-                self.signals = before.signals;
-                self.reach.lock().unwrap().names.clear();
-            }
-            result
+            })
         };
+        if result.is_err() {
+            (self.world, self.view, self.tables) = before;
+            self.reach.lock().unwrap().names = self.view.names();
+        }
         self.finish(result, host)
     }
 
     fn prepare(&mut self, scene: &mut dyn SceneAdapter, host: &dyn Host) -> Result<Step, Error> {
-        if self.view.pull(
-            &mut self.world,
-            Arc::make_mut(&mut self.tables),
-            scene,
-            &self.script,
-        )? {
+        if self
+            .view
+            .pull(&mut self.world, &mut self.tables, scene, &self.script)?
+        {
             self.reach.lock().unwrap().names = self.view.names();
         }
         let step = self.advance(host)?;
         self.view.publish(
             &step.world,
             step.names.clone(),
-            Arc::make_mut(&mut self.tables),
+            &mut self.tables,
             scene,
             None,
         )?;
@@ -322,24 +320,27 @@ impl Rules {
         self.finish(result, host)
     }
 
-    fn advance(&mut self, host: &dyn Host) -> Result<Step, Error> {
+    fn advance(&self, host: &dyn Host) -> Result<Step, Error> {
+        let mut world = self.world.clone();
         if !self.signals.is_empty() {
-            let heard: Vec<String> = self.world.read("scene.signals", "")?;
-            self.signals.extend(heard);
-            let all = std::mem::take(&mut self.signals);
-            self.world
-                .write("scene.signals", "", all.into_iter().collect())?;
+            let mut all = self.signals.clone();
+            all.extend(world.read::<String>("scene.signals", "")?);
+            world.write("scene.signals", "", all.into_iter().collect())?;
         }
         let names = host.actions();
         let values: Vec<i64> = names.iter().map(|name| host.input(name)).collect();
-        self.step(names, values)
+        self.step(world, names, values)
     }
 
     fn finish(&mut self, step: Result<Step, Error>, host: &mut dyn Host) -> Result<(), Error> {
         let step = match step {
             Ok(step) => step,
-            Err(e) => return self.undo(e),
+            Err(e) => {
+                self.undo_physics();
+                return Err(e);
+            }
         };
+        self.signals.clear();
         self.world = step.world;
         let mut reach = self.reach.lock().unwrap();
         reach.before = None;
@@ -357,22 +358,21 @@ impl Rules {
         Ok(())
     }
     /// Puts the physics back to where they were before this step.
-    fn undo(&self, e: Error) -> Result<(), Error> {
+    fn undo_physics(&self) {
         let mut reach = self.reach.lock().unwrap();
         if let (Some(before), Some(physics)) = (reach.before.take(), &reach.physics) {
             physics.lock().unwrap().world = World::restore(&before);
         }
-        Err(e)
     }
 
     /// Runs `update` on a copy of the state, and takes the commands out of what it returns.
-    fn step(&self, names: Vec<String>, values: Vec<i64>) -> Result<Step, Error> {
+    fn step(&self, world: Value, names: Vec<String>, values: Vec<i64>) -> Result<Step, Error> {
         let mut actions = self.script.make("Actions")?;
         if !names.is_empty() {
             actions.write("names", "", names)?;
             actions.write("values", "", values)?;
         }
-        let args = [self.world.clone(), actions, SECONDS.into()];
+        let args = [world, actions, SECONDS.into()];
         let mut world = self.script.call("update", args)?;
         if !self.script.single() {
             // The scene has 32 bits for each number, and the rules go on from what it has.

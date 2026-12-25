@@ -184,6 +184,25 @@ impl Table {
         Ok(tables)
     }
 
+    fn same_rows(&self, found: &[(i64, &Component)]) -> bool {
+        !self.stale
+            && self.things.len() == found.len()
+            && self.things.iter().zip(found).all(|(a, b)| *a == b.0)
+    }
+
+    // Leave shared checkpoints alone on the common path with no scene edits.
+    pub fn matches(&self, found: &[(i64, &Component)]) -> bool {
+        self.same_rows(found)
+            && self.columns.iter().all(|c| {
+                found.iter().enumerate().all(|(row, (_, component))| {
+                    match component.get(&c.field) {
+                        Some(f) => c.has[row] && c.scene.is(row, &f.value),
+                        None => !c.has[row],
+                    }
+                })
+            })
+    }
+
     /// Takes in which objects have the component now, and what is in it. They come in the order
     /// of their names.
     pub fn pull(
@@ -192,9 +211,7 @@ impl Table {
         found: &[(i64, &Component)],
         script: &Script,
     ) -> Result<(), Error> {
-        let same = !self.stale
-            && self.things.len() == found.len()
-            && self.things.iter().zip(found).all(|(a, b)| *a == b.0);
+        let same = self.same_rows(found);
         if !same {
             self.rows(world, found, script)?;
         }

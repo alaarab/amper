@@ -437,3 +437,85 @@ fn integer_impulses_survive_single_precision_rules() {
         ]
     );
 }
+
+#[test]
+fn rejected_scene_edits_do_not_commit_inputs_or_cached_rows() {
+    let source = RULES.replace(
+        "s.heat += Amper.random(world.scene, s.thing)",
+        "if (Amper.held(actions, \"bad\")) world.scene.places[s.thing].scale.x = 0",
+    );
+    let (_folder, mut rules, mut scene) = setup(&source);
+    let mut host = Player::default();
+    rules.tick(&mut scene, &mut host).unwrap();
+    let hash = rules.world().hash();
+    let mut replacement = scene.entities.remove("ship").unwrap();
+    replacement.transform.translation.x = 7.;
+    replacement
+        .components
+        .get_mut("Ship")
+        .unwrap()
+        .get_mut("speed")
+        .unwrap()
+        .value = Value::Number(2.);
+    scene.entities.insert("replacement".into(), replacement);
+    let before = scene.entities.clone();
+    rules.signal("hit");
+    host.0 = vec![("bad", 1), ("fire", 1)];
+    rules.tick(&mut scene, &mut host).unwrap_err();
+    assert_eq!(scene.entities, before);
+    assert_eq!(rules.world().hash(), hash);
+    assert!(host.1.is_empty());
+    host.0 = vec![("right", 1)];
+    rules.tick(&mut scene, &mut host).unwrap();
+    assert_eq!(rules.world().get("score").unwrap().int(), 10);
+    assert_eq!(scene.entities["replacement"].transform.translation.x, 9.);
+}
+
+#[test]
+fn a_failed_standalone_step_keeps_external_signals_for_retry() {
+    let source = RULES.replace("return world",
+        "if (Amper.held(actions, \"fail\")) world.score = [0][world.scene.tick + 1]\n  return world");
+    let (_folder, mut rules, _) = setup(&source);
+    let mut host = Player(vec![("fail", 1)], vec![]);
+    let hash = rules.world().hash();
+    rules.signal("hit");
+    rules.tick_alone(&mut host).unwrap_err();
+    assert_eq!(rules.world().hash(), hash);
+    host.0.clear();
+    rules.tick_alone(&mut host).unwrap();
+    assert_eq!(rules.world().get("score").unwrap().int(), 10);
+}
+
+#[test]
+fn failed_reload_constructors_cannot_move_live_characters() {
+    let (folder, mut rules, mut scene) = setup(RULES);
+    let mut physics = Physics::default();
+    let world = &mut physics.world;
+    let body = world
+        .bodies
+        .insert(RigidBodyBuilder::kinematic_position_based());
+    let ship =
+        world
+            .colliders
+            .insert_with_parent(ColliderBuilder::ball(0.5), body, &mut world.bodies);
+    world.step(&mut vec![]);
+    physics.characters.insert("ship".into(), ship);
+    let physics = Arc::new(Mutex::new(physics));
+    rules.physics(physics.clone());
+    rules.tick(&mut scene, &mut Player::default()).unwrap();
+    let before = physics.lock().unwrap().world.snapshot();
+    let code = RULES
+        .replace(
+            "function start(): World {",
+            r#"function start(): World uses Engine {
+        const moved = Amper.slide(1, { x: 60, y: 0, z: 0 })"#,
+        )
+        .replace(
+            "score: 0,",
+            "score: [0][1 + Math.floor(Math.abs(moved.x))],",
+        );
+    std::fs::write(folder.path().join("rules.koob"), code).unwrap();
+    let error = rules.poll().unwrap_err();
+    assert!(error.0.contains("there is no item"), "{error}");
+    assert!(physics.lock().unwrap().world.snapshot() == before);
+}
