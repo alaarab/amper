@@ -2075,7 +2075,7 @@ impl Renderer {
                 &self.programs,
                 &self.defaults,
             )?;
-            self.models.edit().insert(id, (u64::MAX, model));
+            self.models.insert(id, u64::MAX, model);
             let look = crate::Look::default();
             scene.skinned_at(
                 ModelId(id),
@@ -2334,7 +2334,7 @@ impl Renderer {
                 self.failed_models.remove(&id.0);
                 self.requested_reloads.remove(&id.0);
                 self.reload_attempts.remove(&id.0);
-                self.models.edit().insert(id.0, (revision, model));
+                self.models.insert(id.0, revision, model);
                 self.model_uploads += 1;
                 self.uploads.push((id, revision));
                 Ok(true)
@@ -2473,7 +2473,7 @@ impl Renderer {
                     &self.programs,
                     &self.defaults,
                 );
-                self.models.edit().insert(id.0, (revision, model));
+                self.models.insert(id.0, revision, model);
             }
             AssetEvent::MipReady {
                 id,
@@ -2486,7 +2486,7 @@ impl Renderer {
             } => {
                 let Some((_, model)) = self
                     .models
-                    .edit()
+                    .map
                     .get_mut(&id.0)
                     .filter(|(rev, _)| *rev == revision)
                 else {
@@ -2540,7 +2540,7 @@ impl Renderer {
                 }
                 if let Some((_, model)) = self
                     .models
-                    .edit()
+                    .map
                     .get_mut(&id.0)
                     .filter(|(rev, _)| *rev == revision)
                 {
@@ -2686,9 +2686,10 @@ impl Renderer {
         }
         self.variant_bindings
             .retain(|(id, _), _| models.binary_search(id).is_err());
-        let loaded = self.models.edit();
+        self.models.generation += 1;
         for id in &models {
-            if let Some((_, model)) = loaded.get_mut(id) {
+            if let Some((_, model)) = self.models.map.get_mut(id) {
+                model.world_generation = self.models.generation;
                 model.rebind(gpu, &self.programs, &self.defaults, None);
             }
         }
@@ -2763,7 +2764,7 @@ impl Renderer {
             let copy = previous.model_copies.contains(&id);
             let streaming = model.is_streaming();
             model.rebind(gpu, &self.programs, &self.defaults, None);
-            self.models.edit().insert(id, (revision, model));
+            self.models.insert(id, revision, model);
             // The rebuilt renderer holds this upload too; streaming models report their own Ready.
             if !streaming && !copy {
                 self.uploads.push((ModelId(id), revision));
@@ -5469,7 +5470,7 @@ impl Renderer {
                         .iter()
                         .position(|(known, _)| known == model)
                         .unwrap_or_else(|| {
-                            kept.models.push((*model, false));
+                            kept.models.push((*model, None));
                             kept.models.len() - 1
                         });
                     kept.slots.push(slot as u32);
@@ -5479,12 +5480,14 @@ impl Renderer {
         }
         // Each model is prepared once, in the order the meshes first name it.
         for slot in 0..self.world_jobs.models.len() {
-            let (model, drawable) = self.world_jobs.models[slot];
-            let now = self.prepare_model(gpu, assets, model)?;
-            stale |= now != drawable;
+            let (model, previous) = self.world_jobs.models[slot];
+            let now = self
+                .prepare_model(gpu, assets, model)?
+                .then(|| self.models[&model.0].1.world_generation);
+            stale |= now != previous;
             self.world_jobs.models[slot].1 = now;
         }
-        if stale || self.world_jobs.generation != self.models.generation {
+        if stale {
             let Some(desc) = self.worlds[world].as_ref() else {
                 return Ok(());
             };
@@ -5492,7 +5495,7 @@ impl Renderer {
             kept.jobs.clear();
             let meshes = desc.meshes.iter().zip(&kept.slots);
             for (at, ((id, root, look), &slot)) in meshes.enumerate() {
-                if !kept.models[slot as usize].1 {
+                if kept.models[slot as usize].1.is_none() {
                     continue;
                 }
                 let model = &self.models[&id.0].1;
@@ -5535,7 +5538,6 @@ impl Renderer {
                 instance_bytes: uploaded,
                 ..FrameUploads::default()
             });
-            kept.generation = self.models.generation;
             stats.static_resolved += kept.jobs.len();
         }
         self.world_jobs.resolved = true;
@@ -6412,8 +6414,8 @@ impl LodHistory {
     }
 }
 
-/// Uploaded models by id. Every mutable access moves `generation`, so whatever was resolved
-/// from the map can tell that it is out of date.
+/// Uploaded models by id. Structural edits invalidate the pipeline list. Mip and
+/// vertex data updates keep the same programs, topology and conservative bounds.
 struct Models {
     map: BTreeMap<u32, (u64, GpuModel)>,
     generation: u64,
@@ -6434,6 +6436,12 @@ impl Models {
         Self { map, generation: 0 }
     }
 
+    fn insert(&mut self, id: u32, revision: u64, mut model: GpuModel) {
+        self.generation += 1;
+        model.world_generation = self.generation;
+        self.map.insert(id, (revision, model));
+    }
+
     fn edit(&mut self) -> &mut BTreeMap<u32, (u64, GpuModel)> {
         self.generation += 1;
         &mut self.map
@@ -6452,14 +6460,13 @@ impl std::ops::Deref for Models {
 /// bounds of those in the chunks a view can see and appends the ones that reach one.
 #[derive(Default)]
 struct WorldJobs {
-    /// What `jobs` was resolved from: the world, the model generation and, per model the
-    /// world uses, whether it could be drawn. Unset while a resolve is unfinished.
+    /// Unset while a resolve is unfinished.
     resolved: bool,
     world: Option<usize>,
     /// The world's revision when `jobs` was resolved.
     revision: u64,
-    generation: u64,
-    models: Vec<(ModelId, bool)>,
+    /// Generation of each model the world uses, or None while unavailable.
+    models: Vec<(ModelId, Option<u64>)>,
     /// The index into `models` of each world mesh.
     slots: Vec<u32>,
     jobs: Vec<WorldJob>,

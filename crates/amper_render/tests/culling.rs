@@ -610,6 +610,32 @@ fn a_kept_world_follows_the_camera_the_looks_and_the_world_in_use() -> Result<()
 }
 
 #[test]
+fn unrelated_geometry_and_morphs_keep_the_static_instance_buffer() -> Result<(), Error> {
+    let mut setup = setup();
+    setup.register_model(SLAB, square(0.1));
+    let scene = scene_of(setup.build_static_world(&world(far_slabs(500))));
+    let mut stage = Stage::new(&setup)?;
+    assert_eq!(stage.shoot(&scene, Vec3::ZERO)?.static_resolved, 501);
+    let other = ModelId(0xabcd);
+    stage.stream(other, 1, square(0.2))?;
+    let streamed = stage.shoot(&scene, Vec3::ZERO)?;
+    assert_eq!((streamed.static_resolved, streamed.instance_bytes), (0, 0));
+    let pose = square(0.08);
+    for id in [other, SLAB] {
+        assert!(stage.renderer.set_morph_vertices(
+            &stage.device,
+            id,
+            0,
+            0,
+            &pose.meshes[0].primitives[0].vertices
+        ));
+        let frame = stage.shoot(&scene, Vec3::ZERO)?;
+        assert_eq!((frame.static_resolved, frame.instance_bytes), (0, 0));
+    }
+    Ok(())
+}
+
+#[test]
 fn a_kept_world_is_resolved_again_when_a_model_arrives_or_is_replaced() -> Result<(), Error> {
     let mut setup = setup();
     setup.set_material_module(SLAB, caster());

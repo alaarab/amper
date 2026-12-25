@@ -3123,6 +3123,8 @@ fn filtered(binding: u32) -> BindGroupLayoutEntry {
 
 #[derive(Clone)]
 pub(crate) struct GpuModel {
+    /// Last replacement of the geometry or programs used to resolve static draws.
+    pub world_generation: u64,
     pub first_bind_position: glam::Vec3,
     pub meshes: Vec<GpuMesh>,
     stream: Option<std::collections::BTreeMap<u32, StreamTexture>>,
@@ -3609,6 +3611,7 @@ impl GpuModel {
                 j.inverse_bind.inverse().w_axis.truncate()
             });
         Self {
+            world_generation: 0,
             first_bind_position,
             meshes,
             stream: matches!(textures, UploadTextures::Streamed).then(Default::default),

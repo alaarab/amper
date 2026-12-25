@@ -96,7 +96,7 @@ impl Renderer {
     ) -> bool {
         let Some(part) = self
             .models
-            .edit()
+            .map
             .get_mut(&model.0)
             .and_then(|(_, m)| m.meshes.get_mut(mesh))
             .and_then(|m| m.primitives.get_mut(primitive))
@@ -133,7 +133,7 @@ impl Renderer {
         let source = source.clone();
         self.forget_copy(copy);
         self.model_copies.insert(copy.0);
-        self.models.edit().insert(copy.0, (u64::MAX, source));
+        self.models.insert(copy.0, u64::MAX, source);
         true
     }
 
