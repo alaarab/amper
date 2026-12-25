@@ -223,3 +223,15 @@ fn new_rules_go_on_with_the_same_state() {
     assert_eq!(rules.world().get("ships.0.hull").unwrap().int(), 2);
     assert_eq!(rules.world().get("ships.0.armor").unwrap().int(), 4);
 }
+
+#[test]
+fn generated_names_preserve_authored_objects() {
+    let (_folder, mut rules, mut scene) = setup(RULES);
+    let rock = scene.entities.remove("rock").unwrap();
+    scene.entities.insert("made-0-2".into(), rock.clone());
+    let mut host = Player(vec![("fire", 1)], vec![]);
+    rules.tick(&mut scene, &mut host).unwrap();
+    assert_eq!(scene.entities["made-0-2"], rock);
+    assert!(scene.entities["made-0-2-1"].components.contains_key("Shot"));
+    assert_eq!(host.1[0].0, "made-0-2-1");
+}

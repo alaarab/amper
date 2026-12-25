@@ -334,7 +334,7 @@ impl Rules {
             let poses: Vec<Pose> = world.read("scene.places", "")?;
             world.write("scene.places", "", poses)?;
         }
-        let names = view::settle(&mut world, &self.tables)?;
+        let names = view::settle(&mut world, &self.tables, vec![])?;
         let commands: Vec<view::Command> = world.read("out", "")?;
         if !commands.is_empty() {
             world.arrange("out", &[])?;

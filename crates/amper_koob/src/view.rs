@@ -69,7 +69,7 @@ impl View {
     ) -> Result<bool, Error> {
         if !self.started {
             // Objects that `start` made.
-            let names = settle(world, tables)?;
+            let names = settle(world, tables, scene.ids())?;
             self.publish(world, names, tables, scene)?;
             self.started = true;
         }
@@ -153,6 +153,10 @@ impl View {
         let names = names.filter(|names| *names != self.names);
         let mut changes: BTreeMap<String, Option<Entity>> = BTreeMap::new();
         if let Some(names) = &names {
+            let mut unique = BTreeSet::new();
+            if names.iter().any(|id| !id.is_empty() && !unique.insert(id)) {
+                return Err(Error("two objects have the same name".into()));
+            }
             if poses.len() != names.len() {
                 return Err(Error(format!(
                     "the scene has {} places and {} names",
@@ -308,7 +312,11 @@ fn write(
 
 /// Names the objects that the rules added, and takes out the ones that they removed. Returns
 /// all names if there were any.
-pub(crate) fn settle(world: &mut Value, tables: &[Table]) -> Result<Option<Vec<String>>, Error> {
+pub(crate) fn settle(
+    world: &mut Value,
+    tables: &[Table],
+    reserved: Vec<String>,
+) -> Result<Option<Vec<String>>, Error> {
     let changed = world.len_at("scene.added")? + world.len_at("scene.removed")?;
     if changed == 0 {
         return Ok(None);
@@ -318,11 +326,23 @@ pub(crate) fn settle(world: &mut Value, tables: &[Table]) -> Result<Option<Vec<S
     let exists = |names: &[String], n: i64| {
         usize::try_from(n).is_ok_and(|n| names.get(n).is_some_and(|name| !name.is_empty()))
     };
+    let mut used: BTreeSet<_> = reserved.into_iter().chain(names.iter().cloned()).collect();
     for n in world.read::<i64>("scene.added", "")? {
         // The same step gives the same names, also when it runs again after going back.
         let slot = usize::try_from(n).ok().and_then(|n| names.get_mut(n));
         let slot = slot.ok_or_else(|| Error(format!("there is no place {n} to add")))?;
-        *slot = format!("made-{tick}-{n}");
+        if !slot.is_empty() {
+            return Err(Error(format!("place {n} is already occupied")));
+        }
+        let base = format!("made-{tick}-{n}");
+        *slot = base.clone();
+        for suffix in 1..=used.len() {
+            if !used.contains(slot) {
+                break;
+            }
+            *slot = format!("{base}-{suffix}");
+        }
+        used.insert(slot.clone());
     }
     let mut gone: Vec<i64> = world.read("scene.removed", "")?;
     gone.sort_unstable();
