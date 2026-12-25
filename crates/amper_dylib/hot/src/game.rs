@@ -529,23 +529,41 @@ impl Gameplay {
             }
             updates.push((child, point.into()));
         }
+        let mut moved_body = false;
         for (child, point) in updates {
             self.remember(TELEPORT, child, 0);
             if angles != [0.; 3] && self.sim.entities[&child].follows_rotation {
                 self.rotate_child(child, rotation);
             }
-            self.place_one(child, point)?;
+            moved_body |= self.write_position(child, point)?;
         }
-        self.place_one(id, pos)
+        moved_body |= self.write_position(id, pos)?;
+        if moved_body {
+            self.sync_positions();
+        }
+        Some(())
     }
     fn place_one(&mut self, id: Id, pos: V) -> Option<()> {
+        if self.write_position(id, pos)? {
+            self.sync_positions();
+        }
+        Some(())
+    }
+    // Return whether the caller needs to refresh spatial queries.
+    fn write_position(&mut self, id: Id, pos: V) -> Option<bool> {
         let e = self.sim.entities.get_mut(&id)?;
         e.pos = pos;
         if let Some(h) = e.handle {
             self.world.bodies[h].set_translation(pos.into(), true);
-            self.world.sync_queries();
         }
-        Some(())
+        Some(e.handle.is_some())
+    }
+    fn sync_positions(&mut self) {
+        #[cfg(test)]
+        {
+            self.log.pose_syncs += 1;
+        }
+        self.world.sync_queries();
     }
     fn apply(&mut self, op: u32, p: &mut Packet) -> Option<()> {
         let (id, k, n) = (p.entity, p.key, p.len as usize);
@@ -872,6 +890,8 @@ impl Gameplay {
 }
 #[derive(Default)]
 struct Journal {
+    #[cfg(test)]
+    pose_syncs: usize,
     touched: Map<Id, Option<Entity>>,
     templates: Map<Id, Option<Vec<Entity>>>,
     labels: std::sync::Arc<Map<(Id, usize), String>>,
@@ -1611,6 +1631,35 @@ fn parallel_layout_preserves_prefixes() {
     for (i, bytes) in parts.iter().enumerate() {
         assert_eq!(bytes, &[i as u8, 0, 0]);
     }
+}
+
+#[test]
+fn moving_a_group_refreshes_queries_once_before_the_next_raycast() {
+    let mut game = Gameplay::default();
+    let members: Vec<_> = (0..16)
+        .map(|i| {
+            game.spawn(Entity {
+                body: Some((FIXED, [0.25; 3])),
+                pos: [i as f32, 0., 0.],
+                ..Default::default()
+            })
+        })
+        .collect();
+    let last = *members.last().unwrap();
+    let root = game.spawn(Entity {
+        members,
+        ..Default::default()
+    });
+    game.begin(&Map::new(), 0, false);
+    game.apply(TELEPORT, &mut request(root, 0).at([0., 4., 0.]))
+        .unwrap();
+    assert_eq!(game.log.pose_syncs, 1);
+    let mut ray = request(0, 0)
+        .at([15., 5., 0.])
+        .with([0., -1., 0.])
+        .scalar(2.);
+    game.apply(RAY, &mut ray).unwrap();
+    assert_eq!(ray.entity, last);
 }
 
 #[test]

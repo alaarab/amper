@@ -68,7 +68,8 @@
    from a and ground contact from value. RAY takes origin, direction
    and max distance in at, with and scalar. Use entity 0 or a body to
    ignore. Read the hit entity, point, normal and distance from entity,
-   a, b and value. Physics steps at 60 Hz. The editor imports RigidBody,
+   a, b and value. A group move updates spatial queries once for all
+   members, so a RAY in the same tick sees their new poses. Physics steps at 60 Hz. The editor imports RigidBody,
    Collider and Joint components. Try changing the offset of Collider
    on stage/bounds. Changing the physics document rebuilds authored
    bodies. Replacing a body resets its velocity.
