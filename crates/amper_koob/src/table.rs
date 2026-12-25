@@ -113,15 +113,30 @@ pub(crate) struct Table {
 /// What a step changed in one component.
 pub(crate) enum Edits {
     Gone,
+    // A field exposed after the checkpoint belongs to the rules again.
+    Unshare(String, std::mem::Discriminant<Edit>),
     /// Fields that have new values. The component is made if there is none.
     Set(Vec<(String, &'static str, Edit)>),
 }
 impl Edits {
     /// Makes these changes to the component `name`.
     pub fn apply(self, name: &str, components: &mut BTreeMap<String, Component>) {
-        let Self::Set(fields) = self else {
-            components.remove(name);
-            return;
+        let fields = match self {
+            Self::Set(fields) => fields,
+            Self::Gone => {
+                components.remove(name);
+                return;
+            }
+            Self::Unshare(field, kind) => {
+                if let Some(component) = components.get_mut(name)
+                    && component
+                        .get(&field)
+                        .is_some_and(|f| std::mem::discriminant(&f.value) == kind)
+                {
+                    component.remove(&field);
+                }
+                return;
+            }
         };
         let component = components.entry(name.into()).or_default();
         for (field, kind, value) in fields {
@@ -320,6 +335,14 @@ impl Table {
             // A resurrected component may contain values from much later. Use
             // the saved membership and the original (unrounded) editor values.
             for (row, thing) in things.iter().enumerate() {
+                for c in saved.columns.iter().filter(|c| !c.has[row]) {
+                    let kind = std::mem::discriminant(&c.scene.get(row).1);
+                    edits.push((
+                        *thing,
+                        self.row.clone(),
+                        Edits::Unshare(c.field.clone(), kind),
+                    ));
+                }
                 let fields = saved
                     .columns
                     .iter()

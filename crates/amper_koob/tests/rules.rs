@@ -519,3 +519,52 @@ fn failed_reload_constructors_cannot_move_live_characters() {
     assert!(error.0.contains("there is no item"), "{error}");
     assert!(physics.lock().unwrap().world.snapshot() == before);
 }
+
+#[test]
+fn lifecycle_replay_preserves_field_membership_and_private_state() {
+    let source = RULES.replace("if (s.hull < 0)",
+        "if (Amper.held(actions, \"sink\")) world.scene = Amper.remove(world.scene, s.thing)\n    if (s.hull < 0)");
+    let (_folder, mut rules, mut scene) = setup(&source);
+    let mut host = Player::default();
+    rules.tick(&mut scene, &mut host).unwrap();
+    let saved = rules.save();
+    let before = (scene.entities.clone(), rules.world().hash());
+    let mut first = None;
+    for _ in 0..2 {
+        let mut trace = vec![];
+        let mut id = "ship".to_string();
+        for turn in 0..4 {
+            // Expose a formerly private field, remove its owner, then reuse
+            // its number both with and without a gap between objects.
+            let ship = scene.entities.get_mut(&id).unwrap();
+            let component = ship.components.get_mut("Ship").unwrap();
+            component.extend(rules.component("Ship", &["heat"]).unwrap());
+            component.get_mut("speed").unwrap().value = Value::Number(0.1 + f64::from(turn));
+            for action in ["fire", "sink", "right", "right"] {
+                if action == "right" {
+                    scene.entities.remove(&id);
+                    id = format!("replacement-{turn}-{}", trace.len());
+                    let mut replacement = Entity::default();
+                    replacement.components.insert(
+                        "Ship".into(),
+                        rules.component("Ship", &["speed", "hull"]).unwrap(),
+                    );
+                    scene.entities.insert(id.clone(), replacement);
+                }
+                host.0 = vec![(action, 1)];
+                rules.tick(&mut scene, &mut host).unwrap();
+                trace.push((
+                    scene.entities.clone(),
+                    rules.world().hash(),
+                    std::mem::take(&mut host.1),
+                ));
+            }
+        }
+        if let Some(first) = &first {
+            assert_eq!(&trace, first);
+        }
+        first = Some(trace);
+        rules.restore(&saved, &mut scene).unwrap();
+        assert_eq!((scene.entities.clone(), rules.world().hash()), before);
+    }
+}
