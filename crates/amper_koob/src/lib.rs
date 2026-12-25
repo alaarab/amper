@@ -106,6 +106,7 @@ struct Step {
 #[derive(Clone)]
 pub struct Moment {
     world: Value,
+    signals: BTreeSet<String>,
     tables: Arc<[Table]>,
 }
 
@@ -231,6 +232,7 @@ impl Rules {
     pub fn save(&self) -> Moment {
         Moment {
             world: self.world.clone(),
+            signals: self.signals.clone(),
             tables: self.tables.clone(),
         }
     }
@@ -250,6 +252,7 @@ impl Rules {
         )?;
         self.reach.lock().unwrap().names = self.view.names();
         self.world = world;
+        self.signals.clone_from(&moment.signals);
         Ok(())
     }
 

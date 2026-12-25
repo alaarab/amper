@@ -281,3 +281,22 @@ fn a_reused_number_does_not_transfer_private_state() {
         [1., 2.]
     );
 }
+
+#[test]
+fn a_moment_replaces_pending_external_signals() {
+    let (_folder, mut rules, mut scene) = setup(RULES);
+    let mut host = Player::default();
+    rules.tick(&mut scene, &mut host).unwrap();
+    let quiet = rules.save();
+    rules.signal("hit");
+    let hit = rules.save();
+    rules.tick(&mut scene, &mut host).unwrap();
+    assert_eq!(rules.world().get("score").unwrap().int(), 10);
+    rules.restore(&hit, &mut scene).unwrap();
+    rules.tick(&mut scene, &mut host).unwrap();
+    assert_eq!(rules.world().get("score").unwrap().int(), 10);
+    rules.signal("hit");
+    rules.restore(&quiet, &mut scene).unwrap();
+    rules.tick(&mut scene, &mut host).unwrap();
+    assert_eq!(rules.world().get("score").unwrap().int(), 0);
+}
