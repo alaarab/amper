@@ -310,7 +310,8 @@ records the scene's meshes, triangles, bones and actions.
 The unit is the armature and the meshes it deforms or parents; without an armature, every
 mesh that renders. Each clip is exported from its configured action; an action not
 listed in `art.json` is left out. The sidecar gets each clip's frame count and loop flag, the
-action's pose markers and the configured events. A game with its own exporter (baking,
+action's pose markers and the configured events. Exporting after removing the last clip
+clears the previous sidecar. A game with its own exporter (baking,
 decimation, level-of-detail meshes) keeps it by naming it in `export.script`.
 
 **check** validates the glb with `gltf_validator` (as `amper pack --check` does), packs it in
