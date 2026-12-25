@@ -8,7 +8,7 @@ use web_sys::{
     AbortSignal, ReadableStreamDefaultReader, RequestCache, RequestInit, Response, Window,
 };
 
-use crate::io::{optional_sidecar_missing, retriable};
+use crate::io::{DownloadVersion as Version, optional_sidecar_missing, retriable};
 
 /// Waits before each further try, in milliseconds. `web/load.js` has the same ones.
 const RETRY_AFTER: [i32; 3] = [500, 1500, 4000];
@@ -178,13 +178,6 @@ pub(super) struct Body {
     limit: u64,
 }
 
-/// What must stay the same for a second response to continue the first.
-#[derive(PartialEq)]
-struct Version {
-    etag: Option<String>,
-    total: Option<u64>,
-}
-
 impl Body {
     pub(super) fn new(opened: Opened, limit: u64) -> Result<Self, Error> {
         let (reader, version) = read(&opened.response)?;
@@ -242,7 +235,8 @@ impl Body {
             .await?
             .ok_or("missing asset response")?;
         let (reader, version) = read(&opened.response)?;
-        if version != self.version {
+        if !self.version.can_continue(&version, self.received) {
+            cancel(&reader);
             load_failed(FAILED);
             return Err("the file changed while it was loading".into());
         }

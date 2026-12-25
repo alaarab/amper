@@ -94,6 +94,30 @@ pub(crate) fn optional_sidecar_missing(optional: bool, status: u16) -> bool {
     optional && matches!(status, 403 | 404)
 }
 
+#[cfg(any(target_arch = "wasm32", test))]
+#[derive(PartialEq)]
+pub(crate) struct DownloadVersion {
+    pub etag: Option<String>,
+    pub total: Option<u64>,
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+impl DownloadVersion {
+    pub fn can_continue(&self, next: &Self, received: u64) -> bool {
+        // A matching length alone says nothing about a prefix already decoded.
+        self == next
+            && (received == 0
+                || self
+                    .etag
+                    .as_deref()
+                    .and_then(|tag| tag.strip_prefix('"')?.strip_suffix('"'))
+                    .is_some_and(|tag| {
+                        tag.bytes()
+                            .all(|b| b == b'!' || (0x23..=0x7e).contains(&b) || b >= 0x80)
+                    }))
+    }
+}
+
 /// Whether the same request can succeed a moment later: timeouts, rate limits and server trouble.
 #[cfg(any(target_arch = "wasm32", test))]
 pub(crate) fn retriable(status: u16) -> bool {
@@ -103,6 +127,29 @@ pub(crate) fn retriable(status: u16) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn partial_downloads_need_the_same_strong_validator() {
+        let version = |tag: Option<&str>| DownloadVersion {
+            etag: tag.map(String::from),
+            total: Some(1024),
+        };
+        for tag in [
+            None,
+            Some("W/\"a\""),
+            Some("unquoted"),
+            Some("\"a\", \"b\""),
+        ] {
+            assert!(!version(tag).can_continue(&version(tag), 512));
+            assert!(version(tag).can_continue(&version(tag), 0));
+        }
+        let first = version(Some("\"a\""));
+        assert!(first.can_continue(&version(Some("\"a\"")), 512));
+        assert!(!first.can_continue(&version(Some("\"b\"")), 512));
+        let mut shorter = version(Some("\"a\""));
+        shorter.total = Some(1023);
+        assert!(!first.can_continue(&shorter, 512));
+    }
 
     #[test]
     fn only_passing_trouble_is_tried_again() {
