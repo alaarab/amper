@@ -56,6 +56,7 @@ struct Age(#[wire(var(2, 4, 8), abs = 24)] u32);
 
 // This event carries an extra block of data in its snapshot representation.
 const LARGE_EVENT: u32 = 1 << 25;
+const AGING_EVENT: u32 = LARGE_EVENT + 1;
 
 impl EventWire for u32 {
     fn write_timed(&self, age: Tick, w: &mut BitWriter<'_>, cx: &WireCx) -> Result<(), Full> {
@@ -63,6 +64,9 @@ impl EventWire for u32 {
         self.write(w, cx)?;
         if *self == LARGE_EVENT {
             w.write_stream(&[0; EVENT_BUDGET], EVENT_BUDGET * 8)?;
+        } else if *self == AGING_EVENT {
+            // With the event id, this is a 252-byte payload.
+            w.write_stream(&[0; 248], 248 * 8)?;
         }
         Ok(())
     }
@@ -72,6 +76,11 @@ impl EventWire for u32 {
         let event = Self::read(r, cx)?;
         if event == LARGE_EVENT {
             for _ in 0..EVENT_BUDGET {
+                r.read_bits(8)?;
+            }
+        }
+        if event == AGING_EVENT {
+            for _ in 0..248 {
                 r.read_bits(8)?;
             }
         }
@@ -789,6 +798,35 @@ fn reliable_events_with_24_bit_ages_arrive_in_snapshots() {
     assert_eq!(authority.connection_counters(0).unwrap().event_overflow, 0);
     let first = &session.events()[0];
     assert_eq!((first.tick, first.event), (1, 1));
+}
+
+#[test]
+fn an_event_that_outgrows_the_budget_with_age_releases_its_successors() {
+    let mut server = MemServer::for_attached_sessions();
+    let (conn, mut link) = server.connect_with(MAX_DATAGRAM, |packet| {
+        if packet.direction == Direction::ToClient
+            && packet.channel.is_none()
+            && packet.now < time(16)
+        {
+            MemAction::Drop
+        } else {
+            MemAction::DeliverAfter(Duration::ZERO)
+        }
+    });
+    let mut game = authority(1, false, false);
+    game.world_mut().0 = AGING_EVENT - 1;
+    game.attach(conn, 0, CONFIG, Duration::ZERO).unwrap();
+    let mut player = session();
+    let mut received = Vec::new();
+    for step in 0..18 {
+        pump(&mut game, &mut server, &mut link, &mut player, step);
+        received.extend(player.events().iter().map(|due| due.event));
+    }
+    assert_eq!(game.connection_counters(0).unwrap().event_overflow, 1);
+    assert_eq!(
+        received,
+        (AGING_EVENT..AGING_EVENT + 18).collect::<Vec<_>>()
+    );
 }
 
 #[test]

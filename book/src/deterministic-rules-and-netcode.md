@@ -234,7 +234,8 @@ advancing while clients acknowledge the final view. A replacement connection get
 fresh event sequences. Store the outcome in the replicated view so it survives a reconnect.
 
 **Overflow.** A priority accumulator scores entities by type, distance and staleness and defers updates that do not
-fit. Nothing is dropped except cues that are explicitly droppable, and those are counted.
+fit. When the oldest reliable event no longer fits in a snapshot, it travels on the control stream
+so later events can follow. Nothing is dropped except cues that are explicitly droppable, and those are counted.
 
 If an input packet fills up, the client sends the newest held input and the oldest commands that fit.
 The rest keep their sequence numbers for later packets. A single command that cannot fit with the

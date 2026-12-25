@@ -580,6 +580,26 @@ impl<R: Rules, P: Replicate<R>, const NU: usize, const NX: usize> Connection<R, 
             ) {
                 Ok(work) if terminal && work.deferred != 0 => {}
                 Ok(work) => {
+                    // An event's age can grow past the budget after admission.
+                    // If even the first one missed, free that sequence on the
+                    // reliable stream so later events can travel next time.
+                    if work.last_event.is_none() {
+                        let head =
+                            self.events.iter().next().map(|event| {
+                                send_event(transport, peer, event).map(|()| event.seq)
+                            });
+                        match head {
+                            Some(Ok(seq)) => {
+                                self.events.acknowledge(seq);
+                                self.counters.event_overflow += 1;
+                            }
+                            Some(Err(_)) => {
+                                self.drop_peer(transport, Dropped::EventQueueFull);
+                                return;
+                            }
+                            None => {}
+                        }
+                    }
                     let payload = &bytes[..work.length];
                     if let Some(decoded) = shadow.as_deref_mut() {
                         let decoded_header = read_snapshot_into(
