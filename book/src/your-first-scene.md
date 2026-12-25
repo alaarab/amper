@@ -59,7 +59,9 @@ cx.render
     .register_model(CAPSULE, primitives::capsule(0.34, 0.5, 24, 8));
 ```
 
-Because the shapes are unit-sized and stand on `y = 0`, placing one is just a position and a scale. No asset file,
+The box and sphere are one unit across. The capsule takes its own dimensions.
+The solids stand on `y = 0`, so the translation places the base. To place a
+sphere by its centre, subtract half its scaled diameter from the centre Y. No asset file,
 importer or GPU upload is visible at this level.
 
 ## A material
@@ -118,6 +120,11 @@ The shadow pass writes depth only. The opaque pass uses the engine's `mesh_verte
 `lit` fragment entry point. The ground calls `material(false)` so it receives shadows without casting one; the three
 solids call `material(true)`. For stock lit primitives, use `primitives::lit_material_shadowed` on models that
 should cast shadows. Stock lit primitives still need a custom fragment to receive them.
+
+For coloured shapes without shadows you can skip WGSL. After registering
+the model, call `cx.render.set_material_module(CUBE, primitives::lit_material([1.0; 3]))`.
+The argument sets the flash colour. Pass the ordinary colour per instance
+in `Look::color`. See [the local games](local-games.md) for examples.
 
 On backends that support a nonzero first instance, draws using `mesh_vertex` or `shadow_vertex` can share one
 instance buffer binding. A custom vertex entry point that reads `instance_index` still counts from zero per draw.
@@ -232,13 +239,15 @@ comes from the current window size, which is why the projection is rebuilt on re
 right-handed view matrix and the DirectX-style clip-space depth range that `amper_render` expects. A game that
 keeps its own camera can compute different matrices and call the same function.
 
-`ui` stays empty because the scene has no interface. The next chapter shows what a UI hook does.
+`ui` stays empty because the scene has no interface. The [UI chapter](ui.md#binding-values) shows how to update a HUD.
 
 ## One frame without a window
 
 The `--screenshot` path uses the same `LitScene` constructor through a headless client:
 
 ```rust,ignore
+use amper_client::headless::{Gpu, Headless, HeadlessConfig};
+
 let mut client = Headless::new(
     HeadlessConfig {
         app: config(),
@@ -252,9 +261,11 @@ client.step(4);
 client.try_screenshot()?.save_png(path)?;
 ```
 
-`Headless` runs the real frame loop with no window. `step(4)` lets the renderer finish its pipeline warmup, then
-`try_screenshot` reads the last frame back and saves it. The same mode is used by the golden-image tests and the
-capture tools, so a bug that only appears in a saved frame is reproducible without a desktop.
+Headless clients start with `pipelines_warm()` true. The four steps advance
+the scene to the frame chosen for this example. `try_screenshot` reads the
+last frame without advancing it. The default `Gpu::None` cannot capture
+pixels. Use `Gpu::Any` on a native machine with a hardware or software adapter.
+`step` panics on frame errors. Use `try_step()?` in a loop to propagate them.
 
 ## What to try
 

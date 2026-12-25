@@ -1,0 +1,14 @@
+{
+  "screen": "hud", "layer": "hud",
+  "root": {"box": {"style": {"size":["100%","100%"]}, "children": [
+    {"text":{"bind":"title","style":{"anchor":"top_left","left":72,"top":46,
+      "font_size":66,"text_gradient":{"top":[1,1,1],"bottom":[0.35,0.85,1]}}}},
+    {"text":{"bind":"score","style":{"anchor":"top_right","right":72,"top":58,
+      "font_size":48,"colour":[1,0.83,0.44]}}},
+    {"box":{"style":{"anchor":"bottom_left","bottom":44,"size":["100%","auto"],"align":"center","gap":14},
+      "children":[
+        {"text":{"bind":"message","style":{"font_size":54,"colour":[1,1,1]}}},
+        {"text":{"bind":"controls","style":{"font_size":40,"colour":[0.64,0.84,0.96]}}}
+      ]}}
+  ]}}
+}

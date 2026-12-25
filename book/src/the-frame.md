@@ -151,6 +151,10 @@ percentiles are nearest-rank. Unset, it costs one cached check per frame.
 
 ## The hooks
 
+Here are the frame and lifecycle hooks. The full trait also has methods for
+debugging, agents, settings migration, cursor locking and close requests.
+Run `cargo doc -p amper_client --no-deps --open` and open `app::Game` for the list.
+
 ```rust,ignore
 pub trait Game: 'static {
     fn simulate(&mut self, cx: &mut SimCx<'_>);
@@ -167,7 +171,7 @@ pub trait Game: 'static {
 }
 ```
 
-`simulate`, `present` and `ui` are required. The rest default to doing nothing. `shell_failed` is called when the
+`simulate`, `present` and `ui` are required. The other hooks shown here have defaults. `shell_failed` is called when the
 shell stops on an unrecoverable error such as a lost graphics device; nothing more is drawn after that.
 
 ## Suspend and resume
@@ -229,21 +233,21 @@ Two details matter for a game:
 ## The contexts
 
 Each hook gets a context with only the fields that phase may touch. The contexts are ordinary structs of borrowed
-fields, so the borrow checker prevents a game from using the renderer while presenting, or the scene while
-simulating.
+fields, so the borrow checker keeps mutable render setup out of presentation and the scene out of simulation.
+Both `SimCx` and `PresentCx` expose read-only startup status through `cx.render`.
 
 | Context | When | What it exposes |
 | --- | --- | --- |
 | `InitCx` | Once, after the window and device exist | Assets, animation, VFX, audio, UI, input, the render setup, settings, the platform and cursor images. |
-| `SimCx` | Every frame, phase 4 | `FrameTime`, input, the platform (read-only), startup render status and the previous frame's trace row. |
-| `PresentCx` | Every frame, phase 5 | `FrameTime`, the window size, assets, animation, VFX, audio, camera, the scene, render timelines, world UI, input (read-only), shell requests, plus `render_target` for off-screen views. |
+| `SimCx` | Every frame, phase 4 | `FrameTime`, input, the platform (read-only), startup render status and the previous frame's trace row when tracing is enabled. |
+| `PresentCx` | Every frame, phase 5 | `FrameTime`, physical window size, render status, assets, animation, VFX, cues, impact feedback, reduced motion, audio, camera, the scene, static worlds, timelines, world UI, read-only input, shell requests and `render_target` for off-screen views. |
 | `AfterAnimCx` | Every frame, phase 7 | `FrameTime`, the animation events and a read-only `Sockets`, and mutable VFX, audio, timelines and camera. |
-| `UiCx` | Every frame, phase 8 | `FrameTime`, the UI runtime, input, settings, display status, the platform, audio, shell requests and binding warnings. |
+| `UiCx` | Every frame, phase 8 | `FrameTime`, the UI runtime, render status, input, settings, display status, the platform, audio, shell requests and binding warnings. |
 | `ShellCx` | On a shell event | Settings, live display status and the requests sent back to the shell. |
 
 The fields are not just documentation. `PresentCx` has no `Settings`, so a presenter cannot change a setting while
-drawing; `UiCx` has no `Scene`, so a screen cannot submit a mesh; `SimCx` has no mutable animation or renderer, so
-simulation cannot accidentally depend on a frame-rate value. A wrapper game that wants to forward a context can use
+drawing; `UiCx` has no `Scene`, so a screen cannot submit a mesh; `SimCx` has no mutable animation or renderer.
+Simulation does see frame time, so a fixed-rate game must accumulate it explicitly. A wrapper game that wants to forward a context can use
 `SimCx::reborrow`, `UiCx::reborrow` and `ShellCx::reborrow`; a test that calls `shell_event` itself uses
 `ShellCx::detached`.
 
@@ -270,6 +274,31 @@ hook. Changes to settings are persisted when the game asks the shell to save the
 a display settings change and the surface status. A game uses it to pause on focus loss, release input when the
 Steam overlay opens, or stop at the end of a capture.
 
+## Read input on a local tick
+
+Keep a time accumulator on the game, initially `0.0_f32`. Cache the
+[action IDs](controllers.md#bind-a-key) in the constructor. In `simulate`,
+consume one snapshot per tick and use that snapshot for all players and actions.
+
+```rust,ignore
+const DT: f32 = 1.0 / 60.0;
+self.remaining += cx.time.dt;
+while self.remaining >= DT {
+    self.remaining -= DT;
+    let tick = cx.input.tick_latch().consume();
+    let jump = tick.get(self.jump).pressed != 0;
+    let left = tick.state().held(self.left);
+    self.step(jump, left);
+}
+```
+
+A short tap can have both a press and a release even though the key is up
+at the tick. A second tick in the same frame sees the hold without the
+press. Leave the latch alone on a frame with no tick. The
+[local games](local-games.md) cap catch-up at a quarter second after a stall.
+When using `MatchLink`, read the input it passes to your sampling callback.
+Consuming the latch first would take its edges.
+
 ## Fixed and real time
 
 `FrameTime` has both a logical and a real component:
@@ -284,8 +313,9 @@ pub struct FrameTime {
 }
 ```
 
-`now` and `dt` are the presentation clock; `real_dt` is the wall-clock step. A game that replays a recorded match,
-or a headless benchmark, can give `AppConfig` a fixed or scripted clock. Then animation, VFX and camera advance on
+`now` and `dt` are the presentation clock; `real_dt` is the wall-clock step. A game that replays a recorded match
+can give `AppConfig` a fixed or scripted clock. For a headless benchmark, set
+`HeadlessConfig::step_seconds` or `scripted_steps`. Then animation, VFX and camera advance on
 the replay's ticks and a scripted run produces the same frames every time. The frame trace records the real redraw
 time next to the logical time, so a slow machine is visible in the report rather than hidden by the fixed clock.
 
@@ -295,6 +325,20 @@ time next to the logical time, so a slow machine is visible in the report rather
 the capture tools. That is why a screenshot taken with `lit_scene --screenshot` matches the window, and why a
 scenario script can drive a real game without a desktop. When a bug only appears in a capture, the path through
 the frame is usually the same one the player takes.
+
+### Time a headless frame
+
+`HeadlessConfig::step_seconds` advances the game clock. To measure elapsed
+time, start a wall clock before `client.try_step()?`. With `Gpu::Any`, call
+`client.wait_gpu()?` before stopping the timer. This includes completion
+of submitted work and prevents frames from overlapping. Check
+`client.frame_stats().draws` outside the timer. With `Gpu::None`, skip the
+wait and expect zero draws. Use ordinary steps to include UI layout.
+[Fast-forward](replays.md#fast-forward-a-client-test) skips it.
+
+See [Play four local games](local-games.md#measure-frame-time) for paired runs.
+For a window, use `AMPER_FRAME_STATS` as described above to measure intervals
+between presentations, including display pacing.
 
 ## Impact timing
 

@@ -83,11 +83,17 @@ JavaScript buffers and GPU memory. Concurrent native allocations can move during
 Game-agnostic client shell and presentation facade. It owns the window, the frame loop, the GPU device, settings,
 the camera and headless capture, and re-exports the crates below. A game implements `Game` and calls `app::run`.
 
-Features: `net` enables the network integration and `amper_client::net`; `net-server` adds the loopback match
-server used by practice and the browser check; `webgpu` and `webgl2` select the browser backend (exactly one on
-wasm32); `steam` links Steam through `amper_platform`; `capture` adds offline frame capture and trace recording;
-`dev` adds asset hot reload; `heap-scopes` tags allocations; `dynamic` is reserved for a dynamically linked build;
-`example-window-only` builds the practice example without its benchmark and capture CLI. The default feature `physics`
+The [four local games](local-games.md) use the default features. Native `Headless`
+screenshots and frame statistics work without `capture`. The `net` feature
+enables `amper_client::net` and the `practice` example. Use `net-server` for
+`net_game` and the browser check.
+
+Select exactly one of `webgpu` and `webgl2` on wasm32. The `steam` feature
+links Steam through `amper_platform`. Use `dev` for asset hot reload,
+`heap-scopes` for allocation tags, `debug-link` for optimized profiling and
+`agent` for the debug playtester. The `dynamic` feature is reserved for a
+dynamically linked build. Use `example-window-only` to build the practice
+example without its benchmark and capture CLI. The default feature `physics`
 builds `anim::ragdoll` and foot planting. A game that uses neither sets `default-features = false` and skips the
 physics engine.
 
@@ -244,7 +250,8 @@ Data-driven action maps, bindings and frame-to-tick latching. `Input` turns wind
 action values; `TickLatch` carries press and release edges to the next simulation tick exactly once. It also holds
 the cursor state and the dead zones.
 
-Use it directly in an input test or a tool that replays recorded actions. It has no features.
+The optional native `sdl2` feature adds the [SDL controller driver](controllers.md#give-each-player-a-pad).
+The [keyboard example](controllers.md#bind-a-key) uses the default input backend through `amper_client::input`.
 
 ### `amper_platform`
 
