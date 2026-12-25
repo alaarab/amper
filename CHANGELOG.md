@@ -7,6 +7,8 @@ change a JSON key.
 
 ## [Unreleased]
 
+## [0.3.23] - 2026-12-24
+
 **A game that updates itself with `amper_update` must call `amper_update::recover(&install)` as the first thing in
 `main`.** Without that call an update that is cut short can still leave the game broken or, on Windows, without its
 program. `plan` logs a warning once when the running game never called it. See "Finish or repair an update at the start"
