@@ -84,6 +84,7 @@ struct Reach {
 /// The rules of a game, and the state that they keep.
 pub struct Rules {
     script: Script,
+    generation: Arc<()>,
     world: Value,
     view: View,
     tables: Arc<[Table]>,
@@ -105,6 +106,7 @@ struct Step {
 /// there until one of them changes.
 #[derive(Clone)]
 pub struct Moment {
+    generation: Arc<()>,
     world: Value,
     signals: BTreeSet<String>,
     tables: Arc<[Table]>,
@@ -176,6 +178,7 @@ impl Rules {
         let reach = Arc::<Mutex<Reach>>::default();
         let script = code.script(engine(&reach))?;
         Ok(Self {
+            generation: Arc::new(()),
             tables: tables(&script)?.into(),
             world: script.call("start", [])?,
             view: View::default(),
@@ -204,6 +207,7 @@ impl Rules {
         let changed = next.is_some();
         if let Some(next) = next {
             (self.world, self.tables) = next;
+            self.generation = Arc::new(());
         }
         Ok(changed)
     }
@@ -231,6 +235,7 @@ impl Rules {
     /// Remembers this moment. It costs next to nothing.
     pub fn save(&self) -> Moment {
         Moment {
+            generation: self.generation.clone(),
             world: self.world.clone(),
             signals: self.signals.clone(),
             tables: self.tables.clone(),
@@ -239,9 +244,12 @@ impl Rules {
     /// Goes back to a moment, and puts the scene's objects back to where they were.
     ///
     /// # Errors
-    /// Fails if the scene refuses a change, or if the moment is from before a reload.
+    /// Fails if the scene refuses a change, or if the moment belongs to another rules instance or predates a reload.
     pub fn restore(&mut self, moment: &Moment, scene: &mut dyn SceneAdapter) -> Result<(), Error> {
-        let world = self.script.adopt(&moment.world)?;
+        if !Arc::ptr_eq(&self.generation, &moment.generation) {
+            return Err(Error("this moment belongs to different rules".into()));
+        }
+        let world = moment.world.clone();
         let names = world.read("scene.names", "")?;
         self.view.publish(
             &world,

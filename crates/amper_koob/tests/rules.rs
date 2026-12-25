@@ -366,3 +366,30 @@ fn start_must_return_a_world() {
             .contains("start")
     );
 }
+
+#[test]
+fn only_a_successful_reload_invalidates_a_saved_moment() {
+    let (folder, mut rules, mut scene) = setup(RULES);
+    let file = folder.path().join("rules.koob");
+    let mut host = Player::default();
+    rules.tick(&mut scene, &mut host).unwrap();
+    let saved = rules.save();
+    std::fs::write(
+        &file,
+        RULES.replace("function update(", "function updated("),
+    )
+    .unwrap();
+    rules.poll().unwrap_err();
+    rules.restore(&saved, &mut scene).unwrap();
+    let new = RULES
+        .replace("score: int,", "score: int, lives: int,")
+        .replace("score: 0,", "score: 0, lives: 5,");
+    std::fs::write(&file, new).unwrap();
+    assert!(rules.poll().unwrap());
+    host.0.push(("right", 1));
+    rules.tick(&mut scene, &mut host).unwrap();
+    let before = (rules.world().hash(), scene.entities.clone());
+    rules.restore(&saved, &mut scene).unwrap_err();
+    assert_eq!((rules.world().hash(), scene.entities), before);
+    assert_eq!(rules.world().get("lives").unwrap().int(), 5);
+}
