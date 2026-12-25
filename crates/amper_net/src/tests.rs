@@ -1356,6 +1356,39 @@ fn a_keyframe_the_transport_let_go_waits_the_resend_delay_for_its_ack() {
 }
 
 #[test]
+fn replacement_keyframe_holds_the_previous_presentation_until_due() {
+    let mut history = Baselines::default();
+    let mut remote = Interpolated::default();
+    for tick in [96, 100] {
+        history.clear();
+        let mut view = Frame::<u32, Actor, Actor, 1, 1> {
+            fixed: tick,
+            ..Frame::default()
+        };
+        view.units.entities[0] = Some((1, tick as i32));
+        if tick == 96 {
+            view.effects.entities[0] = Some((2, 0));
+        }
+        history.insert(Baseline {
+            seq: tick as u16,
+            tick,
+            view,
+            acknowledged: false,
+            last_event: None,
+        });
+        remote.sample(&history, 96.0, Bounds::default());
+    }
+    assert_eq!(remote.fixed, Some(96));
+    assert!(remote.units[0].as_ref().unwrap().held);
+    assert!(remote.effects[0].as_ref().unwrap().held);
+    assert!(remote.despawned.is_empty() && remote.spawned.is_empty());
+    remote.sample(&history, 100.0, Bounds::default());
+    assert_eq!(remote.fixed, Some(100));
+    assert_eq!(remote.despawned, [2]);
+    assert!(remote.spawned.is_empty());
+}
+
+#[test]
 fn interpolation_crosses_stale_runs_and_stops_at_despawn() {
     let mut history = Baselines::default();
     for (seq, (tick, entity, stale)) in [

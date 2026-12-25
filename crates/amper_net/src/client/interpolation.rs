@@ -112,6 +112,20 @@ impl<F: Clone, U: Entity, X: Entity, const NU: usize, const NX: usize>
         let frames: ArrayVec<_, BASELINES> = snapshots.iter().collect();
         let (past, future) =
             frames.split_at(frames.partition_point(|entry| f64::from(entry.tick) <= tick));
+        // A replacement keyframe can discard every sample before the render
+        // clock. Keep the displayed view until its replacement is due.
+        if past.is_empty() && !future.is_empty() && self.fixed.is_some() {
+            let mut holds = 0;
+            for sample in self.units.iter_mut().flatten() {
+                sample.held = true;
+                holds += 1;
+            }
+            for sample in self.effects.iter_mut().flatten() {
+                sample.held = true;
+                holds += 1;
+            }
+            return holds;
+        }
         self.fixed = past
             .last()
             .or_else(|| future.first())

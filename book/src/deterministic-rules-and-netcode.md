@@ -243,7 +243,8 @@ held input and a full tick is rejected before prediction and counted in `ClientC
 
 **Timing.** The client keeps a slewed estimate of the server clock, sends inputs at the server tick plus half the
 round trip plus a jitter reserve, and buffers remote units slightly behind the present so interpolation has
-something to interpolate between. Extrapolation is bounded and then holds. The server buffers a tick or two of
+something to interpolate between. Extrapolation is bounded and then holds. If a replacement keyframe
+arrives ahead of the render clock, the client keeps the last displayed view until the new one is due. The server buffers a tick or two of
 input, repeats the last input if one is missing, and marks the substitution so the client can classify the
 correction.
 
