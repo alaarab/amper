@@ -1047,6 +1047,10 @@ impl<G: Game> Runtime<G> {
         }
         let mut span = traces.start();
         self.poll_platform(clock);
+        #[cfg(target_os = "ios")]
+        if let Some(callbacks) = self.audio.output_callbacks() {
+            amper_platform::ios::poll_audio(callbacks);
+        }
         let time = if stepping {
             clock.debug_step()
         } else {

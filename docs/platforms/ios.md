@@ -110,7 +110,10 @@ init hook. An interruption such as a phone call stops the output stream. The
 stream starts again when iOS reports the end of the interruption and says that
 the app should resume. If iOS reports no end, or says not to resume, the stream
 waits until the player returns to the app and starts then. While something else
-still holds the session, the game stays silent.
+still holds the session, the game stays silent. After activation the client
+checks that the mixer gets fresh output callbacks. If the stream stalls it
+retries up to three times, at least half a second apart. Returning to the
+foreground allows another set of retries.
 
 ## Networking
 
