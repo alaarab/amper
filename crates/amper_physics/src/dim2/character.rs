@@ -734,7 +734,7 @@ mod tests {
         let (mut a, mut one_by_one, lift) = build();
         let (mut b, mut together, _) = build();
         for tick in 0..120 {
-            let y = 0.95 - 0.01 * (tick as f32).min(60.);
+            let y = 0.95 - 0.01 * tick.min(60) as f32;
             for world in [&mut a, &mut b] {
                 world.bodies[lift].set_next_kinematic_translation(vector![1.5, y]);
             }

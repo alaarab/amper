@@ -496,8 +496,10 @@ mod gpu_tests {
         first: &[ModelId],
         configure: impl FnOnce(&mut RenderSetup),
     ) -> Result<Renderer, Error> {
-        let mut setup = RenderSetup::default();
-        setup.preset = Preset::Medium;
+        let mut setup = RenderSetup {
+            preset: Preset::Medium,
+            ..Default::default()
+        };
         for (id, red) in MODELS.into_iter().zip([0.25, 0.5, 0.75]) {
             setup.register_model(id, crate::primitives::plane());
             setup.set_material_module(id, crate::primitives::unlit_material([red, 0., 0.]));
@@ -625,8 +627,10 @@ mod gpu_tests {
         let gpu = GpuCx::new(&device, &queue);
         for asked in [false, true] {
             for warmup in [Warmup::Now, Warmup::Batched] {
-                let mut setup = RenderSetup::default();
-                setup.preset = Preset::Medium;
+                let mut setup = RenderSetup {
+                    preset: Preset::Medium,
+                    ..Default::default()
+                };
                 setup.register_model(MODELS[0], crate::primitives::plane());
                 let material = crate::primitives::unlit_material([0.5, 0., 0.]);
                 setup.set_material_module(MODELS[0], material);

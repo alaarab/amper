@@ -3593,6 +3593,7 @@ fn each_target_reflects_its_own_sky() -> Result<(), Error> {
                 // The main output holds linear values, a target sRGB ones.
                 [0, 1, 2].map(|channel| {
                     let value = f32::from(pixels[at + channel]) / 255.;
+                    #[allow(clippy::disallowed_methods)] // a picture, no game rule
                     match i {
                         0 => value,
                         _ if value <= 0.04045 => value / 12.92,

@@ -344,6 +344,7 @@ fn switch_environment(before: Effects, after: Effects) -> Result<(), Error> {
         |renderer: &mut Renderer, effects: Effects, fallback: Option<&[u8]>| -> Result<_, Error> {
             effects.apply(&mut scene, [0.15, 0.35, 0.85]);
             // wall-clock: hang guard for a background pipeline that never finishes.
+            #[allow(clippy::disallowed_methods)]
             let start = std::time::Instant::now();
             let first = loop {
                 let image = capture(&gpu, renderer, &scene, SceneOverlays::default())?;
