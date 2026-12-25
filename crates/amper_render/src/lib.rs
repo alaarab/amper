@@ -2345,8 +2345,16 @@ pub struct TransparentDraw {
 
 impl TransparentDraw {
     /// Dot this row with a homogeneous world position to obtain its sort depth.
-    pub(crate) fn depth_axis(vp: Mat4, view: Option<Mat4>) -> glam::Vec4 {
-        view.map_or_else(|| vp.row(3), |view| -view.row(2))
+    #[doc(hidden)]
+    pub fn depth_axis(vp: Mat4, view: Option<Mat4>) -> glam::Vec4 {
+        if let Some(view) = view {
+            -view.row(2)
+        } else if vp.row(3).truncate() == Vec3::ZERO {
+            // Orthographic clip w is constant. Projected z preserves near-to-far order.
+            vp.row(2)
+        } else {
+            vp.row(3)
+        }
     }
 }
 

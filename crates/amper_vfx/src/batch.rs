@@ -88,6 +88,7 @@ impl Default for Quad {
 #[derive(Clone, Copy)]
 pub(crate) struct View {
     pub(super) vp: Mat4,
+    depth_axis: Vec4,
     pub right: Vec3,
     pub up: Vec3,
 }
@@ -99,7 +100,16 @@ impl View {
         let basis = view.unwrap_or(vp).transpose();
         let right = basis.x_axis.truncate().normalize_or(Vec3::X);
         let up = basis.y_axis.truncate().normalize_or(Vec3::Y);
-        Self { vp, right, up }
+        Self {
+            vp,
+            right,
+            up,
+            depth_axis: TransparentDraw::depth_axis(vp, view),
+        }
+    }
+
+    pub(super) fn depth(self, point: Vec3) -> f32 {
+        self.depth_axis.dot(point.extend(1.))
     }
 
     /// Unit cross product of billboard right and up, falling back to positive Z.
@@ -484,7 +494,7 @@ impl Batch {
                 projected,
             },
             queue: q.queue,
-            depth: (view.vp * sorted_at.extend(1.0)).w,
+            depth: view.depth(sorted_at),
             additive: q.additive,
             vertex: self.unsorted.len() as u32,
         });
@@ -1038,6 +1048,28 @@ mod tests {
         });
         assert!(!ci, "{reason}: CI must run this test");
         eprintln!("skipping: {reason}");
+    }
+
+    #[test]
+    fn orthographic_alpha_quads_use_camera_distance() {
+        let mut batch = Batch::new(2);
+        let camera = Mat4::from_translation(-Vec3::Z * 4.);
+        let projection = glam::camera::rh::proj::directx::orthographic(-1., 1., -1., 1., 0.1, 20.);
+        let view = View::new(projection * camera, Some(camera));
+        for z in [2., -4.] {
+            batch.push(
+                Quad {
+                    origin: Vec3::Z * z,
+                    additive: false,
+                    ..Quad::default()
+                },
+                &view,
+            );
+        }
+        assert_eq!(batch.jobs.len(), 2);
+        assert_eq!([batch.jobs[0].depth, batch.jobs[1].depth], [2., 8.]);
+        let fallback = View::new(projection * camera, None);
+        assert!(fallback.depth(-Vec3::Z * 4.) > fallback.depth(Vec3::Z * 2.));
     }
 
     #[test]

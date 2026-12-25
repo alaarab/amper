@@ -83,6 +83,19 @@ fn fallback_and_priority() -> Result<(), Error> {
 }
 
 #[test]
+fn orthographic_alpha_layer_uses_camera_distance() -> Result<(), Error> {
+    let mut fx = effect(3, true)?;
+    let camera = Mat4::from_translation(-Vec3::Z * 4.);
+    let projection = glam::camera::rh::proj::directx::orthographic(-1., 1., -1., 1., 0.1, 20.);
+    let view = crate::batch::View::new(projection * camera, Some(camera));
+    fx.compute.enabled = true;
+    fx.compute.reset(Preset::High);
+    fx.build_quads(&view, Preset::High);
+    assert_eq!(fx.compute.jobs[0].draw.depth, 3.5);
+    Ok(())
+}
+
+#[test]
 fn sorted_particles() -> Result<(), Error> {
     render(&[3, 257, 2049], true, 2)
 }
