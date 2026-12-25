@@ -1,0 +1,21 @@
+[package]
+name = "amper_koob_built"
+description = "Tests rules that are built into a program"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+[dev-dependencies]
+amper_edit.workspace = true
+amper_koob = { path = "../.." }
+amper_physics = { path = "../../../amper_physics" }
+
+[build-dependencies]
+amper_koob_build = { path = "../../../amper_koob_build" }
+
+[lints]
+workspace = true

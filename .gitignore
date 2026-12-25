@@ -11,4 +11,4 @@ spikes/assets/
 tests/art/*/out/
 .amper-cache/
 __pycache__/
-.juice-cache
+.koob-cache

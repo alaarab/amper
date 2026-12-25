@@ -24,7 +24,7 @@
   - [Take a starter to the browser](starter-browser.md)
 - [Your first game](first-game.md)
 - [Script an entity with Rhai](scripting.md)
-- [Write rules in Juice](scripting-juice.md)
+- [Write rules in Koob](scripting-koob.md)
 - [Step through a script](script-stepping.md)
 - [Feature tour](feature-tour.md)
 - [Using built-in help](help.md)

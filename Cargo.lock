@@ -460,31 +460,31 @@ dependencies = [
 ]
 
 [[package]]
-name = "amper_juice"
+name = "amper_koob"
 version = "0.3.22"
 dependencies = [
  "amper_edit",
  "amper_physics",
  "amper_script",
  "glam 0.34.3",
- "juice",
+ "koob",
  "tempfile",
 ]
 
 [[package]]
-name = "amper_juice_build"
+name = "amper_koob_build"
 version = "0.3.22"
 dependencies = [
- "juice",
+ "koob",
 ]
 
 [[package]]
-name = "amper_juice_built"
+name = "amper_koob_built"
 version = "0.3.22"
 dependencies = [
  "amper_edit",
- "amper_juice",
- "amper_juice_build",
+ "amper_koob",
+ "amper_koob_build",
  "amper_physics",
 ]
 
@@ -4214,27 +4214,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "juice"
-version = "0.1.0"
-source = "git+https://github.com/alaarab/juice?rev=f4dcb633072e50c75735e3888b9a783735ec1e66#f4dcb633072e50c75735e3888b9a783735ec1e66"
-dependencies = [
- "ab_glyph",
- "blake3",
- "cc",
- "cranelift-codegen",
- "cranelift-frontend",
- "cranelift-jit",
- "cranelift-module",
- "cranelift-native",
- "js-sys",
- "notify",
- "resvg",
- "serde_json",
- "tiny-skia 0.12.0",
- "wasm-bindgen",
-]
-
-[[package]]
 name = "khronos-egl"
 version = "6.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4276,6 +4255,27 @@ dependencies = [
  "send_wrapper",
  "symphonia",
  "triple_buffer",
+]
+
+[[package]]
+name = "koob"
+version = "0.1.0"
+source = "git+https://github.com/alaarab/juice?rev=042946b0f0c468d8f7b081f7b4d8e615a533218d#042946b0f0c468d8f7b081f7b4d8e615a533218d"
+dependencies = [
+ "ab_glyph",
+ "blake3",
+ "cc",
+ "cranelift-codegen",
+ "cranelift-frontend",
+ "cranelift-jit",
+ "cranelift-module",
+ "cranelift-native",
+ "js-sys",
+ "notify",
+ "resvg",
+ "serde_json",
+ "tiny-skia 0.12.0",
+ "wasm-bindgen",
 ]
 
 [[package]]
@@ -5951,14 +5951,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4a6394b9e965e73d0a289ee54f589087e2c676aedf60885baf52c76b771e4958"
 
 [[package]]
-name = "practice_juice"
+name = "practice_koob"
 version = "0.3.22"
 dependencies = [
  "amper_client",
  "amper_core",
  "amper_derive",
- "amper_juice",
- "amper_juice_build",
+ "amper_koob",
+ "amper_koob_build",
  "amper_net",
  "log",
  "serde_json",

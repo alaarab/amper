@@ -10,10 +10,10 @@ members = [
     "crates/amper_derive",
     "crates/amper_edit",
     "crates/amper_script",
-    "crates/amper_juice",
-    "crates/amper_juice_build",
-    "crates/amper_juice/tests/built",
-    "examples/practice-juice",
+    "crates/amper_koob",
+    "crates/amper_koob_build",
+    "crates/amper_koob/tests/built",
+    "examples/practice-koob",
     "crates/amper_net",
     "crates/amper_server",
     "crates/amper_lobby",
@@ -65,7 +65,7 @@ sha2 = "0.11"
 amper_derive = { version = "0.3.22", path = "crates/amper_derive" }
 amper_edit = { version = "0.3.22", path = "crates/amper_edit" }
 amper_net = { version = "0.3.22", path = "crates/amper_net" }
-juice = { git = "https://github.com/alaarab/juice", rev = "f4dcb633072e50c75735e3888b9a783735ec1e66", default-features = false }
+koob = { git = "https://github.com/alaarab/juice", rev = "042946b0f0c468d8f7b081f7b4d8e615a533218d", default-features = false }
 # M2 client (docs/specs/client.md)
 amper_client_core = { version = "0.3.22", path = "crates/amper_client_core" }
 amper_assets = { version = "0.3.22", path = "crates/amper_assets" }
@@ -147,8 +147,8 @@ debug = "line-tables-only"
 [profile.dev.package."*"]
 debug = false
 
-# The compiler for Juice, so that new rules are there in a few milliseconds.
-[profile.dev.package.juice]
+# The compiler for Koob, so that new rules are there in a few milliseconds.
+[profile.dev.package.koob]
 opt-level = 2
 debug = false
 

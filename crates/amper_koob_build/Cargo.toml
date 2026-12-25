@@ -1,0 +1,15 @@
+[package]
+name = "amper_koob_build"
+description = "Builds a game's rules in Koob into the game, from its build script"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+koob = { workspace = true, features = ["build"] }
+
+[lints]
+workspace = true
