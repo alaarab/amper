@@ -11,6 +11,9 @@
    `Renderer::encode_with_targets`. Submit the group to the main scene too
    if it should appear there.
 
+The main view checks draw distance against the closest point of each
+padded cell. Cells beyond that distance can still cast shadows.
+
 Each camera selects visible cells at its own target size. All presets use
 the same opaque path, including WebGL2. Previews skip shadows and blended
 passes. For a quick check, move one preview camera away from the group.

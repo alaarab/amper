@@ -406,6 +406,38 @@ fn a_draw_distance_culls_a_visible_slab_but_keeps_its_shadow_draw() -> Result<()
 }
 
 #[test]
+fn registered_cells_use_padded_draw_distance_and_still_cast_shadows() -> Result<(), Error> {
+    use amper_render::multimesh::{MultiMesh, Placement};
+    let mut setup = setup();
+    setup.draw_distance = Some(4.3);
+    setup.register_model(SLAB, square(0.3));
+    setup.set_material_module(SLAB, caster());
+    let mut stage = Stage::new(&setup)?;
+    let mut scene = Scene::default();
+    scene.mesh(GROUND, Affine3A::IDENTITY, &Look::default());
+    let bare = stage.shoot(&scene, Vec3::ZERO)?;
+    let submit = |scene: &mut Scene, padding| {
+        Arc::new(MultiMesh::new(
+            [Placement::new(at(0., 0.), [1.; 4], [0.; 4])],
+            1.,
+            0.43,
+            padding,
+        ))
+        .submit(scene, SLAB, [0.; 3], None);
+    };
+    submit(&mut scene, 0.);
+    let far = stage.shoot(&scene, Vec3::ZERO)?;
+    assert!(far.image == bare.image);
+    assert!(far.draws > bare.draws, "the far cell still casts shadows");
+    scene.clear();
+    scene.mesh(GROUND, Affine3A::IDENTITY, &Look::default());
+    submit(&mut scene, 0.1);
+    let touching = stage.shoot(&scene, Vec3::ZERO)?;
+    assert!(touching.brightness(0., 0.15) < 16.);
+    Ok(())
+}
+
+#[test]
 fn an_off_screen_caster_keeps_its_shadow_and_loses_only_its_colour_draw() -> Result<(), Error> {
     let caster = caster();
     let empty = render(&caster, None)?;
