@@ -325,3 +325,44 @@ fn a_failed_first_update_leaves_start_objects_unpublished() {
     assert_eq!(scene.entities.len(), 3);
     assert_eq!(scene.entities["made-0-0"].transform.translation.x, 3.);
 }
+
+#[test]
+fn invalid_boundaries_leave_the_previous_rules_running() {
+    let (folder, mut rules, mut scene) = setup(RULES);
+    let file = folder.path().join("rules.koob");
+    let mut host = Player(vec![("right", 1)], vec![]);
+    let bad = RULES
+        .replace("out:", "pending:")
+        .replace("world.out", "world.pending");
+    std::fs::write(&file, bad).unwrap();
+    assert!(rules.poll().unwrap_err().0.contains("out"));
+    rules.tick(&mut scene, &mut host).unwrap();
+    assert_eq!(scene.entities["ship"].transform.translation.x, 1.);
+
+    std::fs::write(&file, RULES).unwrap();
+    let types = amper_koob::TYPES.replace(
+        "name: string, value: number, at: Vec3",
+        "name: string, at: Vec3, value: number",
+    );
+    std::fs::write(folder.path().join("amper.koob"), types).unwrap();
+    rules.poll().unwrap_err();
+    rules.tick(&mut scene, &mut host).unwrap();
+    assert_eq!(scene.entities["ship"].transform.translation.x, 2.);
+}
+
+#[test]
+fn start_must_return_a_world() {
+    let folder = tempfile::tempdir().unwrap();
+    let bad = RULES.replace(
+        "function start(): World",
+        "function start(): int { return 0 }\nfunction init(): World",
+    );
+    std::fs::write(folder.path().join("rules.koob"), bad).unwrap();
+    assert!(
+        Rules::open(folder.path())
+            .err()
+            .unwrap()
+            .0
+            .contains("start")
+    );
+}

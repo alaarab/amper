@@ -416,6 +416,9 @@ impl Rules {
 
 /// The tables of these rules, once it is clear that they can run.
 fn tables(script: &Script) -> Result<Vec<Table>, String> {
+    if script.signature("start") != Some((vec![], "World".into())) {
+        return Err("the rules need `function start(): World`".into());
+    }
     let wanted = ["World", "Actions", "number"].map(String::from).to_vec();
     if script.signature("update") != Some((wanted, "World".into())) {
         return Err(
@@ -423,6 +426,14 @@ fn tables(script: &Script) -> Result<Vec<Table>, String> {
                 .into(),
         );
     }
+    let fields = script.fields("World").unwrap_or_default();
+    for (name, kind) in [("scene", "Scene"), ("out", "Command[]")] {
+        if !fields.contains(&(name.into(), kind.into())) {
+            return Err(format!("World needs {name}: {kind}"));
+        }
+    }
+    // Even an empty column checks the command's fields and enum cases.
+    script.make("World")?.read::<view::Command>("out", "")?;
     Table::all(script)
 }
 

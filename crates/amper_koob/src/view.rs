@@ -290,16 +290,26 @@ koob::cases! {
     pub(crate) enum Act { play, blend, audio, spatial, stop, scene, signal, impulse }
 }
 
-/// A `Command` of the rules, field by field.
-pub(crate) type Command = (Act, i64, String, f64, [f32; 3]);
+koob::fields! {
+    struct Position { x: f32, y: f32, z: f32 }
+    pub(crate) struct Command { act: Act, thing: i64, name: String, value: f64, at: Position }
+}
 
 /// What a command is for the engine, and the number of the object that it is for.
-pub(crate) fn effect((act, thing, name, value, at): Command) -> Option<(i64, Effect)> {
+pub(crate) fn effect(
+    Command {
+        act,
+        thing,
+        name,
+        value,
+        at,
+    }: Command,
+) -> Option<(i64, Effect)> {
     let effect = match act {
         Act::play => Effect::Animate(name),
         Act::blend => Effect::Blend(name, value),
         Act::audio => Effect::Audio(name),
-        Act::spatial => Effect::Spatial(name, Vec3::from_array(at)),
+        Act::spatial => Effect::Spatial(name, Vec3::new(at.x, at.y, at.z)),
         Act::stop => Effect::Stop(name),
         Act::scene => Effect::Scene(name),
         Act::signal => Effect::Signal(name),
