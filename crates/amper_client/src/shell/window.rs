@@ -3640,6 +3640,7 @@ fn attributes(config: &AppConfig, _display: &DisplaySettings) -> Result<WindowAt
     let canvas = element
         .and_then(|element| element.dyn_into::<web_sys::HtmlCanvasElement>().ok())
         .ok_or("missing application canvas")?;
+    super::gpu::amper_canvas(&canvas);
     Ok(Window::default_attributes()
         .with_title(config.title)
         .with_canvas(Some(canvas)))

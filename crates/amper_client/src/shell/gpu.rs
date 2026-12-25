@@ -2,9 +2,11 @@
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen::prelude::wasm_bindgen(inline_js = "
 export function amper_graphics(event) { window.amper?.graphics?.(event); }
+export function amper_canvas(canvas) { window.amper?.setCanvas?.(canvas); }
 ")]
 extern "C" {
     pub(super) fn amper_graphics(event: &str);
+    pub(super) fn amper_canvas(canvas: &web_sys::HtmlCanvasElement);
 }
 
 use crate::{

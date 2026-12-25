@@ -135,16 +135,25 @@ export default async function init() {
             stop(detail || "WebGL2 failed. Check hardware acceleration and reload.", [...reasons, event]);
         }
     };
-    const canvas = document.querySelector("canvas");
-    canvas?.addEventListener("amper-status", ({detail}) => {
+    let canvas;
+    const onStatus = ({detail}) => {
         if (detail === "intro") {
             document.getElementById("status")?.remove();
         }
         if (detail === "failed" || detail === "not-presenting") amper.graphics("render-failed");
-    });
-    if (backend === "webgl2") {
-        canvas?.addEventListener("webglcontextlost", () => amper.graphics("device-lost"));
-    }
+    };
+    const onLoss = () => amper.graphics("device-lost");
+    amper.setCanvas = selected => {
+        if (canvas === selected) return;
+        canvas?.removeEventListener("amper-status", onStatus);
+        canvas?.removeEventListener("webglcontextlost", onLoss);
+        canvas = selected;
+        canvas.addEventListener("amper-status", onStatus);
+        if (backend === "webgl2") canvas.addEventListener("webglcontextlost", onLoss);
+    };
+    // Standalone renderer examples have one canvas and no window shell.
+    const canvases = document.querySelectorAll("canvas");
+    if (canvases.length === 1) amper.setCanvas(canvases[0]);
     const loading = setTimeout(() => {
         if (!restarting) stop("Game download timed out. Check your connection and reload.", [...reasons, "bundle-timeout"]);
     }, 120000);

@@ -67,6 +67,8 @@ every backend so a game does not need a separate WebGL2 asset set.
 
 The example page is deliberately small: one `<canvas>` and a module script that imports the launcher and calls its
 default export. The shell looks up the first `<canvas>` on the page unless `AppConfig` names one with `canvas_id`.
+The launcher follows that canvas for startup status and WebGL context loss.
+Other canvases on the page can lose their contexts independently.
 That is the only DOM element the renderer needs.
 
 ```html
