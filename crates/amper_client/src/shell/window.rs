@@ -1864,11 +1864,17 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
     fn set_focused(&mut self, focused: bool) {
         self.focused = focused;
         if let Some(started) = &mut self.started {
+            #[cfg(target_arch = "wasm32")]
+            started.runtime.apply_audio_focus(focused);
+            #[cfg(not(target_arch = "wasm32"))]
             started
                 .runtime
                 .intro_audio_focus(focused, started.surface.playing());
         }
         if let Some(live) = &mut self.live {
+            #[cfg(target_arch = "wasm32")]
+            live.runtime.apply_audio_focus(focused);
+            #[cfg(not(target_arch = "wasm32"))]
             live.runtime
                 .intro_audio_focus(focused, live.surface.playing());
             live.runtime.shell_event(ShellEvent::Focused(focused));
@@ -1881,7 +1887,12 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
     fn sync_page_focus(&mut self) {
         let Some(focused) = web_sys::window()
             .and_then(|window| window.document())
-            .and_then(|document| document.has_focus().ok())
+            .and_then(|document| {
+                document
+                    .has_focus()
+                    .ok()
+                    .map(|focus| focus && !document.hidden())
+            })
         else {
             return;
         };
@@ -3246,6 +3257,7 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> Applicat
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: Wake) {
         match event {
             Wake::Visibility => {
+                self.sync_page_focus();
                 if let Some(live) = &mut self.live {
                     live.runtime.poll_platform(&mut live.clock);
                     // A hidden page draws no frame, and the browser may drop it.
@@ -3413,7 +3425,16 @@ impl VisibilityWake {
         document
             .add_event_listener_with_callback("visibilitychange", callback.as_ref().unchecked_ref())
             .map_err(|error| format!("registering visibility listener: {error:?}"))?;
-        Ok(Self { document, callback })
+        let wake = Self { document, callback };
+        // A text field or an accessible control may own focus instead of the canvas.
+        if let Some(window) = web_sys::window() {
+            for name in ["focus", "blur"] {
+                window
+                    .add_event_listener_with_callback(name, wake.callback.as_ref().unchecked_ref())
+                    .map_err(|error| format!("registering page focus listener: {error:?}"))?;
+            }
+        }
+        Ok(wake)
     }
 }
 
@@ -3421,6 +3442,14 @@ impl VisibilityWake {
 impl Drop for VisibilityWake {
     fn drop(&mut self) {
         use wasm_bindgen::JsCast;
+        if let Some(window) = web_sys::window() {
+            for name in ["focus", "blur"] {
+                let _ = window.remove_event_listener_with_callback(
+                    name,
+                    self.callback.as_ref().unchecked_ref(),
+                );
+            }
+        }
         let _ = self.document.remove_event_listener_with_callback(
             "visibilitychange",
             self.callback.as_ref().unchecked_ref(),

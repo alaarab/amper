@@ -765,6 +765,7 @@ pub(crate) struct Runtime<G> {
     platform: Box<dyn Platform>,
     pub cursor_images: CursorImages,
     visible: bool,
+    audio_focused: bool,
     platform_events: Vec<PlatformEvent>,
     scene: Scene,
     targets: BTreeMap<TargetId, TargetSubmission>,
@@ -957,6 +958,7 @@ impl<G: Game> Runtime<G> {
             platform,
             cursor_images,
             visible: true,
+            audio_focused: true,
             camera,
             cues,
             feel,
@@ -1184,7 +1186,10 @@ impl<G: Game> Runtime<G> {
             &mut self.audio_volumes,
             self.settings.audio.volumes(),
         );
-        audio.set_muted(!options.focused && self.settings.audio.mute_unfocused);
+        self.audio_focused = options.focused;
+        audio.set_muted(
+            (!self.visible || !self.audio_focused) && self.settings.audio.mute_unfocused,
+        );
         phase(&mut span, 2);
         let simulate = amper_debug::scope("simulate");
         amper_client_core::heap_scope!(
@@ -1612,6 +1617,7 @@ impl<G: Game> Runtime<G> {
                 PlatformEvent::Overlay(open) => ShellEvent::Overlay(open),
                 PlatformEvent::Visibility(visible) => {
                     self.visible = visible;
+                    self.apply_audio_focus(self.audio_focused);
                     clock.set_paused(!visible);
                     ShellEvent::Visibility(visible)
                 }
@@ -1647,11 +1653,17 @@ impl<G: Game> Runtime<G> {
         amper_client_core::heap_scope!(Game, self.game.shell_failed(error));
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn intro_audio_focus(&mut self, focused: bool, playing: bool) {
-        if !playing {
-            return;
+        if playing {
+            self.apply_audio_focus(focused);
         }
-        let mute = !focused && self.settings.audio.mute_unfocused;
+    }
+
+    // A hidden page may receive no more animation frames.
+    pub(crate) fn apply_audio_focus(&mut self, focused: bool) {
+        self.audio_focused = focused;
+        let mute = (!self.visible || !focused) && self.settings.audio.mute_unfocused;
         #[cfg(not(target_arch = "wasm32"))]
         self.audio.set_muted(mute);
         #[cfg(target_arch = "wasm32")]
@@ -2589,6 +2601,39 @@ mod tests {
             absolute.as_path(),
             std::path::Path::new("/elsewhere/data/units.json")
         );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn page_visibility_and_focus_mute_without_a_frame() -> Result<(), Error> {
+        let mut runtime = Runtime::new(
+            &AppConfig::default(),
+            Settings::default(),
+            Box::new(PlatformEvents {
+                frame: 3,
+                overlay: false,
+            }),
+            None,
+            false,
+            |_| Ok(TestGame::default()),
+        )?;
+        let mut clock = Clock::fixed(0.016);
+        let gain = |r: &Runtime<TestGame>| r.audio.bus_volume(crate::audio::Bus::Master);
+        runtime.poll_platform(&mut clock);
+        assert_eq!(gain(&runtime), 0.);
+        runtime.apply_audio_focus(true);
+        assert_eq!(gain(&runtime), 0., "still hidden");
+        runtime.apply_audio_focus(false);
+        runtime.poll_platform(&mut clock);
+        assert_eq!(gain(&runtime), 0., "visible but unfocused");
+        runtime.apply_audio_focus(true);
+        assert_eq!(gain(&runtime), 1.);
+        runtime.apply_audio_focus(false);
+        assert_eq!(gain(&runtime), 0.);
+        runtime.settings.audio.mute_unfocused = false;
+        runtime.apply_audio_focus(false);
+        assert_eq!(gain(&runtime), 1.);
+        Ok(())
     }
 
     #[test]
