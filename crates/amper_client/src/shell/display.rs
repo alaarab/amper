@@ -658,6 +658,9 @@ pub struct SurfaceGpu {
     worker: Option<crate::intro::Worker>,
     #[cfg(not(target_arch = "wasm32"))]
     destroy_on_return: bool,
+    /// A worker may report loss during suspend, before a window is available.
+    #[cfg(not(target_arch = "wasm32"))]
+    intro_lost: bool,
     #[cfg(not(target_arch = "wasm32"))]
     paused_at: Option<std::time::Instant>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -818,7 +821,8 @@ impl SurfaceGpu {
         match returned {
             Ok(None) => return false,
             Ok(Some((surface, result))) => {
-                if !self.destroy_on_return {
+                self.intro_lost = matches!(&result, Ok((_, crate::intro::Exit::Lost)));
+                if !self.destroy_on_return && !self.intro_lost {
                     self.surface = Some(surface);
                 }
                 match result {
@@ -994,6 +998,8 @@ impl SurfaceGpu {
             #[cfg(not(target_arch = "wasm32"))]
             destroy_on_return: false,
             #[cfg(not(target_arch = "wasm32"))]
+            intro_lost: false,
+            #[cfg(not(target_arch = "wasm32"))]
             paused_at: None,
             #[cfg(not(target_arch = "wasm32"))]
             pause_duration: std::time::Duration::ZERO,
@@ -1129,6 +1135,10 @@ impl SurfaceGpu {
                 return Ok(());
             }
             self.dirty = false;
+            if self.intro_lost {
+                self.check_recreation()?;
+                self.intro_lost = false;
+            }
         }
         if let Some(surface) = &self.surface {
             // A browser tab or UIKit view kept its surface.
@@ -1213,6 +1223,16 @@ impl SurfaceGpu {
         }
     }
 
+    fn check_recreation(&mut self) -> Result<(), Error> {
+        // Replacing a surface cannot revive a lost device.
+        self.gpu.health.check()?;
+        if self.recreated >= SURFACE_RECREATIONS {
+            return Err("surface lost again before presenting".into());
+        }
+        self.recreated += 1;
+        Ok(())
+    }
+
     /// Acquire the next surface texture, yielding `None` when drawing should be skipped.
     ///
     /// # Errors
@@ -1247,12 +1267,7 @@ impl SurfaceGpu {
                 return Ok(None);
             }
             CurrentSurfaceTexture::Lost => {
-                // A lost device loses its surface too, and a new surface cannot fix that.
-                self.gpu.health.check()?;
-                if self.recreated >= SURFACE_RECREATIONS {
-                    return Err("surface lost again before presenting".into());
-                }
-                self.recreated += 1;
+                self.check_recreation()?;
                 let surface = self.instance.create_surface(Arc::clone(window))?;
                 #[cfg(target_os = "ios")]
                 amper_platform::ios::fit_layers(window);
@@ -1765,6 +1780,7 @@ fn intro_surface_retry_reconfigure_and_suspend() {
             let (worker, release, done) = crate::intro::Worker::stalled(
                 surface.surface.take().unwrap(),
                 surface.intro.take().unwrap(),
+                crate::intro::Exit::Stopped,
             );
             surface.worker = Some(worker);
             surface.stop_presenting(false);
@@ -1776,6 +1792,22 @@ fn intro_surface_retry_reconfigure_and_suspend() {
                 .unwrap();
             assert!(surface.handoff(&window).unwrap());
             assert!(surface.surface.is_some() && surface.intro.is_some());
+            assert_eq!(surface.recreated, 0);
+            // Loss reported after resume still consumes a recreation attempt.
+            let (worker, release, done) = crate::intro::Worker::stalled(
+                surface.surface.take().unwrap(),
+                surface.intro.take().unwrap(),
+                crate::intro::Exit::Lost,
+            );
+            surface.worker = Some(worker);
+            surface.stop_presenting(false);
+            surface.restore(&window).unwrap();
+            release.send(()).unwrap();
+            done.recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            assert!(surface.handoff(&window).unwrap());
+            assert!(surface.surface.is_some() && surface.intro.is_some());
+            assert_eq!(surface.recreated, 1);
             surface.animate().unwrap();
             surface.stop_presenting(false);
             assert!(surface.surface.is_some() && surface.worker.is_none());

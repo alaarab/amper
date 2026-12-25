@@ -53,7 +53,9 @@ Native builds other than Android present coal and lend the surface to a renderin
 game construction and renderer setup. The thread keeps presenting at 30 fps
 during a long load. The first game acquisition takes back
 the surface, pipeline and clock. The shell composites the remaining animation
-over the game before presenting.
+over the game before presenting. If the intro loses its surface, the shell
+keeps the animation clock and recreates the surface under the same retry
+limit as a game frame.
 
 Android keeps the surface on the event-loop thread so it can release the
 window before suspension returns. It shows coal during synchronous setup,
