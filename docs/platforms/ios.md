@@ -59,7 +59,8 @@ trip to the app switcher cannot leave an old frame around the game.
 `amper_input::TouchControls` and re-places them when the window turns. A
 finger a control captures drives its action like a gamepad stick or key.
 Fingers no control captures arrive as `touches()` and `gestures()`: taps,
-long presses, drags and pinches.
+long presses, drags and pinches. A pinch starts at scale 1 whenever
+either finger is replaced, even between frames.
 
 ## On-screen keyboard
 

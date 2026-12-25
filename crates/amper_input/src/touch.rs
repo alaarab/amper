@@ -720,6 +720,13 @@ impl Input {
         let Some(index) = self.touches.iter().position(|point| point.id == id) else {
             return;
         };
+        // The next contact can reuse this ID before the next sample.
+        if self
+            .pinch
+            .is_some_and(|pinch| pinch.ids.0 == id || pinch.ids.1 == id)
+        {
+            self.pinch = None;
+        }
         let mut point = self.touches.remove(index);
         point.position = position;
         point.logical = logical;
