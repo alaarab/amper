@@ -783,6 +783,75 @@ fn final_view_and_events_arrive_between_snapshots_and_despite_datagram_loss() {
 }
 
 #[test]
+fn completion_survives_a_pending_join_and_reconnect_on_every_snapshot_phase() {
+    for phase in 0..4 {
+        let end = 8 + phase;
+        let mut server = MemServer::for_attached_sessions();
+        let (first, mut link) = server.connect_with(MAX_DATAGRAM, move |packet| {
+            if packet.channel == Some(Channel::Keyframe) && packet.now < time(end - 1) {
+                MemAction::DeliverAfter(time(20))
+            } else {
+                MemAction::DeliverAfter(Duration::ZERO)
+            }
+        });
+        let mut game = authority(4, false, false);
+        game.replicator().end = Some(end as Tick);
+        game.attach(first, 0, CONFIG, Duration::ZERO).unwrap();
+        let mut player = session();
+        for step in 0..end {
+            pump(&mut game, &mut server, &mut link, &mut player, step);
+        }
+        let final_view = player.snapshots().newest().unwrap();
+        assert_eq!(final_view.tick, end as Tick);
+        assert_eq!(final_view.view.fixed.0, Some(end as Tick));
+        assert_eq!(
+            player
+                .events()
+                .iter()
+                .map(|due| due.event)
+                .collect::<Vec<_>>(),
+            (1..=end as Tick).collect::<Vec<_>>()
+        );
+
+        let (replacement, mut second) = server.connect();
+        assert_eq!(
+            game.attach(replacement, 0, CONFIG, time(end)).unwrap(),
+            Some(first)
+        );
+        player.rejoin();
+        pump(&mut game, &mut server, &mut second, &mut player, end);
+        let restored = player.snapshots().newest().unwrap();
+        assert_eq!((restored.seq, restored.tick), (0, end as Tick));
+        assert_eq!(restored.view.fixed.0, Some(end as Tick));
+        assert!(player.events().is_empty());
+        assert_eq!(game.counters().steps, end);
+    }
+}
+
+#[test]
+fn explicit_finish_delivers_the_last_step_once_without_advancing_the_world() {
+    for end in [5, 6] {
+        let mut server = MemServer::for_attached_sessions();
+        let (conn, mut link) = server.connect();
+        let mut game = authority(2, false, false);
+        game.attach(conn, 0, CONFIG, Duration::ZERO).unwrap();
+        let mut player = session();
+        let mut received = Vec::new();
+        for step in 0..end + 20 {
+            if step == end {
+                game.finish();
+            }
+            pump(&mut game, &mut server, &mut link, &mut player, step);
+            received.extend(player.events().iter().map(|due| due.event));
+        }
+        assert_eq!(received, (1..=end as Tick).collect::<Vec<_>>());
+        assert_eq!(player.snapshots().newest().unwrap().tick, end as Tick);
+        assert_eq!(player.counters().malformed, 0);
+        assert_eq!(game.counters().steps, end);
+    }
+}
+
+#[test]
 fn reliable_events_with_24_bit_ages_arrive_in_snapshots() {
     let mut server = MemServer::for_attached_sessions();
     let (conn, mut link) = server.connect();
