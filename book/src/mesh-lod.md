@@ -27,3 +27,5 @@
    Each entry has an error in local units and an index list. Divide its
    length by three to count triangles. Clear `model.lods` before upload to
    compare against full detail or before replacing geometry.
+   When splitting authored levels with `write_zpak_lod`, use the original mesh
+   ordinals in `model.lods`. Each pack renumbers the entries with its meshes.
