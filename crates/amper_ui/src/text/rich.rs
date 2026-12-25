@@ -46,9 +46,12 @@ impl Layout {
 /// right and the right edge for Arabic or Hebrew.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TextAlign {
+    /// At the edge where reading starts.
     #[default]
     Start,
+    /// In the middle.
     Center,
+    /// At the edge where reading ends.
     End,
 }
 

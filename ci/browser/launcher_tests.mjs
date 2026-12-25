@@ -43,6 +43,7 @@ test("the offline worker answers from its own version and drops older ones", asy
   const scope = "https://games.test/cats/";
   const stores = new Map();
   const handlers = {};
+  const checked = [];
   const store = () => {
     const files = new Map();
     return {
@@ -66,11 +67,12 @@ test("the offline worker answers from its own version and drops older ones", asy
     delete: async name => stores.delete(name),
   };
   vm.runInNewContext(
-    `const VERSION = "new"; const FILES = ["./", "./a.ogg"];${read("crates/amper_tools/src/export/desktop/offline.js")}`,
+    `const VERSION = "new"; const FILES = ["./", "./a.ogg"];
+     const INTEGRITY = {"./": "sha256-page", "./a.ogg": "sha256-sound"};${read("crates/amper_tools/src/export/desktop/offline.js")}`,
     {
       self: { registration: { scope }, addEventListener: (name, run) => { handlers[name] = run; } },
       caches, Response, Number, Math,
-      Request: class { constructor(url) { this.url = url; } },
+      Request: class { constructor(url, options) { this.url = url; checked.push([url, options.integrity]); } },
       fetch: async () => new Response("network"),
     },
   );
@@ -82,6 +84,7 @@ test("the offline worker answers from its own version and drops older ones", asy
   await caches.open(`amper ${scope} old`);
   await caches.open("amper https://games.test/dogs/ old");
   await fire("install");
+  assert.deepEqual(checked, [["./", "sha256-page"], ["./a.ogg", "sha256-sound"]]);
   await fire("activate");
   assert.deepEqual([...stores.keys()], ["amper https://games.test/dogs/ old", `amper ${scope} new`]);
 

@@ -4491,6 +4491,7 @@ pub(crate) struct TextureUpload {
 }
 
 impl TextureUpload {
+    /// Creates the texture. Its pixels follow in steps.
     pub fn new(uploads: &AssetUploads<'_>, source: amper_assets::Texture) -> Result<Self, Error> {
         amper_client_core::heap_scope!(TextureStream);
         let device = uploads.gpu.device;

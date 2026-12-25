@@ -162,6 +162,7 @@ impl Path {
         }
     }
 
+    /// The recorded path of a layer whose particles stay in the world, if it has one.
     pub fn for_layer<'a>(
         paths: &'a [Self],
         index: usize,
@@ -188,6 +189,7 @@ impl Path {
         (from.lerp(to, t), a.rotation.lerp(b.rotation, t))
     }
 
+    /// The memory the recorded points take.
     pub fn cpu_bytes(&self) -> usize {
         amper_client_core::vec_bytes(&self.points)
     }
