@@ -934,7 +934,7 @@ impl SceneAdapter for JsonScene {
         if next.source.as_ref() == Some(&*saved) && next.entities == self.entities {
             return Ok(false);
         }
-        if self.encode()? != *saved {
+        if self.animation.is_pending() || self.sequence.is_pending() || self.encode()? != *saved {
             return Err(io::Error::other(
                 "External changes pending. Local edits kept.",
             ));
@@ -1641,6 +1641,35 @@ fn stale_history_never_applies_an_earlier_group() {
     history.redo.push(group("second", Some(2)));
     assert!(history.redo(&mut scene).is_err());
     assert!(scene.read("first").is_some());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn external_reload_keeps_pending_sidecars_even_with_unchanged_scene_bytes() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("scene.json");
+    for extension in ["anim.json", "sequence.json"] {
+        let mut disk = JsonScene::new(path.clone(), Default::default());
+        disk.spawn("a", Entity::default())?;
+        let saved = disk.save()?;
+        let mut scene = JsonScene::load_checked(&path)?;
+        let draft = |scene: &JsonScene| {
+            if extension == "anim.json" {
+                scene.animation_draft().unwrap().clone()
+            } else {
+                scene.sequence_draft().unwrap().clone()
+            }
+        };
+        let keys = br#"{"tracks":[]}"#;
+        draft(&scene).stage(&path.with_extension(extension), None, keys)?;
+        assert_eq!(scene.encode()?, saved);
+        disk.spawn("b", Entity::default())?;
+        disk.save()?;
+        assert!(scene.reload_if_clean().is_err());
+        assert!(scene.read("b").is_none());
+        assert_eq!(draft(&scene).pending()?.as_deref(), Some(keys.as_slice()));
+    }
+    Ok(())
 }
 
 #[cfg(not(target_arch = "wasm32"))]
