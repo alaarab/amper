@@ -179,7 +179,9 @@ impl Clock {
             _ if index == 0 => now,
             (Some(Speed::Seconds(seconds)), _) => previous + seconds,
             // Fixed time counts from the start, so its interval is measured on its own.
-            (Some(Speed::Times(speed)), Source::Fixed { step, .. }) => previous + step * speed,
+            (Some(Speed::Times(speed)), Source::Fixed { step, script }) if script.is_empty() => {
+                previous + step * speed
+            }
             (Some(Speed::Times(speed)), _) => previous + (now - previous) * speed,
             (None, _) => now,
         };
@@ -225,6 +227,17 @@ mod tests {
             &mut Clock::scripted(0.125, vec![0.5, 0.25]),
             &[0.0, 0.5, 0.75, 0.875],
         );
+    }
+
+    #[cfg(all(debug_assertions, feature = "dev", not(target_arch = "wasm32")))]
+    #[test]
+    fn time_controls_scale_scripted_intervals_and_the_fallback() {
+        let mut clock = Clock::scripted(0.125, vec![0.5, 0.25]);
+        clock.set_speed(1.);
+        assert_intervals(&mut clock, &[0., 0.5, 0.75, 0.875]);
+        let mut clock = Clock::scripted(0.125, vec![0.5, 0.25]);
+        clock.set_speed(0.5);
+        assert_intervals(&mut clock, &[0., 0.25, 0.375, 0.4375]);
     }
 
     #[test]

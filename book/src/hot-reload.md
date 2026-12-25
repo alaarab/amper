@@ -157,6 +157,7 @@ cx.time_controls(TimeControls { step: 1.0 / 30.0, ..Default::default() });
 | Backspace | Restart |
 
 `TimeControls` has a field for each key. These keys no longer reach the game, except while you type in a field.
+On a scripted clock, speed scales each scripted interval and then the fallback step.
 
 * Set `step` to the length of your simulation tick.
 * Slow motion shortens each frame's `dt`. A game that adds up `dt` and runs fixed ticks plays out the same, only slower.
