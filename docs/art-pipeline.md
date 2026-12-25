@@ -478,7 +478,8 @@ external software or environment settings. The build provenance describes the
 last actual build.
 
 Editing style alone refreshes the critic packet. Changing triangle budgets reruns
-check. Draft and final reviews have separate records. A missing or modified
+check. Check and pack also track the GLB's external buffers, material images
+and adjacent animation sidecar. Draft and final reviews have separate records. A missing or modified
 output runs its producer again. Check saves the bytes that passed the round trip
 and budgets to `.work/checked.zpak`. Pack verifies the check record and its files
 before reusing those bytes. Deleting the published pack therefore needs no new

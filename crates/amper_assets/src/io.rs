@@ -4,6 +4,17 @@ use amper_client_core::{DataPath, Error, asset_path::relative_uri};
 
 use crate::{AnimSidecar, Model, import, pack::read_zpak_from};
 
+/// External buffers and material images read by a full GLB import, resolved beside the source.
+/// The source itself and any animation sidecar are separate inputs.
+pub fn glb_dependencies(source: &DataPath) -> Result<Vec<PathBuf>, Error> {
+    let glb = crate::import::ParsedGlb::new(&source.read()?)?;
+    let directory = source.as_path().parent().unwrap_or_else(|| Path::new(""));
+    glb.dependencies()
+        .into_iter()
+        .map(|uri| Ok(directory.join(relative_uri(uri)?)))
+        .collect()
+}
+
 /// Synchronous GLB or APAK loading. GLBs use the adjacent .anim.json when no sidecar is given.
 pub fn read_model(source: &DataPath, sidecar: Option<&DataPath>) -> Result<Model, Error> {
     read_model_tracking(source, sidecar, &mut Vec::new(), &|| false)

@@ -90,8 +90,16 @@ impl Step {
             }
             "check" | "pack" => {
                 unit.require(&unit.glb(), "export")?;
-                files.push(unit.glb());
-                files.extend(unit.sidecar());
+                let glb = unit.glb();
+                files.extend(
+                    amper_assets::glb_dependencies(&amper_client_core::DataPath::new(&glb))
+                        .map_err(|e| format!("{}: {e}", glb.display()))?,
+                );
+                let sidecar = glb.with_extension("anim.json");
+                if unit.sidecar().is_some() || sidecar.try_exists().map_err(|e| e.to_string())? {
+                    files.push(sidecar);
+                }
+                files.push(glb);
                 if step == "check" {
                     let record = unit.out.join(provenance::FILE);
                     if record.exists() {
@@ -223,6 +231,46 @@ mod tests {
         let unit = Unit::load(&super::super::sample_dir(), Some(&out)).unwrap();
         fs::create_dir_all(unit.work_dir()).unwrap();
         unit
+    }
+
+    #[test]
+    fn check_and_pack_track_external_buffers_images_and_implicit_sidecars() {
+        let mut unit = fixture("external");
+        unit.config.clips.clear();
+        let dir = unit.export_dir();
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            unit.glb(),
+            json!({
+                "asset": {"version": "2.0"},
+                "buffers": [{"uri": "mesh.bin", "byteLength": 4}],
+                "images": [{"uri": "paint%20map.png"}, {"uri": "unused.png"}],
+                "textures": [{"source": 0}],
+                "materials": [{"pbrMetallicRoughness": {"baseColorTexture": {"index": 0}}}]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let image = dir.join("paint map.png");
+        let buffer = dir.join("mesh.bin");
+        fs::write(&image, "red").unwrap();
+        fs::write(&buffer, "mesh").unwrap();
+        for step in ["check", "pack"] {
+            let key = || Step::new(&unit, step, false, "").unwrap().inputs;
+            let before = key();
+            fs::write(&image, "tan").unwrap();
+            assert_ne!(before, key());
+            fs::write(&image, "red").unwrap();
+            fs::write(&buffer, "data").unwrap();
+            assert_ne!(before, key());
+            fs::write(&buffer, "mesh").unwrap();
+            let sidecar = unit.glb().with_extension("anim.json");
+            fs::write(&sidecar, "{}").unwrap();
+            assert_ne!(before, key());
+            fs::remove_file(sidecar).unwrap();
+            assert_eq!(before, key());
+        }
+        fs::remove_dir_all(unit.out).unwrap();
     }
 
     #[test]
