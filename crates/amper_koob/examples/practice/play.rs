@@ -1,4 +1,4 @@
-//! Amper's practice game with the movement rules in Juice. The rest of it, the network, the
+//! Amper's practice game with the movement rules in Koob. The rest of it, the network, the
 //! prediction and the drawing, is the same source as amper_client's example.
 //!
 //! `--check` compares these rules with the ones in Rust.
@@ -7,7 +7,7 @@
 #[path = "../../../amper_client/examples/practice/main.rs"]
 mod practice;
 
-use juice::{Quick, Script};
+use koob::{Quick, Script};
 use practice::rules::{BUILT_IN, Checkpoint, Command, Held, Moves};
 use std::sync::{LazyLock, Mutex};
 
@@ -103,10 +103,10 @@ fn check() {
         assert_eq!(whole(a), whole(b), "tick {tick}");
     }
     println!(
-        "{} ticks of random commands: the same in Rust and in Juice",
+        "{} ticks of random commands: the same in Rust and in Koob",
         commands.len()
     );
-    for (name, run) in [("Rust", BUILT_IN.step), ("Juice", step as fn(_, _) -> _)] {
+    for (name, run) in [("Rust", BUILT_IN.step), ("Koob", step as fn(_, _) -> _)] {
         let start = std::time::Instant::now();
         let end = commands.iter().fold(Checkpoint::default(), |a, &c| {
             std::hint::black_box(run)(a, c)

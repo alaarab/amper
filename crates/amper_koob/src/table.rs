@@ -1,7 +1,7 @@
 //! A list of the rules that has a row for each object with a component.
 use crate::Error;
 use amper_edit::{Component, Field, Value as Edit};
-use juice::{Script, Value};
+use koob::{Script, Value};
 use std::collections::BTreeMap;
 
 /// One field of all rows.

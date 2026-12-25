@@ -1,12 +1,12 @@
-//! Game rules in Juice. One program has the rules of the whole game, and a call of its `update`
+//! Game rules in Koob. One program has the rules of the whole game, and a call of its `update`
 //! is one step for all objects at once.
 //!
 //! ```no_run
 //! # fn play(
 //! #     scene: &mut dyn amper_edit::SceneAdapter,
-//! #     host: &mut dyn amper_juice::Host,
-//! # ) -> Result<(), amper_juice::Error> {
-//! let mut rules = amper_juice::Rules::open("rules")?;
+//! #     host: &mut dyn amper_koob::Host,
+//! # ) -> Result<(), amper_koob::Error> {
+//! let mut rules = amper_koob::Rules::open("rules")?;
 //! loop {
 //!     if let Err(mistake) = rules.poll() {
 //!         eprintln!("{mistake}"); // The rules from before the mistake go on.
@@ -16,9 +16,9 @@
 //! # }
 //! ```
 //!
-//! `amper.juice` says what the rules get and what they can call.
+//! `amper.koob` says what the rules get and what they can call.
 //!
-//! Juice compiles for 64-bit x86 Linux for now, so this crate is empty on every other target.
+//! Koob compiles for 64-bit x86 Linux for now, so this crate is empty on every other target.
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod table;
 mod view;
@@ -29,7 +29,7 @@ use amper_physics::{
     rapier::prelude::{QueryFilter, Ray, RigidBodyType},
 };
 pub use amper_script::{Effect, Host, Physics};
-use juice::{Engine, Script, Value};
+use koob::{Engine, Script, Value};
 use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},
@@ -40,7 +40,7 @@ pub use view::Pose;
 use view::View;
 
 /// What the rules get from Amper. [`Rules::open`] puts it beside them.
-pub const TYPES: &str = include_str!("amper.juice");
+pub const TYPES: &str = include_str!("amper.koob");
 const SECONDS: f64 = 1.0 / 60.0;
 
 /// What went wrong, with the file and line if it was in the rules.
@@ -382,7 +382,7 @@ fn tables(script: &Script) -> Result<Vec<Table>, String> {
 }
 
 fn write_types(folder: &Path) -> Result<(), Error> {
-    let file = folder.join("amper.juice");
+    let file = folder.join("amper.koob");
     if std::fs::read_to_string(&file).is_ok_and(|text| text == TYPES) {
         return Ok(());
     }

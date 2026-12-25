@@ -2,7 +2,7 @@
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #![allow(clippy::disallowed_methods, reason = "tests write their own rules")]
 use amper_edit::{Component, Entity, JsonScene, Value};
-use amper_juice::{Effect, Host, Physics, Rules};
+use amper_koob::{Effect, Host, Physics, Rules};
 use amper_physics::rapier::prelude::*;
 use std::sync::{Arc, Mutex};
 
@@ -60,7 +60,7 @@ impl Host for Player {
 }
 fn setup(rules: &str) -> (tempfile::TempDir, Rules, JsonScene) {
     let folder = tempfile::tempdir().unwrap();
-    std::fs::write(folder.path().join("rules.juice"), rules).unwrap();
+    std::fs::write(folder.path().join("rules.koob"), rules).unwrap();
     let rules = Rules::open(folder.path()).unwrap();
     let mut ship = Entity::default();
     ship.components.insert(
@@ -134,7 +134,7 @@ fn a_mistake_changes_nothing() {
     }
     let (entities, effects) = (scene.entities.clone(), host.1.len());
     let e = rules.tick(&mut scene, &mut host).unwrap_err();
-    assert!(e.0.contains("rules.juice:27: there is no item 2"), "{e}");
+    assert!(e.0.contains("rules.koob:27: there is no item 2"), "{e}");
     assert_eq!((&scene.entities, host.1.len()), (&entities, effects));
     assert_eq!(rules.world().get("scene.tick").unwrap().int(), 3);
 }
@@ -216,14 +216,14 @@ fn physics_goes_back_too() {
 #[test]
 fn new_rules_go_on_with_the_same_state() {
     let (folder, mut rules, mut scene) = setup(RULES);
-    let file = folder.path().join("rules.juice");
+    let file = folder.path().join("rules.koob");
     let mut host = Player(vec![("fire", 1), ("right", 1)], vec![]);
     rules.tick(&mut scene, &mut host).unwrap();
     assert!(!rules.poll().unwrap());
     host.0 = vec![("right", 1)];
     // A mistake doesn't stop the game.
     std::fs::write(&file, RULES.replace("s.left--", "s.left = nothing")).unwrap();
-    assert!(rules.poll().unwrap_err().0.contains("rules.juice:"));
+    assert!(rules.poll().unwrap_err().0.contains("rules.koob:"));
     rules.tick(&mut scene, &mut host).unwrap();
     assert_eq!(scene.entities["ship"].transform.translation.x, 2.);
     // Neither does code that compiles and can't take over.

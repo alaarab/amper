@@ -10,7 +10,7 @@ members = [
     "crates/amper_derive",
     "crates/amper_edit",
     "crates/amper_script",
-    "crates/amper_juice",
+    "crates/amper_koob",
     "crates/amper_net",
     "crates/amper_server",
     "crates/amper_lobby",
@@ -143,8 +143,8 @@ debug = "line-tables-only"
 [profile.dev.package."*"]
 debug = false
 
-# The compiler for Juice, so that new rules are there in a few milliseconds.
-[profile.dev.package.juice]
+# The compiler for Koob, so that new rules are there in a few milliseconds.
+[profile.dev.package.koob]
 opt-level = 2
 debug = false
 

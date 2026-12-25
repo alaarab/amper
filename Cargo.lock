@@ -460,7 +460,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "amper_juice"
+name = "amper_koob"
 version = "0.3.22"
 dependencies = [
  "amper_client",
@@ -471,7 +471,7 @@ dependencies = [
  "amper_physics",
  "amper_script",
  "glam 0.34.3",
- "juice",
+ "koob",
  "serde_json",
  "tempfile",
 ]
@@ -4202,25 +4202,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "juice"
-version = "0.1.0"
-source = "git+https://github.com/alaarab/juice?rev=a0120fb2a3452a04843c1a9ab6d9696ab682e6fd#a0120fb2a3452a04843c1a9ab6d9696ab682e6fd"
-dependencies = [
- "ab_glyph",
- "blake3",
- "cc",
- "cranelift-codegen",
- "cranelift-frontend",
- "cranelift-jit",
- "cranelift-module",
- "cranelift-native",
- "notify",
- "resvg",
- "serde_json",
- "tiny-skia 0.12.0",
-]
-
-[[package]]
 name = "khronos-egl"
 version = "6.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4262,6 +4243,25 @@ dependencies = [
  "send_wrapper",
  "symphonia",
  "triple_buffer",
+]
+
+[[package]]
+name = "koob"
+version = "0.1.0"
+source = "git+https://github.com/alaarab/juice?rev=095b3bebb977b19f66d59163744f99b6b88c2684#095b3bebb977b19f66d59163744f99b6b88c2684"
+dependencies = [
+ "ab_glyph",
+ "blake3",
+ "cc",
+ "cranelift-codegen",
+ "cranelift-frontend",
+ "cranelift-jit",
+ "cranelift-module",
+ "cranelift-native",
+ "notify",
+ "resvg",
+ "serde_json",
+ "tiny-skia 0.12.0",
 ]
 
 [[package]]

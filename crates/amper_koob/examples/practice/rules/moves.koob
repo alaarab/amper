@@ -31,7 +31,7 @@ function move(actor: Actor, x: int, z: int, speed: int): Actor {
 }
 function clamped(at: int): int { return Math.max(-LIMIT, Math.min(LIMIT, at)) }
 
-// What must never happen. `juice test` lets the bot below try to get there.
+// What must never happen. `koob test` lets the bot below try to get there.
 never("an actor leaves the arena", (a: Actor) => Math.abs(a.x) > LIMIT || Math.abs(a.z) > LIMIT)
 never("a dodge lasts too long", (a: Actor) => a.dash > DASH_TICKS)
 never("an actor is faster than a dodge", (before: Actor, a: Actor) =>

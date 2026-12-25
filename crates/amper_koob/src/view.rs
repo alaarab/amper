@@ -5,7 +5,7 @@ use crate::{
 };
 use amper_edit::{Document, Entity, History, SceneAdapter, Transform};
 use glam::{Quat, Vec3};
-use juice::{Case, Script, Value};
+use koob::{Case, Script, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Position, rotation and scale, one after another, as a `Place` has them.

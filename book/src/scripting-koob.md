@@ -1,10 +1,10 @@
-# Write a game's rules in Juice
+# Write a game's rules in Koob
 
-`amper_juice` runs rules in Juice, a compiled language with the syntax of TypeScript. One program has the rules
+`amper_koob` runs rules in Koob, a compiled language with the syntax of TypeScript. One program has the rules
 of the whole game, and one call of its `update` is a step for all objects. The [Rhai scripts](scripting.md)
 stay as they are. Both can run in one game, on objects of their own.
 
-1. Put the rules in a folder, such as `rules/game.juice`:
+1. Put the rules in a folder, such as `rules/game.koob`:
 
    ```js
    const FLOAT_BITS = 32
@@ -27,11 +27,11 @@ stay as they are. Both can run in one game, on objects of their own.
 2. Open them and tick them at 60 Hz:
 
    ```rust
-   let mut rules = amper_juice::Rules::open("rules")?;
+   let mut rules = amper_koob::Rules::open("rules")?;
    rules.tick(&mut scene, &mut host)?;
    ```
 
-   `open` writes `amper.juice` into the folder. It has the types and functions that the rules get, with a
+   `open` writes `amper.koob` into the folder. It has the types and functions that the rules get, with a
    line about each.
 
 3. A list in the World whose items have a `thing: int` is a table. `enemies: Enemy[]` has a row for each
@@ -61,10 +61,10 @@ never("an actor leaves the arena", (a: Actor) => Math.abs(a.x) > LIMIT)
 never("a score goes down", (before: State, now: State) => now.score < before.score)
 ```
 
-`juice test FOLDER`, from [Juice's repository](https://github.com/alaarab/juice), lets a bot play up to 1,000 games.
+`koob test FOLDER`, from [Koob's repository](https://github.com/alaarab/juice), lets a bot play up to 1,000 games.
 The bot is a function `bot(state: State, seed: int): Input` beside `start` and `step` or `update`. When a rule
-breaks, the game is cut down to the input that matters and saved in `replays`, and every later `juice test`
-plays it again. `amper_juice`'s `examples/practice/rules` has three such rules.
+breaks, the game is cut down to the input that matters and saved in `replays`, and every later `koob test`
+plays it again. `amper_koob`'s `examples/practice/rules` has three such rules.
 
 ## Change rules while the game runs
 
@@ -73,11 +73,11 @@ field starts as what `start` or `newEnemy` gives it. After a mistake the old rul
 has the file and line.
 
 For [`amper agent`](agent.md), implement `Game::agent_reload`. The agent's `reload` tool calls it on a game that
-is held, and gets the compiler's error if there is one. `amper_juice`'s `practice-juice` example does this:
+is held, and gets the compiler's error if there is one. `amper_koob`'s `practice-koob` example does this:
 
 ```sh
-cargo build -p amper_juice --example practice-juice --features agent
-amper agent -- target/debug/examples/practice-juice --agent
+cargo build -p amper_koob --example practice-koob --features agent
+amper agent -- target/debug/examples/practice-koob --agent
 ```
 
 ## Mistakes and going back
@@ -88,11 +88,11 @@ and input give the same bits on every machine.
 
 ## Speed
 
-`cargo run --release -p amper_juice --example against_rhai` plays the same enemies in both languages, checks
+`cargo run --release -p amper_koob --example against_rhai` plays the same enemies in both languages, checks
 that every pose and effect is the same, and times them. `Rules::tick_alone` leaves the scene out, for a game
 that keeps all of its objects in the World.
 
 ## Limits
 
-Rules in Juice need a 64-bit x86 desktop with Linux for now. They don't run in a browser or on a phone, and the
+Rules in Koob need a 64-bit x86 desktop with Linux for now. They don't run in a browser or on a phone, and the
 editor's script panel and debugger only know Rhai.

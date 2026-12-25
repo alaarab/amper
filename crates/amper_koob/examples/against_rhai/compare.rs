@@ -2,7 +2,7 @@
 //! position and effect at every tick, and times both.
 #![allow(clippy::disallowed_methods, reason = "a benchmark")]
 use amper_edit::{Component, Entity, JsonScene};
-use amper_juice::Rules;
+use amper_koob::Rules;
 use amper_script::{Effect, Host, Runtime};
 use std::{
     collections::BTreeMap,
@@ -42,15 +42,15 @@ pub fn main() {
     for (count, ticks) in [(1, 1000), (100, 400), (1000, 200), (10_000, 50)] {
         let mut rhai = Runtime::default();
         rhai.reload(amper_script::ENEMY).unwrap();
-        let mut juice = Rules::open(folder).unwrap();
-        let enemy = juice.component("Enemy", &["speed"]).unwrap();
+        let mut koob = Rules::open(folder).unwrap();
+        let enemy = koob.component("Enemy", &["speed"]).unwrap();
         let mut a = scene(count, |e| rhai.program().attach(e));
         let mut b = scene(count, |e| {
             e.components.insert("Enemy".into(), enemy.clone());
         });
         let (mut la, mut lb) = (Log::default(), Log::default());
         let mut time = [Duration::ZERO; 2];
-        // With any argument, Juice runs alone.
+        // With any argument, Koob runs alone.
         let mut stopped = if std::env::args().count() > 1 {
             String::from("left out")
         } else {
@@ -65,7 +65,7 @@ pub fn main() {
                 time[0] += s.elapsed();
             }
             let s = Instant::now();
-            juice.tick(&mut b, &mut lb).unwrap();
+            koob.tick(&mut b, &mut lb).unwrap();
             time[1] += s.elapsed();
             if !stopped.is_empty() {
                 continue;
@@ -78,20 +78,20 @@ pub fn main() {
         // The same rules without a scene around them.
         let (s, ticks_alone) = (Instant::now(), 200);
         for _ in 0..ticks_alone {
-            juice.tick_alone(&mut Log::default()).unwrap();
+            koob.tick_alone(&mut Log::default()).unwrap();
         }
         let alone = s.elapsed().as_secs_f64() * 1e6 / f64::from(ticks_alone);
         let us = |d: Duration| d.as_secs_f64() * 1e6 / f64::from(ticks);
         if stopped.is_empty() {
             println!(
-                "{count} enemies, {ticks} ticks, {} effects, all the same: Rhai {:.1} us a tick, Juice {:.1} us, without a scene {alone:.1} us",
+                "{count} enemies, {ticks} ticks, {} effects, all the same: Rhai {:.1} us a tick, Koob {:.1} us, without a scene {alone:.1} us",
                 la.0.len(),
                 us(time[0]),
                 us(time[1])
             );
         } else {
             println!(
-                "{count} enemies: Rhai stops: {stopped},, Juice {:.1} us, without a scene {alone:.1} us",
+                "{count} enemies: Rhai stops: {stopped},, Koob {:.1} us, without a scene {alone:.1} us",
                 us(time[1])
             );
         }

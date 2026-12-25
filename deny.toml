@@ -38,5 +38,5 @@ ignore = true
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-# Juice, the language of amper_juice, comes from its own repository.
+# Koob, the language of amper_koob, comes from its own repository.
 allow-git = ["https://github.com/alaarab/juice"]
