@@ -668,6 +668,86 @@ fn unrelated_geometry_and_morphs_keep_the_static_instance_buffer() -> Result<(),
 }
 
 #[test]
+fn mip_and_pose_updates_need_no_new_static_uploads_or_pipelines() -> Result<(), Error> {
+    let (device, queue) = device()?;
+    // Exercise eager preparation and the on-demand policy used by browsers.
+    for (preset, on_demand) in [(Preset::Mobile, false), (Preset::Medium, true)] {
+        let mut setup = setup();
+        setup.pipelines_on_demand(on_demand);
+        let placements = [(at(0., 0.), Look::default())]
+            .into_iter()
+            .chain(far_slabs(1000));
+        let scene = scene_of(setup.build_static_world(&world(placements)));
+        let renderer = Renderer::new(&GpuCx::new(&device, &queue), FORMAT, preset, &setup)?;
+        let mut stage = Stage {
+            device: device.clone(),
+            queue: queue.clone(),
+            renderer,
+        };
+        let mut model = square(0.3);
+        model.meshes[0].primitives[0].material = Some(0);
+        model.materials.push(amper_assets::Material {
+            base_color_texture: Some(amper_assets::TextureRef {
+                texture: 0,
+                uv_set: 0,
+                wrap: [amper_assets::Wrap::Clamp; 2],
+                min_filter: None,
+                mag_filter: None,
+            }),
+            ..Default::default()
+        });
+        stage.stream(SLAB, 1, model)?;
+        assert_eq!(stage.shoot(&scene, Vec3::ZERO)?.static_resolved, 1002);
+        let counts = stage.renderer.pipeline_counts();
+        let layout = amper_assets::TextureLayout {
+            width: 4,
+            height: 4,
+            levels: 3,
+            format: amper_assets::TextureFormat::Rgba8,
+        };
+        for level in (0..layout.levels).rev() {
+            let side = layout.width >> level;
+            stage.renderer.asset_event(
+                &GpuCx::new(&device, &queue),
+                AssetEvent::MipReady {
+                    id: SLAB,
+                    revision: 1,
+                    texture: 0,
+                    level,
+                    layout,
+                    lease: None,
+                    mip: amper_assets::Mip {
+                        width: side,
+                        height: side,
+                        bytes: vec![255; (side * side * 4) as usize],
+                    },
+                },
+            )?;
+            let pose = square(0.1 + 0.04 * level as f32);
+            assert!(stage.renderer.set_morph_vertices(
+                &device,
+                SLAB,
+                0,
+                0,
+                &pose.meshes[0].primitives[0].vertices,
+            ));
+            let frame = stage.shoot(&scene, Vec3::ZERO)?;
+            assert_eq!(
+                (frame.static_resolved, frame.instance_bytes),
+                (0, 0),
+                "{preset:?} mip {level}"
+            );
+            assert_eq!(
+                stage.renderer.pipeline_counts(),
+                counts,
+                "{preset:?} mip {level}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn a_kept_world_is_resolved_again_when_a_model_arrives_or_is_replaced() -> Result<(), Error> {
     let mut setup = setup();
     setup.set_material_module(SLAB, caster());
