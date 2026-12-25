@@ -741,6 +741,34 @@ fn the_match_lock_confines_the_cursor_only_during_a_match() {
 }
 
 #[test]
+fn equally_specific_chords_on_one_axis_use_the_owners_binding_order() {
+    use KeyCode::{ControlLeft, KeyQ, ShiftLeft};
+    let mut input = Input::default();
+    input.load_actions(&DataPath::from_bytes("axis.json", br#"{"contexts":{
+        "menu":{"active":false,"actions":{
+            "other":{"kind":"button","bindings":[{"device":"keyboard_mouse","control":"Shift+KeyQ"}]}
+        }},
+        "game":{"actions":{
+            "turn":{"kind":"axis1","handoff":"carry","bindings":[
+                {"device":"keyboard_mouse","control":"Control+KeyQ:+x"},
+                {"device":"keyboard_mouse","control":"Shift+KeyQ:-x"}
+            ]}
+        }}
+    }}"#.as_slice(), 0)).unwrap();
+    let turn = input.action("turn");
+    let held = [(ShiftLeft, true), (ControlLeft, true), (KeyQ, true)];
+    assert_eq!(frame(&mut input, &held, ["turn"]), [(1, 0)]);
+    assert_eq!(input.state().axis(turn), Vec2::X);
+
+    let game = input.context("game").unwrap();
+    input.set_context(game, false);
+    frame(&mut input, &[], ["turn"]);
+    input.set_context(game, true);
+    frame(&mut input, &[], ["turn"]);
+    assert_eq!(input.state().axis(turn), Vec2::X);
+}
+
+#[test]
 fn two_satisfied_chords_that_do_not_nest_give_the_press_to_one() {
     use KeyCode::{ControlLeft, KeyQ, ShiftLeft};
     let mut input = Input::default();
