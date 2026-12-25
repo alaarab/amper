@@ -193,6 +193,32 @@ fn modal_focus_and_composition_commit_use_the_bound_text_slot() {
 }
 
 #[test]
+fn a_failed_cut_preserves_the_selection_and_emits_no_change() {
+    use amper_ui::{KeyStroke, NativeIme};
+    use winit::keyboard::{KeyCode, NamedKey};
+
+    let mut ui = Ui::default();
+    let text = ui.model().declare("player", Kind::Text);
+    ui.model().set_text(text, "keep");
+    let modal = ui
+        .load_screen(&screen(
+            r#"{
+        "screen":"name","layer":"modal","default_focus":"input",
+        "root":{"text_input":{"id":"input","bind":"player","on":{"change":"edit"}}}
+    }"#,
+        ))
+        .unwrap();
+    ui.push(modal);
+    ui.layout([1920, 1080]);
+    assert!(ui.edit(ImeEdit::SelectAll));
+    let key = KeyStroke::named(KeyCode::KeyX, NamedKey::Cut, true);
+    assert!(NativeIme::default().key(&mut ui, &key, &mut ()));
+    assert_eq!(ui.edit_value(), Some(("keep", 0..4)));
+    assert_eq!(ui.values().text(text), Some("keep"));
+    assert!(ui.actions().is_empty());
+}
+
+#[test]
 fn long_text_grows_its_slot_instead_of_truncating() {
     let mut ui = Ui::default();
     let model = ui.model();

@@ -6,6 +6,8 @@
    The field holds 1024 UTF-8 bytes. An edit uses the space left after
    removing the selection. Any part that does not fit stays out of the field.
    Check `ui.take_edit_rejected()` to tell the player when an insertion was cut short.
+   Cut keeps the selection if the clipboard reports a failed write. Custom clipboard
+   providers that can fail should report the result through `Clipboard::try_copy`.
    On desktop, hold Ctrl (Option on Mac) and press Left or Right to move by word.
    Press Ctrl+Z (Command+Z on Mac) to undo and Ctrl+Y or Ctrl+Shift+Z to redo.
    Typing goes back a word at a time. The field remembers 64 steps and forgets

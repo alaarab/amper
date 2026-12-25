@@ -279,6 +279,13 @@ pub trait Clipboard {
     /// The clipboard's text, or `None` when it is empty, holds no text, or is unavailable.
     fn paste(&mut self) -> Option<String>;
     fn copy(&mut self, text: &str);
+
+    /// Whether a write succeeded. Override this for a fallible clipboard so a failed
+    /// cut keeps its selection. Existing providers are assumed to accept writes.
+    fn try_copy(&mut self, text: &str) -> bool {
+        self.copy(text);
+        true
+    }
 }
 
 /// No clipboard: paste types nothing and copy is dropped.
@@ -288,6 +295,10 @@ impl Clipboard for () {
     }
 
     fn copy(&mut self, _: &str) {}
+
+    fn try_copy(&mut self, _: &str) -> bool {
+        false
+    }
 }
 
 /// Text entry from winit window events: typed text, editing keys, key repeat and IME
@@ -517,8 +528,7 @@ fn copy(ui: &mut Ui, clipboard: &mut dyn Clipboard, cut: bool) -> bool {
     let Some((value, selection)) = ui.edit_value().filter(|(_, range)| !range.is_empty()) else {
         return true;
     };
-    clipboard.copy(&value[selection]);
-    if cut {
+    if clipboard.try_copy(&value[selection]) && cut {
         ui.edit(ImeEdit::Delete { backwards: true });
     }
     true
