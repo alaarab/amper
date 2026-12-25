@@ -170,3 +170,32 @@ fn reordered_fields_cannot_replace_working_movement() {
         let _: Step = script.quick("step").unwrap();
     }
 }
+
+#[test]
+fn only_the_dodge_bit_starts_a_dash() {
+    for press in u8::MIN..=u8::MAX {
+        let command = Command {
+            press,
+            ..Command::default()
+        };
+        let expected = (practice::rules::BUILT_IN.step)(Checkpoint::default(), command);
+        let actual = step(Checkpoint::default(), command);
+        assert_eq!(
+            (
+                actual.x,
+                actual.z,
+                actual.dash,
+                actual.dash_x,
+                actual.dash_z
+            ),
+            (
+                expected.x,
+                expected.z,
+                expected.dash,
+                expected.dash_x,
+                expected.dash_z
+            ),
+            "press {press}"
+        );
+    }
+}
