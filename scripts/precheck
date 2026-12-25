@@ -22,6 +22,7 @@ if [[ $(uname) == Linux ]]; then bash scripts/test-seeded-checkout.sh; fi
 bash ci/game-names.sh
 python3 ci/test-game-perf.py
 python3 ci/test-boot-matrix.py
+python3 ci/test-notices.py
 while IFS= read -r -d '' script; do
   bash -n "$script"
 done < <(git ls-files -z -- '*.sh' scripts/precheck)

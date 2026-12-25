@@ -369,8 +369,29 @@ fn write_ktx(
 }
 
 pub(super) fn downsample(mip: &Mip, usage: TextureUsage) -> Mip {
-    let (width, height) = ((mip.width / 2).max(1), (mip.height / 2).max(1));
+    let [width, height] = next_size(mip);
     let mut bytes = Vec::with_capacity(width as usize * height as usize * 4);
+    downsample_rows(mip, usage, 0..height, &mut bytes);
+    Mip {
+        width,
+        height,
+        bytes,
+    }
+}
+
+/// The size of the level below `mip`.
+pub(super) fn next_size(mip: &Mip) -> [u32; 2] {
+    [mip.width, mip.height].map(|side| (side / 2).max(1))
+}
+
+/// Appends `rows` of the level below `mip` to `bytes`. No row depends on another.
+pub(super) fn downsample_rows(
+    mip: &Mip,
+    usage: TextureUsage,
+    rows: Range<u32>,
+    bytes: &mut Vec<u8>,
+) {
+    let [width, height] = next_size(mip);
     let (to_linear, to_srgb) = (&*LINEAR, &*SRGB);
     let stride = mip.width as usize * 4;
     let columns: Vec<_> = (0..width)
@@ -379,7 +400,7 @@ pub(super) fn downsample(mip: &Mip, usage: TextureUsage) -> Mip {
             edge(x)..edge(x + 1)
         })
         .collect();
-    for y in 0..height {
+    for y in rows {
         let rows = (y * mip.height / height) as usize..((y + 1) * mip.height / height) as usize;
         let rows = &mip.bytes[rows.start * stride..rows.end * stride];
         for column in &columns {
@@ -415,11 +436,6 @@ pub(super) fn downsample(mip: &Mip, usage: TextureUsage) -> Mip {
             };
             bytes.extend(pixel.map(|v| (v * 255.0).round() as u8));
         }
-    }
-    Mip {
-        width,
-        height,
-        bytes,
     }
 }
 

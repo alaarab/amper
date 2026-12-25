@@ -1,0 +1,390 @@
+//! Game rules in Koob. One program has the rules of the whole game, and a call of its `update`
+//! is one step for all objects at once.
+//!
+//! ```no_run
+//! # fn play(
+//! #     scene: &mut dyn amper_edit::SceneAdapter,
+//! #     host: &mut dyn amper_koob::Host,
+//! # ) -> Result<(), amper_koob::Error> {
+//! let mut rules = amper_koob::Rules::open("rules")?;
+//! loop {
+//!     if let Err(mistake) = rules.poll() {
+//!         eprintln!("{mistake}"); // The rules from before the mistake go on.
+//!     }
+//!     rules.tick(scene, host)?;
+//! }
+//! # }
+//! ```
+//!
+//! `amper.koob` says what the rules get and what they can call.
+//!
+//! Koob compiles for 64-bit x86 Linux for now, so this crate is empty on every other target.
+#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod table;
+mod view;
+use amper_edit::{Component, SceneAdapter};
+use amper_physics::{
+    Snapshot, World,
+    character::Character,
+    rapier::prelude::{QueryFilter, Ray, RigidBodyType},
+};
+pub use amper_script::{Effect, Host, Physics};
+use koob::{Engine, Script, Value};
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+};
+use table::Table;
+pub use view::Pose;
+use view::View;
+
+/// What the rules get from Amper. [`Rules::open`] puts it beside them.
+pub const TYPES: &str = include_str!("amper.koob");
+const SECONDS: f64 = 1.0 / 60.0;
+
+/// What went wrong, with the file and line if it was in the rules.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Error(
+    /// The message.
+    pub String,
+);
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for Error {}
+impl From<String> for Error {
+    fn from(e: String) -> Self {
+        Self(e)
+    }
+}
+impl From<std::io::Error> for Error {
+    fn from(e: std::io::Error) -> Self {
+        Self(e.to_string())
+    }
+}
+
+/// What the rules reach while they run.
+#[derive(Default)]
+struct Reach {
+    physics: Option<Arc<Mutex<Physics>>>,
+    /// The objects' names by number.
+    names: Vec<String>,
+    /// The world from before the first change in this step.
+    before: Option<Snapshot>,
+}
+
+/// The rules of a game, and the state that they keep.
+pub struct Rules {
+    script: Script,
+    world: Value,
+    view: View,
+    tables: Vec<Table>,
+    reach: Arc<Mutex<Reach>>,
+    /// Signals from outside since the last step.
+    signals: BTreeSet<String>,
+}
+
+/// What one step comes to, before anything else has it.
+struct Step {
+    world: Value,
+    /// The objects' names, if any object is new or gone.
+    names: Option<Vec<String>>,
+    /// Each with the number of the object that it is for.
+    effects: Vec<(i64, Effect)>,
+}
+
+/// The rules' whole state at one moment. It shares its memory with the state that goes on from
+/// there until one of them changes.
+#[derive(Clone)]
+pub struct Moment(Value);
+
+fn engine(reach: &Arc<Mutex<Reach>>) -> Engine {
+    let mut engine = Engine::default();
+    let shared = reach.clone();
+    engine.give(
+        "Amper.raycast",
+        move |(from, direction, length): ([f32; 3], [f32; 3], f64)| -> f64 {
+            let zero = direction == [0.; 3];
+            let finite = from.iter().chain(&direction).all(|x| x.is_finite());
+            if zero || !finite || !(0.0..=f64::from(f32::MAX)).contains(&length) {
+                return -1.0;
+            }
+            let reach = shared.lock().unwrap();
+            let Some(physics) = &reach.physics else {
+                return -1.0;
+            };
+            let ray = Ray::new(from.into(), direction.into());
+            let world = &physics.lock().unwrap().world;
+            world
+                .raycast(&ray, length as f32, QueryFilter::default())
+                .map_or(-1.0, |(_, hit)| f64::from(hit.time_of_impact))
+        },
+    );
+    let shared = reach.clone();
+    engine.give(
+        "Amper.slide",
+        move |(thing, velocity): (i64, [f32; 3])| -> [f32; 3] {
+            slide(&mut shared.lock().unwrap(), thing, velocity).unwrap_or_default()
+        },
+    );
+    engine
+}
+fn slide(reach: &mut Reach, thing: i64, velocity: [f32; 3]) -> Option<[f32; 3]> {
+    let Reach {
+        physics,
+        names,
+        before,
+    } = reach;
+    let mut physics = physics.as_ref()?.lock().unwrap();
+    let name = names.get(usize::try_from(thing).ok()?)?;
+    let &collider = physics.characters.get(name)?;
+    let world = &mut physics.world;
+    let body = world.bodies.get(world.colliders.get(collider)?.parent()?)?;
+    if body.body_type() != RigidBodyType::KinematicPositionBased
+        || !velocity.iter().all(|x| x.is_finite())
+    {
+        return None;
+    }
+    before.get_or_insert_with(|| world.snapshot());
+    let moved = Character::default().move_and_slide(world, collider, velocity.into());
+    Some(moved.translation.into())
+}
+
+impl Rules {
+    /// Compiles the rules in a folder and calls their `start`.
+    ///
+    /// # Errors
+    /// Says what is wrong in the rules, and where.
+    pub fn open(folder: impl Into<PathBuf>) -> Result<Self, Error> {
+        let folder = folder.into();
+        write_types(&folder)?;
+        let reach = Arc::<Mutex<Reach>>::default();
+        let script = Script::load_with(folder, engine(&reach))?;
+        Ok(Self {
+            tables: tables(&script)?,
+            world: script.call("start", [])?,
+            view: View::default(),
+            signals: BTreeSet::new(),
+            script,
+            reach,
+        })
+    }
+
+    /// Compiles again if a file has changed, and goes on with the same state. Returns whether it
+    /// did. A field that is new starts as what `start` gives it, or `newEnemy` in a row.
+    ///
+    /// # Errors
+    /// Says what is wrong in the new rules. The old ones stay in use.
+    pub fn poll(&mut self) -> Result<bool, Error> {
+        let old = &self.world;
+        let next = self.script.reload_with(|script| {
+            let tables = tables(script)?;
+            let fresh = script.call("start", [])?;
+            let mut world = script.adopt_into(old, Some(fresh))?;
+            for table in &tables {
+                table.adopt(old, &mut world, script)?;
+            }
+            Ok((world, tables))
+        })?;
+        let changed = next.is_some();
+        if let Some(next) = next {
+            (self.world, self.tables) = next;
+        }
+        Ok(changed)
+    }
+
+    /// Lets the rules use this physics world. Whoever owns it steps it.
+    pub fn physics(&mut self, physics: Arc<Mutex<Physics>>) {
+        self.reach.lock().unwrap().physics = Some(physics);
+    }
+    /// Sends a signal that the rules hear in the next step.
+    pub fn signal(&mut self, name: &str) {
+        self.signals.insert(name.into());
+    }
+    /// Sets what `Amper.random` gives.
+    ///
+    /// # Errors
+    /// Fails if the world has no `scene`.
+    pub fn seed(&mut self, seed: i64) -> Result<(), Error> {
+        Ok(self.world.set("scene.seed", seed)?)
+    }
+    /// The rules' state, to read parts of it by path, as in `rules.world().get("score")`.
+    pub fn world(&self) -> &Value {
+        &self.world
+    }
+
+    /// Remembers this moment. It costs next to nothing.
+    pub fn save(&self) -> Moment {
+        Moment(self.world.clone())
+    }
+    /// Goes back to a moment, and puts the scene's objects back to where they were.
+    ///
+    /// # Errors
+    /// Fails if the scene refuses a change, or if the moment is from before a reload.
+    pub fn restore(&mut self, moment: &Moment, scene: &mut dyn SceneAdapter) -> Result<(), Error> {
+        let world = self.script.adopt(&moment.0)?;
+        let names = world.read("scene.names", "")?;
+        self.view
+            .publish(&world, Some(names), &mut self.tables, scene)?;
+        self.reach.lock().unwrap().names = self.view.names();
+        self.world = world;
+        Ok(())
+    }
+
+    /// One step: takes in what else changed in the scene, runs `update`, and writes back what
+    /// that changed.
+    ///
+    /// # Errors
+    /// Says where the rules failed. The scene, the physics and the rules' state are then as they
+    /// were before, and the host got no effects.
+    pub fn tick(&mut self, scene: &mut dyn SceneAdapter, host: &mut dyn Host) -> Result<(), Error> {
+        if self
+            .view
+            .pull(&mut self.world, &mut self.tables, scene, &self.script)?
+        {
+            self.reach.lock().unwrap().names = self.view.names();
+        }
+        self.advance(host, Some(scene))
+    }
+
+    /// The same without a scene, for a game whose objects are all in the rules' world. This
+    /// skips most of the work around `update`. [`Rules::poses`] has what a renderer needs.
+    ///
+    /// # Errors
+    /// Says where the rules failed. Nothing has changed then.
+    pub fn tick_alone(&mut self, host: &mut dyn Host) -> Result<(), Error> {
+        self.advance(host, None)
+    }
+
+    fn advance(
+        &mut self,
+        host: &mut dyn Host,
+        scene: Option<&mut dyn SceneAdapter>,
+    ) -> Result<(), Error> {
+        if !self.signals.is_empty() {
+            let heard: Vec<String> = self.world.read("scene.signals", "")?;
+            self.signals.extend(heard);
+            let all = std::mem::take(&mut self.signals);
+            self.world
+                .write("scene.signals", "", all.into_iter().collect())?;
+        }
+        let names = host.actions();
+        let values: Vec<i64> = names.iter().map(|name| host.input(name)).collect();
+        let mut step = self.step(names, values);
+        if let (Ok(step), Some(scene)) = (&mut step, scene) {
+            let names = step.names.clone();
+            if let Err(e) = self
+                .view
+                .publish(&step.world, names, &mut self.tables, scene)
+            {
+                return self.undo(e);
+            }
+        }
+        let step = match step {
+            Ok(step) => step,
+            Err(e) => return self.undo(e),
+        };
+        self.world = step.world;
+        let mut reach = self.reach.lock().unwrap();
+        reach.before = None;
+        // An object that is gone still has its name in the effects of its last step.
+        let old = match step.names {
+            Some(names) => std::mem::replace(&mut reach.names, names),
+            None => vec![],
+        };
+        for (thing, effect) in step.effects {
+            let n = usize::try_from(thing).unwrap_or(usize::MAX);
+            let mut names = [&reach.names, &old].into_iter().filter_map(|v| v.get(n));
+            let name = names.find(|name| !name.is_empty());
+            host.effect(name.map_or("", String::as_str), effect);
+        }
+        Ok(())
+    }
+    /// Puts the physics back to where they were before this step.
+    fn undo(&self, e: Error) -> Result<(), Error> {
+        let mut reach = self.reach.lock().unwrap();
+        if let (Some(before), Some(physics)) = (reach.before.take(), &reach.physics) {
+            physics.lock().unwrap().world = World::restore(&before);
+        }
+        Err(e)
+    }
+
+    /// Runs `update` on a copy of the state, and takes the commands out of what it returns.
+    fn step(&self, names: Vec<String>, values: Vec<i64>) -> Result<Step, Error> {
+        let mut actions = self.script.make("Actions")?;
+        if !names.is_empty() {
+            actions.write("names", "", names)?;
+            actions.write("values", "", values)?;
+        }
+        let args = [self.world.clone(), actions, SECONDS.into()];
+        let mut world = self.script.call("update", args)?;
+        if !self.script.single() {
+            // The scene has 32 bits for each number, and the rules go on from what it has.
+            let poses: Vec<Pose> = world.read("scene.places", "")?;
+            world.write("scene.places", "", poses)?;
+        }
+        let names = view::settle(&mut world, &self.tables)?;
+        let commands: Vec<view::Command> = world.read("out", "")?;
+        if !commands.is_empty() {
+            world.arrange("out", &[])?;
+        }
+        let effects: Vec<_> = commands.into_iter().filter_map(view::effect).collect();
+        let signals = effects.iter().filter_map(|(_, effect)| match effect {
+            Effect::Signal(name) => Some(name.clone()),
+            _ => None,
+        });
+        let signals: BTreeSet<String> = signals.collect();
+        if !signals.is_empty() || world.len_at("scene.signals")? > 0 {
+            world.write("scene.signals", "", signals.into_iter().collect())?;
+        }
+        let tick = world.get("scene.tick")?.int();
+        world.set("scene.tick", tick + 1)?;
+        Ok(Step {
+            world,
+            names,
+            effects,
+        })
+    }
+
+    /// A component that gives an object a row in the rules' list of `row`, such as `Enemy`. The
+    /// named fields of the row are part of it, so an editor can show and change them.
+    ///
+    /// # Errors
+    /// Fails if the rules have no such list or field.
+    pub fn component(&self, row: &str, fields: &[&str]) -> Result<Component, Error> {
+        let table = self.tables.iter().find(|table| table.row == row);
+        let missing = || Error(format!("the World has no list of {row}"));
+        table.ok_or_else(missing)?.component(&self.script, fields)
+    }
+
+    /// The pose of every object by number, for a renderer that reads them all.
+    ///
+    /// # Errors
+    /// Fails if the world has no `scene`.
+    pub fn poses(&self) -> Result<Vec<Pose>, Error> {
+        Ok(self.world.read("scene.places", "")?)
+    }
+}
+
+/// The tables of these rules, once it is clear that they can run.
+fn tables(script: &Script) -> Result<Vec<Table>, String> {
+    let wanted = ["World", "Actions", "number"].map(String::from).to_vec();
+    if script.signature("update") != Some((wanted, "World".into())) {
+        return Err(
+            "the rules need `function update(world: World, actions: Actions, seconds: number): World`"
+                .into(),
+        );
+    }
+    Table::all(script)
+}
+
+fn write_types(folder: &Path) -> Result<(), Error> {
+    let file = folder.join("amper.koob");
+    if std::fs::read_to_string(&file).is_ok_and(|text| text == TYPES) {
+        return Ok(());
+    }
+    Ok(std::fs::write(file, TYPES)?)
+}

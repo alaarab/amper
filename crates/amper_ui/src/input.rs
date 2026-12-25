@@ -318,7 +318,8 @@ impl NativeIme {
     /// Forward each window event before the action map sees it. Returns true when text
     /// entry consumed it; the host then keeps it from the game's actions. Releases are
     /// never consumed, and Enter and Escape stay with the action map as Accept and Back.
-    /// Paste, copy and cut shortcuts use the host's clipboard.
+    /// Paste, copy and cut shortcuts use the host's clipboard. Undo and redo shortcuts step
+    /// through the field's own edits.
     pub fn event(
         &mut self,
         ui: &mut Ui,
@@ -415,6 +416,8 @@ impl NativeIme {
             Key::Named(NamedKey::Paste) => return paste(ui, clipboard),
             Key::Named(NamedKey::Copy) => return copy(ui, clipboard, false),
             Key::Named(NamedKey::Cut) => return copy(ui, clipboard, true),
+            Key::Named(NamedKey::Undo) => return ui.undo_edit(false),
+            Key::Named(NamedKey::Redo) => return ui.undo_edit(true),
             Key::Character(c) if shortcut => {
                 // Non-Latin layouts keep the shortcut on the Latin key's position.
                 let is = |letter: &str, code| {
@@ -429,6 +432,10 @@ impl NativeIme {
                     return copy(ui, clipboard, false);
                 } else if is("x", KeyCode::KeyX) {
                     return copy(ui, clipboard, true);
+                } else if is("z", KeyCode::KeyZ) {
+                    return ui.undo_edit(extend);
+                } else if is("y", KeyCode::KeyY) {
+                    return ui.undo_edit(true);
                 } else {
                     // Other shortcuts belong to the field, not to game actions.
                     return true;
@@ -524,7 +531,10 @@ fn function_key(key: &web_sys::KeyboardEvent) -> bool {
 #[cfg(target_arch = "wasm32")]
 mod web {
     use super::*;
-    use crate::utf16::{from_utf16, utf16_len};
+    use crate::{
+        tree::{TouchField, TouchTarget},
+        utf16::{from_utf16, utf16_len},
+    };
     use std::{
         cell::{Cell, RefCell},
         rc::Rc,
@@ -532,7 +542,11 @@ mod web {
     use wasm_bindgen::{JsCast, JsValue, closure::Closure};
     use web_sys::{
         CompositionEvent, Event, FocusEvent, HtmlCanvasElement, HtmlInputElement, KeyboardEvent,
+        TouchEvent,
     };
+
+    /// Frames a field has to start being edited after a finger took the keyboard for it.
+    const EARLY_FRAMES: u8 = 3;
 
     enum Edit {
         Preedit(String),
@@ -554,6 +568,34 @@ mod web {
         /// The input took the keyboard and no key has gone down since: a repeat is a key
         /// held from before, which must not type.
         stale_repeat: Cell<bool>,
+        /// What a finger can land on in the last layout. Filled only where `opens_in_touch`.
+        targets: RefCell<Vec<TouchTarget>>,
+        /// The finger that went down on a text field.
+        finger: RefCell<Option<Finger>>,
+        /// The field whose text the input element holds.
+        field: Cell<Option<crate::NodeRef>>,
+        /// The field a finger set the element up for, until the UI edits it.
+        tapped: RefCell<Option<TouchField>>,
+        /// What was typed into `tapped`. `events` can still hold edits of the field before it.
+        ahead: RefCell<Vec<Edit>>,
+        /// Frames left in which the field a finger took the keyboard for may start being edited.
+        early: Cell<u8>,
+        /// The input gives up the keyboard only to take it again at once.
+        refocusing: Cell<bool>,
+        /// The input is being given the keyboard: the canvas has lost it, and the document does
+        /// not name the input as its active element yet.
+        taking: Cell<bool>,
+    }
+
+    struct Finger {
+        id: i32,
+        /// Where it went down, in CSS pixels.
+        start: Vec2,
+        field: TouchField,
+    }
+
+    fn client(touch: &web_sys::Touch) -> Vec2 {
+        Vec2::new(touch.client_x() as f32, touch.client_y() as f32)
     }
 
     type Handler = (&'static str, Closure<dyn FnMut(Event)>);
@@ -565,6 +607,8 @@ mod web {
         input: HtmlInputElement,
         canvas: HtmlCanvasElement,
         handlers: Vec<Handler>,
+        /// Listeners on the canvas, where [opens_in_touch].
+        fingers: Vec<Handler>,
         shared: Rc<Shared>,
         focused: Option<crate::NodeRef>,
         /// The input element has had the keyboard since `focused` started being edited.
@@ -596,10 +640,12 @@ mod web {
                 .append_child(&input)?;
             let shared = Rc::new(Shared::default());
             shared.events.borrow_mut().reserve(16);
+            shared.ahead.borrow_mut().reserve(16);
             let mut ime = Self {
                 input,
                 canvas,
-                handlers: Vec::with_capacity(10),
+                handlers: Vec::with_capacity(11),
+                fingers: Vec::new(),
                 shared,
                 focused: None,
                 held: false,
@@ -623,7 +669,97 @@ mod web {
             ] {
                 ime.listen(name)?;
             }
+            if opens_in_touch() {
+                for name in ["touchstart", "touchmove", "touchend", "touchcancel"] {
+                    ime.listen_to_finger(name)?;
+                }
+            }
             Ok(ime)
+        }
+
+        /// Focuses the input while the browser still handles the finger that pressed a field.
+        /// The UI sees that press only in its next frame, too late for [opens_in_touch]. What is
+        /// typed until then waits for the pressed field. A finger that scrolls opens nothing.
+        fn listen_to_finger(&mut self, name: &'static str) -> Result<(), JsValue> {
+            let shared = Rc::clone(&self.shared);
+            let input = self.input.clone();
+            let canvas = self.canvas.clone();
+            let callback = Closure::wrap(Box::new(move |event: Event| {
+                let Ok(event) = event.dyn_into::<TouchEvent>() else {
+                    return;
+                };
+                let Some(touch) = event.changed_touches().get(0) else {
+                    return;
+                };
+                if name == "touchstart" {
+                    // A second finger is no tap.
+                    shared.finger.replace(None);
+                    if event.touches().length() == 1 {
+                        let bounds = canvas.get_bounding_client_rect();
+                        let scale = |at: i32, start: f64, pixels: u32, length: f64| {
+                            ((f64::from(at) - start) * f64::from(pixels) / length.max(1.)) as f32
+                        };
+                        let point = Vec2::new(
+                            scale(touch.client_x(), bounds.x(), canvas.width(), bounds.width()),
+                            scale(
+                                touch.client_y(),
+                                bounds.y(),
+                                canvas.height(),
+                                bounds.height(),
+                            ),
+                        );
+                        let finger =
+                            TouchTarget::field_at(&shared.targets.borrow(), point).map(|field| {
+                                Finger {
+                                    id: touch.identifier(),
+                                    start: client(&touch),
+                                    field: field.clone(),
+                                }
+                            });
+                        shared.finger.replace(finger);
+                    }
+                    return;
+                }
+                let finger = shared.finger.take().filter(|finger| {
+                    finger.id == touch.identifier()
+                        && !TouchTarget::dragged(finger.start, client(&touch))
+                });
+                if name == "touchmove" {
+                    shared.finger.replace(finger);
+                    return;
+                }
+                let Some(Finger { field, .. }) = finger.filter(|_| name == "touchend") else {
+                    return;
+                };
+                // The click made from this touch would hand the keyboard back to the canvas.
+                event.prevent_default();
+                // An input that already has focus opens nothing: a frame gave it, not the finger.
+                // This also ends a composition in the field before.
+                shared.refocusing.set(true);
+                let _ = input.blur();
+                shared.refocusing.set(false);
+                if shared.field.get() != Some(field.node) {
+                    shared.field.set(Some(field.node));
+                    shared.composing.set(false);
+                    shared.ahead.borrow_mut().clear();
+                    // Clear the text of a password before its type changes.
+                    input.set_value("");
+                    input.set_type(if field.password { "password" } else { "text" });
+                    input.set_value(&field.text);
+                    let end = utf16_len(&field.text);
+                    let _ = input.set_selection_range(end, end);
+                    shared.tapped.replace(Some(field));
+                }
+                // The canvas blurs inside `focus`, and its handlers may run a whole frame there.
+                shared.early.set(EARLY_FRAMES);
+                shared.taking.set(true);
+                let _ = input.focus();
+                shared.taking.set(false);
+            }) as Box<dyn FnMut(Event)>);
+            self.canvas
+                .add_event_listener_with_callback(name, callback.as_ref().unchecked_ref())?;
+            self.fingers.push((name, callback));
+            Ok(())
         }
 
         fn listen(&mut self, name: &'static str) -> Result<(), JsValue> {
@@ -694,6 +830,7 @@ mod web {
                         // Let the browser perform the paste and publish the resulting input.
                         event.stop_propagation();
                     }
+                    "blur" if shared.refocusing.get() => {}
                     "blur" => {
                         let to_canvas = event
                             .dyn_into::<FocusEvent>()
@@ -727,16 +864,18 @@ mod web {
             &self.input
         }
 
-        /// Whether the input element holds the keyboard. The canvas's blur when it takes
-        /// the keyboard is not the page losing focus.
+        /// Whether the input element holds the keyboard or is just taking it. The canvas's blur
+        /// when it takes the keyboard is not the page losing focus.
         pub fn has_focus(&self) -> bool {
-            self.input
-                .owner_document()
-                .and_then(|document| document.active_element())
-                .is_some_and(|active| {
-                    let input: &web_sys::Node = &self.input;
-                    active.is_same_node(Some(input))
-                })
+            self.shared.taking.get()
+                || self
+                    .input
+                    .owner_document()
+                    .and_then(|document| document.active_element())
+                    .is_some_and(|active| {
+                        let input: &web_sys::Node = &self.input;
+                        active.is_same_node(Some(input))
+                    })
         }
 
         /// Whether the player closed the on-screen keyboard: the input lost focus to nothing at
@@ -760,6 +899,41 @@ mod web {
         pub fn discard_edits(&mut self) {
             self.shared.events.borrow_mut().clear();
             self.shared.composing.set(false);
+            self.forget_tap();
+        }
+
+        /// Drops what a finger set the element up for, so the next `sync` sets it up again for the
+        /// field that is edited then.
+        fn forget_tap(&mut self) {
+            if self.shared.tapped.take().is_some() {
+                self.shared.ahead.borrow_mut().clear();
+                self.shared.field.set(None);
+                self.shared.composing.set(false);
+                self.input.set_value("");
+                self.focused = None;
+            }
+        }
+
+        /// The UI edits the field the finger pressed: applies what was typed since.
+        fn adopt(
+            &mut self,
+            field: TouchField,
+            ui: &mut Ui,
+            input: &mut Input,
+        ) -> Result<(), JsValue> {
+            self.focused = Some(field.node);
+            self.held = false;
+            self.batch = Default::default();
+            self.input.set_attribute("data-amper-ime", "true")?;
+            self.input.set_attribute("aria-label", ui.editing_label())?;
+            let end = utf16_len(&field.text);
+            self.selection = (end, end);
+            self.mirror = field.text;
+            // `drain` has emptied `events`.
+            self.shared.events.swap(&self.shared.ahead);
+            // The game has already read this pass's actions, so the change belongs to the next one.
+            ui.host_input(|ui| self.drain(ui, input));
+            Ok(())
         }
 
         /// Drain browser edits before sampling input and dispatching the frame's UI.
@@ -805,6 +979,9 @@ mod web {
         /// the IME window. Also handle queued events for hosts using sync alone.
         pub fn sync(&mut self, ui: &mut Ui, input: &mut Input) -> Result<(), JsValue> {
             self.drain(ui, input);
+            if !self.fingers.is_empty() {
+                ui.touch_targets(&mut self.shared.targets.borrow_mut());
+            }
 
             if self
                 .input
@@ -815,8 +992,37 @@ mod web {
                 return Ok(());
             }
             let focused = ui.editing_node();
+            let tapped = self.shared.tapped.borrow().as_ref().map(|field| field.node);
+            let early = self.shared.early.get();
+            if early > 0 {
+                if focused.is_some() && (tapped.is_none() || tapped == focused) {
+                    self.shared.early.set(0);
+                    // The canvas gets no key-up from here on.
+                    input.release_keyboard();
+                } else {
+                    self.shared.early.set(early - 1);
+                    if early > 1 && tapped.is_some() {
+                        // The element already belongs to a field the UI does not edit yet.
+                        return Ok(());
+                    }
+                    if early == 1 {
+                        // The press started no editing after all.
+                        self.forget_tap();
+                        if focused.is_none() && self.has_focus() {
+                            self.canvas.focus()?;
+                        }
+                    }
+                }
+            }
+            let tapped = self.shared.tapped.take();
+            if let Some(field) = tapped {
+                self.adopt(field, ui, input)?;
+            }
+            // Again: a Tab typed ahead has moved on.
+            let focused = ui.editing_node();
             if focused != self.focused {
                 self.focused = focused;
+                self.shared.field.set(focused);
                 self.held = false;
                 self.batch = Default::default();
                 self.input.set_attribute("data-amper-ime", "true")?;
@@ -830,7 +1036,7 @@ mod web {
                 self.shared.composing.set(false);
                 self.mirror.clear();
                 self.selection = (u32::MAX, u32::MAX);
-                if focused.is_none() && self.has_focus() {
+                if focused.is_none() && self.has_focus() && self.shared.early.get() == 0 {
                     // Hand the keyboard back to the game.
                     self.canvas.focus()?;
                 }
@@ -932,8 +1138,19 @@ mod web {
                     .input
                     .remove_event_listener_with_callback(name, handler.as_ref().unchecked_ref());
             }
+            for (name, handler) in &self.fingers {
+                let _ = self
+                    .canvas
+                    .remove_event_listener_with_callback(name, handler.as_ref().unchecked_ref());
+            }
             self.input.remove();
         }
+    }
+
+    /// Whether the browser opens its keyboard only for a focus given while it handles a finger:
+    /// Safari and every other browser on an iPhone or iPad. Only they know this property.
+    fn opens_in_touch() -> bool {
+        web_sys::css::supports_with_value("-webkit-touch-callout", "none").unwrap_or(false)
     }
 
     fn enqueue(shared: &Shared, input: &HtmlInputElement, changed: bool) {
@@ -943,7 +1160,12 @@ mod web {
     }
 
     fn push(shared: &Shared, value: Edit) {
-        let mut events = shared.events.borrow_mut();
+        let queue = if shared.tapped.borrow().is_some() {
+            &shared.ahead
+        } else {
+            &shared.events
+        };
+        let mut events = queue.borrow_mut();
         if events.len() == events.capacity() {
             events.remove(0);
         }

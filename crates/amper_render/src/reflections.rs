@@ -7,7 +7,10 @@ use crate::{
     post::{fullscreen, fullscreen_with_state},
     renderer::{attachment, blit, extent, target},
 };
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 use wgpu::{
     util::{BufferInitDescriptor, DeviceExt, TextureDataOrder},
     *,
@@ -20,7 +23,8 @@ use wgpu::{
 pub struct Reflections {
     /// Up to four local cubemaps used for reflections in their influence boxes.
     pub probes: [Option<ReflectionProbe>; 4],
-    /// Linear radiance outside the influence boxes.
+    /// Linear radiance outside the influence boxes. Left out while
+    /// [`Effects::reflected_light`](crate::environment::Effects::reflected_light) is off.
     pub sky: [f32; 3],
     /// Nonnegative multiplier on reflected radiance, with negative values treated as zero.
     pub strength: f32,
@@ -144,6 +148,9 @@ pub(crate) struct Pass {
     layout: BindGroupLayout,
     pipeline: RenderPipeline,
     params: Buffer,
+    sky: [f32; 3],
+    // Whether `params` holds the sky or black.
+    lit: AtomicBool,
     cubes: Vec<TextureView>,
     sampler: Sampler,
     pyramid: Option<Pyramid>,
@@ -376,7 +383,7 @@ impl Pass {
         let params = device.create_buffer_init(&BufferInitDescriptor {
             label: Some("probe boxes"),
             contents: bytemuck::cast_slice(&values),
-            usage: BufferUsages::UNIFORM,
+            usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
         });
         let sampler = device.create_sampler(&SamplerDescriptor {
             min_filter: FilterMode::Linear,
@@ -388,6 +395,8 @@ impl Pass {
             layout,
             pipeline,
             params,
+            sky: config.sky,
+            lit: AtomicBool::new(true),
             cubes,
             live,
             device: device.clone(),
@@ -524,7 +533,7 @@ impl Pass {
             snapshot,
         }
     }
-    /// Records the reflection passes for the current view.
+    /// Records the reflection passes for the current view, with the sky only when `lit`.
     /// # Panics
     /// Panics if High screen tracing lacks receiver tags.
     pub fn draw(
@@ -532,8 +541,14 @@ impl Pass {
         encoder: &mut CommandEncoder,
         inputs: &Inputs,
         color: &TextureView,
+        lit: bool,
         stats: &mut FrameStats,
     ) -> usize {
+        if self.lit.swap(lit, Ordering::Relaxed) != lit {
+            let sky = if lit { self.sky } else { [0.; 3] };
+            self.queue
+                .write_buffer(&self.params, 0, bytemuck::cast_slice(&sky));
+        }
         for (live, dst) in self.live.iter().zip(&self.cubes) {
             let current = live.probe.current();
             let mut resident = live.resident.lock().unwrap();

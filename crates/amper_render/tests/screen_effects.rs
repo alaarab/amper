@@ -2,6 +2,7 @@
 
 use amper_assets::{Assets, Bounds, Indices, Mesh, Model, Primitive, Vertex};
 use amper_client_core::{Error, PaletteArena};
+use amper_render::environment::Effects;
 use amper_render::{
     FilmGrain, FrameGpu, GpuCx, Look, MaterialModule, MaterialPass, MaterialPhase, ModelId,
     PassContributor, PassId, Preset, RenderSetup, Renderer, Scene, SceneOverlays, ScreenMultiply,
@@ -325,6 +326,278 @@ fn corner_with_receiver(gray: f32) -> (RenderSetup, Scene) {
         ..Default::default()
     });
     (setup, scene)
+}
+
+fn switch_environment(before: Effects, after: Effects) -> Result<(), Error> {
+    let (device, queue) = device()?;
+    let gpu = GpuCx::new(&device, &queue);
+    let (mut setup, mut scene) = corner();
+    setup.post.input = amper_render::PostInput::Linear;
+    before.configure(&mut setup);
+    let mut live = Renderer::new(&gpu, FORMAT, Preset::High, &setup)?;
+    after.configure(&mut setup);
+    let mut fresh = Renderer::new(&gpu, FORMAT, Preset::High, &setup)?;
+
+    // Compare the first complete frame and the next history sample. Compilation can
+    // take any number of frames, so waiting must not advance a new effect's history.
+    let mut draw =
+        |renderer: &mut Renderer, effects: Effects, fallback: Option<&[u8]>| -> Result<_, Error> {
+            effects.apply(&mut scene, [0.15, 0.35, 0.85]);
+            // wall-clock: hang guard for a background pipeline that never finishes.
+            #[allow(clippy::disallowed_methods)]
+            let start = std::time::Instant::now();
+            let first = loop {
+                let image = capture(&gpu, renderer, &scene, SceneOverlays::default())?;
+                if renderer.environment_ready() {
+                    break image;
+                }
+                if let Some(clear) = fallback {
+                    assert!(image == clear, "unfinished effect changed the picture");
+                }
+                assert!(
+                    start.elapsed().as_secs() < 60,
+                    "environment pipeline stalled"
+                );
+            };
+            let counts = renderer.pipeline_counts();
+            let second = capture(&gpu, renderer, &scene, SceneOverlays::default())?;
+            assert_eq!(renderer.pipeline_counts(), counts);
+            Ok([first, second])
+        };
+    let original = draw(&mut live, before, None)?;
+    let original_passes = live.frame_stats().passes;
+    let expected = draw(&mut fresh, after, None)?;
+    assert!(original != expected, "effect made no visible change");
+    let counts = live.pipeline_counts();
+    let clear = (before.ao == amper_render::Ao::Off && before.fog_density.is_none())
+        .then_some(original[0].as_slice());
+    let switched = draw(&mut live, after, clear)?;
+    assert!(switched == expected, "switch differs from fresh setup");
+    assert_eq!(live.frame_stats().passes, fresh.frame_stats().passes);
+    if before.ao == after.ao && before.ssil != after.ssil {
+        assert_eq!(
+            live.pipeline_counts(),
+            counts,
+            "SSIL uses the GTAO pipelines"
+        );
+    }
+    assert!(
+        draw(&mut live, before, None)? == original,
+        "switch back differs"
+    );
+    assert_eq!(live.frame_stats().passes, original_passes);
+    Ok(())
+}
+
+#[test]
+fn a_setup_made_by_hand_keeps_its_effects() -> Result<(), Error> {
+    let (device, queue) = device()?;
+    let gpu = GpuCx::new(&device, &queue);
+    let (mut setup, mut scene) = corner();
+    setup.post.bloom = Some(amper_render::BloomSettings::default());
+    setup.post.ssao = Some(Default::default());
+    let mut renderer = Renderer::new(&gpu, FORMAT, Preset::High, &setup)?;
+    let before = capture(&gpu, &mut renderer, &scene, SceneOverlays::default())?;
+    let passes = renderer.frame_stats().passes;
+    // The reference starts with the same glow, then uses the legacy zero gain
+    // directly from its setup, with the same two GTAO history samples.
+    let bloom = setup.post.bloom.as_mut().unwrap();
+    let glow = bloom.intensity;
+    bloom.intensity = 0.;
+    let mut reference = Renderer::new(&gpu, FORMAT, Preset::High, &setup)?;
+    let (_, mut initial) = corner();
+    Effects {
+        glow,
+        ..Default::default()
+    }
+    .apply(&mut initial, Default::default());
+    assert!(before == capture(&gpu, &mut reference, &initial, SceneOverlays::default())?);
+    let expected = capture(&gpu, &mut reference, &scene, SceneOverlays::default())?;
+    // The defaults ask for no bloom and no occlusion.
+    Effects::default().apply(&mut scene, Default::default());
+    let after = capture(&gpu, &mut renderer, &scene, SceneOverlays::default())?;
+    assert!(after == expected);
+    assert!(renderer.environment_ready());
+    assert_eq!(renderer.frame_stats().passes, passes);
+    Ok(())
+}
+
+#[test]
+fn explicit_fog_survives_inheritance() -> Result<(), Error> {
+    let (device, queue) = device()?;
+    let gpu = GpuCx::new(&device, &queue);
+    let inherit = Effects {
+        volumetric_fog: false,
+        ..Default::default()
+    };
+    let (mut setup, mut scene) = corner();
+    setup.fog = Some(Default::default());
+    setup.volumetric_fog = false;
+    let (_, mut reference) = corner();
+    let blue = [0., 0., 1.];
+    reference.set_fog_medium(0.1, blue);
+    Effects {
+        fog_density: Some(0.1),
+        ..inherit
+    }
+    .apply(&mut scene, [1., 0., 0.]);
+    scene.set_fog_medium(0.1, blue);
+    inherit.apply(&mut scene, [0.; 3]);
+    for live in [false, true] {
+        if live {
+            inherit.configure(&mut setup);
+        }
+        let mut renderer = Renderer::new(&gpu, FORMAT, Preset::High, &setup)?;
+        let mut matched = Renderer::new(&gpu, FORMAT, Preset::High, &setup)?;
+        let expected = capture(&gpu, &mut matched, &reference, SceneOverlays::default())?;
+        assert!(capture(&gpu, &mut renderer, &scene, SceneOverlays::default())? == expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn skipping_fog_keeps_the_pass() -> Result<(), Error> {
+    let (device, queue) = device()?;
+    let gpu = GpuCx::new(&device, &queue);
+    let (mut setup, mut scene) = corner();
+    let fog = Effects {
+        fog_density: Some(0.12),
+        volumetric_fog: false,
+        ..Default::default()
+    };
+    fog.configure(&mut setup);
+    fog.apply(&mut scene, [0., 0., 1.]);
+    let mut renderer = Renderer::new(&gpu, FORMAT, Preset::High, &setup)?;
+    let hazy = capture(&gpu, &mut renderer, &scene, SceneOverlays::default())?;
+    let counts = renderer.pipeline_counts();
+    let (_, mut skipped) = corner();
+    fog.apply(&mut skipped, [0., 0., 1.]);
+    skipped.skip_fog();
+    assert!(capture(&gpu, &mut renderer, &skipped, SceneOverlays::default())? != hazy);
+    assert!(capture(&gpu, &mut renderer, &scene, SceneOverlays::default())? == hazy);
+    assert!(renderer.environment_ready());
+    assert_eq!(renderer.pipeline_counts(), counts);
+    Ok(())
+}
+
+#[test]
+fn ssil_reuses_diffusion_pipelines() -> Result<(), Error> {
+    let (device, queue) = device()?;
+    let gpu = GpuCx::new(&device, &queue);
+    let mut setup = RenderSetup::default();
+    let mut model = crease();
+    model.meshes[0].primitives[0].material = Some(0);
+    model.materials.push(amper_assets::Material {
+        shading: amper_assets::Shading::Pbr,
+        lobes: amper_assets::Lobes {
+            scattering: 1.,
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let id = ModelId(0xff01);
+    setup.register_model(id, model);
+    setup.ssao_normals = SsaoNormals::DepthMedium;
+    let mut scene = Scene::default();
+    scene.mesh(id, Affine3A::IDENTITY, &Look::default());
+    let ao = Effects {
+        ao: amper_render::Ao::Gtao,
+        ..Default::default()
+    };
+    ao.configure(&mut setup);
+    let mut renderer = Renderer::new(&gpu, FORMAT, Preset::High, &setup)?;
+    let before = capture(&gpu, &mut renderer, &scene, SceneOverlays::default())?;
+    let counts = renderer.pipeline_counts();
+    Effects { ssil: true, ..ao }.apply(&mut scene, [0.; 3]);
+    capture(&gpu, &mut renderer, &scene, SceneOverlays::default())?;
+    ao.apply(&mut scene, [0.; 3]);
+    assert!(capture(&gpu, &mut renderer, &scene, SceneOverlays::default())? == before);
+    assert_eq!(renderer.pipeline_counts(), counts);
+    Ok(())
+}
+
+#[test]
+fn environment_switches_auto_exposure() -> Result<(), Error> {
+    switch_environment(
+        Effects::default(),
+        Effects {
+            auto_exposure: true,
+            ..Default::default()
+        },
+    )
+}
+
+#[test]
+fn environment_switches_bloom() -> Result<(), Error> {
+    switch_environment(
+        Effects::default(),
+        Effects {
+            glow: 0.8,
+            ..Default::default()
+        },
+    )
+}
+
+#[test]
+fn environment_switches_ssao() -> Result<(), Error> {
+    switch_environment(
+        Effects::default(),
+        Effects {
+            ao: amper_render::Ao::Ssao,
+            ..Default::default()
+        },
+    )
+}
+
+#[test]
+fn environment_switches_gtao() -> Result<(), Error> {
+    switch_environment(
+        Effects::default(),
+        Effects {
+            ao: amper_render::Ao::Gtao,
+            ..Default::default()
+        },
+    )
+}
+
+#[test]
+fn environment_switches_ssil_on_existing_gtao() -> Result<(), Error> {
+    let ao = Effects {
+        ao: amper_render::Ao::Gtao,
+        ..Default::default()
+    };
+    switch_environment(ao, Effects { ssil: true, ..ao })
+}
+
+#[test]
+fn environment_adds_a_fog_medium() -> Result<(), Error> {
+    let clear = Effects {
+        volumetric_fog: false,
+        ..Default::default()
+    };
+    switch_environment(
+        clear,
+        Effects {
+            fog_density: Some(0.12),
+            ..clear
+        },
+    )
+}
+
+#[test]
+fn environment_switches_volumetric_fog() -> Result<(), Error> {
+    let analytic = Effects {
+        fog_density: Some(0.12),
+        volumetric_fog: false,
+        ..Default::default()
+    };
+    switch_environment(
+        analytic,
+        Effects {
+            volumetric_fog: true,
+            ..analytic
+        },
+    )
 }
 
 #[test]
@@ -1126,6 +1399,64 @@ fn reflection_respects_msaa_diagonal_coverage() -> Result<(), Error> {
         "{:?}",
         [red(15), red(16), red(17)]
     );
+    Ok(())
+}
+
+#[test]
+fn reflected_light_switch_removes_the_reflection_sky() -> Result<(), Error> {
+    let (device, queue) = device()?;
+    let gpu = GpuCx::new(&device, &queue);
+    let id = ModelId(0xff05);
+    for preset in [Preset::High, Preset::Medium] {
+        for screen_space in [false, true] {
+            let mut setup = RenderSetup::default();
+            setup.post.ssao = None;
+            setup.register_model(id, crease());
+            // A black surface, so the picture holds nothing but the reflected sky.
+            setup.set_material_module(id,MaterialModule{
+                label:"black fold".into(),
+                source:"@fragment fn black(v: Fragment) -> @location(0) vec4<f32> { return vec4(0.0,0.0,0.0,1.0); }".into(),
+                passes:vec![MaterialPass::new(MaterialPhase::Opaque,"mesh_vertex",Some("black"))],
+                textures:vec![],
+            });
+            let mut scene = Scene::default();
+            scene.mesh(id, Affine3A::IDENTITY, &Look::default());
+            let mut draw = |renderer: &mut Renderer, reflected_light| {
+                amper_render::environment::Effects {
+                    reflected_light,
+                    ..Default::default()
+                }
+                .apply(&mut scene, Default::default());
+                capture(&gpu, renderer, &scene, SceneOverlays::default())
+            };
+            let config = amper_render::Reflections {
+                strength: 0.8,
+                screen_space,
+                // Bright: with screen tracing the opposite wall hides most of it.
+                sky: [0., 0., 4.],
+                ..Default::default()
+            };
+            setup.reflections = Some(amper_render::Reflections {
+                sky: [0.; 3],
+                ..config.clone()
+            });
+            let mut renderer = Renderer::new(&gpu, FORMAT, preset, &setup)?;
+            let black = draw(&mut renderer, false)?;
+            setup.reflections = Some(config);
+            let mut renderer = Renderer::new(&gpu, FORMAT, preset, &setup)?;
+            let on = draw(&mut renderer, true)?;
+            let off = draw(&mut renderer, false)?;
+            let blue = |image: &[u8]| i32::from(pixel(image, 24, 32)[2]);
+            assert!(
+                blue(&on) > blue(&black) + 40,
+                "{preset:?} {screen_space} has no sky to remove: {} {}",
+                blue(&on),
+                blue(&black)
+            );
+            assert!(off == black, "{preset:?} {screen_space} keeps the sky");
+            assert!(draw(&mut renderer, true)? == on, "the switch is not final");
+        }
+    }
     Ok(())
 }
 
@@ -2509,6 +2840,165 @@ fn custom_materials_reflect_the_scene_sky() -> Result<(), Error> {
             "@fragment fn bar(v: Fragment) -> @location(0) vec4<f32> { return vec4(image_specular(vec3(0., 1., 0.), vec3(0., 1., 0.), vec3(1.), 0.), 1.); }",
         )?;
         assert!(metal[2] > paint[2] + 60, "{preset:?} {metal:?} {paint:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_preview_preserves_the_main_sky_and_pending_bake() -> Result<(), Error> {
+    use amper_render::{FrameInputs, LightingFrame, TargetFrame, TargetView, sky};
+    let (device, queue) = device()?;
+    let gpu = GpuCx::new(&device, &queue);
+    let mut setup = RenderSetup::default();
+    setup.post.ssao = None;
+    unlit(
+        &mut setup,
+        "@fragment fn bar(v: Fragment) -> @location(0) vec4<f32> { return vec4(image_reflection(vec3(0., 1., 0.), 0.), 1.); }",
+    );
+    let mut r = Renderer::new(&gpu, FORMAT, Preset::Medium, &setup)?;
+    let mut scene = bars(0.);
+    scene.set_sky(
+        &sky::Sky::Procedural {
+            zenith: Vec3::ONE,
+            horizon: Vec3::ONE,
+            ground: Vec3::ONE,
+            radius_degrees: 0.01,
+        }
+        .load(|_| unreachable!())?,
+    );
+    let mut light = LightingFrame::default();
+    for frame in 0..=6 {
+        light.sun.color = if frame == 0 { Vec3::X } else { Vec3::Z };
+        scene.set_frame_inputs(FrameInputs {
+            lighting: Some(light),
+            ..Default::default()
+        });
+        if frame == 2 {
+            let mut target = r.create_target(&gpu, [SIDE; 2])?;
+            let mut encoder = device.create_command_encoder(&Default::default());
+            r.encode_target(
+                &gpu,
+                &mut encoder,
+                &mut target,
+                &TargetFrame {
+                    view: TargetView {
+                        view: Mat4::IDENTITY,
+                        projection: Mat4::IDENTITY,
+                        eye: Vec3::ZERO,
+                        clear: Color::TRANSPARENT,
+                        lighting: None,
+                    },
+                    time: Default::default(),
+                    scene: &scene,
+                    palettes: &PaletteArena::new(0, 0),
+                },
+                &Assets::default(),
+            )?;
+            queue.submit([encoder.finish()]);
+        }
+        let image = capture(&gpu, &mut r, &scene, SceneOverlays::default())?;
+        let [red, _, blue, _] = pixel(&image, 16, 32);
+        if frame < 6 {
+            assert!(red > blue, "frame {frame}");
+        } else {
+            assert!(blue > red);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_model_copy_has_its_own_morph() -> Result<(), Error> {
+    let (device, queue) = device()?;
+    let gpu = GpuCx::new(&device, &queue);
+    let mut setup = RenderSetup::default();
+    unlit(
+        &mut setup,
+        "@fragment fn bar(v: Fragment) -> @location(0) vec4<f32> { return vec4(1.0); }",
+    );
+    let (model, copy) = (ModelId(0xfe00), ModelId(0xfe01));
+    let mut scene = Scene::default();
+    for (id, x) in [(model, -0.5), (copy, 0.5)] {
+        let place = Affine3A::from_scale_rotation_translation(
+            Vec3::new(0.25, 1.2, 0.1),
+            glam::Quat::IDENTITY,
+            Vec3::new(x, -0.6, 0.),
+        );
+        scene.mesh(id, place, &Look::default());
+    }
+    let shape = amper_render::primitives::cuboid().meshes[0].primitives[0]
+        .vertices
+        .clone();
+    let mut away = shape.clone();
+    for vertex in &mut away {
+        vertex.position[1] += 5.;
+    }
+    let shown = |r: &mut Renderer| -> Result<[bool; 2], Error> {
+        let image = capture(&gpu, r, &scene, SceneOverlays::default())?;
+        Ok([16, 48].map(|x| pixel(&image, x, 32)[0] > 200))
+    };
+    let mut r = Renderer::new(&gpu, FORMAT, Preset::Medium, &setup)?;
+    assert!(!r.copy_model(ModelId(0xfe02), copy) && !r.copy_model(model, model));
+    assert_eq!(shown(&mut r)?, [true, false]);
+    assert!(r.copy_model(model, copy) && !r.copy_model(copy, model));
+    assert_eq!(shown(&mut r)?, [true, true]);
+    assert!(r.set_morph_vertices(&device, copy, 0, 0, &away));
+    assert_eq!(shown(&mut r)?, [true, false]);
+    assert!(r.set_morph_vertices(&device, copy, 0, 0, &shape));
+    assert!(r.set_morph_vertices(&device, model, 0, 0, &away));
+    assert_eq!(shown(&mut r)?, [false, true]);
+    // A renderer rebuilt for new settings keeps the copy.
+    let mut rebuilt = Renderer::new(&gpu, FORMAT, Preset::High, &setup)?;
+    rebuilt.take_models(&gpu, &mut r);
+    assert_eq!(shown(&mut rebuilt)?, [true, true]);
+    assert!(rebuilt.remove_model_copy(copy) && !rebuilt.remove_model_copy(model));
+    assert_eq!(shown(&mut rebuilt)?, [true, false]);
+    Ok(())
+}
+
+#[test]
+fn replacing_a_copy_discards_its_motion() -> Result<(), Error> {
+    let (device, queue) = device()?;
+    let gpu = GpuCx::new(&device, &queue);
+    let mut setup = RenderSetup::default();
+    unlit(
+        &mut setup,
+        "@fragment fn bar(v: Fragment) -> @location(0) vec4<f32> { return vec4(1.0); }",
+    );
+    let mut r = Renderer::new(&gpu, FORMAT, Preset::High, &setup)?;
+    capture(&gpu, &mut r, &bars(0.), SceneOverlays::default())?;
+    let (model, copy) = (ModelId(0xfe00), ModelId(0xfe01));
+    let shot = |r: &mut Renderer, x| {
+        let mut scene = Scene::default();
+        scene.with_motion_id(1, |s| {
+            s.mesh(
+                copy,
+                Affine3A::from_scale_rotation_translation(
+                    Vec3::new(0.25, 1.2, 0.1),
+                    glam::Quat::IDENTITY,
+                    Vec3::new(x, -0.6, 0.),
+                ),
+                &Look::default(),
+            );
+        });
+        scene.set_camera_effects(amper_render::CameraEffects {
+            shutter_angle: 360.,
+            object_blur_only: true,
+            ..Default::default()
+        });
+        capture(&gpu, r, &scene, SceneOverlays::default())
+    };
+    assert!(r.copy_model(model, copy));
+    let sharp = shot(&mut r, 0.)?;
+    shot(&mut r, 0.25)?;
+    assert!(shot(&mut r, 0.)? != sharp);
+    for remove in [false, true] {
+        shot(&mut r, 0.25)?;
+        if remove {
+            assert!(r.remove_model_copy(copy));
+        }
+        assert!(r.copy_model(model, copy));
+        assert!(shot(&mut r, 0.)? == sharp);
     }
     Ok(())
 }

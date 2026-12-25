@@ -20,7 +20,7 @@
    movie.play()?;
    ```
 
-4. Use UTF-8 WebVTT. Plain captions can overlap. Styles and positioning are ignored.
+4. Use UTF-8 WebVTT. Plain captions can overlap. A long track costs no more per frame than a short one. Styles and positioning are ignored.
 
    ```text
    WEBVTT

@@ -22,11 +22,29 @@
    WebGPU build needs both. Without SIMD the page uses the WebGL2 build, which is
    compiled without it, and `reasons` lists `simd-unavailable`. If device creation fails or
    the device is lost, the page starts over once on GL. Unsaved game state is lost.
-   Reload manually to try WebGPU again.
+   See [Save before the restart](#save-before-the-restart). Reload manually to try WebGPU again.
 5. To check the snapshots, export `terrain_web` to `.scratch/valley`.
    Install `playwright-core` under `.scratch` with npm. Set `AMPER_CHROME` to a Chromium
    executable with SwiftShader. Run
    `NODE_PATH="$PWD/.scratch/node_modules" node ci/browser/launcher.cjs .scratch/valley .scratch/site` to check both terrain and the lit scene.
+
+## Save before the restart
+
+The page sends `amper-restart` to `window` before it starts over on GL. `detail.reason` is the failure,
+such as `device-lost`, and `detail.backend` is `webgl2`.
+
+```js
+window.addEventListener("amper-restart", ({detail}) => {
+  sessionStorage.setItem("resume", JSON.stringify({reason: detail.reason, level: currentLevel}));
+});
+```
+
+The page goes away when the listeners return, so finish the work there. `localStorage` and `sessionStorage` are safe.
+A promise is not awaited. The game may be in the middle of a frame, so read data you already keep in JavaScript
+instead of calling into the wasm module.
+
+After the restart the reason is in `window.amper.capabilities.reasons`. The launcher rule has a test that needs
+no browser: `node --test ci/browser/launcher_tests.mjs`.
 
 ## Troubleshoot a launch
 

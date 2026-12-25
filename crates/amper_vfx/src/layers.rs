@@ -43,10 +43,10 @@ impl Draw<'_> {
             Layer::Trail(layer) => self.trail(layer, frame, index),
             Layer::Beam(layer) => self.beam(layer, frame, index),
             Layer::Quad(layer) => self.glow(layer, frame),
-            Layer::Burst(layer) => self.scatter(layer, frame, false),
+            Layer::Burst(layer) => self.scatter(layer, frame, false, index),
             Layer::Emitter(layer) => match layer.volume {
                 Some(half_extents) => self.drift(layer, frame, Vec3::from_array(half_extents)),
-                None => self.scatter(layer, frame, true),
+                None => self.scatter(layer, frame, true, index),
             },
         }
     }
@@ -373,7 +373,8 @@ impl Draw<'_> {
         }
     }
 
-    fn scatter(&mut self, layer: &QuadLayer, f: LayerFrame, looped: bool) {
+    fn scatter(&mut self, layer: &QuadLayer, f: LayerFrame, looped: bool, index: usize) {
+        let path = crate::gpu::Path::for_layer(&self.instance.paths, index, layer);
         let template = self.quad(
             layer,
             f,
@@ -407,8 +408,11 @@ impl Draw<'_> {
                 0.0
             };
             let angle = (u - 0.5) * cone + turn;
-            let dir = self.at.rotation
-                * Vec3::new(angle.sin(), random(seed, salt + 2) * 0.45, -angle.cos());
+            let (origin, rotation) = path.map_or((template.origin, self.at.rotation), |path| {
+                path.sample(layer, self.instance.layer_ages[index], age)
+            });
+            let dir =
+                rotation * Vec3::new(angle.sin(), random(seed, salt + 2) * 0.45, -angle.cos());
             let drag = layer.drag.unwrap_or(0.0);
             let travel = if drag > 0.0 {
                 (1.0 - (-drag * age).exp()) / drag
@@ -421,7 +425,7 @@ impl Draw<'_> {
             } else {
                 0.0
             };
-            q.origin += dir * (speed * travel + area);
+            q.origin = origin + dir * (speed * travel + area);
             q.origin.y += 0.5
                 * layer
                     .gravity

@@ -340,6 +340,11 @@ const TOOLS: &[(&str, &str, &str)] = &[
         r#"{"scene":{"type":"boolean","description":"Include every scene entity."}}"#,
     ),
     (
+        "reload",
+        "Take in rules or scripts that you changed on disk, without a restart. The game keeps its state. Says what is wrong if they don't compile, and the old ones stay in use.",
+        "{}",
+    ),
+    (
         "act",
         "Play one of the legal moves from `state`.",
         r#"{"action":{"type":"string"}}"#,
@@ -516,6 +521,10 @@ impl Agent {
                 game.ask(json!({"do": "act", "action": text(args, "action")?}), REPLY)?;
                 Ok(done)
             }
+            "reload" => {
+                let said = game.ask(json!({"do": "reload"}), REPLY)?;
+                Ok(Answer::Text(said.as_str().unwrap_or("Done.").to_owned()))
+            }
             "state" => {
                 let mut state = game.ask(json!({"do": "state"}), REPLY)?;
                 if args["scene"] == true {
@@ -662,7 +671,7 @@ fn content(answer: Answer) -> Result<Value, Fail> {
     })
 }
 
-fn base64(bytes: &[u8]) -> String {
+pub(crate) fn base64(bytes: &[u8]) -> String {
     const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {

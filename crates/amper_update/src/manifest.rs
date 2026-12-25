@@ -1,4 +1,7 @@
-use crate::{LOCAL_MANIFEST, MAX_FILE, MAX_FILES, MAX_MANIFEST, OLD_SUFFIX, STAGING_DIR};
+use crate::{
+    LOCAL_MANIFEST, MAX_FILE, MAX_FILES, MAX_MANIFEST, NEW_SUFFIX, OLD_SUFFIX, STAGING_DIR,
+    swap::{AWAY_SUFFIX, JOURNAL, JOURNAL_TEMP, LOCAL_TEMP, LOCK, REFUSED, TRIED},
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -157,11 +160,10 @@ impl Manifest {
                     if safe_path(&path).is_none() {
                         return Err(invalid(format!("unsafe file name: {path}")));
                     }
-                    files.push(FileEntry {
-                        size: entry.metadata()?.len(),
-                        sha256: hash_file(&entry.path())?,
-                        path,
-                    });
+                    // Not the size in the directory: Windows leaves an old one there while a
+                    // program has the file open.
+                    let (sha256, size) = hash_and_size(&entry.path())?;
+                    files.push(FileEntry { size, sha256, path });
                 }
             }
         }
@@ -184,10 +186,23 @@ impl Manifest {
 
 /// The updater's own files, which a release never lists.
 fn reserved(path: &str) -> bool {
-    path == LOCAL_MANIFEST
-        || path == STAGING_DIR
+    // Windows takes other capitals for the same name.
+    let path = &path.to_ascii_lowercase();
+    [
+        LOCAL_MANIFEST,
+        LOCAL_TEMP,
+        JOURNAL,
+        JOURNAL_TEMP,
+        TRIED,
+        REFUSED,
+        LOCK,
+        STAGING_DIR,
+    ]
+    .contains(&path.as_str())
         || path.starts_with(&format!("{STAGING_DIR}/"))
         || path.ends_with(OLD_SUFFIX)
+        || path.ends_with(NEW_SUFFIX)
+        || path.ends_with(AWAY_SUFFIX)
 }
 
 /// The relative path a manifest entry names, or `None` when it could leave the install
@@ -238,14 +253,20 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
 
 /// Lowercase hex SHA-256 of a file's contents.
 pub fn hash_file(path: &Path) -> io::Result<String> {
+    Ok(hash_and_size(path)?.0)
+}
+
+fn hash_and_size(path: &Path) -> io::Result<(String, u64)> {
+    let mut size = 0;
     let mut file = fs::File::open(path)?;
     let mut hasher = Sha256::new();
     let mut buffer = vec![0; 1 << 16];
     loop {
         let count = file.read(&mut buffer)?;
         if count == 0 {
-            return Ok(hex(&hasher.finalize()));
+            return Ok((hex(&hasher.finalize()), size));
         }
+        size += count as u64;
         hasher.update(&buffer[..count]);
     }
 }

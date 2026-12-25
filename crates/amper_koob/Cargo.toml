@@ -1,0 +1,38 @@
+[package]
+name = "amper_koob"
+description = "Game rules in Koob for Amper"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[features]
+# These belong to examples/practice, which runs Amper's own practice game on rules in Koob.
+agent = ["amper_client/agent"]
+example-window-only = []
+
+[dependencies]
+amper_edit.workspace = true
+amper_physics = { path = "../amper_physics" }
+amper_script = { path = "../amper_script" }
+glam.workspace = true
+
+[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
+koob = { git = "https://github.com/alaarab/juice", rev = "095b3bebb977b19f66d59163744f99b6b88c2684" }
+
+[dev-dependencies]
+tempfile = "3"
+amper_client = { path = "../amper_client", features = ["net"] }
+amper_core.workspace = true
+amper_derive.workspace = true
+amper_net.workspace = true
+serde_json.workspace = true
+
+[[example]]
+name = "practice-koob"
+path = "examples/practice/main.rs"
+
+[lints]
+workspace = true

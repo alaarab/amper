@@ -152,8 +152,11 @@ impl FogSettings {
 
 pub(crate) struct Fog {
     params: Params,
+    /// The bytes `buffer` holds.
+    sent: Vec<u8>,
     buffer: Buffer,
     pipeline: RenderPipeline,
+    layout: BindGroupLayout,
     compute: Option<ComputePipeline>,
     weight: f32,
     frame: u32,
@@ -188,6 +191,14 @@ pub(crate) fn sources() -> (String, String) {
 }
 
 impl Fog {
+    pub(crate) fn supports_grid(device: &Device, preset: Preset) -> bool {
+        let limits = device.limits();
+        preset.is_high()
+            && limits.max_storage_textures_per_shader_stage >= 2
+            && limits.max_compute_invocations_per_workgroup >= 64
+            && limits.max_storage_buffers_per_shader_stage > 0
+    }
+
     /// Creates the fog composite and, on capable High-tier devices, the requested compute pass.
     /// View binding allocates the history textures.
     pub fn new(
@@ -197,12 +208,7 @@ impl Fog {
         volumetric: bool,
     ) -> Self {
         let d = ctx.device;
-        let limits = d.limits();
-        let grid = volumetric
-            && preset.is_high()
-            && limits.max_storage_textures_per_shader_stage >= 2
-            && limits.max_compute_invocations_per_workgroup >= 64
-            && limits.max_storage_buffers_per_shader_stage > 0;
+        let grid = volumetric && Self::supports_grid(d, preset);
         let (apply, march) = sources();
         let compute = grid.then(|| {
             let module = ctx.create_shader_module(ShaderModuleDescriptor {
@@ -259,8 +265,10 @@ impl Fog {
         });
         Self {
             params: settings.params(preset),
+            sent: Vec::new(),
             buffer,
             pipeline,
+            layout,
             compute,
             weight: bounded(settings.history_weight, 0., 0.95),
             frame: 0,
@@ -294,10 +302,10 @@ impl Fog {
                 entries: &[&shared[..], extra].concat(),
             })
         };
-        let layout = self.pipeline.get_bind_group_layout(0);
+        let layout = &self.layout;
         let Some(compute) = &self.compute else {
             return Inputs {
-                apply: group(&layout, &[view_entry(2, depth)]),
+                apply: group(layout, &[view_entry(2, depth)]),
                 grid: None,
             };
         };
@@ -350,7 +358,7 @@ impl Fog {
         });
         Inputs {
             apply: group(
-                &layout,
+                layout,
                 &[
                     view_entry(2, depth),
                     view_entry(3, &sum),
@@ -376,7 +384,13 @@ impl Fog {
     ) {
         self.params.control[1] = if self.frame == 0 { 0. } else { self.weight };
         self.params.control[2] = ((self.frame % 256) as f32 * 0.618034).fract();
-        queue.write_buffer(&self.buffer, 0, bytemuck::bytes_of(&self.params));
+        // Without the volumetric grid nothing in here follows the camera.
+        let params = bytemuck::bytes_of(&self.params);
+        if self.sent != params {
+            queue.write_buffer(&self.buffer, 0, params);
+            self.sent.clear();
+            self.sent.extend_from_slice(params);
+        }
         if let Some((compute, (groups, [x, y]))) = self.compute.as_ref().zip(inputs.grid.as_ref()) {
             let mut pass = encoder.begin_compute_pass(&ComputePassDescriptor {
                 label: Some("froxel lighting"),

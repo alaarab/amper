@@ -825,7 +825,7 @@ mod tests {
     }
 }
 
-// What a scene may submit. The renderer draws up to 32 of them, chosen for each view.
+// What a scene has room for before it grows. A view draws up to 32 of them.
 pub(crate) const CANDIDATES: usize = 256;
 
 /// A light's place in a view's order.
@@ -839,39 +839,68 @@ pub(crate) struct Ranked {
     weight: f32,
 }
 
+/// The start of a view's order: every light it may draw, and the first one left out.
+pub(crate) struct Ranking {
+    lights: [Ranked; 33],
+    len: usize,
+}
+
+impl std::ops::Deref for Ranking {
+    type Target = [Ranked];
+
+    fn deref(&self) -> &[Ranked] {
+        &self.lights[..self.len]
+    }
+}
+
 pub(crate) fn rank_lights(
     scene: &crate::Scene,
-    camera: Mat4,
+    camera: Option<Mat4>,
     owners: &[Option<(u64, usize)>],
-) -> [Ranked; CANDIDATES] {
+) -> Ranking {
     // Keep an incumbent through small intensity oscillations. Only spheres
     // intersecting the camera frustum can illuminate a visible receiver.
-    let planes = frustum(camera);
+    let view = camera.map(|camera| (camera, frustum(camera)));
     // Rank the candidates before truncating to the preset. Otherwise
     // two near-tied lights can evict one another at the last list slot.
-    let mut ranking = [Ranked::default(); CANDIDATES];
+    let mut ranking = Ranking {
+        lights: std::array::from_fn(|_| Default::default()),
+        len: 0,
+    };
 
     for (i, l) in scene.lights.iter().enumerate() {
-        let visible = planes
-            .iter()
-            .all(|p| p.dot(l.position.extend(1.)) >= -l.radius);
         let resident = scene.shadow_ids[i].is_some_and(|id| owners.contains(&Some((id, 0))));
-        let weight = if visible {
-            l.intensity * light_weight(l, &planes, camera)
+        let weight = if let Some((camera, planes)) = &view
+            && planes
+                .iter()
+                .all(|p| p.dot(l.position.extend(1.)) >= -l.radius)
+        {
+            l.intensity * light_weight(l, planes, *camera)
         } else {
             0.
         };
-        ranking[i] = Ranked {
-            index: i,
-            priority: if resident { weight } else { weight / 1.1 },
-            weight,
-        };
+        let priority = if resident { weight } else { weight / 1.1 };
+        // Ties (and previews that fit every light) keep the old scene order:
+        // brighter first, then smaller shadow ID, then submission order.
+        let place = ranking.partition_point(|other| {
+            let intensity = scene.lights[other.index].intensity;
+            other.priority > priority
+                || other.priority == priority
+                    && (intensity > l.intensity
+                        || intensity == l.intensity
+                            && scene.shadow_ids[other.index] <= scene.shadow_ids[i])
+        });
+        if place < ranking.lights.len() {
+            ranking.len = (ranking.len + 1).min(ranking.lights.len());
+            let end = ranking.len;
+            ranking.lights[place..end].rotate_right(1);
+            ranking.lights[place] = Ranked {
+                index: i,
+                priority,
+                weight,
+            };
+        }
     }
-    ranking[..scene.lights.len()].sort_unstable_by(|a, b| {
-        b.priority
-            .total_cmp(&a.priority)
-            .then(a.index.cmp(&b.index))
-    });
     ranking
 }
 
@@ -927,7 +956,8 @@ pub(crate) struct LocalAtlas {
     pub budget: usize,
     pub owners: [Option<(u64, usize)>; 12],
     pub clips: [Mat4; 12],
-    pub slots: [u32; CANDIDATES],
+    /// Shadow tiles by index in the scene's lights.
+    pub slots: Vec<u32>,
     pub selected: [usize; 32],
     /// See [`light_strengths`], in the order of `selected`.
     pub strengths: [f32; 32],
@@ -945,7 +975,7 @@ impl LocalAtlas {
             budget,
             owners: [None; 12],
             clips: [Mat4::IDENTITY; 12],
-            slots: [0; CANDIDATES],
+            slots: vec![0; CANDIDATES],
             selected: std::array::from_fn(|i| i),
             strengths: [1.; 32],
         }
@@ -961,12 +991,14 @@ impl LocalAtlas {
     pub fn update(&mut self, scene: &crate::Scene, limit: usize, camera: Mat4) {
         use glam::camera::rh;
         self.slots.fill(0);
+        if self.slots.len() < scene.lights.len() {
+            self.slots.resize(scene.lights.len(), 0);
+        }
         // Even without shadow tiles, surfaces and particles need visible lights first.
         let mut chosen = [None; 12];
         let mut count = 0;
-        let ranking = rank_lights(scene, camera, &self.owners);
-        let ranking = &ranking[..scene.lights.len()];
-        self.strengths = light_strengths(ranking, limit);
+        let ranking = rank_lights(scene, Some(camera), &self.owners);
+        self.strengths = light_strengths(&ranking, limit);
         for (dst, light) in ranking.iter().take(limit).enumerate() {
             let i = light.index;
             self.selected[dst] = i;
@@ -1058,6 +1090,35 @@ mod local_tests {
         }
     }
     #[test]
+    fn views_rank_many_lights_and_break_ties_stably() {
+        let mut scene = Scene::default();
+        for i in 1..=1024 {
+            scene.light(PointLight {
+                intensity: i as f32,
+                ..lamp(100.)
+            });
+        }
+        let ranked = rank_lights(&scene, Some(Mat4::IDENTITY), &[]);
+        assert_eq!((ranked[0].index, ranked[32].index), (0, 32));
+
+        scene.clear();
+        scene.shadowed_point_light(9, lamp(0.));
+        scene.light(lamp(0.));
+        scene.shadowed_point_light(2, lamp(0.));
+        scene.light(lamp(0.));
+        scene.light(PointLight {
+            intensity: 2.,
+            ..lamp(1.)
+        });
+        for camera in [None, Some(Mat4::IDENTITY)] {
+            let ranked = rank_lights(&scene, camera, &[]);
+            assert_eq!(
+                ranked.iter().map(|l| l.index).collect::<Vec<_>>(),
+                [0, 1, 2, 3, 4]
+            );
+        }
+    }
+    #[test]
     fn crossing_points_keep_all_faces() {
         let mut scene = Scene::default();
         let mut atlas = LocalAtlas::new(Preset::High, false);
@@ -1112,6 +1173,24 @@ mod local_tests {
                 assert!((scene.lights[at].position.x - middle).abs() <= 2.);
             }
         }
+    }
+    #[test]
+    fn bright_lights_out_of_view_leave_visible_ones_alone() {
+        let mut scene = Scene::default();
+        scene.shadowed_spot_light(7, lamp(0.), Vec3::X, 0.4);
+        // More than the scene has room for at first, all brighter and none of them in the view.
+        for i in 0..2 * CANDIDATES {
+            scene.light(PointLight {
+                intensity: 50.,
+                ..lamp(100. + i as f32)
+            });
+        }
+        let mut atlas = LocalAtlas::new(Preset::High, false);
+        atlas.update(&scene, 32, Mat4::IDENTITY);
+        let at = atlas.selected[0];
+        assert_eq!(scene.lights[at], lamp(0.));
+        assert_eq!(scene.cones[at][0], 1.);
+        assert_eq!((atlas.strengths[0], atlas.slots[at]), (1., 1));
     }
     #[test]
     fn a_light_takes_or_loses_its_place_dark() {

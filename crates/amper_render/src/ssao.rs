@@ -116,7 +116,7 @@ impl SsaoNormals {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Horizon {
     pub ssgi: bool,
 }
@@ -128,10 +128,30 @@ pub(crate) fn resolve(
     preset: crate::Preset,
     fallback: bool,
 ) -> (Option<SsaoSettings>, SsaoNormals, Option<Horizon>) {
+    resolve_options(
+        setup.ssao_normals,
+        setup.post.ao,
+        setup.post.ssao,
+        setup.post.ssgi,
+        quality,
+        preset,
+        fallback,
+    )
+}
+
+pub(crate) fn resolve_options(
+    source: SsaoNormals,
+    requested: Ao,
+    settings: Option<SsaoSettings>,
+    bounce: bool,
+    quality: Option<crate::RenderQuality>,
+    preset: crate::Preset,
+    fallback: bool,
+) -> (Option<SsaoSettings>, SsaoNormals, Option<Horizon>) {
     let override_ao = quality.and_then(|q| q.ao);
-    let ao = override_ao.unwrap_or(setup.post.ao);
+    let ao = override_ao.unwrap_or(requested);
     let explicit = override_ao.is_some() || ao == Ao::Gtao;
-    let mut normals = match setup.ssao_normals {
+    let mut normals = match source {
         SsaoNormals::PrepassOnHigh if preset.is_high() => SsaoNormals::Prepass,
         SsaoNormals::PrepassOnHigh => SsaoNormals::DepthMedium,
         normals => normals,
@@ -145,14 +165,11 @@ pub(crate) fn resolve(
         }
         normals = SsaoNormals::DepthMedium;
     }
-    let settings = setup
-        .post
-        .ssao
-        .or_else(|| explicit.then(SsaoSettings::default));
+    let settings = settings.or_else(|| explicit.then(SsaoSettings::default));
     let horizon = (ao == Ao::Gtao && !fallback).then_some(Horizon {
         ssgi: quality
             .filter(|q| q.ao.is_some())
-            .map_or(setup.post.ssgi, |q| q.ssgi),
+            .map_or(bounce, |q| q.ssgi),
     });
     (settings, normals, horizon)
 }
@@ -345,18 +362,7 @@ impl Ssao {
             1,
             TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_SRC,
         );
-        let params = BindGroupEntry {
-            binding: 3,
-            resource: effects,
-        };
-        let bind = |layout, entries: &[BindGroupEntry<'_>]| {
-            device.create_bind_group(&BindGroupDescriptor {
-                label: Some("ambient occlusion inputs"),
-                layout,
-                entries,
-            })
-        };
-        let history = self.horizon.map(|mode| {
+        let history = self.horizon.map(|_| {
             let copy = |name, view: &TextureView, size| {
                 target(
                     device,
@@ -371,9 +377,64 @@ impl Ssao {
                 previous: copy("previous GTAO", &ao, half_size),
                 depth: copy("previous depth", scene_depth, size),
                 scene_depth: scene_depth.clone(),
-                opaque: mode.ssgi.then(|| copy("opaque diffuse input", color, size)),
+                opaque: None,
             }
         });
+        self.bind_targets(device, scene_depth, color, effects, (prepass, ao, history))
+    }
+
+    /// SSIL changes only the opaque copy. Keep the normal, visibility and history
+    /// allocations, with the renderer resetting the history index for the new mode.
+    pub fn switch_bounce(
+        &self,
+        device: &Device,
+        targets: SsaoTargets,
+        color: &TextureView,
+        effects: BindingResource<'_>,
+    ) -> SsaoTargets {
+        let history = targets.history.expect("GTAO history");
+        let depth = history.scene_depth.clone();
+        self.bind_targets(
+            device,
+            &depth,
+            color,
+            effects,
+            (targets.prepass, targets.ao, Some(history)),
+        )
+    }
+
+    fn bind_targets(
+        &self,
+        device: &Device,
+        scene_depth: &TextureView,
+        color: &TextureView,
+        effects: BindingResource<'_>,
+        (prepass, ao, mut history): (Option<NormalsTargets>, TextureView, Option<History>),
+    ) -> SsaoTargets {
+        if let Some(h) = &mut history {
+            h.opaque = self.horizon.is_some_and(|mode| mode.ssgi).then(|| {
+                let image = color.texture();
+                target(
+                    device,
+                    "opaque diffuse input",
+                    [image.width(), image.height()],
+                    image.format(),
+                    1,
+                    TextureUsages::COPY_DST | TextureUsages::TEXTURE_BINDING,
+                )
+            });
+        }
+        let params = BindGroupEntry {
+            binding: 3,
+            resource: effects,
+        };
+        let bind = |layout, entries: &[BindGroupEntry<'_>]| {
+            device.create_bind_group(&BindGroupDescriptor {
+                label: Some("ambient occlusion inputs"),
+                layout,
+                entries,
+            })
+        };
         let mut entries = vec![view_entry(1, scene_depth), params.clone()];
         if let Some(prepass) = &prepass {
             entries.push(view_entry(0, &prepass.normals));

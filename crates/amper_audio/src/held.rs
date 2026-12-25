@@ -96,7 +96,7 @@ impl Audio {
                 continue;
             };
             if self.sounds[name.as_str()].bus != Bus::Music.into()
-                && jobs.iter().all(|&job| clips.jobs[job].0.is_ok())
+                && jobs.iter().all(|&job| clips.jobs[job].bytes.is_ok())
             {
                 on_demand.push(HeldCue {
                     sound,
@@ -110,7 +110,7 @@ impl Audio {
         }
         let mut encoded: Vec<Option<ClipBytes>> = vec![None; clips.jobs.len()];
         for &job in on_demand.iter().flat_map(|cue| &cue.jobs) {
-            encoded[job] = clips.jobs[job].0.as_ref().ok().cloned();
+            encoded[job] = clips.jobs[job].bytes.as_ref().ok().cloned();
         }
         if !on_demand.is_empty() {
             self.held.push(Held {
@@ -158,7 +158,7 @@ impl Audio {
                 wanted
                     .iter()
                     .map(|&index| (held.cues[index].sound, held.cues[index].jobs.as_slice())),
-                |job| (Ok(clips[job].clone().expect("held clip")), false),
+                |job| ClipJob::new(Ok(clips[job].clone().expect("held clip")), false),
             );
             batches.push((held.path.clone(), jobs, cues));
         }
@@ -223,8 +223,12 @@ impl Audio {
         let cue = &mut held.cues[index];
         cue.asked = true;
         let clips = &held.clips;
+        let compact = self.compact;
         let (jobs, cues) = select(std::iter::once((sound, cue.jobs.as_slice())), |job| {
-            (Ok(clips[job].clone().expect("held clip")), false)
+            ClipJob {
+                compact,
+                ..ClipJob::new(Ok(clips[job].clone().expect("held clip")), false)
+            }
         });
         let mut logged = vec![false; jobs.len()];
         let decoded: Vec<_> = bank::decode_all(

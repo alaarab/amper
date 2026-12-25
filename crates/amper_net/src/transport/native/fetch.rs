@@ -4,8 +4,8 @@
 
 use super::{
     OFFSET_QUERY, TransportKind,
-    client::{dev_pin_tls, parse_url, preferred, remember, wt_client, wt_failure},
-    fallback, header,
+    client::{dev_pin_tls, parse_url, preferred, remember, wt_client, wt_connect, wt_failure},
+    fallback, header, nat64,
 };
 use crate::{
     status::{STATUS_LIMIT, STATUS_PATH, ServerStatus},
@@ -255,7 +255,7 @@ fn session_get(
         let client = wt_client(Some(pin)).map_err(|error| io::Error::other(error.to_string()))?;
         let url = parse_url(&format!("https://{authority}{path}"), |request| request.url)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "bad server address"))?;
-        let session = timeout(CONNECT, client.connect(url))
+        let (_client, session) = timeout(CONNECT, wt_connect(client, Some(pin), url))
             .await
             .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
             .map_err(session_refused)?;
@@ -370,15 +370,13 @@ async fn get(
 ) -> Result<u64, FetchError> {
     super::install_ring_provider();
     let tls = dev_pin_tls(pin, false).map_err(io::Error::other)?;
-    let host = authority
-        .rsplit_once(':')
-        .map_or(authority, |(host, _)| host)
-        .trim_start_matches('[')
-        .trim_end_matches(']');
-    let name = ServerName::try_from(host.to_owned())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "bad server address"))?;
+    let bad_address = || io::Error::new(io::ErrorKind::InvalidInput, "bad server address");
+    let (host, port) = authority.rsplit_once(':').ok_or_else(bad_address)?;
+    let port = port.parse().map_err(|_| bad_address())?;
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let name = ServerName::try_from(host.to_owned()).map_err(|_| bad_address())?;
     let connect = async {
-        let tcp = TcpStream::connect(authority).await?;
+        let tcp = TcpStream::connect(nat64::lookup(host, port).await?.as_slice()).await?;
         tcp.set_nodelay(true)?;
         TlsConnector::from(Arc::new(tls)).connect(name, tcp).await
     };

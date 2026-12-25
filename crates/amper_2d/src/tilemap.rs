@@ -152,6 +152,10 @@ pub struct Tile {
     /// Allow passage through the platform from below.
     #[serde(default)]
     pub one_way: bool,
+    /// Indices into [`Self::collision`] of the polygons that let bodies pass from below while the
+    /// rest of the tile is solid. `one_way` covers all of them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub one_way_polygons: Vec<usize>,
     /// Optional collision membership and filter masks, in that order.
     #[serde(default)]
     pub groups: Option<[u32; 2]>,
@@ -503,6 +507,39 @@ pub struct TileQuad {
     /// Selected frame’s left, top, width and height in atlas texels.
     pub region: [u32; 4],
 }
+/// What drawing needs from one tile ID, worked out once per layer and frame instead of for every cell.
+#[derive(Clone, Copy)]
+struct Art {
+    id: Id,
+    /// The quad's X and Y edges in viewport pixels.
+    edges: [Vec2; 2],
+    /// Half of the quad's bounding box in viewport pixels.
+    extent: Vec2,
+    offset: Vec2,
+    atlas: Id,
+    region: [u32; 4],
+}
+/// One slot per low byte of the ID. Two IDs that share a slot replace each other.
+struct ArtCache([Option<Art>; 256]);
+impl ArtCache {
+    fn get(&mut self, set: &TileSet, matrix: glam::Mat2, ms: u64, id: Id) -> Option<Art> {
+        let slot = &mut self.0[id as usize % 256];
+        if let Some(art) = slot.filter(|art| art.id == id) {
+            return Some(art);
+        }
+        let tile = set.tiles.get(&id)?;
+        let visual = Vec2::from_array(tile.visual_size.unwrap_or(set.size).map(|n| n as f32));
+        *slot = Some(Art {
+            id,
+            edges: [matrix.x_axis * visual.x, matrix.y_axis * visual.y],
+            extent: (matrix.x_axis.abs() * visual.x + matrix.y_axis.abs() * visual.y) * 0.5,
+            offset: Vec2::from_array(tile.visual_offset.map(|n| n as f32)),
+            atlas: tile.atlas,
+            region: tile.region_at(ms),
+        });
+        *slot
+    }
+}
 impl TileMap {
     /// Check references before replacing a live map.
     pub fn validate_set(&self) -> Result<(), String> {
@@ -548,6 +585,15 @@ impl TileMap {
                     .is_some_and(|[f, r]| !f.is_finite() || f < 0. || !(0.0..=1.0).contains(&r))
             {
                 return Err(format!("Tile {id} has invalid dimensions or material"));
+            }
+            if let Some(i) = tile
+                .one_way_polygons
+                .iter()
+                .find(|i| **i >= tile.collision.len())
+            {
+                return Err(format!(
+                    "Tile {id} has no collision polygon {i} for one_way_polygons"
+                ));
             }
             for polygon in &tile.collision {
                 let n = polygon.len();
@@ -617,7 +663,8 @@ impl TileMap {
         Ok(())
     }
 
-    /// Submit to the shared canvas. Supply each source's origin in the packed texture.
+    /// Submit to the shared canvas. Supply each source's origin in the packed texture. A tile whose atlas has no
+    /// origin is not drawn: see [`Canvas::missing_atlases`](crate::Canvas::missing_atlases).
     /// Low quality (also suitable for WebGL2) uses static artwork.
     pub fn draw(
         &self,
@@ -634,9 +681,23 @@ impl TileMap {
         };
         scratch.clear();
         self.render(view, canvas.viewport, ms, scratch);
+        // Neighbours mostly share an atlas.
+        let mut last = None;
         for quad in scratch {
-            if let Some(origin) = origins.get(&quad.atlas) {
+            if last.is_none_or(|(atlas, _)| atlas != quad.atlas) {
+                last = Some((quad.atlas, origins.get(&quad.atlas)));
+            }
+            if let Some((_, Some(origin))) = last {
                 quad.submit(canvas, *origin);
+            } else if canvas.missing_atlases.insert(quad.atlas) {
+                log::warn!(
+                    "tiles of atlas {} ({}) are not drawn: no origin was supplied for it",
+                    quad.atlas,
+                    self.set
+                        .atlases
+                        .get(&quad.atlas)
+                        .map_or("undefined", String::as_str)
+                );
             }
         }
     }
@@ -717,28 +778,19 @@ impl TileMap {
                 Vec::new()
             };
             let mut sparse = BTreeMap::new();
+            let mut arts = ArtCache([None; 256]);
             let mut emit = |pos: Vec2, id: Id| {
-                let Some(tile) = self.set.tiles.get(&id) else {
+                let Some(art) = arts.get(&self.set, model.matrix2, ms, id) else {
                     return;
                 };
-                let visual =
-                    Vec2::from_array(tile.visual_size.unwrap_or(self.set.size).map(|n| n as f32));
-                let center = model.transform_point2(
-                    pos * size + Vec2::from_array(tile.visual_offset.map(|n| n as f32)),
-                );
-                let extent = (model.matrix2.x_axis.abs() * visual.x
-                    + model.matrix2.y_axis.abs() * visual.y)
-                    * 0.5;
+                let center = model.transform_point2(pos * size + art.offset);
+                let extent = art.extent;
                 if (center + extent).min_element() <= 0.
                     || (center - extent - viewport).max_element() >= 0.
                 {
                     return;
                 }
-                let mut transform = Affine2::from_cols(
-                    model.matrix2.x_axis * visual.x,
-                    model.matrix2.y_axis * visual.y,
-                    center,
-                );
+                let mut transform = Affine2::from_cols(art.edges[0], art.edges[1], center);
                 if compact {
                     let pixel = center
                         .floor()
@@ -759,8 +811,8 @@ impl TileMap {
                         if center.distance_squared(sample)
                             < quad.transform.translation.distance_squared(sample)
                         {
-                            quad.atlas = tile.atlas;
-                            quad.region = tile.region_at(ms);
+                            quad.atlas = art.atlas;
+                            quad.region = art.region;
                             quad.transform.translation = center;
                         }
                         return;
@@ -779,8 +831,8 @@ impl TileMap {
                     z: layer.node.z_index,
                     y_sort: layer.node.y_sort,
                     transform,
-                    atlas: tile.atlas,
-                    region: tile.region_at(ms),
+                    atlas: art.atlas,
+                    region: art.region,
                 });
             };
             layer.visit_chunks(lo, hi, |key, c| {
@@ -933,6 +985,111 @@ mod tests {
         let s = serde_json::to_string_pretty(&map).unwrap();
         let copy: TileMap = serde_json::from_str(&s).unwrap();
         assert_eq!(s, serde_json::to_string_pretty(&copy).unwrap());
+    }
+    #[test]
+    fn an_atlas_without_an_origin_is_reported() {
+        let mut map = TileMap::default();
+        map.set.size = [16; 2];
+        let mut layer = Layer::default();
+        for atlas in [0, 7] {
+            let tile = Tile {
+                atlas,
+                region: [0, 0, 16, 16],
+                ..Default::default()
+            };
+            map.set.tiles.insert(atlas, tile);
+            layer.set([atlas as i32, 0], Some(atlas));
+        }
+        map.layers.push(layer);
+        let mut canvas = crate::Canvas::new(Vec2::splat(512.));
+        let origins = BTreeMap::from([(0, Vec2::ZERO)]);
+        for _ in 0..2 {
+            canvas.clear();
+            map.draw(&mut canvas, 0, &origins, &mut Vec::new());
+            assert_eq!(canvas.missing_atlases().collect::<Vec<_>>(), [7]);
+        }
+    }
+    #[test]
+    fn every_cell_draws_its_own_tile() {
+        let mut map = TileMap::default();
+        map.set.size = [16; 2];
+        let mut layer = Layer::default();
+        // These IDs share their low byte.
+        let ids = [3, 259, 515];
+        for (i, id) in ids.into_iter().enumerate() {
+            let n = i as u32 + 1;
+            map.set.tiles.insert(
+                id,
+                Tile {
+                    atlas: n,
+                    visual_size: Some([16 * n; 2]),
+                    visual_offset: [i as i32, 0],
+                    animation: vec![
+                        Frame {
+                            region: [n, 0, 8, 8],
+                            ms: 100,
+                        },
+                        Frame {
+                            region: [n, 8, 8, 8],
+                            ms: 100 * n,
+                        },
+                    ],
+                    ..Default::default()
+                },
+            );
+        }
+        for x in 0..9 {
+            layer.set([x, 0], Some(ids[x as usize % 3]));
+        }
+        map.layers.push(layer);
+        for ms in [0, 150, 250] {
+            let mut out = Vec::new();
+            let camera = Affine2::from_translation(Vec2::splat(64.));
+            map.render(camera, Vec2::splat(512.), ms, &mut out);
+            assert_eq!(out.len(), 9);
+            for (x, quad) in out.iter().enumerate() {
+                let tile = &map.set.tiles[&ids[x % 3]];
+                assert_eq!(quad.atlas, tile.atlas);
+                assert_eq!(quad.region, tile.region_at(ms));
+                let side = tile.visual_size.unwrap()[0] as f32;
+                assert_eq!(quad.transform.matrix2.x_axis, Vec2::new(side, 0.));
+                let center = 64. + x as f32 * 16. + (x % 3) as f32;
+                assert_eq!(quad.transform.translation, Vec2::new(center, 64.));
+            }
+        }
+    }
+    #[test]
+    fn distant_tiles_sample_the_cell_nearest_the_pixel_centre() {
+        let mut map = TileMap::default();
+        map.set.size = [16; 2];
+        for id in 0..4 {
+            map.set.tiles.insert(
+                id,
+                Tile {
+                    region: [id, 0, 1, 1],
+                    ..Default::default()
+                },
+            );
+        }
+        let mut layer = Layer::default();
+        // Four cells to a pixel, with centres at 1/8, 3/8, 5/8 and 7/8 of it.
+        for id in 0..4 {
+            layer.set([id, 0], Some(id as Id));
+        }
+        map.layers.push(layer);
+        let camera =
+            Affine2::from_scale_angle_translation(Vec2::splat(1. / 64.), 0., Vec2::new(4.125, 4.5));
+        let mut out = Vec::new();
+        let mut picked = |map: &TileMap| {
+            out.clear();
+            map.render(camera, Vec2::splat(8.), 0, &mut out);
+            assert_eq!(out.len(), 1);
+            out[0].region[0]
+        };
+        // Cells 1 and 2 are equally near, so the first in chunk order wins.
+        assert_eq!(picked(&map), 1);
+        map.layers[0].set([1, 0], None);
+        assert_eq!(picked(&map), 2);
     }
     #[test]
     fn pick_centers() {

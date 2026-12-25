@@ -3512,6 +3512,122 @@ fn targets_keep_visible_lights_over_brighter_offscreen_lights() -> Result<(), Er
 }
 
 #[test]
+fn each_target_reflects_its_own_sky() -> Result<(), Error> {
+    use amper_render::{MainView, TargetBatchItem, sky::Sky};
+    let (device, queue) = device()?;
+    let gpu = GpuCx::new(&device, &queue);
+    for preset in [Preset::High, Preset::Medium, Preset::Mobile] {
+        let mut setup = setup();
+        setup.set_material_module(
+            GROUND,
+            MaterialModule {
+                label: "mirror".into(),
+                source: "@fragment fn mirror(v: Fragment) -> @location(0) vec4<f32> { return vec4(image_reflection(vec3(0., 1., 0.), 0.), 1.); }".into(),
+                passes: vec![MaterialPass::new(
+                    MaterialPhase::Opaque,
+                    "mesh_vertex",
+                    Some("mirror"),
+                )],
+                textures: vec![],
+            },
+        );
+        let mut scenes = Vec::new();
+        for zenith in [[0.6, 0.1, 0.1], [0.1, 0.6, 0.1], [0.1, 0.1, 0.6]] {
+            // A dark horizon, so light without the filtered cube is far from the zenith colour.
+            let sky = Sky::Procedural {
+                zenith: Vec3::from(zenith),
+                horizon: Vec3::ZERO,
+                ground: Vec3::ZERO,
+                radius_degrees: 0.01,
+            };
+            let mut scene = ground(Look::default());
+            scene.set_sky(&sky.load(|_| unreachable!())?);
+            scenes.push(scene);
+        }
+        let mut renderer = Renderer::new(&gpu, FORMAT, preset, &setup)?;
+        let output = target_output(&device);
+        let amper_render::TargetView {
+            view,
+            projection,
+            eye,
+            ..
+        } = preview_camera();
+        let capture = |renderer: &mut Renderer, main: &Scene, targets: &[Scene]| {
+            let mut views = [
+                renderer.create_target(&gpu, [SIDE; 2])?,
+                renderer.create_target(&gpu, [SIDE; 2])?,
+            ];
+            let mut encoder = device.create_command_encoder(&Default::default());
+            renderer.encode_with_targets(
+                &gpu,
+                &mut encoder,
+                MainView {
+                    output: &output.create_view(&Default::default()),
+                    frame: &FrameGpu {
+                        time: Default::default(),
+                        size: [SIDE; 2],
+                        scene: main,
+                        palettes: &PaletteArena::new(0, 0),
+                        view_projection: projection * view,
+                        view: Some(view),
+                        eye: Some(eye),
+                        render_scale: 1.,
+                    },
+                    assets: &Assets::default(),
+                    overlays: Default::default(),
+                },
+                views
+                    .iter_mut()
+                    .zip(targets)
+                    .map(|(target, scene)| TargetBatchItem {
+                        target,
+                        view: preview_camera(),
+                        scene,
+                    }),
+            )?;
+            let [a, b] = views.each_ref().map(|view| view.color().texture());
+            let pixels = read_targets(&device, &queue, encoder, [&output, a, b])?;
+            let middle = BYTES as usize / 2 + SIDE as usize * 2;
+            Ok::<_, Error>([0, 1, 2].map(|i| {
+                let at = i * BYTES as usize + middle;
+                // The main output holds linear values, a target sRGB ones.
+                [0, 1, 2].map(|channel| {
+                    let value = f32::from(pixels[at + channel]) / 255.;
+                    #[allow(clippy::disallowed_methods)] // a picture, no game rule
+                    match i {
+                        0 => value,
+                        _ if value <= 0.04045 => value / 12.92,
+                        _ => ((value + 0.055) / 1.055).powf(2.4),
+                    }
+                })
+            }))
+        };
+        // Each sky in the main view alone first. The last one is still in the main view when
+        // the targets bring the other two.
+        let mut expected = Vec::new();
+        for scene in &scenes {
+            expected.push(capture(&mut renderer, scene, &[])?[0]);
+        }
+        for step in 0..2 {
+            let [main, a, b] = capture(&mut renderer, &scenes[2], &scenes[..2])?;
+            for (name, got, want) in [
+                ("main", main, expected[2]),
+                ("first", a, expected[0]),
+                ("second", b, expected[1]),
+            ] {
+                assert!(
+                    got.iter()
+                        .zip(want)
+                        .all(|(got, want)| (got - want).abs() < 0.012),
+                    "{preset:?} {name} at step {step}: {got:?}, expected {want:?}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn arena_pin_and_shoulder_preserve_emissive_ratios() -> Result<(), Error> {
     use amper_render::{Highlights, PostInput, Tonemapper};
     let (device, queue) = device()?;
@@ -3678,5 +3794,38 @@ fn bright_ui_has_no_bloom_halo() -> Result<(), Error> {
     )?;
     assert_eq!(pixels.iter().filter(|p| p[0] == 255).count(), 64);
     assert_eq!(pixels.iter().filter(|p| p[0] > 0).count(), 64);
+    Ok(())
+}
+
+#[test]
+fn a_frame_without_outlines_skips_their_pass_and_repeats_exactly() -> Result<(), Error> {
+    const OUTLINED: ModelId = ModelId(0xffa0);
+    let (device, queue) = device()?;
+    let gpu = GpuCx::new(&device, &queue);
+    for preset in [Preset::Medium, Preset::High] {
+        let mut setup = setup();
+        setup.register_static_model(
+            OUTLINED,
+            primitives::sphere(16, 8),
+            amper_render::MaterialModule::stock_opaque().with_screen_outline(2., [1., 0., 0.]),
+            Vec::new(),
+        );
+        let mut renderer = Renderer::new(&gpu, FORMAT, preset, &setup)?;
+        let plain = ground(Look::default());
+        let mut outlined = ground(Look::default());
+        outlined.mesh(
+            OUTLINED,
+            Affine3A::from_translation(Vec3::Y),
+            &Look::default(),
+        );
+        let first = frame(&gpu, &mut renderer, &plain, 0.)?;
+        let passes = renderer.frame_stats().passes;
+        let other = frame(&gpu, &mut renderer, &outlined, 0.)?;
+        assert_eq!(renderer.frame_stats().passes, passes + 1);
+        assert!(first != other);
+        // The attachments are not written back, so nothing of the last frame can show.
+        assert!(first == frame(&gpu, &mut renderer, &plain, 0.)?);
+        assert_eq!(renderer.frame_stats().passes, passes);
+    }
     Ok(())
 }

@@ -252,8 +252,8 @@ impl Bridge {
             if let Some(description) = node.description() {
                 attr("aria-description", description)
             }
-            if node.live().is_some() {
-                attr("aria-live", "polite")
+            if let Some(live) = node.live() {
+                attr("aria-live", aria_live(live))
             }
             if let Some(selected) = node.is_selected() {
                 attr(

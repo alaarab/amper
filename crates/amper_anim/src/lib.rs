@@ -1271,6 +1271,44 @@ impl RigMut<'_> {
         }
     }
 
+    /// Sends a layer to `state` over the fewest transitions and exits, whatever their conditions
+    /// say. Each state on the way shows for its `min_seconds` and until the blend into it has
+    /// ended. No other transition is taken until the layer arrives. [`Self::play`],
+    /// [`Self::stop`] and another call replace the journey; during a clip from `play` it waits.
+    ///
+    /// Returns `false`, and changes nothing, when the layer has no such state or no way to it.
+    pub fn travel(&mut self, layer: LayerId, state: &str) -> bool {
+        amper_client_core::heap_scope!(Anim);
+        let Some(unit) = self.anim.unit(self.rig) else {
+            return false;
+        };
+        let index = layer.0 as usize;
+        let found = self
+            .anim
+            .models
+            .get(&unit.model)
+            .and_then(|entry| entry.graphs.iter().find(|(id, _)| *id == unit.graph))
+            .and_then(|(_, graph)| graph.layers.get(index))
+            .and_then(|graph| {
+                let to = graph.states.iter().position(|s| s.name == state)?;
+                let from = unit
+                    .rig
+                    .as_ref()
+                    .and_then(|rig| rig.state(index))
+                    .unwrap_or(graph.initial);
+                graph.route(from, to).map(|_| to)
+            });
+        let Some(to) = found else {
+            return false;
+        };
+        if let Some(unit) = self.unit_mut()
+            && let Some(cmd) = unit.commands.get_mut(index)
+        {
+            *cmd = Some(Command::Travel(to));
+        }
+        true
+    }
+
     /// Queues a return to the initial state or fades out a stateless layer. The requested blend
     /// is in seconds and subject to the layer minimum.
     pub fn stop(&mut self, layer: LayerId, blend: f32) {

@@ -198,12 +198,45 @@ impl Seats {
             self.last.clone_from(&self.assigned);
         }
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn disconnect(&mut self, players: &mut [Input], pad: PadId) {
+        let Some((&i, _)) = self.last.iter().find(|(_, id)| **id == pad) else {
+            return;
+        };
+        self.last.remove(&i);
+        if self.pad(i) == Some(pad) {
+            self.assign(i, None);
+        }
+        if let Some(input) = players.get_mut(i) {
+            input.replay_pad_snapshots(&[]);
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn route_transition(
+        &mut self,
+        players: &mut [Input],
+        pad: PadId,
+        frame: PadSnapshot,
+    ) {
+        if let Some((&i, _)) = self.assigned.iter().find(|(_, id)| **id == pad)
+            && let Some(input) = players.get_mut(i)
+        {
+            input.set_external_gamepads(true);
+            // Events queued before a seat change belong to neither new assignment.
+            if self.last.get(&i) != Some(&pad) {
+                return;
+            }
+            input.replay_pad_snapshots(&[Some(frame)]);
+        }
+    }
 }
 
 #[cfg(all(feature = "sdl2", not(target_arch = "wasm32")))]
 mod sdl;
 #[cfg(target_arch = "wasm32")]
 pub use crate::gamepad::BrowserPads;
+#[cfg(not(target_arch = "wasm32"))]
+pub use crate::gamepad::NativePads;
 #[cfg(all(feature = "sdl2", not(target_arch = "wasm32")))]
 pub use sdl::{Controllers, MappingReport};
 

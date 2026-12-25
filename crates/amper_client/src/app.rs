@@ -86,6 +86,17 @@ impl Default for AppConfig {
     }
 }
 
+impl AppConfig {
+    /// Takes relative content roots from `folder` instead of the working directory.
+    #[cfg(any(test, target_os = "ios"))]
+    pub(crate) fn rooted_at(mut self, folder: &std::path::Path) -> Self {
+        for root in [&mut self.data, &mut self.assets] {
+            *root = DataRoot::new(folder.join(root.path("").as_path()));
+        }
+        self
+    }
+}
+
 /// Create the window, graphics device and shell, then run `game` until the window closes.
 /// On native this blocks; in a browser it returns after installing the frame callback.
 #[cfg(not(target_os = "android"))]
@@ -142,6 +153,11 @@ pub trait Game: 'static {
     /// Plays one move from [`Self::agent_actions`].
     fn agent_act(&mut self, _action: &str) -> Result<(), String> {
         Err("this game offers no agent moves".into())
+    }
+    /// Takes in rules or scripts that changed on disk, and goes on with the same state. Returns
+    /// what happened, for the agent. After an error the old rules stay in use.
+    fn agent_reload(&mut self) -> Result<String, String> {
+        Err("this game has no rules that it can reload".into())
     }
 
     /// Return false to defer a native close request until the game requests quit.
@@ -801,6 +817,8 @@ impl<G: Game> Runtime<G> {
             recorder,
             interactive,
             None,
+            #[cfg(not(target_arch = "wasm32"))]
+            None,
             make,
         )
         .map(|runtime| *runtime)
@@ -808,6 +826,7 @@ impl<G: Game> Runtime<G> {
 
     /// Boxed, so startup never moves the runtime by value: the iOS main thread has 1 MB.
     #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new_with_status(
         config: &AppConfig,
         mut settings: Settings,
@@ -815,6 +834,7 @@ impl<G: Game> Runtime<G> {
         recorder: Option<&Recorder>,
         interactive: bool,
         render_status: Option<RenderStatus>,
+        #[cfg(not(target_arch = "wasm32"))] opening: Option<crate::audio::OpeningOutput>,
         make: impl FnOnce(&mut InitCx<'_>) -> Result<G, Error>,
     ) -> Result<Box<Self>, Error> {
         let c = config.capacities;
@@ -835,7 +855,14 @@ impl<G: Game> Runtime<G> {
         {
             log::warn!("could not set the audio session: {error}");
         }
-        if interactive && let Err(error) = audio.enable_output() {
+        #[cfg(target_arch = "wasm32")]
+        let enable = Audio::enable_output;
+        #[cfg(not(target_arch = "wasm32"))]
+        let enable = |audio: &mut Audio| match opening {
+            Some(opening) => audio.enable_opened_output(opening),
+            None => audio.enable_output(),
+        };
+        if interactive && let Err(error) = enable(&mut audio) {
             log::warn!("could not enable audio output: {error}");
         }
         let mut ui = Ui::default();
@@ -967,6 +994,8 @@ impl<G: Game> Runtime<G> {
         mut on_asset: impl FnMut(&mut T, AssetEvent),
         render: impl FnOnce(&mut T, FrameRender<'_>) -> Result<RenderSample, Error>,
     ) -> Result<(), Error> {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.render_status.begin_frame();
         let mut stepping = false;
         if let Some(debug) = &mut self.debug {
             let action = debug.begin(|edit| self.game.debug_edit(edit));
@@ -1407,7 +1436,7 @@ impl<G: Game> Runtime<G> {
             } else {
                 visible.legacy_scale()
             };
-            let _render = amper_debug::scope("render");
+            let render_scope = amper_debug::scope("render");
             let result = render(
                 target,
                 FrameRender {
@@ -1427,6 +1456,16 @@ impl<G: Game> Runtime<G> {
                     ui: options.draw_ui.then_some(&mut self.ui),
                 },
             );
+            if let Some(scope) = &render_scope
+                && let Ok(sample) = &result
+            {
+                scope.children(&crate::capture::trace::RENDER_STAGES.map(|(name, stage)| {
+                    (
+                        name,
+                        (sample.render.cpu_ms(stage) * 1_000_000.0).round() as u64,
+                    )
+                }));
+            }
             if let (Some(span), Ok(sample)) = (&mut span, &result) {
                 span.row.render = sample.render;
                 span.row.draws = sample.render.draws;
@@ -1622,6 +1661,10 @@ impl<G: Game> Runtime<G> {
         self.audio.set_suspended(suspended);
         #[cfg(target_arch = "wasm32")]
         self.audio.borrow_mut().set_suspended(suspended);
+        #[cfg(target_os = "ios")]
+        if !suspended {
+            amper_platform::ios::resume_audio();
+        }
     }
 
     /// Tells the game the app is going to the background. The shell has already released the
@@ -1953,6 +1996,35 @@ impl<G: Game> Runtime<G> {
         self.sync_model_pixels(renderer, keep_pixels);
     }
 
+    /// Tells the renderer which models the game waits for, lets it go on with the materials
+    /// behind the first scene, and tells the game which models still wait. Returns how many
+    /// materials do.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn prepare_later(&self, gpu: &GpuDevice, renderer: &mut Renderer) -> usize {
+        let waiting = renderer.materials_left() > 0;
+        if waiting {
+            renderer.want_models(&self.render_status.asked_models());
+            renderer.prepare_later(gpu);
+        }
+        // A frame that drew the last materials early finished them itself.
+        if waiting || self.render_status.materials_left() > 0 {
+            self.report_materials(renderer);
+        }
+        renderer.materials_left()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn report_materials(&self, renderer: &Renderer) {
+        self.render_status
+            .set_materials(renderer.materials_left(), renderer.waiting_models());
+    }
+
+    /// The models the game asked to have ready, for a renderer that takes over.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn asked_models(&self) -> Vec<crate::render::ModelId> {
+        self.render_status.asked_models()
+    }
+
     pub(crate) fn sync_model_pixels(&mut self, renderer: &mut Renderer, keep_pixels: bool) {
         for id in renderer.take_reload_requests() {
             if let Err(error) = self.assets.reload_released(id) {
@@ -2062,6 +2134,7 @@ fn agent_op(
             }
             game.agent_act(action).map(|()| serde_json::Value::Null)
         }
+        Op::Reload => game.agent_reload().map(serde_json::Value::String),
         Op::Step { .. } => Err("the session answers steps".into()),
     }
 }
@@ -2276,6 +2349,28 @@ mod tests {
                     .iter()
                     .any(|s| s["name"] == "inner")
             );
+            let scopes = f["data"]["scopes"].as_array().unwrap();
+            // Tests that run beside this one add scopes of their own threads.
+            let thread = &scopes.iter().find(|s| s["name"] == "inner").unwrap()["thread"];
+            let find = |name: &str| {
+                scopes
+                    .iter()
+                    .find(|s| s["name"] == name && s["thread"] == *thread)
+                    .unwrap()
+            };
+            let render = find("render");
+            let start = render["start_ns"].as_u64().unwrap();
+            for (name, offset, ns) in [("shadow", 0, 2), ("submit", 2, 3)] {
+                let child = find(name);
+                assert_eq!(child["depth"], render["depth"].as_u64().unwrap() + 1);
+                assert_eq!(child["start_ns"], start + offset);
+                assert_eq!(child["ns"], ns);
+            }
+            assert!(
+                !scopes
+                    .iter()
+                    .any(|s| s["name"] == "opaque" && s["thread"] == *thread)
+            );
             for (command, fail) in [
                 (json!({"op":"pause"}), false),
                 (json!({"op":"edit","id":"bad","path":"/x","value":20}), true),
@@ -2307,7 +2402,17 @@ mod tests {
                 frame_options(false),
                 &mut (),
                 |(), _| (),
-                |(), _| Ok(RenderSample::default()),
+                |(), _| {
+                    use crate::render::pipeline_stats::FrameStage;
+                    let mut sample = RenderSample::default();
+                    sample
+                        .render
+                        .record_cpu(FrameStage::Shadow, Duration::from_nanos(2));
+                    sample
+                        .render
+                        .record_cpu(FrameStage::Submit, Duration::from_nanos(3));
+                    Ok(sample)
+                },
             )?;
             // wall-clock: poll backoff for the loopback panel.
             std::thread::sleep(Duration::from_millis(1));
@@ -2449,6 +2554,23 @@ mod tests {
         assert_eq!(runtime.audio.bus_volume(crate::audio::Bus::Master), 1.);
         Ok(())
     }
+    #[test]
+    fn a_packaged_app_finds_relative_content_roots_in_its_folder() {
+        let bundle = std::path::Path::new("/container/Game.app");
+        let config = AppConfig {
+            data: DataRoot::new("/elsewhere/data"),
+            ..AppConfig::default()
+        }
+        .rooted_at(bundle);
+        let model = config.assets.path("models/crate.glb");
+        assert_eq!(model.as_path(), bundle.join("assets/models/crate.glb"));
+        let absolute = config.data.path("units.json");
+        assert_eq!(
+            absolute.as_path(),
+            std::path::Path::new("/elsewhere/data/units.json")
+        );
+    }
+
     #[test]
     fn a_suspend_silences_the_mixer_and_reaches_the_game_hooks() -> Result<(), Error> {
         let mut runtime = Runtime::new(

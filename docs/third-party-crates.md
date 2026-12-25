@@ -4,7 +4,7 @@ Generated from `Cargo.lock` by `cargo run -p amper_tools --bin amper -- third-pa
 stale. It lists every locked registry crate for every target, so a given build links a subset. Vendored
 source ports are in [third-party.md](third-party.md); the licence policy is `deny.toml`.
 
-828 crates.
+874 crates.
 
 ## Licences
 
@@ -21,25 +21,28 @@ source ports are in [third-party.md](third-party.md); the licence policy is `den
 | Apache-2.0 OR GPL-2.0-only | 1 |
 | Apache-2.0 OR ISC OR MIT | 3 |
 | Apache-2.0 OR ISC OR MIT-0 | 1 |
-| Apache-2.0 OR MIT | 57 |
+| Apache-2.0 OR MIT | 67 |
+| Apache-2.0 WITH LLVM-exception | 19 |
 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | 7 |
 | Apache-2.0/MIT | 7 |
 | BSD-2-Clause | 1 |
 | BSD-2-Clause OR Apache-2.0 OR MIT | 2 |
 | BSD-2-Clause OR MIT OR Apache-2.0 | 2 |
-| BSD-3-Clause | 11 |
+| BSD-3-Clause | 13 |
 | BSD-3-Clause AND BSD-2-Clause | 1 |
 | BSD-3-Clause OR Apache-2.0 | 2 |
 | BSD-3-Clause OR MIT OR Apache-2.0 | 2 |
 | BSL-1.0 | 3 |
 | CC0-1.0 | 3 |
+| CC0-1.0 OR Apache-2.0 OR Apache-2.0 WITH LLVM-exception | 1 |
+| CC0-1.0 OR MIT-0 OR Apache-2.0 | 1 |
 | CDLA-Permissive-2.0 | 3 |
 | ISC | 6 |
-| MIT | 172 |
+| MIT | 177 |
 | MIT / Apache-2.0 | 3 |
 | MIT AND BSD-3-Clause | 1 |
 | MIT AND Zlib | 1 |
-| MIT OR Apache-2.0 | 368 |
+| MIT OR Apache-2.0 | 376 |
 | MIT OR Apache-2.0 OR BSD-1-Clause | 1 |
 | MIT OR Apache-2.0 OR LGPL-2.1-or-later | 2 |
 | MIT OR Apache-2.0 OR Zlib | 8 |
@@ -80,6 +83,7 @@ source ports are in [third-party.md](third-party.md); the licence policy is `den
 | anyhow | 1.0.105 | MIT OR Apache-2.0 | crates.io |
 | aotuv_lancer_vorbis_sys | 0.1.6 | BSD-3-Clause | crates.io |
 | approx | 0.5.1 | Apache-2.0 | crates.io |
+| arbitrary | 1.5.0 | MIT OR Apache-2.0 | crates.io |
 | arboard | 3.7.0 | MIT OR Apache-2.0 | crates.io |
 | arc-swap | 1.9.5 | MIT OR Apache-2.0 | crates.io |
 | argon2 | 0.5.3 | MIT OR Apache-2.0 | crates.io |
@@ -130,6 +134,7 @@ source ports are in [third-party.md](third-party.md); the licence policy is `den
 | bitflags | 1.3.2 | MIT/Apache-2.0 | crates.io |
 | bitflags | 2.13.2 | MIT OR Apache-2.0 | crates.io |
 | blake2 | 0.10.6 | MIT OR Apache-2.0 | crates.io |
+| blake3 | 1.8.9 | CC0-1.0 OR Apache-2.0 OR Apache-2.0 WITH LLVM-exception | crates.io |
 | block-buffer | 0.10.4 | MIT OR Apache-2.0 | crates.io |
 | block-buffer | 0.12.1 | MIT OR Apache-2.0 | crates.io |
 | block2 | 0.5.1 | MIT | crates.io |
@@ -162,12 +167,14 @@ source ports are in [third-party.md](third-party.md); the licence policy is `den
 | cobs | 0.3.0 | MIT OR Apache-2.0 | crates.io |
 | codespan-reporting | 0.12.0 | Apache-2.0 | crates.io |
 | codespan-reporting | 0.13.1 | Apache-2.0 | crates.io |
+| color_quant | 1.1.0 | MIT | crates.io |
 | combine | 4.6.9 | MIT | crates.io |
 | compact_str | 0.10.0 | MIT | crates.io |
 | concurrent-queue | 2.5.0 | Apache-2.0 OR MIT | crates.io |
 | const-oid | 0.10.3 | Apache-2.0 OR MIT | crates.io |
 | const-random | 0.1.20 | MIT OR Apache-2.0 | crates.io |
 | const-random-macro | 0.1.18 | MIT OR Apache-2.0 | crates.io |
+| constant_time_eq | 0.6.2 | CC0-1.0 OR MIT-0 OR Apache-2.0 | crates.io |
 | core-foundation | 0.10.1 | MIT OR Apache-2.0 | crates.io |
 | core-foundation | 0.9.4 | MIT OR Apache-2.0 | crates.io |
 | core-foundation-sys | 0.8.7 | MIT OR Apache-2.0 | crates.io |
@@ -182,6 +189,21 @@ source ports are in [third-party.md](third-party.md); the licence policy is `den
 | cpufeatures | 0.2.17 | MIT OR Apache-2.0 | crates.io |
 | cpufeatures | 0.3.1 | MIT OR Apache-2.0 | crates.io |
 | crabgrind | 0.3.1 | MIT | crates.io |
+| cranelift-assembler-x64 | 0.138.2 | Apache-2.0 WITH LLVM-exception | crates.io |
+| cranelift-assembler-x64-meta | 0.138.2 | Apache-2.0 WITH LLVM-exception | crates.io |
+| cranelift-bforest | 0.138.2 | Apache-2.0 WITH LLVM-exception | crates.io |
+| cranelift-bitset | 0.138.2 | Apache-2.0 WITH LLVM-exception | crates.io |
+| cranelift-codegen | 0.138.2 | Apache-2.0 WITH LLVM-exception | crates.io |
+| cranelift-codegen-meta | 0.138.2 | Apache-2.0 WITH LLVM-exception | crates.io |
+| cranelift-codegen-shared | 0.138.2 | Apache-2.0 WITH LLVM-exception | crates.io |
+| cranelift-control | 0.138.2 | Apache-2.0 WITH LLVM-exception | crates.io |
+| cranelift-entity | 0.138.2 | Apache-2.0 WITH LLVM-exception | crates.io |
+| cranelift-frontend | 0.138.2 | Apache-2.0 WITH LLVM-exception | crates.io |
+| cranelift-isle | 0.138.2 | Apache-2.0 WITH LLVM-exception | crates.io |
+| cranelift-jit | 0.138.2 | Apache-2.0 WITH LLVM-exception | crates.io |
+| cranelift-module | 0.138.2 | Apache-2.0 WITH LLVM-exception | crates.io |
+| cranelift-native | 0.138.2 | Apache-2.0 WITH LLVM-exception | crates.io |
+| cranelift-srcgen | 0.138.2 | Apache-2.0 WITH LLVM-exception | crates.io |
 | crash-context | 0.8.1 | MIT | crates.io |
 | crash-handler | 0.8.1 | MIT OR Apache-2.0 | crates.io |
 | crc32fast | 1.5.6 | MIT OR Apache-2.0 | crates.io |
@@ -199,6 +221,7 @@ source ports are in [third-party.md](third-party.md); the licence policy is `den
 | curve25519-dalek-derive | 0.1.1 | MIT/Apache-2.0 | crates.io |
 | dasp_sample | 0.11.0 | MIT OR Apache-2.0 | crates.io |
 | data-encoding | 2.11.1 | MIT | crates.io |
+| data-url | 0.3.2 | MIT OR Apache-2.0 | crates.io |
 | dbus | 0.6.5 | Apache-2.0/MIT | crates.io |
 | debugid | 0.8.0 | Apache-2.0 | crates.io |
 | der-parser | 10.0.0 | MIT OR Apache-2.0 | crates.io |
@@ -235,6 +258,7 @@ source ports are in [third-party.md](third-party.md); the licence policy is `den
 | errno | 0.3.15 | MIT OR Apache-2.0 | crates.io |
 | error-code | 3.4.0 | BSL-1.0 | crates.io |
 | error-graph | 0.1.1 | MIT | crates.io |
+| euclid | 0.22.14 | MIT OR Apache-2.0 | crates.io |
 | event-listener | 5.4.2 | Apache-2.0 OR MIT | crates.io |
 | event-listener-strategy | 0.5.4 | Apache-2.0 OR MIT | crates.io |
 | extended | 0.1.0 | MIT | crates.io |
@@ -246,10 +270,16 @@ source ports are in [third-party.md](third-party.md); the licence policy is `den
 | fax | 0.2.7 | MIT | crates.io |
 | fdeflate | 0.3.7 | MIT OR Apache-2.0 | crates.io |
 | fdsm | 0.8.0 | MIT | crates.io |
+| fearless_simd | 1.4.0 | Apache-2.0 OR MIT | crates.io |
 | fiat-crypto | 0.3.0 | MIT OR Apache-2.0 OR BSD-1-Clause | crates.io |
+| filtra | 0.1.1 | Apache-2.0 OR MIT | crates.io |
+| filtra_core | 0.1.1 | Apache-2.0 OR MIT | crates.io |
+| filtra_kernels | 0.1.1 | Apache-2.0 OR MIT | crates.io |
+| filtra_types | 0.1.1 | Apache-2.0 OR MIT | crates.io |
 | find-msvc-tools | 0.1.15 | MIT OR Apache-2.0 | crates.io |
 | fixedbitset | 0.5.9 | MIT OR Apache-2.0 | crates.io |
 | flate2 | 1.1.11 | MIT OR Apache-2.0 | crates.io |
+| float-cmp | 0.9.0 | MIT | crates.io |
 | fnv | 1.0.7 | Apache-2.0 / MIT | crates.io |
 | foldhash | 0.1.5 | Zlib | crates.io |
 | foldhash | 0.2.0 | Zlib | crates.io |
@@ -282,6 +312,7 @@ source ports are in [third-party.md](third-party.md); the licence policy is `den
 | gif | 0.14.2 | MIT OR Apache-2.0 | crates.io |
 | gilrs | 0.11.2 | Apache-2.0/MIT | crates.io |
 | gilrs-core | 0.6.8 | Apache-2.0/MIT | crates.io |
+| gimli | 0.33.0 | MIT OR Apache-2.0 | crates.io |
 | gimli | 0.34.1 | MIT OR Apache-2.0 | crates.io |
 | gl_generator | 0.14.0 | Apache-2.0 | crates.io |
 | glam | 0.14.0 | MIT OR Apache-2.0 | crates.io |
@@ -356,6 +387,8 @@ source ports are in [third-party.md](third-party.md); the licence policy is `den
 | idna | 1.1.0 | MIT OR Apache-2.0 | crates.io |
 | idna_adapter | 1.2.2 | Apache-2.0 OR MIT | crates.io |
 | image | 0.25.10 | MIT OR Apache-2.0 | crates.io |
+| image-webp | 0.2.5 | MIT OR Apache-2.0 | crates.io |
+| imagesize | 0.15.0 | MIT | crates.io |
 | indexmap | 2.14.2 | Apache-2.0 OR MIT | crates.io |
 | inflections | 1.1.1 | MIT | crates.io |
 | inotify | 0.11.5 | ISC | crates.io |
@@ -374,9 +407,11 @@ source ports are in [third-party.md](third-party.md); the licence policy is `den
 | khronos_api | 3.1.0 | Apache-2.0 | crates.io |
 | kio | 0.6.4 | MIT OR Apache-2.0 | crates.io |
 | kira | 0.12.6 | MIT OR Apache-2.0 | crates.io |
+| koob | 0.1.0 | MIT OR Apache-2.0 | git+https://github.com/alaarab/juice?rev=095b3bebb977b19f66d59163744f99b6b88c2684#095b3bebb977b19f66d59163744f99b6b88c2684 |
 | kqueue | 1.2.1 | MIT | crates.io |
 | kqueue-sys | 1.1.2 | MIT | crates.io |
 | ktx2 | 0.5.0 | Apache-2.0 | crates.io |
+| kurbo | 0.13.1 | Apache-2.0 OR MIT | crates.io |
 | lazy_static | 1.5.1 | MIT OR Apache-2.0 | crates.io |
 | libc | 0.2.191 | MIT OR Apache-2.0 | crates.io |
 | libcrux-aes | 0.0.10 | Apache-2.0 | crates.io |
@@ -516,6 +551,7 @@ source ports are in [third-party.md](third-party.md); the licence policy is `den
 | phf_generator | 0.13.1 | MIT | crates.io |
 | phf_macros | 0.13.1 | MIT | crates.io |
 | phf_shared | 0.13.1 | MIT | crates.io |
+| pico-args | 0.5.0 | MIT | crates.io |
 | pin-project | 1.2.0 | Apache-2.0 OR MIT | crates.io |
 | pin-project-internal | 1.2.0 | Apache-2.0 OR MIT | crates.io |
 | pin-project-lite | 0.2.19 | Apache-2.0 OR MIT | crates.io |
@@ -525,6 +561,7 @@ source ports are in [third-party.md](third-party.md); the licence policy is `den
 | png | 0.18.1 | MIT OR Apache-2.0 | crates.io |
 | polling | 3.11.0 | Apache-2.0 OR MIT | crates.io |
 | pollster | 1.0.3 | MIT OR Apache-2.0 | crates.io |
+| polycool | 0.4.0 | MIT OR Apache-2.0 | crates.io |
 | portable-atomic | 1.15.0 | Apache-2.0 OR MIT | crates.io |
 | portable-atomic-util | 0.2.8 | Apache-2.0 OR MIT | crates.io |
 | postcard | 1.2.0 | MIT OR Apache-2.0 | crates.io |
@@ -576,12 +613,15 @@ source ports are in [third-party.md](third-party.md); the licence policy is `den
 | redox_users | 0.5.3 | MIT | crates.io |
 | ref-cast | 1.0.27 | MIT OR Apache-2.0 | crates.io |
 | ref-cast-impl | 1.0.27 | MIT OR Apache-2.0 | crates.io |
+| regalloc2 | 0.15.4 | Apache-2.0 WITH LLVM-exception | crates.io |
 | regex | 1.13.2 | MIT OR Apache-2.0 | crates.io |
 | regex-automata | 0.4.19 | MIT OR Apache-2.0 | crates.io |
 | regex-lite | 0.1.9 | MIT OR Apache-2.0 | crates.io |
 | regex-syntax | 0.8.12 | MIT OR Apache-2.0 | crates.io |
+| region | 3.0.2 | MIT | crates.io |
 | renderdoc-sys | 1.1.0 | MIT OR Apache-2.0 | crates.io |
 | reqwest | 0.12.28 | MIT OR Apache-2.0 | crates.io |
+| resvg | 0.51.0 | Apache-2.0 OR MIT | crates.io |
 | rgb | 0.8.53 | MIT | crates.io |
 | rhai | 1.27.0 | MIT OR Apache-2.0 | crates.io |
 | rhai_codegen | 3.3.0 | MIT OR Apache-2.0 | crates.io |
@@ -590,6 +630,7 @@ source ports are in [third-party.md](third-party.md); the licence policy is `den
 | ring | 0.17.14 | Apache-2.0 AND ISC | crates.io |
 | robust | 1.2.0 | MIT OR Apache-2.0 | crates.io |
 | roxmltree | 0.20.0 | MIT OR Apache-2.0 | crates.io |
+| roxmltree | 0.21.3 | MIT OR Apache-2.0 | crates.io |
 | rsqlite-vfs | 0.2.0 | MIT | crates.io |
 | rstar | 0.12.2 | MIT OR Apache-2.0 | crates.io |
 | rtrb | 0.4.1 | MIT OR Apache-2.0 | crates.io |
@@ -647,6 +688,7 @@ source ports are in [third-party.md](third-party.md); the licence policy is `den
 | simd-adler32 | 0.3.10 | MIT | crates.io |
 | simd_cesu8 | 1.2.0 | Apache-2.0 OR MIT | crates.io |
 | simdutf8 | 0.1.5 | MIT OR Apache-2.0 | crates.io |
+| simplecss | 0.2.2 | Apache-2.0 OR MIT | crates.io |
 | siphasher | 1.0.4 | MIT OR Apache-2.0 | crates.io |
 | skrifa | 0.40.0 | MIT OR Apache-2.0 | crates.io |
 | skrifa | 0.44.0 | MIT OR Apache-2.0 | crates.io |
@@ -673,6 +715,7 @@ source ports are in [third-party.md](third-party.md); the licence policy is `den
 | strum | 0.26.3 | MIT | crates.io |
 | strum_macros | 0.26.4 | MIT | crates.io |
 | subtle | 2.6.1 | BSD-3-Clause | crates.io |
+| svgtypes | 0.16.2 | Apache-2.0 OR MIT | crates.io |
 | swash | 0.2.10 | Apache-2.0 OR MIT | crates.io |
 | symphonia | 0.6.1 | MPL-2.0 | crates.io |
 | symphonia-bundle-flac | 0.6.1 | MPL-2.0 | crates.io |
@@ -691,6 +734,7 @@ source ports are in [third-party.md](third-party.md); the licence policy is `den
 | synstructure | 0.14.0 | MIT | crates.io |
 | sys-locale | 0.3.2 | MIT OR Apache-2.0 | crates.io |
 | taffy | 0.16.0 | MIT | crates.io |
+| target-lexicon | 0.13.6 | Apache-2.0 WITH LLVM-exception | crates.io |
 | tempfile | 3.27.0 | MIT OR Apache-2.0 | crates.io |
 | termcolor | 1.4.1 | Unlicense OR MIT | crates.io |
 | thin-vec | 0.2.21 | MIT OR Apache-2.0 | crates.io |
@@ -705,7 +749,9 @@ source ports are in [third-party.md](third-party.md); the licence policy is `den
 | time-macros | 0.2.32 | MIT OR Apache-2.0 | crates.io |
 | tiny-keccak | 2.0.2 | CC0-1.0 | crates.io |
 | tiny-skia | 0.11.4 | BSD-3-Clause | crates.io |
+| tiny-skia | 0.12.0 | BSD-3-Clause | crates.io |
 | tiny-skia-path | 0.11.4 | BSD-3-Clause | crates.io |
+| tiny-skia-path | 0.12.0 | BSD-3-Clause | crates.io |
 | tiny_http | 0.12.0 | MIT OR Apache-2.0 | crates.io |
 | tinystr | 0.8.5 | Unicode-3.0 | crates.io |
 | tinyvec | 1.13.3 | Zlib OR Apache-2.0 OR MIT | crates.io |
@@ -748,6 +794,7 @@ source ports are in [third-party.md](third-party.md); the licence policy is `den
 | ureq-proto | 0.7.2 | MIT OR Apache-2.0 | crates.io |
 | url | 2.5.9 | MIT OR Apache-2.0 | crates.io |
 | urlencoding | 2.1.3 | MIT | crates.io |
+| usvg | 0.51.0 | Apache-2.0 OR MIT | crates.io |
 | utf8-zero | 0.8.1 | MIT OR Apache-2.0 | crates.io |
 | utf8_iter | 1.1.0 | Apache-2.0 OR MIT | crates.io |
 | utf_types | 1.0.0 | Apache-2.0 OR MIT | crates.io |
@@ -768,6 +815,8 @@ source ports are in [third-party.md](third-party.md); the licence policy is `den
 | wasm-bindgen-macro | 0.2.130 | MIT OR Apache-2.0 | crates.io |
 | wasm-bindgen-macro-support | 0.2.130 | MIT OR Apache-2.0 | crates.io |
 | wasm-bindgen-shared | 0.2.130 | MIT OR Apache-2.0 | crates.io |
+| wasmtime-internal-core | 51.0.2 | Apache-2.0 WITH LLVM-exception | crates.io |
+| wasmtime-internal-jit-icache-coherence | 51.0.2 | Apache-2.0 WITH LLVM-exception | crates.io |
 | wayland-backend | 0.3.17 | MIT | crates.io |
 | wayland-client | 0.31.15 | MIT | crates.io |
 | wayland-csd-frame | 0.3.0 | MIT | crates.io |

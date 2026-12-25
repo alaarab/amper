@@ -574,3 +574,47 @@ fn idle_slope_does_not_accumulate_snap_drift() {
     assert!(c.floor_normal.is_some());
     assert!((w.bodies[b].translation() - start.coords).norm() < 0.001);
 }
+
+#[test]
+fn characters_move_at_other_tick_rates_and_up_directions() {
+    use amper_physics::dim2::MoveOptions;
+    // The same room, turned so that `up` points away from its floor.
+    for up in [vector![0., -1.], vector![-1., 0.], vector![0.6, 0.8]] {
+        let down = -up;
+        let place = |x: f32, y: f32| vector![down.y, -down.x] * x + down * y;
+        let turn = Rotation::rotation_between(&Vector::y(), &down).angle();
+        for tick_rate in [60., 120.] {
+            let mut w = World::new();
+            w.gravity = down * 9.81;
+            for (x, y, half) in [(0., 1.1, [5., 0.1]), (3., 0., [0.1, 3.])] {
+                w.spawn(
+                    StaticBody2D,
+                    Isometry::new(place(x, y), turn),
+                    ColliderBuilder::cuboid(half[0], half[1]),
+                );
+            }
+            let start = place(0., 0.);
+            let (b, mut c) = player(&mut w, start.x, start.y);
+            let options = MoveOptions { tick_rate, up };
+            // Two seconds take the character onto the floor and against the wall.
+            for _ in 0..2 * tick_rate as usize {
+                let fall = c.velocity.dot(&down) + 9.81 / tick_rate;
+                c.velocity = place(2., fall);
+                c.move_and_slide_with(&mut w, &options, |_| {}).unwrap();
+                w.step_at(tick_rate, &mut vec![]);
+            }
+            let at = *w.bodies[b].translation();
+            assert!(
+                (at - place(2.7, 0.8)).norm() < 0.01,
+                "{up} {tick_rate}: {at}"
+            );
+            assert!(c.on_wall && c.floor_normal.unwrap().dot(&up) > 0.99);
+        }
+    }
+    let mut w = World::new();
+    let (_, mut c) = player(&mut w, 0., 0.);
+    for (tick_rate, up) in [(0., vector![0., -1.]), (60., Vector::zeros())] {
+        let options = MoveOptions { tick_rate, up };
+        assert!(c.move_and_slide_with(&mut w, &options, |_| {}).is_none());
+    }
+}

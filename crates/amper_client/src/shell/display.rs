@@ -607,14 +607,18 @@ fn backend_requests(
     backend: Backend,
     env: Option<Backends>,
     windows: bool,
-) -> (Backends, Option<Backends>) {
+) -> (Backends, Option<Backends>, &'static str) {
     match backend {
         Backend::Auto => match env {
-            Some(mask) => (mask, None),
-            None => (auto_backends(windows), windows.then_some(Backends::VULKAN)),
+            Some(mask) => (mask, None, "environment"),
+            None => (
+                auto_backends(windows),
+                windows.then_some(Backends::VULKAN),
+                "default",
+            ),
         },
-        Backend::D3d12 => (Backends::DX12, None),
-        Backend::Vulkan => (Backends::VULKAN, None),
+        Backend::D3d12 => (Backends::DX12, None, "saved"),
+        Backend::Vulkan => (Backends::VULKAN, None, "saved"),
     }
 }
 
@@ -881,8 +885,8 @@ impl SurfaceGpu {
         saved_display: bool,
         cache_policy: Option<super::gpu::CachePolicy>,
     ) -> Result<Self, Error> {
-        let (primary, fallback) = if cfg!(target_arch = "wasm32") {
-            (auto_backends(false), None)
+        let (primary, fallback, backend_source) = if cfg!(target_arch = "wasm32") {
+            (auto_backends(false), None, "default")
         } else {
             backend_requests(display.backend, Backends::from_env(), cfg!(windows))
         };
@@ -930,7 +934,7 @@ impl SurfaceGpu {
             &instance,
             adapter,
             cache_policy,
-            Some((display, saved_display)),
+            Some((display, saved_display, backend_source)),
             dxc,
         )
         .await?;
@@ -1347,7 +1351,7 @@ impl SurfaceGpu {
         before_present()?;
         #[cfg(target_arch = "wasm32")]
         if !self.first_present_marked {
-            // GL submits the first scene here. Browser WebGPU first presents in stage A.
+            // A direct start submits the first scene here. A staged one first presents its UI.
             let counts = renderer.pipeline_collector().counts();
             super::marks::mark_counts("amper:pipelines-ready", counts);
             super::marks::mark_counts("amper:pipelines-warm", counts);
@@ -1564,7 +1568,7 @@ mod tests {
         assert_eq!(auto_backends(true), Backends::DX12);
         assert_eq!(
             backend_requests(Backend::Auto, None, true),
-            (Backends::DX12, Some(Backends::VULKAN))
+            (Backends::DX12, Some(Backends::VULKAN), "default")
         );
     }
 
@@ -1576,8 +1580,17 @@ mod tests {
             (Backend::D3d12, Backends::VULKAN, Backends::DX12),
             (Backend::Vulkan, Backends::DX12, Backends::VULKAN),
         ] {
-            assert_eq!(backend_requests(backend, Some(env), true), (expected, None));
+            let (primary, fallback, _) = backend_requests(backend, Some(env), true);
+            assert_eq!((primary, fallback), (expected, None));
         }
+    }
+
+    #[test]
+    fn backend_source_follows_selection_precedence() {
+        let env = Some(Backends::DX12);
+        assert_eq!(backend_requests(Backend::Vulkan, env, false).2, "saved");
+        assert_eq!(backend_requests(Backend::Auto, env, false).2, "environment");
+        assert_eq!(backend_requests(Backend::Auto, None, false).2, "default");
     }
 
     #[test]

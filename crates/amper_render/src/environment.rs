@@ -1,10 +1,18 @@
 //! A shareable environment. Resolve a camera override before configuring its view.
 use crate::{
-    Ao, RenderSetup, Scene, Tonemapper,
+    Ao, GpuCx, Preset, RenderQuality, RenderSetup, Scene, SsaoNormals, SsaoSettings, Tonemapper,
+    bloom::Bloom,
+    exposure::Exposure,
+    fog::Fog,
+    pipeline_stats::PipelineCtx,
     sky::{SkyAsset, Source},
+    ssao::{Horizon, Ssao},
 };
+use amper_client_core::Error;
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Waker};
 
 /// Shareable sky and effects resource for a world or camera.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -36,19 +44,21 @@ impl WorldEnvironment {
 pub struct Effects {
     /// Ambient lighting multiplier from 0 to 4.
     pub ambient_energy: f32,
-    /// Whether to include reflected environment light.
+    /// Whether surfaces reflect the sky, including [`Reflections::sky`](crate::Reflections::sky).
+    /// Local reflection probes and screen-space hits stay.
     pub reflected_light: bool,
     /// Curve used to map scene brightness into display colours.
     pub tonemapper: Tonemapper,
     /// Manual compensation from −12 to 12 stops. Each additional stop doubles exposure.
     pub exposure_ev: f32,
-    /// Request automatic exposure metering during setup.
+    /// Request automatic exposure metering on High and Medium.
     pub auto_exposure: bool,
-    /// Bloom intensity from 0 to 1, with zero disabling bloom during setup.
+    /// Bloom intensity from 0 to 1, with zero disabling bloom.
     pub glow: f32,
-    /// Screen-space ambient occlusion algorithm requested during setup.
+    /// Screen-space ambient occlusion algorithm for this view. Switching on a normal
+    /// prepass requires the material passes to have been built at startup.
     pub ao: Ao,
-    /// Enable screen-space reflection tracing on supported backends.
+    /// Enable screen-space reflection tracing at setup on supported backends.
     pub ssr: bool,
     /// Request a short diffuse bounce when using GTAO.
     pub ssil: bool,
@@ -108,6 +118,7 @@ impl Effects {
     /// Apply allocation and pipeline choices before constructing the renderer.
     pub fn configure(self, setup: &mut RenderSetup) {
         let post = &mut setup.post;
+        setup.live_environment = true;
         setup.volumetric_fog = self.volumetric_fog;
         post.tonemapper = self.tonemapper;
         post.exposure_ev = self.exposure_ev;
@@ -122,7 +133,8 @@ impl Effects {
         if self.ssr || setup.reflections.is_some() {
             setup.reflections.get_or_insert_default().screen_space = self.ssr;
         }
-        if let Some(density) = self.fog_density {
+        setup.fog_disabled = self.fog_density == Some(0.);
+        if let Some(density) = self.fog_density.filter(|&d| d > 0.) {
             setup.fog.get_or_insert_default().density = density;
         }
     }
@@ -130,11 +142,13 @@ impl Effects {
     /// ambient colour.
     pub fn apply(self, scene: &mut Scene, ambient: crate::Rgb) {
         scene.environment = Some(self);
+        // Hand-configured views retain earlier writes until clear. Live views only
+        // use the current camera's density, without erasing an explicit medium.
         if let Some(density) = self.fog_density {
             if density > 0. {
-                scene.set_fog_medium(density, ambient);
+                scene.environment_fog = Some((density, ambient));
             } else {
-                scene.skip_fog();
+                scene.environment_skip_fog = true;
             }
         }
     }
@@ -151,6 +165,445 @@ impl Environment {
         scene.set_sky(source);
         self.background.apply_hour(light);
         self.effects.apply(scene, ambient);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Occlusion {
+    pub normals: SsaoNormals,
+    pub horizon: Option<Horizon>,
+    pub sampling: bool,
+}
+
+impl Occlusion {
+    // SSIL adds a colour copy and changes the uniform, but uses the same GTAO shader.
+    fn pipeline(self) -> (bool, bool) {
+        (self.normals == SsaoNormals::Prepass, self.horizon.is_some())
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Selection {
+    pub bloom: bool,
+    pub exposure: bool,
+    pub grid: Option<bool>,
+    pub ao: Option<Occlusion>,
+}
+
+impl Selection {
+    fn same_pipelines(self, other: Self) -> bool {
+        self.bloom == other.bloom
+            && self.exposure == other.exposure
+            && self.grid == other.grid
+            && self.ao.map(Occlusion::pipeline) == other.ao.map(Occlusion::pipeline)
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Passes {
+    pub bloom: Option<Bloom>,
+    pub exposure: Option<Exposure>,
+    pub fog: Option<Fog>,
+    pub ao: Option<Ssao>,
+}
+
+// Keep only the construction inputs needed by the fullscreen passes. In particular, a
+// worker never holds the scene, material programs, or targets of a possibly outdated size.
+struct Build {
+    missing: Selection,
+    preset: Preset,
+    input: crate::PostInput,
+    selective: bool,
+    bloom: crate::BloomSettings,
+    exposure: crate::AutoExposure,
+    fog: Option<crate::FogSettings>,
+}
+
+impl Build {
+    fn run(&self, gpu: &GpuCx<'_>, cancel: &AtomicBool) -> Result<Passes, Error> {
+        let running = || !cancel.load(Ordering::Relaxed);
+        let device = gpu.device;
+        let preset = self.preset;
+        let missing = self.missing;
+        Ok(Passes {
+            bloom: (missing.bloom && running()).then(|| {
+                Bloom::new(
+                    device,
+                    self.bloom,
+                    device.adapter_info().backend == wgpu::Backend::Gl || preset.reduced(),
+                    self.input,
+                    self.selective,
+                    &gpu.collector,
+                    gpu.cache,
+                )
+            }),
+            exposure: (missing.exposure && running())
+                .then(|| Exposure::new(gpu, self.exposure))
+                .transpose()?,
+            fog: missing.grid.filter(|_| running()).map(|grid| {
+                Fog::new(
+                    PipelineCtx::with_cache(device, &gpu.collector, gpu.cache),
+                    preset,
+                    self.fog.as_ref().expect("requested medium"),
+                    grid,
+                )
+            }),
+            ao: missing.ao.filter(|_| running()).map(|mode| {
+                Ssao::new(
+                    device,
+                    mode.normals,
+                    mode.horizon,
+                    preset.color_format(),
+                    preset.samples(),
+                    &gpu.collector,
+                    gpu.cache,
+                )
+            }),
+        })
+    }
+
+    fn start(&self, gpu: &GpuCx<'_>, cancel: &AtomicBool) -> Result<Option<Pending>, Error> {
+        let validation = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let internal = gpu.device.push_error_scope(wgpu::ErrorFilter::Internal);
+        let run = || self.run(gpu, cancel);
+        let (passes, compiling) = if gpu.device.adapter_info().backend == wgpu::Backend::Gl {
+            crate::pipeline_stats::without_waiting(run)
+        } else if crate::compile::Compile::supported(gpu.device) {
+            (crate::compile_aside(run), false)
+        } else {
+            (run(), false)
+        };
+        let internal = internal.pop();
+        let validation = validation.pop();
+        // GL reports unfinished links as failed creations. Retry those handles only.
+        if compiling {
+            return Ok(None);
+        }
+        let passes = passes?;
+        Ok(Some(Pending {
+            requested: self.missing,
+            check: Mutex::new(Box::pin(async move {
+                if let Some(error) = internal.await.or(validation.await) {
+                    return Err(error.to_string().into());
+                }
+                Ok(passes)
+            })),
+        }))
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+type Check = dyn Future<Output = Result<Passes, Error>>;
+#[cfg(not(target_arch = "wasm32"))]
+type Check = dyn Future<Output = Result<Passes, Error>> + Send;
+
+struct Pending {
+    requested: Selection,
+    // Only polled through &mut. Keep the native renderer Sync.
+    check: Mutex<std::pin::Pin<Box<Check>>>,
+}
+
+impl Pending {
+    fn poll(&mut self) -> Poll<Result<Passes, Error>> {
+        #[cfg(all(target_arch = "wasm32", feature = "webgpu"))]
+        if !crate::compiled() {
+            return Poll::Pending;
+        }
+        self.check
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct Worker {
+    requested: Selection,
+    cancel: Arc<AtomicBool>,
+    job: std::thread::JoinHandle<Result<Option<Pending>, Error>>,
+}
+
+pub(crate) struct Live {
+    enabled: bool,
+    pub active: Selection,
+    pub ready: bool,
+    pub bloom_pending: bool,
+    initial: Selection,
+    preset: Preset,
+    quality: Option<RenderQuality>,
+    fallback: bool,
+    grid_supported: bool,
+    disabled_grid: Option<bool>,
+    normals: SsaoNormals,
+    pub sampling: SsaoSettings,
+    input: crate::PostInput,
+    selective: bool,
+    bloom: crate::BloomSettings,
+    exposure: crate::AutoExposure,
+    fog: Option<crate::FogSettings>,
+    #[cfg(not(target_arch = "wasm32"))]
+    threaded: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    worker: Option<Worker>,
+    pending: Option<Pending>,
+    failed: Option<Selection>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for Live {
+    fn drop(&mut self) {
+        if let Some(worker) = self.worker.take() {
+            worker.cancel.store(true, Ordering::Relaxed);
+            let _ = worker.job.join();
+        }
+    }
+}
+
+impl Live {
+    /// Starts from the passes the setup built, `initial`. They stay in use until a scene asks for others.
+    pub fn new(
+        setup: &RenderSetup,
+        quality: Option<RenderQuality>,
+        preset: Preset,
+        device: &wgpu::Device,
+        _workers: usize,
+        initial: Selection,
+        sampling: Option<SsaoSettings>,
+    ) -> Self {
+        let grid_supported = Fog::supports_grid(device, preset);
+        Self {
+            enabled: setup.live_environment,
+            active: initial,
+            ready: true,
+            bloom_pending: false,
+            initial,
+            preset,
+            quality,
+            fallback: device.limits().max_storage_buffers_per_shader_stage == 0
+                || device.adapter_info().backend == wgpu::Backend::Gl,
+            grid_supported,
+            disabled_grid: setup
+                .fog_disabled
+                .then_some(setup.volumetric_fog && grid_supported),
+            normals: setup.ssao_normals,
+            sampling: sampling.unwrap_or_default(),
+            input: setup.post.input,
+            selective: setup.highlights.overlay_queue.is_some()
+                && setup.post.input == crate::PostInput::Linear,
+            bloom: setup.post.bloom.unwrap_or_default(),
+            exposure: setup.post.auto_exposure.unwrap_or_default(),
+            fog: setup.fog.clone(),
+            #[cfg(not(target_arch = "wasm32"))]
+            threaded: _workers > 1 && device.adapter_info().backend != wgpu::Backend::Gl,
+            #[cfg(not(target_arch = "wasm32"))]
+            worker: None,
+            pending: None,
+            failed: None,
+        }
+    }
+
+    /// Whether the wanted passes are installed and nothing is being built or has failed.
+    pub fn idle(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.worker.is_some() {
+            return false;
+        }
+        self.ready && self.pending.is_none() && self.failed.is_none()
+    }
+
+    /// Whether this frame draws without fog.
+    pub fn skip_fog(&self, scene: &Scene) -> bool {
+        scene.skip_fog || (!self.enabled && scene.environment_skip_fog)
+    }
+
+    /// The fog density and colour that replace the setup's fog in this scene.
+    pub fn fog_override(&self, scene: &Scene) -> Option<(f32, crate::Rgb)> {
+        if self.enabled && scene.environment.and_then(|e| e.fog_density).is_none() {
+            return scene.fog_override;
+        }
+        scene.environment_fog.or(scene.fog_override)
+    }
+
+    /// The passes this scene asks for, as far as the preset and the device allow them.
+    pub fn select(&self, scene: &Scene, contacts: bool, contact_length: f32) -> Selection {
+        // A setup made by hand keeps its passes, whatever effects its scenes carry.
+        let Some(e) = scene.environment.filter(|_| self.enabled) else {
+            let mut initial = self.initial;
+            // An explicit scene medium can still use a setup that started at zero density.
+            if scene.fog_override.is_some() {
+                initial.grid = initial.grid.or(self.disabled_grid);
+            }
+            return initial;
+        };
+        let mut ao = self.initial.ao;
+        if !contacts && self.quality.is_none_or(|q| q.ao.is_none()) {
+            let (settings, normals, horizon) = crate::ssao::resolve_options(
+                self.normals,
+                e.ao,
+                Some(self.sampling),
+                e.ssil,
+                self.quality,
+                self.preset,
+                self.fallback,
+            );
+            // A normal prepass needs variants for every opaque material. Never render
+            // into a blank normal buffer if those programs were omitted at startup.
+            let prepass = self
+                .initial
+                .ao
+                .is_some_and(|m| m.normals == SsaoNormals::Prepass);
+            let sampling = settings.is_some() && (normals != SsaoNormals::Prepass || prepass);
+            ao = (sampling || contact_length > 0.).then_some(Occlusion {
+                normals: if sampling {
+                    normals
+                } else {
+                    SsaoNormals::DepthLow
+                },
+                horizon: if sampling { horizon } else { None },
+                sampling,
+            });
+        }
+        let medium =
+            e.fog_density != Some(0.) && (self.fog.is_some() || self.fog_override(scene).is_some());
+        Selection {
+            exposure: e.auto_exposure && self.preset != Preset::Mobile,
+            bloom: e.glow > 0.
+                && self.preset != Preset::Mobile
+                && self.quality.is_none_or(|q| q.bloom),
+            grid: medium.then_some(e.volumetric_fog && self.grid_supported),
+            ao,
+        }
+    }
+
+    // Remove obsolete passes immediately. Only install results still requested on this
+    // frame, even if the camera changed several times while the worker was running.
+    /// Moves towards `want`. Returns the passes to draw this frame and those that finished building.
+    pub fn update(&mut self, gpu: &GpuCx<'_>, want: Selection) -> (Selection, Passes) {
+        let old = self.active;
+        if self.failed == Some(want) {
+            return (old, Passes::default());
+        }
+        self.failed = None;
+        let missing = Selection {
+            bloom: want.bloom && !old.bloom,
+            exposure: want.exposure && !old.exposure,
+            grid: want.grid.filter(|_| want.grid != old.grid),
+            ao: want
+                .ao
+                .filter(|m| Some(m.pipeline()) != old.ao.map(Occlusion::pipeline)),
+        };
+        let mut next = want;
+        let passes = match self.poll(gpu, missing) {
+            Ok(Some(mut passes)) => {
+                if let Some(ao) = &mut passes.ao {
+                    ao.horizon = want.ao.and_then(|mode| mode.horizon);
+                }
+                passes
+            }
+            result => {
+                if let Err(error) = result {
+                    log::warn!(
+                        "optional environment pipelines disabled for this selection: {error}"
+                    );
+                    self.failed = Some(want);
+                }
+                next.bloom &= !missing.bloom;
+                next.exposure &= !missing.exposure;
+                if missing.grid.is_some() {
+                    next.grid = None;
+                }
+                if missing.ao.is_some() {
+                    next.ao = None;
+                } else if next.ao.is_some()
+                    && missing != Selection::default()
+                    && self.failed.is_none()
+                {
+                    // Start SSIL history on the first complete frame.
+                    next.ao = old.ao;
+                }
+                Passes::default()
+            }
+        };
+        self.ready = next == want || self.failed.is_some();
+        self.bloom_pending = want.bloom && !next.bloom;
+        (next, passes)
+    }
+
+    fn poll(&mut self, gpu: &GpuCx<'_>, missing: Selection) -> Result<Option<Passes>, Error> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(worker) = &self.worker {
+            if !worker.job.is_finished() {
+                return Ok(None);
+            }
+            let worker = self.worker.take().unwrap();
+            let result = worker.job.join();
+            if worker.requested.same_pipelines(missing) {
+                self.pending = result.map_err(|_| "environment pipeline worker panicked")??;
+            }
+        }
+        if let Some(pending) = &self.pending {
+            if pending.requested.same_pipelines(missing) {
+                return self.validate();
+            }
+            self.pending = None;
+        }
+        if missing == Selection::default() {
+            return Ok(Some(Passes::default()));
+        }
+        let build = Build {
+            missing,
+            preset: self.preset,
+            input: self.input,
+            selective: self.selective,
+            bloom: self.bloom,
+            exposure: self.exposure,
+            fog: missing.grid.map(|_| self.fog.clone().unwrap_or_default()),
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.threaded {
+            let device = gpu.device.clone();
+            let queue = gpu.queue.clone();
+            let cache = gpu.cache.cloned();
+            let collector = gpu.collector.clone();
+            let cancel = Arc::new(AtomicBool::new(false));
+            let stop = cancel.clone();
+            let job = std::thread::Builder::new()
+                .name("environment pipelines".into())
+                .spawn(move || {
+                    build.start(
+                        &GpuCx {
+                            device: &device,
+                            queue: &queue,
+                            collector,
+                            cache: cache.as_ref(),
+                            token: None,
+                        },
+                        &stop,
+                    )
+                })?;
+            self.worker = Some(Worker {
+                requested: missing,
+                cancel,
+                job,
+            });
+            return Ok(None);
+        }
+        self.pending = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            build.start(gpu, &AtomicBool::new(false))
+        }))
+        .map_err(|_| "environment pipeline creation panicked")??;
+        self.validate()
+    }
+
+    fn validate(&mut self) -> Result<Option<Passes>, Error> {
+        if let Some(pending) = &mut self.pending
+            && let Poll::Ready(result) = pending.poll()
+        {
+            self.pending = None;
+            return result.map(Some);
+        }
+        Ok(None)
     }
 }
 
@@ -183,5 +636,218 @@ mod tests {
             serde_json::from_slice::<Environment>(&bytes).unwrap(),
             camera
         );
+    }
+
+    #[test]
+    fn disabled_fog_keeps_authored_medium() {
+        let mut setup = RenderSetup {
+            fog: Some(crate::FogSettings {
+                distance: 23.,
+                height_falloff: 0.7,
+                density: 0.08,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        for (density, expected) in [(Some(0.), 0.08), (None, 0.08), (Some(0.1), 0.1)] {
+            Effects {
+                fog_density: density,
+                ..Default::default()
+            }
+            .configure(&mut setup);
+            assert_eq!(setup.fog_disabled, density == Some(0.));
+            let fog = setup.fog.as_ref().unwrap();
+            assert_eq!((fog.distance, fog.height_falloff), (23., 0.7));
+            assert_eq!(fog.density, expected);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    mod live {
+        use super::*;
+        use crate::renderer::shared_texture_tests::device;
+
+        fn live(device: &wgpu::Device) -> Live {
+            let mut setup = RenderSetup::default();
+            Effects::default().configure(&mut setup);
+            Live::new(
+                &setup,
+                None,
+                Preset::High,
+                device,
+                2,
+                Selection::default(),
+                None,
+            )
+        }
+
+        fn finish(live: &mut Live, gpu: &GpuCx<'_>, want: Selection) -> (Selection, Passes) {
+            // wall-clock: hang guard for a worker that never finishes.
+            let start = std::time::Instant::now();
+            loop {
+                let result = live.update(gpu, want);
+                if live.worker.is_none() && live.ready {
+                    return result;
+                }
+                assert!(start.elapsed().as_secs() < 60);
+                std::thread::yield_now();
+            }
+        }
+
+        const BLOOM: Selection = Selection {
+            bloom: true,
+            exposure: false,
+            grid: None,
+            ao: None,
+        };
+
+        #[test]
+        fn failed_worker_stays_off_until_reselected() -> Result<(), Error> {
+            let (device, queue) = device()?;
+            let gpu = GpuCx::new(&device, &queue);
+            let mut live = live(&device);
+            for obsolete in [true, false] {
+                live.worker = Some(Worker {
+                    requested: BLOOM,
+                    cancel: Arc::default(),
+                    job: std::thread::spawn(move || {
+                        if obsolete {
+                            panic!("obsolete worker");
+                        }
+                        Err("failed bloom".into())
+                    }),
+                });
+                let want = if obsolete {
+                    Selection::default()
+                } else {
+                    BLOOM
+                };
+                assert!(!finish(&mut live, &gpu, want).0.bloom);
+                assert_eq!(live.failed.is_some(), !obsolete);
+            }
+            assert!(!live.update(&gpu, BLOOM).0.bloom);
+            assert!(live.ready && live.bloom_pending && live.worker.is_none());
+            live.update(&gpu, Selection::default());
+            assert!(live.idle() && !live.bloom_pending);
+            live.update(&gpu, BLOOM);
+            assert!(live.worker.is_some());
+            Ok(())
+        }
+
+        #[test]
+        fn drop_cancels_and_joins_worker() -> Result<(), Error> {
+            let (device, _) = device()?;
+            let mut live = live(&device);
+            let cancel = Arc::new(AtomicBool::new(false));
+            let stop = cancel.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            live.worker = Some(Worker {
+                requested: BLOOM,
+                cancel,
+                job: std::thread::spawn(move || {
+                    // wall-clock: hang guard for missing cancellation.
+                    let start = std::time::Instant::now();
+                    while !stop.load(Ordering::Relaxed) && start.elapsed().as_secs() < 60 {
+                        std::thread::yield_now();
+                    }
+                    tx.send(stop.load(Ordering::Relaxed)).unwrap();
+                    panic!("retired worker")
+                }),
+            });
+            drop(live);
+            assert!(rx.try_recv()?);
+            Ok(())
+        }
+
+        #[test]
+        fn explicit_medium_after_disabled_start() -> Result<(), Error> {
+            let (device, _) = device()?;
+            let mut setup = RenderSetup::default();
+            Effects {
+                fog_density: Some(0.),
+                volumetric_fog: false,
+                ..Default::default()
+            }
+            .configure(&mut setup);
+            let live = Live::new(
+                &setup,
+                None,
+                Preset::High,
+                &device,
+                1,
+                Selection::default(),
+                None,
+            );
+            let mut scene = Scene::default();
+            assert_eq!(live.select(&scene, false, 0.).grid, None);
+            scene.set_fog_medium(0.1, [1.; 3]);
+            assert_eq!(live.select(&scene, false, 0.).grid, Some(false));
+            scene.clear();
+            assert_eq!(live.select(&scene, false, 0.).grid, None);
+            Ok(())
+        }
+
+        fn gtao(ssgi: bool) -> Selection {
+            Selection {
+                ao: Some(Occlusion {
+                    normals: SsaoNormals::DepthMedium,
+                    horizon: Some(Horizon { ssgi }),
+                    sampling: true,
+                }),
+                ..Default::default()
+            }
+        }
+
+        #[test]
+        fn ssil_waits_for_bloom() -> Result<(), Error> {
+            let (device, queue) = device()?;
+            let gpu = GpuCx::new(&device, &queue);
+            let mut live = live(&device);
+            live.active = gtao(false);
+            let want = Selection {
+                bloom: true,
+                ..gtao(true)
+            };
+            assert!(live.update(&gpu, want).0 == gtao(false));
+            assert!(!live.ready);
+            assert!(finish(&mut live, &gpu, want).0 == want);
+            Ok(())
+        }
+
+        #[test]
+        fn pending_gtao_uses_latest_ssil() -> Result<(), Error> {
+            let (device, queue) = device()?;
+            let gpu = GpuCx::new(&device, &queue);
+            let mut live = live(&device);
+            live.update(&gpu, gtao(false));
+            let (next, passes) = finish(&mut live, &gpu, gtao(true));
+            assert!(next == gtao(true));
+            assert!(passes.ao.unwrap().horizon.unwrap().ssgi);
+            assert_eq!(gpu.collector.counts().render, 2);
+            Ok(())
+        }
+
+        #[test]
+        fn pending_validation_can_still_fail() -> Result<(), Error> {
+            let (device, queue) = device()?;
+            let gpu = GpuCx::new(&device, &queue);
+            let mut live = live(&device);
+            let mut first = true;
+            live.pending = Some(Pending {
+                requested: BLOOM,
+                check: Mutex::new(Box::pin(std::future::poll_fn(move |_| {
+                    if std::mem::take(&mut first) {
+                        Poll::Pending
+                    } else {
+                        Poll::Ready(Err("late validation error".into()))
+                    }
+                }))),
+            });
+            assert!(!live.update(&gpu, BLOOM).0.bloom);
+            assert!(!live.ready && live.pending.is_some());
+            assert!(!live.update(&gpu, BLOOM).0.bloom);
+            assert!(live.ready && live.failed == Some(BLOOM) && live.pending.is_none());
+            Ok(())
+        }
     }
 }

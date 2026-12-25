@@ -371,6 +371,12 @@ impl Batch {
         Ok(TextureId(id as u32))
     }
 
+    /// How many quad shaders a warm-up draws, the built-in one included.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn shader_count(&self) -> usize {
+        self.shaders.len()
+    }
+
     /// Registers or replaces WGSL providing the quad fragment function `shade`.
     ///
     /// # Errors

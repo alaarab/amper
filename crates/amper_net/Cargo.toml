@@ -16,7 +16,7 @@ default = []
 room-clipboard = ["dep:arboard"]
 heap-scopes = ["dep:amper_client_core", "amper_client_core/heap-scopes"]
 server = ["dep:crossbeam-queue", "dep:web-transport-trait", "dep:futures-util", "dep:tokio-rustls", "dep:tokio", "dep:quinn", "dep:web-transport-quinn", "dep:rustls", "dep:rcgen", "dep:tokio-tungstenite"]
-client-native = ["dep:web-transport-trait", "dep:futures-util", "dep:tokio-rustls", "dep:tokio", "dep:quinn", "dep:web-transport-quinn", "dep:rustls", "dep:tokio-tungstenite", "dep:x509-parser"]
+client-native = ["dep:web-transport-trait", "dep:futures-util", "dep:tokio-rustls", "dep:tokio", "dep:quinn", "dep:web-transport-quinn", "dep:rustls", "dep:tokio-tungstenite", "dep:x509-parser", "dep:rustls-platform-verifier"]
 client-web = [
     "dep:web-transport-trait", "dep:web-transport-wasm", "dep:wasm-bindgen", "dep:wasm-bindgen-futures", "dep:web-sys", "dep:js-sys",
     "web-sys/Location", "web-sys/Clipboard", "web-sys/Navigator", "web-sys/BinaryType", "web-sys/Blob", "web-sys/BlobPropertyBag", "web-sys/CloseEvent", "web-sys/Event",
@@ -44,6 +44,7 @@ tokio = { workspace = true, optional = true }
 quinn = { workspace = true, optional = true }
 web-transport-quinn = { workspace = true, optional = true }
 rustls = { workspace = true, optional = true }
+rustls-platform-verifier = { workspace = true, optional = true }
 rustls-acme = { workspace = true, optional = true }
 rcgen = { workspace = true, features = ["x509-parser"], optional = true }
 tokio-tungstenite = { workspace = true, optional = true }

@@ -361,6 +361,167 @@ fn mesh_gradient_and_death_on_device() -> Result<(), Error> {
 }
 
 #[test]
+fn paused_birth_keeps_its_first_pose() {
+    let layer = crate::recipe::QuadLayer {
+        gpu: Some(Box::new(Options {
+            world_space: true,
+            ..Default::default()
+        })),
+        ..Default::default()
+    };
+    let mut paths = Vec::new();
+    for position in [Vec3::X, Vec3::Y] {
+        Path::record(&mut paths, 0, &layer, 1., 0., Anchored::point(position));
+    }
+    assert_eq!(paths[0].points.len(), 1);
+    assert_eq!(paths[0].points[0].position, Vec3::X);
+}
+
+#[test]
+fn a_teleport_holds_the_old_pose_until_the_jump() {
+    let layer = crate::recipe::QuadLayer {
+        gpu: Some(Box::new(Options {
+            world_space: true,
+            ..Default::default()
+        })),
+        ..Default::default()
+    };
+    let mut paths = Vec::new();
+    // Closer than the normal thinning interval on both sides of the jump.
+    for (age, x) in [(0., 0.), (1., 1.), (2., 101.), (3., 102.)] {
+        Path::record(
+            &mut paths,
+            0,
+            &layer,
+            120.,
+            age,
+            Anchored::point(Vec3::X * x),
+        );
+    }
+    for (birth, x) in [(0.5, 0.5), (1.5, 1.), (2., 101.), (2.5, 101.5)] {
+        assert_eq!(paths[0].sample(&layer, 3., 3. - birth).0.x, x);
+    }
+}
+
+#[test]
+fn world_space_particles_stay_where_the_emitter_left_them() -> Result<(), Error> {
+    use amper_client_core::{FrameTime, RigId, SocketId, Sockets, Timelines};
+    struct NoRigs;
+    impl Sockets for NoRigs {
+        fn root(&self, _: RigId) -> Option<glam::Affine3A> {
+            None
+        }
+        fn socket(&self, _: RigId, _: SocketId) -> Option<glam::Affine3A> {
+            None
+        }
+    }
+    let instance = Instance::default();
+    let Ok(adapter) =
+        pollster::block_on(instance.request_adapter(&RequestAdapterOptions::default()))
+    else {
+        assert!(std::env::var_os("CI").is_none());
+        return Ok(());
+    };
+    let (device, queue) = pollster::block_on(adapter.request_device(&DeviceDescriptor::default()))?;
+    let gpu = GpuCx::new(&device, &queue);
+    let depth = device.create_texture(&TextureDescriptor {
+        label: None,
+        size: Extent3d::default(),
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: TextureDimension::D2,
+        format: TextureFormat::R32Float,
+        usage: TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    let scene = SceneGpu {
+        sun: Default::default(),
+        points: &[],
+        cones: &[],
+        preset: Preset::High,
+        depth_format: TextureFormat::Depth32Float,
+        scene_depth: &depth.create_view(&Default::default()),
+        vfx_capture_depth: None,
+        size: [1, 1],
+        view: None,
+    };
+    for world_space in [true, false] {
+        // The burst flies ahead at one metre per second. The stream only drops its particles.
+        let recipe = serde_json::json!({
+            "recipe": "wake", "life": 5, "anchor": "point", "clock": "world", "priority": "minor",
+            "layers": [
+                {"burst": {"count": 4, "life": [4, 4], "speed": [0, 0], "velocity": [0, 0, -1],
+                    "size": 0.1, "gpu": {"world_space": world_space}}},
+                {"emitter": {"count": 64, "life": [1, 1], "speed": [0, 0], "size": 0.1,
+                    "gpu": {"world_space": world_space, "emission": {"mesh":
+                        [[[0, 0, 0], [0.001, 0, 0], [0, 0.001, 0]]]}}}}
+            ]
+        });
+        let mut fx = Vfx::with_capacity(1);
+        let recipe = serde_json::to_vec(&recipe)?;
+        fx.load_recipes(&DataPath::from_bytes("wake.json", recipe, 0))?;
+        // The emitter moves along X at one metre per second. It faces X only at the start.
+        let anchor = |time: f32| Anchor::Velocity {
+            pos: Vec3::X * time,
+            vel: if time == 0. { Vec3::X } else { Vec3::Z },
+        };
+        let wake = fx.recipe("wake").unwrap();
+        let handle = fx.spawn(wake, anchor(0.), &SpawnParams::default());
+        let mut timelines = Timelines::new(1);
+        for index in 0..=8 {
+            let time = index as f32 * 0.25;
+            let frame = FrameTime {
+                index,
+                now: f64::from(time),
+                dt: 0.25,
+                real_dt: 0.25,
+                ..Default::default()
+            };
+            fx.keep(handle, anchor(time), &Default::default());
+            timelines.begin(frame);
+            fx.update(frame, &timelines, &NoRigs);
+            timelines.end_frame();
+        }
+        fx.compute.begin(&device, scene.preset);
+        fx.build_quads(&crate::batch::View::new(Mat4::IDENTITY, None), scene.preset);
+        fx.compute.upload(&gpu, &scene, &[]);
+        let mut encoder = device.create_command_encoder(&Default::default());
+        fx.compute.encode(&mut encoder);
+        let buffer = device.create_buffer(&BufferDescriptor {
+            label: None,
+            size: 68 * 48,
+            usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let slots = &fx.compute.resources.as_ref().unwrap().slots;
+        encoder.copy_buffer_to_buffer(&slots[0].particles, 0, &buffer, 0, 4 * 48);
+        encoder.copy_buffer_to_buffer(&slots[1].particles, 0, &buffer, 4 * 48, 64 * 48);
+        queue.submit([encoder.finish()]);
+        buffer
+            .slice(..)
+            .map_async(MapMode::Read, |result| result.unwrap());
+        device.poll(PollType::Wait {
+            submission_index: None,
+            timeout: Some(Duration::from_secs(30)),
+        })?;
+        let mapped = buffer.slice(..).get_mapped_range()?;
+        let rows: &[[f32; 12]] = bytemuck::cast_slice(&mapped);
+        let (burst, stream) = rows.split_at(4);
+        for p in burst {
+            let z = if world_space { 0. } else { 2. };
+            assert!((p[0] - 2.).abs() < 0.01 && (p[2] - z).abs() < 0.01, "{p:?}");
+        }
+        for p in stream {
+            // Without a gradient alpha is the square root of the life that is left.
+            let age = 1. - p[11] * p[11];
+            let x = if world_space { 2. - age } else { 2. };
+            assert!((p[0] - x).abs() < 0.02, "{world_space} {age} {p:?}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn moving_camera_with_scatter_and_particles() -> Result<(), Error> {
     use amper_render::{
         CameraEffects, Look, ModelId, PointLight, Reflections, gi,

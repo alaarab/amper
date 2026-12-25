@@ -79,8 +79,8 @@ check fails the gate. The separate performance check below still applies.
 
 Set `AMPER_GAME_SOURCE` to a local downstream clone and `AMPER_GAME_CLIENT`
 to its client package if `ci/game-client.py` cannot select a unique client.
-Set `AMPER_GAME_DIR` to the client manifest's directory when the clone has
-no root workspace. Set `AMPER_GAME_REF` to the desired local commit (default HEAD). The gate
+The gate checks the workspace that holds the client; set `AMPER_GAME_DIR` if
+several manifests have that package name. Set `AMPER_GAME_REF` to the desired local commit (default HEAD). The gate
 builds a disposable checkout against this engine, verifies Cargo's resolved
 paths and checks all workspace targets and the client's heap-scopes targets.
 It leaves the source clone alone. Repeat with each required client.

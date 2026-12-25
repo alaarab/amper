@@ -7,10 +7,202 @@ change a JSON key.
 
 ## [Unreleased]
 
+**A game that updates itself with `amper_update` must call `amper_update::recover(&install)` as the first thing in
+`main`.** Without that call an update that is cut short can still leave the game broken or, on Windows, without its
+program. `plan` logs a warning once when the running game never called it. See "Finish or repair an update at the start"
+in the self-update chapter.
+
+### Added
+
+- Main views can switch auto exposure, bloom, depth-based SSAO and GTAO, SSIL and fog without rebuilding the renderer.
+- An animation transition with `"immediate": true` cuts to its state in the same update, also through several states
+  in a row. A blend after a cut starts from the cut pose on the next update. `RigMut::travel` sends a layer
+  to a state over the shortest way through the graph.
+- `controllers::NativePads` gives each local player a controller on desktop without the `sdl2` feature.
+- `Character::move_and_ride` takes the speed of a moving platform along when the character leaves it, and `Ride::on_leave`
+  sets how much of it. `move_and_slide` still leaves without it.
+- `CharacterBody2D::move_and_slide_with` and `dim2::World::step_at` take a tick rate, and the character a direction up.
+- `CharacterBody2D::move_all` moves many characters with the same result as one by one, and its cost no longer grows
+  with the square of their number.
+- `one_way_polygons` makes single collision polygons of a tile one-way.
+- `Slots::menu` lists saves from a small file beside each slot instead of reading every complete save.
+- `amper new` records the engine revision in `starter.json` and pins the exact engine version in `Cargo.toml`, so
+  Cargo refuses a checkout of another version. Linking a checkout at another revision prints a note.
+- `scripts/collect-notices` prints each licence text once, uses the engine's licence for its own crates and the
+  standard text for crates that offer Apache-2.0 but ship no file. It used to stop at all of them.
+- `settings::reduced_motion()` reports the system preference before startup. A request for less motion now defaults
+  reduced motion to on and screen shake to Off.
+- The `amper:cache-init` line ends with `backend_source` to show whether the graphics API came from a saved setting,
+  the environment or the platform default.
+- The debug stream shows measured CPU stages inside the `render` scope.
+- `FrameStats::passes` counts the render passes of a frame.
+- `Audio::open_output` opens the audio device on a thread of its own and `Audio::enable_opened_output` takes it over.
+  On Windows the thread exits when the device is dropped or fails to open. Different bus parents or low-pass
+  settings cause the receiving mixer to open a new output.
+- `ClipBytes` can be made from a `&'static [u8]`, so sounds built in with `include_bytes!` are read where they are.
+  Return `ClipBytes::from(bytes)` from `load_bank_shared` or `load_bank_deferred_shared`. Streamed music and clips
+  loaded on demand no longer keep a second copy of their encoded bytes in memory. Projects made with `amper new` do so.
+- GPU particles take `"world_space": true` in a recipe's `gpu` block. They stay where a moving emitter left them instead
+  of following it, including during pauses and on CPU fallback for bursts and streams.
+- `Renderer::copy_model` gives an instance its own morph blend. The copy shares buffers and textures with the model.
+  Replacing or removing a copy clears its motion history.
+- `StringTable::get_plural` picks the right form for a count, such as `coins.one` or `coins.few`, by the plural rules
+  of the language. `PluralCategory::of` gives the rule by itself.
+- `RichText::set_align` centers a paragraph or aligns it to its end, and `set_line_spacing` widens its lines.
+- `SpriteClip2D` gives each frame of a 2D sprite its own time and an optional event. A scene node plays one as `clip`.
+- `CameraFollow2D` adds a dead zone and look-ahead to a 2D camera.
+- The browser launcher sends `amper-restart` to the page before it starts over on WebGL2, so a game can save first.
+- `amper export web --offline icon.png` makes the page installable and playable without a connection. `--title` names it.
+- `RenderSetup::warm_first` names the models of the scene behind a desktop menu. The scene opens as soon as their
+  materials and the stock ones are ready. All others are built on other threads while it is on screen, and
+  `Renderer::want_models` puts those a loading screen waits for first. A model whose material is not ready counts as
+  missing (`Renderer::model_waits`). A frame that draws one anyway waits for it and is complete.
+  `RenderSetup::material_models` lists the models with a material of their own, for a game that names all but some.
+  It works without a `prewarm` call. A copy made with `Renderer::copy_model` waits for the material of its model.
+- `RenderSetup::warm_debug_views` has a warm-up build the debug views of all materials, for a game whose players can open
+  one. Without it a release builds them when a view is first drawn, and that frame waits.
+- `RenderStatus::prepare_models` counts a model as ready only when its pipelines are too, and has them built next.
+  `RenderStatus::prepare_pipelines` does the same for models that have nothing to load, such as the effect meshes
+  `Vfx::recipe_models` lists. `RenderStatus::materials_left` says how many materials still wait.
+- The start-up mark `amper:pipelines-ready` on the desktop: every pipeline behind the first scene is built.
+  `amper:first-scene` carries the pipeline counts of that moment.
+  `amper:window` marks the moment the window shows.
+- `tools/windows-boot-matrix/run --watch SECONDS` keeps a run open until those pipelines are built, and `runs.jsonl`
+  has `pipelines_ready_s`.
+- `ModuleTexture::from_source` takes a material texture as a name and a `TextureSource`. The source decodes it when it
+  uploads, one texture at a time, and the pixels are dropped right after, so a game no longer holds all of them at once
+  before the first upload.
+- `Audio::set_compact_samples` keeps decoded clips with 16 bits a sample instead of 32, in half the memory, for a device
+  with little of it. It is off by default. Stereo clips of cues on the music bus stay at 32 bits.
+
+### Changed
+
+- **Rust source change.** Exhaustive struct literals for `Node2D` and `Tile` no longer compile without the new
+  fields. Add `clip: None` to `Node2D` and `one_way_polygons: Vec::new()` to `Tile` to keep the previous
+  behaviour. Existing JSON needs no changes.
+- The startup intro's sound is stored as Ogg Vorbis, 105 KB instead of 499 KB. It sounds the same: the difference is more
+  than 30 dB below the sound in every range. The `intro_capture` example writes it as `sting.ogg`.
+- On Windows, macOS and Linux the audio device opens while the window and the graphics device are made. The start
+  waited for it before the game could load.
+- A frame without outlines or silhouettes has no pass for them, and multisampled colour and depth are not written back
+  after their last use. On a GPU that draws in tiles, such as Apple's and most phones', that is about 144 bytes per
+  pixel less memory traffic on High.
+- The atlas for shadows of lamps, 12 MiB on High and 2 MiB on Medium, is allocated when a light first casts one.
+- Decal tables, shader graph parameters, the sky and plain fog are uploaded only when they changed.
+- With `InitCx::menu_first` the material pipelines are built on several threads behind the menu, as the effects
+  already were. They leave two cores to the game and to audio. `AMPER_PIPELINE_THREADS` sets the number, 1 builds them
+  one after another. Which materials are rejected, and the order of their warnings, stays the same.
+- Behind `InitCx::menu_first` game materials with the same shader and pass state share one shader module and one set of
+  pipelines, as they do without it. Until now each compiled its own. If the device rejects one, every material that
+  shares it falls back to stock. The modules are made on the same threads instead of one after another.
+- A game that calls `RenderSetup::warm_first` changes its graphics preset the same way: the window stands still for the
+  materials of the first scene and of the models it last asked for, not for all.
+- In a build without debug assertions `InitCx::menu_first` no longer builds the debug views of game materials while
+  loading, nor their diffuse scattering outside High. They are built on first use. A broken debug hook is then a
+  warning and the material stays, also when the player changes the graphics preset. Development builds and tests check
+  them all while loading, as before.
+- `RenderSetup::upload_ahead`, and with it a page's startup, also uploads the textures a material module owns. They were
+  uploaded inside the renderer's constructor, in one long frame. A WebGL2 page with a `ModuleTexture::from_source` starts
+  with its interface like a WebGPU one, so its textures are decoded over several frames too: draw the scene once
+  `cx.render.pipelines_warm()` is true.
+- One large texture no longer holds up a frame of a page's startup when it is a PNG: its rows, its smaller levels and
+  their upload are spread over as many frames as they need. `TextureSource::file` does this by itself. A game that
+  decodes in its own callback changes from `TextureSource::new` to `TextureSource::in_steps` and returns a
+  `TextureDecoder`. A callback of `TextureSource::new` still runs in one piece, and so does a KTX2 or an interlaced PNG.
+
+### Fixed
+
+- `NativePads` releases a player's seat and held actions even when a controller reconnects with the same ID
+  during one poll.
+- At a whole millisecond boundary `SpriteClip2D` now selects the new frame and reports its event in the
+  interval starting there, including when the clip loops.
+- A server given as an IPv4 address, also as the second host of `set_fallback_host`, is reached from a network that
+  has only IPv6 and a NAT64 gateway. Match connections and downloads timed out there. If the network names several
+  gateways, one that does not answer no longer matters.
+- On iOS relative `assets` and `data` roots in `AppConfig` are taken from the app bundle, where `amper export ios`
+  puts the assets. The default root was looked up in the device's root folder and found nothing.
+- On iOS sound returns when the player comes back to the app after an interruption whose end iOS does not report, or
+  after which iOS says not to resume. It stayed silent until the app was restarted.
+- A project made with `amper new` compiles again and keeps compiled Direct3D 12 shaders between launches. Since 0.3.15
+  its `Cargo.toml` lacked the engine's `wgpu-hal` patch. [Share a starter](book/src/share-starter.md) has the two
+  lines an older project needs.
+- A panic inside the engine, physics included, names its source lines in the backtrace of a project made with
+  `amper new`.
+- In the script editor F6 also returns from a definition in the same script, to the exact place F12 was pressed.
+- The release policy says that 0.3 patch releases do more than fix bugs, and `docs/ci.md` says what checks the
+  starters.
+- Bright lights outside the picture no longer push out visible ones when a scene has more than 256 lights, or more than
+  32 lights from effects. A scene keeps every light and each view picks its own.
+- A smooth surface in an off-screen target mirrors the sky of its own scene as sharply as in the main view. It showed a
+  blurred approximation. WebGL2 still does. Opening a preview keeps the main sky and any lighting bake in progress.
+- Sky lighting is right at once when the sun jumps back past the hour it was baked for. It could first show the hour
+  before the jump.
+- Loading a model no longer uploads the placements of every `MultiMesh` group again.
+- Deserializing display settings with a preset and no quality block now uses the preset's options.
+- Reloading a scene that switches a spinning physics body between Local and World puts the body and its attached
+  children at the new pose. The body kept its simulated rotation when its physics settings were unchanged.
+- The X and Y buttons in the 2D view move a Local object by one grid step of the value they show. Under a rotated or
+  scaled parent they changed the other axis or moved by the wrong amount.
+- `Ui::dropped_actions` counts the UI actions lost because a frame's buffer was full. The first one is also logged.
+- `Canvas::missing_atlases` lists the atlases a tilemap was drawn without. Each one is also logged once. Before this,
+  their tiles were left out without a word.
+- Undo and redo shortcuts work in a text field on desktop. Before this, the field took the keys and did nothing.
+  Game writes to masked fields clear undo and redo. Use `Model::reset_text` to do the same for ordinary fields
+  even when the text is unchanged. Undo after Backspace or Delete in browser and iOS input restores the caret
+  without selecting the deleted text.
+- `Audio::play_window` applies fades to a window with a zero duration, which plays to the end of the sample.
+- Reflections and ambient light follow a jump of the sun in the same frame, as in a cut from night to noon. They
+  showed the old hour for up to twelve frames.
+- 2D lights no longer pop when a view shows more of them than its preset draws. The last few places fade, as in 3D.
+- A browser screen reader is told when a change is urgent. Before this, every announcement waited for a pause.
+- Turning off `Effects::reflected_light` also removes the constant sky of `Reflections`. It still brightened every
+  opaque surface, also with screen-space reflections alone.
+- A shader graph accepts a linear KTX2 file as a named map and keeps its values, for roughness, metallic and masks.
+  Such a file was refused before.
+- Submitting the same `MultiMesh` groups in another order, or adding and removing one, no longer uploads the unchanged
+  groups again.
+- Mesh and shadow draws share the instance buffer binding even when another vertex entry point reads `instance_index`.
+- `amper_update::recover` finishes an update, or puts the old release back when a crash or a power cut stopped it
+  halfway. Call it at the top of `main`, before the game reads its files. On Windows it may start the game again and end
+  the process. `cleanup` repairs too, but never starts or ends a program, so it does not replace `recover`.
+- An update that stops halfway no longer leaves files of two releases, or no program, in a game that calls `recover`. The running program is replaced
+  last and in one rename. On Windows the new one waits as `<name>.update-new` until the game has closed, so after `apply`
+  the program and `update-manifest.json` are still the old ones until `relaunch` or the next start. Only a program that
+  has called `recover` is updated that way.
+- `amper_update::apply` refuses a plan that no longer fits the install, for example after another copy of the game updated
+  it. One lock file, `update-manifest.json.lock`, keeps copies apart; it stays in the install directory.
+- `amper_update::apply` refuses a release that does not contain the running program; it deleted that program before. A
+  release can no longer list `update-manifest.json.tmp`, or one of the updater's files in other capitals.
+- `amper_update::apply` checks every download again before it changes a file. Two copies of a game that downloaded at the
+  same time could install a file that was only half there.
+- Drawing a tilemap reads each tile's definition once per layer and frame. It did that for every visible cell.
+- Subtitles of a long film cost no more per caption than those of a short one. Each change went through all earlier ones.
+- On D3D12 a compiled shader is kept for the next launch also when another thread, or another copy of the game, finishes
+  one at the same moment. Until now the second one was thrown away and compiled again at the next start.
+- A page aims for 256 MiB of memory when it starts, and for 320 MiB before the scene renderer is built. It does not grow
+  as long as it has that room free. Since 0.3.16 it grew by 256 MiB and then by up to 64 MiB more, so a page that
+  already held 230 MiB took about 500. Past those targets, and on a phone that refuses the first step, the shell asks
+  for pieces of 16 MiB between frames where the browser grants them. A frame that needs more than the free piece still
+  grows the page by 64 KiB at a time.
+- A page that draws slowly in Firefox 160 or newer sends its inputs on time again. That version renamed the setting for
+  the depth of the outgoing datagram queue, so the queue held one datagram.
+- Tapping a text field in a browser on an iPhone or iPad opens the keyboard. The browser opens it only for a focus given
+  during the touch, and the field got its focus one frame later. A finger that scrolls from a field does not open it.
+- In a browser the end of a touch and a click without a mouse also start the sound, as Safari and screen readers need.
+  A request for full screen waits for an event the browser accepts instead of being spent on one it refuses.
+- When the browser takes the WebGL context away, the canvas reports `failed` with the reason in `data-amper-error`, as
+  for a lost WebGPU device, also while the game is still starting. The last picture used to stay without a word.
+- A GPU that stalls while a new graphics preset is prepared no longer freezes the window for good. The wait ends after
+  10 seconds and one more for each material or effect, and the preset before stays.
+
 ## [0.3.22] - 2026-12-24
 
 ### Added
 
+- `amper_koob` runs a game's rules in Koob, a compiled language with the syntax of TypeScript. `Rules::poll` takes in
+  a change while the game runs and keeps its state. See the book's "Write a game's rules in Koob".
+- `amper agent` has a `reload` tool, which calls the new `Game::agent_reload` on a game that it holds.
+- `SceneAdapter::move_many` sets many poses at once.
 - `Input::pointer_touch` returns the finger that stands in for the mouse.
 - `RenderStatus::warmup_progress` tells a loading screen how many steps of the renderer's warm-up are finished, of how
   many.
@@ -323,8 +515,8 @@ change a JSON key.
 
 A browser game keeps its sound when a click moves focus to a page control. An
 agent can run and playtest a game on your PC. Games move from `v0.3.13` by
-changing the tag, including the `wgpu-hal` patch line. Remaining release checks
-were skipped by owner decision; they run together at the end of the build phase.
+changing the tag, including the `wgpu-hal` patch line. The remaining
+release checks were left for the end of the build phase.
 
 ### Added
 
@@ -385,8 +577,7 @@ project that already turned off the defaults of `amper_client`, `amper_anim` or
 
 A game with a large state no longer overflows the iOS main thread's 1 MB stack
 at launch. Games move from `v0.3.11` by changing the tag, including the
-`wgpu-hal` patch line. The full release tests were skipped by owner decision;
-the full CI runs after the tag.
+`wgpu-hal` patch line. This tag was made before its full test run.
 
 ### Fixed
 

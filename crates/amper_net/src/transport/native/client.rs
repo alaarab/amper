@@ -1,5 +1,5 @@
 use super::{
-    fallback,
+    fallback, nat64,
     queue::{GameLink, IoLink, pair},
     *,
 };
@@ -20,7 +20,7 @@ use std::{
     thread,
 };
 use tokio::{
-    net::{TcpStream, lookup_host},
+    net::TcpStream,
     time::{self, timeout},
 };
 use tokio_tungstenite::{
@@ -29,6 +29,7 @@ use tokio_tungstenite::{
 };
 use web_transport_quinn::{
     Client, ClientBuilder, ClientError, CongestionControl, RecvStream, SendStream, Session,
+    proto::ConnectRequest,
 };
 
 type WebSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
@@ -243,7 +244,7 @@ async fn dial_wt(
     let client = wt_client(config.cert_hash)?;
     let url = format!("https://{}{MATCH_PATH}", config.authority);
     let url = parse_url(&url, |request| request.url)?;
-    let session = client.connect(url).await?;
+    let (client, session) = wt_connect(client, config.cert_hash, url).await?;
     let streams = session.open_bi().await.map_err(|error| {
         // A peer can close a WebTransport session before the control stream opens.
         session.close_reason().unwrap_or(error)
@@ -257,17 +258,8 @@ pub(super) fn wt_client(cert_hash: Option<[u8; 32]>) -> Result<Client, Error> {
     super::install_ring_provider();
     // WebTransport builder negotiates HTTP/3 and connects after the TLS
     // handshake. It never requests Quinn's early-data path here.
-    Ok(if let Some(hash) = cert_hash {
-        // Our own pin verifier, so a hash mismatch reports as UnknownIssuer like the WSS path.
-        let mut tls = dev_pin_tls(hash, false)?;
-        tls.alpn_protocols = vec![web_transport_quinn::ALPN.as_bytes().to_vec()];
-        let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls)?;
-        let mut transport = quic_config();
-        // The same controller as `CongestionControl::LowLatency` on the system-roots path.
-        transport.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
-        let mut quic = quinn::ClientConfig::new(Arc::new(crypto));
-        quic.transport_config(Arc::new(transport));
-        Client::from(quic)
+    Ok(if cert_hash.is_some() {
+        Client::from(wt_config(cert_hash)?)
     } else {
         ClientBuilder::new()
             .with_transport_config(quic_config())
@@ -276,21 +268,127 @@ pub(super) fn wt_client(cert_hash: Option<[u8; 32]>) -> Result<Client, Error> {
     })
 }
 
+/// The QUIC settings and trust of [wt_client], for a connection made outside it.
+pub(super) fn wt_config(cert_hash: Option<[u8; 32]>) -> Result<quinn::ClientConfig, Error> {
+    let mut tls = if let Some(hash) = cert_hash {
+        // Our own pin verifier, so a hash mismatch reports as UnknownIssuer like the WSS path.
+        dev_pin_tls(hash, false)?
+    } else {
+        let provider = tls_provider();
+        let verifier = rustls_platform_verifier::Verifier::new(provider.clone())?;
+        rustls::ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])?
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(verifier))
+            .with_no_client_auth()
+    };
+    tls.alpn_protocols = vec![web_transport_quinn::ALPN.as_bytes().to_vec()];
+    let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls)?;
+    let mut transport = quic_config();
+    // The same controller as `CongestionControl::LowLatency` on the system-roots path.
+    transport.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
+    let mut quic = quinn::ClientConfig::new(Arc::new(crypto));
+    quic.transport_config(Arc::new(transport));
+    Ok(quic)
+}
+
+/// Opens a session with `client`, made by [wt_client] for the same `cert_hash`. A server given
+/// as an IPv4 literal is dialled through the gateway of an IPv6-only network, while its
+/// certificate is still checked against the literal. Keep the returned client while the
+/// session is in use.
+pub(super) async fn wt_connect(
+    client: Client,
+    cert_hash: Option<[u8; 32]>,
+    request: impl Into<ConnectRequest>,
+) -> Result<(Client, Session), ClientError> {
+    let request = request.into();
+    let host = request.url.host_str().unwrap_or_default().to_owned();
+    let port = request.url.port().unwrap_or(443);
+    let gateway = nat64::through_gateway(&host, port).await;
+    if gateway.is_empty() {
+        let session = client.connect(request).await?;
+        return Ok((client, session));
+    }
+    // The client would dial the literal in the URL, so this connection is made for it.
+    let failed = |error| ClientError::IoError(Arc::new(error));
+    let config = wt_config(cert_hash).map_err(|error| failed(io::Error::other(error)))?;
+    let endpoint =
+        quinn::Endpoint::client((std::net::Ipv6Addr::UNSPECIFIED, 0).into()).map_err(failed)?;
+    let connection = dial_first(&endpoint, &config, &gateway, &host).await?;
+    let session = Session::connect(connection, request).await?;
+    Ok((Client::new(endpoint, config), session))
+}
+
+/// How long one address may take before the next is dialled beside it.
+const NEXT_ADDRESS: Duration = Duration::from_millis(250);
+
+/// The first connection that opens to one of `addresses`, which are all the same server. Each
+/// is dialled when the one before failed or did not answer for [NEXT_ADDRESS], so an address
+/// out of reach does not use up the caller's deadline. Fails as the first that failed.
+pub(super) async fn dial_first(
+    endpoint: &quinn::Endpoint,
+    config: &quinn::ClientConfig,
+    addresses: &[SocketAddr],
+    host: &str,
+) -> Result<quinn::Connection, ClientError> {
+    let mut addresses = addresses.iter();
+    let mut dialling = tokio::task::JoinSet::new();
+    let mut failure = None;
+    loop {
+        if let Some(&address) = addresses.next() {
+            match endpoint.connect_with(config.clone(), address, host) {
+                Ok(connecting) => {
+                    dialling.spawn(connecting);
+                }
+                Err(error) => {
+                    failure.get_or_insert(ClientError::from(error));
+                    continue;
+                }
+            }
+        }
+        let next = async {
+            if addresses.len() == 0 {
+                std::future::pending::<()>().await;
+            }
+            // wall-clock: how long an address may stay silent
+            time::sleep(NEXT_ADDRESS).await;
+        };
+        tokio::select! {
+            opened = dialling.join_next() => match opened {
+                Some(Ok(Ok(connection))) => return Ok(connection),
+                Some(Ok(Err(error))) => {
+                    failure.get_or_insert(ClientError::from(error));
+                }
+                Some(Err(error)) => {
+                    let error = Arc::new(io::Error::other(error));
+                    failure.get_or_insert(ClientError::IoError(error));
+                }
+                None => {
+                    let none = || ClientError::IoError(Arc::new(io::ErrorKind::NotFound.into()));
+                    return Err(failure.unwrap_or_else(none));
+                }
+            },
+            () = next => {}
+        }
+    }
+}
+
 // The WebTransport crate exposes its URL type through the request field.
-pub(super) fn parse_url<U: FromStr>(
-    url: &str,
-    _: fn(web_transport_quinn::proto::ConnectRequest) -> U,
-) -> Result<U, U::Err> {
+pub(super) fn parse_url<U: FromStr>(url: &str, _: fn(ConnectRequest) -> U) -> Result<U, U::Err> {
     url.parse()
+}
+
+fn tls_provider() -> Arc<CryptoProvider> {
+    CryptoProvider::get_default()
+        .cloned()
+        .unwrap_or_else(|| Arc::new(rustls::crypto::ring::default_provider()))
 }
 
 pub(super) fn dev_pin_tls(
     hash: [u8; 32],
     check_hostname: bool,
 ) -> Result<rustls::ClientConfig, rustls::Error> {
-    let provider = CryptoProvider::get_default()
-        .cloned()
-        .unwrap_or_else(|| Arc::new(rustls::crypto::ring::default_provider()));
+    let provider = tls_provider();
     Ok(
         rustls::ClientConfig::builder_with_provider(provider.clone())
             .with_protocol_versions(&[&rustls::version::TLS13])?
@@ -326,10 +424,9 @@ async fn dial_ws(config: &ConnectConfig) -> Result<WebSocket, DialFailure> {
         .and_then(|host| host.strip_suffix(']'))
         .unwrap_or(host);
     let port = request.uri().port_u16().unwrap_or(443);
-    let addresses: Vec<_> = lookup_host((host, port))
+    let addresses = nat64::lookup(host, port)
         .await
-        .map_err(|_| DialFailure::Dns)?
-        .collect();
+        .map_err(|_| DialFailure::Dns)?;
     if addresses.is_empty() {
         return Err(DialFailure::Dns);
     }

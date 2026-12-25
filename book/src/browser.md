@@ -115,9 +115,13 @@ these functions are already there. Do not paste them twice.
 - **Fetching instead of files.** The browser has no filesystem. Assets are fetched, `.zpak` names are content-hashed
   and served immutable, and settings go to `localStorage`.
 - **Audio waits for a gesture.** A page may not start audio until the user interacts with it. Call
-  `Audio::unlock` from a click or key press. Before unlock, one-shots are skipped and loops and music wait.
+  `Audio::unlock` from a click or key press. The window shell does so for a key other than Escape, a mouse press, and a
+  finger or pen that lifts. Before unlock, one-shots are skipped and loops and music wait.
 - **Text input uses one hidden element.** When a text field is focused, the client positions a hidden `<input>` over
   the caret so the browser's IME and clipboard work. The canvas gets the keyboard back when editing stops.
+  On an iPhone or iPad the element takes focus as the finger leaves the field, before the frame that starts editing,
+  because the browser opens its keyboard for nothing later. So the keyboard does not open there when a game focuses a
+  field by itself: let the player tap it.
 - **A press leaves the keyboard on the canvas.** Focus moved with keys goes to the control's HTML mirror, so a
   screen reader announces it. Focus moved with a mouse or a finger stays on the canvas, so the game's keys keep working.
 - **Smaller budgets.** Particle and quad capacities default lower on wasm32. A release build with the
@@ -133,6 +137,11 @@ plain release build is easier to debug even though it is larger.
 The `browser_check` example and `ci/browser-check.sh` drive a headless Chrome page through asset streaming, audio,
 text entry and networking. They are the closest thing to an integration test for the browser path, and they need
 the Chrome and Node versions pinned in `ci/Dockerfile`.
+
+Run `ci/browser-check.sh --backend all --keep` to compare both builds. The `target-light` check
+draws the streamed quad under two point lights into a transparent target and displays it in the UI.
+Each build must average 118 ± 4 across the central 16 × 16 pixels in screenshot RGB values.
+The transparent corner must show the main view’s clear colour.
 
 ## Material pipelines in the browser
 

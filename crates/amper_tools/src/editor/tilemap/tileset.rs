@@ -488,6 +488,8 @@ impl Tiles {
                 if self.edit.polygon.pop().is_none() {
                     self.change(|t, _| {
                         t.collision.pop();
+                        let left = t.collision.len();
+                        t.one_way_polygons.retain(|i| *i < left);
                     });
                 }
             }

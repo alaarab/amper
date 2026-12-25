@@ -61,6 +61,10 @@ The tool takes these steps:
 * It records the seconds to the first window and to the menu, the engine's
   first scene frame (`amper:first-present`). It then watches the window for 15
   more seconds, so a game that freezes on its loading screen is caught.
+* With `--watch SECONDS` it watches for up to that many seconds after the
+  menu, until the engine has built every pipeline (`amper:pipelines-ready`).
+  A slow machine then records its first scene as well. A freeze in that time
+  fails the run too.
 * It sets `AMPER_FRAME_HEARTBEAT`, which makes the engine print its presented
   frame count every second (`amper:frames`). A count that stops for 5 seconds
   is a frozen picture, even while Windows still reports the window as

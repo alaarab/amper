@@ -27,4 +27,10 @@ Above the budget, the cues used longest ago drop their samples and decode again
 when needed. Cues with a playing voice keep theirs. `Audio::prepared_bytes`
 shows the current size.
 
+On a phone or in a small browser tab, `audio.set_compact_samples(true)` before
+loading any bank halves the memory of decoded clips: 16 bits a sample instead
+of 32. Clips from 16-bit sources sound exactly the same. A stereo clip on the
+music bus with `"stream": false` keeps its 32 bits, because the mixer plays
+music from those.
+
 Music on the music bus streams as before.

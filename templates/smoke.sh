@@ -34,6 +34,14 @@ for template in blank third-person top-down platformer multiplayer vr; do
   "$amper" new "$template" --template "$template" --folder "$root"
   step "${runner[@]}" run -p starter --manifest-path "$root/$template/Cargo.toml" -- --headless
 done
+# --headless steps these three without a GPU. Draw them too, with any Vulkan adapter.
+for template in blank third-person top-down; do
+  picture="$root/$template.png"
+  step "${runner[@]}" run -p starter --manifest-path "$root/$template/Cargo.toml" -- --screenshot "$picture"
+  # One flat colour compresses to a few kilobytes. Only the blank scene may be empty.
+  if [[ $template == blank ]]; then least=1; else least=10000; fi
+  (( $(wc -c < "$picture") >= least )) || { echo "$template drew an empty picture" >&2; exit 1; }
+done
 for template in multiplayer platformer vr; do
   step "${runner[@]}" test -p starter --manifest-path "$root/$template/Cargo.toml"
 done

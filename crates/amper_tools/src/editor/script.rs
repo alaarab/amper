@@ -94,10 +94,16 @@ impl amper_script::Host for Inputs {
         }
     }
 }
+/// Where F12 was pressed.
+struct CallSite {
+    resource: String,
+    pos: usize,
+    top: usize,
+}
 pub struct Script {
     last_scan: Option<std::time::Instant>,
     breaks: BTreeSet<usize>,
-    callers: Vec<String>,
+    callers: Vec<CallSite>,
     documents: std::collections::BTreeMap<String, Box<Script>>,
     watches: BTreeSet<String>,
     conditions: std::collections::BTreeMap<usize, String>,
@@ -134,9 +140,34 @@ struct ScriptEdit {
     removed: usize,
     added: usize,
     lost: Vec<(usize, Option<String>)>,
+    /// Where the text changed, and how many bytes this record takes out and puts in.
+    at: usize,
+    bytes: [usize; 2],
+    /// Index and place of the call sites inside the text taken out.
+    lost_sites: Vec<(usize, usize)>,
 }
 
 impl ScriptEdit {
+    /// Keep the places F6 returns to on the text they were in.
+    fn move_sites(&mut self, callers: &mut [CallSite], resource: &str) {
+        let restored = std::mem::take(&mut self.lost_sites);
+        let [cut, put] = self.bytes;
+        for (i, site) in callers.iter_mut().enumerate() {
+            if site.resource != resource || site.pos < self.at {
+                continue;
+            }
+            let back = restored.iter().find(|(index, _)| *index == i);
+            if let Some(&(_, pos)) = back.filter(|_| site.pos == self.at) {
+                site.pos = pos;
+            } else if site.pos >= self.at + cut {
+                site.pos = site.pos - cut + put;
+            } else {
+                self.lost_sites.push((i, site.pos));
+                site.pos = self.at;
+            }
+        }
+        self.bytes = [put, cut];
+    }
     // Keep breakpoints on surviving lines live, including toggles made after
     // typing. Only the lines that disappear need storage in the undo record.
     fn remap(
@@ -785,6 +816,13 @@ impl Script {
             "Only occurrence".into()
         };
     }
+    fn call_site(&self) -> CallSite {
+        CallSite {
+            resource: self.resource.clone(),
+            pos: self.pos,
+            top: self.top,
+        }
+    }
     fn word(&self) -> usize {
         self.source[..self.pos]
             .rfind(|c: char| !c.is_alphanumeric() && c != '_' && c != '.')
@@ -873,8 +911,12 @@ impl Script {
             removed: self.source[start..end].matches('\n').count(),
             added: text.matches('\n').count(),
             lost: Vec::new(),
+            at: start,
+            bytes: [end - start, text.len()],
+            lost_sites: Vec::new(),
         };
         edit.remap(&mut self.breaks, &mut self.conditions);
+        edit.move_sites(&mut self.callers, &self.resource);
         self.undo.push(edit);
         self.redo.clear();
         self.publish_breaks();
@@ -1041,13 +1083,24 @@ impl Script {
                 self.running = !self.running;
             }
             F6 => {
-                if self.unsaved() {
+                let elsewhere = self
+                    .callers
+                    .last()
+                    .is_none_or(|site| site.resource != self.resource);
+                if elsewhere && self.unsaved() {
                     self.status = "Save before switching scripts".into();
                     return;
                 }
-                // Cached documents retain the cursor and scroll position at the call.
-                if let Some(caller) = self.callers.pop() {
-                    self.switch(caller);
+                if let Some(site) = self.callers.pop() {
+                    self.switch(site.resource.clone());
+                    if self.resource != site.resource {
+                        // The file could not be read. Keep the way back.
+                        self.callers.push(site);
+                        return;
+                    }
+                    self.pos = self.source.floor_char_boundary(site.pos);
+                    self.top = site.top;
+                    self.anchor = None;
                     return;
                 }
                 let mut keys = vec![String::new(), "enemy".into()];
@@ -1107,6 +1160,7 @@ impl Script {
                     std::mem::swap(&mut self.source, &mut edit.source);
                     std::mem::swap(&mut self.pos, &mut edit.pos);
                     edit.remap(&mut self.breaks, &mut self.conditions);
+                    edit.move_sites(&mut self.callers, &self.resource);
                     dst.push(edit);
                     self.anchor = None;
                     self.publish_breaks();
@@ -1135,12 +1189,12 @@ impl Script {
                     if self.unsaved() {
                         self.definition = Some((format!("{name}.rhai"), text, i));
                     } else {
-                        let caller = self.resource.clone();
+                        let site = self.call_site();
                         self.switch(name);
-                        if self.resource == caller {
+                        if self.resource == site.resource {
                             return;
                         }
-                        self.callers.push(caller);
+                        self.callers.push(site);
                         self.pos = self
                             .source
                             .split_inclusive('\n')
@@ -1161,7 +1215,13 @@ impl Script {
                         && matches!(words.next(), Some("fn" | "let" | "const"))
                         && words.next() == token
                     {
+                        let line = offset..offset + line.len();
+                        if !line.contains(&self.pos) {
+                            let site = self.call_site();
+                            self.callers.push(site);
+                        }
                         self.pos = offset;
+                        self.anchor = None;
                         return;
                     }
                     offset += line.len();
@@ -1789,6 +1849,78 @@ mod tests {
             tab.key(&KeyStroke::text(F6, "", true), &mut cx);
             assert_eq!((tab.resource.clone(), tab.pos, tab.top), site);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_definition_in_the_same_script_returns_to_the_call() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("scene.json");
+        std::fs::write(
+            path.with_extension("amp"),
+            "fn near() {}\nimport \"one\" as a;\na::first();\nnear();\n",
+        )?;
+        std::fs::write(dir.path().join("one.rhai"), "fn first() {}")?;
+        let mut tab = Script::new(Default::default(), &path);
+        let mut scene = JsonScene::new(path, Default::default());
+        let mut cx = PanelCx {
+            resource_bounds: None,
+            scene: &mut scene,
+            editor: &mut Default::default(),
+            frame: &mut Default::default(),
+            cursor: None,
+            pressed: false,
+            held: false,
+            released: false,
+            focused: &mut true,
+            keys: &[],
+            wheel: 0.,
+        };
+        // Through the import first, so its call site waits below the local one.
+        tab.pos = tab.source.find("first").unwrap() + 1;
+        let import = tab.pos;
+        tab.key(&KeyStroke::text(F12, "", true), &mut cx);
+        tab.key(&KeyStroke::text(F6, "", true), &mut cx);
+        assert_eq!((tab.resource.as_str(), tab.pos), ("", import));
+
+        let call = tab.source.rfind("near").unwrap() + 1;
+        (tab.pos, tab.top) = (call, 3);
+        tab.key(&KeyStroke::text(F12, "", true), &mut cx);
+        assert_eq!(tab.pos, 0);
+        // A second press on the definition itself is no new call.
+        tab.key(&KeyStroke::text(F12, "", true), &mut cx);
+        // An edit above the call moves it, and unsaved changes do not block the way back.
+        tab.edit(0, 0, "// é\n");
+        tab.top = 0;
+        tab.key(&KeyStroke::text(F6, "", true), &mut cx);
+        assert_eq!((tab.pos, tab.top), (call + "// é\n".len(), 3));
+        assert!(tab.callers.is_empty());
+
+        // Undo and redo move it too, also when the call itself was deleted for a while.
+        let call = tab.pos;
+        tab.key(&KeyStroke::text(F12, "", true), &mut cx);
+        let source = tab.source.clone();
+        tab.edit(0, 0, "// more\n");
+        let site = |tab: &Script| tab.callers.last().unwrap().pos;
+        assert_eq!(site(&tab), call + 8);
+        tab.edit(call, source.len() + 8, "");
+        assert_eq!(site(&tab), call);
+        tab.ctrl = true;
+        for (code, pos) in [
+            (KeyZ, call + 8),
+            (KeyZ, call),
+            (KeyY, call + 8),
+            (KeyY, call),
+            (KeyZ, call + 8),
+            (KeyZ, call),
+        ] {
+            tab.key(&KeyStroke::text(code, "", true), &mut cx);
+            assert_eq!(site(&tab), pos);
+        }
+        assert_eq!(tab.source, source);
+        tab.ctrl = false;
+        tab.key(&KeyStroke::text(F6, "", true), &mut cx);
+        assert_eq!(tab.pos, call);
         Ok(())
     }
 

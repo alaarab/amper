@@ -587,3 +587,27 @@ fn crossed_window_multiplies_partial_dissolves_at_sample_time() {
         );
     }
 }
+
+#[test]
+fn a_window_to_the_end_of_the_sample_keeps_its_fades() {
+    let mut audio = rendered(2, br#"{"half":{"files":["half.wav"],"bus":"ui"}}"#);
+    let sound = audio.sound("half").unwrap();
+    let window = CueWindow {
+        fade_in: 64. / 48000.,
+        fade_out: 96. / 48000.,
+        fades: vec![CueFade {
+            start: 0.,
+            duration: 480. / 48000.,
+            incoming: false,
+        }],
+        ..Default::default()
+    };
+    audio.play_window(sound, window, 1.).unwrap();
+    let blocks = [render(&mut audio), render(&mut audio)];
+    for (i, pair) in blocks.as_flattened().as_chunks::<2>().0.iter().enumerate() {
+        // The sample is 240 frames long.
+        let t = i as f32;
+        let edges = (t / 64.).min(1.) * ((240. - t) / 96.).clamp(0., 1.);
+        near(pair[0], 0.5 * edges * (480. - t) / 480.);
+    }
+}

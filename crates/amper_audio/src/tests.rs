@@ -460,7 +460,7 @@ fn reused_decoders_decode_a_corpus_exactly_as_kira() {
         .values()
         .map(|&[start, length]| {
             let clip = ClipBytes::slice(Arc::clone(&shared), start..start + length).unwrap();
-            (Ok(clip), false)
+            bank::ClipJob::new(Ok(clip), false)
         })
         .collect();
     // wall-clock: real time
@@ -490,6 +490,207 @@ fn reused_decoders_decode_a_corpus_exactly_as_kira() {
         decoders.len(),
         pcm_bytes as f64 / 1e6
     );
+}
+
+/// Every way to load a bank, with a mono and a stereo clip that two cues share.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn compact_clips_take_half_the_memory_and_keep_every_sample() {
+    let document = br#"{"tone":{"files":["mono.wav","stereo.wav"],"bus":"sfx"},
+        "alias":{"files":["mono.wav","stereo.wav"],"bus":"ui"}}"#;
+    let clip = |file: &Path| -> Result<Arc<[u8]>, Error> {
+        let mut bytes = pcm_wave(480, if file.ends_with("mono.wav") { 1 } else { 2 });
+        for (index, sample) in bytes[44..].iter_mut().enumerate() {
+            // Both ends of the range too.
+            *sample = (index * 37 % 256) as u8;
+        }
+        Ok(bytes.into())
+    };
+    let load = |how: usize, compact: bool| {
+        let mut audio = Audio::with_capacity(4);
+        audio.wants_output = true;
+        audio.set_compact_samples(compact);
+        let bank = deferred_bank(document);
+        match how {
+            0 => audio.load_bank_with(&bank, clip).unwrap(),
+            1 => audio.load_bank_deferred(&bank, clip).unwrap(),
+            _ => {
+                audio.load_bank_on_demand(&bank, clip).unwrap();
+                let cues = ["tone", "alias"].map(|name| audio.sound(name).unwrap());
+                if how == 2 {
+                    audio.prepare(cues);
+                } else {
+                    for cue in cues {
+                        audio.decode_held(cue);
+                    }
+                }
+            }
+        }
+        wait_decoded(&mut audio);
+        audio
+    };
+    for how in 0..4 {
+        let (whole, compact) = (load(how, false), load(how, true));
+        assert!(whole.sample_bytes() > 0);
+        assert_eq!(compact.sample_bytes() * 2, whole.sample_bytes(), "{how}");
+        for name in ["tone", "alias"] {
+            let media = |audio: &Audio| audio.sounds[name].media.clone();
+            for (whole, compact) in media(&whole).iter().zip(media(&compact)) {
+                let (whole, compact) = (whole.samples().unwrap(), compact.samples().unwrap());
+                assert_eq!((whole.len(), whole.sample_rate), (480, compact.sample_rate));
+                assert_eq!(compact.len(), 480);
+                for index in 0..480 {
+                    assert!(whole.frame(index) == compact.frame(index), "{how} {name}");
+                }
+                assert!(whole.music_frames().frames == compact.music_frames().frames);
+            }
+        }
+    }
+}
+
+/// The 16-bit samples and the scale of a clip as the first, unhurried way to make them computed both.
+fn packed(clip: &bank::Clip) -> (Vec<i16>, f32) {
+    let stereo = matches!(clip.samples, bank::ClipSamples::Stereo(_));
+    let values: Vec<f32> = (0..clip.len())
+        .flat_map(|index| {
+            let frame = clip.frame(index);
+            [Some(frame.left), stereo.then_some(frame.right)]
+        })
+        .flatten()
+        .collect();
+    let low = values.iter().copied().fold(0.0_f32, f32::min);
+    let high = values.iter().copied().fold(0.0_f32, f32::max);
+    let scale = if low >= -1.0 && high <= 32_767.0 / 32_768.0 {
+        1.0 / 32_768.0
+    } else {
+        high.max(-low) / 32_767.0
+    };
+    let samples = values.iter().map(|value| (value / scale).round() as i16);
+    (samples.collect(), scale)
+}
+
+fn assert_packed(compact: &bank::Clip, whole: &bank::Clip) {
+    let bank::ClipSamples::Compact {
+        samples,
+        stereo,
+        scale,
+    } = &compact.samples
+    else {
+        panic!("not compact");
+    };
+    let expected = packed(whole);
+    assert_eq!(compact.sample_rate, whole.sample_rate);
+    assert_eq!(
+        *stereo,
+        matches!(whole.samples, bank::ClipSamples::Stereo(_))
+    );
+    assert_eq!(scale.to_bits(), expected.1.to_bits());
+    assert!(*samples == expected.0);
+}
+
+#[test]
+fn a_clip_packed_in_blocks_has_the_samples_of_one_packed_whole() {
+    let counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let waves = [1, 2].map(|channels| {
+        // More than two blocks and a bit.
+        let mut bytes = pcm_wave(20_001, channels);
+        for (index, sample) in bytes[44..].iter_mut().enumerate() {
+            *sample = (index * 37 % 251) as u8;
+        }
+        bytes
+    });
+    for file in [TONE, waves[0].as_slice(), waves[1].as_slice()] {
+        let whole = bank::Decoders::default().decode(file.into()).unwrap();
+        let job = || bank::ClipJob {
+            compact: true,
+            ..bank::ClipJob::new(Ok(ClipBytes::from(Arc::<[u8]>::from(file))), false)
+        };
+        let eager = bank::decode_all(vec![job()], false, Arc::clone(&counter));
+        assert_packed(eager[0].as_ref().unwrap().samples().unwrap(), &whole);
+
+        // The browser's way: it stops after every packet and every block.
+        let mut decoders = bank::Decoders::default();
+        let count = |compact: bool, decoders: &mut bank::Decoders| {
+            let job = bank::ClipJob { compact, ..job() };
+            let mut part =
+                bank::PartialClip::start(job, decoders).unwrap_or_else(|_| panic!("not a clip"));
+            let mut pauses = 0;
+            loop {
+                match part.run(|| true, decoders, &counter) {
+                    Ok(media) => return (media.unwrap(), pauses),
+                    Err(rest) => part = rest,
+                }
+                pauses += 1;
+            }
+        };
+        let (_, decoding) = count(false, &mut decoders);
+        let (slow, pauses) = count(true, &mut decoders);
+        assert_packed(slow.samples().unwrap(), &whole);
+        let blocks = whole.len().div_ceil(8192);
+        assert_eq!(pauses - decoding, 2 * blocks - 1, "both passes stop");
+    }
+    // Values that are rounded, within full scale and above it.
+    for gain in [0.7_f32, 1.9] {
+        let value = |index: usize| (index as f32 * 0.37).sin() * gain;
+        for samples in [
+            bank::ClipSamples::Mono((0..20_001).map(value).collect()),
+            bank::ClipSamples::Stereo(
+                (0..20_001)
+                    .map(|index| kira::Frame::new(value(index), -value(index + 7)))
+                    .collect(),
+            ),
+        ] {
+            let whole = bank::Clip::new(48_000, samples, Arc::clone(&counter));
+            assert_packed(&whole.compact().unwrap(), &whole);
+        }
+    }
+    assert_eq!(
+        counter.load(std::sync::atomic::Ordering::Relaxed),
+        0,
+        "dropped clips are no longer counted"
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn compact_samples_leave_predecoded_stereo_music_as_it_is() {
+    let document = br#"{"song":{"files":["stereo.wav","mono.wav"],"bus":"music","stream":false},
+        "hit":{"files":["other.wav"],"bus":"sfx"}}"#;
+    let mut audio = Audio::with_capacity(4);
+    audio.wants_output = true;
+    audio.set_compact_samples(true);
+    audio
+        .load_bank_with(&deferred_bank(document), |file| {
+            Ok(pcm_wave(480, if file.ends_with("mono.wav") { 1 } else { 2 }).into())
+        })
+        .unwrap();
+    let clip = |name: &str, at: usize| Arc::clone(audio.sounds[name].media[at].samples().unwrap());
+    let is_compact = |clip: &bank::Clip| matches!(clip.samples, bank::ClipSamples::Compact { .. });
+    let song = clip("song", 0);
+    assert!(!is_compact(&song));
+    let before = audio.sample_bytes();
+    song.music_frames();
+    assert_eq!(audio.sample_bytes(), before, "playing it needs no copy");
+    assert!(is_compact(&clip("song", 1)), "mono music");
+    assert!(is_compact(&clip("hit", 0)), "a stereo effect");
+}
+
+#[test]
+fn a_compact_clip_above_full_scale_keeps_its_peaks() {
+    let counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let clip = |samples: Vec<f32>| {
+        bank::Clip::new(
+            48_000,
+            bank::ClipSamples::Mono(samples.into()),
+            Arc::clone(&counter),
+        )
+    };
+    let compact = clip(vec![1.5, -0.25, 0.0, -1.2]).compact().unwrap();
+    for (index, expected) in [1.5, -0.25, 0.0, -1.2].into_iter().enumerate() {
+        assert!((compact.frame(index).left - expected).abs() < 1.5 / 32_767.0);
+    }
+    assert!(clip(vec![f32::NAN]).compact().is_none());
+    assert!(compact.compact().is_none());
 }
 
 #[test]
@@ -1318,6 +1519,17 @@ unsafe impl std::alloc::GlobalAlloc for CountingAllocator {
     }
 }
 
+/// The encoded bytes a music cue streams from.
+fn streamed(media: &Media) -> &ClipBytes {
+    match media {
+        #[cfg(not(target_arch = "wasm32"))]
+        Media::Stream { bytes, .. } => bytes,
+        #[cfg(target_arch = "wasm32")]
+        Media::WebStream(bytes, _) => bytes,
+        _ => panic!("music streams from its encoded bytes"),
+    }
+}
+
 #[test]
 fn clips_cut_from_one_shared_buffer_load_without_being_copied() {
     let (first, second) = (pcm_wave(240, 1), pcm_wave(480, 2));
@@ -1347,8 +1559,7 @@ fn clips_cut_from_one_shared_buffer_load_without_being_copied() {
         .unwrap();
     // The decoded clips released the buffer; the streamed cue reads from it in place.
     assert_eq!(Arc::strong_count(&shared), 2);
-    let stream = &ranged.sounds["theme"].media[0];
-    assert!(matches!(stream, Media::Stream { bytes, .. } if bytes.shares(&shared)));
+    assert!(streamed(&ranged.sounds["theme"].media[0]).shares(&shared));
 
     // The same bank from one buffer per clip decodes to the same samples.
     let mut copied = Audio::with_capacity(4);
@@ -1374,6 +1585,36 @@ fn clips_cut_from_one_shared_buffer_load_without_being_copied() {
 
     assert!(ClipBytes::slice(Arc::clone(&shared), 0..shared.len() + 1).is_none());
     assert!(ClipBytes::slice(Arc::clone(&shared), 9..shared.len()).is_some());
+}
+
+#[test]
+fn clips_built_into_the_program_are_read_in_place() {
+    const VOICE: &[u8] = include_bytes!("../tests/fixtures/tone-stereo.opus");
+    let bank = DataPath::from_bytes(
+        "bank.json",
+        br#"{
+            "voice":{"files":["voice.opus"],"bus":"sfx"},
+            "theme":{"files":["voice.opus"],"bus":"music"}
+        }"#
+        .as_slice(),
+        0,
+    );
+    let mut built_in = Audio::with_capacity(4);
+    built_in.wants_output = true;
+    built_in
+        .load_bank_shared(&bank, |_| Ok(VOICE.into()))
+        .unwrap();
+    let bytes = streamed(&built_in.sounds["theme"].media[0]);
+    assert!(std::ptr::eq(bytes.as_ref(), VOICE));
+
+    let mut copied = Audio::with_capacity(4);
+    copied.wants_output = true;
+    copied.load_bank_with(&bank, |_| Ok(VOICE.into())).unwrap();
+    let clip = |audio: &Audio| audio.sounds["voice"].media[0].samples().unwrap().clone();
+    let (built_in, copied) = (clip(&built_in), clip(&copied));
+    assert_ne!(built_in.len(), 0);
+    assert_eq!(built_in.len(), copied.len());
+    assert!((0..built_in.len()).all(|frame| built_in.frame(frame) == copied.frame(frame)));
 }
 
 #[test]

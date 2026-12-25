@@ -2,10 +2,15 @@
 
 Use the stock Video modal to edit the player's display settings.
 
+Call `amper_client::settings::reduced_motion()` before creating settings to read
+the system's `MotionPreference`. With `Reduce`, `accessibility.reduce_motion`
+starts on and screen shake starts Off. With `NoPreference` or `Unknown`
+(the query failed or is unavailable), reduced motion starts off and shake
+starts Full. A saved value overrides its own default.
+
 **Screen shake** cycles through Off, Low and Full. It takes effect and saves
-immediately, without a countdown. Low halves the movement. Full is the default
-unless the system requests reduced motion, in which case the default is Off.
-A saved choice takes priority. Even at Full, camera shake moves at most
+immediately, without a countdown. Low halves the movement.
+Even at Full, camera shake moves at most
 0.0036 view units and UI elements move at most two pixels. Neither rotates.
 A burst fades within 150 ms, even with repeated hits.
 
@@ -143,6 +148,11 @@ Calling `set_preset` here also returns a saved Video manual scale to Auto.
 Window and presentation changes still go through the normal game trial.
 
 ## Saved settings
+
+If a save names a `display.preset` and omits `display.quality`, both
+`Settings::load` and direct Serde deserialization use that preset's options.
+For a partial block, `Settings::load` fills gaps from the preset, while
+direct deserialization fills them from `Quality::default()`.
 
 During a Video trial or recovery, `cx.settings.display` in both `Game::ui`
 and `Game::shell_event` holds the last confirmed preferences. The preview

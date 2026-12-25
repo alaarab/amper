@@ -139,6 +139,15 @@ impl<'a> LayerView<'a> {
             .map(|state| state.name.as_str())
     }
 
+    /// The state [`RigMut::travel`](crate::RigMut::travel) is taking the layer to, or `None`
+    /// once it has arrived.
+    pub fn destination(&self) -> Option<&str> {
+        self.state
+            .destination()
+            .and_then(|state| self.layer.states.get(state))
+            .map(|state| state.name.as_str())
+    }
+
     /// Seconds spent in the active state, or zero once the layer is inactive;
     /// it resets when the layer enters another state.
     pub fn elapsed(&self) -> f32 {

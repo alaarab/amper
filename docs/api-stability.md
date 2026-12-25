@@ -19,6 +19,8 @@ layout is not stable. Rebuild native plugins with the engine.
 ## Plan an upgrade
 
 - Patches fix bugs only. They preserve API, defaults, file formats and MSRV.
+  The 0.3 line has not kept to this: its patches add API and have changed
+  defaults. Its changelog names each change.
 - Before 1.0, minor releases can break compatibility. Each minor ships a
   migration chapter with before and after examples. For a break from 0.2,
   create or update `book/src/migrating-0.2-to-0.3.md` in the same change.
@@ -42,6 +44,12 @@ let scene = load_scene(path)?;
 // After (0.3)
 let scene = open_scene(path)?;
 ```
+
+Nothing enforces these rules automatically yet. `scripts/precheck` compares
+publishable crates with their last registry release and only warns, and until
+a first registry release there is nothing to compare with. A downstream game
+is built against each release. It proves that game compiles, not that every
+public item is unchanged. Behaviour and defaults rest on the test suite.
 
 Budget time to test gameplay, rendering and exports on a project copy.
 

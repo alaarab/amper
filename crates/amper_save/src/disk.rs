@@ -19,6 +19,19 @@ fn read(path: &Path) -> io::Result<Vec<u8>> {
     Ok(data)
 }
 
+/// Bytes at the start of a save that hold its whole checksum in either [`Format`].
+const HEAD: u64 = 512;
+
+/// The menu copy of a save's metadata, and what tells whether it still belongs to the save.
+#[derive(Serialize, Deserialize)]
+struct Card<M> {
+    /// Snapshot format, so that an unreadable save is not offered.
+    format: u32,
+    bytes: u64,
+    head: [u8; 32],
+    metadata: M,
+}
+
 impl Slots {
     /// Creates missing directories and uses the given directory for slot files.
     ///
@@ -56,7 +69,32 @@ impl Slots {
     }
     /// One failed slot does not hide the rest of the menu.
     pub fn list(&self) -> io::Result<BTreeMap<String, io::Result<Metadata>>> {
+        let load = |name: String| {
+            let metadata = self.load(&name).map(|state| state.metadata);
+            (name, metadata)
+        };
+        Ok(self.names()?.into_iter().map(load).collect())
+    }
+    /// Like [`Self::list`], but reads only a small file per slot that [`Self::save`] writes next
+    /// to it. A slot without one, saved by an older version or by another program, is loaded in
+    /// full. Damage behind the start of a save shows up only in [`Self::load`], which then falls
+    /// back to the previous generation.
+    ///
+    /// # Errors
+    /// Fails if the directory cannot be read. A slot's own failure is in its entry.
+    pub fn menu(&self) -> io::Result<BTreeMap<String, io::Result<Metadata>>> {
         let mut entries = BTreeMap::new();
+        for name in self.names()? {
+            let metadata = self
+                .path(&name)
+                .and_then(|path| Self::card(&path))
+                .or_else(|_| self.load(&name).map(|state| state.metadata));
+            entries.insert(name, metadata);
+        }
+        Ok(entries)
+    }
+    fn names(&self) -> io::Result<std::collections::BTreeSet<String>> {
+        let mut names = std::collections::BTreeSet::new();
         for entry in fs::read_dir(&self.0)? {
             let file = entry?.file_name();
             if let Some((name, "sav" | "bak")) = file
@@ -64,12 +102,35 @@ impl Slots {
                 .strip_prefix("slot-")
                 .and_then(|s| s.rsplit_once('.'))
             {
-                entries
-                    .entry(name.into())
-                    .or_insert_with(|| self.load(name).map(|s| s.metadata));
+                names.insert(name.into());
             }
         }
-        Ok(entries)
+        Ok(names)
+    }
+    fn card(path: &Path) -> io::Result<Metadata> {
+        let card: Card<Metadata> = serde_json::from_slice(&read(&path.with_extension("card"))?)?;
+        let file = File::open(path)?;
+        let bytes = file.metadata()?.len();
+        let mut head = Vec::new();
+        file.take(HEAD).read_to_end(&mut head)?;
+        if card.format != 1 || card.bytes != bytes || card.head[..] != Sha256::digest(&head)[..] {
+            return Err(invalid("the menu copy belongs to another save"));
+        }
+        Ok(card.metadata)
+    }
+    /// The save is already safe on disk, so a failure here only makes the menu slower.
+    fn write_card(&self, path: &Path, state: &Snapshot, data: &[u8]) -> io::Result<()> {
+        let head = &data[..data.len().min(HEAD as usize)];
+        let card = serde_json::to_vec(&Card {
+            format: state.format,
+            bytes: data.len() as u64,
+            head: Sha256::digest(head).into(),
+            metadata: &state.metadata,
+        })?;
+        let mut file = tempfile::NamedTempFile::new_in(&self.0)?;
+        file.write_all(&card)?;
+        file.persist(path.with_extension("card"))?;
+        Ok(())
     }
     fn replace(&self, path: &Path, data: &[u8]) -> io::Result<()> {
         let mut file = tempfile::NamedTempFile::new_in(&self.0)?;
@@ -120,7 +181,9 @@ impl Slots {
             Err(e) if e.kind() == ErrorKind::NotFound => (),
             Err(e) => return Err(e),
         }
-        self.replace(path, &bytes)
+        self.replace(path, &bytes)?;
+        let _ = self.write_card(path, state, &bytes);
+        Ok(())
     }
     /// Move an immutable world copy into the closure. Keep one job in flight per slot.
     pub fn save_async(

@@ -80,8 +80,8 @@ use serde::Deserialize;
 const MAX_LAYERS: usize = 32;
 const TRAIL_SAMPLES: usize = 16;
 const QUAD_CAPACITY: usize = 2112;
-/// The most lights any preset draws. The scene keeps the brightest lights up to each
-/// preset's budget, so this list must not cut them short on any target.
+/// Room for the most lights any preset draws. The list grows past it: only the scene knows which
+/// lights a view shows, so it must receive them all.
 const LIGHT_CAPACITY: usize = amper_render::Preset::High.point_light_budget();
 
 /// A recipe loaded by name from a VFX JSON file.
@@ -321,6 +321,8 @@ pub struct Instance {
     beam_lengths: [Option<BeamLength>; MAX_LAYERS],
     beam_length: Option<BeamLength>,
     trail: Trail,
+    /// Where the emitters with world-space particles were.
+    paths: Vec<gpu::Path>,
     fresh: bool,
     kept: bool,
     released: Option<f32>,
@@ -641,6 +643,7 @@ impl Instance {
             beam_lengths: [None; MAX_LAYERS],
             beam_length: None,
             trail: Trail::default(),
+            paths: Vec::new(),
             fresh: true,
             kept: true,
             released: None,
@@ -929,6 +932,18 @@ impl Vfx {
         use amper_client_core::{map_entry_bytes, vec_bytes};
 
         self.instances.reserved_bytes()
+            + self
+                .instances
+                .iter()
+                .map(|instance| {
+                    vec_bytes(&instance.paths)
+                        + instance
+                            .paths
+                            .iter()
+                            .map(gpu::Path::cpu_bytes)
+                            .sum::<usize>()
+                })
+                .sum::<usize>()
             + vec_bytes(&self.active)
             + vec_bytes(&self.centers)
             + self.retained.reserved_bytes()
@@ -1080,6 +1095,25 @@ impl Vfx {
         Ok((next_model_id, missing))
     }
 
+    /// The models [`prepare_meshes`](Self::prepare_meshes) registered for an effect, one per
+    /// material slot of its meshes. Effects that look the same share them, so an id can come up
+    /// more than once.
+    pub fn recipe_models(
+        &self,
+        recipe: RecipeId,
+    ) -> impl Iterator<Item = amper_render::ModelId> + '_ {
+        self.recipes
+            .get_index(recipe.0 as usize)
+            .into_iter()
+            .flat_map(|(_, recipe)| &recipe.layers)
+            .filter_map(|layer| match layer {
+                Layer::Mesh(mesh) => Some(&mesh.models),
+                _ => None,
+            })
+            .flatten()
+            .copied()
+    }
+
     /// Registers an sRGB, tightly packed RGBA8 atlas or decal at load time.
     pub fn register_texture(
         &mut self,
@@ -1105,16 +1139,12 @@ impl Vfx {
         renderer: &mut Renderer,
         output_format: wgpu::TextureFormat,
     ) -> Result<(), Error> {
+        #[cfg(not(target_arch = "wasm32"))]
+        let shaders = self.batch.shader_count();
         self.warmup_with(gpu, renderer, output_format, |submission| {
             #[cfg(not(target_arch = "wasm32"))]
-            {
-                let wait = std::time::Instant::now();
-                gpu.device.poll(wgpu::PollType::Wait {
-                    submission_index: Some(submission),
-                    timeout: None,
-                })?;
-                gpu.collector.record_warmup_wait(wait.elapsed());
-            }
+            gpu.collector
+                .wait_for_warmup(gpu.device, submission, shaders)?;
             #[cfg(target_arch = "wasm32")]
             let _ = submission;
             Ok(())
@@ -1549,7 +1579,7 @@ impl Vfx {
                     }
                     Layer::Light(light) if !recipe.disable_light => {
                         if let Some(light) = layers::point_light(light, at, frame) {
-                            add_light(&mut self.lights, light);
+                            self.lights.push(light);
                         }
                     }
                     _ => {}
@@ -1717,6 +1747,12 @@ fn advance(
                 }
             }
             Layer::Trail(_) => trail_moved_in_time |= delta > 0.0 || instance.fresh,
+            Layer::Burst(quad) | Layer::Emitter(quad) => {
+                if let Some(at) = instance.resolved {
+                    let age = instance.layer_ages[index];
+                    gpu::Path::record(&mut instance.paths, index, quad, instance.life, age, at);
+                }
+            }
             _ => {}
         }
     }
@@ -1751,18 +1787,6 @@ fn timeline_dt(timelines: &Timelines, params: &SpawnParams, clock: Clock) -> f32
         Clock::Target => rig(params.target),
         Clock::Ui => dt(TimelineId::Ui),
         Clock::Actors => rig(params.source).min(rig(params.target)),
-    }
-}
-
-fn add_light(lights: &mut Vec<PointLight>, light: PointLight) {
-    if lights.len() < lights.capacity() {
-        lights.push(light);
-    } else if let Some(dimmest) = lights
-        .iter_mut()
-        .min_by(|a, b| a.intensity.total_cmp(&b.intensity))
-        && dimmest.intensity < light.intensity
-    {
-        *dimmest = light;
     }
 }
 
@@ -1949,23 +1973,45 @@ fn a_full_quad_queue_gives_up_cosmetic_quads_for_gameplay_ones() {
 fn every_preset_can_receive_its_full_point_light_budget() {
     use amper_render::Preset;
 
-    let mut vfx = Vfx::with_capacity(1);
+    let vfx = Vfx::with_capacity(1);
     assert!(vfx.lights.capacity() >= Preset::High.point_light_budget());
     assert!(vfx.lights.capacity() >= Preset::Medium.point_light_budget());
-    // A full list gives up its dimmest light for a brighter one.
-    for index in 0..=LIGHT_CAPACITY {
-        add_light(
-            &mut vfx.lights,
-            PointLight {
-                position: Vec3::ZERO,
-                color: [1.0; 3],
-                intensity: 1.0 + index as f32,
-                radius: 1.0,
-            },
-        );
+}
+
+#[cfg(test)]
+#[test]
+fn effects_out_of_view_leave_the_lights_of_visible_ones() -> Result<(), Error> {
+    struct NoRigs;
+    impl Sockets for NoRigs {
+        fn root(&self, _: RigId) -> Option<Affine3A> {
+            None
+        }
+        fn socket(&self, _: RigId, _: SocketId) -> Option<Affine3A> {
+            None
+        }
     }
-    assert_eq!(vfx.lights.len(), LIGHT_CAPACITY);
-    assert!(vfx.lights.iter().all(|light| light.intensity > 1.0));
+    let mut vfx = Vfx::with_capacity(LIGHT_CAPACITY + 1);
+    for (name, intensity) in [("lamp", 1), ("flare", 50)] {
+        let recipe = serde_json::json!({
+            "recipe": name, "life": 2, "anchor": "point", "clock": "world", "priority": "minor",
+            "layers": [{"light": {"intensity": intensity, "radius": 4}}]
+        });
+        let recipe = serde_json::to_vec(&recipe)?;
+        vfx.load_recipes(&DataPath::from_bytes(format!("{name}.json"), recipe, 0))?;
+    }
+    // Every other effect is brighter. Which of them a view shows is for the scene to find out.
+    let mut spawn = |name: &str, x: f32| {
+        let recipe = vfx.recipe(name).unwrap();
+        vfx.spawn(recipe, Anchor::Point(Vec3::X * x), &SpawnParams::default());
+    };
+    spawn("lamp", 0.);
+    for index in 0..LIGHT_CAPACITY {
+        spawn("flare", 100. + index as f32);
+    }
+    vfx.update(FrameTime::default(), &Timelines::default(), &NoRigs);
+    assert_eq!(vfx.lights.len(), LIGHT_CAPACITY + 1);
+    assert!(vfx.lights.iter().any(|light| light.intensity < 2.));
+    Ok(())
 }
 
 #[cfg(all(debug_assertions, feature = "dev", not(target_arch = "wasm32")))]
@@ -2038,7 +2084,7 @@ impl Vfx {
             for (index, layer) in recipe.layers.iter().enumerate() {
                 if self.compute.has_layer(index)
                     && let Some(f) = recipe.layer_frame(i, index)
-                    && let Some((lo, hi)) = gpu::bounds(layer, at, i, f)
+                    && let Some((lo, hi)) = gpu::bounds(layer, index, at, i, f)
                 {
                     bounds = Some(bounds.map_or((lo, hi), |(a, b)| (a.min(lo), b.max(hi))));
                 }

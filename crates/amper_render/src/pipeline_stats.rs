@@ -171,6 +171,8 @@ impl PipelineStartupStats {
 pub struct PipelineCollector {
     stats: Arc<Mutex<PipelineStartupStats>>,
     shader_times: Arc<Mutex<(std::time::Duration, std::time::Duration)>>,
+    /// Pipelines made on other threads while frames go on, and the time that took.
+    beside: Arc<Mutex<(usize, std::time::Duration)>>,
 }
 
 impl PipelineCollector {
@@ -186,6 +188,33 @@ impl PipelineCollector {
     /// Separates subsequent creations from those preceding the first present.
     pub fn mark_presented(&self) {
         self.state().first_presented = true;
+    }
+
+    /// Waits until the GPU has finished a submission that draws `count` materials or effects for
+    /// the first time, and records the time. Before the first presented frame it waits as long as
+    /// that takes: a software GPU can be slow, and there is no picture yet to go back to.
+    ///
+    /// # Errors
+    /// Once a frame was presented, returns an error if the GPU is not done in time. The wait holds
+    /// up the caller's thread, and a stalled GPU must not hold it for good. A driver may compile
+    /// each of the `count` now, so the limit is 10 seconds and one more for each.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn wait_for_warmup(
+        &self,
+        device: &Device,
+        submission: wgpu::SubmissionIndex,
+        count: usize,
+    ) -> Result<(), amper_client_core::Error> {
+        let started = std::time::Instant::now();
+        let limit = warmup_limit(self.startup_stats().first_presented, count);
+        device
+            .poll(wgpu::PollType::Wait {
+                submission_index: Some(submission),
+                timeout: limit,
+            })
+            .map_err(|error| format!("the GPU did not finish a warm-up of {count}: {error}"))?;
+        self.record_warmup_wait(started.elapsed());
+        Ok(())
     }
 
     /// Adds elapsed time waiting for GPU warm-up.
@@ -210,7 +239,23 @@ impl PipelineCollector {
         }
     }
 
+    /// Pipelines a frame waited for or start-up made, and the milliseconds that took: all but
+    /// those made on other threads while frames went on.
+    pub(crate) fn in_frames(&self) -> (usize, f64) {
+        // Held until the totals are read, so the two agree.
+        let beside = self.beside.lock().unwrap_or_else(|e| e.into_inner());
+        let made = self.startup_stats().creation_ms - beside.1.as_secs_f64() * 1_000.0;
+        (self.counts().total() - beside.0, made)
+    }
+
     fn record_render(&self, origin: PipelineOrigin, elapsed: std::time::Duration) {
+        let mut beside = BESIDE_FRAMES
+            .get()
+            .then(|| self.beside.lock().unwrap_or_else(|e| e.into_inner()));
+        if let Some(beside) = &mut beside {
+            beside.0 += 1;
+            beside.1 += elapsed;
+        }
         let mut state = self.state();
         state.creation_ms += elapsed.as_secs_f64() * 1_000.0;
         let counts = state.current_counts();
@@ -328,6 +373,22 @@ pub(crate) fn without_waiting<T>(create: impl FnOnce() -> T) -> (T, bool) {
 
 thread_local! {
     static UNCOUNTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static BESIDE_FRAMES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether this thread runs inside [`beside_frames`].
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn is_beside_frames() -> bool {
+    BESIDE_FRAMES.get()
+}
+
+/// With `on`, no frame waits for the pipelines `create` makes, so none counts them as its own.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn beside_frames<T>(on: bool, create: impl FnOnce() -> T) -> T {
+    let before = BESIDE_FRAMES.replace(on);
+    let result = create();
+    BESIDE_FRAMES.set(before);
+    result
 }
 
 /// Runs `create` without counting the pipelines it only starts.
@@ -357,13 +418,36 @@ pub fn pipeline_threads(device: &Device) -> usize {
     if cfg!(target_arch = "wasm32") {
         return 1;
     }
+    threads_beside(device, 0)
+}
+
+/// Threads that build pipelines while a menu is on screen: [`pipeline_threads`] for a machine
+/// with [`MENU_CORES`] fewer cores. A count asked for by name is taken as it is.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn warmup_threads(device: &Device) -> usize {
+    threads_beside(device, MENU_CORES)
+}
+
+/// Cores a warm-up leaves to the game's main thread and to audio.
+#[cfg(not(target_arch = "wasm32"))]
+const MENU_CORES: usize = 2;
+
+fn threads_beside(device: &Device, busy: usize) -> usize {
     pipeline_threads_for(
         device.adapter_info().backend,
         std::env::var("AMPER_PIPELINE_THREADS")
             .ok()
             .and_then(|threads| threads.parse().ok()),
-        std::thread::available_parallelism().map_or(1, usize::from),
+        std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .saturating_sub(busy),
     )
+}
+
+/// How long [`PipelineCollector::wait_for_warmup`] waits at most.
+#[cfg(not(target_arch = "wasm32"))]
+fn warmup_limit(first_presented: bool, count: usize) -> Option<std::time::Duration> {
+    first_presented.then(|| std::time::Duration::from_secs(10 + count as u64))
 }
 
 fn pipeline_threads_for(backend: wgpu::Backend, requested: Option<usize>, cores: usize) -> usize {
@@ -374,6 +458,32 @@ fn pipeline_threads_for(backend: wgpu::Backend, requested: Option<usize>, cores:
             _ => 1,
         })
         .max(1)
+}
+
+/// Runs `work` on up to `threads` threads, this one among them. `work` returns when nothing is
+/// left to take, so if the system refuses a thread, those that run do its share. A panic in one
+/// panics here once the others are done.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn drain_on_threads(threads: usize, work: impl Fn() + Sync) {
+    drain_with(std::thread::Builder::new, threads, &work);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn drain_with(
+    builder: impl Fn() -> std::thread::Builder,
+    threads: usize,
+    work: &(impl Fn() + Sync),
+) {
+    std::thread::scope(|scope| {
+        for _ in 1..threads {
+            let thread = builder().name("pipelines".into());
+            if let Err(error) = thread.spawn_scoped(scope, work) {
+                log::warn!("could not start a pipeline thread: {error}");
+                break;
+            }
+        }
+        work();
+    });
 }
 
 /// Runs `build` for every index below `count` on up to `threads` threads, this one among
@@ -397,12 +507,7 @@ pub fn build_on_threads<T: Send + Sync>(
             let _ = slot.set(build(index));
         }
     };
-    std::thread::scope(|scope| {
-        for _ in 1..threads.min(count) {
-            scope.spawn(work);
-        }
-        work();
-    });
+    drain_on_threads(threads.min(count), work);
     built
         .into_iter()
         .map(|slot| slot.into_inner().expect("every index is built"))
@@ -448,6 +553,9 @@ pub struct FrameUploads {
 /// Work recorded for the last encode, including any preview targets in the batch.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct FrameStats {
+    /// Render passes begun for the frame. On a tiled GPU each one that loads the scene moves the
+    /// whole picture between memory and the tiles.
+    pub passes: usize,
     /// Tracked draw commands including indexed and instanced draws.
     pub draws: usize,
     /// Subset of draws whose instance range contains more than one instance.
@@ -517,6 +625,7 @@ impl FrameStats {
         stage: FrameStage,
     ) -> FramePass<'a, 'p> {
         let start = web_time::Instant::now();
+        self.passes += 1;
         FramePass {
             raw: Some(PassInner::Owned(encoder.begin_render_pass(desc))),
             stats: Some(self),
@@ -776,6 +885,35 @@ mod tests {
         assert_eq!(pipeline_threads_for(Dx12, Some(0), 16), 1);
     }
 
+    /// A slow GPU may take as long as it needs before the first picture. After it, a stalled one must not freeze the
+    /// window for good.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_warm_up_has_a_time_limit_once_there_is_a_picture() {
+        for count in [0, 1, 400] {
+            assert_eq!(warmup_limit(false, count), None);
+            let limit = Duration::from_secs(10 + count as u64);
+            assert_eq!(warmup_limit(true, count), Some(limit));
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_warm_up_leaves_cores_to_the_menu() {
+        use wgpu::Backend::{Dx12, Metal, Vulkan};
+        let beside = |backend, requested, cores: usize| {
+            pipeline_threads_for(backend, requested, cores.saturating_sub(MENU_CORES))
+        };
+        assert_eq!(beside(Vulkan, None, 1), 1);
+        assert_eq!(beside(Vulkan, None, 2), 1);
+        assert_eq!(beside(Vulkan, None, 4), 2);
+        assert_eq!(beside(Metal, None, 8), 4);
+        assert_eq!(beside(Dx12, None, 8), 6);
+        assert_eq!(beside(Dx12, None, 16), 8);
+        assert_eq!(beside(Dx12, Some(3), 4), 3);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn builds_on_threads_come_back_in_index_order() {
         for threads in [1, 3, 16] {
@@ -783,6 +921,23 @@ mod tests {
             assert_eq!(built, (0..9).map(|index| index * index).collect::<Vec<_>>());
         }
         assert!(build_on_threads(4, 0, |index| index).is_empty());
+    }
+
+    // A stack larger than the address space is refused like a thread too many.
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[test]
+    fn a_refused_thread_leaves_its_share_to_the_others() {
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+        let (next, done) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let work = || {
+            while next.fetch_add(1, Relaxed) < 9 {
+                done.fetch_add(1, Relaxed);
+            }
+        };
+        let refused = || std::thread::Builder::new().stack_size(1 << 60);
+        assert!(refused().spawn(|| ()).is_err());
+        drain_with(refused, 4, &work);
+        assert_eq!(done.load(Relaxed), 9);
     }
 
     #[test]

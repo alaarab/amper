@@ -63,6 +63,9 @@ pub(crate) struct Output<B: kira::backend::Backend = DeviceBackend> {
     /// Feeds `web_music` between frames. Started with the first streamed track.
     #[cfg(target_arch = "wasm32")]
     music_timer: Option<web::MusicTimer>,
+    // Last so the device is gone before the opening thread exits.
+    #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
+    pub(super) _opener: Option<std::sync::mpsc::Sender<()>>,
 }
 
 impl<B: kira::backend::Backend> Output<B>
@@ -110,6 +113,8 @@ where
             web_music: Arc::default(),
             #[cfg(target_arch = "wasm32")]
             music_timer: None,
+            #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
+            _opener: None,
         };
         for (bus, &gain) in buses.0.iter().zip(volumes).skip(1) {
             output.add_bus(capacity, bus, gain)?;
@@ -742,6 +747,95 @@ mod tests {
         assert!(render(&mut output).into_iter().any(|sample| sample != 0.0));
     }
 
+    // Only native outputs open ahead of the game.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn an_output_opened_ahead_follows_the_volumes_set_since() {
+        let volumes = |ui| crate::BusVolumes {
+            ui,
+            ..Default::default()
+        };
+        let heard = |ahead: bool| {
+            let mut audio = Audio::with_capacity(3);
+            audio.set_bus_volumes(volumes(1.0));
+            let opening = audio.open_output().unwrap();
+            audio.set_bus_volumes(volumes(0.5));
+            if ahead {
+                audio.enable_opened_output(opening).unwrap();
+            } else {
+                audio.enable_output().unwrap();
+            }
+            let bank = amper_client_core::DataPath::from_bytes(
+                "bank.json",
+                br#"{"click":{"files":["click.wav"],"bus":"ui"}}"#.as_slice(),
+                0,
+            );
+            audio
+                .load_bank_with(&bank, |_| Ok(pcm_wave(4800, 1).into()))
+                .unwrap();
+            // Past the 5 ms ramp of a volume change.
+            assert!(audio.render_offline(&mut [[0.0; 2]; 1024]));
+            let click = audio.sound("click").unwrap();
+            audio.play(click, Emit::Ui, &PlayParams::default()).unwrap();
+            let mut frames = [[0.0; 2]; 512];
+            assert!(audio.render_offline(&mut frames));
+            frames
+        };
+        let ahead = heard(true);
+        assert!(ahead.iter().any(|frame| frame[0] != 0.0));
+        assert_eq!(ahead, heard(false));
+
+        // An output for fewer voices is replaced instead of losing sounds.
+        let opening = Audio::with_capacity(1).open_output().unwrap();
+        let mut audio = Audio::with_capacity(3);
+        audio.enable_opened_output(opening).unwrap();
+        assert!(audio.render_offline(&mut [[0.0; 2]; 128]));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn the_opener_exits_when_the_output_is_dropped_or_abandoned() {
+        let audio = Audio::with_capacity(1);
+        let opening = audio.open_output().unwrap();
+        let output = opening.ready.recv().unwrap().unwrap();
+        assert!(output._opener.is_some() && !opening.worker.is_finished());
+        drop(output);
+        opening.worker.join().unwrap();
+
+        let opening = audio.open_output().unwrap();
+        drop(opening.ready);
+        opening.worker.join().unwrap();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn different_bus_parents_or_filters_reopen_the_output() {
+        let mixer = |parent, hz| {
+            let mut audio = Audio::with_capacity(1);
+            audio
+                .register_bus(crate::BusSpec::new("room").parent(parent).low_pass_hz(hz))
+                .unwrap();
+            audio
+        };
+        let source = mixer(Bus::Sfx, 800.);
+        for (parent, hz, reuse) in [
+            (Bus::Ui, 800., false),
+            (Bus::Sfx, 900., false),
+            (Bus::Sfx, 800., true),
+        ] {
+            let mut audio = mixer(parent, hz);
+            audio
+                .enable_opened_output(source.open_output().unwrap())
+                .unwrap();
+            let output = audio.output.unwrap();
+            assert_eq!(output._opener.is_some(), reuse);
+            assert_eq!(
+                output.cutoffs.last().unwrap().load(Ordering::Relaxed),
+                hz.to_bits()
+            );
+        }
+    }
+
     fn constant_clip(level: f32) -> Arc<Clip> {
         Arc::new(Clip::new(
             48_000,
@@ -1058,7 +1152,7 @@ mod tests {
         let load = || {
             let mut audio = Audio::with_capacity(4);
             let read = Some(|_: &std::path::Path| Ok(bytes.clone().into()));
-            let bank = Bank::load(&bank, read, true, counter(), &Buses::default()).unwrap();
+            let bank = Bank::load(&bank, read, true, counter(), &Buses::default(), false).unwrap();
             audio.install(bank).unwrap();
             let theme = audio.sound("theme").unwrap();
             assert!(matches!(
@@ -1106,7 +1200,7 @@ mod tests {
             let copy: Arc<[u8]> = Arc::from(if bad_file { &bad[..] } else { &good[..] });
             Ok(copy.into())
         });
-        let bank = Bank::load(&bank, read, true, counter(), &Buses::default()).unwrap();
+        let bank = Bank::load(&bank, read, true, counter(), &Buses::default(), false).unwrap();
         audio.install(bank).unwrap();
         let sound = |audio: &Audio, name: &str| audio.sound(name).unwrap();
         let encoded = |audio: &Audio, name: &str| {
@@ -1176,6 +1270,7 @@ mod tests {
             true,
             counter(),
             &Buses::default(),
+            false,
         )
         .unwrap();
         for cue in bank.sounds.values() {
@@ -1218,6 +1313,7 @@ mod tests {
             true,
             counter(),
             &Buses::default(),
+            false,
         )
         .unwrap();
         let mut output = Output::<Render>::new(0, &[1.0; MAX_BUSES], &Buses::default()).unwrap();

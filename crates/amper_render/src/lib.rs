@@ -515,10 +515,11 @@ pub struct Scene {
     world_decal_masks: std::collections::BTreeMap<usize, u8>,
     watches: Vec<(Vec3, f32)>,
     effect_light_stats: effect_lights::EffectLightStats,
+    /// Brightest first. The three lists after it hold the rest of each light.
     lights: Vec<PointLight>,
-    shadow_ids: [Option<u64>; shadows::CANDIDATES],
-    cone_widths: [f32; shadows::CANDIDATES],
-    cones: [[f32; 4]; shadows::CANDIDATES],
+    shadow_ids: Vec<Option<u64>>,
+    cone_widths: Vec<f32>,
+    cones: Vec<[f32; 4]>,
     frame_inputs: FrameInputs,
     has_game_uniform: bool,
     sky: Option<sky::Source>,
@@ -529,6 +530,8 @@ pub struct Scene {
     clear_override: Option<wgpu::Color>,
     arena_ev: Option<[f32; 2]>,
     fog_override: Option<(f32, Rgb)>,
+    environment_fog: Option<(f32, Rgb)>,
+    environment_skip_fog: bool,
     skip_fog: bool,
     debug_view: DebugView,
     multiply: ScreenMultiply,
@@ -619,9 +622,9 @@ impl Scene {
             watches: Vec::with_capacity(6),
             effect_light_stats: Default::default(),
             lights: Vec::with_capacity(shadows::CANDIDATES),
-            shadow_ids: [None; shadows::CANDIDATES],
-            cone_widths: [0.; shadows::CANDIDATES],
-            cones: [[0.; 4]; shadows::CANDIDATES],
+            shadow_ids: Vec::with_capacity(shadows::CANDIDATES),
+            cone_widths: Vec::with_capacity(shadows::CANDIDATES),
+            cones: Vec::with_capacity(shadows::CANDIDATES),
             frame_inputs: FrameInputs::default(),
             has_game_uniform: false,
             sky: None,
@@ -632,6 +635,8 @@ impl Scene {
             clear_override: None,
             arena_ev: None,
             fog_override: None,
+            environment_fog: None,
+            environment_skip_fog: false,
             skip_fog: false,
             debug_view: DebugView::Off,
             multiply: ScreenMultiply::default(),
@@ -1042,10 +1047,11 @@ impl Scene {
         }
         self.observer.emit(SceneCall::Watch(pos, radius));
     }
-    /// Submits a point light. A scene holds up to 256, and keeps the brightest beyond that. Each
+    /// Submits a point light. A scene keeps every light, with room for 256 before it grows. Each
     /// view draws as many as its preset allows: the ones that are bright, large and well inside
-    /// the picture. When some are left out, the last few that are drawn fade. Lights with nonfinite inputs or nonpositive intensity or radius are left
-    /// out. The observer receives every submission.
+    /// the picture, so a light outside the picture never takes the place of one in it. When some
+    /// are left out, the last few that are drawn fade. Lights with nonfinite inputs or
+    /// nonpositive intensity or radius are left out. The observer receives every submission.
     pub fn light(&mut self, light: PointLight) {
         self.local_light(light, [0.; 4], 0., None);
     }
@@ -1112,7 +1118,7 @@ impl Scene {
             && light.position.is_finite()
             && Vec3::from_array(light.color).is_finite()
         {
-            // Resolve ties before applying either the scene or preset cap.
+            // Resolve ties before a view applies its preset cap.
             let start = self
                 .lights
                 .partition_point(|other| other.intensity > light.intensity);
@@ -1120,20 +1126,10 @@ impl Scene {
                 .lights
                 .partition_point(|other| other.intensity >= light.intensity);
             let index = start + self.shadow_ids[start..end].partition_point(|other| *other <= id);
-            if index < self.lights.capacity() {
-                if self.lights.len() == self.lights.capacity() {
-                    self.lights.pop();
-                }
-                self.cones.copy_within(index..self.lights.len(), index + 1);
-                self.shadow_ids
-                    .copy_within(index..self.lights.len(), index + 1);
-                self.cone_widths
-                    .copy_within(index..self.lights.len(), index + 1);
-                self.cone_widths[index] = width;
-                self.shadow_ids[index] = id;
-                self.cones[index] = cone;
-                self.lights.insert(index, light);
-            }
+            self.cone_widths.insert(index, width);
+            self.shadow_ids.insert(index, id);
+            self.cones.insert(index, cone);
+            self.lights.insert(index, light);
         }
         self.observer.emit(SceneCall::Light(light));
     }
@@ -1184,6 +1180,7 @@ impl Scene {
     /// Override the configured medium for the current view without rebuilding its grid.
     pub fn set_fog_medium(&mut self, density: f32, ambient: Rgb) {
         self.fog_override = Some((density, ambient));
+        self.environment_fog = None;
     }
     /// Bypass the configured fog for this frame.
     pub fn skip_fog(&mut self) {
@@ -1304,6 +1301,9 @@ impl Scene {
         self.watches.clear();
         self.effect_light_stats = Default::default();
         self.lights.clear();
+        self.shadow_ids.clear();
+        self.cone_widths.clear();
+        self.cones.clear();
         self.decals.clear();
         self.decal_mask = 255;
         let mut game_uniform = core::mem::take(&mut self.frame_inputs.game_uniform);
@@ -1320,6 +1320,8 @@ impl Scene {
         self.camera_cut = false;
         self.arena_ev = None;
         self.fog_override = None;
+        self.environment_fog = None;
+        self.environment_skip_fog = false;
         self.skip_fog = false;
         self.debug_view = DebugView::Off;
         self.multiply = ScreenMultiply::default();
@@ -1612,6 +1614,9 @@ pub struct RenderSetup {
     variants: Vec<MaterialVariant>,
     lighting: Lighting,
     pipelines: Vec<PipelineKey>,
+    /// Set by `Effects::configure`. Only then do the effects of a scene replace this setup's passes.
+    pub(crate) live_environment: bool,
+    fog_disabled: bool,
     clear_color: [f64; 4],
     diagnostic_triangle: bool,
     /// Local, prefiltered specular radiance for stock PBR materials. Uncovered
@@ -1653,8 +1658,10 @@ pub struct RenderSetup {
     /// Game shadow settings for High, Medium and Mobile, in that order.
     shadow_settings: [Option<ShadowSettings>; 3],
     warm_pipelines: bool,
+    warm_first: Vec<ModelId>,
     pack_pipelines: Vec<ModelId>,
     pipelines_on_demand: Option<bool>,
+    warm_debug_views: bool,
     /// Enables GPU pass statistics when the adapter supports timestamp queries.
     pub profile_passes: bool,
     character_shading: Vec<(ModelId, [f32; 2])>,
@@ -1683,6 +1690,8 @@ impl Default for RenderSetup {
             variants: Vec::new(),
             lighting: Lighting::default(),
             pipelines: Vec::new(),
+            live_environment: false,
+            fog_disabled: false,
             clear_color: [0.02, 0.025, 0.04, 1.0],
             diagnostic_triangle: false,
             pbr_probes: Default::default(),
@@ -1706,8 +1715,10 @@ impl Default for RenderSetup {
             effect_light_settings: [None; 3],
             shadow_settings: [None; 3],
             warm_pipelines: false,
+            warm_first: Vec::new(),
             pack_pipelines: Vec::new(),
             pipelines_on_demand: None,
+            warm_debug_views: false,
             profile_passes: false,
             character_shading: Vec::new(),
             emissive_models: Vec::new(),
@@ -1860,6 +1871,15 @@ impl RenderSetup {
         self.models.retain(|(current, _)| *current != id);
         self.static_models.retain(|model| model.id != id);
         self.models.push((id, model));
+        self.textures_changed();
+    }
+
+    /// Call it with every change to `modules` or `static_models`.
+    fn textures_changed(&mut self) {
+        let ahead = self.ahead.get_mut();
+        if let Some(ahead) = ahead.unwrap_or_else(std::sync::PoisonError::into_inner) {
+            ahead.start_over();
+        }
     }
 
     /// Registers immutable geometry with a custom material and shared extra textures.
@@ -1870,8 +1890,8 @@ impl RenderSetup {
         &mut self,
         id: ModelId,
         model: amper_assets::Model,
-        mut module: MaterialModule,
-        mut shared_textures: Vec<std::sync::Arc<amper_assets::Texture>>,
+        module: MaterialModule,
+        shared_textures: Vec<std::sync::Arc<amper_assets::Texture>>,
     ) {
         amper_client_core::heap_scope!(Render);
         self.models.retain(|(current, _)| *current != id);
@@ -1880,14 +1900,13 @@ impl RenderSetup {
         self.shader_paths.remove(&id.0);
         self.modules.retain(|entry| entry.id != id);
         self.static_models.retain(|model| model.id != id);
-        let mut textures: Vec<_> = module
-            .textures
-            .drain(..)
-            .map(|texture| std::sync::Arc::new(texture.texture))
-            .collect();
-        textures.append(&mut shared_textures);
-        self.static_models
-            .push(renderer::StaticModel::new(id, model, module, textures));
+        self.static_models.push(renderer::StaticModel::new(
+            id,
+            model,
+            module,
+            shared_textures,
+        ));
+        self.textures_changed();
     }
 
     /// Sets the hook that registers every static model again, from wherever the game first
@@ -1990,6 +2009,7 @@ impl RenderSetup {
     pub fn set_emissive_material(&mut self, id: ModelId) {
         amper_client_core::heap_scope!(Render);
         self.modules.retain(|entry| entry.id != id);
+        self.textures_changed();
         if !self.emissive_models.contains(&id) {
             self.emissive_models.push(id);
         }
@@ -2012,7 +2032,8 @@ impl RenderSetup {
     /// A module-owned texture uploads once per device: every renderer this setup builds on
     /// that device binds the same GPU texture. One with a [`TextureSource`] drops its pixels
     /// after that upload; one without keeps them, and so does a shared texture
-    /// ([`retained_textures`](Self::retained_textures)).
+    /// ([`retained_textures`](Self::retained_textures)). [`ModuleTexture::from_source`] holds
+    /// pixels only while it uploads.
     pub fn set_material_module_with_textures(
         &mut self,
         id: ModelId,
@@ -2033,6 +2054,7 @@ impl RenderSetup {
             owned,
             shared: shared_textures,
         });
+        self.textures_changed();
     }
 
     /// Enables a sidecar mask and tags model pixels with an exact RGB capture class.
@@ -2131,11 +2153,55 @@ impl RenderSetup {
         self.pipelines.extend_from_slice(extra);
     }
 
+    /// Declares that players can open a material [`DebugView`]. A warm-up
+    /// ([`prewarm`](Self::prewarm)) then builds the debug pipelines of every material, stock ones
+    /// included, also in a build without debug assertions. A game material whose debug hook the
+    /// device rejects draws as stock there. Without this call a release builds each one when a
+    /// frame first draws the view, which holds up that frame. Browsers ignore it.
+    pub fn warm_debug_views(&mut self) {
+        self.warm_debug_views = true;
+    }
+
+    /// Names the models of the first scene behind a desktop menu. A [`Warmup::Batched`] renderer
+    /// then builds and draws their materials, and the stock ones, before it opens the scene,
+    /// and all others while the scene is on screen, whether [`prewarm`](Self::prewarm) was called
+    /// or not. Repeated calls add to the set. Without a call a prewarmed scene opens once every
+    /// material is ready. Every other start ignores this.
+    ///
+    /// A model whose material is not ready must not be drawn yet: ask for it on the loading
+    /// screen ([`Renderer::want_models`], [`Renderer::model_waits`]). A frame that draws one
+    /// anyway is complete, and waits for it.
+    pub fn warm_first(&mut self, models: &[ModelId]) {
+        self.warm_first.extend_from_slice(models);
+    }
+
+    /// The models registered so far that draw with a material of their own, in no fixed order.
+    /// A game with many effects names all but those in [`warm_first`](Self::warm_first).
+    pub fn material_models(&self) -> impl Iterator<Item = ModelId> + '_ {
+        let modules = self.modules.iter().map(|entry| entry.id);
+        let models = self.static_models.iter().map(|model| model.id);
+        modules
+            .chain(models)
+            .chain(self.emissive_models.iter().copied())
+    }
+
+    /// Whether the renderer opens its first scene before every material is ready.
+    pub fn has_warm_first(&self) -> bool {
+        !self.warm_first.is_empty()
+    }
+
     /// During browser startup, compile main-view materials for these asset IDs
     /// over UI frames before opening the scene. Repeated calls add to the set.
     /// Stock and emissive models include all alpha and sidedness combinations.
     pub fn warm_pack_pipelines(&mut self, models: &[ModelId]) {
         self.pack_pipelines.extend_from_slice(models);
+    }
+
+    /// Whether a registered texture has yet to be decoded by its [`TextureSource`]. The browser
+    /// shell then uploads the textures over several frames before it builds the renderer.
+    pub fn has_textures_to_decode(&self) -> bool {
+        self.modules.iter().any(|entry| entry.has_unread())
+            || self.static_models.iter().any(|model| model.has_unread())
     }
 
     /// Whether the browser shell should stage pack material compilation.

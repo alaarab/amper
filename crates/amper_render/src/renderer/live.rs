@@ -103,7 +103,27 @@ impl Renderer {
         }
     }
 
+    /// Takes over the edits a renderer of the same setup saw but has not published, also one it
+    /// is compiling: this renderer started with the published source.
+    pub(super) fn take_edits(&mut self, previous: &mut Self) {
+        for shader in &mut self.live_shaders {
+            let old = previous
+                .live_shaders
+                .iter_mut()
+                .find(|old| old.index == shader.index && old.watched.path == shader.watched.path);
+            if let Some(old) = old {
+                let compiling = old.pending.take().is_some();
+                shader.dirty |= std::mem::take(&mut old.dirty) || compiling;
+            }
+        }
+    }
+
     pub(super) fn poll_shaders(&mut self, gpu: &GpuCx<'_>) {
+        // A material that still waits would replace the new program with its old one. An edit
+        // stays queued until all are ready.
+        if self.pending_warmup.is_some() {
+            return;
+        }
         // Bound simultaneous compilation after a directory-wide save. A
         // dirty entry stays queued until it can start with the newest file.
         let mut busy = self
@@ -431,5 +451,37 @@ fn failed_preview_keeps_published_source() -> Result<(), amper_client_core::Erro
             .source,
         "working"
     );
+    Ok(())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn an_edit_saved_while_materials_wait_moves_to_the_next_renderer()
+-> Result<(), amper_client_core::Error> {
+    let (device, queue) = super::shared_texture_tests::device()?;
+    let gpu = GpuCx::new(&device, &queue);
+    let path = std::env::temp_dir().join(format!("live-{}.wgsl", std::process::id()));
+    let id = ModelId(1);
+    let material = crate::primitives::unlit_material([1.; 3]);
+    std::fs::write(&path, material.source.as_bytes())?;
+    let mut setup = RenderSetup::default();
+    setup.register_model(id, crate::primitives::plane());
+    setup.set_material_module(id, material);
+    setup.watch_material_shader(id, &path)?;
+    std::fs::remove_file(&path)?;
+    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let mut old = Renderer::new(&gpu, format, crate::Preset::High, &setup)?;
+    let mut new = Renderer::new(&gpu, format, crate::Preset::Medium, &setup)?;
+    let watched = old.live_shaders[0].watched.path.clone();
+    old.shader_changed(&watched);
+    new.take_models(&gpu, &mut old);
+    assert!(new.live_shaders[0].dirty && !old.live_shaders[0].dirty);
+
+    // One that was being compiled is compiled again.
+    let (_send, compiling) = sync_channel(1);
+    new.live_shaders[0].dirty = false;
+    new.live_shaders[0].pending = Some(std::sync::Mutex::new(compiling));
+    old.take_models(&gpu, &mut new);
+    assert!(old.live_shaders[0].dirty && new.live_shaders[0].pending.is_none());
     Ok(())
 }

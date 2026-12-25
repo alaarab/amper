@@ -1,4 +1,6 @@
-// Rows 0..17 are frame constants. 65 colour/size pairs precede the triangle CDF.
+// Rows 0..17 are frame constants, then 65 colour/size pairs. A world-space emitter adds
+// p[15].w pairs with its poses, oldest first: position and seconds ago, then rotation.
+// The triangle CDF comes last.
 struct Particle { head: vec4f, tail: vec4f, color: vec4f }
 struct Key { depth: f32, index: u32 }
 @group(0) @binding(0) var<storage,read> p: array<vec4f>;
@@ -12,8 +14,28 @@ fn rand(i:u32)->f32 {
     x = (x ^ (x >> 15u))*0x846ca68bu;
     return f32((x ^ (x >> 16u)) >> 8u)/16777216.;
 }
-fn rotate(v:vec3f)->vec3f {
-    let q=p[5];
+struct Pose { at: vec3f, turn: vec4f }
+// Where the emitter was this many seconds ago.
+fn emitter(ago:f32)->Pose {
+    let points=u32(p[15].w);
+    if points==0u {return Pose(p[4].xyz,p[5]);}
+    // Find the first newer pose. At a jump the last pose at the birth time wins.
+    var lo=0u;
+    var hi=points-1u;
+    while lo<hi {
+        let mid=(lo+hi)/2u;
+        if p[148u+2u*mid].w>=ago {lo=mid+1u;} else {hi=mid;}
+    }
+    let b=p[148u+2u*lo];
+    let turn=p[149u+2u*lo];
+    if lo==0u || b.w>=ago {return Pose(b.xyz,turn);}
+    let a=p[146u+2u*lo];
+    let from_turn=p[147u+2u*lo];
+    let t=saturate((a.w-ago)/max(a.w-b.w,1e-6));
+    let near=select(-turn,turn,dot(from_turn,turn)>=0.);
+    return Pose(mix(a.xyz,b.xyz,t),normalize(mix(from_turn,near,t)));
+}
+fn rotate(q:vec4f,v:vec3f)->vec3f {
     return v + 2.*cross(q.xyz,cross(q.xyz,v)+q.w*v);
 }
 fn sphere(u:f32,v:f32)->vec3f {
@@ -34,14 +56,15 @@ fn emission(i:u32)->vec3f {
             return vec3f(cos(a*6.283185),0.,sin(a*6.283185))*r;
         }
         case 4u: {
+            let surface=148u+2u*u32(p[15].w);
             var lo=0u;
             var hi=u32(shape.x)-1u;
-            let sample=a*p[148u+3u*hi].w;
+            let sample=a*p[surface+3u*hi].w;
             while lo<hi {
                 let mid=(lo+hi)/2u;
-                if sample<p[148u+3u*mid].w {hi=mid;} else {lo=mid+1u;}
+                if sample<p[surface+3u*mid].w {hi=mid;} else {lo=mid+1u;}
             }
-            let base=148u+3u*lo;
+            let base=surface+3u*lo;
             return mix(p[base].xyz,mix(p[base+1u].xyz,p[base+2u].xyz,c),sqrt(b));
         }
         default: { return vec3f(0.); }
@@ -116,8 +139,9 @@ fn simulate(@builtin(global_invocation_id) id:vec3u){
     let salt=parent*5u+cycle*0x9e3779b9u;
     let angle=(rand(salt)-.5)*p[7].x;
     let dir=vec3f(sin(angle),rand(salt+2u)*.45,-cos(angle));
-    var velocity=rotate(dir*mix(p[6].z,p[6].w,rand(salt+3u))+p[8].xyz);
-    var start=p[4].xyz+rotate(emission(parent*3u+10000000u+cycle*0x9e3779b9u));
+    let pose=emitter(age+select(0.,life,child));
+    var velocity=rotate(pose.turn,dir*mix(p[6].z,p[6].w,rand(salt+3u))+p[8].xyz);
+    var start=pose.at+rotate(pose.turn,emission(parent*3u+10000000u+cycle*0x9e3779b9u));
     let phase=rand(salt+4u)*6.283185;
     let collision=n<u32(p[9].z);
     if child {
