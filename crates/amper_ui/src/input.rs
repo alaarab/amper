@@ -163,7 +163,7 @@ impl MenuActions {
         ui.set_finger(input.pointer_touch());
         let cursor = input.cursor_pixels();
         if edges_in_order()
-            .last()
+            .next_back()
             .is_none_or(|event| event.position != cursor)
         {
             consumed |= ui.input(cursor.map_or(UiInput::PointerLeft, UiInput::Pointer));
@@ -1369,6 +1369,63 @@ mod tests {
             let sideways = start + Vec2::new(30., 4.);
             assert_eq!(button(&[start, sideways]), (0., 1), "sideways");
         }
+    }
+
+    #[test]
+    fn a_list_coasts_when_the_last_move_and_the_lift_share_a_frame() {
+        use amper_client_core::{RigId, SocketId, Sockets};
+        struct NoRigs;
+        impl Sockets for NoRigs {
+            fn socket(&self, _: RigId, _: SocketId) -> Option<glam::Affine3A> {
+                None
+            }
+            fn root(&self, _: RigId) -> Option<glam::Affine3A> {
+                None
+            }
+        }
+        let mut ui = Ui::default();
+        let screen = ui.load_screen(&DataPath::from_bytes(
+            "list.json",
+            &br#"{"screen":"list","layer":"menu","root":{"scroll":{"momentum":true,"style":{"size":[200,100]},"children":[
+                {"box":{"id":"long","style":{"size":[200,2000]}}}
+            ]}}}"#[..], 0)).unwrap();
+        ui.push(screen);
+        ui.layout([1280, 720]);
+        let mut input = Input::default();
+        input.load_actions(&DataPath::from_bytes(
+            "actions.json",
+            &br#"{"contexts":{"menu":{"actions":{"ui_pointer":{"kind":"button","bindings":[{"device":"keyboard_mouse","control":"MouseLeft"}]}}}}}"#[..], 0)).unwrap();
+        let actions = MenuActions::new(&input);
+        let mut frame = |now: f64, events: &[(TouchPhase, f32)]| {
+            for &(phase, y) in events {
+                input.queue_touch(1, phase, Vec2::new(50., y));
+            }
+            let time = FrameTime {
+                now,
+                dt: 1. / 60.,
+                ..FrameTime::default()
+            };
+            input.sample(time);
+            actions.dispatch(&input, &mut ui);
+            ui.layout([1280, 720]);
+            ui.update(time, &NoRigs, glam::Mat4::IDENTITY);
+            ui.layout([1280, 720]);
+            ui.node_rect(ui.node(screen, "long").unwrap())
+                .unwrap()
+                .min
+                .y
+        };
+        frame(0., &[(TouchPhase::Started, 90.)]);
+        frame(1. / 60., &[(TouchPhase::Moved, 60.)]);
+        let lifted = frame(
+            2. / 60.,
+            &[(TouchPhase::Moved, 30.), (TouchPhase::Ended, 30.)],
+        );
+        let later = (3..13).fold(0., |_, i| frame(f64::from(i) / 60., &[]));
+        assert!(
+            later < lifted - 5.,
+            "the list stopped at {later}, lifted at {lifted}"
+        );
     }
 
     #[test]
