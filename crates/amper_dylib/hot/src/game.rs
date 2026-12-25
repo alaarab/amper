@@ -532,9 +532,6 @@ impl Gameplay {
         for (child, point) in updates {
             self.remember(TELEPORT, child, 0);
             if angles != [0.; 3] && self.sim.entities[&child].follows_rotation {
-                if self.sim.entities[&child].handle.is_some() && self.log.physics.is_none() {
-                    self.log.physics = Some(self.world.snapshot());
-                }
                 self.rotate_child(child, rotation);
             }
             self.place_one(child, point)?;
@@ -785,7 +782,7 @@ impl Gameplay {
             }
             FORCE => {
                 let h = s.entities.get(&id)?.handle?;
-                let rb = self.world.bodies.get_mut(h)?;
+                let rb = self.world.bodies.get(h)?;
                 if !rb.is_dynamic() {
                     return None;
                 }
@@ -904,9 +901,13 @@ impl Gameplay {
             }
             _ => {}
         }
-        let changes_topology = match op {
+        // Pose writes also change activation, pending poses and query state.
+        // Capture once, before the first body or group member is touched.
+        let changes_physics = match op {
             BODY => true,
-            DESPAWN => s.entities.get(&id).is_some_and(|e| e.handle.is_some()),
+            DESPAWN | TELEPORT | MOVE | GROUP_OFFSETS => {
+                s.entities.get(&id).is_some_and(|e| e.handle.is_some())
+            }
             INSTANCE => s.prefabs.get(&key).is_some_and(|group| {
                 group
                     .iter()
@@ -914,7 +915,7 @@ impl Gameplay {
             }),
             _ => false,
         };
-        if changes_topology && log.physics.is_none() {
+        if changes_physics && log.physics.is_none() {
             log.physics = Some(self.world.snapshot());
         }
     }
@@ -937,12 +938,6 @@ impl Gameplay {
         }
         for (id, old) in log.touched {
             if let Some(e) = old {
-                if let Some(h) = e.handle
-                    && self.world.bodies[h].translation() != &Vector::from(e.pos)
-                {
-                    self.world.bodies[h].set_translation(e.pos.into(), false);
-                    self.world.sync_queries();
-                }
                 self.sim.entities.insert(id, e);
             } else {
                 self.sim.entities.remove(&id);
@@ -1616,6 +1611,30 @@ fn parallel_layout_preserves_prefixes() {
     for (i, bytes) in parts.iter().enumerate() {
         assert_eq!(bytes, &[i as u8, 0, 0]);
     }
+}
+
+#[test]
+fn rejected_teleport_restores_the_sleeping_body_and_its_next_step() {
+    let mut game = Gameplay::default();
+    let id = game.spawn(Entity {
+        body: Some((DYNAMIC, [0.5; 3])),
+        ..Default::default()
+    });
+    let handle = game.sim.entities[&id].handle.unwrap();
+    game.world.bodies[handle].sleep();
+    let before = game.world.snapshot();
+    game.begin(&Map::new(), 0, false);
+    game.apply(TELEPORT, &mut request(id, 0).at([5., 0., 0.]))
+        .unwrap();
+    assert!(!game.world.bodies[handle].is_sleeping());
+    game.abort();
+
+    assert!(game.world.bodies[handle].is_sleeping());
+    assert!(game.world.snapshot() == before);
+    let mut expected = World::restore(&before);
+    expected.step(&mut vec![]);
+    game.world.step(&mut vec![]);
+    assert!(game.world.snapshot() == expected.snapshot());
 }
 
 #[test]

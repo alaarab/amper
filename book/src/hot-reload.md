@@ -87,7 +87,8 @@
    RECEIVE consumes the oldest matching event. See `score_events`.
 8. Keep pointers, threads, callbacks, TLS destructors and Rust-owned
    allocations out of the handoff. Never unwind across C. The host
-   discards a failed tick and probes a paused swap without committing
+   restores physics, including sleeping bodies, when a tick fails.
+   It probes a paused swap without committing
    the advancing tick. A later error tries the previous module against
    the latest committed state. If that fails, play freezes until you
    fix the code and save. Progress stays in memory. Native crashes,
