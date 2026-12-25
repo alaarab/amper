@@ -14,6 +14,79 @@ change a JSON key.
   browsers, phones, Windows and macOS. See the book's "Write a game's rules in Koob".
 - `amper agent` has a `reload` tool, which calls the new `Game::agent_reload` on a game that it holds.
 - `SceneAdapter::move_many` sets many poses at once.
+- `Game::memory_warning` tells a game that the phone runs low on memory, and `Audio::release_idle_samples` frees
+  sounds that are not playing.
+- `Audio::output_callbacks`, `Input::pointer_events`, `Clipboard::try_copy`, `Texture::try_generate_mips` and
+  `glb_dependencies`.
+
+### Changed
+
+- Registered instance groups follow `RenderSetup::draw_distance` like other objects. On Mobile a group more than 60 m
+  away is no longer drawn unless a game raises it. Its shadow stays.
+- With an orthographic camera, transparent effects and quads sort by depth instead of by the order they were added.
+- `Plan::bytes` in `amper_update` counts files with the same content once, as the download does. `download` and
+  `download_resumable` hold the install lock while they run and return `WouldBlock` when another copy of the game has
+  it.
+- On Android the intro starts when setup is done, because the window must stay with the event loop.
+- A graphics card that finishes nothing for two minutes while the game starts now ends in an error message.
+
+### Fixed
+
+- The last state and the last events of a match now reach every player, also between two snapshots or after packet
+  loss.
+- A recovery keyframe no longer makes other players' objects vanish for a moment.
+- Controls keep working when several large commands do not fit into one packet.
+- A delayed event that outgrows a snapshot no longer blocks the events behind it.
+- Local movement holds still during a network stall instead of jumping back and forth.
+- With a zero prediction timeout, events are no longer taken back too early.
+- Damaged replay files can no longer request huge amounts of memory.
+- Replays keep the difference between positive and negative zero.
+- Empty replays now report a wrong final state.
+- A second copy of a game can no longer delete or change a running update download.
+- An update can replace a file with a folder, and undo it.
+- An interrupted browser download continues only if the file is still the same.
+- Unloading a model also stops the download of its animation file.
+- Overlapping taps release each button where that finger lifted.
+- The last text edit on iOS is kept when a tap moves on or submits a form.
+- Interrupted sound on iOS is tried again until it plays, up to a limit.
+- A hidden or unfocused browser game goes silent at once.
+- Browser error messages follow the game's own canvas.
+- Drag pads stay neutral until the finger moves.
+- Pinch zoom starts fresh after a finger lifts.
+- The window stays responsive while effects are prepared at startup.
+- Static scenery is no longer rebuilt when an unrelated model changes.
+- Locked exposure uses the first real game picture.
+- A lost surface during the intro is replaced without restarting the intro.
+- Motion vectors use the visible detail level.
+- Camera cuts clear old shadowing and fog.
+- Transparent instances sort by their real depth.
+- Unused depth pipelines are no longer built.
+- Preparing effects no longer touches camera history or frame statistics.
+- Actions in lists follow rows that moved, and ignore removed rows.
+- Cut keeps the text if the clipboard refuses it.
+- Held game keys no longer type into a text field that just got focus.
+- Two equally specific shortcuts on one axis no longer cancel each other.
+- Music stopped while the browser paused sound stays stopped.
+- Browser timelines can start sounds that are not decoded yet.
+- Replacing a large sound bank is done in one pass.
+- A changed external image or buffer now refreshes the published pack.
+- Exporting a model without animation clears old animation data.
+- Split detail packs keep the right simplified mesh.
+- Texture compression skips models it would damage.
+- Missing texture pixels no longer cause a crash when smaller levels are made.
+- Reloading a scene from disk keeps unsaved animation and sequence edits.
+- Live characters pass through triggers and respect collision groups.
+- A rejected live step restores sleeping bodies, and moving a group refreshes collisions once.
+- Time controls scale scripted frame times.
+- Captured script variables are private to each object and are rolled back on failure.
+- Exports hidden by a constant are refused instead of crashing.
+- Koob rules: new objects never replace existing ones with the same name, and reused numbers start fresh.
+- Koob rules: going back restores saved values, shared fields and waiting signals.
+- Koob rules: a failed first step, step or reload leaves the scene as it was.
+- Koob rules: unusable replacements, old checkpoints and swapped fields are refused.
+- Koob rules: startup effects reach their object, and large impulses keep their exact value.
+- Reloading refreshes signal connections without running setup twice.
+- Android gets its window back when the app returns while it still starts.
 
 ## [0.3.24] - 2026-12-25
 
