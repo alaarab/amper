@@ -136,6 +136,7 @@ impl Predicted for World {
 }
 
 struct Fixture {
+    end: Option<Tick>,
     interval: u8,
     disorder: bool,
     crowd: bool,
@@ -151,6 +152,10 @@ impl Replicate<World> for Fixture {
     type Input = u8;
     type Press = bool;
     type Request = u8;
+
+    fn ended(&self, world: &World) -> bool {
+        self.end == Some(world.0)
+    }
 
     fn request_kind(_request: u8) -> Option<u8> {
         Some(0)
@@ -282,6 +287,7 @@ fn authority_with_seats(interval: u8, disorder: bool, crowd: bool, seats: usize)
     ServerMatch::new(
         World::default(),
         Fixture {
+            end: None,
             interval,
             disorder,
             crowd,
@@ -737,6 +743,34 @@ fn pump(
     authority.poll(server, now, |_, _, _| {});
     assert_eq!(authority.advance(server, now), 1);
     session.frame(client, now, neutral_sample, |_| {});
+}
+
+#[test]
+fn final_view_and_events_arrive_between_snapshots_and_despite_datagram_loss() {
+    for end in [5, 6] {
+        let mut server = MemServer::for_attached_sessions();
+        let (conn, mut link) = server.connect_with(MAX_DATAGRAM, move |packet| {
+            if packet.direction == Direction::ToClient && packet.now == time(end - 1) {
+                MemAction::Drop
+            } else {
+                MemAction::DeliverAfter(Duration::ZERO)
+            }
+        });
+        let mut game = authority(2, false, false);
+        game.replicator().end = Some(end as Tick);
+        game.attach(conn, 0, CONFIG, Duration::ZERO).unwrap();
+        let mut player = session();
+        let mut received = Vec::new();
+        for step in 0..end {
+            pump(&mut game, &mut server, &mut link, &mut player, step);
+            received.extend(player.events().iter().map(|due| due.event));
+        }
+        assert_eq!(
+            player.snapshots().newest().unwrap().view.fixed.0,
+            Some(end as Tick)
+        );
+        assert_eq!(received, (1..=end as Tick).collect::<Vec<_>>());
+    }
 }
 
 #[test]
@@ -2436,6 +2470,7 @@ mod join_loopback {
         let mut authority: Authority = ServerMatch::created(
             World::default(),
             Fixture {
+                end: None,
                 interval: if timed { 4 } else { 2 },
                 disorder: false,
                 crowd: false,
@@ -2630,6 +2665,7 @@ fn replication_crosses_24_bits_and_resumes_from_a_restored_world() {
         let mut authority = Authority::new(
             world,
             Fixture {
+                end: None,
                 interval: 1,
                 disorder: false,
                 crowd: false,

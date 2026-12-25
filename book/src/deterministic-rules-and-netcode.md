@@ -227,6 +227,12 @@ newest snapshot the client holds. The server encodes the next snapshot against t
 sends a keyframe when there is no usable baseline. An entity gets a per-connection slot when it enters view, so an
 unchanged entity costs nothing and a changed one costs its slot, a mask and the changed fields.
 
+**Match completion.** When `Replicate::ended` returns true, players receive the final view on the keyframe
+stream and pending reliable events on the control stream, even between scheduled snapshots. After calling
+`ServerMatch::finish` directly, advance at least one more step to queue these frames. Keep polling and
+advancing while clients acknowledge the final view. A replacement connection gets the final state with
+fresh event sequences. Store the outcome in the replicated view so it survives a reconnect.
+
 **Overflow.** A priority accumulator scores entities by type, distance and staleness and defers updates that do not
 fit. Nothing is dropped except cues that are explicitly droppable, and those are counted.
 

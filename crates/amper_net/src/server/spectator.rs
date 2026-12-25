@@ -174,6 +174,7 @@ impl<R: Rules, P: Replicate<R>, const NU: usize, const NX: usize> Slot<R, P, NU,
                 source,
                 now,
                 shadow,
+                false,
             );
         }
     }
