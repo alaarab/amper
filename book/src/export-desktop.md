@@ -126,7 +126,9 @@ its own assets and cannot use these options.
 - `--compress-textures` converts embedded PNG and JPEG material images in GLBs
   to KTX2, using BC7 sRGB for base colour and emission, BC7 linear for metallic,
   roughness and occlusion, and BC5 for normals. Images shared between incompatible
-  slots stay unchanged. The result is for Amper's importer.
+  slots stay unchanged. The exporter leaves GLBs declaring `EXT_meshopt_compression`
+  or `KHR_meshopt_compression` intact to preserve compressed geometry offsets.
+  The result is for Amper's importer.
 - Repeat `--texture color:decals/east.png`, `--texture normal:decals/normal.png`
   or `--texture data:decals/orm.png` for loose PNG or JPEG files relative to
   the asset root. Use only for consumers that read KTX2 by content. A PNG-only
