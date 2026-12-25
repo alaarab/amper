@@ -102,6 +102,38 @@ fn a_replay_round_trips_and_plays_to_the_recorded_state() {
 }
 
 #[test]
+fn changed_seats_follow_exact_wire_bits_including_signed_zero() {
+    #[derive(Clone, Copy, Default, PartialEq)]
+    struct Axis(f32);
+    impl Wire for Axis {
+        const SCHEMA: u64 = 1;
+        fn write(&self, w: &mut BitWriter<'_>, _: &WireCx) -> Result<(), Full> {
+            w.write_bits(self.0.to_bits().into(), 32)
+        }
+        fn read(r: &mut BitReader<'_>, _: &WireCx) -> Result<Self, Bad> {
+            Ok(Self(f32::from_bits(r.read_bits(32)? as u32)))
+        }
+    }
+
+    let mut recorder = Recorder::new(Header::new(0, 0, 2, vec![]), 0);
+    let script = [[-0., 0.], [0., 1.], [0., f32::NAN], [0., f32::NAN]];
+    for pair in script {
+        recorder.push(&pair.map(Axis), None).unwrap();
+    }
+    let replay = recorder.finish(0);
+    // Three runs, each with one byte of run length, two flags and either
+    // one or two 32-bit values. Equal NaN payloads extend the last run.
+    assert_eq!(replay.input_bytes(), 6 + 10 + 6);
+    let mut inputs = replay.inputs::<Axis>().unwrap();
+    for pair in script {
+        let read = inputs.next_step().unwrap().unwrap();
+        for (actual, expected) in read.iter().zip(pair) {
+            assert_eq!(actual.0.to_bits(), expected.to_bits());
+        }
+    }
+}
+
+#[test]
 fn held_inputs_cost_nothing_per_tick() {
     // 30 alternating ticks and a change of seat 0 every 90 ticks are the only stored steps:
     // the same stretch at ten times the length stores the same number of changes.

@@ -32,7 +32,9 @@ let bytes = recorder.finish(world.hash()).to_bytes();
 hash itself. A hash interval of zero keeps only the final hash.
 
 A tick on which no seat changed its input costs nothing: the replay stores
-only the ticks that change, each after a run length. A one-minute duel in
+only the ticks that change, each after a run length. It compares the exact
+wire bits and their lengths, so a change between positive and negative zero
+survives playback when the input preserves the sign bit. A one-minute duel in
 which each seat changes input a few times a second stores a few kilobytes.
 
 ### Record a server match
