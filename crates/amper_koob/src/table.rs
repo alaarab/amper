@@ -271,6 +271,14 @@ impl Table {
         }
         Ok(())
     }
+    // A new object may already have the same number. Invalidate the
+    // cached order too, even when every number stayed in the same place.
+    pub fn retire(&mut self, world: &mut Value, gone: &[i64]) -> Result<(), Error> {
+        self.drop_rows(world, gone)?;
+        self.stale = true;
+        Ok(())
+    }
+
     /// Takes out the rows of objects that are gone.
     pub fn drop_rows(&self, world: &mut Value, gone: &[i64]) -> Result<(), Error> {
         let things: Vec<i64> = world.read(&self.list, "thing")?;

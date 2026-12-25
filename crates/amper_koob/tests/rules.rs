@@ -259,3 +259,25 @@ fn restored_ship_publishes_its_saved_fields_before_the_next_pull() {
     rules.tick(&mut scene, &mut host).unwrap();
     assert_eq!(rules.world().get("ships.0.hull").unwrap().int(), 3);
 }
+
+#[test]
+fn a_reused_number_does_not_transfer_private_state() {
+    let source = RULES.replace(
+        "s.heat += Amper.random(world.scene, s.thing)",
+        "s.heat += 1",
+    );
+    let (_folder, mut rules, mut scene) = setup(&source);
+    let mut host = Player::default();
+    scene
+        .entities
+        .insert("twin".into(), scene.entities["ship"].clone());
+    rules.tick(&mut scene, &mut host).unwrap();
+    let ship = scene.entities.remove("ship").unwrap();
+    scene.entities.insert("second".into(), ship);
+    rules.tick(&mut scene, &mut host).unwrap();
+    assert_eq!(rules.world().read::<i64>("ships", "thing").unwrap(), [1, 2]);
+    assert_eq!(
+        rules.world().read::<f64>("ships", "heat").unwrap(),
+        [1., 2.]
+    );
+}

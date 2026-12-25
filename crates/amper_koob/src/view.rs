@@ -78,7 +78,12 @@ impl View {
         let known = self.order.iter().map(|&n| &self.names[n]);
         let renamed = !document.keys().eq(known);
         if renamed {
-            self.number(document);
+            let retired = self.number(document);
+            if !retired.is_empty() {
+                for table in &mut *tables {
+                    table.retire(world, &retired)?;
+                }
+            }
         }
         let mut moved = renamed;
         let mut found = vec![vec![]; tables.len()];
@@ -110,7 +115,7 @@ impl View {
     }
 
     /// Gives each new object the lowest free number, and frees those of objects that are gone.
-    fn number(&mut self, document: &Document) {
+    fn number(&mut self, document: &Document) -> Vec<i64> {
         let mut old: BTreeMap<String, usize> = self
             .order
             .iter()
@@ -138,6 +143,9 @@ impl View {
             });
             self.order.push(n);
         }
+        let mut retired: Vec<_> = old.into_values().map(|n| n as i64).collect();
+        retired.sort_unstable();
+        retired
     }
 
     /// Changes the scene to what the world has. If that fails, nothing changes. `names` are the
