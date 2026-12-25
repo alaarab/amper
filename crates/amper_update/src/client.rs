@@ -116,8 +116,10 @@ pub fn download(
 ) -> io::Result<()> {
     refuse_when_off()?;
     let staging = dir.join(STAGING_DIR);
+    fs::create_dir_all(dir)?;
+    let _held = lock(dir, 0)?;
     remove_staging(&staging)?;
-    let result = download_resumable(
+    let result = stage(
         dir,
         plan,
         &mut |entry, offset, out| {
@@ -148,6 +150,18 @@ pub fn download_resumable(
     progress: &mut dyn FnMut(u64),
 ) -> io::Result<()> {
     refuse_when_off()?;
+    fs::create_dir_all(dir)?;
+    let _held = lock(dir, 0)?;
+    stage(dir, plan, fetch, progress)
+}
+
+// Both callers hold the install lock through pruning, writing and cleanup.
+fn stage(
+    dir: &Path,
+    plan: &Plan,
+    fetch: &mut dyn FnMut(&FileEntry, u64, &mut dyn Write) -> io::Result<()>,
+    progress: &mut dyn FnMut(u64),
+) -> io::Result<()> {
     let staging = dir.join(STAGING_DIR);
     fs::create_dir_all(&staging)?;
     prune(&staging, plan)?;

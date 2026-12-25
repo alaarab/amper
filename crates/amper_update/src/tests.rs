@@ -230,6 +230,39 @@ fn an_update_downloads_only_changed_files_and_records_the_release() {
 }
 
 #[test]
+fn a_second_download_cannot_remove_or_prune_an_active_part() {
+    let install = Dir::new();
+    let (_first, v1) = release(&[("data", "first")], "1");
+    let (_second, v2) = release(&[("data", "replacement")], "2");
+    let dir = &install.0;
+    let active = plan(dir, &v1).unwrap();
+    let other = plan(dir, &v2).unwrap();
+    let mut fetch = |_: &FileEntry, out: &mut dyn Write| {
+        out.write_all(b"fi")?;
+        let err = download(
+            dir,
+            &other,
+            &mut |_, _| panic!("second download started"),
+            &mut |_| {},
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+        let err = download_resumable(
+            dir,
+            &other,
+            &mut |_, _, _| panic!("second download resumed"),
+            &mut |_| {},
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+        out.write_all(b"rst")
+    };
+    download(dir, &active, &mut fetch, &mut |_| {}).unwrap();
+    apply(dir, &v1, &active).unwrap();
+    assert_eq!(install.read("data"), "first");
+}
+
+#[test]
 fn a_bad_download_changes_nothing() {
     let (release_dir, _) = release(&[("game.exe", "exe v2"), ("data/a.json", "a2")], "v2");
     let install = Dir::new();
