@@ -1,0 +1,55 @@
+// The rules of amper_script's examples/enemy.rhai, for all enemies at once.
+// Amper keeps positions in 32 bits, so the rules count in 32 bits too.
+const FLOAT_BITS = 32
+
+interface Player { thing: int }
+interface Enemy { thing: int, speed: number, ready: int }
+interface World { scene: Scene, out: Command[], players: Player[], enemies: Enemy[] }
+
+function newEnemy(): Enemy { return { thing: 0, speed: 2, ready: 0 } }
+function start(): World {
+  return { scene: Amper.scene(), out: [], players: [], enemies: [] }
+}
+
+function update(world: World, actions: Actions, seconds: number): World {
+  for (const e of world.enemies) {
+    const x = world.scene.places[e.thing].position.x
+    let mode = "patrol"
+    let dx = world.scene.tick % 120 < 60 ? e.speed : -e.speed
+    for (const p of world.players) {
+      const gap = world.scene.places[p.thing].position.x - x
+      if (Math.abs(gap) < 1) {
+        mode = "attack"
+        dx = 0
+        if (world.scene.tick >= e.ready) {
+          world.out.push(Amper.signal(e.thing, "hit"))
+          e.ready = world.scene.tick + 30
+        }
+        break
+      }
+      if (Math.abs(gap) < 6) {
+        mode = "chase"
+        dx = gap < 0 ? -e.speed : e.speed
+      }
+    }
+    world.out.push(Amper.play(e.thing, mode))
+    world.scene.places[e.thing].position.x += dx * seconds
+  }
+  return world
+}
+
+test("an enemy hits, waits half a second, and hits again", () => {
+  let world = start()
+  world.scene = Amper.add(world.scene, { x: 10.5, y: 0, z: 0 })
+  world.players.push({ thing: world.scene.last })
+  world.scene = Amper.add(world.scene, { x: 10, y: 0, z: 0 })
+  world.enemies.push({ thing: world.scene.last, speed: 2, ready: 0 })
+  let hits: int[] = []
+  for (let tick = 0; tick < 70; tick++) {
+    world = update(world, { names: [], values: [] }, 0.1)
+    if (world.out.some(c => c.act == "signal")) hits.push(tick)
+    world.out = []
+    world.scene.tick++
+  }
+  expect(hits).toBe([0, 30, 60])
+})

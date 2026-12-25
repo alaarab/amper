@@ -36,6 +36,7 @@ amper agent -- target/debug/examples/practice --agent
 | `step`, `resume` | Run a number of frames then hold, or run freely |
 | `input` | Set named actions, move the cursor, type text |
 | `ui`, `click` | List the visible controls, press one |
+| `reload` | Take in rules or scripts that you changed, without a restart |
 | `state`, `act` | Read your game's state and legal moves, play one |
 | `screenshot`, `sheet` | One frame, or up to 12 frames on one picture |
 | `logs`, `profile` | The last log lines, where the last frame's time went |
@@ -58,6 +59,7 @@ fn agent_state(&self) -> serde_json::Value { serde_json::json!({"round": self.ro
 fn agent_goals(&self) -> Vec<(String, bool)> { vec![("win round 3".into(), self.round > 3)] }
 fn agent_actions(&self) -> Vec<String> { self.legal_moves() }
 fn agent_act(&mut self, action: &str) -> Result<(), String> { self.play(action) }
+fn agent_reload(&mut self) -> Result<String, String> { self.reload_rules() }
 ```
 
 `playtest` picks from `agent_actions` with a seeded generator. It reports each

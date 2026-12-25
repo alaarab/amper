@@ -31,21 +31,21 @@ pub struct Held {
 
 #[derive(Clone, Copy, Default)]
 pub struct Command {
-    held: Held,
-    press: u8,
+    pub held: Held,
+    pub press: u8,
 }
 
 #[derive(Clone, Copy, Default, Delta, Wire)]
 pub struct Checkpoint {
     #[delta(var(4, 8, 12), abs = 16)]
-    x: i16,
+    pub x: i16,
     #[delta(var(4, 8, 12), abs = 16)]
-    z: i16,
+    pub z: i16,
     pub aim_x: i16,
     pub aim_z: i16,
-    dash: u8,
-    dash_x: i8,
-    dash_z: i8,
+    pub dash: u8,
+    pub dash_x: i8,
+    pub dash_z: i8,
 }
 
 impl Checkpoint {
@@ -108,48 +108,73 @@ impl Default for Fixed {
     }
 }
 
+/// How an actor moves in one tick. Another program can run this game with its own.
+#[derive(Clone, Copy)]
+pub struct Moves {
+    pub step: fn(Checkpoint, Command) -> Checkpoint,
+    /// Takes in what changed in the source since, without a restart.
+    #[cfg(all(feature = "agent", debug_assertions))]
+    pub reload: fn() -> Result<String, String>,
+}
+
+pub const BUILT_IN: Moves = Moves {
+    step: walk,
+    #[cfg(all(feature = "agent", debug_assertions))]
+    reload: || Err("these rules are part of the program".into()),
+};
+
+fn walk(mut actor: Checkpoint, input: Command) -> Checkpoint {
+    let held = input.held;
+    if input.press & DODGE != 0 && actor.dash == 0 {
+        actor.dash = DASH_TICKS;
+        actor.dash_x = held.move_x;
+        actor.dash_z = if held.move_x == 0 && held.move_z == 0 {
+            -127
+        } else {
+            held.move_z
+        };
+    }
+    let (x, z, speed) = if actor.dash == 0 {
+        (held.move_x, held.move_z, WALK)
+    } else {
+        actor.dash -= 1;
+        (actor.dash_x, actor.dash_z, WALK * 3)
+    };
+    actor.x = (actor.x + i16::from(x) * speed / 127).clamp(-LIMIT, LIMIT);
+    actor.z = (actor.z + i16::from(z) * speed / 127).clamp(-LIMIT, LIMIT);
+    actor.aim_x = held.aim_x;
+    actor.aim_z = held.aim_z;
+    actor
+}
+
 pub struct World {
     tick: Tick,
     actors: [Checkpoint; SEATS],
+    moves: Moves,
 }
 
 impl Rules for World {
-    type Config = ();
+    type Config = Moves;
     type Input = Command;
     type Event = Beat;
 
-    fn new(_: &(), _: u64) -> Self {
+    fn new(moves: &Moves, _: u64) -> Self {
         let mut actors = [Checkpoint::default(); SEATS];
         for (actor, (x, z)) in actors[1..].iter_mut().zip([(-4, -4), (4, -4), (1, 4)]) {
             actor.x = x * SCALE as i16;
             actor.z = z * SCALE as i16;
         }
-        Self { tick: 0, actors }
+        Self {
+            tick: 0,
+            actors,
+            moves: *moves,
+        }
     }
 
     fn step(&mut self, inputs: &[Command], events: &mut Vec<Beat>) {
         self.tick += 1;
         for (seat, (actor, input)) in self.actors.iter_mut().zip(inputs).enumerate() {
-            let held = input.held;
-            if input.press & DODGE != 0 && actor.dash == 0 {
-                actor.dash = DASH_TICKS;
-                actor.dash_x = held.move_x;
-                actor.dash_z = if held.move_x == 0 && held.move_z == 0 {
-                    -127
-                } else {
-                    held.move_z
-                };
-            }
-            let (x, z, speed) = if actor.dash == 0 {
-                (held.move_x, held.move_z, WALK)
-            } else {
-                actor.dash -= 1;
-                (actor.dash_x, actor.dash_z, WALK * 3)
-            };
-            actor.x = (actor.x + i16::from(x) * speed / 127).clamp(-LIMIT, LIMIT);
-            actor.z = (actor.z + i16::from(z) * speed / 127).clamp(-LIMIT, LIMIT);
-            actor.aim_x = held.aim_x;
-            actor.aim_z = held.aim_z;
+            *actor = (self.moves.step)(*actor, *input);
             if input.press != 0 {
                 events.push(Beat {
                     seat: seat as Seat,

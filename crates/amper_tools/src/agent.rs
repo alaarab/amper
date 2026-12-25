@@ -340,6 +340,11 @@ const TOOLS: &[(&str, &str, &str)] = &[
         r#"{"scene":{"type":"boolean","description":"Include every scene entity."}}"#,
     ),
     (
+        "reload",
+        "Take in rules or scripts that you changed on disk, without a restart. The game keeps its state. Says what is wrong if they don't compile, and the old ones stay in use.",
+        "{}",
+    ),
+    (
         "act",
         "Play one of the legal moves from `state`.",
         r#"{"action":{"type":"string"}}"#,
@@ -515,6 +520,10 @@ impl Agent {
             "act" => {
                 game.ask(json!({"do": "act", "action": text(args, "action")?}), REPLY)?;
                 Ok(done)
+            }
+            "reload" => {
+                let said = game.ask(json!({"do": "reload"}), REPLY)?;
+                Ok(Answer::Text(said.as_str().unwrap_or("Done.").to_owned()))
             }
             "state" => {
                 let mut state = game.ask(json!({"do": "state"}), REPLY)?;
