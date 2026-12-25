@@ -34,6 +34,9 @@ Your release key signs the version and the file list. The server can still fill 
 
 ## Continue a broken download
 
+Use `Plan::bytes` as the progress total. Several paths with identical content need one
+download and count once. Sum the sizes in `Plan::files` for the size of all files being installed.
+
 Both download functions hold the install lock while writing or clearing staged files.
 If another copy holds it, they return `io::ErrorKind::WouldBlock`. Check for updates
 again after that copy finishes.

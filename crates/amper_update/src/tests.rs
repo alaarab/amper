@@ -1154,6 +1154,7 @@ fn identical_files_at_two_paths_download_once() {
     let mut bytes = 0;
     download(&install.0, &plan, &mut fetch, &mut |n| bytes += n).unwrap();
     assert_eq!((fetches, bytes), (1, 4));
+    assert_eq!(plan.bytes, bytes);
     apply(&install.0, &remote, &plan).unwrap();
     assert_eq!(install.read("x/a.bin"), "same");
     assert_eq!(install.read("y/b.bin"), "same");

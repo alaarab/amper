@@ -25,7 +25,7 @@ use std::{
 pub struct Plan {
     pub version: String,
     pub files: Vec<FileEntry>,
-    /// Their total size.
+    /// Total download progress in bytes, counting identical contents once.
     pub bytes: u64,
     /// Paths the last applied manifest lists and this release does not: [apply] deletes them.
     pub removed: Vec<String>,
@@ -95,9 +95,15 @@ pub fn plan(dir: &Path, remote: &Manifest) -> io::Result<Plan> {
         .filter(|f| !kept.contains(&f.path.to_ascii_lowercase()))
         .map(|f| f.path.clone())
         .collect();
+    let mut hashes = BTreeSet::new();
+    let bytes = files
+        .iter()
+        .filter(|file| hashes.insert(&file.sha256))
+        .map(|file| file.size)
+        .sum();
     Ok(Plan {
         version: remote.version.clone(),
-        bytes: files.iter().map(|f| f.size).sum(),
+        bytes,
         files,
         removed,
     })
