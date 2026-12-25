@@ -2,6 +2,10 @@
 
 Use the [first scene](your-first-scene.md) for diffuse lighting, shadows and screen effects. Its custom shader does not sample PBR reflections.
 
+Every preset copies depth from the opaque pass. Existing materials can keep
+their `SceneDepth` entries. The renderer skips those entries when building
+pipelines. A separate `DepthNormals` pass can still supply surface normals.
+
 1. Work in a disposable copy of the source tree. In `crates/amper_client/examples/lit_scene/main.rs`, replace the orbiting `let eye = ...;` with `let eye = Vec3::new(0.0, 4.6, 9.5);`. Leave the target and projection alone.
 2. Set `cx.render.preset = Preset::High;` in the constructor. Add `cx.render.post.ao = amper_render::Ao::Off;` below it for the baseline. Change `Off` to `Gtao` for the second run. Leave other settings unchanged.
 3. At the start of `LitScene::present`, add this temporary diagnostic. It counts calls after warmup. A present call measures submission, not display refresh. The browser build below enables console output through `load-profile`.

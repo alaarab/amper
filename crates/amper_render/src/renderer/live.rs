@@ -297,7 +297,6 @@ impl WarmDraw {
         use super::MaterialPhase::*;
         for phase in [
             Opaque,
-            SceneDepth,
             DepthNormals,
             Shadow,
             Transparent,

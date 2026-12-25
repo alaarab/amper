@@ -349,7 +349,7 @@ pub struct Renderer {
     local_depth: TextureView,
     local: crate::shadows::LocalAtlas,
     shadow_sampler: Sampler,
-    depth_copy: Option<DepthCopy>,
+    depth_copy: DepthCopy,
     world_ui_depth_layout: BindGroupLayout,
     camera_effects: crate::CameraEffects,
     post: Post,
@@ -1338,12 +1338,7 @@ impl Renderer {
         // The fullscreen passes share nothing with the materials. With threads, theirs builds
         // them while the material pipelines compile; without, they are built further down.
         let build_effects = || -> Result<_, Error> {
-            let depth_copy = Some(DepthCopy::new(
-                device,
-                preset.samples() > 1,
-                &collector,
-                gpu.cache,
-            ));
+            let depth_copy = DepthCopy::new(device, preset.samples() > 1, &collector, gpu.cache);
             let bloom = setup
                 .post
                 .bloom
@@ -4061,34 +4056,16 @@ impl Renderer {
             total_draws += 1;
         }
         if normal_frame || ao.is_some() {
-            if let Some((copy, bind)) = self.depth_copy.as_ref().zip(targets.depth_copy.as_ref()) {
-                blit(
-                    encoder,
-                    "scene depth copy",
-                    &targets.scene_depth,
-                    &copy.pipeline,
-                    bind,
-                    timing(2),
-                    (stats, FrameStage::Opaque),
-                );
-                total_draws += 1;
-            } else {
-                let desc = RenderPassDescriptor {
-                    label: Some("scene depth encoding"),
-                    color_attachments: &[attachment(
-                        &targets.scene_depth,
-                        None,
-                        LoadOp::Clear(Color::WHITE),
-                    )],
-                    depth_stencil_attachment: Some(targets.depth(false)),
-                    timestamp_writes: timing(2),
-                    ..Default::default()
-                };
-                let mut pass = stats.begin_pass(encoder, &desc, FrameStage::Opaque);
-                clip_scene(&mut pass, size);
-                pass.set_bind_group(0, &self.frame_groups[0], &[]);
-                total_draws += self.draw(gpu.cache, &mut pass, MaterialPhase::SceneDepth);
-            }
+            blit(
+                encoder,
+                "scene depth copy",
+                &targets.scene_depth,
+                &self.depth_copy.pipeline,
+                &targets.depth_copy,
+                timing(2),
+                (stats, FrameStage::Opaque),
+            );
+            total_draws += 1;
             if normal_frame
                 && let Some((r, inputs)) =
                     self.reflections.as_ref().zip(targets.reflections.as_ref())
@@ -7645,7 +7622,7 @@ struct Targets {
     world_ui_depth: WorldUiDepth,
     samples: BindGroup,
     transparent_samples: BindGroup,
-    depth_copy: Option<BindGroup>,
+    depth_copy: BindGroup,
     post: BindGroup,
     debug: Option<BindGroup>,
     bloom: Option<BloomTargets>,
@@ -7781,15 +7758,13 @@ impl Targets {
             TextureUsages::COPY_SRC | TextureUsages::TEXTURE_BINDING,
         );
         let (samples, transparent_samples) = sample_groups(device, renderer, &scene_depth);
-        let depth_copy = renderer.depth_copy.as_ref().map(|copy| {
-            copy.bind(
-                device,
-                &depth.create_view(&TextureViewDescriptor {
-                    aspect: TextureAspect::DepthOnly,
-                    ..Default::default()
-                }),
-            )
-        });
+        let depth_copy = renderer.depth_copy.bind(
+            device,
+            &depth.create_view(&TextureViewDescriptor {
+                aspect: TextureAspect::DepthOnly,
+                ..Default::default()
+            }),
+        );
         let bloom = renderer
             .bloom
             .as_ref()
