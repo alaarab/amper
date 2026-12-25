@@ -61,7 +61,7 @@ never("an actor leaves the arena", (a: Actor) => Math.abs(a.x) > LIMIT)
 never("a score goes down", (before: State, now: State) => now.score < before.score)
 ```
 
-`koob test FOLDER`, from [Koob's repository](https://github.com/alaarab/juice), lets a bot play up to 1,000 games.
+`koob test FOLDER`, from [Koob's repository](https://github.com/alaarab/koob), lets a bot play up to 1,000 games.
 The bot is a function `bot(state: State, seed: int): Input` beside `start` and `step` or `update`. When a rule
 breaks, the game is cut down to the input that matters and saved in `replays`, and every later `koob test`
 plays it again. `examples/practice-koob/rules` has three such rules.
