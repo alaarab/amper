@@ -77,6 +77,20 @@ pub(crate) fn commit(staged: JsonScene, scene: &mut dyn SceneAdapter) -> Result<
 }
 
 impl View {
+    /// What a failed step goes back to. The cache of removed entities stays out of it: a second
+    /// owner would make every removal copy the whole cache.
+    pub fn checkpoint(&self) -> Self {
+        Self {
+            removed: Arc::default(),
+            ..self.clone()
+        }
+    }
+
+    pub fn go_back(&mut self, before: Self) {
+        let removed = std::mem::take(&mut self.removed);
+        *self = Self { removed, ..before };
+    }
+
     /// The objects' ids, by the number that the rules use.
     pub fn names(&self) -> Vec<String> {
         self.names.as_ref().clone()
@@ -346,21 +360,31 @@ fn write(
     changes: BTreeMap<String, Option<Entity>>,
     moved: &[(&str, Transform)],
 ) -> Result<(), Error> {
-    // If the step also edits components, include the moves in the same
-    // checked batch. There must be no fallible reads after the first write.
-    if changes.is_empty() && (moved.is_empty() || scene.move_many(moved)) {
+    let mut history = History::default();
+    let first = !changes.is_empty();
+    if first {
+        history.batch(scene, changes, false)?;
+    }
+    if moved.is_empty() || scene.move_many(moved) {
         return Ok(());
     }
-    let mut changes = changes;
+    let mut rest = BTreeMap::new();
+    let mut result = Ok(());
     for (name, pose) in moved {
-        let mut e = scene
-            .read(name)
-            .ok_or_else(|| Error(format!("{name} is gone")))?;
+        let Some(mut e) = scene.read(name) else {
+            result = Err(Error(format!("{name} is gone")));
+            break;
+        };
         e.transform = *pose;
-        changes.insert((*name).to_owned(), Some(e));
+        rest.insert((*name).to_owned(), Some(e));
     }
-    History::default().batch(scene, changes, false)?;
-    Ok(())
+    if result.is_ok() {
+        result = history.batch(scene, rest, false).map_err(Error::from);
+    }
+    if result.is_err() && first {
+        history.undo(scene)?;
+    }
+    result
 }
 
 /// Names the objects that the rules added, and takes out the ones that they removed. Returns

@@ -302,7 +302,18 @@ pub trait Host {
 
 // Rhai clones a closure by sharing its captured cells. Copy each cell once per
 // scope so references from variables and nested closures still agree.
-fn isolated(scope: &Scope<'_>) -> Scope<'static> {
+fn isolated<'a>(scope: &Scope<'a>) -> Scope<'a> {
+    fn captured(value: &Dynamic) -> bool {
+        value.is_shared()
+            || (value.read_lock::<rhai::Array>()).is_some_and(|all| all.iter().any(captured))
+            || (value.read_lock::<rhai::Map>()).is_some_and(|all| all.values().any(captured))
+            || (value.read_lock::<rhai::FnPtr>()).is_some_and(|f| f.iter_curry().any(captured))
+    }
+    // Most scripts capture nothing, and this runs for each entity on every tick.
+    if !scope.iter_raw().any(|(_, _, value)| captured(value)) {
+        return scope.clone();
+    }
+
     fn detach(value: &mut Dynamic, cells: &mut BTreeMap<*const Dynamic, Dynamic>) {
         if value.is_shared() {
             let copy = {

@@ -275,7 +275,11 @@ impl Rules {
     /// Says where the rules failed. The scene, the physics and the rules' state are then as they
     /// were before, and the host got no effects.
     pub fn tick(&mut self, scene: &mut dyn SceneAdapter, host: &mut dyn Host) -> Result<(), Error> {
-        let before = (self.world.clone(), self.view.clone(), self.tables.clone());
+        let before = (
+            self.world.clone(),
+            self.view.checkpoint(),
+            self.tables.clone(),
+        );
         let result = if self.view.started {
             self.prepare(scene, host)
         } else {
@@ -286,7 +290,9 @@ impl Rules {
             })
         };
         if result.is_err() {
-            (self.world, self.view, self.tables) = before;
+            self.world = before.0;
+            self.view.go_back(before.1);
+            self.tables = before.2;
             self.reach.lock().unwrap().names = self.view.names();
         }
         self.finish(result, host)

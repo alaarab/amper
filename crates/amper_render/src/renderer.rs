@@ -2094,7 +2094,11 @@ impl Renderer {
         let (draws, target_draws) = self.during_warmup(|renderer| {
             let frame = FrameGpu {
                 time,
-                size: [if renderer.format.preset.reduced() { 75 } else { 64 }; 2],
+                size: [if renderer.format.preset.reduced() {
+                    75
+                } else {
+                    64
+                }; 2],
                 scene: &scene,
                 palettes: &poses,
                 view_projection: Mat4::IDENTITY,
