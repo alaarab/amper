@@ -4,14 +4,18 @@ use amper_client_core::{DataPath, Error, asset_path::relative_uri};
 
 use crate::{AnimSidecar, Model, import, pack::read_zpak_from};
 
+fn dependency_path(source: &DataPath, uri: &str) -> Result<PathBuf, Error> {
+    let directory = source.as_path().parent().unwrap_or_else(|| Path::new(""));
+    Ok(directory.join(relative_uri(uri)?))
+}
+
 /// External buffers and material images read by a full GLB import, resolved beside the source.
 /// The source itself and any animation sidecar are separate inputs.
 pub fn glb_dependencies(source: &DataPath) -> Result<Vec<PathBuf>, Error> {
     let glb = crate::import::ParsedGlb::new(&source.read()?)?;
-    let directory = source.as_path().parent().unwrap_or_else(|| Path::new(""));
     glb.dependencies()
         .into_iter()
-        .map(|uri| Ok(directory.join(relative_uri(uri)?)))
+        .map(|uri| dependency_path(source, uri))
         .collect()
 }
 
@@ -68,12 +72,11 @@ pub(crate) fn read_model_tracking(
             Err(error) => return Err(DataPath::new(path).error(error)),
         }
     };
-    let directory = source.as_path().parent().unwrap_or_else(|| Path::new(""));
     if superseded() {
         return Err(source.error(SUPERSEDED));
     }
     import(&bytes, metadata, |uri| {
-        let path = directory.join(relative_uri(uri)?);
+        let path = dependency_path(source, uri)?;
         if !dependencies.contains(&path) {
             dependencies.push(path.clone());
         }
