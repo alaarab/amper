@@ -288,8 +288,27 @@ impl Table {
         &self,
         world: &Value,
         edits: &mut Vec<(i64, String, Edits)>,
+        saved: Option<&Self>,
     ) -> Result<Option<Self>, Error> {
         let things: Vec<i64> = world.read(&self.list, "thing")?;
+        if let Some(saved) = saved.filter(|t| !t.stale && t.things == things) {
+            // A resurrected component may contain values from much later. Use
+            // the saved membership and the original (unrounded) editor values.
+            for (row, thing) in things.iter().enumerate() {
+                let fields = saved
+                    .columns
+                    .iter()
+                    .filter(|c| c.has[row])
+                    .map(|c| {
+                        let (kind, value) = c.scene.get(row);
+                        (c.field.clone(), kind, value)
+                    })
+                    .collect();
+                edits.push((*thing, self.row.clone(), Edits::Set(fields)));
+            }
+            self.removals(things, edits);
+            return Ok(Some(saved.clone()));
+        }
         if things == self.things {
             let mut next = None;
             for (k, c) in self.columns.iter().enumerate() {
@@ -336,14 +355,17 @@ impl Table {
                 edits.push((*thing, self.row.clone(), Edits::Set(fields)));
             }
         }
-        let mut left = things;
+        self.removals(things, edits);
+        Ok(Some(next))
+    }
+
+    fn removals(&self, mut left: Vec<i64>, edits: &mut Vec<(i64, String, Edits)>) {
         left.sort_unstable();
         for thing in &self.things {
             if left.binary_search(thing).is_err() {
                 edits.push((*thing, self.row.clone(), Edits::Gone));
             }
         }
-        Ok(Some(next))
     }
 
     /// A component for an object that gets a row here, with some of the row's fields in it.

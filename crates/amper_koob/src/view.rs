@@ -70,7 +70,7 @@ impl View {
         if !self.started {
             // Objects that `start` made.
             let names = settle(world, tables, scene.ids())?;
-            self.publish(world, names, tables, scene)?;
+            self.publish(world, names, tables, scene, None)?;
             self.started = true;
         }
         let copy: Document;
@@ -148,6 +148,7 @@ impl View {
         names: Option<Vec<String>>,
         tables: &mut [Table],
         scene: &mut dyn SceneAdapter,
+        saved: Option<&[Table]>,
     ) -> Result<(), Error> {
         let poses: Vec<Pose> = world.read("scene.places", "")?;
         let names = names.filter(|names| *names != self.names);
@@ -191,7 +192,9 @@ impl View {
         let mut next = vec![];
         let mut edits = vec![];
         for (k, table) in tables.iter().enumerate() {
-            if let Some(new) = table.publish(world, &mut edits)? {
+            if let Some(new) =
+                table.publish(world, &mut edits, saved.and_then(|tables| tables.get(k)))?
+            {
                 next.push((k, new));
             }
         }

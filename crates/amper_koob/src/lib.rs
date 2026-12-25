@@ -86,7 +86,7 @@ pub struct Rules {
     script: Script,
     world: Value,
     view: View,
-    tables: Vec<Table>,
+    tables: Arc<[Table]>,
     reach: Arc<Mutex<Reach>>,
     /// Signals from outside since the last step.
     signals: BTreeSet<String>,
@@ -104,7 +104,10 @@ struct Step {
 /// The rules' whole state at one moment. It shares its memory with the state that goes on from
 /// there until one of them changes.
 #[derive(Clone)]
-pub struct Moment(Value);
+pub struct Moment {
+    world: Value,
+    tables: Arc<[Table]>,
+}
 
 fn engine(reach: &Arc<Mutex<Reach>>) -> Engine {
     let mut engine = Engine::default();
@@ -172,7 +175,7 @@ impl Rules {
         let reach = Arc::<Mutex<Reach>>::default();
         let script = code.script(engine(&reach))?;
         Ok(Self {
-            tables: tables(&script)?,
+            tables: tables(&script)?.into(),
             world: script.call("start", [])?,
             view: View::default(),
             signals: BTreeSet::new(),
@@ -195,7 +198,7 @@ impl Rules {
             for table in &tables {
                 table.adopt(old, &mut world, script)?;
             }
-            Ok((world, tables))
+            Ok((world, Arc::<[Table]>::from(tables)))
         })?;
         let changed = next.is_some();
         if let Some(next) = next {
@@ -226,17 +229,25 @@ impl Rules {
 
     /// Remembers this moment. It costs next to nothing.
     pub fn save(&self) -> Moment {
-        Moment(self.world.clone())
+        Moment {
+            world: self.world.clone(),
+            tables: self.tables.clone(),
+        }
     }
     /// Goes back to a moment, and puts the scene's objects back to where they were.
     ///
     /// # Errors
     /// Fails if the scene refuses a change, or if the moment is from before a reload.
     pub fn restore(&mut self, moment: &Moment, scene: &mut dyn SceneAdapter) -> Result<(), Error> {
-        let world = self.script.adopt(&moment.0)?;
+        let world = self.script.adopt(&moment.world)?;
         let names = world.read("scene.names", "")?;
-        self.view
-            .publish(&world, Some(names), &mut self.tables, scene)?;
+        self.view.publish(
+            &world,
+            Some(names),
+            Arc::make_mut(&mut self.tables),
+            scene,
+            Some(&moment.tables),
+        )?;
         self.reach.lock().unwrap().names = self.view.names();
         self.world = world;
         Ok(())
@@ -249,10 +260,12 @@ impl Rules {
     /// Says where the rules failed. The scene, the physics and the rules' state are then as they
     /// were before, and the host got no effects.
     pub fn tick(&mut self, scene: &mut dyn SceneAdapter, host: &mut dyn Host) -> Result<(), Error> {
-        if self
-            .view
-            .pull(&mut self.world, &mut self.tables, scene, &self.script)?
-        {
+        if self.view.pull(
+            &mut self.world,
+            Arc::make_mut(&mut self.tables),
+            scene,
+            &self.script,
+        )? {
             self.reach.lock().unwrap().names = self.view.names();
         }
         self.advance(host, Some(scene))
@@ -284,10 +297,13 @@ impl Rules {
         let mut step = self.step(names, values);
         if let (Ok(step), Some(scene)) = (&mut step, scene) {
             let names = step.names.clone();
-            if let Err(e) = self
-                .view
-                .publish(&step.world, names, &mut self.tables, scene)
-            {
+            if let Err(e) = self.view.publish(
+                &step.world,
+                names,
+                Arc::make_mut(&mut self.tables),
+                scene,
+                None,
+            ) {
                 return self.undo(e);
             }
         }

@@ -235,3 +235,27 @@ fn generated_names_preserve_authored_objects() {
     assert!(scene.entities["made-0-2-1"].components.contains_key("Shot"));
     assert_eq!(host.1[0].0, "made-0-2-1");
 }
+
+#[test]
+fn restored_ship_publishes_its_saved_fields_before_the_next_pull() {
+    let source = RULES.replace(
+        "if (s.hull < 0)",
+        "if (Amper.held(actions, \"sink\")) world.scene = Amper.remove(world.scene, s.thing)\n    if (s.hull < 0)",
+    );
+    let (_folder, mut rules, mut scene) = setup(&source);
+    let mut host = Player::default();
+    rules.tick(&mut scene, &mut host).unwrap();
+    let saved = rules.save();
+    let before = scene.entities.clone();
+    host.0 = vec![("fire", 1)];
+    rules.tick(&mut scene, &mut host).unwrap();
+    assert_eq!(rules.world().get("ships.0.hull").unwrap().int(), 2);
+    host.0 = vec![("sink", 1)];
+    rules.tick(&mut scene, &mut host).unwrap();
+    assert!(!scene.entities.contains_key("ship"));
+    rules.restore(&saved, &mut scene).unwrap();
+    assert_eq!(scene.entities, before);
+    host.0.clear();
+    rules.tick(&mut scene, &mut host).unwrap();
+    assert_eq!(rules.world().get("ships.0.hull").unwrap().int(), 3);
+}
