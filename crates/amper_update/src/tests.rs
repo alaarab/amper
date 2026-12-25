@@ -946,6 +946,42 @@ fn an_installed_file_can_become_a_directory_and_be_restored() {
 }
 
 #[test]
+fn interrupted_directory_conversion_recovers_before_a_competing_release() {
+    let (v1, _) = release(&[("maps", "packed")], "v1");
+    let (v2, _) = release(&[("maps/new/one", "1"), ("maps/two", "2")], "v2");
+    let (v3, _) = release(&[("maps/three", "3")], "v3");
+    let release = Release::new(&v2.0);
+    let mut finished = false;
+    for cut in 0..16 {
+        let (install, remote, plan) = ready_to_swap(&v1.0, &release);
+        let dir = &install.0;
+        let swap = Swap::begin(dir, &remote, &plan, None, false, &mut || Ok(())).unwrap();
+        let placed = swap.place(dir, &mut stop_after(cut)).is_ok();
+        drop(swap);
+        // Interrupt the repair too, then let the next launch finish it.
+        let _ = repair(dir, None, &mut stop_after(1));
+        recover(dir).unwrap();
+        if placed {
+            assert_eq!(install.read("maps/new/one"), "1");
+            assert_eq!(install.read("maps/two"), "2");
+            finished = true;
+        } else {
+            assert_eq!(install.read("maps"), "packed");
+        }
+        assert!(!dir.join(JOURNAL).exists());
+        assert!(!dir.join("maps.update-old").exists());
+        update(dir, &v3.0).unwrap();
+        assert_eq!(install.read("maps/three"), "3");
+        assert!(!dir.join("maps/new/one").exists());
+        assert!(!dir.join("maps/two").exists());
+        if placed {
+            break;
+        }
+    }
+    assert!(finished);
+}
+
+#[test]
 fn a_file_in_place_of_a_directory_can_be_undone() {
     let (v1, _) = release(&[("game.exe", "exe v1"), ("maps/one", "1")], "v1");
     let (v2, _) = release(&[("game.exe", "exe v2"), ("maps", "packed")], "v2");
