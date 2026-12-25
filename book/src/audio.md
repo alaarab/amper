@@ -8,6 +8,9 @@ Choose a bus for each sound and set limits for overlapping cues. On the web, che
 Compare two readings to check whether the output is pulling samples.
 Silence and muting still advance the count. Without a mixer it returns `None`.
 
+If browser audio stops temporarily, `audio.music(None, 0.0)` still stops the
+current track and cancels any queued track before playback resumes.
+
 ## Keep a large bank small in memory
 
 A decoded clip takes many times the memory of its file. When one match needs

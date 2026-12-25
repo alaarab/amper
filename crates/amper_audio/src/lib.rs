@@ -1778,7 +1778,18 @@ impl Audio {
                     self.pending_music = Some((id, fade));
                 }
                 Some(_) => self.stats.rejected += 1,
-                None => {}
+                // Both sides of a crossfade can be frozen in the mixer. An immediate
+                // stop must reach both before the first block after resumption.
+                None if fade == 0.0 => {
+                    if let Some(output) = &mut self.output {
+                        for lane in 0..self.music.len() {
+                            output.fade_music(lane, 0.0);
+                        }
+                    }
+                    self.music.fill(None);
+                    self.current_music = None;
+                }
+                None => self.change_music(None, fade),
             }
         } else {
             self.change_music(track, fade);
