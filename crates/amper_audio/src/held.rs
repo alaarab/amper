@@ -182,6 +182,21 @@ impl Audio {
         self.prepared_budget = bytes;
     }
 
+    /// Immediately discard decoded samples of idle on-demand cues. Playing
+    /// voices and the prepared budget are unchanged. A discarded cue can be
+    /// prepared again or decoded at its next play.
+    pub fn release_idle_samples(&mut self) {
+        for held in self.held.iter_mut().flat_map(|bank| &mut bank.cues) {
+            if let Some((_, cue)) = self.sounds.get_index_mut(held.sound.0 as usize)
+                && !cue.media.is_empty()
+                && !self.voices.iter().any(|voice| voice.sound == held.sound)
+            {
+                cue.media.clear();
+                held.asked = false;
+            }
+        }
+    }
+
     /// The decoded memory of cues from [`Self::load_bank_on_demand`], in bytes. A clip counts for every cue that
     /// uses it.
     pub fn prepared_bytes(&self) -> usize {
@@ -401,6 +416,22 @@ mod tests {
         assert!(play(&mut audio, bo));
         assert_eq!(audio.stats().decoded_late, 2);
         assert!(audio.decoded());
+        assert_eq!(audio.prepared_bytes(), 2 * CLIP);
+    }
+
+    #[test]
+    fn memory_pressure_drops_only_idle_samples_and_preserves_the_budget() {
+        let mut audio = on_demand();
+        let (ann, bo) = (audio.sound("ann").unwrap(), audio.sound("bo").unwrap());
+        audio.set_prepared_budget(Some(2 * CLIP));
+        assert!(play(&mut audio, ann));
+        audio.decode_held(bo);
+        assert_eq!(audio.prepared_bytes(), 2 * CLIP);
+        audio.release_idle_samples();
+        assert_eq!(audio.prepared_budget, Some(2 * CLIP));
+        assert_eq!(audio.media_bytes(ann), CLIP);
+        assert_eq!(audio.media_bytes(bo), 0);
+        assert!(play(&mut audio, bo));
         assert_eq!(audio.prepared_bytes(), 2 * CLIP);
     }
 

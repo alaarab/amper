@@ -27,6 +27,11 @@ Above the budget, the cues used longest ago drop their samples and decode again
 when needed. Cues with a playing voice keep theirs. `Audio::prepared_bytes`
 shows the current size.
 
+On a memory warning from Android or iOS, the shell drops decoded samples of
+idle on-demand cues, keeping active voices and the configured budget. It
+then calls `Game::memory_warning` so you can release optional resources.
+Set `cx.shell.save_settings = true` there to save before the callback returns.
+
 On a phone or in a small browser tab, `audio.set_compact_samples(true)` before
 loading any bank halves the memory of decoded clips: 16 bits a sample instead
 of 32. Clips from 16-bit sources sound exactly the same. A stereo clip on the

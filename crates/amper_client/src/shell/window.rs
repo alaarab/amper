@@ -2919,6 +2919,20 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> Applicat
         }
     }
 
+    fn memory_warning(&mut self, _: &ActiveEventLoop) {
+        if let Some(live) = &mut self.live {
+            live.runtime.memory_warning();
+            live.save_if_asked(self.config.settings_key);
+        } else if let Some(started) = &mut self.started {
+            started.runtime.memory_warning();
+            save_if_asked(
+                &mut started.runtime,
+                &started.confirmed,
+                self.config.settings_key,
+            );
+        }
+    }
+
     fn suspended(&mut self, event_loop: &ActiveEventLoop) {
         self.intro_input.interrupt();
         if let Some(live) = &mut self.live {

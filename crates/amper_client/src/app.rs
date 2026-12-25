@@ -235,6 +235,9 @@ pub trait Game: 'static {
     /// device. Nothing more is drawn, so show `error` outside the window or record it.
     /// A native process then exits with a failure status; a browser page keeps the message.
     fn shell_failed(&mut self, _error: &Error) {}
+    /// The host needs memory now. Release optional resources synchronously.
+    /// A settings save requested here finishes before the shell returns to the host.
+    fn memory_warning(&mut self, _cx: &mut ShellCx<'_>) {}
     /// The host is sending the app to the background: a phone returning to its home screen, a
     /// page entering the back/forward cache, or a page that closes. A hidden browser tab is not a
     /// suspend: it sends [`ShellEvent::Visibility`], and a save asked for there is done at once too.
@@ -1667,6 +1670,14 @@ impl<G: Game> Runtime<G> {
         }
     }
 
+    pub(crate) fn memory_warning(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.audio.release_idle_samples();
+        #[cfg(target_arch = "wasm32")]
+        self.audio.borrow_mut().release_idle_samples();
+        self.shell_callback(|game, cx| game.memory_warning(cx));
+    }
+
     /// Tells the game the app is going to the background. The shell has already released the
     /// surface and stopped the clock, so this must not expect to draw.
     pub(crate) fn game_suspended(&mut self) {
@@ -2246,6 +2257,10 @@ mod tests {
             self.last_event = Some(*event);
         }
 
+        fn memory_warning(&mut self, cx: &mut ShellCx<'_>) {
+            cx.shell.save_settings = true;
+        }
+
         fn suspended(&mut self, _: &mut ShellCx<'_>) {
             self.suspended += 1;
         }
@@ -2574,6 +2589,23 @@ mod tests {
             absolute.as_path(),
             std::path::Path::new("/elsewhere/data/units.json")
         );
+    }
+
+    #[test]
+    fn memory_warning_reaches_the_game_without_a_frame_or_suspend() -> Result<(), Error> {
+        let mut runtime = Runtime::new(
+            &AppConfig::default(),
+            Settings::default(),
+            Box::new(crate::platform::Desktop),
+            None,
+            false,
+            |_| Ok(TestGame::default()),
+        )?;
+        assert!(!runtime.take_save_request());
+        runtime.memory_warning();
+        assert!(runtime.take_save_request());
+        assert_eq!((runtime.game.suspended, runtime.game.resumed), (0, 0));
+        Ok(())
     }
 
     #[test]
