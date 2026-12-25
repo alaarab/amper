@@ -752,6 +752,30 @@ fn gtao_reuses_matching_history_and_rejects_disocclusion() -> Result<(), Error> 
 }
 
 #[test]
+fn camera_cut_restarts_occlusion_and_fog_at_the_same_size() -> Result<(), Error> {
+    let (device, queue) = device()?;
+    let gpu = GpuCx::new(&device, &queue);
+    let (mut setup, mut before) = corner();
+    setup.fog = Some(Default::default());
+    setup.volumetric_fog = true;
+    before.set_fog_medium(0.1, [1., 0., 0.]);
+    let mut after = Scene::default();
+    after.mesh(
+        ModelId(0xff01),
+        Affine3A::from_translation(Vec3::new(0.5, 0., -0.4)),
+        &Look::default(),
+    );
+    after.set_fog_medium(0.1, [0., 0., 1.]);
+    let mut renderer = Renderer::new(&gpu, FORMAT, Preset::High, &setup)?;
+    let expected = capture(&gpu, &mut renderer, &after, SceneOverlays::default())?;
+    capture(&gpu, &mut renderer, &before, SceneOverlays::default())?;
+    after.cut_camera();
+    let cut = capture(&gpu, &mut renderer, &after, SceneOverlays::default())?;
+    assert!(cut == expected, "a cut should match a fresh view");
+    Ok(())
+}
+
+#[test]
 fn gtao_debug_is_independent_of_bounce() -> Result<(), Error> {
     let (device, queue) = device()?;
     let gpu = GpuCx::new(&device, &queue);

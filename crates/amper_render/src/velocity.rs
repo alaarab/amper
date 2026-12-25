@@ -187,6 +187,10 @@ impl Renderer {
     }
     /// Call on camera cuts or changes to untagged submission order.
     pub fn reset_camera_history(&mut self) {
+        self.ao_previous.2 = 0;
+        if let Some(fog) = &mut self.fog {
+            fog.reset();
+        }
         if let Some(t) = &mut self.targets
             && let Some(lens) = t.lens.get_mut().unwrap()
         {
