@@ -918,6 +918,34 @@ fn a_release_whose_program_never_takes_over_is_not_offered_again_that_day() {
 }
 
 #[test]
+fn an_installed_file_can_become_a_directory_and_be_restored() {
+    let (v1, _) = release(&[("maps", "packed"), ("game.exe", "old")], "v1");
+    let (v2, _) = release(
+        &[
+            ("maps/one", "1"),
+            ("maps/sub/two", "2"),
+            ("game.exe", "new"),
+        ],
+        "v2",
+    );
+    let release = Release::new(&v2.0);
+    let (install, remote, plan) = ready_to_swap(&v1.0, &release);
+    let dir = &install.0;
+    let swap = Swap::begin(dir, &remote, &plan, Some("game.exe"), true, &mut || Ok(())).unwrap();
+    swap.place(dir, &mut || Ok(())).unwrap();
+    assert_eq!(install.read("maps/one"), "1");
+    assert_eq!(install.read("maps/sub/two"), "2");
+    assert_eq!(undo_waiting(dir).unwrap(), Recovered::Undone);
+    assert_eq!(install.read("maps"), "packed");
+    assert_eq!(install.read("game.exe"), "old");
+
+    update(dir, &v2.0).unwrap();
+    assert_eq!(install.read("maps/one"), "1");
+    assert_eq!(install.read("maps/sub/two"), "2");
+    assert!(!dir.join("maps.update-old").exists());
+}
+
+#[test]
 fn a_file_in_place_of_a_directory_can_be_undone() {
     let (v1, _) = release(&[("game.exe", "exe v1"), ("maps/one", "1")], "v1");
     let (v2, _) = release(&[("game.exe", "exe v2"), ("maps", "packed")], "v2");

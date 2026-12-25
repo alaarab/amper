@@ -76,6 +76,9 @@ match amper_update::recover(&install) {
 
 `apply` writes a journal before it changes the first file and replaces the running program last, in one rename. If the process stops halfway, `recover` puts the old files back, or finishes the new release if every file was already in place. Without an unfinished update it only looks for one file.
 
+A release can replace an installed file with a directory. For example, when `maps` becomes
+`maps/one`, the updater saves the original file until it can finish the swap or restore it.
+
 Windows cannot replace a program that runs. There `apply` leaves the new one beside it as `<name>.update-new`, and the old program and manifest stay until the game restarts:
 
 1. `relaunch`, or `recover` at the next start, starts the new program under its waiting name. The old one exits.
