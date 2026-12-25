@@ -878,3 +878,38 @@ fn popped_screen_slides_out_before_disappearing() -> Result<(), amper_client::Er
     assert_eq!(green_start(&mut client, 16)?, None);
     Ok(())
 }
+
+#[test]
+fn zero_speed_exposure_locks_to_the_first_game_frame() -> Result<(), amper_client::Error> {
+    struct White;
+    impl Game for White {
+        fn ui(&mut self, _: &mut UiCx<'_>) {}
+        fn simulate(&mut self, _: &mut SimCx<'_>) {}
+        fn present(&mut self, cx: &mut PresentCx<'_>) {
+            cx.scene.set_background([1.; 3]);
+        }
+    }
+    let mut client = Headless::new(
+        HeadlessConfig {
+            gpu: TEST_GPU,
+            size: [64; 2],
+            ..Default::default()
+        },
+        |cx| {
+            cx.render.set_clear_color([0., 0., 0., 1.]);
+            cx.render.preset = amper_client::render::Preset::High;
+            cx.render.post.tonemapper = amper_client::render::Tonemapper::Legacy;
+            cx.render.post.auto_exposure = Some(amper_client::render::AutoExposure {
+                speed: 0.,
+                ..Default::default()
+            });
+            Ok(White)
+        },
+    )?;
+    client.step(1);
+    let frame = client.try_screenshot()?;
+    // A metered white scene is 18% grey, about 118 in sRGB.
+    let red = frame.rgba[4 * (32 * 64 + 32)];
+    assert!(red.abs_diff(118) <= 4, "first scene red channel {red}");
+    Ok(())
+}

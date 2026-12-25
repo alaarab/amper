@@ -1194,7 +1194,7 @@ impl Vfx {
                 label: Some("VFX warmup"),
             });
         let mut warmup = batch::Warmup(&mut self.batch);
-        let result = renderer.encode(
+        let result = renderer.encode_warmup(
             gpu,
             &mut encoder,
             &output,
@@ -1208,7 +1208,6 @@ impl Vfx {
                 eye: None,
                 render_scale: 1.0,
             },
-            &amper_assets::Assets::default(),
             SceneOverlays {
                 vfx: Some(&mut warmup),
                 ui: None,

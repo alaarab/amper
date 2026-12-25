@@ -3304,6 +3304,24 @@ impl Renderer {
         self.palette.upload_ranges(gpu.queue, palettes)
     }
 
+    /// Exercise a synthetic scene without metering it as a game frame.
+    #[doc(hidden)]
+    pub fn encode_warmup(
+        &mut self,
+        gpu: &GpuCx<'_>,
+        encoder: &mut CommandEncoder,
+        output: &TextureView,
+        frame: &FrameGpu<'_>,
+        overlays: SceneOverlays<'_>,
+    ) -> Result<usize, Error> {
+        let targets = self.targets.take();
+        self.warming = true;
+        let result = self.encode(gpu, encoder, output, frame, &Assets::default(), overlays);
+        self.warming = false;
+        self.targets = targets;
+        result
+    }
+
     /// Encodes the complete scene and final overlay. The caller submits the encoder.
     ///
     /// A renderer encodes at most one main view per queue submission: calling this again
