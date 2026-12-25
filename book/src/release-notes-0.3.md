@@ -219,8 +219,8 @@ Worth using:
 - `Audio::set_compact_samples` keeps decoded sounds in half the memory.
 - `settings::reduced_motion` tells a game what the system prefers before its first start.
 
-Sound after a phone call and the keyboard in text fields were changed for iPhone and iPad. They were not tried on a real
-phone yet.
+Sound after an interruption, such as a phone call, and typing on the on-screen keyboard were checked in the iPhone
+simulator. They were not tried on a real iPhone or iPad yet.
 
 ## 0.3.22
 
