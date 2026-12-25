@@ -1420,16 +1420,6 @@ impl Audio {
         looped: Option<bool>,
     ) -> Option<VoiceHandle> {
         amper_client_core::heap_scope!(Audio);
-        // A cue played in the gesture that unlocks audio must see the context running. Once it runs, its state
-        // is read once a frame, in `begin_frame`.
-        #[cfg(target_arch = "wasm32")]
-        if !self.ready {
-            self.sync_output();
-        }
-        #[cfg(target_arch = "wasm32")]
-        if !self.decoding.is_empty() {
-            self.decode_now(sound);
-        }
         let handle = self.admit(sound, at, params, looped, CueWindow::default());
         if handle.is_none() {
             self.stats.rejected += 1;
@@ -1482,6 +1472,7 @@ impl Audio {
             volume: weight.clamp(0.0001, 1.),
             ..Default::default()
         };
+        amper_client_core::heap_scope!(Audio);
         let handle = self.admit(sound, Emit::Ui, &params, Some(false), window);
         self.record(AudioCall::Play(sound, Emit::Ui, params, handle));
         let handle = handle?;
@@ -1506,6 +1497,16 @@ impl Audio {
         looped: Option<bool>,
         window: CueWindow,
     ) -> Option<VoiceHandle> {
+        // A cue played in the gesture that unlocks audio must see the context running. Once it runs, its state
+        // is read once a frame, in `begin_frame`.
+        #[cfg(target_arch = "wasm32")]
+        if !self.ready {
+            self.sync_output();
+        }
+        #[cfg(target_arch = "wasm32")]
+        if !self.decoding.is_empty() {
+            self.decode_now(sound);
+        }
         self.retire_voices();
         let cue = self.sounds.get_index(sound.0 as usize).map(|(_, cue)| cue);
         if cue.is_none() && self.wants_output {

@@ -1,5 +1,8 @@
 # Keep sounds in time during a hitch
 
+On the web, `play_at` and `play_window` decode a deferred cue immediately if
+its turn has yet to come. Unlock audio before starting the timeline.
+
 1. Put a ten-tick sound at the start of a child sequence. Place the child at tick 10. Set its offset to 4 and its length to 3.
 2. Advance the parent from tick 9 to tick 14 with `Player::advance`. Look in `Frame::sounds`. The sound starts at tick 10 with source offset 4 and duration 3. Queue it once even though the playhead has passed its end.
 3. Try advancing to tick 10 instead. Call `Sequence::sounds_at(10)` for sounds still playing. At tick 11 the same call gives offset 5 and duration 2. Use this remaining window when starting from a seek. Keep a handle for each active clip so you start it only once.
