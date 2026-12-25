@@ -2084,16 +2084,6 @@ impl Renderer {
         // Keep the baked light the scene in view has uploaded.
         scene.baked_gi = (self.uniforms.bake.as_ref()).and_then(std::sync::Weak::upgrade);
         let time = FrameTime::default();
-        let frame = FrameGpu {
-            time,
-            size: [if self.format.preset.reduced() { 75 } else { 64 }; 2],
-            scene: &scene,
-            palettes: &poses,
-            view_projection: Mat4::IDENTITY,
-            view: None,
-            eye: None,
-            render_scale: 1.0,
-        };
         let mut encoder = amper_client_core::heap_scope!(
             Wgpu,
             gpu.device
@@ -2101,73 +2091,55 @@ impl Renderer {
                     label: Some("pipeline warmup"),
                 })
         );
-        // Frames can go on around this picture. Set aside what it would start again.
-        let targets = self.targets.take();
-        let fog = self.fog.take();
-        let gi = std::mem::take(&mut self.gi);
-        let timings = self.timings.take();
-        let ao_previous = self.ao_previous;
-        let shadow_owners = self.local.owners;
-        let stats = (
-            self.frame_stats,
-            self.counted_pipelines,
-            self.model_upload_ms,
-            self.model_uploads,
-            self.model_upload_bytes,
-            self.palette_upload_bytes,
-        );
-        self.warming = true;
-        let draws = self.encode(
-            gpu,
-            &mut encoder,
-            &output,
-            &frame,
-            &Assets::default(),
-            SceneOverlays::default(),
-        );
-        scene.baked_gi = None;
-        // Preview targets use their own opaque variants and post pipeline. Draw the same
-        // scene into a small target in this submission so the first preview compiles nothing.
-        let target_draws = draws.is_ok().then(|| {
-            let mut preview = self.create_target(gpu, [64; 2])?;
-            self.encode_target_view(
+        let (draws, target_draws) = self.during_warmup(|renderer| {
+            let frame = FrameGpu {
+                time,
+                size: [if renderer.format.preset.reduced() { 75 } else { 64 }; 2],
+                scene: &scene,
+                palettes: &poses,
+                view_projection: Mat4::IDENTITY,
+                view: None,
+                eye: None,
+                render_scale: 1.0,
+            };
+            let draws = renderer.encode(
                 gpu,
                 &mut encoder,
-                &mut preview,
-                (
-                    &TargetFrame {
-                        view: TargetView {
-                            view: Mat4::IDENTITY,
-                            projection: Mat4::IDENTITY,
-                            eye: Vec3::ZERO,
-                            clear: Color::TRANSPARENT,
-                            lighting: None,
+                &output,
+                &frame,
+                &Assets::default(),
+                SceneOverlays::default(),
+            );
+            scene.baked_gi = None;
+            // Preview targets use their own opaque variants and post pipeline. Draw the same
+            // scene into a small target in this submission so the first preview compiles nothing.
+            let target_draws = draws.is_ok().then(|| {
+                let mut preview = renderer.create_target(gpu, [64; 2])?;
+                renderer.encode_target_view(
+                    gpu,
+                    &mut encoder,
+                    &mut preview,
+                    (
+                        &TargetFrame {
+                            view: TargetView {
+                                view: Mat4::IDENTITY,
+                                projection: Mat4::IDENTITY,
+                                eye: Vec3::ZERO,
+                                clear: Color::TRANSPARENT,
+                                lighting: None,
+                            },
+                            time,
+                            scene: &scene,
+                            palettes: &poses,
                         },
-                        time,
-                        scene: &scene,
-                        palettes: &poses,
-                    },
-                    &Assets::default(),
-                ),
-                true,
-                &mut FrameStats::default(),
-            )
+                        &Assets::default(),
+                    ),
+                    true,
+                    &mut FrameStats::default(),
+                )
+            });
+            (draws, target_draws)
         });
-        self.warming = false;
-        self.targets = targets;
-        self.fog = fog;
-        self.gi = gi;
-        self.timings = timings;
-        self.ao_previous = ao_previous;
-        self.local.owners = shadow_owners;
-        (
-            self.frame_stats,
-            self.counted_pipelines,
-            self.model_upload_ms,
-            self.model_uploads,
-            self.model_upload_bytes,
-            self.palette_upload_bytes,
-        ) = stats;
         for id in ids {
             self.models.edit().remove(&id);
         }
@@ -3299,6 +3271,43 @@ impl Renderer {
         self.palette.upload_ranges(gpu.queue, palettes)
     }
 
+    // Keep synthetic draws out of the live view's temporal history and statistics,
+    // including when encoding returns an error.
+    fn during_warmup<T>(&mut self, encode: impl FnOnce(&mut Self) -> T) -> T {
+        let targets = self.targets.take();
+        let fog = self.fog.take();
+        let gi = std::mem::take(&mut self.gi);
+        let timings = self.timings.take();
+        let ao_previous = self.ao_previous;
+        let shadow_owners = self.local.owners;
+        let stats = (
+            self.frame_stats,
+            self.counted_pipelines,
+            self.model_upload_ms,
+            self.model_uploads,
+            self.model_upload_bytes,
+            self.palette_upload_bytes,
+        );
+        self.warming = true;
+        let result = encode(self);
+        self.warming = false;
+        self.targets = targets;
+        self.fog = fog;
+        self.gi = gi;
+        self.timings = timings;
+        self.ao_previous = ao_previous;
+        self.local.owners = shadow_owners;
+        (
+            self.frame_stats,
+            self.counted_pipelines,
+            self.model_upload_ms,
+            self.model_uploads,
+            self.model_upload_bytes,
+            self.palette_upload_bytes,
+        ) = stats;
+        result
+    }
+
     /// Exercise a synthetic scene without metering it as a game frame.
     #[doc(hidden)]
     pub fn encode_warmup(
@@ -3309,12 +3318,9 @@ impl Renderer {
         frame: &FrameGpu<'_>,
         overlays: SceneOverlays<'_>,
     ) -> Result<usize, Error> {
-        let targets = self.targets.take();
-        self.warming = true;
-        let result = self.encode(gpu, encoder, output, frame, &Assets::default(), overlays);
-        self.warming = false;
-        self.targets = targets;
-        result
+        self.during_warmup(|renderer| {
+            renderer.encode(gpu, encoder, output, frame, &Assets::default(), overlays)
+        })
     }
 
     /// Encodes the complete scene and final overlay. The caller submits the encoder.

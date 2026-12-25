@@ -341,7 +341,8 @@ setup.post.bloom = Some(BloomSettings {
 The meter samples a 16×16 grid before bloom. It targets the geometric mean luminance,
 starts at the first reading and closes about 63% of the remaining EV gap every half
 second at speed 2. Zero speed freezes the first reading from the game scene.
-Pipeline and effect warm-up draws do not feed the meter. Manual compensation comes
+Pipeline and effect warm-up draws leave the meter, camera history and
+last frame statistics alone. Manual compensation comes
 after the automatic limits. Preview targets use manual exposure only.
 
 | Preset | Meter when enabled | Color path |

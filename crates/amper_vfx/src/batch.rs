@@ -1109,6 +1109,11 @@ mod tests {
         )?;
         let texture = fx.register_texture("atlas", [2, 2], vec![255; 16])?;
         fx.warmup(&gpu, &mut renderer, output_format)?;
+        assert_eq!(
+            renderer.frame_stats().passes,
+            0,
+            "warmup is not a live frame"
+        );
         let warmed = fx.batch.shaders["glow"].pipelines.clone().unwrap();
         let atlas = fx.batch.textures["atlas"].group.clone().unwrap();
 
@@ -1178,6 +1183,14 @@ mod tests {
             &warmed
         );
         assert_eq!(fx.batch.textures["atlas"].group.as_ref().unwrap(), &atlas);
+        let live = renderer.frame_stats();
+        assert!(live.passes > 0);
+        fx.submit_warmup(&gpu, &mut renderer, output_format)?;
+        let after = renderer.frame_stats();
+        assert_eq!(
+            (after.passes, after.draws, after.uploads.instance_bytes),
+            (live.passes, live.draws, live.uploads.instance_bytes)
+        );
         Ok(())
     }
 
