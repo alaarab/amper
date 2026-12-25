@@ -1663,6 +1663,65 @@ fn moving_a_group_refreshes_queries_once_before_the_next_raycast() {
 }
 
 #[test]
+fn fallback_after_rejected_group_motion_matches_an_uninterrupted_frame() {
+    let (dir, mut reload) = super::tests::fixture();
+    let child = reload.game.spawn(Entity {
+        pos: [50., 0., 0.],
+        body: Some((DYNAMIC, [0.5; 3])),
+        ..Default::default()
+    });
+    let root = reload.game.spawn(Entity {
+        members: vec![child],
+        ..Default::default()
+    });
+    let body = reload.game.sim.entities[&child].handle.unwrap();
+    reload.game.world.bodies[body].sleep();
+    let source = super::tests::GAME.replace("if dt > 0. {", &format!(
+        "if dt == 0.01 {{ g.call(TELEPORT, request({root}, 0).at([0., 10., 0.]))?; }} if dt > 0. {{"
+    ));
+    std::fs::write(dir.path().join("src/lib.rs"), source).unwrap();
+    super::tests::wait(&mut reload);
+    assert_eq!(reload.generation, 2);
+
+    // Run the last good module directly from the committed state for comparison.
+    let original = (
+        reload.game.clone(),
+        reload.state.clone(),
+        reload.instances.clone(),
+        reload.hud.clone(),
+    );
+    let backup = reload.backup.take().unwrap();
+    reload.run(&backup.module, 0.01, 0, &|_| Ok(())).unwrap();
+    let expected = reload.game.world.snapshot();
+    (reload.game, reload.state, reload.instances, reload.hud) = original;
+    reload.backup = Some(backup);
+
+    let hit = |world: &World, y| {
+        let ray = Ray::new(point![50., y + 1., 0.], -Vector::y());
+        world
+            .raycast(&ray, 2., QueryFilter::default())
+            .map(|(c, _)| world.colliders[c].parent().unwrap())
+    };
+    let attempts = std::cell::Cell::new(0);
+    reload.frame_checked(0.01, 0, &|staged| {
+        let world = &staged.game.world;
+        attempts.set(attempts.get() + 1);
+        if attempts.get() == 1 {
+            assert_eq!(hit(world, 10.), Some(body));
+            assert_eq!(hit(world, 0.), None);
+            return Err("Reject the staged move".into());
+        }
+        assert!(world.bodies[body].is_sleeping());
+        assert_eq!(hit(world, 0.), Some(body));
+        assert_eq!(hit(world, 10.), None);
+        Ok(())
+    });
+    assert_eq!(attempts.get(), 2);
+    assert_eq!(reload.generation, 1);
+    assert!(reload.game.world.snapshot() == expected);
+}
+
+#[test]
 fn rejected_teleport_restores_the_sleeping_body_and_its_next_step() {
     let mut game = Gameplay::default();
     let id = game.spawn(Entity {
