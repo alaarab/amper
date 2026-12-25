@@ -5,7 +5,7 @@ use crate::{
 };
 use amper_edit::{Document, Entity, History, SceneAdapter, Transform};
 use glam::{Quat, Vec3};
-use koob::{Case, Script, Value};
+use koob::{Script, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Position, rotation and scale, one after another, as a `Place` has them.
@@ -248,21 +248,26 @@ impl View {
     }
 }
 
+koob::cases! {
+    /// What a command is for. The names and their order are those of the rules' `Act`.
+    #[allow(non_camel_case_types)]
+    pub(crate) enum Act { play, blend, audio, spatial, stop, scene, signal, impulse }
+}
+
 /// A `Command` of the rules, field by field.
-pub(crate) type Command = (Case, i64, String, f64, [f32; 3]);
+pub(crate) type Command = (Act, i64, String, f64, [f32; 3]);
 
 /// What a command is for the engine, and the number of the object that it is for.
 pub(crate) fn effect((act, thing, name, value, at): Command) -> Option<(i64, Effect)> {
-    // In the order of the type `Act`.
-    let effect = match act.0 {
-        0 => Effect::Animate(name),
-        1 => Effect::Blend(name, value),
-        2 => Effect::Audio(name),
-        3 => Effect::Spatial(name, Vec3::from_array(at)),
-        4 => Effect::Stop(name),
-        5 => Effect::Scene(name),
-        6 => Effect::Signal(name),
-        _ => {
+    let effect = match act {
+        Act::play => Effect::Animate(name),
+        Act::blend => Effect::Blend(name, value),
+        Act::audio => Effect::Audio(name),
+        Act::spatial => Effect::Spatial(name, Vec3::from_array(at)),
+        Act::stop => Effect::Stop(name),
+        Act::scene => Effect::Scene(name),
+        Act::signal => Effect::Signal(name),
+        Act::impulse => {
             let axis = ["x", "y", "z"].iter().position(|axis| *axis == name)?;
             Effect::Impulse(axis, value as i64)
         }
