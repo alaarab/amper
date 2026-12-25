@@ -91,6 +91,23 @@ pub struct Mip {
     pub bytes: Vec<u8>,
 }
 
+impl Mip {
+    fn validate_rgba(&self) -> Result<(), Error> {
+        // The game may have made this one, or let go of its pixels.
+        let pixels = u64::from(self.width) * u64::from(self.height);
+        if pixels == 0 || pixels.checked_mul(4) != Some(self.bytes.len() as u64) {
+            return Err(format!(
+                "a level of {} by {} pixels has {} bytes",
+                self.width,
+                self.height,
+                self.bytes.len()
+            )
+            .into());
+        }
+        Ok(())
+    }
+}
+
 impl Texture {
     /// Heap payload reserved for the texture's name, mip descriptors and CPU pixels.
     pub fn heap_bytes(&self) -> usize {
@@ -182,18 +199,29 @@ impl Texture {
     }
 
     /// Builds missing smaller levels for an uncompressed image.
+    /// Leaves a texture with missing source pixels unchanged. Use
+    /// [Self::try_generate_mips] to handle that error.
     pub fn generate_mips(&mut self) {
+        let _ = self.try_generate_mips();
+    }
+
+    /// Builds missing smaller levels for an uncompressed image.
+    ///
+    /// # Errors
+    /// Returns an error if a level needed for downsampling lacks complete RGBA pixels.
+    pub fn try_generate_mips(&mut self) -> Result<(), Error> {
         amper_client_core::heap_scope!(Assets);
         if self.format.is_block_compressed() {
-            return;
+            return Ok(());
         }
         while let Some(mip) = self
             .mips
             .last()
             .filter(|mip| mip.width > 1 || mip.height > 1)
         {
-            self.mips.push(ktx::downsample(mip, self.usage));
+            self.mips.push(ktx::downsample(mip, self.usage)?);
         }
+        Ok(())
     }
 
     /// Limits the top level, keeping authored smaller levels when present.
@@ -211,9 +239,10 @@ impl Texture {
         } else if self.format.is_block_compressed() {
             return Err(format!("{} has no mip within the requested cap", self.name).into());
         } else {
-            let mut mip = self.mips.pop().ok_or("texture has no mips")?;
+            let source = self.mips.last().ok_or("texture has no mips")?;
+            let mut mip = ktx::downsample(source, self.usage)?;
             while mip.width.max(mip.height) > max {
-                mip = ktx::downsample(&mip, self.usage);
+                mip = ktx::downsample(&mip, self.usage)?;
             }
             self.mips.clear();
             self.mips.push(mip);
@@ -278,7 +307,7 @@ impl Texture {
             .map(|mip| bc::decode(self.format, self.usage, mip))
             .collect::<Result<Vec<_>, _>>()?;
         if self.mips.len() == 1 && (base.width > 1 || base.height > 1) {
-            mips[0] = ktx::downsample(&mips[0], self.usage);
+            mips[0] = ktx::downsample(&mips[0], self.usage)?;
         }
         Ok(self.decoded(mips))
     }

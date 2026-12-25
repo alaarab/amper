@@ -9,6 +9,10 @@ Serve assets with an `ETag` or a `Last-Modified` date. For cross-origin requests
 when the tag, the date and the length are the same as before and there is at least a tag or a date. Otherwise it stops the load and offers a reload. Unloading or replacing a GLB
 also cancels its animation sidecar download, including retries for the adjacent `.anim.json`.
 
+When CPU pixels may have been released, use `Texture::try_generate_mips` to
+detect missing pixels. `generate_mips` leaves the texture unchanged in that
+case. `cap_size` returns an error if it needs those pixels to build a level.
+
 ## Renderer specification
 
 {{#include ../../docs/specs/client.md:asset-formats}}
