@@ -1,5 +1,28 @@
 # Controllers and remapping
 
+## Bind a key
+
+In a client game, load an action map once in the constructor. Use physical
+key names such as `ArrowLeft`, `KeyR` and `Space`. Keep the returned
+`amper_client::input::ActionId` on your game.
+
+```rust,ignore
+use amper_client::DataPath;
+const ACTIONS: &[u8] = br#"{"contexts":{"play":{"actions":{
+    "jump":{"kind":"button","bindings":[{"device":"keyboard_mouse","control":"Space"}]}
+}}}}"#;
+cx.input.load_actions(&DataPath::from_bytes("actions.json", ACTIONS, 0))?;
+let jump = cx.input.action("jump");
+```
+
+The client samples input before `Game::simulate`. For one update per frame,
+`cx.input.state().get(self.jump).edges.pressed` counts presses and
+`cx.input.state().held(self.jump)` reports the current hold. For a fixed
+tick, [consume the latch](the-frame.md#read-input-on-a-local-tick) instead.
+See [Play four local games](local-games.md) for a complete action map and tests.
+
+## Sticks, drag pads and ties
+
 An on-screen stick measures displacement from its centre. A drag pad starts
 at zero wherever the finger lands and measures travel from that point.
 

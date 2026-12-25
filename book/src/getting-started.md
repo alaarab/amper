@@ -63,7 +63,9 @@ are in [Start a project](project-manager.md).
 Examples are small programs inside the engine repository. Each shows one part of the engine. They are not projects
 to copy: a starter or the crate in the next section is.
 
-Four programs in `crates/amper_client/examples/` show the client at work.
+Start with these four programs in `crates/amper_client/examples/`.
+For complete single-player games with controls and replay tests, see
+[Play four local games](local-games.md).
 
 `hello_window` opens a window, clears it to a dark blue and draws the words "Hello, Amper":
 
@@ -155,11 +157,15 @@ between launches. Cargo applies patches only from the root `Cargo.toml` of the
 game's workspace, so add the `[patch.crates-io]` line there and keep its
 `branch` or `tag` the same as the engine dependency's.
 
-If you have the engine checked out next to your game, a path dependency is faster and works offline:
+For a checkout next to your game, use local paths for both entries.
+After Cargo has cached the registry dependencies you can also build offline:
 
 ```toml
 [dependencies]
 amper_client = { path = "../amper/crates/amper_client" }
+
+[patch.crates-io]
+wgpu-hal = { path = "../amper/vendor/wgpu-hal" }
 ```
 
 Put this in `src/main.rs`:
@@ -198,6 +204,10 @@ impl Game for MyGame {
     fn ui(&mut self, _: &mut UiCx<'_>) {}
 }
 ```
+
+Choose a stable, nonempty `settings_key` using only ASCII letters, digits,
+hyphens and underscores. A display title such as `"My Game"` contains a space
+and cannot double as the key.
 
 Run it with `cargo run`. The window clears to the colour set in `MyGame::new` and stays open until you close it.
 `app::run` creates the window, the GPU device and every presentation subsystem, then calls the three hooks once per

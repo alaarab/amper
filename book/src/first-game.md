@@ -22,11 +22,12 @@ the [UI](ui.md) draws it separately. Close the window to return to the terminal.
 cargo run -p amper_client --features net --example practice
 ```
 
-Move the player, then close the window. In `practice/main.rs`, find where
+Move with WASD or the left stick, then close the window. In `practice/main.rs`, find where
 the movement axis becomes input for a simulation tick.
 
 ```rust,ignore
-{{#include ../../crates/amper_client/examples/practice/main.rs:91:92}}
+move_x: (movement.x * 127.0).round() as i8,
+move_z: (movement.y * 127.0).round() as i8,
 ```
 
 Negate `movement.x` in the first line and rerun the command. Left and right
@@ -39,5 +40,7 @@ Follow `move_x` into `practice/rules.rs`. The rules receive a number, so
 they can step the world without reading a keyboard or opening a window.
 [The frame](the-frame.md) explains when the client draws that world.
 
+For a local game with keyboard controls, a HUD and a scripted playthrough,
+try [four small games](local-games.md).
 To change what the player sees, try [lighting a scene](your-first-scene.md).
 To see how inputs reach a remote server, run [the networked example](deterministic-rules-and-netcode.md#the-networked-example-net_game).

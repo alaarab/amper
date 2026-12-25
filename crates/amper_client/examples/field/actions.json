@@ -1,0 +1,14 @@
+{
+  "contexts": {
+    "play": {
+      "actions": {
+        "left":  {"kind":"button", "bindings":[{"device":"keyboard_mouse","control":"ArrowLeft"}]},
+        "right": {"kind":"button", "bindings":[{"device":"keyboard_mouse","control":"ArrowRight"}]},
+        "up":    {"kind":"button", "bindings":[{"device":"keyboard_mouse","control":"ArrowUp"}]},
+        "down":  {"kind":"button", "bindings":[{"device":"keyboard_mouse","control":"ArrowDown"}]},
+        "play":  {"kind":"button", "bindings":[{"device":"keyboard_mouse","control":"Space"}]},
+        "reset": {"kind":"button", "bindings":[{"device":"keyboard_mouse","control":"KeyR"}]}
+      }
+    }
+  }
+}

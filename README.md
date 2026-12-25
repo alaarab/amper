@@ -79,6 +79,10 @@ cargo build --locked -p amper_client --features net-server \
 
 `lit_scene` and `skinned_character` can also render one frame to a PNG without a window (`-- --screenshot FILE`).
 
+[Play four local games](book/src/local-games.md) covers a sliding puzzle, a lunar
+landing, a slalom and a strategy game. Each has replay tests and a frame benchmark.
+Start with `cargo run -p amper_client --example ice_mail`.
+
 More programs live in `crates/amper_client/examples/`. The `practice` example is a small playable match against
 bots and needs the `net` feature (it opens a window, so it needs a display and a GPU):
 
