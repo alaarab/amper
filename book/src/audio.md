@@ -4,6 +4,10 @@ Choose a bus for each sound and set limits for overlapping cues. On the web, che
 
 {{#include ../../docs/specs/client.md:audio}}
 
+`Audio::output_callbacks()` returns a wrapping count of mixer callbacks.
+Compare two readings to check whether the output is pulling samples.
+Silence and muting still advance the count. Without a mixer it returns `None`.
+
 ## Keep a large bank small in memory
 
 A decoded clip takes many times the memory of its file. When one match needs
