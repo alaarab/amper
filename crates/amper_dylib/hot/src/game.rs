@@ -806,7 +806,10 @@ impl Gameplay {
                     &Cuboid::new(vector![x, y, z]),
                     rb.position(),
                     p.a.into(),
-                    QueryFilter::default().exclude_rigid_body(h),
+                    QueryFilter::default()
+                        .exclude_rigid_body(h)
+                        .exclude_sensors()
+                        .groups(self.world.colliders[*rb.colliders().first()?].collision_groups()),
                     |_| {},
                 );
                 p.a = (rb.translation() + motion.translation).into();
@@ -1613,6 +1616,36 @@ fn parallel_layout_preserves_prefixes() {
     for (i, bytes) in parts.iter().enumerate() {
         assert_eq!(bytes, &[i as u8, 0, 0]);
     }
+}
+
+#[test]
+fn character_crosses_triggers_and_filtered_colliders_before_hitting_a_wall() {
+    let mut game = Gameplay::default();
+    let id = game.spawn(Entity {
+        body: Some((CHARACTER, [0.25; 3])),
+        ..Default::default()
+    });
+    let body = game.sim.entities[&id].handle.unwrap();
+    let collider = game.world.bodies[body].colliders()[0];
+    let groups = InteractionGroups::new(Group::GROUP_1, Group::GROUP_1);
+    game.world.colliders[collider].set_collision_groups(groups);
+    for (x, sensor, group) in [
+        (1., true, Group::GROUP_1),
+        (2., false, Group::GROUP_2),
+        (3., false, Group::GROUP_1),
+    ] {
+        game.world.colliders.insert(
+            ColliderBuilder::cuboid(0.125, 2., 2.)
+                .translation(vector![x, 0., 0.])
+                .sensor(sensor)
+                .collision_groups(InteractionGroups::new(group, group)),
+        );
+    }
+    game.world.sync_queries();
+    game.begin(&Map::new(), 0, false);
+    let mut movement = request(id, 0).at([4., 0., 0.]).scalar(1. / 60.);
+    game.apply(MOVE, &mut movement).unwrap();
+    assert!((2.5..2.63).contains(&movement.a[0]), "{:?}", movement.a);
 }
 
 #[test]

@@ -63,7 +63,8 @@
    pulses on Space. A custom host can set other keys with Reload::action.
 6. BODY takes FIXED, DYNAMIC or CHARACTER as key and box half extents
    in `.at`. FORCE applies a force vector times seconds in `.scalar`.
-   MOVE takes displacement and seconds. Read the resulting position
+   MOVE takes displacement and seconds. It ignores triggers and respects
+   the character collider’s collision groups. Read the resulting position
    from a and ground contact from value. RAY takes origin, direction
    and max distance in at, with and scalar. Use entity 0 or a body to
    ignore. Read the hit entity, point, normal and distance from entity,
