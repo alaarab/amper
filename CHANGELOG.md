@@ -7,6 +7,16 @@ change a JSON key.
 
 ## [Unreleased]
 
+### Added
+
+- `amper_koob` runs a game's rules in Koob, a compiled language with the syntax of TypeScript. `Rules::poll` takes in
+  a change while the game runs and keeps its state. `amper_koob_build` makes the rules a part of the game, for
+  browsers, phones, Windows and macOS. See the book's "Write a game's rules in Koob".
+- `amper agent` has a `reload` tool, which calls the new `Game::agent_reload` on a game that it holds.
+- `SceneAdapter::move_many` sets many poses at once.
+
+## [0.3.23] - 2026-12-24
+
 **A game that updates itself with `amper_update` must call `amper_update::recover(&install)` as the first thing in
 `main`.** Without that call an update that is cut short can still leave the game broken or, on Windows, without its
 program. `plan` logs a warning once when the running game never called it. See "Finish or repair an update at the start"
@@ -199,11 +209,6 @@ in the self-update chapter.
 
 ### Added
 
-- `amper_koob` runs a game's rules in Koob, a compiled language with the syntax of TypeScript. `Rules::poll` takes in
-  a change while the game runs and keeps its state. `amper_koob_build` makes the rules a part of the game, for
-  browsers, phones, Windows and macOS. See the book's "Write a game's rules in Koob".
-- `amper agent` has a `reload` tool, which calls the new `Game::agent_reload` on a game that it holds.
-- `SceneAdapter::move_many` sets many poses at once.
 - `Input::pointer_touch` returns the finger that stands in for the mouse.
 - `RenderStatus::warmup_progress` tells a loading screen how many steps of the renderer's warm-up are finished, of how
   many.

@@ -81,6 +81,7 @@ run_one() {
   done
   [ "$example" = hello_window ] && intro_pass "$example" "$id"
   [ "$example" = touch_controls ] && save_pass "$example" "$id"
+  [ "$example" = sign_in ] && input_pass "$example" "$id"
   return 0
 }
 # hello_window again with the startup intro on: a screenshot while the intro plays, then a
@@ -88,6 +89,14 @@ run_one() {
 # and the geometry lines a single Metal sublayer.
 intro_pass() {
   python3 ci/ios-intro.py "$udid" "$2" "$out/$1-intro"
+}
+# sign_in once more: sound stops for an interruption and returns with the player, and the focused
+# text field takes what the on-screen keyboard sends (ci/ios-input.py). The screenshot shows the text.
+input_pass() {
+  xcrun simctl launch "$udid" "$2" >/dev/null; sleep 8
+  xcrun simctl io "$udid" screenshot "$out/$1-keyboard.png"
+  PYTHONPATH=$(xcrun lldb -P) xcrun python3 ci/ios-input.py "$udid" "$2" "$out/$1" 2>&1 | tee "$out/$1-input.txt"
+  xcrun simctl terminate "$udid" "$2"
 }
 # touch_controls counts how often it is put in the background and saves in its suspend hook. Close
 # it there, as iOS does when it needs the memory: the count must be on disk, and the next start
@@ -152,6 +161,6 @@ run_sim() {
   for example in "$@"; do run_one "$example"; done
 }
 export SIMCTL_CHILD_RUST_BACKTRACE=1 SIMCTL_CHILD_RUST_LOG=info
-export -f run_sim run_one intro_pass save_pass put_away alive background; export udid out CARGO_TARGET_DIR
+export -f run_sim run_one intro_pass input_pass save_pass put_away alive background; export udid out CARGO_TARGET_DIR
 ${AMPER_SIM_WRAPPER:-} bash -c 'run_sim "$@"' run_sim "${examples[@]}"
 echo "ios-sim: ${examples[*]} launched and resumed; screenshots in $out"

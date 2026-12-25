@@ -197,6 +197,31 @@ and adding one `[patch.crates-io]` line for `wgpu-hal` to the root `Cargo.toml` 
   `AccessibilitySettings::screen_shake` is now a `ScreenShake` instead of an `f32`: use
   `f32::from(level)` for the old strength. Saved numbers load as the nearest level.
 
+## 0.3.23
+
+Tagged `v0.3.23`. Move from `v0.3.22` by changing the tag, **including** the `wgpu-hal` line under
+`[patch.crates-io]`.
+
+A game must change this:
+
+- **Call `amper_update::recover(&install)` as the first thing in `main`** if the game updates itself with
+  `amper_update`. Without it, an update that is cut short can leave the game broken. `plan` warns once in the log when
+  the call is missing.
+- Add the new fields to `Node2D` and `Tile` if you build them with every field written out, or use
+  `..Default::default()`.
+- A page on WebGL2 whose material textures come from `ModuleTexture::from_source` starts in stages. Wait for
+  `pipelines_warm` before the first match, as on WebGPU.
+
+Worth using:
+
+- `RenderSetup::warm_first` opens the scene behind a menu as soon as its own materials are built. The others follow
+  while the menu is on screen.
+- `Audio::set_compact_samples` keeps decoded sounds in half the memory.
+- `settings::reduced_motion` tells a game what the system prefers before its first start.
+
+Sound after an interruption, such as a phone call, and typing on the on-screen keyboard were checked in the iPhone
+simulator. They were not tried on a real iPhone or iPad yet.
+
 ## 0.3.22
 
 Tagged `v0.3.22`. Move from `v0.3.21` by changing the tag, **including** the `wgpu-hal` line under
