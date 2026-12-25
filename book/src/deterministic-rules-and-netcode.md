@@ -478,7 +478,9 @@ carries the exact state of that seat in `Fixed::local`. The session compares it 
 differ it restores the server's state and replays the inputs the server has not answered yet. In this game the
 replay lands exactly, because the seat depends on nothing else.
 
-`present` draws the local seat from the predictor's two most recent checkpoints, blended by the input fraction:
+`present` draws the local seat from the predictor's two most recent checkpoints, blended by the input fraction.
+When a stall exhausts the prediction window, the blend holds the latest
+checkpoint until prediction resumes.
 
 ```rust,ignore
 let position =
