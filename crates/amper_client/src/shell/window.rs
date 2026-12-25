@@ -1401,17 +1401,18 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
             #[cfg(not(target_arch = "wasm32"))]
             |cx| {
                 if let Some(frame) = first {
-                    let launch = crate::intro::prepare(cx.audio, muted || self.skip_intro)
-                        .and_then(|sound| {
-                            if let Err(error) = surface.intro_frame(window, frame) {
-                                if let Some(sound) = sound {
-                                    cx.audio.release_media(sound);
-                                }
-                                return Err(error);
+                    // Android starts the sting with the animation after blocking setup.
+                    let silent = muted || self.skip_intro || cfg!(target_os = "android");
+                    let launch = crate::intro::prepare(cx.audio, silent).and_then(|sound| {
+                        if let Err(error) = surface.intro_frame(window, frame) {
+                            if let Some(sound) = sound {
+                                cx.audio.release_media(sound);
                             }
-                            self.sting = crate::intro::play(cx.audio, sound)?;
-                            surface.animate()
-                        });
+                            return Err(error);
+                        }
+                        self.sting = crate::intro::play(cx.audio, sound)?;
+                        surface.animate()
+                    });
                     if let Err(error) = launch {
                         if let Some(voice) = self.sting.take() {
                             cx.audio.stop(voice, 0.15);
@@ -1646,16 +1647,19 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
                 mark_renderer(&renderer, &confirmed, renderer_started);
             }
         }
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(any(target_arch = "wasm32", target_os = "android"))]
         if surface.playing() {
-            if !self.skip_intro
-                && let Some(audio) = runtime.audio_for_gestures().upgrade()
-            {
+            if !self.skip_intro {
                 // One-shots are dropped while WebAudio is locked, never replayed later.
                 let muted = runtime.settings_mut().audio.mute_unfocused && !self.focused;
-                let mut audio = audio.borrow_mut();
-                match crate::intro::prepare(&mut audio, muted)
-                    .and_then(|sound| crate::intro::play(&mut audio, sound))
+                #[cfg(target_arch = "wasm32")]
+                let mixer = runtime.audio_for_gestures().upgrade().expect("live mixer");
+                #[cfg(target_arch = "wasm32")]
+                let audio = &mut *mixer.borrow_mut();
+                #[cfg(target_os = "android")]
+                let audio = runtime.audio_mut();
+                match crate::intro::prepare(audio, muted)
+                    .and_then(|sound| crate::intro::play(audio, sound))
                 {
                     Ok(voice) => self.sting = voice,
                     Err(error) => surface.abandon_intro(&error),

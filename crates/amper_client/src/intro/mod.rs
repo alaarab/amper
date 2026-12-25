@@ -393,8 +393,8 @@ impl Player {
             area,
         })
     }
-    #[cfg(target_arch = "wasm32")]
-    /// Begin the browser timeline after blocking setup on the coal frame.
+    #[cfg(any(target_arch = "wasm32", target_os = "android"))]
+    /// Begin the timeline after blocking setup on the coal frame.
     pub(crate) fn resume(&mut self) {
         self.start = Some(Instant::now());
     }

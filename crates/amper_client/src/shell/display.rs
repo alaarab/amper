@@ -708,7 +708,7 @@ impl SurfaceGpu {
         self.intro.is_some()
     }
 
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(any(target_arch = "wasm32", target_os = "android"))]
     pub(super) fn resume_intro(&mut self) {
         if let Some(intro) = &mut self.intro {
             intro.resume();
@@ -777,6 +777,16 @@ impl SurfaceGpu {
 
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn animate(&mut self) -> Result<(), Error> {
+        self.animate_for(cfg!(target_os = "android"))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn animate_for(&mut self, android: bool) -> Result<(), Error> {
+        // Android destroys the native window when suspended returns. A
+        // thread blocked in acquire cannot guarantee to return it in time.
+        if android {
+            return Ok(());
+        }
         if let Some(player) = self.intro.take() {
             self.worker = Some(crate::intro::Worker::spawn(
                 &mut self.surface,
@@ -1725,6 +1735,15 @@ fn intro_surface_retry_reconfigure_and_suspend() {
                 .unwrap()
                 .unwrap();
             surface.intro_frame(&window, frame).unwrap();
+            // Android must be able to destroy the window immediately, even
+            // before the first game acquisition would retire a presenter.
+            surface.animate_for(true).unwrap();
+            assert!(surface.worker.is_none() && surface.surface.is_some());
+            surface.stop_presenting(true);
+            assert!(surface.worker.is_none() && surface.surface.is_none());
+            surface.restore(&window).unwrap();
+            assert!(surface.intro.is_some());
+            surface.resize([480, 270], &window);
             surface.animate().unwrap();
             surface.resize(original, &window);
             assert!(surface.dirty);

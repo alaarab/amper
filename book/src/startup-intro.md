@@ -49,11 +49,15 @@ keeps its own styling. Keep coal for a seamless transition into the intro.
 
 ## Platform behavior
 
-Native builds present coal and lend the surface to a rendering thread during
+Native builds other than Android present coal and lend the surface to a rendering thread during
 game construction and renderer setup. The thread keeps presenting at 30 fps
 during a long load. The first game acquisition takes back
 the surface, pipeline and clock. The shell composites the remaining animation
 over the game before presenting.
+
+Android keeps the surface on the event-loop thread so it can release the
+window before suspension returns. It shows coal during synchronous setup,
+then starts the animation and sound together.
 
 In the browser the shell yields after presenting coal. The synchronous game
 factory and initial renderer setup run while that still frame is on screen.
