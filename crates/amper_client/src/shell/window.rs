@@ -2798,12 +2798,31 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> Applicat
         if self.live.is_some() {
             return;
         }
+        // Android took the window with the suspend, also while startup still warms the renderer.
+        #[cfg(target_os = "android")]
+        if self.window.is_none()
+            && let Some(display) = self.started.as_ref().map(|s| s.confirmed.clone())
+        {
+            match self.create_window(event_loop, &display) {
+                Ok(window) => self.window = Some(window),
+                Err(error) => {
+                    self.fail(event_loop, error);
+                    return;
+                }
+            }
+        }
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(started) = &mut self.started
             && let Some(window) = &self.window
         {
             if self.surface_requested {
                 return;
+            }
+            // Time in the background is not a stalled GPU.
+            if let Some(warming) = &mut self.warming
+                && warming.batches.submitted.is_some()
+            {
+                warming.batches.submitted = Some(std::time::Instant::now());
             }
             self.surface_requested = true;
             if let Err(error) = started.surface.restore(window) {
