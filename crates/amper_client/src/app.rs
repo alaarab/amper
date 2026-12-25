@@ -1877,6 +1877,11 @@ impl<G: Game> Runtime<G> {
         self.text.sync(window, &self.ui);
     }
 
+    #[cfg(target_os = "ios")]
+    pub(crate) fn begin_ios_input(&mut self) {
+        self.ios_text.begin_frame(&mut self.ui, &mut self.input);
+    }
+
     #[cfg(target_arch = "wasm32")]
     pub(crate) fn begin_web_input(&mut self, ime: &mut crate::ui::WebIme) {
         ime.begin_frame(&mut self.ui, &mut self.input);

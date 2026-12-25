@@ -2231,7 +2231,7 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
                 .device
                 .poll(crate::render::wgpu::PollType::Poll);
         }
-        // Commit the DOM snapshots before sampling keys or dispatching a click
+        // Commit host text edits before sampling keys or dispatching a click
         // that can move focus away from the field they were typed into.
         let block_edits = self.intro_input.editing_blocked(live.surface.playing());
         #[cfg(target_arch = "wasm32")]
@@ -2241,6 +2241,10 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
             } else {
                 live.runtime.begin_web_input(ime);
             }
+        }
+        #[cfg(target_os = "ios")]
+        if !block_edits {
+            live.runtime.begin_ios_input();
         }
         live.runtime.frame(
             &mut live.clock,

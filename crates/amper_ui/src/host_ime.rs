@@ -93,7 +93,8 @@ mod mirror {
     }
 
     /// Keeps the field being edited and a native text field in step, like `WebIme` does with
-    /// a browser's input element. Call [`HostIme::sync`] once a frame after layout.
+    /// a browser's input element. Call [`HostIme::begin_frame`] before sampling input
+    /// and [`HostIme::sync`] after layout.
     #[derive(Default)]
     pub struct HostIme {
         focused: Option<NodeRef>,
@@ -106,10 +107,15 @@ mod mirror {
     }
 
     impl HostIme {
+        /// Import native edits and Return before a queued tap can move focus.
+        pub fn begin_frame(&mut self, ui: &mut Ui, input: &mut Input, host: &mut dyn TextHost) {
+            ui.host_input(|ui| self.pull(ui, input, host));
+        }
+
         /// Takes the native field's edits, moves it to the field being edited and writes
         /// the game's changes back. Return taps Enter into the action map, as Accept.
         pub fn sync(&mut self, ui: &mut Ui, input: &mut Input, host: &mut dyn TextHost) {
-            ui.host_input(|ui| self.pull(ui, input, host));
+            self.begin_frame(ui, input, host);
             if self.focused.is_some() && ui.editing_node() == self.focused && host.dismissed() {
                 ui.end_editing();
             }
@@ -479,6 +485,33 @@ mod tests {
         ui.input(crate::UiInput::Pointer(glam::Vec2::new(1000., 600.)));
         ui.input(crate::UiInput::Press);
         assert_eq!(ui.editing_node(), Some(pass));
+    }
+
+    #[test]
+    fn a_paste_and_return_reach_the_form_before_a_queued_tap_closes_it() {
+        use winit::event::TouchPhase;
+        let (mut ui, screen, mut input) = form(SIGN_IN);
+        let mut ime = HostIme::default();
+        let mut host = Fake::default();
+        let actions = crate::MenuActions::new(&input);
+        ui.focus(ui.node(screen, "user").unwrap());
+        ime.sync(&mut ui, &mut input, &mut host);
+        host.type_in(false, "last edit", 9);
+        host.returned = true;
+        for phase in [TouchPhase::Started, TouchPhase::Ended] {
+            input.queue_touch(1, phase, glam::Vec2::new(1000., 600.));
+        }
+        ime.begin_frame(&mut ui, &mut input, &mut host);
+        input.sample(amper_client_core::FrameTime::default());
+        actions.dispatch(&input, &mut ui);
+        assert_eq!(input.state().pressed(input.action("ui_accept")), 1);
+        assert!(!ui.is_editing());
+        let user = ui.model().find("user").unwrap();
+        assert_eq!(ui.model().text(user), Some("last edit"));
+        ime.sync(&mut ui, &mut input, &mut host);
+        input.sample(amper_client_core::FrameTime::default());
+        assert_eq!(input.state().pressed(input.action("ui_accept")), 0);
+        assert_eq!(host.blurred, 1);
     }
 
     #[test]

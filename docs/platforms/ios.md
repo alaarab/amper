@@ -80,7 +80,8 @@ dictation, autocorrection for ordinary text, and password AutoFill from
 iCloud Keychain and installed password managers. The client mirrors text and
 selection both ways each frame, so typing, a paste or an AutoFill lands in the
 game's field and its bound slot, and a field the game clears empties the
-native one. Return taps Enter into the action map, as Accept.
+native one. The client imports edits before it handles a tap or submission
+in the same frame. Return taps Enter into the action map, as Accept.
 
 Each native field's content type comes from the game field's `autofill`
 property (`username`, `password`, `new_password`), and a masked field uses
