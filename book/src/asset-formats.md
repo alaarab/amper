@@ -6,7 +6,8 @@ Use the [art pipeline](art-pipeline.md) to produce a model, then check its mesh 
 
 Serve assets with a strong `ETag` and expose that header to the browser for cross-origin requests.
 After an interruption, the loader continues a partial file only when the strong tag and length
-metadata match. Otherwise it stops the load and offers a reload.
+metadata match. Otherwise it stops the load and offers a reload. Unloading or replacing a GLB
+also cancels its animation sidecar download, including retries for the adjacent `.anim.json`.
 
 ## Renderer specification
 

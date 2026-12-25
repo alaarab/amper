@@ -99,7 +99,11 @@ impl Download {
     /// Asks until the server answers. None if an `optional` file is missing.
     pub(super) async fn open(mut self, optional: bool) -> Result<Option<Opened>, Error> {
         loop {
-            let error = match self.request().await {
+            let response = self.request().await;
+            if self.signal.as_ref().is_some_and(AbortSignal::aborted) {
+                return Err(crate::io::SUPERSEDED.into());
+            }
+            let error = match response {
                 Ok(response) if optional_sidecar_missing(optional, response.status()) => {
                     return Ok(None);
                 }

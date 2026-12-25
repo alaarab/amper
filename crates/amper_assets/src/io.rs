@@ -83,6 +83,23 @@ pub(crate) fn parse_sidecar(path: &Path, bytes: &[u8]) -> Result<AnimSidecar, Er
     }
 }
 
+/// The model and either kind of sidecar share a cancellation signal. A
+/// response may already be queued when the model is unloaded.
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) async fn requested_sidecar<S>(
+    path: &Path,
+    optional: bool,
+    signal: &S,
+    cancelled: impl Fn(&S) -> bool,
+    fetch: impl AsyncFnOnce(&S, bool) -> Result<Option<Vec<u8>>, Error>,
+) -> Result<Option<AnimSidecar>, Error> {
+    let bytes = fetch(signal, optional).await?;
+    if cancelled(signal) {
+        return Err(SUPERSEDED.into());
+    }
+    bytes.map(|bytes| parse_sidecar(path, &bytes)).transpose()
+}
+
 pub(crate) fn is_pack(path: &Path) -> bool {
     path.extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("zpak") || e.eq_ignore_ascii_case("apak"))
@@ -155,6 +172,33 @@ mod tests {
     fn only_passing_trouble_is_tried_again() {
         assert!([408, 429, 500, 503].into_iter().all(retriable));
         assert!(![200, 403, 404, 410].into_iter().any(retriable));
+    }
+
+    #[test]
+    fn cancelled_sidecars_discard_even_a_completed_response_before_parsing() {
+        use std::{
+            cell::Cell,
+            task::{Context, Poll, Waker},
+        };
+        for optional in [true, false] {
+            let cancelled = Cell::new(false);
+            let load = requested_sidecar(
+                Path::new("model.anim.json"),
+                optional,
+                &cancelled,
+                Cell::get,
+                async |signal: &Cell<bool>, missing_ok| {
+                    assert_eq!(missing_ok, optional);
+                    signal.set(true);
+                    Ok(Some(b"not JSON".to_vec()))
+                },
+            );
+            let mut cx = Context::from_waker(Waker::noop());
+            let Poll::Ready(Err(error)) = std::pin::pin!(load).as_mut().poll(&mut cx) else {
+                panic!("cancelled sidecar should fail immediately")
+            };
+            assert_eq!(error.to_string(), SUPERSEDED);
+        }
     }
 
     #[test]
