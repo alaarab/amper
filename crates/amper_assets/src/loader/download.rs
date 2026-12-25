@@ -281,6 +281,7 @@ fn read(response: &Response) -> Result<(ReadableStreamDefaultReader, Version), E
     let headers = response.headers();
     let version = Version {
         etag: headers.get("etag").map_err(js_error)?,
+        modified: headers.get("last-modified").map_err(js_error)?,
         total: headers
             .get("content-length")
             .map_err(js_error)?

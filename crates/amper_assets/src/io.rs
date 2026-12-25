@@ -115,23 +115,16 @@ pub(crate) fn optional_sidecar_missing(optional: bool, status: u16) -> bool {
 #[derive(PartialEq)]
 pub(crate) struct DownloadVersion {
     pub etag: Option<String>,
+    pub modified: Option<String>,
     pub total: Option<u64>,
 }
 
 #[cfg(any(target_arch = "wasm32", test))]
 impl DownloadVersion {
+    /// A matching length alone says nothing about the bytes already decoded.
+    /// A weak tag will do: servers that compress on the fly send only those.
     pub fn can_continue(&self, next: &Self, received: u64) -> bool {
-        // A matching length alone says nothing about a prefix already decoded.
-        self == next
-            && (received == 0
-                || self
-                    .etag
-                    .as_deref()
-                    .and_then(|tag| tag.strip_prefix('"')?.strip_suffix('"'))
-                    .is_some_and(|tag| {
-                        tag.bytes()
-                            .all(|b| b == b'!' || (0x23..=0x7e).contains(&b) || b >= 0x80)
-                    }))
+        self == next && (received == 0 || self.etag.is_some() || self.modified.is_some())
     }
 }
 
@@ -146,26 +139,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn partial_downloads_need_the_same_strong_validator() {
-        let version = |tag: Option<&str>| DownloadVersion {
-            etag: tag.map(String::from),
+    fn partial_downloads_need_a_matching_tag_or_date() {
+        let version = |etag: Option<&str>, modified: Option<&str>| DownloadVersion {
+            etag: etag.map(String::from),
+            modified: modified.map(String::from),
             total: Some(1024),
         };
-        for tag in [
-            None,
-            Some("W/\"a\""),
-            Some("unquoted"),
-            Some("\"a\", \"b\""),
-        ] {
-            assert!(!version(tag).can_continue(&version(tag), 512));
-            assert!(version(tag).can_continue(&version(tag), 0));
+        let date = Some("Tue, 01 Dec 2026 10:00:00 GMT");
+        let bare = version(None, None);
+        assert!(!bare.can_continue(&version(None, None), 512));
+        assert!(bare.can_continue(&version(None, None), 0));
+        for (etag, modified) in [(Some("\"a\""), None), (Some("W/\"a\""), None), (None, date)] {
+            let first = version(etag, modified);
+            assert!(first.can_continue(&version(etag, modified), 512));
+            assert!(!first.can_continue(&version(Some("\"b\""), modified), 512));
+            assert!(!first.can_continue(&bare, 512));
+            let mut shorter = version(etag, modified);
+            shorter.total = Some(1023);
+            assert!(!first.can_continue(&shorter, 512));
         }
-        let first = version(Some("\"a\""));
-        assert!(first.can_continue(&version(Some("\"a\"")), 512));
-        assert!(!first.can_continue(&version(Some("\"b\"")), 512));
-        let mut shorter = version(Some("\"a\""));
-        shorter.total = Some(1023);
-        assert!(!first.can_continue(&shorter, 512));
+        let later = version(None, Some("Wed, 02 Dec 2026 10:00:00 GMT"));
+        assert!(!version(None, date).can_continue(&later, 512));
     }
 
     #[test]
