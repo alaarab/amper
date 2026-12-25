@@ -156,7 +156,8 @@ for missed in session.mispredicted() {
 ```
 
 A prediction that no authoritative event confirms is reported once by `mispredicted()` after the newest snapshot
-has passed its tick by `SessionConfig::prediction_timeout` ticks (60 by default). The session tracks at most
+has passed its tick by `SessionConfig::prediction_timeout` ticks (60 by default). A zero timeout waits
+for the snapshot to reach the predicted tick. The session tracks at most
 `PREDICTION_CAPACITY` (64) unconfirmed keys and forgets them on `rejoin`. A keyed event with no pending
 prediction arrives as a `Receipt`, also on arrival.
 
