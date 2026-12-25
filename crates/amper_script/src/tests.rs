@@ -257,3 +257,13 @@ fn resource_transaction() {
         Some(1)
     );
 }
+
+#[test]
+fn shadowed_export_must_remain_writable() {
+    let error = Program::compile("export let x = 1;\nconst x = 2;")
+        .err()
+        .unwrap();
+    assert_eq!(error.line, 1);
+    assert!(error.message.contains("constant"));
+    assert!(Program::compile("const x = 2;\nexport let x = 1;").is_ok());
+}

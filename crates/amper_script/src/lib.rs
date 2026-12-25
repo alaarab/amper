@@ -199,6 +199,14 @@ impl Program {
         engine.run_ast_with_scope(&mut initial, &ast)?;
         let mut exports = Component::default();
         for (name, range, line) in names {
+            if initial.is_constant(name) == Some(true) {
+                return Err(Error {
+                    line,
+                    column: 1,
+                    module: None,
+                    message: format!("Export {name} is shadowed by a constant"),
+                });
+            }
             let mut f = initial
                 .get_value::<Dynamic>(name)
                 .and_then(field)
