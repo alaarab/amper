@@ -519,6 +519,11 @@ pub trait SceneAdapter {
     fn history_identity(&self, _id: &str) -> Option<u64> {
         None
     }
+    /// Set the poses of many entities at once, in ascending order of their ids. Returns `false`
+    /// and changes nothing if this adapter or one of the entities needs [`History::batch`].
+    fn move_many(&mut self, _moved: &[(&str, Transform)]) -> bool {
+        false
+    }
     /// Undo a removal, including a removal in a rolled-back batch.
     fn restore_removed(&mut self, id: &str, e: Entity) -> io::Result<()> {
         self.spawn(id, e)
@@ -861,6 +866,39 @@ impl SceneAdapter for JsonScene {
         self.edit_revision = self.edit_revision.wrapping_add(1);
         *old = e;
         Ok(())
+    }
+    fn move_many(&mut self, moved: &[(&str, Transform)]) -> bool {
+        /// Steps through the document and the moved entities together, both in order.
+        fn each<'d, T>(
+            mut doc: impl Iterator<Item = (&'d String, T)>,
+            moved: &[(&str, Transform)],
+            mut f: impl FnMut(&str, T, Transform) -> bool,
+        ) -> bool {
+            moved.iter().all(|(id, pose)| {
+                doc.find(|(key, _)| key.as_str() >= *id)
+                    .is_some_and(|(key, e)| key == id && f(key, e, *pose))
+            })
+        }
+        // An entity with children, a parent or a prefab has rules that `batch` checks.
+        let nested = self.entities.keys().any(|key| key.contains('/'));
+        let has_children = |id: &str| {
+            let child = format!("{id}/");
+            let mut after = self.entities.range(child.clone()..);
+            after.next().is_some_and(|(key, _)| key.starts_with(&child))
+        };
+        let alone =
+            |id: &str, e: &Entity| !e.local && e.prefab.is_none() && !(nested && has_children(id));
+        if !each(self.entities.iter(), moved, |id, e, pose| {
+            pose.valid() && alone(id, e)
+        }) {
+            return false;
+        }
+        each(self.entities.iter_mut(), moved, |_, e, pose| {
+            e.transform = pose;
+            true
+        });
+        self.edit_revision = self.edit_revision.wrapping_add(1);
+        true
     }
     fn spawn(&mut self, id: &str, e: Entity) -> io::Result<()> {
         if self.entities.contains_key(id) {

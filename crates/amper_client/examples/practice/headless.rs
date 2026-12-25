@@ -1,4 +1,4 @@
-use super::{Practice, app, config};
+use super::{Practice, app, config, rules::Moves};
 use amper_client::{
     Error,
     glam::Vec2,
@@ -11,17 +11,17 @@ const WARM_UP: u32 = 240;
 const FRAMES: u32 = 2400;
 const HZ: f64 = 120.0;
 
-pub fn run() -> Result<(), Error> {
+pub fn run(moves: Moves) -> Result<(), Error> {
     let mut args = std::env::args_os().skip(1);
     match args.next().as_deref().and_then(|arg| arg.to_str()) {
-        None => app::run(config(), |cx| Practice::new(cx, None)),
+        None => app::run(config(), move |cx| Practice::new(cx, None, moves)),
         Some("--headless") => {
             let profile = match args.next().as_deref().and_then(|arg| arg.to_str()) {
                 None => NetsimProfile::default(),
                 Some("--loss") => lossy(),
                 _ => return Err("expected --headless [--loss]".into()),
             };
-            let report = measure(profile)?;
+            let report = measure(profile, moves)?;
             println!(
                 "{} frames, {} authority ticks, {} predicted ticks, {} snapshots, {} receipts, {} remote cues",
                 report.frames,
@@ -43,7 +43,7 @@ pub fn run() -> Result<(), Error> {
         Some("--screenshot") => {
             let path = PathBuf::from(args.next().ok_or("expected --screenshot <file.png>")?);
             let frames = 48;
-            let mut client = scripted(NetsimProfile::default(), Gpu::Any, frames)?;
+            let mut client = scripted(NetsimProfile::default(), Gpu::Any, frames, moves)?;
             client.step(frames);
             client.try_screenshot()?.save_png(path)?;
         }
@@ -56,7 +56,7 @@ pub fn run() -> Result<(), Error> {
                 size: [960, 540],
                 ..HeadlessConfig::default()
             },
-            |cx| Practice::new(cx, Some(NetsimProfile::default())),
+            |cx| Practice::new(cx, Some(NetsimProfile::default()), moves),
         )?
         .run_agent()?,
         _ => return Err("expected --headless [--loss], --screenshot <file.png> or --agent".into()),
@@ -71,7 +71,12 @@ fn lossy() -> NetsimProfile {
     }
 }
 
-fn scripted(profile: NetsimProfile, gpu: Gpu, frames: u32) -> Result<Headless<Practice>, Error> {
+fn scripted(
+    profile: NetsimProfile,
+    gpu: Gpu,
+    frames: u32,
+    moves: Moves,
+) -> Result<Headless<Practice>, Error> {
     let mut client = Headless::new(
         HeadlessConfig {
             app: config(),
@@ -81,7 +86,7 @@ fn scripted(profile: NetsimProfile, gpu: Gpu, frames: u32) -> Result<Headless<Pr
             trace_capacity: frames as usize,
             ..HeadlessConfig::default()
         },
-        |cx| Practice::new(cx, Some(profile)),
+        |cx| Practice::new(cx, Some(profile), moves),
     )?;
     let actions = client.game().actions;
     for frame in 0..frames {
@@ -140,8 +145,8 @@ struct Report {
     ui_clicks: u32,
 }
 
-fn measure(profile: NetsimProfile) -> Result<Report, Error> {
-    let mut client = scripted(profile, Gpu::None, WARM_UP + FRAMES)?;
+fn measure(profile: NetsimProfile, moves: Moves) -> Result<Report, Error> {
+    let mut client = scripted(profile, Gpu::None, WARM_UP + FRAMES, moves)?;
     client.traces_mut().set_allocation_counter(allocator::count);
     let mut report = Report {
         frames: FRAMES,
@@ -235,13 +240,13 @@ fn measure(profile: NetsimProfile) -> Result<Report, Error> {
 
 #[test]
 fn practice_delivers_latched_commands_and_render_timed_cues() {
-    let clean = measure(NetsimProfile::default()).unwrap();
+    let measure = |profile| measure(profile, super::rules::BUILT_IN).unwrap();
+    let clean = measure(NetsimProfile::default());
     let delayed = measure(NetsimProfile {
         loss: 0.0,
         ..lossy()
-    })
-    .unwrap();
-    let impaired = measure(lossy()).unwrap();
+    });
+    let impaired = measure(lossy());
     for report in [&clean, &delayed, &impaired] {
         assert_eq!(report.authority_ticks, u64::from((WARM_UP + FRAMES) / 2));
         assert!(report.predicted_ticks >= report.authority_ticks - 30);

@@ -474,3 +474,30 @@ fn prefab_paths_must_be_relative() {
         );
     }
 }
+
+#[test]
+fn moving_many_is_all_or_nothing() {
+    use amper_edit::{Entity, JsonScene, SceneAdapter, Transform};
+    let at = |x| Transform::at(glam::Vec3::new(x, 0., 0.));
+    let all = ["a", "a!", "a/child", "b", "c"].map(|id| (id.to_owned(), Entity::default()));
+    let mut scene = JsonScene::new("game.json".into(), all.into());
+    let before = scene.entities.clone();
+    let mut flat = Transform::default();
+    flat.scale.x = 0.;
+    // A parent, an entity that isn't there, a pose that can't be, and the wrong order.
+    for bad in [
+        [("a", at(1.)), ("c", at(2.))],
+        [("b", at(1.)), ("bb", at(2.))],
+        [("b", at(1.)), ("c", flat)],
+        [("c", at(1.)), ("b", at(2.))],
+    ] {
+        assert!(!scene.move_many(&bad));
+        assert_eq!(scene.entities, before);
+    }
+    let revision = scene.edit_revision();
+    assert!(scene.move_many(&[("a!", at(1.)), ("c", at(2.))]));
+    assert_eq!(scene.entities["a!"].transform, at(1.));
+    assert_eq!(scene.entities["b"], before["b"]);
+    assert_eq!(scene.entities["c"].transform, at(2.));
+    assert_ne!(scene.edit_revision(), revision);
+}

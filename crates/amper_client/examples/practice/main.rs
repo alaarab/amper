@@ -1,7 +1,7 @@
 #![allow(clippy::disallowed_methods)]
 
 mod mesh;
-mod rules;
+pub mod rules;
 
 #[cfg(all(
     not(target_arch = "wasm32"),
@@ -23,14 +23,19 @@ use amper_client::{
     ui::ScreenId,
 };
 use amper_core::Rules;
-use rules::{ABILITY, BOTS, DODGE, Held, Replicator, SCALE, SEATS, World};
+use rules::{ABILITY, BOTS, DODGE, Held, Moves, Replicator, SCALE, SEATS, World};
 
 fn main() {
+    run(rules::BUILT_IN);
+}
+
+/// Runs the game with these rules.
+pub fn run(moves: Moves) {
     #[cfg(all(
         not(target_arch = "wasm32"),
         any(test, not(feature = "example-window-only"))
     ))]
-    if let Err(error) = headless::run() {
+    if let Err(error) = headless::run(moves) {
         eprintln!("{error}");
         std::process::exit(1);
     }
@@ -38,7 +43,7 @@ fn main() {
         target_arch = "wasm32",
         all(feature = "example-window-only", not(test))
     ))]
-    app::run(config(), |cx| Practice::new(cx, None));
+    app::run(config(), move |cx| Practice::new(cx, None, moves));
 }
 
 fn config() -> AppConfig {
@@ -103,6 +108,8 @@ struct Practice {
     link: Link,
     actions: Actions,
     aim: Vec2,
+    #[cfg(all(feature = "agent", debug_assertions))]
+    moves: Moves,
     /// A move the agent chose, held until its next one.
     #[cfg(all(feature = "agent", debug_assertions))]
     agent_move: Option<Vec2>,
@@ -206,7 +213,11 @@ fn first_frame_probe() -> bool {
 }
 
 impl Practice {
-    fn new(cx: &mut InitCx<'_>, netsim: Option<NetsimProfile>) -> Result<Self, Error> {
+    fn new(
+        cx: &mut InitCx<'_>,
+        netsim: Option<NetsimProfile>,
+        moves: Moves,
+    ) -> Result<Self, Error> {
         #[cfg(not(target_arch = "wasm32"))]
         if std::env::var_os("AMPER_PRACTICE_MENU_FIRST").is_some() {
             cx.menu_first();
@@ -228,10 +239,10 @@ impl Practice {
         Ok(Self {
             link: MatchLink::local(
                 LocalAuthority {
-                    world: World::new(&(), 1),
+                    world: World::new(&moves, 1),
                     replicator: Replicator,
                 },
-                World::new(&(), 1),
+                World::new(&moves, 1),
                 0,
                 SEATS,
                 rules::session_config(),
@@ -240,6 +251,8 @@ impl Practice {
             ),
             actions,
             aim: Vec2::ZERO,
+            #[cfg(all(feature = "agent", debug_assertions))]
+            moves,
             #[cfg(all(feature = "agent", debug_assertions))]
             agent_move: None,
             presenter: Arena::default(),
@@ -287,6 +300,10 @@ impl Game for Practice {
             _ => Vec2::ZERO,
         });
         Ok(())
+    }
+    #[cfg(all(feature = "agent", debug_assertions))]
+    fn agent_reload(&mut self) -> Result<String, String> {
+        (self.moves.reload)()
     }
     fn simulate(&mut self, cx: &mut SimCx<'_>) {
         #[cfg(all(feature = "agent", debug_assertions))]

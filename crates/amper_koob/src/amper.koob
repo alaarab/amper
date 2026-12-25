@@ -1,0 +1,108 @@
+// What Amper gives to a game's rules. Amper writes this file, so changes here don't last.
+//
+// The rules have an `interface World` with a `scene: Scene` and an `out: Command[]` in it, and
+//
+//     function start(): World
+//     function update(world: World, actions: Actions, seconds: number): World
+//
+// A list in the World whose items have a `thing: int` is a table: `enemies: Enemy[]` has a row
+// for each object in the scene with a component `Enemy`. Fields that the component has too are
+// the same in both, and the others belong to the rules alone. If there is a
+// `function newEnemy(): Enemy`, a new row starts as what that returns.
+
+interface Vec3 { x: number, y: number, z: number }
+interface Quat { x: number, y: number, z: number, w: number }
+interface Place { position: Vec3, rotation: Quat, scale: Vec3 }
+
+interface Scene {
+  // How many updates there were before this one.
+  tick: int
+  seed: int
+  // The objects by number. An object keeps its number for as long as it exists.
+  places: Place[]
+  // Their names in the scene, which are "" for a number that is free.
+  names: string[]
+  // The signals that anything sent during the last update.
+  signals: string[]
+  // The number of the object that `Amper.add` made last.
+  last: int
+  added: int[]
+  removed: int[]
+  free: int[]
+}
+
+// A scene without objects, for `start`.
+function Amper.scene(): Scene {
+  return { tick: 0, seed: 0, places: [], names: [], signals: [], last: 0, added: [], removed: [], free: [] }
+}
+
+// The state of each action, which is 0 for one that isn't active.
+interface Actions { names: string[], values: int[] }
+
+type Act = "play" | "blend" | "audio" | "spatial" | "stop" | "scene" | "signal" | "impulse"
+interface Command { act: Act, thing: int, name: string, value: number, at: Vec3 }
+
+function Amper.command(act: Act, thing: int, name: string, value: number): Command {
+  return { act: act, thing: thing, name: name, value: value, at: { x: 0, y: 0, z: 0 } }
+}
+// Commands go into `world.out`, as in `world.out.push(Amper.play(e.thing, "run"))`.
+function Amper.play(thing: int, clip: string): Command { return Amper.command("play", thing, clip, 0) }
+function Amper.blend(thing: int, clip: string, seconds: number): Command { return Amper.command("blend", thing, clip, seconds) }
+function Amper.audio(thing: int, sound: string): Command { return Amper.command("audio", thing, sound, 0) }
+function Amper.spatial(thing: int, sound: string, at: Vec3): Command {
+  let c = Amper.command("spatial", thing, sound, 0)
+  c.at = at
+  return c
+}
+function Amper.stop(thing: int, sound: string): Command { return Amper.command("stop", thing, sound, 0) }
+function Amper.level(path: string): Command { return Amper.command("scene", -1, path, 0) }
+function Amper.signal(thing: int, name: string): Command { return Amper.command("signal", thing, name, 0) }
+// `axis` is "x", "y" or "z".
+function Amper.impulse(thing: int, axis: string, value: int): Command { return Amper.command("impulse", thing, axis, value) }
+
+// Puts a new object into the scene. Its number is in `last` of what this returns. It gets the
+// component `Enemy` from a row in `enemies` that has this number as its `thing`.
+function Amper.add(scene: Scene, position: Vec3): Scene {
+  const place = { position: position, rotation: { x: 0, y: 0, z: 0, w: 1 }, scale: { x: 1, y: 1, z: 1 } }
+  if (scene.free.length > 0) {
+    scene.last = scene.free[scene.free.length - 1]
+    scene.free.pop()
+    scene.places[scene.last] = place
+  } else {
+    scene.last = scene.places.length
+    scene.places.push(place)
+    scene.names.push("")
+  }
+  scene.added.push(scene.last)
+  return scene
+}
+// Takes an object out of the scene, together with its rows, once this update is over.
+function Amper.remove(scene: Scene, thing: int): Scene {
+  scene.removed.push(thing)
+  return scene
+}
+
+function Amper.value(actions: Actions, name: string): int {
+  for (let i = 0; i < actions.names.length; i++) {
+    if (actions.names[i] == name) return actions.values[i]
+  }
+  return 0
+}
+function Amper.held(actions: Actions, name: string): boolean { return Amper.value(actions, name) != 0 }
+function Amper.heard(scene: Scene, signal: string): boolean { return scene.signals.includes(signal) }
+
+interface Dice { seed: int, tick: int, thing: int, which: int }
+// A number from 0 up to 1 that looks random. It is the same for the same object, update and
+// `which`, so a replay and every player get the same one.
+function Amper.random(scene: Scene, thing: int, which: int = 0): number {
+  const dice: Dice = { seed: scene.seed, tick: scene.tick, thing: thing, which: which }
+  return Math.abs(hash(dice) % 4503599627370496) / 4503599627370496
+}
+
+// How far a ray goes until it hits something, or -1. Tests have no physics, so nothing is hit.
+declare function Amper.raycast(from: Vec3, direction: Vec3, length: number): number { return -1 }
+// Moves an object that has a character collider for one update, and returns how far it got.
+// Things in the way stop it, or it slides along them. The velocity is per second.
+declare function Amper.slide(thing: int, velocity: Vec3): Vec3 {
+  return { x: velocity.x / 60, y: velocity.y / 60, z: velocity.z / 60 }
+}
