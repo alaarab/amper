@@ -310,9 +310,8 @@ pub struct NativeIme {
     allowed: bool,
     composing: bool,
     area: Option<Rect>,
-    /// The last press that went to the action map. The OS repeats of a key held since
-    /// before a field took focus (W, when chat opens) are not typed into it.
-    passed: Option<PhysicalKey>,
+    /// Keys still held by the action map when a field takes focus.
+    passed: Vec<KeyCode>,
     /// A field had the keyboard at the last `take_keyboard`.
     editing: bool,
 }
@@ -378,12 +377,20 @@ impl NativeIme {
                 self.composing = false;
                 ui.edit(ImeEdit::Preedit("", None))
             }
-            // A synthetic press is a key already held when the window gained focus.
             WindowEvent::KeyboardInput {
                 event,
-                is_synthetic: false,
+                is_synthetic,
                 ..
-            } if event.state == ElementState::Pressed => {
+            } => {
+                if event.state == ElementState::Released {
+                    self.release(event.physical_key);
+                    return false;
+                }
+                // A synthetic press is a key already held when the window gained focus.
+                if *is_synthetic {
+                    self.pass(event.physical_key, false);
+                    return false;
+                }
                 if self.stale(event.physical_key, event.repeat) {
                     return false;
                 }
@@ -398,7 +405,11 @@ impl NativeIme {
 
     /// Apply one key to the field being edited, with the same result as `event`.
     pub fn key(&mut self, ui: &mut Ui, key: &KeyStroke, clipboard: &mut dyn Clipboard) -> bool {
-        if !key.pressed || self.stale(key.physical, key.repeat) {
+        if !key.pressed {
+            self.release(key.physical);
+            return false;
+        }
+        if self.stale(key.physical, key.repeat) {
             return false;
         }
         let consumed = self.typed(ui, key, clipboard);
@@ -407,11 +418,25 @@ impl NativeIme {
     }
 
     fn stale(&self, key: PhysicalKey, repeat: bool) -> bool {
-        repeat && self.passed == Some(key)
+        repeat && matches!(key, PhysicalKey::Code(code) if self.passed.contains(&code))
+    }
+
+    fn release(&mut self, key: PhysicalKey) {
+        if let PhysicalKey::Code(code) = key {
+            self.passed.retain(|&held| held != code);
+        }
     }
 
     fn pass(&mut self, key: PhysicalKey, consumed: bool) {
-        self.passed = (!consumed && matches!(key, PhysicalKey::Code(_))).then_some(key);
+        if consumed {
+            // A fresh press can follow a release delivered to a different window.
+            self.release(key);
+        } else if let PhysicalKey::Code(code) = key
+            && !self.passed.contains(&code)
+        {
+            amper_client_core::heap_scope!(Ui);
+            self.passed.push(code);
+        }
     }
 
     fn typed(&mut self, ui: &mut Ui, key: &KeyStroke, clipboard: &mut dyn Clipboard) -> bool {

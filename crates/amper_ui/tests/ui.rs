@@ -193,6 +193,42 @@ fn modal_focus_and_composition_commit_use_the_bound_text_slot() {
 }
 
 #[test]
+fn gameplay_repeats_stay_out_of_chat_until_each_key_is_released() {
+    use amper_ui::{KeyStroke, NativeIme};
+    use winit::keyboard::KeyCode;
+
+    let mut ui = Ui::default();
+    let mut ime = NativeIme::default();
+    let w = KeyStroke::text(KeyCode::KeyW, "w", true);
+    let a = KeyStroke::text(KeyCode::KeyA, "a", true);
+    for key in [&w, &a] {
+        assert!(!ime.key(&mut ui, key, &mut ()));
+    }
+    let text = ui.model().declare("message", Kind::Text);
+    let chat = ui
+        .load_screen(&screen(
+            r#"{
+        "screen":"chat","layer":"modal","default_focus":"input",
+        "root":{"text_input":{"id":"input","bind":"message"}}
+    }"#,
+        ))
+        .unwrap();
+    ui.push(chat);
+    ui.layout([1920, 1080]);
+    assert!(ui.is_editing());
+    assert!(!ime.key(&mut ui, &w.clone().repeated(), &mut ()));
+    assert!(!ime.key(
+        &mut ui,
+        &KeyStroke::text(KeyCode::KeyW, "w", false),
+        &mut ()
+    ));
+    assert!(ime.key(&mut ui, &w, &mut ()));
+    assert!(ime.key(&mut ui, &w.repeated(), &mut ()));
+    assert!(!ime.key(&mut ui, &a.repeated(), &mut ()));
+    assert_eq!(ui.values().text(text), Some("ww"));
+}
+
+#[test]
 fn a_failed_cut_preserves_the_selection_and_emits_no_change() {
     use amper_ui::{KeyStroke, NativeIme};
     use winit::keyboard::{KeyCode, NamedKey};

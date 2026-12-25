@@ -3,6 +3,8 @@
 1. Declare a text slot with `ui.model().declare("name", Kind::Text)`.
    Bind a `text_input` to `name`. Give it a fixed width and leave wrapping off.
 2. Focus the field. Try pasting a name with an emoji in the middle.
+   On native platforms, keys already held for gameplay do not type repeats into
+   the newly focused field. Release each key to type with it again.
    The field holds 1024 UTF-8 bytes. An edit uses the space left after
    removing the selection. Any part that does not fit stays out of the field.
    Check `ui.take_edit_rejected()` to tell the player when an insertion was cut short.
