@@ -316,7 +316,15 @@ pub(crate) fn effect(
         Act::signal => Effect::Signal(name),
         Act::impulse => {
             let axis = ["x", "y", "z"].iter().position(|axis| *axis == name)?;
-            Effect::Impulse(axis, value as i64)
+            // Amper.impulse packs the integer into the unused position. Older
+            // commands and scripts that change value still use the scalar.
+            let exact = at.x as i64 | ((at.y as i64) << 24) | ((at.z as i64) << 48);
+            let amount = if exact as f64 == value || f64::from(exact as f32) == value {
+                exact
+            } else {
+                value as i64
+            };
+            Effect::Impulse(axis, amount)
         }
     };
     Some((thing, effect))

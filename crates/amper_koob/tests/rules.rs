@@ -412,3 +412,28 @@ fn startup_effects_keep_their_target_in_an_empty_scene() {
         vec![("made-0-0".into(), Effect::Animate("idle".into())); 2]
     );
 }
+
+#[test]
+fn integer_impulses_survive_single_precision_rules() {
+    let source = RULES.replace(
+        "return world",
+        r#"
+        world.out.push(Amper.impulse(1, "x", 16777217))
+        world.out.push(Amper.impulse(1, "y", -16777217))
+        world.out.push(Amper.impulse(1, "z", 9223372036854775807))
+        world.out.push(Amper.command("impulse", 1, "x", 42))
+        return world"#,
+    );
+    let (_folder, mut rules, mut scene) = setup(&source);
+    let mut host = Player::default();
+    rules.tick(&mut scene, &mut host).unwrap();
+    assert_eq!(
+        host.1,
+        [
+            ("ship".into(), Effect::Impulse(0, 16_777_217)),
+            ("ship".into(), Effect::Impulse(1, -16_777_217)),
+            ("ship".into(), Effect::Impulse(2, i64::MAX)),
+            ("ship".into(), Effect::Impulse(0, 42)),
+        ]
+    );
+}

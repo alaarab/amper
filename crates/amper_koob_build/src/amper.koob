@@ -58,7 +58,17 @@ function Amper.stop(thing: int, sound: string): Command { return Amper.command("
 function Amper.level(path: string): Command { return Amper.command("scene", -1, path, 0) }
 function Amper.signal(thing: int, name: string): Command { return Amper.command("signal", thing, name, 0) }
 // `axis` is "x", "y" or "z".
-function Amper.impulse(thing: int, axis: string, value: int): Command { return Amper.command("impulse", thing, axis, value) }
+function Amper.impulse(thing: int, axis: string, value: int): Command {
+  let c = Amper.command("impulse", thing, axis, value)
+  // Impulses have no position. Carry large integers in three exact parts
+  // (24, 24 and 16 bits) so existing Command literals still work.
+  if (value > 16777216 || value < -16777216) {
+    c.at.x = value & 0xffffff
+    c.at.y = (value >> 24) & 0xffffff
+    c.at.z = value >> 48
+  }
+  return c
+}
 
 // Puts a new object into the scene. Its number is in `last` of what this returns. It gets the
 // component `Enemy` from a row in `enemies` that has this number as its `thing`.
