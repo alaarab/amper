@@ -29,7 +29,8 @@ more cues or raise the budget.
 
 Above the budget, the cues used longest ago drop their samples and decode again
 when needed. Cues with a playing voice keep theirs. `Audio::prepared_bytes`
-shows the current size.
+shows the current size. Reloading a bank replaces its cues together. A shared
+encoded clip stays available while any cue in the old bank still uses it.
 
 On a memory warning from Android or iOS, the shell drops decoded samples of
 idle on-demand cues, keeping active voices and the configured budget. It

@@ -233,7 +233,7 @@ impl Audio {
             return;
         }
         // A worker that still has this cue is too late for it.
-        self.forget_pending(sound);
+        self.forget_pending(|id| id == sound);
         let held = &mut self.held[at];
         let cue = &mut held.cues[index];
         cue.asked = true;
@@ -312,18 +312,27 @@ impl Audio {
         }
     }
 
-    /// Another bank now owns this cue.
-    pub(crate) fn disown_held(&mut self, sound: SoundId) {
-        for held in &mut self.held {
-            held.cues.retain(|cue| cue.sound != sound);
-            // Its clips go once no other cue of the bank uses them.
-            for (job, clip) in held.clips.iter_mut().enumerate() {
-                if clip.is_some() && !held.cues.iter().any(|cue| cue.jobs.contains(&job)) {
-                    *clip = None;
+    /// Drop replaced cues together so each affected bank rebuilds clip usage only once.
+    pub(crate) fn disown_held(&mut self, mut replaced: impl FnMut(SoundId) -> bool) {
+        self.held.retain_mut(|held| {
+            let before = held.cues.len();
+            held.cues.retain(|cue| !replaced(cue.sound));
+            if held.cues.is_empty() {
+                return false;
+            }
+            if held.cues.len() != before {
+                let mut used = vec![false; held.clips.len()];
+                for &job in held.cues.iter().flat_map(|cue| &cue.jobs) {
+                    used[job] = true;
+                }
+                for (clip, keep) in held.clips.iter_mut().zip(used) {
+                    if !keep {
+                        *clip = None;
+                    }
                 }
             }
-        }
-        self.held.retain(|held| !held.cues.is_empty());
+            true
+        });
     }
 }
 
@@ -480,6 +489,36 @@ mod tests {
             }
             assert_eq!(audio.stats().decode_errors, 1, "prepared {prepared}");
         }
+    }
+
+    #[test]
+    fn bulk_replacement_visits_each_held_cue_once_and_keeps_shared_clips() {
+        let mut audio = on_demand();
+        let bank = &mut audio.held[0];
+        const COUNT: usize = 4096;
+        let clip = bank.clips[0].clone();
+        bank.clips = vec![clip; COUNT];
+        bank.cues = (0..COUNT)
+            .map(|i| HeldCue {
+                sound: SoundId(i as u32),
+                jobs: vec![i, 0],
+                used: 0.,
+                asked: false,
+            })
+            .collect();
+        let mut visits = 0;
+        audio.disown_held(|sound| {
+            visits += 1;
+            sound.0 % 2 == 0
+        });
+        assert_eq!(visits, COUNT);
+        let bank = &audio.held[0];
+        assert_eq!(bank.cues.len(), COUNT / 2);
+        for (i, clip) in bank.clips.iter().enumerate() {
+            assert_eq!(clip.is_some(), i == 0 || i % 2 == 1);
+        }
+        audio.disown_held(|_| true);
+        assert!(audio.held.is_empty());
     }
 
     #[test]

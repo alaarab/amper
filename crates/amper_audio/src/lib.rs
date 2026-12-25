@@ -1154,12 +1154,12 @@ impl Audio {
         self.decoding.push(decoding);
     }
 
-    /// Takes a cue out of every pending decode and releases the clips only it still used.
-    fn forget_pending(&mut self, sound: SoundId) {
+    /// Remove superseded cues and release the clips only they used.
+    fn forget_pending(&mut self, replaced: impl Fn(SoundId) -> bool) {
         for decoding in &mut self.decoding {
             let mut at = 0;
             while at < decoding.cues.len() {
-                if decoding.cues[at].0 == sound {
+                if replaced(decoding.cues[at].0) {
                     let (_, _jobs) = decoding.cues.swap_remove(at);
                     #[cfg(target_arch = "wasm32")]
                     decoding.release(&_jobs);
@@ -1340,15 +1340,22 @@ impl Audio {
         for bus in bank.buses {
             self.install_bus(bus);
         }
+        // Sound IDs are dense and stable. Detach all previous owners before installing
+        // the new media so an old decode cannot attach to a replacement cue.
+        if !self.held.is_empty() || !self.decoding.is_empty() {
+            let mut replaced = vec![false; self.sounds.len()];
+            for (name, _) in &bank.sounds {
+                if let Some(id) = self.sound(name) {
+                    replaced[id.0 as usize] = true;
+                }
+            }
+            let replaced = |id: SoundId| replaced[id.0 as usize];
+            self.forget_pending(replaced);
+            self.disown_held(replaced);
+        }
         for (name, mut cue) in bank.sounds {
             if let Some(old) = self.sounds.get(&name) {
                 cue.last_played = old.last_played;
-            }
-            // The name now belongs to this bank: drop it from any pending decode, which must not attach an older
-            // bank's clips to this bank's cue.
-            if let Some(sound) = self.sound(&name) {
-                self.forget_pending(sound);
-                self.disown_held(sound);
             }
             self.sounds.insert(name, cue);
         }
