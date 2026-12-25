@@ -139,6 +139,10 @@ Scroll and list nodes can coast after a wheel or drag gesture. Reduced motion sk
 The optional scrollbar shows the visible fraction and position in the node's text colour.
 Use wheel or drag on content to move it.
 
+`MenuActions::dispatch` replays pointer presses and releases in order, even
+when several taps arrive between frames. `Input::pointer_events` exposes
+their positions and touch IDs. A cancelled touch never activates a button.
+
 On a touch screen every scroll and list node follows a finger, also one that goes down on a button. A finger that
 moves more than 10 logical pixels along the list scrolls it and presses nothing. One that stays, or moves sideways,
 presses when it lifts. A slider in such a list keeps its value while the finger scrolls; a tap or a sideways

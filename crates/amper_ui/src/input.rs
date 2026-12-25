@@ -121,40 +121,64 @@ impl MenuActions {
     /// While a field is edited only Accept, Back and Tab reach the UI, so a pad or a
     /// bound key can leave the field for the next or previous control.
     pub fn dispatch(&self, input: &Input, ui: &mut Ui) -> bool {
-        let edges = input.state().get(self.pointer).edges;
-        let finger = input.pointer_touch();
-        ui.set_finger(finger);
-        // A finger presses where it went down, also when it has moved on within the frame.
-        let landed = finger.filter(|finger| {
-            edges.pressed > 0
-                && input
-                    .touches_started()
-                    .iter()
-                    .any(|touch| touch.id == finger.id)
-        });
+        let mut edges = input.state().get(self.pointer).edges;
         let mut consumed = false;
-        if let Some(finger) = landed {
-            consumed |= ui.input(UiInput::Pointer(finger.start));
-            consumed |= ui.input(UiInput::Press);
+        let mut starts = input.touches_started().iter();
+        // Moves only matter through the edge or the sampled position after them. One by one they
+        // would leave a lift without the travel that lets a list coast.
+        let edges_in_order = || input.pointer_events().iter().filter(|e| e.button.is_some());
+        for event in edges_in_order() {
+            if let Some(finger) = &event.touch
+                && finger.phase == amper_input::TouchPhase::Started
+            {
+                // Other fingers can dismiss the keyboard too.
+                for touch in starts.by_ref() {
+                    ui.touch_started(touch.position);
+                    if touch.id == finger.id {
+                        break;
+                    }
+                }
+            }
+            ui.set_finger(event.touch.as_ref());
+            consumed |= ui.input(
+                event
+                    .position
+                    .map_or(UiInput::PointerLeft, UiInput::Pointer),
+            );
+            if let Some((id, down)) = event.button
+                && id == self.pointer
+            {
+                if down && edges.pressed > 0 {
+                    edges.pressed -= 1;
+                    consumed |= ui.input(UiInput::Press);
+                } else if !down && edges.released > 0 {
+                    edges.released -= 1;
+                    consumed |= ui.input(UiInput::Release);
+                }
+            }
         }
-        consumed |= ui.input(
-            input
-                .cursor_pixels()
-                .map_or(UiInput::PointerLeft, UiInput::Pointer),
-        );
+        for touch in starts {
+            ui.touch_started(touch.position);
+        }
+        ui.set_finger(input.pointer_touch());
+        let cursor = input.cursor_pixels();
+        if edges_in_order()
+            .last()
+            .is_none_or(|event| event.position != cursor)
+        {
+            consumed |= ui.input(cursor.map_or(UiInput::PointerLeft, UiInput::Pointer));
+        }
         consumed |= ui.dispatch_accessibility();
         let wheel = input.wheel_pixels();
         if wheel != 0.0 {
             consumed |= ui.input(UiInput::Scroll(wheel));
         }
-        if edges.pressed > 0 && landed.is_none() {
+        // Scripted actions and non-pointer bindings use the sampled cursor.
+        if edges.pressed > 0 {
             consumed |= ui.input(UiInput::Press);
         }
         if edges.released > 0 {
             consumed |= ui.input(UiInput::Release);
-        }
-        for touch in input.touches_started() {
-            ui.touch_started(touch.position);
         }
         let editing = ui.is_editing();
         for (id, event) in self.map {
@@ -1242,6 +1266,54 @@ mod tests {
         }
         frame(&mut ui, TouchPhase::Ended, *path.last().unwrap());
         (before - top(&ui), down, values(&ui))
+    }
+
+    #[test]
+    fn rapid_taps_release_only_the_button_under_the_lifting_finger() {
+        use TouchPhase::*;
+        let mut ui = Ui::default();
+        let screen = ui.load_screen(&DataPath::from_bytes(
+            "buttons.json",
+            &br#"{"screen":"buttons","layer":"menu","root":{"box":{"style":{"flex":"column"},"children":[
+                {"button":{"id":"a","on":{"activate":"first"},"style":{"size":[200,80]}}},
+                {"button":{"id":"b","on":{"activate":"second"},"style":{"size":[200,80]}}}
+            ]}}}"#[..], 0)).unwrap();
+        ui.push(screen);
+        ui.layout([1280, 720]);
+        let [a, b] =
+            ["a", "b"].map(|id| ui.node_rect(ui.node(screen, id).unwrap()).unwrap().center());
+        let mut input = Input::default();
+        input.load_actions(&DataPath::from_bytes(
+            "actions.json",
+            &br#"{"contexts":{"menu":{"actions":{"ui_pointer":{"kind":"button","bindings":[{"device":"keyboard_mouse","control":"MouseLeft"}]}}}}}"#[..], 0)).unwrap();
+        let actions = MenuActions::new(&input);
+        let mut frame = |events: &[(u64, TouchPhase, Vec2)]| {
+            ui.clear_actions();
+            for &(id, phase, position) in events {
+                input.queue_touch(id, phase, position);
+            }
+            input.sample(FrameTime::default());
+            actions.dispatch(&input, &mut ui);
+            ui.actions()
+                .iter()
+                .map(|action| action.pointer.unwrap())
+                .collect::<Vec<_>>()
+        };
+        assert!(frame(&[(1, Started, a)]).is_empty());
+        assert_eq!(frame(&[(1, Ended, a), (2, Started, b)]), [a]);
+        assert_eq!(frame(&[(2, Ended, b)]), [b]);
+        assert_eq!(
+            frame(&[
+                (1, Started, a),
+                (1, Cancelled, a),
+                (1, Started, b),
+                (1, Ended, b),
+                (1, Started, a),
+                (1, Ended, a),
+            ]),
+            [b, a]
+        );
+        assert!(frame(&[]).is_empty());
     }
 
     #[test]

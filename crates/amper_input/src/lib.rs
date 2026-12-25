@@ -92,6 +92,18 @@ use winit::{
 
 const MAX_ACTIONS: usize = 256;
 
+/// One primary touch transition or mouse button event, in arrival order.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PointerEvent {
+    /// Cursor position in physical pixels. Cancellation clears the cursor.
+    pub position: Option<Vec2>,
+    /// The contact at this transition, including its ID and phase, for touch input.
+    pub touch: Option<TouchPoint>,
+    /// The action that changed and whether it went down. A move or an
+    /// unbound button has no action.
+    pub button: Option<(ActionId, bool)>,
+}
+
 /// A resolved action name. Ids are dense and stable while the map is loaded.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ActionId(
@@ -268,6 +280,8 @@ pub struct Input {
     scale: f32,
     /// The finger that drives the cursor and the primary button until it lifts.
     pointer: Option<u64>,
+    pointer_events: Vec<PointerEvent>,
+    pending_pointer_events: Vec<PointerEvent>,
     /// Whether an uncaptured first finger emulates the mouse.
     mouse_emulation: bool,
     /// Every finger down, in the order they went down.
@@ -335,6 +349,8 @@ impl Input {
             now: 0.0,
             scale: 1.0,
             pointer: None,
+            pointer_events: Vec::new(),
+            pending_pointer_events: Vec::new(),
             mouse_emulation: true,
             touches: Vec::new(),
             started: Vec::new(),
@@ -378,6 +394,8 @@ impl Input {
         self.scripted.fill(None);
         self.state = ActionState::default();
         self.latch = TickLatch::default();
+        self.pointer_events.clear();
+        self.pending_pointer_events.clear();
         self.frame_edges.fill(ActionEdges::default());
         self.frame_carried.fill(false);
         Ok(())
@@ -499,6 +517,7 @@ impl Input {
         self.latch.consume();
         self.latch.captured = true;
         self.cursor.ground = None;
+        self.pointer_events.clear();
         self.started.clear();
         self.ended.clear();
         self.gestures.clear();
@@ -541,6 +560,8 @@ impl Input {
     pub fn sample(&mut self, time: FrameTime) {
         self.latch.captured = false;
         self.now = time.now;
+        std::mem::swap(&mut self.pointer_events, &mut self.pending_pointer_events);
+        self.pending_pointer_events.clear();
         self.sample_touches();
         self.wheel = std::mem::take(&mut self.wheel_pending);
         self.state = self.latch.pending.clone();
@@ -567,6 +588,12 @@ impl Input {
             }
             value.update(held, axis);
         }
+    }
+
+    /// Primary touch transitions and mouse buttons from the last sample.
+    /// Use these for controls that need each edge at its original position.
+    pub fn pointer_events(&self) -> &[PointerEvent] {
+        &self.pointer_events
     }
 
     /// Physical window pixels, or `None` when the cursor is unavailable or actions are captured.
@@ -683,7 +710,7 @@ impl Input {
                 }
             }
             WindowEvent::MouseInput { state, button, .. } => {
-                self.feed_digital(ControlKey::Mouse(*button), state.is_pressed());
+                self.feed_button(*button, state.is_pressed(), None);
             }
             WindowEvent::Touch(touch) => self.queue_touch(
                 touch.id,
@@ -896,10 +923,32 @@ impl Input {
         self.feed(control, if held { Vec2::X } else { Vec2::ZERO });
     }
 
-    fn feed(&mut self, control: ControlKey, value: Vec2) {
+    fn feed_button(
+        &mut self,
+        button: winit::event::MouseButton,
+        held: bool,
+        touch: Option<TouchPoint>,
+    ) {
         if !self.accepting_input() {
             return;
         }
+        let action = self.feed(
+            ControlKey::Mouse(button),
+            if held { Vec2::X } else { Vec2::ZERO },
+        );
+        self.pending_pointer_events.push(PointerEvent {
+            position: self.cursor.pixels,
+            touch,
+            button: action.map(|id| (id, held)),
+        });
+    }
+
+    // A button can change at most one action, the winning chord's owner.
+    fn feed(&mut self, control: ControlKey, value: Vec2) -> Option<ActionId> {
+        if !self.accepting_input() {
+            return None;
+        }
+        let mut changed = None;
         let fed = self.map.feed(control, value);
         if fed.active {
             self.device = control.device();
@@ -908,9 +957,14 @@ impl Input {
             self.resolve_actions();
         } else {
             for action in fed.owners {
+                let before = self.frame_edges[action];
                 self.resolve_action(action, false);
+                if self.frame_edges[action] != before {
+                    changed = Some(ActionId(action as u32));
+                }
             }
         }
+        changed
     }
 
     fn controller_changed(&mut self) {
@@ -931,8 +985,10 @@ impl Input {
         self.wheel_pending = 0.0;
         self.cursor.ground = None;
         self.touches.clear();
+        self.pointer_events.clear();
         self.started.clear();
         self.ended.clear();
+        self.pending_pointer_events.clear();
         self.pending_started.clear();
         self.pending_ended.clear();
         self.gestures.clear();
