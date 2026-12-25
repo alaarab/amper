@@ -206,10 +206,7 @@ impl PipelineCollector {
         count: usize,
     ) -> Result<(), amper_client_core::Error> {
         let started = std::time::Instant::now();
-        let limit = self
-            .startup_stats()
-            .first_presented
-            .then(|| std::time::Duration::from_secs(10 + count as u64));
+        let limit = warmup_limit(self.startup_stats().first_presented, count);
         device
             .poll(wgpu::PollType::Wait {
                 submission_index: Some(submission),
@@ -445,6 +442,12 @@ fn threads_beside(device: &Device, busy: usize) -> usize {
             .map_or(1, usize::from)
             .saturating_sub(busy),
     )
+}
+
+/// How long [`PipelineCollector::wait_for_warmup`] waits at most.
+#[cfg(not(target_arch = "wasm32"))]
+fn warmup_limit(first_presented: bool, count: usize) -> Option<std::time::Duration> {
+    first_presented.then(|| std::time::Duration::from_secs(10 + count as u64))
 }
 
 fn pipeline_threads_for(backend: wgpu::Backend, requested: Option<usize>, cores: usize) -> usize {
@@ -880,6 +883,18 @@ mod tests {
         assert_eq!(pipeline_threads_for(Dx12, Some(1), 16), 1);
         assert_eq!(pipeline_threads_for(Vulkan, Some(6), 16), 6);
         assert_eq!(pipeline_threads_for(Dx12, Some(0), 16), 1);
+    }
+
+    /// A slow GPU may take as long as it needs before the first picture. After it, a stalled one must not freeze the
+    /// window for good.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_warm_up_has_a_time_limit_once_there_is_a_picture() {
+        for count in [0, 1, 400] {
+            assert_eq!(warmup_limit(false, count), None);
+            let limit = Duration::from_secs(10 + count as u64);
+            assert_eq!(warmup_limit(true, count), Some(limit));
+        }
     }
 
     #[cfg(not(target_arch = "wasm32"))]
