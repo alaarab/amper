@@ -1338,9 +1338,12 @@ impl Renderer {
         // The fullscreen passes share nothing with the materials. With threads, theirs builds
         // them while the material pipelines compile; without, they are built further down.
         let build_effects = || -> Result<_, Error> {
-            let depth_copy = preset
-                .is_high()
-                .then(|| DepthCopy::new(device, &collector, gpu.cache));
+            let depth_copy = Some(DepthCopy::new(
+                device,
+                preset.samples() > 1,
+                &collector,
+                gpu.cache,
+            ));
             let bloom = setup
                 .post
                 .bloom
@@ -7738,12 +7741,7 @@ impl Targets {
                 sample_count: samples,
                 dimension: TextureDimension::D2,
                 format: renderer.format.depth,
-                usage: TextureUsages::RENDER_ATTACHMENT
-                    | if samples > 1 {
-                        TextureUsages::TEXTURE_BINDING
-                    } else {
-                        TextureUsages::empty()
-                    },
+                usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
             })
         );

@@ -3829,3 +3829,178 @@ fn a_frame_without_outlines_skips_their_pass_and_repeats_exactly() -> Result<(),
     }
     Ok(())
 }
+
+/// Every kind of solid object must stand in the scene depth at the height it is drawn at, and
+/// nothing else may: a hole, a transparent object and the last frame stay out of it.
+fn scene_depth_heights(gpu: &GpuCx<'_>) -> Result<(), Error> {
+    const HOLED: ModelId = ModelId(0xffa1);
+    const MASKED: ModelId = ModelId(0xffa2);
+    const GLASS: ModelId = ModelId(0xffa3);
+    const HEIGHT: ModelId = ModelId(0xffa4);
+    let material = |phase, fragment, source: &'static str| MaterialModule {
+        label: "scene depth".into(),
+        source: source.into(),
+        passes: vec![MaterialPass::new(phase, "mesh_vertex", Some(fragment))],
+        textures: vec![],
+    };
+    // The plane's own texture coordinates are all zero.
+    let mut plane = primitives::plane();
+    for vertex in &mut plane.meshes[0].primitives[0].vertices {
+        vertex.uv[0] = if vertex.position[0] > 0.0 {
+            u16::MAX
+        } else {
+            0
+        };
+    }
+    for preset in [Preset::Medium, Preset::Mobile, Preset::High] {
+        if preset == Preset::High && gpu.device.adapter_info().backend == Backend::Gl {
+            continue;
+        }
+        let mut setup = setup();
+        setup.preset = preset;
+        // A material with its own clipping and no depth pass of its own.
+        setup.register_model(HOLED, plane.clone());
+        setup.set_material_module(
+            HOLED,
+            material(
+                MaterialPhase::Opaque,
+                "holed",
+                "@fragment fn holed(v: Fragment) -> @location(0) vec4<f32> {
+                    if v.uv.x < 0.5 { discard; }
+                    return vec4(1.0);
+                }",
+            ),
+        );
+        // The stock material with an alpha mask over its left half.
+        let mut masked = plane.clone();
+        masked.meshes[0].primitives[0].material = Some(0);
+        masked.materials.push(amper_assets::Material {
+            alpha: amper_assets::AlphaMode::Mask(0.5),
+            ..Default::default()
+        });
+        masked.textures.push(amper_assets::Texture {
+            name: "mask".into(),
+            usage: amper_assets::TextureUsage::Color,
+            format: amper_assets::TextureFormat::Rgba8Srgb,
+            mips: vec![amper_assets::Mip {
+                width: 2,
+                height: 1,
+                bytes: vec![255, 255, 255, 0, 255, 255, 255, 255],
+            }],
+        });
+        masked.materials[0].base_color_texture = Some(amper_assets::TextureRef {
+            texture: 0,
+            uv_set: 0,
+            wrap: [amper_assets::Wrap::Clamp; 2],
+            min_filter: Some(amper_assets::Filter::Nearest),
+            mag_filter: Some(amper_assets::Filter::Nearest),
+        });
+        setup.register_model(MASKED, masked);
+        setup.register_model(GLASS, primitives::plane());
+        let mut glass = material(
+            MaterialPhase::Transparent,
+            "glass",
+            "@fragment fn glass(v: Fragment) -> @location(0) vec4<f32> { return vec4(0.5); }",
+        );
+        glass.passes[0].queue = 2000;
+        setup.set_material_module(GLASS, glass);
+        // Shows the height of the scene depth: red 0 m, green 1 m, blue 2 m, black no object,
+        // white anything else.
+        setup.register_model(HEIGHT, primitives::plane());
+        setup.set_material_module(
+            HEIGHT,
+            material(
+                MaterialPhase::Transparent,
+                "height",
+                "@fragment fn height(v: Fragment) -> @location(0) vec4<f32> {
+                    let depth = load_scene_depth(vec2<i32>(v.clip.xy));
+                    if depth == 1.0 { return vec4(0.0, 0.0, 0.0, 1.0); }
+                    let height = 9.0 - depth * 11.0;
+                    if abs(height - round(height)) > 0.0001 { return vec4(1.0); }
+                    let level = i32(round(height));
+                    return vec4(vec3<f32>(vec3(level == 0, level == 1, level == 2)), 1.0);
+                }",
+            ),
+        );
+        let mut renderer = Renderer::new(gpu, FORMAT, preset, &setup)?;
+        let rig = RigId(1);
+        let mut palettes = PaletteArena::new(1, 1);
+        palettes.begin_frame();
+        palettes.rig_mut(rig).expect("room for the rig")[0] = glam::Mat4::IDENTITY;
+        let look = Look::default();
+        let place = |x: f32, y: f32, z: f32, scale: f32| {
+            Affine3A::from_scale_rotation_translation(
+                Vec3::splat(scale),
+                Quat::IDENTITY,
+                Vec3::new(x, y, z),
+            )
+        };
+        let mut full = Scene::default();
+        // The ground covers all but the lowest eighth of the picture.
+        full.mesh(GROUND, place(0.0, 0.0, -3.25, 8.0), &look);
+        full.mesh(HOLED, place(-0.5, 2.0, -0.5, 0.8), &look);
+        full.mesh(MASKED, place(0.5, 2.0, -0.5, 0.8), &look);
+        let root = place(-0.5, 1.0, 0.35, 0.6);
+        full.skinned_at(UNIT, Lod::Lod0, rig, root, &look, look.payload());
+        full.mesh(GLASS, place(0.5, 2.0, 0.35, 0.6), &look);
+        full.mesh(HEIGHT, place(0.0, 5.0, 0.0, 8.0), &look);
+        let mut empty = Scene::default();
+        empty.mesh(HEIGHT, place(0.0, 5.0, 0.0, 8.0), &look);
+
+        let wide = rh::proj::directx::orthographic(-1.0, 1.0, -1.0, 1.0, 1.0, 12.0);
+        // The same view shifted by half a metre, as a second camera would have it.
+        let shifted = rh::proj::directx::orthographic(-0.5, 1.5, -1.0, 1.0, 1.0, 12.0);
+        // The size changes and comes back, with a frame without solid objects in between.
+        for (scene, projection, left, size) in [
+            (&full, wide, -1.0, [64, 64]),
+            (&full, shifted, -0.5, [64, 64]),
+            (&empty, wide, -1.0, [64, 64]),
+            (&full, wide, -1.0, [192, 128]),
+            (&full, wide, -1.0, [64, 64]),
+        ] {
+            let pixels = sized_frame(gpu, &mut renderer, scene, 0.0, &palettes, projection, size)?;
+            for (what, x, z, expected) in [
+                ("ground", 0.0, 0.0, 0),
+                ("hole", -0.7, -0.5, 0),
+                ("beside the hole", -0.3, -0.5, 2),
+                ("masked out", 0.3, -0.5, 0),
+                ("masked in", 0.7, -0.5, 2),
+                ("skinned", -0.4, 0.35, 1),
+                ("under glass", 0.5, 0.35, 0),
+                ("nothing", 0.0, 0.9, 3),
+            ] {
+                if x < left {
+                    continue;
+                }
+                let column = ((x - left) / 2.0 * size[0] as f32) as u32;
+                let row = ((z + 1.0) / 2.0 * size[1] as f32) as u32;
+                let pixel = pixels[(row * size[0] + column) as usize];
+                let bright = [0, 1, 2].map(|channel| pixel[channel] > 128);
+                let expected = if std::ptr::eq(scene, &empty) {
+                    3
+                } else {
+                    expected
+                };
+                assert_eq!(
+                    bright,
+                    [0, 1, 2].map(|channel| channel == expected),
+                    "{preset:?} {size:?} {what}: {pixel:?}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn scene_depth_holds_what_is_drawn_solid_webgpu() -> Result<(), Error> {
+    let (device, queue) = device()?;
+    scene_depth_heights(&GpuCx::new(&device, &queue))
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn scene_depth_holds_what_is_drawn_solid_webgl2() -> Result<(), Error> {
+    let (device, queue) = backend_device(Backends::GL, Limits::downlevel_webgl2_defaults())?;
+    scene_depth_heights(&GpuCx::new(&device, &queue))
+}

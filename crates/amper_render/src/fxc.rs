@@ -203,6 +203,7 @@ pub fn engine_shaders() -> Result<Vec<Shader>, String> {
         ("SSAO", crate::ssao::SSAO_WGSL),
         ("GTAO", crate::ssao::GTAO_WGSL),
         ("scene depth copy", crate::post::DEPTH_COPY_WGSL),
+        ("scene depth packing", crate::post::DEPTH_PACK_WGSL),
         ("scene multiply", crate::post::SCENE_MULTIPLY_WGSL),
         ("screen multiply", crate::post::MULTIPLY_WGSL),
         ("debug view present", crate::debug_view::DEBUG_PRESENT_WGSL),

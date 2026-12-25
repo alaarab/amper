@@ -538,6 +538,19 @@ pub(crate) const DEPTH_COPY_WGSL: &str = concat!(
                 return textureLoad(opaque_depth, vec2<i32>(v.position.xy), 0);
             }",
 );
+/// Packs the opaque depth of a tier without MSAA as `amper_depth_color` does. Read through a
+/// nearest sampler: WebGL2 has no texel fetch from a depth texture whose own filter is linear.
+pub(crate) const DEPTH_PACK_WGSL: &str = concat!(
+    include_str!("../shaders/fullscreen.wgsl"),
+    "@group(0) @binding(0) var opaque_depth: texture_2d<f32>;
+            @group(0) @binding(1) var nearest: sampler;
+            @fragment fn copy(v: Screen) -> @location(0) vec4<f32> {
+                let uv = v.position.xy / vec2<f32>(textureDimensions(opaque_depth));
+                let depth = textureSampleLevel(opaque_depth, nearest, uv, 0.0).r;
+                let n = u32(round(clamp(depth, 0.0, 1.0) * 16777215.0));
+                return vec4(vec3<f32>(vec3<u32>(n >> 16u, (n >> 8u) & 255u, n & 255u)) / 255.0, 1.0);
+            }",
+);
 pub(crate) const SCENE_MULTIPLY_WGSL: &str = concat!(
     include_str!("../shaders/fullscreen.wgsl"),
     include_str!("../shaders/frame_effects.wgsl"),
@@ -649,44 +662,83 @@ pub(crate) fn fullscreen_targets(
 pub(crate) struct DepthCopy {
     pub pipeline: RenderPipeline,
     layout: BindGroupLayout,
+    /// For a depth without MSAA.
+    nearest: Option<Sampler>,
 }
 
 impl DepthCopy {
-    /// Builds the full-screen pipeline used to copy depth into a sampleable texture.
+    /// Builds the full-screen pipeline used to copy depth into a sampleable texture. With
+    /// `msaa` it resolves to `R32Float`, without it packs into `Rgba8Unorm`.
     pub fn new(
         device: &Device,
+        msaa: bool,
         collector: &crate::pipeline_stats::PipelineCollector,
         cache: Option<&PipelineCache>,
     ) -> Self {
-        let layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
-            label: Some("depth copy layout"),
-            entries: &[entry(
+        let entries = [
+            entry(
                 0,
                 ShaderStages::FRAGMENT,
                 BindingType::Texture {
-                    sample_type: TextureSampleType::Depth,
+                    sample_type: if msaa {
+                        TextureSampleType::Depth
+                    } else {
+                        TextureSampleType::Float { filterable: false }
+                    },
                     view_dimension: TextureViewDimension::D2,
-                    multisampled: true,
+                    multisampled: msaa,
                 },
-            )],
+            ),
+            entry(
+                1,
+                ShaderStages::FRAGMENT,
+                BindingType::Sampler(SamplerBindingType::NonFiltering),
+            ),
+        ];
+        let layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+            label: Some("depth copy layout"),
+            entries: &entries[..if msaa { 1 } else { 2 }],
         });
         let pipeline = fullscreen(
             crate::pipeline_stats::PipelineCtx::with_cache(device, collector, cache),
             "scene depth copy",
-            DEPTH_COPY_WGSL,
+            if msaa {
+                DEPTH_COPY_WGSL
+            } else {
+                DEPTH_PACK_WGSL
+            },
             "copy",
             &layout,
-            TextureFormat::R32Float,
+            if msaa {
+                TextureFormat::R32Float
+            } else {
+                TextureFormat::Rgba8Unorm
+            },
         );
-        Self { pipeline, layout }
+        let nearest = (!msaa).then(|| {
+            device.create_sampler(&SamplerDescriptor {
+                label: Some("opaque depth"),
+                ..Default::default()
+            })
+        });
+        Self {
+            pipeline,
+            layout,
+            nearest,
+        }
     }
 
     /// Binds scene depth as the source for the copy pass.
     pub fn bind(&self, device: &Device, depth: &TextureView) -> BindGroup {
+        let mut entries = vec![view_entry(0, depth)];
+        entries.extend(self.nearest.as_ref().map(|nearest| BindGroupEntry {
+            binding: 1,
+            resource: BindingResource::Sampler(nearest),
+        }));
         device.create_bind_group(&BindGroupDescriptor {
             label: Some("opaque depth"),
             layout: &self.layout,
-            entries: &[view_entry(0, depth)],
+            entries: &entries,
         })
     }
 }
