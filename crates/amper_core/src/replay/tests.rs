@@ -195,6 +195,25 @@ fn the_player_reports_the_first_divergent_hashed_tick() {
 }
 
 #[test]
+fn empty_recordings_verify_the_initial_world() {
+    let (mut replay, world) = record(0, 1);
+    let config = (2, None);
+    let mut player = Player::<Walk>::new(&replay, &config).unwrap();
+    assert_eq!(player.play_to_end(), Ok(0));
+    assert_eq!(player.world().hash(), world.hash());
+
+    replay.final_hash ^= 1;
+    assert_eq!(
+        Player::<Walk>::new(&replay, &config).err(),
+        Some(ReplayError::Diverged {
+            tick: 0,
+            expected: replay.final_hash,
+            actual: world.hash(),
+        })
+    );
+}
+
+#[test]
 fn a_different_seed_diverges() {
     let (mut replay, _) = record(120, 30);
     replay.header.seed = 12;

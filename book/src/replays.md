@@ -75,7 +75,9 @@ assert_eq!(player.world().winner(), expected);
 
 The player rebuilds the world with `Rules::new` and steps it with the
 recorded inputs. After each step that has a recorded hash, and after the
-last step, it compares the world's hash. The first mismatch is an error,
+last step, it compares the world's hash. For an empty recording the player
+checks the initial world against the final hash at construction.
+The first mismatch is an error,
 `ReplayError::Diverged { tick, expected, actual }`. With a hash every N ticks
 the reported tick is the first checked tick after the change in behavior;
 record with a hash every tick to name the exact step. Seeking backward

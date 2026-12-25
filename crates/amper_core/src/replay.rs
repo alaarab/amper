@@ -634,16 +634,20 @@ where
     ///
     /// # Errors
     ///
-    /// Rejects a replay recorded with another input encoding.
+    /// Rejects a different input encoding or a divergent initial state for a zero-tick replay.
     pub fn new(replay: &'a Replay, config: &'a R::Config) -> Result<Self, ReplayError> {
-        Ok(Self {
+        let player = Self {
             inputs: replay.inputs()?,
             replay,
             config,
             world: R::new(config, replay.header.seed),
             events: Vec::new(),
             next_hash: 0,
-        })
+        };
+        if replay.ticks == 0 {
+            player.check(replay.final_hash)?;
+        }
+        Ok(player)
     }
 
     /// The world after the last step played.
