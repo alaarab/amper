@@ -32,7 +32,9 @@ let bytes = recorder.finish(world.hash()).to_bytes();
 hash itself. A hash interval of zero keeps only the final hash.
 
 A tick on which no seat changed its input costs nothing: the replay stores
-only the ticks that change, each after a run length. A one-minute duel in
+only the ticks that change, each after a run length. It compares the exact
+wire bits and their lengths, so a change between positive and negative zero
+survives playback when the input preserves the sign bit. A one-minute duel in
 which each seat changes input a few times a second stores a few kilobytes.
 
 ### Record a server match
@@ -73,7 +75,9 @@ assert_eq!(player.world().winner(), expected);
 
 The player rebuilds the world with `Rules::new` and steps it with the
 recorded inputs. After each step that has a recorded hash, and after the
-last step, it compares the world's hash. The first mismatch is an error,
+last step, it compares the world's hash. For an empty recording the player
+checks the initial world against the final hash at construction.
+The first mismatch is an error,
 `ReplayError::Diverged { tick, expected, actual }`. With a hash every N ticks
 the reported tick is the first checked tick after the change in behavior;
 record with a hash every tick to name the exact step. Seeking backward
@@ -81,7 +85,8 @@ plays again from tick zero.
 
 `Player::new` rejects a replay whose inputs were encoded by another input
 type (`Wire::SCHEMA`). The header's own schema is for the game to compare
-with its rules version before it plays.
+with its rules version before it plays. The reader checks that the declared
+hash table fits the platform and grows it as complete records arrive.
 
 A game that feeds recorded inputs to its own authority, for example to show
 a replay through the client, reads them without a world through

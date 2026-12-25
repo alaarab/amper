@@ -121,43 +121,73 @@ impl MenuActions {
     /// While a field is edited only Accept, Back and Tab reach the UI, so a pad or a
     /// bound key can leave the field for the next or previous control.
     pub fn dispatch(&self, input: &Input, ui: &mut Ui) -> bool {
-        let edges = input.state().get(self.pointer).edges;
-        let finger = input.pointer_touch();
-        ui.set_finger(finger);
-        // A finger presses where it went down, also when it has moved on within the frame.
-        let landed = finger.filter(|finger| {
-            edges.pressed > 0
-                && input
-                    .touches_started()
-                    .iter()
-                    .any(|touch| touch.id == finger.id)
-        });
+        let mut edges = input.state().get(self.pointer).edges;
+        let was_editing = ui.is_editing();
         let mut consumed = false;
-        if let Some(finger) = landed {
-            consumed |= ui.input(UiInput::Pointer(finger.start));
-            consumed |= ui.input(UiInput::Press);
+        let mut starts = input.touches_started().iter();
+        // Moves only matter through the edge or the sampled position after them. One by one they
+        // would leave a lift without the travel that lets a list coast.
+        let edges_in_order = || input.pointer_events().iter().filter(|e| e.button.is_some());
+        for event in edges_in_order() {
+            if let Some(finger) = &event.touch
+                && finger.phase == amper_input::TouchPhase::Started
+            {
+                // Other fingers can dismiss the keyboard too.
+                for touch in starts.by_ref() {
+                    ui.touch_started(touch.position);
+                    if touch.id == finger.id {
+                        break;
+                    }
+                }
+            }
+            ui.set_finger(event.touch.as_ref());
+            consumed |= ui.input(
+                event
+                    .position
+                    .map_or(UiInput::PointerLeft, UiInput::Pointer),
+            );
+            if let Some((id, down)) = event.button
+                && id == self.pointer
+            {
+                if down && edges.pressed > 0 {
+                    edges.pressed -= 1;
+                    consumed |= ui.input(UiInput::Press);
+                } else if !down && edges.released > 0 {
+                    edges.released -= 1;
+                    consumed |= ui.input(UiInput::Release);
+                }
+            }
         }
-        consumed |= ui.input(
-            input
-                .cursor_pixels()
-                .map_or(UiInput::PointerLeft, UiInput::Pointer),
-        );
+        for touch in starts {
+            ui.touch_started(touch.position);
+        }
+        ui.set_finger(input.pointer_touch());
+        let cursor = input.cursor_pixels();
+        if edges_in_order()
+            .next_back()
+            .is_none_or(|event| event.position != cursor)
+        {
+            consumed |= ui.input(cursor.map_or(UiInput::PointerLeft, UiInput::Pointer));
+        }
         consumed |= ui.dispatch_accessibility();
         let wheel = input.wheel_pixels();
         if wheel != 0.0 {
             consumed |= ui.input(UiInput::Scroll(wheel));
         }
-        if edges.pressed > 0 && landed.is_none() {
+        // Scripted actions and non-pointer bindings use the sampled cursor.
+        if edges.pressed > 0 {
             consumed |= ui.input(UiInput::Press);
         }
         if edges.released > 0 {
             consumed |= ui.input(UiInput::Release);
         }
-        for touch in input.touches_started() {
-            ui.touch_started(touch.position);
-        }
         let editing = ui.is_editing();
+        // Return belonged to the field that a tap has just closed. It must not open one again.
+        let closed = was_editing && !editing;
         for (id, event) in self.map {
+            if closed && matches!(event, UiInput::Accept) {
+                continue;
+            }
             if (!editing || matches!(event, UiInput::Accept | UiInput::Back | UiInput::Tab { .. }))
                 && input.state().pressed(id) > 0
             {
@@ -255,6 +285,13 @@ pub trait Clipboard {
     /// The clipboard's text, or `None` when it is empty, holds no text, or is unavailable.
     fn paste(&mut self) -> Option<String>;
     fn copy(&mut self, text: &str);
+
+    /// Whether a write succeeded. Override this for a fallible clipboard so a failed
+    /// cut keeps its selection. Existing providers are assumed to accept writes.
+    fn try_copy(&mut self, text: &str) -> bool {
+        self.copy(text);
+        true
+    }
 }
 
 /// No clipboard: paste types nothing and copy is dropped.
@@ -264,22 +301,38 @@ impl Clipboard for () {
     }
 
     fn copy(&mut self, _: &str) {}
+
+    fn try_copy(&mut self, _: &str) -> bool {
+        false
+    }
 }
 
 /// Text entry from winit window events: typed text, editing keys, key repeat and IME
 /// composition reach the field being edited. On the web the canvas only has the keyboard
 /// until `WebIme` takes it, and winit has no IME there.
-#[derive(Default)]
 pub struct NativeIme {
     modifiers: ModifiersState,
     allowed: bool,
     composing: bool,
     area: Option<Rect>,
-    /// The last press that went to the action map. The OS repeats of a key held since
-    /// before a field took focus (W, when chat opens) are not typed into it.
-    passed: Option<PhysicalKey>,
+    /// Keys still held by the action map when a field takes focus.
+    passed: Vec<KeyCode>,
     /// A field had the keyboard at the last `take_keyboard`.
     editing: bool,
+}
+
+impl Default for NativeIme {
+    fn default() -> Self {
+        Self {
+            modifiers: ModifiersState::default(),
+            allowed: false,
+            composing: false,
+            area: None,
+            // Playing must not allocate, so there is room for every key a hand holds.
+            passed: Vec::with_capacity(16),
+            editing: false,
+        }
+    }
 }
 
 impl NativeIme {
@@ -343,12 +396,20 @@ impl NativeIme {
                 self.composing = false;
                 ui.edit(ImeEdit::Preedit("", None))
             }
-            // A synthetic press is a key already held when the window gained focus.
             WindowEvent::KeyboardInput {
                 event,
-                is_synthetic: false,
+                is_synthetic,
                 ..
-            } if event.state == ElementState::Pressed => {
+            } => {
+                if event.state == ElementState::Released {
+                    self.release(event.physical_key);
+                    return false;
+                }
+                // A synthetic press is a key already held when the window gained focus.
+                if *is_synthetic {
+                    self.pass(event.physical_key, false);
+                    return false;
+                }
                 if self.stale(event.physical_key, event.repeat) {
                     return false;
                 }
@@ -363,7 +424,11 @@ impl NativeIme {
 
     /// Apply one key to the field being edited, with the same result as `event`.
     pub fn key(&mut self, ui: &mut Ui, key: &KeyStroke, clipboard: &mut dyn Clipboard) -> bool {
-        if !key.pressed || self.stale(key.physical, key.repeat) {
+        if !key.pressed {
+            self.release(key.physical);
+            return false;
+        }
+        if self.stale(key.physical, key.repeat) {
             return false;
         }
         let consumed = self.typed(ui, key, clipboard);
@@ -372,11 +437,25 @@ impl NativeIme {
     }
 
     fn stale(&self, key: PhysicalKey, repeat: bool) -> bool {
-        repeat && self.passed == Some(key)
+        repeat && matches!(key, PhysicalKey::Code(code) if self.passed.contains(&code))
+    }
+
+    fn release(&mut self, key: PhysicalKey) {
+        if let PhysicalKey::Code(code) = key {
+            self.passed.retain(|&held| held != code);
+        }
     }
 
     fn pass(&mut self, key: PhysicalKey, consumed: bool) {
-        self.passed = (!consumed && matches!(key, PhysicalKey::Code(_))).then_some(key);
+        if consumed {
+            // A fresh press can follow a release delivered to a different window.
+            self.release(key);
+        } else if let PhysicalKey::Code(code) = key
+            && !self.passed.contains(&code)
+        {
+            amper_client_core::heap_scope!(Ui);
+            self.passed.push(code);
+        }
     }
 
     fn typed(&mut self, ui: &mut Ui, key: &KeyStroke, clipboard: &mut dyn Clipboard) -> bool {
@@ -493,8 +572,7 @@ fn copy(ui: &mut Ui, clipboard: &mut dyn Clipboard, cut: bool) -> bool {
     let Some((value, selection)) = ui.edit_value().filter(|(_, range)| !range.is_empty()) else {
         return true;
     };
-    clipboard.copy(&value[selection]);
-    if cut {
+    if clipboard.try_copy(&value[selection]) && cut {
         ui.edit(ImeEdit::Delete { backwards: true });
     }
     true
@@ -1245,6 +1323,54 @@ mod tests {
     }
 
     #[test]
+    fn rapid_taps_release_only_the_button_under_the_lifting_finger() {
+        use TouchPhase::*;
+        let mut ui = Ui::default();
+        let screen = ui.load_screen(&DataPath::from_bytes(
+            "buttons.json",
+            &br#"{"screen":"buttons","layer":"menu","root":{"box":{"style":{"flex":"column"},"children":[
+                {"button":{"id":"a","on":{"activate":"first"},"style":{"size":[200,80]}}},
+                {"button":{"id":"b","on":{"activate":"second"},"style":{"size":[200,80]}}}
+            ]}}}"#[..], 0)).unwrap();
+        ui.push(screen);
+        ui.layout([1280, 720]);
+        let [a, b] =
+            ["a", "b"].map(|id| ui.node_rect(ui.node(screen, id).unwrap()).unwrap().center());
+        let mut input = Input::default();
+        input.load_actions(&DataPath::from_bytes(
+            "actions.json",
+            &br#"{"contexts":{"menu":{"actions":{"ui_pointer":{"kind":"button","bindings":[{"device":"keyboard_mouse","control":"MouseLeft"}]}}}}}"#[..], 0)).unwrap();
+        let actions = MenuActions::new(&input);
+        let mut frame = |events: &[(u64, TouchPhase, Vec2)]| {
+            ui.clear_actions();
+            for &(id, phase, position) in events {
+                input.queue_touch(id, phase, position);
+            }
+            input.sample(FrameTime::default());
+            actions.dispatch(&input, &mut ui);
+            ui.actions()
+                .iter()
+                .map(|action| action.pointer.unwrap())
+                .collect::<Vec<_>>()
+        };
+        assert!(frame(&[(1, Started, a)]).is_empty());
+        assert_eq!(frame(&[(1, Ended, a), (2, Started, b)]), [a]);
+        assert_eq!(frame(&[(2, Ended, b)]), [b]);
+        assert_eq!(
+            frame(&[
+                (1, Started, a),
+                (1, Cancelled, a),
+                (1, Started, b),
+                (1, Ended, b),
+                (1, Started, a),
+                (1, Ended, a),
+            ]),
+            [b, a]
+        );
+        assert!(frame(&[]).is_empty());
+    }
+
+    #[test]
     fn a_finger_scrolls_along_a_list_and_presses_a_row_only_when_it_stays() {
         let start = Vec2::new(200., 60.);
         let up = |pixels: f32| start - Vec2::new(0., pixels);
@@ -1262,6 +1388,63 @@ mod tests {
             let sideways = start + Vec2::new(30., 4.);
             assert_eq!(button(&[start, sideways]), (0., 1), "sideways");
         }
+    }
+
+    #[test]
+    fn a_list_coasts_when_the_last_move_and_the_lift_share_a_frame() {
+        use amper_client_core::{RigId, SocketId, Sockets};
+        struct NoRigs;
+        impl Sockets for NoRigs {
+            fn socket(&self, _: RigId, _: SocketId) -> Option<glam::Affine3A> {
+                None
+            }
+            fn root(&self, _: RigId) -> Option<glam::Affine3A> {
+                None
+            }
+        }
+        let mut ui = Ui::default();
+        let screen = ui.load_screen(&DataPath::from_bytes(
+            "list.json",
+            &br#"{"screen":"list","layer":"menu","root":{"scroll":{"momentum":true,"style":{"size":[1000,1000]},"children":[
+                {"box":{"id":"long","style":{"size":[1000,9000]}}}
+            ]}}}"#[..], 0)).unwrap();
+        ui.push(screen);
+        ui.layout([1280, 720]);
+        let mut input = Input::default();
+        input.load_actions(&DataPath::from_bytes(
+            "actions.json",
+            &br#"{"contexts":{"menu":{"actions":{"ui_pointer":{"kind":"button","bindings":[{"device":"keyboard_mouse","control":"MouseLeft"}]}}}}}"#[..], 0)).unwrap();
+        let actions = MenuActions::new(&input);
+        let mut frame = |now: f64, events: &[(TouchPhase, f32)]| {
+            for &(phase, y) in events {
+                input.queue_touch(1, phase, Vec2::new(50., y));
+            }
+            let time = FrameTime {
+                now,
+                dt: 1. / 60.,
+                ..FrameTime::default()
+            };
+            input.sample(time);
+            actions.dispatch(&input, &mut ui);
+            ui.layout([1280, 720]);
+            ui.update(time, &NoRigs, glam::Mat4::IDENTITY);
+            ui.layout([1280, 720]);
+            ui.node_rect(ui.node(screen, "long").unwrap())
+                .unwrap()
+                .min
+                .y
+        };
+        frame(0., &[(TouchPhase::Started, 90.)]);
+        frame(1. / 60., &[(TouchPhase::Moved, 60.)]);
+        let lifted = frame(
+            2. / 60.,
+            &[(TouchPhase::Moved, 30.), (TouchPhase::Ended, 30.)],
+        );
+        let later = (3..13).fold(0., |_, i| frame(f64::from(i) / 60., &[]));
+        assert!(
+            later < lifted - 5.,
+            "the list stopped at {later}, lifted at {lifted}"
+        );
     }
 
     #[test]

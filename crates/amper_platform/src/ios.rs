@@ -440,31 +440,85 @@ mod keyboard {
     }
 }
 
-/// Whether an interruption of the audio session began and sound has not resumed since.
+// Session activation and a running audio unit are separate acknowledgements.
+#[cfg(any(target_os = "ios", test))]
+#[derive(Clone, Copy, Default)]
+enum Recovery {
+    #[default]
+    Idle,
+    Interrupted,
+    Activated,
+    Waiting {
+        callbacks: u32,
+        next: std::time::Instant,
+        retries: u8,
+    },
+}
+
 #[cfg(any(target_os = "ios", test))]
 #[derive(Default)]
-struct Outstanding(std::cell::Cell<bool>);
+struct Outstanding(std::cell::Cell<Recovery>);
 
 #[cfg(any(target_os = "ios", test))]
 impl Outstanding {
     fn began(&self) {
-        self.0.set(true);
+        self.0.set(Recovery::Interrupted);
     }
 
-    /// iOS reported the end. Sound resumes by itself only if iOS says so and `activate` gets the
-    /// session back, which it cannot in the background.
     fn ended(&self, should_resume: bool, activate: impl FnOnce() -> bool) {
-        if should_resume && self.0.get() && activate() {
-            self.0.set(false);
+        if should_resume && matches!(self.0.get(), Recovery::Interrupted) && activate() {
+            self.0.set(Recovery::Activated);
         }
     }
 
-    /// The player is back in the app. Runs `post`, which makes the stream start, unless there is
-    /// nothing to resume or something still holds the session.
     fn recover(&self, activate: impl FnOnce() -> bool, post: impl FnOnce()) {
-        if self.0.get() && activate() {
-            self.0.set(false);
-            post();
+        match self.0.get() {
+            Recovery::Interrupted if activate() => {
+                self.0.set(Recovery::Activated);
+                post();
+            }
+            // A new foreground transition gives a stalled unit another chance.
+            Recovery::Waiting {
+                callbacks, next, ..
+            } => {
+                self.0.set(Recovery::Waiting {
+                    callbacks,
+                    next,
+                    retries: 0,
+                });
+            }
+            _ => {}
+        }
+    }
+
+    fn poll(&self, callbacks: u32, now: std::time::Instant, retry: impl FnOnce()) {
+        let delay = std::time::Duration::from_millis(500);
+        match self.0.get() {
+            Recovery::Activated => {
+                self.0.set(Recovery::Waiting {
+                    callbacks,
+                    next: now + delay,
+                    retries: 0,
+                });
+            }
+            Recovery::Waiting {
+                callbacks: previous,
+                next,
+                retries,
+            } => {
+                if callbacks != previous {
+                    self.0.set(Recovery::Idle);
+                } else if retries < 3 && now >= next {
+                    // Posting is synchronous. Our own observer must not reset the budget.
+                    self.0.set(Recovery::Waiting {
+                        callbacks,
+                        next: now + delay,
+                        retries: retries + 1,
+                    });
+                    retry();
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -592,6 +646,16 @@ mod interruption {
         OUTSTANDING.with(|state| state.recover(activate, post_end));
     }
 
+    pub(super) fn poll(callbacks: u32) {
+        OUTSTANDING.with(|state| {
+            state.poll(callbacks, std::time::Instant::now(), || {
+                if activate() {
+                    post_end();
+                }
+            })
+        });
+    }
+
     /// Whether the app has the audio session again.
     fn activate() -> bool {
         // SAFETY: the shared session lives as long as the app.
@@ -632,6 +696,13 @@ mod interruption {
 #[cfg(target_os = "ios")]
 pub fn resume_audio() {
     interruption::resume();
+}
+
+/// Check for mixer progress on an active frame. When the session came
+/// back but output did not, give the interrupted stream a bounded retry.
+#[cfg(target_os = "ios")]
+pub fn poll_audio(callbacks: u32) {
+    interruption::poll(callbacks);
 }
 
 /// Registers the scene delegate class the Info.plist names. Call it on the main thread before
@@ -800,6 +871,47 @@ mod tests {
         state.began();
         state.ended(true, || false);
         assert!(recovers(true), "the session was out of reach at the end");
+    }
+
+    #[test]
+    fn an_active_session_retries_a_stalled_unit_until_output_advances() {
+        let state = Outstanding::default();
+        // wall-clock: epoch for the injected retry clock
+        let start = std::time::Instant::now();
+        let attempts = std::cell::Cell::new(0);
+        let poll = |ms, callbacks| {
+            state.poll(
+                callbacks,
+                start + std::time::Duration::from_millis(ms),
+                || {
+                    attempts.set(attempts.get() + 1);
+                    // The observer also sees its own retry notification.
+                    state.ended(true, || true);
+                },
+            );
+        };
+        state.began();
+        poll(0, 8);
+        state.ended(true, || true);
+        poll(100, 8);
+        poll(150, 8);
+        assert_eq!(attempts.get(), 0);
+        poll(1100, 8);
+        assert_eq!(attempts.get(), 1);
+        poll(2100, 9);
+        poll(3100, 9);
+        assert_eq!(attempts.get(), 1, "callbacks resumed");
+
+        state.began();
+        state.recover(|| true, || {});
+        for second in 4..=12 {
+            poll(second * 1000, 9);
+        }
+        assert_eq!(attempts.get(), 4, "at most three retries per activation");
+        state.began();
+        state.ended(false, || panic!("resume was not allowed"));
+        poll(14000, 9);
+        assert_eq!(attempts.get(), 4);
     }
 
     #[test]

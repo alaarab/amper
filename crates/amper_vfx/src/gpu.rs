@@ -468,16 +468,7 @@ impl Emitters {
             layer: index,
             draw: TransparentDraw {
                 queue: f.queue,
-                depth: if alpha {
-                    let clip = d.view.vp * pos.extend(1.);
-                    if d.view.vp.row(3).truncate() == Vec3::ZERO {
-                        clip.z
-                    } else {
-                        clip.w
-                    }
-                } else {
-                    0.
-                },
+                depth: if alpha { d.view.depth(pos) } else { 0. },
             },
             count,
             padded,

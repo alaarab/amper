@@ -16,7 +16,9 @@ For the [setup tutorial](getting-started.md), use this development dependency.
 amper_client = { git = "https://github.com/alaarab/amper.git", branch = "engine" }
 ```
 
-A path dependency on a local clone works the same way and is how the examples in this repository are built.
+For a game outside this workspace, include the matching `wgpu-hal` patch in the
+workspace root. [Set up Amper](getting-started.md#6-write-a-game-crate-by-hand)
+shows both Git and local path versions.
 
 For a released game, use an exact release tag. Read the [release policy](release-policy.md)
 before changing versions. The development branch can change APIs and data formats.

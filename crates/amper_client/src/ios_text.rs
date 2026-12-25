@@ -14,6 +14,12 @@ pub(crate) struct IosText {
 }
 
 impl IosText {
+    pub(crate) fn begin_frame(&mut self, ui: &mut Ui, input: &mut Input) {
+        if let Some(fields) = &mut self.fields {
+            self.ime.begin_frame(ui, input, fields);
+        }
+    }
+
     /// Syncs the native fields with the field being edited. Returns false when they could
     /// not be made, and the caller falls back to the window's IME.
     pub(crate) fn sync(

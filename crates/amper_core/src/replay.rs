@@ -207,7 +207,9 @@ pub struct Recorder<I> {
     hash_every: Tick,
     ticks: Tick,
     unchanged: u32,
-    previous: Vec<I>,
+    input: std::marker::PhantomData<I>,
+    previous: Vec<EncodedInput>,
+    current: Vec<EncodedInput>,
     steps: Vec<u8>,
     scratch: Vec<u8>,
     hashes: Vec<(Tick, u64)>,
@@ -218,14 +220,28 @@ impl<I: Wire + Copy + Default + PartialEq> Recorder<I> {
     /// `hash_every` steps; zero stores only the final hash.
     pub fn new(header: Header, hash_every: Tick) -> Self {
         let seats = usize::from(header.seats);
+        let mut scratch = vec![0; 64 * seats.max(1)];
+        let mut initial = EncodedInput::default();
+        // An unencodable default cannot stand in for any recorded input.
+        let previous = if seats > 0
+            && initial
+                .encode(&I::default(), &header.wire, &mut scratch)
+                .is_ok()
+        {
+            vec![initial; seats]
+        } else {
+            Vec::new()
+        };
         Self {
             header,
             hash_every,
             ticks: 0,
             unchanged: 0,
-            previous: vec![I::default(); seats],
+            input: std::marker::PhantomData,
+            previous,
+            current: Vec::with_capacity(seats),
             steps: Vec::new(),
-            scratch: vec![0; 64 * seats.max(1)],
+            scratch,
             hashes: Vec::new(),
         }
     }
@@ -260,27 +276,34 @@ impl<I: Wire + Copy + Default + PartialEq> Recorder<I> {
     ///
     /// Fails if the inputs are not one per seat or do not fit their wire encoding.
     pub fn push(&mut self, inputs: &[I], hash: Option<u64>) -> Result<(), ReplayError> {
-        if inputs.len() != self.previous.len() {
+        if inputs.len() != usize::from(self.header.seats) {
             return Err(ReplayError::Seats {
                 expected: self.header.seats,
                 found: inputs.len(),
             });
         }
-        if inputs != self.previous.as_slice() {
-            let used = loop {
-                match encode_step(&mut self.scratch, &self.previous, inputs, &self.header.wire) {
-                    Ok(used) => break used,
-                    Err(Full) if self.scratch.len() < 1 << 20 => {
-                        let grown = self.scratch.len() * 2;
-                        self.scratch.resize(grown, 0);
+        self.current
+            .resize_with(inputs.len(), EncodedInput::default);
+        for (encoded, input) in self.current.iter_mut().zip(inputs) {
+            encoded.encode(input, &self.header.wire, &mut self.scratch)?;
+        }
+        if self.current != self.previous {
+            let bits = encode_growing(&mut self.scratch, |writer| {
+                for (seat, new) in self.current.iter().enumerate() {
+                    let changed = self.previous.get(seat) != Some(new);
+                    writer.write_bool(changed)?;
+                    if changed {
+                        // Preserve each codec's original position in the step.
+                        inputs[seat].write(writer, &self.header.wire)?;
                     }
-                    Err(Full) => return Err(ReplayError::Encode),
                 }
-            };
+                Ok(())
+            })?;
             write_leb(&mut self.steps, u64::from(self.unchanged));
-            self.steps.extend_from_slice(&self.scratch[..used]);
+            self.steps
+                .extend_from_slice(&self.scratch[..bits.div_ceil(8)]);
             self.unchanged = 0;
-            self.previous.copy_from_slice(inputs);
+            std::mem::swap(&mut self.previous, &mut self.current);
         } else {
             self.unchanged += 1;
         }
@@ -304,22 +327,43 @@ impl<I: Wire + Copy + Default + PartialEq> Recorder<I> {
     }
 }
 
-/// Writes one changed tick: per seat, a changed bit followed by the new input if it changed.
-fn encode_step<I: Wire + PartialEq>(
-    buffer: &mut [u8],
-    previous: &[I],
-    inputs: &[I],
-    cx: &WireCx,
-) -> Result<usize, Full> {
-    buffer.fill(0);
-    let mut w = BitWriter::new(buffer);
-    for (old, new) in previous.iter().zip(inputs) {
-        w.write_bool(old != new)?;
-        if old != new {
-            new.write(&mut w, cx)?;
-        }
+/// Keep the bit length as well as the bytes: the last byte may be padded.
+#[derive(Clone, Default, PartialEq)]
+struct EncodedInput {
+    bytes: Vec<u8>,
+    bits: usize,
+}
+
+impl EncodedInput {
+    fn encode(
+        &mut self,
+        input: &impl Wire,
+        cx: &WireCx,
+        scratch: &mut Vec<u8>,
+    ) -> Result<(), ReplayError> {
+        self.bits = encode_growing(scratch, |writer| input.write(writer, cx))?;
+        self.bytes.clear();
+        self.bytes
+            .extend_from_slice(&scratch[..self.bits.div_ceil(8)]);
+        Ok(())
     }
-    Ok(w.bits().div_ceil(8))
+}
+
+// Share the step's scratch space and growth limit with standalone comparisons.
+fn encode_growing(
+    buffer: &mut Vec<u8>,
+    mut write: impl FnMut(&mut BitWriter<'_>) -> Result<(), Full>,
+) -> Result<usize, ReplayError> {
+    loop {
+        let mut writer = BitWriter::new(buffer);
+        if write(&mut writer).is_ok() {
+            return Ok(writer.bits());
+        }
+        if buffer.len() >= 1 << 20 {
+            return Err(ReplayError::Encode);
+        }
+        buffer.resize(buffer.len() * 2, 0);
+    }
 }
 
 impl Replay {
@@ -409,13 +453,22 @@ impl Replay {
         if count > ticks {
             return Err(ReplayError::Format("more hashes than ticks").into());
         }
-        let mut hashes = Vec::with_capacity(count as usize);
+        // The writer bounds the record count with section_len. Check the
+        // padded in-memory byte size too, particularly on 32-bit targets.
+        if count > MAX_SECTION || std::alloc::Layout::array::<(Tick, u64)>(count as usize).is_err()
+        {
+            return Err(ReplayError::Format("hash section too large").into());
+        }
+        let mut hashes = Vec::new();
         for _ in 0..count {
             let tick = u32::from_le_bytes(take(&mut input)?);
             let hash = u64::from_le_bytes(take(&mut input)?);
             if tick == 0 || tick > ticks || hashes.last().is_some_and(|&(last, _)| last >= tick) {
                 return Err(ReplayError::Format("hash ticks out of order").into());
             }
+            hashes
+                .try_reserve(1)
+                .map_err(|_| ReplayError::Format("hash section too large"))?;
             hashes.push((tick, hash));
         }
         let steps = read_section(&mut input)?;
@@ -581,16 +634,20 @@ where
     ///
     /// # Errors
     ///
-    /// Rejects a replay recorded with another input encoding.
+    /// Rejects a different input encoding or a divergent initial state for a zero-tick replay.
     pub fn new(replay: &'a Replay, config: &'a R::Config) -> Result<Self, ReplayError> {
-        Ok(Self {
+        let player = Self {
             inputs: replay.inputs()?,
             replay,
             config,
             world: R::new(config, replay.header.seed),
             events: Vec::new(),
             next_hash: 0,
-        })
+        };
+        if replay.ticks == 0 {
+            player.check(replay.final_hash)?;
+        }
+        Ok(player)
     }
 
     /// The world after the last step played.

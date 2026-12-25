@@ -9,7 +9,7 @@ const DASH_TICKS = 7
 
 function step(actor: Actor, command: Command): Actor {
   // 1 is the ability, 2 is a dodge, and 3 is both at once.
-  if (command.press >= 2 && actor.dash == 0) {
+  if ((command.press & 2) != 0 && actor.dash == 0) {
     actor.dash = DASH_TICKS
     actor.dashX = command.moveX
     actor.dashZ = command.moveX == 0 && command.moveZ == 0 ? -127 : command.moveZ

@@ -177,6 +177,7 @@ pub(super) struct Peer {
     pub input_seq: Option<u16>,
     input_seen: u64,
     pub released: bool,
+    pub terminal: bool,
     pub camera: Option<QPos>,
     camera_seq: Option<u16>,
     last_ack_progress: Option<Duration>,
@@ -184,6 +185,24 @@ pub(super) struct Peer {
     keyframe: Option<Keyframe>,
     echo: Option<(u16, u16, Duration)>,
     last_echo: Option<u16>,
+}
+
+fn send_event<E: amper_core::wire::Wire>(
+    transport: &mut impl ServerTransport,
+    peer: &Peer,
+    event: &Sequenced<E>,
+) -> Result<(), Full> {
+    let mut bytes = [0; MAX_CONTROL];
+    let mut w = BitWriter::new(&mut bytes);
+    write_overflow(
+        event,
+        peer.config.protocol.version,
+        &mut w,
+        &peer.config.wire,
+    )?;
+    transport
+        .send_frame(peer.conn, Channel::Control, w.finish())
+        .map_err(|_| Full)
 }
 
 type BufferedInput<R, P> = InputBuffer<
@@ -247,6 +266,7 @@ impl<R: Rules, P: Replicate<R>, const NU: usize, const NX: usize> Connection<R, 
             input_seq: None,
             input_seen: 0,
             released: false,
+            terminal: false,
             camera,
             camera_seq: None,
             last_ack_progress: None,
@@ -384,17 +404,7 @@ impl<R: Rules, P: Replicate<R>, const NU: usize, const NX: usize> Connection<R, 
                 let oversized = item.write(tick, &mut trial, &peer.config.wire).is_err()
                     || trial.bits() + 23 > EVENT_BUDGET * 8;
                 let mut send = |event: &Sequenced<P::Event>| {
-                    let mut bytes = [0; MAX_CONTROL];
-                    let mut w = BitWriter::new(&mut bytes);
-                    write_overflow(
-                        event,
-                        peer.config.protocol.version,
-                        &mut w,
-                        &peer.config.wire,
-                    )?;
-                    transport
-                        .send_frame(peer.conn, Channel::Control, w.finish())
-                        .map_err(|_| Full)?;
+                    send_event(transport, peer, event)?;
                     if self.counters.event_overflow == 0 {
                         let _ = writeln!(
                             std::io::stderr().lock(),
@@ -426,9 +436,35 @@ impl<R: Rules, P: Replicate<R>, const NU: usize, const NX: usize> Connection<R, 
         mut audience: Audience<'_, R, P>,
         source: &mut Source<R, P>,
         now: Duration,
-        shadow: Option<&mut Decoded<R, P, NU, NX>>,
+        mut shadow: Option<&mut Decoded<R, P, NU, NX>>,
+        terminal: bool,
     ) {
         let Some(peer) = &mut self.peer else { return };
+        if terminal && !peer.terminal {
+            // No later snapshot can carry an unacknowledged event. Supersede
+            // any earlier join keyframe, even if its ack is still in flight.
+            if self
+                .events
+                .flush(|event| send_event(transport, peer, event))
+                .is_err()
+            {
+                self.drop_peer(transport, Dropped::EventQueueFull);
+                return;
+            }
+            peer.terminal = true;
+            if self.baselines.newest_tick() == Some(world.tick()) {
+                // An explicit finish followed a send for this very tick.
+                // A second sequence for the same tick would be malformed.
+                if peer.keyframe.is_some() {
+                    return;
+                }
+                peer.next = peer.next.wrapping_sub(1);
+                peer.last_ack_progress = None;
+            }
+            peer.keyframe = None;
+        } else if terminal && peer.keyframe.is_none() {
+            return;
+        }
         let stats = transport.stats(peer.conn);
         let (margin, substituted) = if peer.camera.is_some() {
             (0, 0)
@@ -436,7 +472,7 @@ impl<R: Rules, P: Replicate<R>, const NU: usize, const NX: usize> Connection<R, 
             self.inputs.take_feedback()
         };
         let tick = world.tick();
-        let stationary = peer.camera.is_some()
+        let stationary = (peer.camera.is_some() || terminal && peer.keyframe.is_some())
             && self
                 .baselines
                 .newest_tick()
@@ -542,9 +578,30 @@ impl<R: Rules, P: Replicate<R>, const NU: usize, const NX: usize> Connection<R, 
                 &peer.config.wire,
                 &mut partial,
             ) {
+                Ok(work) if terminal && work.deferred != 0 => {}
                 Ok(work) => {
+                    // An event's age can grow past the budget after admission.
+                    // If even the first one missed, free that sequence on the
+                    // reliable stream so later events can travel next time.
+                    if work.last_event.is_none() {
+                        let head =
+                            self.events.iter().next().map(|event| {
+                                send_event(transport, peer, event).map(|()| event.seq)
+                            });
+                        match head {
+                            Some(Ok(seq)) => {
+                                self.events.acknowledge(seq);
+                                self.counters.event_overflow += 1;
+                            }
+                            Some(Err(_)) => {
+                                self.drop_peer(transport, Dropped::EventQueueFull);
+                                return;
+                            }
+                            None => {}
+                        }
+                    }
                     let payload = &bytes[..work.length];
-                    if let Some(decoded) = shadow {
+                    if let Some(decoded) = shadow.as_deref_mut() {
                         let decoded_header = read_snapshot_into(
                             payload,
                             peer.config.protocol,
@@ -561,6 +618,13 @@ impl<R: Rules, P: Replicate<R>, const NU: usize, const NX: usize> Connection<R, 
                         );
                     }
                     if transport.send_datagram(peer.conn, payload).is_ok() {
+                        if terminal {
+                            // Keep the usual flags and cues when a complete delta
+                            // fits. Its reliable copy uses the same sequence.
+                            self.record_snapshot(work);
+                            self.send_keyframe(transport, now, tick, current, shadow);
+                            return;
+                        }
                         peer.next = seq.wrapping_add(1);
                         self.baselines.insert(Baseline {
                             seq,
@@ -574,6 +638,9 @@ impl<R: Rules, P: Replicate<R>, const NU: usize, const NX: usize> Connection<R, 
                         self.priority.restore_weights(saved);
                         self.counters.send_dropped += 1;
                         self.drop_cues();
+                        if terminal {
+                            self.send_keyframe(transport, now, tick, current, shadow);
+                        }
                     }
                     return;
                 }

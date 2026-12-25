@@ -99,6 +99,33 @@ struct Placed {
     program: bool,
 }
 
+impl Journal {
+    // The existing journal already names both sides of file-to-directory
+    // changes. Only move ancestors owned by the previous release.
+    fn replaced_parents(&self, dir: &Path) -> io::Result<Vec<PathBuf>> {
+        if self.removed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let removed: BTreeMap<_, _> = self
+            .removed
+            .iter()
+            .map(|path| (path.to_ascii_lowercase(), path))
+            .collect();
+        let mut parents = BTreeSet::new();
+        for file in &self.files {
+            for (end, _) in file.path.match_indices('/') {
+                if let Some(path) = removed.get(&file.path[..end].to_ascii_lowercase()) {
+                    if cfg!(windows) || file.path[..end] == path[..] {
+                        parents.insert(target(dir, path)?);
+                    }
+                    break;
+                }
+            }
+        }
+        Ok(parents.into_iter().collect())
+    }
+}
+
 /// The swap in `dir`. Whoever has one holds the [lock].
 pub(crate) struct Swap {
     journal: Journal,
@@ -149,6 +176,13 @@ impl Swap {
             files,
             removed: plan.removed.clone(),
         };
+        for parent in journal.replaced_parents(dir)? {
+            step()?;
+            let old = old_path(&parent);
+            if remove(&old).is_err() {
+                move_away(&old, &parent)?;
+            }
+        }
         let temp = dir.join(JOURNAL_TEMP);
         step()?;
         write_synced(&temp, &serde_json::to_vec(&journal)?)?;
@@ -178,6 +212,9 @@ impl Swap {
         let new = hex(&Sha256::digest(journal.release.to_json()));
         // A missing manifest is not a new install: a stop while it was replaced can leave none.
         if now.is_some() && now != journal.before && now.as_ref() != Some(&new) {
+            for parent in journal.replaced_parents(dir)? {
+                let _ = remove(&old_path(&parent));
+            }
             for file in &journal.files {
                 let target = target(dir, &file.path)?;
                 let _ = remove(&old_path(&target));
@@ -192,6 +229,15 @@ impl Swap {
 
     /// Places every staged file, or leaves the program waiting beside the running one.
     pub(crate) fn place(&self, dir: &Path, step: Step) -> io::Result<()> {
+        for parent in self.journal.replaced_parents(dir)? {
+            if exists(&parent)? && fs::symlink_metadata(&parent)?.is_file() {
+                step()?;
+                patient(|| fs::rename(&parent, old_path(&parent)))?;
+                if let Some(directory) = parent.parent() {
+                    sync_dir(directory);
+                }
+            }
+        }
         let staging = dir.join(STAGING_DIR);
         let mut uses = BTreeMap::<&str, usize>::new();
         for file in &self.journal.files {
@@ -297,6 +343,10 @@ impl Swap {
 
     /// Deletes the files the new release dropped, records it and closes the journal.
     pub(crate) fn finish(self, dir: &Path, step: Step) -> io::Result<()> {
+        for parent in self.journal.replaced_parents(dir)? {
+            step()?;
+            remove(&old_path(&parent))?;
+        }
         for path in self
             .journal
             .removed
@@ -325,6 +375,22 @@ impl Swap {
             result = result.and(file.undo(dir, step));
         }
         result?;
+        for parent in self.journal.replaced_parents(dir)? {
+            let old = old_path(&parent);
+            if exists(&old)? {
+                // A stop after creating the directory can leave it empty.
+                // Never remove an unrelated file that appeared inside it.
+                if exists(&parent)? {
+                    step()?;
+                    fs::remove_dir(&parent)?;
+                }
+                step()?;
+                patient(|| fs::rename(&old, &parent))?;
+                if let Some(directory) = parent.parent() {
+                    sync_dir(directory);
+                }
+            }
+        }
         self.sync(dir);
         step()?;
         close(dir)

@@ -149,13 +149,15 @@ impl Renderer {
                             program.variants = self.programs[shader.index].variants;
                             shader.watched.publish(source);
                             self.programs[shader.index] = program;
-                            for (id, (_, model)) in self.models.edit() {
+                            self.models.generation += 1;
+                            for (id, (_, model)) in &mut self.models.map {
                                 if model
                                     .meshes
                                     .iter()
                                     .flat_map(|m| &m.primitives)
                                     .any(|part| part.program == shader.index)
                                 {
+                                    model.world_generation = self.models.generation;
                                     self.variant_bindings.retain(|(model, _), _| model != id);
                                     model.rebind(gpu, &self.programs, &self.defaults, None);
                                 }
@@ -295,7 +297,6 @@ impl WarmDraw {
         use super::MaterialPhase::*;
         for phase in [
             Opaque,
-            SceneDepth,
             DepthNormals,
             Shadow,
             Transparent,

@@ -10,3 +10,7 @@
 5. To check the result, place a cube on the left in one layout and on the
    right in another. Use the same camera for both. Swap the IDs next frame
    and check that the cubes trade places.
+
+The main view reuses its static instance buffer across texture streaming,
+morph poses and uploads of unrelated models. Replacing a model the layout
+uses refreshes its bounds and draws.

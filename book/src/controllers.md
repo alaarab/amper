@@ -1,5 +1,35 @@
 # Controllers and remapping
 
+## Bind a key
+
+In a client game, load an action map once in the constructor. Use physical
+key names such as `ArrowLeft`, `KeyR` and `Space`. Keep the returned
+`amper_client::input::ActionId` on your game.
+
+```rust,ignore
+use amper_client::DataPath;
+const ACTIONS: &[u8] = br#"{"contexts":{"play":{"actions":{
+    "jump":{"kind":"button","bindings":[{"device":"keyboard_mouse","control":"Space"}]}
+}}}}"#;
+cx.input.load_actions(&DataPath::from_bytes("actions.json", ACTIONS, 0))?;
+let jump = cx.input.action("jump");
+```
+
+The client samples input before `Game::simulate`. For one update per frame,
+`cx.input.state().get(self.jump).edges.pressed` counts presses and
+`cx.input.state().held(self.jump)` reports the current hold. For a fixed
+tick, [consume the latch](the-frame.md#read-input-on-a-local-tick) instead.
+See [Play four local games](local-games.md) for a complete action map and tests.
+
+## Sticks, drag pads and ties
+
+An on-screen stick measures displacement from its centre. A drag pad starts
+at zero wherever the finger lands and measures travel from that point.
+
+When several shortcuts match a press, the chord with the most modifiers wins.
+Ties go to the first action in file order, then the first matching binding
+in that action. The same rule applies when a context takes over a held key.
+
 ## Give each player a pad
 
 1. Create an `amper_input::Input` for each player. Load the same actions into each one.

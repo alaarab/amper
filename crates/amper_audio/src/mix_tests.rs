@@ -365,6 +365,30 @@ fn a_stolen_voice_fades_out_instead_of_stopping_on_one_sample() {
 }
 
 #[test]
+fn stopping_music_during_suspension_keeps_it_silent_on_resume() {
+    for crossfade in [false, true] {
+        let mut audio = rendered(
+            2,
+            br#"{
+                "theme":{"files":["theme.wav"],"bus":"music","stream":false},
+                "next":{"files":["next.wav"],"bus":"music","stream":false}
+            }"#,
+        );
+        audio.music(audio.sound("theme"), 0.);
+        assert!(render(&mut audio).iter().any(|&sample| sample != 0.));
+        if crossfade {
+            audio.music(audio.sound("next"), 1.);
+            assert!(audio.music_layers().iter().all(Option::is_some));
+        }
+        audio.output_running(false);
+        audio.music(None, 0.);
+        audio.output_running(true);
+        assert_eq!(audio.music_layers(), [None, None]);
+        assert!(render(&mut audio).iter().all(|&sample| sample == 0.));
+    }
+}
+
+#[test]
 fn a_context_that_stops_after_unlock_drops_one_shots_and_keeps_loops() {
     let bank = br#"{
         "shot":{"files":["shot.wav"],"bus":"ui","limit":4},

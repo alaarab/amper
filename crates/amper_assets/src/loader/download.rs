@@ -8,7 +8,7 @@ use web_sys::{
     AbortSignal, ReadableStreamDefaultReader, RequestCache, RequestInit, Response, Window,
 };
 
-use crate::io::{optional_sidecar_missing, retriable};
+use crate::io::{DownloadVersion as Version, optional_sidecar_missing, retriable};
 
 /// Waits before each further try, in milliseconds. `web/load.js` has the same ones.
 const RETRY_AFTER: [i32; 3] = [500, 1500, 4000];
@@ -99,7 +99,11 @@ impl Download {
     /// Asks until the server answers. None if an `optional` file is missing.
     pub(super) async fn open(mut self, optional: bool) -> Result<Option<Opened>, Error> {
         loop {
-            let error = match self.request().await {
+            let response = self.request().await;
+            if self.signal.as_ref().is_some_and(AbortSignal::aborted) {
+                return Err(crate::io::SUPERSEDED.into());
+            }
+            let error = match response {
                 Ok(response) if optional_sidecar_missing(optional, response.status()) => {
                     return Ok(None);
                 }
@@ -178,13 +182,6 @@ pub(super) struct Body {
     limit: u64,
 }
 
-/// What must stay the same for a second response to continue the first.
-#[derive(PartialEq)]
-struct Version {
-    etag: Option<String>,
-    total: Option<u64>,
-}
-
 impl Body {
     pub(super) fn new(opened: Opened, limit: u64) -> Result<Self, Error> {
         let (reader, version) = read(&opened.response)?;
@@ -242,7 +239,8 @@ impl Body {
             .await?
             .ok_or("missing asset response")?;
         let (reader, version) = read(&opened.response)?;
-        if version != self.version {
+        if !self.version.can_continue(&version, self.received) {
+            cancel(&reader);
             load_failed(FAILED);
             return Err("the file changed while it was loading".into());
         }
@@ -283,6 +281,7 @@ fn read(response: &Response) -> Result<(ReadableStreamDefaultReader, Version), E
     let headers = response.headers();
     let version = Version {
         etag: headers.get("etag").map_err(js_error)?,
+        modified: headers.get("last-modified").map_err(js_error)?,
         total: headers
             .get("content-length")
             .map_err(js_error)?

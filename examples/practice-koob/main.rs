@@ -11,9 +11,20 @@ use amper_koob::{Engine, Quick, Script};
 use practice::rules::{Checkpoint, Command, Moves};
 use std::sync::{LazyLock, Mutex};
 
-/// The fields of a `Checkpoint` and a `Command`, in the order that the rules have.
-type Actor = [i64; 7];
-type Order = [i64; 5];
+// Both names and order are part of the movement interface.
+#[allow(non_snake_case)]
+mod movement {
+    amper_koob::koob::fields! {
+        pub struct Actor {
+            pub x: i64, pub z: i64, pub aimX: i64, pub aimZ: i64,
+            pub dash: i64, pub dashX: i64, pub dashZ: i64,
+        }
+        pub struct Order {
+            pub moveX: i64, pub moveZ: i64, pub aimX: i64, pub aimZ: i64, pub press: i64,
+        }
+    }
+}
+use movement::{Actor, Order};
 type Step = Quick<(Actor, Order), Actor>;
 
 /// The code, and its `step`. The predicting client and the authority share them.
@@ -28,32 +39,32 @@ static RULES: LazyLock<Mutex<(Script, Step)>> = LazyLock::new(|| {
 
 fn step(actor: Checkpoint, command: Command) -> Checkpoint {
     let held = command.held;
-    let from = [
-        actor.x.into(),
-        actor.z.into(),
-        actor.aim_x.into(),
-        actor.aim_z.into(),
-        actor.dash.into(),
-        actor.dash_x.into(),
-        actor.dash_z.into(),
-    ];
-    let order = [
-        held.move_x.into(),
-        held.move_z.into(),
-        held.aim_x.into(),
-        held.aim_z.into(),
-        command.press.into(),
-    ];
+    let from = Actor {
+        x: actor.x.into(),
+        z: actor.z.into(),
+        aimX: actor.aim_x.into(),
+        aimZ: actor.aim_z.into(),
+        dash: actor.dash.into(),
+        dashX: actor.dash_x.into(),
+        dashZ: actor.dash_z.into(),
+    };
+    let order = Order {
+        moveX: held.move_x.into(),
+        moveZ: held.move_z.into(),
+        aimX: held.aim_x.into(),
+        aimZ: held.aim_z.into(),
+        press: command.press.into(),
+    };
     let result = RULES.lock().unwrap().1.call((from, order));
     match result {
-        Ok([x, z, aim_x, aim_z, dash, dash_x, dash_z]) => Checkpoint {
-            x: x as i16,
-            z: z as i16,
-            aim_x: aim_x as i16,
-            aim_z: aim_z as i16,
-            dash: dash as u8,
-            dash_x: dash_x as i8,
-            dash_z: dash_z as i8,
+        Ok(next) => Checkpoint {
+            x: next.x as i16,
+            z: next.z as i16,
+            aim_x: next.aimX as i16,
+            aim_z: next.aimZ as i16,
+            dash: next.dash as u8,
+            dash_x: next.dashX as i8,
+            dash_z: next.dashZ as i8,
         },
         Err(e) => {
             // The actor waits where it is until the rules are right again.
@@ -135,4 +146,56 @@ pub fn main() {
 #[test]
 fn the_rules_do_the_same_as_the_ones_in_rust() {
     check(100_000);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn reordered_fields_cannot_replace_working_movement() {
+    if !Script::LIVE {
+        return;
+    }
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("moves.koob");
+    let source = include_str!("rules/moves.koob");
+    std::fs::write(&path, source).unwrap();
+    let mut script = Script::load(folder.path()).unwrap();
+    let _: Step = script.quick("step").unwrap();
+    for bad in [
+        source.replace("moveX: int, moveZ: int", "moveZ: int, moveX: int"),
+        source.replace("x: int, z: int", "z: int, x: int"),
+    ] {
+        std::fs::write(&path, bad).unwrap();
+        let result: Result<Option<Step>, _> = script.reload_with(|s| s.quick("step"));
+        assert!(result.is_err());
+        let _: Step = script.quick("step").unwrap();
+    }
+}
+
+#[test]
+fn only_the_dodge_bit_starts_a_dash() {
+    for press in u8::MIN..=u8::MAX {
+        let command = Command {
+            press,
+            ..Command::default()
+        };
+        let expected = (practice::rules::BUILT_IN.step)(Checkpoint::default(), command);
+        let actual = step(Checkpoint::default(), command);
+        assert_eq!(
+            (
+                actual.x,
+                actual.z,
+                actual.dash,
+                actual.dash_x,
+                actual.dash_z
+            ),
+            (
+                expected.x,
+                expected.z,
+                expected.dash,
+                expected.dash_x,
+                expected.dash_z
+            ),
+            "press {press}"
+        );
+    }
 }

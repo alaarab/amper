@@ -101,6 +101,124 @@ fn a_reordered_enabled_row_emits_its_current_index_and_viewport_pointer() {
 }
 
 #[test]
+fn row_widgets_follow_their_key_between_layout_and_dispatch() {
+    use amper_ui::{Draw2d, Model, NodeView, TextRef, UiAction, Widget};
+
+    struct Pick(TextRef);
+    impl Widget for Pick {
+        fn measure(&self, _: &NodeView<'_>, _: Vec2) -> Vec2 {
+            Vec2::new(120., 40.)
+        }
+
+        fn draw(&self, _: &NodeView<'_>, _: &Model, _: &mut Draw2d<'_>) {}
+
+        fn input(&mut self, node: &NodeView<'_>, event: &UiInput) -> Option<UiAction> {
+            matches!(event, UiInput::Accept).then_some(UiAction {
+                name: self.0,
+                node: node.id,
+                index: None,
+                pointer: None,
+                value: Some(7.),
+            })
+        }
+    }
+
+    let mut ui = Ui::default();
+    let pick = ui.intern_action("pick");
+    ui.register_widget("pick", Box::new(Pick(pick)));
+    let list = ui.model().declare("items", Kind::List);
+    let fields = [
+        ("on", Kind::Bool),
+        ("level", Kind::Float),
+        ("mode", Kind::Int),
+        ("label", Kind::Text),
+    ];
+    for (name, kind) in fields {
+        ui.declare_item_field("items", name, kind);
+    }
+    ui.model().set_len(list, 2);
+    for i in 0..2 {
+        let mut row = ui.model().item(list, i);
+        row.set_key(i as u64);
+        for (name, kind) in fields {
+            row.declare(name, kind);
+        }
+    }
+    let menu = ui.load_screen(&screen(r#"{
+        "screen":"rows","layer":"menu","root":{"box":{"children":[
+            {"repeat":{"list":"items","item":{"box":{"children":[
+                {"button":{"id":"buy","on":{"activate":"buy"},"style":{"size":[120,40]}}},
+                {"custom":{"id":"pick","interactive":true,"widget":"pick","style":{"size":[120,40]}}},
+                {"toggle":{"id":"on","bind":"on","on":{"change":"on"},"style":{"size":[120,40]}}},
+                {"slider":{"id":"level","bind":"level","on":{"change":"level"},"style":{"size":[120,40]}}},
+                {"select":{"id":"mode","bind":"mode","options":["a","b"],"on":{"change":"mode"},"style":{"size":[120,40]}}},
+                {"text_input":{"id":"label","bind":"label","on":{"change":"label","submit":"save"},"style":{"size":[120,40]}}}
+            ]}}}}
+        ]}}
+    }"#)).unwrap();
+    ui.push(menu);
+    ui.layout([1920, 1080]);
+    let widgets = ["buy", "pick", "on", "level", "mode", "label"];
+    let original = widgets.map(|name| ui.node(menu, name).unwrap());
+    let dispatch = |ui: &mut Ui, nodes: [amper_ui::NodeRef; 6], expected: Option<usize>| {
+        for (name, node) in widgets.into_iter().zip(nodes) {
+            ui.focus(node);
+            ui.clear_actions();
+            match name {
+                "level" => {
+                    ui.input(UiInput::Move(Direction::Right));
+                }
+                "label" => {
+                    ui.edit(ImeEdit::Commit("x"));
+                    ui.input(UiInput::Accept);
+                }
+                _ => {
+                    ui.input(UiInput::Accept);
+                }
+            }
+            if let Some(index) = expected {
+                let actions = ui.actions();
+                assert_eq!(actions.len(), if name == "label" { 2 } else { 1 }, "{name}");
+                for action in actions {
+                    assert_eq!((action.node, action.index), (node, Some(index)), "{name}");
+                }
+                assert_eq!(ui.action_name(actions[0].name), Some(name));
+                if name == "label" {
+                    assert_eq!(ui.action_name(actions[1].name), Some("save"));
+                }
+            } else {
+                assert!(ui.actions().is_empty(), "{name}");
+            }
+        }
+    };
+    let check_row = |ui: &mut Ui, index, changed| {
+        let mut row = ui.model().item(list, index);
+        let [on, level, mode, label] = fields.map(|(name, kind)| row.declare(name, kind));
+        assert_eq!(row.bool(on), Some(changed));
+        assert_eq!(row.f32(level), Some(if changed { 0.05 } else { 0. }));
+        assert_eq!(row.i64(mode), Some(i64::from(changed)));
+        assert_eq!(row.text(label), Some(if changed { "x" } else { "" }));
+    };
+    assert!(ui.model().swap_items(list, 0, 1));
+    dispatch(&mut ui, original, Some(1));
+    check_row(&mut ui, 0, false);
+    check_row(&mut ui, 1, true);
+
+    ui.model().set_len(list, 1);
+    dispatch(&mut ui, original, None);
+    check_row(&mut ui, 0, false);
+
+    ui.model().item(list, 0).set_key(42);
+    ui.layout([1920, 1080]);
+    let recycled = widgets.map(|name| ui.node(menu, name).unwrap());
+    for old in original {
+        assert!(ui.node_rect(old).is_none());
+    }
+    dispatch(&mut ui, recycled, Some(0));
+    check_row(&mut ui, 0, true);
+}
+
+#[test]
 fn focus_and_a_press_stay_with_their_row_when_others_join_or_leave() {
     let mut ui = Ui::default();
     let list = ui.model().declare("shop.items", Kind::List);
@@ -190,6 +308,68 @@ fn modal_focus_and_composition_commit_use_the_bound_text_slot() {
     assert_eq!(ui.actions()[0].pointer, None);
     assert!(ui.input(UiInput::Back));
     assert!(!ui.is_editing());
+}
+
+#[test]
+fn gameplay_repeats_stay_out_of_chat_until_each_key_is_released() {
+    use amper_ui::{KeyStroke, NativeIme};
+    use winit::keyboard::KeyCode;
+
+    let mut ui = Ui::default();
+    let mut ime = NativeIme::default();
+    let w = KeyStroke::text(KeyCode::KeyW, "w", true);
+    let a = KeyStroke::text(KeyCode::KeyA, "a", true);
+    for key in [&w, &a] {
+        assert!(!ime.key(&mut ui, key, &mut ()));
+    }
+    let text = ui.model().declare("message", Kind::Text);
+    let chat = ui
+        .load_screen(&screen(
+            r#"{
+        "screen":"chat","layer":"modal","default_focus":"input",
+        "root":{"text_input":{"id":"input","bind":"message"}}
+    }"#,
+        ))
+        .unwrap();
+    ui.push(chat);
+    ui.layout([1920, 1080]);
+    assert!(ui.is_editing());
+    assert!(!ime.key(&mut ui, &w.clone().repeated(), &mut ()));
+    assert!(!ime.key(
+        &mut ui,
+        &KeyStroke::text(KeyCode::KeyW, "w", false),
+        &mut ()
+    ));
+    assert!(ime.key(&mut ui, &w, &mut ()));
+    assert!(ime.key(&mut ui, &w.repeated(), &mut ()));
+    assert!(!ime.key(&mut ui, &a.repeated(), &mut ()));
+    assert_eq!(ui.values().text(text), Some("ww"));
+}
+
+#[test]
+fn a_failed_cut_preserves_the_selection_and_emits_no_change() {
+    use amper_ui::{KeyStroke, NativeIme};
+    use winit::keyboard::{KeyCode, NamedKey};
+
+    let mut ui = Ui::default();
+    let text = ui.model().declare("player", Kind::Text);
+    ui.model().set_text(text, "keep");
+    let modal = ui
+        .load_screen(&screen(
+            r#"{
+        "screen":"name","layer":"modal","default_focus":"input",
+        "root":{"text_input":{"id":"input","bind":"player","on":{"change":"edit"}}}
+    }"#,
+        ))
+        .unwrap();
+    ui.push(modal);
+    ui.layout([1920, 1080]);
+    assert!(ui.edit(ImeEdit::SelectAll));
+    let key = KeyStroke::named(KeyCode::KeyX, NamedKey::Cut, true);
+    assert!(NativeIme::default().key(&mut ui, &key, &mut ()));
+    assert_eq!(ui.edit_value(), Some(("keep", 0..4)));
+    assert_eq!(ui.values().text(text), Some("keep"));
+    assert!(ui.actions().is_empty());
 }
 
 #[test]
@@ -882,4 +1062,20 @@ fn a_toggle_in_a_row_changes_that_row_and_stays() {
             .collect();
         assert_eq!(on, [wanted == 1.0, false]);
     }
+
+    ui.clear_actions();
+    ui.focus(first);
+    assert!(ui.model().swap_items(list, 0, 1));
+    assert!(ui.input(UiInput::Accept));
+    assert_eq!(ui.actions()[0].index, Some(1));
+    for i in 0..2 {
+        let mut row = ui.model().item(list, i);
+        let slot = row.declare("on", Kind::Bool);
+        assert_eq!(row.bool(slot), Some(i == 1));
+    }
+
+    ui.clear_actions();
+    ui.model().set_len(list, 1);
+    ui.input(UiInput::Accept);
+    assert!(ui.actions().is_empty());
 }

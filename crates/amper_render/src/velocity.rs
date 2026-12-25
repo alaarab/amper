@@ -25,6 +25,18 @@ impl crate::Scene {
 /// otherwise, and its slot.
 type MotionKey = (DrawKey, Option<u64>, Option<RigId>, usize);
 
+// Draw with the same indices as colour. The level can change between frames
+// without changing the primitive or its previous transform.
+fn motion_draws(jobs: &[Job]) -> impl Iterator<Item = (&Job, DrawKey)> {
+    jobs.iter()
+        .filter(|j| j.submission_slot != usize::MAX && j.clearance[0] >= 0.)
+        .map(|j| {
+            let mut identity = j.key;
+            identity.4 = 0;
+            (j, identity)
+        })
+}
+
 struct Pose {
     root: Mat4,
     base: u32,
@@ -96,7 +108,7 @@ impl Renderer {
     ) -> bool {
         let Some(part) = self
             .models
-            .edit()
+            .map
             .get_mut(&model.0)
             .and_then(|(_, m)| m.meshes.get_mut(mesh))
             .and_then(|m| m.primitives.get_mut(primitive))
@@ -133,7 +145,7 @@ impl Renderer {
         let source = source.clone();
         self.forget_copy(copy);
         self.model_copies.insert(copy.0);
-        self.models.edit().insert(copy.0, (u64::MAX, source));
+        self.models.insert(copy.0, u64::MAX, source);
         true
     }
 
@@ -175,6 +187,10 @@ impl Renderer {
     }
     /// Call on camera cuts or changes to untagged submission order.
     pub fn reset_camera_history(&mut self) {
+        self.ao_previous.2 = 0;
+        if let Some(fog) = &mut self.fog {
+            fog.reset();
+        }
         if let Some(t) = &mut self.targets
             && let Some(lens) = t.lens.get_mut().unwrap()
         {
@@ -578,7 +594,6 @@ impl Lens {
                 .published_ranges()
                 .next()
                 .map_or(&[][..], |(_, m)| m);
-            let drawn = || r.dynamic_jobs.iter().filter(|j| j.clearance[0] >= 0.);
             // World-space rigs all draw with the same root, so the rig tells them apart.
             let rig = |j: &Job| {
                 (j.instance.motion_transform().1 != u32::MAX)
@@ -587,10 +602,10 @@ impl Lens {
             };
             type Unnamed = BTreeMap<(DrawKey, Option<RigId>), BTreeMap<usize, (Mat4, u32)>>;
             let mut unnamed = Unnamed::new();
-            for j in drawn() {
+            for (j, identity) in motion_draws(&r.jobs) {
                 if !f.scene.motion_ids.contains_key(&j.submission_slot) {
                     unnamed
-                        .entry((j.key, rig(j)))
+                        .entry((identity, rig(j)))
                         .or_default()
                         .insert(j.submission_slot, j.instance.motion_transform());
                 }
@@ -609,7 +624,7 @@ impl Lens {
                     .collect();
                 pairs.insert((key, rig), pair_draws(&old, &new, rigid));
             }
-            for j in drawn() {
+            for (j, identity) in motion_draws(&r.jobs) {
                 let (root, base) = j.instance.motion_transform();
                 let (id, slot) = f
                     .scene
@@ -617,7 +632,7 @@ impl Lens {
                     .get(&j.submission_slot)
                     .map_or((None, j.submission_slot), |&(id, slot)| (Some(id), slot));
                 let rig = if id.is_none() { rig(j) } else { None };
-                let key = (j.key, id, rig, slot);
+                let key = (identity, id, rig, slot);
                 let (model, mesh, primitive, _, _) = j.key;
                 let (revision, m) = &r.models[&model];
                 let vertices = &m.meshes[mesh].primitives[primitive].vertices;
@@ -632,9 +647,9 @@ impl Lens {
                 );
                 let earlier = match id {
                     Some(_) => Some(slot),
-                    None => pairs[&(j.key, rig)].get(&slot).copied(),
+                    None => pairs[&(identity, rig)].get(&slot).copied(),
                 };
-                let Some(old) = earlier.and_then(|slot| self.roots.get(&(j.key, id, rig, slot)))
+                let Some(old) = earlier.and_then(|slot| self.roots.get(&(identity, id, rig, slot)))
                 else {
                     continue;
                 };
@@ -832,6 +847,32 @@ impl Lens {
 #[cfg(test)]
 mod pair_tests {
     use super::*;
+
+    #[test]
+    fn motion_uses_resolved_indices_but_keeps_identity_across_detail_changes() {
+        let mut job = Job {
+            key: (7, 1, 2, None, 2),
+            instance: Instance::new(Mat4::IDENTITY, None, [[0.; 4]; 2], [0; 3]),
+            submission_slot: 3,
+            lod_pose: None,
+            static_index: Job::DYNAMIC,
+            depth: 0.,
+            clearance: [0.; VIEWS],
+            order: 0,
+        };
+        let coarse = job;
+        job.key.4 = 0;
+        let mut world = job;
+        // A static placement can have a dynamic look override.
+        world.submission_slot = usize::MAX;
+        let mut hidden = job;
+        hidden.clearance[0] = -1.;
+        let jobs = [coarse, job, world, hidden];
+        let keys: Vec<_> = motion_draws(&jobs)
+            .map(|(draw, identity)| (draw.key.4, identity))
+            .collect();
+        assert_eq!(keys, [(2, job.key), (0, job.key)]);
+    }
 
     fn at(draws: &[(usize, f32)]) -> Vec<(usize, Mat4)> {
         draws

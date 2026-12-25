@@ -59,7 +59,8 @@ trip to the app switcher cannot leave an old frame around the game.
 `amper_input::TouchControls` and re-places them when the window turns. A
 finger a control captures drives its action like a gamepad stick or key.
 Fingers no control captures arrive as `touches()` and `gestures()`: taps,
-long presses, drags and pinches.
+long presses, drags and pinches. A pinch starts at scale 1 whenever
+either finger is replaced, even between frames.
 
 ## On-screen keyboard
 
@@ -80,7 +81,8 @@ dictation, autocorrection for ordinary text, and password AutoFill from
 iCloud Keychain and installed password managers. The client mirrors text and
 selection both ways each frame, so typing, a paste or an AutoFill lands in the
 game's field and its bound slot, and a field the game clears empties the
-native one. Return taps Enter into the action map, as Accept.
+native one. The client imports edits before it handles a tap or submission
+in the same frame. Return taps Enter into the action map, as Accept.
 
 Each native field's content type comes from the game field's `autofill`
 property (`username`, `password`, `new_password`), and a masked field uses
@@ -109,7 +111,10 @@ init hook. An interruption such as a phone call stops the output stream. The
 stream starts again when iOS reports the end of the interruption and says that
 the app should resume. If iOS reports no end, or says not to resume, the stream
 waits until the player returns to the app and starts then. While something else
-still holds the session, the game stays silent.
+still holds the session, the game stays silent. After activation the client
+checks that the mixer gets fresh output callbacks. If the stream stalls it
+retries up to three times, at least half a second apart. Returning to the
+foreground allows another set of retries.
 
 ## Networking
 

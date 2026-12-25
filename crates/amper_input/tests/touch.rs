@@ -200,6 +200,32 @@ fn a_pinch_reports_its_scale_and_centre_from_two_fingers() {
 }
 
 #[test]
+fn reusing_a_pinch_contact_between_frames_starts_a_fresh_scale() {
+    for phase in [TouchPhase::Ended, TouchPhase::Cancelled] {
+        let mut input = actions();
+        input.queue_touch(1, TouchPhase::Started, Vec2::ZERO);
+        input.queue_touch(2, TouchPhase::Started, at(100., 0.));
+        frame(&mut input, 0.);
+        input.queue_touch(2, phase, at(100., 0.));
+        input.queue_touch(2, TouchPhase::Started, at(300., 0.));
+        frame(&mut input, 0.1);
+        assert!(input.gestures().contains(&Gesture::Pinch {
+            scale: 1.,
+            centre: at(150., 0.),
+        }));
+        // An unrelated finger ending must leave the new baseline intact.
+        input.queue_touch(3, TouchPhase::Started, at(80., 50.));
+        input.queue_touch(3, phase, at(80., 50.));
+        input.queue_touch(2, TouchPhase::Moved, at(450., 0.));
+        frame(&mut input, 0.2);
+        assert!(input.gestures().contains(&Gesture::Pinch {
+            scale: 1.5,
+            centre: at(225., 0.),
+        }));
+    }
+}
+
+#[test]
 fn a_button_control_presses_and_releases_its_action() {
     let mut input = actions();
     let jump = input.action("jump");
@@ -301,6 +327,27 @@ fn a_stick_clamps_and_applies_its_dead_zone() {
     frame(&mut input, 0.5);
     assert!(!input.state().held(movement));
     assert_eq!(input.state().released(movement), 1);
+}
+
+#[test]
+fn an_off_centre_touch_starts_a_drag_pad_without_edges() {
+    let mut input = actions();
+    let aim = input.action("aim");
+    let mut controls = TouchControls::new();
+    controls.drag_pad(aim, ControlArea::circle(at(200., 200.), 100.), 100.);
+    input.set_touch_controls(Some(controls));
+
+    input.queue_touch(1, TouchPhase::Started, at(250., 200.));
+    frame(&mut input, 0.);
+    let tick = input.tick_latch().consume();
+    for state in [input.state(), tick.state()] {
+        assert_eq!(state.axis(aim), Vec2::ZERO);
+        assert_eq!((state.pressed(aim), state.released(aim)), (0, 0));
+    }
+    input.queue_touch(1, TouchPhase::Moved, at(225., 200.));
+    frame(&mut input, 0.1);
+    assert_eq!(input.state().axis(aim), at(-0.25, 0.));
+    assert_eq!(input.state().pressed(aim), 1);
 }
 
 #[test]

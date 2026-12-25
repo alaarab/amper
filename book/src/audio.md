@@ -4,6 +4,13 @@ Choose a bus for each sound and set limits for overlapping cues. On the web, che
 
 {{#include ../../docs/specs/client.md:audio}}
 
+`Audio::output_callbacks()` returns a wrapping count of mixer callbacks.
+Compare two readings to check whether the output is pulling samples.
+Silence and muting still advance the count. Without a mixer it returns `None`.
+
+If browser audio stops temporarily, `audio.music(None, 0.0)` still stops the
+current track and cancels any queued track before playback resumes.
+
 ## Keep a large bank small in memory
 
 A decoded clip takes many times the memory of its file. When one match needs
@@ -25,7 +32,13 @@ more cues or raise the budget.
 
 Above the budget, the cues used longest ago drop their samples and decode again
 when needed. Cues with a playing voice keep theirs. `Audio::prepared_bytes`
-shows the current size.
+shows the current size. Reloading a bank replaces its cues together. A shared
+encoded clip stays available while any cue in the old bank still uses it.
+
+On a memory warning from Android or iOS, the shell drops decoded samples of
+idle on-demand cues, keeping active voices and the configured budget. It
+then calls `Game::memory_warning` so you can release optional resources.
+Set `cx.shell.save_settings = true` there to save before the callback returns.
 
 On a phone or in a small browser tab, `audio.set_compact_samples(true)` before
 loading any bank halves the memory of decoded clips: 16 bits a sample instead

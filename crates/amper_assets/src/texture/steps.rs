@@ -229,17 +229,7 @@ fn build_mips(texture: &mut Texture, mut next: Vec<u8>) -> Result<Option<Vec<u8>
     let Some(mip) = (texture.mips.last()).filter(|mip| mip.width > 1 || mip.height > 1) else {
         return Ok(None);
     };
-    // The game may have made this one, or let go of its pixels.
-    let pixels = u64::from(mip.width) * u64::from(mip.height);
-    if pixels == 0 || mip.bytes.len() as u64 != pixels * 4 {
-        return Err(format!(
-            "a level of {} by {} pixels has {} bytes",
-            mip.width,
-            mip.height,
-            mip.bytes.len()
-        )
-        .into());
-    }
+    mip.validate_rgba()?;
     let [width, height] = ktx::next_size(mip);
     let row_bytes = width as usize * 4;
     if next.is_empty() {
@@ -384,6 +374,28 @@ mod tests {
             };
             assert_eq!(error, format!("map: {expected}"));
             assert!(decoder.step().is_err(), "it stays failed");
+        }
+    }
+
+    #[test]
+    fn synchronous_downsampling_preserves_released_or_truncated_levels() {
+        for bytes in [0, 255] {
+            let mut texture = Texture {
+                name: "map".into(),
+                usage: TextureUsage::Color,
+                format: rgba8(TextureUsage::Color),
+                mips: vec![Mip {
+                    width: 8,
+                    height: 8,
+                    bytes: vec![0; bytes],
+                }],
+            };
+            let before = texture.clone();
+            texture.generate_mips();
+            assert_eq!(texture, before);
+            assert!(texture.try_generate_mips().is_err());
+            assert!(texture.cap_size(4).is_err());
+            assert_eq!(texture, before);
         }
     }
 

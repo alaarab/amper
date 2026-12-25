@@ -66,13 +66,7 @@ pub fn run(unit: &Unit, summary: &mut super::Summary) -> Result<()> {
     let export_dir = unit.export_dir();
     std::fs::create_dir_all(&export_dir)
         .map_err(|error| format!("{}: {error}", export_dir.display()))?;
-    // A stale file must not pass for this run's output.
-    for stale in [Some(unit.glb()), unit.sidecar()].into_iter().flatten() {
-        if stale.exists() {
-            std::fs::remove_file(&stale)
-                .map_err(|error| format!("{}: {error}", stale.display()))?;
-        }
-    }
+    clear_previous_export(unit)?;
     if let Some(script) = &config.export.script {
         let args = config
             .export
@@ -134,4 +128,39 @@ pub fn run(unit: &Unit, summary: &mut super::Summary) -> Result<()> {
         summary.artifact("report", &export_dir.join("report.json"));
     }
     Ok(())
+}
+
+fn clear_previous_export(unit: &Unit) -> Result<()> {
+    // A static export must also remove the sidecar discovered by the model reader.
+    let glb = unit.glb();
+    for stale in [glb.with_extension("anim.json"), glb] {
+        if let Err(error) = std::fs::remove_file(&stale)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(format!("{}: {error}", stale.display()));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn removing_the_last_clip_clears_the_previous_sidecar() {
+        let out = std::env::temp_dir().join(format!("static-export-{}", std::process::id()));
+        let mut unit = Unit::load(&super::super::sample_dir(), Some(&out)).unwrap();
+        fs::create_dir_all(unit.export_dir()).unwrap();
+        let sidecar = unit.sidecar().unwrap();
+        fs::write(&sidecar, "old animation").unwrap();
+        fs::write(unit.glb(), "old mesh").unwrap();
+        unit.config.clips.clear();
+        assert!(unit.sidecar().is_none());
+        clear_previous_export(&unit).unwrap();
+        assert!(!sidecar.exists());
+        assert!(!unit.glb().exists());
+        fs::remove_dir_all(out).unwrap();
+    }
 }

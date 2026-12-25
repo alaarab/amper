@@ -235,6 +235,9 @@ pub trait Game: 'static {
     /// device. Nothing more is drawn, so show `error` outside the window or record it.
     /// A native process then exits with a failure status; a browser page keeps the message.
     fn shell_failed(&mut self, _error: &Error) {}
+    /// The host needs memory now. Release optional resources synchronously.
+    /// A settings save requested here finishes before the shell returns to the host.
+    fn memory_warning(&mut self, _cx: &mut ShellCx<'_>) {}
     /// The host is sending the app to the background: a phone returning to its home screen, a
     /// page entering the back/forward cache, or a page that closes. A hidden browser tab is not a
     /// suspend: it sends [`ShellEvent::Visibility`], and a save asked for there is done at once too.
@@ -762,6 +765,7 @@ pub(crate) struct Runtime<G> {
     platform: Box<dyn Platform>,
     pub cursor_images: CursorImages,
     visible: bool,
+    audio_focused: bool,
     platform_events: Vec<PlatformEvent>,
     scene: Scene,
     targets: BTreeMap<TargetId, TargetSubmission>,
@@ -954,6 +958,7 @@ impl<G: Game> Runtime<G> {
             platform,
             cursor_images,
             visible: true,
+            audio_focused: true,
             camera,
             cues,
             feel,
@@ -1042,6 +1047,10 @@ impl<G: Game> Runtime<G> {
         }
         let mut span = traces.start();
         self.poll_platform(clock);
+        #[cfg(target_os = "ios")]
+        if let Some(callbacks) = self.audio.output_callbacks() {
+            amper_platform::ios::poll_audio(callbacks);
+        }
         let time = if stepping {
             clock.debug_step()
         } else {
@@ -1181,7 +1190,10 @@ impl<G: Game> Runtime<G> {
             &mut self.audio_volumes,
             self.settings.audio.volumes(),
         );
-        audio.set_muted(!options.focused && self.settings.audio.mute_unfocused);
+        self.audio_focused = options.focused;
+        audio.set_muted(
+            (!self.visible || !self.audio_focused) && self.settings.audio.mute_unfocused,
+        );
         phase(&mut span, 2);
         let simulate = amper_debug::scope("simulate");
         amper_client_core::heap_scope!(
@@ -1609,6 +1621,7 @@ impl<G: Game> Runtime<G> {
                 PlatformEvent::Overlay(open) => ShellEvent::Overlay(open),
                 PlatformEvent::Visibility(visible) => {
                     self.visible = visible;
+                    self.apply_audio_focus(self.audio_focused);
                     clock.set_paused(!visible);
                     ShellEvent::Visibility(visible)
                 }
@@ -1644,11 +1657,17 @@ impl<G: Game> Runtime<G> {
         amper_client_core::heap_scope!(Game, self.game.shell_failed(error));
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn intro_audio_focus(&mut self, focused: bool, playing: bool) {
-        if !playing {
-            return;
+        if playing {
+            self.apply_audio_focus(focused);
         }
-        let mute = !focused && self.settings.audio.mute_unfocused;
+    }
+
+    // A hidden page may receive no more animation frames.
+    pub(crate) fn apply_audio_focus(&mut self, focused: bool) {
+        self.audio_focused = focused;
+        let mute = (!self.visible || !focused) && self.settings.audio.mute_unfocused;
         #[cfg(not(target_arch = "wasm32"))]
         self.audio.set_muted(mute);
         #[cfg(target_arch = "wasm32")]
@@ -1665,6 +1684,14 @@ impl<G: Game> Runtime<G> {
         if !suspended {
             amper_platform::ios::resume_audio();
         }
+    }
+
+    pub(crate) fn memory_warning(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.audio.release_idle_samples();
+        #[cfg(target_arch = "wasm32")]
+        self.audio.borrow_mut().release_idle_samples();
+        self.shell_callback(|game, cx| game.memory_warning(cx));
     }
 
     /// Tells the game the app is going to the background. The shell has already released the
@@ -1875,6 +1902,11 @@ impl<G: Game> Runtime<G> {
             return;
         }
         self.text.sync(window, &self.ui);
+    }
+
+    #[cfg(target_os = "ios")]
+    pub(crate) fn begin_ios_input(&mut self) {
+        self.ios_text.begin_frame(&mut self.ui, &mut self.input);
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -2241,6 +2273,10 @@ mod tests {
             self.last_event = Some(*event);
         }
 
+        fn memory_warning(&mut self, cx: &mut ShellCx<'_>) {
+            cx.shell.save_settings = true;
+        }
+
         fn suspended(&mut self, _: &mut ShellCx<'_>) {
             self.suspended += 1;
         }
@@ -2569,6 +2605,56 @@ mod tests {
             absolute.as_path(),
             std::path::Path::new("/elsewhere/data/units.json")
         );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn page_visibility_and_focus_mute_without_a_frame() -> Result<(), Error> {
+        let mut runtime = Runtime::new(
+            &AppConfig::default(),
+            Settings::default(),
+            Box::new(PlatformEvents {
+                frame: 3,
+                overlay: false,
+            }),
+            None,
+            false,
+            |_| Ok(TestGame::default()),
+        )?;
+        let mut clock = Clock::fixed(0.016);
+        let gain = |r: &Runtime<TestGame>| r.audio.bus_volume(crate::audio::Bus::Master);
+        runtime.poll_platform(&mut clock);
+        assert_eq!(gain(&runtime), 0.);
+        runtime.apply_audio_focus(true);
+        assert_eq!(gain(&runtime), 0., "still hidden");
+        runtime.apply_audio_focus(false);
+        runtime.poll_platform(&mut clock);
+        assert_eq!(gain(&runtime), 0., "visible but unfocused");
+        runtime.apply_audio_focus(true);
+        assert_eq!(gain(&runtime), 1.);
+        runtime.apply_audio_focus(false);
+        assert_eq!(gain(&runtime), 0.);
+        runtime.settings.audio.mute_unfocused = false;
+        runtime.apply_audio_focus(false);
+        assert_eq!(gain(&runtime), 1.);
+        Ok(())
+    }
+
+    #[test]
+    fn memory_warning_reaches_the_game_without_a_frame_or_suspend() -> Result<(), Error> {
+        let mut runtime = Runtime::new(
+            &AppConfig::default(),
+            Settings::default(),
+            Box::new(crate::platform::Desktop),
+            None,
+            false,
+            |_| Ok(TestGame::default()),
+        )?;
+        assert!(!runtime.take_save_request());
+        runtime.memory_warning();
+        assert!(runtime.take_save_request());
+        assert_eq!((runtime.game.suspended, runtime.game.resumed), (0, 0));
+        Ok(())
     }
 
     #[test]

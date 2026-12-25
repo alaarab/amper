@@ -507,7 +507,7 @@ impl Reload {
 #[cfg(test)]
 mod tests {
     use super::*;
-    const GAME: &str = include_str!("../../../../examples/hot/src/lib.rs");
+    pub(super) const GAME: &str = include_str!("../../../../examples/hot/src/lib.rs");
     pub(super) fn fixture() -> (TempDir, Reload) {
         let dir = tempfile::tempdir().unwrap();
         fs::create_dir(dir.path().join("src")).unwrap();
@@ -534,7 +534,7 @@ mod tests {
         assert!(r.hud.contains("Score 1"), "{:?}", r.error);
         (dir, r)
     }
-    fn wait(r: &mut Reload) {
+    pub(super) fn wait(r: &mut Reload) {
         let before = r.revision;
         for _ in 0..1500 {
             r.frame(0., 0);

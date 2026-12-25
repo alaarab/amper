@@ -11,7 +11,8 @@
    with the right action held. **F10** advances without input. **F2** toggles continuous trials. Hold the right arrow while running. The trial
    displays effects in the footer. **F5** discards the trial.
 4. Try this script. Put one export on each line. The range comment sets
-   the limits in the inspector. Unexported variables stay private.
+   the limits in the inspector. Unexported variables stay private. An export
+   must stay writable. A later constant with the same name is an error.
 
    ```rhai
    export let speed = 2.0; // range 0 10
@@ -65,5 +66,19 @@
     Call `poll` on a native host to reload the main file and its modules.
     Budget 64 KiB for the source and up to 16 modules together. Each call
     gets 32,768 operations and the tick gets 131,072 across all entities.
+
+## State and reload
+
+Each attached entity has its own variables. A closure that reads a counter
+sees that entity’s counter, including updates made earlier in the same tick.
+A failed tick discards changes to captured variables too.
+
+Reload keeps mutable data with matching names and types. A function variable
+takes its definition from the new program. To change a signal handler on
+reload, put a direct call such as `connect("hit", "flash")` in `ready()`
+with both names written as strings. Changing or removing that declaration
+updates existing entities. Calls inside conditions or helpers remain runtime
+connections. Reload leaves timers running and skips the rest of `ready()`,
+so spawning an object there still happens just once.
 
 You can save incomplete source. Fix errors before attaching or stepping.

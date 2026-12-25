@@ -29,7 +29,7 @@ pub enum MaterialPhase {
     DepthNormals,
     /// Shade solid surfaces before transparent blending.
     Opaque,
-    /// Populate scene depth for later sampling.
+    /// Retained for existing materials. All presets now copy opaque depth directly.
     SceneDepth,
     /// Write the capture mask used to classify geometry.
     CaptureMask,
@@ -2887,33 +2887,6 @@ impl Program {
 /// its opaque passes, and none the format does not draw.
 fn pass_states(module: &MaterialModule, format: &GeometryFormat) -> Vec<MaterialPass> {
     let mut states = module.passes.clone();
-    if format.preset.reduced()
-        && !states
-            .iter()
-            .any(|state| state.phase == MaterialPhase::SceneDepth)
-    {
-        states.extend(
-            module
-                .passes
-                .iter()
-                .filter(|state| state.phase == MaterialPhase::Opaque)
-                .map(|state| MaterialPass {
-                    phase: MaterialPhase::SceneDepth,
-                    instance_filter: state.instance_filter,
-                    vertex: state.vertex,
-                    vertex_slack: state.vertex_slack,
-                    fragment: Some("depth_color"),
-                    cull: state.cull,
-                    depth_compare: CompareFunction::LessEqual,
-                    depth_bias: state.depth_bias,
-                    ..MaterialPass::new(
-                        MaterialPhase::SceneDepth,
-                        "mesh_vertex",
-                        Some("depth_color"),
-                    )
-                }),
-        );
-    }
     if format.depth_normals
         && !states
             .iter()
@@ -2972,7 +2945,7 @@ fn pass_states(module: &MaterialModule, format: &GeometryFormat) -> Vec<Material
             (state.phase != MaterialPhase::DepthNormals || format.depth_normals)
                 && (state.phase != MaterialPhase::CaptureMask || format.capture_mask)
                 && (state.phase != MaterialPhase::VfxCoverage || format.capture_vfx)
-                && (state.phase != MaterialPhase::SceneDepth || format.preset.reduced())
+                && state.phase != MaterialPhase::SceneDepth
         })
         .collect()
 }
@@ -3033,7 +3006,6 @@ fn material_pipeline(
         state.phase,
         MaterialPhase::CaptureMask | MaterialPhase::VfxCoverage
     );
-    let color_depth = state.phase == MaterialPhase::SceneDepth;
     // Shadow casters get the preset's rasterizer bias unless the game material
     // already sets its own depth bias on the pass.
     let bias = if shadow
@@ -3046,7 +3018,7 @@ fn material_pipeline(
         state.depth_bias
     };
     let targets = [Some(ColorTargetState {
-        format: if color_depth || depth_normals || mask {
+        format: if depth_normals || mask {
             TextureFormat::Rgba8Unorm
         } else {
             format.preset.color_format()
@@ -3123,6 +3095,8 @@ fn filtered(binding: u32) -> BindGroupLayoutEntry {
 
 #[derive(Clone)]
 pub(crate) struct GpuModel {
+    /// Last replacement of the geometry or programs used to resolve static draws.
+    pub world_generation: u64,
     pub first_bind_position: glam::Vec3,
     pub meshes: Vec<GpuMesh>,
     stream: Option<std::collections::BTreeMap<u32, StreamTexture>>,
@@ -3609,6 +3583,7 @@ impl GpuModel {
                 j.inverse_bind.inverse().w_axis.truncate()
             });
         Self {
+            world_generation: 0,
             first_bind_position,
             meshes,
             stream: matches!(textures, UploadTextures::Streamed).then(Default::default),
@@ -5069,6 +5044,39 @@ mod tests {
                 height: 2,
                 bytes: vec![255; 2 * 2 * 4],
             }],
+        }
+    }
+
+    #[test]
+    fn runtime_only_prepares_depth_that_the_view_draws() {
+        use MaterialPhase::{DepthNormals, Opaque, SceneDepth, Shadow};
+        for preset in [Preset::High, Preset::Medium, Preset::Mobile] {
+            for depth_normals in [false, true] {
+                let format = GeometryFormat {
+                    preset,
+                    depth_normals,
+                    ..format()
+                };
+                let mut module = Program::default_module(false, AlphaMode::Opaque);
+                let mut expected = vec![Shadow, Opaque];
+                if depth_normals {
+                    expected.push(DepthNormals);
+                }
+                for authored in [false, true] {
+                    if authored {
+                        module.passes.push(MaterialPass::new(
+                            SceneDepth,
+                            "mesh_vertex",
+                            Some("depth_color"),
+                        ));
+                    }
+                    let phases: Vec<_> = pass_states(&module, &format)
+                        .iter()
+                        .map(|pass| pass.phase)
+                        .collect();
+                    assert_eq!(phases, expected, "{preset:?}, authored {authored}");
+                }
+            }
         }
     }
 

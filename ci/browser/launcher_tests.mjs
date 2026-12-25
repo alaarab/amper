@@ -17,7 +17,7 @@ test("a listener hears about the WebGL2 restart before the page goes away", asyn
   const canvas = new EventTarget();
   Object.assign(globalThis, {
     window,
-    document: { querySelector: () => canvas, getElementById: () => null },
+    document: { querySelector: () => canvas, querySelectorAll: () => [canvas], getElementById: () => null },
     location: {
       href: "http://localhost/game?keep=1#hash",
       replace: url => order.push(["replace", String(url)]),
@@ -37,6 +37,42 @@ test("a listener hears about the WebGL2 restart before the page goes away", asyn
     ["event", { reason: "device-lost", backend: "webgl2" }],
     ["replace", "http://localhost/game?keep=1&amper-retry=device-lost#hash"],
   ]);
+});
+
+test("the launcher follows the selected canvas on a page with several canvases", async () => {
+  const window = new EventTarget();
+  const first = new EventTarget();
+  const game = new EventTarget();
+  const alerts = [];
+  let loading = true;
+  const document = {
+    querySelector: () => first,
+    querySelectorAll: () => [first, game],
+    getElementById: () => ({ remove() { loading = false; } }),
+    body: { prepend: el => alerts.push(el) },
+    createElement: tag => tag === "canvas" ? { getContext: () => ({ getExtension: () => null }) }
+      : { style: {}, setAttribute(name, value) { this[name] = value; } },
+  };
+  first.getAttribute = () => "wrong canvas";
+  game.getAttribute = name => name === "data-amper-error" ? "Game context lost" : null;
+  Object.assign(globalThis, { window, document, location: { href: "http://localhost/?amper-backend=webgl2" } });
+  const wasm = "data:text/javascript,export default () => window.amper.setCanvas?.(window.game)";
+  window.game = game;
+  const source = read("scripts/web-launcher.js")
+    .replace("import(`./${backend}/${file}`)", `import(${JSON.stringify(wasm)})`);
+  const { default: init } = await import(`data:text/javascript,${encodeURIComponent(source)}`);
+  await init();
+  first.dispatchEvent(new CustomEvent("amper-status", { detail: "failed" }));
+  first.dispatchEvent(new Event("webglcontextlost"));
+  assert.equal(loading, true);
+  assert.equal(alerts.length, 0);
+  game.dispatchEvent(new CustomEvent("amper-status", { detail: "intro" }));
+  assert.equal(loading, false);
+  game.dispatchEvent(new Event("webglcontextlost"));
+  assert.equal(alerts.length, 1);
+  assert.equal(alerts[0].role, "alert");
+  assert.equal(alerts[0].textContent, "Game context lost");
+  assert.deepEqual(window.amper.capabilities.reasons, ["device-lost", "forced-webgl2"]);
 });
 
 test("the offline worker answers from its own version and drops older ones", async () => {

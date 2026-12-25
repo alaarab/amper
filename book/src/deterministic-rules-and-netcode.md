@@ -156,7 +156,8 @@ for missed in session.mispredicted() {
 ```
 
 A prediction that no authoritative event confirms is reported once by `mispredicted()` after the newest snapshot
-has passed its tick by `SessionConfig::prediction_timeout` ticks (60 by default). The session tracks at most
+has passed its tick by `SessionConfig::prediction_timeout` ticks (60 by default). A zero timeout waits
+for the snapshot to reach the predicted tick. The session tracks at most
 `PREDICTION_CAPACITY` (64) unconfirmed keys and forgets them on `rejoin`. A keyed event with no pending
 prediction arrives as a `Receipt`, also on arrival.
 
@@ -226,12 +227,24 @@ newest snapshot the client holds. The server encodes the next snapshot against t
 sends a keyframe when there is no usable baseline. An entity gets a per-connection slot when it enters view, so an
 unchanged entity costs nothing and a changed one costs its slot, a mask and the changed fields.
 
+**Match completion.** When `Replicate::ended` returns true, players receive the final view on the keyframe
+stream and pending reliable events on the control stream, even between scheduled snapshots. After calling
+`ServerMatch::finish` directly, advance at least one more step to queue these frames. Keep polling and
+advancing while clients acknowledge the final view. A replacement connection gets the final state with
+fresh event sequences. Store the outcome in the replicated view so it survives a reconnect.
+
 **Overflow.** A priority accumulator scores entities by type, distance and staleness and defers updates that do not
-fit. Nothing is dropped except cues that are explicitly droppable, and those are counted.
+fit. When the oldest reliable event no longer fits in a snapshot, it travels on the control stream
+so later events can follow. Nothing is dropped except cues that are explicitly droppable, and those are counted.
+
+If an input packet fills up, the client sends the newest held input and the oldest commands that fit.
+The rest keep their sequence numbers for later packets. A single command that cannot fit with the
+held input and a full tick is rejected before prediction and counted in `ClientCounters::command_full`.
 
 **Timing.** The client keeps a slewed estimate of the server clock, sends inputs at the server tick plus half the
 round trip plus a jitter reserve, and buffers remote units slightly behind the present so interpolation has
-something to interpolate between. Extrapolation is bounded and then holds. The server buffers a tick or two of
+something to interpolate between. Extrapolation is bounded and then holds. If a replacement keyframe
+arrives ahead of the render clock, the client keeps the last displayed view until the new one is due. The server buffers a tick or two of
 input, repeats the last input if one is missing, and marks the substitution so the client can classify the
 correction.
 
@@ -478,7 +491,9 @@ carries the exact state of that seat in `Fixed::local`. The session compares it 
 differ it restores the server's state and replays the inputs the server has not answered yet. In this game the
 replay lands exactly, because the seat depends on nothing else.
 
-`present` draws the local seat from the predictor's two most recent checkpoints, blended by the input fraction:
+`present` draws the local seat from the predictor's two most recent checkpoints, blended by the input fraction.
+When a stall exhausts the prediction window, the blend holds the latest
+checkpoint until prediction resumes.
 
 ```rust,ignore
 let position =

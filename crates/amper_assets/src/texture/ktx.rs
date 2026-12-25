@@ -264,7 +264,7 @@ pub fn encode_texture(
     let format = encoder_format(texture, encoder)?;
     let mut mip = base.clone();
     while mip.width.max(mip.height) > max_dimension {
-        mip = downsample(&mip, texture.usage);
+        mip = downsample(&mip, texture.usage)?;
     }
     let levels = mip.width.max(mip.height).ilog2() + 1;
     write_ktx(
@@ -276,7 +276,7 @@ pub fn encode_texture(
                 return Err("texture encoder returned an invalid mip size".into());
             }
             if level + 1 != levels {
-                mip = downsample(&mip, texture.usage);
+                mip = downsample(&mip, texture.usage)?;
             }
             Ok((width, height, blocks.len(), compress(&blocks)))
         }),
@@ -368,15 +368,16 @@ fn write_ktx(
     Ok(out)
 }
 
-pub(super) fn downsample(mip: &Mip, usage: TextureUsage) -> Mip {
+pub(super) fn downsample(mip: &Mip, usage: TextureUsage) -> Result<Mip, Error> {
+    mip.validate_rgba()?;
     let [width, height] = next_size(mip);
     let mut bytes = Vec::with_capacity(width as usize * height as usize * 4);
     downsample_rows(mip, usage, 0..height, &mut bytes);
-    Mip {
+    Ok(Mip {
         width,
         height,
         bytes,
-    }
+    })
 }
 
 /// The size of the level below `mip`.

@@ -4,6 +4,21 @@ use amper_client_core::{DataPath, Error, asset_path::relative_uri};
 
 use crate::{AnimSidecar, Model, import, pack::read_zpak_from};
 
+fn dependency_path(source: &DataPath, uri: &str) -> Result<PathBuf, Error> {
+    let directory = source.as_path().parent().unwrap_or_else(|| Path::new(""));
+    Ok(directory.join(relative_uri(uri)?))
+}
+
+/// External buffers and material images read by a full GLB import, resolved beside the source.
+/// The source itself and any animation sidecar are separate inputs.
+pub fn glb_dependencies(source: &DataPath) -> Result<Vec<PathBuf>, Error> {
+    let glb = crate::import::ParsedGlb::new(&source.read()?)?;
+    glb.dependencies()
+        .into_iter()
+        .map(|uri| dependency_path(source, uri))
+        .collect()
+}
+
 /// Synchronous GLB or APAK loading. GLBs use the adjacent .anim.json when no sidecar is given.
 pub fn read_model(source: &DataPath, sidecar: Option<&DataPath>) -> Result<Model, Error> {
     read_model_tracking(source, sidecar, &mut Vec::new(), &|| false)
@@ -57,12 +72,11 @@ pub(crate) fn read_model_tracking(
             Err(error) => return Err(DataPath::new(path).error(error)),
         }
     };
-    let directory = source.as_path().parent().unwrap_or_else(|| Path::new(""));
     if superseded() {
         return Err(source.error(SUPERSEDED));
     }
     import(&bytes, metadata, |uri| {
-        let path = directory.join(relative_uri(uri)?);
+        let path = dependency_path(source, uri)?;
         if !dependencies.contains(&path) {
             dependencies.push(path.clone());
         }
@@ -83,6 +97,23 @@ pub(crate) fn parse_sidecar(path: &Path, bytes: &[u8]) -> Result<AnimSidecar, Er
     }
 }
 
+/// The model and either kind of sidecar share a cancellation signal. A
+/// response may already be queued when the model is unloaded.
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) async fn requested_sidecar<S>(
+    path: &Path,
+    optional: bool,
+    signal: &S,
+    cancelled: impl Fn(&S) -> bool,
+    fetch: impl AsyncFnOnce(&S, bool) -> Result<Option<Vec<u8>>, Error>,
+) -> Result<Option<AnimSidecar>, Error> {
+    let bytes = fetch(signal, optional).await?;
+    if cancelled(signal) {
+        return Err(SUPERSEDED.into());
+    }
+    bytes.map(|bytes| parse_sidecar(path, &bytes)).transpose()
+}
+
 pub(crate) fn is_pack(path: &Path) -> bool {
     path.extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("zpak") || e.eq_ignore_ascii_case("apak"))
@@ -92,6 +123,23 @@ pub(crate) fn is_pack(path: &Path) -> bool {
 pub(crate) fn optional_sidecar_missing(optional: bool, status: u16) -> bool {
     // Private bucket listings can make an absent object appear as Forbidden.
     optional && matches!(status, 403 | 404)
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+#[derive(PartialEq)]
+pub(crate) struct DownloadVersion {
+    pub etag: Option<String>,
+    pub modified: Option<String>,
+    pub total: Option<u64>,
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+impl DownloadVersion {
+    /// A matching length alone says nothing about the bytes already decoded.
+    /// A weak tag will do: servers that compress on the fly send only those.
+    pub fn can_continue(&self, next: &Self, received: u64) -> bool {
+        self == next && (received == 0 || self.etag.is_some() || self.modified.is_some())
+    }
 }
 
 /// Whether the same request can succeed a moment later: timeouts, rate limits and server trouble.
@@ -105,9 +153,60 @@ mod tests {
     use super::*;
 
     #[test]
+    fn partial_downloads_need_a_matching_tag_or_date() {
+        let version = |etag: Option<&str>, modified: Option<&str>| DownloadVersion {
+            etag: etag.map(String::from),
+            modified: modified.map(String::from),
+            total: Some(1024),
+        };
+        let date = Some("Tue, 01 Dec 2026 10:00:00 GMT");
+        let bare = version(None, None);
+        assert!(!bare.can_continue(&version(None, None), 512));
+        assert!(bare.can_continue(&version(None, None), 0));
+        for (etag, modified) in [(Some("\"a\""), None), (Some("W/\"a\""), None), (None, date)] {
+            let first = version(etag, modified);
+            assert!(first.can_continue(&version(etag, modified), 512));
+            assert!(!first.can_continue(&version(Some("\"b\""), modified), 512));
+            assert!(!first.can_continue(&bare, 512));
+            let mut shorter = version(etag, modified);
+            shorter.total = Some(1023);
+            assert!(!first.can_continue(&shorter, 512));
+        }
+        let later = version(None, Some("Wed, 02 Dec 2026 10:00:00 GMT"));
+        assert!(!version(None, date).can_continue(&later, 512));
+    }
+
+    #[test]
     fn only_passing_trouble_is_tried_again() {
         assert!([408, 429, 500, 503].into_iter().all(retriable));
         assert!(![200, 403, 404, 410].into_iter().any(retriable));
+    }
+
+    #[test]
+    fn cancelled_sidecars_discard_even_a_completed_response_before_parsing() {
+        use std::{
+            cell::Cell,
+            task::{Context, Poll, Waker},
+        };
+        for optional in [true, false] {
+            let cancelled = Cell::new(false);
+            let load = requested_sidecar(
+                Path::new("model.anim.json"),
+                optional,
+                &cancelled,
+                Cell::get,
+                async |signal: &Cell<bool>, missing_ok| {
+                    assert_eq!(missing_ok, optional);
+                    signal.set(true);
+                    Ok(Some(b"not JSON".to_vec()))
+                },
+            );
+            let mut cx = Context::from_waker(Waker::noop());
+            let Poll::Ready(Err(error)) = std::pin::pin!(load).as_mut().poll(&mut cx) else {
+                panic!("cancelled sidecar should fail immediately")
+            };
+            assert_eq!(error.to_string(), SUPERSEDED);
+        }
     }
 
     #[test]

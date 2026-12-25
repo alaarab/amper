@@ -529,26 +529,41 @@ impl Gameplay {
             }
             updates.push((child, point.into()));
         }
+        let mut moved_body = false;
         for (child, point) in updates {
             self.remember(TELEPORT, child, 0);
             if angles != [0.; 3] && self.sim.entities[&child].follows_rotation {
-                if self.sim.entities[&child].handle.is_some() && self.log.physics.is_none() {
-                    self.log.physics = Some(self.world.snapshot());
-                }
                 self.rotate_child(child, rotation);
             }
-            self.place_one(child, point)?;
+            moved_body |= self.write_position(child, point)?;
         }
-        self.place_one(id, pos)
+        moved_body |= self.write_position(id, pos)?;
+        if moved_body {
+            self.sync_positions();
+        }
+        Some(())
     }
     fn place_one(&mut self, id: Id, pos: V) -> Option<()> {
+        if self.write_position(id, pos)? {
+            self.sync_positions();
+        }
+        Some(())
+    }
+    // Return whether the caller needs to refresh spatial queries.
+    fn write_position(&mut self, id: Id, pos: V) -> Option<bool> {
         let e = self.sim.entities.get_mut(&id)?;
         e.pos = pos;
         if let Some(h) = e.handle {
             self.world.bodies[h].set_translation(pos.into(), true);
-            self.world.sync_queries();
         }
-        Some(())
+        Some(e.handle.is_some())
+    }
+    fn sync_positions(&mut self) {
+        #[cfg(test)]
+        {
+            self.log.pose_syncs += 1;
+        }
+        self.world.sync_queries();
     }
     fn apply(&mut self, op: u32, p: &mut Packet) -> Option<()> {
         let (id, k, n) = (p.entity, p.key, p.len as usize);
@@ -785,7 +800,7 @@ impl Gameplay {
             }
             FORCE => {
                 let h = s.entities.get(&id)?.handle?;
-                let rb = self.world.bodies.get_mut(h)?;
+                let rb = self.world.bodies.get(h)?;
                 if !rb.is_dynamic() {
                     return None;
                 }
@@ -806,7 +821,10 @@ impl Gameplay {
                     &Cuboid::new(vector![x, y, z]),
                     rb.position(),
                     p.a.into(),
-                    QueryFilter::default().exclude_rigid_body(h),
+                    QueryFilter::default()
+                        .exclude_rigid_body(h)
+                        .exclude_sensors()
+                        .groups(self.world.colliders[*rb.colliders().first()?].collision_groups()),
                     |_| {},
                 );
                 p.a = (rb.translation() + motion.translation).into();
@@ -872,6 +890,8 @@ impl Gameplay {
 }
 #[derive(Default)]
 struct Journal {
+    #[cfg(test)]
+    pose_syncs: usize,
     touched: Map<Id, Option<Entity>>,
     templates: Map<Id, Option<Vec<Entity>>>,
     labels: std::sync::Arc<Map<(Id, usize), String>>,
@@ -901,9 +921,13 @@ impl Gameplay {
             }
             _ => {}
         }
-        let changes_topology = match op {
+        // Pose writes also change activation, pending poses and query state.
+        // Capture once, before the first body or group member is touched.
+        let changes_physics = match op {
             BODY => true,
-            DESPAWN => s.entities.get(&id).is_some_and(|e| e.handle.is_some()),
+            DESPAWN | TELEPORT | MOVE | GROUP_OFFSETS => {
+                s.entities.get(&id).is_some_and(|e| e.handle.is_some())
+            }
             INSTANCE => s.prefabs.get(&key).is_some_and(|group| {
                 group
                     .iter()
@@ -911,7 +935,7 @@ impl Gameplay {
             }),
             _ => false,
         };
-        if changes_topology && log.physics.is_none() {
+        if changes_physics && log.physics.is_none() {
             log.physics = Some(self.world.snapshot());
         }
     }
@@ -934,12 +958,6 @@ impl Gameplay {
         }
         for (id, old) in log.touched {
             if let Some(e) = old {
-                if let Some(h) = e.handle
-                    && self.world.bodies[h].translation() != &Vector::from(e.pos)
-                {
-                    self.world.bodies[h].set_translation(e.pos.into(), false);
-                    self.world.sync_queries();
-                }
                 self.sim.entities.insert(id, e);
             } else {
                 self.sim.entities.remove(&id);
@@ -1613,6 +1631,148 @@ fn parallel_layout_preserves_prefixes() {
     for (i, bytes) in parts.iter().enumerate() {
         assert_eq!(bytes, &[i as u8, 0, 0]);
     }
+}
+
+#[test]
+fn moving_a_group_refreshes_queries_once_before_the_next_raycast() {
+    let mut game = Gameplay::default();
+    let members: Vec<_> = (0..16)
+        .map(|i| {
+            game.spawn(Entity {
+                body: Some((FIXED, [0.25; 3])),
+                pos: [i as f32, 0., 0.],
+                ..Default::default()
+            })
+        })
+        .collect();
+    let last = *members.last().unwrap();
+    let root = game.spawn(Entity {
+        members,
+        ..Default::default()
+    });
+    game.begin(&Map::new(), 0, false);
+    game.apply(TELEPORT, &mut request(root, 0).at([0., 4., 0.]))
+        .unwrap();
+    assert_eq!(game.log.pose_syncs, 1);
+    let mut ray = request(0, 0)
+        .at([15., 5., 0.])
+        .with([0., -1., 0.])
+        .scalar(2.);
+    game.apply(RAY, &mut ray).unwrap();
+    assert_eq!(ray.entity, last);
+}
+
+#[test]
+fn fallback_after_rejected_group_motion_matches_an_uninterrupted_frame() {
+    let (dir, mut reload) = super::tests::fixture();
+    let child = reload.game.spawn(Entity {
+        pos: [50., 0., 0.],
+        body: Some((DYNAMIC, [0.5; 3])),
+        ..Default::default()
+    });
+    let root = reload.game.spawn(Entity {
+        members: vec![child],
+        ..Default::default()
+    });
+    let body = reload.game.sim.entities[&child].handle.unwrap();
+    reload.game.world.bodies[body].sleep();
+    let source = super::tests::GAME.replace("if dt > 0. {", &format!(
+        "if dt == 0.01 {{ g.call(TELEPORT, request({root}, 0).at([0., 10., 0.]))?; }} if dt > 0. {{"
+    ));
+    std::fs::write(dir.path().join("src/lib.rs"), source).unwrap();
+    super::tests::wait(&mut reload);
+    assert_eq!(reload.generation, 2);
+
+    // Run the last good module directly from the committed state for comparison.
+    let original = (
+        reload.game.clone(),
+        reload.state.clone(),
+        reload.instances.clone(),
+        reload.hud.clone(),
+    );
+    let backup = reload.backup.take().unwrap();
+    reload.run(&backup.module, 0.01, 0, &|_| Ok(())).unwrap();
+    let expected = reload.game.world.snapshot();
+    (reload.game, reload.state, reload.instances, reload.hud) = original;
+    reload.backup = Some(backup);
+
+    let hit = |world: &World, y: f32| {
+        let ray = Ray::new(point![50., y + 1., 0.], vector![0., -1., 0.]);
+        world
+            .raycast(&ray, 2., QueryFilter::default())
+            .map(|(c, _)| world.colliders[c].parent().unwrap())
+    };
+    let attempts = std::cell::Cell::new(0);
+    reload.frame_checked(0.01, 0, &|staged| {
+        let world = &staged.game.world;
+        attempts.set(attempts.get() + 1);
+        if attempts.get() == 1 {
+            assert_eq!(hit(world, 10.), Some(body));
+            assert_eq!(hit(world, 0.), None);
+            return Err("Reject the staged move".into());
+        }
+        assert!(world.bodies[body].is_sleeping());
+        assert_eq!(hit(world, 0.), Some(body));
+        assert_eq!(hit(world, 10.), None);
+        Ok(())
+    });
+    assert_eq!(attempts.get(), 2);
+    assert_eq!(reload.generation, 1);
+    assert!(reload.game.world.snapshot() == expected);
+}
+
+#[test]
+fn rejected_teleport_restores_the_sleeping_body_and_its_next_step() {
+    let mut game = Gameplay::default();
+    let id = game.spawn(Entity {
+        body: Some((DYNAMIC, [0.5; 3])),
+        ..Default::default()
+    });
+    let handle = game.sim.entities[&id].handle.unwrap();
+    game.world.bodies[handle].sleep();
+    let before = game.world.snapshot();
+    game.begin(&Map::new(), 0, false);
+    game.apply(TELEPORT, &mut request(id, 0).at([5., 0., 0.]))
+        .unwrap();
+    assert!(!game.world.bodies[handle].is_sleeping());
+    game.abort();
+
+    assert!(game.world.bodies[handle].is_sleeping());
+    assert!(game.world.snapshot() == before);
+    let mut expected = World::restore(&before);
+    expected.step(&mut vec![]);
+    game.world.step(&mut vec![]);
+    assert!(game.world.snapshot() == expected.snapshot());
+}
+
+#[test]
+fn character_crosses_triggers_and_filtered_colliders_before_hitting_a_wall() {
+    let mut game = Gameplay::default();
+    let id = game.spawn(Entity {
+        body: Some((CHARACTER, [0.25; 3])),
+        ..Default::default()
+    });
+    let body = game.sim.entities[&id].handle.unwrap();
+    let collider = game.world.bodies[body].colliders()[0];
+    let groups = InteractionGroups::new(Group::GROUP_1, Group::GROUP_1);
+    game.world.colliders[collider].set_collision_groups(groups);
+    for (x, sensor, group) in [
+        (1., true, Group::GROUP_1),
+        (2., false, Group::GROUP_2),
+        (3., false, Group::GROUP_1),
+    ] {
+        game.world.colliders.insert(
+            ColliderBuilder::cuboid(0.125, 2., 2.)
+                .translation(vector![x, 0., 0.])
+                .sensor(sensor)
+                .collision_groups(InteractionGroups::new(group, group)),
+        );
+    }
+    game.world.sync_queries();
+    game.begin(&Map::new(), 0, false);
+    let mut movement = request(id, 0).at([4., 0., 0.]).scalar(1. / 60.);
+    game.apply(MOVE, &mut movement).unwrap();
+    assert!((2.5..2.63).contains(&movement.a[0]), "{:?}", movement.a);
 }
 
 #[test]

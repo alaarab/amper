@@ -727,8 +727,12 @@ loop:
   matches passes one raw clock to every call. Between steps the host may change the world (`world_mut`) to queue
   commands the next step applies. After each step the journal record is made from the world (`set_journal`), and a
   delayed spectator replica is handed the same view (`SpectatorReplica::follow`). When the match ends
-  (`finish`, or `Replicate::ended`) the world and its seats stop; the schedule tick keeps counting and spectator
-  sources are still served, so a delayed replica plays out its tail. `next_snapshot_tick` is the snapshot phase.
+  (`finish`, or `Replicate::ended`) the world and seat inputs stop. Player connections receive the final
+  view on the keyframe stream and outstanding reliable events on the control stream. This happens on
+  the ending step for `Replicate::ended` and the next scheduled step for an explicit `finish`. A complete
+  final datagram can arrive first with the same sequence. Tail steps retry an unacknowledged keyframe
+  and serve any newly admitted connection the final view with a fresh event sequence. The schedule tick
+  keeps counting and spectator sources are still served, so a delayed replica plays out its tail. `next_snapshot_tick` is the snapshot phase.
 - **Stalled frames are not silence.** The client session leaves its transport a keepalive (`set_keepalive`): an
   input packet with the newest ack, one neutral held input at a tick the server has already stepped, no presses
   or requests. The transport sends it once the game has sent no datagram for 250 ms and every 250 ms after, so a

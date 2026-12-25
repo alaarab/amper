@@ -100,6 +100,22 @@ amper_client_practice = { package = "amper_client", path = ".", features = ["net
 amper_ui = { workspace = true, features = ["dev"] }
 
 [[example]]
+name = "ice_mail"
+test = true
+
+[[example]]
+name = "luna_port"
+test = true
+
+[[example]]
+name = "three_high"
+test = true
+
+[[example]]
+name = "tidal_dash"
+test = true
+
+[[example]]
 name = "intro_capture"
 required-features = ["capture", "intro"]
 

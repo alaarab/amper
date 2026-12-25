@@ -662,6 +662,7 @@ fn a_delayed_spectator_is_sent_the_final_frame_on_the_tick_the_match_names() {
     let mut authority: Authority = ServerMatch::new(
         World::default(),
         Fixture {
+            end: None,
             interval: 1,
             disorder: false,
             crowd: false,

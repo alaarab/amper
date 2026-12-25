@@ -866,6 +866,36 @@ fn bank_media_paths_stay_under_the_bank_parent() {
 }
 
 #[test]
+#[cfg(target_arch = "wasm32")]
+fn timeline_playback_decodes_a_deferred_browser_cue_before_its_turn() {
+    for windowed in [false, true] {
+        let mut audio = Audio::with_capacity(1);
+        audio.wants_output = true;
+        audio.ready = true;
+        let bank = deferred_bank(br#"{"tone":{"files":["tone.wav"],"bus":"ui","stream":false}}"#);
+        audio
+            .load_bank_deferred(&bank, |_| Ok(test_wave(480)))
+            .unwrap();
+        let sound = audio.sound("tone").unwrap();
+        assert!(!audio.decoded());
+        let voice = if windowed {
+            audio.play_window(
+                sound,
+                CueWindow {
+                    duration: 0.005,
+                    ..Default::default()
+                },
+                1.,
+            )
+        } else {
+            audio.play_at(sound, 0.001, 1.)
+        };
+        assert!(voice.is_some());
+        assert!(audio.decoded());
+    }
+}
+
+#[test]
 fn deferred_load_attaches_the_same_media_as_eager_load() {
     let bank = deferred_bank(
         br#"{"tone":{"files":["tone.ogg"],"bus":"ui","pitch":[0.8,1.2]},

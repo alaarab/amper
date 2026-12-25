@@ -6,7 +6,7 @@ Run `scripts/with-sccache cargo run -p amper_client --features dev --example edi
 
 1. Drag the red X endpoint to the right. Each 25 pixels moves the block a quarter unit. Z undoes the entire drag and Y redoes it.
 2. Click **Position X**, type `1.25` and press Enter. Click **Finish / shape** to cycle between a block and an orb. Set **Finish / warmth** to `0.8`. The allowed interval is zero through one.
-3. Press S. Run `git diff -- crates/amper_client/examples/assets/editable.json`. Only the edited scalars change. Edit that same file in a text editor and save. A native debug build reloads valid external changes and clears the old gesture and history. A matching editor write leaves the undo stack intact.
+3. Press S. Run `git diff -- crates/amper_client/examples/assets/editable.json`. Only the edited scalars change. Edit that same file in a text editor and save. A native debug build reloads valid external changes and clears the old gesture and history. A matching editor write leaves the undo stack intact. Pending animation or sequence edits block an external scene reload even after you close the timeline.
 4. Click **orb** under Placement, then click the ground. D duplicates the selection one unit along world X. Delete removes it. Press Escape to cancel placement or text entry. Scroll over the panel to reach additional rows.
 
 W, E and R select move, rotate and scale. Drag a colored endpoint along its axis. L switches world and local axes. G toggles snapping of drag deltas to 0.25 units or 15 degrees. The inspector uses XYZ Euler angles in degrees and the file stores a quaternion. World scale projects the requested change onto local scale axes because the document has no shear.

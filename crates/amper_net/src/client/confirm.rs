@@ -66,7 +66,9 @@ impl Confirmations {
         let before = self.expired.len();
         let expired = &mut self.expired;
         self.pending.retain(|pending| {
-            let late = newest.saturating_sub(pending.tick) >= timeout;
+            let late = newest
+                .checked_sub(pending.tick)
+                .is_some_and(|age| age >= timeout);
             if late {
                 // Both rings share a capacity and `expired` is cleared each frame.
                 let _ = expired.try_push(*pending);
@@ -80,6 +82,19 @@ impl Confirmations {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zero_timeout_waits_for_the_authoritative_tick() {
+        let mut ring = Confirmations::default();
+        ring.predict(7, 103);
+        ring.predict(8, 103);
+        assert_eq!(ring.expire(100, 0), 0);
+        assert!(ring.confirm(7));
+        assert_eq!(ring.expire(103, 0), 1);
+        assert_eq!(ring.expired(), [Mispredicted { key: 8, tick: 103 }]);
+        ring.begin_frame();
+        assert_eq!(ring.expire(104, 0), 0);
+    }
 
     #[test]
     fn keys_confirm_once_expire_after_the_timeout_and_evict_the_oldest() {

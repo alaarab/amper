@@ -21,6 +21,8 @@ impl Renderer {
         visibility: Option<&Visibility>,
     ) -> Result<(), Error> {
         let cascades = visibility.map_or(0, |v| v.count + v.faces);
+        let depth_axis = crate::TransparentDraw::depth_axis(frame.view_projection, frame.view);
+        let distance = visibility.and_then(|v| v.eye.zip(v.draw_distance));
         let mut slot = 0;
         for entry in &frame.scene.multimeshes {
             let id = entry.model;
@@ -39,7 +41,10 @@ impl Renderer {
                     self.format.preset,
                     &entry.errors,
                     |chunk| {
-                        entry.hidden.as_ref().is_some_and(|(camera, hidden)| {
+                        distance.is_some_and(|(eye, limit)| {
+                            let nearest = eye.max(chunk.min).min(chunk.max);
+                            eye.distance_squared(nearest) > limit * limit
+                        }) || entry.hidden.as_ref().is_some_and(|(camera, hidden)| {
                             *camera == vp && hidden.contains(&chunk.range.start)
                         })
                     },
@@ -123,15 +128,9 @@ impl Renderer {
                                         if state.instance_filter.is_none_or(|filter| {
                                             filter.matches([p.colour, p.custom])
                                         }) {
-                                            let point = p.transform().w_axis;
-                                            emit(
-                                                i,
-                                                1,
-                                                frame.view.map_or_else(
-                                                    || (vp * point).w,
-                                                    |v| -(v * point).z,
-                                                ),
-                                            );
+                                            let center = (p.transform() * mesh.transform)
+                                                .transform_point3(primitive.center);
+                                            emit(i, 1, depth_axis.dot(center.extend(1.)));
                                         }
                                     }
                                 }

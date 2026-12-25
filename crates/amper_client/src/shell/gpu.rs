@@ -2,9 +2,11 @@
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen::prelude::wasm_bindgen(inline_js = "
 export function amper_graphics(event) { window.amper?.graphics?.(event); }
+export function amper_canvas(canvas) { window.amper?.setCanvas?.(canvas); }
 ")]
 extern "C" {
     pub(super) fn amper_graphics(event: &str);
+    pub(super) fn amper_canvas(canvas: &web_sys::HtmlCanvasElement);
 }
 
 use crate::{
@@ -817,6 +819,18 @@ impl Renderer {
             frame_stamp: 0,
             output: format,
             collector,
+        }
+    }
+
+    // A window without a menu still waits for every material. Keep the draws
+    // batched so the window can handle events between submissions.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn prepare_eager_startup(&mut self, gpu: &GpuDevice, setup: &RenderSetup) {
+        if let Some(scene) = &mut self.scene {
+            if setup.has_warm_first() {
+                scene.warm_with_first(&setup.material_models().collect::<Vec<_>>());
+            }
+            scene.prepare_step(&gpu.cx(&self.collector), usize::MAX);
         }
     }
 

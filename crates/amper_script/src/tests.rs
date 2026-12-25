@@ -257,3 +257,91 @@ fn resource_transaction() {
         Some(1)
     );
 }
+
+#[test]
+fn shadowed_export_must_remain_writable() {
+    let error = Program::compile("export let x = 1;\nconst x = 2;")
+        .err()
+        .unwrap();
+    assert_eq!(error.line, 1);
+    assert!(error.message.contains("constant"));
+    assert!(Program::compile("const x = 2;\nexport let x = 1;").is_ok());
+}
+
+#[test]
+fn captured_state_belongs_to_one_entity_and_one_successful_tick() {
+    let mut a = Runtime::default();
+    a.reload(
+        r#"
+        export let count = 0;
+        let n = 0;
+        let peek_count = || n;
+        fn process(dt) { n += 1; count = peek_count.call(); }
+    "#,
+    )
+    .unwrap();
+    let mut entity = Entity::default();
+    a.program().attach(&mut entity);
+    let mut scene = JsonScene::new(
+        "game.json".into(),
+        [("a".into(), entity.clone()), ("b".into(), entity)].into(),
+    );
+    let mut host = Player::default();
+    a.tick(&mut scene, &mut host).unwrap();
+    for id in ["a", "b"] {
+        assert_eq!(
+            get(&scene.entities[id].components["Script"], "count"),
+            Some(1)
+        );
+    }
+
+    let mut b = Runtime::default();
+    let bad = "fn process(dt) { throw 1; }";
+    b.install(bad, Program::compile(bad).unwrap().named("other"));
+    b.program()
+        .attach(scene.entities.entry("c".into()).or_default());
+    assert!(tick_group(&mut [&mut a, &mut b], &mut scene, &mut host).is_err());
+    a.tick(&mut scene, &mut host).unwrap();
+    for id in ["a", "b"] {
+        assert_eq!(
+            get(&scene.entities[id].components["Script"], "count"),
+            Some(2)
+        );
+    }
+}
+
+#[test]
+fn reload_refreshes_literal_connections_without_repeating_ready() {
+    let mut runtime = Runtime::default();
+    let initial = r#"
+        export let hits = 0;
+        fn ready() { play("spawn"); connect("hit", "old_handler"); }
+        fn old_handler() { hits += 1; }
+    "#;
+    runtime.reload(initial).unwrap();
+    let mut entity = Entity::default();
+    runtime.program().attach(&mut entity);
+    let mut scene = JsonScene::new("game.json".into(), [("a".into(), entity)].into());
+    let mut host = Player::default();
+    runtime.tick(&mut scene, &mut host).unwrap();
+    let changed = initial
+        .replace("old_handler", "new_handler")
+        .replace("+= 1", "+= 2");
+    runtime.signal("hit");
+    runtime.reload(&changed).unwrap();
+    runtime.tick(&mut scene, &mut host).unwrap();
+    assert_eq!(
+        get(&scene.entities["a"].components["Script"], "hits"),
+        Some(2)
+    );
+    runtime
+        .reload("export let hits = 0;\nfn on_hit(){ hits += 3; }")
+        .unwrap();
+    runtime.signal("hit");
+    runtime.tick(&mut scene, &mut host).unwrap();
+    assert_eq!(
+        get(&scene.entities["a"].components["Script"], "hits"),
+        Some(5)
+    );
+    assert_eq!(host.0, [Effect::Animate("spawn".into())]);
+}

@@ -101,6 +101,21 @@ pub fn write_zpak_lod(
     if selected.meshes.is_empty() {
         return Err(format!("model has no LOD {level}").into());
     }
+    // Primitive order is unchanged, but the retained meshes have new ordinals.
+    let mut lods = std::mem::take(&mut selected.lods);
+    for (new, (old, mesh)) in model
+        .meshes
+        .iter()
+        .enumerate()
+        .filter(|(_, mesh)| mesh.lod == level)
+        .enumerate()
+    {
+        for primitive in 0..mesh.primitives.len() {
+            if let Some(levels) = lods.remove(&(old, primitive)) {
+                selected.lods.insert((new, primitive), levels);
+            }
+        }
+    }
     selected.prune_textures();
     write_zpak(&selected, max_texture_dimension, encoder)
 }

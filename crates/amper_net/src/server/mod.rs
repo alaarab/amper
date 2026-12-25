@@ -247,8 +247,9 @@ impl<R: Rules, P: Replicate<R>, const NU: usize, const NX: usize> ServerMatch<R,
     }
 
     /// End the match where the world stands. From the next step on the world
-    /// and its seats are no longer stepped, timed out or sent snapshots; the
-    /// schedule tick keeps counting and spectator sources keep being served,
+    /// and its seats are no longer stepped or timed out. Advance once to send
+    /// the final view and events. Further advances retry the view until acknowledged.
+    /// The schedule tick keeps counting and spectator sources keep being served,
     /// so a delayed replica can play out what it has. The host stops calling
     /// [`Self::advance`] once it has seen enough, such as
     /// `tick() >= next_snapshot_tick(interval, ended_at + delay)`.
@@ -649,6 +650,7 @@ impl<R: Rules, P: Replicate<R>, const NU: usize, const NX: usize> ServerMatch<R,
         if self.ended_at.is_some() {
             let tick = self.tick();
             self.tail_steps += 1;
+            self.publish_seats(transport, now, false);
             self.step_spectators(transport, now, tick, false);
             return;
         }
@@ -739,11 +741,23 @@ impl<R: Rules, P: Replicate<R>, const NU: usize, const NX: usize> ServerMatch<R,
             self.counters.writer_dropped += 1;
         }
 
-        let step_tick = tick;
+        if self.replicator.ended(&self.world) {
+            self.finish();
+        }
+        self.publish_seats(transport, now, true);
+        self.step_spectators(transport, now, tick, true);
+    }
+
+    fn publish_seats(&mut self, transport: &mut impl ServerTransport, now: Duration, live: bool) {
+        let terminal = self.ended_at.is_some();
         let tick = self.world.tick();
         let mut snapshot = [false; MAX_SEATS];
         for ((seat, connection), due) in self.seats.iter().enumerate().zip(&mut snapshot) {
-            if connection.peer.is_some() {
+            if let Some(peer) = &connection.peer {
+                if terminal {
+                    *due = !peer.terminal;
+                    continue;
+                }
                 let interval = self
                     .replicator
                     .snapshot_interval_ticks(&self.world, seat as Seat)
@@ -758,11 +772,13 @@ impl<R: Rules, P: Replicate<R>, const NU: usize, const NX: usize> ServerMatch<R,
         for ((seat, connection), due) in self.seats.iter_mut().enumerate().zip(snapshot) {
             if connection.peer.is_some() {
                 let seat = seat as Seat;
-                self.replicator
-                    .events(&self.world, seat, &self.events, &mut |event| {
-                        connection.collect(transport, tick, event);
-                    });
-                if due {
+                if live {
+                    self.replicator
+                        .events(&self.world, seat, &self.events, &mut |event| {
+                            connection.collect(transport, tick, event);
+                        });
+                }
+                if due || terminal {
                     let before = connection.counters.snapshots;
                     connection.snapshot(
                         transport,
@@ -771,6 +787,7 @@ impl<R: Rules, P: Replicate<R>, const NU: usize, const NX: usize> ServerMatch<R,
                         &mut self.source,
                         now,
                         self.shadow.as_deref_mut(),
+                        terminal,
                     );
                     note_sent(
                         &mut self.sent,
@@ -790,10 +807,6 @@ impl<R: Rules, P: Replicate<R>, const NU: usize, const NX: usize> ServerMatch<R,
                 }
             }
         }
-        if self.replicator.ended(&self.world) {
-            self.finish();
-        }
-        self.step_spectators(transport, now, step_tick, true);
     }
 
     fn step_spectators(

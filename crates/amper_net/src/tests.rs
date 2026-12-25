@@ -56,6 +56,7 @@ struct Age(#[wire(var(2, 4, 8), abs = 24)] u32);
 
 // This event carries an extra block of data in its snapshot representation.
 const LARGE_EVENT: u32 = 1 << 25;
+const AGING_EVENT: u32 = LARGE_EVENT + 1;
 
 impl EventWire for u32 {
     fn write_timed(&self, age: Tick, w: &mut BitWriter<'_>, cx: &WireCx) -> Result<(), Full> {
@@ -63,6 +64,9 @@ impl EventWire for u32 {
         self.write(w, cx)?;
         if *self == LARGE_EVENT {
             w.write_stream(&[0; EVENT_BUDGET], EVENT_BUDGET * 8)?;
+        } else if *self == AGING_EVENT {
+            // With the event id, this is a 252-byte payload.
+            w.write_stream(&[0; 248], 248 * 8)?;
         }
         Ok(())
     }
@@ -72,6 +76,11 @@ impl EventWire for u32 {
         let event = Self::read(r, cx)?;
         if event == LARGE_EVENT {
             for _ in 0..EVENT_BUDGET {
+                r.read_bits(8)?;
+            }
+        }
+        if event == AGING_EVENT {
+            for _ in 0..248 {
                 r.read_bits(8)?;
             }
         }
@@ -136,6 +145,7 @@ impl Predicted for World {
 }
 
 struct Fixture {
+    end: Option<Tick>,
     interval: u8,
     disorder: bool,
     crowd: bool,
@@ -151,6 +161,10 @@ impl Replicate<World> for Fixture {
     type Input = u8;
     type Press = bool;
     type Request = u8;
+
+    fn ended(&self, world: &World) -> bool {
+        self.end == Some(world.0)
+    }
 
     fn request_kind(_request: u8) -> Option<u8> {
         Some(0)
@@ -282,6 +296,7 @@ fn authority_with_seats(interval: u8, disorder: bool, crowd: bool, seats: usize)
     ServerMatch::new(
         World::default(),
         Fixture {
+            end: None,
             interval,
             disorder,
             crowd,
@@ -740,6 +755,129 @@ fn pump(
 }
 
 #[test]
+fn final_view_and_events_arrive_between_snapshots_and_despite_datagram_loss() {
+    for end in [5, 6] {
+        let mut server = MemServer::for_attached_sessions();
+        let (conn, mut link) = server.connect_with(MAX_DATAGRAM, move |packet| {
+            if packet.direction == Direction::ToClient && packet.now == time(end - 1) {
+                MemAction::Drop
+            } else {
+                MemAction::DeliverAfter(Duration::ZERO)
+            }
+        });
+        let mut game = authority(2, false, false);
+        game.replicator().end = Some(end as Tick);
+        game.attach(conn, 0, CONFIG, Duration::ZERO).unwrap();
+        let mut player = session();
+        let mut received = Vec::new();
+        for step in 0..end {
+            pump(&mut game, &mut server, &mut link, &mut player, step);
+            received.extend(player.events().iter().map(|due| due.event));
+        }
+        assert_eq!(
+            player.snapshots().newest().unwrap().view.fixed.0,
+            Some(end as Tick)
+        );
+        assert_eq!(received, (1..=end as Tick).collect::<Vec<_>>());
+    }
+}
+
+#[test]
+fn players_receive_the_final_state_and_events_on_every_snapshot_phase() {
+    // End before the first scheduled keyframe, on a burst larger than the
+    // snapshot budget, and on each phase after synchronizing.
+    for end in [1, 18, 100, 101, 102, 103] {
+        let mut server = MemServer::for_attached_sessions();
+        let (conn, mut link) = server.connect();
+        let mut authority = authority(4, false, false);
+        authority.replicator().end = Some(end);
+        authority.attach(conn, 0, CONFIG, Duration::ZERO).unwrap();
+        let mut session = session();
+        let mut events = Vec::new();
+        for step in 0..u64::from(end) + 4 {
+            pump(&mut authority, &mut server, &mut link, &mut session, step);
+            events.extend(session.events().iter().map(|due| due.event));
+        }
+        assert_eq!(authority.world().tick(), end);
+        assert_eq!(session.snapshots().newest().unwrap().tick, end);
+        let mut expected: Vec<_> = (1..=end).collect();
+        if end >= 18 {
+            expected.splice(18..18, 1000..1000 + EVENT_CAPACITY as u32 + 3);
+        }
+        assert_eq!(events, expected);
+    }
+}
+
+#[test]
+fn completion_survives_a_pending_join_and_reconnect_on_every_snapshot_phase() {
+    for phase in 0..4 {
+        let end = 8 + phase;
+        let mut server = MemServer::for_attached_sessions();
+        let (first, mut link) = server.connect_with(MAX_DATAGRAM, move |packet| {
+            if packet.channel == Some(Channel::Keyframe) && packet.now < time(end - 1) {
+                MemAction::DeliverAfter(time(20))
+            } else {
+                MemAction::DeliverAfter(Duration::ZERO)
+            }
+        });
+        let mut game = authority(4, false, false);
+        game.replicator().end = Some(end as Tick);
+        game.attach(first, 0, CONFIG, Duration::ZERO).unwrap();
+        let mut player = session();
+        for step in 0..end {
+            pump(&mut game, &mut server, &mut link, &mut player, step);
+        }
+        let final_view = player.snapshots().newest().unwrap();
+        assert_eq!(final_view.tick, end as Tick);
+        assert_eq!(final_view.view.fixed.0, Some(end as Tick));
+        assert_eq!(
+            player
+                .events()
+                .iter()
+                .map(|due| due.event)
+                .collect::<Vec<_>>(),
+            (1..=end as Tick).collect::<Vec<_>>()
+        );
+
+        let (replacement, mut second) = server.connect();
+        assert_eq!(
+            game.attach(replacement, 0, CONFIG, time(end)).unwrap(),
+            Some(first)
+        );
+        player.rejoin();
+        pump(&mut game, &mut server, &mut second, &mut player, end);
+        let restored = player.snapshots().newest().unwrap();
+        assert_eq!((restored.seq, restored.tick), (0, end as Tick));
+        assert_eq!(restored.view.fixed.0, Some(end as Tick));
+        assert!(player.events().is_empty());
+        assert_eq!(game.counters().steps, end);
+    }
+}
+
+#[test]
+fn explicit_finish_delivers_the_last_step_once_without_advancing_the_world() {
+    for end in [5, 6] {
+        let mut server = MemServer::for_attached_sessions();
+        let (conn, mut link) = server.connect();
+        let mut game = authority(2, false, false);
+        game.attach(conn, 0, CONFIG, Duration::ZERO).unwrap();
+        let mut player = session();
+        let mut received = Vec::new();
+        for step in 0..end + 20 {
+            if step == end {
+                game.finish();
+            }
+            pump(&mut game, &mut server, &mut link, &mut player, step);
+            received.extend(player.events().iter().map(|due| due.event));
+        }
+        assert_eq!(received, (1..=end as Tick).collect::<Vec<_>>());
+        assert_eq!(player.snapshots().newest().unwrap().tick, end as Tick);
+        assert_eq!(player.counters().malformed, 0);
+        assert_eq!(game.counters().steps, end);
+    }
+}
+
+#[test]
 fn reliable_events_with_24_bit_ages_arrive_in_snapshots() {
     let mut server = MemServer::for_attached_sessions();
     let (conn, mut link) = server.connect();
@@ -755,6 +893,35 @@ fn reliable_events_with_24_bit_ages_arrive_in_snapshots() {
     assert_eq!(authority.connection_counters(0).unwrap().event_overflow, 0);
     let first = &session.events()[0];
     assert_eq!((first.tick, first.event), (1, 1));
+}
+
+#[test]
+fn an_event_that_outgrows_the_budget_with_age_releases_its_successors() {
+    let mut server = MemServer::for_attached_sessions();
+    let (conn, mut link) = server.connect_with(MAX_DATAGRAM, |packet| {
+        if packet.direction == Direction::ToClient
+            && packet.channel.is_none()
+            && packet.now < time(16)
+        {
+            MemAction::Drop
+        } else {
+            MemAction::DeliverAfter(Duration::ZERO)
+        }
+    });
+    let mut game = authority(1, false, false);
+    game.world_mut().0 = AGING_EVENT - 1;
+    game.attach(conn, 0, CONFIG, Duration::ZERO).unwrap();
+    let mut player = session();
+    let mut received = Vec::new();
+    for step in 0..18 {
+        pump(&mut game, &mut server, &mut link, &mut player, step);
+        received.extend(player.events().iter().map(|due| due.event));
+    }
+    assert_eq!(game.connection_counters(0).unwrap().event_overflow, 1);
+    assert_eq!(
+        received,
+        (AGING_EVENT..AGING_EVENT + 18).collect::<Vec<_>>()
+    );
 }
 
 #[test]
@@ -1281,6 +1448,39 @@ fn a_keyframe_the_transport_let_go_waits_the_resend_delay_for_its_ack() {
         session.predictor().unwrap().authoritative_tick(),
         Some(authority.world().tick())
     );
+}
+
+#[test]
+fn replacement_keyframe_holds_the_previous_presentation_until_due() {
+    let mut history = Baselines::default();
+    let mut remote = Interpolated::default();
+    for tick in [96, 100] {
+        history.clear();
+        let mut view = Frame::<u32, Actor, Actor, 1, 1> {
+            fixed: tick,
+            ..Frame::default()
+        };
+        view.units.entities[0] = Some((1, tick as i32));
+        if tick == 96 {
+            view.effects.entities[0] = Some((2, 0));
+        }
+        history.insert(Baseline {
+            seq: tick as u16,
+            tick,
+            view,
+            acknowledged: false,
+            last_event: None,
+        });
+        remote.sample(&history, 96.0, Bounds::default());
+    }
+    assert_eq!(remote.fixed, Some(96));
+    assert!(remote.units[0].as_ref().unwrap().held);
+    assert!(remote.effects[0].as_ref().unwrap().held);
+    assert!(remote.despawned.is_empty() && remote.spawned.is_empty());
+    remote.sample(&history, 100.0, Bounds::default());
+    assert_eq!(remote.fixed, Some(100));
+    assert_eq!(remote.despawned, [2]);
+    assert!(remote.spawned.is_empty());
 }
 
 #[test]
@@ -2113,6 +2313,65 @@ fn a_seat_without_input_and_a_seat_without_a_connection_ask_different_hooks() {
 }
 
 #[test]
+fn prediction_and_replay_match_the_authority_at_the_stall_limit() {
+    use amper_core::{
+        predictor::MAX_PENDING,
+        replay::{Header, Player, Recorder, Replay},
+    };
+    const LAST_SEEN: Tick = 100;
+    const END: Tick = LAST_SEEN + MAX_PENDING;
+    let mut server = MemServer::for_attached_sessions();
+    let (conn, mut link) = server.connect_with(MAX_DATAGRAM, |packet| {
+        if packet.direction == Direction::ToClient && packet.now >= time(u64::from(LAST_SEEN)) {
+            if packet.channel.is_none() {
+                return MemAction::Drop;
+            }
+            if packet.channel == Some(Channel::Keyframe) {
+                return MemAction::DeliverAfter(Duration::from_secs(2));
+            }
+        }
+        MemAction::DeliverAfter(Duration::ZERO)
+    });
+    let mut authority = authority(2, false, false);
+    authority.replicator().end = Some(END);
+    authority.attach(conn, 0, CONFIG, Duration::ZERO).unwrap();
+    let (writer, mut steps) = rtrb::RingBuffer::new(END as usize);
+    authority.set_replay_writer(writer, 1);
+    let mut session = session();
+    let mut wins = 0;
+    for step in 0..u64::from(END) + 8 {
+        pump(&mut authority, &mut server, &mut link, &mut session, step);
+        wins += session
+            .events()
+            .iter()
+            .filter(|due| due.event == END)
+            .count();
+    }
+    assert_eq!(
+        wins, 1,
+        "the final event survives loss of the last datagram"
+    );
+    let predictor = session.predictor().unwrap();
+    assert_eq!(predictor.authoritative_tick(), Some(LAST_SEEN));
+    assert_eq!(
+        (*predictor.previous(), *predictor.current()),
+        (END - 1, END)
+    );
+    assert!(session.clock().input() > f64::from(END));
+    assert_eq!(authority.world().tick(), END);
+    assert_eq!(predictor.world().hash(), authority.world().hash());
+
+    let mut recorder = Recorder::new(Header::new(0, 0, 1, Vec::new()), 1);
+    for _ in 0..END {
+        steps.pop().unwrap().record(&mut recorder).unwrap();
+    }
+    let replay = Replay::from_bytes(&recorder.finish(authority.world().hash()).to_bytes()).unwrap();
+    let mut player = Player::<World>::new(&replay, &()).unwrap();
+    assert_eq!(player.play_to_end(), Ok(END));
+    assert_eq!(player.world().hash(), predictor.world().hash());
+}
+
+#[test]
 fn a_replay_writer_records_the_stepped_inputs_for_unpaced_playback() {
     use amper_core::replay::{Header, Player, Recorder, Replay, ReplayError};
     let mut server = MemServer::for_attached_sessions();
@@ -2436,6 +2695,7 @@ mod join_loopback {
         let mut authority: Authority = ServerMatch::created(
             World::default(),
             Fixture {
+                end: None,
                 interval: if timed { 4 } else { 2 },
                 disorder: false,
                 crowd: false,
@@ -2630,6 +2890,7 @@ fn replication_crosses_24_bits_and_resumes_from_a_restored_world() {
         let mut authority = Authority::new(
             world,
             Fixture {
+                end: None,
                 interval: 1,
                 disorder: false,
                 crowd: false,

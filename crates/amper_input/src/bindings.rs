@@ -373,7 +373,19 @@ struct Control {
     chord: Chord,
     raw: Vec2,
     owner: Option<usize>,
+    binding: usize,
     awaiting_release: bool,
+}
+
+impl Control {
+    // A chord can be shared across contexts. Use its slot in the owning action,
+    // since another context may have registered the same chord earlier.
+    fn rank(&self) -> impl Ord + use<> {
+        (
+            self.chord.modifiers.count_ones(),
+            std::cmp::Reverse((self.owner, self.binding)),
+        )
+    }
 }
 
 /// What feeding one control changed.
@@ -584,20 +596,16 @@ impl ActionMap {
                 control.awaiting_release = false;
             }
         } else if value(previous) == Vec2::ZERO {
-            // A press goes to one chord: the satisfied one with the most modifiers, and of
-            // two with equally many the one whose action comes first in the file.
+            // The satisfied chord with the most modifiers wins. Ties go to the
+            // first action, then the first binding in that action.
             let winner = self
                 .controls
                 .iter()
                 .filter(|c| c.chord.key == key && satisfied(c))
-                .map(|c| (c.chord.modifiers.count_ones(), std::cmp::Reverse(c.owner)))
+                .map(Control::rank)
                 .max();
             for control in self.controls.iter_mut().filter(|c| c.chord.key == key) {
-                let rank = (
-                    control.chord.modifiers.count_ones(),
-                    std::cmp::Reverse(control.owner),
-                );
-                if !satisfied(control) || Some(rank) != winner {
+                if !satisfied(control) || Some(control.rank()) != winner {
                     control.awaiting_release = true;
                 }
             }
@@ -889,6 +897,7 @@ impl ActionMap {
                                 chord: source.chord,
                                 raw,
                                 owner: None,
+                                binding: 0,
                                 awaiting_release: false,
                             });
                         let id = controls.len();
@@ -928,10 +937,11 @@ impl ActionMap {
             if !context.active {
                 continue;
             }
-            for route in &action.routes {
+            for (slot, route) in action.routes.iter().enumerate() {
                 let owner = &mut owners[route.control];
                 if owner.is_none_or(|(_, other)| rank(action.context) > rank(other)) {
                     *owner = Some((index, action.context));
+                    self.controls[route.control].binding = slot;
                 }
             }
         }
@@ -980,7 +990,6 @@ impl ActionMap {
     fn carry_holds(&mut self, handed: &[usize]) {
         let held = self.modifiers();
         let satisfied = |c: &Control| c.owner.is_some() && c.chord.modifiers & !held == 0;
-        let rank = |c: &Control| (c.chord.modifiers.count_ones(), std::cmp::Reverse(c.owner));
         for &index in handed {
             let control = &self.controls[index];
             let carries = control
@@ -999,9 +1008,9 @@ impl ActionMap {
                 .iter()
                 .map(|&other| &self.controls[other])
                 .filter(|c| c.chord.key == key && satisfied(c))
-                .map(rank)
+                .map(Control::rank)
                 .max();
-            if !driven && winner == Some(rank(control)) {
+            if !driven && winner == Some(control.rank()) {
                 self.controls[index].awaiting_release = false;
             }
         }

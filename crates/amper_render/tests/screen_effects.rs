@@ -752,6 +752,30 @@ fn gtao_reuses_matching_history_and_rejects_disocclusion() -> Result<(), Error> 
 }
 
 #[test]
+fn camera_cut_restarts_occlusion_and_fog_at_the_same_size() -> Result<(), Error> {
+    let (device, queue) = device()?;
+    let gpu = GpuCx::new(&device, &queue);
+    let (mut setup, mut before) = corner();
+    setup.fog = Some(Default::default());
+    setup.volumetric_fog = true;
+    before.set_fog_medium(0.1, [1., 0., 0.]);
+    let mut after = Scene::default();
+    after.mesh(
+        ModelId(0xff01),
+        Affine3A::from_translation(Vec3::new(0.5, 0., -0.4)),
+        &Look::default(),
+    );
+    after.set_fog_medium(0.1, [0., 0., 1.]);
+    let mut renderer = Renderer::new(&gpu, FORMAT, Preset::High, &setup)?;
+    let expected = capture(&gpu, &mut renderer, &after, SceneOverlays::default())?;
+    capture(&gpu, &mut renderer, &before, SceneOverlays::default())?;
+    after.cut_camera();
+    let cut = capture(&gpu, &mut renderer, &after, SceneOverlays::default())?;
+    assert!(cut == expected, "a cut should match a fresh view");
+    Ok(())
+}
+
+#[test]
 fn gtao_debug_is_independent_of_bounce() -> Result<(), Error> {
     let (device, queue) = device()?;
     let gpu = GpuCx::new(&device, &queue);
@@ -3072,6 +3096,50 @@ fn a_reflection_sky_changes_only_what_surfaces_mirror() -> Result<(), Error> {
             "{preset:?}: surfaces mirror the sky"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn transparent_multimesh_sorts_an_offset_mesh_like_an_individual_draw() -> Result<(), Error> {
+    use amper_render::multimesh::{MultiMesh, Placement};
+    let (device, queue) = device()?;
+    let gpu = GpuCx::new(&device, &queue);
+    let mut setup = RenderSetup::default();
+    setup.post.ssao = None;
+    let back = ModelId(42);
+    let front = ModelId(43);
+    for (id, z, color) in [
+        (back, -4., [1., 0., 0., 0.6]),
+        (front, 0., [0., 1., 0., 0.6]),
+    ] {
+        let mut model = amper_render::primitives::cuboid();
+        model.meshes[0].transform = Mat4::from_translation(Vec3::Z * z);
+        model.meshes[0].primitives[0].material = Some(0);
+        model.materials = vec![amper_assets::Material {
+            alpha: amper_assets::AlphaMode::Blend,
+            base_color: color,
+            ..Default::default()
+        }];
+        setup.register_model(id, model);
+    }
+    let mut renderer = Renderer::new(&gpu, FORMAT, Preset::Medium, &setup)?;
+    let pivot = Affine3A::from_translation(Vec3::Z * 2.);
+    let mut scene = Scene::default();
+    scene.mesh(front, Affine3A::IDENTITY, &Look::default());
+    let single = capture(&gpu, &mut renderer, &scene, SceneOverlays::default())?;
+    scene.mesh(back, pivot, &Look::default());
+    let expected = capture(&gpu, &mut renderer, &scene, SceneOverlays::default())?;
+    assert!(expected != single);
+    scene.clear();
+    scene.mesh(front, Affine3A::IDENTITY, &Look::default());
+    std::sync::Arc::new(MultiMesh::new(
+        [Placement::new(pivot, [1.; 4], [0.; 4])],
+        8.,
+        6.,
+        0.,
+    ))
+    .submit(&mut scene, back, [0.; 3], None);
+    assert!(capture(&gpu, &mut renderer, &scene, SceneOverlays::default())? == expected);
     Ok(())
 }
 

@@ -2343,6 +2343,21 @@ pub struct TransparentDraw {
     pub depth: f32,
 }
 
+impl TransparentDraw {
+    /// Dot this row with a homogeneous world position to obtain its sort depth.
+    #[doc(hidden)]
+    pub fn depth_axis(vp: Mat4, view: Option<Mat4>) -> glam::Vec4 {
+        if let Some(view) = view {
+            -view.row(2)
+        } else if vp.row(3).truncate() == Vec3::ZERO {
+            // Orthographic clip w is constant. Projected z preserves near-to-far order.
+            vp.row(2)
+        } else {
+            vp.row(3)
+        }
+    }
+}
+
 /// Attachments and camera state for a contributor drawing in the scene's transparent pass.
 pub struct SceneGpu<'a> {
     /// Directional light for this frame.

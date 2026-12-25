@@ -69,7 +69,6 @@ impl ParsedGlb {
         self.blob.as_ref().map_or(0, Vec::capacity)
     }
 
-    #[cfg(target_arch = "wasm32")]
     pub(crate) fn dependencies(&self) -> BTreeSet<&str> {
         let buffers = self
             .document
@@ -78,13 +77,14 @@ impl ParsedGlb {
                 buffer::Source::Uri(uri) => Some(uri),
                 buffer::Source::Bin => None,
             });
-        let images = self
-            .document
-            .images()
-            .filter_map(|image| match image.source() {
+        // Only images bound by materials reach the full model importer.
+        let (_, used) = materials(&self.document);
+        let images = used.into_iter().filter_map(|(index, _)| {
+            match self.document.images().nth(index)?.source() {
                 image::Source::Uri { uri, .. } => Some(uri),
                 image::Source::View { .. } => None,
-            });
+            }
+        });
         buffers.chain(images).collect()
     }
 

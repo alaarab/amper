@@ -25,7 +25,7 @@ use std::{
 pub struct Plan {
     pub version: String,
     pub files: Vec<FileEntry>,
-    /// Their total size.
+    /// Total download progress in bytes, counting identical contents once.
     pub bytes: u64,
     /// Paths the last applied manifest lists and this release does not: [apply] deletes them.
     pub removed: Vec<String>,
@@ -95,9 +95,15 @@ pub fn plan(dir: &Path, remote: &Manifest) -> io::Result<Plan> {
         .filter(|f| !kept.contains(&f.path.to_ascii_lowercase()))
         .map(|f| f.path.clone())
         .collect();
+    let mut hashes = BTreeSet::new();
+    let bytes = files
+        .iter()
+        .filter(|file| hashes.insert(&file.sha256))
+        .map(|file| file.size)
+        .sum();
     Ok(Plan {
         version: remote.version.clone(),
-        bytes: files.iter().map(|f| f.size).sum(),
+        bytes,
         files,
         removed,
     })
@@ -116,8 +122,10 @@ pub fn download(
 ) -> io::Result<()> {
     refuse_when_off()?;
     let staging = dir.join(STAGING_DIR);
+    fs::create_dir_all(dir)?;
+    let _held = lock(dir, 0)?;
     remove_staging(&staging)?;
-    let result = download_resumable(
+    let result = stage(
         dir,
         plan,
         &mut |entry, offset, out| {
@@ -148,6 +156,18 @@ pub fn download_resumable(
     progress: &mut dyn FnMut(u64),
 ) -> io::Result<()> {
     refuse_when_off()?;
+    fs::create_dir_all(dir)?;
+    let _held = lock(dir, 0)?;
+    stage(dir, plan, fetch, progress)
+}
+
+// Both callers hold the install lock through pruning, writing and cleanup.
+fn stage(
+    dir: &Path,
+    plan: &Plan,
+    fetch: &mut dyn FnMut(&FileEntry, u64, &mut dyn Write) -> io::Result<()>,
+    progress: &mut dyn FnMut(u64),
+) -> io::Result<()> {
     let staging = dir.join(STAGING_DIR);
     fs::create_dir_all(&staging)?;
     prune(&staging, plan)?;

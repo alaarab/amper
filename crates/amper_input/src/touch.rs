@@ -11,9 +11,7 @@
 //! therefore deterministic for the same events and frame times, and a long press or a tap
 //! is reported on the first frame that sees it.
 
-use super::{
-    ActionId, DeadZone, DeviceClass, Handoff, Input, MAX_ACTIONS, Vec2, bindings::ControlKey,
-};
+use super::{ActionId, DeadZone, DeviceClass, Handoff, Input, MAX_ACTIONS, Vec2};
 use winit::event::{MouseButton, TouchPhase};
 
 /// Movement, in logical pixels, that keeps a touch still enough to tap or long press.
@@ -418,8 +416,8 @@ impl TouchControls {
         control.touch = Some(id);
         control.origin = logical;
         control.value = match control.kind {
-            Kind::Button => Vec2::ZERO,
-            Kind::Stick { .. } | Kind::DragPad { .. } => logical - control.area.centre(self.screen),
+            Kind::Button | Kind::DragPad { .. } => Vec2::ZERO,
+            Kind::Stick { .. } => logical - control.area.centre(self.screen),
         };
         let control_id = control.id;
         self.refresh(index);
@@ -522,6 +520,16 @@ impl Input {
                 pinch.span *= self.scale / scale;
             }
             self.scale = scale;
+            for event in self
+                .pointer_events
+                .iter_mut()
+                .chain(&mut self.pending_pointer_events)
+            {
+                if let Some(point) = &mut event.touch {
+                    point.logical = point.position / scale;
+                    point.start_logical = point.start / scale;
+                }
+            }
             for points in [
                 &mut self.touches,
                 &mut self.pending_started,
@@ -556,7 +564,7 @@ impl Input {
         }
         self.mouse_emulation = enabled;
         if !enabled && self.pointer.take().is_some() {
-            self.feed_digital(ControlKey::Mouse(MouseButton::Left), false);
+            self.feed_button(MouseButton::Left, false, None);
         }
     }
 
@@ -671,7 +679,7 @@ impl Input {
         }
         if self.pointer == Some(id) {
             self.cursor.pixels = Some(position);
-            self.feed_digital(ControlKey::Mouse(MouseButton::Left), true);
+            self.feed_button(MouseButton::Left, true, Some(point));
         }
         self.device = if self.pointer == Some(id) {
             // The finger that stands in for the mouse reports what it did before
@@ -693,6 +701,11 @@ impl Input {
         point.dragged |= point.delta().length_squared() > DRAG_SLOP * DRAG_SLOP;
         if self.pointer == Some(id) {
             self.cursor.pixels = Some(position);
+            self.pending_pointer_events.push(super::PointerEvent {
+                position: self.cursor.pixels,
+                touch: Some(*point),
+                button: None,
+            });
         }
         self.device = if self.pointer == Some(id) {
             // The finger that stands in for the mouse reports what it did before
@@ -707,6 +720,13 @@ impl Input {
         let Some(index) = self.touches.iter().position(|point| point.id == id) else {
             return;
         };
+        // The next contact can reuse this ID before the next sample.
+        if self
+            .pinch
+            .is_some_and(|pinch| pinch.ids.0 == id || pinch.ids.1 == id)
+        {
+            self.pinch = None;
+        }
         let mut point = self.touches.remove(index);
         point.position = position;
         point.logical = logical;
@@ -717,7 +737,7 @@ impl Input {
         if emulated {
             self.pointer = None;
             self.cursor.pixels = (phase != TouchPhase::Cancelled).then_some(position);
-            self.feed_digital(ControlKey::Mouse(MouseButton::Left), false);
+            self.feed_button(MouseButton::Left, false, Some(point));
         }
         if point.control.is_some()
             && let Some(controls) = self.controls.as_mut()

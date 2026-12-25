@@ -40,10 +40,13 @@ stay as they are. Both can run in one game, on objects of their own.
    &["speed"])` makes such a component.
 4. An object has a number for as long as it exists. `world.scene.places` has the pose of each by number.
    `world.scene = Amper.add(world.scene, position)` makes one, and its number is `world.scene.last`.
-   `Amper.remove` takes one out after the update.
+   `Amper.remove` takes one out after the update. If a generated name is taken, Amper adds a
+   numeric suffix. A replacement starts with fresh private fields even when it reuses a number.
 5. What the engine should do goes into `world.out`: `Amper.play`, `blend`, `audio`, `spatial`, `stop`, `level`,
    `signal` and `impulse`. The host gets them as the same `Effect`s that Rhai scripts send. A signal is in
-   `world.scene.signals` during the next update.
+   `world.scene.signals` during the next update. Use `Amper.impulse` for an integer impulse.
+   It uses the otherwise unused position of an impulse command to preserve large values even
+   with `FLOAT_BITS = 32`.
 6. `Rules::physics` binds a physics world. `Amper.raycast` and `Amper.slide` use it, in an `update` that
    says `uses Engine` after its return type.
 7. Tests are part of the rules, and need no engine:
@@ -109,7 +112,8 @@ Then add a feature of your own that turns on `amper_koob/live` while you write t
 
 Call `Rules::poll` before a tick. After a save it compiles the rules again and goes on with the same state. A new
 field starts as what `start` or `newEnemy` gives it. After a mistake the old rules stay in use, and the error
-has the file and line.
+has the file and line. Amper checks the signatures of `start` and `update`, the `scene` and `out`
+fields of `World`, and the command layout before taking over.
 
 For [`amper agent`](agent.md), implement `Game::agent_reload`. The agent's `reload` tool calls it on a game that
 is held, and gets the compiler's error if there is one. `examples/practice-koob`, the practice game with its movement in Koob, does this:
@@ -122,8 +126,13 @@ amper agent -- target/debug/practice_koob --agent
 ## Mistakes and going back
 
 If an update fails, the scene, the physics and the rules' state are as they were before it, and the host gets no
-effects. `Rules::save` remembers a moment, and `Rules::restore` goes back to it, for rollback. The same rules
-and input give the same bits on every machine.
+effects. This includes the first update. Objects made by `start` appear in the scene only after
+that update succeeds. A retry still receives pending external signals.
+
+`Rules::save` remembers the World, pending signals and which component fields the scene shares
+with the rules. `Rules::restore` puts these back, including shared fields on objects that return after
+removal. Restore a moment on the same instance before the next successful reload. A failed
+reload leaves the moment usable. The same rules and input give the same bits on every machine.
 
 ## Speed
 

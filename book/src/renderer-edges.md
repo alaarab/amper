@@ -4,7 +4,11 @@
    one `MultiMesh` cell. Submit the nearer one first.
 2. Draw the same model once with `Scene::mesh`. Move the camera past the
    group. Each placement should stay in place as the blend order changes.
-   Supply the camera view matrix for depth sorting with orthographic cameras.
+   Try a mesh offset from its pivot. Both paths sort by the transformed
+   centre of each primitive.
+   Supply the camera view matrix to sort meshes, alpha quads and GPU
+   effects in the same world units. With only an orthographic projection,
+   all three use projected depth.
 3. Follow [Reflections](reflections.md) to set up a probe. Enable screen
    tracing. Put a glossy PBR tile next to a rough one. Give both tiles
    subsurface scattering and reflect a bright stripe across the join.

@@ -349,7 +349,7 @@ pub struct Renderer {
     local_depth: TextureView,
     local: crate::shadows::LocalAtlas,
     shadow_sampler: Sampler,
-    depth_copy: Option<DepthCopy>,
+    depth_copy: DepthCopy,
     world_ui_depth_layout: BindGroupLayout,
     camera_effects: crate::CameraEffects,
     post: Post,
@@ -1338,12 +1338,7 @@ impl Renderer {
         // The fullscreen passes share nothing with the materials. With threads, theirs builds
         // them while the material pipelines compile; without, they are built further down.
         let build_effects = || -> Result<_, Error> {
-            let depth_copy = Some(DepthCopy::new(
-                device,
-                preset.samples() > 1,
-                &collector,
-                gpu.cache,
-            ));
+            let depth_copy = DepthCopy::new(device, preset.samples() > 1, &collector, gpu.cache);
             let bloom = setup
                 .post
                 .bloom
@@ -2075,7 +2070,7 @@ impl Renderer {
                 &self.programs,
                 &self.defaults,
             )?;
-            self.models.edit().insert(id, (u64::MAX, model));
+            self.models.insert(id, u64::MAX, model);
             let look = crate::Look::default();
             scene.skinned_at(
                 ModelId(id),
@@ -2089,16 +2084,6 @@ impl Renderer {
         // Keep the baked light the scene in view has uploaded.
         scene.baked_gi = (self.uniforms.bake.as_ref()).and_then(std::sync::Weak::upgrade);
         let time = FrameTime::default();
-        let frame = FrameGpu {
-            time,
-            size: [if self.format.preset.reduced() { 75 } else { 64 }; 2],
-            scene: &scene,
-            palettes: &poses,
-            view_projection: Mat4::IDENTITY,
-            view: None,
-            eye: None,
-            render_scale: 1.0,
-        };
         let mut encoder = amper_client_core::heap_scope!(
             Wgpu,
             gpu.device
@@ -2106,73 +2091,59 @@ impl Renderer {
                     label: Some("pipeline warmup"),
                 })
         );
-        // Frames can go on around this picture. Set aside what it would start again.
-        let targets = self.targets.take();
-        let fog = self.fog.take();
-        let gi = std::mem::take(&mut self.gi);
-        let timings = self.timings.take();
-        let ao_previous = self.ao_previous;
-        let shadow_owners = self.local.owners;
-        let stats = (
-            self.frame_stats,
-            self.counted_pipelines,
-            self.model_upload_ms,
-            self.model_uploads,
-            self.model_upload_bytes,
-            self.palette_upload_bytes,
-        );
-        self.warming = true;
-        let draws = self.encode(
-            gpu,
-            &mut encoder,
-            &output,
-            &frame,
-            &Assets::default(),
-            SceneOverlays::default(),
-        );
-        scene.baked_gi = None;
-        // Preview targets use their own opaque variants and post pipeline. Draw the same
-        // scene into a small target in this submission so the first preview compiles nothing.
-        let target_draws = draws.is_ok().then(|| {
-            let mut preview = self.create_target(gpu, [64; 2])?;
-            self.encode_target_view(
+        let (draws, target_draws) = self.during_warmup(|renderer| {
+            let frame = FrameGpu {
+                time,
+                size: [if renderer.format.preset.reduced() {
+                    75
+                } else {
+                    64
+                }; 2],
+                scene: &scene,
+                palettes: &poses,
+                view_projection: Mat4::IDENTITY,
+                view: None,
+                eye: None,
+                render_scale: 1.0,
+            };
+            let draws = renderer.encode(
                 gpu,
                 &mut encoder,
-                &mut preview,
-                (
-                    &TargetFrame {
-                        view: TargetView {
-                            view: Mat4::IDENTITY,
-                            projection: Mat4::IDENTITY,
-                            eye: Vec3::ZERO,
-                            clear: Color::TRANSPARENT,
-                            lighting: None,
+                &output,
+                &frame,
+                &Assets::default(),
+                SceneOverlays::default(),
+            );
+            scene.baked_gi = None;
+            // Preview targets use their own opaque variants and post pipeline. Draw the same
+            // scene into a small target in this submission so the first preview compiles nothing.
+            let target_draws = draws.is_ok().then(|| {
+                let mut preview = renderer.create_target(gpu, [64; 2])?;
+                renderer.encode_target_view(
+                    gpu,
+                    &mut encoder,
+                    &mut preview,
+                    (
+                        &TargetFrame {
+                            view: TargetView {
+                                view: Mat4::IDENTITY,
+                                projection: Mat4::IDENTITY,
+                                eye: Vec3::ZERO,
+                                clear: Color::TRANSPARENT,
+                                lighting: None,
+                            },
+                            time,
+                            scene: &scene,
+                            palettes: &poses,
                         },
-                        time,
-                        scene: &scene,
-                        palettes: &poses,
-                    },
-                    &Assets::default(),
-                ),
-                true,
-                &mut FrameStats::default(),
-            )
+                        &Assets::default(),
+                    ),
+                    true,
+                    &mut FrameStats::default(),
+                )
+            });
+            (draws, target_draws)
         });
-        self.warming = false;
-        self.targets = targets;
-        self.fog = fog;
-        self.gi = gi;
-        self.timings = timings;
-        self.ao_previous = ao_previous;
-        self.local.owners = shadow_owners;
-        (
-            self.frame_stats,
-            self.counted_pipelines,
-            self.model_upload_ms,
-            self.model_uploads,
-            self.model_upload_bytes,
-            self.palette_upload_bytes,
-        ) = stats;
         for id in ids {
             self.models.edit().remove(&id);
         }
@@ -2334,7 +2305,7 @@ impl Renderer {
                 self.failed_models.remove(&id.0);
                 self.requested_reloads.remove(&id.0);
                 self.reload_attempts.remove(&id.0);
-                self.models.edit().insert(id.0, (revision, model));
+                self.models.insert(id.0, revision, model);
                 self.model_uploads += 1;
                 self.uploads.push((id, revision));
                 Ok(true)
@@ -2473,7 +2444,7 @@ impl Renderer {
                     &self.programs,
                     &self.defaults,
                 );
-                self.models.edit().insert(id.0, (revision, model));
+                self.models.insert(id.0, revision, model);
             }
             AssetEvent::MipReady {
                 id,
@@ -2486,7 +2457,7 @@ impl Renderer {
             } => {
                 let Some((_, model)) = self
                     .models
-                    .edit()
+                    .map
                     .get_mut(&id.0)
                     .filter(|(rev, _)| *rev == revision)
                 else {
@@ -2540,7 +2511,7 @@ impl Renderer {
                 }
                 if let Some((_, model)) = self
                     .models
-                    .edit()
+                    .map
                     .get_mut(&id.0)
                     .filter(|(rev, _)| *rev == revision)
                 {
@@ -2686,9 +2657,10 @@ impl Renderer {
         }
         self.variant_bindings
             .retain(|(id, _), _| models.binary_search(id).is_err());
-        let loaded = self.models.edit();
+        self.models.generation += 1;
         for id in &models {
-            if let Some((_, model)) = loaded.get_mut(id) {
+            if let Some((_, model)) = self.models.map.get_mut(id) {
+                model.world_generation = self.models.generation;
                 model.rebind(gpu, &self.programs, &self.defaults, None);
             }
         }
@@ -2763,7 +2735,7 @@ impl Renderer {
             let copy = previous.model_copies.contains(&id);
             let streaming = model.is_streaming();
             model.rebind(gpu, &self.programs, &self.defaults, None);
-            self.models.edit().insert(id, (revision, model));
+            self.models.insert(id, revision, model);
             // The rebuilt renderer holds this upload too; streaming models report their own Ready.
             if !streaming && !copy {
                 self.uploads.push((ModelId(id), revision));
@@ -3301,6 +3273,58 @@ impl Renderer {
     fn upload_shared_palette(&mut self, gpu: &GpuCx<'_>, palettes: &PaletteArena) -> usize {
         self.prepare_shared_palette(gpu.device, palettes);
         self.palette.upload_ranges(gpu.queue, palettes)
+    }
+
+    // Keep synthetic draws out of the live view's temporal history and statistics,
+    // including when encoding returns an error.
+    fn during_warmup<T>(&mut self, encode: impl FnOnce(&mut Self) -> T) -> T {
+        let targets = self.targets.take();
+        let fog = self.fog.take();
+        let gi = std::mem::take(&mut self.gi);
+        let timings = self.timings.take();
+        let ao_previous = self.ao_previous;
+        let shadow_owners = self.local.owners;
+        let stats = (
+            self.frame_stats,
+            self.counted_pipelines,
+            self.model_upload_ms,
+            self.model_uploads,
+            self.model_upload_bytes,
+            self.palette_upload_bytes,
+        );
+        self.warming = true;
+        let result = encode(self);
+        self.warming = false;
+        self.targets = targets;
+        self.fog = fog;
+        self.gi = gi;
+        self.timings = timings;
+        self.ao_previous = ao_previous;
+        self.local.owners = shadow_owners;
+        (
+            self.frame_stats,
+            self.counted_pipelines,
+            self.model_upload_ms,
+            self.model_uploads,
+            self.model_upload_bytes,
+            self.palette_upload_bytes,
+        ) = stats;
+        result
+    }
+
+    /// Exercise a synthetic scene without metering it as a game frame.
+    #[doc(hidden)]
+    pub fn encode_warmup(
+        &mut self,
+        gpu: &GpuCx<'_>,
+        encoder: &mut CommandEncoder,
+        output: &TextureView,
+        frame: &FrameGpu<'_>,
+        overlays: SceneOverlays<'_>,
+    ) -> Result<usize, Error> {
+        self.during_warmup(|renderer| {
+            renderer.encode(gpu, encoder, output, frame, &Assets::default(), overlays)
+        })
     }
 
     /// Encodes the complete scene and final overlay. The caller submits the encoder.
@@ -4042,34 +4066,16 @@ impl Renderer {
             total_draws += 1;
         }
         if normal_frame || ao.is_some() {
-            if let Some((copy, bind)) = self.depth_copy.as_ref().zip(targets.depth_copy.as_ref()) {
-                blit(
-                    encoder,
-                    "scene depth copy",
-                    &targets.scene_depth,
-                    &copy.pipeline,
-                    bind,
-                    timing(2),
-                    (stats, FrameStage::Opaque),
-                );
-                total_draws += 1;
-            } else {
-                let desc = RenderPassDescriptor {
-                    label: Some("scene depth encoding"),
-                    color_attachments: &[attachment(
-                        &targets.scene_depth,
-                        None,
-                        LoadOp::Clear(Color::WHITE),
-                    )],
-                    depth_stencil_attachment: Some(targets.depth(false)),
-                    timestamp_writes: timing(2),
-                    ..Default::default()
-                };
-                let mut pass = stats.begin_pass(encoder, &desc, FrameStage::Opaque);
-                clip_scene(&mut pass, size);
-                pass.set_bind_group(0, &self.frame_groups[0], &[]);
-                total_draws += self.draw(gpu.cache, &mut pass, MaterialPhase::SceneDepth);
-            }
+            blit(
+                encoder,
+                "scene depth copy",
+                &targets.scene_depth,
+                &self.depth_copy.pipeline,
+                &targets.depth_copy,
+                timing(2),
+                (stats, FrameStage::Opaque),
+            );
+            total_draws += 1;
             if normal_frame
                 && let Some((r, inputs)) =
                     self.reflections.as_ref().zip(targets.reflections.as_ref())
@@ -4859,12 +4865,8 @@ impl Renderer {
             }
             cascades += v.faces;
         }
-        let depth_of = |center: Vec3| {
-            view.map_or_else(
-                || (frame.view_projection * center.extend(1.0)).w,
-                |view| -view.transform_point3(center).z,
-            )
-        };
+        let depth_axis = crate::TransparentDraw::depth_axis(frame.view_projection, view);
+        let depth_of = |center: Vec3| depth_axis.dot(center.extend(1.));
         // Billboards turn to the camera of the view being prepared: a preview target's own.
         let camera = crate::CameraFrame::new(frame.view_projection, view);
         // Every job takes the next order, built or not, so an order never depends on the view.
@@ -5412,6 +5414,7 @@ impl Renderer {
             // Depth tiles were built before temporal jitter. Keep their exact
             // camera check while still drawing with the jittered frame uniforms.
             let stable = FrameGpu {
+                view,
                 view_projection: stable_projection,
                 ..*frame
             };
@@ -5469,7 +5472,7 @@ impl Renderer {
                         .iter()
                         .position(|(known, _)| known == model)
                         .unwrap_or_else(|| {
-                            kept.models.push((*model, false));
+                            kept.models.push((*model, None));
                             kept.models.len() - 1
                         });
                     kept.slots.push(slot as u32);
@@ -5479,12 +5482,14 @@ impl Renderer {
         }
         // Each model is prepared once, in the order the meshes first name it.
         for slot in 0..self.world_jobs.models.len() {
-            let (model, drawable) = self.world_jobs.models[slot];
-            let now = self.prepare_model(gpu, assets, model)?;
-            stale |= now != drawable;
+            let (model, previous) = self.world_jobs.models[slot];
+            let now = self
+                .prepare_model(gpu, assets, model)?
+                .then(|| self.models[&model.0].1.world_generation);
+            stale |= now != previous;
             self.world_jobs.models[slot].1 = now;
         }
-        if stale || self.world_jobs.generation != self.models.generation {
+        if stale {
             let Some(desc) = self.worlds[world].as_ref() else {
                 return Ok(());
             };
@@ -5492,7 +5497,7 @@ impl Renderer {
             kept.jobs.clear();
             let meshes = desc.meshes.iter().zip(&kept.slots);
             for (at, ((id, root, look), &slot)) in meshes.enumerate() {
-                if !kept.models[slot as usize].1 {
+                if kept.models[slot as usize].1.is_none() {
                     continue;
                 }
                 let model = &self.models[&id.0].1;
@@ -5535,7 +5540,6 @@ impl Renderer {
                 instance_bytes: uploaded,
                 ..FrameUploads::default()
             });
-            kept.generation = self.models.generation;
             stats.static_resolved += kept.jobs.len();
         }
         self.world_jobs.resolved = true;
@@ -6412,8 +6416,8 @@ impl LodHistory {
     }
 }
 
-/// Uploaded models by id. Every mutable access moves `generation`, so whatever was resolved
-/// from the map can tell that it is out of date.
+/// Uploaded models by id. Structural edits invalidate the pipeline list. Mip and
+/// vertex data updates keep the same programs, topology and conservative bounds.
 struct Models {
     map: BTreeMap<u32, (u64, GpuModel)>,
     generation: u64,
@@ -6434,6 +6438,12 @@ impl Models {
         Self { map, generation: 0 }
     }
 
+    fn insert(&mut self, id: u32, revision: u64, mut model: GpuModel) {
+        self.generation += 1;
+        model.world_generation = self.generation;
+        self.map.insert(id, (revision, model));
+    }
+
     fn edit(&mut self) -> &mut BTreeMap<u32, (u64, GpuModel)> {
         self.generation += 1;
         &mut self.map
@@ -6452,14 +6462,13 @@ impl std::ops::Deref for Models {
 /// bounds of those in the chunks a view can see and appends the ones that reach one.
 #[derive(Default)]
 struct WorldJobs {
-    /// What `jobs` was resolved from: the world, the model generation and, per model the
-    /// world uses, whether it could be drawn. Unset while a resolve is unfinished.
+    /// Unset while a resolve is unfinished.
     resolved: bool,
     world: Option<usize>,
     /// The world's revision when `jobs` was resolved.
     revision: u64,
-    generation: u64,
-    models: Vec<(ModelId, bool)>,
+    /// Generation of each model the world uses, or None while unavailable.
+    models: Vec<(ModelId, Option<u64>)>,
     /// The index into `models` of each world mesh.
     slots: Vec<u32>,
     jobs: Vec<WorldJob>,
@@ -7623,7 +7632,7 @@ struct Targets {
     world_ui_depth: WorldUiDepth,
     samples: BindGroup,
     transparent_samples: BindGroup,
-    depth_copy: Option<BindGroup>,
+    depth_copy: BindGroup,
     post: BindGroup,
     debug: Option<BindGroup>,
     bloom: Option<BloomTargets>,
@@ -7759,15 +7768,13 @@ impl Targets {
             TextureUsages::COPY_SRC | TextureUsages::TEXTURE_BINDING,
         );
         let (samples, transparent_samples) = sample_groups(device, renderer, &scene_depth);
-        let depth_copy = renderer.depth_copy.as_ref().map(|copy| {
-            copy.bind(
-                device,
-                &depth.create_view(&TextureViewDescriptor {
-                    aspect: TextureAspect::DepthOnly,
-                    ..Default::default()
-                }),
-            )
-        });
+        let depth_copy = renderer.depth_copy.bind(
+            device,
+            &depth.create_view(&TextureViewDescriptor {
+                aspect: TextureAspect::DepthOnly,
+                ..Default::default()
+            }),
+        );
         let bloom = renderer
             .bloom
             .as_ref()

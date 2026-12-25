@@ -110,15 +110,23 @@ impl<E> EventRing<E> {
         item: Timed<E>,
         mut send: impl FnMut(&Sequenced<E>) -> Result<(), Full>,
     ) -> Result<(), Full> {
-        while let Some(event) = self.pending.front() {
-            send(event)?;
-            self.pending.pop_front();
-        }
+        self.flush(&mut send)?;
         send(&Sequenced {
             seq: self.next,
             item,
         })?;
         self.next = self.next.wrapping_add(1);
+        Ok(())
+    }
+
+    pub(crate) fn flush(
+        &mut self,
+        mut send: impl FnMut(&Sequenced<E>) -> Result<(), Full>,
+    ) -> Result<(), Full> {
+        while let Some(event) = self.pending.front() {
+            send(event)?;
+            self.pending.pop_front();
+        }
         Ok(())
     }
 

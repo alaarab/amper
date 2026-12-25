@@ -12,7 +12,7 @@ use web_sys::{
 use super::download::{Body, Download, Opened, js_error};
 use super::{Job, Message, Progress};
 use crate::import::ParsedGlb;
-use crate::io::{default_sidecar, parse_sidecar};
+use crate::io::{default_sidecar, parse_sidecar, requested_sidecar};
 use crate::pack::MAX_PACK_SIZE;
 use crate::{
     Model, PackStep, STREAM_MIP_BYTES, STREAM_PACK_SOURCE_BYTES, StreamBudget, StreamLease,
@@ -201,24 +201,40 @@ async fn load(
     };
     drop(bytes);
     source.set(glb.blob_capacity());
+    let fetch_sidecar = async |path: &std::path::Path, url: &str, optional: bool| {
+        requested_sidecar(
+            path,
+            optional,
+            signal,
+            AbortSignal::aborted,
+            async |signal: &AbortSignal, optional| {
+                let Some(opened) = Download::new(&budget.window, url)
+                    .cancelled_by(signal)
+                    .open(optional)
+                    .await?
+                else {
+                    return Ok(None);
+                };
+                read_body(
+                    opened,
+                    MAX_PACK_SIZE as u64,
+                    &mut sources.track(false),
+                    |_, _| {},
+                )
+                .await
+                .map(Some)
+            },
+        )
+        .await
+    };
     let sidecar = if let Some(path) = &job.sidecar {
-        let bytes = if let Ok(bytes) = path.read() {
-            bytes.into_owned()
+        if let Ok(bytes) = path.read() {
+            check_cancelled(signal)?;
+            Some(parse_sidecar(path.as_path(), &bytes)?)
         } else {
             let url = path.as_path().to_str().ok_or("sidecar URL must be UTF-8")?;
-            let opened = Download::new(&budget.window, url)
-                .open(false)
-                .await?
-                .ok_or("missing sidecar response")?;
-            read_body(
-                opened,
-                MAX_PACK_SIZE as u64,
-                &mut sources.track(false),
-                |_, _| {},
-            )
-            .await?
-        };
-        Some(parse_sidecar(path.as_path(), &bytes)?)
+            fetch_sidecar(path.as_path(), url, false).await?
+        }
     } else {
         let base_url = Url::new(&base).map_err(js_error)?;
         let pathname = std::path::PathBuf::from(base_url.pathname());
@@ -229,23 +245,7 @@ async fn load(
             .ok_or("missing GLB file name")?;
         let url =
             Url::new_with_base(&dependency_url_path(name)?, &base_url.href()).map_err(js_error)?;
-        if let Some(opened) = Download::new(&budget.window, &url.href())
-            .open(true)
-            .await?
-        {
-            Some(parse_sidecar(
-                &path,
-                &read_body(
-                    opened,
-                    MAX_PACK_SIZE as u64,
-                    &mut sources.track(false),
-                    |_, _| {},
-                )
-                .await?,
-            )?)
-        } else {
-            None
-        }
+        fetch_sidecar(&path, &url.href(), true).await?
     };
 
     let mut dependencies = BTreeMap::new();

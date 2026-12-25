@@ -406,6 +406,38 @@ fn a_draw_distance_culls_a_visible_slab_but_keeps_its_shadow_draw() -> Result<()
 }
 
 #[test]
+fn registered_cells_use_padded_draw_distance_and_still_cast_shadows() -> Result<(), Error> {
+    use amper_render::multimesh::{MultiMesh, Placement};
+    let mut setup = setup();
+    setup.draw_distance = Some(4.3);
+    setup.register_model(SLAB, square(0.3));
+    setup.set_material_module(SLAB, caster());
+    let mut stage = Stage::new(&setup)?;
+    let mut scene = Scene::default();
+    scene.mesh(GROUND, Affine3A::IDENTITY, &Look::default());
+    let bare = stage.shoot(&scene, Vec3::ZERO)?;
+    let submit = |scene: &mut Scene, padding| {
+        Arc::new(MultiMesh::new(
+            [Placement::new(at(0., 0.), [1.; 4], [0.; 4])],
+            1.,
+            0.43,
+            padding,
+        ))
+        .submit(scene, SLAB, [0.; 3], None);
+    };
+    submit(&mut scene, 0.);
+    let far = stage.shoot(&scene, Vec3::ZERO)?;
+    assert!(far.image == bare.image);
+    assert!(far.draws > bare.draws, "the far cell still casts shadows");
+    scene.clear();
+    scene.mesh(GROUND, Affine3A::IDENTITY, &Look::default());
+    submit(&mut scene, 0.1);
+    let touching = stage.shoot(&scene, Vec3::ZERO)?;
+    assert!(touching.brightness(0., 0.15) < 16.);
+    Ok(())
+}
+
+#[test]
 fn an_off_screen_caster_keeps_its_shadow_and_loses_only_its_colour_draw() -> Result<(), Error> {
     let caster = caster();
     let empty = render(&caster, None)?;
@@ -606,6 +638,112 @@ fn a_kept_world_follows_the_camera_the_looks_and_the_world_in_use() -> Result<()
     let back = stage.shoot(&scene_of(plain), Vec3::ZERO)?;
     assert!(back.static_resolved > 0);
     assert!(back.image == first.image);
+    Ok(())
+}
+
+#[test]
+fn unrelated_geometry_and_morphs_keep_the_static_instance_buffer() -> Result<(), Error> {
+    let mut setup = setup();
+    setup.register_model(SLAB, square(0.1));
+    let scene = scene_of(setup.build_static_world(&world(far_slabs(500))));
+    let mut stage = Stage::new(&setup)?;
+    assert_eq!(stage.shoot(&scene, Vec3::ZERO)?.static_resolved, 501);
+    let other = ModelId(0xabcd);
+    stage.stream(other, 1, square(0.2))?;
+    let streamed = stage.shoot(&scene, Vec3::ZERO)?;
+    assert_eq!((streamed.static_resolved, streamed.instance_bytes), (0, 0));
+    let pose = square(0.08);
+    for id in [other, SLAB] {
+        assert!(stage.renderer.set_morph_vertices(
+            &stage.device,
+            id,
+            0,
+            0,
+            &pose.meshes[0].primitives[0].vertices
+        ));
+        let frame = stage.shoot(&scene, Vec3::ZERO)?;
+        assert_eq!((frame.static_resolved, frame.instance_bytes), (0, 0));
+    }
+    Ok(())
+}
+
+#[test]
+fn mip_and_pose_updates_need_no_new_static_uploads_or_pipelines() -> Result<(), Error> {
+    let (device, queue) = device()?;
+    // Exercise eager preparation and the on-demand policy used by browsers.
+    for (preset, on_demand) in [(Preset::Mobile, false), (Preset::Medium, true)] {
+        let mut setup = setup();
+        setup.pipelines_on_demand(on_demand);
+        let placements = [(at(0., 0.), Look::default())]
+            .into_iter()
+            .chain(far_slabs(1000));
+        let scene = scene_of(setup.build_static_world(&world(placements)));
+        let renderer = Renderer::new(&GpuCx::new(&device, &queue), FORMAT, preset, &setup)?;
+        let mut stage = Stage {
+            device: device.clone(),
+            queue: queue.clone(),
+            renderer,
+        };
+        let mut model = square(0.3);
+        model.meshes[0].primitives[0].material = Some(0);
+        model.materials.push(amper_assets::Material {
+            base_color_texture: Some(amper_assets::TextureRef {
+                texture: 0,
+                uv_set: 0,
+                wrap: [amper_assets::Wrap::Clamp; 2],
+                min_filter: None,
+                mag_filter: None,
+            }),
+            ..Default::default()
+        });
+        stage.stream(SLAB, 1, model)?;
+        assert_eq!(stage.shoot(&scene, Vec3::ZERO)?.static_resolved, 1002);
+        let counts = stage.renderer.pipeline_counts();
+        let layout = amper_assets::TextureLayout {
+            width: 4,
+            height: 4,
+            levels: 3,
+            format: amper_assets::TextureFormat::Rgba8,
+        };
+        for level in (0..layout.levels).rev() {
+            let side = layout.width >> level;
+            stage.renderer.asset_event(
+                &GpuCx::new(&device, &queue),
+                AssetEvent::MipReady {
+                    id: SLAB,
+                    revision: 1,
+                    texture: 0,
+                    level,
+                    layout,
+                    lease: None,
+                    mip: amper_assets::Mip {
+                        width: side,
+                        height: side,
+                        bytes: vec![255; (side * side * 4) as usize],
+                    },
+                },
+            )?;
+            let pose = square(0.1 + 0.04 * level as f32);
+            assert!(stage.renderer.set_morph_vertices(
+                &device,
+                SLAB,
+                0,
+                0,
+                &pose.meshes[0].primitives[0].vertices,
+            ));
+            let frame = stage.shoot(&scene, Vec3::ZERO)?;
+            assert_eq!(
+                (frame.static_resolved, frame.instance_bytes),
+                (0, 0),
+                "{preset:?} mip {level}"
+            );
+            assert_eq!(
+                stage.renderer.pipeline_counts(),
+                counts,
+                "{preset:?} mip {level}"
+            );
+        }
+    }
     Ok(())
 }
 

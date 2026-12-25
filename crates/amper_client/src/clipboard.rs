@@ -51,14 +51,21 @@ impl Clipboard for HostClipboard {
     }
 
     fn copy(&mut self, text: &str) {
+        self.try_copy(text);
+    }
+
+    fn try_copy(&mut self, text: &str) -> bool {
         match self {
             #[cfg(target_arch = "wasm32")]
-            Self::None => {}
-            Self::Memory(slot) => *slot = Some(text.to_owned()),
+            Self::None => false,
+            Self::Memory(slot) => {
+                *slot = Some(text.to_owned());
+                true
+            }
             #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
             Self::System(system) => system.copy(text),
             #[cfg(target_os = "ios")]
-            Self::Pasteboard => crate::platform::ios_text::set_pasteboard_text(text),
+            Self::Pasteboard => crate::platform::ios_text::try_set_pasteboard_text(text),
         }
     }
 }
@@ -103,13 +110,16 @@ impl System {
         }
     }
 
-    fn copy(&mut self, text: &str) {
+    fn copy(&mut self, text: &str) -> bool {
         amper_client_core::heap_scope!(Ui);
-        if let Some(clipboard) = self.open()
-            && let Err(error) = clipboard.set_text(text)
-        {
+        let Some(clipboard) = self.open() else {
+            return false;
+        };
+        if let Err(error) = clipboard.set_text(text) {
             self.warn("could not write the clipboard", &error);
+            return false;
         }
+        true
     }
 
     fn warn(&mut self, what: &str, error: &arboard::Error) {

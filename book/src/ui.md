@@ -18,7 +18,8 @@ The smallest program in the engine loads this screen:
 The top-level object names the screen, the layer it belongs to and its root node. A box with `size` of
 `100%` in both directions and `justify` and `align` set to `center` centres its only child. The child is a text
 node with a literal string and a style. Colours are linear RGBA. Sizes are reference pixels at a 2560 by 1440
-reference viewport, scaled by the smaller of the window scale and the user's UI scale. That default is
+reference viewport, scaled by
+`min(window_width / 2560, window_height / 1440) × user UI scale`. That default is
 `UiScale::Reference`; a game that also runs on a phone can opt into the small-screen scaling below.
 
 The layer is one of `hud`, `menu`, `modal` or `toast`. The UI keeps one stack of screens, sorted by layer so a
@@ -138,6 +139,10 @@ from left to right, wrapping as the available width changes.
 Scroll and list nodes can coast after a wheel or drag gesture. Reduced motion skips coasting.
 The optional scrollbar shows the visible fraction and position in the node's text colour.
 Use wheel or drag on content to move it.
+
+`MenuActions::dispatch` replays pointer presses and releases in order, even
+when several taps arrive between frames. `Input::pointer_events` exposes
+their positions and touch IDs. A cancelled touch never activates a button.
 
 On a touch screen every scroll and list node follows a finger, also one that goes down on a button. A finger that
 moves more than 10 logical pixels along the list scrolls it and presses nothing. One that stays, or moves sideways,
@@ -485,26 +490,36 @@ the label was clipped or shortened. The dev inspector shows the drawn size as `d
 
 ## Binding values
 
-A screen describes structure, not the game's state. Slots are declared once and updated every frame:
+Declare each slot before loading the screen in your constructor. Keep the
+returned `amper_client::ui::SlotId` on the game and update it in `Game::ui`.
 
 ```rust,ignore
+// In the constructor, before load_screen:
+use amper_client::ui::Kind;
 let gold = cx.ui.model().declare("hud.gold", Kind::Int);
-cx.ui.model().set_i64(gold, match_view.gold());
+
+// In Game::ui, after storing gold as self.gold:
+cx.ui.model().set_i64(self.gold, match_view.gold());
 ```
 
 A screen binds to the slot by name:
 
 ```json
-{ "text": { "bind": "hud.gold", "style": "$type.numeric" } }
+{ "text": { "bind": "hud.gold", "style": {"font_size": 48} } }
 ```
 
-`text`, numbers, bars, colours, visibility and list lengths all have typed slots. A name that is not declared fails
+For a formatted label, declare `Kind::Text` and call
+`cx.ui.model().set_text(self.label, "3 / 8 pearls")`. See the shared
+[game HUD](local-games.md) for a complete example.
+
+Text, numbers, bars, colours, visibility and list lengths all have typed slots. A name that is not declared fails
 when the screen loads, not in the middle of a frame. A string beginning with `@` is a localization key resolved
 from the loaded string table.
 
-Lists are virtualised and keyed. The game sets the list length and writes fields per row; custom widgets and
-buttons receive the row index, so a shop or scoreboard can be one list rather than a node per entry. A custom
-widget declares the fields it reads, and the loader validates them.
+Lists are virtualised and keyed. The game sets the list length and writes fields per row.
+Give each row a unique key with `set_key`. If rows move between layout and input, actions
+carry the row's index at dispatch. Removed rows emit no actions. A custom widget declares
+the fields it reads, and the loader validates them.
 
 `state_bind` names a Boolean slot that switches a node into its style's selected look while true. A style can
 blend between states over a short transition, and `reduce_motion` caps that transition when the user asks for less

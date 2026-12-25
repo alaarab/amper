@@ -310,7 +310,8 @@ records the scene's meshes, triangles, bones and actions.
 The unit is the armature and the meshes it deforms or parents; without an armature, every
 mesh that renders. Each clip is exported from its configured action; an action not
 listed in `art.json` is left out. The sidecar gets each clip's frame count and loop flag, the
-action's pose markers and the configured events. A game with its own exporter (baking,
+action's pose markers and the configured events. Exporting after removing the last clip
+clears the previous sidecar. A game with its own exporter (baking,
 decimation, level-of-detail meshes) keeps it by naming it in `export.script`.
 
 **check** validates the glb with `gltf_validator` (as `amper pack --check` does), packs it in
@@ -478,7 +479,8 @@ external software or environment settings. The build provenance describes the
 last actual build.
 
 Editing style alone refreshes the critic packet. Changing triangle budgets reruns
-check. Draft and final reviews have separate records. A missing or modified
+check. Check and pack also track the GLB's external buffers, material images
+and adjacent animation sidecar. Draft and final reviews have separate records. A missing or modified
 output runs its producer again. Check saves the bytes that passed the round trip
 and budgets to `.work/checked.zpak`. Pack verifies the check record and its files
 before reusing those bytes. Deleting the published pack therefore needs no new

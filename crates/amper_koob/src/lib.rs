@@ -84,9 +84,10 @@ struct Reach {
 /// The rules of a game, and the state that they keep.
 pub struct Rules {
     script: Script,
+    generation: Arc<()>,
     world: Value,
     view: View,
-    tables: Vec<Table>,
+    tables: Arc<[Table]>,
     reach: Arc<Mutex<Reach>>,
     /// Signals from outside since the last step.
     signals: BTreeSet<String>,
@@ -104,7 +105,12 @@ struct Step {
 /// The rules' whole state at one moment. It shares its memory with the state that goes on from
 /// there until one of them changes.
 #[derive(Clone)]
-pub struct Moment(Value);
+pub struct Moment {
+    generation: Arc<()>,
+    world: Value,
+    signals: BTreeSet<String>,
+    tables: Arc<[Table]>,
+}
 
 fn engine(reach: &Arc<Mutex<Reach>>) -> Engine {
     let mut engine = Engine::default();
@@ -172,7 +178,8 @@ impl Rules {
         let reach = Arc::<Mutex<Reach>>::default();
         let script = code.script(engine(&reach))?;
         Ok(Self {
-            tables: tables(&script)?,
+            generation: Arc::new(()),
+            tables: tables(&script)?.into(),
             world: script.call("start", [])?,
             view: View::default(),
             signals: BTreeSet::new(),
@@ -195,11 +202,16 @@ impl Rules {
             for table in &tables {
                 table.adopt(old, &mut world, script)?;
             }
-            Ok((world, tables))
-        })?;
+            Ok((world, Arc::<[Table]>::from(tables)))
+        });
+        // Constructors run speculatively to supply defaults. Their physics
+        // queries must never advance the live simulation.
+        self.undo_physics();
+        let next = next?;
         let changed = next.is_some();
         if let Some(next) = next {
             (self.world, self.tables) = next;
+            self.generation = Arc::new(());
         }
         Ok(changed)
     }
@@ -226,19 +238,33 @@ impl Rules {
 
     /// Remembers this moment. It costs next to nothing.
     pub fn save(&self) -> Moment {
-        Moment(self.world.clone())
+        Moment {
+            generation: self.generation.clone(),
+            world: self.world.clone(),
+            signals: self.signals.clone(),
+            tables: self.tables.clone(),
+        }
     }
     /// Goes back to a moment, and puts the scene's objects back to where they were.
     ///
     /// # Errors
-    /// Fails if the scene refuses a change, or if the moment is from before a reload.
+    /// Fails if the scene refuses a change, or if the moment belongs to another rules instance or predates a reload.
     pub fn restore(&mut self, moment: &Moment, scene: &mut dyn SceneAdapter) -> Result<(), Error> {
-        let world = self.script.adopt(&moment.0)?;
+        if !Arc::ptr_eq(&self.generation, &moment.generation) {
+            return Err(Error("this moment belongs to different rules".into()));
+        }
+        let world = moment.world.clone();
         let names = world.read("scene.names", "")?;
-        self.view
-            .publish(&world, Some(names), &mut self.tables, scene)?;
+        self.view.publish(
+            &world,
+            Some(names),
+            &mut self.tables,
+            scene,
+            Some(&moment.tables),
+        )?;
         self.reach.lock().unwrap().names = self.view.names();
         self.world = world;
+        self.signals.clone_from(&moment.signals);
         Ok(())
     }
 
@@ -249,13 +275,45 @@ impl Rules {
     /// Says where the rules failed. The scene, the physics and the rules' state are then as they
     /// were before, and the host got no effects.
     pub fn tick(&mut self, scene: &mut dyn SceneAdapter, host: &mut dyn Host) -> Result<(), Error> {
+        let before = (
+            self.world.clone(),
+            self.view.checkpoint(),
+            self.tables.clone(),
+        );
+        let result = if self.view.started {
+            self.prepare(scene, host)
+        } else {
+            let mut staged = view::stage(scene);
+            self.prepare(&mut staged, host).and_then(|step| {
+                view::commit(staged, scene)?;
+                Ok(step)
+            })
+        };
+        if result.is_err() {
+            self.world = before.0;
+            self.view.go_back(before.1);
+            self.tables = before.2;
+            self.reach.lock().unwrap().names = self.view.names();
+        }
+        self.finish(result, host)
+    }
+
+    fn prepare(&mut self, scene: &mut dyn SceneAdapter, host: &dyn Host) -> Result<Step, Error> {
         if self
             .view
             .pull(&mut self.world, &mut self.tables, scene, &self.script)?
         {
             self.reach.lock().unwrap().names = self.view.names();
         }
-        self.advance(host, Some(scene))
+        let step = self.advance(host)?;
+        self.view.publish(
+            &step.world,
+            step.names.clone(),
+            &mut self.tables,
+            scene,
+            None,
+        )?;
+        Ok(step)
     }
 
     /// The same without a scene, for a game whose objects are all in the rules' world. This
@@ -264,37 +322,31 @@ impl Rules {
     /// # Errors
     /// Says where the rules failed. Nothing has changed then.
     pub fn tick_alone(&mut self, host: &mut dyn Host) -> Result<(), Error> {
-        self.advance(host, None)
+        let result = self.advance(host);
+        self.finish(result, host)
     }
 
-    fn advance(
-        &mut self,
-        host: &mut dyn Host,
-        scene: Option<&mut dyn SceneAdapter>,
-    ) -> Result<(), Error> {
+    fn advance(&self, host: &dyn Host) -> Result<Step, Error> {
+        let mut world = self.world.clone();
         if !self.signals.is_empty() {
-            let heard: Vec<String> = self.world.read("scene.signals", "")?;
-            self.signals.extend(heard);
-            let all = std::mem::take(&mut self.signals);
-            self.world
-                .write("scene.signals", "", all.into_iter().collect())?;
+            let mut all = self.signals.clone();
+            all.extend(world.read::<String>("scene.signals", "")?);
+            world.write("scene.signals", "", all.into_iter().collect())?;
         }
         let names = host.actions();
         let values: Vec<i64> = names.iter().map(|name| host.input(name)).collect();
-        let mut step = self.step(names, values);
-        if let (Ok(step), Some(scene)) = (&mut step, scene) {
-            let names = step.names.clone();
-            if let Err(e) = self
-                .view
-                .publish(&step.world, names, &mut self.tables, scene)
-            {
-                return self.undo(e);
-            }
-        }
+        self.step(world, names, values)
+    }
+
+    fn finish(&mut self, step: Result<Step, Error>, host: &mut dyn Host) -> Result<(), Error> {
         let step = match step {
             Ok(step) => step,
-            Err(e) => return self.undo(e),
+            Err(e) => {
+                self.undo_physics();
+                return Err(e);
+            }
         };
+        self.signals.clear();
         self.world = step.world;
         let mut reach = self.reach.lock().unwrap();
         reach.before = None;
@@ -312,29 +364,28 @@ impl Rules {
         Ok(())
     }
     /// Puts the physics back to where they were before this step.
-    fn undo(&self, e: Error) -> Result<(), Error> {
+    fn undo_physics(&self) {
         let mut reach = self.reach.lock().unwrap();
         if let (Some(before), Some(physics)) = (reach.before.take(), &reach.physics) {
             physics.lock().unwrap().world = World::restore(&before);
         }
-        Err(e)
     }
 
     /// Runs `update` on a copy of the state, and takes the commands out of what it returns.
-    fn step(&self, names: Vec<String>, values: Vec<i64>) -> Result<Step, Error> {
+    fn step(&self, world: Value, names: Vec<String>, values: Vec<i64>) -> Result<Step, Error> {
         let mut actions = self.script.make("Actions")?;
         if !names.is_empty() {
             actions.write("names", "", names)?;
             actions.write("values", "", values)?;
         }
-        let args = [self.world.clone(), actions, SECONDS.into()];
+        let args = [world, actions, SECONDS.into()];
         let mut world = self.script.call("update", args)?;
         if !self.script.single() {
             // The scene has 32 bits for each number, and the rules go on from what it has.
             let poses: Vec<Pose> = world.read("scene.places", "")?;
             world.write("scene.places", "", poses)?;
         }
-        let names = view::settle(&mut world, &self.tables)?;
+        let names = view::settle(&mut world, &self.tables, vec![])?;
         let commands: Vec<view::Command> = world.read("out", "")?;
         if !commands.is_empty() {
             world.arrange("out", &[])?;
@@ -379,6 +430,9 @@ impl Rules {
 
 /// The tables of these rules, once it is clear that they can run.
 fn tables(script: &Script) -> Result<Vec<Table>, String> {
+    if script.signature("start") != Some((vec![], "World".into())) {
+        return Err("the rules need `function start(): World`".into());
+    }
     let wanted = ["World", "Actions", "number"].map(String::from).to_vec();
     if script.signature("update") != Some((wanted, "World".into())) {
         return Err(
@@ -386,6 +440,14 @@ fn tables(script: &Script) -> Result<Vec<Table>, String> {
                 .into(),
         );
     }
+    let fields = script.fields("World").unwrap_or_default();
+    for (name, kind) in [("scene", "Scene"), ("out", "Command[]")] {
+        if !fields.contains(&(name.into(), kind.into())) {
+            return Err(format!("World needs {name}: {kind}"));
+        }
+    }
+    // Even an empty column checks the command's fields and enum cases.
+    script.make("World")?.read::<view::Command>("out", "")?;
     Table::all(script)
 }
 

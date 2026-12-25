@@ -90,8 +90,16 @@ impl Step {
             }
             "check" | "pack" => {
                 unit.require(&unit.glb(), "export")?;
-                files.push(unit.glb());
-                files.extend(unit.sidecar());
+                let glb = unit.glb();
+                files.extend(
+                    amper_assets::glb_dependencies(&amper_client_core::DataPath::new(&glb))
+                        .map_err(|e| format!("{}: {e}", glb.display()))?,
+                );
+                let sidecar = glb.with_extension("anim.json");
+                if unit.sidecar().is_some() || sidecar.try_exists().map_err(|e| e.to_string())? {
+                    files.push(sidecar);
+                }
+                files.push(glb);
                 if step == "check" {
                     let record = unit.out.join(provenance::FILE);
                     if record.exists() {
@@ -223,6 +231,111 @@ mod tests {
         let unit = Unit::load(&super::super::sample_dir(), Some(&out)).unwrap();
         fs::create_dir_all(unit.work_dir()).unwrap();
         unit
+    }
+
+    #[test]
+    fn check_and_pack_track_external_buffers_images_and_implicit_sidecars() {
+        let mut unit = fixture("external");
+        unit.config.clips.clear();
+        let dir = unit.export_dir();
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            unit.glb(),
+            json!({
+                "asset": {"version": "2.0"},
+                "buffers": [{"uri": "mesh.bin", "byteLength": 4}],
+                "images": [{"uri": "paint%20map.png"}, {"uri": "unused.png"}],
+                "textures": [{"source": 0}],
+                "materials": [{"pbrMetallicRoughness": {"baseColorTexture": {"index": 0}}}]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let image = dir.join("paint map.png");
+        let buffer = dir.join("mesh.bin");
+        fs::write(&image, "red").unwrap();
+        fs::write(&buffer, "mesh").unwrap();
+        for step in ["check", "pack"] {
+            let key = || Step::new(&unit, step, false, "").unwrap().inputs;
+            let before = key();
+            fs::write(&image, "tan").unwrap();
+            assert_ne!(before, key());
+            fs::write(&image, "red").unwrap();
+            fs::write(&buffer, "data").unwrap();
+            assert_ne!(before, key());
+            fs::write(&buffer, "mesh").unwrap();
+            let sidecar = unit.glb().with_extension("anim.json");
+            fs::write(&sidecar, "{}").unwrap();
+            assert_ne!(before, key());
+            fs::remove_file(sidecar).unwrap();
+            assert_eq!(before, key());
+        }
+        fs::remove_dir_all(unit.out).unwrap();
+    }
+
+    #[test]
+    fn changing_an_external_image_updates_the_published_pixels() {
+        use super::super::{Summary, run_step};
+
+        let mut unit = fixture("pixels");
+        unit.config.clips.clear();
+        unit.config.skeleton = Default::default();
+        unit.config.budgets.bones = 0;
+        unit.config.pack.color_encoding = "rgba8".into();
+        fs::create_dir_all(unit.export_dir()).unwrap();
+        // One textured triangle, with just the image outside the GLB.
+        let mut json = json!({
+            "asset": {"version": "2.0"},
+            "scene": 0, "scenes": [{"nodes": [0]}], "nodes": [{"mesh": 0}],
+            "buffers": [{"byteLength": 60}],
+            "bufferViews": [{"buffer": 0, "byteLength": 36},
+                {"buffer": 0, "byteOffset": 36, "byteLength": 24}],
+            "accessors": [
+                {"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3",
+                 "min": [0,0,0], "max": [1,1,0]},
+                {"bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC2"}
+            ],
+            "meshes": [{"primitives": [{"attributes": {"POSITION": 0, "TEXCOORD_0": 1}, "material": 0}]}],
+            "images": [{"uri": "paint.png"}], "textures": [{"source": 0}],
+            "materials": [{"pbrMetallicRoughness": {"baseColorTexture": {"index": 0}}}]
+        }).to_string().into_bytes();
+        json.resize(json.len().next_multiple_of(4), b' ');
+        let mut glb = b"glTF\x02\0\0\0".to_vec();
+        glb.extend((28 + json.len() as u32 + 60).to_le_bytes());
+        glb.extend((json.len() as u32).to_le_bytes());
+        glb.extend(b"JSON");
+        glb.extend(json);
+        glb.extend(60u32.to_le_bytes());
+        glb.extend(b"BIN\0");
+        for value in [0f32, 0., 0., 1., 0., 0., 0., 1., 0., 0., 0., 1., 0., 0., 1.] {
+            glb.extend(value.to_le_bytes());
+        }
+        fs::write(unit.glb(), glb).unwrap();
+
+        let publish = |pixel: [u8; 4], check| {
+            let mut image = Vec::new();
+            let mut encoder = png::Encoder::new(&mut image, 1, 1);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder
+                .write_header()
+                .unwrap()
+                .write_image_data(&pixel)
+                .unwrap();
+            fs::write(unit.export_dir().join("paint.png"), image).unwrap();
+            let run =
+                |step| run_step(&unit, step, "any", false, true, &mut Summary::quiet()).unwrap();
+            if check {
+                run("check");
+            }
+            run("pack");
+            let model = amper_assets::read_zpak(&fs::read(unit.zpak()).unwrap()).unwrap();
+            assert_eq!(model.textures[0].mips[0].bytes, pixel);
+        };
+        publish([255, 0, 0, 255], true);
+        // Both the published and checked packs now contain the old red pixel.
+        publish([0, 255, 0, 255], false);
+        publish([0, 0, 255, 255], true);
+        fs::remove_dir_all(unit.out).unwrap();
     }
 
     #[test]

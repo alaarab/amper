@@ -1080,6 +1080,36 @@ fn zpak_retains_the_offline_block_formats() {
 }
 
 #[test]
+fn split_lod_packs_keep_each_mesh_simplification_with_its_vertices() {
+    use amper_assets::{Indices, MeshLod, write_zpak_lod};
+    let mut model = read_zpak(&texture_pack(0)).unwrap();
+    let mut mesh = model.meshes.remove(0);
+    mesh.lod = 0;
+    mesh.primitives[0].indices = Indices::U16(vec![0, 1, 2, 2, 1, 0]);
+    model.meshes = vec![mesh.clone(), mesh];
+    model.meshes[1].lod = 2;
+    model.meshes[1].primitives[0].vertices[0].position[0] += 1.;
+    for (i, indices) in [vec![0, 1, 2], vec![2, 1, 0]].into_iter().enumerate() {
+        model.lods.insert(
+            (i, 0),
+            vec![MeshLod {
+                error: 0.25,
+                indices,
+            }],
+        );
+    }
+    for (i, level) in [0, 2].into_iter().enumerate() {
+        let bytes = write_zpak_lod(&model, level, 4, &RustBlockEncoder).unwrap();
+        let split = read_zpak(&bytes).unwrap();
+        assert_eq!(split.lods[&(0, 0)], model.lods[&(i, 0)]);
+        assert_eq!(
+            split.meshes[0].primitives[0].vertices[0].position,
+            model.meshes[i].primitives[0].vertices[0].position
+        );
+    }
+}
+
+#[test]
 fn split_lod_packs_omit_far_geometry_and_textures_from_first_frame() {
     use amper_assets::{TextureRef, Wrap, write_zpak_lod};
     let mut model = read_zpak(&texture_pack(1)).unwrap();

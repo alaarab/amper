@@ -67,6 +67,8 @@ every backend so a game does not need a separate WebGL2 asset set.
 
 The example page is deliberately small: one `<canvas>` and a module script that imports the launcher and calls its
 default export. The shell looks up the first `<canvas>` on the page unless `AppConfig` names one with `canvas_id`.
+The launcher follows that canvas for startup status and WebGL context loss.
+Other canvases on the page can lose their contexts independently.
 That is the only DOM element the renderer needs.
 
 ```html
@@ -114,6 +116,8 @@ these functions are already there. Do not paste them twice.
   are spread across frames with a budget rather than handed to a worker pool.
 - **Fetching instead of files.** The browser has no filesystem. Assets are fetched, `.zpak` names are content-hashed
   and served immutable, and settings go to `localStorage`.
+- **Background audio.** With the default `mute_unfocused`, hiding the page or moving focus away mutes
+  the mixer without waiting for a frame. Sound returns when the page is visible and focused.
 - **Audio waits for a gesture.** A page may not start audio until the user interacts with it. Call
   `Audio::unlock` from a click or key press. The window shell does so for a key other than Escape, a mouse press, and a
   finger or pen that lifts. Before unlock, one-shots are skipped and loops and music wait.

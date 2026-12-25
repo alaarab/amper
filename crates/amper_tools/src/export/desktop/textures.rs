@@ -102,6 +102,20 @@ fn repack(input: &[u8], mode: Mode) -> io::Result<Vec<u8>> {
         return Err(invalid());
     }
     let mut doc: Value = serde_json::from_slice(input.get(20..end).ok_or_else(invalid)?)?;
+    // Meshopt extensions can refer directly to offsets outside the view table.
+    if doc["extensionsUsed"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|ext| {
+            matches!(
+                ext.as_str(),
+                Some("EXT_meshopt_compression" | "KHR_meshopt_compression")
+            )
+        })
+    {
+        return Ok(input.to_vec());
+    }
     let mut uses = BTreeMap::new();
     if compress {
         for m in doc["materials"].as_array().into_iter().flatten() {
@@ -139,20 +153,6 @@ fn repack(input: &[u8], mode: Mode) -> io::Result<Vec<u8>> {
     }
     let mut png_views = std::collections::BTreeSet::new();
     if matches!(mode, Mode::Png) {
-        // Meshopt extensions can refer directly to offsets outside the view table.
-        if doc["extensionsUsed"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .any(|ext| {
-                matches!(
-                    ext.as_str(),
-                    Some("EXT_meshopt_compression" | "KHR_meshopt_compression")
-                )
-            })
-        {
-            return Ok(input.to_vec());
-        }
         for image in doc["images"].as_array().into_iter().flatten() {
             if image["mimeType"] == "image/png"
                 && let Some(view) = image.get("bufferView")
@@ -284,6 +284,52 @@ mod tests {
         assert!(out.ends_with(&[32, 33, 34, 35, 64, 65, 66, 67]));
         assert_eq!(glb(&out, false, true, false).unwrap(), out);
     }
+    #[test]
+    fn texture_repacking_preserves_mesh_compression_offsets() {
+        let mut bin = Vec::new();
+        let mut png = png::Encoder::new(&mut bin, 1, 1);
+        png.set_color(png::ColorType::Rgba);
+        png.write_header()
+            .unwrap()
+            .write_image_data(&[255; 4])
+            .unwrap();
+        let length = bin.len();
+        pad(&mut bin, 0);
+        let offset = bin.len();
+        bin.extend(b"mesh");
+        for extension in ["EXT_meshopt_compression", "KHR_meshopt_compression"] {
+            let mut json = serde_json::json!({
+                "asset": {"version": "2.0"},
+                "extensionsUsed": [extension],
+                "buffers": [{"byteLength": bin.len()}, {"byteLength": 12}],
+                "bufferViews": [
+                    {"buffer": 0, "byteLength": length},
+                    {"buffer": 1, "byteLength": 12, "extensions": {(extension): {
+                        "buffer": 0, "byteOffset": offset, "byteLength": 4,
+                        "byteStride": 12, "count": 1, "mode": "ATTRIBUTES"
+                    }}}
+                ],
+                "images": [{"bufferView": 0, "mimeType": "image/png"}],
+                "textures": [{"source": 0}],
+                "materials": [{"emissiveTexture": {"index": 0}}]
+            })
+            .to_string()
+            .into_bytes();
+            pad(&mut json, b' ');
+            let mut input = b"glTF\x02\0\0\0".to_vec();
+            input.extend(word(28 + json.len() + bin.len()).unwrap());
+            input.extend(word(json.len()).unwrap());
+            input.extend(b"JSON");
+            input.extend(json);
+            input.extend(word(bin.len()).unwrap());
+            input.extend(b"BIN\0");
+            input.extend(&bin);
+            assert_eq!(glb(&input, true, false, false).unwrap(), input);
+            assert_eq!(glb(&input, true, true, true).unwrap(), input);
+            assert_eq!(optimize_glb(&input).unwrap(), input);
+        }
+    }
+
     #[test]
     fn embedded_roundtrip() {
         let input = include_bytes!("../../../../../tests/art/bobbin/export/bobbin.glb");

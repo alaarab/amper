@@ -407,8 +407,11 @@ pub fn serve<
                 tmp.write_all(&bytes)?;
                 tmp.as_file().sync_all()?;
                 tmp.persist(path)?;
+                // Only Unix can flush a folder. Elsewhere the file's own flush has to do.
                 #[cfg(unix)]
                 fs::File::open(parent)?.sync_all()?;
+                #[cfg(not(unix))]
+                drop(parent);
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
             Ok::<_, Error>(())

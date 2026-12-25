@@ -393,8 +393,8 @@ impl Player {
             area,
         })
     }
-    #[cfg(target_arch = "wasm32")]
-    /// Begin the browser timeline after blocking setup on the coal frame.
+    #[cfg(any(target_arch = "wasm32", target_os = "android"))]
+    /// Begin the timeline after blocking setup on the coal frame.
     pub(crate) fn resume(&mut self) {
         self.start = Some(Instant::now());
     }
@@ -678,6 +678,7 @@ mod native {
         pub(crate) fn stalled(
             surface: Surface<'static>,
             player: Player,
+            exit: Exit,
         ) -> (Self, SyncSender<()>, Receiver<()>) {
             let (stop, _signal) = mpsc::sync_channel(1);
             let (send, returned) = mpsc::sync_channel(1);
@@ -688,7 +689,7 @@ mod native {
             let thread = std::thread::spawn(move || {
                 held.recv_timeout(Duration::from_secs(5)).unwrap();
                 assert!(revoked.load(Ordering::Acquire));
-                let _ = send.send((surface, Ok((player, Exit::Stopped))));
+                let _ = send.send((surface, Ok((player, exit))));
                 let _ = ack.send(());
             });
             (

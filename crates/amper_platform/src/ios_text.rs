@@ -436,15 +436,22 @@ pub fn pasteboard_text() -> Option<String> {
 
 /// Puts `text` on the system pasteboard.
 pub fn set_pasteboard_text(text: &str) {
+    try_set_pasteboard_text(text);
+}
+
+/// Returns whether the pasteboard was available for the write.
+pub fn try_set_pasteboard_text(text: &str) -> bool {
     let Some(pasteboard) = class(c"UIPasteboard") else {
-        return;
+        return false;
     };
     let text = NSString::from_str(text);
     // SAFETY: as in `pasteboard_text`; `setString:` copies the NSString.
     autoreleasepool(|_| unsafe {
         let general: Option<Retained<AnyObject>> = msg_send![pasteboard, generalPasteboard];
-        if let Some(general) = general {
-            let _: () = msg_send![&*general, setString: &*text];
-        }
-    });
+        let Some(general) = general else {
+            return false;
+        };
+        let _: () = msg_send![&*general, setString: &*text];
+        true
+    })
 }

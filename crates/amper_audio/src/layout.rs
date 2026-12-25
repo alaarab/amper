@@ -287,6 +287,7 @@ pub(crate) struct Ports {
     bus: Vec<Port>,
     swap: Mutex<Swap>,
     active: AtomicU32,
+    callbacks: AtomicU32,
 }
 impl Ports {
     /// Creates shared bus buffers and a pending renderer slot.
@@ -302,6 +303,7 @@ impl Ports {
                 .collect(),
             swap: Mutex::default(),
             active: AtomicU32::new(0),
+            callbacks: AtomicU32::new(0),
         })
     }
     /// Publishes a linear bus gain to the render thread.
@@ -369,6 +371,7 @@ impl Effect for Master {
         }
     }
     fn on_start_processing(&mut self) {
+        self.0.callbacks.fetch_add(1, Relaxed);
         // Swap before any tracks render. The control thread reclaims the displaced graph.
         if let Ok(mut s) = self.0.swap.try_lock()
             && let Some(mut next) = s.pending.take()
@@ -390,6 +393,15 @@ impl Effect for Master {
     }
 }
 impl Audio {
+    /// Wrapping count of output callbacks, or `None` without a mixer.
+    /// A change means output is pulling samples, even when muted. An offline
+    /// mixer advances only when rendered explicitly.
+    pub fn output_callbacks(&self) -> Option<u32> {
+        self.output
+            .as_ref()
+            .map(|output| output.ports.callbacks.load(Relaxed))
+    }
+
     /// Layout starts with the registered buses in registration order. Append new buses by name.
     pub fn apply_layout(&mut self, layout: &BusLayout) -> Result<(), Error> {
         let r = layout.prepare()?;
@@ -478,6 +490,18 @@ mod tests {
         mix_tests::{play, render, rendered},
         tests::allocations,
     };
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn output_progress_counts_mixer_callbacks_even_when_silent() {
+        let mut audio = Audio::with_capacity(1);
+        assert_eq!(audio.output_callbacks(), None);
+        audio.enable_offline_output().unwrap();
+        audio.set_muted(true);
+        assert_eq!(audio.output_callbacks(), Some(0));
+        assert!(audio.render_offline(&mut [[0.; 2]; 128]));
+        assert_eq!(audio.output_callbacks(), Some(1));
+    }
+
     #[test]
     fn master_room_send_applies_trim_once() {
         let mut a = rendered(

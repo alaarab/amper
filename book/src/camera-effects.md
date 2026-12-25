@@ -35,7 +35,9 @@
    Set it to zero to stop blur. Set `object_blur_only` to keep the scene
    sharp while the camera moves and blur only draws inside
    `scene.with_motion_id` ([Animated motion](animated-motion.md)). Call
-   `cx.scene.cut_camera()` on the first frame after cuts and teleports. Rigid transforms and skinned poses supply object motion. Custom
+   `cx.scene.cut_camera()` on the first frame after cuts and teleports.
+   This clears motion, temporal anti-aliasing, ambient occlusion and volumetric
+   fog history even when the resolution stays the same. Rigid transforms and skinned poses supply object motion. Custom
    vertex offsets and transparent layers have no separate
    vectors and use the opaque surface behind them.
 5. Turn on TAA for subpixel jitter and history rejection. Adjust sharpening

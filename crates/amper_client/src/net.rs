@@ -361,7 +361,7 @@ impl<R: Predicted, P: PredictReplication<R, NU, NX>, const NU: usize, const NX: 
                     seat: predictor.seat(),
                     prev: predictor.previous(),
                     curr: predictor.current(),
-                    frac: clock.input_fraction(),
+                    frac: local_fraction(clock.input(), predictor.world().tick()),
                     render_offset: [offset.x, offset.y],
                     reconciled: self.session.reconciled(),
                 }
@@ -463,6 +463,30 @@ pub struct MatchView<
     pub stats: &'a LinkStats,
 }
 
+// The input clock keeps advancing when the predictor runs out of checkpoints.
+fn local_fraction(input: f64, current: Tick) -> f32 {
+    if input >= f64::from(current) {
+        return 1.;
+    }
+    let elapsed = input - f64::from(current.saturating_sub(1));
+    (elapsed as f32).clamp(0., 1.0_f32.next_down())
+}
+
+#[test]
+fn local_interpolation_holds_the_last_checkpoint_through_a_stall() {
+    let current = 100 + amper_core::predictor::MAX_PENDING;
+    let tick = f64::from(current);
+    assert_eq!(local_fraction(tick - 1., current), 0.);
+    assert_eq!(local_fraction(tick - 0.25, current), 0.75);
+    assert_eq!(
+        local_fraction(tick.next_down(), current),
+        1.0_f32.next_down()
+    );
+    for elapsed in [0., 0.25, 0.99, 1., 1.25, 2., 60.] {
+        assert_eq!(local_fraction(tick + elapsed, current), 1.);
+    }
+}
+
 /// Predicted state for a local seat with an accepted authoritative checkpoint.
 pub struct LocalView<'a, R: Predicted> {
     /// Current predicted simulation state.
@@ -473,7 +497,7 @@ pub struct LocalView<'a, R: Predicted> {
     pub prev: &'a R::Checkpoint,
     /// Latest prediction checkpoint for interpolation.
     pub curr: &'a R::Checkpoint,
-    /// Fraction of the input tick used to blend the checkpoint pair.
+    /// Blend from the previous checkpoint to the current one, held at 1 when prediction stalls.
     pub frac: f32,
     /// Two-component predictor offset for smoothing visible corrections.
     pub render_offset: [f32; 2],

@@ -1,7 +1,7 @@
 use super::{
     clock::Clock,
     confirm::{Confirmations, Mispredicted},
-    input::{Commands, InputPacket, Sample},
+    input::{Commands, InputPacket, Sample, command_fits},
     interpolation::{Bounds, Interpolated, InterpolationCounters},
 };
 use crate::{
@@ -804,7 +804,33 @@ impl<R: Predicted, P: PredictReplication<R, NU, NX>, const NU: usize, const NX: 
                 steps += 1;
                 continue;
             }
-            let sample = sample(tick);
+            let mut sample = sample(tick);
+            if sample.press.is_some_and(|value| {
+                !command_fits(
+                    &sample.held,
+                    value,
+                    4,
+                    transport.max_datagram(),
+                    self.config.protocol,
+                    &self.config.wire,
+                )
+            }) {
+                sample.press = None;
+                self.counters.command_full += 1;
+            }
+            if sample.request.is_some_and(|value| {
+                !command_fits(
+                    &sample.held,
+                    value,
+                    3,
+                    transport.max_datagram(),
+                    self.config.protocol,
+                    &self.config.wire,
+                )
+            }) {
+                sample.request = None;
+                self.counters.command_full += 1;
+            }
             let press = sample
                 .press
                 .and_then(|input| match self.commands.press(tick, input) {
@@ -966,7 +992,7 @@ impl<R: Predicted, P: PredictReplication<R, NU, NX>, const NU: usize, const NX: 
             .last_echo
             .is_none_or(|last| now.saturating_sub(last) >= ECHO_INTERVAL)
             .then_some(now.as_millis() as u16);
-        let packet = InputPacket {
+        let mut packet = InputPacket {
             header: InputHeader {
                 seq: self.input_seq,
                 ack,
@@ -982,10 +1008,11 @@ impl<R: Predicted, P: PredictReplication<R, NU, NX>, const NU: usize, const NX: 
         let mut bytes = [0; MAX_DATAGRAM];
         let limit = transport.max_datagram().min(MAX_DATAGRAM);
         self.last_send = Some(now);
-        let result = packet.write(&mut bytes[..limit], self.config.protocol, &self.config.wire);
+        let result =
+            packet.write_fitting(&mut bytes[..limit], self.config.protocol, &self.config.wire);
         if result.is_ok_and(|len| transport.send_datagram(&bytes[..len]).is_ok()) {
             self.input_seq = self.input_seq.wrapping_add(1);
-            if stamp.is_some() {
+            if packet.header.stamp.is_some() {
                 self.last_echo = Some(now);
                 self.sent_echoes[self.echo_index] = Some(now);
                 self.echo_index = (self.echo_index + 1) % ECHO_HISTORY;

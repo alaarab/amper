@@ -63,11 +63,13 @@
    pulses on Space. A custom host can set other keys with Reload::action.
 6. BODY takes FIXED, DYNAMIC or CHARACTER as key and box half extents
    in `.at`. FORCE applies a force vector times seconds in `.scalar`.
-   MOVE takes displacement and seconds. Read the resulting position
+   MOVE takes displacement and seconds. It ignores triggers and respects
+   the character collider’s collision groups. Read the resulting position
    from a and ground contact from value. RAY takes origin, direction
    and max distance in at, with and scalar. Use entity 0 or a body to
    ignore. Read the hit entity, point, normal and distance from entity,
-   a, b and value. Physics steps at 60 Hz. The editor imports RigidBody,
+   a, b and value. A group move updates spatial queries once for all
+   members, so a RAY in the same tick sees their new poses. Physics steps at 60 Hz. The editor imports RigidBody,
    Collider and Joint components. Try changing the offset of Collider
    on stage/bounds. Changing the physics document rebuilds authored
    bodies. Replacing a body resets its velocity.
@@ -86,7 +88,8 @@
    RECEIVE consumes the oldest matching event. See `score_events`.
 8. Keep pointers, threads, callbacks, TLS destructors and Rust-owned
    allocations out of the handoff. Never unwind across C. The host
-   discards a failed tick and probes a paused swap without committing
+   restores physics, including sleeping bodies, when a tick fails.
+   It probes a paused swap without committing
    the advancing tick. A later error tries the previous module against
    the latest committed state. If that fails, play freezes until you
    fix the code and save. Progress stays in memory. Native crashes,
@@ -154,6 +157,7 @@ cx.time_controls(TimeControls { step: 1.0 / 30.0, ..Default::default() });
 | Backspace | Restart |
 
 `TimeControls` has a field for each key. These keys no longer reach the game, except while you type in a field.
+On a scripted clock, speed scales each scripted interval and then the fallback step.
 
 * Set `step` to the length of your simulation tick.
 * Slow motion shortens each frame's `dt`. A game that adds up `dt` and runs fixed ticks plays out the same, only slower.

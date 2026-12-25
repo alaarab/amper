@@ -113,15 +113,30 @@ pub(crate) struct Table {
 /// What a step changed in one component.
 pub(crate) enum Edits {
     Gone,
+    // A field exposed after the checkpoint belongs to the rules again.
+    Unshare(String, std::mem::Discriminant<Edit>),
     /// Fields that have new values. The component is made if there is none.
     Set(Vec<(String, &'static str, Edit)>),
 }
 impl Edits {
     /// Makes these changes to the component `name`.
     pub fn apply(self, name: &str, components: &mut BTreeMap<String, Component>) {
-        let Self::Set(fields) = self else {
-            components.remove(name);
-            return;
+        let fields = match self {
+            Self::Set(fields) => fields,
+            Self::Gone => {
+                components.remove(name);
+                return;
+            }
+            Self::Unshare(field, kind) => {
+                if let Some(component) = components.get_mut(name)
+                    && component
+                        .get(&field)
+                        .is_some_and(|f| std::mem::discriminant(&f.value) == kind)
+                {
+                    component.remove(&field);
+                }
+                return;
+            }
         };
         let component = components.entry(name.into()).or_default();
         for (field, kind, value) in fields {
@@ -184,6 +199,25 @@ impl Table {
         Ok(tables)
     }
 
+    fn same_rows(&self, found: &[(i64, &Component)]) -> bool {
+        !self.stale
+            && self.things.len() == found.len()
+            && self.things.iter().zip(found).all(|(a, b)| *a == b.0)
+    }
+
+    /// Whether the scene still holds what the table does. Then shared checkpoints stay alone.
+    pub fn matches(&self, found: &[(i64, &Component)]) -> bool {
+        self.same_rows(found)
+            && self.columns.iter().all(|c| {
+                found.iter().enumerate().all(|(row, (_, component))| {
+                    match component.get(&c.field) {
+                        Some(f) => c.has[row] && c.scene.is(row, &f.value),
+                        None => !c.has[row],
+                    }
+                })
+            })
+    }
+
     /// Takes in which objects have the component now, and what is in it. They come in the order
     /// of their names.
     pub fn pull(
@@ -192,9 +226,7 @@ impl Table {
         found: &[(i64, &Component)],
         script: &Script,
     ) -> Result<(), Error> {
-        let same = !self.stale
-            && self.things.len() == found.len()
-            && self.things.iter().zip(found).all(|(a, b)| *a == b.0);
+        let same = self.same_rows(found);
         if !same {
             self.rows(world, found, script)?;
         }
@@ -271,6 +303,14 @@ impl Table {
         }
         Ok(())
     }
+    /// Forgets the rows of objects that are gone. A new object may already have the same number,
+    /// so the cached order goes too, even when every number stayed in the same place.
+    pub fn retire(&mut self, world: &mut Value, gone: &[i64]) -> Result<(), Error> {
+        self.drop_rows(world, gone)?;
+        self.stale = true;
+        Ok(())
+    }
+
     /// Takes out the rows of objects that are gone.
     pub fn drop_rows(&self, world: &mut Value, gone: &[i64]) -> Result<(), Error> {
         let things: Vec<i64> = world.read(&self.list, "thing")?;
@@ -288,8 +328,35 @@ impl Table {
         &self,
         world: &Value,
         edits: &mut Vec<(i64, String, Edits)>,
+        saved: Option<&Self>,
     ) -> Result<Option<Self>, Error> {
         let things: Vec<i64> = world.read(&self.list, "thing")?;
+        if let Some(saved) = saved.filter(|t| !t.stale && t.things == things) {
+            // A resurrected component may contain values from much later. Use
+            // the saved membership and the original (unrounded) editor values.
+            for (row, thing) in things.iter().enumerate() {
+                for c in saved.columns.iter().filter(|c| !c.has[row]) {
+                    let kind = std::mem::discriminant(&c.scene.get(row).1);
+                    edits.push((
+                        *thing,
+                        self.row.clone(),
+                        Edits::Unshare(c.field.clone(), kind),
+                    ));
+                }
+                let fields = saved
+                    .columns
+                    .iter()
+                    .filter(|c| c.has[row])
+                    .map(|c| {
+                        let (kind, value) = c.scene.get(row);
+                        (c.field.clone(), kind, value)
+                    })
+                    .collect();
+                edits.push((*thing, self.row.clone(), Edits::Set(fields)));
+            }
+            self.removals(things, edits);
+            return Ok(Some(saved.clone()));
+        }
         if things == self.things {
             let mut next = None;
             for (k, c) in self.columns.iter().enumerate() {
@@ -336,14 +403,17 @@ impl Table {
                 edits.push((*thing, self.row.clone(), Edits::Set(fields)));
             }
         }
-        let mut left = things;
+        self.removals(things, edits);
+        Ok(Some(next))
+    }
+
+    fn removals(&self, mut left: Vec<i64>, edits: &mut Vec<(i64, String, Edits)>) {
         left.sort_unstable();
         for thing in &self.things {
             if left.binary_search(thing).is_err() {
                 edits.push((*thing, self.row.clone(), Edits::Gone));
             }
         }
-        Ok(Some(next))
     }
 
     /// A component for an object that gets a row here, with some of the row's fields in it.
