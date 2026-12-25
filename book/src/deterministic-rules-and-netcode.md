@@ -236,6 +236,10 @@ fresh event sequences. Store the outcome in the replicated view so it survives a
 **Overflow.** A priority accumulator scores entities by type, distance and staleness and defers updates that do not
 fit. Nothing is dropped except cues that are explicitly droppable, and those are counted.
 
+If an input packet fills up, the client sends the newest held input and the oldest commands that fit.
+The rest keep their sequence numbers for later packets. A single command that cannot fit with the
+held input and a full tick is rejected before prediction and counted in `ClientCounters::command_full`.
+
 **Timing.** The client keeps a slewed estimate of the server clock, sends inputs at the server tick plus half the
 round trip plus a jitter reserve, and buffers remote units slightly behind the present so interpolation has
 something to interpolate between. Extrapolation is bounded and then holds. The server buffers a tick or two of
