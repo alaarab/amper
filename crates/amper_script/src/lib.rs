@@ -351,6 +351,29 @@ fn assign(scope: &mut Scope<'_>, name: &str, value: Dynamic) {
     *target.write_lock::<Dynamic>().unwrap() = value;
 }
 
+// Only direct literal registrations are declarations. Replaying ready itself
+// would repeat spawns, timers and other gameplay initialization.
+fn ready_connections(ast: &AST) -> BTreeMap<String, String> {
+    use rhai::{ASTNode, Expr, Stmt};
+    let mut bindings = BTreeMap::new();
+    let ready =
+        ast.clone_functions_only_filtered(|_, _, _, name, args| name == "ready" && args == 0);
+    ready.walk(&mut |path| {
+        if let [ASTNode::Stmt(Stmt::FnCall(call, _))] = path
+            && !call.is_qualified()
+            && call.name == "connect"
+            && let [
+                Expr::StringConstant(signal, _),
+                Expr::StringConstant(handler, _),
+            ] = call.args.as_slice()
+        {
+            bindings.insert(signal.to_string(), handler.to_string());
+        }
+        true
+    });
+    bindings
+}
+
 #[derive(Default)]
 pub struct Runtime {
     program: Program,
@@ -425,6 +448,20 @@ impl Runtime {
             new.physics = old.physics.take();
             new.debug = old.debug.take();
             new.connections = std::mem::take(&mut old.connections);
+            let previous = ready_connections(&self.program.ast);
+            let current = ready_connections(&p.ast);
+            new.connections
+                .retain(|(_, signal), handler| previous.get(signal) != Some(handler));
+            for id in self.states.keys() {
+                for (signal, handler) in &current {
+                    if new.connections.len() >= 4096 {
+                        break;
+                    }
+                    new.connections
+                        .entry((id.clone(), signal.clone()))
+                        .or_insert_with(|| handler.clone());
+                }
+            }
             new.timers = std::mem::take(&mut old.timers);
             new.serial = old.serial;
         }
