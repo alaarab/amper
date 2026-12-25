@@ -5,7 +5,7 @@ change, and what the engine does not do yet.
 
 ## Version and distribution
 
-This book covers 0.3.23, tagged `v0.3.23`, and later development on `engine`.
+This book covers 0.3.24, tagged `v0.3.24`, and later development on `engine`.
 See the [0.3 release notes](release-notes-0.3.md).
 Publication is controlled per crate. For example, `amper_tools` sets `publish = false`.
 `amper_client` omits that setting. That alone does not mean it is on crates.io.
