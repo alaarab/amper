@@ -1696,8 +1696,8 @@ fn fallback_after_rejected_group_motion_matches_an_uninterrupted_frame() {
     (reload.game, reload.state, reload.instances, reload.hud) = original;
     reload.backup = Some(backup);
 
-    let hit = |world: &World, y| {
-        let ray = Ray::new(point![50., y + 1., 0.], -Vector::y());
+    let hit = |world: &World, y: f32| {
+        let ray = Ray::new(point![50., y + 1., 0.], vector![0., -1., 0.]);
         world
             .raycast(&ray, 2., QueryFilter::default())
             .map(|(c, _)| world.colliders[c].parent().unwrap())
