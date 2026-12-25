@@ -3100,6 +3100,50 @@ fn a_reflection_sky_changes_only_what_surfaces_mirror() -> Result<(), Error> {
 }
 
 #[test]
+fn transparent_multimesh_sorts_an_offset_mesh_like_an_individual_draw() -> Result<(), Error> {
+    use amper_render::multimesh::{MultiMesh, Placement};
+    let (device, queue) = device()?;
+    let gpu = GpuCx::new(&device, &queue);
+    let mut setup = RenderSetup::default();
+    setup.post.ssao = None;
+    let back = ModelId(42);
+    let front = ModelId(43);
+    for (id, z, color) in [
+        (back, -4., [1., 0., 0., 0.6]),
+        (front, 0., [0., 1., 0., 0.6]),
+    ] {
+        let mut model = amper_render::primitives::cuboid();
+        model.meshes[0].transform = Mat4::from_translation(Vec3::Z * z);
+        model.meshes[0].primitives[0].material = Some(0);
+        model.materials = vec![amper_assets::Material {
+            alpha: amper_assets::AlphaMode::Blend,
+            base_color: color,
+            ..Default::default()
+        }];
+        setup.register_model(id, model);
+    }
+    let mut renderer = Renderer::new(&gpu, FORMAT, Preset::Medium, &setup)?;
+    let pivot = Affine3A::from_translation(Vec3::Z * 2.);
+    let mut scene = Scene::default();
+    scene.mesh(front, Affine3A::IDENTITY, &Look::default());
+    let single = capture(&gpu, &mut renderer, &scene, SceneOverlays::default())?;
+    scene.mesh(back, pivot, &Look::default());
+    let expected = capture(&gpu, &mut renderer, &scene, SceneOverlays::default())?;
+    assert!(expected != single);
+    scene.clear();
+    scene.mesh(front, Affine3A::IDENTITY, &Look::default());
+    std::sync::Arc::new(MultiMesh::new(
+        [Placement::new(pivot, [1.; 4], [0.; 4])],
+        8.,
+        6.,
+        0.,
+    ))
+    .submit(&mut scene, back, [0.; 3], None);
+    assert!(capture(&gpu, &mut renderer, &scene, SceneOverlays::default())? == expected);
+    Ok(())
+}
+
+#[test]
 fn transparent_multimesh_matches_individual_draws() -> Result<(), Error> {
     use amper_render::multimesh::{MultiMesh, Placement};
     let (device, queue) = device()?;

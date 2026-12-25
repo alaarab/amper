@@ -2343,6 +2343,13 @@ pub struct TransparentDraw {
     pub depth: f32,
 }
 
+impl TransparentDraw {
+    /// Dot this row with a homogeneous world position to obtain its sort depth.
+    pub(crate) fn depth_axis(vp: Mat4, view: Option<Mat4>) -> glam::Vec4 {
+        view.map_or_else(|| vp.row(3), |view| -view.row(2))
+    }
+}
+
 /// Attachments and camera state for a contributor drawing in the scene's transparent pass.
 pub struct SceneGpu<'a> {
     /// Directional light for this frame.

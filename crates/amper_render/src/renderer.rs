@@ -4878,12 +4878,8 @@ impl Renderer {
             }
             cascades += v.faces;
         }
-        let depth_of = |center: Vec3| {
-            view.map_or_else(
-                || (frame.view_projection * center.extend(1.0)).w,
-                |view| -view.transform_point3(center).z,
-            )
-        };
+        let depth_axis = crate::TransparentDraw::depth_axis(frame.view_projection, view);
+        let depth_of = |center: Vec3| depth_axis.dot(center.extend(1.));
         // Billboards turn to the camera of the view being prepared: a preview target's own.
         let camera = crate::CameraFrame::new(frame.view_projection, view);
         // Every job takes the next order, built or not, so an order never depends on the view.
@@ -5431,6 +5427,7 @@ impl Renderer {
             // Depth tiles were built before temporal jitter. Keep their exact
             // camera check while still drawing with the jittered frame uniforms.
             let stable = FrameGpu {
+                view,
                 view_projection: stable_projection,
                 ..*frame
             };

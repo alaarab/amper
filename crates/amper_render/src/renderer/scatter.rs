@@ -21,6 +21,7 @@ impl Renderer {
         visibility: Option<&Visibility>,
     ) -> Result<(), Error> {
         let cascades = visibility.map_or(0, |v| v.count + v.faces);
+        let depth_axis = crate::TransparentDraw::depth_axis(frame.view_projection, frame.view);
         let distance = visibility.and_then(|v| v.eye.zip(v.draw_distance));
         let mut slot = 0;
         for entry in &frame.scene.multimeshes {
@@ -127,15 +128,9 @@ impl Renderer {
                                         if state.instance_filter.is_none_or(|filter| {
                                             filter.matches([p.colour, p.custom])
                                         }) {
-                                            let point = p.transform().w_axis;
-                                            emit(
-                                                i,
-                                                1,
-                                                frame.view.map_or_else(
-                                                    || (vp * point).w,
-                                                    |v| -(v * point).z,
-                                                ),
-                                            );
+                                            let center = (p.transform() * mesh.transform)
+                                                .transform_point3(primitive.center);
+                                            emit(i, 1, depth_axis.dot(center.extend(1.)));
                                         }
                                     }
                                 }
