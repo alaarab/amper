@@ -1,0 +1,48 @@
+// Two mistakes that the compiler had. Neither said anything, and the result was a wrong number.
+
+// A round that doesn't write `hp` leaves the one from before the loop, which `last` gets then.
+function kept(xs: int[], start: int): string {
+  let hp = 3
+  let last = start
+  for (const x of xs) {
+    const before = last
+    if (x > 5) hp = before
+    last = hp
+  }
+  return last == start ? "start" : `${last}`
+}
+// The first round reads `by` before anything in the loop writes it.
+function lowest(n: int): string {
+  let by = 0 - 5
+  let sum = 0
+  for (let i = 0; i < n; i++) {
+    sum = sum + by
+    by = 1
+  }
+  return sum < 0 ? "below" : "not below"
+}
+function loops(): string {
+  return `${kept([1, 2], 1)} ${kept([1, 6], 1)} ${kept([6], 2)} ${lowest(3)} ${lowest(9)}`
+}
+
+type Row = { a: int, xs: int[] }
+function copied(ref to: Row[], rows: Row[], n: int) {
+  if (n > 0) copied(to, rows, n - 1)
+  else to = rows.slice(0)
+}
+// A slice keeps the lists in its items as they were, whatever happens to the first list.
+function slices(): string {
+  let rows: Row[] = [{ a: 1, xs: [] }, { a: 2, xs: [] }]
+  rows[0].xs = [1, 2, 3]
+  rows[0].xs[1] = 5
+  const cut = rows.slice(0, 1)
+  rows[0].xs[0] = 6
+  let to: Row[] = []
+  copied(to, rows, 2)
+  rows[0].xs[0] = 7
+  let grid = [[1, 2], [3]]
+  grid[0][0] = 4
+  const before = grid.slice(0)
+  grid[0][1] = 5
+  return `${cut[0].xs} ${to[0].xs} ${rows[0].xs} ${before} ${grid}`
+}

@@ -1,7 +1,7 @@
 //! Plays the same game with rules from a folder and with rules that were built in.
 #![cfg(test)]
 use amper_edit::{Component, Entity, JsonScene};
-use amper_koob::{Effect, Host, Physics, Rules, code};
+use amper_koob::{Effect, Engine, Host, Physics, Rules, code};
 use amper_physics::rapier::prelude::*;
 use std::sync::{Arc, Mutex};
 
@@ -20,7 +20,12 @@ impl Host for Player {
 }
 
 /// A ship beside a wall, and what the game says about every step.
-fn play(mut rules: Rules) -> Vec<String> {
+fn play(rules: Rules) -> Vec<String> {
+    play_and_hash(rules).0
+}
+
+/// The same, with the hash of the rules' state after each step.
+fn play_and_hash(mut rules: Rules) -> (Vec<String>, Vec<i64>) {
     let mut ship = Entity::default();
     ship.components.insert(
         "Ship".into(),
@@ -50,7 +55,7 @@ fn play(mut rules: Rules) -> Vec<String> {
     rules.seed(7).unwrap();
 
     let mut host = Player::default();
-    let mut log = vec![];
+    let (mut log, mut hashes) = (vec![], vec![]);
     rules.tick(&mut scene, &mut host).unwrap();
     let start = rules.save();
     for round in 0..2 {
@@ -64,6 +69,7 @@ fn play(mut rules: Rules) -> Vec<String> {
                 host.0.push(("slide", 1));
             }
             let result = rules.tick(&mut scene, &mut host);
+            hashes.push(rules.world().hash());
             log.push(format!(
                 "{round} {tick} {result:?} {:x} {:?} {:?}",
                 rules.world().hash(),
@@ -73,7 +79,7 @@ fn play(mut rules: Rules) -> Vec<String> {
         }
         rules.restore(&start, &mut scene).unwrap();
     }
-    log
+    (log, hashes)
 }
 
 #[test]
@@ -96,4 +102,39 @@ fn rules_come_from_the_folder_while_the_game_is_written() {
     assert_eq!(code!("rules").folder().is_some(), cfg!(debug_assertions));
     let mut rules = Rules::open(code!("rules").built()).unwrap();
     assert!(!rules.poll().unwrap());
+}
+
+/// A new version of the compiler must not change a game. A recorded match would play differently.
+#[test]
+fn a_match_ends_as_it_did_with_earlier_compilers() {
+    let folder = concat!(env!("CARGO_MANIFEST_DIR"), "/rules");
+    for rules in [Rules::open(code!("rules").built()), Rules::open(folder)] {
+        let (_, hashes) = play_and_hash(rules.unwrap());
+        let (first, second) = hashes.split_at(38);
+        assert_eq!(first, second, "going back and again is the same");
+        let all = hashes
+            .iter()
+            .fold(0, |all: i64, &h| all.wrapping_mul(31).wrapping_add(h));
+        assert_eq!((hashes.len(), all), (76, -4_663_847_954_996_977_140));
+    }
+}
+
+/// What a function in `faults` says, built in and live.
+fn both(name: &str) -> [String; 2] {
+    let folder = concat!(env!("CARGO_MANIFEST_DIR"), "/faults");
+    [code!("faults").built(), folder.into()].map(|code| {
+        let script = code.script(Engine::default()).unwrap();
+        script.call(name, []).unwrap().text()
+    })
+}
+
+#[test]
+fn a_loop_keeps_what_it_only_sometimes_writes() {
+    assert_eq!(both("loops"), ["3 3 start below not below"; 2]);
+}
+
+#[test]
+fn a_slice_keeps_the_lists_in_its_items() {
+    let right = "[1, 5, 3] [6, 5, 3] [7, 5, 3] [[4, 2], [3]] [[4, 5], [3]]";
+    assert_eq!(both("slices"), [right; 2]);
 }

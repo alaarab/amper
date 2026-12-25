@@ -77,7 +77,7 @@ fn reload() -> Result<String, String> {
 
 /// Plays both rules side by side with random commands, and times them.
 #[cfg(not(target_arch = "wasm32"))]
-fn check() {
+fn check(ticks: usize) {
     use practice::rules::{BUILT_IN, Held};
     let mut random = 1u64;
     let mut next = |n: u64| {
@@ -86,7 +86,7 @@ fn check() {
             .wrapping_add(1);
         ((random >> 33) % n) as i64
     };
-    let commands: Vec<Command> = (0..1_000_000)
+    let commands: Vec<Command> = (0..ticks)
         .map(|_| Command {
             held: Held {
                 move_x: (next(255) - 127) as i8,
@@ -123,11 +123,16 @@ fn check() {
 pub fn main() {
     #[cfg(not(target_arch = "wasm32"))]
     if std::env::args().nth(1).as_deref() == Some("--check") {
-        return check();
+        return check(1_000_000);
     }
     practice::run(Moves {
         step,
         #[cfg(all(feature = "agent", debug_assertions))]
         reload,
     });
+}
+
+#[test]
+fn the_rules_do_the_same_as_the_ones_in_rust() {
+    check(100_000);
 }
