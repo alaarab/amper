@@ -267,3 +267,45 @@ fn shadowed_export_must_remain_writable() {
     assert!(error.message.contains("constant"));
     assert!(Program::compile("const x = 2;\nexport let x = 1;").is_ok());
 }
+
+#[test]
+fn captured_state_belongs_to_one_entity_and_one_successful_tick() {
+    let mut a = Runtime::default();
+    a.reload(
+        r#"
+        export let count = 0;
+        let n = 0;
+        let peek_count = || n;
+        fn process(dt) { n += 1; count = peek_count.call(); }
+    "#,
+    )
+    .unwrap();
+    let mut entity = Entity::default();
+    a.program().attach(&mut entity);
+    let mut scene = JsonScene::new(
+        "game.json".into(),
+        [("a".into(), entity.clone()), ("b".into(), entity)].into(),
+    );
+    let mut host = Player::default();
+    a.tick(&mut scene, &mut host).unwrap();
+    for id in ["a", "b"] {
+        assert_eq!(
+            get(&scene.entities[id].components["Script"], "count"),
+            Some(1)
+        );
+    }
+
+    let mut b = Runtime::default();
+    let bad = "fn process(dt) { throw 1; }";
+    b.install(bad, Program::compile(bad).unwrap().named("other"));
+    b.program()
+        .attach(scene.entities.entry("c".into()).or_default());
+    assert!(tick_group(&mut [&mut a, &mut b], &mut scene, &mut host).is_err());
+    a.tick(&mut scene, &mut host).unwrap();
+    for id in ["a", "b"] {
+        assert_eq!(
+            get(&scene.entities[id].components["Script"], "count"),
+            Some(2)
+        );
+    }
+}

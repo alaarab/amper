@@ -299,6 +299,58 @@ pub trait Host {
         vec!["right".into()]
     }
 }
+
+// Rhai clones a closure by sharing its captured cells. Copy each cell once per
+// scope so references from variables and nested closures still agree.
+fn isolated(scope: &Scope<'_>) -> Scope<'static> {
+    fn detach(value: &mut Dynamic, cells: &mut BTreeMap<*const Dynamic, Dynamic>) {
+        if value.is_shared() {
+            let copy = {
+                let original = value.read_lock::<Dynamic>().unwrap();
+                let key = std::ptr::from_ref(&*original);
+                if let Some(cell) = cells.get(&key) {
+                    cell.clone()
+                } else {
+                    // Record the cell before visiting a possible reference back to it.
+                    let mut cell = original.clone().into_shared();
+                    cells.insert(key, cell.clone());
+                    detach(&mut cell.write_lock::<Dynamic>().unwrap(), cells);
+                    cell
+                }
+            };
+            *value = copy;
+        } else if value.is::<rhai::Array>() {
+            for item in value.write_lock::<rhai::Array>().unwrap().iter_mut() {
+                detach(item, cells);
+            }
+        } else if value.is::<rhai::Map>() {
+            for item in value.write_lock::<rhai::Map>().unwrap().values_mut() {
+                detach(item, cells);
+            }
+        } else if value.is_fnptr() {
+            for arg in value.write_lock::<rhai::FnPtr>().unwrap().iter_curry_mut() {
+                detach(arg, cells);
+            }
+        }
+    }
+
+    let mut cells = BTreeMap::new();
+    scope
+        .into_iter()
+        .map(|(name, value, _)| {
+            let mut copy = value.clone();
+            detach(&mut copy, &mut cells);
+            (name.to_owned(), value.is_read_only(), copy)
+        })
+        .collect()
+}
+
+// Assign through a captured variable, keeping its closures connected.
+fn assign(scope: &mut Scope<'_>, name: &str, value: Dynamic) {
+    let target = scope.get_mut(name).unwrap();
+    *target.write_lock::<Dynamic>().unwrap() = value;
+}
+
 #[derive(Default)]
 pub struct Runtime {
     program: Program,
@@ -346,7 +398,7 @@ impl Runtime {
     pub fn install(&mut self, source: &str, p: Program) {
         self.warnings.clear();
         for (id, scope) in &mut self.states {
-            let mut next = p.initial.clone();
+            let mut next = isolated(&p.initial);
             for (name, constant, d) in scope.iter() {
                 if constant {
                     continue;
@@ -356,7 +408,10 @@ impl Runtime {
                         .get_value::<Dynamic>(name)
                         .is_some_and(|v| v.type_id() == d.type_id())
                 {
-                    next.set_value(name, d);
+                    // Functions in the new program already capture the new scope.
+                    if !d.is_fnptr() {
+                        assign(&mut next, name, d);
+                    }
                 } else {
                     self.warnings.push(format!("{id}: dropped {name}"))
                 }
@@ -418,7 +473,7 @@ impl Runtime {
         if ids.len() > LIMIT {
             return Err(Error::new("Scene too large"));
         }
-        let mut states = self.states.clone();
+        let mut states = BTreeMap::new();
         let mut f = p.bridge.lock().unwrap();
         f.entities = ids
             .iter()
@@ -447,7 +502,6 @@ impl Runtime {
             .filter(|(_, e)| p.attached(e))
             .map(|(k, _)| k.clone())
             .collect();
-        states.retain(|id, _| scripted.binary_search(id).is_ok());
         drop(f);
         for id in scripted {
             let mut f = p.bridge.lock().unwrap();
@@ -456,12 +510,13 @@ impl Runtime {
                 continue;
             };
             p.attach(e);
-            let fresh = !states.contains_key(&id);
+            let previous = self.states.get(&id);
+            let fresh = previous.is_none();
             let scope = states
                 .entry(id.clone())
-                .or_insert_with(|| p.initial.clone());
+                .or_insert_with(|| isolated(previous.unwrap_or(&p.initial)));
             for (k, v) in &e.components["Script"] {
-                scope.set_value(k, dynamic(v));
+                assign(scope, k, dynamic(v));
             }
             let depth = scope.len();
             scope
@@ -590,12 +645,12 @@ impl Probe {
     }
     pub fn condition(&self, expr: &str, scope: &Scope<'_>) -> Result<bool, Error> {
         self.engine()
-            .eval_expression_with_scope::<bool>(&mut scope.clone(), expr)
+            .eval_expression_with_scope::<bool>(&mut isolated(scope), expr)
             .map_err(Error::from)
     }
     pub fn watch(&self, expr: &str, scope: &Scope<'_>) -> String {
         self.engine()
-            .eval_expression_with_scope::<Dynamic>(&mut scope.clone(), expr)
+            .eval_expression_with_scope::<Dynamic>(&mut isolated(scope), expr)
             .map_or_else(|e| e.to_string(), |v| v.to_string())
     }
 }
