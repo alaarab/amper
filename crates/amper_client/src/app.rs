@@ -2350,16 +2350,27 @@ mod tests {
                     .any(|s| s["name"] == "inner")
             );
             let scopes = f["data"]["scopes"].as_array().unwrap();
-            let render = scopes.iter().find(|s| s["name"] == "render").unwrap();
+            // Tests that run beside this one add scopes of their own threads.
+            let thread = &scopes.iter().find(|s| s["name"] == "inner").unwrap()["thread"];
+            let find = |name: &str| {
+                scopes
+                    .iter()
+                    .find(|s| s["name"] == name && s["thread"] == *thread)
+                    .unwrap()
+            };
+            let render = find("render");
             let start = render["start_ns"].as_u64().unwrap();
             for (name, offset, ns) in [("shadow", 0, 2), ("submit", 2, 3)] {
-                let child = scopes.iter().find(|s| s["name"] == name).unwrap();
-                assert_eq!(child["thread"], render["thread"]);
+                let child = find(name);
                 assert_eq!(child["depth"], render["depth"].as_u64().unwrap() + 1);
                 assert_eq!(child["start_ns"], start + offset);
                 assert_eq!(child["ns"], ns);
             }
-            assert!(!scopes.iter().any(|s| s["name"] == "opaque"));
+            assert!(
+                !scopes
+                    .iter()
+                    .any(|s| s["name"] == "opaque" && s["thread"] == *thread)
+            );
             for (command, fail) in [
                 (json!({"op":"pause"}), false),
                 (json!({"op":"edit","id":"bad","path":"/x","value":20}), true),

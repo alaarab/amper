@@ -1032,6 +1032,7 @@ pub(crate) struct ClipJob {
 }
 
 impl ClipJob {
+    /// A clip kept in 32-bit samples that no music cue uses.
     pub fn new(bytes: Result<ClipBytes, Error>, stream: bool) -> Self {
         Self {
             bytes,

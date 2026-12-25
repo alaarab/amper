@@ -41,6 +41,7 @@ struct Job {
 }
 
 impl Later {
+    /// Queues the material programs that finish behind the first scene, in this order.
     pub fn new(programs: impl Iterator<Item = usize>) -> Self {
         let queue: VecDeque<_> = programs.collect();
         Self {
@@ -50,6 +51,7 @@ impl Later {
         }
     }
 
+    /// How many programs are not finished yet.
     pub fn len(&self) -> usize {
         self.left.len()
     }

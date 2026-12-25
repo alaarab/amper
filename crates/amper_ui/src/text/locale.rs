@@ -77,11 +77,17 @@ impl StringTable {
 /// The grammatical form a language uses with a counted noun, as named by Unicode CLDR.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PluralCategory {
+    /// A form of its own for none, as in Arabic.
     Zero,
+    /// The singular. Some languages also use it for numbers such as 21.
     One,
+    /// The dual, as in Arabic.
     Two,
+    /// A form for small numbers, such as 2 to 4 in Polish.
     Few,
+    /// A form for larger numbers, such as 5 in Polish.
     Many,
+    /// Everything else. Every language has it.
     Other,
 }
 

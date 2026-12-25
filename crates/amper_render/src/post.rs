@@ -414,6 +414,7 @@ impl Post {
         queue.write_buffer(buffer, 0, bytemuck::bytes_of(&data));
     }
 
+    /// Turns automatic exposure on or off without rebuilding the pass.
     pub fn set_exposure(&mut self, queue: &Queue, exposure: Option<crate::exposure::Exposure>) {
         self.exposure = exposure;
         self.defaults.automatic = u32::from(self.exposure.is_some());
@@ -1050,6 +1051,7 @@ impl Diffusion {
         }
     }
 
+    /// Binds the scene's colour, samples and depth again after one of them changed.
     pub fn bind(
         &mut self,
         device: &Device,

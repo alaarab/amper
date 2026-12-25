@@ -361,6 +361,7 @@ impl Drop for Live {
 }
 
 impl Live {
+    /// Starts from the passes the setup built, `initial`. They stay in use until a scene asks for others.
     pub fn new(
         setup: &RenderSetup,
         quality: Option<RenderQuality>,
@@ -402,6 +403,7 @@ impl Live {
         }
     }
 
+    /// Whether the wanted passes are installed and nothing is being built or has failed.
     pub fn idle(&self) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
         if self.worker.is_some() {
@@ -410,10 +412,12 @@ impl Live {
         self.ready && self.pending.is_none() && self.failed.is_none()
     }
 
+    /// Whether this frame draws without fog.
     pub fn skip_fog(&self, scene: &Scene) -> bool {
         scene.skip_fog || (!self.enabled && scene.environment_skip_fog)
     }
 
+    /// The fog density and colour that replace the setup's fog in this scene.
     pub fn fog_override(&self, scene: &Scene) -> Option<(f32, crate::Rgb)> {
         if self.enabled && scene.environment.and_then(|e| e.fog_density).is_none() {
             return scene.fog_override;
@@ -421,6 +425,7 @@ impl Live {
         scene.environment_fog.or(scene.fog_override)
     }
 
+    /// The passes this scene asks for, as far as the preset and the device allow them.
     pub fn select(&self, scene: &Scene, contacts: bool, contact_length: f32) -> Selection {
         // A setup made by hand keeps its passes, whatever effects its scenes carry.
         let Some(e) = scene.environment.filter(|_| self.enabled) else {
@@ -473,6 +478,7 @@ impl Live {
 
     // Remove obsolete passes immediately. Only install results still requested on this
     // frame, even if the camera changed several times while the worker was running.
+    /// Moves towards `want`. Returns the passes to draw this frame and those that finished building.
     pub fn update(&mut self, gpu: &GpuCx<'_>, want: Selection) -> (Selection, Passes) {
         let old = self.active;
         if self.failed == Some(want) {
