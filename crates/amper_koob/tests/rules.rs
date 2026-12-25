@@ -300,3 +300,28 @@ fn a_moment_replaces_pending_external_signals() {
     rules.tick(&mut scene, &mut host).unwrap();
     assert_eq!(rules.world().get("score").unwrap().int(), 0);
 }
+
+fn with_start_object() -> String {
+    RULES.replace(
+        "scene: Amper.scene(),",
+        "scene: Amper.add(Amper.scene(), { x: 3, y: 0, z: 0 }),",
+    )
+}
+
+#[test]
+fn a_failed_first_update_leaves_start_objects_unpublished() {
+    let source = with_start_object().replace(
+        "return world",
+        "if (Amper.held(actions, \"fail\")) world.score = [0][world.scene.last + 1]\n  return world",
+    );
+    let (_folder, mut rules, mut scene) = setup(&source);
+    let before = (scene.entities.clone(), rules.world().hash());
+    let mut host = Player(vec![("fail", 1)], vec![]);
+    rules.tick(&mut scene, &mut host).unwrap_err();
+    assert_eq!((scene.entities.clone(), rules.world().hash()), before);
+    assert!(host.1.is_empty());
+    host.0.clear();
+    rules.tick(&mut scene, &mut host).unwrap();
+    assert_eq!(scene.entities.len(), 3);
+    assert_eq!(scene.entities["made-0-0"].transform.translation.x, 3.);
+}

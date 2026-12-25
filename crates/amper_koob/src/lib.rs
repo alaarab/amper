@@ -263,6 +263,28 @@ impl Rules {
     /// Says where the rules failed. The scene, the physics and the rules' state are then as they
     /// were before, and the host got no effects.
     pub fn tick(&mut self, scene: &mut dyn SceneAdapter, host: &mut dyn Host) -> Result<(), Error> {
+        let result = if self.view.started {
+            self.prepare(scene, host)
+        } else {
+            let before = self.save();
+            let mut staged = view::stage(scene);
+            let result = self.prepare(&mut staged, host).and_then(|step| {
+                view::commit(staged, scene)?;
+                Ok(step)
+            });
+            if result.is_err() {
+                self.view = View::default();
+                self.world = before.world;
+                self.tables = before.tables;
+                self.signals = before.signals;
+                self.reach.lock().unwrap().names.clear();
+            }
+            result
+        };
+        self.finish(result, host)
+    }
+
+    fn prepare(&mut self, scene: &mut dyn SceneAdapter, host: &dyn Host) -> Result<Step, Error> {
         if self.view.pull(
             &mut self.world,
             Arc::make_mut(&mut self.tables),
@@ -271,7 +293,15 @@ impl Rules {
         )? {
             self.reach.lock().unwrap().names = self.view.names();
         }
-        self.advance(host, Some(scene))
+        let step = self.advance(host)?;
+        self.view.publish(
+            &step.world,
+            step.names.clone(),
+            Arc::make_mut(&mut self.tables),
+            scene,
+            None,
+        )?;
+        Ok(step)
     }
 
     /// The same without a scene, for a game whose objects are all in the rules' world. This
@@ -280,14 +310,11 @@ impl Rules {
     /// # Errors
     /// Says where the rules failed. Nothing has changed then.
     pub fn tick_alone(&mut self, host: &mut dyn Host) -> Result<(), Error> {
-        self.advance(host, None)
+        let result = self.advance(host);
+        self.finish(result, host)
     }
 
-    fn advance(
-        &mut self,
-        host: &mut dyn Host,
-        scene: Option<&mut dyn SceneAdapter>,
-    ) -> Result<(), Error> {
+    fn advance(&mut self, host: &dyn Host) -> Result<Step, Error> {
         if !self.signals.is_empty() {
             let heard: Vec<String> = self.world.read("scene.signals", "")?;
             self.signals.extend(heard);
@@ -297,19 +324,10 @@ impl Rules {
         }
         let names = host.actions();
         let values: Vec<i64> = names.iter().map(|name| host.input(name)).collect();
-        let mut step = self.step(names, values);
-        if let (Ok(step), Some(scene)) = (&mut step, scene) {
-            let names = step.names.clone();
-            if let Err(e) = self.view.publish(
-                &step.world,
-                names,
-                Arc::make_mut(&mut self.tables),
-                scene,
-                None,
-            ) {
-                return self.undo(e);
-            }
-        }
+        self.step(names, values)
+    }
+
+    fn finish(&mut self, step: Result<Step, Error>, host: &mut dyn Host) -> Result<(), Error> {
         let step = match step {
             Ok(step) => step,
             Err(e) => return self.undo(e),

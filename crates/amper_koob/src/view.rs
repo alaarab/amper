@@ -3,7 +3,7 @@ use crate::{
     Effect, Error,
     table::{Edits, Table},
 };
-use amper_edit::{Document, Entity, History, SceneAdapter, Transform};
+use amper_edit::{Document, Entity, History, JsonScene, SceneAdapter, Transform};
 use glam::{Quat, Vec3};
 use koob::{Script, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -33,7 +33,7 @@ pub(crate) struct View {
     /// The numbers of all objects, in the order of their names.
     order: Vec<usize>,
     poses: Vec<Pose>,
-    started: bool,
+    pub started: bool,
     removed: BTreeMap<String, Entity>,
 }
 
@@ -50,6 +50,27 @@ macro_rules! document {
             &$copy
         }
     };
+}
+
+// The first update must see objects from start before the host does.
+pub(crate) fn stage(scene: &dyn SceneAdapter) -> JsonScene {
+    let copy: Document;
+    JsonScene::new(Default::default(), document!(scene, copy).clone())
+}
+
+pub(crate) fn commit(staged: JsonScene, scene: &mut dyn SceneAdapter) -> Result<(), Error> {
+    let mut changes = BTreeMap::new();
+    for id in scene.ids() {
+        if !staged.entities.contains_key(&id) {
+            changes.insert(id, None);
+        }
+    }
+    for (id, entity) in staged.entities {
+        if scene.read(&id).as_ref() != Some(&entity) {
+            changes.insert(id, Some(entity));
+        }
+    }
+    write(scene, changes, &[])
 }
 
 impl View {
