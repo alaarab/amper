@@ -463,17 +463,29 @@ dependencies = [
 name = "amper_koob"
 version = "0.3.22"
 dependencies = [
- "amper_client",
- "amper_core",
- "amper_derive",
  "amper_edit",
- "amper_net",
  "amper_physics",
  "amper_script",
  "glam 0.34.3",
  "koob",
- "serde_json",
  "tempfile",
+]
+
+[[package]]
+name = "amper_koob_build"
+version = "0.3.22"
+dependencies = [
+ "koob",
+]
+
+[[package]]
+name = "amper_koob_built"
+version = "0.3.22"
+dependencies = [
+ "amper_edit",
+ "amper_koob",
+ "amper_koob_build",
+ "amper_physics",
 ]
 
 [[package]]
@@ -4248,7 +4260,7 @@ dependencies = [
 [[package]]
 name = "koob"
 version = "0.1.0"
-source = "git+https://github.com/alaarab/juice?rev=095b3bebb977b19f66d59163744f99b6b88c2684#095b3bebb977b19f66d59163744f99b6b88c2684"
+source = "git+https://github.com/alaarab/juice?rev=accbf1ada2940e89be8c4e3f8fb8e9e0b39d26d9#accbf1ada2940e89be8c4e3f8fb8e9e0b39d26d9"
 dependencies = [
  "ab_glyph",
  "blake3",
@@ -4258,10 +4270,12 @@ dependencies = [
  "cranelift-jit",
  "cranelift-module",
  "cranelift-native",
+ "js-sys",
  "notify",
  "resvg",
  "serde_json",
  "tiny-skia 0.12.0",
+ "wasm-bindgen",
 ]
 
 [[package]]
@@ -5935,6 +5949,21 @@ name = "powerfmt"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4a6394b9e965e73d0a289ee54f589087e2c676aedf60885baf52c76b771e4958"
+
+[[package]]
+name = "practice_koob"
+version = "0.3.22"
+dependencies = [
+ "amper_client",
+ "amper_core",
+ "amper_derive",
+ "amper_koob",
+ "amper_koob_build",
+ "amper_net",
+ "log",
+ "serde_json",
+ "web-sys",
+]
 
 [[package]]
 name = "presser"

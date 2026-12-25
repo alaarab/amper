@@ -1,0 +1,38 @@
+[package]
+name = "practice_koob"
+description = "Amper's practice game with rules in Koob, on every system"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+[features]
+agent = ["amper_client/agent"]
+example-window-only = []
+webgpu = ["amper_client/webgpu"]
+webgl2 = ["amper_client/webgl2"]
+
+[dependencies]
+amper_client = { path = "../../crates/amper_client", features = ["net"] }
+amper_core.workspace = true
+amper_derive.workspace = true
+amper_koob = { path = "../../crates/amper_koob" }
+amper_net.workspace = true
+log.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+web-sys.workspace = true
+
+[build-dependencies]
+amper_koob_build = { path = "../../crates/amper_koob_build" }
+
+[[bin]]
+name = "practice_koob"
+path = "main.rs"
+
+[lints]
+workspace = true

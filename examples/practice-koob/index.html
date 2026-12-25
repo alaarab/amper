@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Amper Practice</title>
+  <style>
+    :root { color-scheme: dark; font: 16px system-ui, sans-serif; background: #101820; color: #e3edf4; }
+    body { margin: 0 auto; padding: 2rem 1rem; max-width: 70rem; }
+    h1 { margin: 0 0 0.8rem; font-size: clamp(1.5rem, 4vw, 2.25rem); }
+    p { margin: 0.75rem 0; color: #beced9; }
+    canvas { display: block; box-sizing: border-box; width: 100%; aspect-ratio: 16 / 9;
+      background: #091218; border: 1px solid #365060; border-radius: 0.5rem; touch-action: none; }
+    canvas:focus-visible { outline: 2px solid #54dfc6; outline-offset: 3px; }
+    kbd { font: inherit; color: #e3edf4; }
+  </style>
+</head>
+<body>
+  <h1>Amper Practice</h1>
+  <canvas id="amper" tabindex="0" aria-label="Practice arena" aria-describedby="controls"></canvas>
+  <p id="controls"><kbd>WASD</kbd> move · Mouse aim · Left click cast · <kbd>Space</kbd> dodge</p>
+  <p id="status" role="status">Loading the arena…</p>
+  <script type="module">
+    import init from './practice_koob.js';
+    const status = document.querySelector('#status');
+    try {
+      await init();
+      status.remove();
+    } catch (error) {
+      status.textContent = 'Could not start the arena. Check that your browser supports WebGPU.';
+      console.error(error);
+    }
+  </script>
+</body>
+</html>
