@@ -193,6 +193,31 @@ fn seeking_backward_replays_from_tick_zero() {
 }
 
 #[test]
+fn declared_hash_counts_cannot_reserve_memory_before_records_arrive() {
+    let (mut replay, _) = record(0, 0);
+    replay.ticks = Tick::MAX;
+    let mut bytes = replay.to_bytes();
+    // The empty input section follows the hash count.
+    bytes.truncate(bytes.len() - 8);
+    bytes.extend_from_slice(&(MAX_SECTION + 1).to_le_bytes());
+    assert_eq!(
+        Replay::from_bytes(&bytes),
+        Err(ReplayError::Format("hash section too large"))
+    );
+
+    bytes.truncate(bytes.len() - 4);
+    bytes.extend_from_slice(&200_000_000u32.to_le_bytes());
+    assert_eq!(
+        Replay::from_bytes(&bytes),
+        Err(ReplayError::Format(if cfg!(target_pointer_width = "32") {
+            "hash section too large"
+        } else {
+            "truncated"
+        }))
+    );
+}
+
+#[test]
 fn readers_reject_other_inputs_formats_and_truncation() {
     let (replay, _) = record(200, 50);
     let bytes = replay.to_bytes();

@@ -409,13 +409,22 @@ impl Replay {
         if count > ticks {
             return Err(ReplayError::Format("more hashes than ticks").into());
         }
-        let mut hashes = Vec::with_capacity(count as usize);
+        // The writer bounds the record count with section_len. Check the
+        // padded in-memory byte size too, particularly on 32-bit targets.
+        if count > MAX_SECTION || std::alloc::Layout::array::<(Tick, u64)>(count as usize).is_err()
+        {
+            return Err(ReplayError::Format("hash section too large").into());
+        }
+        let mut hashes = Vec::new();
         for _ in 0..count {
             let tick = u32::from_le_bytes(take(&mut input)?);
             let hash = u64::from_le_bytes(take(&mut input)?);
             if tick == 0 || tick > ticks || hashes.last().is_some_and(|&(last, _)| last >= tick) {
                 return Err(ReplayError::Format("hash ticks out of order").into());
             }
+            hashes
+                .try_reserve(1)
+                .map_err(|_| ReplayError::Format("hash section too large"))?;
             hashes.push((tick, hash));
         }
         let steps = read_section(&mut input)?;

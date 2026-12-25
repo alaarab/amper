@@ -81,7 +81,8 @@ plays again from tick zero.
 
 `Player::new` rejects a replay whose inputs were encoded by another input
 type (`Wire::SCHEMA`). The header's own schema is for the game to compare
-with its rules version before it plays.
+with its rules version before it plays. The reader checks that the declared
+hash table fits the platform and grows it as complete records arrive.
 
 A game that feeds recorded inputs to its own authority, for example to show
 a replay through the client, reads them without a world through
