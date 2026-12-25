@@ -330,6 +330,27 @@ fn a_stick_clamps_and_applies_its_dead_zone() {
 }
 
 #[test]
+fn an_off_centre_touch_starts_a_drag_pad_without_edges() {
+    let mut input = actions();
+    let aim = input.action("aim");
+    let mut controls = TouchControls::new();
+    controls.drag_pad(aim, ControlArea::circle(at(200., 200.), 100.), 100.);
+    input.set_touch_controls(Some(controls));
+
+    input.queue_touch(1, TouchPhase::Started, at(250., 200.));
+    frame(&mut input, 0.);
+    let tick = input.tick_latch().consume();
+    for state in [input.state(), tick.state()] {
+        assert_eq!(state.axis(aim), Vec2::ZERO);
+        assert_eq!((state.pressed(aim), state.released(aim)), (0, 0));
+    }
+    input.queue_touch(1, TouchPhase::Moved, at(225., 200.));
+    frame(&mut input, 0.1);
+    assert_eq!(input.state().axis(aim), at(-0.25, 0.));
+    assert_eq!(input.state().pressed(aim), 1);
+}
+
+#[test]
 fn a_drag_pad_reports_the_raw_pull_and_feeds_its_action() {
     let mut input = actions();
     let aim = input.action("aim");

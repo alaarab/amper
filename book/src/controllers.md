@@ -1,5 +1,8 @@
 # Controllers and remapping
 
+An on-screen stick measures displacement from its centre. A drag pad starts
+at zero wherever the finger lands and measures travel from that point.
+
 ## Give each player a pad
 
 1. Create an `amper_input::Input` for each player. Load the same actions into each one.

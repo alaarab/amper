@@ -416,8 +416,8 @@ impl TouchControls {
         control.touch = Some(id);
         control.origin = logical;
         control.value = match control.kind {
-            Kind::Button => Vec2::ZERO,
-            Kind::Stick { .. } | Kind::DragPad { .. } => logical - control.area.centre(self.screen),
+            Kind::Button | Kind::DragPad { .. } => Vec2::ZERO,
+            Kind::Stick { .. } => logical - control.area.centre(self.screen),
         };
         let control_id = control.id;
         self.refresh(index);
