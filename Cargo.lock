@@ -462,7 +462,7 @@ dependencies = [
 
 [[package]]
 name = "amper_koob"
-version = "0.3.22"
+version = "0.3.23"
 dependencies = [
  "amper_edit",
  "amper_physics",
@@ -474,14 +474,14 @@ dependencies = [
 
 [[package]]
 name = "amper_koob_build"
-version = "0.3.22"
+version = "0.3.23"
 dependencies = [
  "koob",
 ]
 
 [[package]]
 name = "amper_koob_built"
-version = "0.3.22"
+version = "0.3.23"
 dependencies = [
  "amper_edit",
  "amper_koob",
@@ -4263,7 +4263,7 @@ dependencies = [
 [[package]]
 name = "koob"
 version = "0.1.0"
-source = "git+https://github.com/alaarab/koob?rev=cc178d0c2f334b321b1be80bbe7fe056d5b95d77#cc178d0c2f334b321b1be80bbe7fe056d5b95d77"
+source = "git+https://github.com/alaarab/koob?rev=014eb923e37ae743586f2299971820ddda8adb79#014eb923e37ae743586f2299971820ddda8adb79"
 dependencies = [
  "ab_glyph",
  "blake3",
@@ -5955,7 +5955,7 @@ checksum = "4a6394b9e965e73d0a289ee54f589087e2c676aedf60885baf52c76b771e4958"
 
 [[package]]
 name = "practice_koob"
-version = "0.3.22"
+version = "0.3.23"
 dependencies = [
  "amper_client",
  "amper_core",
