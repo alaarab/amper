@@ -882,4 +882,20 @@ fn a_toggle_in_a_row_changes_that_row_and_stays() {
             .collect();
         assert_eq!(on, [wanted == 1.0, false]);
     }
+
+    ui.clear_actions();
+    ui.focus(first);
+    assert!(ui.model().swap_items(list, 0, 1));
+    assert!(ui.input(UiInput::Accept));
+    assert_eq!(ui.actions()[0].index, Some(1));
+    for i in 0..2 {
+        let mut row = ui.model().item(list, i);
+        let slot = row.declare("on", Kind::Bool);
+        assert_eq!(row.bool(slot), Some(i == 1));
+    }
+
+    ui.clear_actions();
+    ui.model().set_len(list, 1);
+    ui.input(UiInput::Accept);
+    assert!(ui.actions().is_empty());
 }

@@ -506,9 +506,10 @@ A screen binds to the slot by name:
 when the screen loads, not in the middle of a frame. A string beginning with `@` is a localization key resolved
 from the loaded string table.
 
-Lists are virtualised and keyed. The game sets the list length and writes fields per row; custom widgets and
-buttons receive the row index, so a shop or scoreboard can be one list rather than a node per entry. A custom
-widget declares the fields it reads, and the loader validates them.
+Lists are virtualised and keyed. The game sets the list length and writes fields per row.
+Give each row a unique key with `set_key`. If rows move between layout and input, actions
+carry the row's index at dispatch. Removed rows emit no actions. A custom widget declares
+the fields it reads, and the loader validates them.
 
 `state_bind` names a Boolean slot that switches a node into its style's selected look while true. A style can
 blend between states over a short transition, and `reduce_motion` caps that transition when the user asks for less

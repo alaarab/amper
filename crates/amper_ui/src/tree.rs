@@ -4190,17 +4190,15 @@ impl Ui {
         let instance = &screen.dom.instances[p.i];
         let node = &screen.doc.nodes[instance.def];
         let text = &instance.edit.as_ref().unwrap().value;
-        let mut index = instance.repeated;
         match &node.bind {
             Some(crate::data::Binding::Root(slot)) => {
                 self.model.write_text(*slot, format_args!("{text}"))
             }
             Some(crate::data::Binding::Item(field)) => {
-                let Some((item, current)) = row_model(screen, p.i, &mut self.model) else {
+                let Some((item, _)) = row_model(screen, p.i, &mut self.model) else {
                     // A removed row no longer has a valid change action target.
                     return;
                 };
-                index = Some(current);
                 let slot = item
                     .find(&field.name)
                     .unwrap_or_else(|| item.declare(&field.name, crate::Kind::Text));
@@ -4209,23 +4207,21 @@ impl Ui {
             None => {}
         }
         if let Some(name) = node.change {
-            self.emit_at(p, name, None, None, index);
+            self.emit(p, name, None, None);
         }
     }
 
     fn emit(&mut self, p: Placed, name: TextRef, pointer: Option<Vec2>, value: Option<f32>) {
-        self.emit_at(p, name, pointer, value, self.instance(p).repeated);
-    }
-
-    fn emit_at(
-        &mut self,
-        p: Placed,
-        name: TextRef,
-        pointer: Option<Vec2>,
-        value: Option<f32>,
-        index: Option<usize>,
-    ) {
-        let instance = self.instance(p);
+        let screen = self.screens.get_index(p.screen.0 as usize).unwrap().1;
+        let instance = &screen.dom.instances[p.i];
+        let index = if instance.repeated.is_some() {
+            let Some((_, current)) = row_model(screen, p.i, &mut self.model) else {
+                return;
+            };
+            Some(current)
+        } else {
+            None
+        };
         let action = UiAction {
             name,
             index,
@@ -4325,7 +4321,6 @@ impl Ui {
         };
         let instance = self.instance(p);
         let id = instance.id;
-        let repeated = instance.repeated;
         let (doc, widgets) = (&self.screens, &mut self.widgets);
         let screen = doc.get_index(p.screen.0 as usize).unwrap().1;
         let spec = &screen.doc.nodes[screen.dom.instances[p.i].def];
@@ -4336,7 +4331,7 @@ impl Ui {
             }
             _ => *event,
         };
-        if let Some(mut action) = widget.input(
+        if let Some(action) = widget.input(
             &NodeView {
                 id,
                 name: &spec.name,
@@ -4344,13 +4339,11 @@ impl Ui {
             },
             &local,
         ) {
-            action.node = id;
-            action.index = repeated;
-            action.pointer = match event {
+            let pointer = match event {
                 UiInput::Pointer(_) | UiInput::Press | UiInput::Release => self.pointer,
                 _ => None,
             };
-            self.push_action(action);
+            self.emit(p, action.name, pointer, action.value);
         }
     }
 
