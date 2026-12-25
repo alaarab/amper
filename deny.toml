@@ -39,4 +39,4 @@ unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 # Koob, the language of amper_koob, comes from its own repository.
-allow-git = ["https://github.com/alaarab/juice"]
+allow-git = ["https://github.com/alaarab/koob"]
