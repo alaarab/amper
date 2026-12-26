@@ -176,6 +176,8 @@ pub mod camera {
         }
 
         /// Supply a world-to-clip transform and discard separate view and projection matrices.
+        /// The renderer works out the view from it. [`Self::view`] and [`Self::eye`] stay unknown;
+        /// give both matrices to [`Self::set_matrices`] where you can.
         pub fn set_view_projection(&mut self, matrix: Mat4) {
             self.view_projection = Some(matrix);
             self.view = None;

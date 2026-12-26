@@ -782,6 +782,31 @@ mod tests {
     }
 
     #[test]
+    fn a_combined_matrix_casts_the_shadows_of_the_two_it_was_made_of() {
+        use glam::camera::rh;
+        let settings = ShadowSettings::for_preset(Preset::High);
+        let sun = Vec3::new(0.4, 0.8, 0.3);
+        let projection = rh::proj::directx::perspective(1.0, 1.6, 0.1, 100.0);
+        for ahead in [Vec3::X, Vec3::NEG_X, Vec3::Z, Vec3::NEG_Z] {
+            let eye = Vec3::new(20.0, 10.0, -30.0);
+            let view = rh::view::look_at_mat4(eye, eye + ahead - Vec3::Y * 0.4, Vec3::Y);
+            let camera = projection * view;
+            let given = ShadowFrame::fit(camera, view, sun, settings);
+            let derived =
+                ShadowFrame::fit(camera, crate::view_or_derived(None, camera), sun, settings);
+            assert_eq!((given.count(), derived.count()), (2, 2), "{ahead}");
+            for (a, b) in given.cascades.iter().zip(&derived.cascades).take(2) {
+                assert!(
+                    a.sphere.distance(b.sphere) < 0.01,
+                    "{ahead}: {} {}",
+                    a.sphere,
+                    b.sphere
+                );
+            }
+        }
+    }
+
+    #[test]
     fn blend_band_clamps_and_can_be_disabled() {
         for (blend, start) in [(-1., 1.), (2., 0.25), (f32::NAN, 0.88 * 0.88)] {
             let settings = ShadowSettings {

@@ -229,6 +229,51 @@ pub(crate) fn is_perspective(view_projection: Mat4) -> bool {
     view_projection.row(3).truncate() != Vec3::ZERO
 }
 
+/// Where a perspective view shows the point `ndc` once its clip W is `w`. W grows evenly with the
+/// distance in front of the camera and is zero at the eye. It does not need a far plane.
+pub(crate) fn point_at_w(view_projection: Mat4, ndc: glam::Vec2, w: f32) -> Vec3 {
+    let rows = [0, 1, 3].map(|row| view_projection.row(row));
+    let axes = rows.map(|row| row.truncate());
+    let offset = Vec3::from_array(rows.map(|row| row.w));
+    glam::Mat3::from_cols_array_2d(&axes.map(|axis| axis.to_array()))
+        .transpose()
+        .inverse()
+        * (ndc.extend(1.0) * w - offset)
+}
+
+/// World to view space: `given`, or what `view_projection` tells for a camera that is set with one
+/// combined matrix. The eye of an orthographic view is then in the middle of its near plane.
+/// Identity if the matrix has no inverse.
+pub(crate) fn view_or_derived(given: Option<Mat4>, view_projection: Mat4) -> Mat4 {
+    let derive = || {
+        let across = view_projection.row(0).truncate();
+        let (forward, eye) = if is_perspective(view_projection) {
+            (
+                view_projection.row(3).truncate().normalize(),
+                point_at_w(view_projection, glam::Vec2::ZERO, 0.0),
+            )
+        } else {
+            let axis = across.cross(view_projection.row(1).truncate()).normalize();
+            (
+                axis * axis.dot(view_projection.row(2).truncate()).signum(),
+                view_projection.inverse().project_point3(Vec3::ZERO),
+            )
+        };
+        // A projection off the view axis adds some of the view direction to its first row.
+        let right = (across - forward * forward.dot(across)).normalize();
+        let up = right.cross(forward);
+        let view = Mat4::from_cols(
+            right.extend(-right.dot(eye)),
+            up.extend(-up.dot(eye)),
+            (-forward).extend(forward.dot(eye)),
+            glam::Vec4::W,
+        )
+        .transpose();
+        view.is_finite().then_some(view)
+    };
+    given.or_else(derive).unwrap_or(Mat4::IDENTITY)
+}
+
 impl CameraFrame {
     /// `view` takes world to view space. Without it the axes come from `view_projection`,
     /// which is exact for a projection centred on the view axis.
@@ -2657,6 +2702,46 @@ mod scene_tests {
             assert!(is_perspective(perspective * scale));
             assert!(!is_perspective(ortho * scale));
         }
+    }
+
+    #[test]
+    fn a_combined_matrix_gives_the_view_it_was_made_with() {
+        use glam::camera::rh;
+        for i in 0..48 {
+            let turn = i as f32 * 0.7;
+            let eye = Vec3::new(3.0 * i as f32 - 70.0, 5.0, 40.0 - 2.0 * i as f32);
+            let ahead = Vec3::new(turn.sin(), -0.4, turn.cos());
+            let view = rh::view::look_at_mat4(eye, eye + ahead, Vec3::Y);
+            let mut projection = match i % 3 {
+                0 => perspective(1.0, 1.6, 0.1, 100.0),
+                1 => rh::proj::directx::perspective_infinite(0.7, 1.6, 0.1),
+                _ => orthographic(-8.0, 8.0, -5.0, 5.0, 0.5, 60.0),
+            };
+            if i % 3 == 0 {
+                // Off the view axis, as one eye of a headset sees.
+                projection.z_axis.x = 0.2;
+                projection.z_axis.y = -0.1;
+            }
+            let vp = projection * view;
+            let derived = view_or_derived(None, vp);
+            assert!(
+                [Vec3::X, Vec3::Y, Vec3::Z].iter().all(|&axis| {
+                    (derived.transform_vector3(axis) - view.transform_vector3(axis)).length() < 1e-3
+                }),
+                "{derived} instead of {view}"
+            );
+            let from = derived.inverse().w_axis.truncate();
+            // An orthographic matrix does not tell how far behind the near plane the camera is.
+            let place = if i % 3 == 2 {
+                eye + ahead.normalize() * 0.5
+            } else {
+                eye
+            };
+            assert!(from.distance(place) < 1e-2, "{from} instead of {place}");
+            // A view that the game gives is used as it is.
+            assert_eq!(view_or_derived(Some(view), vp), view);
+        }
+        assert_eq!(view_or_derived(None, Mat4::ZERO), Mat4::IDENTITY);
     }
 
     #[test]

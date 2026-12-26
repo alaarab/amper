@@ -127,6 +127,9 @@ change a JSON key.
 - An orthographic camera no longer loses the far part of the picture on the Mobile preset. The preset's 60 m draw
   distance counted from the camera, however far away it stood. It now limits perspective cameras only. A distance set
   in `RenderSetup::draw_distance` still holds for every camera.
+- A camera set with `Camera::set_view_projection` alone has the right sun shadows, highlights and depth of field. The
+  shadows were missing or cut off, depending on where the camera looked, and faded with the distance from the origin of
+  the world.
 - Scaling a perspective matrix by a small positive factor no longer removes the 60 m draw distance on Mobile.
 - More than 24 boxes in `Scene::gi_solids`, a box without thickness or an invalid GI volume no longer ends the game. The
   first 24 valid boxes are used and the last valid volume stays. The log names each case once.
