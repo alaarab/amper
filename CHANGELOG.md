@@ -239,9 +239,14 @@ change a JSON key.
   backend that comes next. If the graphics stop again within a minute while the player looks, or for the
   fourth time in five minutes, WebGPU falls back and WebGL2 shows a message. The rest of the page's address stays as it
   was, also when a game falls back.
-- When graphics memory runs out, drawing stops with a message that explains why and offers a reload in browsers.
 - Uploading a model now frees the copies of its detail level indices in main memory.
 - Browsers can draw between steps while unpacking a large texture level from a model pack.
+- When graphics memory runs out, drawing stops with a message that explains why. Browsers with WebGPU also offer a reload.
+  WebGL2 does not report it.
+- `Headless` runs, films and screenshots end with an error when the graphics device is lost or its memory runs out. They
+  used to go on and return a black picture.
+- Memory that the device refuses for instance groups, morph poses or canvas quads no longer panics. The run ends with the
+  same message as for a mesh.
 
 ## [0.3.26] - 2026-12-26
 

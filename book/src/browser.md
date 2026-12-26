@@ -238,6 +238,13 @@ Check `assets.error(far)` and `FileState::Failed` to keep a fallback on errors.
 memory while it loads. `model(id)` then returns the model before its textures. Show it once `model_complete(id)`
 returns true, or it appears without textures for a moment.
 
+`request` looks in `AppConfig::assets`, which is `assets` by default. `request_path` does not add that directory, so
+name it in the path:
+
+```rust,ignore
+let map = cx.assets.request_path(DataPath::new("assets/map.zpak"), None, true)?;
+```
+
 ## Choosing browser texture formats
 
 For RGBA input, `amper pack --color-encoding bc7` uses the default BC7 color

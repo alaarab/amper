@@ -4955,6 +4955,17 @@ fn mesh_buffers_fit_at_the_limit_but_not_one_element_above() {
     assert!(mesh_buffer_size("indices", 6, 6).is_err());
 }
 
+/// Fills a buffer made with `mapped_at_creation`. Mapping fails when the device refused the
+/// allocation. The device has then reported the cause itself.
+pub(crate) fn fill_mapped(buffer: &Buffer, contents: &[u8]) -> Result<(), MapRangeError> {
+    buffer
+        .get_mapped_range_mut(..)?
+        .slice(..contents.len())
+        .copy_from_slice(contents);
+    buffer.unmap();
+    Ok(())
+}
+
 /// Batches asset uploads on GL, where wgpu can use a Rust heap allocation for
 /// each queued write. Normal frame writes still share the frame submission.
 pub(crate) struct AssetUploads<'a> {
@@ -4990,7 +5001,13 @@ impl<'a> AssetUploads<'a> {
         }
     }
 
-    fn buffer(&self, label: &str, contents: &[u8], usage: BufferUsages) -> Result<Buffer, Error> {
+    /// Uploads data whose size a game decides. A refused allocation is an error, not a panic.
+    pub(crate) fn buffer(
+        &self,
+        label: &str,
+        contents: &[u8],
+        usage: BufferUsages,
+    ) -> Result<Buffer, Error> {
         amper_client_core::heap_scope!(Wgpu);
         let size = mesh_buffer_size(
             label,
@@ -4998,7 +5015,6 @@ impl<'a> AssetUploads<'a> {
             self.gpu.device.limits().max_buffer_size,
         )?;
         if self.budget.0.is_none() && !cfg!(target_arch = "wasm32") {
-            // Mapping an invalid allocation can fail even after the device reported the cause.
             let buffer = self.gpu.device.create_buffer(&BufferDescriptor {
                 label: Some(label),
                 size,
@@ -5006,11 +5022,7 @@ impl<'a> AssetUploads<'a> {
                 mapped_at_creation: size != 0,
             });
             if size != 0 {
-                buffer
-                    .get_mapped_range_mut(..)?
-                    .slice(..contents.len())
-                    .copy_from_slice(contents);
-                buffer.unmap();
+                fill_mapped(&buffer, contents)?;
             }
             return Ok(buffer);
         }
@@ -6173,6 +6185,19 @@ mod tests {
         let result = uploads.buffer("mesh", &[0; 4], BufferUsages::empty());
         assert!(pollster::block_on(scope.pop()).is_some());
         assert!(result.is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_refused_placement_buffer_does_not_panic() -> Result<(), Error> {
+        use crate::multimesh::{MultiMesh, Placement};
+
+        let (device, _queue) = device()?;
+        let item = Placement::new(glam::Affine3A::IDENTITY, [1.; 4], [0.; 4]);
+        let mesh = MultiMesh::new([item], 1., 1., 0.);
+        // A destroyed device refuses every allocation.
+        device.destroy();
+        assert_eq!(mesh.upload(&device).size(), mesh.gpu_bytes() as u64);
         Ok(())
     }
 

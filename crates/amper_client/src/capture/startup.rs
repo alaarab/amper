@@ -146,7 +146,7 @@ impl Recording {
             return Err("window resized during startup recording".into());
         }
         state.staging.submit(gpu, texture);
-        let mut image = state.staging.read(&gpu.device)?;
+        let mut image = state.staging.read(gpu)?;
         match texture.format().remove_srgb_suffix() {
             TextureFormat::Bgra8Unorm => {
                 for pixel in image.rgba.as_chunks_mut::<4>().0 {
