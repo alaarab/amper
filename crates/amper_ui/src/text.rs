@@ -688,7 +688,8 @@ impl Text {
             face.own = Some(own.clone());
             return;
         }
-        let own = format!("{}\0{}", face.family, db.len());
+        // Every load raises the revision. The number of faces stays when a file is loaded again.
+        let own = format!("{}\0{}", face.family, self.revision);
         info.families.push((own.clone(), fontdb::Language::Unknown));
         db.remove_face(face.id);
         face.id = db.push_face_info(info);
@@ -2087,6 +2088,61 @@ mod tests {
                 "case {i}"
             );
         }
+    }
+
+    #[test]
+    fn roles_with_the_same_file_share_its_face_and_its_atlas() {
+        let regular = crate::test_font("Inter-Regular.ttf")
+            .read()
+            .unwrap()
+            .into_owned();
+        // Equal in family, weight, width and slant, but other files.
+        let [second, third] = [1, 2].map(|zeros| {
+            let mut data = regular.clone();
+            data.resize(regular.len() + zeros, 0);
+            data
+        });
+        let file = |data: &Vec<u8>| DataPath::from_bytes("font.ttf", data.clone(), 0);
+        let mut text = Text::default();
+        for data in [&regular, &second, &third] {
+            text.load_font(&file(data)).unwrap();
+        }
+        let faces = text.fonts.db().len();
+        let glyph = |text: &mut Text, role: &str| {
+            let style = FontStyle {
+                family: role.into(),
+                ..Default::default()
+            };
+            let digit = text.ascii(b'A', &style, TextSize::new(20, 1.25)).unwrap();
+            digit.glyph.unwrap().key
+        };
+        let mut ids = Vec::new();
+        for (data, roles) in [
+            (&regular, ["display", "body"]),
+            (&second, ["title", "label"]),
+            (&third, ["number", "chat"]),
+        ] {
+            let [first, other] = roles;
+            text.load_font_as(first, &file(data)).unwrap();
+            let id = text.aliases[first].id;
+            let atlas = text.bake_atlas(first, 32, &["A"]).unwrap();
+            text.install_atlas(first, atlas).unwrap();
+            // A second name, and the first one loaded again.
+            for role in [other, first] {
+                text.load_font_as(role, &file(data)).unwrap();
+                assert_eq!(text.aliases[role].id, id, "{role}");
+                let key = glyph(&mut text, role);
+                assert_eq!(key.font_id, id, "{role}");
+                let baked = text.imports.get(&(key.font_id, 32)).unwrap();
+                assert!(baked.get(key.glyph_id).is_some(), "{role}");
+            }
+            ids.push((first, id));
+        }
+        assert_eq!(text.fonts.db().len(), faces);
+        for (role, id) in &ids {
+            assert_eq!(glyph(&mut text, role).font_id, *id, "{role} keeps its file");
+        }
+        assert!(ids[0].1 != ids[1].1 && ids[1].1 != ids[2].1 && ids[0].1 != ids[2].1);
     }
 
     #[test]
