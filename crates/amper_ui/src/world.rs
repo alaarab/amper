@@ -649,8 +649,18 @@ impl WorldUi {
                             let shrink =
                                 f32::from(text.font_pixels(&style.font, wanted)) / f32::from(font);
                             // Spacing and effects shrink with the quads, even at the minimum size.
-                            let layout_scale = wanted / shrink;
-                            let spacing = f32::from_bits(style.font.spacing_bits) * layout_scale;
+                            let gap = f32::from_bits(style.font.spacing_bits);
+                            let mut layout_scale = wanted / shrink;
+                            let mut spacing = gap * layout_scale;
+                            if !layout_scale.is_finite() || !spacing.is_finite() {
+                                // The combined scale or the gap can overflow even though the
+                                // font has already reached its pixel limit.
+                                layout_scale = f32::from(font) / f32::from(style.font.size);
+                                spacing = gap * layout_scale;
+                                if !spacing.is_finite() {
+                                    spacing = 0.;
+                                }
+                            }
                             // The pop scales the quads too, so that a number has one font size.
                             let pop = pop * shrink;
                             let run = self.numbers.get(number.value, options.plus, font, spacing);
@@ -1135,6 +1145,16 @@ mod tests {
         numbers: &[(i64, f32, Option<f32>)],
         scale: f32,
     ) -> Vec<Rect> {
+        scaled_quads_at(world, text, numbers, scale, 1.)
+    }
+
+    fn scaled_quads_at(
+        world: &mut WorldUi,
+        text: &mut Text,
+        numbers: &[(i64, f32, Option<f32>)],
+        scale: f32,
+        ui_scale: f32,
+    ) -> Vec<Rect> {
         let viewport = Vec2::splat(1000.0);
         let mut paint = Paint {
             clip: Rect::new(Vec2::ZERO, viewport),
@@ -1154,7 +1174,7 @@ mod tests {
         }
         world.advance();
         text.begin();
-        world.draw(Mat4::IDENTITY, viewport, 1.0, false, text, &mut paint);
+        world.draw(Mat4::IDENTITY, viewport, ui_scale, false, text, &mut paint);
         let bounds = paint.instances.iter().map(|quad| quad.bounds());
         bounds
             .map(|[x, y, right, bottom]| {
@@ -1261,6 +1281,30 @@ mod tests {
             scaled_quads(&mut world, &mut text, &number, f32::MAX),
             clamped
         );
+    }
+
+    #[test]
+    fn numbers_keep_their_clamped_size_when_ui_scale_or_spacing_overflows() {
+        let (mut world, mut text) = themed(serde_json::json!({}));
+        world.theme_number.as_mut().unwrap().0.effects = LabelEffects::default();
+        let number = [(88, 0.5, None)];
+        let ui_scale = 2.;
+        let limit = 512. / 48. / ui_scale;
+        // The combined scale, the spacing alone, or even the clamped spacing can overflow.
+        for (scale, gap, expected) in [
+            (f32::MAX, 0f32, 0f32),
+            (f32::MAX / 2., 8., 8.),
+            (f32::MAX, f32::MAX, 0.),
+        ] {
+            world.theme_number.as_mut().unwrap().0.font.spacing_bits = expected.to_bits();
+            let clamped = scaled_quads_at(&mut world, &mut text, &number, limit, ui_scale);
+            assert_eq!(clamped.len(), 2);
+            world.theme_number.as_mut().unwrap().0.font.spacing_bits = gap.to_bits();
+            assert_eq!(
+                scaled_quads_at(&mut world, &mut text, &number, scale, ui_scale),
+                clamped
+            );
+        }
     }
 
     #[test]

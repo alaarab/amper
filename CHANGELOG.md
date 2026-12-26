@@ -41,6 +41,7 @@ change a JSON key.
 
 ### Fixed
 
+- Floating numbers stay visible when multiplying by the UI scale or letter spacing would overflow.
 - Missing letters get another chance to appear sooner when the text shrinks while pages are being cleared.
 - Repeated copies of a letter count only once when deciding whether the visible text will fit.
 - Changing the draw order of labels on a crowded screen no longer restarts page clearing.

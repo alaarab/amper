@@ -457,10 +457,12 @@ The font supplies the actual alternates. A nonempty map shapes the whole string,
 For counters that only need steady widths, leave features out to keep the numeric fast path.
 
 Floating numbers take their face, size, weight, colour and effects from the named token.
-They still follow the submitted scale and fade. Any scale is fine: the digits are made in steps of 1.25 and the quads
-shrink to the size in between. Letter spacing follows the requested scale even when the font stays at its minimum
-size. Calling `WorldUi::set_number_style` takes
-priority and selects just the family, keeping the usual 42-pixel size and submitted colour.
+They follow the submitted scale and fade. The digits are made in steps of 1.25 and the quads shrink to the size
+in between. Letter spacing follows the requested scale even when the font stays at its minimum size. If the
+combined scale or spacing overflows, spacing and effects use the scale of the clamped font instead. If the
+spacing still overflows, the digits use their usual advance without extra spacing.
+Calling `WorldUi::set_number_style` takes priority and selects just the family, keeping the usual 42-pixel size
+and submitted colour.
 
 `hello_window` includes Inter with the example and ships its SIL Open Font License next to it. A game needs a
 font file before any text can be laid out; that is why the constructor loads one first.
