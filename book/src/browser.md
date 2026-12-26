@@ -235,8 +235,8 @@ Check `assets.error(far)` and `FileState::Failed` to keep a fallback on errors.
 
 `Assets::request` and `request_path(path, None, false)` keep the whole unpacked pack until it is complete.
 `request_path(path, None, true)` hands each texture level to the renderer as it arrives, so a pack needs about half the
-memory while it loads. `model(id)` then returns the model before its textures. Show it once `model_complete(id)`
-returns true, or it appears without textures for a moment.
+memory while it loads (calculated, not measured on a phone). `model(id)` then returns the model before its textures.
+Show it once `model_complete(id)` returns true, or it appears without textures for a moment.
 
 `request` looks in `AppConfig::assets`, which is `assets` by default. `request_path` does not add that directory, so
 name it in the path:

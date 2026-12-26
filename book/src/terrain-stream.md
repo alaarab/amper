@@ -67,9 +67,10 @@
    Browser streams reject both edits and saves.
    Unsaved pages stay pinned. Save before they crowd out the requested pages. Saving stages dirty files with a `.next`
    extension. Each staged file and the journal are flushed to disk before
-   their renames. If a save stops after publishing `pending.json`, the next
-   open or save finishes those replacements. Keep the journal and staged
-   files together. This handles interrupted processes, not hardware failure.
+   their renames, and on Linux and macOS the folder too. If a save stops after publishing `pending.json`, the next
+   open or save finishes those replacements. If `pending.json` cannot be
+   read, it fails with an error that names the file, and deletes nothing.
+   Keep the journal and staged files together. This handles interrupted processes, not hardware failure.
 6. To generate terrain directly, use `stream::generate` with chunk counts,
    spacing, a height function and a hole function. The index
    `regions.json` contains `{"version":1,"chunks":[125,125],"spacing":1.0}`

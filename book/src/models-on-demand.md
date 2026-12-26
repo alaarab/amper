@@ -15,12 +15,15 @@ compile materials.
 
 A frame uploads up to 8 MiB of models. Change that with `cx.render.set_upload_budget(bytes)`. A larger model
 takes several frames: first its textures, in steps of up to 4 MiB, then all its meshes in one frame. The memory of a
-texture is freed as soon as that texture is uploaded, so there is never a full second copy. Two kinds stay until the
-whole model is there: the textures of a model you generated, because nothing could load them again, and uncompressed
+texture is freed as soon as that texture is uploaded, so there is usually no full second copy. Two kinds stay until
+the whole model is there: the textures of a model you generated, because nothing could load them again, and uncompressed
 textures while a scene has [real-time lighting](realtime-gi.md), which reads their colours. Nothing draws the model, and
 `uploaded` is false, until all of it is there. A model of up to 4 MiB always goes in one piece.
 A model published again before that is done goes in one piece from then on, until you unload it. So keep a model
 that changes every few frames small.
+
+A texture that the device cannot take counts with the size it has after its conversion, in browsers too. A model you
+ask for that finds no room in a frame goes first in the next one, so what the scene uploads cannot keep it waiting.
 
 Each vertex, normal and index buffer must fit the device’s buffer size limit. The index buffer
 includes the indices for all uploaded detail levels. If a buffer is too large, the model fails to upload.
@@ -42,8 +45,8 @@ It uploads them ahead and also gives the loading bar its numbers. A model that f
 hold the match back. An uploaded model is never held back by the budget. To upload everything in the frame
 that first draws it instead, with the pause that causes, call `cx.render.set_upload_budget(usize::MAX)`.
 
-These upload at once, whatever their size. That takes memory for about three copies of the model for a moment, so
-prepare large ones on the loading screen:
+These upload at once, whatever their size. For a moment that takes memory for about three copies of the model (a
+calculated figure), so prepare large ones on the loading screen:
 
 - the models of a static world,
 - what a render target draws, because you may draw it only once,
@@ -60,20 +63,24 @@ each time the whole world is sorted and uploaded again. A replaced model or worl
 
 ## Textures the device cannot take
 
-A device without the block format of a pack shows its textures as RGBA8 at half resolution. The loading thread converts
-them and leaves out the full resolution, so the model that `assets.model(id)` returns has the smaller textures. The same
-holds for levels above the largest texture the device allows. Such a model still takes up to four times the graphics
-memory of a pack in the right format. See `amper pack --color-encoding`.
+A device without the block format of a pack shows its textures as RGBA8 at half resolution. Outside browsers the loading
+thread converts them and leaves out the full resolution, so the model that `assets.model(id)` returns has the smaller
+textures. The same holds for levels above the largest texture the device allows. Set `AppConfig::keep_model_pixels` to
+get the textures of the pack instead. The renderer then converts them in the frame that uploads the model.
+
+RGBA8 at half resolution takes as much graphics memory as BC7 or ASTC with 4×4 blocks at full resolution, and about 1.6
+times as much as ASTC with 5×5 blocks (calculated from the bytes per texel). A pack in the right format shows four times
+the texels for that. See `amper pack --color-encoding`.
 
 ## What unloading frees
-
-After you drop a static world, each view frees its instance buffers the next time it draws, even if it draws
-another world right away.
 
 - The meshes and textures, in ordinary and in graphics memory.
 - The skeleton, clips and graph bindings, once no rig uses the model. A rig that stays keeps them.
 - Not the bytes of a pack embedded with `DataPath::from_bytes`. Use files, or point the ID at a
   file path with `cx.assets.replace_source` until you load it again.
+
+After you drop a static world, each view frees its instance buffers the next time it draws, even if it draws
+another world right away.
 
 Before the renderer starts, `RenderSetup::upload_ahead` can upload shared material textures.
 Changing a registration releases cached uploads whose source has no owners left.
