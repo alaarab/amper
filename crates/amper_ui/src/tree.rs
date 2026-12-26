@@ -699,7 +699,13 @@ fn row_model<'a>(
         let list = &instances[parent];
         if let Some(row) = list.rows.iter().find(|row| row.node == i) {
             let (owner, slot) = match screen.doc.nodes[list.def].list.as_ref()? {
-                crate::data::Binding::Root(slot) => (root, *slot),
+                crate::data::Binding::Root(slot) => {
+                    // A nested list may read the root even after its outer row vanished.
+                    if list.repeated.is_some() {
+                        row_model(screen, parent, root)?;
+                    }
+                    (root, *slot)
+                }
                 crate::data::Binding::Item(field) => {
                     let (owner, _) = row_model(screen, parent, root)?;
                     let slot = owner.find(&field.name)?;
@@ -4037,6 +4043,13 @@ impl Ui {
             })
     }
 
+    /// Input uses the last placement, but the model may already have dropped its row.
+    fn row_removed(&mut self, p: Placed) -> bool {
+        let screen = self.screens.get_index(p.screen.0 as usize).unwrap().1;
+        screen.dom.instances[p.i].repeated.is_some()
+            && row_model(screen, p.i, &mut self.model).is_none()
+    }
+
     /// Replace the whole value of the laid-out text field `node`, focused or not, as if the
     /// player had typed it: the bound slot takes it and the field's `change` action fires.
     /// For text the platform filled in, such as AutoFill writing a username and password
@@ -4046,6 +4059,9 @@ impl Ui {
         let Some(p) = self.placed_node(node) else {
             return false;
         };
+        if self.row_removed(p) {
+            return false;
+        }
         let Some(edit) = self.screen_mut(p.screen).dom.instances[p.i].edit.as_mut() else {
             return false;
         };
@@ -4116,6 +4132,9 @@ impl Ui {
         input: bool,
     ) {
         let Some(p) = self.focused() else { return };
+        if self.row_removed(p) {
+            return;
+        }
         let Some(edit) = self.screen_mut(p.screen).dom.instances[p.i].edit.as_mut() else {
             return;
         };
@@ -4253,6 +4272,9 @@ impl Ui {
         let Some(p) = self.focused() else {
             return false;
         };
+        if self.row_removed(p) {
+            return false;
+        }
         let instance = &mut self.screen_mut(p.screen).dom.instances[p.i];
         let Some(edit) = &mut instance.edit else {
             return false;
@@ -4334,6 +4356,9 @@ impl Ui {
     }
 
     fn change(&mut self, p: Placed, value: f32, pointer: Option<Vec2>) {
+        if self.row_removed(p) {
+            return;
+        }
         let screen = self.screens.get_index(p.screen.0 as usize).unwrap().1;
         let spec = &screen.doc.nodes[screen.dom.instances[p.i].def];
         let name = spec.change.or(spec.activate);
@@ -5224,6 +5249,41 @@ mod paint_tests {
         assert_eq!(ui.instance(ui.focused().unwrap()).id, first);
         assert!(ui.input(UiInput::Tab { backwards: true }));
         assert_eq!(ui.instance(ui.focused().unwrap()).id, second);
+    }
+
+    #[test]
+    fn removed_rows_cannot_write_root_bindings_before_layout() {
+        let mut ui = Ui::default();
+        let rows = ui.model().declare("rows", Kind::List);
+        let enabled = ui.model().declare("enabled", Kind::Bool);
+        let label = ui.model().declare("label", Kind::Text);
+        ui.model().set_len(rows, 2);
+        ui.model().item(rows, 0).set_key(10);
+        ui.model().item(rows, 1).set_key(20);
+        let json = br#"{"screen":"menu","layer":"menu","root":{"repeat":{
+            "list":"rows","item":{"box":{"children":[
+                {"toggle":{"id":"toggle","bind":"enabled","on":{"change":"toggle"},"style":{"size":[120,40]}}},
+                {"text_input":{"id":"field","bind":"label","on":{"change":"edit"},"style":{"size":[120,40]}}}
+            ]}}}}}"#;
+        let menu = ui
+            .load_screen(&DataPath::from_bytes("rows.json", &json[..], 0))
+            .unwrap();
+        ui.push(menu);
+        ui.layout([2560, 1440]);
+        let toggle = ui.node(menu, "toggle").unwrap();
+        let field = ui.node(menu, "field").unwrap();
+        ui.focus(toggle);
+        assert!(ui.model().swap_items(rows, 0, 1));
+        ui.model().set_len(rows, 1);
+        assert!(ui.input(UiInput::Accept));
+        ui.focus(field);
+        assert!(ui.is_editing());
+        ui.edit(ImeEdit::Commit("x"));
+        ui.fill_text(field, "y");
+        assert_eq!(ui.edit_value().unwrap().0, "");
+        assert_eq!(ui.values().bool(enabled), Some(false));
+        assert_eq!(ui.values().text(label), Some(""));
+        assert!(ui.actions().is_empty());
     }
 
     #[test]
