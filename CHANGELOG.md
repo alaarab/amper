@@ -176,6 +176,8 @@ a phone. Tests check the counts of render passes, draws, uploads and bytes.
 - `Ui::focus` takes a control of a screen that was just pushed over another one. It was ignored before the first layout.
 - A `nav` direction that names a hidden or disabled control goes to the nearest control that way. It did nothing.
 - Saving a screen's file during development keeps the chosen tab. The first tab showed after each save.
+- A ragdoll no longer jerks when it starts. Its joints allow the pose it is given, and bones that overlap in that pose
+  do not collide. Its knees bend one way, on rigs whose feet have a name like `foot_l` or `LeftFoot`.
 - Scaling a perspective matrix by a small positive factor no longer removes the 60 m draw distance on Mobile.
 - More than 24 boxes in `Scene::gi_solids`, a box without thickness or an invalid GI volume no longer ends the game. The
   first 24 valid boxes are used and the last valid volume stays. The log names each case once.
