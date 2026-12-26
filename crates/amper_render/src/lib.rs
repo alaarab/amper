@@ -229,6 +229,12 @@ pub(crate) fn is_perspective(view_projection: Mat4) -> bool {
     view_projection.row(3).truncate() != Vec3::ZERO
 }
 
+/// Whether a perspective view has its far plane at infinity: depth 1 is then no place.
+pub(crate) fn is_endless(view_projection: Mat4) -> bool {
+    let (z, w) = (view_projection.row(2), view_projection.row(3));
+    is_perspective(view_projection) && z.truncate() == w.truncate()
+}
+
 /// Where a perspective view shows the point `ndc` once its clip W is `w`. W grows evenly with the
 /// distance in front of the camera and is zero at the eye. It does not need a far plane.
 pub(crate) fn point_at_w(view_projection: Mat4, ndc: glam::Vec2, w: f32) -> Vec3 {
