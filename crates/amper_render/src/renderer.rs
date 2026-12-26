@@ -5185,10 +5185,11 @@ impl Renderer {
                 if !part.levels.is_empty() {
                     let dynamic = job.order < dynamic_count;
                     let owner = (remember && dynamic).then(|| DrawOwner::of(job, frame.scene));
+                    let identity = without_winding(job.key);
                     let previous = match owner {
-                        Some(owner) => self.lod_history.level(job.order, job.key, owner),
+                        Some(owner) => self.lod_history.level(job.order, identity, owner),
                         None if remember => self.world_lod_history[job.order - dynamic_count]
-                            .filter(|(key, _)| *key == job.key)
+                            .filter(|(key, _)| *key == identity)
                             .map_or(0, |(_, level)| level),
                         None => 0,
                     };
@@ -5205,9 +5206,9 @@ impl Renderer {
                     };
                     let level = lod_view.select(transform, center, half, &part.levels, previous);
                     if let Some(owner) = owner {
-                        self.lod_history.keep(job.order, job.key, owner, level);
+                        self.lod_history.keep(job.order, identity, owner, level);
                     } else if remember {
-                        self.world_lod_history[job.order - dynamic_count] = Some((job.key, level));
+                        self.world_lod_history[job.order - dynamic_count] = Some((identity, level));
                     }
                     job.key.4 = level;
                 }
@@ -6337,6 +6338,12 @@ struct VariantBindings {
 /// Model, mesh, primitive, material variant, detail level, and whether the instances are mirrored:
 /// those need pipelines whose front faces wind the other way.
 type DrawKey = (u32, usize, usize, Option<MaterialVariantId>, u8, bool);
+
+// Winding selects a pipeline but does not identify a different primitive.
+fn without_winding(mut key: DrawKey) -> DrawKey {
+    key.5 = false;
+    key
+}
 
 /// Who a draw is from one frame to the next, as far as its submission tells.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]

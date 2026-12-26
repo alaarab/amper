@@ -31,9 +31,8 @@ fn motion_draws(jobs: &[Job]) -> impl Iterator<Item = (&Job, DrawKey)> {
     jobs.iter()
         .filter(|j| j.submission_slot != usize::MAX && j.clearance[0] >= 0.)
         .map(|j| {
-            let mut identity = j.key;
+            let mut identity = without_winding(j.key);
             identity.4 = 0;
-            identity.5 = false;
             (j, identity)
         })
 }

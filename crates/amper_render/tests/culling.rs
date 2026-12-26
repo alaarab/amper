@@ -1318,6 +1318,19 @@ fn a_still_object_keeps_its_detail_when_another_joins_or_leaves() -> Result<(), 
             .filter(|p| p[2] > p[1] && p[2] > p[0] && p[2] > 200)
             .count()
     };
+    // The same named draw crosses into the band while reversing its winding.
+    let mut stage = Stage::new(&setup)?;
+    for (pixels, sign) in [(0.7, 1.), (0.9, -1.)] {
+        let mut scene = Scene::default();
+        scene.set_debug_view(amper_render::DebugView::Lod);
+        let xf = Affine3A::from_scale(Vec3::new(sign, 1., 1.) * scale(pixels));
+        scene.with_motion_id(7, |s| s.mesh(SLAB, xf, &Look::default()));
+        let blue = coarse(&stage.shoot(&scene, Vec3::ZERO)?);
+        assert!(
+            blue > 500,
+            "X sign {sign} at {pixels} pixels: {blue} coarse pixels"
+        );
+    }
     for (name, frames) in [
         ("joins", [&[far][..], &[still][..], &[another, still][..]]),
         (
