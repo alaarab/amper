@@ -953,6 +953,29 @@ mod tests {
     }
 
     #[test]
+    fn both_music_layers_hold_their_gain_while_the_device_is_away() {
+        let fake = Fake::with("speaker");
+        let mut audio = audio(&fake);
+        audio.music(audio.sound("theme"), 0.0);
+        audio.music(audio.sound("hum"), 2.0);
+        frame(&mut audio, 1.0);
+        let halfway = audio.music_layers();
+        assert_eq!(halfway.map(|layer| layer.unwrap().gain), [0.5, 0.5]);
+        fake.unplug();
+        frame(&mut audio, 1.0);
+        check(&mut audio);
+        frame(&mut audio, 11.0);
+        assert_eq!(audio.music_layers(), halfway);
+        fake.plug("speaker", 48_000);
+        check(&mut audio);
+        frame(&mut audio, 12.0);
+        assert_eq!(audio.music_layers(), halfway);
+        frame(&mut audio, 13.0);
+        assert!(audio.music_layers()[0].is_none());
+        assert_eq!(audio.music_layers()[1].unwrap().gain, 1.0);
+    }
+
+    #[test]
     fn a_track_queued_for_a_beat_waits_for_that_beat_after_an_interruption() {
         let fake = Fake::with("headset");
         let mut audio = audio(&fake);

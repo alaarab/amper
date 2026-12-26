@@ -1848,6 +1848,7 @@ impl Audio {
     }
 
     fn change_music(&mut self, track: Option<SoundId>, fade: f32) {
+        let now = self.score.stopped.unwrap_or(self.now);
         let previous = self.current_music;
         let playing = previous
             .and_then(|lane| self.music[lane])
@@ -1880,7 +1881,7 @@ impl Audio {
                 sound: id,
                 from: 0.0,
                 to: 1.0,
-                start: self.now,
+                start: now,
                 duration: fade,
             });
             Some(lane)
@@ -1895,9 +1896,9 @@ impl Audio {
                 output.fade_music(lane, fade);
             }
             self.music[lane] = Some(MusicTrack {
-                from: track.gain(self.now),
+                from: track.gain(now),
                 to: 0.0,
-                start: self.now,
+                start: now,
                 duration: fade,
                 ..track
             });
@@ -1907,9 +1908,10 @@ impl Audio {
     }
 
     fn retire_music(&mut self) {
+        let now = self.score.stopped.unwrap_or(self.now);
         for (i, track) in self.music.iter_mut().enumerate() {
             if Some(i) != self.current_music
-                && track.is_some_and(|track| self.now - track.start >= f64::from(track.duration))
+                && track.is_some_and(|track| now - track.start >= f64::from(track.duration))
             {
                 *track = None;
             }
@@ -1921,7 +1923,7 @@ impl Audio {
         self.music.map(|track| {
             track.map(|track| MusicLayer {
                 sound: track.sound,
-                gain: track.gain(self.now),
+                gain: track.gain(self.score.stopped.unwrap_or(self.now)),
             })
         })
     }
@@ -2173,13 +2175,13 @@ impl Audio {
             output.collect_retired();
         }
         self.retire_voices();
-        self.retire_music();
         #[cfg(target_arch = "wasm32")]
         self.sync_output();
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(running) = self.output.as_mut().and_then(|output| output.running()) {
             self.output_running(running);
         }
+        self.retire_music();
         self.advance_score();
         if self.last_decode_frame != Some(time.index) {
             self.last_decode_frame = Some(time.index);
