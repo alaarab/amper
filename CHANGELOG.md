@@ -15,6 +15,7 @@ change a JSON key.
   material has two sides. Bake occluders again if a scene mirrors one-sided walls.
 - Water and wind of a `SceneBatch` no longer jump every 4.5 hours.
 - Older geometry bakes are rejected because a mirrored wall could hide objects through its back face.
+- A thin, sheared object with a negative scale keeps its visible face.
 
 ## [0.3.25] - 2026-12-26
 

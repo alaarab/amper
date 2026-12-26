@@ -159,13 +159,24 @@ impl Occluders {
     }
 }
 
-/// Whether `transform` turns the winding of triangles around. Flattened objects keep theirs:
-/// the sign of their determinant is only rounding. Shared by the engine's crates.
+/// Whether the linear part reverses winding. A thin shear can still preserve a whole face.
 #[doc(hidden)]
 pub fn mirrored(transform: &Mat4) -> bool {
-    let [x, y, z] = [transform.x_axis, transform.y_axis, transform.z_axis].map(|v| v.truncate());
-    let volume = x.cross(y).dot(z);
-    volume < 0. && volume < -1e-5 * x.length() * y.length() * z.length()
+    let [x, y, z] =
+        [transform.x_axis, transform.y_axis, transform.z_axis].map(|v| v.truncate().as_dvec3());
+    x.cross(y).dot(z) < 0.
+}
+
+#[test]
+fn a_thin_shear_still_mirrors_the_xy_face() {
+    let mut transform = Mat4::from_scale(Vec3::new(-1., 1., 1.));
+    transform.z_axis.x = 1.;
+    transform.z_axis.z = 1e-6;
+    assert!(mirrored(&transform));
+    transform.z_axis.z = 0.;
+    assert!(!mirrored(&transform));
+    transform.z_axis.z = -1e-6;
+    assert!(!mirrored(&transform));
 }
 
 impl Occluders {
