@@ -2922,9 +2922,7 @@ impl Program {
             material_layout: module.material_layout(),
             reach,
             reads_instance_index: module.source.contains("instance_index"),
-            reads_scene_depth: ["scene_depth", "@group(2)"]
-                .iter()
-                .any(|name| module.source.contains(name)),
+            reads_scene_depth: names_scene_depth(&module.source),
             hides_sky: !module.source.contains("frag_depth")
                 && module
                     .passes
@@ -3076,6 +3074,23 @@ fn pass_states(module: &MaterialModule, format: &GeometryFormat) -> Vec<Material
                 && state.phase != MaterialPhase::SceneDepth
         })
         .collect()
+}
+
+/// Whether a module's own WGSL names the scene depth, or may declare a binding of its group under
+/// another name: with any group that is not plainly 0 or 1.
+fn names_scene_depth(source: &str) -> bool {
+    let other_group = |attribute: &str| {
+        let attribute = attribute.trim_start();
+        let Some(rest) = attribute.strip_prefix("group") else {
+            // A comment may hide the name.
+            return attribute.starts_with('/');
+        };
+        let index = (rest.trim_start().strip_prefix('('))
+            .and_then(|rest| rest.split_once(')'))
+            .map(|(index, _)| index.trim().trim_end_matches(',').trim_end());
+        !matches!(index, Some("0" | "0u" | "0i" | "1" | "1u" | "1i"))
+    };
+    source.contains("scene_depth") || source.split('@').skip(1).any(other_group)
 }
 
 /// See [`Program::hides_sky`]. A stencil test only leaves pixels out, which both orders show. A
@@ -5362,6 +5377,31 @@ mod tests {
                 assert!(discards(&source, "shadow_mask"));
             }
         }
+    }
+
+    #[test]
+    fn a_reader_of_the_scene_depth_is_known_however_it_declares_it() {
+        for source in [
+            "let near = load_scene_depth(pixel);",
+            "@group(2) @binding(2) var depth: texture_2d<f32>;",
+            "@binding(2) @group( 2 ) var depth: texture_2d<f32>;",
+            "@ group\n(2u,) @binding(2) var depth: texture_2d<f32>;",
+            "const DEPTH = 2; @group(DEPTH) @binding(2) var depth: texture_2d<f32>;",
+            "@group(/* depth */ 2) @binding(2) var depth: texture_2d<f32>;",
+            "@group /* depth */ (2) @binding(2) var depth: texture_2d<f32>;",
+            "@group(0) @binding(2) var<uniform> own: vec4f; @group(1 + 1) @binding(2) var d: f32;",
+        ] {
+            assert!(names_scene_depth(source), "{source}");
+        }
+        for source in [
+            "",
+            "@group(0) @binding(2) var<uniform> own: vec4f;",
+            "@group( 1u, ) @binding(6) var own: texture_2d<f32>;",
+            "@fragment fn glass(v: Fragment) -> @location(0) vec4f { return vec4f(1.); }",
+        ] {
+            assert!(!names_scene_depth(source), "{source}");
+        }
+        assert!(!names_scene_depth(&MaterialModule::stock_opaque().source));
     }
 
     #[test]
