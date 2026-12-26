@@ -72,7 +72,8 @@ touch, key or change on the screen: that frame is drawn at once.
 The game has to say when a match runs. Call `cx.input.set_in_match(false)` in
 menus and `set_in_match(true)` in a match; the engine assumes a match until told
 otherwise and then keeps the full rate. A frame that draws a scene, a render
-target or an effect is never still. The scene keeps its static world between
+target or an effect is never still, and neither is one with a running UI
+animation, an edited text field or a controller in use. The scene keeps its static world between
 frames, so call `cx.scene.clear_world()` when a menu no longer shows it. Return
 false from `Game::slow_still_menus` to keep the full rate everywhere.
 

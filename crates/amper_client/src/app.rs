@@ -180,8 +180,9 @@ pub trait Game: 'static {
     /// Whether a phone may draw a still menu at 30 frames per second. On by default.
     ///
     /// It does so only outside a match ([`Input::set_in_match`]), while no scene, target or
-    /// effect is drawn, nothing loads and the interface has not changed for two seconds. The
-    /// first touch or change brings the full rate back. Return false to keep the full rate.
+    /// effect is drawn, nothing loads, no controller is in use and the interface has not changed
+    /// for two seconds. The first touch or change brings the full rate back. Return false to keep
+    /// the full rate.
     fn slow_still_menus(&self) -> bool {
         true
     }
@@ -793,8 +794,11 @@ pub(crate) struct Runtime<G> {
     keep_model_clips: bool,
     /// What the renderer recorded for the latest frame; zero for a frame that drew nothing.
     last_render: crate::render::pipeline_stats::FrameStats,
+    /// Whether to look for still menus at all. Only a phone with the automatic cap does.
+    watch_still: bool,
     /// Whether the last frame showed a still menu, see [`Game::slow_still_menus`].
     still_menu: bool,
+    last_background: Option<crate::core::Rgb>,
     /// Set when the scene first grew past `scene_capacity`, so the log line is printed once.
     scene_growth_reported: bool,
     /// The UI reload failures last logged, so the same failure is not logged on every retry.
@@ -990,7 +994,9 @@ impl<G: Game> Runtime<G> {
             render_status: render_status.unwrap_or_default(),
             keep_model_clips: config.keep_model_clips,
             last_render: Default::default(),
+            watch_still: false,
             still_menu: false,
+            last_background: None,
             scene_growth_reported: false,
             #[cfg(all(feature = "dev", not(target_arch = "wasm32")))]
             ui_failures: Vec::new(),
@@ -1461,7 +1467,9 @@ impl<G: Game> Runtime<G> {
             } else {
                 visible.legacy_scale()
             };
-            let quiet = options.draw_ui
+            let quiet = self.watch_still
+                && options.draw_ui
+                && self.input.last_device() != crate::input::DeviceClass::Gamepad
                 && !self.input.in_match()
                 && self.game.slow_still_menus()
                 && self.scene.is_empty()
@@ -1469,7 +1477,9 @@ impl<G: Game> Runtime<G> {
                 && self.targets.values().all(|target| target.pending.is_none())
                 && self.render_status.pipelines_warm()
                 && !self.render_status.preparing()
-                && !self.assets.is_loading();
+                && !self.assets.is_loading()
+                && self.last_background == self.scene.background();
+            self.last_background = self.scene.background();
             let render_scope = amper_debug::scope("render");
             let result = render(
                 target,
@@ -2106,6 +2116,11 @@ impl<G: Game> Runtime<G> {
         self.last_render
     }
 
+    /// Turns the search for still menus on or off. Off, it costs nothing.
+    pub(crate) fn watch_still_menu(&mut self, watch: bool) {
+        self.watch_still = watch;
+    }
+
     /// Whether the last frame showed a menu in which nothing moves.
     pub(crate) fn still_menu(&self) -> bool {
         self.still_menu
@@ -2722,6 +2737,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn only_a_menu_in_which_nothing_moves_counts_as_still() -> Result<(), Error> {
         use crate::render::{GpuCx, wgpu};
@@ -2731,6 +2747,7 @@ mod tests {
             slow: bool,
             scene: bool,
             effect: bool,
+            background: f32,
             quad: f32,
         }
 
@@ -2742,6 +2759,7 @@ mod tests {
                 cx.input.set_in_match(self.in_match);
             }
             fn present(&mut self, cx: &mut PresentCx<'_>) {
+                cx.scene.set_background([self.background; 3]);
                 if self.scene {
                     cx.scene.mesh(
                         crate::assets::ModelId(0),
@@ -2786,6 +2804,7 @@ mod tests {
                     slow: true,
                     scene: false,
                     effect: false,
+                    background: 0.0,
                     quad: 0.0,
                 })
             },
@@ -2814,7 +2833,12 @@ mod tests {
             Ok(runtime.still_menu())
         };
 
-        assert!(!step(&mut runtime, true)?, "the first frame");
+        step(&mut runtime, true)?;
+        assert!(!step(&mut runtime, true)?, "nobody asked");
+        runtime.watch_still_menu(true);
+        assert!(step(&mut runtime, true)?);
+        runtime.game.background = 0.5;
+        assert!(!step(&mut runtime, true)?, "the background changed");
         assert!(step(&mut runtime, true)?);
         runtime.game.quad = 1.0;
         assert!(!step(&mut runtime, true)?, "the interface moved");

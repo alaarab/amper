@@ -3609,13 +3609,35 @@ impl Ui {
 }
 
 impl Ui {
-    /// Whether the last upload drew the same interface as the one before it. False while a text
-    /// field is edited, because its caret and the keyboard answer the player.
+    /// Whether the last upload drew the same interface as the one before it and nothing on it is
+    /// about to move. False while a text field is edited, because its caret and the keyboard
+    /// answer the player, and while the interface shows a render target.
     pub fn is_still(&self) -> bool {
         self.renderer
             .as_ref()
             .is_some_and(|renderer| renderer.still)
+            && self.paint.targets.is_empty()
             && !self.is_editing()
+            && !self.is_animating()
+    }
+
+    /// Whether a transition, tween or image sheet runs, also between two of its steps.
+    fn is_animating(&self) -> bool {
+        let now = self.time.now;
+        self.stack.iter().any(|&id| !self.transition_done(id))
+            || self.placed.iter().any(|&placed| {
+                let instance = self.instance(placed);
+                instance
+                    .tween
+                    .is_some_and(|tween| now < tween.start + f64::from(tween.duration))
+                    || instance
+                        .fade
+                        .is_some_and(|fade| now < fade.start + f64::from(fade.seconds))
+                    || self.spec(placed).visual.sheet.is_some_and(|sheet| {
+                        let start = self.screen(placed.screen).and_then(|s| s.sheet_start);
+                        start.is_none_or(|start| sheet.runs(now - start))
+                    })
+            })
     }
 }
 
@@ -5242,6 +5264,22 @@ mod skin_tests {
     }
 
     #[test]
+    fn a_delayed_entry_and_a_tween_count_as_animation_until_they_end() {
+        let (mut ui, id) =
+            fixture(r#"{"box":{"id":"a","enter":{"fade":true,"duration":1,"delay":5}}}"#);
+        frame(&mut ui, 1.);
+        assert!(ui.is_animating(), "it waits for its delay");
+        frame(&mut ui, 7.);
+        assert!(!ui.is_animating());
+        let node = ui.node(id, "a").unwrap();
+        assert!(ui.tween(node, Motion::default(), 2., Easing::Linear));
+        frame(&mut ui, 8.);
+        assert!(ui.is_animating());
+        frame(&mut ui, 10.);
+        assert!(!ui.is_animating());
+    }
+
+    #[test]
     fn screen_stagger_and_replace() {
         let (mut ui, old) = fixture(r#"{"box":{"exit":{"fade":true,"duration":1}}}"#);
         let next = ui
@@ -6739,6 +6777,13 @@ mod skin_tests {
         assert!(!ui.set_image_tile(node, Some(1.)));
         frame(&mut ui, 1.);
         assert_eq!(quads(&ui, screen, "a")[0].uv(), [(u + r) / 2., v, r, b]);
+        assert!(!ui.is_animating(), "a sheet that played once has ended");
+        let (mut ui, _) = fixture(
+            r#"{"image":{"id":"a","image":"tile","style":{"size":[80,40],"sheet":{"columns":2,"rows":1,"frames":2,"fps":0.25,"loop":true}}}}"#,
+        );
+        frame(&mut ui, 0.);
+        frame(&mut ui, 3.);
+        assert!(ui.is_animating(), "a slow sheet runs between its steps");
         let (mut ui, screen) =
             fixture(r#"{"image":{"id":"a","image":"tile","style":{"size":[80,40]}}}"#);
         frame(&mut ui, 99.);

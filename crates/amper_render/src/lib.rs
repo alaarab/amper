@@ -1177,6 +1177,12 @@ impl Scene {
         });
     }
 
+    /// The background [`Self::set_background`] chose for this frame.
+    pub fn background(&self) -> Option<Rgb> {
+        self.clear_override
+            .map(|color| [color.r as f32, color.g as f32, color.b as f32])
+    }
+
     /// Override the configured medium for the current view without rebuilding its grid.
     pub fn set_fog_medium(&mut self, density: f32, ambient: Rgb) {
         self.fog_override = Some((density, ambient));
@@ -1276,8 +1282,8 @@ impl Scene {
     pub fn instance_count(&self) -> usize {
         self.instances.len() + self.attachments.len()
     }
-    /// Whether this frame draws no world: no instance, static world, decal, sky or environment
-    /// was submitted.
+    /// Whether this frame draws no world: no instance, static world, decal, sky, environment or
+    /// full-screen multiply was submitted.
     pub fn is_empty(&self) -> bool {
         self.instance_count() == 0
             && self.multimeshes.is_empty()
@@ -1285,6 +1291,8 @@ impl Scene {
             && self.decals.is_empty()
             && self.sky.is_none()
             && self.environment.is_none()
+            && self.multiply.alpha == 0.0
+            && self.scene_multiply.is_none()
     }
     /// Clears per-frame submissions and overrides but keeps the selected world, GI bake and
     /// lifetime statistics. Call [`Self::clear_world`] to remove the world.

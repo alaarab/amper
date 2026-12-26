@@ -15,14 +15,14 @@ change a JSON key.
 
 ### Added
 
-- `Game::slow_still_menus`, `Input::in_match`, `Ui::is_still`, `Scene::is_empty`, `Vfx::is_idle` and
-  `Assets::is_loading`.
+- `Game::slow_still_menus`, `Input::in_match`, `Ui::is_still`, `Scene::is_empty`, `Scene::background`, `Vfx::is_idle`
+  and `Assets::is_loading`.
 
 ### Changed
 
 - A phone draws a still menu at 30 frames per second instead of 60, to save battery and heat. The first touch, key or
   change on the screen brings the full rate back at once. It never happens in a match, while a scene, target or effect
-  is drawn, while a text field is edited or while something loads.
+  is drawn, while a text field is edited, while a controller is in use or while something loads.
 
 ## [0.3.25] - 2026-12-26
 

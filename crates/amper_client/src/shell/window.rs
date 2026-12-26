@@ -2261,6 +2261,8 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
         if !block_edits {
             live.runtime.begin_ios_input();
         }
+        let auto = live.confirm.applied().frame_cap_auto;
+        live.runtime.watch_still_menu(self.phone && auto);
         live.runtime.frame(
             &mut live.clock,
             &mut self.traces.borrow_mut(),
