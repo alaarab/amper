@@ -21,6 +21,7 @@ change a JSON key.
   `SceneGpu::scene_depth` only in the frame that hands it over, and compare it before it reuses a bind group.
 - An effect recipe with a mesh box whose material the recipe does not have no longer loads, and the error names it. Such
   a box was never drawn.
+- A pack with changed bytes no longer loads. If one of your packs reports a checksum that does not match, pack it again.
 
 ### Added
 
@@ -290,6 +291,15 @@ change a JSON key.
 - Floating numbers stay visible when rounding a very large scale up to the next font size would overflow.
 - Scrolling through more letters than fit on screen no longer keeps a growing list of missing letters in memory.
 - Drawing a smaller world immediately after dropping a large one now frees the large world's buffers.
+- A damaged font whose stored glyph box is empty or inside out, or which states no units per em, no longer reads outside
+  memory. That glyph is drawn without its distance field.
+- Packs compare the checksums they always carried. A damaged file now ends with an error that names it, instead of
+  loading with wrong pixels or shapes. Compressed data without a checksum loads as before.
+- Packs whose bounds are inside out are refused.
+- A GLB that claims to be shorter than its own header gives an error instead of a panic in development builds.
+- When the list of an unfinished terrain save cannot be read, the error names that file.
+- On Linux and macOS, a terrain save now also writes its folder to disk, so a power cut cannot keep only part of its
+  renames.
 
 ## [0.3.26] - 2026-12-26
 

@@ -233,13 +233,31 @@ pub fn generate_painted(
     write(root.join("regions.json"), &index)
 }
 
+/// Makes renames in `dir` last through a power cut, where the system can. Windows has no such call.
+fn sync_dir(dir: &Path) {
+    if cfg!(unix)
+        && let Ok(dir) = fs::File::open(dir)
+    {
+        let _ = dir.sync_all();
+    }
+}
+
 // All replacements exist before publishing the journal. A missing staged
 // file during replay means its rename already completed.
 fn recover(root: &Path) -> io::Result<()> {
     let journal = root.join("pending.json");
     if journal.try_exists()? {
-        let keys: Vec<Key> =
-            serde_json::from_reader(io::BufReader::new(fs::File::open(&journal)?))?;
+        // The staged pages stay beside it, so nothing here is deleted on a guess.
+        let named = |error: io::Error| {
+            let path = journal.display();
+            let text = format!("{path}: the list of an unfinished save cannot be read: {error}");
+            io::Error::new(error.kind(), text)
+        };
+        let list = fs::File::open(&journal).map_err(named)?;
+        let keys: Vec<Key> = serde_json::from_reader(io::BufReader::new(list))
+            .map_err(|error| named(error.into()))?;
+        // The journal must last before the first page moves, and every page before the journal goes.
+        sync_dir(root);
         for key in keys {
             let path = file(root, key);
             let staged = path.with_extension("next");
@@ -247,6 +265,7 @@ fn recover(root: &Path) -> io::Result<()> {
                 fs::rename(staged, path)?
             }
         }
+        sync_dir(root);
         fs::remove_file(journal)?;
     }
     Ok(())
