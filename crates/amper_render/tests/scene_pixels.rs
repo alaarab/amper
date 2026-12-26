@@ -618,7 +618,7 @@ fn two_primitives_follow_the_winding_of_their_own_joint() -> Result<(), Error> {
     let gpu = GpuCx::new(&device, &queue);
     let mut setup = RenderSetup::default();
     setup.set_clear_color([0., 0., 0., 1.]);
-    // Both squares start on the right. Only joint 1 moves its square to the left.
+    // The squares start on the right. Joint 1 reflects them to the left.
     let mut model = primitives::plane();
     let mesh = &mut model.meshes[0];
     mesh.skinned = true;
@@ -629,10 +629,23 @@ fn two_primitives_follow_the_winding_of_their_own_joint() -> Result<(), Error> {
     }
     square.bounds.min.x += 0.5;
     square.bounds.max.x += 0.5;
-    for weights in [[255, 0, 0, 0], [0, 255, 0, 0]] {
+    // Leave vertex zero unused and give it the opposite winding.
+    square.vertices.insert(0, square.vertices[0]);
+    square.indices = amper_assets::Indices::U32(square.indices.iter().map(|i| i + 1).collect());
+    for weights in [[255, 0, 0, 0], [0, 255, 0, 0], [32, 223, 0, 0]] {
         let mut part = square.clone();
-        for v in &mut part.vertices {
+        part.vertices[0].weights = [weights[1], weights[0], 0, 0];
+        for v in &mut part.vertices[1..] {
             v.weights = weights;
+        }
+        // The mixed strip sits below both squares. Its first influence
+        // preserves winding but the weighted result reverses it.
+        if weights[0] == 32 {
+            for v in &mut part.vertices {
+                v.position[2] = 0.75 + 0.4 * v.position[2];
+            }
+            part.bounds.min.z = 0.55;
+            part.bounds.max.z = 0.95;
         }
         mesh.primitives.push(part);
     }
@@ -668,6 +681,11 @@ fn two_primitives_follow_the_winding_of_their_own_joint() -> Result<(), Error> {
                 "missing square at {x} for {rig:?}, {root:?}"
             );
         }
+        let x = if root == mirror { 12 } else { -12 };
+        assert!(
+            at(&pixels, x, 24)[0] > 150,
+            "missing mixed strip for {rig:?}, {root:?}"
+        );
     }
     Ok(())
 }
