@@ -1298,7 +1298,7 @@ impl<G: Game> Runtime<G> {
                 targets: &mut self.targets,
                 target_generation: &mut self.target_generation,
                 scene_capacity: self.scene_capacity,
-                scene_budget,
+                scene_budget: preset.instance_budget(),
                 timelines: &mut self.timelines,
                 world_ui: self.ui.world(),
                 input: &self.input,
