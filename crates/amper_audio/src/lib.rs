@@ -938,6 +938,9 @@ impl Audio {
     fn output_enabled(&mut self) {
         let running = self.output.as_mut().and_then(|output| output.running());
         self.ready = running.unwrap_or(true);
+        if let Some(output) = &mut self.output {
+            output.acknowledge();
+        }
         self.unlocked = true;
         self.wants_output = true;
     }
@@ -2365,6 +2368,10 @@ impl Audio {
             // Waits for clips that are still decoding instead of rejecting the request on unlock.
             self.flush_pending_music();
             self.apply_volumes();
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(output) = &mut self.output {
+                output.acknowledge();
+            }
         } else {
             self.score.stopped = Some(self.now);
             let mut dropped = 0;

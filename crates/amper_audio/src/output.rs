@@ -692,6 +692,12 @@ pub(crate) mod offline {
             self.manager.backend_mut().running()
         }
 
+        pub(crate) fn acknowledge(&mut self) {
+            if let Render::Device(speaker) = self.manager.backend_mut() {
+                speaker.acknowledge();
+            }
+        }
+
         /// [`Render::rest`] of this output's backend.
         pub(crate) fn rest(&mut self, resting: bool) {
             self.manager.backend_mut().rest(resting);

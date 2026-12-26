@@ -126,6 +126,8 @@ impl Loan {
         }
         if self.renderer.is_none()
             && let Ok(mut place) = shared.renderer.try_lock()
+            && shared.live.load(Ordering::SeqCst) == self.line.number
+            && shared.known.load(Ordering::SeqCst) == self.line.number
         {
             self.renderer = place.take();
         }
@@ -454,8 +456,14 @@ impl Speaker {
             return false;
         }
         self.seen.store(live, Ordering::Relaxed);
-        self.shared.known.store(live, Ordering::SeqCst);
         true
+    }
+
+    /// Release only the observed stream, once its recovery commands are queued.
+    pub(crate) fn acknowledge(&self) {
+        self.shared
+            .known
+            .store(self.seen.load(Ordering::Relaxed), Ordering::SeqCst);
     }
 
     #[cfg(any(target_os = "ios", test))]
@@ -780,6 +788,36 @@ mod tests {
         assert!(audio.has_output());
         assert_eq!(audio.active_voices(Bus::Master), 1);
         same(&fake.loud().unwrap(), &alone);
+    }
+
+    #[test]
+    fn a_replacement_waits_for_music_commands_and_a_retired_stream_cannot_borrow() {
+        let fake = Fake::with("headset");
+        let mut audio = audio(&fake);
+        audio.music(audio.sound("theme"), 0.0);
+        fake.loud().unwrap();
+        fake.unplug();
+        frame(&mut audio, 1.0);
+        audio.music(audio.sound("hum"), 0.0);
+        fake.plug("speaker", 48_000);
+        check(&mut audio);
+        assert_eq!(audio.output.as_mut().unwrap().running(), Some(true));
+        assert_eq!(fake.loud().unwrap(), [0.0; 256]);
+        audio.output_running(true);
+        assert!(audio.pending_music.is_none());
+        fake.unplug();
+        assert_eq!(fake.loud().unwrap(), [0.0; 256]);
+        assert!(
+            fake.0
+                .lock()
+                .unwrap()
+                .stream
+                .as_ref()
+                .unwrap()
+                .0
+                .renderer
+                .is_none()
+        );
     }
 
     #[test]
