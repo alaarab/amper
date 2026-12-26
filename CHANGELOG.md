@@ -14,6 +14,7 @@ change a JSON key.
 - Virtual lists can scroll past the first 2,048 items while keeping at most 2,048 rows at a time.
 - Moving up in a virtual list reveals the preceding row, and Tab follows the displayed order after a reorder.
 - Controls in removed rows can no longer change shared values before the next layout.
+- Percentage-height virtual lists fill their viewport on the first frame and as soon as their parent grows.
 
 ## [0.3.25] - 2026-12-26
 

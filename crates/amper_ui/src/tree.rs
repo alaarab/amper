@@ -785,6 +785,8 @@ struct Dom {
     root: usize,
     tick: u64,
     row_slots: IdMap<RowKey, Option<usize>>,
+    /// List, model length and rows selected before the parent was measured.
+    virtual_windows: Vec<(usize, usize, Range<usize>)>,
     #[cfg(test)]
     direct_matches: usize,
     dirty: bool,
@@ -802,6 +804,7 @@ impl Dom {
             root: 0,
             tick: 0,
             row_slots: IdMap::new(),
+            virtual_windows: Vec::new(),
             #[cfg(test)]
             direct_matches: 0,
             tab: 0,
@@ -973,7 +976,28 @@ impl Dom {
         }
     }
 
-    fn calculate(&mut self, doc: &Compiled, cx: &mut Build<'_>) -> bool {
+    fn calculate(&mut self, doc: &Compiled, cx: &mut Build<'_>) -> usize {
+        if !self.layout_pass(doc, cx) {
+            return 0;
+        }
+        // A parent can grow through bindings or flex layout without a resize.
+        // Only repeat layout if the measured viewport needs a different window.
+        let changed = self.virtual_windows.iter().any(|(i, len, window)| {
+            let list = &self.instances[*i];
+            let height = self.tree.layout(list.node).unwrap().size.height;
+            let row = doc.nodes[list.def].row_height.unwrap();
+            let scroll = list.scroll.min((list.content_extent - height).max(0.));
+            height > 0. && virtual_rows(*len, row, height, scroll) != *window
+        });
+        if changed {
+            cx.resized = false;
+            return 1 + usize::from(self.layout_pass(doc, cx));
+        }
+        1
+    }
+
+    fn layout_pass(&mut self, doc: &Compiled, cx: &mut Build<'_>) -> bool {
+        self.virtual_windows.clear();
         self.tick = self.tick.wrapping_add(1);
         self.sync(doc, self.root, cx.model, None, cx);
         if !self.dirty && !cx.resized {
@@ -1353,7 +1377,12 @@ impl Dom {
         let window = if let Some(height) = spec.row_height {
             // Before layout, the cached height still belongs to the previous size class.
             let height_override = if stale || cx.resized {
-                self.tree.style(node).unwrap().size.height.into_option()
+                let dimension = self.tree.style(node).unwrap().size.height;
+                if i == self.root && !spec.style.size.height.is_auto() {
+                    dimension.resolve_to_option(cx.viewport.y / cx.scale, |_, _| 0.0)
+                } else {
+                    dimension.into_option()
+                }
             } else {
                 None
             };
@@ -1379,7 +1408,11 @@ impl Dom {
                 self.dirty = true;
             }
             self.instances[i].content_extent = extent;
-            virtual_rows(models.len(), height, list_height, self.instances[i].scroll)
+            let window = virtual_rows(models.len(), height, list_height, self.instances[i].scroll);
+            if spec.style.size.height.into_option().is_none() && !spec.style.size.height.is_auto() {
+                self.virtual_windows.push((i, models.len(), window.clone()));
+            }
+            window
         } else {
             0..models.len().min(MAX_ROWS)
         };
@@ -2946,7 +2979,7 @@ impl Ui {
                 resized: resized || restyled,
                 focus: screen.focus,
             };
-            self.stats.layout_passes += usize::from(screen.dom.calculate(&screen.doc, &mut build));
+            self.stats.layout_passes += screen.dom.calculate(&screen.doc, &mut build);
             let parent = Placed {
                 screen: id,
                 i: screen.dom.root,
@@ -5284,6 +5317,63 @@ mod paint_tests {
         assert_eq!(ui.values().bool(enabled), Some(false));
         assert_eq!(ui.values().text(label), Some(""));
         assert!(ui.actions().is_empty());
+    }
+
+    #[test]
+    fn a_percentage_list_fills_the_root_in_one_pass() {
+        let mut ui = Ui::default();
+        let rows = ui.model().declare("rows", Kind::List);
+        ui.model().set_len(rows, 50);
+        let json = br#"{"screen":"menu","layer":"menu","root":{"list":{
+            "bind":"rows","row_height":40,"style":{"size":[300,"100%"]},
+            "item":{"button":{}}}}}"#;
+        let menu = ui
+            .load_screen(&DataPath::from_bytes("rows.json", &json[..], 0))
+            .unwrap();
+        ui.push(menu);
+        ui.layout([2560, 1440]);
+        let point = Vec2::new(20., 1420.);
+        let last = ui.hit_placed(point).unwrap();
+        assert_eq!(ui.instance(last).repeated, Some(35));
+        assert_eq!(ui.stats.layout_passes, 1);
+        ui.input(UiInput::Pointer(point));
+        assert!(ui.input(UiInput::Scroll(40.)));
+        ui.layout([2560, 1440]);
+        assert_eq!(ui.stats.layout_passes, 1);
+        assert_eq!(
+            ui.instance(ui.hit_placed(point).unwrap()).repeated,
+            Some(36)
+        );
+        ui.layout([2560, 1440]);
+        assert_eq!(ui.stats.layout_passes, 0);
+    }
+
+    #[test]
+    fn a_percentage_list_fills_its_parent_as_soon_as_it_grows() {
+        let mut ui = Ui::default();
+        let rows = ui.model().declare("rows", Kind::List);
+        ui.model().set_len(rows, 50);
+        let height = ui.model().declare("height", Kind::Float);
+        ui.model().set_f32(height, 80.);
+        let json = br#"{"screen":"menu","layer":"menu","root":{"box":{
+            "style":{"size":[300,80]},"position_bind":{"height":"height"},
+            "children":[{"list":{"bind":"rows","row_height":40,
+                "style":{"size":[300,"100%"]},"item":{"button":{}}}}]}}}"#;
+        let menu = ui
+            .load_screen(&DataPath::from_bytes("rows.json", &json[..], 0))
+            .unwrap();
+        ui.push(menu);
+        ui.layout([2560, 1440]);
+        let point = Vec2::new(20., 780.);
+        assert!(ui.hit(point).is_none());
+        ui.model().set_f32(height, 800.);
+        ui.layout([2560, 1440]);
+        assert_eq!(
+            ui.instance(ui.hit_placed(point).unwrap()).repeated,
+            Some(19)
+        );
+        ui.layout([2560, 1440]);
+        assert_eq!(ui.stats.layout_passes, 0);
     }
 
     #[test]
