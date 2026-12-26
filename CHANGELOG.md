@@ -134,6 +134,7 @@ change a JSON key.
   without its distance field.
 - Packs compare the checksums they always carried. A damaged file now ends with an error that names it, instead of
   loading with wrong pixels or shapes. Compressed data without a checksum loads as before.
+- Packs whose bounds are inside out, or whose bounds, material or texture coordinate numbers are too large, are refused.
 
 ## [0.3.26] - 2026-12-26
 
