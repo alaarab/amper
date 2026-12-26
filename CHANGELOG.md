@@ -192,7 +192,7 @@ change a JSON key.
 - Coincident opaque instances keep their submission order when their winding differs.
 - Skinned primitives keep their visible side when a weighted joint reflects them in either palette space.
 - Flattened objects keep the same visible face as the projection direction changes.
-- Collapsing a joint no longer hides a mirrored primitive when another sampled joint blend still has volume.
+- Collapsing joints to hide a part of a mirrored character no longer turns the rest of the primitive inside out.
 - A skinned primitive with a short palette is skipped before it can read another rig’s joints.
 - Alternating mirrored instances share velocity draws and batch by winding in order-independent shadow passes.
 - The shadow of a lamp is drawn again only where something changed. All faces of all lamps were drawn in every frame.

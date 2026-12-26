@@ -4005,6 +4005,15 @@ impl SkinBlends {
 
     fn mirrored(&self, root: Mat4, joints: &[Mat4]) -> bool {
         use amper_assets::occlusion::mirrored;
+        // None if neither sign of the volume clears the tolerance.
+        let side = |mut placed: Mat4| {
+            if mirrored(&placed) {
+                return Some(true);
+            }
+            // A positive volume becomes negative when one axis flips.
+            placed.x_axis = -placed.x_axis;
+            mirrored(&placed).then_some(false)
+        };
         for (indices, weights) in self.candidates {
             if weights == [0; 4] {
                 break;
@@ -4016,18 +4025,16 @@ impl SkinBlends {
                     blend += joints[usize::from(index)] * (f32::from(weight) / total);
                 }
             }
-            let mut placed = root * blend;
-            if mirrored(&placed) {
-                return true;
-            }
-            // A positive volume becomes negative when one axis flips. If
-            // neither sign clears the same tolerance, try the next blend.
-            placed.x_axis = -placed.x_axis;
-            if mirrored(&placed) {
-                return false;
+            if let Some(mirrored) = side(root * blend) {
+                return mirrored;
             }
         }
-        false
+        // All of them belong to a hidden part. Ask the joints the rest can follow.
+        joints
+            .iter()
+            .take(self.required_joints)
+            .find_map(|joint| side(root * *joint))
+            .unwrap_or(false)
     }
 }
 
@@ -4051,6 +4058,22 @@ fn collapsed_or_unweighted_corners_do_not_choose_the_visible_face() {
         assert!(skin.mirrored(root, &joints));
         assert!(!skin.mirrored(Mat4::IDENTITY, &joints));
     }
+    // A hidden part with more blends than the samples hold comes first.
+    let seen = part.vertices[3..].to_vec();
+    part.vertices.truncate(3);
+    part.vertices.extend_from_within(..);
+    for (weight, v) in (1..).zip(&mut part.vertices) {
+        v.joints = [0, 2, 0, 0];
+        v.weights = [255 - weight, weight, 0, 0];
+    }
+    part.vertices.extend(seen);
+    part.indices = Indices::U16((0..9).collect());
+    let hidden = Mat4::from_scale(glam::Vec3::ZERO);
+    let joints = [hidden, Mat4::IDENTITY, hidden];
+    let skin = SkinBlends::new(part, &[]);
+    assert!(skin.mirrored(root, &joints));
+    assert!(!skin.mirrored(Mat4::IDENTITY, &joints));
+    assert!(!skin.mirrored(root, &[hidden; 3]));
 }
 
 impl GpuPrimitive {
