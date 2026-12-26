@@ -5,7 +5,7 @@ All notable changes to Amper are recorded here. The format follows
 follow semantic versioning yet: one release may rename a method, add a field or
 change a JSON key.
 
-## [Unreleased]
+## [0.3.28]
 
 Games stall far less while they load. In our test, loading a 101 MB pack, the longest frame fell from 118 to 21 ms. That
 was on a computer with a software renderer, so other devices will show other numbers.
