@@ -332,6 +332,11 @@ impl Instance {
         self.colour
     }
 
+    /// Whether the scene may hide this quad, for world UI.
+    pub(crate) fn hidden_by_scene(&self) -> bool {
+        self.parameters[3] >= 0.0
+    }
+
     pub(crate) fn is_glyph(&self) -> bool {
         matches!(self.parameters[0], 1.0 | 2.0 | 6.0 | 7.0)
     }
