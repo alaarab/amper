@@ -44,6 +44,7 @@ prepare large ones on the loading screen:
 - the models of a static world,
 - what a render target draws, because you may draw it only once,
 - a new version of a model that is already on screen,
+- models you name in `RenderSetup::prewarm_models` or `cx.shell.prewarm_models`,
 - everything in a capture, and in a headless run unless the game sets a budget.
 
 Once the complete model is uploaded, the loader frees its copies of the vertices and indices,
