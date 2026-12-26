@@ -128,6 +128,9 @@ change a JSON key.
   pop drew the whole alphabet, and numbers with `features` were shaped again in every frame.
 - Damage numbers in a theme's `number_style` share the digits of a few sizes, whatever `Number::scale` a game gives
   them. Each pixel size drew its own digits, which pushed other text out of memory again and again in a fight.
+- A static world that is on screen while its models still load shows new ones every 100 ms, and at once when the last
+  one is there. It was sorted and uploaded as a whole for each model that arrived. Captures and headless runs without
+  an upload budget still show each model in the next frame.
 - New text no longer stays without letters while older text on screen keeps every letter page in use. It was most likely
   with Chinese, Japanese or Korean names, several sizes, and in browsers, where the pages are smaller.
 - When the pages for letters are full, they are emptied in turn. It was always the first one, which holds the letters of

@@ -43,6 +43,9 @@ These upload at once, whatever their size:
 - a new version of a model that is already on screen,
 - everything in a capture, and in a headless run unless the game sets a budget.
 
+A static world on screen shows models that arrive every 100 ms, and at once when none is missing any more, because
+each time the whole world is sorted and uploaded again. A replaced model or world shows in the next frame.
+
 ## What unloading frees
 
 - The meshes and textures, in ordinary and in graphics memory.
