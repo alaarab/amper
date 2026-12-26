@@ -248,6 +248,24 @@ Run `cargo test --locked -p amper_client --example browser_check -- --nocapture`
 to compare the 256×256 test quad. Its BC7, opaque BC1 and RGBA8 packs measured
 67,213, 34,319 and 254,432 bytes respectively. The base mips take 65,536,
 32,768 and 262,144 bytes before driver allocation overhead.
+
+### Textures for phones
+
+Phones without BC show BC textures at half resolution: every iPhone before the
+A17 Pro and most Android phones. Their graphics chips read ASTC. `amper pack --color-encoding
+astc` stores color and data in 5×5 blocks and normal maps in 4×4 blocks, at 5.1
+and 8 bits a texel. Use `astc4x4` for a model on which 5×5 shows. Pack from the
+original images, because ASTC made from BC keeps the errors of both.
+
+Sides of 64 texels and more shrink to a multiple of the block, 1024 to 1020 for
+5×5. Smaller textures use 4×4 blocks. Texture coordinates do not change.
+
+The encoder is Arm's `astcenc` (Apache-2.0, https://github.com/ARM-software/astc-encoder).
+Install it on the machine that packs, on `PATH` or named in `AMPER_ASTCENC`. The
+engine does not contain it and games do not ship it. Without it the tool prints a
+warning and packs BC7. A device without ASTC decodes the pack to half-resolution
+RGBA8. So does a browser that does not offer ASTC. Give desktop builds BC packs.
+
 ## Browser load timing
 
 Enable the client feature `load-profile` (included in `dev`) on wasm. Read

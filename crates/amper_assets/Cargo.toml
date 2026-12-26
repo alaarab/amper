@@ -30,6 +30,7 @@ gltf.workspace = true
 bytemuck.workspace = true
 ktx2.workspace = true
 ruzstd.workspace = true
+texture2ddecoder = "0.1.2"
 png.workspace = true
 serde.workspace = true
 serde_json.workspace = true
