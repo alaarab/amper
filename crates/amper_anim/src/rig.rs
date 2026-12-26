@@ -27,7 +27,8 @@ pub(crate) struct Rig {
     fallback_lean: Option<Lean>,
     use_look: bool,
     look_turn: Vec3,
-    velocity: Vec3,
+    /// The last measured velocity. A rig that was just put down has none.
+    velocity: Option<Vec3>,
     initialized: bool,
 }
 
@@ -156,7 +157,7 @@ impl Rig {
             fallback_lean,
             use_look: config.look,
             look_turn: Vec3::ZERO,
-            velocity: Vec3::ZERO,
+            velocity: None,
             initialized: false,
         })
     }
@@ -341,14 +342,16 @@ impl Rig {
             }
         });
 
-        let acceleration = param(graph.acceleration).unwrap_or_else(|| {
-            if world_dt > 0.0 && tracked {
-                ((raw_velocity - self.velocity).dot(facing) / world_dt).clamp(-40.0, 40.0)
-            } else {
-                0.0
+        let acceleration = param(graph.acceleration).unwrap_or_else(|| match self.velocity {
+            Some(last) if world_dt > 0.0 && tracked => {
+                ((raw_velocity - last).dot(facing) / world_dt).clamp(-40.0, 40.0)
             }
+            _ => 0.0,
         });
-        self.velocity = raw_velocity;
+        // A frame without time measures nothing and leaves the last velocity.
+        if world_dt > 0.0 || !tracked {
+            self.velocity = tracked.then_some(raw_velocity);
+        }
         skeleton.globals(&self.pose, root, &mut self.global);
         let mut lean_changed = false;
         // The bound per-unit preset, or the model's own legs when the rig names none.

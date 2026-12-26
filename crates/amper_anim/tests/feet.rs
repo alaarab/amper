@@ -349,3 +349,42 @@ fn a_rig_without_a_size_for_a_frame_gets_its_legs_back() -> Result<(), Error> {
     }
     Ok(())
 }
+
+#[test]
+fn a_runner_that_comes_back_into_sight_does_not_lean() -> Result<(), Error> {
+    let mut stage = Stage::new(
+        br#"{"graph":"lean",
+            "lean":{"chest":{"Bob":0,"Sway":0,"Chest":20,"StopPitch":0,"StopTime":0.4,
+                "StopReach":0,"StartReach":0}},
+            "layers":[
+                {"name":"base","timeline":"world","states":{"run":{"clip":"stand","loop":true}}},
+                {"name":"act","timeline":"world","driven":true}]}"#,
+    )?;
+    let rig = stage.add(RigConfig {
+        lean: Some("chest".into()),
+        ..Default::default()
+    });
+    let mut speed = 4.0;
+    let mut z = 0.0;
+    let mut most = |stage: &mut Stage, speed: f32, frames: usize| {
+        let mut most = 0.0_f32;
+        for _ in 0..frames {
+            z += speed * STEP;
+            stage.place(rig, Vec3::Z * z);
+            stage.step(1);
+            let chest = stage.anim.pose(rig).expect("pose").rotations[SPINE];
+            most = most.max(chest.to_scaled_axis().length());
+        }
+        most
+    };
+    // Its first frames count too: nobody saw it start.
+    assert!(most(&mut stage, speed, 10) < 0.02);
+    stage.anim.rig(rig).set_seen(false);
+    most(&mut stage, speed, 10);
+    stage.anim.rig(rig).set_seen(true);
+    assert!(most(&mut stage, speed, 10) < 0.02);
+    // A change of speed that was seen still leans the chest.
+    speed += 0.5;
+    assert!(most(&mut stage, speed, 1) > 0.2);
+    Ok(())
+}
