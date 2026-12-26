@@ -2,7 +2,7 @@
 use crate::{
     LayerFrame, OVERLAY_QUEUE,
     layers::{Draw, random},
-    recipe::{Blend, Count, Layer, Priority},
+    recipe::{Blend, Count, Layer, Priority, QuadLayer, Recipe},
 };
 use amper_render::{
     GpuCx, Preset, SceneGpu, TransparentDraw,
@@ -225,6 +225,38 @@ pub(super) struct Emitters {
     resources: Option<Resources>,
 }
 
+pub(super) fn needs_pipelines(recipe: &Recipe) -> bool {
+    recipe.layers.iter().any(|layer| {
+        eligible(recipe, layer).is_some_and(|(l, _, _)| {
+            !matches!(l.count, Some(Count::Fixed(0) | Count::Range([0, 0])))
+        })
+    })
+}
+
+fn eligible<'a>(recipe: &Recipe, layer: &'a Layer) -> Option<(&'a QuadLayer, &'a Options, bool)> {
+    let (l, stream) = match layer {
+        Layer::Burst(l) => (l, false),
+        Layer::Emitter(l) => (l, true),
+        _ => return None,
+    };
+    let o = l.gpu.as_deref()?;
+    if recipe.priority > Priority::Minor
+        || l.common.queue(recipe.draw_order) >= OVERLAY_QUEUE
+        || recipe.is_bound()
+        || l.volume.is_some()
+        || l.shader.is_some()
+        || l.texture.is_some()
+        || matches!(l.motion.as_deref(), Some("swirl" | "pulse"))
+        || l.primitive
+            .as_deref()
+            .or(l.shape.as_deref())
+            .is_some_and(|s| !matches!(s, "core" | "glow" | "burst" | "Focus"))
+    {
+        return None;
+    }
+    Some((l, o, stream))
+}
+
 fn budgets(p: Preset) -> (u32, u32) {
     match p {
         Preset::Medium => (262144, 4096),
@@ -242,12 +274,16 @@ impl Emitters {
             r.slots.clear();
         }
         self.reset(preset);
+        self.enabled = Self::supported(device);
+    }
+
+    pub(super) fn supported(device: &Device) -> bool {
         let l = device.limits();
-        self.enabled = l.max_compute_workgroup_size_x >= 128
+        l.max_compute_workgroup_size_x >= 128
             && l.max_compute_invocations_per_workgroup >= 128
             && l.max_storage_buffers_per_shader_stage >= 3
             && l.max_storage_buffer_binding_size >= 50331648
-            && l.max_compute_workgroups_per_dimension >= 8192;
+            && l.max_compute_workgroups_per_dimension >= 8192
     }
 
     /// Clears jobs, draw metadata and drop counts and restores the preset budgets.
@@ -267,29 +303,13 @@ impl Emitters {
     /// Claims eligible decorative layers for GPU processing, including budget drops. False asks
     /// the CPU to draw the layer.
     pub fn collect(&mut self, d: &Draw<'_>, layer: &Layer, f: LayerFrame, index: usize) -> bool {
-        if !self.enabled
-            || f.queue >= OVERLAY_QUEUE
-            || d.recipe.priority > Priority::Minor
-            || d.recipe.is_bound()
-        {
+        if !self.enabled {
             return false;
         }
-        let (l, stream) = match layer {
-            Layer::Burst(l) => (l, false),
-            Layer::Emitter(l) => (l, true),
-            _ => return false,
+        let Some((l, o, stream)) = eligible(d.recipe, layer) else {
+            return false;
         };
-        let Some(o) = &l.gpu else { return false };
-        if l.volume.is_some()
-            || l.shader.is_some()
-            || l.texture.is_some()
-            || (stream && d.at.radius.is_some())
-            || matches!(l.motion.as_deref(), Some("swirl" | "pulse"))
-            || l.primitive
-                .as_deref()
-                .or(l.shape.as_deref())
-                .is_some_and(|s| !matches!(s, "core" | "glow" | "burst" | "Focus"))
-        {
+        if stream && d.at.radius.is_some() {
             return false;
         }
         let seed = d.instance.spawn.seed;
@@ -687,6 +707,15 @@ impl Emitters {
             &self.draws
         }
     }
+
+    pub(super) fn ensure_resources(&mut self, g: &GpuCx<'_>, scene: &SceneGpu<'_>) {
+        if self.resources.as_ref().is_none_or(|r| {
+            r.device != *g.device || r.preset != scene.preset || r.depth != scene.depth_format
+        }) {
+            self.resources = Some(Resources::new(g, scene.preset, scene.depth_format));
+        }
+    }
+
     /// Combines CPU and GPU draws and reports bytes transferred for particle inputs.
     pub fn upload(
         &mut self,
@@ -698,11 +727,7 @@ impl Emitters {
             return 0;
         }
         self.draws.extend_from_slice(cpu);
-        if self.resources.as_ref().is_none_or(|r| {
-            r.device != *g.device || r.preset != scene.preset || r.depth != scene.depth_format
-        }) {
-            self.resources = Some(Resources::new(g, scene.preset, scene.depth_format));
-        }
+        self.ensure_resources(g, scene);
         let r = self.resources.as_mut().unwrap();
         r.slots.truncate(self.jobs.len());
         let mut bytes = 0;

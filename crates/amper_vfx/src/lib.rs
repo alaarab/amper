@@ -941,7 +941,8 @@ impl Default for Vfx {
 }
 
 impl Vfx {
-    /// Applies to built-in burst, stream and volume particles.
+    /// Applies to built-in bursts, streams and volumes simulated on the CPU.
+    /// GPU simulation ignores lighting and soft intersection fades.
     pub fn set_particle_settings(&mut self, settings: ParticleSettings) {
         self.batch.particles = settings;
     }
@@ -1182,6 +1183,7 @@ impl Vfx {
     }
 
     /// Upload registered atlases and exercise quad pipelines through the renderer's scene pass.
+    /// Also builds particle pipelines for eligible recipes on devices with compute support.
     /// Call during loading, after registration and renderer creation, with its output format.
     pub fn warmup(
         &mut self,
@@ -1243,7 +1245,9 @@ impl Vfx {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("VFX warmup"),
             });
-        let mut warmup = batch::Warmup(&mut self.batch);
+        let particles =
+            self.recipes.values().any(gpu::needs_pipelines) && gpu::Emitters::supported(gpu.device);
+        let mut warmup = batch::Warmup(&mut self.batch, particles.then_some(&mut self.compute));
         let result = renderer.encode_warmup(
             gpu,
             &mut encoder,

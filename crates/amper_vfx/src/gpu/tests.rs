@@ -74,6 +74,7 @@ fn fallback_and_priority() -> Result<(), Error> {
             serde_json::to_vec(&source)?,
             0,
         ))?;
+        assert!(!fx.recipes.values().any(needs_pipelines), "{source}");
         fx.compute.reset(Preset::High);
         fx.build_quads(&view, Preset::High);
         assert_eq!(fx.gpu_particle_slots(), 0, "{source}");
@@ -157,6 +158,14 @@ fn render(counts: &[u32], alpha: bool, frames: u32) -> Result<(), Error> {
         let mut total = Duration::ZERO;
         let mut previous = None;
         let bench = frames > 2;
+        if !bench {
+            let before = gpu.collector.counts();
+            fx.warmup(&gpu, &mut renderer, format)?;
+            let warmed = gpu.collector.counts();
+            assert_eq!(warmed.compute, before.compute + 2);
+            assert!(fx.compute.resources.as_ref().unwrap().slots.is_empty());
+        }
+        let warmed = gpu.collector.counts();
         for iteration in 0..=frames {
             // wall-clock: real time for the ignored completed-frame benchmark only.
             let start = bench.then(Instant::now);
@@ -179,6 +188,10 @@ fn render(counts: &[u32], alpha: bool, frames: u32) -> Result<(), Error> {
                     ui: None,
                 },
             )?;
+            if !bench {
+                let after = gpu.collector.counts();
+                assert_eq!((after.compute, after.vfx), (warmed.compute, warmed.vfx));
+            }
             assert_eq!(fx.gpu_particle_slots(), count);
             assert!(fx.gpu_particle_bytes() < 56 * count.next_power_of_two() as u64 + 8192);
             let readback = (!bench).then(|| {

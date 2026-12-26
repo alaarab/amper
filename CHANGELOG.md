@@ -10,6 +10,7 @@ change a JSON key.
 ### Fixed
 
 - Trails keep their full length at high frame rates and when their clock slows down.
+- Warm-up now builds GPU particle pipelines when a loaded recipe and the device support them.
 
 ## [0.3.25] - 2026-12-26
 

@@ -154,7 +154,7 @@ struct Uniforms {
 }
 
 #[derive(Default, Clone, Copy, Debug)]
-/// Lighting and depth interaction for particle billboards.
+/// Lighting and depth interaction for particle billboards simulated on the CPU.
 pub struct ParticleSettings {
     /// Apply scene lighting to particle sprites.
     pub lit: bool,
@@ -722,12 +722,15 @@ impl Batch {
 /// Compiles each quad shader's colour pipelines during loading. The capture mask pipelines
 /// are left to their first use: only offline capture tools draw them, and warming them here
 /// would add their compile time to every player's startup.
-pub(crate) struct Warmup<'a>(pub &'a mut Batch);
+pub(crate) struct Warmup<'a>(pub &'a mut Batch, pub Option<&'a mut crate::gpu::Emitters>);
 
 impl PassContributor for Warmup<'_> {
     fn prepare(&mut self, _: &GpuCx<'_>, _: &FrameGpu<'_>) {}
 
     fn prepare_scene(&mut self, gpu: &GpuCx<'_>, frame: &FrameGpu<'_>, scene: &SceneGpu<'_>) {
+        if let Some(particles) = &mut self.1 {
+            particles.ensure_resources(gpu, scene);
+        }
         let batch = &mut self.0;
         batch.clear();
         batch.ensure_resources(gpu, scene);
