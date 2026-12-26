@@ -3744,7 +3744,10 @@ impl Renderer {
         for (slot, settings) in grids.into_iter().enumerate() {
             if let Some((wanted, debug)) = settings.filter(|(v, _)| v.budget_us > 0) {
                 let mut capture = frame.scene.gi_capture.as_ref().filter(|_| slot == 0);
+                let mut far = slot == 1 && frame.scene.gi_secondary.is_none();
                 if let Err(error) = wanted.validate() {
+                    // The cached volume keeps its role in the lighting blend.
+                    far = self.gi[slot].as_ref().is_some_and(|gi| gi.far);
                     if !std::mem::replace(&mut self.gi_warned[0], true) {
                         log::warn!("{error}, the last valid one stays: {wanted:?}");
                     }
@@ -3763,7 +3766,7 @@ impl Renderer {
                 }
                 if let Some(gi) = &mut self.gi[slot] {
                     gi.secondary = slot == 1;
-                    gi.far = slot == 1 && frame.scene.gi_secondary.is_none();
+                    gi.far = far;
                     gi.volume = volume;
                     // Explicit bakes cover every slot even at the smallest live budget.
                     if capture.is_some() {
@@ -9104,6 +9107,42 @@ pub(crate) mod shared_texture_tests {
             first, second,
             "two constructors on one setup share one GPU texture per shared Arc"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn an_invalid_room_keeps_automatic_far_lighting() -> Result<(), Error> {
+        use crate::gi::{DebugView, Volume};
+        let (device, queue) = device()?;
+        let gpu = GpuCx::new(&device, &queue);
+        let mut renderer = Renderer::new(
+            &gpu,
+            TextureFormat::Rgba8Unorm,
+            Preset::High,
+            &RenderSetup::default(),
+        )?;
+        let mut scene = Scene {
+            gi_open_world: true,
+            gi_volume: Some((Volume::default(), DebugView::Off)),
+            ..Default::default()
+        };
+        draw_test_view(&gpu, &mut renderer, &scene)?;
+        let far = renderer.gi[1].as_ref().unwrap();
+        assert!(far.far);
+        let spacing = far.volume.spacing;
+
+        scene.gi_secondary = Some(Volume {
+            spacing: 0.,
+            ..Default::default()
+        });
+        draw_test_view(&gpu, &mut renderer, &scene)?;
+        let kept = renderer.gi[1].as_ref().unwrap();
+        assert_eq!(kept.volume.spacing, spacing);
+        assert!(kept.far);
+
+        scene.gi_secondary = Some(Volume::default());
+        draw_test_view(&gpu, &mut renderer, &scene)?;
+        assert!(!renderer.gi[1].as_ref().unwrap().far);
         Ok(())
     }
 

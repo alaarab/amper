@@ -36,6 +36,8 @@
    probe spacings at the boundary. Scene traversal order chooses the primary
    volume. It controls debug display, sky and ray quality for both grids.
    Each volume has its own spacing, bounds, gain and budget.
+   If a room volume is invalid, the previous room or automatic far pair
+   keeps its coverage and blends as before.
 3. Profile a moving camera. The 32³ voxel grid has half a probe spacing
    per cell. Moving a rigid instance rebuilds its layer. Scrolling preserves overlapping cells and fills
    exposed strips. A changed terrain submission rebuilds its layer.

@@ -48,6 +48,7 @@ change a JSON key.
 - Scaling a perspective matrix by a small positive factor no longer removes the 60 m draw distance on Mobile.
 - More than 24 boxes in `Scene::gi_solids`, a box without thickness or an invalid GI volume no longer ends the game. The
   first 24 valid boxes are used and the last valid volume stays. The log names each case once.
+- An invalid second GI volume no longer makes distant probes override nearby lighting in an open world.
 - A page of streamed terrain no longer vanishes for some frames when it changes its detail while other models load.
   `Assets::publish_terrain` replaces the geometry that is drawn instead of unloading it first.
 - The interface gives picture memory back once enough pictures are unregistered, also in frames that draw no interface.
