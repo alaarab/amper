@@ -371,10 +371,9 @@ impl TextFields {
     /// Whether the player closed the keyboard since `focus`, such as with iPad's hide key.
     pub fn dismissed(&mut self) -> bool {
         // SAFETY: a UIResponder call on a live UITextField on the main thread.
-        let closed =
-            self.took_keyboard && !unsafe { msg_send![&*self.fields[0], isFirstResponder] };
-        self.took_keyboard &= !closed;
-        closed
+        let has_it: bool = unsafe { msg_send![&*self.fields[0], isFirstResponder] };
+        // The keyboard may also come up after `focus` was told no.
+        std::mem::replace(&mut self.took_keyboard, has_it) && !has_it
     }
 
     /// Whether an input method is composing text it has not committed.
