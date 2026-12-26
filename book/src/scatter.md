@@ -52,7 +52,8 @@
    both axes for each cell, including the effect of depth changes near
    the screen edges. Missing levels use the nearest available
    mesh. Each rigid mesh keeps one packed GPU stream. Replacing the Arc
-   rebuilds it. Loading models does not. The two payload vectors hold colour
+   uploads the new placements and can reuse a buffer of the same size.
+   Loading unrelated models leaves the stream alone. The two payload vectors hold colour
    and custom data. Use the main camera for this path. Budget 116 bytes
    per placement per rigid mesh, including meshes in other detail levels.
    For example, 10,000 placements across three one-mesh levels use

@@ -24,7 +24,7 @@ impl Renderer {
         let depth_axis = crate::TransparentDraw::depth_axis(frame.view_projection, frame.view);
         let distance = visibility.and_then(|v| v.eye.zip(v.draw_distance));
         let mut slot = 0;
-        for entry in &frame.scene.multimeshes {
+        for (group, entry) in frame.scene.multimeshes.iter().enumerate() {
             let id = entry.model;
             // Only the main view supplies visibility. A preview may be drawn just once.
             if entry.mesh.data.is_empty()
@@ -72,19 +72,33 @@ impl Renderer {
                         })
                         .collect();
                     let bytes = bytemuck::cast_slice(&instances);
-                    let buffer = gpu
-                        .device
-                        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                            label: Some("registered MultiMesh"),
-                            contents: bytes,
-                            usage: BufferUsages::VERTEX,
-                        });
+                    // A target has its own slots and is encoded once per submission.
+                    // Don't overwrite a stream another group will reuse later in this view.
+                    if let Some(cached) = self.scatter.get_mut(slot)
+                        && cached.buffer.size() == bytes.len() as u64
+                        && (Arc::ptr_eq(&cached.mesh, &entry.mesh) || cached.key == key)
+                        && !frame.scene.multimeshes[group + 1..]
+                            .iter()
+                            .any(|later| Arc::ptr_eq(&later.mesh, &cached.mesh))
+                    {
+                        gpu.queue.write_buffer(&cached.buffer, 0, bytes);
+                        cached.key = key;
+                        cached.mesh = Arc::clone(&entry.mesh);
+                    } else {
+                        let buffer =
+                            gpu.device
+                                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                                    label: Some("registered MultiMesh"),
+                                    contents: bytes,
+                                    usage: BufferUsages::VERTEX | BufferUsages::COPY_DST,
+                                });
+                        let mesh = entry.mesh.clone();
+                        self.scatter.insert(slot, Cached { mesh, key, buffer });
+                    }
                     stats.record_uploads(FrameUploads {
                         instance_bytes: bytes.len(),
                         ..Default::default()
                     });
-                    let mesh = entry.mesh.clone();
-                    self.scatter.insert(slot, Cached { mesh, key, buffer });
                 }
                 for (part, primitive) in mesh.primitives.iter().enumerate() {
                     let pipelines = &self.programs[primitive.program].pipelines;
@@ -220,6 +234,43 @@ fn shadow_ranges(
     if !run.is_empty() {
         draw(run);
     }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn scatter_reuses_the_buffer_when_placements_change() -> Result<(), Error> {
+    use super::shared_texture_tests::{device, draw_test_view};
+    use crate::multimesh::Placement;
+
+    let (device, queue) = device()?;
+    let gpu = GpuCx::new(&device, &queue);
+    let mut setup = RenderSetup::default();
+    let id = ModelId(1);
+    setup.register_model(id, crate::primitives::cuboid());
+    let mut renderer = Renderer::new(&gpu, TextureFormat::Rgba8Unorm, Preset::Medium, &setup)?;
+    let mut scene = Scene::default();
+    let mut first = None;
+    for x in [0., 0.25] {
+        let placement = Placement::new(
+            glam::Affine3A::from_translation(Vec3::X * x),
+            [x; 4],
+            [0.; 4],
+        );
+        let group = Arc::new(MultiMesh::new([placement], 1., 1., 0.));
+        scene.clear();
+        group.submit(&mut scene, id, [0.; 3], None);
+        draw_test_view(&gpu, &mut renderer, &scene)?;
+        let slot = &renderer.scatter[0];
+        assert_eq!(
+            first.get_or_insert_with(|| slot.buffer.clone()),
+            &slot.buffer
+        );
+        assert!(Arc::ptr_eq(&group, &slot.mesh));
+        assert!(renderer.frame_stats().uploads.instance_bytes > 0);
+        draw_test_view(&gpu, &mut renderer, &scene)?;
+        assert_eq!(renderer.frame_stats().uploads.instance_bytes, 0);
+    }
+    Ok(())
 }
 
 #[test]

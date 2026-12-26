@@ -41,6 +41,7 @@ change a JSON key.
 
 ### Fixed
 
+- Moving or recolouring a group of instances can now reuse its graphics buffer.
 - Changing quality on the same device no longer uploads effect textures again.
 - The 2D canvas now reuses upload buffers once their submitted copies finish.
 - Browsers release replaced image and glyph atlases after the interface frame is submitted.
