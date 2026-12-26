@@ -312,8 +312,8 @@ impl<G: Game> Headless<G> {
                     Ok(renderer)
                 });
                 // A failed device explains an error of the start.
-                offscreen.gpu.health.check()?;
-                Ok((offscreen, built?))
+                let renderer = offscreen.gpu.health.outcome(built)?;
+                Ok((offscreen, renderer))
             })
             .transpose()?;
         Ok(Self {
@@ -505,14 +505,17 @@ impl<G: Game> Headless<G> {
             },
         );
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some((target, renderer)) = &mut self.target {
-            if framed.is_ok() {
-                self.runtime
-                    .finish_models(&target.gpu, renderer, self.keep_model_pixels);
+        let framed = match &mut self.target {
+            Some((target, renderer)) => {
+                if framed.is_ok() {
+                    self.runtime
+                        .finish_models(&target.gpu, renderer, self.keep_model_pixels);
+                }
+                // A failed device explains an error of this frame.
+                target.gpu.health.outcome(framed)
             }
-            // A failed device explains an error of this frame.
-            target.gpu.health.check()?;
-        }
+            None => framed,
+        };
         framed?;
         #[cfg(all(feature = "agent", debug_assertions, not(target_arch = "wasm32")))]
         if self.target.is_some()
