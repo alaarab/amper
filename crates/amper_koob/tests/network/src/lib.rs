@@ -13,6 +13,10 @@ pub mod single {
     include!(concat!(env!("OUT_DIR"), "/single.network.rs"));
 }
 
+pub mod bound {
+    include!(concat!(env!("OUT_DIR"), "/bound.network.rs"));
+}
+
 pub mod rules {
     include!(concat!(env!("OUT_DIR"), "/rules.network.rs"));
 }
@@ -149,6 +153,42 @@ fn a_join_must_match_the_whole_fingerprint() {
     assert!(check_join(id, &single::COMPATIBILITY.to_le_bytes()).is_err());
     assert!(check_join(id, &(id ^ (1 << 60)).to_le_bytes()).is_err());
     assert!(check_join(id, &[]).is_err());
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct By {
+    x: i8,
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Held {
+    by: By,
+    aim: i16,
+}
+/// None of the three has a `Default`, so nothing can take the place of a lost field.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Whole {
+    held: Held,
+    press: u8,
+}
+
+#[test]
+fn a_bound_record_comes_back_whole_from_its_nested_ones() {
+    let whole = Whole {
+        held: Held {
+            by: By { x: i8::MIN },
+            aim: i16::MAX,
+        },
+        press: 255,
+    };
+    let order = bound::Order::from(whole);
+    assert_eq!((order.moveX, order.press, order.aim), (-128, 255, 32767));
+    assert_eq!(Whole::try_from(order), Ok(whole));
+    let wide = bound::Order {
+        moveX: 128,
+        ..order
+    };
+    let error = "Order.moveX out of range".to_string();
+    assert_eq!(Whole::try_from(wide), Err(error));
 }
 
 /// `amper.koob` isn't in Git, so a fresh checkout only builds if `Network::rules` writes it.

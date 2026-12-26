@@ -20,6 +20,7 @@ pub struct Network<'a> {
     folder: &'a str,
     names: &'a [&'a str],
     types: bool,
+    nested: Vec<Nested<'a>>,
     bindings: Vec<Binding<'a>>,
 }
 
@@ -29,6 +30,13 @@ struct Binding<'a> {
     paths: &'a [(&'a str, &'a str)],
 }
 
+/// The Rust type of the record at a path in a bound one.
+struct Nested<'a> {
+    name: &'a str,
+    path: &'a str,
+    rust: &'a str,
+}
+
 impl<'a> Network<'a> {
     /// Select Koob types as in [network()].
     pub fn new(folder: &'a str, names: &'a [&'a str]) -> Self {
@@ -36,6 +44,7 @@ impl<'a> Network<'a> {
             folder,
             names,
             types: false,
+            nested: Vec::new(),
             bindings: Vec::new(),
         }
     }
@@ -49,10 +58,19 @@ impl<'a> Network<'a> {
 
     /// Convert an integer record to and from an existing Rust record. Fields use
     /// snake case unless a pair gives a Koob name and its Rust path, e.g.
-    /// `("moveX", "held.move_x")`. Narrowing checks every integer.
+    /// `("moveX", "held.move_x")`, whose type [`Self::nested`] gives. Narrowing checks every
+    /// integer. A field of the Rust record that no Koob field goes to is an error from rustc.
     #[must_use]
     pub fn bind(mut self, name: &'a str, rust: &'a str, paths: &'a [(&'a str, &'a str)]) -> Self {
         self.bindings.push(Binding { name, rust, paths });
+        self
+    }
+
+    /// Give the Rust type of a record inside of the one that `name` is bound to, e.g.
+    /// `nested("Command", "held", "crate::Held")` for paths such as `held.move_x`.
+    #[must_use]
+    pub fn nested(mut self, name: &'a str, path: &'a str, rust: &'a str) -> Self {
+        self.nested.push(Nested { name, path, rust });
         self
     }
 
@@ -98,8 +116,13 @@ impl<'a> Network<'a> {
                 .find(|r| r.name == name && generator.seen.contains_key(name))
                 .ok_or_else(|| format!("select {name} before binding it"))?;
             binding
-                .emit(record, &mut generator.source)
+                .emit(record, &self.nested, &mut generator.source)
                 .map_err(|e| format!("{name}: {e}"))?;
+        }
+        for Nested { name, path, .. } in &self.nested {
+            if !self.bindings.iter().any(|b| b.name == *name) {
+                return Err(format!("bind {name} to say what is at {path} in it"));
+            }
         }
         let mut source = String::from("use amper_koob::network::Network as KoobNetwork;\n\n");
         if generator.helpers {
@@ -384,6 +407,43 @@ mod tests {
         assert_eq!(
             error("Box<int>", false, "x").unwrap(),
             "Box<int> has type parameters, so declare a type without them for the network"
+        );
+    }
+
+    #[test]
+    fn a_dotted_path_needs_the_type_of_its_record() {
+        let table = Table::of("", &[("Order", false, &[("x", &[0]), ("press", &[0])])]);
+        let bound = |paths| Network::new("rules", &["Order"]).bind("Order", "crate::Order", paths);
+        let dotted = &[("x", "held.x")];
+        let missing = "rules/order.koob: Order: the Rust type of `held` is missing, add \
+                       .nested(\"Order\", \"held\", \"crate::...\")";
+        assert_eq!(bound(dotted).generate(&table).unwrap_err(), missing);
+        let source = bound(dotted)
+            .nested("Order", "held", "crate::Held")
+            .generate(&table)
+            .unwrap();
+        // Only a literal that names every field makes rustc notice one that is missing.
+        let back = source.split_once("impl TryFrom<Order>").unwrap().1;
+        assert!(back.contains("held: crate::Held {"), "{back}");
+        assert!(
+            !back.contains("default()") && !back.contains(".."),
+            "{back}"
+        );
+
+        let unused = bound(dotted).nested("Order", "held", "crate::Held").nested(
+            "Order",
+            "hold",
+            "crate::Held",
+        );
+        assert_eq!(
+            unused.generate(&table).unwrap_err(),
+            "rules/order.koob: Order: no path goes through `hold`"
+        );
+        let both =
+            bound(&[("x", "held.x"), ("press", "held")]).nested("Order", "held", "crate::Held");
+        assert_eq!(
+            both.generate(&table).unwrap_err(),
+            "rules/order.koob: Order: `held` is a number and a record"
         );
     }
 

@@ -1,0 +1,2 @@
+interface Order { moveX: int, press: int, aim: int }
+function echo(order: Order): Order { return order }
