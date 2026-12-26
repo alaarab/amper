@@ -37,7 +37,7 @@ fn allocations() -> u64 {
 }
 
 use amper_client_core::{DataPath, FrameTime, RigId, SocketId, Sockets};
-use amper_ui::{Kind, Ui};
+use amper_ui::{Kind, Ui, UiInput};
 use glam::{Affine3A, Mat4};
 
 struct Empty;
@@ -92,6 +92,41 @@ fn changing_hud_values_allocate_nothing_after_warmup() {
 }
 
 #[test]
+fn a_modal_above_8192_nodes_keeps_input_and_reuses_placements() {
+    let mut ui = Ui::default();
+    let hud = br#"{"screen":"hud","layer":"hud","root":{"box":{"children":[
+        {"for":{"index":"i","count":4096,"nodes":[{"box":{}}]}},
+        {"for":{"index":"j","count":4095,"nodes":[{"box":{}}]}}
+    ]}}}"#;
+    let dialog = br#"{"screen":"dialog","layer":"modal","on_back":"back",
+        "root":{"button":{"id":"cancel","on":{"activate":"cancel"},
+            "style":{"size":[200,60],"background":[1,0,0,1]}}}}"#;
+    let hud = ui
+        .load_screen(&DataPath::from_bytes("hud.json", &hud[..], 0))
+        .unwrap();
+    let dialog = ui
+        .load_screen(&DataPath::from_bytes("dialog.json", &dialog[..], 0))
+        .unwrap();
+    ui.push(hud);
+    ui.push(dialog);
+    ui.compose([2560, 1440], Mat4::IDENTITY);
+    let start = allocations();
+    ui.compose([2560, 1440], Mat4::IDENTITY);
+    assert_eq!(allocations(), start);
+    assert!(ui.stats().quads > 0);
+    let cancel = ui.node(dialog, "cancel").unwrap();
+    let point = ui.node_rect(cancel).unwrap().center();
+    assert_eq!(ui.hit(point), Some(cancel));
+    ui.input(UiInput::Pointer(point));
+    assert!(ui.input(UiInput::Press));
+    assert!(ui.input(UiInput::Release));
+    assert!(ui.input(UiInput::Back));
+    assert_eq!(ui.actions().len(), 2);
+    assert_eq!(ui.action_name(ui.actions()[0].name), Some("cancel"));
+    assert_eq!(ui.action_name(ui.actions()[1].name), Some("back"));
+}
+
+#[test]
 fn tabbing_inside_a_scroll_view_reuses_storage() {
     let mut ui = Ui::default();
     let json = br#"{"screen":"menu","layer":"menu","root":{"scroll":{
@@ -109,5 +144,27 @@ fn tabbing_inside_a_scroll_view_reuses_storage() {
     assert!(next());
     let start = allocations();
     assert!(next());
+    assert_eq!(allocations(), start);
+}
+
+#[test]
+fn unchanged_repeats_lay_out_without_allocating_after_a_swap() {
+    let mut ui = Ui::default();
+    let rows = ui.model().declare("rows", Kind::List);
+    ui.model().set_len(rows, 64);
+    for i in 0..64 {
+        ui.model().item(rows, i).set_key(i as u64);
+    }
+    let json = br#"{"screen":"menu","layer":"menu","root":{"repeat":{
+        "list":"rows","item":{"box":{}}}}}"#;
+    let menu = ui
+        .load_screen(&DataPath::from_bytes("rows.json", &json[..], 0))
+        .unwrap();
+    ui.push(menu);
+    ui.layout([2560, 1440]);
+    assert!(ui.model().swap_items(rows, 0, 63));
+    ui.layout([2560, 1440]);
+    let start = allocations();
+    ui.layout([2560, 1440]);
     assert_eq!(allocations(), start);
 }

@@ -2,7 +2,7 @@
 use crate::{
     LayerFrame, OVERLAY_QUEUE,
     layers::{Draw, random},
-    recipe::{Blend, Count, Layer, Priority},
+    recipe::{Blend, Count, Layer, Priority, QuadLayer, Recipe},
 };
 use amper_render::{
     GpuCx, Preset, SceneGpu, TransparentDraw,
@@ -225,6 +225,38 @@ pub(super) struct Emitters {
     resources: Option<Resources>,
 }
 
+pub(super) fn needs_pipelines(recipe: &Recipe) -> bool {
+    recipe.layers.iter().any(|layer| {
+        eligible(recipe, layer).is_some_and(|(l, _, _)| {
+            !matches!(l.count, Some(Count::Fixed(0) | Count::Range([0, 0])))
+        })
+    })
+}
+
+fn eligible<'a>(recipe: &Recipe, layer: &'a Layer) -> Option<(&'a QuadLayer, &'a Options, bool)> {
+    let (l, stream) = match layer {
+        Layer::Burst(l) => (l, false),
+        Layer::Emitter(l) => (l, true),
+        _ => return None,
+    };
+    let o = l.gpu.as_deref()?;
+    if recipe.priority > Priority::Minor
+        || l.common.queue(recipe.draw_order) >= OVERLAY_QUEUE
+        || recipe.is_bound()
+        || l.volume.is_some()
+        || l.shader.is_some()
+        || l.texture.is_some()
+        || matches!(l.motion.as_deref(), Some("swirl" | "pulse"))
+        || l.primitive
+            .as_deref()
+            .or(l.shape.as_deref())
+            .is_some_and(|s| !matches!(s, "core" | "glow" | "burst" | "Focus"))
+    {
+        return None;
+    }
+    Some((l, o, stream))
+}
+
 fn budgets(p: Preset) -> (u32, u32) {
     match p {
         Preset::Medium => (262144, 4096),
@@ -242,12 +274,23 @@ impl Emitters {
             r.slots.clear();
         }
         self.reset(preset);
+        self.enabled = Self::supported(device);
+    }
+
+    pub(super) fn supported(device: &Device) -> bool {
         let l = device.limits();
-        self.enabled = l.max_compute_workgroup_size_x >= 128
+        l.max_compute_workgroup_size_x >= 128
             && l.max_compute_invocations_per_workgroup >= 128
             && l.max_storage_buffers_per_shader_stage >= 3
             && l.max_storage_buffer_binding_size >= 50331648
-            && l.max_compute_workgroups_per_dimension >= 8192;
+            && l.max_compute_workgroups_per_dimension >= 8192
+    }
+
+    /// Drops every emitter's storage. Particles follow from their age, so nothing is lost.
+    pub fn release(&mut self) {
+        if let Some(r) = &mut self.resources {
+            r.slots.clear();
+        }
     }
 
     /// Clears jobs, draw metadata and drop counts and restores the preset budgets.
@@ -267,29 +310,13 @@ impl Emitters {
     /// Claims eligible decorative layers for GPU processing, including budget drops. False asks
     /// the CPU to draw the layer.
     pub fn collect(&mut self, d: &Draw<'_>, layer: &Layer, f: LayerFrame, index: usize) -> bool {
-        if !self.enabled
-            || f.queue >= OVERLAY_QUEUE
-            || d.recipe.priority > Priority::Minor
-            || d.recipe.is_bound()
-        {
+        if !self.enabled {
             return false;
         }
-        let (l, stream) = match layer {
-            Layer::Burst(l) => (l, false),
-            Layer::Emitter(l) => (l, true),
-            _ => return false,
+        let Some((l, o, stream)) = eligible(d.recipe, layer) else {
+            return false;
         };
-        let Some(o) = &l.gpu else { return false };
-        if l.volume.is_some()
-            || l.shader.is_some()
-            || l.texture.is_some()
-            || (stream && d.at.radius.is_some())
-            || matches!(l.motion.as_deref(), Some("swirl" | "pulse"))
-            || l.primitive
-                .as_deref()
-                .or(l.shape.as_deref())
-                .is_some_and(|s| !matches!(s, "core" | "glow" | "burst" | "Focus"))
-        {
+        if stream && d.at.radius.is_some() {
             return false;
         }
         let seed = d.instance.spawn.seed;
@@ -373,7 +400,9 @@ impl Emitters {
         let mut tint = f.tint;
         tint[3] *= f.release * l.opacity.unwrap_or(1.);
         data.push(tint);
-        let mut alt = l.secondary.map_or(tint, |c| d.instance.color(c));
+        let mut alt = l.secondary.map_or(tint, |c| {
+            crate::scale_rgb(d.instance.color(c), f.overlap_gain)
+        });
         if l.secondary.is_some() {
             alt[3] *=
                 f.release * l.opacity.unwrap_or(1.) * l.common.tint_alpha * d.instance.tint_alpha;
@@ -388,7 +417,7 @@ impl Emitters {
         );
         if let Some(child) = &o.death {
             data.push([child.speed, child.life, child.size, path_points]);
-            let mut color = child.color;
+            let mut color = crate::scale_rgb(child.color, f.overlap_gain);
             color[3] *=
                 f.release * d.instance.tint_alpha * l.opacity.unwrap_or(1.) * l.common.tint_alpha;
             data.push(color);
@@ -687,6 +716,15 @@ impl Emitters {
             &self.draws
         }
     }
+
+    pub(super) fn ensure_resources(&mut self, g: &GpuCx<'_>, scene: &SceneGpu<'_>) {
+        if self.resources.as_ref().is_none_or(|r| {
+            r.device != *g.device || r.preset != scene.preset || r.depth != scene.depth_format
+        }) {
+            self.resources = Some(Resources::new(g, scene.preset, scene.depth_format));
+        }
+    }
+
     /// Combines CPU and GPU draws and reports bytes transferred for particle inputs.
     pub fn upload(
         &mut self,
@@ -698,13 +736,8 @@ impl Emitters {
             return 0;
         }
         self.draws.extend_from_slice(cpu);
-        if self.resources.as_ref().is_none_or(|r| {
-            r.device != *g.device || r.preset != scene.preset || r.depth != scene.depth_format
-        }) {
-            self.resources = Some(Resources::new(g, scene.preset, scene.depth_format));
-        }
+        self.ensure_resources(g, scene);
         let r = self.resources.as_mut().unwrap();
-        r.slots.truncate(self.jobs.len());
         let mut bytes = 0;
         for (i, j) in self.jobs.iter_mut().enumerate() {
             j.data[10][3] =
@@ -715,17 +748,18 @@ impl Emitters {
             }
             let data = bytemuck::cast_slice(&j.data);
             let size = (data.len() + j.triangles.as_ref().map_or(0, |t| size_of_val(&**t))) as u64;
-            if r.slots
-                .get(i)
-                .is_none_or(|s| s.params.size() != size || s.keys.size() != 8 * j.padded as u64)
-            {
+            // Emitters move up when an earlier one ends. Each then finds its storage further
+            // back. What no emitter takes gathers at the end and goes below.
+            let fits =
+                |s: &Slot| s.params.size() == size && s.keys.size() == 8 * u64::from(j.padded);
+            let found = r.slots[i..].iter().position(fits);
+            if found.is_none() {
                 let slot = Slot::new(r, scene.scene_depth, size, j.padded);
-                if i == r.slots.len() {
-                    r.slots.push(slot);
-                } else {
-                    r.slots[i] = slot;
-                }
-            } else if r.slots[i].depth != *scene.scene_depth {
+                r.slots.push(slot);
+            }
+            let from = found.map_or(r.slots.len() - 1, |offset| i + offset);
+            r.slots.swap(i, from);
+            if r.slots[i].depth != *scene.scene_depth {
                 let s = &r.slots[i];
                 let group =
                     Slot::simulation(r, &s.params, &s.particles, &s.keys, scene.scene_depth);
@@ -748,6 +782,7 @@ impl Emitters {
             g.queue.write_buffer(&slot.params, 0, data);
             bytes += data.len();
         }
+        r.slots.truncate(self.jobs.len());
         bytes
     }
 

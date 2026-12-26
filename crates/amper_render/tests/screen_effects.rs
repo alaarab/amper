@@ -513,6 +513,9 @@ fn ssil_reuses_diffusion_pipelines() -> Result<(), Error> {
     ao.apply(&mut scene, [0.; 3]);
     assert!(capture(&gpu, &mut renderer, &scene, SceneOverlays::default())? == before);
     assert_eq!(renderer.pipeline_counts(), counts);
+    let overlays = SceneOverlays::default();
+    capture_size(&gpu, &mut renderer, &scene, overlays, 0., [2 * SIDE, SIDE])?;
+    assert_eq!(renderer.pipeline_counts(), counts, "a resize compiles none");
     Ok(())
 }
 
@@ -969,6 +972,43 @@ fn multiply_modulates_vfx_before_ui_and_preserves_alpha() -> Result<(), Error> {
     scene.clear();
     let image = capture(&gpu, &mut renderer, &scene, SceneOverlays::default())?;
     assert!(pixel(&image, 16, 24)[0] > 200);
+    Ok(())
+}
+
+/// The final picture and what lies over it share a render pass, which saves a phone's GPU a
+/// trip to memory with the whole window. Pass timers keep a pass each, so they show the
+/// picture that two passes give.
+#[test]
+fn overlays_drawn_in_the_post_pass_look_the_same() -> Result<(), Error> {
+    let (device, queue) = device_with(Features::TIMESTAMP_QUERY)?;
+    let gpu = GpuCx::new(&device, &queue);
+    for preset in [Preset::High, Preset::Medium, Preset::Mobile] {
+        for clip in [None, Some([0.25, 0.25, 0.75, 1.0])] {
+            let draw = |timed: bool| -> Result<(Vec<u8>, usize), Error> {
+                let (mut setup, mut scene) = corner();
+                setup.profile_passes = timed;
+                let mut renderer = Renderer::new(&gpu, FORMAT, preset, &setup)?;
+                scene.viewport_clip = clip;
+                scene.set_multiply(ScreenMultiply {
+                    color: [0.0, 0.5, 1.0],
+                    alpha: 0.5,
+                    ..ScreenMultiply::default()
+                });
+                let mut vfx = Overlay::new(&device, PassId::Vfx, [0.0, 0.0, 32.0, 64.0]);
+                let ui = Overlay::new(&device, PassId::Ui, [0.0, 0.0, 64.0, 16.0]);
+                let overlays = SceneOverlays {
+                    vfx: Some(&mut vfx),
+                    ui: Some(&ui),
+                };
+                let image = capture(&gpu, &mut renderer, &scene, overlays)?;
+                Ok((image, renderer.frame_stats().passes))
+            };
+            let (together, passes) = draw(false)?;
+            let (apart, timed) = draw(true)?;
+            assert!(together == apart, "{preset:?}, clip {clip:?}");
+            assert_eq!(passes + 1, timed, "{preset:?}, clip {clip:?}");
+        }
+    }
     Ok(())
 }
 
@@ -2154,6 +2194,69 @@ fn camera_effect_images() -> Result<(), Error> {
     Ok(())
 }
 
+#[test]
+fn camera_effects_compile_once_across_sizes_and_switches() -> Result<(), Error> {
+    use amper_render::CameraEffects;
+    let (device, queue) = device()?;
+    let gpu = GpuCx::new(&device, &queue);
+    let mut setup = RenderSetup::default();
+    unlit(
+        &mut setup,
+        "@fragment fn bar(v: Fragment) -> @location(0) vec4<f32> { return vec4(1.0); }",
+    );
+    let scene = bars(0.);
+    let shot = |r: &mut Renderer, size| {
+        capture_scaled::<false>(
+            &gpu,
+            r,
+            &scene,
+            SceneOverlays::default(),
+            0.,
+            size,
+            (Vec3::ZERO, 0.625),
+        )
+    };
+    let focus = CameraEffects {
+        dof: Some(Default::default()),
+        ..Default::default()
+    };
+    let all = CameraEffects {
+        taa: true,
+        shutter_angle: 180.,
+        spatial_upscale: true,
+        sharpening: 0.3,
+        ..focus
+    };
+    for preset in [Preset::High, Preset::Medium, Preset::Mobile] {
+        let build = || -> Result<_, Error> {
+            let mut r = Renderer::new(&gpu, FORMAT, preset, &setup)?;
+            r.set_camera_effects(all);
+            Ok(r)
+        };
+        let mut r = build()?;
+        shot(&mut r, [SIDE; 2])?;
+        let counts = r.pipeline_counts();
+        let wide = [2 * SIDE, SIDE];
+        let resized = shot(&mut r, wide)?;
+        assert_eq!(r.pipeline_counts(), counts, "resize on {preset:?}");
+        assert!(
+            resized == shot(&mut build()?, wide)?,
+            "a resized view draws what a new one draws on {preset:?}"
+        );
+        for effects in [CameraEffects::default(), focus, Default::default(), all] {
+            r.set_camera_effects(effects);
+            shot(&mut r, wide)?;
+            assert_eq!(
+                r.camera_texture_bytes() == 0,
+                effects == Default::default(),
+                "only a switch off frees the textures"
+            );
+            assert_eq!(r.pipeline_counts(), counts, "switch on {preset:?}");
+        }
+    }
+    Ok(())
+}
+
 // Software Vulkan shares CPU time with concurrent builds. Report the
 // median but check the lower quartile to separate contention from sustained
 // regressions. Hardware must meet the median 60 Hz frame budget.
@@ -2512,6 +2615,27 @@ fn camera_effect_animated_character() -> Result<(), Error> {
     });
     shot(&mut r, false)?;
     let blur = shot(&mut r, true)?;
+    // Poses of a larger crowd stay behind in the pose texture. None of them may show.
+    let mut crowd = PaletteArena::new(600, 2);
+    for i in 0..600 {
+        let pose = Mat4::from_translation(Vec3::ONE);
+        crowd.write_rig(RigId(i)).unwrap().fill(pose);
+    }
+    for _ in 0..2 {
+        capture_pose::<false, 10>(
+            &gpu,
+            &mut r,
+            &scene,
+            SceneOverlays::default(),
+            0.,
+            [SIDE; 2],
+            (Vec3::ZERO, 1.),
+            &crowd,
+        )?;
+    }
+    r.reset_camera_history();
+    shot(&mut r, false)?;
+    assert!(shot(&mut r, true)? == blur, "old poses left a trace");
     r.set_camera_effects(CameraEffects {
         taa: true,
         ..Default::default()
@@ -2637,6 +2761,43 @@ fn object_blur_ignores_the_camera_and_a_cut_clears_it() -> Result<(), Error> {
     assert_eq!(changed(&objects, 0..28), 0, "the still bar stays sharp");
     assert!(changed(&objects, 28..SIDE) > 0, "the moving bar blurs");
     assert_eq!(changed(&after_cut, 0..SIDE), 0, "a cut has no blur");
+    Ok(())
+}
+
+#[test]
+fn a_cut_in_a_debug_view_clears_object_blur() -> Result<(), Error> {
+    use amper_render::DebugView;
+
+    let (device, queue) = device()?;
+    let gpu = GpuCx::new(&device, &queue);
+    let mut setup = RenderSetup::default();
+    unlit(
+        &mut setup,
+        "@fragment fn bar(v: Fragment) -> @location(0) vec4<f32> { return vec4(1.0); }",
+    );
+    let mut renderer = Renderer::new(&gpu, FORMAT, Preset::High, &setup)?;
+    renderer.set_camera_effects(amper_render::CameraEffects {
+        shutter_angle: 360.,
+        object_blur_only: true,
+        ..Default::default()
+    });
+    let mut shot = |scene: &Scene| capture(&gpu, &mut renderer, scene, SceneOverlays::default());
+    let from = bars(0.);
+    let to = bars(8. / 32.);
+    let sharp = shot(&to)?;
+    shot(&from)?;
+    assert!(
+        shot(&to)? != sharp,
+        "the moving bar should blur without a cut"
+    );
+    for view in [DebugView::Albedo, DebugView::ShadowMap0] {
+        shot(&from)?;
+        let mut debug = bars(0.);
+        debug.set_debug_view(view);
+        debug.cut_camera();
+        shot(&debug)?;
+        assert!(shot(&to)? == sharp, "blur survived a cut in {view:?}");
+    }
     Ok(())
 }
 

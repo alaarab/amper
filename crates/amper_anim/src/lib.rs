@@ -131,7 +131,8 @@ pub struct RigConfig {
     /// relative to its own root. Any number of instances draw from it, each placed by the
     /// root it passes to `Scene::skinned_at`, so a crowd costs one rig update per pose and
     /// not one per unit ([`PosePool`] hands these out). `set_root` does nothing to it, and
-    /// its sockets are in the same model space.
+    /// its sockets are in the same model space. Its feet play the clip as it is, without
+    /// foot placement.
     pub model_space: bool,
 }
 
@@ -298,13 +299,27 @@ struct Unit {
     foot_placement_enabled: bool,
     rate: UpdateRate,
     seen: bool,
-    /// Back in sight since its last evaluation: it has not moved from where it was left.
+    /// Back in sight, or back to a size, since its last evaluation: it has not moved from
+    /// where it was left.
     resumed: bool,
     /// World and rig timeline seconds since the last evaluation.
     pending: [f32; 2],
     /// The root the rig's pose was last evaluated at.
     evaluated_root: Affine3A,
     rig: Option<Rig>,
+}
+
+/// Whether a root can be turned back, so that a pose in the world can be made with it.
+fn has_size(root: Affine3A) -> bool {
+    root.is_finite() && root.matrix3.determinant().abs() > 1e-18
+}
+
+impl Unit {
+    fn replace_rig(&mut self, rig: Rig) {
+        // A new rig's rest pose was computed under the identity root.
+        self.evaluated_root = Affine3A::IDENTITY;
+        self.rig = Some(rig);
+    }
 }
 
 /// What takes a pose evaluated at one root to where the root is now, when it has moved.
@@ -322,6 +337,7 @@ pub struct Anim {
     models: IdMap<ModelId, ModelEntry>,
     rigs: Vec<Unit>,
     errors: IdMap<(ModelId, GraphId), String>,
+    pending_binding_errors: Vec<(ModelId, GraphId)>,
     failed_revisions: IdMap<ModelId, u64>,
     markers: IdMap<String, MarkerId>,
     sockets: IdMap<String, SocketId>,
@@ -394,6 +410,7 @@ impl Anim {
             models: IdMap::new(),
             rigs: Vec::with_capacity(rigs),
             errors: IdMap::new(),
+            pending_binding_errors: Vec::new(),
             failed_revisions: IdMap::new(),
             markers: IdMap::new(),
             sockets: IdMap::new(),
@@ -539,7 +556,7 @@ impl Anim {
                 entry.graphs.push((id, bound));
                 self.errors.shift_remove(&(model, id));
                 for (i, rig) in rigs {
-                    self.rigs[i].rig = Some(rig);
+                    self.rigs[i].replace_rig(rig);
                 }
             }
             for unit in self.rigs.iter_mut().filter(|u| u.graph == id) {
@@ -597,6 +614,7 @@ impl Anim {
         )?;
         let mut graphs = Vec::new();
         let mut rigs = Vec::new();
+        let mut failures = IdMap::new();
         for (index, unit) in self
             .rigs
             .iter()
@@ -613,7 +631,7 @@ impl Anim {
                 Ok(rig) => rigs.push((index, rig)),
                 Err(error) if unit.rig.is_some() => return Err(error),
                 Err(error) => {
-                    self.errors.insert((id, unit.graph), error.to_string());
+                    failures.entry(unit.graph).or_insert(error);
                 }
             }
         }
@@ -633,8 +651,20 @@ impl Anim {
             },
         );
         for (index, rig) in rigs {
-            self.errors.shift_remove(&(id, self.rigs[index].graph));
-            self.rigs[index].rig = Some(rig);
+            let graph = self.rigs[index].graph;
+            if !failures.contains_key(&graph) {
+                self.errors.shift_remove(&(id, graph));
+            }
+            self.rigs[index].replace_rig(rig);
+        }
+        // Several rigs can share a graph, and only some configurations may fail.
+        for (graph, error) in failures {
+            let key = (id, graph);
+            if self.errors.insert(key, error.to_string()).is_none()
+                && !self.pending_binding_errors.contains(&key)
+            {
+                self.pending_binding_errors.push(key);
+            }
         }
         Ok(())
     }
@@ -667,6 +697,8 @@ impl Anim {
     }
 
     /// Synchronizes ready models and calls `on_error` once for each rejected revision.
+    /// A rig added before its model also reports a binding failure once per model
+    /// and graph, until that binding succeeds.
     ///
     /// Drops the skeleton, clips and graph bindings of an unloaded model once no rig uses
     /// it. They come back when the model loads again. A model registered by hand and never
@@ -698,6 +730,11 @@ impl Anim {
                 model.revision = Some(revision);
             } else {
                 self.failed_revisions.insert(id, revision);
+            }
+        }
+        for key in self.pending_binding_errors.drain(..) {
+            if let Some(reason) = self.errors.get(&key) {
+                on_error(key.0, reason.clone().into());
             }
         }
     }
@@ -990,10 +1027,15 @@ impl Anim {
             let model = &entry.data;
             if due {
                 profiler.stats.rigs += 1;
+                // A root without a size has no directions to pose in. The pose is made at the
+                // last good one and carried from there, and the feet start anew after it.
+                let sized = pose_rig || has_size(unit.root);
                 let root = if pose_rig {
                     Affine3A::IDENTITY
-                } else {
+                } else if sized {
                     unit.root
+                } else {
+                    unit.evaluated_root
                 };
                 let [world_dt, rig_dt] = std::mem::take(&mut unit.pending);
                 rig.update(
@@ -1006,7 +1048,8 @@ impl Anim {
                         commands: &mut unit.commands,
                         aim: unit.aim,
                         ground: unit.ground,
-                        foot_placement_enabled: unit.foot_placement_enabled,
+                        // The units that draw a shared pose move; the pose itself has no ground.
+                        foot_placement_enabled: unit.foot_placement_enabled && !pose_rig && sized,
                         time,
                         world_dt,
                         rig_dt,
@@ -1016,7 +1059,8 @@ impl Anim {
                     &mut hooks,
                     &mut profiler,
                 );
-                unit.evaluated_root = unit.root;
+                unit.evaluated_root = root;
+                unit.resumed = !sized;
             } else {
                 profiler.stats.held += 1;
             }

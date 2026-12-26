@@ -102,6 +102,30 @@ final class AutofillTests: XCTestCase {
         game.terminate()
     }
 
+    /// The keyboard closes when a button takes the focus, and a form in the middle of the screen
+    /// moves. The first tap still presses the button, a quick one and a slow one.
+    func testTapBesideKeyboard() {
+        game.launchEnvironment["AMPER_SIGN_IN_CENTRED"] = "1"
+        start("tap")
+        for (round, held) in [0.0, 0.5].enumerated() {
+            select(password: true)
+            XCTAssertTrue(game.keyboards.firstMatch.exists)
+            picture("tap-\(round)-keyboard")
+            let place = ((try? String(contentsOfFile: fields, encoding: .utf8)) ?? "")
+                .split(separator: " ").compactMap { Double($0) }
+            guard place.count == 6 else { return XCTFail("no button: \(place)") }
+            let button = game.coordinate(withNormalizedOffset: CGVector(dx: place[4], dy: place[5]))
+            if held > 0 { button.press(forDuration: held) } else { button.tap() }
+            let wanted = "username \"\", password 0 characters, pressed \(round + 1)"
+            let got = holds(wanted)
+            let open = game.keyboards.firstMatch.exists
+            note("tap held \(held) s: \(got), keyboard \(open ? "open" : "closed")")
+            picture("tap-\(round)-after")
+            XCTAssertEqual(got, wanted)
+        }
+        game.terminate()
+    }
+
     private func fillTwice(password: Bool) {
         let name = password ? "password-first" : "username-first"
         start(name)
@@ -164,7 +188,7 @@ final class AutofillTests: XCTestCase {
     private func select(password: Bool) {
         let text = (try? String(contentsOfFile: fields, encoding: .utf8)) ?? ""
         let place = text.split(separator: " ").compactMap { Double($0) }
-        guard place.count == 4 else { return XCTFail("no fields: \(text)") }
+        guard place.count >= 4 else { return XCTFail("no fields: \(text)") }
         let first = password ? 2 : 0
         game.coordinate(withNormalizedOffset: CGVector(dx: place[first], dy: place[first + 1])).tap()
         sleep(2)

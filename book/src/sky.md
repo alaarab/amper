@@ -46,6 +46,10 @@
    scene.set_sky(&source);
    ```
 
+   Target lighting takes precedence over scene lighting. If neither is set,
+   the renderer uses its current frame inputs. Clearing the lighting override in
+   `Renderer::set_frame_inputs` restores the setup lighting.
+
    For a scene with its own light and background, call `scene.set_reflection_sky(&source)` instead. Surfaces mirror the sky; the ambient light, background and fog stay yours. Extra views with their own target still show it as a normal sky.
 
 6. Enable fog in the render setup for aerial perspective. Put a smooth metallic sphere against the horizon. Leave one of the four PBR probe slots free for the sky. With four local probes reflected sky uses spherical harmonics. An extra view with its own target reflects the sky of its own scene, on WebGL2 also through spherical harmonics.
