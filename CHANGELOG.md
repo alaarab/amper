@@ -43,6 +43,10 @@ change a JSON key.
 - The sky is drawn after the opaque parts of the scene and fills only what they left free. The picture is the same. A
   frame in which an opaque pass blends, skips the depth or writes `frag_depth` draws the sky first, as before. So does a
   camera whose far plane is more than about 80,000 times as far away as its near plane.
+- A frame without transparent parts has no render pass for them. With MSAA the last pass that draws the scene then also
+  resolves it, so its samples stay in the tiles of a phone's GPU. The picture is the same.
+- `FrameStats::attachment_loads` and `FrameStats::attachment_stores` count what the render passes of a frame read from
+  memory and write to it. The pass times leave out a pass that the frame did not have.
 - A phone draws a still menu at 30 frames per second instead of 60, to save battery and heat. The first touch, key or
   change on the screen brings the full rate back at once. It never happens in a match, while a scene, target or effect
   is drawn, while a text field is edited, while a controller is in use or while something loads.

@@ -3839,6 +3839,8 @@ impl Renderer {
         if recording && self.timings.is_none() {
             self.timings = Timings::new(gpu.device, false, false, false, false);
         }
+        // A pass timer covers a whole pass, so while passes are timed each step keeps its own.
+        let separate = recording || self.explicit_timings;
         // An empty pass still loads and stores the multisampled colour and depth.
         let outlined = self.draws.iter().any(|draw| {
             matches!(
@@ -3847,7 +3849,10 @@ impl Renderer {
             )
         });
         if let Some(t) = &mut self.timings {
-            t.outlined = outlined;
+            // A debug view leaves the last times as they are.
+            if normal_frame {
+                *t.used.get_mut() = 0;
+            }
             t.limit = match preset {
                 Preset::Mobile => 2,
                 Preset::Medium => 3,
@@ -4083,22 +4088,59 @@ impl Renderer {
             pass.set_bind_group(0, &self.frame_groups[0], &[]);
             total_draws += self.draw(gpu.cache, &mut pass, MaterialPhase::DepthNormals);
         }
+        let bloom = self.bloom.as_ref().zip(targets.bloom.as_ref());
+        // Bloom reads the picture without the last jobs.
+        let split = self
+            .post
+            .highlights
+            .overlay_queue
+            .filter(|_| bloom.is_some())
+            .map_or(self.transparent.len(), |queue| {
+                self.transparent.partition_point(|job| job.queue < queue)
+            });
+        let (early, late) = self.transparent.split_at(split);
+        let snapshot = vfx
+            .filter(|_| normal_frame)
+            .and_then(|contributor| contributor.opaque_snapshot());
+        let foggy = !self.warming
+            && !self.environment.skip_fog(frame.scene)
+            && self.fog.is_some()
+            && targets.fog.is_some();
+        // With nothing to add to the opaque picture, its own pass resolves the samples.
+        let finished = !separate
+            && normal_frame
+            && ao.is_none()
+            && diffusion.is_none()
+            && self.reflections.is_none()
+            && snapshot.is_none()
+            && !outlined
+            && !foggy
+            && early.is_empty();
         {
+            let mut color = attachment(
+                targets.draw_color(),
+                targets
+                    .msaa
+                    .as_ref()
+                    .and_then(|_| ao.and_then(|(_, t)| Ssao::resolve(t)))
+                    .or_else(|| diffusion.map(|_| &targets.color))
+                    .or_else(|| targets.resolve().filter(|_| finished)),
+                LoadOp::Clear(if normal_frame {
+                    frame.scene.clear_override.unwrap_or(self.clear)
+                } else {
+                    Color::BLACK
+                }),
+            );
+            if finished
+                && late.is_empty()
+                && targets.msaa.is_some()
+                && let Some(color) = &mut color
+            {
+                color.ops.store = StoreOp::Discard;
+            }
             let desc = RenderPassDescriptor {
                 label: Some("opaque"),
-                color_attachments: &[attachment(
-                    targets.draw_color(),
-                    targets
-                        .msaa
-                        .as_ref()
-                        .and_then(|_| ao.and_then(|(_, t)| Ssao::resolve(t)))
-                        .or_else(|| diffusion.map(|_| &targets.color)),
-                    LoadOp::Clear(if normal_frame {
-                        frame.scene.clear_override.unwrap_or(self.clear)
-                    } else {
-                        Color::BLACK
-                    }),
-                )],
+                color_attachments: &[color],
                 depth_stencil_attachment: Some(targets.depth(true)),
                 timestamp_writes: timing(1),
                 ..Default::default()
@@ -4238,10 +4280,7 @@ impl Renderer {
             total_draws += self.draw(gpu.cache, &mut pass, MaterialPhase::Outline);
             total_draws += self.draw(gpu.cache, &mut pass, MaterialPhase::Silhouette);
         }
-        if !self.warming
-            && !self.environment.skip_fog(frame.scene)
-            && let Some((fog, inputs)) = self.fog.as_mut().zip(targets.fog.as_ref())
-        {
+        if foggy && let Some((fog, inputs)) = self.fog.as_mut().zip(targets.fog.as_ref()) {
             let hazy = frame.scene.sky.is_some() && !frame.scene.sky_reflections_only;
             let previous = self
                 .environment
@@ -4270,7 +4309,7 @@ impl Renderer {
             }
             total_draws += 1;
         }
-        if normal_frame && let Some(snapshot) = vfx.and_then(|v| v.opaque_snapshot()) {
+        if let Some(snapshot) = snapshot {
             if let Some(msaa) = targets.msaa.as_ref() {
                 drop(encoder.begin_render_pass(&RenderPassDescriptor {
                     label: Some("resolve opaque colour for refraction"),
@@ -4292,32 +4331,22 @@ impl Renderer {
         if let Some(contributor) = vfx {
             contributor.before_transparents(encoder);
         }
-        let bloom = self.bloom.as_ref().zip(targets.bloom.as_ref());
-        let split = self
-            .post
-            .highlights
-            .overlay_queue
-            .filter(|_| bloom.is_some())
-            .map_or(self.transparent.len(), |queue| {
-                self.transparent.partition_point(|job| job.queue < queue)
-            });
-        for (index, jobs) in [&self.transparent[..split], &self.transparent[split..]]
-            .into_iter()
-            .enumerate()
-        {
+        let mut untimed = true;
+        for (index, jobs) in [early, late].into_iter().enumerate() {
             if index == 1 {
                 if let Some((filter, inputs)) = bloom {
                     total_draws += filter.encode(encoder, inputs, timing(7), stats);
                 }
-                if jobs.is_empty() {
-                    break;
-                }
+            }
+            // Without jobs a pass is there only to resolve the samples.
+            if jobs.is_empty() && (index == 1 || finished || targets.msaa.is_none()) {
+                continue;
             }
             let mut color = attachment(targets.draw_color(), targets.resolve(), LoadOp::Load);
             let mut depth = targets.depth(false);
             // Later passes read the resolved colour and the encoded depth, so the last use of
             // the attachments themselves need not write them back to memory.
-            if index == 1 || split == self.transparent.len() {
+            if index == 1 || late.is_empty() {
                 if targets.msaa.is_some()
                     && let Some(color) = &mut color
                 {
@@ -4333,8 +4362,8 @@ impl Renderer {
             let desc = RenderPassDescriptor {
                 label: Some("transparents and resolve"),
                 color_attachments: &[color],
-                depth_stencil_attachment: Some(depth),
-                timestamp_writes: if index == 0 { timing(4) } else { None },
+                depth_stencil_attachment: (!jobs.is_empty()).then_some(depth),
+                timestamp_writes: std::mem::take(&mut untimed).then(|| timing(4)).flatten(),
                 ..Default::default()
             };
             let mut pass = stats.begin_pass(encoder, &desc, FrameStage::Transparent);
@@ -4394,10 +4423,9 @@ impl Renderer {
         self.post.update_grain(gpu.queue, frame.time.now);
         let post_group = camera_post.as_ref().unwrap_or(&targets.post);
         // The picture and the overlays share a pass: a phone's GPU would otherwise write the
-        // whole window to memory in between and read it back. Timers need a pass each.
-        let split = recording || self.explicit_timings;
+        // whole window to memory in between and read it back.
         let post_time = timing(5);
-        if split {
+        if separate {
             blit(
                 encoder,
                 "post",
@@ -4410,7 +4438,7 @@ impl Renderer {
         }
         {
             let desc = RenderPassDescriptor {
-                label: Some(if split {
+                label: Some(if separate {
                     "overlays"
                 } else {
                     "post and overlays"
@@ -4418,22 +4446,22 @@ impl Renderer {
                 color_attachments: &[attachment(
                     output,
                     None,
-                    if split {
+                    if separate {
                         LoadOp::Load
                     } else {
                         LoadOp::Clear(Color::BLACK)
                     },
                 )],
-                timestamp_writes: split.then(|| timing(6)).flatten(),
+                timestamp_writes: separate.then(|| timing(6)).flatten(),
                 ..Default::default()
             };
-            let stage = if split {
+            let stage = if separate {
                 FrameStage::Vfx
             } else {
                 FrameStage::Post
             };
             let mut pass = stats.begin_pass(encoder, &desc, stage);
-            if !split {
+            if !separate {
                 pass.set_pipeline(&self.post.pipeline);
                 pass.set_bind_group(0, post_group, &[]);
                 pass.draw(0..3, 0..1);
@@ -6030,16 +6058,17 @@ impl Renderer {
         let staging = std::mem::replace(&mut t.staging, next);
         let mapped = staging.clone();
         let pool = t.pool.clone();
-        let outlined = t.outlined;
+        let used = t.uses();
         let period = f64::from(gpu.queue.get_timestamp_period());
         staging.slice(..).map_async(MapMode::Read, move |result| {
             if result.is_ok() {
                 if let Ok(data) = mapped.slice(..).get_mapped_range() {
-                    for (name, pair) in labels
+                    for (index, (name, pair)) in labels
                         .into_iter()
                         .zip(bytemuck::cast_slice::<_, u64>(&data).as_chunks::<2>().0)
+                        .enumerate()
                     {
-                        if pair[1] != 0 && pair[0] != 0 && (outlined || name != OUTLINE_PASS) {
+                        if pair[1] != 0 && pair[0] != 0 && used & (1u32 << index) != 0 {
                             amper_debug::pass(
                                 frame,
                                 name,
@@ -8467,12 +8496,11 @@ pub(crate) fn blit(
     pass.draw(0..3, 0..1);
 }
 
-const OUTLINE_PASS: &str = "Outline/silhouette";
 const PASS_NAMES: [&str; 13] = [
     "Shadow",
     "Opaque",
     "Scene depth",
-    OUTLINE_PASS,
+    "Outline/silhouette",
     "Transparent/resolve",
     "Post",
     "UI",
@@ -8489,8 +8517,8 @@ struct Timings {
     allocated: usize,
     limit: usize,
     live: bool,
-    /// Whether the frame had an outline pass. Its slot keeps an older frame's times otherwise.
-    outlined: bool,
+    /// The slots this frame has a pass for, one bit each. The others keep an older frame's times.
+    used: std::sync::atomic::AtomicU32,
     query: QuerySet,
     buffer: Buffer,
     staging: Buffer,
@@ -8533,7 +8561,7 @@ impl Timings {
                 allocated: 1,
                 limit: 4,
                 live: false,
-                outlined: true,
+                used: Default::default(),
                 query: device.create_query_set(&QuerySetDescriptor {
                     label: Some("scene pass timestamps"),
                     ty: QueryType::Timestamp,
@@ -8552,7 +8580,13 @@ impl Timings {
             })
     }
 
+    fn uses(&self) -> u32 {
+        self.used.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     fn pass(&self, index: u32) -> RenderPassTimestampWrites<'_> {
+        self.used
+            .fetch_or(1 << index, std::sync::atomic::Ordering::Relaxed);
         RenderPassTimestampWrites {
             query_set: &self.query,
             beginning_of_pass_write_index: Some(index * 2),
@@ -8583,12 +8617,14 @@ impl Timings {
             names[9] = "GTAO estimate";
             names[10] = "GTAO composite";
         }
+        let used = self.uses();
         let result = names
             .into_iter()
             .zip(query.as_chunks::<2>().0)
             .zip(self.active)
-            .filter(|((label, _), enabled)| *enabled && (self.outlined || *label != OUTLINE_PASS))
-            .map(|((label, times), _)| {
+            .enumerate()
+            .filter(|(index, (_, enabled))| *enabled && used & (1u32 << *index) != 0)
+            .map(|(_, ((label, times), _))| {
                 (
                     label,
                     times[1].saturating_sub(times[0]) as f64 * period / 1_000_000.0,

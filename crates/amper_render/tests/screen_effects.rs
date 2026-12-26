@@ -1012,6 +1012,72 @@ fn overlays_drawn_in_the_post_pass_look_the_same() -> Result<(), Error> {
     Ok(())
 }
 
+/// What a frame moves between a phone's memory and its tiles. Timed passes keep one for every
+/// step, so they show the picture that the separate passes give.
+#[test]
+fn passes_move_only_what_a_scene_needs() -> Result<(), Error> {
+    const OUTLINED: ModelId = ModelId(0xff02);
+    let (device, queue) = device_with(Features::TIMESTAMP_QUERY)?;
+    let gpu = GpuCx::new(&device, &queue);
+    // Passes begun, attachments loaded and attachments stored.
+    let sampled = [[4, 0, 5], [4, 0, 5], [6, 3, 8], [6, 2, 7]];
+    let single = [[4, 0, 5], [4, 0, 5], [5, 2, 7], [5, 1, 6]];
+    for (preset, traffic) in [
+        (Preset::High, sampled),
+        (Preset::Medium, single),
+        (Preset::Mobile, single),
+    ] {
+        let renderer = |timed: bool| {
+            let (mut setup, _) = corner();
+            setup.post.ao = amper_render::Ao::Off;
+            setup.post.ssao = None;
+            setup.fog = Some(Default::default());
+            setup.volumetric_fog = false;
+            setup.profile_passes = timed;
+            setup.register_static_model(
+                OUTLINED,
+                crease(),
+                MaterialModule::stock_opaque().with_screen_outline(2., [1., 0., 0.]),
+                Vec::new(),
+            );
+            Renderer::new(&gpu, FORMAT, preset, &setup)
+        };
+        let (mut joined, mut apart) = (renderer(false)?, renderer(true)?);
+        let mut pictures = Vec::new();
+        for (name, expected) in ["empty", "plain", "outlined", "foggy"]
+            .into_iter()
+            .zip(traffic)
+        {
+            let mut scene = Scene::default();
+            let half = Affine3A::from_scale(Vec3::splat(0.5));
+            match name {
+                "empty" => {}
+                "outlined" => scene.mesh(OUTLINED, half, &Look::default()),
+                _ => scene.mesh(ModelId(0xff01), half, &Look::default()),
+            }
+            if name == "foggy" {
+                scene.set_fog_medium(0.3, [0., 0., 1.]);
+            } else {
+                scene.skip_fog();
+            }
+            let overlays = SceneOverlays::default;
+            let picture = capture(&gpu, &mut joined, &scene, overlays())?;
+            let stats = joined.frame_stats();
+            let moved = [
+                stats.passes,
+                stats.attachment_loads,
+                stats.attachment_stores,
+            ];
+            assert_eq!(moved, expected, "{preset:?}, {name}");
+            let separate = capture(&gpu, &mut apart, &scene, overlays())?;
+            assert!(picture == separate, "{preset:?}, {name}");
+            assert!(!pictures.contains(&picture), "{preset:?}, {name}");
+            pictures.push(picture);
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn scene_multiply_respects_focus_rim_and_transparent_queue() -> Result<(), Error> {
     use amper_render::SceneMultiply;

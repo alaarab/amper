@@ -237,6 +237,11 @@ The sky is the last draw of the opaque pass, on the far plane, unless an opaque 
 behind it (no depth write, a blend state, a partial colour mask, another depth compare than `Less` or `LessEqual`,
 `frag_depth`), or the camera's far plane is so far that distant objects round to its depth.
 
+A tile-based GPU loads and stores every attachment at the borders of a pass, so a frame only begins the passes it has
+something to draw in. The MSAA resolve has no pass of its own: the last pass that draws the scene does it, and drops
+the samples. If that is a pass without access to the samples' resolve target, such as reflections, a pass without
+depth follows.
+
 #### Shadow fitting
 
 `RenderSetup::set_shadow_settings(preset, ShadowSettings)` chooses how the shadow map is fitted. By default the
@@ -1862,8 +1867,9 @@ For matched runs, use the same steady frame range from one replay. Read `draws` 
 `state_calls` counts the pipeline, bind group, vertex buffer, index buffer and stencil reference calls the draw
 recorders make; `state_calls_forwarded` counts those that reach wgpu, because a pass skips a call that repeats what
 it already has bound. `FrameStats::passes`, which has no column, counts the render passes of a frame. One without
-outlines or silhouettes has no pass for them. The final picture and the overlays share a pass, except while pass
-timers run: these need a pass each.
+outlines or silhouettes has no pass for them, nor has one without transparent parts. `attachment_loads` and
+`attachment_stores` count the attachments those passes read from memory and write to it, resolve targets included. The
+final picture and the overlays share a pass, except while pass timers run: these need a pass each.
 `uniform_bytes` and `instance_bytes` cover frame buffer writes, while `palette_bytes` covers skin matrices.
 The `render_*_ms` columns measure CPU preparation and command encoding. Depth and outlines count toward opaque,
 and fullscreen effects count toward post. `render_finish_ms` is closing the frame's command encoder and
