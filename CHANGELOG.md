@@ -5,6 +5,22 @@ All notable changes to Amper are recorded here. The format follows
 follow semantic versioning yet: one release may rename a method, add a field or
 change a JSON key.
 
+## [0.3.26] - 2026-12-26
+
+One repair for iPhone and iPad since 0.3.25. Nothing else changed.
+
+### Upgrading from 0.3.25
+
+- Change the tag of the engine and of `wgpu-hal`. No call was removed or renamed, and a game's code and screens stay
+  as they are. `TextHost` has two new methods, both with defaults.
+- Mark a sign-in form's fields with `autofill`: `username` and `password`, or `new_password` for each field of a
+  password being chosen.
+
+### Fixed
+
+- On iOS a password manager's login goes to the username and password fields it was meant for, also when the player
+  moved between them, or when the login arrives after the password manager's sheet closed.
+
 ## [0.3.25] - 2026-12-26
 
 The engine since 0.3.24: the fixes of a full review, and rules in Koob as an optional crate.
