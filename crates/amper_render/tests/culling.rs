@@ -909,6 +909,61 @@ fn a_view_that_splits_what_the_ordered_passes_draw_keeps_its_own_copy() -> Resul
 }
 
 #[test]
+fn a_still_world_with_gaps_uploads_nothing_after_its_first_frame() -> Result<(), Error> {
+    let ghost = Look {
+        opacity: 0.0,
+        ..Look::default()
+    };
+    let place = |i: usize| at(-0.7 + 0.15 * (i % 10) as f32, -0.7 + 0.15 * (i / 10) as f32);
+    // A grid in view with two gaps, submitted in turns with slabs no view sees.
+    let grid = (0..100).map(|i| {
+        let shade = look([i as f32 / 100.0, 0.5, 0.2]);
+        (place(i), if i == 33 || i == 66 { ghost } else { shade })
+    });
+    let mut slabs: Vec<_> = grid
+        .zip(far_slabs(100))
+        .flat_map(|(near, far)| [near, far])
+        .collect();
+    // Another slab in the place of the first: the later one shows, wherever the world keeps it.
+    slabs.push((place(0), look([0.0, 0.0, 1.0])));
+
+    // The shared source names the instance index, and such a world keeps the order it was listed in.
+    let mut material = tinted();
+    material.source = r"
+        @fragment fn tint(v: Fragment) -> @location(0) vec4<f32> {
+            return vec4(v.payload_a.rgb, 0.5);
+        }
+    "
+    .into();
+    let mut setup = setup();
+    setup.register_model(SLAB, square(0.05));
+    setup.set_material_module(SLAB, material);
+    let world = setup.build_static_world(&world(slabs.iter().copied()));
+    let mut stage = Stage::new(&setup)?;
+    let first = stage.shoot(&scene_of(world), Vec3::ZERO)?;
+    let again = stage.shoot(&scene_of(world), Vec3::ZERO)?;
+    assert!(first.instance_bytes > 0, "the world is uploaded once");
+    assert_eq!(again.static_resolved, 0, "the resolved world is kept");
+    assert_eq!(again.instance_bytes, 0, "the gaps are drawn around");
+
+    let mut submitted = Scene::default();
+    submitted.mesh(GROUND, Affine3A::IDENTITY, &Look::default());
+    for (xf, look) in &slabs {
+        submitted.mesh(SLAB, *xf, look);
+    }
+    let submitted = Stage::new(&setup)?.shoot(&submitted, Vec3::ZERO)?;
+    assert!(submitted.instance_bytes > 0);
+    assert_eq!(
+        again.draws,
+        submitted.draws + 2,
+        "each of the two gaps splits the draw"
+    );
+    assert!(first.image == submitted.image);
+    assert!(again.image == submitted.image);
+    Ok(())
+}
+
+#[test]
 fn overflowing_shadow_diameter_does_not_consume_an_instance() {
     let mut scene = Scene::default();
     scene.ground_shadow(ModelId(1), Vec3::ZERO, f32::MAX, 1.);

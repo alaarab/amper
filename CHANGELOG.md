@@ -75,6 +75,12 @@ change a JSON key.
 - Moving up in a virtual list reveals the preceding row, and Tab follows the displayed order after a reorder.
 - Controls in removed rows can no longer change shared values before the next layout.
 - Percentage-height virtual lists fill their viewport on the first frame and as soon as their parent grows.
+- One moving object with detail levels no longer sorts the detail history of every object each frame, and a frame in
+  which nothing moved no longer copies that history. Scenes without detail levels keep none.
+- A static world seen only in part no longer copies and uploads its visible objects again for each view. Neighbouring
+  objects of one model now lie together, and a view draws a few runs of them from the first upload. Where two copies of
+  one model partly overlap at exactly the same depth, another one can show now. Copies in the same place, transparent
+  materials and materials with stencil keep their order.
 
 ## [0.3.26] - 2026-12-26
 
