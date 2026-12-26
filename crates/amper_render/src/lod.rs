@@ -39,34 +39,9 @@ impl View {
         levels: &[Level],
         previous: u8,
     ) -> u8 {
-        // Project local displacements along the two screen axes. The nearest
-        // box depth also works for orthographic cameras (constant w).
-        let clip = self.clip * transform;
-        let w = clip.row(3);
-        let depth = w.dot(center.extend(1.)) - half.dot(w.truncate().abs());
-        if !depth.is_finite() || depth <= 0. {
+        let Some(scale) = projected_scale(self.clip * transform, center, half, self.pixels) else {
             return 0;
-        }
-        // The derivative of x/w also depends on depth displacement.
-        // Bound its numerator over the local box, including off-axis
-        // objects and nonuniform transforms. Orthographic w has no gradient.
-        let projected = clip * center.extend(1.);
-        let axis_scale = |axis: usize| {
-            let row = clip.row(axis).truncate();
-            let gradient = w.truncate();
-            let ndc = projected[axis] / projected.w;
-            let derivative = row - gradient * ndc;
-            let span = half.dot(derivative.abs()) / depth;
-            // Only the visible portion of a wide wall affects the screen.
-            let low = (ndc - span).clamp(-1., 1.);
-            let high = (ndc + span).clamp(-1., 1.);
-            let length = (row - gradient * low)
-                .length_squared()
-                .max((row - gradient * high).length_squared())
-                .sqrt();
-            length * self.pixels[axis] / depth
         };
-        let scale = axis_scale(0).max(axis_scale(1));
         let mut level = 0;
         for lod in levels {
             // Coarsen only below 80% of the budget. Refine at the full budget.
@@ -78,6 +53,42 @@ impl View {
         }
         level
     }
+}
+
+/// Bounds screen displacement per unit of error, or returns None for a box crossing the eye.
+pub(crate) fn projected_scale(
+    clip: Mat4,
+    center: Vec3,
+    half: Vec3,
+    pixels: [f32; 2],
+) -> Option<f32> {
+    // Project local displacements along the two screen axes. The nearest
+    // box depth also works for orthographic cameras (constant w).
+    let w = clip.row(3);
+    let depth = w.dot(center.extend(1.)) - half.dot(w.truncate().abs());
+    if !depth.is_finite() || depth <= 0. {
+        return None;
+    }
+    // The derivative of x/w also depends on depth displacement.
+    // Bound its numerator over the local box, including off-axis
+    // objects and nonuniform transforms. Orthographic w has no gradient.
+    let projected = clip * center.extend(1.);
+    let axis_scale = |axis: usize| {
+        let row = clip.row(axis).truncate();
+        let gradient = w.truncate();
+        let ndc = projected[axis] / projected.w;
+        let derivative = row - gradient * ndc;
+        let span = half.dot(derivative.abs()) / depth;
+        // Only the visible portion of a wide wall affects the screen.
+        let low = (ndc - span).clamp(-1., 1.);
+        let high = (ndc + span).clamp(-1., 1.);
+        let length = (row - gradient * low)
+            .length_squared()
+            .max((row - gradient * high).length_squared())
+            .sqrt();
+        length * pixels[axis] / depth
+    };
+    Some(axis_scale(0).max(axis_scale(1)))
 }
 
 pub(crate) fn color(level: u8) -> [u8; 3] {

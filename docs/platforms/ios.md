@@ -62,6 +62,21 @@ Fingers no control captures arrive as `touches()` and `gestures()`: taps,
 long presses, drags and pinches. A pinch starts at scale 1 whenever
 either finger is replaced, even between frames.
 
+## Still menus
+
+With the automatic frame cap on, a phone or tablet draws a menu in which nothing
+moves at 30 frames per second. This saves battery and heat, on Android and in
+mobile browsers too. It starts after two still seconds and ends with the first
+touch, key or change on the screen: that frame is drawn at once.
+
+The game has to say when a match runs. Call `cx.input.set_in_match(false)` in
+menus and `set_in_match(true)` in a match; the engine assumes a match until told
+otherwise and then keeps the full rate. A frame that draws a scene, a render
+target or an effect is never still, and neither is one with a running UI
+animation, an edited text field or a controller in use. The scene keeps its static world between
+frames, so call `cx.scene.clear_world()` when a menu no longer shows it. Return
+false from `Game::slow_still_menus` to keep the full rate everywhere.
+
 ## On-screen keyboard
 
 A text field that takes focus raises the keyboard. While it is up,
@@ -93,8 +108,17 @@ property (`username`, `password`, `new_password`), and a masked field uses
 secure entry. When the edited field has a partner on the same screen (the
 password beside a username, or the username beside a password), a second
 native field sits over the partner without taking touches, so an AutoFill
-that fills both reaches both game fields. Name the fields this way on any
+that fills both reaches both game fields. Both lie beside the game's view in its
+window: inside a view that takes typed text itself, as the game's does, iOS fills
+only the edited field. Name the fields this way on any
 sign-in or create-account screen; the account and online screens do.
+
+A native field keeps its role. Moving between a form's two fields moves only
+the keyboard, and each new form gets new native fields. A password manager's
+sheet may take the keyboard away: editing goes on when it comes back, and a
+login that arrives late goes to the username and password fields it was meant
+for, whichever one is edited. `ci/ios-autofill.sh` checks this on a simulator
+with a stand-in password manager.
 
 For the app's own site's logins to be suggested first, give the app the
 Associated Domains entitlement `webcredentials:` plus the site's domain, and

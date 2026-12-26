@@ -416,8 +416,8 @@ reach the setup while presenting. `RenderSetup::presentation_copy_bytes` counts 
 | Item | Rule |
 | --- | --- |
 | Instance record | 88 B: affine 3×4 (48 B), palette base (`u32`), capture class (`rgba8`), look payload 32 B (team `rgb8`, flash, rim, dissolve, pulse, opacity, flags as bytes) |
-| Static world | Built once per map as a list of (model, transform, look). The renderer resolves it once into per-primitive jobs in batch order (model, mesh, primitive, transform, bounding sphere, instance record) and keeps them. A frame tests each kept job's bounds, applies that frame's look overrides and merges the survivors with the dynamic jobs. The kept jobs are resolved again when the world in use changes, when any uploaded model is added, replaced, streamed into or dropped, or when one of the world's models becomes drawable or stops being so. `FrameStats::static_resolved` counts the primitives a frame resolved |
-| Visibility | Each rigid primitive's bounding sphere is tested per frame against the main view and against the sides of each shadow cascade. A pass leaves out the instances outside its view: the shadow pass per cascade, every other pass for the main view. A caster between the light and a cascade is kept. A skinned instance is tested the same way with a posed sphere: a skinned vertex is a weighted mean of where each joint would carry it, so one sphere around the places the published joints carry the LOD's bind bounds to holds the whole mesh, whatever the pose. Instances that share a pose share the sphere and each places it by its root. `FrameStats::culled_skinned` counts the skinned instances no view could see. Preview targets and pipeline warmup are never tested. A pass with a custom vertex entry point is tested only once it declares `MaterialPass::vertex_slack`, the farthest it moves a vertex. An instance that no pass of its material would draw in any view is dropped before it is batched, so it costs its bounds test and nothing else; `FrameStats::jobs` counts the ones that were kept. Views that see different parts of a batch share one copy of its instances where they can (`FrameStats::uploads.instance_bytes`): the instances the main-view passes draw are written once in submission order, and the instances only shadow cascades draw are written beside them, so a cascade that sees all of the main view's instances, or none, draws one run of the shared copy. A shadow pass may read its instances in any order because it writes depth only and keeps the nearer sample; a pass with a colour target, a blended pass, and a shadow pass with a stencil write or a depth test that does not settle on the nearer or farther sample always read theirs in submission order. A view whose instances are not one run of the shared copy (a cascade that sees part of what the main view draws, or a filtered pass) uploads its own copy, as does a batch with a blended pass, which is written whole |
+| Static world | Built once per map as a list of (model, transform, look). The renderer resolves it once into per-primitive jobs in batch order (model, mesh, primitive, transform, bounding sphere, instance record) and keeps them. A frame tests each kept job's bounds, applies that frame's look overrides and merges the survivors with the dynamic jobs. Within one batch the kept jobs lie by place, so that a view sees them in few runs, if every pass of the material writes depth, keeps the nearer or farther sample, and neither blends nor writes stencil, and if its shader does not read the instance index; other batches keep the order the world was listed in, and so do instances in the same place. The kept jobs are resolved again when the world in use changes, when any uploaded model is added, replaced, streamed into or dropped, or when one of the world's models becomes drawable or stops being so. `FrameStats::static_resolved` counts the primitives a frame resolved |
+| Visibility | Each rigid primitive's bounding sphere is tested per frame against the main view and against the sides of each shadow cascade. A pass leaves out the instances outside its view: the shadow pass per cascade, every other pass for the main view. A caster between the light and a cascade is kept. A skinned instance is tested the same way with a posed sphere: a skinned vertex is a weighted mean of where each joint would carry it, so one sphere around the places the published joints carry the LOD's bind bounds to holds the whole mesh, whatever the pose. Instances that share a pose share the sphere and each places it by its root. `FrameStats::culled_skinned` counts the skinned instances no view could see. Preview targets and pipeline warmup are never tested. A pass with a custom vertex entry point is tested only once it declares `MaterialPass::vertex_slack`, the farthest it moves a vertex. An instance that no pass of its material would draw in any view is dropped before it is batched, so it costs its bounds test and nothing else; `FrameStats::jobs` counts the ones that were kept. Views that see different parts of a batch share one copy of its instances where they can (`FrameStats::uploads.instance_bytes`): the instances the main-view passes draw are written once in submission order, and the instances only shadow cascades draw are written beside them, so a cascade that sees all of the main view's instances, or none, draws one run of the shared copy. A shadow pass may read its instances in any order because it writes depth only and keeps the nearer sample; a pass with a colour target, a blended pass, and a shadow pass with a stencil write or a depth test that does not settle on the nearer or farther sample always read theirs in the order of the batch, which is submission order for submitted instances and the kept order for a static world. A static world's instances are uploaded when it is resolved: a view that sees them in a few runs (one, and one more for every 32 instances, up to eight) draws each run from there, and only a view with more gaps copies its instances. For submitted instances, a view whose instances are not one run of the shared copy (a cascade that sees part of what the main view draws, or a filtered pass) uploads its own copy, as does a batch with a blended pass, which is written whole |
 | Dynamic | `Scene` collects submissions per frame (pre-sized); sorted by (pass, pipeline, mesh, material), front to back for opaque, back to front within a VFX layer |
 | Billboards | `Scene::billboard(model, mode, xf, look, payload)` submits a rigid instance that the renderer turns to the camera when it prepares each view, so a preview target turns it to its own camera. `Billboard::Facing` reads the transform's X, Y and Z along the camera's right, up and back: the instance lies in the view plane at the transform's scale, and a rotation about Z rolls it on the screen. `Billboard::Axis` keeps the transform's own Y axis and turns about it until Z points at the camera (at the eye in a perspective view, along the view direction in an orthographic one): upright while Y is world up, a streak when Y runs from tail to head. The model stands in its XY plane facing +Z (`primitives::quad()`). It is an ordinary instance of its model after that: it batches, sorts and is culled like the rest, with the main camera's facing in the shadow pass |
 | Base instance | Never rely on `first_instance > 0` (WebGL2 lacks it): bind the instance buffer at an offset per batch |
@@ -505,7 +505,9 @@ Steam Deck, mobile, browser and headless defaults stay the same.
 - **BC everywhere.** Every desktop GPU, desktop WebGPU (`texture-compression-bc`), Apple Silicon and the Steam Deck
   support BC. Without it (rare), BC7 is decoded to RGBA8 on the CPU at half resolution. Basis Universal would download
   4-6x smaller but needs the C++ transcoder; no pure-Rust transcoder is known (open question 3).
-- **Encoding** happens in `amper pack` using the pure Rust block encoder. BC7 fits endpoints along principal color axes,
+- **ASTC for phones.** `amper pack --color-encoding astc` writes ASTC for devices without BC. A device without ASTC
+  decodes it to RGBA8 at half resolution, as with BC. See "Textures for phones" below.
+- **Encoding** happens in `amper pack` using the pure Rust block encoder. ASTC is the exception: the tool runs `astcenc`. BC7 fits endpoints along principal color axes,
   refines them against the quantized indices, and ranks all 64 two-subset partitions for opaque color. Graded alpha
   can use a separate index stream. BC4 and BC5 refine both endpoint orders. Native workers encode independent blocks
   into fixed output ranges, so the thread count has no effect on pack bytes.
@@ -693,7 +695,7 @@ crowd of hundreds inside the frame.
 **Pose rigs.** A rig added with `RigConfig { model_space: true, .. }` has no place in the world: it is evaluated at
 the identity and publishes its palette relative to its own root. Any number of instances draw from it with
 `Scene::skinned_at(model, lod, rig, root, look, payload)`, each placed by the root it passes. `set_root` does nothing
-to a pose rig and its sockets are in model space. An ordinary rig publishes in world space and its instance's root
+to a pose rig and its sockets are in model space. Its feet are not placed or locked. An ordinary rig publishes in world space and its instance's root
 is unused, as before.
 
 **`PosePool`** hands pose rigs out by `PoseKey { model, clip, bucket }`, so the game never counts rigs:
@@ -1661,6 +1663,7 @@ stays free and the request is retried each frame. Hidden while the gamepad is th
 | --- | --- | --- |
 | winit `suspended` (Android surface destroyed, iOS resign active, web pagehide into bfcache) | Stops presenting and the frame loop, drops the frame's surface texture, releases the surface, silences the mixer, pauses the frame clock, then calls `Game::suspended`. On Android the window goes too. | Device, queue, renderer, pipelines, assets and game state |
 | winit `resumed` | Makes a surface for the window the platform gives back (a new one on Android), configures it, restores audio and the clock, then calls `Game::resumed`. Game init does not run again. | the same, plus the game's saved state |
+| memory warning (iOS, Android), in the foreground or the background | Frees the main view's buffers, the shadow atlas of the local lights, the working buffers of render targets, particle storage and idle decoded sounds, then calls `Game::memory_warning`. Submits no graphics work. The next frame makes the buffers again. | Models, textures, pipelines and the pictures of render targets. Effects that build up over frames start over. |
 | browser tab hidden (`visibilitychange`) | Not a suspend: frames, audio and the net session behave as before this change (see Web visibility). | nothing |
 | browser tab shown | Resumes as above. | |
 | during startup | A suspend before the game exists drops the half-made surface request; the resume builds one for the window that is here. | settings, the game factory |
@@ -1705,6 +1708,7 @@ cursor confinement through `Game::lock_cursor` and `Input::set_in_match`.
 | Windowed resolution | width × height in physical pixels | The window opens at that size and keeps it when the scale factor changes (a Wayland compositor announces its scale after the window opens; a window dragged to an output with another scale), as it keeps a size the player dragged it to. If 0.5 s after a request the window is at another size (more than one logical pixel off), the settings take the size the window system gave and `DisplayApplied::fallback` is `WindowSizeRefused`. A window without a resolution opens at a logical 1280×720. |
 | Present mode | Fifo (VSync), FifoRelaxed, Mailbox, Immediate, AutoVsync, AutoNoVsync | falls back in that order of similarity when unsupported; the effective mode is shown (the spike's report) |
 | Frame cap | off, 60, 120, 141, 144, 165, 240, custom | for VRR: refresh minus 3; native only (the browser paces with requestAnimationFrame) |
+| Still menus on phones | 30 frames per second while the automatic cap is on | after two seconds outside a match without a scene, target, effect, UI animation, edited text field, controller, loading or change in the interface; any window event returns to the full rate for the next frame, without waiting for the low rate's deadline; `Game::slow_still_menus` turns it off |
 | Frame latency | 1 (default), 2 (throughput) | `desired_maximum_frame_latency` |
 | Defaults | dev PC: borderless, Fifo, latency 1; Steam Deck: fullscreen 1280×800, Medium, cap 60; web: Low on WebGL2, Medium on WebGPU | |
 
@@ -1847,7 +1851,8 @@ For matched runs, use the same steady frame range from one replay. Read `draws` 
 `state_calls` counts the pipeline, bind group, vertex buffer, index buffer and stencil reference calls the draw
 recorders make; `state_calls_forwarded` counts those that reach wgpu, because a pass skips a call that repeats what
 it already has bound. `FrameStats::passes`, which has no column, counts the render passes of a frame. One without
-outlines or silhouettes has no pass for them.
+outlines or silhouettes has no pass for them. The final picture and the overlays share a pass, except while pass
+timers run: these need a pass each.
 `uniform_bytes` and `instance_bytes` cover frame buffer writes, while `palette_bytes` covers skin matrices.
 The `render_*_ms` columns measure CPU preparation and command encoding. Depth and outlines count toward opaque,
 and fullscreen effects count toward post. `render_finish_ms` is closing the frame's command encoder and
@@ -2399,6 +2404,24 @@ Run `cargo test --locked -p amper_client --example browser_check -- --nocapture`
 to compare the 256×256 test quad. Its BC7, opaque BC1 and RGBA8 packs measured
 67,213, 34,319 and 254,432 bytes respectively. The base mips take 65,536,
 32,768 and 262,144 bytes before driver allocation overhead.
+
+### Textures for phones
+
+Phones without BC show BC textures at half resolution: every iPhone before the
+A17 Pro and most Android phones. Their graphics chips read ASTC. `amper pack --color-encoding
+astc` stores color and data in 5×5 blocks and normal maps in 4×4 blocks, at 5.1
+and 8 bits a texel. Use `astc4x4` for a model on which 5×5 shows. Pack from the
+original images, because ASTC made from BC keeps the errors of both.
+
+Sides of 64 texels and more shrink to a multiple of the block, 1024 to 1020 for
+5×5. Smaller textures use 4×4 blocks. Texture coordinates do not change.
+
+The encoder is Arm's `astcenc` (Apache-2.0, https://github.com/ARM-software/astc-encoder).
+Install it on the machine that packs, on `PATH` or named in `AMPER_ASTCENC`. The
+engine does not contain it and games do not ship it. Without it the tool prints a
+warning and packs BC7. A device without ASTC decodes the pack to half-resolution
+RGBA8. So does a browser that does not offer ASTC. Give desktop builds BC packs.
+
 ## Browser load timing
 
 Enable the client feature `load-profile` (included in `dev`) on wasm. Read

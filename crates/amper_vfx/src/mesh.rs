@@ -45,6 +45,8 @@ pub(crate) struct MeshLayer {
     pub playback: String,
     #[serde(skip)]
     pub models: Vec<ModelId>,
+    #[serde(skip)]
+    pub restart_required: bool,
 }
 
 impl MeshLayer {

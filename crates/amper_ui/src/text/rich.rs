@@ -65,6 +65,8 @@ pub struct RichText {
     features: cosmic_text::FontFeatures,
     pixels: u16,
     width: f32,
+    /// Where the rectangle of the last frame starts.
+    min: Vec2,
     owner: std::sync::Weak<()>,
     scroll: f32,
     height: f32,
@@ -132,7 +134,7 @@ impl RichText {
         if !Rect::new(Vec2::ZERO, Vec2::new(self.width, self.height)).contains(point) {
             return None;
         }
-        let point = point + Vec2::Y * self.top();
+        let point = point + self.min - origin(self.min, self.top());
         let glyphs = &self.layout.glyphs;
         let start = glyphs.partition_point(|g| g.bounds.max().y + 5. < point.y);
         let end = glyphs.partition_point(|g| g.bounds.min.y - 5. <= point.y);
@@ -157,6 +159,11 @@ impl RichText {
             })
     }
 }
+/// The top left of a paragraph scrolled by `top`. The glyphs are pictures for whole pixels.
+fn origin(min: Vec2, top: f32) -> Vec2 {
+    (min - Vec2::Y * top).round()
+}
+
 fn parse(source: &str) -> Vec<(&str, Ink)> {
     let mut spans = Vec::new();
     let mut stack = vec![("", Ink::default())];
@@ -308,6 +315,7 @@ impl Text {
             paragraph.revision = self.revision;
         }
         paragraph.height = rect.size.y;
+        paragraph.min = rect.min;
         self.rich.push(Command {
             reduced: paragraph.reduced,
             layout: paragraph.layout.clone(),
@@ -329,7 +337,7 @@ impl Text {
         {
             let original = paint.clip;
             paint.clip = original.intersect(rect);
-            let origin = rect.min - Vec2::Y * top;
+            let origin = origin(rect.min, top);
             // Layout lines are in vertical order even in RTL paragraphs.
             let start = layout
                 .glyphs
@@ -493,6 +501,35 @@ mod tests {
         let left = p.layout.glyphs.iter().map(|g| g.bounds.min.x);
         assert!(left.fold(f32::INFINITY, f32::min).abs() < 0.1);
     }
+    #[test]
+    fn letters_and_links_stay_on_whole_pixels() {
+        let mut text = super::super::tests::inter();
+        let mut p = RichText::new("[url=a]Hi[/url]\none\ntwo\nthree", "display", 20);
+        let rect = Rect::new(Vec2::new(10.4, 20.5), Vec2::new(300., 60.7));
+        for scroll in [3.3, f32::INFINITY] {
+            p.set_scroll(scroll);
+            text.queue_rich(&mut p, rect, 0.);
+            let mut paint = Paint {
+                clip: Rect::new(Vec2::ZERO, Vec2::splat(400.)),
+                ..Default::default()
+            };
+            text.flush_rich(&Images::default(), &mut paint);
+            assert!(!paint.instances.is_empty());
+            for quad in &paint.instances {
+                let [x, y, ..] = quad.bounds();
+                assert_eq!([x, y], [x.round(), y.round()], "scroll {scroll}");
+            }
+        }
+        p.set_scroll(3.3);
+        text.queue_rich(&mut p, rect, 0.);
+        // The paragraph is drawn from (10, 17), and its first line begins there.
+        let line = p.layout.glyphs[0].bounds;
+        let drawn = Vec2::new(10., 17.) + line.min;
+        let inside = drawn + Vec2::new(1., line.size.y - 0.1) - rect.min;
+        assert_eq!(p.link_at(inside, 0.), Some("a"));
+        assert_eq!(p.link_at(inside + Vec2::Y * 0.2, 0.), None);
+    }
+
     #[test]
     fn cached_chat() {
         let mut text = super::super::tests::inter();

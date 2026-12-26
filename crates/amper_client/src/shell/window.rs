@@ -209,6 +209,7 @@ where
         #[cfg(target_arch = "wasm32")]
         pacer: super::frame_pacer::FramePacer::default(),
         rate: super::phone_rate::PhoneRate::default(),
+        still_menu: super::phone_rate::StillMenu::default(),
         rate_cap: None,
         rate_epoch: Instant::now(),
         phone: crate::mobile::detect(),
@@ -576,12 +577,8 @@ impl<G: Game> Live<G> {
         !obscured && !self.surface.size.contains(&0) && self.window.is_visible() != Some(false)
     }
 
-    fn discard_hidden_image(&mut self) {
-        #[cfg(not(target_arch = "wasm32"))]
-        if self.menu.is_some() && self.acquired.take().is_some() {
-            self.surface.configure(&self.window);
-        }
-        self.acquired = None;
+    fn discard_image(&mut self) {
+        self.surface.discard(self.acquired.take());
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1036,7 +1033,7 @@ impl<G: Game> DisplayHost for DisplayApplier<'_, G> {
                 self.window.set_maximized(true);
             }
         }
-        *self.acquired = None;
+        self.surface.discard(self.acquired.take());
         self.surface.apply(&display, self.window);
         self.runtime.video_caps = self.surface.video_caps();
         self.traces.set_present(
@@ -1362,6 +1359,8 @@ struct App<G, F> {
     pacer: super::frame_pacer::FramePacer,
     /// Lowers the cap on a phone that needs it, with the cap it last chose.
     rate: super::phone_rate::PhoneRate,
+    /// Lowers it further while a phone shows a menu in which nothing moves.
+    still_menu: super::phone_rate::StillMenu,
     rate_cap: Option<u32>,
     /// The instant `rate` and the browser's `pacer` count from.
     rate_epoch: Instant,
@@ -2164,7 +2163,7 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
         #[cfg(not(target_arch = "wasm32"))]
         let minimized = minimized || self.window_status.minimized;
         if minimized {
-            live.discard_hidden_image();
+            live.discard_image();
         }
 
         #[cfg(not(target_arch = "wasm32"))]
@@ -2186,7 +2185,8 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
                         self.spare_power = amper_platform::ios::spare_power();
                     }
                 }
-                self.rate.cap(now, display.frame_cap, self.spare_power)
+                let cap = self.rate.cap(now, display.frame_cap, self.spare_power);
+                self.still_menu.cap(now, cap)
             } else {
                 display.frame_cap
             };
@@ -2257,6 +2257,8 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
         if !block_edits {
             live.runtime.begin_ios_input();
         }
+        let auto = live.confirm.applied().frame_cap_auto;
+        live.runtime.watch_still_menu(self.phone && auto);
         live.runtime.frame(
             &mut live.clock,
             &mut self.traces.borrow_mut(),
@@ -2504,7 +2506,9 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
         {
             self.limiter.record(phase_start, Instant::now());
             if self.phone {
-                self.rate.drew(self.rate_epoch.elapsed(), self.rate_cap);
+                let now = self.rate_epoch.elapsed();
+                self.rate.drew(now, self.rate_cap);
+                self.still_menu.drew(now, live.runtime.still_menu());
             }
             if live.runtime.debug_held() {
                 event_loop.set_control_flow(ControlFlow::WaitUntil(
@@ -2932,6 +2936,9 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> Applicat
 
     fn memory_warning(&mut self, _: &ActiveEventLoop) {
         if let Some(live) = &mut self.live {
+            // The event loop never delivers this while a frame is being recorded.
+            live.runtime
+                .release_graphics_memory(&live.surface.gpu, &mut live.renderer);
             live.runtime.memory_warning();
             live.save_if_asked(self.config.settings_key);
         } else if let Some(started) = &mut self.started {
@@ -3026,6 +3033,10 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> Applicat
         else {
             return;
         };
+        // Every other event may change what is shown, so a still menu answers it at once.
+        if !matches!(event, WindowEvent::RedrawRequested) {
+            self.still_menu.woke();
+        }
         #[cfg(target_arch = "wasm32")]
         shrink_event(&window, &mut event);
         let covered = self.config.intro == crate::Intro::Amperhall
@@ -3175,7 +3186,7 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> Applicat
             WindowEvent::Occluded(occluded) => {
                 self.occluded = occluded;
                 if occluded && let Some(live) = &mut self.live {
-                    live.discard_hidden_image();
+                    live.discard_image();
                 }
             }
             WindowEvent::Resized(size) => {
@@ -3185,17 +3196,8 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> Applicat
                     amper_platform::ios::log_geometry(&window, "resized");
                 }
                 if let Some(live) = &mut self.live {
-                    // Repeatedly discarding FIFO images without reconfiguring can
-                    // exhaust the swapchain before the first scene on Wayland.
-                    #[cfg(not(target_arch = "wasm32"))]
-                    if live.startup.staged()
-                        && !live.first_scene_marked
-                        && live.surface.size == [size.width, size.height]
-                        && live.acquired.take().is_some()
-                    {
-                        live.surface.configure(&window);
-                    }
-                    live.acquired = None;
+                    // The size can be the old one, so `resize` below may not configure.
+                    live.discard_image();
                     // A rotation arrives as a resize with the dimensions swapped, and the
                     // browser's insets usually change with it.
                     #[cfg(target_arch = "wasm32")]
@@ -3218,7 +3220,8 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> Applicat
                     let cap = if live.surface.playing() {
                         Some(60)
                     } else if display.frame_cap_auto && self.phone {
-                        self.rate.cap(now, display.frame_cap, false)
+                        let cap = self.rate.cap(now, display.frame_cap, false);
+                        self.still_menu.cap(now, cap)
                     } else {
                         display.frame_cap
                     };
@@ -3236,6 +3239,11 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> Applicat
                         self.pacer.drew(now);
                         if self.phone {
                             self.rate.drew(now, self.rate_cap);
+                            let still = self
+                                .live
+                                .as_ref()
+                                .is_some_and(|live| live.runtime.still_menu());
+                            self.still_menu.drew(now, still);
                         }
                         window.request_redraw();
                     }
@@ -3971,6 +3979,8 @@ mod tests {
         assert_eq!(frame_cap(Some(60), false, true, Some(144.0)), Some(60));
         assert_eq!(frame_cap(Some(60), false, false, Some(60.0)), Some(60));
         assert_eq!(frame_cap(None, true, true, Some(60.0)), Some(30));
+        assert_eq!(frame_cap(Some(120), true, false, Some(144.0)), Some(30));
+        assert_eq!(frame_cap(Some(20), true, false, Some(144.0)), Some(20));
     }
 
     #[cfg(not(target_arch = "wasm32"))]

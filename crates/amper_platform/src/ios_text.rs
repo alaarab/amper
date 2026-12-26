@@ -9,6 +9,10 @@
 //! A second field sits over the form's other half (the password beside a username, or the
 //! username beside a password) without taking touches, so an AutoFill that fills both finds
 //! both. Each field's `textContentType` says what it holds.
+//!
+//! A native field has one role for its whole life. UIKit and password managers remember what
+//! a field was for, and may fill it later than the player moves on, so each form gets new
+//! fields, and moving between its two fields moves only the keyboard.
 
 #![allow(unsafe_code)]
 
@@ -18,7 +22,10 @@ use objc2::{
     runtime::{AnyClass, AnyObject, NSObject, Sel},
 };
 use objc2_foundation::NSString;
-use std::cell::Cell;
+use std::{
+    cell::Cell,
+    time::{Duration, Instant},
+};
 
 /// Sends a UITextInput or UITextInputTraits message to a UITextField. UIKit forwards
 /// some of these to an inner object, so the class has no method of that name and objc2's
@@ -127,21 +134,29 @@ define_class!(
     }
 );
 
-/// The two native fields, added to winit's view. Main thread only.
+/// The two native fields, above winit's view. Main thread only.
 pub struct TextFields {
     view: Retained<AnyObject>,
+    /// The form's fields in reading order: a password comes after its username.
     fields: [Retained<AnyObject>; 2],
-    _delegate: Retained<Delegate>,
+    /// Which of `fields` is edited; the other one is the partner.
+    edited: usize,
+    delegate: Retained<Delegate>,
     /// Each field's text as last written or read, to notice the player's changes cheaply.
     last: [Retained<NSString>; 2],
     read: String,
     frames: [Option<Rect>; 2],
-    /// The first field took the keyboard and nothing here has dropped it.
+    /// The edited field took the keyboard and nothing here has dropped it.
     took_keyboard: bool,
+    /// Until when a missing keyboard is not the player's doing.
+    away_until: Option<Instant>,
 }
 
+/// How long the keyboard may take to come back after a sheet.
+const RETURN_TIME: Duration = Duration::from_secs(1);
+
 impl TextFields {
-    /// Adds two hidden fields to `window`'s view. `None` off the main thread or for a
+    /// Adds two hidden fields above `window`'s view. `None` off the main thread or for a
     /// window with no UIKit view.
     pub fn new(window: &winit::window::Window) -> Option<Self> {
         use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -155,60 +170,87 @@ impl TextFields {
         unsafe {
             let view = Retained::retain(view)?;
             let delegate: Retained<Delegate> = msg_send![Delegate::alloc(mtm), init];
-            let clear: Retained<AnyObject> = msg_send![class(c"UIColor")?, clearColor];
-            let make = || -> Option<Retained<AnyObject>> {
-                let field: Retained<AnyObject> = msg_send![class(c"UITextField")?, new];
-                let _: () = msg_send![&*field, setTextColor: &*clear];
-                let _: () = msg_send![&*field, setTintColor: &*clear];
-                let _: () = msg_send![&*field, setBackgroundColor: &*clear];
-                // UITextBorderStyleNone.
-                let _: () = msg_send![&*field, setBorderStyle: 0isize];
-                let _: () = msg_send![&*field, setDelegate: &*delegate];
-                let _: () = msg_send![&*field, setHidden: true];
-                let _: () = msg_send![&*view, addSubview: &*field];
-                Some(field)
-            };
-            let fields = [make()?, make()?];
+            let fields = [new_field(&view, &delegate)?, new_field(&view, &delegate)?];
             Some(Self {
                 view,
                 fields,
-                _delegate: delegate,
+                edited: 0,
+                delegate,
                 last: [NSString::new(), NSString::new()],
                 read: String::new(),
                 frames: [None; 2],
                 took_keyboard: false,
+                away_until: None,
             })
         }
     }
 
-    /// Shows `field` empty with the keyboard, and `partner` over the form's other half.
+    /// The index in `fields` of the edited field or of its partner.
+    fn index(&self, partner: bool) -> usize {
+        self.edited ^ usize::from(partner)
+    }
+
+    fn edited(&self) -> &AnyObject {
+        &self.fields[self.edited]
+    }
+
+    /// Starts a form: shows a new `field` empty with the keyboard, and a new `partner` over
+    /// the form's other half. The last form's fields are gone, with any fill still on its way
+    /// to them.
     pub fn focus(&mut self, field: &Field<'_>, partner: Option<&Field<'_>>) {
         RETURNS.set(false);
-        let [primary, second] = &self.fields;
-        // SAFETY: both fields are live UITextFields; all calls are on the main thread.
+        self.away_until = None;
+        // SAFETY: the view and the delegate are live, and this is the main thread.
+        let made = unsafe {
+            new_field(&self.view, &self.delegate).zip(new_field(&self.view, &self.delegate))
+        };
+        let Some((first, second)) = made else { return };
+        let old = std::mem::replace(&mut self.fields, [first, second]);
+        self.last = [NSString::new(), NSString::new()];
+        self.frames = [None; 2];
+        let password = matches!(field.content, Content::Password | Content::NewPassword);
+        self.edited = usize::from(password && partner.is_some());
+        // SAFETY: live UITextFields on the main thread.
         unsafe {
-            // A field changes its keyboard and content type only while it has no keyboard.
-            let _: bool = msg_send![&**primary, resignFirstResponder];
-            configure(primary, field);
-            let _: () = msg_send![&**primary, setUserInteractionEnabled: true];
-            let _: () = msg_send![&**primary, setHidden: false];
-            match partner {
-                Some(partner) => {
-                    configure(second, partner);
-                    let _: () = msg_send![&**second, setUserInteractionEnabled: false];
-                    let _: () = msg_send![&**second, setHidden: false];
-                }
-                None => {
-                    let _: () = msg_send![&**second, setHidden: true];
-                }
+            configure(self.edited(), field);
+            let _: () = msg_send![self.edited(), setUserInteractionEnabled: true];
+            let _: () = msg_send![self.edited(), setHidden: false];
+            if let Some(partner) = partner {
+                let second = &*self.fields[self.index(true)];
+                configure(second, partner);
+                let _: () = msg_send![second, setHidden: false];
             }
         }
-        self.write(false, "");
-        self.write(true, "");
-        self.frames = [None; 2];
         self.place(field.rect, partner.map(|partner| partner.rect));
-        // SAFETY: as above.
-        self.took_keyboard = unsafe { msg_send![&*self.fields[0], becomeFirstResponder] };
+        // SAFETY: as above. The new field takes the keyboard before the old ones go, so that
+        // it stays up.
+        unsafe {
+            self.took_keyboard = msg_send![self.edited(), becomeFirstResponder];
+            old.iter().for_each(|field| remove(field));
+        }
+    }
+
+    /// Moves the keyboard to the partner, which becomes the edited field. Both keep their
+    /// text, content type and secure entry. `label` is the spoken name of the field that is
+    /// edited now.
+    pub fn switch(&mut self, label: &str) {
+        RETURNS.set(false);
+        let label = NSString::from_str(label);
+        // SAFETY: live UITextFields on the main thread.
+        unsafe {
+            let _: () = msg_send![self.edited(), setUserInteractionEnabled: false];
+            self.edited = self.index(true);
+            let _: () = msg_send![self.edited(), setAccessibilityLabel: &*label];
+            let _: () = msg_send![self.edited(), setUserInteractionEnabled: true];
+            self.took_keyboard = msg_send![self.edited(), becomeFirstResponder];
+        }
+    }
+
+    /// Whether the partner has the keyboard, which only the platform gives it.
+    pub fn partner_has_keyboard(&self) -> bool {
+        let partner = &*self.fields[self.index(true)];
+        // SAFETY: a UIResponder call on a live UITextField on the main thread.
+        unsafe { msg_send![partner, isFirstResponder] }
     }
 
     /// The fields, then winit's view, which shows a keyboard too when UIKit makes it the
@@ -253,7 +295,8 @@ impl TextFields {
         // SAFETY: winit's view is a live UIView on the main thread.
         let scale: f64 = unsafe { msg_send![&*self.view, contentScaleFactor] };
         let scale = if scale > 0. { scale } else { 1. };
-        for (i, rect) in [Some(field), partner].into_iter().enumerate() {
+        for (second, rect) in [(false, Some(field)), (true, partner)] {
+            let i = self.index(second);
             let Some([x, y, width, height]) = rect else {
                 continue;
             };
@@ -281,7 +324,7 @@ impl TextFields {
 
     /// The field's text, when the player changed it since the last `write` or `changed`.
     pub fn changed(&mut self, partner: bool) -> Option<&str> {
-        let i = usize::from(partner);
+        let i = self.index(partner);
         let field = &self.fields[i];
         // SAFETY: `text` returns the field's NSString (or nil); comparing it allocates
         // nothing.
@@ -299,7 +342,7 @@ impl TextFields {
 
     /// Replaces the field's text without it counting as the player's change.
     pub fn write(&mut self, partner: bool, text: &str) {
-        let i = usize::from(partner);
+        let i = self.index(partner);
         let text = NSString::from_str(text);
         // SAFETY: a live UITextField on the main thread.
         unsafe {
@@ -310,7 +353,7 @@ impl TextFields {
 
     /// The edited field's selection as UTF-16 offsets, start then end.
     pub fn selection(&self) -> (u32, u32) {
-        let field = &*self.fields[0];
+        let field = self.edited();
         // SAFETY: UITextInput calls on a live UITextField on the main thread; positions come
         // from the same field.
         autoreleasepool(|_| unsafe {
@@ -335,7 +378,7 @@ impl TextFields {
 
     /// Selects UTF-16 offsets `start` to `end` in the edited field.
     pub fn select(&mut self, (start, end): (u32, u32)) {
-        let field = &*self.fields[0];
+        let field = self.edited();
         // SAFETY: as in `selection`; UIKit returns nil for an offset past the text.
         autoreleasepool(|_| unsafe {
             let Some(begin) = retained(field!(field, "beginningOfDocument"; *mut AnyObject)) else {
@@ -369,18 +412,52 @@ impl TextFields {
     }
 
     /// Whether the player closed the keyboard since `focus`, such as with iPad's hide key.
+    /// A sheet over the game, such as a password manager's, takes the keyboard too. That does
+    /// not count, nor does the time the keyboard needs to come back.
     pub fn dismissed(&mut self) -> bool {
         // SAFETY: a UIResponder call on a live UITextField on the main thread.
-        let has_it: bool = unsafe { msg_send![&*self.fields[0], isFirstResponder] };
+        let has_it: bool = unsafe { msg_send![self.edited(), isFirstResponder] };
+        if self.covered() {
+            self.away_until = Some(Instant::now() + RETURN_TIME);
+            return false;
+        }
+        if has_it {
+            self.away_until = None;
+        } else if self.away_until.is_some_and(|until| Instant::now() < until)
+            && !self.partner_has_keyboard()
+        {
+            return false;
+        }
         // The keyboard may also come up after `focus` was told no.
         std::mem::replace(&mut self.took_keyboard, has_it) && !has_it
+    }
+
+    /// Whether the app is inactive or something is presented over the game.
+    fn covered(&self) -> bool {
+        // SAFETY: UIKit getters on the main thread; each may return nil.
+        unsafe {
+            if let Some(app) = class(c"UIApplication") {
+                let app: Option<Retained<AnyObject>> = msg_send![app, sharedApplication];
+                // UIApplicationStateActive is 0.
+                let state: isize = app.map_or(0, |app| msg_send![&*app, applicationState]);
+                if state != 0 {
+                    return true;
+                }
+            }
+            let window: Option<Retained<AnyObject>> = msg_send![&*self.view, window];
+            let Some(window) = window else { return false };
+            let root: Option<Retained<AnyObject>> = msg_send![&*window, rootViewController];
+            let Some(root) = root else { return false };
+            let shown: Option<Retained<AnyObject>> = msg_send![&*root, presentedViewController];
+            shown.is_some()
+        }
     }
 
     /// Whether an input method is composing text it has not committed.
     pub fn composing(&self) -> bool {
         // SAFETY: a UITextInput call on a live UITextField on the main thread.
         autoreleasepool(|_| unsafe {
-            field!(&self.fields[0], "markedTextRange"; *mut AnyObject)
+            field!(self.edited(), "markedTextRange"; *mut AnyObject)
                 .is_some_and(|marked| !marked.is_null())
         })
     }
@@ -390,12 +467,51 @@ impl Drop for TextFields {
     fn drop(&mut self) {
         // SAFETY: live UITextFields on the main thread.
         unsafe {
-            for field in &self.fields {
-                let _: bool = msg_send![&**field, resignFirstResponder];
-                let _: () = msg_send![&**field, setDelegate: std::ptr::null::<AnyObject>()];
-                let _: () = msg_send![&**field, removeFromSuperview];
-            }
+            self.fields.iter().for_each(|field| remove(field));
         }
+    }
+}
+
+/// A hidden field with clear text above `view`, which takes no touches yet.
+///
+/// It goes beside the view, into its window. Winit's view takes typed text itself, and iOS fills
+/// only the edited field of a form inside such a view: the other half of the login is lost.
+///
+/// # Safety
+///
+/// `view` is a live UIView and this runs on the main thread.
+unsafe fn new_field(view: &AnyObject, delegate: &Delegate) -> Option<Retained<AnyObject>> {
+    // SAFETY: the caller's guarantee; plain UIKit calls.
+    unsafe {
+        let clear: Retained<AnyObject> = msg_send![class(c"UIColor")?, clearColor];
+        let field: Retained<AnyObject> = msg_send![class(c"UITextField")?, new];
+        let _: () = msg_send![&*field, setTextColor: &*clear];
+        let _: () = msg_send![&*field, setTintColor: &*clear];
+        let _: () = msg_send![&*field, setBackgroundColor: &*clear];
+        // UITextBorderStyleNone.
+        let _: () = msg_send![&*field, setBorderStyle: 0isize];
+        let _: () = msg_send![&*field, setDelegate: delegate];
+        let _: () = msg_send![&*field, setHidden: true];
+        let _: () = msg_send![&*field, setUserInteractionEnabled: false];
+        let window: Option<Retained<AnyObject>> = msg_send![view, window];
+        let parent = window.as_deref().unwrap_or(view);
+        let _: () = msg_send![parent, addSubview: &*field];
+        Some(field)
+    }
+}
+
+/// Empties `field` and takes it off the screen for good.
+///
+/// # Safety
+///
+/// `field` is a live UITextField and this runs on the main thread.
+unsafe fn remove(field: &AnyObject) {
+    // SAFETY: the caller's guarantee.
+    unsafe {
+        let _: () = msg_send![field, setDelegate: std::ptr::null::<AnyObject>()];
+        let _: bool = msg_send![field, resignFirstResponder];
+        let _: () = msg_send![field, removeFromSuperview];
+        let _: () = msg_send![field, setText: std::ptr::null::<NSString>()];
     }
 }
 

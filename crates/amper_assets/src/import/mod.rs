@@ -24,7 +24,9 @@ pub fn import(
     mut resolve: impl FnMut(&str) -> Result<Vec<u8>, Error>,
 ) -> Result<Model, Error> {
     amper_client_core::heap_scope!(Assets);
-    ParsedGlb::new(bytes)?.import(sidecar, &mut resolve)
+    ParsedGlb::new(bytes)?
+        .import(sidecar, &mut resolve)
+        .map(|(model, _)| model)
 }
 
 /// Imports only the requested mesh LOD and reads only images its materials reference.
@@ -34,7 +36,9 @@ pub fn import_lod(
     mut resolve: impl FnMut(&str) -> Result<Vec<u8>, Error>,
 ) -> Result<Model, Error> {
     amper_client_core::heap_scope!(Assets);
-    ParsedGlb::new(bytes)?.import_selected(None, &mut resolve, Some(lod))
+    ParsedGlb::new(bytes)?
+        .import_selected(None, &mut resolve, Some(lod))
+        .map(|(model, _)| model)
 }
 
 pub(crate) struct ParsedGlb {
@@ -88,11 +92,13 @@ impl ParsedGlb {
         buffers.chain(images).collect()
     }
 
+    // Only runtime loads need the PNG slots. A single uncompressed mip
+    // can also be authored in a KTX2 and must be left alone.
     pub(crate) fn import(
         self,
         sidecar: Option<AnimSidecar>,
         resolve: &mut impl FnMut(&str) -> Result<Vec<u8>, Error>,
-    ) -> Result<Model, Error> {
+    ) -> Result<(Model, Vec<usize>), Error> {
         self.import_selected(sidecar, resolve, None)
     }
 
@@ -101,7 +107,7 @@ impl ParsedGlb {
         sidecar: Option<AnimSidecar>,
         resolve: &mut impl FnMut(&str) -> Result<Vec<u8>, Error>,
         lod: Option<u8>,
-    ) -> Result<Model, Error> {
+    ) -> Result<(Model, Vec<usize>), Error> {
         let Self { document, mut blob } = self;
         let mut sidecar = sidecar.unwrap_or_default();
         sidecar.validate()?;
@@ -121,7 +127,7 @@ impl ParsedGlb {
         validate_views(&document, &buffers)?;
         let data = |index| buffers.get(index).map(Vec::as_slice);
         let nodes = Nodes::new(&document)?;
-        let mut warnings = Vec::new();
+        let mut warnings = texture_transform_warnings(&document);
         let skin_count = document.skins().len();
         if skin_count > 1 {
             return Err("a model can contain at most one skin".into());
@@ -155,9 +161,11 @@ impl ParsedGlb {
             &mut warnings,
         )?;
         let mut remaining_texture_bytes = crate::pack::MAX_DECODED_SIZE;
+        let mut pngs = Vec::new();
         let textures = images
             .into_iter()
-            .map(|(index, usage)| {
+            .enumerate()
+            .map(|(slot, (index, usage))| {
                 let source = document.images().nth(index).ok_or("invalid image index")?;
                 let name = source
                     .name()
@@ -173,10 +181,13 @@ impl ParsedGlb {
                         &external
                     }
                 };
+                if !bytes.starts_with(&ktx2::MAGIC) {
+                    pngs.push(slot);
+                }
                 Texture::from_bytes_with_budget(name, usage, bytes, &mut remaining_texture_bytes)
             })
             .collect::<Result<Vec<_>, Error>>()?;
-        Ok(Model {
+        let model = Model {
             lods,
             meshes,
             skin,
@@ -185,7 +196,8 @@ impl ParsedGlb {
             materials,
             textures,
             warnings,
-        })
+        };
+        Ok((model, pngs))
     }
 }
 
@@ -522,6 +534,48 @@ fn build_skin<'a>(
         indices,
         motion_bone,
     ))
+}
+
+fn texture_transform_warnings(document: &Document) -> Vec<String> {
+    const TRANSFORM: &str = "KHR_texture_transform";
+    let mut warnings = Vec::new();
+    for (index, material) in document.materials().enumerate() {
+        let pbr = material.pbr_metallic_roughness();
+        let transformed = [
+            pbr.base_color_texture(),
+            pbr.metallic_roughness_texture(),
+            material.emissive_texture(),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|info| info.extension_value(TRANSFORM).is_some())
+            || material
+                .normal_texture()
+                .is_some_and(|info| info.extension_value(TRANSFORM).is_some())
+            || material
+                .occlusion_texture()
+                .is_some_and(|info| info.extension_value(TRANSFORM).is_some());
+        if transformed {
+            let name = material
+                .name()
+                .filter(|name| !name.is_empty())
+                .map_or_else(|| index.to_string(), str::to_owned);
+            warnings.push(format!("Material {name} ignores {TRANSFORM}"));
+        }
+    }
+    if warnings.is_empty() && document.extensions_used().any(|ext| ext == TRANSFORM) {
+        // A declaration alone cannot identify a binding in a multi-material file.
+        let materials = &document.as_json().materials;
+        let name = match materials.as_slice() {
+            [only] => only.name.as_deref().filter(|name| !name.is_empty()),
+            _ => None,
+        };
+        warnings.push(match name {
+            Some(name) => format!("Material {name} declares {TRANSFORM}, which is ignored"),
+            None => format!("The model declares {TRANSFORM}, which is ignored"),
+        });
+    }
+    warnings
 }
 
 fn materials(document: &Document) -> (Vec<Material>, Vec<(usize, TextureUsage)>) {

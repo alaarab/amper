@@ -750,6 +750,11 @@ const PAUSE: Duration = Duration::from_millis(100);
 /// Placing files takes a moment, so a start waits ten seconds for another copy that does.
 pub(crate) const LOCK_TRIES: u32 = 100;
 
+/// Half a second, for a caller that must not wait for a whole update. A single try is not enough:
+/// a program that starts at this moment holds every open file for an instant, also the lock of a
+/// step that has just ended.
+pub(crate) const BRIEF_TRIES: u32 = 5;
+
 /// Keeps every other process from changing the install until the file is dropped. Fails with
 /// [`io::ErrorKind::WouldBlock`] when another one holds it through all `tries`.
 pub(crate) fn lock(dir: &Path, mut tries: u32) -> io::Result<File> {

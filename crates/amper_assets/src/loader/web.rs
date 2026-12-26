@@ -10,7 +10,7 @@ use web_sys::{
 };
 
 use super::download::{Body, Download, Opened, js_error};
-use super::{Job, Message, Progress};
+use super::{IDLE_WAIT_MS, Job, Message, Progress, decode_slice};
 use crate::import::ParsedGlb;
 use crate::io::{default_sidecar, parse_sidecar, requested_sidecar};
 use crate::pack::MAX_PACK_SIZE;
@@ -267,12 +267,17 @@ async fn load(
     check_cancelled(signal)?;
     #[cfg(feature = "load-profile")]
     let _timer = crate::load_profile::Stage::Decode.time();
-    glb.import(sidecar, &mut |uri| {
+    let (mut model, pngs) = glb.import(sidecar, &mut |uri| {
         dependencies
             .get(uri)
             .map(|(bytes, _)| bytes.clone())
             .ok_or_else(|| format!("missing GLB dependency {uri}").into())
-    })
+    })?;
+    // Stay within the portable content limit without building a full chain on the main thread.
+    for slot in pngs {
+        model.textures[slot].cap_size(2048)?;
+    }
+    Ok(model)
 }
 
 enum PackDownload<'a> {
@@ -484,13 +489,14 @@ impl FrameBudget {
     }
 
     /// Decodes in the idle time between frames: the browser ends an idle period before the next frame is due, so
-    /// decoding no longer adds to the frame. Periods shorter than 2 ms are skipped. When no idle period comes within
-    /// 100 ms (a page that is never idle), decoding takes a 4 ms slice as at an animation frame.
+    /// decoding no longer adds to the frame. See [`decode_slice`] for a page that is seldom idle.
     async fn wait_for_idle(&self) -> Result<(), Error> {
+        let started = self.performance.now();
         loop {
+            let left = IDLE_WAIT_MS - (self.performance.now() - started);
             let deadline: IdleDeadline = JsFuture::from(Promise::new(&mut |resolve, reject| {
                 let options = IdleRequestOptions::new();
-                options.set_timeout(100);
+                options.set_timeout(left.max(1.0) as u32);
                 if let Err(error) = self
                     .window
                     .request_idle_callback_with_options(&resolve, &options)
@@ -502,13 +508,10 @@ impl FrameBudget {
             .map_err(js_error)?
             .dyn_into()
             .map_err(js_error)?;
-            let slice = if deadline.did_timeout() {
-                4.0
-            } else {
-                deadline.time_remaining() - 0.5
-            };
-            if slice >= 1.5 {
-                let until = self.performance.now() + slice;
+            let now = self.performance.now();
+            let idle = (!deadline.did_timeout()).then(|| deadline.time_remaining());
+            if let Some(slice) = decode_slice(idle, now - started) {
+                let until = now + slice;
                 DECODE_UNTIL.set(DECODE_UNTIL.get().max(until));
                 return Ok(());
             }

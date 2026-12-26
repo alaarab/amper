@@ -75,6 +75,12 @@
    block and extra velocity. CPU volumes ignore `world_space` and
    support up to 1,024 particles.
 
+Load recipes before warm-up so the renderer can build the particle pipelines
+when a layer and the device support GPU simulation. Particles simulated on
+the GPU ignore the lighting and soft fade settings in `Vfx::set_particle_settings`.
+They appear in the scene but are missing from the green channel of the
+capture mask enabled by `RenderSetup::enable_vfx_capture`.
+
 The shared slot budgets are 32,768 on Mobile, 262,144 on Medium and
 1,048,576 on High. The first 0, 4,096 and 16,384 collision slots respectively
 can sample depth. Up to 64 GPU layers share the frame. Alpha layers round

@@ -199,6 +199,49 @@ struct LabelText {
     run: Run,
 }
 
+/// The runs of the themed numbers on screen, so that a number is laid out once and not in every
+/// frame. Equal numbers share one.
+#[derive(Default)]
+struct NumberRuns {
+    /// By value, plus sign and the bits of the layout scale, with the frame that last drew it.
+    shown: IdMap<(i64, bool, u32), (Run, u64)>,
+    /// Buffers of numbers that are gone, never more than numbers are shown.
+    spare: Vec<Run>,
+    frame: u64,
+}
+
+impl NumberRuns {
+    fn get(&mut self, value: i64, plus: bool, scale: f32) -> &mut Run {
+        let spare = &mut self.spare;
+        let (run, frame) = self
+            .shown
+            .entry((value, plus, scale.to_bits()))
+            .or_insert_with(|| (spare.pop().unwrap_or_default(), 0));
+        *frame = self.frame;
+        run.digits_only = true;
+        run
+    }
+
+    /// Lets go of the numbers that this frame did not draw.
+    fn end_frame(&mut self) {
+        let (spare, current) = (&mut self.spare, self.frame);
+        self.shown.retain(|_, (run, frame)| {
+            let drawn = *frame == current;
+            if !drawn {
+                spare.push(std::mem::take(run));
+            }
+            drawn
+        });
+        spare.truncate(self.shown.len());
+        self.frame = current.wrapping_add(1);
+    }
+
+    fn cpu_bytes(&self) -> usize {
+        let shown = self.shown.values().map(|(run, _)| run);
+        shown.chain(&self.spare).map(Run::cpu_bytes).sum()
+    }
+}
+
 /// The world-space overlay pass: segmented bars, floating numbers and world markers drawn at
 /// projected world positions, with optional occlusion behind scene geometry.
 /// The built-in marker style, a pin, registered first so it is always `StyleId(0)`.
@@ -215,6 +258,7 @@ pub struct WorldUi {
     markers: IdMap<String, MarkerStyle>,
     layout: BarLayout,
     run: Run,
+    numbers: NumberRuns,
     label_styles: IdMap<String, (LabelStyle, usize)>,
     label_fonts: IdMap<FontStyle, ()>,
     number_style: StyleId,
@@ -236,6 +280,7 @@ impl Default for WorldUi {
             markers: IdMap::from([(DEFAULT_MARKER.into(), MarkerStyle::Pin)]),
             layout: BarLayout::with_capacity(RESERVED_CALLS),
             run: Run::default(),
+            numbers: NumberRuns::default(),
             label_styles: IdMap::new(),
             label_fonts: IdMap::new(),
             number_style: StyleId(0),
@@ -247,6 +292,7 @@ impl Default for WorldUi {
 impl WorldUi {
     pub(crate) fn cpu_font_bytes(&self) -> usize {
         self.run.cpu_bytes()
+            + self.numbers.cpu_bytes()
             + self
                 .strings
                 .values()
@@ -475,6 +521,12 @@ impl WorldUi {
         );
     }
 
+    /// Drops what was submitted for this frame. The client calls it in a frame that does not
+    /// update the UI, so that nothing piles up until the next one that does.
+    pub fn discard_immediate(&mut self) {
+        self.pending.clear();
+    }
+
     pub(crate) fn advance(&mut self) {
         std::mem::swap(&mut self.pending, &mut self.visible);
         self.pending.clear();
@@ -577,22 +629,18 @@ impl WorldUi {
                     if self.number_style.0 == 0
                         && let Some((style, index)) = &self.theme_number
                     {
-                        let scale = scale * number.scale * pop;
+                        // The pop scales the quads, so that a number has one font size.
+                        let scale = scale * number.scale;
                         if scale > 0. {
-                            text.layout(
-                                usize::MAX - index,
-                                &style.font,
-                                scale,
-                                None,
-                                &value,
-                                &mut self.run,
-                            );
+                            let run = self.numbers.get(number.value, options.plus, scale);
+                            text.layout(usize::MAX - index, &style.font, scale, None, &value, run);
                             let origin = anchor
-                                - Vec2::new(self.run.size.x * 0.5, rise + self.run.baseline());
+                                - Vec2::new(run.size.x * 0.5 * pop, rise + run.baseline() * pop);
                             text.draw_label_effects(
-                                &self.run,
+                                run,
                                 origin.round(),
                                 scale,
+                                pop,
                                 alpha(style.colour, opacity),
                                 style.effects,
                                 paint,
@@ -679,6 +727,7 @@ impl WorldUi {
             }
         }
         paint.world_depth = None;
+        self.numbers.end_frame();
     }
 }
 
@@ -727,7 +776,7 @@ fn draw_label(
 ) {
     text.layout(usize::MAX - style, font, scale, None, value, run);
     let origin = (anchor - Vec2::X * run.size.x * 0.5).round();
-    text.draw_label_effects(run, origin, scale, colour, effects, paint);
+    text.draw_label_effects(run, origin, scale, 1.0, colour, effects, paint);
 }
 
 pub fn project(matrix: Mat4, viewport: Vec2, world: Vec3) -> Option<Vec2> {
@@ -1017,5 +1066,111 @@ mod tests {
         let grown = reserved(&world);
         assert_eq!(frame(&mut world, placed), SIDE * SIDE * one);
         assert_eq!(reserved(&world), grown);
+    }
+
+    fn themed(features: serde_json::Value) -> (WorldUi, Text) {
+        let mut text = Text::default();
+        text.load_font_as("display", &crate::test_font("Inter-Regular.ttf"))
+            .unwrap();
+        let mut world = WorldUi::default();
+        world.set_theme_number(Some(LabelStyle {
+            font: FontStyle {
+                family: "display".into(),
+                size: 48,
+                features: crate::data::font_features(Some(&features)).unwrap(),
+                ..Default::default()
+            },
+            colour: [1.0; 4],
+            effects: LabelEffects {
+                outline: Some(LabelOutline {
+                    width: 2.0,
+                    colour: [0.0, 0.0, 0.0, 1.0],
+                }),
+                shadow: None,
+            },
+        }));
+        (world, text)
+    }
+
+    /// The quads of one frame with `numbers`, each a value, a depth and an age.
+    fn number_quads(
+        world: &mut WorldUi,
+        text: &mut Text,
+        numbers: &[(i64, f32, Option<f32>)],
+    ) -> Vec<Rect> {
+        let viewport = Vec2::splat(1000.0);
+        let mut paint = Paint {
+            clip: Rect::new(Vec2::ZERO, viewport),
+            ..Paint::default()
+        };
+        for &(value, depth, age) in numbers {
+            let number = Number {
+                value,
+                color: [1.0; 3],
+                scale: 1.0,
+            };
+            let options = NumberOptions {
+                age,
+                ..Default::default()
+            };
+            world.number_with(Vec3::new(0.0, 0.0, depth), &number, options);
+        }
+        world.advance();
+        text.begin();
+        world.draw(Mat4::IDENTITY, viewport, 1.0, false, text, &mut paint);
+        let bounds = paint.instances.iter().map(|quad| quad.bounds());
+        bounds
+            .map(|[x, y, right, bottom]| {
+                Rect::new(Vec2::new(x, y), Vec2::new(right - x, bottom - y))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_popping_number_grows_smoothly_from_the_tiles_of_its_digits() {
+        let (mut world, mut text) = themed(serde_json::json!({}));
+        let rest = number_quads(&mut world, &mut text, &[(10, 0.5, None)]);
+        assert_eq!(rest.len(), 4, "an outline and a face for each digit");
+        let tiles = text.cached_tiles();
+        assert!(tiles <= 4, "{tiles} tiles for two digits");
+        let anchor = Vec2::splat(500.0);
+        for step in 0..=15 {
+            let age = step as f32 / 60.0;
+            let pop = 1.0 + 0.3 * (1.0 - age * 5.0).max(0.0);
+            let quads = number_quads(&mut world, &mut text, &[(10, 0.5, Some(age))]);
+            assert_eq!(quads.len(), rest.len());
+            for (quad, rest) in quads.iter().zip(&rest) {
+                assert!((quad.size - rest.size * pop).abs().max_element() < 0.01);
+                // Whole pixels place the number, so each frame is within one of the exact place.
+                let exact = anchor + (rest.min - anchor) * pop - Vec2::Y * age * 66.0;
+                assert!(
+                    (quad.min - exact).abs().max_element() < 1.2,
+                    "step {step}: {} instead of {exact}",
+                    quad.min
+                );
+            }
+        }
+        assert_eq!(text.cached_tiles(), tiles);
+    }
+
+    #[test]
+    fn numbers_with_features_are_laid_out_once_and_let_go() {
+        let (mut world, mut text) = themed(serde_json::json!({"tnum": 1}));
+        let both = [(12, 0.25, Some(0.0)), (345, 0.75, Some(0.5))];
+        number_quads(&mut world, &mut text, &both);
+        assert_eq!(text.laid_out, 2);
+        for frame in 1..10 {
+            // They age, and pass each other in depth.
+            let age = frame as f32 / 60.0;
+            let depth = 0.25 + 0.06 * frame as f32;
+            let both = [(12, depth, Some(age)), (345, 1.0 - depth, Some(0.5 + age))];
+            number_quads(&mut world, &mut text, &both);
+        }
+        assert_eq!(text.laid_out, 2);
+        let kept = |world: &WorldUi| [world.numbers.shown.len(), world.numbers.spare.len()];
+        number_quads(&mut world, &mut text, &both[..1]);
+        assert_eq!(kept(&world), [1, 1]);
+        number_quads(&mut world, &mut text, &[]);
+        assert_eq!(kept(&world), [0, 0]);
     }
 }

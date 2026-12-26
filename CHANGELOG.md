@@ -5,6 +5,156 @@ All notable changes to Amper are recorded here. The format follows
 follow semantic versioning yet: one release may rename a method, add a field or
 change a JSON key.
 
+## [Unreleased]
+
+### Upgrading from 0.3.26
+
+- On phones and tablets, a menu in which nothing moves is drawn at 30 frames per second. It needs
+  `Input::set_in_match(false)` outside a match, and `Scene::clear_world` once a menu no longer shows the static world.
+  Return false from `Game::slow_still_menus` to keep the full rate.
+- `TextureFormat` has four new variants, `Astc4x4`, `Astc4x4Srgb`, `Astc5x5` and `Astc5x5Srgb`. A `match` over it
+  without a wildcard needs them.
+- Packs with ASTC textures need this version or a later one to load. All other packs stay as they are.
+- Recipe files with an unknown telegraph shape no longer load, and the error names the shape. Check the recipes of your
+  effects.
+
+### Added
+
+- `Game::slow_still_menus`, `Input::in_match`, `Ui::is_still`, `Scene::is_empty`, `Scene::background`, `Vfx::is_idle`
+  and `Assets::is_loading`.
+- ASTC textures for phones. `amper pack --color-encoding astc` stores color and data in 5×5 blocks and normal maps in
+  4×4 blocks, and `astc4x4` uses 4×4 blocks for all. Phones without BC, such as every iPhone before the A17 Pro, then
+  show the full resolution instead of half. The tool runs Arm's `astcenc`, which you install; without it, it warns and
+  packs BC7. A device without ASTC decodes to RGBA8 at half resolution. `pack.color_encoding` in `art.json` takes the
+  same names.
+- `TextureFormat::is_astc` and `TextureFormat::block_edge`.
+- `PresentCx::render_target_waits` tells whether a render target's last submission is still to be drawn.
+
+### Changed
+
+- The final picture and the overlays, UI included, are drawn in one render pass. On a phone this saves writing the whole
+  window to memory and reading it back in every frame. The picture is the same. With `RenderSetup::profile_passes` or
+  the live profiler they keep a pass each, so that both still have a time.
+- A phone draws a still menu at 30 frames per second instead of 60, to save battery and heat. The first touch, key or
+  change on the screen brings the full rate back at once. It never happens in a match, while a scene, target or effect
+  is drawn, while a text field is edited, while a controller is in use or while something loads.
+
+### Fixed
+
+- `amper_xr` compiles for macOS and iOS. `amper_xr::native` is left out there, because it needs Vulkan.
+- Scrollbars no longer show through a panel that covers their list.
+- The interface gives picture memory back once enough pictures are unregistered, also in frames that draw no interface.
+- Resizing the window, or turning depth of field, motion blur or temporal anti-aliasing off and on again, no longer
+  compiles their graphics pipelines again. The same holds for diffuse scattering after a resize.
+- Motion blur and temporal anti-aliasing keep the buffers for moving objects from frame to frame. They made new ones
+  every frame.
+- On WebGL2, bloom, auto exposure, ambient occlusion and fog now appear when a scene switches them on during play.
+  The renderer started their compilation again in every frame, so they could stay off for good and slow the game down.
+- A `SceneBatch` of water keeps its graphics pipeline when the window size changes, and the pipeline statistics count
+  it.
+- Registered instance groups now share the main view’s model upload budget.
+- The renderer reuses one list of visible ranges across instance groups and frames.
+- Instance groups keep finer detail when horizontal or depth changes would move points too far on screen.
+- A model upload now returns an error if a mesh buffer exceeds the device limit.
+- Textures now repeat correctly when the second set of texture coordinates spans multiple tiles.
+- Material variants now preserve the separate clearcoat normal when they inherit a packed normal map.
+- The buffers for diffuse scattering are freed after 60 frames in which nothing scatters light.
+- When one GPU particle emitter ends, the others keep their buffers.
+- Effects no longer hold the scene depth of an old window size when none is on screen.
+- An effect texture larger than the graphics device allows no longer ends the program. Its effects are left out, and the
+  log names it once.
+- Render targets and the main view share the texture of the same baked light. Each had its own copy.
+- A memory warning from iOS or Android now also frees the graphics buffers that the next frame can make again. Before,
+  it freed only sounds.
+- Debug views no longer return the previous frame’s capture mask.
+- Capture masks now clip model classes and effects to the scene viewport.
+- A camera cut during a debug view clears the history of motion blur, temporal anti-aliasing and volumetric fog for the
+  next normal frame.
+- A render target uses the lighting of its own scene before that of the main scene.
+- Replacing a material or model now frees textures uploaded in advance once their sources have no owners left.
+- Scenes inherit changes to renderer lighting until the override is cleared.
+- Unchanged repeated lists now match rows in linear time and keep their identities when reordered. Rows that share a key keep theirs too.
+- Very small row heights no longer overflow the visible row count on 32-bit devices.
+- Virtual lists can scroll past the first 2,048 items while keeping at most 2,048 rows at a time.
+- Moving up in a virtual list reveals the preceding row, and Tab follows the displayed order after a reorder.
+- Controls in removed rows can no longer change shared values before the next layout.
+- Percentage-height virtual lists fill their viewport on the first frame and as soon as their parent grows.
+- One moving object with detail levels no longer sorts the detail history of every object each frame, and a frame in
+  which nothing moved no longer copies that history. Scenes without detail levels keep none.
+- A static world seen only in part no longer copies and uploads its visible objects again for each view. Neighbouring
+  objects of one model now lie together, and a view draws a few runs of them from the first upload. Where two copies of
+  one model partly overlap at exactly the same depth, another one can show now. Copies in the same place, transparent
+  materials and materials with stencil keep their order.
+- Switching size classes keeps the current edit and password masking across copies of the same bound field.
+- A modal above a large screen stays visible with its tooltip and responds to clicks and Back.
+- Changing letter spacing reuses font metrics and keeps the font size of the current size class.
+- Reloading a closing screen keeps its exit animation running and removes it on time.
+- Popping a screen with an exit animation now plays its close sound once when the exit starts.
+- Outlined interface text now looks up each glyph tile once for all eight outline steps and the face.
+- Unchanged text reuses its glyph tiles across frames and refreshes them when the atlas recycles a page.
+- Distant changes to interface quads no longer force an upload of every quad between them.
+- With vsync on Vulkan, the picture no longer stops for good after the window was minimized or covered a few times.
+- With a frame cap, the game no longer stops for a moment about two seconds after loading or other slow frames.
+- Moving a control no longer rewrites its accessibility attributes in the browser.
+- The browser now reuses unchanged accessibility information while still handling focus and text edits from the page.
+- World labels, bars and numbers no longer pile up in memory while the window is minimized or covered, or in
+  `Headless::fast_forward`, and no longer all appear at once afterwards. What a game submits in such a frame is dropped,
+  so a damage number that starts while the window is hidden can be missing unless the game submits it again.
+- Loading a font file again, for example when the language changes, no longer keeps another copy of it in memory.
+- On Windows with D3D12, a full shader store deletes its oldest shaders instead of never saving a new one again.
+- In browsers, a model whose streamed data still waits for its turn is no longer downloaded a second time.
+- In browsers other than Safari, assets keep loading during play in a game that nearly fills every frame. Idle time
+  under 2 ms was skipped again and again without an end.
+- Outside browsers, textures that have to be decoded before their upload count with their decoded size in the upload
+  budget, so fewer of them load in one frame.
+- Trails keep their full length at high frame rates and when their clock slows down, each layer on its own clock.
+- Warm-up now builds GPU particle pipelines when a loaded recipe and the device support them.
+- Overlap dimming now also affects secondary particle colours, death bursts and flipbook accents.
+- Reloading an effect keeps its prepared mesh models and warns once if a change requires a restart, such as a first mesh layer.
+- Characters that share a pose (`PosePool`, `RigConfig::model_space`) no longer keep one foot pinned while they walk.
+- A character that is moved to another place at once, or comes back into sight, stands there with both feet. One leg no
+  longer reaches for the old place.
+- A character whose size is 0 for a frame, for example while it grows in, gets its legs back afterwards.
+- The chest no longer leans for a single frame when a running character comes back into sight.
+- The feet and hips of large and small characters move at the pace of their size.
+- Rig hit-stop clocks now use binary search to avoid scanning every clock in a crowd.
+- When a model arrives after its rigs, asset sync now reports why binding failed once per model and graph.
+- After a model or graph reload, sockets now follow the rig's world position immediately, even out of sight.
+- Each glTF primitive now keeps only the vertices it uses and computes its own bounds within the model's decoded geometry limit.
+- GLB textures from PNG images now get smaller levels on native loads and fit the 2048-pixel content limit in browsers.
+- Packs now reject more than eight vertex colour sets per primitive and check each set against the vertex count as it arrives.
+- Import warnings now name each material whose texture transform is ignored.
+- Text with `overflow` no longer blinks or gains a `…` for single frames while its screen or widget changes size.
+- Damage numbers in a theme's `number_style` keep their digits while they pop and from frame to frame. Each size of the
+  pop drew the whole alphabet, and numbers with `features` were shaped again in every frame.
+- Rich text is sharp again when its rectangle or scroll position is not on a whole pixel.
+- A render target that is submitted once is drawn in the next frame that is drawn, also if the window was hidden or
+  the renderer not ready, and its picture survives a change of the quality.
+- A download of an update waits half a second for the install's lock. A program that started at the wrong moment could
+  make it fail as if another copy were updating.
+
+## [0.3.26] - 2026-12-26
+
+Two repairs for iPhone and iPad since 0.3.25. Nothing else changed.
+
+### Upgrading from 0.3.25
+
+- Change the tag of the engine and of `wgpu-hal`. No call was removed or renamed, and a game's code and screens stay
+  as they are. `TextHost` has two new methods, both with defaults.
+- Mark a sign-in form's fields with `autofill`: `username` and `password`, or `new_password` for each field of a
+  password being chosen.
+- Remove a game's own correction of the sideways safe area. `Ui::safe_area` is in points: use
+  `ui.safe_area().physical(ui.scale_factor())` to compare it with pixels.
+
+### Fixed
+
+- On iOS a password manager fills the username and the password in one go. Before, only the field being edited was
+  filled and the other half was lost, because iOS does not look for it inside a view that takes typed text itself.
+- Each half of a login goes to the field it was meant for. After the player moved between the two fields, the password
+  could land in the username field, because the native fields swapped their roles. They keep them now, also when the
+  login arrives after the password manager's sheet closed.
+- An iPhone held sideways always reports the camera's room at its sides. iOS 27.2 kept the insets of an upright phone.
+
 ## [0.3.25] - 2026-12-26
 
 The engine since 0.3.24: the fixes of a full review, and rules in Koob as an optional crate.

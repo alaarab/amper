@@ -4,7 +4,7 @@
 use super::{Dom, Edit, Instance, Screen, Ui};
 use crate::{
     NodeRef, Rect, ScreenAssets, ScreenId,
-    data::{Compiled, FontStyle, WidgetKind},
+    data::{Compiled, WidgetKind},
     draw::{Brush, Rotation},
     source::Role,
     text::Run,
@@ -435,21 +435,16 @@ impl Ui {
         path: &DataPath,
         provided: &ScreenAssets,
     ) -> Result<(ScreenId, String), String> {
-        let kept = self
-            .screens
-            .get(name)
-            .map(|screen| Kept::take(screen, &self.fonts));
+        let kept = self.screens.get(name).map(Kept::take);
         let id = self
             .load_screen_with_assets(path, provided)
             .map_err(|error| error.to_string())?;
         let (loaded, screen) = self.screens.get_index_mut(id.0 as usize).unwrap();
-        // The size class the window gives it, at once: what is carried across (letter spacing
-        // on the font a class gives) applies to the look the screen will wear.
         let class = screen.doc.pick(self.viewport, self.scale_factor);
         screen.wear(class);
         // Renamed in its file, it is another screen: the old one's state stays with the old one.
         if let Some(kept) = kept.filter(|_| loaded == name) {
-            kept.restore(screen, &mut self.fonts);
+            kept.restore(screen);
             // Focus is carried by id, so it can land on a copy this class now hides.
             screen.refocus(class);
         }
@@ -496,7 +491,7 @@ impl Ui {
             },
         );
         self.text.draw(
-            &live.run,
+            &mut live.run,
             (notice.min + Vec2::splat(pad)).round(),
             1.0,
             [1.0; 4],
@@ -530,16 +525,14 @@ struct Node {
     edit: Option<Edit>,
     tile_override: Option<Option<f32>>,
     multiply_override: Option<bool>,
-    /// Letter spacing the game set, as bits; applied to the node's font as the file now
-    /// gives it, so a changed font or size shows.
-    spacing: Option<u32>,
+    spacing: Option<f32>,
     rotation_override: Option<(f32, Vec2)>,
     mask_override: Option<Option<String>>,
     tween: Option<super::Tween>,
 }
 
 impl Kept {
-    fn take(screen: &Screen, fonts: &IdMap<FontStyle, ()>) -> Self {
+    fn take(screen: &Screen) -> Self {
         let nodes = named(screen)
             .map(|(key, i)| {
                 let instance = &screen.dom.instances[i];
@@ -551,10 +544,7 @@ impl Kept {
                     edit: instance.edit.as_ref().map(copy),
                     tile_override: instance.tile_override,
                     multiply_override: instance.multiply_override,
-                    spacing: instance
-                        .font_override
-                        .and_then(|font| fonts.get_index(font))
-                        .map(|(font, ())| font.spacing_bits),
+                    spacing: instance.run.spacing_override,
                     rotation_override: instance.rotation_override,
                     mask_override: instance.mask_override.clone(),
                     tween: instance.tween,
@@ -568,7 +558,7 @@ impl Kept {
         }
     }
 
-    fn restore(mut self, screen: &mut Screen, fonts: &mut IdMap<FontStyle, ()>) {
+    fn restore(mut self, screen: &mut Screen) {
         let matched: Vec<(usize, Node)> = named(screen)
             .filter_map(|(key, i)| Some((i, self.nodes.remove(&key)?)))
             .collect();
@@ -597,12 +587,7 @@ impl Kept {
             }
             instance.tile_override = node.tile_override;
             instance.multiply_override = node.multiply_override;
-            if let Some(bits) = node.spacing {
-                let base = screen.doc.nodes[instance.def].visual.font;
-                let mut font = fonts.get_index(base).unwrap().0.clone();
-                font.spacing_bits = bits;
-                instance.font_override = Some(fonts.insert_full(font, ()).0);
-            }
+            instance.run.spacing_override = node.spacing;
             instance.rotation_override = node.rotation_override;
             instance.mask_override = node.mask_override;
             instance.tween = node.tween;

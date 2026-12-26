@@ -245,6 +245,12 @@ impl RenderStatus {
         self.models().materials_left
     }
 
+    /// Whether models or pipelines the game asked for are still on their way to the card.
+    pub(crate) fn preparing(&self) -> bool {
+        let models = self.models();
+        !models.ahead.is_empty() || models.materials_left > 0
+    }
+
     /// Whether this model draws without waiting for a pipeline. Asks for them to be next.
     fn pipelines_ready(&self, id: ModelId) -> bool {
         #[cfg(any(test, not(target_arch = "wasm32")))]

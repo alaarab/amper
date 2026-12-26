@@ -74,11 +74,45 @@ fn fallback_and_priority() -> Result<(), Error> {
             serde_json::to_vec(&source)?,
             0,
         ))?;
+        assert!(!fx.recipes.values().any(needs_pipelines), "{source}");
         fx.compute.reset(Preset::High);
         fx.build_quads(&view, Preset::High);
         assert_eq!(fx.gpu_particle_slots(), 0, "{source}");
         assert_eq!(fx.batch.placed().count(), 64, "{source}");
     }
+    Ok(())
+}
+
+#[test]
+fn overlap_dims_secondary_death_and_accent_rgb_only() -> Result<(), Error> {
+    let mut fx = effect(2, false)?;
+    let json = br#"{"recipe":"mist","life":2,"anchor":"point","priority":"minor","clock":"world",
+        "layers":[
+            {"burst":{"count":2,"secondary":[1,0.5,0.25,0.5],
+                "gpu":{"death":{"count":1,"life":1,"speed":0,"size":1,"color":[0.5,1,0.25,0.5]}}}},
+            {"emitter":{"count":2,"volume":[0,0,0],"secondary":[1,0.5,0.25]}},
+            {"flipbook":{"atlas":"sheet","grid":[1,1],"fps":1}}
+        ]}"#;
+    fx.load_recipes(&DataPath::from_bytes("mist.json", &json[..], 0))?;
+    fx.register_texture("sheet", [1, 1], vec![255; 4])?;
+    let view = crate::batch::View::new(Mat4::IDENTITY, None);
+    fx.build_quads(&view, Preset::High);
+    let full: Vec<_> = fx.batch.placed().map(|(_, tint, _)| tint).collect();
+    assert_eq!(full.len(), 5);
+    fx.instances.get_mut(fx.active[0]).unwrap().overlap_gain = Some(0.25);
+    fx.build_quads(&view, Preset::High);
+    assert_eq!(fx.batch.placed().count(), full.len());
+    for ((_, tint, _), [r, g, b, a]) in fx.batch.placed().zip(full) {
+        assert_eq!(tint, [r * 0.25, g * 0.25, b * 0.25, a]);
+    }
+
+    fx.compute.enabled = true;
+    fx.compute.reset(Preset::High);
+    fx.build_quads(&view, Preset::High);
+    let data = &fx.compute.jobs[0].data;
+    assert_eq!(data[11], [0.25, 0.25, 0.25, 1.]);
+    assert_eq!(data[12], [0.25, 0.125, 0.0625, 0.5]);
+    assert_eq!(data[16], [0.125, 0.25, 0.0625, 0.5]);
     Ok(())
 }
 
@@ -157,6 +191,14 @@ fn render(counts: &[u32], alpha: bool, frames: u32) -> Result<(), Error> {
         let mut total = Duration::ZERO;
         let mut previous = None;
         let bench = frames > 2;
+        if !bench {
+            let before = gpu.collector.counts();
+            fx.warmup(&gpu, &mut renderer, format)?;
+            let warmed = gpu.collector.counts();
+            assert_eq!(warmed.compute, before.compute + 2);
+            assert!(fx.compute.resources.as_ref().unwrap().slots.is_empty());
+        }
+        let warmed = gpu.collector.counts();
         for iteration in 0..=frames {
             // wall-clock: real time for the ignored completed-frame benchmark only.
             let start = bench.then(Instant::now);
@@ -179,6 +221,10 @@ fn render(counts: &[u32], alpha: bool, frames: u32) -> Result<(), Error> {
                     ui: None,
                 },
             )?;
+            if !bench {
+                let after = gpu.collector.counts();
+                assert_eq!((after.compute, after.vfx), (warmed.compute, warmed.vfx));
+            }
             assert_eq!(fx.gpu_particle_slots(), count);
             assert!(fx.gpu_particle_bytes() < 56 * count.next_power_of_two() as u64 + 8192);
             let readback = (!bench).then(|| {
@@ -370,6 +416,92 @@ fn mesh_gradient_and_death_on_device() -> Result<(), Error> {
             buffer.unmap();
         }
     }
+    Ok(())
+}
+
+fn view_depth(device: &Device) -> TextureView {
+    device
+        .create_texture(&TextureDescriptor {
+            label: None,
+            size: Extent3d::default(),
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::R32Float,
+            usage: TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        })
+        .create_view(&Default::default())
+}
+
+fn view_scene(scene_depth: &TextureView) -> SceneGpu<'_> {
+    SceneGpu {
+        sun: Default::default(),
+        points: &[],
+        cones: &[],
+        preset: Preset::High,
+        depth_format: TextureFormat::Depth32Float,
+        scene_depth,
+        vfx_capture_depth: None,
+        size: [1, 1],
+        view: None,
+    }
+}
+
+#[test]
+fn emitters_keep_their_storage_when_an_earlier_one_ends() -> Result<(), Error> {
+    let instance = Instance::default();
+    let Ok(adapter) =
+        pollster::block_on(instance.request_adapter(&RequestAdapterOptions::default()))
+    else {
+        assert!(std::env::var_os("CI").is_none());
+        return Ok(());
+    };
+    let (device, queue) = pollster::block_on(adapter.request_device(&DeviceDescriptor::default()))?;
+    let gpu = GpuCx::new(&device, &queue);
+    let depth = view_depth(&device);
+    let scene = view_scene(&depth);
+    let mut fx = Vfx::with_capacity(1);
+    let layers = [100, 200, 300].map(|n| serde_json::json!({"burst": {"count": n, "gpu": {}}}));
+    let recipe = serde_json::json!({
+        "recipe": "mist", "life": 2, "anchor": "point", "priority": "ambient", "clock": "world",
+        "layers": layers
+    });
+    let recipe = serde_json::to_vec(&recipe)?;
+    fx.load_recipes(&DataPath::from_bytes("mist.json", recipe, 0))?;
+    let pos = Vec3::Z * 0.5;
+    let handle = fx.spawn(
+        fx.recipe("mist").unwrap(),
+        Anchor::Point(pos),
+        &Default::default(),
+    );
+    let mist = fx.instances.get_mut(handle).unwrap();
+    mist.resolved = Some(Anchored::point(pos));
+    mist.layer_ages.fill(0.4);
+    let view = crate::batch::View::new(Mat4::IDENTITY, None);
+    let upload = |fx: &mut Vfx, ended: usize| {
+        fx.compute.begin(&device, scene.preset);
+        fx.build_quads(&view, scene.preset);
+        let counts: Vec<_> = fx.compute.jobs.iter().map(|job| job.count).collect();
+        assert_eq!(counts, [100, 200, 300]);
+        fx.compute.jobs.drain(..ended);
+        fx.compute.upload(&gpu, &scene, &[]);
+        let slots = &fx.compute.resources.as_ref().unwrap().slots;
+        slots
+            .iter()
+            .map(|slot| slot.particles.clone())
+            .collect::<Vec<_>>()
+    };
+    let all = upload(&mut fx, 0);
+    assert!(upload(&mut fx, 1) == all[1..], "the other two keep theirs");
+    assert_eq!(upload(&mut fx, 0).len(), 3);
+    fx.release_view_memory();
+    assert!(fx.compute.resources.as_ref().unwrap().slots.is_empty());
+    assert_eq!(
+        upload(&mut fx, 0).len(),
+        3,
+        "the next frame makes them again"
+    );
     Ok(())
 }
 
