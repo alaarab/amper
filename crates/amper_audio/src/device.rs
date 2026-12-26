@@ -33,6 +33,11 @@ const EAGER_CHECKS: u32 = 120;
 const STALLED_CHECKS: u32 = 8;
 /// The rate to mix at until there is a device.
 const RATE: u32 = 48_000;
+/// Silent frames at the start of a stream. The mixer stood still, so volumes set meanwhile, such as a mute, only now
+/// begin their ramp of 5 ms.
+const QUIET: u32 = 480;
+/// Frames over which a stream then becomes loud, so that a sound in its middle starts without a click.
+const RISE: u32 = 480;
 
 /// The default output device: what tells it from another one.
 #[derive(Clone, Debug, PartialEq)]
@@ -77,6 +82,8 @@ impl Shared {
 /// the renderer back.
 pub(crate) struct Loan {
     renderer: Option<Renderer>,
+    /// Frames mixed so far, up to the end of the rise.
+    mixed: u32,
     line: Line,
 }
 
@@ -97,6 +104,16 @@ impl Loan {
         };
         renderer.on_start_processing();
         renderer.process(samples, channels);
+        for frame in samples.chunks_mut(usize::from(channels.max(1))) {
+            if self.mixed == QUIET + RISE {
+                break;
+            }
+            let gain = self.mixed.saturating_sub(QUIET) as f32 / RISE as f32;
+            for sample in frame {
+                *sample *= gain;
+            }
+            self.mixed += 1;
+        }
     }
 }
 
@@ -196,6 +213,7 @@ impl Keeper {
         };
         let loan = Loan {
             renderer: None,
+            mixed: 0,
             line: line.clone(),
         };
         let stream = self.driver.open(loan, line.clone())?;
@@ -507,6 +525,14 @@ mod tests {
             loan.render(&mut samples, 2);
             Some(samples)
         }
+
+        /// A block at full loudness, after the quiet start of a stream.
+        fn loud(&self) -> Option<[f32; 256]> {
+            for _ in 0..(QUIET + RISE).div_ceil(128) {
+                self.hear()?;
+            }
+            self.hear()
+        }
     }
 
     impl Driver for Fake {
@@ -585,7 +611,7 @@ mod tests {
         let mut audio = audio(&fake);
         assert!(audio.has_output());
         play(&mut audio, "hum", Emit::Ui);
-        let alone = fake.hear().unwrap();
+        let alone = fake.loud().unwrap();
         assert!(alone[255] > 0.1);
 
         fake.unplug();
@@ -610,7 +636,7 @@ mod tests {
         frame(&mut audio, 1.2);
         assert!(audio.has_output());
         assert_eq!(audio.active_voices(Bus::Master), 1);
-        same(&fake.hear().unwrap(), &alone);
+        same(&fake.loud().unwrap(), &alone);
         play(&mut audio, "shot", Emit::Ui);
         assert!(fake.hear().unwrap()[255] > alone[255] + 0.1);
     }
@@ -620,7 +646,7 @@ mod tests {
         let fake = Fake::with("headset");
         let mut audio = audio(&fake);
         play(&mut audio, "hum", Emit::Ui);
-        let alone = fake.hear().unwrap();
+        let alone = fake.loud().unwrap();
         // One long frame.
         for _ in 0..4 {
             play(&mut audio, "shot", Emit::Ui);
@@ -635,7 +661,34 @@ mod tests {
         frame(&mut audio, 1.1);
         assert!(audio.has_output());
         assert_eq!(audio.active_voices(Bus::Master), 1);
-        same(&fake.hear().unwrap(), &alone);
+        same(&fake.loud().unwrap(), &alone);
+    }
+
+    #[test]
+    fn a_returning_device_starts_without_a_click_and_keeps_a_mute_set_meanwhile() {
+        for muted in [false, true] {
+            let fake = Fake::with("headset");
+            let mut audio = audio(&fake);
+            play(&mut audio, "hum", Emit::Ui);
+            fake.loud().unwrap();
+            fake.unplug();
+            frame(&mut audio, 0.1);
+            check(&mut audio);
+            audio.set_muted(muted);
+            fake.plug("headset", 48_000);
+            frame(&mut audio, 0.2);
+            check(&mut audio);
+            frame(&mut audio, 0.3);
+            let mut last = 0.0;
+            for _ in 0..10 {
+                for frame in fake.hear().unwrap().chunks(2) {
+                    assert!((frame[0] - last).abs() < 0.002, "a step from {last}");
+                    last = frame[0];
+                    assert!(!muted || last.abs() < 1e-4, "{last} while muted");
+                }
+            }
+            assert_eq!(last > 0.1, !muted);
+        }
     }
 
     #[test]
@@ -644,7 +697,7 @@ mod tests {
             let fake = Fake::with("headset");
             let mut audio = audio(&fake);
             audio.music(audio.sound("theme"), 0.0);
-            let mut heard = vec![fake.hear().unwrap()];
+            let mut heard = vec![fake.loud().unwrap()];
             if interrupted {
                 fake.unplug();
                 for now in 1..40 {
@@ -656,7 +709,7 @@ mod tests {
                 check(&mut audio);
                 frame(&mut audio, 40.1);
             }
-            heard.push(fake.hear().unwrap());
+            heard.push(fake.loud().unwrap());
             heard
         };
         let through = blocks(false);
@@ -683,7 +736,7 @@ mod tests {
         check(&mut audio);
         frame(&mut audio, 3.1);
         assert!(audio.has_output());
-        assert!(fake.hear().unwrap()[255] > 0.1);
+        assert!(fake.loud().unwrap()[255] > 0.1);
     }
 
     #[test]
@@ -698,7 +751,7 @@ mod tests {
         let mut late = [1.0; 256];
         fake.0.lock().unwrap().leaked[0].render(&mut late, 2);
         assert_eq!(late, [0.0; 256]);
-        assert!(fake.hear().unwrap()[255] > 0.1);
+        assert!(fake.loud().unwrap()[255] > 0.1);
     }
 
     #[test]
@@ -721,7 +774,7 @@ mod tests {
         assert!(audio.has_output());
         assert!(audio.music_layers()[0].is_some());
         assert_eq!(audio.active_voices(Bus::Master), 1);
-        assert!(fake.hear().unwrap()[255] > 0.1);
+        assert!(fake.loud().unwrap()[255] > 0.1);
     }
 
     #[test]
@@ -770,7 +823,7 @@ mod tests {
         check(&mut audio);
         frame(&mut audio, 1.1);
         assert!(audio.has_output());
-        assert!(fake.hear().unwrap()[255] > 0.1);
+        assert!(fake.loud().unwrap()[255] > 0.1);
     }
 
     #[test]
@@ -799,7 +852,7 @@ mod tests {
         checks(&mut audio, 1);
         assert_eq!(fake.opens(), 2);
         checks(&mut audio, 2);
-        assert!(fake.hear().unwrap()[255] > 0.1);
+        assert!(fake.loud().unwrap()[255] > 0.1);
     }
 
     #[test]
