@@ -123,8 +123,6 @@ accepts a Video trial. Loading the page alone changes no display behaviour.
 
 You can keep your own controls for any of the same fields. Edit the live
 `cx.settings.display` and use `cx.shell.confirm_display` for your own changes.
-As on the page, the 15-second countdown starts after the renderer rebuild and display
-change finish.
 A game edit first asks the shell to restore any active Video trial.
 After restoration the shell fits the game's request to the available outputs.
 A game confirmation alone cannot

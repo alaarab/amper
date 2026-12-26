@@ -140,7 +140,7 @@ impl DisplayConfirm {
         }
     }
 
-    /// A game-owned deadline runs from the end of the change, even while a resize is outstanding.
+    /// A game-owned deadline starts at apply, even while a resize is outstanding.
     pub(super) fn accept_frame(
         &mut self,
         page: bool,
@@ -588,8 +588,12 @@ impl DisplayConfirm {
                     }
                 }
                 self.until = (fitted != *self.baseline()).then(|| {
-                    // The rebuild can take seconds in which the player sees nothing new.
-                    host.preview_ready_at(now) + DISPLAY_CONFIRMATION
+                    let start = if video {
+                        host.preview_ready_at(now)
+                    } else {
+                        now
+                    };
+                    start + DISPLAY_CONFIRMATION
                 });
                 self.applied = fitted;
                 Applied { ok: true, save }
@@ -1143,7 +1147,7 @@ mod tests {
     }
 
     #[test]
-    fn a_slow_rebuild_leaves_the_full_interval_and_expires_without_presentation() {
+    fn slow_rebuild_gives_only_video_a_full_interval_and_expires_without_presentation() {
         for video in [true, false] {
             let (mut state, mut host, start) = start(true);
             host.requested
@@ -1166,7 +1170,14 @@ mod tests {
             assert_eq!(host.rebuilds, 1);
             assert_eq!(state.remaining(start), Some(DISPLAY_CONFIRMATION));
             let visible = start + host.rebuild_time;
-            assert_eq!(state.remaining(visible), Some(DISPLAY_CONFIRMATION));
+            assert_eq!(
+                state.remaining(visible),
+                Some(if video {
+                    DISPLAY_CONFIRMATION
+                } else {
+                    Duration::ZERO
+                })
+            );
             let pending = if video {
                 DisplayRequest::Video {
                     keep: false,
