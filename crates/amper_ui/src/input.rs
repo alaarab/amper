@@ -1560,13 +1560,24 @@ mod tests {
     }
 
     #[test]
-    fn a_disabled_row_scrolls_its_list_and_complains_only_about_a_tap() {
-        use TouchPhase::{Ended, Moved, Started};
-        let mut phone = Phone::new(
-            r#"{"scroll":{"style":{"size":["100%","100%"]},"children":[{"box":{"style":{"size":["100%","auto"],"flex":"column"},"children":[
-                {"button":{"id":"buy","enabled":false,"on":{"activate":"buy"},"sounds":{"error":{"sound":"no"}},"style":{"size":[800,300]}}},
-                {"box":{"style":{"size":[800,4000],"shrink":0}}}]}}]}}"#,
+    fn a_disabled_row_or_list_scrolls_what_is_around_it_and_complains_only_about_a_tap() {
+        let buy = r#"{"button":{"id":"buy","enabled":false,"on":{"activate":"buy"},"sounds":{"error":{"sound":"no"}},"style":{"size":[800,300],"shrink":0}}}"#;
+        let inner = format!(
+            r#"{{"scroll":{{"enabled":false,"style":{{"size":[800,400],"shrink":0}},"children":[{{"box":{{"style":{{"size":["100%","auto"],"flex":"column"}},"children":[{buy},{{"box":{{"style":{{"size":[800,900],"shrink":0}}}}}}]}}}}]}}}}"#
         );
+        for first in [buy, inner.as_str()] {
+            complains_only_about_a_tap(first);
+        }
+    }
+
+    /// `first` is the first thing in a list and holds the disabled button `buy`.
+    fn complains_only_about_a_tap(first: &str) {
+        use TouchPhase::{Ended, Moved, Started};
+        let mut phone = Phone::new(&format!(
+            r#"{{"scroll":{{"style":{{"size":["100%","100%"]}},"children":[{{"box":{{"style":{{"size":["100%","auto"],"flex":"column"}},"children":[
+                {first},
+                {{"box":{{"style":{{"size":[800,4000],"shrink":0}}}}}}]}}}}]}}}}"#
+        ));
         let sounds = |phone: &mut Phone| {
             let mut count = 0;
             phone.ui.drain_sounds(0., |_, _, _, _| count += 1);

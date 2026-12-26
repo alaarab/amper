@@ -4775,21 +4775,21 @@ impl Ui {
                     return modal;
                 };
                 let slider = self.spec(p).kind == WidgetKind::Slider;
+                // A disabled row still scrolls its list, a disabled list the one around it.
                 let target = if self.finger.is_some() {
                     // The nearest list with something to scroll, also from one of its rows.
                     std::iter::once(p)
                         .filter(|&p| self.spec(p).kind.scrolls())
                         .chain(self.scroll_ancestors(p))
-                        .find(|&list| self.scroll_limit(list) > 0.)
+                        .find(|&list| list.enabled && self.scroll_limit(list) > 0.)
                 } else if slider {
                     None
-                } else if self.spec(p).kind.scrolls() {
+                } else if p.enabled && self.spec(p).kind.scrolls() {
                     Some(p)
                 } else {
-                    self.scroll_ancestors(p).find(|&a| self.spec(a).momentum)
-                }
-                // A disabled row still scrolls its list.
-                .filter(|list| list.enabled);
+                    self.scroll_ancestors(p)
+                        .find(|&a| a.enabled && self.spec(a).momentum)
+                };
                 if self.finger.is_some()
                     && let Some(list) = self.coasting(p)
                 {
