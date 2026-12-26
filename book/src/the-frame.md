@@ -127,11 +127,7 @@ exit, just as on the default path.
 
 On Windows, macOS and Linux the audio device opens on a thread of its own from the
 start of the shell, while the window and the graphics device are made. The constructor
-gets an `audio` with its output running, as before. On a computer without a sound
-device it gets one too, and sound begins once there is a device. The same happens
-after the last device was unplugged: Amper looks for one while frames run, holds
-loops and music meanwhile and skips one-shots. `Audio::has_output` tells whether a
-device plays.
+gets an `audio` with its output running, as before.
 
 Native timings run from shell initialization to presentation bookkeeping.
 `amper:first-present` excludes the placeholder. On the default path it also
