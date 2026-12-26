@@ -23,6 +23,14 @@ struct Outline {
     first: Point,
 }
 
+/// The whole weights the `wght` axis of a variable font reaches, or `None` for a font without one.
+pub fn weight_range(data: &[u8], index: u32) -> Option<[u16; 2]> {
+    let axes = FontRef::from_index(data, index).ok()?.axes();
+    let axis = axes.get_by_tag(skrifa::Tag::new(b"wght"))?;
+    let range = [axis.min_value().ceil(), axis.max_value().floor()].map(|weight| weight as u16);
+    (range[0] <= range[1]).then_some(range)
+}
+
 fn point(x: f32, y: f32) -> Point {
     Point::new(x.into(), y.into())
 }

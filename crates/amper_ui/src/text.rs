@@ -447,11 +447,23 @@ pub(crate) struct Text {
 struct Face {
     id: fontdb::ID,
     family: String,
-    /// A family name that no other face has, if one loaded earlier is the same in all below.
-    own: Option<String>,
+    /// A family name that no other face has, so that a role finds its own file and no equal one.
+    own: String,
     weight: fontdb::Weight,
+    /// The weights a variable font draws.
+    weights: Option<[u16; 2]>,
     stretch: fontdb::Stretch,
     style: fontdb::Style,
+}
+
+/// The weight nearest to `asked` that a face draws. The shaper leaves out a face without the exact
+/// weight and tries fonts of other families before it, a list that differs between platforms.
+fn drawn_weight(
+    asked: fontdb::Weight,
+    face: fontdb::Weight,
+    weights: Option<[u16; 2]>,
+) -> fontdb::Weight {
+    weights.map_or(face, |[min, max]| fontdb::Weight(asked.0.clamp(min, max)))
 }
 
 impl Default for Text {
@@ -514,17 +526,34 @@ fn attributes<'a>(
     };
     attrs.weight = weight.unwrap_or(attrs.weight);
     attrs.style = slant.unwrap_or(attrs.style);
+    let Some(face) = role else {
+        return attrs;
+    };
     // The family may have a bold or italic cut for what was asked. Without one the role keeps
-    // its own face and not the equal one.
-    if let Some(face) = role
-        && let Some(own) = &face.own
-        && best_match(db, &attrs)
-            .and_then(|id| db.face(id))
-            .is_some_and(|best| {
-                (best.weight, best.stretch, best.style) == (face.weight, face.stretch, face.style)
-            })
-    {
-        attrs.family = Family::Name(own);
+    // its own face and not an equal one.
+    let cut = (weight.is_some() || slant.is_some())
+        .then(|| best_match(db, &attrs))
+        .flatten()
+        .and_then(|id| db.face(id))
+        .filter(|cut| {
+            let own = face
+                .weights
+                .is_some_and(|[min, max]| (min..=max).contains(&attrs.weight.0));
+            (cut.weight, cut.stretch, cut.style) != (face.weight, face.stretch, face.style)
+                && (cut.weight == attrs.weight || !own)
+        });
+    if let Some(cut) = cut {
+        if cut.weight != attrs.weight {
+            let weights = db
+                .with_face_data(cut.id, amper_assets::font::weight_range)
+                .flatten();
+            attrs.weight = drawn_weight(attrs.weight, cut.weight, weights);
+        }
+    } else {
+        attrs.family = Family::Name(&face.own);
+        if attrs.weight != face.weight {
+            attrs.weight = drawn_weight(attrs.weight, face.weight, face.weights);
+        }
     }
     attrs
 }
@@ -695,29 +724,20 @@ impl Text {
             return Err(path.error("a font needs a name"));
         }
         let mut face = self.load_face(path)?;
-        self.name_equal_face(&mut face);
+        self.name_face(&mut face);
         self.aliases.insert(name.to_owned(), face);
         Ok(())
     }
 
-    /// Gives the face a family name of its own as well if a style would find another one that
-    /// was loaded before, with the same family, width, weight and slant.
-    fn name_equal_face(&mut self, face: &mut Face) {
+    /// Gives the face a family name of its own beside the one in its file.
+    fn name_face(&mut self, face: &mut Face) {
         let db = self.fonts.db_mut();
-        let attrs = Attrs::new()
-            .family(Family::Name(&face.family))
-            .weight(face.weight)
-            .stretch(face.stretch)
-            .style(face.style);
-        if best_match(db, &attrs) == Some(face.id) {
-            return;
-        }
         let Some(mut info) = db.face(face.id).cloned() else {
             return;
         };
         // Another role may have named this face already. The zero marks such names.
         if let Some((own, _)) = info.families.iter().find(|(name, _)| name.contains('\0')) {
-            face.own = Some(own.clone());
+            face.own = own.clone();
             return;
         }
         // Every load raises the revision. The number of faces stays when a file is loaded again.
@@ -725,7 +745,7 @@ impl Text {
         info.families.push((own.clone(), fontdb::Language::Unknown));
         db.remove_face(face.id);
         face.id = db.push_face_info(info);
-        face.own = Some(own);
+        face.own = own;
     }
 
     pub(crate) fn load_font(&mut self, path: &DataPath) -> Result<(), Error> {
@@ -767,11 +787,15 @@ impl Text {
                 .ok_or_else(|| path.error("font has no usable faces"))?
         };
         let db = self.fonts.db_mut();
+        let weights = db
+            .with_face_data(first, amper_assets::font::weight_range)
+            .flatten();
         let Some(face) = db.face(first).and_then(|face| {
             Some(Face {
                 id: first,
                 family: face.families.first()?.0.clone(),
-                own: None,
+                own: String::new(),
+                weights,
                 weight: face.weight,
                 stretch: face.stretch,
                 style: face.style,
@@ -2376,6 +2400,86 @@ mod tests {
         let moved = load(&mut text, "body", other);
         assert_ne!(moved, body);
         assert_eq!(drawn(&mut text, "body", None), moved);
+    }
+
+    /// Where a table of a font file starts, and where its tag stands in the directory.
+    fn table(data: &[u8], tag: &[u8; 4]) -> [usize; 2] {
+        let record = data.windows(4).position(|at| at == tag).unwrap();
+        let start: [u8; 4] = data[record + 8..record + 12].try_into().unwrap();
+        [u32::from_be_bytes(start) as usize, record]
+    }
+
+    fn role_glyph(text: &mut Text, role: &str, weight: u16) -> CacheKey {
+        let style = FontStyle {
+            family: role.into(),
+            weight: Some(weight),
+            ..Default::default()
+        };
+        let digit = text.ascii(b'1', &style, TextSize::new(20, 1.25)).unwrap();
+        digit.glyph.unwrap().key
+    }
+
+    #[test]
+    fn a_role_keeps_its_file_in_a_weight_the_file_lacks() {
+        // The variable font under a family name that the shaper tries first on Linux and iOS.
+        let mut noto = crate::test_font("NotoSansArabic.ttf")
+            .read()
+            .unwrap()
+            .into_owned();
+        let [names, _] = table(&noto, b"name");
+        let count = usize::from(noto[names + 3]);
+        for record in (0..count).map(|i| names + 6 + 12 * i) {
+            if noto[record + 7] == 1 {
+                let length = "Noto Sans".len() as u16 * 2;
+                noto[record + 8..record + 10].copy_from_slice(&length.to_be_bytes());
+            }
+        }
+        let mut text = inter();
+        text.load_font_as("body", &DataPath::from_bytes("noto.ttf", noto, 0))
+            .unwrap();
+        assert_eq!(text.aliases["body"].family, "Noto Sans");
+        for (role, weight, drawn) in [
+            ("display", 700, 400),
+            ("display", 100, 400),
+            ("body", 700, 700),
+            ("body", 1000, 900),
+        ] {
+            let key = role_glyph(&mut text, role, weight);
+            assert_eq!(key.font_id, text.aliases[role].id, "{role} {weight}");
+            assert_eq!(key.font_weight.0, drawn, "{role} {weight}");
+        }
+    }
+
+    #[test]
+    fn a_variable_role_keeps_its_file_beside_an_equal_one_and_a_semibold() {
+        let first = crate::test_font("NotoSansArabic.ttf")
+            .read()
+            .unwrap()
+            .into_owned();
+        let mut second = first.clone();
+        second.push(0);
+        // Without the table of its axes the font is a static one.
+        let mut semibold = first.clone();
+        let [os2, _] = table(&semibold, b"OS/2");
+        semibold[os2 + 4..os2 + 6].copy_from_slice(&600u16.to_be_bytes());
+        let [_, axes] = table(&semibold, b"fvar");
+        semibold[axes..axes + 4].copy_from_slice(b"fzzz");
+
+        let mut text = Text::default();
+        for (role, data) in [("body", first), ("label", second), ("semibold", semibold)] {
+            text.load_font_as(role, &DataPath::from_bytes(role, data, 0))
+                .unwrap();
+        }
+        assert!(text.aliases["semibold"].weights.is_none());
+        for (role, weight, file) in [
+            ("body", 700, "body"),
+            ("label", 700, "label"),
+            ("label", 600, "semibold"),
+            ("semibold", 700, "semibold"),
+        ] {
+            let key = role_glyph(&mut text, role, weight);
+            assert_eq!(key.font_id, text.aliases[file].id, "{role} {weight}");
+        }
     }
 
     #[test]

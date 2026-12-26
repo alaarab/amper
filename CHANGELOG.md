@@ -129,8 +129,10 @@ change a JSON key.
 - Rich text is sharp again when its rectangle or scroll position is not on a whole pixel.
 - At text quality Medium and High, a style with a `weight` and `[b]` in rich text draw a variable font at that weight.
   The letters had the spacing of the bold and the shape of the regular weight.
-- A name given with `Ui::load_font_as` always plays the file it was loaded from, also when two files share their
-  family, weight and style. The width of a face counts too, and loading a name again repoints it in that case as well.
+- A name given with `Ui::load_font_as` plays the file it was loaded from, also when two files share their family, weight
+  and style. The width of a face counts too, and loading a name again repoints it in that case as well. For a `weight`
+  or `[b]` that its file lacks, it takes a cut of the same family if one is loaded, and otherwise draws its own file. On
+  Linux, iOS and Windows such text could come out in a font of another family.
 - Text with fallback fonts whose `font` is a family name, or empty for the default face, takes every letter from that
   font first. Digits and spaces came from the first fallback that had them.
 - A render target that is submitted once is drawn in the next frame that is drawn, also if the window was hidden or
