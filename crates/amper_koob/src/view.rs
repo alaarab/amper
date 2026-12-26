@@ -69,11 +69,16 @@ pub(crate) fn commit(staged: JsonScene, scene: &mut dyn SceneAdapter) -> Result<
         }
     }
     for (id, entity) in staged.entities {
-        if scene.read(&id).as_ref() != Some(&entity) {
+        if !scene.inspect(&id).is_some_and(|old| same(&old, &entity)) {
             changes.insert(id, Some(entity));
         }
     }
     write(scene, changes, &[])
+}
+
+/// A component that the rules don't know can hold a NaN, which isn't equal to itself.
+fn same(a: &Entity, b: &Entity) -> bool {
+    a == b || format!("{a:?}") == format!("{b:?}")
 }
 
 impl View {
@@ -209,11 +214,11 @@ impl View {
     }
 
     /// The inspector may have moved or removed objects since the last pull.
-    /// Reconcile the saved state with the scene as it is now.
+    /// Reconcile the saved state with the scene as it is now. Only objects that differ are copied.
     pub fn restore(
         &mut self,
         world: &Value,
-        tables: &[Table],
+        tables: &mut Arc<[Table]>,
         scene: &mut dyn SceneAdapter,
     ) -> Result<(), Error> {
         let names: Vec<String> = world.read("scene.names", "")?;
@@ -223,29 +228,87 @@ impl View {
                 "the saved scene has different numbers of places and names".into(),
             ));
         }
-        let mut entities = Document::new();
-        for (n, id) in names.iter().enumerate().filter(|(_, id)| !id.is_empty()) {
-            let mut e = scene
-                .read(id)
+        // Standalone steps change the world and leave the tables as they were.
+        let mut next = vec![];
+        let mut edits = vec![];
+        for (k, table) in tables.iter().enumerate().filter(|t| !t.1.stale()) {
+            if let Some(new) = table.publish(world, &mut edits)? {
+                next.push((k, new));
+            }
+        }
+        let rows: Vec<_> = tables.iter().map(Table::places).collect();
+        let mut order: Vec<_> = (0..names.len()).filter(|&n| !names[n].is_empty()).collect();
+        order.sort_unstable_by_key(|&n| &names[n]);
+        let mut changes = BTreeMap::new();
+        let mut moved = vec![];
+        for n in order {
+            let id = &names[n];
+            let row = |k: usize| rows[k].get(&(n as i64)).copied();
+            let old = scene.inspect(id);
+            if let Some(e) = &old {
+                let mut each = tables.iter().enumerate();
+                if each.all(|(k, table)| table.holds(row(k), &e.components)) {
+                    if pose(&e.transform).map(f32::to_bits) != poses[n].map(f32::to_bits) {
+                        moved.push((id.as_str(), transform(poses[n])));
+                    }
+                    continue;
+                }
+            }
+            let old = old.map(std::borrow::Cow::into_owned);
+            let mut e = old
                 .or_else(|| self.removed.get(id).cloned())
                 .unwrap_or_default();
             e.transform = transform(poses[n]);
-            entities.insert(id.clone(), e);
+            for (k, table) in tables.iter().enumerate() {
+                table.restore(row(k), &mut e.components);
+            }
+            changes.insert(id.clone(), Some(e));
         }
-        for table in tables {
-            table.restore(&names, &mut entities);
+        for (thing, component, edit) in edits {
+            let id = usize::try_from(thing).ok().and_then(|n| names.get(n));
+            let Some(id) = id.filter(|id| !id.is_empty()) else {
+                if matches!(edit, Edits::Gone) {
+                    continue;
+                }
+                return Err(Error(format!(
+                    "a row of {component} belongs to object {thing}, which doesn't exist"
+                )));
+            };
+            if !changes.contains_key(id) {
+                let mut e = scene.read(id).unwrap_or_default();
+                e.transform = transform(poses[thing as usize]);
+                changes.insert(id.clone(), Some(e));
+            }
+            if let Some(Some(e)) = changes.get_mut(id) {
+                edit.apply(&component, &mut e.components);
+            }
         }
-        let removed = scene
-            .ids()
-            .into_iter()
-            .filter(|id| !entities.contains_key(id))
-            .filter_map(|id| scene.read(&id).map(|e| (id, e)))
-            .collect();
-        commit(JsonScene::new(Default::default(), entities), scene)?;
+        let known: BTreeSet<_> = names.iter().collect();
+        let mut removed = vec![];
+        for id in scene.ids() {
+            if !known.contains(&id) {
+                removed.extend(scene.read(&id).map(|e| (id.clone(), e)));
+                changes.insert(id, None);
+            }
+        }
+        // Objects that only moved take the way of a tick. With others they stay one batch, since
+        // a parent and its children have to change together.
+        if !changes.is_empty() {
+            for (id, pose) in moved.drain(..) {
+                if let Some(mut e) = scene.read(id).filter(|_| !changes.contains_key(id)) {
+                    e.transform = pose;
+                    changes.insert(id.to_owned(), Some(e));
+                }
+            }
+        }
+        write(scene, changes, &moved)?;
         self.remember(removed);
         self.set_names(names);
         self.started = true;
         self.poses = Arc::new(poses);
+        for (k, table) in next {
+            Arc::make_mut(tables)[k] = table;
+        }
         Ok(())
     }
 

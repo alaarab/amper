@@ -58,6 +58,17 @@ impl Data {
             _ => false,
         }
     }
+    /// Whether a component's field has this type.
+    fn fits(&self, field: &Edit) -> bool {
+        matches!(
+            (self, field),
+            (Self::Number(_), Edit::Number(_))
+                | (Self::Int(_), Edit::Int { .. })
+                | (Self::Bool(_), Edit::Bool(_))
+                | (Self::Text(_), Edit::Text(_))
+                | (Self::Vec3(_), Edit::Vec3(_))
+        )
+    }
     /// Takes a component's field. Returns whether the types fit.
     fn set(&mut self, row: usize, field: &Edit) -> bool {
         match (self, field) {
@@ -349,31 +360,53 @@ impl Table {
         Ok(())
     }
 
-    /// Restore membership and the original, unrounded inspector values.
-    pub fn restore(&self, names: &[String], entities: &mut amper_edit::Document) {
-        // A new table has not yet seen the scene.
+    /// A new table has not yet seen the scene.
+    pub fn stale(&self) -> bool {
+        self.stale
+    }
+
+    /// Which row each object has.
+    pub fn places(&self) -> BTreeMap<i64, usize> {
+        self.things.iter().copied().zip(0..).collect()
+    }
+
+    /// Whether an object's components already are as [`Table::restore`] would make them.
+    pub fn holds(&self, row: Option<usize>, components: &BTreeMap<String, Component>) -> bool {
+        if self.stale {
+            return true;
+        }
+        let (row, component) = match (row, components.get(&self.row)) {
+            (None, component) => return component.is_none(),
+            (Some(_), None) => return false,
+            (Some(row), Some(component)) => (row, component),
+        };
+        self.columns.iter().all(|c| match component.get(&c.field) {
+            Some(f) if c.has[row] => c.scene.is(row, &f.value),
+            Some(f) => !c.scene.fits(&f.value),
+            None => !c.has[row],
+        })
+    }
+
+    /// Restore membership and the original, unrounded inspector values of one object.
+    pub fn restore(&self, row: Option<usize>, components: &mut BTreeMap<String, Component>) {
         if self.stale {
             return;
         }
-        let rows: BTreeMap<_, _> = self.things.iter().copied().zip(0..).collect();
-        for (thing, id) in names.iter().enumerate().filter(|(_, id)| !id.is_empty()) {
-            let components = &mut entities.get_mut(id).unwrap().components;
-            let Some(&row) = rows.get(&(thing as i64)) else {
-                components.remove(&self.row);
-                continue;
-            };
-            let mut fields = vec![];
-            for c in &self.columns {
-                let (kind, value) = c.scene.get(row);
-                if c.has[row] {
-                    fields.push((c.field.clone(), kind, value));
-                } else {
-                    Edits::Unshare(c.field.clone(), std::mem::discriminant(&value))
-                        .apply(&self.row, components);
-                }
+        let Some(row) = row else {
+            components.remove(&self.row);
+            return;
+        };
+        let mut fields = vec![];
+        for c in &self.columns {
+            let (kind, value) = c.scene.get(row);
+            if c.has[row] {
+                fields.push((c.field.clone(), kind, value));
+            } else {
+                Edits::Unshare(c.field.clone(), std::mem::discriminant(&value))
+                    .apply(&self.row, components);
             }
-            Edits::Set(fields).apply(&self.row, components);
         }
+        Edits::Set(fields).apply(&self.row, components);
     }
 
     /// What the rules changed since this was last the same as the scene, and the table as it

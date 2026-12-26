@@ -262,6 +262,7 @@ impl Rules {
             return Err(Error("this moment belongs to different rules".into()));
         }
         let world = moment.world.clone();
+        let mut tables = moment.tables.clone();
         let names = if let Some(initial) = &moment.initial {
             // Standalone ticks can name objects before the first scene pull.
             let names = world.read("scene.names", "")?;
@@ -269,13 +270,17 @@ impl Rules {
                 view::commit(JsonScene::new(Default::default(), doc.clone()), scene)?;
             }
             self.view = View::default();
-            self.initial = initial.clone();
+            // The next first tick fills the cell. If this one is full, it belongs to an earlier start.
+            self.initial = match initial.get() {
+                Some(_) => Arc::default(),
+                None => initial.clone(),
+            };
             names
         } else {
-            self.view.restore(&world, &moment.tables, scene)?;
+            self.view.restore(&world, &mut tables, scene)?;
             self.view.names()
         };
-        self.tables = moment.tables.clone();
+        self.tables = tables;
         self.reach.lock().unwrap().names = names;
         self.world = world;
         self.signals.clone_from(&moment.signals);

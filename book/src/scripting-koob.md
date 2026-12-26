@@ -139,6 +139,10 @@ supplies the initial scene for that moment. Restoring it puts the scene back and
 `start` again on the next tick. Later moments use the poses and shared fields from the last successful
 tick. Call `tick` after inspector edits if the moment should include them.
 
+`restore` leaves the scene with the moment's objects only. It takes out an object that was put into the
+scene after the last tick. An object that the game itself removed comes back with its place and the shared
+fields, without its other components, whether it was hidden, and its parent's settings.
+
 ## Speed
 
 `cargo run --release -p amper_koob --example against_rhai` plays the same enemies in both languages, checks
