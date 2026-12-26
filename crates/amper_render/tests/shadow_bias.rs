@@ -450,6 +450,86 @@ fn local_shadows_occlude_the_floor_inside_the_cone() -> Result<(), Error> {
     Ok(())
 }
 
+/// One quad for a whole wall reaches behind the lamp in the views to its sides. Its shadow must
+/// go on past the 45 degree edges of the view that looks straight at it.
+#[test]
+fn a_wall_that_reaches_behind_a_lamp_shadows_the_floor_to_its_sides() -> Result<(), Error> {
+    let (device, queue) = device()?;
+    let gpu = GpuCx::new(&device, &queue);
+    let ground = ModelId(0xff10);
+    let still = ModelId(0xff11);
+    let windy = ModelId(0xff12);
+    let mut setup = RenderSetup::default();
+    setup.preset = Preset::High;
+    setup.post.ssao = None;
+    setup.set_lighting(&Lighting {
+        sun_intensity: 0.,
+        ambient: [0.; 3],
+        ..Lighting::default()
+    });
+    let mut model = ground_scene();
+    let surface = &mut model.meshes[0].primitives[0];
+    surface.material = Some(0);
+    surface.indices = Indices::U16(vec![0, 2, 1, 0, 3, 2]);
+    // Stylized surfaces have a full base light, which would hide the shadow.
+    model.materials.push(amper_assets::Material {
+        shading: amper_assets::Shading::Pbr,
+        metallic: 0.,
+        ..Default::default()
+    });
+    setup.register_model(ground, model);
+    setup.register_model(still, slab_scene());
+    setup.set_material_module(still, caster_module());
+    setup.register_model(windy, slab_scene());
+    setup.set_material_module(
+        windy,
+        amper_render::multimesh::wind_material(caster_module(), 0.),
+    );
+    let eye = Vec3::Y * 5.;
+    let view = rh::view::look_at_mat4(eye, Vec3::ZERO, Vec3::Z);
+    let vp = rh::proj::directx::orthographic(-VIEW, VIEW, -VIEW, VIEW, 4.2, 5.2) * view;
+    let mut renderer = Renderer::new(&gpu, FORMAT, Preset::High, &setup)?;
+    let mut brightness = |wall: Option<ModelId>| -> Result<[f32; 3], Error> {
+        let mut scene = Scene::default();
+        scene.mesh(ground, Affine3A::IDENTITY, &Look::default());
+        if let Some(wall) = wall {
+            // Stands on its edge at z = 0, 4 m wide and 4 m tall.
+            let standing = Affine3A::from_scale_rotation_translation(
+                Vec3::new(4., 1., 4.),
+                glam::Quat::from_rotation_x(std::f32::consts::FRAC_PI_2),
+                Vec3::ZERO,
+            );
+            scene.mesh(wall, standing, &Look::default());
+        }
+        scene.shadowed_point_light(
+            1,
+            amper_render::PointLight {
+                position: Vec3::new(0., 0.4, -0.3),
+                color: [1.; 3],
+                intensity: 6.,
+                radius: 3.,
+            },
+        );
+        let image = capture(&gpu, &mut renderer, &scene, vp, view, eye)?;
+        // Behind the wall straight ahead of the lamp, then beyond both 45 degree edges.
+        Ok([[-0.05, 0.05], [0.68, 0.76], [-0.76, -0.68]]
+            .map(|x| average(&image, vp, x, [0.2, 0.28])))
+    };
+    let open = brightness(None)?;
+    assert!(open.iter().all(|&lit| lit > 20.), "{open:?}");
+    for wall in [still, windy] {
+        let shadowed = brightness(Some(wall))?;
+        assert!(
+            shadowed
+                .iter()
+                .zip(&open)
+                .all(|(dark, lit)| *dark < 0.5 * lit),
+            "{shadowed:?} without the wall {open:?}"
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn gl_caps_the_list_and_keeps_the_unshadowed_spot() -> Result<(), Error> {
     let mut descriptor = InstanceDescriptor::new_without_display_handle_from_env();

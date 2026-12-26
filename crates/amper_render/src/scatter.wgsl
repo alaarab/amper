@@ -1,9 +1,5 @@
+// `Environment`, `wave_phase` and `wind_phase` come from the file put before this one.
 const detail = 2;
-struct Environment {
-    vp: mat4x4f,
-    wind: vec4f,
-    water: vec4f,
-}
 @group(0) @binding(0) var<uniform> env: Environment;
 @group(0) @binding(1) var scene: texture_2d<f32>;
 @group(0) @binding(2) var depth: texture_2d<f32>;
@@ -36,24 +32,25 @@ fn output(i: Input, p: vec3f) -> Output {
     let h = clamp(i.p.y / max(i.custom.x,0.001),0.,1.);
     let dir = env.wind.xy / max(length(env.wind.xy),0.001);
     let phase = dot(vec2f(i.x.w,i.z.w),dir)*0.6 + i.custom.y;
-    let t = env.water.x * env.wind.z;
-    let gust = 1. + env.wind.w * sin(t*0.7-phase);
-    var bend = h*h*i.custom.z*gust*(0.55+0.45*sin(t-phase));
+    let phases = wind_phase();
+    let gust = 1. + env.wind.w * sin(phases.x-phase);
+    var bend = h*h*i.custom.z*gust*(0.55+0.45*sin(phases.y-phase));
     if detail > 0 {
-        bend += i.custom.w*h*h*h*sin(9.*t+phase+dot(i.p,vec3f(5.,3.,2.)));
+        bend += i.custom.w*h*h*h*sin(phases.z+phase+dot(i.p,vec3f(5.,3.,2.)));
     }
     return output(i, world(i) + vec3f(dir.x,0.,dir.y)*bend);
 }
 
-fn swell(p:vec2f, d:vec2f, k:f32, a:f32) -> vec3f {
-    let angle = k*dot(d,p)-sqrt(9.81*k)*env.water.x;
+fn swell(p:vec2f, d:vec2f, k:f32, a:f32, phase:f32) -> vec3f {
+    let angle = k*dot(d,p)-phase;
     return a*vec3f(d.x*cos(angle),sin(angle),d.y*cos(angle));
 }
 @vertex fn wave(i:Input) -> Output {
     let p = world(i);
-    var offset = swell(p.xz,vec2f(0.8,0.6),1.4,1.);
-    if detail > 0 { offset += swell(p.xz,vec2f(-0.6,0.8),3.1,0.4); }
-    if detail > 1 { offset += swell(p.xz,vec2f(1.,0.),6.2,0.14); }
+    let phases = wave_phase();
+    var offset = swell(p.xz,vec2f(0.8,0.6),1.4,1.,phases.x);
+    if detail > 0 { offset += swell(p.xz,vec2f(-0.6,0.8),3.1,0.4,phases.y); }
+    if detail > 1 { offset += swell(p.xz,vec2f(1.,0.),6.2,0.14,phases.z); }
     var o = output(i,p+offset*env.water.y);
     // Baked local bathymetry for patches without a scene-depth input.
     o.shore = i.custom.w + dot(i.p.xz,i.custom.xy) + offset.y*env.water.y;
@@ -63,7 +60,7 @@ fn shade(o:Output, thickness:f32, background:vec3f, slope:vec2f) -> vec4f {
     let d = max(0.,thickness);
     let absorption = 1.-exp(-d/max(env.water.z,0.001));
     let width = max(env.water.w,0.001);
-    let foam = 1.-smoothstep(width*0.3,width*(1.+0.3*sin(o.world.x*7.+env.water.x)),d);
+    let foam = 1.-smoothstep(width*0.3,width*(1.+0.3*sin(o.world.x*7.+wave_phase().w)),d);
     let tint = mix(vec3f(0.17,0.78,0.72),vec3f(0.012,0.09,0.25),absorption);
     let lit = mix(background,tint*o.colour.rgb,0.4+0.6*absorption)+0.25*length(slope);
     return vec4f(mix(lit,vec3f(0.97),foam),smoothstep(0.,width*0.3,d)*o.colour.a);

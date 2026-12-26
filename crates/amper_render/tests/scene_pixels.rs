@@ -501,6 +501,146 @@ fn a_primitive_dissolves_rims_and_pulses_by_its_look() -> Result<(), Error> {
     Ok(())
 }
 
+/// A closed solid with no symmetry, lit from one side. `x` of -1 mirrors its vertices and winds
+/// its triangles the other way, so that it is an ordinary model of the mirrored shape.
+fn lopsided(x: f32, double_sided: bool) -> Model {
+    let [a, b, c, top] = [
+        Vec3::new(-0.7, 0.0, -0.5),
+        Vec3::new(0.6, 0.0, -0.3),
+        Vec3::new(-0.3, 0.0, 0.6),
+        Vec3::new(0.2, 0.6, -0.1),
+    ];
+    let mut vertices = Vec::new();
+    for mut face in [[a, b, c], [a, c, top], [c, b, top], [b, a, top]] {
+        for point in &mut face {
+            point.x *= x;
+        }
+        if x < 0.0 {
+            face.swap(1, 2);
+        }
+        let normal = (face[1] - face[0]).cross(face[2] - face[0]).normalize();
+        vertices.extend(face.map(|point| primitives::vertex(point, normal)));
+    }
+    let indices = (0..vertices.len() as u16).collect();
+    let mut model = primitives::model(vertices, indices);
+    model.meshes[0].primitives[0].material = Some(0);
+    model.materials.push(amper_assets::Material {
+        shading: amper_assets::Shading::Pbr,
+        base_color: [1.0; 4],
+        metallic: 0.0,
+        double_sided,
+        ..Default::default()
+    });
+    model
+}
+
+/// A negative scale turns the winding of every triangle around. The object must still show and
+/// light its outside, however it reaches the frame, and nothing else may pay for it.
+#[test]
+fn a_mirrored_instance_looks_like_a_model_of_the_mirrored_shape() -> Result<(), Error> {
+    use amper_render::multimesh::{MultiMesh, Placement};
+    const NODE: ModelId = ModelId(0xff60);
+    const SKINNED: ModelId = ModelId(0xff61);
+    const REVERSED: ModelId = ModelId(0xff62);
+    let (device, queue) = device()?;
+    let gpu = GpuCx::new(&device, &queue);
+    let mirror = Affine3A::from_scale(Vec3::new(-1.0, 1.0, 1.0));
+    let look = Look::default();
+    for preset in [Preset::Medium, Preset::High] {
+        for double_sided in [false, true] {
+            let mut setup = RenderSetup::default();
+            setup.set_clear_color([0.0, 0.0, 1.0, 1.0]);
+            setup.set_lighting(
+                &Lighting {
+                    ambient: [0.05; 3],
+                    sun_intensity: 2.0,
+                    ..Lighting::default()
+                }
+                .sun_toward(Vec3::new(1.0, 1.0, 0.4)),
+            );
+            setup.register_model(UNIT, lopsided(1.0, double_sided));
+            setup.register_model(REVERSED, lopsided(-1.0, double_sided));
+            let mut node = lopsided(1.0, double_sided);
+            node.meshes[0].transform = mirror.into();
+            setup.register_model(NODE, node);
+            let mut skinned = lopsided(1.0, double_sided);
+            skinned.meshes[0].skinned = true;
+            for vertex in &mut skinned.meshes[0].primitives[0].vertices {
+                vertex.weights = [255, 0, 0, 0];
+            }
+            setup.register_model(SKINNED, skinned);
+            let world = setup.build_static_world(&amper_render::StaticWorldDesc {
+                meshes: vec![(UNIT, mirror, look)],
+            });
+
+            let model_rig = RigId(1);
+            let world_rig = RigId(2);
+            let mut palettes = PaletteArena::new(2, 1);
+            palettes.begin_frame();
+            palettes.rig_mut(model_rig).expect("room for the rig")[0] = glam::Mat4::IDENTITY;
+            palettes.write_rig(world_rig).expect("room for the rig")[0] = mirror.into();
+
+            let scene = |submit: &dyn Fn(&mut Scene)| {
+                let mut scene = Scene::default();
+                submit(&mut scene);
+                scene
+            };
+            let reversed = scene(&|s| s.mesh(REVERSED, Affine3A::IDENTITY, &look));
+            let mut renderer = Renderer::new(&gpu, FORMAT, preset, &setup)?;
+            let expected = frame_with(&gpu, &mut renderer, &reversed, 0.0, &palettes)?;
+            let lit = expected
+                .iter()
+                .filter(|pixel| pixel[0] > 60 && !clear(pixel.map(i32::from)))
+                .count();
+            assert!(lit > 100, "the sun lights {lit} pixels");
+            frame_with(&gpu, &mut renderer, &reversed, 0.0, &palettes)?;
+            assert_eq!(renderer.frame_stats().pipelines, 0, "no mirrored draw yet");
+
+            let group = std::sync::Arc::new(MultiMesh::new(
+                [Placement::new(mirror, [1.0; 4], [0.0; 4])],
+                4.0,
+                1.0,
+                0.0,
+            ));
+            let ways = [
+                ("instance", scene(&|s| s.mesh(UNIT, mirror, &look))),
+                ("node", scene(&|s| s.mesh(NODE, Affine3A::IDENTITY, &look))),
+                ("static world", scene(&|s| s.set_world(world))),
+                (
+                    "instance group",
+                    scene(&|s| group.submit(s, UNIT, [0.0; 3], None)),
+                ),
+                (
+                    "model-space pose",
+                    scene(&|s| {
+                        s.skinned_at(SKINNED, Lod::Lod0, model_rig, mirror, &look, look.payload());
+                    }),
+                ),
+                (
+                    "world-space pose",
+                    scene(&|s| s.skinned(SKINNED, Lod::Lod0, world_rig, &look)),
+                ),
+            ];
+            for (way, scene) in &ways {
+                let pixels = frame_with(&gpu, &mut renderer, scene, 0.0, &palettes)?;
+                let different = pixels
+                    .iter()
+                    .zip(&expected)
+                    .filter(|(a, b)| a.iter().zip(*b).any(|(a, b)| a.abs_diff(*b) > 3))
+                    .count();
+                // The other winding may round a few pixels on an edge differently.
+                assert!(
+                    different <= 8,
+                    "{way}, {preset:?}, double-sided {double_sided}: {different} pixels differ"
+                );
+            }
+            frame_with(&gpu, &mut renderer, &ways[0].1, 0.0, &palettes)?;
+            assert_eq!(renderer.frame_stats().pipelines, 0, "made once");
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn a_billboard_turns_a_standing_quad_to_a_camera_overhead() -> Result<(), Error> {
     let (device, queue) = device()?;

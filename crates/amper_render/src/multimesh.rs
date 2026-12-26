@@ -5,7 +5,15 @@ use std::{collections::BTreeMap, ops::Range};
 use wgpu::{util::DeviceExt, *};
 
 /// WGSL source for solid, wind-animated and water batches.
-pub const SHADER: &str = include_str!("scatter.wgsl");
+pub const SHADER: &str = concat!(
+    include_str!("scatter_time.wgsl"),
+    include_str!("scatter.wgsl")
+);
+/// The same for [`SceneBatch`], which binds a [`SceneEnvironment`].
+const SCENE_SHADER: &str = concat!(
+    include_str!("scatter_scene.wgsl"),
+    include_str!("scatter.wgsl")
+);
 
 /// Packed affine transform and shader inputs for one instance of a shared mesh.
 #[repr(C)]
@@ -76,7 +84,9 @@ impl MultiMesh {
         }
         let mut data = Vec::new();
         let mut chunks = Vec::new();
-        for group in groups.into_values() {
+        for mut group in groups.into_values() {
+            // Mirrored placements draw with other pipelines, so keep them together.
+            group.sort_by_key(|p| amper_assets::occlusion::mirrored(&p.transform()));
             let start = data.len() as u32;
             let mut min = Vec3::splat(f32::INFINITY);
             let mut max = -min;
@@ -265,6 +275,50 @@ pub struct Environment {
     pub water: [f32; 4],
 }
 
+/// What the scene renderer binds: the frame, and the phases of everything that repeats.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct SceneEnvironment {
+    frame: Environment,
+    phases: [[f32; 4]; 2],
+}
+
+/// The phases of the swells and the foam edge, then those of the gust, sway and flutter, `now`
+/// seconds in with wind of this `speed`. They are taken to one turn here, where the clock is
+/// still exact, so they never jump. The rates are those of scatter_time.wgsl.
+fn phases(now: f64, speed: f32) -> [[f32; 4]; 2] {
+    let swell = |k: f64| (9.81 * k).sqrt();
+    let speed = f64::from(speed);
+    [
+        [swell(1.4), swell(3.1), swell(6.2), 1.],
+        [0.7 * speed, speed, 9. * speed, 0.],
+    ]
+    .map(|rates| rates.map(|rate| (now * rate).rem_euclid(std::f64::consts::TAU) as f32))
+}
+
+#[test]
+fn scene_phases_run_on_at_every_time() {
+    use std::f32::consts::{PI, TAU};
+    let step = 0.01;
+    for start in [0., 16384. - step / 2., 1e6] {
+        let [before, after] = [start, start + step].map(|now| phases(now, 1.));
+        let rates = [3.7059, 5.5146, 7.7988, 1., 0.7, 1., 9., 0.];
+        for ((a, b), rate) in before
+            .as_flattened()
+            .iter()
+            .zip(after.as_flattened())
+            .zip(rates)
+        {
+            let moved = (b - a + PI).rem_euclid(TAU) - PI;
+            let expected = rate * step as f32;
+            assert!(
+                (moved - expected).abs() < 1e-4,
+                "{start}: {moved} {expected}"
+            );
+        }
+    }
+}
+
 /// Builds a standalone instancing pipeline for the target formats and surface, using simpler
 /// water shading on constrained tiers.
 pub fn pipeline(
@@ -295,7 +349,7 @@ fn make_pipeline(
         Surface::Water if scene_pass => ("wave", "scene_water"),
         Surface::Water => ("wave", "refract_water"),
     };
-    let source = SHADER.replace(
+    let source = if scene_pass { SCENE_SHADER } else { SHADER }.replace(
         "const detail = 2;",
         if cheap {
             "const detail = 0;"
@@ -492,7 +546,7 @@ impl SceneBatch {
                 mapped_at_creation: false,
             })
         };
-        let settings = uniform(size_of::<Environment>() as u64);
+        let settings = uniform(size_of::<SceneEnvironment>() as u64);
         let inverse = uniform(64);
         let snapshot = (matches!(self.surface, Surface::Water)
             && preset != Preset::Mobile
@@ -573,10 +627,14 @@ impl crate::PassContributor for SceneBatch {
         let state = self.state.as_ref().unwrap();
         self.view = frame.view_projection;
         let [a, b, c] = self.water;
-        let env = Environment {
-            view_projection: self.view.to_cols_array_2d(),
-            wind: self.wind,
-            water: [frame.time.now.rem_euclid(16384.) as f32, a, b, c],
+        let env = SceneEnvironment {
+            frame: Environment {
+                view_projection: self.view.to_cols_array_2d(),
+                wind: self.wind,
+                // The scene shader reads the phases, not the seconds.
+                water: [0., a, b, c],
+            },
+            phases: phases(frame.time.now, self.wind[2]),
         };
         gpu.queue
             .write_buffer(&state.settings, 0, bytemuck::bytes_of(&env));
