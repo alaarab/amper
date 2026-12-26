@@ -214,6 +214,7 @@ pub(crate) struct Passes {
 struct Build {
     missing: Selection,
     preset: Preset,
+    depth: wgpu::TextureFormat,
     input: crate::PostInput,
     selective: bool,
     bloom: crate::BloomSettings,
@@ -250,6 +251,7 @@ impl Build {
                     preset,
                     self.fog.as_ref().expect("requested medium"),
                     grid,
+                    self.depth,
                 )
             }),
             ao: missing.ao.filter(|_| running()).map(|mode| {
@@ -258,7 +260,7 @@ impl Build {
                     mode.normals,
                     mode.horizon,
                     preset.color_format(),
-                    preset.samples(),
+                    (preset.samples(), self.depth),
                     &gpu.collector,
                     gpu.cache,
                 )
@@ -362,6 +364,7 @@ pub(crate) struct Live {
     pub bloom_pending: bool,
     initial: Selection,
     preset: Preset,
+    depth: wgpu::TextureFormat,
     quality: Option<RenderQuality>,
     fallback: bool,
     grid_supported: bool,
@@ -398,7 +401,7 @@ impl Live {
     pub fn new(
         setup: &RenderSetup,
         quality: Option<RenderQuality>,
-        preset: Preset,
+        (preset, depth): (Preset, wgpu::TextureFormat),
         device: &wgpu::Device,
         _workers: usize,
         initial: Selection,
@@ -412,6 +415,7 @@ impl Live {
             bloom_pending: false,
             initial,
             preset,
+            depth,
             quality,
             fallback: device.limits().max_storage_buffers_per_shader_stage == 0
                 || device.adapter_info().backend == wgpu::Backend::Gl,
@@ -596,6 +600,7 @@ impl Live {
         let build = Build {
             missing,
             preset: self.preset,
+            depth: self.depth,
             input: self.input,
             selective: self.selective,
             bloom: self.bloom,

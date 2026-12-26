@@ -511,17 +511,18 @@ impl Pass {
             min_filter: FilterMode::Linear,
             ..Default::default()
         });
-        let pipeline = crate::post::fullscreen_with_state(
+        // Works before the opaque parts, on cleared depth, and after them.
+        let pipeline = crate::post::fullscreen_tested(
             PipelineCtx::with_cache(device, &gpu.collector, gpu.cache),
             "sky",
             concat!(
                 include_str!("../shaders/fullscreen.wgsl"),
                 include_str!("../shaders/sky.wgsl")
             ),
-            "background",
+            ("behind", "background"),
             &layout,
-            (preset.samples(), Some(depth)),
-            preset.color_format().into(),
+            (preset.samples(), Some((depth, CompareFunction::LessEqual))),
+            &[Some(preset.color_format().into())],
         );
         Self {
             pipeline,
@@ -745,6 +746,17 @@ impl Pass {
     }
 }
 
+/// Whether nothing a camera shows can round to the depth of its far plane, where a sky drawn last
+/// would cover it. Only the last half percent of the view distance may. A camera whose far plane
+/// is a million times farther than its near plane rounds much of its distance to that depth.
+pub(crate) fn far_plane_is_empty(view_projection: glam::Mat4) -> bool {
+    let inverse = view_projection.as_dmat4().inverse();
+    // One over the distance in a perspective view, the same everywhere in an orthographic one.
+    let over = |depth: f64| (inverse * glam::DVec4::new(0., 0., depth, 1.)).w;
+    let nearest = over(1. - f64::powi(2., -24));
+    over(1.) / nearest >= 0.995
+}
+
 /// Whether the sun is over 15 degrees from where it was for a bake. A whole day in half
 /// a minute moves it less than that in the frames one bake takes.
 fn sun_cut(baked: Vec3, sun: Vec3) -> bool {
@@ -754,6 +766,18 @@ fn sun_cut(baked: Vec3, sun: Vec3) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_far_plane_out_of_proportion_keeps_the_sky_first() {
+        use glam::camera::rh::{proj::directx, view};
+        let look = view::look_at_mat4(Vec3::new(30., 20., 50.), Vec3::ZERO, Vec3::Y);
+        let perspective = |near, far| directx::perspective(1., 1.6, near, far) * look;
+        assert!(far_plane_is_empty(perspective(0.1, 500.)));
+        assert!(far_plane_is_empty(perspective(0.5, 5000.)));
+        assert!(!far_plane_is_empty(perspective(0.01, 100_000.)));
+        let flat = directx::orthographic(-20., 20., -10., 10., 0.1, 500.) * look;
+        assert!(far_plane_is_empty(flat));
+        assert!(!far_plane_is_empty(glam::Mat4::ZERO));
+    }
     #[test]
     fn only_a_cut_to_another_hour_skips_the_spread_bake() {
         // Two bakes in a row at 60 frames per second, with a day of 30 seconds.

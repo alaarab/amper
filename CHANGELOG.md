@@ -41,6 +41,28 @@ change a JSON key.
 - The final picture and the overlays, UI included, are drawn in one render pass. On a phone this saves writing the whole
   window to memory and reading it back in every frame. The picture is the same. With `RenderSetup::profile_passes` or
   the live profiler they keep a pass each, so that both still have a time.
+- Stock, glowing, graph and terrain materials without an alpha cutoff are drawn with a fragment shader that cannot
+  discard. A phone GPU then skips the shader of surfaces that others hide. The picture is the same. Material modules of
+  a game keep the entry points they name. A game whose model has no cut-out material can name `amper_opaque_forward`
+  instead of `forward` in its own opaque pass. Each stock or graph family builds two more pipelines at the start, or
+  four with `SsaoNormals::Prepass`.
+- The sky is drawn after the opaque parts of the scene and fills only what they left free. The picture is the same. A
+  frame in which an opaque pass blends, skips the depth or writes `frag_depth` draws the sky first, as before. So does a
+  camera whose far plane is more than about 80,000 times as far away as its near plane.
+- A frame without transparent parts has no render pass for them. With MSAA the last pass that draws the scene then also
+  resolves it, so its samples stay in the tiles of a phone's GPU. The picture is the same.
+- Ambient occlusion, outlines, silhouettes, fog and transparent parts are drawn in one render pass instead of up to
+  four. On a phone this saves reading the picture from memory and writing it back for each of them. A `PassContributor`
+  with an `opaque_snapshot` keeps a pass of its own for the transparent parts. With `RenderSetup::profile_passes` or the
+  live profiler every step keeps its own pass and time. The picture is the same.
+- The scene depth is copied for effects only in frames in which something reads it: fog, ambient occlusion, reflections,
+  camera effects, decals on the ground, soft or GPU particles, world UI that the scene can hide, or a material that
+  names it. In all other frames outlines and transparent parts are drawn at the end of the opaque pass, so on a phone
+  the scene needs one pass and never leaves the tiles before it is finished. The picture is the same.
+- `PassContributor::reads_scene_depth` tells whether a contributor reads the scene depth. It is true by default, so an
+  own contributor works as before. Return false from it to save the copy.
+- `FrameStats::attachment_loads` and `FrameStats::attachment_stores` count what the render passes of a frame read from
+  memory and write to it. The pass times leave out a pass that the frame did not have.
 - A phone draws a still menu at 30 frames per second instead of 60, to save battery and heat. The first touch, key or
   change on the screen brings the full rate back at once. It never happens in a match, while a scene, target or effect
   is drawn, while a text field is edited, while a controller is in use or while something loads.

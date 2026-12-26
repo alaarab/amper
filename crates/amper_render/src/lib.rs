@@ -2425,8 +2425,9 @@ pub struct SceneGpu<'a> {
     pub preset: Preset,
     /// Format to match when creating a depth attachment pipeline.
     pub depth_format: wgpu::TextureFormat,
-    /// Opaque depth texture available to effect shaders, for this frame only. When the view
-    /// changes size or quality it is another texture, and a browser destroys the one before.
+    /// Opaque depth texture available to effect shaders, for this frame only. It holds the frame's
+    /// depth only while [`PassContributor::reads_scene_depth`] is true. When the view changes size
+    /// or quality it is another texture, and a browser destroys the one before.
     pub scene_depth: &'a wgpu::TextureView,
     /// Depth format for an optional single-sample VFX coverage pass.
     pub vfx_capture_depth: Option<wgpu::TextureFormat>,
@@ -2520,7 +2521,16 @@ pub trait PassContributor {
     fn opaque_snapshot(&self) -> Option<&wgpu::TextureView> {
         None
     }
-    /// Encode work that samples resolved opaque depth before transparent draws.
+    /// Whether anything this contributor draws or encodes in this frame reads
+    /// [`SceneGpu::scene_depth`] or the depth given to [`Self::draw_world_ui_counted`]. Asked
+    /// after it was prepared. The renderer copies the depth only if something reads it: while
+    /// every contributor returns false and no material or effect needs it either, the texture
+    /// keeps older contents. True by default.
+    fn reads_scene_depth(&self) -> bool {
+        true
+    }
+    /// Encode work that samples resolved opaque depth before transparent draws. While
+    /// [`Self::reads_scene_depth`] is false, it may run before the opaque draws.
     fn before_transparents(&self, _encoder: &mut wgpu::CommandEncoder) {}
 
     /// Updates view-dependent resources before recording draws.

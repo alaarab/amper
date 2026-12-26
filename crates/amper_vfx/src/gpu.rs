@@ -708,6 +708,11 @@ impl Slot {
 }
 
 impl Emitters {
+    /// Whether no particles are simulated on the GPU in this frame.
+    pub fn is_empty(&self) -> bool {
+        self.jobs.is_empty()
+    }
+
     /// Uses the CPU list alone when no GPU jobs exist, otherwise the combined draw list.
     pub fn draws<'a>(&'a self, cpu: &'a [TransparentDraw]) -> &'a [TransparentDraw] {
         if self.jobs.is_empty() {

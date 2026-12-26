@@ -1006,7 +1006,176 @@ fn overlays_drawn_in_the_post_pass_look_the_same() -> Result<(), Error> {
             let (together, passes) = draw(false)?;
             let (apart, timed) = draw(true)?;
             assert!(together == apart, "{preset:?}, clip {clip:?}");
-            assert_eq!(passes + 1, timed, "{preset:?}, clip {clip:?}");
+            // With MSAA the timers also keep the resolve apart from the occlusion.
+            let more = if preset.samples() > 1 { 2 } else { 1 };
+            assert_eq!(passes + more, timed, "{preset:?}, clip {clip:?}");
+        }
+    }
+    Ok(())
+}
+
+/// What a frame moves between a phone's memory and its tiles. Timed passes keep one for every
+/// step, so they show the picture that the separate passes give.
+#[test]
+fn passes_move_only_what_a_scene_needs() -> Result<(), Error> {
+    const PLAIN: ModelId = ModelId(0xff01);
+    const OUTLINED: ModelId = ModelId(0xff02);
+    const GLASS: ModelId = ModelId(0xff03);
+    const SOFT: ModelId = ModelId(0xff04);
+    let (device, queue) = device_with(Features::TIMESTAMP_QUERY)?;
+    let gpu = GpuCx::new(&device, &queue);
+    // Passes begun, attachments loaded and attachments stored. A frame has a pass for the shadows,
+    // one for the scene and one for the picture. A reader of the scene depth adds its copy and a
+    // pass after that.
+    let once = [3, 0, 3];
+    let after_depth = |loads| [5, loads, 6];
+    let cases = [
+        ("empty", once),
+        ("plain", once),
+        ("outlined", once),
+        ("glass", once),
+        ("foggy", after_depth(1)),
+        ("soft", after_depth(2)),
+    ];
+    let transparent = |entry: &'static str, color: &str| MaterialModule {
+        label: entry.into(),
+        source: format!(
+            "@fragment fn {entry}(v: Fragment) -> @location(0) vec4<f32> {{ return {color}; }}"
+        )
+        .into(),
+        passes: vec![MaterialPass::new(
+            MaterialPhase::Transparent,
+            "mesh_vertex",
+            Some(entry),
+        )],
+        textures: vec![],
+    };
+    let models = [
+        ("glass", GLASS, "vec4(0., 0.2, 0., 0.5)"),
+        (
+            "soft",
+            SOFT,
+            "vec4(0., load_scene_depth(vec2<i32>(v.clip.xy)) * 0.5, 0., 0.5)",
+        ),
+    ];
+    for preset in [Preset::High, Preset::Medium, Preset::Mobile] {
+        let renderer = |timed: bool| {
+            let (mut setup, _) = corner();
+            setup.post.ao = amper_render::Ao::Off;
+            setup.post.ssao = None;
+            setup.fog = Some(Default::default());
+            setup.volumetric_fog = false;
+            setup.profile_passes = timed;
+            setup.register_static_model(
+                OUTLINED,
+                crease(),
+                MaterialModule::stock_opaque().with_screen_outline(2., [1., 0., 0.]),
+                Vec::new(),
+            );
+            for (entry, id, color) in models {
+                setup.register_model(id, crease());
+                setup.set_material_module(id, transparent(entry, color));
+            }
+            Renderer::new(&gpu, FORMAT, preset, &setup)
+        };
+        let (mut joined, mut apart) = (renderer(false)?, renderer(true)?);
+        let mut pictures = Vec::new();
+        for (name, expected) in cases {
+            let mut scene = Scene::default();
+            let half = Affine3A::from_scale(Vec3::splat(0.5));
+            let near = Affine3A::from_scale_rotation_translation(
+                Vec3::splat(0.4),
+                Default::default(),
+                Vec3::Z,
+            );
+            if name == "outlined" {
+                scene.mesh(OUTLINED, half, &Look::default());
+            } else if name != "empty" {
+                scene.mesh(PLAIN, half, &Look::default());
+            }
+            if let Some((_, id, _)) = models.into_iter().find(|(entry, ..)| *entry == name) {
+                scene.mesh(id, near, &Look::default());
+            }
+            if name == "foggy" {
+                scene.set_fog_medium(0.3, [0., 0., 1.]);
+            } else {
+                scene.skip_fog();
+            }
+            let overlays = SceneOverlays::default;
+            let picture = capture(&gpu, &mut joined, &scene, overlays())?;
+            let stats = joined.frame_stats();
+            let moved = [
+                stats.passes,
+                stats.attachment_loads,
+                stats.attachment_stores,
+            ];
+            assert_eq!(moved, expected, "{preset:?}, {name}");
+            let separate = capture(&gpu, &mut apart, &scene, overlays())?;
+            assert!(picture == separate, "{preset:?}, {name}");
+            assert!(!pictures.contains(&picture), "{preset:?}, {name}");
+            pictures.push(picture);
+        }
+    }
+    Ok(())
+}
+
+/// Occlusion, outlines and fog lie over the opaque picture in one pass, each with its own
+/// scissor, and give the picture that a pass for each gives.
+#[test]
+fn effects_that_share_a_pass_look_the_same() -> Result<(), Error> {
+    const OUTLINED: ModelId = ModelId(0xff02);
+    let (device, queue) = device_with(Features::TIMESTAMP_QUERY)?;
+    let gpu = GpuCx::new(&device, &queue);
+    for (preset, ao) in [
+        (Preset::High, amper_render::Ao::Gtao),
+        (Preset::High, amper_render::Ao::Ssao),
+        (Preset::Medium, amper_render::Ao::Ssao),
+        (Preset::Mobile, amper_render::Ao::Off),
+    ] {
+        for clip in [None, Some([0.25, 0.25, 0.75, 1.0])] {
+            let draw = |timed: bool, effects: bool| -> Result<(Vec<u8>, usize), Error> {
+                let (mut setup, mut scene) = corner();
+                setup.post.ao = ao;
+                setup.post.bloom = Some(amper_render::BloomSettings::default());
+                setup.fog = Some(Default::default());
+                setup.profile_passes = timed;
+                setup.register_static_model(
+                    OUTLINED,
+                    crease(),
+                    MaterialModule::stock_opaque().with_screen_outline(2., [1., 0., 0.]),
+                    Vec::new(),
+                );
+                let mut renderer = Renderer::new(&gpu, FORMAT, preset, &setup)?;
+                scene.viewport_clip = clip;
+                if effects {
+                    let near = Affine3A::from_scale_rotation_translation(
+                        Vec3::splat(0.4),
+                        Default::default(),
+                        Vec3::Z,
+                    );
+                    scene.mesh(OUTLINED, near, &Look::default());
+                    scene.set_fog_medium(0.2, [0., 0., 1.]);
+                } else {
+                    scene.skip_fog();
+                }
+                scene.set_scene_multiply(amper_render::SceneMultiply {
+                    queue: 2960,
+                    focus: [0.25, 0.25],
+                    rim: [0.1, 0.25],
+                    center_weight: 0.25,
+                    strength: 0.5,
+                    tint: [0., 0.5, 1.],
+                });
+                let image = capture(&gpu, &mut renderer, &scene, SceneOverlays::default())?;
+                Ok((image, renderer.frame_stats().passes))
+            };
+            let (together, passes) = draw(false, true)?;
+            let (apart, timed) = draw(true, true)?;
+            assert!(together == apart, "{preset:?}, {ao:?}, clip {clip:?}");
+            assert!(together != draw(false, false)?.0, "{preset:?}, {ao:?}");
+            // Outlines, fog, transparents and overlays, and the occlusion where there is one.
+            let more = 3 + usize::from(preset != Preset::Mobile);
+            assert_eq!(passes + more, timed, "{preset:?}, {ao:?}, clip {clip:?}");
         }
     }
     Ok(())

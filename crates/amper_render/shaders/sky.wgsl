@@ -11,6 +11,13 @@ struct SkyView {
 @group(0) @binding(1) var sky_map: texture_2d<f32>;
 @group(0) @binding(2) var sky_sampler: sampler;
 
+// On the far plane, so that everything drawn before it hides it.
+@vertex fn behind(@builtin(vertex_index) index: u32) -> Screen {
+    var screen = fullscreen(index);
+    screen.position.z = 1.0;
+    return screen;
+}
+
 @fragment fn background(input: Screen) -> @location(0) vec4<f32> {
     let xy = input.uv * vec2(2., -2.) + vec2(-1., 1.);
     let a = sky.inverse_clip * vec4(xy, 0., 1.);

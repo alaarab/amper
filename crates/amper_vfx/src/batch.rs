@@ -260,6 +260,8 @@ struct Shader {
     source: std::borrow::Cow<'static, str>,
     fragment: &'static str,
     coverage: &'static str,
+    /// Whether it may read the scene depth where the built-in shader would not.
+    reads_depth: bool,
     pipelines: Option<[RenderPipeline; 2]>,
     mask_pipelines: Option<[RenderPipeline; 2]>,
 }
@@ -341,6 +343,7 @@ impl Batch {
                     source: QUAD_ABI.into(),
                     fragment: "builtin_fragment",
                     coverage: "builtin_coverage",
+                    reads_depth: false,
                     pipelines: None,
                     mask_pipelines: None,
                 },
@@ -421,6 +424,11 @@ impl Batch {
                 source: source.into(),
                 fragment: "game_fragment",
                 coverage: "game_coverage",
+                // The functions of the quad ABI read it by the quad's own fields. A shader that
+                // names these could change them.
+                reads_depth: ["scene_depth", "origin", "particle"]
+                    .iter()
+                    .any(|name| wgsl.contains(name)),
                 pipelines: None,
                 mask_pipelines: None,
             },
@@ -524,6 +532,15 @@ impl Batch {
     /// Whether the prepared draw list is empty, even if new jobs await upload.
     pub fn is_empty(&self) -> bool {
         self.draws.is_empty()
+    }
+
+    /// Whether a prepared draw reads the scene depth.
+    pub fn reads_scene_depth(&self) -> bool {
+        let soft = self.particles.fade_rate() > 0.0;
+        self.ranges
+            .iter()
+            .any(|(key, _)| key.projected || self.shaders[key.shader.0 as usize].reads_depth)
+            || (soft && self.vertices.iter().any(|vertex| vertex.right[3] != 0.0))
     }
 
     /// Each placed quad's origin and tint, and whether it adds its light.
@@ -1429,6 +1446,52 @@ mod tests {
         fx.frame_quads.push(Quad::default());
         prepare(&mut fx, &gpu, &second);
         assert_eq!(held(&fx), Some(second));
+        Ok(())
+    }
+
+    #[test]
+    fn only_quads_that_look_at_the_scene_depth_ask_for_it() -> Result<(), Error> {
+        let instance = Instance::default();
+        let Ok(adapter) =
+            pollster::block_on(instance.request_adapter(&RequestAdapterOptions::default()))
+        else {
+            skip("no GPU adapter for the scene depth test");
+            return Ok(());
+        };
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&DeviceDescriptor::default()))?;
+        let gpu = GpuCx::new(&device, &queue);
+        let mut fx = Vfx::default();
+        let glow = "fn shade(v: Fragment) -> vec4<f32> { return atlas_sample(v, v.uv); }";
+        let glow = fx.register_quad_shader("glow", glow)?;
+        let fade = "fn shade(v: Fragment) -> vec4<f32> {
+            return v.tint * textureLoad(scene_depth, vec2<i32>(v.clip.xy), 0).r;
+        }";
+        let fade = fx.register_quad_shader("fade", fade)?;
+        let depth = scene_depth(&device);
+        let plain = Quad::default();
+        let ground = Quad {
+            projection_height: 1.0,
+            ..plain
+        };
+        let [glow, fade] = [glow, fade].map(|shader| Quad { shader, ..plain });
+        for (quad, reads) in [(plain, false), (glow, false), (fade, true), (ground, true)] {
+            fx.batch.clear();
+            fx.frame_quads.clear();
+            fx.frame_quads.push(quad);
+            prepare(&mut fx, &gpu, &depth);
+            assert_eq!(fx.batch.draws().len(), 1);
+            assert_eq!(fx.reads_scene_depth(), reads);
+        }
+        fx.frame_quads.clear();
+        fx.frame_quads.push(plain);
+        fx.batch.particles.soft_distance = 0.5;
+        prepare(&mut fx, &gpu, &depth);
+        assert!(!fx.reads_scene_depth(), "only particles fade");
+        fx.batch.vertices[0].right[3] = 1.0;
+        assert!(fx.reads_scene_depth());
+        fx.batch.particles.soft_distance = 0.0;
+        assert!(!fx.reads_scene_depth(), "nothing fades");
         Ok(())
     }
 
