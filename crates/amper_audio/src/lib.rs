@@ -45,6 +45,8 @@
 #![allow(clippy::disallowed_methods)]
 
 mod bank;
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+mod device;
 mod routing;
 pub use routing::{BusMix, Occlusion, Steal};
 mod fx;
@@ -371,7 +373,7 @@ pub struct AudioStats {
     /// One-shots skipped while waiting for browser audio to unlock.
     pub expired_before_unlock: u64,
     /// One-shots cut short or skipped because the output stopped running after it had started: the browser
-    /// suspended or interrupted the audio context.
+    /// suspended or interrupted the audio context, or a computer lost its sound device.
     pub dropped_while_suspended: u64,
     /// Deferred clips that failed to decode and left their cues silent, each logged once.
     pub decode_errors: u64,
@@ -385,7 +387,6 @@ pub struct Voice {
     handle: VoiceHandle,
     sound: SoundId,
     bus: BusId,
-    #[cfg(any(target_arch = "wasm32", test))]
     class: Class,
     priority: i32,
     order: u64,
@@ -734,8 +735,9 @@ pub struct Audio {
     current_music: Option<usize>,
     score: score::Score,
     wants_output: bool,
-    /// Whether the output is running now. Native output runs from [Audio::enable_output] on. The browser's
-    /// context starts suspended and can stop again at any time, so this follows its state every frame.
+    /// Whether the output is running now, read every frame. A computer's output stands still while there is no sound
+    /// device. The browser's context starts suspended and can stop again at any time. On phones it runs from
+    /// [Audio::enable_output] on.
     ready: bool,
     /// Whether the output has ever run: tells a context that stopped from one still waiting for its gesture.
     unlocked: bool,
@@ -851,8 +853,7 @@ impl Audio {
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.create_output()?;
-            self.ready = true;
-            self.unlocked = true;
+            self.output_enabled();
         }
         self.wants_output = true;
         Ok(())
@@ -925,10 +926,17 @@ impl Audio {
             }
         }
         self.install_output(output)?;
-        self.ready = true;
+        self.output_enabled();
+        Ok(())
+    }
+
+    /// Lets cues reach the output just installed, if its device plays.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn output_enabled(&mut self) {
+        let running = self.output.as_mut().and_then(|output| output.running());
+        self.ready = running.unwrap_or(true);
         self.unlocked = true;
         self.wants_output = true;
-        Ok(())
     }
 
     /// Call directly in a trusted browser pointer or keyboard handler, while user activation is active.
@@ -1655,7 +1663,6 @@ impl Audio {
             handle: VoiceHandle::INVALID,
             sound,
             bus,
-            #[cfg(any(target_arch = "wasm32", test))]
             class,
             priority,
             order: self.order,
@@ -2141,6 +2148,10 @@ impl Audio {
         self.advance_score();
         #[cfg(target_arch = "wasm32")]
         self.sync_output();
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(running) = self.output.as_mut().and_then(|output| output.running()) {
+            self.output_running(running);
+        }
         if self.last_decode_frame != Some(time.index) {
             self.last_decode_frame = Some(time.index);
             self.attach_decoded();
@@ -2305,13 +2316,12 @@ impl Audio {
     }
 
     /// Applies a change in whether the output is running. The browser build calls it with the context's state
-    /// each frame, and before a cue while the context is not running; nothing else decides whether cues reach
-    /// the mixer.
+    /// each frame, and before a cue while the context is not running; computers call it each frame with whether a
+    /// sound device plays. Nothing else decides whether cues reach the mixer.
     ///
     /// Stopping: one-shots are removed, because the mixer would hold them frozen and play them all, late and at
-    /// once, when the context resumes; while stopped, new one-shots are dropped and loops and music are held.
+    /// once, when it runs again; while stopped, new one-shots are dropped and loops and music are held.
     /// Running again: held loops and music start, and loops and music that were playing continue.
-    #[cfg(any(target_arch = "wasm32", test))]
     fn output_running(&mut self, running: bool) {
         if running == self.ready {
             return;
@@ -2349,7 +2359,6 @@ impl Audio {
     }
 }
 
-#[cfg(any(target_arch = "wasm32", test))]
 fn drain_pending_cues(voices: &mut Pool<Voice>, mut start: impl FnMut(&Voice, Sample)) {
     // The voice pool bounds pending cues and supports cancellation. Its swap removals can reorder live entries.
     let mut pending: Vec<_> = voices

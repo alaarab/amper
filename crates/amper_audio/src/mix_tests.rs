@@ -2,7 +2,7 @@
 use super::*;
 
 /// 240 frames of 48 kHz mono 8-bit PCM at one level: 192 is 0.5 and 128 is silence.
-fn level_wave(byte: u8) -> Arc<[u8]> {
+pub(super) fn level_wave(byte: u8) -> Arc<[u8]> {
     let mut bytes = tests::pcm_wave(240, 1);
     bytes[44..].fill(byte);
     bytes.into()
