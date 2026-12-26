@@ -36,7 +36,7 @@ pub(crate) struct CachePolicy;
 
 /// What a device's error callbacks reported.
 ///
-/// wgpu can run the callbacks on any thread, so they only set flags and store one message.
+/// Native callbacks can run on any thread, so they set flags and store one message.
 /// The frame loop reads a flag; the lock is taken when a callback fires and when the error
 /// is reported, never while a frame is drawn.
 #[derive(Clone, Default)]
@@ -66,6 +66,57 @@ impl HealthState {
         self.failed.store(true, Ordering::Release);
     }
 
+    fn uncaptured(&self, error: &wgpu::Error) {
+        use std::sync::atomic::Ordering;
+
+        if self.lost.load(Ordering::Acquire) || self.failed.load(Ordering::Acquire) {
+            // Using a resource whose allocation failed can itself produce a validation error.
+            log::debug!("graphics error after device failure: {error}");
+            return;
+        }
+        match error {
+            wgpu::Error::OutOfMemory { .. } => {
+                let message = if cfg!(target_arch = "wasm32") {
+                    "This device ran out of graphics memory. Close other tabs, then reload."
+                } else {
+                    "This device ran out of graphics memory. Close other applications, then restart the game."
+                };
+                self.fail(message.into());
+                #[cfg(target_arch = "wasm32")]
+                {
+                    amper_graphics("out-of-memory");
+                    crate::assets::show_reload(message);
+                }
+            }
+            _ if cfg!(target_arch = "wasm32") => {
+                let text = error.to_string();
+                // Each browser and backend words it in its own way.
+                if [
+                    "CreateRenderPipeline",
+                    "createRenderPipeline",
+                    "create_render_pipeline",
+                ]
+                .iter()
+                .any(|call| text.contains(call))
+                {
+                    crate::render::reject(text);
+                } else {
+                    log::error!("wgpu error: {text}");
+                    // Nothing can be drawn on a canvas the browser refused.
+                    #[cfg(target_arch = "wasm32")]
+                    if text.contains("Surface::configure") {
+                        crate::assets::show_reload(
+                            "This browser cannot draw a picture this large. Make the window smaller, then reload.",
+                        );
+                    }
+                }
+            }
+            // A validation error is a bug in the engine or the game. Stay loud.
+            wgpu::Error::Validation { .. } => panic!("wgpu error: {error}\n"),
+            error => self.fail(format!("the graphics device failed: {error}")),
+        }
+    }
+
     fn lose(&self, cause: &str) {
         self.lost.store(true, std::sync::atomic::Ordering::Release);
         let action = if cfg!(target_arch = "wasm32") {
@@ -85,8 +136,6 @@ impl HealthState {
 impl DeviceHealth {
     /// Replaces wgpu's handlers on `device`. The default uncaptured-error handler panics.
     fn watch(device: &Device) -> Self {
-        use std::sync::atomic::Ordering;
-
         let health = Self::default();
         let state = std::sync::Arc::clone(&health.0);
         device.set_device_lost_callback(move |reason, message| {
@@ -103,41 +152,7 @@ impl DeviceHealth {
         });
         let state = std::sync::Arc::clone(&health.0);
         device.on_uncaptured_error(std::sync::Arc::new(move |error: wgpu::Error| {
-            if state.lost.load(Ordering::Acquire) {
-                // Work sent to a lost device fails. The loss is already reported.
-                log::debug!("wgpu error after device loss: {error}");
-                return;
-            }
-            match error {
-                // The browser logs these and carries on. Keep that.
-                _ if cfg!(target_arch = "wasm32") => {
-                    let text = error.to_string();
-                    // Each browser and backend words it in its own way.
-                    if [
-                        "CreateRenderPipeline",
-                        "createRenderPipeline",
-                        "create_render_pipeline",
-                    ]
-                    .iter()
-                    .any(|call| text.contains(call))
-                    {
-                        crate::render::reject(text);
-                    } else {
-                        log::error!("wgpu error: {text}");
-                        // Nothing can be drawn on a canvas the browser refused.
-                        #[cfg(target_arch = "wasm32")]
-                        if text.contains("Surface::configure") {
-                            crate::assets::show_reload(
-                                "This browser cannot draw a picture this large. Make the window smaller, then reload.",
-                            );
-                        }
-                    }
-                }
-                // A validation error is a bug in the engine or the game. Stay loud.
-                wgpu::Error::Validation { .. } => panic!("wgpu error: {error}\n"),
-                // Out of memory and driver failures usually come with a device loss.
-                error => state.fail(format!("the graphics device failed: {error}")),
-            }
+            state.uncaptured(&error);
         }));
         health
     }
@@ -1858,6 +1873,20 @@ mod tests {
         let _rebuilt = Renderer::new(&fresh, OFFSCREEN_FORMAT, &setup)?;
         fresh.health.check()?;
         Ok(())
+    }
+
+    #[test]
+    fn a_failed_allocation_is_reported_even_after_an_invalid_write() {
+        let health = DeviceHealth::default();
+        health.0.uncaptured(&wgpu::Error::OutOfMemory {
+            source: "allocation failed".into(),
+        });
+        health.0.uncaptured(&wgpu::Error::Validation {
+            source: "invalid texture".into(),
+            description: "write to an invalid texture".into(),
+        });
+        let error = health.check().unwrap_err().to_string();
+        assert!(error.contains("ran out of graphics memory"), "{error}");
     }
 
     #[test]

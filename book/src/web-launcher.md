@@ -23,6 +23,8 @@
    compiled without it, and `reasons` lists `simd-unavailable`. If device creation fails or
    the device is lost, the page starts over once on GL. Unsaved game state is lost.
    See [Save before the restart](#save-before-the-restart). Reload manually to try WebGPU again.
+   If the device reports that it ran out of graphics memory, drawing stops and the page offers
+   a reload. Close other tabs first to free memory.
 5. To check the snapshots, export `terrain_web` to `.scratch/valley`.
    Install `playwright-core` under `.scratch` with npm. Set `AMPER_CHROME` to a Chromium
    executable with SwiftShader. Run

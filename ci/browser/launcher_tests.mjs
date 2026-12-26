@@ -39,6 +39,29 @@ test("a listener hears about the WebGL2 restart before the page goes away", asyn
   ]);
 });
 
+test("running out of graphics memory leaves the reload prompt in place", async () => {
+  const window = new EventTarget();
+  const canvas = new EventTarget();
+  Object.assign(globalThis, {
+    window,
+    document: { querySelectorAll: () => [canvas], getElementById: () => null },
+    location: { href: "https://example.test/", replace: () => assert.fail("unexpected restart") },
+  });
+  Object.defineProperty(globalThis, "navigator", {
+    configurable: true,
+    value: { gpu: { requestAdapter: async () => ({}) } },
+  });
+  const source = read("scripts/web-launcher.js")
+    .replace("import(`./${backend}/${file}`)", 'import("data:text/javascript,export default () => {}")');
+  const { default: init } = await import(`data:text/javascript,${encodeURIComponent(source)}`);
+  await init();
+  window.amper.graphics("out-of-memory");
+  canvas.dispatchEvent(new CustomEvent("amper-status", { detail: "failed" }));
+  window.amper.graphics("device-lost");
+  assert.deepEqual(window.amper.capabilities.reasons, ["out-of-memory"]);
+  assert.equal(window.amper.capabilities.backend, "none");
+});
+
 test("the launcher follows the selected canvas on a page with several canvases", async () => {
   const window = new EventTarget();
   const first = new EventTarget();

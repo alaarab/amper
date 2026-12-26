@@ -118,6 +118,11 @@ export default async function init() {
         if (event === "device-ready") return;
         if (event === "requesting-device") {
             timer = setTimeout(() => amper.graphics("device-timeout"), 30000);
+        } else if (event === "out-of-memory") {
+            // Keep the shell's reload prompt visible when the frame loop exits.
+            restarting = true;
+            document.getElementById("status")?.remove();
+            report("none", "none", [...reasons, event]);
         } else if (event === "world-failed") {
             stop("Could not load terrain. Check the exported world directory.", [...reasons, event]);
         } else if (!failures.includes(event)) {

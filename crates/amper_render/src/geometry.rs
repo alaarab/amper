@@ -3380,7 +3380,7 @@ impl GpuModel {
                         }
                         let bc5 = maps[1].is_some_and(|map| stores_normal_xy(map.format));
                         let uniform = MaterialBindings::uniform(
-                            gpu.device,
+                            gpu,
                             values,
                             bc5,
                             bindings.edge,
@@ -3743,7 +3743,6 @@ impl GpuPrimitive {
         smoothed: Option<&[[i16; 2]]>,
     ) -> Result<Self, Error> {
         let gpu = uploads.gpu;
-        let device = gpu.device;
         let (program_index, program, edge) = program;
         let vertices = uploads.buffer(
             "mesh vertices",
@@ -3814,7 +3813,7 @@ impl GpuPrimitive {
         let [ox, oy] = raw.uv_offset;
         let transforms = [[sx, sy, ox, oy], [su, sv, 0., 0.]];
         let mut bindings = MaterialBindings::new(
-            device,
+            gpu,
             transforms,
             material,
             defaults,
@@ -3911,7 +3910,7 @@ impl MaterialBindings {
     }
 
     fn new<'a>(
-        device: &Device,
+        gpu: &GpuCx<'_>,
         [uv, uv1]: [[f32; 4]; 2],
         material: Option<&Material>,
         defaults: &AssetDefaults,
@@ -3919,6 +3918,7 @@ impl MaterialBindings {
         emissive: bool,
         edge: [f32; 2],
     ) -> Self {
+        let device = gpu.device;
         let color = material.map_or([1.0; 4], |m| m.base_color);
         let params = material.map_or([-1.0, 1.0, 0.0, 1.0], |m| {
             let cutoff = if let AlphaMode::Mask(cutoff) = m.alpha {
@@ -3975,7 +3975,7 @@ impl MaterialBindings {
         } else {
             team.active(&textures.map(|index| index.and_then(&get)))
         };
-        let uniform = Self::uniform(device, values, bc5_normal, edge, active_team);
+        let uniform = Self::uniform(gpu, values, bc5_normal, edge, active_team);
         let wrap = |r: amper_assets::TextureRef| {
             r.wrap.map(|mode| match mode {
                 Wrap::Repeat => AddressMode::Repeat,
@@ -4002,7 +4002,7 @@ impl MaterialBindings {
     }
 
     fn uniform(
-        device: &Device,
+        gpu: &GpuCx<'_>,
         [color, uv, params, glow_ao, mode, coat, grain, scatter, uv1]: [[f32; 4]; 9],
         bc5_normal: bool,
         edge: [f32; 2],
@@ -4014,17 +4014,19 @@ impl MaterialBindings {
             edge[1],
             f32::from(team as u8),
         ];
-        amper_client_core::heap_scope!(
-            Wgpu,
-            device.create_buffer_init(&util::BufferInitDescriptor {
-                label: Some("material parameters"),
-                contents: bytemuck::cast_slice(&[
-                    color, uv, params, flags, glow_ao, mode, coat, grain, scatter, uv1
-                ]),
-                // Streamed maps can change the BC5 and team flags.
-                usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
-            })
-        )
+        amper_client_core::heap_scope!(Wgpu);
+        let data = [
+            color, uv, params, flags, glow_ao, mode, coat, grain, scatter, uv1,
+        ];
+        let buffer = gpu.device.create_buffer(&BufferDescriptor {
+            label: Some("material parameters"),
+            size: std::mem::size_of_val(&data) as u64,
+            usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        gpu.queue
+            .write_buffer(&buffer, 0, bytemuck::cast_slice(&data));
+        buffer
     }
 
     fn bind<'a>(
@@ -4693,15 +4695,22 @@ impl<'a> AssetUploads<'a> {
             contents.len(),
             self.gpu.device.limits().max_buffer_size,
         )?;
-        if self.budget.0.is_none() {
-            return Ok(self
-                .gpu
-                .device
-                .create_buffer_init(&util::BufferInitDescriptor {
-                    label: Some(label),
-                    contents,
-                    usage,
-                }));
+        if self.budget.0.is_none() && !cfg!(target_arch = "wasm32") {
+            // Mapping an invalid allocation can fail even after the device reported the cause.
+            let buffer = self.gpu.device.create_buffer(&BufferDescriptor {
+                label: Some(label),
+                size,
+                usage,
+                mapped_at_creation: size != 0,
+            });
+            if size != 0 {
+                buffer
+                    .get_mapped_range_mut(..)?
+                    .slice(..contents.len())
+                    .copy_from_slice(contents);
+                buffer.unmap();
+            }
+            return Ok(buffer);
         }
 
         const ALIGN: usize = COPY_BUFFER_ALIGNMENT as usize;
@@ -5689,6 +5698,20 @@ mod tests {
         assert_eq!(caps(true, 16).decoded_bytes(&odd), None);
         assert_eq!(caps(true, 8).decoded_bytes(&odd), Some((144 + 36 + 9) * 4));
         assert_eq!(caps(false, 8).decoded_bytes(&texture(Rgba8, &[8])), None);
+    }
+
+    #[test]
+    fn a_refused_mesh_buffer_returns_a_mapping_error() -> Result<(), Error> {
+        let (device, queue) = device()?;
+        let gpu = GpuCx::new(&device, &queue);
+        let budget = AssetUploadBudget::new(&device);
+        let uploads = AssetUploads::new(&gpu, &budget);
+        // Empty usage forces a failed allocation without exhausting device memory.
+        let scope = device.push_error_scope(ErrorFilter::Validation);
+        let result = uploads.buffer("mesh", &[0; 4], BufferUsages::empty());
+        assert!(pollster::block_on(scope.pop()).is_some());
+        assert!(result.is_err());
+        Ok(())
     }
 
     #[cfg(all(debug_assertions, feature = "dev"))]
