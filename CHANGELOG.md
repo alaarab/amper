@@ -13,6 +13,7 @@ change a JSON key.
   last sound device goes away during a film, the picture goes on after half a second, and the sound joins in again at
   the film's position once the output works.
 - On Windows, films no longer open console windows when they start, seek or loop.
+- Seeking a native film to a point where only its sound goes on shows the last picture instead of failing.
 
 ## [0.3.25] - 2026-12-26
 

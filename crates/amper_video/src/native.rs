@@ -155,15 +155,17 @@ impl Frames {
                 let filter = format!(
                     "fps={fps}:start_time=0:round=near,scale={w}:{h},tpad=stop=-1:stop_mode=clone"
                 );
-                let run = || -> io::Result<()> {
-                    let mut pipe = decode(
+                let pictures = |start: u64| {
+                    decode(
                         &path,
-                        first as f64 / fps,
+                        start as f64 / fps,
                         &[
                             "-map", "0:v:0", "-vf", &filter, "-pix_fmt", "rgba", "-f", "rawvideo",
                         ],
-                    )?;
-                    let out = pipe.0.stdout.as_mut().unwrap();
+                    )
+                };
+                let run = || -> io::Result<()> {
+                    let mut pipe = pictures(first)?;
                     let len = w as usize * h as usize * 4;
                     // Two prefetched frames, one on screen, one being filled.
                     let mut allocated = 0;
@@ -182,7 +184,21 @@ impl Frames {
                                 .recv_timeout(Duration::from_secs(5))
                                 .map_err(|_| io::Error::other("timed out recycling a frame"))?,
                         };
-                        out.read_exact(&mut pixels)?;
+                        if let Err(error) = pipe.0.stdout.as_mut().unwrap().read_exact(&mut pixels)
+                        {
+                            if index != first || error.kind() != io::ErrorKind::UnexpectedEof {
+                                return Err(error);
+                            }
+                            // Nothing at all to repeat: the sound goes on after the last picture, and
+                            // decoding started there. Start just before that picture instead. The
+                            // early frames are skipped below, and every later one repeats it.
+                            let start = last_picture(&path, fps)?.saturating_sub(3);
+                            if start >= first {
+                                return Err(error);
+                            }
+                            pipe = pictures(start)?;
+                            pipe.0.stdout.as_mut().unwrap().read_exact(&mut pixels)?;
+                        }
                         if index < target.load(Ordering::Relaxed) {
                             spare = Some(pixels);
                         } else if tx.send(Ok((index, pixels))).is_err() {
@@ -204,6 +220,34 @@ impl Frames {
             restarting: false,
         })
     }
+}
+/// The index of the last picture in the track, which can end long before the sound does.
+fn last_picture(path: &Path, fps: f64) -> io::Result<u64> {
+    // No clip is that long, so this reads from the last keyframe to the end.
+    let probe = command("ffprobe")
+        .args([
+            "-f",
+            "matroska",
+            "-select_streams",
+            "v:0",
+            "-read_intervals",
+            "99999%",
+            "-show_entries",
+            "packet=pts_time",
+            "-of",
+            "json",
+        ])
+        .arg(path)
+        .output()?;
+    let info: serde_json::Value = serde_json::from_slice(&probe.stdout)?;
+    info["packets"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|packet| packet["pts_time"].as_str()?.parse::<f64>().ok())
+        .reduce(f64::max)
+        .map(|seconds| (seconds * fps + 0.5) as u64)
+        .ok_or_else(|| io::Error::other("no picture near the end of the clip"))
 }
 fn last_index(duration: f64, fps: f64) -> u64 {
     ((duration * fps + 0.5) as u64).saturating_sub(1)
@@ -751,6 +795,33 @@ mod tests {
         await_frame(&mut p, 2.008);
         assert!(!p.buffering());
         assert!(p.texture.rgba[2] > 250);
+    }
+
+    #[test]
+    fn seeking_into_a_sound_tail_shows_the_last_picture() {
+        let path =
+            std::env::temp_dir().join(format!("amper-video-tail-{}.webm", std::process::id()));
+        // Copy one and a half seconds of the pictures and all two seconds of the sound.
+        let made = command("ffmpeg")
+            .args(["-nostdin", "-y", "-t", "1.5", "-i", SAMPLE, "-i", SAMPLE])
+            .args(["-map", "0:v:0", "-map", "1:a:0", "-c", "copy"])
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let mut p = VideoPlayer::open(&path, Preset::High, false).unwrap();
+        let end = p.duration().unwrap();
+        let last = last_picture(&path, p.source.fps).unwrap();
+        assert!(last + 3 < last_index(end, p.source.fps), "{last}");
+        for seconds in [end, end - 0.1] {
+            p.texture.rgba.clear();
+            p.seek(seconds).unwrap();
+            await_frame(&mut p, seconds);
+            assert!(!p.buffering());
+            assert!(p.texture.rgba[2] >= 250 && p.texture.rgba[0] <= 3);
+        }
+        drop(p);
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]
