@@ -20,6 +20,7 @@ change a JSON key.
 - Scene uniforms keep water and wind moving smoothly across 16,384 seconds.
 - A rejected mirrored material variant now triggers the stock fallback in the browser.
 - Mirrored pipelines are created on the first mirrored frame and reused on later frames.
+- Casters entirely beyond the near plane of a sun shadow map still shade visible surfaces.
 
 ## [0.3.25] - 2026-12-26
 
