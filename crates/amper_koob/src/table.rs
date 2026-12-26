@@ -58,6 +58,17 @@ impl Data {
             _ => false,
         }
     }
+    /// Whether a component's field has this type.
+    fn fits(&self, field: &Edit) -> bool {
+        matches!(
+            (self, field),
+            (Self::Number(_), Edit::Number(_))
+                | (Self::Int(_), Edit::Int { .. })
+                | (Self::Bool(_), Edit::Bool(_))
+                | (Self::Text(_), Edit::Text(_))
+                | (Self::Vec3(_), Edit::Vec3(_))
+        )
+    }
     /// Takes a component's field. Returns whether the types fit.
     fn set(&mut self, row: usize, field: &Edit) -> bool {
         match (self, field) {
@@ -239,6 +250,11 @@ impl Table {
                     Some(value) => {
                         c.has[row] = c.scene.set(row, value);
                         if c.has[row] {
+                            // A private column can have changed since we last published it.
+                            // Keep the other rows when the inspector exposes one of them.
+                            if same && !dirty {
+                                c.rules.read(world, &self.list, &c.field)?;
+                            }
                             c.rules.set(row, value);
                             dirty = true;
                         }
@@ -275,9 +291,9 @@ impl Table {
         world.write(&self.list, "thing", things.clone())?;
         self.things = things;
         self.stale = false;
-        self.read(world)
+        self.read(world).map_err(Error::from)
     }
-    fn read(&mut self, world: &Value) -> Result<(), Error> {
+    fn read(&mut self, world: &Value) -> Result<(), String> {
         for c in &mut self.columns {
             c.rules.read(world, &self.list, &c.field)?;
             c.scene = c.rules.clone();
@@ -303,6 +319,28 @@ impl Table {
         }
         Ok(())
     }
+    /// A moment can be saved before the next pull. Match shared fields by name,
+    /// even when the new program puts them in a different order.
+    pub fn remember(&mut self, world: &Value, old: &Self) -> Result<(), String> {
+        self.things = world.read(&self.list, "thing")?;
+        if old.stale || self.things != old.things {
+            self.things.clear();
+            return Ok(());
+        }
+        self.read(world)?;
+        for c in &mut self.columns {
+            if let Some(before) = old.columns.iter().find(|b| {
+                b.field == c.field
+                    && std::mem::discriminant(&b.scene) == std::mem::discriminant(&c.scene)
+            }) {
+                c.has.clone_from(&before.has);
+                c.scene.clone_from(&before.scene);
+            }
+        }
+        self.stale = false;
+        Ok(())
+    }
+
     /// Forgets the rows of objects that are gone. A new object may already have the same number,
     /// so the cached order goes too, even when every number stayed in the same place.
     pub fn retire(&mut self, world: &mut Value, gone: &[i64]) -> Result<(), Error> {
@@ -322,41 +360,63 @@ impl Table {
         Ok(())
     }
 
+    /// A new table has not yet seen the scene.
+    pub fn stale(&self) -> bool {
+        self.stale
+    }
+
+    /// Which row each object has.
+    pub fn places(&self) -> BTreeMap<i64, usize> {
+        self.things.iter().copied().zip(0..).collect()
+    }
+
+    /// Whether an object's components already are as [`Table::restore`] would make them.
+    pub fn holds(&self, row: Option<usize>, components: &BTreeMap<String, Component>) -> bool {
+        if self.stale {
+            return true;
+        }
+        let (row, component) = match (row, components.get(&self.row)) {
+            (None, component) => return component.is_none(),
+            (Some(_), None) => return false,
+            (Some(row), Some(component)) => (row, component),
+        };
+        self.columns.iter().all(|c| match component.get(&c.field) {
+            Some(f) if c.has[row] => c.scene.is(row, &f.value),
+            Some(f) => !c.scene.fits(&f.value),
+            None => !c.has[row],
+        })
+    }
+
+    /// Restore membership and the original, unrounded inspector values of one object.
+    pub fn restore(&self, row: Option<usize>, components: &mut BTreeMap<String, Component>) {
+        if self.stale {
+            return;
+        }
+        let Some(row) = row else {
+            components.remove(&self.row);
+            return;
+        };
+        let mut fields = vec![];
+        for c in &self.columns {
+            let (kind, value) = c.scene.get(row);
+            if c.has[row] {
+                fields.push((c.field.clone(), kind, value));
+            } else {
+                Edits::Unshare(c.field.clone(), std::mem::discriminant(&value))
+                    .apply(&self.row, components);
+            }
+        }
+        Edits::Set(fields).apply(&self.row, components);
+    }
+
     /// What the rules changed since this was last the same as the scene, and the table as it
     /// will be when the scene has that too. `None` if nothing changed.
     pub fn publish(
         &self,
         world: &Value,
         edits: &mut Vec<(i64, String, Edits)>,
-        saved: Option<&Self>,
     ) -> Result<Option<Self>, Error> {
         let things: Vec<i64> = world.read(&self.list, "thing")?;
-        if let Some(saved) = saved.filter(|t| !t.stale && t.things == things) {
-            // A resurrected component may contain values from much later. Use
-            // the saved membership and the original (unrounded) editor values.
-            for (row, thing) in things.iter().enumerate() {
-                for c in saved.columns.iter().filter(|c| !c.has[row]) {
-                    let kind = std::mem::discriminant(&c.scene.get(row).1);
-                    edits.push((
-                        *thing,
-                        self.row.clone(),
-                        Edits::Unshare(c.field.clone(), kind),
-                    ));
-                }
-                let fields = saved
-                    .columns
-                    .iter()
-                    .filter(|c| c.has[row])
-                    .map(|c| {
-                        let (kind, value) = c.scene.get(row);
-                        (c.field.clone(), kind, value)
-                    })
-                    .collect();
-                edits.push((*thing, self.row.clone(), Edits::Set(fields)));
-            }
-            self.removals(things, edits);
-            return Ok(Some(saved.clone()));
-        }
         if things == self.things {
             let mut next = None;
             for (k, c) in self.columns.iter().enumerate() {

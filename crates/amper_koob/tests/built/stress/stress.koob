@@ -1,0 +1,32 @@
+const FLOAT_BITS = 32
+interface Mover { thing: int, speed: number, count: int }
+interface World { scene: Scene, out: Command[], movers: Mover[], hits: int }
+function newMover(): Mover { return { thing: 0, speed: 1, count: 7 } }
+function start(): World {
+  return { scene: Amper.scene(), out: [], movers: [], hits: 0 }
+}
+function update(w: World, actions: Actions, seconds: number): World {
+  const fault = Amper.value(actions, "fault")
+  if (Amper.heard(w.scene, "push")) w.hits += 2
+  if (Amper.heard(w.scene, "echo")) w.hits++
+  if (fault == 1) w.hits = [0][fault]
+  const step = Amper.value(actions, "step")
+  for (const m of w.movers) {
+    m.count++
+    w.scene.places[m.thing].position.x += step * m.speed
+  }
+  if (fault == 2) w.hits = 9223372036854775807 + fault
+  const target = Amper.value(actions, "target")
+  if (Amper.held(actions, "add")) {
+    w.scene = Amper.add(w.scene, { x: 3, y: 0, z: 0 })
+    let m = newMover()
+    m.thing = w.scene.last
+    w.movers.push(m)
+    w.out.push(Amper.play(m.thing, "arrive"))
+  }
+  if (Amper.held(actions, "remove")) w.scene = Amper.remove(w.scene, target)
+  if (Amper.held(actions, "send")) w.out.push(Amper.signal(target, "echo"))
+  w.out.push(Amper.impulse(target, "y", Amper.value(actions, "force")))
+  while (fault == 3) w.hits++
+  return w
+}
