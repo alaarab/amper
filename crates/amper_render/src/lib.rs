@@ -267,7 +267,9 @@ pub(crate) fn view_or_derived(given: Option<Mat4>, view_projection: Mat4) -> Mat
         };
         // A projection off the view axis adds some of the view direction to its first row.
         let right = (across - forward * forward.dot(across)).normalize();
+        // A reflection reverses the cross product but preserves the projected up direction.
         let up = right.cross(forward);
+        let up = up * up.dot(view_projection.row(1).truncate()).signum();
         let view = Mat4::from_cols(
             right.extend(-right.dot(eye)),
             up.extend(-up.dot(eye)),
@@ -2748,6 +2750,23 @@ mod scene_tests {
             assert_eq!(view_or_derived(Some(view), vp), view);
         }
         assert_eq!(view_or_derived(None, Mat4::ZERO), Mat4::IDENTITY);
+    }
+
+    #[test]
+    fn a_mirrored_view_keeps_its_up_axis() {
+        let view = Mat4::from_scale(Vec3::new(-1.0, 1.0, 1.0));
+        for projection in [
+            perspective(1.0, 1.6, 0.1, 100.0),
+            orthographic(-8.0, 8.0, -5.0, 5.0, 0.1, 100.0),
+        ] {
+            let derived = view_or_derived(None, projection * view);
+            for axis in [Vec3::X, Vec3::Y, Vec3::Z] {
+                assert!(close(
+                    derived.transform_vector3(axis),
+                    view.transform_vector3(axis)
+                ));
+            }
+        }
     }
 
     #[test]
