@@ -332,6 +332,7 @@ impl Batch {
                     size: [1, 1],
                     rgba: vec![255; 4],
                     group: None,
+                    refused: false,
                 },
             )]),
             shaders: IdMap::from([(
