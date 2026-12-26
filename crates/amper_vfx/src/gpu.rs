@@ -250,6 +250,13 @@ impl Emitters {
             && l.max_compute_workgroups_per_dimension >= 8192;
     }
 
+    /// Drops every emitter's storage. Particles follow from their age, so nothing is lost.
+    pub fn release(&mut self) {
+        if let Some(r) = &mut self.resources {
+            r.slots.clear();
+        }
+    }
+
     /// Clears jobs, draw metadata and drop counts and restores the preset budgets.
     pub fn reset(&mut self, preset: Preset) {
         self.jobs.clear();

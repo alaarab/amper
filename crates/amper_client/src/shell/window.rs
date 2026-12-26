@@ -2932,6 +2932,9 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> Applicat
 
     fn memory_warning(&mut self, _: &ActiveEventLoop) {
         if let Some(live) = &mut self.live {
+            // The event loop never delivers this while a frame is being recorded.
+            live.runtime
+                .release_graphics_memory(&live.surface.gpu, &mut live.renderer);
             live.runtime.memory_warning();
             live.save_if_asked(self.config.settings_key);
         } else if let Some(started) = &mut self.started {

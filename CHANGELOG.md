@@ -21,6 +21,8 @@ change a JSON key.
 - An effect texture larger than the graphics device allows no longer ends the program. Its effects are left out, and the
   log names it once.
 - Render targets and the main view share the texture of the same baked light. Each had its own copy.
+- A memory warning from iOS or Android now also frees the graphics buffers that the next frame can make again. Before,
+  it freed only sounds.
 
 ## [0.3.25] - 2026-12-26
 

@@ -2762,6 +2762,17 @@ impl Renderer {
         }
     }
 
+    /// Drops the main view's buffers and the shadow atlas of the local lights, for a system
+    /// that is short of memory. Models, their textures and pipelines stay. The next encode
+    /// makes the buffers again, and only effects that build up over frames, such as temporal
+    /// anti-aliasing, start over. Records and submits nothing. Call it between frames.
+    pub fn release_view_memory(&mut self, device: &Device) {
+        self.targets = None;
+        if self.local_depth.texture().width() > 1 {
+            self.local_depth = local_shadow_atlas(device, [1; 2], self.format.shadow);
+        }
+    }
+
     fn discard_unloaded(&mut self, assets: &Assets) {
         let epoch = assets.unload_epoch();
         if self.asset_unload_epoch == epoch {
