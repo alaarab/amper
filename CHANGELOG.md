@@ -139,6 +139,8 @@ a phone. Tests check the counts of render passes, draws, uploads and bytes.
 - Each material of an effect mesh keeps only the textures it names. Every one held all textures of the model.
 - A character's joint transforms are worked out about once per frame instead of up to five times. Lean, pose hooks, foot
   placement, springs and look-at only bring up to date what they move. The poses are the same to the last bit.
+  With all of them on, animation takes 17 to 20 % less processor time (200 figures of 60 bones, measured on x86 and ARM
+  servers). A plain clip or a foot lock alone costs the same within 4 %.
 - A layer no longer samples or mixes the bones that its mask leaves out, also in mirrored clips.
 - Browsers can draw between steps while unpacking a large texture level from a model pack.
 - A new point light budget needs no new renderer and changes with the next frame.
