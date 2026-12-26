@@ -265,3 +265,51 @@ fn an_interface_is_still_only_while_nothing_on_it_changes() {
     assert!(show([128, 96], &[0., 21.], false));
     assert!(!show([128, 96], &[], false), "nothing is drawn");
 }
+
+#[test]
+fn an_interface_that_waits_or_is_edited_is_not_still() {
+    let instance = w::Instance::default();
+    let adapter = ready(instance.request_adapter(&Default::default())).unwrap();
+    let (device, queue) = ready(adapter.request_device(&Default::default())).unwrap();
+    let gpu = GpuCx::new(&device, &queue);
+    let mut ui = Ui::default();
+    ui.set_target_format(w::TextureFormat::Rgba8Unorm);
+    ui.load_font(&crate::test_font("Inter-Regular.ttf"))
+        .unwrap();
+    ui.model().declare("name", crate::Kind::Text);
+    // Draws the same picture until nothing changes in it, and asks then.
+    let still = |ui: &mut Ui| {
+        for _ in 0..3 {
+            ui.immediate().quads.push(crate::Quad {
+                at: Vec2::ZERO,
+                size: Vec2::splat(8.),
+                color: [1.; 3],
+            });
+            ui.compose([128, 128], Mat4::IDENTITY);
+            ui.upload(&gpu);
+        }
+        assert!(ui.renderer.as_ref().unwrap().still, "the picture stays");
+        ui.is_still()
+    };
+    let load = |ui: &mut Ui, json: &'static [u8]| {
+        ui.load_screen(&DataPath::from_bytes("menu.json", json, 0))
+            .unwrap()
+    };
+    assert!(still(&mut ui));
+    let entry = load(
+        &mut ui,
+        br#"{"screen":"entry","layer":"hud","root":{"box":{"enter":{"fade":true,"duration":1,"delay":5}}}}"#,
+    );
+    ui.push(entry);
+    assert!(!still(&mut ui), "a transition waits for its delay");
+    ui.pop(LayerName::Hud);
+    assert!(still(&mut ui));
+    let form = load(
+        &mut ui,
+        br#"{"screen":"form","layer":"modal","default_focus":"field","root":{"text_input":{"id":"field","bind":"name"}}}"#,
+    );
+    ui.push(form);
+    assert!(!still(&mut ui), "a field is edited");
+    assert!(ui.end_editing());
+    assert!(still(&mut ui));
+}
