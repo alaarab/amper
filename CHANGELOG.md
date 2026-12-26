@@ -102,6 +102,7 @@ change a JSON key.
 - On Android a game no longer stops responding when a controller or keyboard connects, dark mode switches on, the window
   is split or folded, or the text size, display size, language or wallpaper colors change. Android restarted the
   activity for these, which the game could not survive.
+- On Android the picture follows a window that was resized while the game was paused, as when the screen is split.
 - The mouse wheel over a list with nothing to scroll moves the page around it. It did nothing there.
 - Each material of an effect mesh keeps only the textures it names. Every material held all textures of the model.
 - A field declared with `Ui::declare_item_field` wins in its list over a model slot of the same name. Every row showed
