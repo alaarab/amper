@@ -1281,7 +1281,7 @@ impl Renderer {
                     assets: frame.assets,
                     overlays: SceneOverlays {
                         vfx: Some(frame.vfx),
-                        ui: frame.ui.map(|ui| &*ui as &dyn PassContributor),
+                        ui: frame.ui.as_deref().map(|ui| ui as &dyn PassContributor),
                     },
                 },
                 targets,
@@ -1293,6 +1293,9 @@ impl Renderer {
             sample.palette_bytes += scene.palette_upload_bytes();
             sample.model_uploads += scene.model_uploads();
             submit(gpu, commands, &mut sample.render);
+            if let Some(ui) = frame.ui {
+                ui.frame_submitted();
+            }
             if amper_debug::active() {
                 scene.profile_submitted(&cx);
             }
@@ -1401,13 +1404,16 @@ impl Renderer {
                 frame.vfx.draw_counted(PassId::Ground, &mut pass);
                 frame.vfx.draw_counted(PassId::Vfx, &mut pass);
             }
-            if let Some(ui) = frame.ui {
+            if let Some(ui) = frame.ui.as_deref() {
                 pass.stage(FrameStage::Ui);
                 ui.draw_counted(PassId::WorldUi, &mut pass);
                 ui.draw_counted(PassId::Ui, &mut pass);
             }
         }
         submit(gpu, commands, &mut stats);
+        if let Some(ui) = frame.ui {
+            ui.frame_submitted();
+        }
         RenderSample {
             render: stats,
             ..Default::default()

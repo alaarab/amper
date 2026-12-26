@@ -41,6 +41,7 @@ change a JSON key.
 
 ### Fixed
 
+- Browsers release replaced image and glyph atlases after the interface frame is submitted.
 - A failed terrain page now waits longer between retries while other pages keep loading.
 - Terrain chunks and detail levels now share one copy of the field shader.
 - Scrollbars no longer show through a panel that covers their list.
