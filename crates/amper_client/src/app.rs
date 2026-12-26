@@ -129,6 +129,11 @@ pub trait Game: 'static {
     fn debug_stack(&self) -> Vec<serde_json::Value> {
         Vec::new()
     }
+    /// Read-only rules for the script panel. Return `self.rules.inspect().into()`
+    /// for Koob. Called only on a debugger diagnostics request.
+    fn debug_rules(&self) -> serde_json::Value {
+        serde_json::Value::Null
+    }
     /// Optional cheap per-frame count between snapshots.
     fn debug_entity_count(&self) -> Option<usize> {
         None
@@ -1015,7 +1020,13 @@ impl<G: Game> Runtime<G> {
                 );
                 debug.agent_reply(seq, result);
             }
-            debug.diagnostics(||serde_json::json!({"stack":self.game.debug_stack(),"memory":self.render_status.gpu_memory(64)}));
+            debug.diagnostics(|| {
+                serde_json::json!({
+                    "stack": self.game.debug_stack(),
+                    "memory": self.render_status.gpu_memory(64),
+                    "rules": self.game.debug_rules(),
+                })
+            });
             if action == amper_debug::Action::Hold {
                 clock.set_paused(true);
                 self.held = true;

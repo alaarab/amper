@@ -183,6 +183,28 @@ Each run times 200,000 ticks with 256 objects. The Koob time includes synchroniz
 The Rust time covers the update with the objects already in order. Both leave the comparisons
 out of the timings. The test reports live Koob lists and texts, and resident memory on Linux.
 
-## Limits
+## Inspect the running rules
 
-The editor's script panel and debugger only know Rhai.
+Open **Script** with **F3**. **F6** cycles through the scene's Rhai scripts,
+then the Koob files in `rules/` beside the project manifest. If that folder
+has no rules, the panel looks for `rules/` beside the scene, then for sibling
+`.koob` files. Subfolders in `rules/` are included. The generated `amper.koob`
+is omitted. Edit the source on disk. The panel reads it again automatically.
+Use the arrows to scroll and **Esc** to go back to Rhai.
+
+To see the World, implement this method on the game's `Game` and run it from
+the editor's debugger. Keep calling `Rules::poll` before each tick.
+
+```rust
+fn debug_rules(&self) -> serde_json::Value {
+    self.rules.inspect().into()
+}
+```
+
+The panel shows **Live**, **Built in**, or **Previous rules** after a failed
+reload. The source is the local file, even if a different version is running.
+A mark beside each affected line and the message below the code show what
+went wrong. Fix the file and save again to clear them. The World column shows
+the running values by field, with short previews for collections. Scroll over
+the column or press **Page Up** and **Page Down**. Koob has no single stepping
+or breakpoints in the editor.

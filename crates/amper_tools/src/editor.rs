@@ -1093,6 +1093,10 @@ fn launch(args: &[String], hot: Option<amper_hot::Reload>) -> Result<(), Error> 
     app::run(editor_config(), move |cx| {
         let mut desktop = Desktop::with_terrain(cx, project, Box::new(scene), panels, terrain)?;
         debugger.script = desktop.script.clone();
+        let _ = desktop
+            .script
+            .project
+            .set(manifest.parent().unwrap().to_owned());
         desktop
             .editor
             .panels
