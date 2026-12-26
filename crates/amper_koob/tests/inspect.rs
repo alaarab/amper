@@ -134,3 +134,13 @@ function update(world: World, actions: Actions, seconds: number): World {
 fn a_mistake_stays_until_it_is_mended() {
     a_mistake_stays(tempfile::tempdir().unwrap().path());
 }
+
+#[cfg(unix)]
+#[test]
+fn a_mistake_stays_until_it_is_mended_in_a_linked_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let link = dir.path().join("rules");
+    std::fs::create_dir(dir.path().join("real")).unwrap();
+    std::os::unix::fs::symlink("real", &link).unwrap();
+    a_mistake_stays(&link);
+}

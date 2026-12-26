@@ -223,24 +223,25 @@ impl Rules {
     }
     /// A hash of the files in the rules' folder.
     fn files(&self) -> u64 {
-        fn add(path: &Path, hash: &mut DefaultHasher) {
-            path.hash(hash);
-            // A link to a folder could lead back here.
-            if path.is_dir() && !path.is_symlink() {
-                let mut inside: Vec<_> = std::fs::read_dir(path)
-                    .into_iter()
-                    .flatten()
-                    .flatten()
-                    .map(|f| f.path())
-                    .collect();
-                inside.sort();
-                inside.iter().for_each(|path| add(path, hash));
-            } else if path.extension().is_some_and(|e| e == "koob") {
-                std::fs::read(path).ok().hash(hash);
+        fn add(folder: &Path, hash: &mut DefaultHasher) {
+            let inside = std::fs::read_dir(folder).into_iter().flatten().flatten();
+            let mut inside: Vec<_> = inside.map(|f| (f.path(), f.file_type())).collect();
+            inside.sort_by(|a, b| a.0.cmp(&b.0));
+            for (path, kind) in inside {
+                path.hash(hash);
+                // Not a link to a folder, which could lead back here. The rules' own folder can be one.
+                if kind.is_ok_and(|kind| kind.is_dir()) {
+                    add(&path, hash);
+                } else if path.extension().is_some_and(|e| e == "koob") {
+                    std::fs::read(&path).ok().hash(hash);
+                }
             }
         }
         let mut hash = DefaultHasher::new();
         if let Some(folder) = &self.reload.folder {
+            // It can be away, or be a single file.
+            folder.is_dir().hash(&mut hash);
+            std::fs::read(folder).ok().hash(&mut hash);
             add(folder, &mut hash);
         }
         hash.finish()
