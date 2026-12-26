@@ -7041,6 +7041,7 @@ mod tests {
 
     #[test]
     fn a_world_waits_for_missing_models_only_while_it_shows_some() {
+        // wall-clock: epoch for the times this test passes in
         let at = Instant::now();
         let job = || WorldJob {
             key: (0, 0, 0, None, 0),
@@ -9620,6 +9621,7 @@ pub(crate) mod shared_texture_tests {
         scene.set_world(setup.build_static_world(&desc));
         let mut renderer = Renderer::new(&gpu, TextureFormat::Rgba8Unorm, Preset::High, &setup)?;
         renderer.set_draw_upload_budget(Some(usize::MAX));
+        // wall-clock: epoch for the times this test passes in
         let start = Instant::now();
         renderer.world_jobs.test_time = Some(start);
         draw_test_view(&gpu, &mut renderer, &scene)?;

@@ -901,6 +901,7 @@ mod tests {
                 attempt.asked += std::time::Duration::from_secs(3600);
                 assert!(!live.update(&gpu, BLOOM).0.bloom);
                 assert_eq!(PRETEND_COMPILING.get(), left);
+                // wall-clock: epoch for the times this test passes in
                 live.unfinished.attempt.as_mut().unwrap().asked = Instant::now() - ASK_AGAIN;
             }
             let (next, passes) = live.update(&gpu, BLOOM);
