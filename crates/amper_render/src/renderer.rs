@@ -3544,15 +3544,14 @@ impl Renderer {
             frame.view_projection,
         );
         self.allocate_local_shadows(gpu.device);
-        if normal_frame {
-            if let Some(effects) = frame.scene.camera_effects
-                && effects != self.camera_effects
-            {
-                self.set_camera_effects(effects);
-            }
-            if frame.scene.camera_cut {
-                self.reset_camera_history();
-            }
+        if normal_frame
+            && let Some(effects) = frame.scene.camera_effects
+            && effects != self.camera_effects
+        {
+            self.set_camera_effects(effects);
+        }
+        if !self.warming && frame.scene.camera_cut {
+            self.reset_camera_history();
         }
         let effects = self.camera_effects.effective();
         let active = normal_frame && !self.warming && effects != Default::default();

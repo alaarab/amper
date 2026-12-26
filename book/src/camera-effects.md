@@ -37,7 +37,9 @@
    `scene.with_motion_id` ([Animated motion](animated-motion.md)). Call
    `cx.scene.cut_camera()` on the first frame after cuts and teleports.
    This clears motion, temporal anti-aliasing, ambient occlusion and volumetric
-   fog history even when the resolution stays the same. Rigid transforms and skinned poses supply object motion. Custom
+   fog history even when the resolution stays the same. A cut during a debug
+   view also clears history before the next normal frame.
+   Rigid transforms and skinned poses supply object motion. Custom
    vertex offsets and transparent layers have no separate
    vectors and use the opaque surface behind them.
 5. Turn on TAA for subpixel jitter and history rejection. Adjust sharpening

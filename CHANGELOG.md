@@ -9,6 +9,7 @@ change a JSON key.
 
 ### Fixed
 
+- A camera cut during a debug view clears motion blur history for the next normal frame.
 - Replacing a material or model now frees textures uploaded in advance once their sources have no owners left.
 - Scenes inherit changes to renderer lighting until the override is cleared.
 - Glow leaves scene brightness unchanged when bloom is unavailable.
