@@ -942,24 +942,18 @@ impl LayerState {
                 }
                 let unwrapped = at;
                 let at = self.at.clamp(0.0, duration);
+                // `times` is empty unless a hook gave some.
                 let start = profiler.start();
                 if selection.mirrored {
-                    if overridden {
-                        model.sample_mirrored_at_times(
-                            take,
-                            at,
-                            times,
-                            &mut self.scratch,
-                            &mut self.pose,
-                        );
-                    } else {
-                        model
-                            .skeleton
-                            .sample(&take.clip, at, false, &mut self.scratch);
-                        model.reflect(&self.scratch, &mut self.pose);
-                    }
+                    model.sample_mirrored_at_times(
+                        take,
+                        at,
+                        times,
+                        &layer.mask,
+                        &mut self.scratch,
+                        &mut self.pose,
+                    );
                 } else {
-                    // `times` is empty unless a hook gave some.
                     model.skeleton.sample_at_times(
                         &take.clip,
                         at,
@@ -970,7 +964,7 @@ impl LayerState {
                 }
                 if layer.additive {
                     if selection.mirrored {
-                        model.reflect(&take.reference, &mut self.reference);
+                        model.reflect(&take.reference, &layer.mask, &mut self.reference);
                     } else {
                         self.reference.copy_from(&take.reference);
                     }

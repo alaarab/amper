@@ -138,8 +138,9 @@ pub fn figure(kink: f32) -> Model {
 }
 
 /// A graph for the figure. It always has the spring preset "tail" and the lean preset "lean".
-/// The low bits of `parts` add: a look chain, a look that eases, driven layers above the first,
-/// and the turn of the pelvis against the direction of travel. The fifth takes the feet away.
+/// The low bits of `parts` add: a look chain, a look that eases, layers above the first (two driven
+/// and two that play a clip mirrored), and the turn of the pelvis against the direction of travel.
+/// The fifth takes the feet away.
 pub fn graph(parts: u32) -> String {
     let on = |bit: u32| parts & (1 << bit) != 0;
     let look = if on(0) {
@@ -152,7 +153,12 @@ pub fn graph(parts: u32) -> String {
     };
     let layers = if on(2) {
         r#",{"name":"upper","timeline":"rig","mask":"upper","driven":true},
-            {"name":"extra","timeline":"rig","driven":true,"additive":true}"#
+            {"name":"extra","timeline":"rig","driven":true,"additive":true},
+            {"name":"other_side","timeline":"rig","mask":"upper","states":{"wave":{"loop":true,
+                "variants":{"foot_l":["missing"],"foot_r":"wave"},"pick":"planted_foot"}}},
+            {"name":"other_change","timeline":"rig","mask":"upper","additive":true,
+             "states":{"run":{"loop":true,
+                "variants":{"foot_l":["missing"],"foot_r":"run"},"pick":"planted_foot"}}}"#
     } else {
         ""
     };
