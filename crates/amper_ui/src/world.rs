@@ -590,7 +590,7 @@ impl WorldUi {
                             let origin = anchor
                                 - Vec2::new(self.run.size.x * 0.5, rise + self.run.baseline());
                             text.draw_label_effects(
-                                &self.run,
+                                &mut self.run,
                                 origin.round(),
                                 scale,
                                 alpha(style.colour, opacity),

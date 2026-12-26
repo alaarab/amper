@@ -491,7 +491,7 @@ impl Ui {
             },
         );
         self.text.draw(
-            &live.run,
+            &mut live.run,
             (notice.min + Vec2::splat(pad)).round(),
             1.0,
             [1.0; 4],

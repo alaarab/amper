@@ -86,6 +86,9 @@ change a JSON key.
 - Changing letter spacing reuses font metrics and keeps the font size of the current size class.
 - Reloading a closing screen keeps its exit animation running and removes it on time.
 - Popping a screen with an exit animation now plays its close sound once when the exit starts.
+- Outlined interface text now looks up each glyph tile once for all eight outline steps and the face.
+- Unchanged text reuses its glyph tiles across frames and refreshes them when the atlas recycles a page.
+- Distant changes to interface quads no longer force an upload of every quad between them.
 
 ## [0.3.26] - 2026-12-26
 

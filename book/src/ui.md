@@ -4,6 +4,9 @@ Amper's UI is retained: a screen is a tree of nodes loaded from JSON, laid out b
 The game writes values into a model every frame and the UI draws the tree. There is also an immediate drawing path
 for custom widgets, and a separate world-space pass for health bars, numbers and markers over the 3D view.
 
+The UI skips quad uploads when the draw list is unchanged. It can upload up to eight separate
+ranges when changes are far apart, so updating two counters can leave the quads between them alone.
+
 ## A screen is JSON
 
 The smallest program in the engine loads this screen:
@@ -50,6 +53,8 @@ This style adds a glow behind a soft shadow and keeps the outline sharp.
 
 Glow radius and shadow softness each take 0 to 16 reference pixels. A radius of zero hides the glow.
 Omit `softness` or set it to zero for a hard shadow.
+An outline adds eight quads per visible glyph. All eight share the same glyph tile.
+An unchanged run keeps its tiles across frames. Drawing it keeps their atlas pages in use.
 
 ## Loading a screen
 

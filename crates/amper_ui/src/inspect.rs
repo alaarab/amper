@@ -192,7 +192,7 @@ impl Ui {
             let ratio = (width * scale / run.size.x.max(1.)).min(1.);
             let at = at * scale + glam::Vec2::Y * (run.size.y * (1. - ratio) * 0.5);
             self.text
-                .draw(&run, at.round(), ratio, color, &mut self.paint);
+                .draw(&mut run, at.round(), ratio, color, &mut self.paint);
         }
         if !frame.code.is_empty() {
             self.text.prepare_code_font();
@@ -208,7 +208,7 @@ impl Ui {
                     self.text
                         .layout(code_index, code_font, scale, None, c, &mut run);
                     self.text.draw(
-                        &run,
+                        &mut run,
                         ((at + glam::Vec2::X * offset) * scale).round(),
                         1.,
                         color,
@@ -221,7 +221,7 @@ impl Ui {
         for (at, text, color) in frame.labels {
             self.text.layout(index, font, scale, None, &text, &mut run);
             self.text
-                .draw(&run, (at * scale).round(), 1., color, &mut self.paint);
+                .draw(&mut run, (at * scale).round(), 1., color, &mut self.paint);
         }
     }
 }
@@ -735,7 +735,7 @@ impl Ui {
             },
         );
         self.text.draw(
-            &inspector.run,
+            &mut inspector.run,
             inspector.text_at.round(),
             1.0,
             PANEL_TEXT,
