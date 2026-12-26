@@ -41,7 +41,6 @@ change a JSON key.
 
 ### Fixed
 
-- Crossing a terrain border and coming back now reuses nearby pages when the budget allows.
 - Terrain saves now flush edited pages and the recovery journal to disk before renaming them.
 - Moving or recolouring a group of instances can now reuse its graphics buffer.
 - Changing quality on the same device no longer uploads effect textures again.

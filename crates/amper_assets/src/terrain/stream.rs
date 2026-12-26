@@ -330,8 +330,6 @@ pub struct Stream {
     capacity: usize,
     rise: f32,
     pages: BTreeMap<Key, Page>,
-    // Outside the selection, invisible to drawing, editing and collision.
-    spare: BTreeMap<Key, Page>,
     requests: Box<dyn RegionSource>,
     results: mpsc::Receiver<Reply>,
     pending: Vec<Key>,
@@ -420,7 +418,6 @@ impl Stream {
             rise,
             navigation: None,
             pages: BTreeMap::new(),
-            spare: BTreeMap::new(),
             requests,
             results,
             pending: Vec::new(),
@@ -436,17 +433,13 @@ impl Stream {
     pub fn spacing(&self) -> f32 {
         self.index.spacing
     }
-    /// Returns selected and pinned pages keyed by chunk coordinates.
+    /// Returns resident pages keyed by chunk coordinates.
     pub fn pages(&self) -> &BTreeMap<Key, Page> {
         &self.pages
     }
-    /// Whether a page is active or still cached for a return across the border.
-    pub fn keeps_page(&self, key: Key) -> bool {
-        self.pages.contains_key(&key) || self.spare.contains_key(&key)
-    }
-    /// Returns the bytes charged for active, cached and pending pages.
+    /// Returns the bytes charged for resident and pending pages.
     pub fn reserved_bytes(&self) -> usize {
-        (self.pages.len() + self.spare.len() + self.pending.len()) * PAGE_BYTES
+        (self.pages.len() + self.pending.len()) * PAGE_BYTES
     }
 
     /// Poll once per frame. Dirty pages stay pinned until save succeeds.
@@ -499,19 +492,7 @@ impl Stream {
         if pinned + keys.len() > self.capacity {
             return Err(io::Error::other("save terrain edits before eviction"));
         }
-        self.spare.extend(
-            self.pages
-                .extract_if(.., |k, p| !p.dirty && !keys.contains(k)),
-        );
-        for &key in &keys {
-            if self.spare.is_empty() {
-                break;
-            }
-            if let Some(page) = self.spare.remove(&key) {
-                // If a newly selected neighbour disagrees, read a fresh copy.
-                let _ = self.insert_page(key, page);
-            }
-        }
+        self.pages.retain(|k, p| p.dirty || keys.contains(k));
         self.retries.retain(|key, _| keys.contains(key));
         let mut failure = None;
         for _ in 0..self.pending.len() {
@@ -547,19 +528,6 @@ impl Stream {
                 && !self.pending.contains(&key)
                 && self.retries.get(&key).is_none_or(|&(at, _)| now >= at)
             {
-                if self.pages.len() + self.pending.len() + self.spare.len() == self.capacity {
-                    let farthest = self
-                        .spare
-                        .keys()
-                        .copied()
-                        .max_by_key(|&[x, z]| {
-                            let dx = x as f32 + 0.5 - position[0];
-                            let dz = z as f32 + 0.5 - position[1];
-                            (dx * dx + dz * dz).to_bits()
-                        })
-                        .expect("room for an active page");
-                    self.spare.remove(&farthest);
-                }
                 self.requests.request(key)?;
                 self.pending.push(key);
             }
@@ -598,11 +566,9 @@ impl Stream {
                 }
             }
         }
-        if page.revision == 0 {
-            self.revision += 1;
-            page.revision = self.revision;
-            page.rim_revision = self.revision;
-        }
+        self.revision += 1;
+        page.revision = self.revision;
+        page.rim_revision = self.revision;
         self.pages.insert(key, page);
         Ok(())
     }
@@ -767,58 +733,6 @@ fn failed_sync_keeps_edits_pinned_and_the_previous_page_intact() {
     assert_eq!(load(original, 1.).unwrap().sample(1, 1), 2.);
     assert!(!stream.pages[&key].dirty);
     fs::remove_dir_all(root).unwrap();
-}
-
-#[test]
-fn border_crossings_reuse_pages_without_extending_collision() {
-    let (send, results) = mpsc::channel();
-    let (requests, requested) = mpsc::channel();
-    let dispatch = move |url: String, done: Box<dyn FnOnce(io::Result<Vec<u8>>)>| {
-        requests.send(url).unwrap();
-        done(Ok(serde_json::to_vec(&Data {
-            paint: Vec::new(),
-            heights: vec![0.; W * W].into(),
-            holes: vec![false; N * N].into(),
-        })
-        .unwrap()));
-    };
-    let source = Fetch {
-        base: "world".into(),
-        rise: 1.,
-        send,
-        dispatch,
-    };
-    let mut s = Stream::new(
-        None,
-        Index {
-            version: 1,
-            chunks: [6, 1],
-            spacing: 1.,
-        },
-        5 * PAGE_BYTES,
-        1.,
-        Box::new(source),
-        results,
-    )
-    .unwrap();
-    let mut first = None;
-    for x in [63., 65.].into_iter().cycle().take(12) {
-        s.update([x, 1.], 1).unwrap();
-        assert!(s.update([x, 1.], 1).unwrap());
-        assert_eq!(s.pages().len(), 3);
-        assert_eq!(s.height_at(1., 1.).is_some(), x < 64.);
-        if x < 64. {
-            let revision = s.pages()[&[0, 0]].revision();
-            assert_eq!(*first.get_or_insert(revision), revision);
-        }
-    }
-    assert_eq!(requested.try_iter().count(), 4);
-    assert_eq!(s.reserved_bytes(), 4 * PAGE_BYTES);
-    assert!(s.keeps_page([0, 0]));
-    assert!(!s.update([129., 1.], 1).unwrap());
-    assert_eq!(s.reserved_bytes(), 5 * PAGE_BYTES);
-    assert!(!s.keeps_page([0, 0]));
-    assert!(s.keeps_page([1, 0]));
 }
 
 #[test]

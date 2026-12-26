@@ -118,11 +118,11 @@ impl LandscapeStream {
     pub fn published_bytes(&self) -> usize {
         self.published_bytes
     }
-    /// Sum of mesh payload bytes tracked across active and cached page slots.
+    /// Sum of mesh payload bytes tracked across active page slots.
     pub fn gpu_bytes(&self) -> usize {
         self.slots.values().map(|s| s.bytes).sum::<usize>()
     }
-    /// Unloads all active and cached page models and recycles their asset IDs.
+    /// Unloads all active page models and recycles their asset IDs.
     pub fn clear(&mut self, assets: &mut Assets) {
         for (_, slot) in std::mem::take(&mut self.slots) {
             assets.unload(slot.id);
@@ -140,7 +140,7 @@ impl LandscapeStream {
         webgl2: bool,
     ) -> Result<(), Error> {
         self.slots.retain(|key, slot| {
-            if stream.keeps_page(*key) {
+            if stream.pages().contains_key(key) {
                 true
             } else {
                 assets.unload(slot.id);
