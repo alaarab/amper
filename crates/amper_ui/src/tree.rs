@@ -15,7 +15,7 @@ use amper_render::{FrameGpu, GpuCx, PassContributor, PassId, TargetId, WorldUiDe
 use arrayvec::ArrayString;
 use glam::{Mat4, Vec2};
 use std::{fmt::Write, ops::Range, time::Duration};
-use taffy::prelude::*;
+use taffy::{MaybeResolve, prelude::*};
 use unicode_segmentation::UnicodeSegmentation;
 
 // The `dev` tools are children of this module, so they reach its private types, in files
@@ -317,7 +317,7 @@ pub struct UiStats {
     pub cpu: Duration,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum RowKey {
     Position(usize),
     Model(u64),
@@ -327,6 +327,7 @@ struct Row {
     key: RowKey,
     node: usize,
     seen: u64,
+    next: Option<usize>,
 }
 
 /// Keep both UTF-8 and UTF-16 offsets identical in the canvas and HTML input.
@@ -698,7 +699,13 @@ fn row_model<'a>(
         let list = &instances[parent];
         if let Some(row) = list.rows.iter().find(|row| row.node == i) {
             let (owner, slot) = match screen.doc.nodes[list.def].list.as_ref()? {
-                crate::data::Binding::Root(slot) => (root, *slot),
+                crate::data::Binding::Root(slot) => {
+                    // A nested list may read the root even after its outer row vanished.
+                    if list.repeated.is_some() {
+                        row_model(screen, parent, root)?;
+                    }
+                    (root, *slot)
+                }
                 crate::data::Binding::Item(field) => {
                     let (owner, _) = row_model(screen, parent, root)?;
                     let slot = owner.find(&field.name)?;
@@ -732,6 +739,7 @@ struct Instance {
     parent: Option<usize>,
     children: Range<usize>,
     rows: Vec<Row>,
+    row_order: Vec<usize>,
     visible: bool,
     enabled: bool,
     selected: bool,
@@ -775,6 +783,11 @@ struct Dom {
     children: Vec<usize>,
     root: usize,
     tick: u64,
+    row_slots: IdMap<RowKey, Option<usize>>,
+    /// List, model length and rows selected before the parent was measured.
+    virtual_windows: Vec<(usize, usize, Range<usize>)>,
+    #[cfg(test)]
+    direct_matches: usize,
     dirty: bool,
     /// The window size, layout scale and safe rectangle of the last layout, `None` before
     /// the first.
@@ -789,6 +802,10 @@ impl Dom {
             children: Vec::with_capacity(doc.nodes.len()),
             root: 0,
             tick: 0,
+            row_slots: IdMap::new(),
+            virtual_windows: Vec::new(),
+            #[cfg(test)]
+            direct_matches: 0,
             tab: 0,
             dirty: true,
             laid_out: None,
@@ -818,6 +835,7 @@ impl Dom {
             parent,
             children: 0..0,
             rows: Vec::new(),
+            row_order: Vec::new(),
             visible: true,
             enabled: true,
             selected: false,
@@ -956,7 +974,28 @@ impl Dom {
         }
     }
 
-    fn calculate(&mut self, doc: &Compiled, cx: &mut Build<'_>) -> bool {
+    fn calculate(&mut self, doc: &Compiled, cx: &mut Build<'_>) -> usize {
+        if !self.layout_pass(doc, cx) {
+            return 0;
+        }
+        // A parent can grow through bindings or flex layout without a resize.
+        // Only repeat layout if the measured viewport needs a different window.
+        let changed = self.virtual_windows.iter().any(|(i, len, window)| {
+            let list = &self.instances[*i];
+            let height = self.tree.layout(list.node).unwrap().size.height;
+            let row = doc.nodes[list.def].row_height.unwrap();
+            let scroll = list.scroll.min((list.content_extent - height).max(0.));
+            height > 0. && virtual_rows(*len, row, height, scroll) != *window
+        });
+        if changed {
+            cx.resized = false;
+            return 1 + usize::from(self.layout_pass(doc, cx));
+        }
+        1
+    }
+
+    fn layout_pass(&mut self, doc: &Compiled, cx: &mut Build<'_>) -> bool {
+        self.virtual_windows.clear();
         self.tick = self.tick.wrapping_add(1);
         self.sync(doc, self.root, cx.model, None, cx);
         if !self.dirty && !cx.resized {
@@ -1254,6 +1293,82 @@ impl Dom {
         }
     }
 
+    /// Match before syncing any nested lists, which share the slot index.
+    fn match_rows(
+        &mut self,
+        i: usize,
+        keys: impl ExactSizeIterator<Item = RowKey> + Clone,
+        virtual_list: bool,
+    ) {
+        let list = &mut self.instances[i];
+        if list.row_order.len() == keys.len()
+            && list
+                .row_order
+                .iter()
+                .zip(keys.clone())
+                .all(|(&slot, key)| list.rows[slot].key == key)
+        {
+            #[cfg(test)]
+            {
+                self.direct_matches += keys.len();
+            }
+            return;
+        }
+        if list.rows.is_empty() {
+            list.row_order.clear();
+            list.row_order.extend(0..keys.len());
+            return;
+        }
+        // Keep every requested key out of the spare pool. Rows with the same key are linked in
+        // the order they were last shown, so each keeps its own slot.
+        self.row_slots.clear();
+        self.row_slots.extend(keys.clone().map(|key| (key, None)));
+        let shown = list.row_order.first().map(|&slot| list.rows[slot].seen);
+        let mut spare = None;
+        for (slot, row) in list.rows.iter_mut().enumerate().rev() {
+            let head = match self.row_slots.get_mut(&row.key) {
+                Some(_) if Some(row.seen) == shown => continue,
+                Some(head) => head,
+                None => &mut spare,
+            };
+            row.next = head.replace(slot);
+        }
+        for &slot in list.row_order.iter().rev() {
+            let row = &mut list.rows[slot];
+            if let Some(head) = self.row_slots.get_mut(&row.key) {
+                row.next = head.replace(slot);
+            }
+        }
+        list.row_order.clear();
+        let mut next = list.rows.len();
+        for key in keys {
+            let head = self.row_slots.get_mut(&key).unwrap();
+            let source = if head.is_some() { head } else { &mut spare };
+            let slot = if let Some(slot) = *source {
+                *source = list.rows[slot].next;
+                slot
+            } else {
+                next += 1;
+                next - 1
+            };
+            list.row_order.push(slot);
+        }
+        // A retained key can have more copies than the new window requests.
+        // Reuse those surplus copies before exceeding the virtual list's limit.
+        if virtual_list && next > MAX_ROWS {
+            let rows = &list.rows;
+            let mut surplus = self
+                .row_slots
+                .values()
+                .flat_map(|&head| std::iter::successors(head, move |&slot| rows[slot].next));
+            for slot in &mut list.row_order {
+                if *slot >= MAX_ROWS {
+                    *slot = surplus.next().unwrap();
+                }
+            }
+        }
+    }
+
     /// Syncs a list's rows. `stale`: the list's layout went out of date since its last sync (a
     /// size class switch or a resize), so its height is set again.
     fn repeat(
@@ -1267,12 +1382,15 @@ impl Dom {
     ) {
         let spec = &doc.nodes[self.instances[i].def];
         let node = self.instances[i].node;
-        let mut start = 0;
-        let mut end = models.len().min(MAX_ROWS);
-        if let Some(height) = spec.row_height {
+        let window = if let Some(height) = spec.row_height {
             // Before layout, the cached height still belongs to the previous size class.
             let height_override = if stale || cx.resized {
-                self.tree.style(node).unwrap().size.height.into_option()
+                let dimension = self.tree.style(node).unwrap().size.height;
+                if i == self.root && !spec.style.size.height.is_auto() {
+                    dimension.maybe_resolve(Some(cx.viewport.y / cx.scale), |_, _| 0.0)
+                } else {
+                    dimension.into_option()
+                }
             } else {
                 None
             };
@@ -1280,7 +1398,7 @@ impl Dom {
                 .or_else(|| self.tree.layout(node).ok().map(|layout| layout.size.height))
                 .filter(|&height| height > 0.0)
                 .unwrap_or(360.0);
-            let extent = end as f32 * height;
+            let extent = models.len() as f32 * height;
             let size_auto = spec.style.size.height.is_auto();
             let max_height = spec
                 .style
@@ -1298,31 +1416,30 @@ impl Dom {
                 self.dirty = true;
             }
             self.instances[i].content_extent = extent;
-            start = (self.instances[i].scroll / height).floor() as usize;
-            end = end.min(start + (list_height / height).ceil() as usize + 2);
-        }
-        // Reuse the high-water mark of row instances, including their text buffers.
-        for (index, model) in models.iter().enumerate().take(end).skip(start) {
-            let key = model.key.map_or(RowKey::Position(index), RowKey::Model);
-            let rows = &self.instances[i].rows;
-            let slot = rows
-                .iter()
-                .position(|row| row.key == key && row.seen != self.tick)
-                .or_else(|| {
-                    rows.iter().position(|r| {
-                        r.seen != self.tick
-                            && !models[start..end].iter().enumerate().any(|(n, m)| {
-                                m.key.map_or(RowKey::Position(start + n), RowKey::Model) == r.key
-                            })
-                    })
-                });
-            let child = if let Some(slot) = slot {
-                let row = &mut self.instances[i].rows[slot];
+            let window = virtual_rows(models.len(), height, list_height, self.instances[i].scroll);
+            if spec.style.size.height.into_option().is_none() && !spec.style.size.height.is_auto() {
+                self.virtual_windows.push((i, models.len(), window.clone()));
+            }
+            window
+        } else {
+            0..models.len().min(MAX_ROWS)
+        };
+        let start = window.start;
+        let window = models[window]
+            .iter()
+            .enumerate()
+            .map(|(n, model)| (start + n, model));
+        let keys = window
+            .clone()
+            .map(|(index, model)| model.key.map_or(RowKey::Position(index), RowKey::Model));
+        self.match_rows(i, keys.clone(), spec.row_height.is_some());
+        for ((index, model), key) in window.zip(keys) {
+            let slot = self.instances[i].row_order[index - start];
+            let child = if let Some(row) = self.instances[i].rows.get_mut(slot) {
                 row.seen = self.tick;
-                let recycled = row.key != key;
-                row.key = key;
                 let child = row.node;
-                if recycled {
+                if row.key != key {
+                    row.key = key;
                     self.recycle(child, cx.next);
                 }
                 child
@@ -1332,6 +1449,7 @@ impl Dom {
                     key,
                     node: child,
                     seen: self.tick,
+                    next: None,
                 });
                 self.tree
                     .add_child(node, self.instances[child].node)
@@ -1372,6 +1490,19 @@ impl Dom {
             }
         }
     }
+}
+
+fn virtual_rows(len: usize, height: f32, viewport: f32, scroll: f32) -> Range<usize> {
+    let first = ((scroll / height).floor() as usize).min(len);
+    let remaining = len - first;
+    let visible = ((viewport / height).ceil() as usize).min(remaining);
+    // Keep a navigation target above the viewport when visible rows leave room.
+    let above = usize::from(first > 0 && visible < MAX_ROWS);
+    let count = visible
+        .saturating_add(2)
+        .min(remaining)
+        .min(MAX_ROWS - above);
+    first - above..first + count
 }
 
 fn available_width(space: AvailableSpace, fallback: f32) -> f32 {
@@ -1695,13 +1826,10 @@ impl Placement<'_> {
         for place in instance.children.clone() {
             self.walk(screen, screen.dom.children[place], child, offset);
         }
-        // Taffy assigns the positions of reordered rows. Traverse the same order
-        // for rendering and directional/tab navigation.
-        for slot in instance.children.len()..instance.children.len() + instance.rows.len() {
-            let layout_id = screen.dom.tree.child_at_index(instance.node, slot).unwrap();
-            if let Some(&row) = screen.dom.tree.get_node_context(layout_id) {
-                self.walk(screen, row, child, offset);
-            }
+        // Absolute row positions can change without changing the layout tree's
+        // child order. Walk the current model order for paint and navigation.
+        for &slot in &instance.row_order {
+            self.walk(screen, instance.rows[slot].node, child, offset);
         }
         let inside = self.out.len().saturating_sub(slot + 1);
         if let Some(placed) = self.out.get_mut(slot) {
@@ -2871,7 +2999,7 @@ impl Ui {
                 resized: resized || restyled,
                 focus: screen.focus,
             };
-            self.stats.layout_passes += usize::from(screen.dom.calculate(&screen.doc, &mut build));
+            self.stats.layout_passes += screen.dom.calculate(&screen.doc, &mut build);
             let parent = Placed {
                 screen: id,
                 i: screen.dom.root,
@@ -3980,6 +4108,13 @@ impl Ui {
             })
     }
 
+    /// Input uses the last placement, but the model may already have dropped its row.
+    fn row_removed(&mut self, p: Placed) -> bool {
+        let screen = self.screens.get_index(p.screen.0 as usize).unwrap().1;
+        screen.dom.instances[p.i].repeated.is_some()
+            && row_model(screen, p.i, &mut self.model).is_none()
+    }
+
     /// Replace the whole value of the laid-out text field `node`, focused or not, as if the
     /// player had typed it: the bound slot takes it and the field's `change` action fires.
     /// For text the platform filled in, such as AutoFill writing a username and password
@@ -3989,6 +4124,9 @@ impl Ui {
         let Some(p) = self.placed_node(node) else {
             return false;
         };
+        if self.row_removed(p) {
+            return false;
+        }
         let Some(edit) = self.screen_mut(p.screen).dom.instances[p.i].edit.as_mut() else {
             return false;
         };
@@ -4059,6 +4197,9 @@ impl Ui {
         input: bool,
     ) {
         let Some(p) = self.focused() else { return };
+        if self.row_removed(p) {
+            return;
+        }
         let Some(edit) = self.screen_mut(p.screen).dom.instances[p.i].edit.as_mut() else {
             return;
         };
@@ -4196,6 +4337,9 @@ impl Ui {
         let Some(p) = self.focused() else {
             return false;
         };
+        if self.row_removed(p) {
+            return false;
+        }
         let instance = &mut self.screen_mut(p.screen).dom.instances[p.i];
         let Some(edit) = &mut instance.edit else {
             return false;
@@ -4277,6 +4421,9 @@ impl Ui {
     }
 
     fn change(&mut self, p: Placed, value: f32, pointer: Option<Vec2>) {
+        if self.row_removed(p) {
+            return;
+        }
         let screen = self.screens.get_index(p.screen.0 as usize).unwrap().1;
         let spec = &screen.doc.nodes[screen.dom.instances[p.i].def];
         let name = spec.change.or(spec.activate);
@@ -5089,6 +5236,228 @@ mod paint_tests {
                 .to_string();
             assert!(error.contains(expected), "{style}: {error}");
         }
+    }
+
+    #[test]
+    fn unchanged_repeats_match_each_row_in_its_own_slot() {
+        let mut ui = Ui::default();
+        let rows = ui.model().declare("rows", Kind::List);
+        ui.model().set_len(rows, MAX_ROWS);
+        for i in 0..MAX_ROWS {
+            ui.model().item(rows, i).set_key(i as u64);
+        }
+        let json = br#"{"screen":"menu","layer":"menu","root":{"repeat":{
+            "list":"rows","item":{"box":{}}}}}"#;
+        let menu = ui
+            .load_screen(&DataPath::from_bytes("rows.json", &json[..], 0))
+            .unwrap();
+        ui.push(menu);
+        ui.layout([2560, 1440]);
+        let first = ui.instance(ui.placed[1]).id;
+        let last = ui.instance(ui.placed[MAX_ROWS]).id;
+        ui.layout([2560, 1440]);
+        assert_eq!(ui.screen(menu).unwrap().dom.direct_matches, MAX_ROWS);
+        assert_eq!(ui.stats.layout_passes, 0);
+        assert!(ui.model().swap_items(rows, 0, MAX_ROWS - 1));
+        ui.layout([2560, 1440]);
+        assert_eq!(ui.instance(ui.placed[1]).id, last);
+        assert_eq!(ui.instance(ui.placed[MAX_ROWS]).id, first);
+        ui.layout([2560, 1440]);
+        assert_eq!(ui.screen(menu).unwrap().dom.direct_matches, 2 * MAX_ROWS);
+    }
+
+    #[test]
+    fn rows_with_the_same_key_keep_their_identity() {
+        let mut ui = Ui::default();
+        let rows = ui.model().declare("rows", Kind::List);
+        ui.model().set_len(rows, 3);
+        for i in 0..3 {
+            ui.model().item(rows, i).set_key(i as u64);
+        }
+        let json = br#"{"screen":"menu","layer":"menu","root":{"repeat":{
+            "list":"rows","item":{"box":{}}}}}"#;
+        let menu = ui
+            .load_screen(&DataPath::from_bytes("rows.json", &json[..], 0))
+            .unwrap();
+        ui.push(menu);
+        ui.layout([2560, 1440]);
+        // The first row takes over the slot that has this key, the second another one.
+        ui.model().item(rows, 0).set_key(1);
+        ui.layout([2560, 1440]);
+        let ids = [1, 2, 3].map(|i| ui.instance(ui.placed[i]).id);
+        assert_ne!(ids[0], ids[1]);
+        ui.layout([2560, 1440]);
+        assert_eq!([1, 2, 3].map(|i| ui.instance(ui.placed[i]).id), ids);
+        // A new row does not swap them either.
+        ui.model().set_len(rows, 4);
+        ui.model().item(rows, 3).set_key(9);
+        ui.layout([2560, 1440]);
+        assert_eq!([1, 2, 3].map(|i| ui.instance(ui.placed[i]).id), ids);
+    }
+
+    #[test]
+    fn tiny_row_heights_bound_the_visible_count_before_overscan() {
+        for height in [1.0e-8, f32::MIN_POSITIVE] {
+            assert_eq!(virtual_rows(40, height, 100., 0.), 0..40);
+            assert_eq!(virtual_rows(40, height, 100., height), 0..40);
+            assert_eq!(virtual_rows(40, height, 100., 2. * height), 1..40);
+            assert_eq!(virtual_rows(0, height, 100., 0.), 0..0);
+        }
+    }
+
+    fn button_list(count: usize) -> (Ui, crate::SlotId) {
+        let mut ui = Ui::default();
+        let rows = ui.model().declare("rows", Kind::List);
+        ui.model().set_len(rows, count);
+        for i in 0..count {
+            ui.model().item(rows, i).set_key(i as u64);
+        }
+        let json = br#"{"screen":"menu","layer":"menu","root":{"list":{
+            "bind":"rows","row_height":50,"style":{"size":[300,100]},
+            "item":{"button":{"on":{"activate":"pick"}}}}}}"#;
+        let menu = ui
+            .load_screen(&DataPath::from_bytes("rows.json", &json[..], 0))
+            .unwrap();
+        ui.push(menu);
+        ui.layout([2560, 1440]);
+        (ui, rows)
+    }
+
+    #[test]
+    fn virtual_lists_reach_items_beyond_the_retained_row_limit() {
+        let (mut ui, _) = button_list(MAX_ROWS + 1);
+        let point = ui.placed[0].rect.min + Vec2::new(20., 75.);
+        ui.input(UiInput::Pointer(point));
+        assert!(ui.input(UiInput::Scroll(200_000.)));
+        ui.layout([2560, 1440]);
+        assert!(ui.input(UiInput::Press));
+        assert!(ui.input(UiInput::Release));
+        assert_eq!(ui.actions()[0].index, Some(MAX_ROWS));
+        assert!(ui.instance(ui.placed[0]).rows.len() <= 4);
+        assert_eq!(virtual_rows(MAX_ROWS + 1, 1., 3000., 0.).len(), MAX_ROWS);
+    }
+
+    #[test]
+    fn moving_up_in_a_virtual_list_reveals_the_previous_row() {
+        let (mut ui, _) = button_list(8);
+        let point = ui.placed[0].rect.min + Vec2::new(20., 25.);
+        let first = ui.hit(point).unwrap();
+        ui.input(UiInput::Pointer(point));
+        assert!(ui.input(UiInput::Scroll(50.)));
+        ui.layout([2560, 1440]);
+        let second = ui.hit(point).unwrap();
+        assert_ne!(second, first);
+        ui.focus(second);
+        assert!(ui.input(UiInput::Move(Direction::Up)));
+        ui.layout([2560, 1440]);
+        assert_eq!(ui.instance(ui.focused().unwrap()).id, first);
+        assert_eq!(ui.hit(point), Some(first));
+    }
+
+    #[test]
+    fn tab_follows_virtual_rows_in_model_order_after_a_swap() {
+        let (mut ui, rows) = button_list(4);
+        let first = ui.instance(ui.placed[1]).id;
+        let second = ui.instance(ui.placed[2]).id;
+        assert!(ui.model().swap_items(rows, 0, 1));
+        ui.layout([2560, 1440]);
+        ui.focus(second);
+        assert!(ui.input(UiInput::Tab { backwards: false }));
+        assert_eq!(ui.instance(ui.focused().unwrap()).id, first);
+        assert!(ui.input(UiInput::Tab { backwards: true }));
+        assert_eq!(ui.instance(ui.focused().unwrap()).id, second);
+    }
+
+    #[test]
+    fn removed_rows_cannot_write_root_bindings_before_layout() {
+        let mut ui = Ui::default();
+        let rows = ui.model().declare("rows", Kind::List);
+        let enabled = ui.model().declare("enabled", Kind::Bool);
+        let label = ui.model().declare("label", Kind::Text);
+        ui.model().set_len(rows, 2);
+        ui.model().item(rows, 0).set_key(10);
+        ui.model().item(rows, 1).set_key(20);
+        let json = br#"{"screen":"menu","layer":"menu","root":{"repeat":{
+            "list":"rows","item":{"box":{"children":[
+                {"toggle":{"id":"toggle","bind":"enabled","on":{"change":"toggle"},"style":{"size":[120,40]}}},
+                {"text_input":{"id":"field","bind":"label","on":{"change":"edit"},"style":{"size":[120,40]}}}
+            ]}}}}}"#;
+        let menu = ui
+            .load_screen(&DataPath::from_bytes("rows.json", &json[..], 0))
+            .unwrap();
+        ui.push(menu);
+        ui.layout([2560, 1440]);
+        let toggle = ui.node(menu, "toggle").unwrap();
+        let field = ui.node(menu, "field").unwrap();
+        ui.focus(toggle);
+        assert!(ui.model().swap_items(rows, 0, 1));
+        ui.model().set_len(rows, 1);
+        assert!(ui.input(UiInput::Accept));
+        ui.focus(field);
+        assert!(ui.is_editing());
+        ui.edit(ImeEdit::Commit("x"));
+        ui.fill_text(field, "y");
+        assert_eq!(ui.edit_value().unwrap().0, "");
+        assert_eq!(ui.values().bool(enabled), Some(false));
+        assert_eq!(ui.values().text(label), Some(""));
+        assert!(ui.actions().is_empty());
+    }
+
+    #[test]
+    fn a_percentage_list_fills_the_root_in_one_pass() {
+        let mut ui = Ui::default();
+        let rows = ui.model().declare("rows", Kind::List);
+        ui.model().set_len(rows, 50);
+        let json = br#"{"screen":"menu","layer":"menu","root":{"list":{
+            "bind":"rows","row_height":40,"style":{"size":[300,"100%"]},
+            "item":{"button":{}}}}}"#;
+        let menu = ui
+            .load_screen(&DataPath::from_bytes("rows.json", &json[..], 0))
+            .unwrap();
+        ui.push(menu);
+        ui.layout([2560, 1440]);
+        let point = Vec2::new(20., 1420.);
+        let last = ui.hit_placed(point).unwrap();
+        assert_eq!(ui.instance(last).repeated, Some(35));
+        assert_eq!(ui.stats.layout_passes, 1);
+        ui.input(UiInput::Pointer(point));
+        assert!(ui.input(UiInput::Scroll(40.)));
+        ui.layout([2560, 1440]);
+        assert_eq!(ui.stats.layout_passes, 1);
+        assert_eq!(
+            ui.instance(ui.hit_placed(point).unwrap()).repeated,
+            Some(36)
+        );
+        ui.layout([2560, 1440]);
+        assert_eq!(ui.stats.layout_passes, 0);
+    }
+
+    #[test]
+    fn a_percentage_list_fills_its_parent_as_soon_as_it_grows() {
+        let mut ui = Ui::default();
+        let rows = ui.model().declare("rows", Kind::List);
+        ui.model().set_len(rows, 50);
+        let height = ui.model().declare("height", Kind::Float);
+        ui.model().set_f32(height, 80.);
+        let json = br#"{"screen":"menu","layer":"menu","root":{"box":{
+            "style":{"size":[300,80]},"position_bind":{"height":"height"},
+            "children":[{"list":{"bind":"rows","row_height":40,
+                "style":{"size":[300,"100%"]},"item":{"button":{}}}}]}}}"#;
+        let menu = ui
+            .load_screen(&DataPath::from_bytes("rows.json", &json[..], 0))
+            .unwrap();
+        ui.push(menu);
+        ui.layout([2560, 1440]);
+        let point = Vec2::new(20., 780.);
+        assert!(ui.hit(point).is_none());
+        ui.model().set_f32(height, 800.);
+        ui.layout([2560, 1440]);
+        assert_eq!(
+            ui.instance(ui.hit_placed(point).unwrap()).repeated,
+            Some(19)
+        );
+        ui.layout([2560, 1440]);
+        assert_eq!(ui.stats.layout_passes, 0);
     }
 
     #[test]
