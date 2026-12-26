@@ -69,6 +69,8 @@ scripts/with-sccache cargo ndk -P "$min_sdk" -t "$abi" -o "$work/lib" \
   -- -C link-arg=-Wl,-z,max-page-size=16384
 [[ -f "$work/lib/$abi/lib$library.so" ]] || die "Missing built library for $abi"
 
+# The list of export_android.py without assetsPaths, which platform 35 has no name for.
+config_changes="colorMode|density|fontScale|fontWeightAdjustment|grammaticalGender|keyboard|keyboardHidden|layoutDirection|locale|mcc|mnc|navigation|orientation|screenLayout|screenSize|smallestScreenSize|touchscreen|uiMode"
 cat > "$work/AndroidManifest.xml" <<MANIFEST
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="dev.amper.hello_window" android:versionCode="1" android:versionName="0.1">
@@ -76,7 +78,7 @@ cat > "$work/AndroidManifest.xml" <<MANIFEST
   <application android:label="Hello, Amper" android:hasCode="false"
       android:extractNativeLibs="false" android:debuggable="true">
     <activity android:name="android.app.NativeActivity" android:exported="true"
-        android:configChanges="orientation|keyboardHidden|screenSize">
+        android:configChanges="$config_changes">
       <meta-data android:name="android.app.lib_name" android:value="$library" />
       <intent-filter>
         <action android:name="android.intent.action.MAIN" />
