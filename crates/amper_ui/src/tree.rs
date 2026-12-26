@@ -1446,11 +1446,16 @@ impl Dom {
 }
 
 fn virtual_rows(len: usize, height: f32, viewport: f32, scroll: f32) -> Range<usize> {
-    let start = ((scroll / height).floor() as usize).min(len);
-    let remaining = len - start;
+    let first = ((scroll / height).floor() as usize).min(len);
+    let remaining = len - first;
     let visible = ((viewport / height).ceil() as usize).min(remaining);
-    let count = visible.saturating_add(2).min(remaining).min(MAX_ROWS);
-    start..start + count
+    // Keep a navigation target above the viewport when visible rows leave room.
+    let above = usize::from(first > 0 && visible < MAX_ROWS);
+    let count = visible
+        .saturating_add(2)
+        .min(remaining)
+        .min(MAX_ROWS - above);
+    first - above..first + count
 }
 
 fn available_width(space: AvailableSpace, fallback: f32) -> f32 {
@@ -1770,13 +1775,10 @@ impl Placement<'_> {
         for place in instance.children.clone() {
             self.walk(screen, screen.dom.children[place], child, offset);
         }
-        // Taffy assigns the positions of reordered rows. Traverse the same order
-        // for rendering and directional/tab navigation.
-        for slot in instance.children.len()..instance.children.len() + instance.rows.len() {
-            let layout_id = screen.dom.tree.child_at_index(instance.node, slot).unwrap();
-            if let Some(&row) = screen.dom.tree.get_node_context(layout_id) {
-                self.walk(screen, row, child, offset);
-            }
+        // Absolute row positions can change without changing the layout tree's
+        // child order. Walk the current model order for paint and navigation.
+        for &slot in &instance.row_order {
+            self.walk(screen, instance.rows[slot].node, child, offset);
         }
     }
 }
@@ -5155,7 +5157,8 @@ mod paint_tests {
     fn tiny_row_heights_bound_the_visible_count_before_overscan() {
         for height in [1.0e-8, f32::MIN_POSITIVE] {
             assert_eq!(virtual_rows(40, height, 100., 0.), 0..40);
-            assert_eq!(virtual_rows(40, height, 100., height), 1..40);
+            assert_eq!(virtual_rows(40, height, 100., height), 0..40);
+            assert_eq!(virtual_rows(40, height, 100., 2. * height), 1..40);
             assert_eq!(virtual_rows(0, height, 100., 0.), 0..0);
         }
     }
@@ -5190,6 +5193,37 @@ mod paint_tests {
         assert_eq!(ui.actions()[0].index, Some(MAX_ROWS));
         assert!(ui.instance(ui.placed[0]).rows.len() <= 4);
         assert_eq!(virtual_rows(MAX_ROWS + 1, 1., 3000., 0.).len(), MAX_ROWS);
+    }
+
+    #[test]
+    fn moving_up_in_a_virtual_list_reveals_the_previous_row() {
+        let (mut ui, _) = button_list(8);
+        let point = ui.placed[0].rect.min + Vec2::new(20., 25.);
+        let first = ui.hit(point).unwrap();
+        ui.input(UiInput::Pointer(point));
+        assert!(ui.input(UiInput::Scroll(50.)));
+        ui.layout([2560, 1440]);
+        let second = ui.hit(point).unwrap();
+        assert_ne!(second, first);
+        ui.focus(second);
+        assert!(ui.input(UiInput::Move(Direction::Up)));
+        ui.layout([2560, 1440]);
+        assert_eq!(ui.instance(ui.focused().unwrap()).id, first);
+        assert_eq!(ui.hit(point), Some(first));
+    }
+
+    #[test]
+    fn tab_follows_virtual_rows_in_model_order_after_a_swap() {
+        let (mut ui, rows) = button_list(4);
+        let first = ui.instance(ui.placed[1]).id;
+        let second = ui.instance(ui.placed[2]).id;
+        assert!(ui.model().swap_items(rows, 0, 1));
+        ui.layout([2560, 1440]);
+        ui.focus(second);
+        assert!(ui.input(UiInput::Tab { backwards: false }));
+        assert_eq!(ui.instance(ui.focused().unwrap()).id, first);
+        assert!(ui.input(UiInput::Tab { backwards: true }));
+        assert_eq!(ui.instance(ui.focused().unwrap()).id, second);
     }
 
     #[test]
