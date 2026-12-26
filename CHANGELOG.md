@@ -69,7 +69,9 @@ change a JSON key.
 - Water and wind of a `SceneBatch` no longer jump every 4.5 hours.
 - Debug views no longer return the previous frame’s capture mask.
 - Capture masks now clip model classes and effects to the scene viewport.
-- A camera cut during a debug view clears motion blur history for the next normal frame.
+- A camera cut during a debug view clears the history of motion blur, temporal anti-aliasing and volumetric fog for the
+  next normal frame.
+- A render target uses the lighting of its own scene before that of the main scene.
 - Replacing a material or model now frees textures uploaded in advance once their sources have no owners left.
 - Scenes inherit changes to renderer lighting until the override is cleared.
 - Glow leaves scene brightness unchanged when bloom is unavailable.
