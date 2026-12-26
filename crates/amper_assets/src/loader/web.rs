@@ -267,12 +267,17 @@ async fn load(
     check_cancelled(signal)?;
     #[cfg(feature = "load-profile")]
     let _timer = crate::load_profile::Stage::Decode.time();
-    glb.import(sidecar, &mut |uri| {
+    let (mut model, pngs) = glb.import(sidecar, &mut |uri| {
         dependencies
             .get(uri)
             .map(|(bytes, _)| bytes.clone())
             .ok_or_else(|| format!("missing GLB dependency {uri}").into())
-    })
+    })?;
+    // Stay within the portable content limit without building a full chain on the main thread.
+    for slot in pngs {
+        model.textures[slot].cap_size(2048)?;
+    }
+    Ok(model)
 }
 
 enum PackDownload<'a> {
