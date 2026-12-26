@@ -36,7 +36,8 @@
    Radius four requests a nine by nine square. Nearest chunks win when
    the budget is smaller. Spare capacity keeps nearby pages and their meshes
    for the return trip. They stay out of drawing and collision until selected
-   again. Up to four reads run through a background worker.
+   again. Holding the focus and radius steady lets the stream reuse its
+   request order. Up to four reads run through a background worker.
    An empty selection returns false. Check both `ready` and
    `land.height_at(x, z).is_some()` before spawning a player. A missing
    or damaged region returns an error. Repair it before retrying. Use the normal asset upload
