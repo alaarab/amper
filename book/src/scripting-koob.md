@@ -113,7 +113,7 @@ Then add a feature of your own that turns on `amper_koob/live` while you write t
 Call `Rules::poll` before a tick. After a save it compiles the rules again and goes on with the same state. A new
 field starts as what `start` or `newEnemy` gives it. After a mistake the old rules stay in use, and the error
 has the file and line. Amper checks the signatures of `start` and `update`, the `scene` and `out`
-fields of `World`, and the command layout before taking over.
+fields of `World`, the type of `scene.tick` and the layouts of places and commands before taking over.
 
 For [`amper agent`](agent.md), implement `Game::agent_reload`. The agent's `reload` tool calls it on a game that
 is held, and gets the compiler's error if there is one. `examples/practice-koob`, the practice game with its movement in Koob, does this:
@@ -134,11 +134,35 @@ with the rules. `Rules::restore` puts these back, including shared fields on obj
 removal. Restore a moment on the same instance before the next successful reload. A failed
 reload leaves the moment usable. The same rules and input give the same bits on every machine.
 
+Before the first tick, a moment also remembers that startup is still pending. The first successful tick
+supplies the initial scene for that moment. Restoring it puts the scene back and stages the objects from
+`start` again on the next tick. Later moments use the poses and shared fields from the last successful
+tick. Call `tick` after inspector edits if the moment should include them.
+
+`restore` leaves the scene with the moment's objects only. It takes out an object that was put into the
+scene after the last tick. An object that the game itself removed comes back with its place and the shared
+fields, without its other components, whether it was hidden, and its parent's settings.
+
 ## Speed
 
 `cargo run --release -p amper_koob --example against_rhai` plays the same enemies in both languages, checks
 that every pose and effect is the same, and times them. `Rules::tick_alone` leaves the scene out, for a game
 that keeps all of its objects in the World.
+
+To compare the rules with a Rust model, run `cargo test -p amper_koob --test stress` for live rules
+and `cargo test -p amper_koob_built built` for built-in rules. Both replay 8,192 steps from the same
+seed. Set `AMPER_KOOB_STEPS` to replay more steps. Only live rules take in edits to the source.
+
+For a longer timing and memory check, run each test on its own.
+
+```sh
+cargo test --release -p amper_koob --test stress long_live -- --ignored --nocapture
+cargo test --release -p amper_koob_built long_built -- --ignored --nocapture
+```
+
+Each run times 200,000 ticks with 256 objects. The Koob time includes synchronizing the scene.
+The Rust time covers the update with the objects already in order. Both leave the comparisons
+out of the timings. The test reports live Koob lists and texts, and resident memory on Linux.
 
 ## Limits
 

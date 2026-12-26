@@ -568,3 +568,189 @@ fn lifecycle_replay_preserves_field_membership_and_private_state() {
         assert_eq!((scene.entities.clone(), rules.world().hash()), before);
     }
 }
+
+#[test]
+fn tick_overflow_rejects_the_step() {
+    let source = RULES.replace(
+        "return world",
+        "world.scene.tick = 9223372036854775807\n  return world",
+    );
+    let (_folder, mut rules, mut scene) = setup(&source);
+    let before = (rules.world().hash(), scene.entities.clone());
+    let mut host = Player(vec![("fire", 1)], vec![]);
+    assert!(
+        rules
+            .tick(&mut scene, &mut host)
+            .unwrap_err()
+            .0
+            .contains("overflow")
+    );
+    assert_eq!((rules.world().hash(), scene.entities), before);
+    assert!(host.1.is_empty());
+}
+
+#[test]
+fn exposing_one_field_keeps_the_other_rows_private_values() {
+    let source = RULES.replace(
+        "s.heat += Amper.random(world.scene, s.thing)",
+        "s.heat += 1",
+    );
+    let (_folder, mut rules, mut scene) = setup(&source);
+    scene
+        .entities
+        .insert("twin".into(), scene.entities["ship"].clone());
+    let mut host = Player::default();
+    rules.tick(&mut scene, &mut host).unwrap();
+    scene
+        .entities
+        .get_mut("ship")
+        .unwrap()
+        .components
+        .get_mut("Ship")
+        .unwrap()
+        .extend(rules.component("Ship", &["heat"]).unwrap());
+    rules.tick(&mut scene, &mut host).unwrap();
+    assert_eq!(
+        rules.world().read::<f64>("ships", "heat").unwrap(),
+        [1., 2.]
+    );
+}
+
+#[test]
+fn making_an_inspector_component_leaves_physics_alone() {
+    let source = RULES.replace("function newShip(): Ship { return",
+        "function newShip(): Ship uses Engine {\n  const d = Amper.slide(1, { x: 60, y: 0, z: 0 })\n  return")
+        .replace("speed: 1,", "speed: 1 + d.x,");
+    let (_folder, mut rules, mut scene) = setup(&source);
+    rules.tick(&mut scene, &mut Player::default()).unwrap();
+    let mut physics = Physics::default();
+    let world = &mut physics.world;
+    let body = world
+        .bodies
+        .insert(RigidBodyBuilder::kinematic_position_based());
+    let ship =
+        world
+            .colliders
+            .insert_with_parent(ColliderBuilder::ball(0.5), body, &mut world.bodies);
+    world.step(&mut vec![]);
+    physics.characters.insert("ship".into(), ship);
+    let before = world.snapshot();
+    let physics = Arc::new(Mutex::new(physics));
+    rules.physics(physics.clone());
+    rules.component("Ship", &["speed"]).unwrap();
+    assert!(physics.lock().unwrap().world.snapshot() == before);
+}
+
+#[test]
+fn a_reordered_place_cannot_swap_position_and_scale() {
+    let (folder, mut rules, mut scene) = setup(RULES);
+    let mut host = Player(vec![("right", 1)], vec![]);
+    rules.tick(&mut scene, &mut host).unwrap();
+    let types = amper_koob::TYPES.replace(
+        "position: Vec3, rotation: Quat, scale: Vec3",
+        "scale: Vec3, rotation: Quat, position: Vec3",
+    );
+    std::fs::write(folder.path().join("amper.koob"), types).unwrap();
+    rules.poll().unwrap_err();
+    rules.tick(&mut scene, &mut host).unwrap();
+    assert_eq!(scene.entities["ship"].transform.translation.x, 2.);
+}
+
+#[test]
+fn the_tick_counter_must_be_an_integer() {
+    let (folder, mut rules, mut scene) = setup(RULES);
+    let types = amper_koob::TYPES.replace("tick: int", "tick: number");
+    std::fs::write(folder.path().join("amper.koob"), types).unwrap();
+    rules.poll().unwrap_err();
+    rules.tick(&mut scene, &mut Player::default()).unwrap();
+    assert_eq!(rules.world().get("scene.tick").unwrap().int(), 1);
+}
+
+#[test]
+fn save_immediately_after_reload_keeps_shared_fields() {
+    let (folder, mut rules, mut scene) = setup(RULES);
+    let mut host = Player::default();
+    rules.tick(&mut scene, &mut host).unwrap();
+    let new = RULES
+        .replace("heat: number }", "heat: number, armor: int }")
+        .replace("heat: 0 }", "heat: 0, armor: 4 }");
+    std::fs::write(folder.path().join("rules.koob"), new).unwrap();
+    assert!(rules.poll().unwrap());
+    let saved = rules.save();
+    let before = scene.entities.clone();
+    scene.entities.remove("ship");
+    rules.tick(&mut scene, &mut host).unwrap();
+    rules.restore(&saved, &mut scene).unwrap();
+    assert_eq!(scene.entities, before);
+}
+
+#[test]
+fn replaying_a_spawn_does_not_inherit_later_components() {
+    let (_folder, mut rules, mut scene) = setup(RULES);
+    let mut host = Player::default();
+    rules.tick(&mut scene, &mut host).unwrap();
+    let saved = rules.save();
+    host.0 = vec![("fire", 1)];
+    rules.tick(&mut scene, &mut host).unwrap();
+    let before = scene.entities.clone();
+    scene
+        .entities
+        .get_mut("made-1-2")
+        .unwrap()
+        .components
+        .insert("Late".into(), Component::new());
+    rules.restore(&saved, &mut scene).unwrap();
+    rules.tick(&mut scene, &mut host).unwrap();
+    assert_eq!(scene.entities, before);
+}
+
+#[test]
+fn restore_sees_inspector_changes_since_the_last_tick() {
+    let (_folder, mut rules, mut scene) = setup(RULES);
+    rules.tick(&mut scene, &mut Player::default()).unwrap();
+    let saved = rules.save();
+    let before = scene.entities.clone();
+    scene
+        .entities
+        .get_mut("rock")
+        .unwrap()
+        .transform
+        .translation
+        .x = 9.;
+    scene.entities.remove("ship");
+    rules.restore(&saved, &mut scene).unwrap();
+    assert_eq!(scene.entities, before);
+}
+
+#[test]
+fn restoring_before_the_first_tick_stages_start_again() {
+    let (_folder, mut rules, mut scene) = setup(&with_start_object());
+    let mut host = Player(vec![("right", 1)], vec![]);
+    let before = scene.entities.clone();
+    let saved = rules.save();
+    rules.tick(&mut scene, &mut host).unwrap();
+    let after = scene.entities.clone();
+    rules.restore(&saved, &mut scene).unwrap();
+    assert_eq!(scene.entities, before);
+    rules.tick(&mut scene, &mut host).unwrap();
+    assert_eq!(scene.entities, after);
+}
+
+#[test]
+fn a_standalone_moment_keeps_effect_targets() {
+    let source = with_start_object().replace(
+        "return world",
+        "world.out.push(Amper.play(0, \"idle\"))\n  return world",
+    );
+    let (_folder, mut rules, mut scene) = setup(&source);
+    scene.entities.clear();
+    let mut host = Player::default();
+    rules.tick_alone(&mut host).unwrap();
+    let saved = rules.save();
+    rules.restore(&saved, &mut scene).unwrap();
+    rules.tick_alone(&mut host).unwrap();
+    assert_eq!(
+        host.1,
+        vec![("made-0-0".into(), Effect::Animate("idle".into())); 2]
+    );
+}

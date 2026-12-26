@@ -24,7 +24,7 @@
 mod code;
 mod table;
 mod view;
-use amper_edit::{Component, SceneAdapter};
+use amper_edit::{Component, Document, JsonScene, SceneAdapter};
 use amper_physics::{
     Snapshot, World,
     character::Character,
@@ -38,7 +38,7 @@ pub use koob::{Engine, Quick, Script, Value};
 use std::{
     collections::BTreeSet,
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
 };
 use table::Table;
 pub use view::Pose;
@@ -89,6 +89,8 @@ pub struct Rules {
     view: View,
     tables: Arc<[Table]>,
     reach: Arc<Mutex<Reach>>,
+    // Before the first tick the scene has yet to be supplied.
+    initial: Arc<OnceLock<Document>>,
     /// Signals from outside since the last step.
     signals: BTreeSet<String>,
 }
@@ -106,6 +108,7 @@ struct Step {
 /// there until one of them changes.
 #[derive(Clone)]
 pub struct Moment {
+    initial: Option<Arc<OnceLock<Document>>>,
     generation: Arc<()>,
     world: Value,
     signals: BTreeSet<String>,
@@ -179,6 +182,7 @@ impl Rules {
         let script = code.script(engine(&reach))?;
         Ok(Self {
             generation: Arc::new(()),
+            initial: Arc::default(),
             tables: tables(&script)?.into(),
             world: script.call("start", [])?,
             view: View::default(),
@@ -196,11 +200,14 @@ impl Rules {
     pub fn poll(&mut self) -> Result<bool, Error> {
         let old = &self.world;
         let next = self.script.reload_with(|script| {
-            let tables = tables(script)?;
+            let mut tables = tables(script)?;
             let fresh = script.call("start", [])?;
             let mut world = script.adopt_into(old, Some(fresh))?;
-            for table in &tables {
+            for table in &mut tables {
                 table.adopt(old, &mut world, script)?;
+                if let Some(previous) = self.tables.iter().find(|t| t.row == table.row) {
+                    table.remember(&world, previous)?;
+                }
             }
             Ok((world, Arc::<[Table]>::from(tables)))
         });
@@ -240,6 +247,7 @@ impl Rules {
     pub fn save(&self) -> Moment {
         Moment {
             generation: self.generation.clone(),
+            initial: (!self.view.started).then(|| self.initial.clone()),
             world: self.world.clone(),
             signals: self.signals.clone(),
             tables: self.tables.clone(),
@@ -254,15 +262,26 @@ impl Rules {
             return Err(Error("this moment belongs to different rules".into()));
         }
         let world = moment.world.clone();
-        let names = world.read("scene.names", "")?;
-        self.view.publish(
-            &world,
-            Some(names),
-            &mut self.tables,
-            scene,
-            Some(&moment.tables),
-        )?;
-        self.reach.lock().unwrap().names = self.view.names();
+        let mut tables = moment.tables.clone();
+        let names = if let Some(initial) = &moment.initial {
+            // Standalone ticks can name objects before the first scene pull.
+            let names = world.read("scene.names", "")?;
+            if let Some(doc) = initial.get() {
+                view::commit(JsonScene::new(Default::default(), doc.clone()), scene)?;
+            }
+            self.view = View::default();
+            // The next first tick fills the cell. If this one is full, it belongs to an earlier start.
+            self.initial = match initial.get() {
+                Some(_) => Arc::default(),
+                None => initial.clone(),
+            };
+            names
+        } else {
+            self.view.restore(&world, &mut tables, scene)?;
+            self.view.names()
+        };
+        self.tables = tables;
+        self.reach.lock().unwrap().names = names;
         self.world = world;
         self.signals.clone_from(&moment.signals);
         Ok(())
@@ -284,8 +303,14 @@ impl Rules {
             self.prepare(scene, host)
         } else {
             let mut staged = view::stage(scene);
+            let initial = (Arc::strong_count(&self.initial) > 1 && self.initial.get().is_none())
+                .then(|| staged.entities.clone());
             self.prepare(&mut staged, host).and_then(|step| {
                 view::commit(staged, scene)?;
+                if let Some(doc) = initial {
+                    let _ = self.initial.set(doc);
+                }
+                self.initial = Arc::default();
                 Ok(step)
             })
         };
@@ -306,13 +331,8 @@ impl Rules {
             self.reach.lock().unwrap().names = self.view.names();
         }
         let step = self.advance(host)?;
-        self.view.publish(
-            &step.world,
-            step.names.clone(),
-            &mut self.tables,
-            scene,
-            None,
-        )?;
+        self.view
+            .publish(&step.world, step.names.clone(), &mut self.tables, scene)?;
         Ok(step)
     }
 
@@ -400,7 +420,10 @@ impl Rules {
             world.write("scene.signals", "", signals.into_iter().collect())?;
         }
         let tick = world.get("scene.tick")?.int();
-        world.set("scene.tick", tick + 1)?;
+        let tick = tick
+            .checked_add(1)
+            .ok_or_else(|| Error("scene.tick overflow".into()))?;
+        world.set("scene.tick", tick)?;
         Ok(Step {
             world,
             names,
@@ -416,7 +439,10 @@ impl Rules {
     pub fn component(&self, row: &str, fields: &[&str]) -> Result<Component, Error> {
         let table = self.tables.iter().find(|table| table.row == row);
         let missing = || Error(format!("the World has no list of {row}"));
-        table.ok_or_else(missing)?.component(&self.script, fields)
+        let result = table.ok_or_else(missing)?.component(&self.script, fields);
+        // Previewing a constructor in the inspector must not move a character.
+        self.undo_physics();
+        result
     }
 
     /// The pose of every object by number, for a renderer that reads them all.
@@ -446,8 +472,14 @@ fn tables(script: &Script) -> Result<Vec<Table>, String> {
             return Err(format!("World needs {name}: {kind}"));
         }
     }
-    // Even an empty column checks the command's fields and enum cases.
-    script.make("World")?.read::<view::Command>("out", "")?;
+    // The tick counter is read as an integer, and poses cross as arrays.
+    // Even empty columns check the field names, order and enum cases.
+    let world = script.make("World")?;
+    if !matches!(world.get("scene.tick")?, Value::Int(_)) {
+        return Err("Scene needs tick: int".into());
+    }
+    world.read::<view::Place>("scene.places", "")?;
+    world.read::<view::Command>("out", "")?;
     Table::all(script)
 }
 
