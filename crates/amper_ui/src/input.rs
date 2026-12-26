@@ -1618,6 +1618,32 @@ mod tests {
     }
 
     #[test]
+    fn a_finger_on_a_list_inside_a_coasting_page_stops_the_page() {
+        use TouchPhase::{Ended, Moved, Started};
+        let row = r#"{"button":{"on":{"activate":"buy"},"style":{"size":[800,300],"shrink":0}}}"#;
+        let mut phone = Phone::new(&format!(
+            r#"{{"scroll":{{"momentum":true,"style":{{"size":["100%","100%"]}},"children":[{{"box":{{"id":"page","style":{{"size":["100%","auto"],"flex":"column"}},"children":[
+                {row},
+                {{"scroll":{{"style":{{"size":[800,600],"shrink":0}},"children":[{{"box":{{"style":{{"size":["100%","auto"],"flex":"column"}},"children":[{row},{row},{row}]}}}}]}}}},
+                {{"box":{{"style":{{"size":[800,4000],"shrink":0}}}}}}]}}}}]}}}}"#
+        ));
+        let at = |y| Vec2::new(100., y);
+        phone.frame(&[(1, Started, at(130.))]);
+        phone.frame(&[(1, Moved, at(90.))]);
+        phone.frame(&[(1, Moved, at(50.)), (1, Ended, at(50.))]);
+        phone.frame(&[]);
+
+        // One of the inner rows is under the finger, at rest itself.
+        let mut fired = phone.frame(&[(1, Started, at(200.))]);
+        let stopped = phone.at("page").y;
+        fired += phone.frame(&[]);
+        fired += phone.frame(&[(1, Ended, at(200.))]);
+        assert_eq!((fired, phone.at("page").y), (0, stopped));
+        phone.frame(&[(1, Started, at(200.))]);
+        assert_eq!(phone.frame(&[(1, Ended, at(200.))]), 1, "the next tap");
+    }
+
+    #[test]
     fn a_list_coasts_when_the_last_move_and_the_lift_share_a_frame() {
         let mut ui = Ui::default();
         let screen = ui.load_screen(&DataPath::from_bytes(

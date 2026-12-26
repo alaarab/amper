@@ -3922,6 +3922,14 @@ impl Ui {
         )
     }
 
+    /// The nearest list still coasting visibly, `p` itself or one around it.
+    fn coasting(&self, p: Placed) -> Option<Placed> {
+        let limit = STILL_COASTS * self.scale_factor;
+        std::iter::once(p)
+            .chain(self.scroll_ancestors(p))
+            .find(|&list| list.enabled && self.instance(list).velocity.abs() > limit)
+    }
+
     /// Scrolls each container around `p` until its rect is in view, nearest container first.
     fn reveal(&mut self, p: Placed) {
         let mut rect = p.rect;
@@ -4783,8 +4791,7 @@ impl Ui {
                 // A disabled row still scrolls its list.
                 .filter(|list| list.enabled);
                 if self.finger.is_some()
-                    && let Some(list) = target
-                    && self.instance(list).velocity.abs() > STILL_COASTS * self.scale_factor
+                    && let Some(list) = self.coasting(p)
                 {
                     // The finger stops the list, or drags it on, and presses nothing.
                     self.screen_mut(list.screen).dom.instances[list.i].velocity = 0.;
