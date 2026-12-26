@@ -262,17 +262,21 @@ impl Rules {
             return Err(Error("this moment belongs to different rules".into()));
         }
         let world = moment.world.clone();
-        if let Some(initial) = &moment.initial {
+        let names = if let Some(initial) = &moment.initial {
+            // Standalone ticks can name objects before the first scene pull.
+            let names = world.read("scene.names", "")?;
             if let Some(doc) = initial.get() {
                 view::commit(JsonScene::new(Default::default(), doc.clone()), scene)?;
             }
             self.view = View::default();
             self.initial = initial.clone();
+            names
         } else {
             self.view.restore(&world, &moment.tables, scene)?;
-        }
+            self.view.names()
+        };
         self.tables = moment.tables.clone();
-        self.reach.lock().unwrap().names = self.view.names();
+        self.reach.lock().unwrap().names = names;
         self.world = world;
         self.signals.clone_from(&moment.signals);
         Ok(())
