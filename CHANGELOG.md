@@ -108,8 +108,8 @@ change a JSON key.
 - Code that lists every field of `Settings` can still construct it.
 - Replacing `cx.settings` while keeping the live display now preserves the player's original choice.
 - Switching back to a fallback mode through direct saves no longer brings back an earlier fullscreen choice.
-- With hot reload, a screen saved while the time controls pause or slow the game appears at once. A cue file saved
-  together with a new effect or impact preset that it names is loaded, and no longer refused until it is saved again.
+- Screen edits reload at the usual speed while play is paused or slowed.
+- A cue can use an effect or a newly added impact preset saved in the same frame.
 - A damaged settings file is kept as `settings.json.bad` when the previous save replaces it at startup.
 - A manual render scale recovered from a backup can be saved once storage is writable again.
 - The mouse wheel over a list with nothing to scroll moves the page around it. It did nothing there.

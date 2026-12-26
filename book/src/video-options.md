@@ -78,10 +78,10 @@ that order. Closing before the first scene leaves direct saves on disk.
    updates the choice for each window setting you change. A fresh `Settings::load`
    reads the saved choice. Monitors with the same name use the saved index as a
    tie-breaker and keep the name for later starts.
-   To keep a fallback, cycle the control back to Auto or
-   Borderless and select Apply. Reset also selects the defaults for these controls
-   where the page lets you edit them. When a larger window fits again it opens at
-   the chosen size, unless you dragged it to another size in the meantime.
+   To keep a fallback, cycle the control back to Auto or Borderless and select Apply.
+   Reset also selects the defaults for these controls where the page lets you edit them.
+   When a larger window fits again it opens at the chosen size, unless you dragged it
+   to another size in the meantime.
    A maximized window follows the new monitor's scale without requesting its old pixel size.
    Only a new window mode, resolution or monitor moves or resizes a window. Every other
    change leaves it as it is.
@@ -193,9 +193,8 @@ for the fitted monitor, mode and framebuffer. The monitor is the output
 chosen by the fitter. The window system may place the window elsewhere.
 You can save audio or input changes with `cx.settings.save(key)` during a trial.
 A smaller monitor in a preview leaves the saved resolution alone, even on timeout.
-After Keep, the next
-callback sees the new confirmed preferences. Save the live settings your
-callback receives. Saving a copy kept from an earlier frame overwrites newer
+After Keep, the next callback sees the new confirmed preferences.
+Save the live settings your callback receives. Saving a copy kept from an earlier frame overwrites newer
 choices, including a display the player has since kept.
 
 Only keeping a change made on this page creates `"video": 1` inside `display`.
