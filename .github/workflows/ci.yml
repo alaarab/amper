@@ -57,3 +57,65 @@ jobs:
         run: cargo test --locked --release -p amper_core --lib --test simd_parity --target wasm32-wasip1 --config .cargo/simd.toml
       - run: cargo build --locked -p amper_client --target wasm32-unknown-unknown --features net,webgpu --config .cargo/simd.toml
       - run: cargo build --locked -p amper_client --target wasm32-unknown-unknown --features net,webgl2
+
+  # The two phone jobs only lint. They link nothing, so they need no app, signing or device. Clippy also takes the
+  # engine crates that amper_client pulls in. `net` and `intro` are what a phone game turns on beside the defaults.
+  android:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+      # A key of its own: the crates for a phone are not those the job above downloads.
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: cargo-android-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+      # Two build scripts compile C for the target: `ring` (TLS of the native network client) and `android-activity`
+      # (the glue of NativeActivity, some of it C++). Both take the compiler and archiver from here, for Android 8
+      # (API 26) as `amper export android` does with cargo-ndk. The NDK is the runner image's own.
+      - name: Install the target and select the NDK's compiler
+        run: |
+          rustup toolchain install
+          rustup target add aarch64-linux-android
+          tools="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          "$tools/aarch64-linux-android26-clang" --version
+          {
+            echo "CC_aarch64_linux_android=$tools/aarch64-linux-android26-clang"
+            echo "CXX_aarch64_linux_android=$tools/aarch64-linux-android26-clang++"
+            echo "AR_aarch64_linux_android=$tools/llvm-ar"
+          } >> "$GITHUB_ENV"
+      - run: cargo clippy --locked -p amper_client --lib --features net,intro --target aarch64-linux-android -- -D warnings
+      # On its own, because an example brings the development dependencies and their features along.
+      - name: Lint the starter that the export packages
+        run: cargo clippy --locked -p amper_client --example hello_window_android --features intro --target aarch64-linux-android -- -D warnings
+
+  ios:
+    runs-on: macos-15
+    timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      # The oldest iOS that `amper export ios` builds for.
+      IPHONEOS_DEPLOYMENT_TARGET: "15.0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: cargo-ios-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+      # `ring` compiles C and assembly for the target and finds the iPhone SDK through xcrun. That is why this needs a Mac.
+      - name: Install the target and show the SDK
+        run: |
+          rustup toolchain install
+          rustup target add aarch64-apple-ios
+          xcrun --sdk iphoneos --show-sdk-version
+      - run: cargo clippy --locked -p amper_client --lib --features net,intro --target aarch64-apple-ios -- -D warnings
+      - name: Lint the samples that scripts/ios-app packages
+        run: cargo clippy --locked -p amper_client --example hello_window --example touch_controls --example sign_in --features intro --target aarch64-apple-ios -- -D warnings
