@@ -349,6 +349,9 @@ pub struct Renderer {
     draw_upload_budget: Option<usize>,
     /// There is one at most, so only one model is on both sides at once.
     half_model: Option<HalfModel>,
+    /// Models published again before all of the last version was uploaded. Until they are
+    /// unloaded they go in one piece: one that changes in every frame would never be complete.
+    restarted: Vec<ModelId>,
     /// Textures whose pixels the uploads in steps no longer need.
     texture_uploads: Vec<(ModelId, u64, u32)>,
     counted_pipelines: (usize, f64),
@@ -1714,6 +1717,7 @@ impl Renderer {
             model_upload_bytes: 0,
             draw_upload_budget: None,
             half_model: None,
+            restarted: Vec::new(),
             texture_uploads: Vec::new(),
             // Setup made these, not a frame.
             counted_pipelines: collector.in_frames(),
@@ -2391,9 +2395,10 @@ impl Renderer {
 
     /// Whether this model is uploaded over several frames: it is above the budget, or began so.
     /// One of up to 4 MiB, a single step, always goes whole. So does a new version of a model
-    /// that is already drawn, which must not vanish.
+    /// that is already drawn, which must not vanish, and a restarted model.
     fn goes_in_steps(&self, assets: &Assets, id: ModelId, budget: usize) -> bool {
         if self.models.contains_key(&id.0)
+            || self.restarted.contains(&id)
             || assets.revision(id).as_ref() == self.failed_models.get(&id.0)
         {
             return false;
@@ -2540,7 +2545,8 @@ impl Renderer {
     /// Limits the bytes of models that the main view's draws upload in one frame. A draw whose
     /// model no longer fits is left out until a later frame has room. A model above the limit and
     /// above 4 MiB uploads over several frames and is drawn once it is complete. Without a limit,
-    /// the default, a frame uploads everything it draws.
+    /// the default, a frame uploads everything it draws. A model published again before all of it
+    /// was uploaded goes at once too.
     ///
     /// Static worlds, render targets and new revisions of a model that is already drawn upload
     /// at once: a target can be drawn a single time, and a drawn model must not vanish.
@@ -2952,6 +2958,7 @@ impl Renderer {
         if self.half_model.is_none() {
             self.half_model = previous.half_model.take();
         }
+        self.restarted.append(&mut previous.restarted);
         // Queued events keep their order; the revision filters drop any that are now stale.
         for event in previous.stream_deferred.drain(..).rev() {
             self.stream_deferred.push_front(event);
@@ -2970,9 +2977,12 @@ impl Renderer {
     }
 
     fn discard_unloaded(&mut self, assets: &Assets) {
-        let half = self.half_model.as_ref();
-        if half.is_some_and(|half| assets.revision(half.id) != Some(half.revision)) {
-            self.half_model = None;
+        self.restarted.retain(|&id| assets.revision(id).is_some());
+        let replaced = |half: &mut HalfModel| assets.revision(half.id) != Some(half.revision);
+        if let Some(half) = self.half_model.take_if(replaced)
+            && assets.revision(half.id).is_some()
+        {
+            self.restarted.push(half.id);
         }
         let epoch = assets.unload_epoch();
         if self.asset_unload_epoch == epoch {

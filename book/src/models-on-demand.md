@@ -17,8 +17,8 @@ A frame uploads up to 8 MiB of models. Change that with `cx.render.set_upload_bu
 takes several frames: first its textures, in steps of up to 4 MiB, then all its meshes in one frame. The memory of a
 texture is freed as soon as that texture is uploaded, so there is never a full second copy. Nothing draws it, and
 `uploaded` is false, until all of it is there. A model of up to 4 MiB always goes in one piece.
-A new version published before the first is complete starts from the beginning, so keep a model that changes every
-few frames below the budget.
+A model published again before that is done goes in one piece from then on, until you unload it. So keep a model
+that changes every few frames small.
 
 Each vertex, normal and index buffer must fit the device’s buffer size limit. The index buffer
 includes the indices for all uploaded detail levels. If a buffer is too large, the model fails to upload.
@@ -45,7 +45,7 @@ prepare large ones on the loading screen:
 
 - the models of a static world,
 - what a render target draws, because you may draw it only once,
-- a new version of a model that is already on screen,
+- a new version of a model that is already on screen, or whose last version is not complete yet,
 - a model whose textures a material variant uses,
 - models you name in `RenderSetup::prewarm_models` or `cx.shell.prewarm_models`,
 - everything in a capture, and in a headless run unless the game sets a budget.

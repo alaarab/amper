@@ -3314,6 +3314,35 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn a_large_model_published_in_every_frame_is_drawn_from_the_second_on() -> Result<(), Error> {
+        let model = || {
+            let mut model = large_model([200, 80, 20, 255]);
+            model.textures.truncate(1);
+            let level = &mut model.textures[0].mips[0];
+            level.height = 1280;
+            level.bytes = [200, 80, 20, 255].repeat(1024 * 1280);
+            assert_eq!(level.bytes.len(), 5 * MIB);
+            model
+        };
+        let mut whole = large(None, Show::Scene)?;
+        let mut client = large(Some(4 * MIB), Show::Scene)?;
+        for frame in 0..6 {
+            for client in [&mut whole, &mut client] {
+                let id = client.game().id;
+                client.runtime.assets_mut().publish_terrain(id, model());
+                client.step(1);
+            }
+            if frame > 0 {
+                assert_eq!(client.try_screenshot()?, whole.try_screenshot()?, "{frame}");
+            }
+        }
+        assert_eq!(model_uploads(&whole), [1; 6]);
+        assert_eq!(model_uploads(&client), [0, 1, 1, 1, 1, 1]);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn a_large_model_that_left_the_scene_half_way_still_ends_its_upload() -> Result<(), Error> {
         let mut client = large(Some(4 * MIB), Show::Scene)?;
         client.step(1);
@@ -3335,6 +3364,8 @@ mod tests {
 
         const BLUE: [u8; 4] = [20, 40, 220, 255];
         let mut whole = large(None, Show::Scene)?;
+        whole.step(2);
+        let red = whole.try_screenshot()?;
         let id = whole.game().id;
         whole
             .runtime
@@ -3343,16 +3374,22 @@ mod tests {
         whole.step(2);
         let blue = whole.try_screenshot()?;
 
-        // The new version starts from the beginning and takes nothing from the old one.
+        // The new version goes in one piece and takes nothing from the old one.
         let mut client = large(Some(4 * MIB), Show::Ahead)?;
         client.step(2);
         let assets = client.runtime.assets_mut();
         assets.publish_terrain(id, large_model(BLUE));
         assert!(!assets.pixels_released(id));
         client.step(1);
-        assert_eq!(client.assets().cpu_texture_bytes(), 8 * MIB);
+        assert_eq!(client.assets().cpu_texture_bytes(), 0);
+        client.game().show = Show::Scene;
+        client.step(1);
+        assert_eq!(client.try_screenshot()?, blue);
 
         // A new renderer on the same device goes on where the old one was.
+        let mut client = large(Some(4 * MIB), Show::Ahead)?;
+        client.step(1);
+        assert_eq!(client.assets().cpu_texture_bytes(), 8 * MIB);
         let (target, renderer) = client.target.as_mut().expect("real GPU");
         let mut rebuilt =
             Renderer::new(&target.gpu, OFFSCREEN_FORMAT, client.runtime.render_setup())?;
@@ -3364,7 +3401,7 @@ mod tests {
         assert!(client.game().uploaded);
         client.game().show = Show::Scene;
         client.step(1);
-        assert_eq!(client.try_screenshot()?, blue);
+        assert_eq!(client.try_screenshot()?, red);
 
         // Unloaded half way, it leaves nothing that a later draw could find.
         let mut client = large(Some(4 * MIB), Show::Scene)?;
