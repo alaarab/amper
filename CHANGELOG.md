@@ -16,6 +16,7 @@ change a JSON key.
 - Water and wind of a `SceneBatch` no longer jump every 4.5 hours.
 - Older geometry bakes are rejected because a mirrored wall could hide objects through its back face.
 - A thin, sheared object with a negative scale keeps its visible face.
+- Overlapping translucent placements in a cell blend in submission order even when one is mirrored.
 
 ## [0.3.25] - 2026-12-26
 

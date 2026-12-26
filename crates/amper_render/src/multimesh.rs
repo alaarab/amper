@@ -62,6 +62,16 @@ pub struct MultiMesh {
     pub(crate) data: Vec<Placement>,
     pub(crate) chunks: Vec<Chunk>,
 }
+#[test]
+fn mirrored_placements_keep_blend_order_within_a_cell() {
+    let mirror = Affine3A::from_scale(Vec3::new(-1., 1., 1.));
+    let red = Placement::new(mirror, [1., 0., 0., 0.5], [0.; 4]);
+    let blue = Placement::new(Affine3A::IDENTITY, [0., 0., 1., 0.5], [0.; 4]);
+    let mesh = MultiMesh::new([red, blue], 4., 1., 0.);
+    assert_eq!(mesh.chunks.len(), 1);
+    assert!(mesh.data == [red, blue]);
+}
+
 impl MultiMesh {
     /// Radius is measured from the mesh origin. Include animation displacement in padding (world units).
     /// Groups placements into cubic cells of the given side length in world units.
@@ -84,9 +94,8 @@ impl MultiMesh {
         }
         let mut data = Vec::new();
         let mut chunks = Vec::new();
-        for mut group in groups.into_values() {
-            // Mirrored placements draw with other pipelines, so keep them together.
-            group.sort_by_key(|p| amper_assets::occlusion::mirrored(&p.transform()));
+        // Keep blend order within each cell. Scene draws split contiguous winding runs.
+        for group in groups.into_values() {
             let start = data.len() as u32;
             let mut min = Vec3::splat(f32::INFINITY);
             let mut max = -min;
