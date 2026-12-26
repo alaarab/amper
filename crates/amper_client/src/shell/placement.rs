@@ -73,6 +73,15 @@ impl Place {
         }
         let known = |output: &&DisplayOutput| !output.size.contains(&0);
         let mut place = self.clone();
+        // The original size fits again. Only a later drag should take precedence over it.
+        if let Some(size) = asked.size
+            && self.asked.chosen == Some(size)
+            && self.asked.size == Some(self.size)
+        {
+            place.size = size;
+            place.position = None;
+            return Some(place);
+        }
         let chosen = display.monitor.and_then(|index| outputs.get(index));
         let position = self
             .position
@@ -327,6 +336,23 @@ mod tests {
             restored(&placement, &windowed(None, Some((0, "Left"))), &desk()),
             Some(([1411, 803], Some([100, 77])))
         );
+    }
+
+    #[test]
+    fn a_bounded_window_grows_back_unless_the_player_resized_it() {
+        let small = [1920, 1080];
+        let large = [2560, 1440];
+        let used = windowed(Some(small), None);
+        let chosen = windowed(Some(large), Some((1, "Right")));
+        let mut placement = Placement::default();
+        for size in [small, [1400, 800]] {
+            placement.record(&used, Some(large), size, Some([0, 0]), false);
+            let reopened = restored(&placement, &used, &desk()[..1]).unwrap().0;
+            assert_eq!(reopened, size);
+            placement.record(&used, Some(large), reopened, Some([0, 0]), false);
+            let expected = if size == small { large } else { size };
+            assert_eq!(restored(&placement, &chosen, &desk()).unwrap().0, expected);
+        }
     }
 
     #[test]

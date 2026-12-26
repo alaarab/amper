@@ -97,6 +97,7 @@ change a JSON key.
 
 ### Fixed
 
+- A window made smaller to fit a monitor opens at its chosen size again unless the player resized it.
 - Applying Auto or Borderless in Video can replace a saved choice even when that fallback is already in use.
 - Saving during a monitor preview or reverting it keeps the previously chosen resolution.
 - A maximized window that moves to a monitor with another scale no longer replaces the resolution in `settings.display`
