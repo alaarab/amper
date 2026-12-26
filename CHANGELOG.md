@@ -13,6 +13,7 @@ change a JSON key.
   behind the panels made the view too bright.
 - Render targets and the main view share the texture of the same sky panorama. Each converted and kept its own copy, up
   to 64 MiB on High.
+- Browser builds no longer warn that a shared sky panorama cannot cross threads.
 - A gradient or physical sky whose colours fade spreads its reflections and ambient light over six frames, like a moving
   sun. It baked them completely in each frame. Another sky and large steps still show at once.
 

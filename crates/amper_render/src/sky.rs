@@ -512,6 +512,7 @@ fn shared_panorama(
         .find(|(other, edge, _)| other.as_ptr() == Arc::as_ptr(img) && *edge == size)
         .and_then(|(_, _, panorama)| panorama.upgrade());
     known.unwrap_or_else(|| {
+        #[cfg_attr(target_arch = "wasm32", allow(clippy::arc_with_non_send_sync))]
         let panorama = Arc::new(Panorama::new(gpu, img, size));
         shared.push((Arc::downgrade(img), size, Arc::downgrade(&panorama)));
         panorama
