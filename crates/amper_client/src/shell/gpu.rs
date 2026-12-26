@@ -146,8 +146,9 @@ impl DeviceHealth {
         let health = Self::default();
         let state = std::sync::Arc::clone(&health.0);
         device.set_device_lost_callback(move |reason, message| {
-            // Dropping or destroying a device also ends here. That is not a failure
-            // unless someone keeps drawing with it, and then the frame loop reports it.
+            // Destroying a device also ends here. Dropping it does not: wgpu then drops this
+            // callback without a call. So the message of a start that failed and dropped its
+            // device stays the one to report.
             #[cfg(all(target_arch = "wasm32", feature = "webgpu"))]
             amper_graphics("device-lost");
             let message = message.trim();
@@ -172,9 +173,25 @@ impl DeviceHealth {
     }
 
     /// What to report for `error`. A failed device explains the errors that follow from it, so its
-    /// own message comes first.
-    pub(super) fn explain(&self, error: Error) -> Error {
-        self.check().err().unwrap_or(error)
+    /// own message comes first. The log keeps `error`, which can have a cause of its own.
+    pub(crate) fn explain(&self, error: Error) -> Error {
+        let Err(failure) = self.check() else {
+            return error;
+        };
+        let replaced = error.to_string();
+        if replaced != failure.to_string() {
+            log::error!("reported as a failure of the graphics device: {replaced}");
+        }
+        failure
+    }
+
+    /// `result` of work on this device, or the device's failure. See [`explain`](Self::explain).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn outcome<T>(&self, result: Result<T, Error>) -> Result<T, Error> {
+        match result {
+            Ok(value) => self.check().map(|()| value),
+            Err(error) => Err(self.explain(error)),
+        }
     }
 
     /// The device's first unrecoverable error, if it has one. Costs two atomic loads while healthy.
@@ -1912,6 +1929,33 @@ mod tests {
         });
         let error = health.explain("a frame failed".into());
         assert_eq!(error.to_string(), OUT_OF_MEMORY);
+    }
+
+    #[test]
+    fn a_failed_device_decides_the_outcome_of_its_work() {
+        let health = DeviceHealth::default();
+        assert_eq!(health.outcome(Ok(1)).unwrap(), 1);
+        let failed = || Err::<u32, Error>("a frame failed".into());
+        let error = health.outcome(failed()).unwrap_err();
+        assert_eq!(error.to_string(), "a frame failed");
+        health.0.fail("no memory left".into());
+        for result in [Ok(1), failed()] {
+            let error = health.outcome(result).unwrap_err();
+            assert_eq!(error.to_string(), "no memory left");
+        }
+    }
+
+    #[test]
+    fn dropping_a_device_is_no_failure() -> Result<(), Error> {
+        let instance = vulkan_instance();
+        let Ok(gpu) = pollster::block_on(GpuDevice::new(&instance, None, true)) else {
+            skip("no adapter to drop");
+            return Ok(());
+        };
+        let health = gpu.health.clone();
+        drop(gpu);
+        assert!(health.check().is_ok());
+        Ok(())
     }
 
     #[test]
