@@ -4079,8 +4079,6 @@ impl Ui {
             let by_pointer = self.pressed.is_some() || self.pointer_focus.is_some();
             self.focus_placed(p);
             self.pointer_focus = by_pointer.then_some(node);
-            // The lift does not take it back.
-            self.focus_on_lift = false;
             self.reveal(p);
         } else if let Some(index) = self
             .screens
@@ -4113,6 +4111,8 @@ impl Ui {
         }
         self.screen_mut(p.screen).focus = Some(id);
         self.pointer_focus = None;
+        // A finger that is still down does not take it back when it lifts.
+        self.focus_on_lift = false;
     }
 
     fn focused(&self) -> Option<Placed> {

@@ -355,6 +355,8 @@ change a JSON key.
 - Billboards and particles follow the camera axes even when a combined projection is off centre.
 - Ground picking with an infinite far plane keeps small horizontal offsets far from the world origin.
 - A mirrored camera set with one matrix keeps the correct up direction in custom materials.
+- A finger that lifts no longer takes the focus back from a control that a key or controller chose during the press.
+- A text field stays open when a second finger goes down beside it in the frame in which the first one lifts.
 
 ## [0.3.26] - 2026-12-26
 

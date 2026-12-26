@@ -125,6 +125,7 @@ impl MenuActions {
         let was_editing = ui.is_editing();
         let mut consumed = false;
         let mut starts = input.touches_started().iter();
+        let mut lifted = false;
         // Moves only matter through the edge or the sampled position after them. One by one they
         // would leave a lift without the travel that lets a list coast.
         let edges_in_order = || input.pointer_events().iter().filter(|e| e.button.is_some());
@@ -155,11 +156,16 @@ impl MenuActions {
                 } else if !down && edges.released > 0 {
                     edges.released -= 1;
                     consumed |= ui.input(UiInput::Release);
+                    lifted |= event.touch.is_some();
                 }
             }
         }
-        for touch in starts {
-            ui.finger_down(touch.position);
+        // A finger that went down beside a held control dismisses nothing, also when the control
+        // was let go in the same frame.
+        if !lifted {
+            for touch in starts {
+                ui.finger_down(touch.position);
+            }
         }
         ui.set_finger(input.pointer_touch());
         let cursor = input.cursor_pixels();
@@ -1542,6 +1548,35 @@ mod tests {
         assert!(phone.ui.is_editing());
         phone.frame(&[(1, Ended, go)]);
         assert!(phone.ui.is_editing(), "the game's choice stays");
+    }
+
+    #[test]
+    fn a_lift_leaves_the_focus_that_a_key_moved_during_the_press() {
+        use TouchPhase::{Ended, Started};
+        let mut phone = Phone::new(CENTRED);
+        phone.edit("pass");
+        let go = phone.at("go");
+        phone.frame(&[(1, Started, go)]);
+        for backwards in [false, true] {
+            assert!(phone.ui.input(UiInput::Tab { backwards }));
+        }
+        assert!(phone.ui.is_editing());
+        phone.frame(&[(1, Ended, go)]);
+        assert!(phone.ui.is_editing(), "the field that Tab chose");
+    }
+
+    #[test]
+    fn a_second_finger_in_the_frame_of_the_lift_leaves_the_field_open() {
+        use TouchPhase::{Ended, Started};
+        let empty = Vec2::splat(10.);
+        let mut phone = Phone::new(CENTRED);
+        let pass = phone.at("pass");
+        phone.frame(&[(1, Started, pass)]);
+        phone.frame(&[(2, Started, empty), (1, Ended, pass)]);
+        assert!(phone.ui.is_editing());
+        phone.frame(&[(2, Ended, empty)]);
+        phone.frame(&[(3, Started, empty)]);
+        assert!(!phone.ui.is_editing(), "a finger of its own closes it");
     }
 
     #[test]
