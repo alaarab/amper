@@ -327,6 +327,8 @@ metallic respectively. Occlusion uses red and affects only indirect light.
 A tangent-space normal uses `normal_scale`. Emission uses the emissive
 factor times strength and works automatically in PBR. Keep factors at one
 where a texture should supply the entire value. Each map can use UV0 or UV1.
+Bake texture offsets, rotation and scale into those coordinates before export.
+The importer ignores `KHR_texture_transform` and names affected materials in `Model::warnings`.
 
 Set shading before packing to preserve the choice on disk. Older packs and
 fresh imports default to stylized shading. Both modes use the stock passes

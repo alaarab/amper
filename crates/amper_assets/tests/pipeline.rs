@@ -1373,6 +1373,53 @@ fn animation_extras_and_sidecar_share_the_packed_schedule() {
 }
 
 #[test]
+fn ignored_texture_transforms_warn_once_per_affected_material() {
+    let mut png = Vec::new();
+    let mut encoder = png::Encoder::new(&mut png, 1, 1);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder
+        .write_header()
+        .unwrap()
+        .write_image_data(&[128, 128, 255, 255])
+        .unwrap();
+    let transformed = json!({"index":0,"extensions":{"KHR_texture_transform":{"scale":[2,2]}}});
+    let mut doc = json!({
+        "asset":{"version":"2.0"}, "extensionsUsed":["KHR_texture_transform"],
+        "buffers":[{"byteLength":png.len()}],
+        "bufferViews":[{"buffer":0,"byteLength":png.len()}],
+        "images":[{"bufferView":0,"mimeType":"image/png"}], "textures":[{"source":0}],
+        "materials":[
+            {"name":"Plain","emissiveTexture":{"index":0}},
+            {"name":"Tiles","pbrMetallicRoughness":{"baseColorTexture":transformed},
+             "emissiveTexture":transformed},
+            {"name":"Grain","normalTexture":transformed},
+            {"occlusionTexture":transformed}
+        ]
+    });
+    let warnings = |doc: &Value| {
+        import(&glb(doc.clone(), png.clone()), None, |_| unreachable!())
+            .unwrap()
+            .warnings
+    };
+    for listed in [true, false] {
+        if !listed {
+            doc["extensionsUsed"] = json!([]);
+        }
+        let messages = warnings(&doc);
+        assert_eq!(messages.len(), 3);
+        for (warning, name) in messages.iter().zip(["Tiles", "Grain", "Material 3"]) {
+            assert!(warning.contains(name) && warning.contains("KHR_texture_transform"));
+        }
+    }
+    doc["materials"].as_array_mut().unwrap().truncate(1);
+    assert!(warnings(&doc).is_empty());
+    doc["extensionsUsed"] = json!(["KHR_texture_transform"]);
+    let messages = warnings(&doc);
+    assert_eq!(messages.len(), 1);
+    assert!(messages[0].contains("Plain") && messages[0].contains("KHR_texture_transform"));
+}
+
+#[test]
 fn gltf_material_preserves_pbr_maps_and_uv_sets() {
     use amper_assets::{Shading, Wrap};
     let doc = json!({

@@ -127,7 +127,7 @@ impl ParsedGlb {
         validate_views(&document, &buffers)?;
         let data = |index| buffers.get(index).map(Vec::as_slice);
         let nodes = Nodes::new(&document)?;
-        let mut warnings = Vec::new();
+        let mut warnings = texture_transform_warnings(&document);
         let skin_count = document.skins().len();
         if skin_count > 1 {
             return Err("a model can contain at most one skin".into());
@@ -534,6 +534,48 @@ fn build_skin<'a>(
         indices,
         motion_bone,
     ))
+}
+
+fn texture_transform_warnings(document: &Document) -> Vec<String> {
+    const TRANSFORM: &str = "KHR_texture_transform";
+    let mut warnings = Vec::new();
+    for (index, material) in document.materials().enumerate() {
+        let pbr = material.pbr_metallic_roughness();
+        let transformed = [
+            pbr.base_color_texture(),
+            pbr.metallic_roughness_texture(),
+            material.emissive_texture(),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|info| info.extension_value(TRANSFORM).is_some())
+            || material
+                .normal_texture()
+                .is_some_and(|info| info.extension_value(TRANSFORM).is_some())
+            || material
+                .occlusion_texture()
+                .is_some_and(|info| info.extension_value(TRANSFORM).is_some());
+        if transformed {
+            let name = material
+                .name()
+                .filter(|name| !name.is_empty())
+                .map_or_else(|| index.to_string(), str::to_owned);
+            warnings.push(format!("Material {name} ignores {TRANSFORM}"));
+        }
+    }
+    if warnings.is_empty() && document.extensions_used().any(|ext| ext == TRANSFORM) {
+        // A declaration alone cannot identify a binding in a multi-material file.
+        let materials = &document.as_json().materials;
+        let name = match materials.as_slice() {
+            [only] => only.name.as_deref().filter(|name| !name.is_empty()),
+            _ => None,
+        };
+        warnings.push(match name {
+            Some(name) => format!("Material {name} declares {TRANSFORM}, which is ignored"),
+            None => format!("The model declares {TRANSFORM}, which is ignored"),
+        });
+    }
+    warnings
 }
 
 fn materials(document: &Document) -> (Vec<Material>, Vec<(usize, TextureUsage)>) {
