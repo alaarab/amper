@@ -19,6 +19,11 @@ change a JSON key.
   family, weight and style. The width of a face counts too, and loading a name again repoints it in that case as well.
 - Text with fallback fonts whose `font` is a family name, or empty for the default face, takes every letter from that
   font first. Digits and spaces came from the first fallback that had them.
+- World labels, bars and numbers no longer pile up in memory while the window is minimized or covered, or in
+  `Headless::fast_forward`, and no longer all appear at once afterwards. What a game submits in such a frame is dropped,
+  so a damage number that starts while the window is hidden can be missing unless the game submits it again.
+- Loading a font file again, for example when the language changes, no longer keeps another copy of it in memory.
+- On Windows with D3D12, a full shader store deletes its oldest shaders instead of never saving a new one again.
 
 ## [0.3.25] - 2026-12-26
 

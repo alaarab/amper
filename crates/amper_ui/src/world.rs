@@ -521,6 +521,12 @@ impl WorldUi {
         );
     }
 
+    /// Drops what was submitted for this frame. The client calls it in a frame that does not
+    /// update the UI, so that nothing piles up until the next one that does.
+    pub fn discard_immediate(&mut self) {
+        self.pending.clear();
+    }
+
     pub(crate) fn advance(&mut self) {
         std::mem::swap(&mut self.pending, &mut self.visible);
         self.pending.clear();
