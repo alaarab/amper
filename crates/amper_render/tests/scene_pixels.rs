@@ -3299,6 +3299,35 @@ fn capture_classes_and_effects_share_the_scene_clip() -> Result<(), Error> {
 }
 
 #[test]
+fn debug_views_do_not_return_the_previous_capture_mask() -> Result<(), Error> {
+    use amper_render::DebugView;
+
+    let (device, queue) = device()?;
+    let gpu = GpuCx::new(&device, &queue);
+    let mut setup = RenderSetup::default();
+    setup.register_model(GROUND, primitives::plane());
+    setup.set_capture_class(GROUND, [255, 0, 0]);
+    let mut renderer = Renderer::new(&gpu, FORMAT, Preset::High, &setup)?;
+    let mut scene = ground(Look::default());
+    for view in [
+        DebugView::Off,
+        DebugView::Albedo,
+        DebugView::Off,
+        DebugView::ShadowMap0,
+        DebugView::Off,
+    ] {
+        scene.set_debug_view(view);
+        frame(&gpu, &mut renderer, &scene, 0.)?;
+        assert_eq!(
+            renderer.capture_mask().is_some(),
+            view == DebugView::Off,
+            "{view:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn skinned_targets_rebind_after_standalone_bake_change() -> Result<(), Error> {
     use amper_render::{MainView, TargetBatchItem, TargetFrame};
     let (device, queue) = device()?;

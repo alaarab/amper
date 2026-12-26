@@ -333,6 +333,7 @@ the frame is usually the same one the player takes.
 Use `RenderSetup::set_capture_class` to tag models, then read the mask with
 `Headless::screenshot_mask`. The mask uses the internal scene resolution.
 Model classes and effect coverage both follow `Scene::viewport_clip`.
+Debug views skip the mask pass, so `screenshot_mask` returns `Ok(None)` for those frames.
 
 ### Time a headless frame
 

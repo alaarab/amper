@@ -3724,6 +3724,14 @@ impl Renderer {
         }
         stats.record_cpu(FrameStage::Prep, prep.elapsed().saturating_sub(vfx_prep));
 
+        // Both debug paths return before the capture pass, but can reuse its targets.
+        if let Some(mask) = self
+            .targets
+            .as_mut()
+            .and_then(|targets| targets.mask.as_mut())
+        {
+            mask.valid = normal_frame;
+        }
         let recording = amper_debug::active() && normal_frame && !self.warming;
         if !recording && !self.explicit_timings {
             self.timings = None;
@@ -5795,7 +5803,8 @@ impl Renderer {
 
     /// Class mask for the last submitted frame, at internal scene resolution.
     pub fn capture_mask(&self) -> Option<&Texture> {
-        self.targets.as_ref()?.mask.as_ref().map(|mask| &mask.image)
+        let mask = self.targets.as_ref()?.mask.as_ref()?;
+        mask.valid.then_some(&mask.image)
     }
 
     fn pass_labels(&self) -> [&'static str; 13] {
@@ -7631,6 +7640,7 @@ struct Targets {
 }
 
 struct MaskTarget {
+    valid: bool,
     image: Texture,
     view: TextureView,
     depth: TextureView,
@@ -7652,6 +7662,7 @@ impl MaskTarget {
             })
         );
         Self {
+            valid: false,
             view: image.create_view(&Default::default()),
             depth: target(device, "mask depth", size, depth, 1, TextureUsages::empty()),
             image,
