@@ -1322,6 +1322,8 @@ struct App<G, F> {
     #[cfg(target_arch = "wasm32")]
     present_proxy: EventLoopProxy<Wake>,
     settings: Option<Settings>,
+    /// Owns the session that saves look up. In the browser nothing else reads it.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     window_session: Option<Rc<RefCell<WindowSession>>>,
     saved_display: bool,
     /// The audio device, opening since before the window. The game's runtime takes it.
