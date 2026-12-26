@@ -471,13 +471,16 @@ fn terrain_submission_keeps_overlapping_chunks() {
     assert_eq!(field.update_ground(None, true), 1);
 }
 
+#[cfg(test)]
+type Voxels = Vec<[u32; 2]>;
+
 /// Draws one frame, which uploads the picture of a model and leaves its meshes for the next.
 /// Returns the voxels of the model before and after it, and whether pixels are gone.
 #[cfg(test)]
 fn half_uploaded(
     preset: crate::Preset,
     volume: bool,
-) -> Result<([Vec<[u32; 2]>; 2], bool), amper_client_core::Error> {
+) -> Result<([Voxels; 2], bool), amper_client_core::Error> {
     use crate::renderer::{Renderer, shared_texture_tests as views};
     use amper_assets::{
         AlphaMode, BlockEncoder, Material, Mip, RustBlockEncoder, Texture, TextureFormat,

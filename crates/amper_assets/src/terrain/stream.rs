@@ -95,10 +95,12 @@ fn write_then_publish(
     finish: impl FnOnce(&fs::File) -> io::Result<()>,
 ) -> io::Result<()> {
     let tmp = path.with_extension("tmp");
-    let mut output = fs::File::create(&tmp)?;
-    output.write_all(&serde_json::to_vec(data)?)?;
-    finish(&output)?;
-    drop(output);
+    // Windows cannot rename a file that is still open.
+    {
+        let mut output = fs::File::create(&tmp)?;
+        output.write_all(&serde_json::to_vec(data)?)?;
+        finish(&output)?;
+    }
     fs::rename(tmp, path)
 }
 impl Index {
