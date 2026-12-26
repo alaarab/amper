@@ -359,7 +359,11 @@ impl Rules {
             let n = usize::try_from(thing).unwrap_or(usize::MAX);
             let mut names = [&reach.names, &old].into_iter().filter_map(|v| v.get(n));
             let name = names.find(|name| !name.is_empty());
-            host.effect(name.map_or("", String::as_str), effect);
+            match name {
+                Some(name) => host.effect(name, effect),
+                None if thing < 0 => host.effect("", effect),
+                None => host.vacant(effect),
+            }
         }
         Ok(())
     }

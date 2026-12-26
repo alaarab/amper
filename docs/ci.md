@@ -1,6 +1,6 @@
 # CI
 
-GitHub Actions checks every push and PR on Ubuntu with the repository
+GitHub Actions checks every PR and every push to `engine` on Ubuntu with the repository
 toolchain. Mesa supplies software Vulkan. The heavy pipeline covers pinned
 rendering checks, the full gate, Windows hardware, browser backends, FXC
 and a downstream build. See [Heavy CI setup](releases.md#heavy-ci-setup).
