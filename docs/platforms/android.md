@@ -51,6 +51,45 @@ version. Games can embed startup data the same way or provide their own
 ordinary files in a readable directory. Clipboard operations stay within
 the app. The proof covers building, packaging and signing for both ABIs.
 Rendering, audio and lifecycle behavior on an emulator or device still need
-runtime verification. Winit permits one event loop per Android process, so
-relaunch after full activity destruction in a surviving process is a known
-limitation.
+runtime verification.
+
+## Changes of the device
+
+By default Android restarts an activity when a keyboard or controller connects,
+dark mode switches on, the window is split or folded, or the text size,
+language or wallpaper colors change. A game does not survive that: winit
+permits one event loop per process. The exporter and the starter script
+therefore name these changes in `android:configChanges`, and the game keeps
+running. In a manifest of your own, use the same list on the activity:
+
+```xml
+android:configChanges="assetsPaths|colorMode|density|fontScale|fontWeightAdjustment|grammaticalGender|keyboard|keyboardHidden|layoutDirection|locale|mcc|mnc|navigation|orientation|screenLayout|screenSize|smallestScreenSize|touchscreen|uiMode"
+```
+
+`assetsPaths` stands for the wallpaper colors and needs SDK platform 36 to build.
+Without it the starter script still restarts on that change.
+
+The shell follows a new window size. It does not read the system's
+language, text size, bold text or dark mode, so the game keeps its own settings.
+
+Android can still destroy the activity on its own, for example with "Don't keep
+activities" in the developer options. The game then stops responding, and
+Android ends it or offers to close it. What the game saved in
+`Game::suspended` is kept. A process that Android ends in the background is
+no problem: the next start is a new one. After the game quits by itself, a
+start in the same process, if Android kept it, fails.
+
+## Back
+
+Android's Back button and gesture press and release `Escape` in the action map.
+Bind `Escape` to the action that opens and closes the game's menu. Back does
+not leave the app by itself, so give the menu a way out. While the on-screen
+keyboard is open, Android offers Back to the keyboard first, which closes it.
+
+For an app that targets API 36, Android 16 no longer sends this key unless the
+manifest sets `android:enableOnBackInvokedCallback="false"` on the activity.
+The exporter and the starter script do. Add it to a manifest of your own.
+
+## Controllers
+
+There is no controller support on Android yet.

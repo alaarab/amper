@@ -2063,6 +2063,15 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
                 live.runtime.audio_mut().stop(voice, 0.15);
             }
         }
+        // Winit drops a resize that comes while the activity is paused, as when the screen is split.
+        #[cfg(target_os = "android")]
+        {
+            let size = display::drawable_size(window);
+            if size != live.surface.size && !size.contains(&0) {
+                live.discard_image();
+                live.surface.resize(size, window);
+            }
+        }
         // A lost device draws nothing and cannot be revived. Stop with its message.
         live.surface.gpu.health.check()?;
         #[cfg(target_arch = "wasm32")]

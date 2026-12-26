@@ -229,22 +229,80 @@ pub(crate) fn is_perspective(view_projection: Mat4) -> bool {
     view_projection.row(3).truncate() != Vec3::ZERO
 }
 
-impl CameraFrame {
-    /// `view` takes world to view space. Without it the axes come from `view_projection`,
-    /// which is exact for a projection centred on the view axis.
-    pub(crate) fn new(view_projection: Mat4, view: Option<Mat4>) -> Self {
-        let basis = view.unwrap_or(view_projection);
-        let right = basis.row(0).truncate().normalize_or(Vec3::X);
-        let back = right.cross(basis.row(1).truncate()).normalize_or(Vec3::Z);
+/// Whether a perspective view has its far plane at infinity: depth 1 is then no place.
+pub(crate) fn is_endless(view_projection: Mat4) -> bool {
+    let (z, w) = (view_projection.row(2), view_projection.row(3));
+    is_perspective(view_projection) && z.truncate() == w.truncate()
+}
+
+/// Where a perspective view shows the point `ndc` once its clip W is `w`. W grows evenly with the
+/// distance in front of the camera and is zero at the eye. It does not need a far plane.
+pub(crate) fn point_at_w(view_projection: Mat4, ndc: glam::Vec2, w: f32) -> Vec3 {
+    let rows = [0, 1, 3].map(|row| view_projection.row(row));
+    let axes = rows.map(|row| row.truncate());
+    let offset = Vec3::from_array(rows.map(|row| row.w));
+    glam::Mat3::from_cols_array_2d(&axes.map(|axis| axis.to_array()))
+        .transpose()
+        .inverse()
+        * (ndc.extend(1.0) * w - offset)
+}
+
+/// Use the supplied view unchanged or derive it from the combined matrix and any known eye.
+/// Identity if the matrix has no inverse.
+pub(crate) fn view_or_derived(
+    given: Option<Mat4>,
+    view_projection: Mat4,
+    eye: Option<Vec3>,
+) -> Mat4 {
+    let derive = || {
+        let across = view_projection.row(0).truncate();
         let perspective = is_perspective(view_projection);
+        let forward = if perspective {
+            view_projection.row(3).truncate().normalize()
+        } else {
+            let axis = across.cross(view_projection.row(1).truncate()).normalize();
+            axis * axis.dot(view_projection.row(2).truncate()).signum()
+        };
+        let eye = eye.unwrap_or_else(|| {
+            if perspective {
+                return point_at_w(view_projection, glam::Vec2::ZERO, 0.0);
+            }
+            // Orthographic depth cannot distinguish a camera translation from a shift
+            // of both clipping planes. Keep the origin when it lies on the centre ray.
+            let origin = view_projection.w_axis;
+            if origin.x == 0.0 && origin.y == 0.0 && (0.0..=origin.w).contains(&origin.z) {
+                Vec3::ZERO
+            } else {
+                view_projection.inverse().project_point3(Vec3::ZERO)
+            }
+        });
+        // A projection off the view axis adds some of the view direction to its first row.
+        let right = (across - forward * forward.dot(across)).normalize();
+        // A reflection reverses the cross product but preserves the projected up direction.
+        let up = right.cross(forward);
+        let up = up * up.dot(view_projection.row(1).truncate()).signum();
+        let view = Mat4::from_cols(
+            right.extend(-right.dot(eye)),
+            up.extend(-up.dot(eye)),
+            (-forward).extend(forward.dot(eye)),
+            glam::Vec4::W,
+        )
+        .transpose();
+        view.is_finite().then_some(view)
+    };
+    given.or_else(derive).unwrap_or(Mat4::IDENTITY)
+}
+
+impl CameraFrame {
+    /// Parallel rays follow the view axes. Only perspective billboards turn towards the eye.
+    pub(crate) fn new(view_projection: Mat4, view: Mat4, eye: Option<Vec3>) -> Self {
+        let right = view.row(0).truncate().normalize_or(Vec3::X);
+        let back = right.cross(view.row(1).truncate()).normalize_or(Vec3::Z);
         Self {
             right,
             up: back.cross(right),
             back,
-            eye: view
-                .filter(|_| perspective)
-                .map(|view| view.inverse().w_axis.truncate())
-                .filter(|eye| eye.is_finite()),
+            eye: eye.filter(|eye| is_perspective(view_projection) && eye.is_finite()),
         }
     }
 
@@ -2379,7 +2437,7 @@ pub struct FrameGpu<'a> {
     pub view_projection: Mat4,
     /// World-to-camera transform when available.
     pub view: Option<Mat4>,
-    /// Camera origin in world space when supplied.
+    /// Camera origin in world space, resolved before scene preparation.
     pub eye: Option<Vec3>,
     /// Requested resolution scale. The renderer caps it at the preset scale, clamps it to
     /// `0.5..=1.0` and rounds each scaled dimension to at least one pixel.
@@ -2465,7 +2523,7 @@ pub struct SceneGpu<'a> {
     pub vfx_capture_depth: Option<wgpu::TextureFormat>,
     /// Scene dimensions in pixels, width first.
     pub size: [u32; 2],
-    /// World-to-camera transform if supplied.
+    /// World-to-camera transform supplied by the caller or derived for this view.
     pub view: Option<Mat4>,
 }
 
@@ -2660,6 +2718,63 @@ mod scene_tests {
     }
 
     #[test]
+    fn a_combined_matrix_gives_the_view_it_was_made_with() {
+        use glam::camera::rh;
+        for i in 0..48 {
+            let turn = i as f32 * 0.7;
+            let eye = Vec3::new(3.0 * i as f32 - 70.0, 5.0, 40.0 - 2.0 * i as f32);
+            let ahead = Vec3::new(turn.sin(), -0.4, turn.cos());
+            let view = rh::view::look_at_mat4(eye, eye + ahead, Vec3::Y);
+            let mut projection = match i % 3 {
+                0 => perspective(1.0, 1.6, 0.1, 100.0),
+                1 => rh::proj::directx::perspective_infinite(0.7, 1.6, 0.1),
+                _ => orthographic(-8.0, 8.0, -5.0, 5.0, 0.5, 60.0),
+            };
+            if i % 3 == 0 {
+                // Off the view axis, as one eye of a headset sees.
+                projection.z_axis.x = 0.2;
+                projection.z_axis.y = -0.1;
+            }
+            let vp = projection * view;
+            let derived = view_or_derived(None, vp, None);
+            assert!(
+                [Vec3::X, Vec3::Y, Vec3::Z].iter().all(|&axis| {
+                    (derived.transform_vector3(axis) - view.transform_vector3(axis)).length() < 1e-3
+                }),
+                "{derived} instead of {view}"
+            );
+            let from = derived.inverse().w_axis.truncate();
+            // An orthographic matrix does not tell how far behind the near plane the camera is.
+            let place = if i % 3 == 2 {
+                eye + ahead.normalize() * 0.5
+            } else {
+                eye
+            };
+            assert!(from.distance(place) < 1e-2, "{from} instead of {place}");
+            // A view that the game gives is used as it is.
+            assert_eq!(view_or_derived(Some(view), vp, None), view);
+        }
+        assert_eq!(view_or_derived(None, Mat4::ZERO, None), Mat4::IDENTITY);
+    }
+
+    #[test]
+    fn a_mirrored_view_keeps_its_up_axis() {
+        let view = Mat4::from_scale(Vec3::new(-1.0, 1.0, 1.0));
+        for projection in [
+            perspective(1.0, 1.6, 0.1, 100.0),
+            orthographic(-8.0, 8.0, -5.0, 5.0, 0.1, 100.0),
+        ] {
+            let derived = view_or_derived(None, projection * view, None);
+            for axis in [Vec3::X, Vec3::Y, Vec3::Z] {
+                assert!(close(
+                    derived.transform_vector3(axis),
+                    view.transform_vector3(axis)
+                ));
+            }
+        }
+    }
+
+    #[test]
     fn a_facing_billboard_lies_in_the_view_plane_at_its_size_and_roll() {
         let at = Vec3::new(1.0, 2.0, -4.0);
         let (view, eye) = looking_down(Vec3::ZERO);
@@ -2667,7 +2782,8 @@ mod scene_tests {
         let back = (eye - Vec3::ZERO).normalize();
         // With and without the view matrix: the projection alone gives the same axes.
         for given in [Some(view), None] {
-            let camera = CameraFrame::new(ortho * view, given);
+            let vp = ortho * view;
+            let camera = CameraFrame::new(vp, view_or_derived(given, vp, None), None);
             let size = Vec3::new(2.0, 0.5, 1.0);
             let root = Affine3A::from_scale_rotation_translation(size, Quat::IDENTITY, at);
             let [x, y, z] = axes(camera.place(Billboard::Facing, root));
@@ -2699,7 +2815,8 @@ mod scene_tests {
         let back = eye.normalize();
         let ortho = CameraFrame::new(
             orthographic(-8.0, 8.0, -4.5, 4.5, 0.1, 50.0) * view,
-            Some(view),
+            view,
+            Some(eye),
         );
         // Upright: Y stays world up whatever the camera's pitch, and Z is level.
         let banner = Affine3A::from_scale_rotation_translation(
@@ -2726,8 +2843,11 @@ mod scene_tests {
         assert!((x.length() - 0.2).abs() < 1e-4);
 
         // In perspective it turns to the eye itself, not to the view direction.
-        let perspective =
-            CameraFrame::new(perspective(1.0, 16.0 / 9.0, 0.1, 100.0) * view, Some(view));
+        let perspective = CameraFrame::new(
+            perspective(1.0, 16.0 / 9.0, 0.1, 100.0) * view,
+            view,
+            Some(eye),
+        );
         let off_axis = Vec3::new(-6.0, 0.0, 2.0);
         let post = Affine3A::from_translation(off_axis);
         let [_, _, z] = axes(perspective.place(Billboard::Axis, post));

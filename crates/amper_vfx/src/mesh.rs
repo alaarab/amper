@@ -198,6 +198,20 @@ pub(crate) struct MeshDraw {
 }
 
 impl MeshLayer {
+    /// Drop unmatched boxes before validating a recipe for playback. An asset replaces all boxes.
+    pub(crate) fn skip_unknown_boxes(&mut self, mut warn: impl FnMut(&str)) {
+        let visual = &mut self.visual;
+        if visual.asset.is_none() {
+            visual.boxes.retain(|part| {
+                let known = visual.materials.contains_key(&part.material);
+                if !known {
+                    warn(&part.material);
+                }
+                known
+            });
+        }
+    }
+
     /// Checks mesh appearance and placement parameters before a recipe is accepted.
     ///
     /// # Errors

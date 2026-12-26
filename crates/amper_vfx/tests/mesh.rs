@@ -167,17 +167,23 @@ fn render(preset: Preset, slots: &[Value], cap: f32) -> Result<f32, Error> {
 }
 
 #[test]
-fn a_box_with_an_unknown_material_is_an_error_that_names_it() {
-    let recipe = json!({"recipe":"probe","anchor":"event","clock":"world","life":1,"priority":"minor",
-        "layers":[{"mesh":{"materials":{"glass":{"blend":"opaque"}},
-            "boxes":[{"material":"glas","center":[0,0,0],"size":[1,1,1]}]}}]});
-    let path = DataPath::from_bytes("test.json", recipe.to_string().into_bytes(), 0);
-    let error = Vfx::with_capacity(1).load_recipes(&path).unwrap_err();
-    let error = error.to_string();
-    assert!(
-        error.contains("probe") && error.contains("\"glas\""),
-        "{error}"
-    );
+fn a_box_with_an_unknown_material_does_not_discard_the_valid_box_or_bundle() -> Result<(), Error> {
+    let recipes = json!({"recipes":[
+        {"recipe":"probe","anchor":"event","clock":"world","life":1,"priority":"minor",
+         "layers":[{"mesh":{"materials":{"glass":{"blend":"opaque"}},"boxes":[
+            {"material":"glas","center":[0,0,0],"size":[1,1,1]},
+            {"material":"glass","center":[1,0,0],"size":[1,1,1]}]}}]},
+        {"recipe":"other","anchor":"event","clock":"world","life":1,"priority":"minor",
+         "layers":[{"quad":{"shape":"glow"}}]}
+    ]});
+    let path = DataPath::from_bytes("test.json", recipes.to_string().into_bytes(), 0);
+    let mut fx = Vfx::with_capacity(1);
+    fx.load_recipes(&path)?;
+    assert!(fx.recipe("other").is_some());
+    let (next, _) = fx.prepare_meshes(&mut RenderSetup::default(), 100, |_| Ok(None))?;
+    assert_eq!(next, 101);
+    assert_eq!(fx.recipe_models(fx.recipe("probe").unwrap()).count(), 1);
+    Ok(())
 }
 
 #[test]

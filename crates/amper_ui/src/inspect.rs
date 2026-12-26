@@ -249,7 +249,7 @@ impl Ui {
         }
         // The UI's own hover and press would otherwise stay as they were when it turned on.
         self.hover = None;
-        self.pressed = None;
+        self.end_press();
         self.scroll_drag = None;
         self.pointer_captured = false;
         self.inspector = Some(Box::new(Inspector {

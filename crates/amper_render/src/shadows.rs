@@ -421,12 +421,18 @@ impl ShadowFrame {
     ) -> Self {
         let inverse = view_projection.inverse();
         let light_view = light_view(toward_sun);
+        // Clip W at the end of the shadows, which stands in for a far plane at infinity.
+        let endless = crate::is_endless(view_projection)
+            .then(|| settings.distance * view_projection.row(3).truncate().length());
         let corners: [(Vec3, Vec3); 4] = std::array::from_fn(|i| {
             let x = [-1.0, 1.0][i % 2];
             let y = [-1.0, 1.0][i / 2];
             (
                 inverse.project_point3(Vec3::new(x, y, 0.0)),
-                inverse.project_point3(Vec3::new(x, y, 1.0)),
+                match endless {
+                    Some(w) => crate::point_at_w(view_projection, glam::Vec2::new(x, y), w),
+                    None => inverse.project_point3(Vec3::new(x, y, 1.0)),
+                },
             )
         });
         let near = -view.transform_point3(corners[0].0).z;
@@ -516,8 +522,18 @@ fn box_in_view(min: Vec3, max: Vec3, view: Mat4, light_view: Mat4) -> Option<[gl
     ];
     let corner = |i: usize| Vec3::new((i & 1) as f32, (i >> 1 & 1) as f32, (i >> 2) as f32);
     let of_box: [Vec3; 8] = std::array::from_fn(|i| min + (max - min) * corner(i));
+    // Close an infinite view one metre beyond both the box and the near plane.
+    let far = crate::is_endless(view).then(|| {
+        let w = view.row(3);
+        let last = Vec3::select(w.truncate().cmpge(Vec3::ZERO), max, min);
+        let near = w.w - view.row(2).w;
+        w.dot(last.extend(1.0)).max(near) + w.truncate().length()
+    });
     let of_view: [Vec3; 8] = std::array::from_fn(|i| {
         let at = corner(i);
+        if let Some(w) = far.filter(|_| i >= 4) {
+            return crate::point_at_w(view, at.truncate() * 2.0 - glam::Vec2::ONE, w);
+        }
         inverse.project_point3(Vec3::new(at.x * 2.0 - 1.0, at.y * 2.0 - 1.0, at.z))
     });
     if !of_view.iter().all(|point| point.is_finite()) {
@@ -779,6 +795,217 @@ mod tests {
         assert_eq!(a.clip, fit(a.texel_size * 0.4).clip);
         let step = (fit(a.texel_size * 0.6).clip.w_axis.x - a.clip.w_axis.x).abs();
         assert!((step - 2. / settings.tile() as f32).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_combined_matrix_casts_the_shadows_of_the_two_it_was_made_of() {
+        use glam::camera::rh;
+        let settings = ShadowSettings::for_preset(Preset::High);
+        let sun = Vec3::new(0.4, 0.8, 0.3);
+        let projection = rh::proj::directx::perspective(1.0, 1.6, 0.1, 100.0);
+        for ahead in [Vec3::X, Vec3::NEG_X, Vec3::Z, Vec3::NEG_Z] {
+            let eye = Vec3::new(20.0, 10.0, -30.0);
+            let view = rh::view::look_at_mat4(eye, eye + ahead - Vec3::Y * 0.4, Vec3::Y);
+            let camera = projection * view;
+            let given = ShadowFrame::fit(camera, view, sun, settings);
+            let derived = ShadowFrame::fit(
+                camera,
+                crate::view_or_derived(None, camera, None),
+                sun,
+                settings,
+            );
+            assert_eq!((given.count(), derived.count()), (2, 2), "{ahead}");
+            for (a, b) in given.cascades.iter().zip(&derived.cascades).take(2) {
+                assert!(
+                    a.sphere.distance(b.sphere) < 0.01,
+                    "{ahead}: {} {}",
+                    a.sphere,
+                    b.sphere
+                );
+            }
+        }
+    }
+
+    /// `ShadowFrame::fit` before it knew views without a far plane.
+    fn fit_with_a_far_plane(
+        view_projection: Mat4,
+        view: Mat4,
+        toward_sun: Vec3,
+        settings: ShadowSettings,
+    ) -> ShadowFrame {
+        let inverse = view_projection.inverse();
+        let light_view = light_view(toward_sun);
+        let corners: [(Vec3, Vec3); 4] = std::array::from_fn(|i| {
+            let x = [-1.0, 1.0][i % 2];
+            let y = [-1.0, 1.0][i / 2];
+            (
+                inverse.project_point3(Vec3::new(x, y, 0.0)),
+                inverse.project_point3(Vec3::new(x, y, 1.0)),
+            )
+        });
+        let near = -view.transform_point3(corners[0].0).z;
+        let far = -view.transform_point3(corners[0].1).z;
+        let end = far.min(settings.distance);
+        if !inverse.is_finite() || !(end > near && far > near) {
+            return ShadowFrame::default();
+        }
+        let mut result = ShadowFrame::default();
+        let mut start = near;
+        for (index, cascade) in result.cascades.iter_mut().take(settings.count).enumerate() {
+            let stop = if index + 1 == settings.count {
+                end
+            } else {
+                near + (end - near) * settings.split.powi((settings.count - index - 1) as i32)
+            };
+            let points: [Vec3; 8] = std::array::from_fn(|i| {
+                let (a, b) = corners[i % 4];
+                let depth = if i < 4 { start } else { stop };
+                a.lerp(b, (depth - near) / (far - near))
+            });
+            // Find the smallest sphere centered on the frustum axis that contains both slice planes.
+            let front = points[..4].iter().sum::<Vec3>() * 0.25;
+            let back = points[4..].iter().sum::<Vec3>() * 0.25;
+            let length = front.distance(back);
+            let front_radius2 = front.distance_squared(points[0]);
+            let back_radius2 = back.distance_squared(points[4]);
+            let fraction = (0.5
+                + (back_radius2 - front_radius2) / (2.0 * length * length).max(1e-12))
+            .clamp(0.0, 1.0);
+            let center = front.lerp(back, fraction);
+            let radius = points
+                .iter()
+                .map(|point| center.distance(*point))
+                .fold(0.0, f32::max);
+            // Quantize before snapping so inverse-projection noise cannot move the grid.
+            let radius = (radius * 4096.0).ceil().max(1.0) / 4096.0;
+            let radius = radius * settings.tile() as f32 / (settings.tile() - 2) as f32;
+            let texel = 2.0 * radius / settings.tile() as f32;
+            let local = light_view.transform_point3(center);
+            let x = (local.x / texel).round() * texel;
+            let y = (local.y / texel).round() * texel;
+            let caster_margin = 12.0;
+            let light_near = -local.z - radius - caster_margin;
+            let range = 2.0 * radius + caster_margin;
+            let clip = Mat4::from_scale_rotation_translation(
+                Vec3::new(radius.recip(), radius.recip(), -range.recip()),
+                glam::Quat::IDENTITY,
+                Vec3::new(-x / radius, -y / radius, -light_near / range),
+            ) * light_view;
+            *cascade = Cascade {
+                clip,
+                sphere: center.extend(radius),
+                texel_size: texel,
+            };
+            // Include receivers on both sides of the split in the next map.
+            start = (stop - radius * settings.blend).max(near);
+        }
+        result
+    }
+
+    #[test]
+    fn a_view_with_a_far_plane_keeps_its_fit_to_the_last_bit() {
+        use glam::camera::rh;
+        let bits = |frame: ShadowFrame| {
+            frame.cascades.map(|cascade| {
+                (
+                    cascade.clip.to_cols_array().map(f32::to_bits),
+                    cascade.sphere.to_array().map(f32::to_bits),
+                    cascade.texel_size.to_bits(),
+                )
+            })
+        };
+        let mut fitted = 0;
+        for i in 0..96 {
+            let step = i as f32;
+            let preset = [Preset::High, Preset::Medium, Preset::Mobile][i % 3];
+            let settings = ShadowSettings {
+                count: 1 + i % 4,
+                ..ShadowSettings::for_preset(preset)
+            }
+            .clamped(preset, 8192);
+            let eye = Vec3::new(3.0 * step - 100.0, 2.0 + step, 60.0 - step);
+            let ahead = Vec3::new((step * 0.7).sin(), -0.1 - step * 0.01, (step * 0.7).cos());
+            let view = rh::view::look_at_mat4(eye, eye + ahead, Vec3::Y);
+            let far = [15.0, 60.0, 500.0, 2000.0][i / 4 % 4];
+            let projection = if i % 2 == 0 {
+                rh::proj::directx::perspective(0.4 + step * 0.01, 1.7, 0.1, far)
+            } else {
+                let half = 2.0 + step;
+                rh::proj::directx::orthographic(-half * 1.7, half * 1.7, -half, half, 0.1, far)
+            };
+            let camera = projection * view;
+            let sun = Vec3::new((step * 0.3).cos(), 0.2 + step * 0.02, (step * 0.3).sin());
+            let now = ShadowFrame::fit(camera, view, sun, settings);
+            let before = fit_with_a_far_plane(camera, view, sun, settings);
+            assert_eq!(bits(now), bits(before), "camera {i}");
+            fitted += usize::from(now.count() == settings.count);
+        }
+        assert_eq!(fitted, 96);
+    }
+
+    #[test]
+    fn a_view_without_a_far_plane_casts_the_shadows_of_a_deep_one() {
+        use glam::camera::rh;
+        let settings = ShadowSettings::for_preset(Preset::High);
+        let sun = Vec3::new(0.4, 0.8, 0.3);
+        for i in 0..48 {
+            let turn = i as f32 * 0.7;
+            let eye = Vec3::new(3.0 * i as f32 - 70.0, 5.0, 40.0 - 2.0 * i as f32);
+            let ahead = Vec3::new(turn.sin(), -0.4, turn.cos());
+            let view = rh::view::look_at_mat4(eye, eye + ahead, Vec3::Y);
+            let endless = rh::proj::directx::perspective_infinite(1.0, 1.6, 0.5) * view;
+            let deep = rh::proj::directx::perspective(1.0, 1.6, 0.5, 200.0) * view;
+            let endless = ShadowFrame::fit(endless, view, sun, settings);
+            let deep = ShadowFrame::fit(deep, view, sun, settings);
+            assert_eq!((endless.count(), deep.count()), (2, 2), "{ahead}");
+            for (a, b) in endless.cascades.iter().zip(&deep.cascades).take(2) {
+                assert!(
+                    a.sphere.distance(b.sphere) < 0.05,
+                    "{ahead}: {} {}",
+                    a.sphere,
+                    b.sphere
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_box_fit_in_an_endless_view_covers_the_whole_box() {
+        use glam::camera::rh;
+        let (min, max) = (Vec3::new(-20.0, 0.0, -20.0), Vec3::new(20.0, 4.0, 20.0));
+        let settings = ShadowSettings::for_preset(Preset::Medium);
+        let eye = Vec3::new(3.0, 6.0, 9.0);
+        let view = rh::view::look_at_mat4(eye, Vec3::ZERO, Vec3::Y);
+        let camera = rh::proj::directx::perspective_infinite(0.3, 1.6, 0.1) * view;
+        let seen = ShadowFrame::fit_box_in_view(min, max, Vec3::Y, settings, camera);
+        let whole = ShadowFrame::fit_box(min, max, Vec3::Y, settings);
+        let deep = rh::proj::directx::perspective(0.3, 1.6, 0.1, 64.0) * view;
+        let finite = ShadowFrame::fit_box_in_view(min, max, Vec3::Y, settings, deep);
+        assert_eq!(seen.cascades[0].clip, finite.cascades[0].clip);
+        assert!(seen.cascades[0].texel_size < whole.cascades[0].texel_size);
+        assert!(sampled(&seen, Vec3::ZERO).is_some());
+
+        // When the camera looks away, the fallback still covers the whole box.
+        let away = rh::view::look_at_mat4(eye, eye + Vec3::Y, Vec3::Z);
+        let camera = rh::proj::directx::perspective_infinite(0.3, 1.6, 0.1) * away;
+        let seen = ShadowFrame::fit_box_in_view(min, max, Vec3::Y, settings, camera);
+        assert_eq!(seen.cascades[0].clip, whole.cascades[0].clip);
+    }
+
+    #[test]
+    fn an_infinite_view_zooms_into_a_kilometre_box() {
+        use glam::camera::rh;
+        let (min, max) = (Vec3::new(-500.0, 0.0, -500.0), Vec3::new(500.0, 1.0, 500.0));
+        let settings = ShadowSettings::for_preset(Preset::Medium);
+        let view = rh::view::look_at_mat4(Vec3::Y * 10.0, Vec3::ZERO, Vec3::Z);
+        let vp = rh::proj::directx::perspective_infinite(1.0, 1.0, 0.1) * view;
+        let fit = ShadowFrame::fit_box_in_view(min, max, Vec3::Y, settings, vp);
+        assert!(fit.cascades[0].texel_size < 0.02);
+        for x in [-5.0, 5.0] {
+            for z in [-5.0, 5.0] {
+                assert!(sampled(&fit, Vec3::new(x, 0.0, z)).is_some());
+            }
+        }
     }
 
     #[test]

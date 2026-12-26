@@ -130,6 +130,59 @@ fn a_declared_row_field_wins_over_a_slot_of_the_same_name() {
 }
 
 #[test]
+fn a_dotted_name_in_a_row_still_reads_the_root_slot() {
+    let mut ui = Ui::default();
+    let ready = ui.model().declare("hud.ready", Kind::Bool);
+    let rows = ui.model().declare("rows", Kind::List);
+    ui.declare_item_field("rows", "hud.ready", Kind::Bool);
+    ui.model().set_len(rows, 1);
+    let hud = ui
+        .load_screen(&screen(
+            r#"{"screen":"hud","layer":"hud","root":{"repeat":{"list":"rows","item":{
+                "box":{"visible":"hud.ready","interactive":true,"style":{"size":[100,50]}}
+            }}}}"#,
+        ))
+        .unwrap();
+    ui.push(hud);
+    for shown in [true, false] {
+        ui.model().set_bool(ready, shown);
+        ui.layout([2560, 1440]);
+        assert_eq!(ui.hit(Vec2::new(10., 25.)).is_some(), shown);
+    }
+}
+
+#[test]
+fn a_nested_repeat_of_a_root_list_uses_that_lists_declared_fields() {
+    let mut ui = Ui::default();
+    let online = ui.model().declare("online", Kind::Bool);
+    let groups = ui.model().declare("groups", Kind::List);
+    let friends = ui.model().declare("friends", Kind::List);
+    ui.declare_item_field("friends", "online", Kind::Bool);
+    ui.model().set_len(groups, 1);
+    ui.model().set_len(friends, 2);
+    for (i, shown) in [true, false].into_iter().enumerate() {
+        let mut friend = ui.model().item(friends, i);
+        let field = friend.declare("online", Kind::Bool);
+        friend.set_bool(field, shown);
+    }
+    let hud = ui
+        .load_screen(&screen(
+            r#"{"screen":"hud","layer":"hud","root":{"repeat":{"list":"groups","item":{
+                "repeat":{"list":"friends","item":{"box":{"visible":"online",
+                    "interactive":true,"style":{"size":[100,50]}}}}
+            }}}}"#,
+        ))
+        .unwrap();
+    ui.push(hud);
+    for global in [false, true] {
+        ui.model().set_bool(online, global);
+        ui.layout([2560, 1440]);
+        assert!(ui.hit(Vec2::new(10., 25.)).is_some());
+        assert!(ui.hit(Vec2::new(10., 75.)).is_none());
+    }
+}
+
+#[test]
 fn row_widgets_follow_their_key_between_layout_and_dispatch() {
     use amper_ui::{Draw2d, Model, NodeView, TextRef, UiAction, Widget};
 
@@ -490,6 +543,88 @@ fn custom_widget_accept_ignores_the_last_pointer_position() {
     assert_eq!(ui.actions()[0].pointer, Some(point));
     assert!(ui.input(UiInput::Accept));
     assert_eq!(ui.actions()[1].pointer, None);
+}
+
+#[test]
+fn a_custom_widget_hears_how_every_press_on_it_ends() {
+    use amper_ui::{Draw2d, LayerName, Model, NodeView, UiAction, Widget};
+    use std::{cell::RefCell, rc::Rc};
+
+    struct Dial(Rc<RefCell<Vec<UiInput>>>);
+    impl Widget for Dial {
+        fn measure(&self, _: &NodeView<'_>, _: Vec2) -> Vec2 {
+            Vec2::new(120.0, 44.0)
+        }
+
+        fn draw(&self, _: &NodeView<'_>, _: &Model, _: &mut Draw2d<'_>) {}
+
+        fn input(&mut self, _: &NodeView<'_>, event: &UiInput) -> Option<UiAction> {
+            if !matches!(event, UiInput::Pointer(_)) {
+                self.0.borrow_mut().push(*event);
+            }
+            None
+        }
+    }
+
+    let heard = Rc::new(RefCell::new(Vec::new()));
+    let mut ui = Ui::default();
+    let shown = ui.model().declare("shown", Kind::Bool);
+    ui.model().set_bool(shown, true);
+    ui.register_widget("dial", Box::new(Dial(heard.clone())));
+    let hud = ui
+        .load_screen(&screen(
+            r#"{
+        "screen":"hud", "layer":"hud",
+        "root":{"scroll":{"momentum":true,"style":{"size":[400,200]},"children":[
+            {"custom":{"id":"dial","widget":"dial","interactive":true,"visible":"shown","style":{"size":[120,44],"shrink":0}}},
+            {"box":{"style":{"size":[120,2000],"shrink":0}}}
+        ]}}
+    }"#,
+        ))
+        .unwrap();
+    let dialog = ui
+        .load_screen(&screen(
+            r#"{"screen":"dialog", "layer":"modal", "root":{"box":{}}}"#,
+        ))
+        .unwrap();
+    let mut press = |end: &dyn Fn(&mut Ui, Vec2)| {
+        ui.push(hud);
+        ui.layout([1280, 800]);
+        let at = ui
+            .node_rect(ui.node(hud, "dial").unwrap())
+            .unwrap()
+            .center();
+        ui.input(UiInput::Pointer(at));
+        ui.input(UiInput::Press);
+        end(&mut ui, at);
+        ui.input(UiInput::Release);
+        ui.pop(LayerName::Modal);
+        heard.take()
+    };
+    let left = [UiInput::Press, UiInput::PointerLeft];
+    assert_eq!(press(&|_, _| ()), [UiInput::Press, UiInput::Release]);
+    let away = |ui: &mut Ui, at: Vec2| {
+        // Sideways, so the list does not take the drag over.
+        ui.input(UiInput::Pointer(at + Vec2::new(300.0, 0.0)));
+    };
+    assert_eq!(press(&away), left, "lifted elsewhere");
+    let cancel = |ui: &mut Ui, _: Vec2| {
+        ui.input(UiInput::PointerLeft);
+    };
+    assert_eq!(press(&cancel), left, "cancelled");
+    let open = |ui: &mut Ui, _: Vec2| ui.push(dialog);
+    assert_eq!(press(&open), left, "a dialog opened");
+    let close = |ui: &mut Ui, _: Vec2| ui.pop(LayerName::Hud);
+    assert_eq!(press(&close), left, "its screen closed");
+    let scroll = |ui: &mut Ui, at: Vec2| {
+        ui.input(UiInput::Pointer(at - Vec2::new(0.0, 8.0)));
+    };
+    assert_eq!(press(&scroll), left, "the list scrolled");
+    let hide = |ui: &mut Ui, _: Vec2| {
+        ui.model().set_bool(shown, false);
+        ui.layout([1280, 800]);
+    };
+    assert_eq!(press(&hide), left, "the widget is gone");
 }
 
 #[test]

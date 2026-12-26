@@ -237,6 +237,7 @@ a phone. Tests check the counts of render passes, draws, uploads and bytes.
 
 ### Fixed
 
+- `amper_xr` compiles for macOS and iOS. `amper_xr::native` is left out there, because it needs Vulkan.
 - Scrollbars no longer show through a panel that covers their list.
 - The interface gives picture memory back once enough pictures are unregistered, also in frames that draw no interface.
 - Resizing the window, or turning depth of field, motion blur or temporal anti-aliasing off and on again, no longer
@@ -325,6 +326,11 @@ a phone. Tests check the counts of render passes, draws, uploads and bytes.
 - Rich text is sharp again when its rectangle or scroll position is not on a whole pixel.
 - A render target that is submitted once is drawn in the next frame that is drawn, also if the window was hidden or
   the renderer not ready, and its picture survives a change of the quality.
+- A download of an update waits half a second for the install's lock. A program that started at the wrong moment could
+  make it fail as if another copy were updating.
+- With the on-screen keyboard up, the first tap on a button such as Sign in presses it. Before, on iOS, the keyboard
+  closed as soon as the finger went down, the screen moved, and the finger lifted beside the button. In phone apps a
+  finger now moves the focus when it lifts, so scrolling a form from one of its fields opens no keyboard either.
 
 ## [0.3.26] - 2026-12-26
 
