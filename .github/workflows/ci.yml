@@ -25,10 +25,29 @@ jobs:
             "mesa-vulkan-drivers=$mesa" "libgl1-mesa-dri=$mesa" "mesa-libgallium=$mesa" "libgbm1=$mesa" "libglx-mesa0=$mesa" "libegl-mesa0=$mesa"
           dpkg-query -W mesa-vulkan-drivers libgl1-mesa-dri
           rustup show active-toolchain
-      - name: Measure both states
+      - name: Record every allocation of an empty start
+        env:
+          CARGO_PROFILE_RELEASE_DEBUG: line-tables-only
+          CARGO_PROFILE_RELEASE_STRIP: "none"
+          WGPU_BACKEND: vulkan
+          LP_NUM_THREADS: "4"
+          AMPER_PIPELINE_THREADS: "4"
+          RAYON_NUM_THREADS: "4"
         run: |
-          git worktree add -q "$RUNNER_TEMP/before" 396169b
-          git worktree add -q "$RUNNER_TEMP/after" 0488464
-          scripts/load-peak.sh "$RUNNER_TEMP/before" "$RUNNER_TEMP/after" "$RUNNER_TEMP/out"
-          cat "$RUNNER_TEMP/out/load-peak.csv"
-      - run: cargo clippy --locked -p amper_client --example load_peak -- -D warnings
+          sudo apt-get install -y heaptrack
+          export VK_DRIVER_FILES=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | head -1); export VK_ICD_FILENAMES=$VK_DRIVER_FILES
+          example=crates/amper_client/examples/load_peak.rs
+          for state in 396169b 0488464; do
+            tree="$RUNNER_TEMP/$state"
+            git worktree add -q "$tree" $state
+            cp $example "$tree/$example"
+            (cd "$tree" && cargo build -q --locked --release --target-dir "$RUNNER_TEMP/target-$state" -p amper_client --example load_peak)
+            program="$RUNNER_TEMP/target-$state/release/examples/load_peak"
+            # The first start fills the driver's cache.
+            "$program" --empty > /dev/null 2>&1
+            heaptrack -o "$RUNNER_TEMP/heap-$state" "$program" --empty > /dev/null 2>&1
+            heaptrack_print -f "$RUNNER_TEMP"/heap-$state.* -a 0 -T 0 -l 0 -p 1 -n 25 -s 9 > "$RUNNER_TEMP/$state.txt" || true
+            echo "===== $state"
+            cut -c1-200 "$RUNNER_TEMP/$state.txt" | grep -v '^ *$' | head -420
+            tail -8 "$RUNNER_TEMP/$state.txt"
+          done
