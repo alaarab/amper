@@ -28,6 +28,9 @@ change a JSON key.
   packs BC7. A device without ASTC decodes to RGBA8 at half resolution. `pack.color_encoding` in `art.json` takes the
   same names.
 - `TextureFormat::is_astc` and `TextureFormat::block_edge`.
+- `app::android_asset` gives an Android game a packaged file as an ordinary path. The file is copied to private storage
+  once for each installed version, so a pack no longer stays in memory for as long as the game runs.
+  `amper_platform::android::unpack_asset` does the copy.
 - `Assets::set_texture_support`, `TextureSupport`, and `render::texture_support`, which fills it in for a device.
 - `PresentCx::render_target_waits` tells whether a render target's last submission is still to be drawn.
 

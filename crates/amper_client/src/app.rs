@@ -118,6 +118,27 @@ pub fn run_android<G: Game>(
     crate::shell::run_android(app, config, make)
 }
 
+/// A file from the app's package for a loader, e.g. `models/tree.zpak`, without keeping its bytes
+/// in memory: they are copied to private storage once for each installed version of the app, see
+/// [`unpack_asset`](amper_platform::android::unpack_asset). If the storage is full, the path
+/// carries the bytes instead, and the next start tries again.
+///
+/// # Errors
+///
+/// Fails if the file is not packaged or cannot be read.
+#[cfg(target_os = "android")]
+pub fn android_asset(app: &AndroidApp, path: &str) -> Result<crate::DataPath, Error> {
+    match amper_platform::android::unpack_asset(app, path) {
+        Ok(copy) => Ok(crate::DataPath::new(copy)),
+        Err(error) => {
+            // A missing file fails here, too.
+            let bytes = amper_platform::android::read_asset(app, path)?;
+            log::warn!("{path} stays in memory, it could not be copied: {error}");
+            Ok(crate::DataPath::from_bytes(path, bytes, 0))
+        }
+    }
+}
+
 /// The game hooks the shell calls each frame. Only `simulate`, `present` and `ui` are
 /// required; the others default to no-ops.
 pub trait Game: 'static {
