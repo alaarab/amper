@@ -120,6 +120,7 @@ impl Occluders {
         }
         for mesh in &model.meshes {
             let t = placement * mesh.transform;
+            let flipped = mirrored(&t);
             for primitive in &mesh.primitives {
                 let double_sided = match primitive.material {
                     None => false,
@@ -143,6 +144,10 @@ impl Occluders {
                         };
                         *p = t.transform_point3(v.position.into());
                     }
+                    if flipped {
+                        // A mirror turns the winding around, and the renderer draws the same side.
+                        points.swap(1, 2);
+                    }
                     Arc::make_mut(&mut self.faces).push(Face {
                         points,
                         count: 3,
@@ -152,6 +157,15 @@ impl Occluders {
             }
         }
     }
+}
+
+/// Whether `transform` turns the winding of triangles around. Flattened objects keep theirs:
+/// the sign of their determinant is only rounding. Shared by the engine's crates.
+#[doc(hidden)]
+pub fn mirrored(transform: &Mat4) -> bool {
+    let [x, y, z] = [transform.x_axis, transform.y_axis, transform.z_axis].map(|v| v.truncate());
+    let volume = x.cross(y).dot(z);
+    volume < 0. && volume < -1e-5 * x.length() * y.length() * z.length()
 }
 
 impl Occluders {

@@ -34,6 +34,7 @@ fn motion_draws(jobs: &[Job]) -> impl Iterator<Item = (&Job, DrawKey)> {
         .map(|j| {
             let mut identity = j.key;
             identity.4 = 0;
+            identity.5 = false;
             (j, identity)
         })
 }
@@ -787,7 +788,7 @@ impl Lens {
                     .map_or((None, j.submission_slot), |&(id, slot)| (Some(id), slot));
                 let rig = if id.is_none() { rig(j) } else { None };
                 let key = (identity, id, rig, slot);
-                let (model, mesh, primitive, _, _) = j.key;
+                let (model, mesh, primitive, ..) = j.key;
                 let (revision, m) = &r.models[&model];
                 let vertices = &m.meshes[mesh].primitives[primitive].vertices;
                 roots.insert(
@@ -861,7 +862,7 @@ impl Lens {
                 pass.set_bind_group(1, &inputs.group, &[]);
                 pass.set_bind_group(0, &bind(&t.color, &t.color, &t.color), &[]);
                 let mut first = 0;
-                for ((model, mesh, primitive, _, level), old, count) in batches {
+                for ((model, mesh, primitive, _, level, _), old, count) in batches {
                     let part = &r.models[&model].1.meshes[mesh].primitives[primitive];
                     pass.set_vertex_buffer(0, part.vertices.slice(..));
                     pass.set_vertex_buffer(
@@ -973,7 +974,7 @@ mod pair_tests {
     #[test]
     fn motion_uses_resolved_indices_but_keeps_identity_across_detail_changes() {
         let mut job = Job {
-            key: (7, 1, 2, None, 2),
+            key: (7, 1, 2, None, 2, false),
             instance: Instance::new(Mat4::IDENTITY, None, [[0.; 4]; 2], [0; 3]),
             submission_slot: 3,
             lod_pose: None,

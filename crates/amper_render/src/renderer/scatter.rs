@@ -9,6 +9,8 @@ pub(super) struct Cached {
     /// All that the stream takes from the model, which can change without it.
     key: (Mat4, [u8; 3]),
     pub(super) buffer: Buffer,
+    /// The mirrored instances, in order. Usually there are none.
+    mirrored: Vec<std::ops::Range<u32>>,
 }
 
 impl Renderer {
@@ -83,9 +85,21 @@ impl Renderer {
                         instance_bytes: bytes.len(),
                         ..Default::default()
                     });
-                    let mesh = entry.mesh.clone();
-                    self.scatter.insert(slot, Cached { mesh, key, buffer });
+                    self.scatter.insert(
+                        slot,
+                        Cached {
+                            mesh: entry.mesh.clone(),
+                            key,
+                            buffer,
+                            mirrored: mirrored_runs(
+                                instances
+                                    .iter()
+                                    .map(|instance| mirrored(&instance.transform())),
+                            ),
+                        },
+                    );
                 }
+                let mirrored = &self.scatter[slot].mirrored;
                 for (part, primitive) in mesh.primitives.iter().enumerate() {
                     let pipelines = &self.programs[primitive.program].pipelines;
                     for (pipeline, program) in pipelines.iter().enumerate() {
@@ -94,10 +108,10 @@ impl Renderer {
                             continue;
                         }
                         for view in pass_views(state, cascades) {
-                            let mut emit = |first: u32, count: u32, depth: f32| {
+                            let mut emit = |first: u32, count: u32, depth: f32, mirrored: bool| {
                                 self.draws.push(Draw {
                                     scatter: Some(slot),
-                                    key: (id.0, index, part, None, 0),
+                                    key: (id.0, index, part, None, 0, mirrored),
                                     program: primitive.program,
                                     pipeline,
                                     nearest_wins: nearest_wins(state),
@@ -112,11 +126,14 @@ impl Renderer {
                                 });
                             };
                             let mut draw = |range: std::ops::Range<u32>| {
-                                if state.instance_filter.is_none()
-                                    && Reads::of(state) != Reads::Each
-                                {
-                                    emit(range.start, range.end - range.start, 0.);
-                                } else {
+                                split_mirrored(range, mirrored, |range, mirrored| {
+                                    if state.instance_filter.is_none()
+                                        && Reads::of(state) != Reads::Each
+                                    {
+                                        let count = range.end - range.start;
+                                        emit(range.start, count, 0., mirrored);
+                                        return;
+                                    }
                                     for i in range {
                                         let p = entry.mesh.data[i as usize];
                                         if state.instance_filter.is_none_or(|filter| {
@@ -124,10 +141,11 @@ impl Renderer {
                                         }) {
                                             let center = (p.transform() * mesh.transform)
                                                 .transform_point3(primitive.center);
-                                            emit(i, 1, depth_axis.dot(center.extend(1.)));
+                                            let depth = depth_axis.dot(center.extend(1.));
+                                            emit(i, 1, depth, mirrored);
                                         }
                                     }
-                                }
+                                });
                             };
                             if view != 0 {
                                 // Off-camera chunks can still cast into a shadow view.
@@ -179,6 +197,62 @@ fn visible_ranges(
             })
         },
     ));
+}
+
+/// The runs of set flags.
+fn mirrored_runs(flags: impl Iterator<Item = bool>) -> Vec<std::ops::Range<u32>> {
+    let mut runs: Vec<std::ops::Range<u32>> = Vec::new();
+    for (i, _) in flags.enumerate().filter(|&(_, mirrored)| mirrored) {
+        let i = i as u32;
+        match runs.last_mut() {
+            Some(run) if run.end == i => run.end = i + 1,
+            _ => runs.push(i..i + 1),
+        }
+    }
+    runs
+}
+
+/// Hands `range` on in parts that are wholly inside or outside the `mirrored` runs.
+fn split_mirrored(
+    range: std::ops::Range<u32>,
+    mirrored: &[std::ops::Range<u32>],
+    mut draw: impl FnMut(std::ops::Range<u32>, bool),
+) {
+    let mut at = range.start;
+    let first = mirrored.partition_point(|run| run.end <= range.start);
+    for run in &mirrored[first..] {
+        if run.start >= range.end {
+            break;
+        }
+        let (start, end) = (run.start.max(at), run.end.min(range.end));
+        if at < start {
+            draw(at..start, false);
+        }
+        draw(start..end, true);
+        at = end;
+    }
+    if at < range.end {
+        draw(at..range.end, false);
+    }
+}
+
+#[test]
+fn mirrored_placements_split_a_range_without_losing_any() {
+    let runs = mirrored_runs([false, true, true, false, false, true].into_iter());
+    assert_eq!(runs, [1..3, 5..6]);
+    let split = |range, runs: &[std::ops::Range<u32>]| {
+        let mut parts = Vec::new();
+        split_mirrored(range, runs, |range, mirrored| parts.push((range, mirrored)));
+        parts
+    };
+    assert_eq!(
+        split(0..6, &runs),
+        [(0..1, false), (1..3, true), (3..5, false), (5..6, true)]
+    );
+    assert_eq!(split(2..4, &runs), [(2..3, true), (3..4, false)]);
+    assert_eq!(split(3..5, &runs), [(3..5, false)]);
+    assert_eq!(split(0..6, &[]), [(0..6, false)]);
+    assert!(split(3..3, &runs).is_empty());
 }
 
 // Keep consecutive cells in one draw. Directional casters can be in

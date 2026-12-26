@@ -203,7 +203,7 @@ mod tests {
 
     fn job(order: usize, center: Vec3, radius: f32, reach: [f32; 2]) -> WorldJob {
         WorldJob {
-            key: (0, 0, 0, None, 0),
+            key: (0, 0, 0, None, 0, false),
             instance: Instance::new(Mat4::IDENTITY, None, Default::default(), [0; 3]),
             mesh: order,
             center,

@@ -9,7 +9,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use amper_assets::{AssetEvent, Assets};
+use amper_assets::{AssetEvent, Assets, occlusion::mirrored};
 use amper_client_core::{Error, FrameTime, PaletteArena, PaletteSpace, RigId};
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
@@ -3925,7 +3925,7 @@ impl Renderer {
                 if draw.phase != MaterialPhase::Opaque {
                     return false;
                 }
-                let (id, mesh, index, _, _) = draw.key;
+                let (id, mesh, index, ..) = draw.key;
                 let part = &self.models[&id].1.meshes[mesh].primitives[index];
                 part.scatters()
             });
@@ -5046,7 +5046,7 @@ impl Renderer {
                         }
                         None => [f32::INFINITY; VIEWS],
                     };
-                    let instance = *packed.get_or_insert_with(|| {
+                    let (instance, mirrored) = *packed.get_or_insert_with(|| {
                         let rgb = self
                             .capture_classes
                             .get(&submission.model.0)
@@ -5069,7 +5069,12 @@ impl Renderer {
                                 instance.sh = gi.packed_sample(transform.transform_point3(p));
                             }
                         }
-                        instance
+                        // A world pose holds the placement in its joints.
+                        let placement = match (palette, joint) {
+                            (Some((_, PaletteSpace::World)), Some(joint)) => joint,
+                            _ => transform,
+                        };
+                        (instance, mirrored(&placement))
                     });
                     skinned_kept += usize::from(rig.is_some());
                     let depth = if target.is_none() && program.has_transparent {
@@ -5083,7 +5088,14 @@ impl Renderer {
                     };
                     self.dynamic_jobs.push(Job {
                         submission_slot,
-                        key: (submission.model.0, mesh_index, primitive_index, variant, 0),
+                        key: (
+                            submission.model.0,
+                            mesh_index,
+                            primitive_index,
+                            variant,
+                            0,
+                            mirrored,
+                        ),
                         instance,
                         lod_pose: rig.and(posed),
                         static_index: Job::DYNAMIC,
@@ -5225,7 +5237,7 @@ impl Renderer {
             self.world_lod_history.resize(world_count, None);
         }
         for group in self.jobs.chunk_by_mut(|a, b| a.key == b.key) {
-            let (id, mesh, primitive, _, _) = group[0].key;
+            let (id, mesh, primitive, ..) = group[0].key;
             let mesh = &self.models[&id].1.meshes[mesh];
             let part = &mesh.primitives[primitive];
             if part.levels.is_empty() && frame.scene.debug_view != DebugView::Lod {
@@ -5291,7 +5303,7 @@ impl Renderer {
         {
             let key = jobs[0].key;
             let static_batch = jobs[0].is_static();
-            let (model, mesh, primitive, _, _) = key;
+            let (model, mesh, primitive, ..) = key;
             let primitive = &self.models[&model].1.meshes[mesh].primitives[primitive];
             let pipelines = &self.programs[primitive.program].pipelines;
             let drawn = pipelines.iter().enumerate().filter(|(_, pipeline)| {
@@ -5493,7 +5505,9 @@ impl Renderer {
             for draw in &self.draws {
                 let (model, mesh, primitive, ..) = draw.key;
                 let part = &self.models[&model].1.meshes[mesh].primitives[primitive];
-                let gpu = &self.programs[part.program].pipelines[draw.pipeline].gpu;
+                let gpu = &self.programs[part.program].pipelines[draw.pipeline]
+                    .facing(draw.key.5)
+                    .gpu;
                 if cfg!(target_arch = "wasm32") {
                     gpu.drawable();
                 } else if !gpu.is_ready() {
@@ -5575,11 +5589,12 @@ impl Renderer {
                 {
                     let transform = Mat4::from(*root) * mesh.transform;
                     let instance = Instance::new(transform, None, look.payload(), rgb);
+                    let mirrored = mirrored(&transform);
                     for (primitive_index, primitive) in mesh.primitives.iter().enumerate() {
                         let (center, radius) = placed_sphere(transform, primitive);
                         let program = &self.programs[primitive.program];
                         kept.jobs.push(WorldJob {
-                            key: (id.0, mesh_index, primitive_index, None, 0),
+                            key: (id.0, mesh_index, primitive_index, None, 0, mirrored),
                             instance,
                             mesh: at,
                             center,
@@ -5791,22 +5806,23 @@ impl Renderer {
         } else {
             instances
         };
-        let (model, mesh, primitive, variant, level) = draw.key;
+        let (model, mesh, primitive, variant, level, mirrored) = draw.key;
         let part = &self.models[&model].1.meshes[mesh].primitives[primitive];
         let program = &self.programs[part.program];
         let pipeline = &program.pipelines[draw.pipeline];
+        let drawn = pipeline.facing(mirrored);
         let gpu = match view {
             DrawView::Main => {
-                if !pipeline.gpu.drawable() {
+                if !drawn.gpu.drawable() {
                     return false;
                 }
-                pipeline.gpu.get()
+                drawn.gpu.get()
             }
             DrawView::Diffusion(device) => {
                 if !part.scatters() && pipeline.state.fragment != Some("studio_forward") {
                     return false;
                 }
-                let Some(gpu) = pipeline.diffusion(
+                let Some(gpu) = drawn.diffusion(
                     PipelineCtx::with_cache(device, &self.collector, cache),
                     &self.format,
                 ) else {
@@ -5814,20 +5830,19 @@ impl Renderer {
                 };
                 gpu
             }
-            DrawView::Debug(device) => pipeline.debug(
+            DrawView::Debug(device) => drawn.debug(
                 PipelineCtx::with_cache(device, &self.collector, cache),
                 &self.format,
             ),
             DrawView::Target(device, _) => {
-                let Some(gpu) = pipeline.target(device, &self.format, &self.collector, cache)
-                else {
+                let Some(gpu) = drawn.target(device, &self.format, &self.collector, cache) else {
                     return false;
                 };
                 gpu
             }
         };
         // Checked on first use: the next frame draws this material with its stock program.
-        if pipeline.gpu.failed() {
+        if drawn.gpu.failed() {
             return false;
         }
         pass.set_pipeline(gpu);
@@ -6247,7 +6262,7 @@ mod tests {
                 for phase in [MaterialPhase::Shadow, MaterialPhase::Opaque] {
                     draws.push(Draw {
                         scatter: None,
-                        key: (model, 0, 0, None, 0),
+                        key: (model, 0, 0, None, 0, false),
                         program: model as usize % 2,
                         pipeline: 0,
                         nearest_wins: nearest_wins && phase == MaterialPhase::Shadow,
@@ -6381,7 +6396,9 @@ struct VariantBindings {
     groups: Vec<Vec<BindGroup>>,
 }
 
-type DrawKey = (u32, usize, usize, Option<MaterialVariantId>, u8);
+/// Model, mesh, primitive, material variant, detail level, and whether the instances are mirrored:
+/// those need pipelines whose front faces wind the other way.
+type DrawKey = (u32, usize, usize, Option<MaterialVariantId>, u8, bool);
 
 /// Who a draw is from one frame to the next, as far as its submission tells.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -6863,9 +6880,9 @@ fn sort_draws(draws: &mut [Draw]) {
         .all(|draw| draw.phase != MaterialPhase::Shadow || draw.nearest_wins);
     draws.sort_unstable_by_key(|draw| {
         let group = if by_pipeline && draw.phase == MaterialPhase::Shadow {
-            (draw.program, draw.pipeline)
+            (draw.program, draw.pipeline, draw.key.5)
         } else {
-            (0, 0)
+            (0, 0, false)
         };
         (
             draw.phase,

@@ -60,6 +60,11 @@ change a JSON key.
 - A model upload now returns an error if a mesh buffer exceeds the device limit.
 - Textures now repeat correctly when the second set of texture coordinates spans multiple tiles.
 - Material variants now preserve the separate clearcoat normal when they inherit a packed normal map.
+- A large wall or floor that reaches behind a lamp casts that lamp's shadow to all sides. Light went through it outside
+  the direction that faced it straight on.
+- An object with a negative scale shows and lights its outside. It was drawn inside out, or lit from behind when its
+  material has two sides. Bake occluders again if a scene mirrors one-sided walls.
+- Water and wind of a `SceneBatch` no longer jump every 4.5 hours.
 
 ## [0.3.25] - 2026-12-26
 
