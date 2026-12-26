@@ -2414,7 +2414,12 @@ impl Compiler<'_> {
         let bind = |name: &str,
                     kinds: &'static [Kind],
                     inferred: &mut IdMap<(String, String), Vec<Kind>>| {
-            if let Some(id) = self.model.find(name) {
+            let declared = !scope.is_empty()
+                && self
+                    .item_kinds
+                    .get(scope)
+                    .is_some_and(|fields| fields.contains_key(name));
+            if !declared && let Some(id) = self.model.find(name) {
                 let actual = self.model.value(id).unwrap().kind();
                 if !kinds.contains(&actual) {
                     return Err(format!(
