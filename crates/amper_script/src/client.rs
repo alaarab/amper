@@ -1,9 +1,9 @@
 //! Bind registered engine handles to script names. No script can construct a handle.
 use super::{Effect, Error, Host, Runtime};
 use amper_client::{
-    anim::{ClipId, LayerId, Play, RigId},
+    anim::{Anim, ClipId, LayerId, Play, RigId},
     app::{PresentCx, SimCx},
-    audio::{Emit, PlayParams, SoundId},
+    audio::{Audio, Emit, PlayParams, SoundId},
     input::ActionId,
 };
 use amper_edit::SceneAdapter;
@@ -42,8 +42,16 @@ impl Bindings {
         &mut self,
         cx: &SimCx<'_>,
         scene: &mut dyn SceneAdapter,
-        mut dispatch: impl FnMut(&str, &Effect),
+        dispatch: impl FnMut(&str, &Effect),
     ) -> Result<(), Error> {
+        self.sample(cx);
+        self.runtime.tick(scene, &mut self.frame)?;
+        self.dispatch(dispatch);
+        Ok(())
+    }
+
+    /// Read the registered actions before ticking rules with [Self::host].
+    pub fn sample(&mut self, cx: &SimCx<'_>) {
         self.frame.input.clear();
         for (key, action) in &self.actions {
             let state = cx.input.state().get(*action);
@@ -55,7 +63,15 @@ impl Bindings {
                 .input
                 .insert(format!("{key}_released"), state.edges.released.into());
         }
-        self.runtime.tick(scene, &mut self.frame)?;
+    }
+
+    /// The same input and effect queue used by [Self::simulate].
+    pub fn host(&mut self) -> &mut dyn Host {
+        &mut self.frame
+    }
+
+    /// Deliver simulation effects after a tick, leaving presentation requests queued.
+    pub fn dispatch(&mut self, mut dispatch: impl FnMut(&str, &Effect)) {
         self.frame.pending.retain(|(id, e)| match e {
             Effect::Impulse(..) | Effect::Signal(_) | Effect::Scene(_) => {
                 dispatch(id, e);
@@ -63,7 +79,6 @@ impl Bindings {
             }
             _ => true,
         });
-        Ok(())
     }
     /// Native development only. Report a failed edit but keep the last good program running.
     #[cfg(not(target_arch = "wasm32"))]
@@ -84,23 +99,34 @@ impl Bindings {
         self.simulate(cx, scene, dispatch)
     }
     /// Resolve presentation requests once. Report missing registrations to the caller.
-    pub fn present(&mut self, cx: &mut PresentCx<'_>, mut unknown: impl FnMut(&str, &Effect)) {
+    pub fn present(&mut self, cx: &mut PresentCx<'_>, unknown: impl FnMut(&str, &Effect)) {
+        self.present_to(cx.audio, cx.anim, unknown);
+    }
+
+    /// Resolve requests without a window, including with [Audio::null].
+    pub fn present_to(
+        &mut self,
+        audio: &mut Audio,
+        anim: &mut Anim,
+        mut unknown: impl FnMut(&str, &Effect),
+    ) {
         for (id, effect) in self.frame.pending.drain(..) {
             match &effect {
-                Effect::Audio(key) | Effect::Spatial(key, _) if self.sounds.contains_key(key) => {
+                Effect::Audio(key) | Effect::Spatial(key, _)
+                    if !id.is_empty() && self.sounds.contains_key(key) =>
+                {
                     let at = if let Effect::Spatial(_, position) = &effect {
                         Emit::World(*position)
                     } else {
                         Emit::Ui
                     };
-                    if let Some(voice) = cx.audio.play(self.sounds[key], at, &PlayParams::default())
-                    {
+                    if let Some(voice) = audio.play(self.sounds[key], at, &PlayParams::default()) {
                         self.voices.insert((id, key.clone()), voice);
                     }
                 }
                 Effect::Stop(key) => {
                     if let Some(v) = self.voices.remove(&(id.clone(), key.clone())) {
-                        cx.audio.stop(v, 0.0)
+                        audio.stop(v, 0.0)
                     } else {
                         unknown(&id, &effect)
                     }
@@ -113,7 +139,7 @@ impl Bindings {
                         if let Effect::Blend(_, seconds) = effect {
                             play.blend = seconds.max(0.) as f32;
                         }
-                        cx.anim.rig(rig).play(layer, clip, &play);
+                        anim.rig(rig).play(layer, clip, &play);
                     } else {
                         unknown(&id, &effect)
                     }
