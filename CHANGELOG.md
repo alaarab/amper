@@ -11,6 +11,7 @@ change a JSON key.
 
 - Unchanged repeated lists now match rows in linear time and keep their identities when reordered.
 - Very small row heights no longer overflow the visible row count on 32-bit devices.
+- Virtual lists can scroll past the first 2,048 items while keeping at most 2,048 rows at a time.
 
 ## [0.3.25] - 2026-12-26
 

@@ -516,7 +516,9 @@ Text, numbers, bars, colours, visibility and list lengths all have typed slots. 
 when the screen loads, not in the middle of a frame. A string beginning with `@` is a localization key resolved
 from the loaded string table.
 
-Lists are virtualised and keyed. The game sets the list length and writes fields per row.
+The model sets the list length and supplies fields for each row. A `list` with a fixed `row_height`
+scrolls through the full model and retains at most 2,048 rows at once, including nearby rows just
+outside the viewport. A plain `repeat` or a list without `row_height` displays the first 2,048 items.
 Give each row a unique key with `set_key`. If rows move between layout and input, actions
 carry the row's index at dispatch. Removed rows emit no actions. A custom widget declares
 the fields it reads, and the loader validates them.

@@ -1266,7 +1266,12 @@ impl Dom {
     }
 
     /// Match before syncing any nested lists, which share the slot index.
-    fn match_rows(&mut self, i: usize, keys: impl ExactSizeIterator<Item = RowKey> + Clone) {
+    fn match_rows(
+        &mut self,
+        i: usize,
+        keys: impl ExactSizeIterator<Item = RowKey> + Clone,
+        virtual_list: bool,
+    ) {
         let list = &mut self.instances[i];
         if !list.duplicate_keys
             && list.row_order.len() == keys.len()
@@ -1310,6 +1315,20 @@ impl Dom {
             };
             list.row_order.push(slot);
         }
+        // A retained key can have more copies than the new window requests.
+        // Reuse those surplus copies before exceeding the virtual list's limit.
+        if virtual_list && next > MAX_ROWS {
+            let rows = &list.rows;
+            let mut surplus = self
+                .row_slots
+                .values()
+                .flat_map(|&head| std::iter::successors(head, move |&slot| rows[slot].next));
+            for slot in &mut list.row_order {
+                if *slot >= MAX_ROWS {
+                    *slot = surplus.next().unwrap();
+                }
+            }
+        }
     }
 
     /// Syncs a list's rows. `stale`: the list's layout went out of date since its last sync (a
@@ -1325,9 +1344,7 @@ impl Dom {
     ) {
         let spec = &doc.nodes[self.instances[i].def];
         let node = self.instances[i].node;
-        let mut start = 0;
-        let mut end = models.len().min(MAX_ROWS);
-        if let Some(height) = spec.row_height {
+        let window = if let Some(height) = spec.row_height {
             // Before layout, the cached height still belongs to the previous size class.
             let height_override = if stale || cx.resized {
                 self.tree.style(node).unwrap().size.height.into_option()
@@ -1338,7 +1355,7 @@ impl Dom {
                 .or_else(|| self.tree.layout(node).ok().map(|layout| layout.size.height))
                 .filter(|&height| height > 0.0)
                 .unwrap_or(360.0);
-            let extent = end as f32 * height;
+            let extent = models.len() as f32 * height;
             let size_auto = spec.style.size.height.is_auto();
             let max_height = spec
                 .style
@@ -1356,15 +1373,19 @@ impl Dom {
                 self.dirty = true;
             }
             self.instances[i].content_extent = extent;
-            let window = virtual_rows(end, height, list_height, self.instances[i].scroll);
-            start = window.start;
-            end = window.end;
-        }
-        let window = models.iter().enumerate().take(end).skip(start);
+            virtual_rows(models.len(), height, list_height, self.instances[i].scroll)
+        } else {
+            0..models.len().min(MAX_ROWS)
+        };
+        let start = window.start;
+        let window = models[window]
+            .iter()
+            .enumerate()
+            .map(|(n, model)| (start + n, model));
         let keys = window
             .clone()
             .map(|(index, model)| model.key.map_or(RowKey::Position(index), RowKey::Model));
-        self.match_rows(i, keys.clone());
+        self.match_rows(i, keys.clone(), spec.row_height.is_some());
         for ((index, model), key) in window.zip(keys) {
             let slot = self.instances[i].row_order[index - start];
             let child = if let Some(row) = self.instances[i].rows.get_mut(slot) {
@@ -1428,7 +1449,7 @@ fn virtual_rows(len: usize, height: f32, viewport: f32, scroll: f32) -> Range<us
     let start = ((scroll / height).floor() as usize).min(len);
     let remaining = len - start;
     let visible = ((viewport / height).ceil() as usize).min(remaining);
-    let count = visible.saturating_add(2).min(remaining);
+    let count = visible.saturating_add(2).min(remaining).min(MAX_ROWS);
     start..start + count
 }
 
@@ -5137,6 +5158,38 @@ mod paint_tests {
             assert_eq!(virtual_rows(40, height, 100., height), 1..40);
             assert_eq!(virtual_rows(0, height, 100., 0.), 0..0);
         }
+    }
+
+    fn button_list(count: usize) -> (Ui, crate::SlotId) {
+        let mut ui = Ui::default();
+        let rows = ui.model().declare("rows", Kind::List);
+        ui.model().set_len(rows, count);
+        for i in 0..count {
+            ui.model().item(rows, i).set_key(i as u64);
+        }
+        let json = br#"{"screen":"menu","layer":"menu","root":{"list":{
+            "bind":"rows","row_height":50,"style":{"size":[300,100]},
+            "item":{"button":{"on":{"activate":"pick"}}}}}}"#;
+        let menu = ui
+            .load_screen(&DataPath::from_bytes("rows.json", &json[..], 0))
+            .unwrap();
+        ui.push(menu);
+        ui.layout([2560, 1440]);
+        (ui, rows)
+    }
+
+    #[test]
+    fn virtual_lists_reach_items_beyond_the_retained_row_limit() {
+        let (mut ui, _) = button_list(MAX_ROWS + 1);
+        let point = ui.placed[0].rect.min + Vec2::new(20., 75.);
+        ui.input(UiInput::Pointer(point));
+        assert!(ui.input(UiInput::Scroll(200_000.)));
+        ui.layout([2560, 1440]);
+        assert!(ui.input(UiInput::Press));
+        assert!(ui.input(UiInput::Release));
+        assert_eq!(ui.actions()[0].index, Some(MAX_ROWS));
+        assert!(ui.instance(ui.placed[0]).rows.len() <= 4);
+        assert_eq!(virtual_rows(MAX_ROWS + 1, 1., 3000., 0.).len(), MAX_ROWS);
     }
 
     #[test]
