@@ -19,8 +19,6 @@ change a JSON key.
   effects.
 - In a browser, a view texture is destroyed as soon as another replaces it. A `PassContributor` must use
   `SceneGpu::scene_depth` only in the frame that hands it over, and compare it before it reuses a bind group.
-- An effect recipe with a mesh box whose material the recipe does not have no longer loads, and the error names it. Such
-  a box was never drawn.
 - A pack with changed bytes no longer loads. If one of your packs reports a checksum that does not match, pack it again.
 - An Android game with a manifest of its own needs the `android:configChanges` list from the Android page of the book on
   its activity. The exporter writes it.
@@ -105,11 +103,8 @@ change a JSON key.
 - On Android the picture follows a window that was resized while the game was paused, as when the screen is split.
 - The mouse wheel over a list with nothing to scroll moves the page around it. It did nothing there.
 - Each material of an effect mesh keeps only the textures it names. Every material held all textures of the model.
-- A field declared with `Ui::declare_item_field` wins in its list over a model slot of the same name. Every row showed
-  the slot, also in the friends list of the online screens.
 - Saving a screen's file keeps the chosen tab. The first tab showed after each save.
 - `Ui::focus` takes a control of a screen that was just pushed over another one. It was ignored before the first layout.
-- A `nav` direction that names a hidden or disabled control goes to the nearest control that way. It did nothing.
 - A material name in an effect mesh that its model does not have is reported in the log.
 - Returning to the visible quality while a confirmed change waits now starts a trial that can expire.
 - Selecting presets in quick succession now applies the last preset's quality settings.
@@ -322,6 +317,13 @@ change a JSON key.
 - A finger that stops a coasting list no longer presses the row it lands on.
 - A custom `Widget` gets `UiInput::PointerLeft` when a press on it ends in any other way than a release over it. Before,
   it heard nothing and could stay held.
+- Effect recipes skip mesh boxes with unknown materials and warn once per recipe and material name.
+- A newly pushed screen scrolls the control requested with `Ui::focus` into view on its first layout.
+- A disabled navigation target no longer redirects focus to a slider that traps it in a single row.
+- A nested repeat that reads a root list now uses the fields declared for that list.
+- A dotted binding in a list row still reads the root slot when a row field has the same name.
+- For names without dots, a field declared with `Ui::declare_item_field` wins over a root slot of the same name.
+- A `nav` direction that names a hidden or disabled control falls back to spatial navigation.
 
 ## [0.3.26] - 2026-12-26
 

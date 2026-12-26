@@ -321,6 +321,8 @@ building a tool that deliberately leaves the shell out.
 ## Impact recipes
 
 Load `crates/amper_vfx/recipes/impacts.json` with `Vfx::load_recipes`.
+If a mesh box names a missing material, the loader skips that box and
+warns once per recipe and material name. The other boxes still draw.
 Spawn `sweep` at an `Anchor::Socket` on the same rig as the numeric
 `tip_socket` in the recipe. Set that index to the second socket on your rig.
 Each trail sample joins the previous pair with two triangles. Missing poses

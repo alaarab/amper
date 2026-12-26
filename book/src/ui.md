@@ -163,6 +163,7 @@ move sets it. This needs `MenuActions::dispatch`; a mouse still drags rows only 
 Load `amper_ui::DIALOG_SCREEN` with `DataPath::from_bytes("dialog.json", DIALOG_SCREEN, 0)`.
 Push it to dim the screen and trap focus, initially on Cancel. Handle `apply` or `cancel`
 and pop the modal layer. Copy `crates/amper_ui/src/dialog.json` to customize the text or actions.
+Call `Ui::focus` after pushing a modal to choose a different control. The first layout scrolls it into view.
 A minimal variant uses the same layer and default focus.
 
 ```json
@@ -534,7 +535,12 @@ Text, numbers, bars, colours, visibility and list lengths all have typed slots. 
 when the screen loads, not in the middle of a frame. A string beginning with `@` is a localization key resolved
 from the loaded string table.
 
-The model sets the list length and supplies fields for each row. A `list` with a fixed `row_height`
+The model sets the list length and supplies fields for each row. Within a row, a field declared with
+`Ui::declare_item_field` takes precedence over a root slot of the same name. Dotted names such as
+`hud.ready` always refer to root slots. When a nested `repeat` reads the root list `friends`, declare
+its fields on `friends`. Use `groups.friends` only when each group supplies its own list.
+
+A `list` with a fixed `row_height`
 scrolls through the full model and retains at most 2,048 rows at once, including nearby rows just
 outside the viewport. A plain `repeat` or a list without `row_height` displays the first 2,048 items.
 Give each row a unique key with `set_key`. If rows move between layout and input, actions
@@ -566,9 +572,11 @@ for action in cx.ui.actions() {
 The UI's own navigation comes from the input action map's `menu` context: `ui_up`, `ui_down`, `ui_left`,
 `ui_right`, `ui_accept`, `ui_back`, `ui_tab_next` and `ui_tab_prev`. Keyboard, gamepad and platform controller
 actions therefore drive menus the same way. Focus is spatial by default: for a direction, the UI picks the nearest
-candidate whose centre lies ahead, with per-node overrides and a default focus per screen. A modal traps focus in
-its own scope. During a match the HUD stays non-modal; pointer events pass through to the game except over
-interactive HUD widgets.
+candidate whose centre lies ahead, with per-node overrides and a default focus per screen. When an override
+points to a hidden or disabled control, the fallback skips sliders that offer no way out with the arrow keys.
+Left and Right stay on a focused slider even at its limits. A modal traps focus in its own scope.
+During a match the HUD stays non-modal and pointer events pass through to the game except over interactive
+HUD widgets.
 
 Text fields use the same focus and input path. On native, an IME bridge handles dead keys, composition, the system
 clipboard and cursor movement by grapheme cluster. In a browser, one hidden `<input>` takes the keyboard and the

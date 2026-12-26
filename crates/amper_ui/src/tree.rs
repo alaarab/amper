@@ -1539,6 +1539,7 @@ struct Screen {
     doc: Compiled,
     dom: Dom,
     focus: Option<NodeRef>,
+    pending_focus: Option<NodeRef>,
 }
 
 impl Screen {
@@ -2124,6 +2125,7 @@ impl Ui {
             doc,
             dom,
             focus: None,
+            pending_focus: None,
         };
         // Default focus goes to the copy the class the window gives shows.
         let class = screen.doc.pick(self.viewport, self.scale_factor);
@@ -3028,6 +3030,10 @@ impl Ui {
             let scale = self.screen_scale(id).unwrap();
             let window = (viewport, scale, safe, scale_factor);
             let screen = self.screens.get_index_mut(id.0 as usize).unwrap().1;
+            let pending = screen.pending_focus.take();
+            if let Some(node) = pending {
+                screen.focus = Some(node);
+            }
             let class = screen.doc.pick(viewport, scale_factor);
             let restyled = screen.wear(class);
             // Each screen against the window it was last laid out for, so one pushed again
@@ -3064,19 +3070,37 @@ impl Ui {
                 mask: None,
                 inside: 0,
             };
-            Placement {
-                window: safe.size,
-                shake: self.shake,
-                reduce: self.reduce_motion,
-                out: &mut self.placed,
-                images: &self.images,
-                screen: id,
-                now: self.time.now,
-                scale,
+            let focus = screen.focus;
+            let entering = screen.playback.is_some_and(|play| !play.exit);
+            let start = self.placed.len();
+            self.place_screen(parent);
+            if pending.is_some()
+                && let Some(p) = focus.and_then(|node| self.placed_node(node))
+                // A fading or sliding screen may not take input yet, but it can already scroll.
+                && (self.focusable(p) || (entering && self.enabled_control(p)))
+                && self.reveal(p)
+            {
+                // Use the new scroll offsets for both hit testing and painting this frame.
+                self.placed.truncate(start);
+                self.place_screen(parent);
             }
-            .walk(screen, screen.dom.root, parent, Vec2::ZERO);
         }
         self.reveal_caret();
+    }
+
+    fn place_screen(&mut self, parent: Placed) {
+        let screen = self.screens.get_index(parent.screen.0 as usize).unwrap().1;
+        Placement {
+            window: parent.rect.size,
+            shake: self.shake,
+            reduce: self.reduce_motion,
+            out: &mut self.placed,
+            images: &self.images,
+            screen: parent.screen,
+            now: self.time.now,
+            scale: parent.scale,
+        }
+        .walk(screen, screen.dom.root, parent, Vec2::ZERO);
     }
 
     /// Scrolls the focused field's text so its caret stays inside the field.
@@ -3902,12 +3926,15 @@ impl Ui {
         &s.doc.nodes[s.dom.instances[p.i].def]
     }
 
+    fn enabled_control(&self, p: Placed) -> bool {
+        p.enabled && (self.spec(p).kind.focusable() || self.spec(p).interactive)
+    }
+
     /// A control scrolled out of a visible scroll container stays focusable; focusing it
     /// scrolls it back into view.
     fn focusable(&self, p: Placed) -> bool {
-        p.enabled
+        self.enabled_control(p)
             && p.opacity > 0.0
-            && (self.spec(p).kind.focusable() || self.spec(p).interactive)
             && (p.rotation.bounds(p.rect).intersects(p.clip)
                 || self.scroll_ancestors(p).next().is_some_and(|scroll| {
                     scroll.rotation.bounds(scroll.rect).intersects(scroll.clip)
@@ -3934,7 +3961,8 @@ impl Ui {
     }
 
     /// Scrolls each container around `p` until its rect is in view, nearest container first.
-    fn reveal(&mut self, p: Placed) {
+    fn reveal(&mut self, p: Placed) -> bool {
+        let mut moved = false;
         let mut rect = p.rect;
         let mut ancestor = self.scroll_ancestors(p).next();
         while let Some(container) = ancestor {
@@ -3951,9 +3979,12 @@ impl Ui {
             if delta != 0.0 {
                 let before = self.instance(container).scroll;
                 self.scroll_by(container, delta);
-                rect.min.y -= (self.instance(container).scroll - before) * container.scale;
+                let change = self.instance(container).scroll - before;
+                moved |= change != 0.;
+                rect.min.y -= change * container.scale;
             }
         }
+        moved
     }
 
     fn hit_placed(&self, point: Vec2) -> Option<Placed> {
@@ -4053,7 +4084,7 @@ impl Ui {
             // A screen that is not laid out yet, such as one just pushed, starts with this focus.
             let id = ScreenId(index as u32);
             if self.placed.iter().all(|p| p.screen != id) {
-                self.screen_mut(id).focus = Some(node);
+                self.screen_mut(id).pending_focus = Some(node);
             }
         }
     }
@@ -4968,13 +4999,30 @@ impl Ui {
                     Direction::Up => &spec.nav.up,
                     Direction::Down => &spec.nav.down,
                 };
-                let named = override_name
-                    .as_deref()
-                    .and_then(|name| candidates.clone().find(|&p| self.spec(p).name == name));
+                let named = |name: &str| candidates.clone().find(|&p| self.spec(p).name == name);
                 // A hidden or disabled control must not close the direction.
-                named.or_else(|| {
+                override_name.as_deref().and_then(named).or_else(|| {
                     let axis = direction.vector();
+                    // A slider consumes Left and Right. In a single row, only an explicit
+                    // vertical link can get focus back out of it without Tab.
+                    let single_row = override_name.is_some()
+                        && axis.x != 0.
+                        && candidates
+                            .clone()
+                            .all(|p| p.rect.center().y == current.rect.center().y);
                     candidates
+                        .clone()
+                        .filter(|&p| {
+                            if !single_row || self.spec(p).kind != WidgetKind::Slider {
+                                return true;
+                            }
+                            let nav = &self.spec(p).nav;
+                            [nav.up.as_deref(), nav.down.as_deref()]
+                                .into_iter()
+                                .flatten()
+                                .filter_map(named)
+                                .any(|q| q.i != p.i)
+                        })
                         .filter_map(|p| {
                             let offset = p.rect.center() - current.rect.center();
                             let ahead = offset.dot(axis);
@@ -6113,6 +6161,33 @@ mod skin_tests {
     }
 
     #[test]
+    fn a_disabled_override_does_not_trap_focus_on_a_slider() {
+        let (mut ui, id) = fixture(
+            r#"{"box":{"style":{"flex":"row"},"children":[
+{"button":{"id":"a","nav":{"right":"play"},"style":{"size":[100,50]}}},
+{"slider":{"id":"level","style":{"size":[100,50]}}},
+{"button":{"id":"play","enabled":false,"style":{"size":[100,50]}}},
+{"button":{"id":"b","nav":{"left":"play"},"style":{"size":[100,50]}}}]}}"#,
+        );
+        frame(&mut ui, 0.);
+        ui.focus(ui.node(id, "a").unwrap());
+        for (direction, target) in [(Direction::Right, "b"), (Direction::Left, "a")] {
+            assert!(ui.input(UiInput::Move(direction)));
+            assert_eq!(
+                ui.instance(ui.focused().unwrap()).id,
+                ui.node(id, target).unwrap()
+            );
+        }
+        // A slider focused directly still takes Left at its lower limit.
+        let level = ui.node(id, "level").unwrap();
+        ui.focus(level);
+        assert!(ui.input(UiInput::Move(Direction::Left)));
+        assert_eq!(ui.instance(ui.focused().unwrap()).id, level);
+        assert!(ui.input(UiInput::Move(Direction::Right)));
+        assert_eq!(ui.instance(ui.focused().unwrap()).value, 0.05);
+    }
+
+    #[test]
     fn a_screen_pushed_over_another_takes_focus_before_its_first_layout() {
         let (mut ui, _) = fixture(r#"{"button":{"id":"open","style":{"size":[200,80]}}}"#);
         frame(&mut ui, 0.);
@@ -6128,6 +6203,48 @@ mod skin_tests {
         ui.focus(yes);
         frame(&mut ui, 0.1);
         assert_eq!(ui.instance(ui.focused().unwrap()).id, yes);
+    }
+
+    #[test]
+    fn a_pushed_modal_reveals_the_requested_button_on_its_first_layout() {
+        let (mut ui, _) = fixture(r#"{"button":{"id":"open","style":{"size":[200,80]}}}"#);
+        frame(&mut ui, 0.);
+        let json = br#"{"screen":"ask","layer":"modal","default_focus":"no",
+            "root":{"scroll":{"style":{"size":[200,100]},"children":[
+            {"button":{"id":"no","style":{"size":[100,50],"shrink":0}}},
+            {"box":{"style":{"size":[100,200],"shrink":0}}},
+            {"button":{"id":"yes","on":{"activate":"confirm"},"style":{"size":[100,50],"shrink":0}}}
+            ]}}}"#;
+        let ask = ui
+            .load_screen(&DataPath::from_bytes("ask.json", &json[..], 0))
+            .unwrap();
+        ui.push(ask);
+        let yes = ui.node(ask, "yes").unwrap();
+        ui.focus(yes);
+        ui.layout([2560, 1440]);
+        assert_eq!(ui.hit(Vec2::new(50., 75.)), Some(yes));
+        assert!(ui.input(UiInput::Accept));
+        assert_eq!(ui.actions()[0].node, yes);
+        // The request is consumed once, so subsequent scrolling can move away.
+        ui.input(UiInput::Pointer(Vec2::new(50., 75.)));
+        assert!(ui.input(UiInput::Scroll(-200.)));
+        ui.layout([2560, 1440]);
+        assert_eq!(ui.hit(Vec2::new(50., 25.)), ui.node(ask, "no"));
+    }
+
+    #[test]
+    fn the_first_layout_reveals_focus_even_when_a_screen_fades_in() {
+        let (mut ui, id) = fixture(
+            r#"{"scroll":{"enter":{"fade":true,"duration":1},"style":{"size":[200,100]},"children":[
+                {"box":{"style":{"size":[100,200],"shrink":0}}},
+                {"button":{"id":"end","style":{"size":[100,50],"shrink":0}}}]}}"#,
+        );
+        let end = ui.node(id, "end").unwrap();
+        ui.focus(end);
+        frame(&mut ui, 0.);
+        assert_eq!(rect(&ui, id, "end").max().y, 100.);
+        frame(&mut ui, 1.1);
+        assert_eq!(ui.hit(Vec2::new(50., 75.)), Some(end));
     }
 
     #[test]
