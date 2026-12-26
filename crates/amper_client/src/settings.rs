@@ -159,11 +159,11 @@ impl WindowChoice {
 
     fn saved(&mut self, display: &DisplaySettings) {
         let part = WindowPart::of(display);
-        if part.monitor != self.used.monitor && part.monitor != self.chosen.monitor {
+        if part.monitor != self.used.monitor {
             self.chosen.monitor.clone_from(&part.monitor);
             self.used.monitor = part.monitor;
         }
-        if part.mode != self.used.mode && part.mode != self.chosen.mode {
+        if part.mode != self.used.mode {
             (self.chosen.mode, self.used.mode) = (part.mode, part.mode);
         }
     }
@@ -1864,6 +1864,13 @@ mod tests {
         }
         drop(window);
         assert!(WindowSession::active().is_none());
+        // A direct edit can also select the original request before returning to the fallback.
+        let _window = WindowSession::open("game", &asked, &used);
+        settings.display.clone_from(&asked);
+        settings.save("game")?;
+        settings.display.clone_from(&used);
+        settings.save("game")?;
+        assert_eq!(Settings::load("game")?.display, used);
         TEST_CONFIG.set(None);
         std::fs::remove_dir_all(config)?;
         Ok(())
