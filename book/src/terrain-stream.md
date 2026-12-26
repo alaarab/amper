@@ -14,6 +14,7 @@
 
    let mut land = Stream::open(root, 81 * PAGE_BYTES, 0.7)?;
    let mut cache = LandscapeStream::default();
+   let mut problem = None;
    ```
 
    The last argument limits rise per metre. The budget covers resident
@@ -22,10 +23,15 @@
 3. After clearing the scene, call both functions every frame.
 
    ```rust
-   let ready = land.update([eye.x, eye.z], 4).unwrap_or_else(|error| {
+   let (ready, error) = match land.update([eye.x, eye.z], 4) {
+       Ok(ready) => (ready, None),
+       Err(error) => (false, Some(error.to_string())),
+   };
+   // Some errors last until you act on them. Report each one once.
+   if let Some(error) = error.as_ref().filter(|_| error != problem) {
        eprintln!("Terrain unavailable ({error})");
-       false
-   });
+   }
+   problem = error;
    cache.draw(&mut assets, &mut scene, &land, eye, preset, webgl2)?;
    ```
 
