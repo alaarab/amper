@@ -97,6 +97,7 @@ change a JSON key.
 
 ### Fixed
 
+- Releasing one Command key keeps movement going while the other Command key is held.
 - The first click after returning to a resized window or a new display scale no longer uses the old mouse position.
 - A saved gamepad button no longer prevents recovery of lost keyboard bindings, and vice versa.
 - A keyboard's Back key no longer triggers Escape.
@@ -108,7 +109,7 @@ change a JSON key.
 - Android's Back button and gesture reach the game as `Escape`. They did nothing. Exported games also ask Android 16
   to keep sending the key. Add `android:enableOnBackInvokedCallback="false"` to an activity in a manifest of your own.
 - In a browser on a Mac, a key let go while Command is down no longer stays held. The browser does not report such a
-  release, so letting go of Command now releases every key that is not a modifier.
+  release, so letting go of the last Command key now releases the other non-modifier keys.
 - A saved key that an update gives to another action no longer leaves the player's action without any key. If none of
   its saved keys is left, the action gets back its defaults that are free. One the player emptied stays empty.
 - The mouse wheel over a list with nothing to scroll moves the page around it. It did nothing there.

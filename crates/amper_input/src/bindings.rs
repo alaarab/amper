@@ -659,6 +659,10 @@ impl ActionMap {
         self.release_keys(|_| true) || changed
     }
 
+    pub(super) fn super_held(&self) -> bool {
+        self.modifiers() & SUPER != 0
+    }
+
     /// Release every keyboard key except the modifiers. Returns false when none was down.
     pub(super) fn clear_plain_keys(&mut self) -> bool {
         self.release_keys(|key| modifier_key(key).is_none())

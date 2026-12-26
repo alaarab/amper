@@ -333,7 +333,13 @@ pub struct Input {
 fn mac_browser() -> bool {
     web_sys::window()
         .and_then(|window| window.navigator().user_agent().ok())
-        .is_some_and(|agent| agent.contains("Macintosh"))
+        .is_some_and(|agent| mac_user_agent(&agent))
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+fn mac_user_agent(agent: &str) -> bool {
+    // Desktop-mode iPad keyup is unconfirmed. A stuck key is worse than pressing again.
+    agent.contains("Macintosh")
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -785,15 +791,15 @@ impl Input {
     }
 
     /// Feed a physical keyboard transition, for window adapters and scripted input.
-    /// In a browser on a Mac, letting go of Command also releases every key that is not a
-    /// modifier: the browser does not say which of them were let go while Command was down.
+    /// In a browser on a Mac, releasing the last held Command key releases ordinary keys too.
+    /// The browser does not say which of them were let go while Command was down.
     pub fn queue_key(&mut self, key: KeyCode, held: bool) {
-        self.feed_digital(ControlKey::Key(key), held);
-        if self.command_hides_releases
+        let releasing_command = self.command_hides_releases
             && !held
             && matches!(key, KeyCode::SuperLeft | KeyCode::SuperRight)
-            && self.map.clear_plain_keys()
-        {
+            && self.map.super_held();
+        self.feed_digital(ControlKey::Key(key), held);
+        if releasing_command && !self.map.super_held() && self.map.clear_plain_keys() {
             self.resolve_actions();
         }
     }
@@ -1207,9 +1213,11 @@ impl Input {
 
 #[test]
 fn letting_go_of_command_in_a_mac_browser_releases_the_other_keys() {
-    for mac in [true, false] {
-        let mut input = Input::default();
-        input.command_hides_releases = mac;
+    for (agent, mac) in [("(Macintosh)", true), ("(X11)", false)] {
+        let mut input = Input {
+            command_hides_releases: mac_user_agent(agent),
+            ..Input::default()
+        };
         input
             .load_actions(&DataPath::from_bytes(
                 "command.json",
@@ -1247,6 +1255,16 @@ fn letting_go_of_command_in_a_mac_browser_releases_the_other_keys() {
             input.queue_key(KeyCode::KeyW, true);
             input.sample(FrameTime::default());
             assert_eq!(input.state().pressed(walk), 1);
+
+            input.queue_key(KeyCode::SuperLeft, true);
+            input.queue_key(KeyCode::SuperRight, true);
+            input.queue_key(KeyCode::SuperLeft, false);
+            input.sample(FrameTime::default());
+            assert!(input.state().held(walk));
+            assert_eq!(input.state().released(walk), 0);
+            input.queue_key(KeyCode::SuperRight, false);
+            input.sample(FrameTime::default());
+            assert_eq!(input.state().released(walk), 1);
         }
     }
 }
