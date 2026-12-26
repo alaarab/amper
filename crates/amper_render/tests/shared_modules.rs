@@ -486,18 +486,100 @@ fn the_sky_looks_the_same_drawn_before_or_after() -> Result<(), Error> {
         picture(None)?;
         let (empty, last) = picture(None)?;
         assert!(last, "{preset:?}: nothing opaque");
-        let (expected, last) = picture(Some((after, near)))?;
-        assert!(last, "{preset:?}");
-        assert!(expected != empty, "{preset:?}: no quad");
-        for id in [blended, biased, placed] {
-            let (image, last) = picture(Some((id, near)))?;
-            assert!(!last, "{preset:?}, {id:?}");
-            assert!(image == expected, "{preset:?}, {id:?}");
+        for x in [1.0, -1.0] {
+            let side = Affine3A::from_scale(Vec3::new(x, 1.0, 1.0));
+            let (expected, last) = picture(Some((after, near * side)))?;
+            assert!(last, "{preset:?}, {x}");
+            assert!(expected != empty, "{preset:?}, {x}: no quad");
+            for id in [blended, biased, placed] {
+                let (image, last) = picture(Some((id, near * side)))?;
+                assert!(!last, "{preset:?}, {x}, {id:?}");
+                assert!(image == expected, "{preset:?}, {x}, {id:?}");
+            }
+            let (image, last) = picture(Some((after, distant * side)))?;
+            assert!(!last, "{preset:?}, {x}: at the far plane");
+            assert!(
+                image != empty,
+                "{preset:?}, {x}: the sky covers the far quad"
+            );
         }
-        let (image, last) = picture(Some((after, distant)))?;
-        assert!(!last, "{preset:?}: at the far plane");
-        assert!(image != empty, "{preset:?}: the sky covers the far quad");
     }
+    Ok(())
+}
+
+/// An instance group splits its draws where mirrored placements stand between others. The sky
+/// still waits for all of them, or for none if the group reaches the far plane.
+#[test]
+fn the_sky_waits_for_a_group_with_mirrored_placements() -> Result<(), Error> {
+    use amper_render::multimesh::{MultiMesh, Placement};
+    let (device, queue) = device()?;
+    let gpu = GpuCx::new(&device, &queue);
+    let part = ModelId(0xff50);
+    let mut setup = base_setup();
+    setup.register_model(part, quad());
+    let sky = amper_render::sky::Sky::default().load(|_| unreachable!())?;
+    let projection = rh::proj::directx::perspective(1.2, 1.0, 0.1, 100.0);
+    let look = Look::default();
+    // Two rows of four one-sided quads, every second one mirrored.
+    let places = |scale: f32, spread: f32, z: f32| {
+        [0, 1, 2, 3, 4, 5, 6, 7].map(|i| {
+            let side = if i % 2 == 0 { scale } else { -scale };
+            let x = ((i % 4) as f32 - 1.5) * spread;
+            let y = ((i / 4) as f32 - 0.5) * spread;
+            Affine3A::from_scale_rotation_translation(
+                Vec3::new(side, scale, 1.0),
+                glam::Quat::IDENTITY,
+                Vec3::new(x, y, z),
+            )
+        })
+    };
+    let group = |places: [Affine3A; 8]| {
+        let mut scene = Scene::default();
+        scene.set_sky(&sky);
+        let [tint, custom] = look.payload();
+        let placements = places.map(|place| Placement::new(place, tint, custom));
+        // The corners of a quad lie the square root of two from its middle.
+        Arc::new(MultiMesh::new(placements, 1000.0, 1.5, 0.0))
+            .submit(&mut scene, part, [0.0; 3], None);
+        scene
+    };
+    let near = places(0.3, 0.9, 0.0);
+    let mut single = Scene::default();
+    single.set_sky(&sky);
+    let mut empty = Scene::default();
+    empty.set_sky(&sky);
+    for place in near {
+        single.mesh(part, place, &look);
+    }
+    let mut renderer = Renderer::new(&gpu, FORMAT, Preset::High, &setup)?;
+    assert_eq!(renderer.opaque_fragments(part), ["amper_opaque_forward"]);
+    let mut picture = |scene: &Scene| -> Result<(Vec<u8>, bool), Error> {
+        let image = capture_through(&gpu, &mut renderer, scene, projection)?;
+        Ok((image, renderer.drew_sky_last()))
+    };
+    // The bake of the first frame may finish later than its picture.
+    picture(&empty)?;
+    let (empty, _) = picture(&empty)?;
+    let (expected, last) = picture(&single)?;
+    assert!(last, "eight instances");
+    // The middle of each quad, so that none of them is culled as a back face.
+    for x in [-1.35, -0.45, 0.45, 1.35] {
+        for y in [-0.45, 0.45] {
+            let clip = projection.project_point3(Vec3::new(x, y, -4.0));
+            let [px, py] = [clip.x, -clip.y].map(|v| ((v * 0.5 + 0.5) * SIDE as f32) as u32);
+            assert_ne!(
+                pixel(&expected, px, py),
+                pixel(&empty, px, py),
+                "no quad at {x}, {y}"
+            );
+        }
+    }
+    let (image, last) = picture(&group(near))?;
+    assert!(last, "the group");
+    assert!(image == expected, "the group looks different");
+    let (image, last) = picture(&group(places(10.0, 30.0, -95.8)))?;
+    assert!(!last, "the group at the far plane");
+    assert!(image != empty, "the sky covers the far group");
     Ok(())
 }
 

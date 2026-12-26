@@ -613,6 +613,167 @@ fn lopsided(x: f32, double_sided: bool) -> Model {
     model
 }
 
+/// [`lopsided`] with a texture whose alpha fades along Z, which a mirror of X leaves alone. A
+/// cutoff takes away about half of it.
+fn pierced(x: f32, double_sided: bool, alpha: amper_assets::AlphaMode) -> Model {
+    use amper_assets::{Mip, Texture, TextureFormat, TextureRef, TextureUsage, Wrap};
+    let mut model = lopsided(x, double_sided);
+    for vertex in &mut model.meshes[0].primitives[0].vertices {
+        let along = (vertex.position[2] + 0.5) / 1.1;
+        vertex.uv = [(along * 65535.0) as u16, 0];
+    }
+    model.textures.push(Texture {
+        name: String::new(),
+        usage: TextureUsage::Color,
+        format: TextureFormat::Rgba8Srgb,
+        mips: vec![Mip {
+            width: 2,
+            height: 2,
+            bytes: [[255_u8; 4], [255, 255, 255, 0]].repeat(2).concat(),
+        }],
+    });
+    model.materials[0].alpha = alpha;
+    model.materials[0].base_color_texture = Some(TextureRef {
+        texture: 0,
+        uv_set: 0,
+        wrap: [Wrap::Repeat; 2],
+        min_filter: None,
+        mag_filter: None,
+    });
+    model
+}
+
+/// Materials without an alpha cutoff draw through a program of their own. Whether a draw is
+/// mirrored is another matter, so each of the two programs must show and light its outside.
+#[test]
+fn mirrored_solid_and_cut_out_materials_show_their_outside() -> Result<(), Error> {
+    use amper_assets::{AlphaMode, Shading};
+    let (device, queue) = device()?;
+    let gpu = GpuCx::new(&device, &queue);
+    let mut setup = RenderSetup::default();
+    setup.set_clear_color([0.0, 0.0, 1.0, 1.0]);
+    setup.set_lighting(
+        &Lighting {
+            ambient: [0.05; 3],
+            sun_intensity: 2.0,
+            ..Lighting::default()
+        }
+        .sun_toward(Vec3::new(1.0, 1.0, 0.4)),
+    );
+    let mut cases = Vec::new();
+    for shading in [Shading::Stylized, Shading::Pbr] {
+        for double_sided in [false, true] {
+            for (glowing, alpha, fragment) in [
+                (false, AlphaMode::Opaque, "amper_opaque_forward"),
+                (false, AlphaMode::Mask(0.5), "forward"),
+                (true, AlphaMode::Opaque, "amper_opaque_emissive"),
+                (true, AlphaMode::Mask(0.5), "emissive_forward"),
+            ] {
+                let first = 0xfe00 + 2 * cases.len() as u32;
+                let ids = [ModelId(first), ModelId(first + 1)];
+                for (id, x) in ids.into_iter().zip([1.0, -1.0]) {
+                    let mut model = pierced(x, double_sided, alpha);
+                    model.materials[0].shading = shading;
+                    model.materials[0].emissive = [0.0, 0.2, 0.0];
+                    setup.register_model(id, model);
+                    if glowing {
+                        setup.set_emissive_material(id);
+                    }
+                }
+                let name = format!("{shading:?}, double-sided {double_sided}, {fragment}");
+                cases.push((ids, fragment, name));
+            }
+        }
+    }
+    let mut renderer = Renderer::new(&gpu, FORMAT, Preset::High, &setup)?;
+    let mirror = Affine3A::from_scale(Vec3::new(-1.0, 1.0, 1.0));
+    let mut shown = Vec::new();
+    for ([id, reversed], fragment, name) in cases {
+        assert_eq!(renderer.opaque_fragments(id), [fragment], "{name}");
+        let mut draw = |id, transform| {
+            let mut scene = Scene::default();
+            scene.mesh(id, transform, &Look::default());
+            frame(&gpu, &mut renderer, &scene, 0.0)
+        };
+        let expected = draw(reversed, Affine3A::IDENTITY)?;
+        let mirrored = draw(id, mirror)?;
+        shown.push(
+            expected
+                .iter()
+                .filter(|pixel| !clear(pixel.map(i32::from)))
+                .count(),
+        );
+        let different = mirrored
+            .iter()
+            .zip(&expected)
+            .filter(|(a, b)| a.iter().zip(*b).any(|(a, b)| a.abs_diff(*b) > 3))
+            .count();
+        // The other winding may round a few pixels on an edge differently.
+        assert!(different <= 8, "{name}: {different} pixels differ");
+    }
+    for pair in shown.as_chunks::<2>().0 {
+        let [solid, cut] = *pair;
+        assert!(cut > 50 && solid > cut + 50, "holes: {shown:?}");
+    }
+    Ok(())
+}
+
+/// The solid and the cut-out program share the pipeline for off-screen pictures. Whichever is
+/// drawn first, a material with holes must keep them.
+#[test]
+fn an_off_screen_cut_out_keeps_its_holes_whatever_was_drawn_first() -> Result<(), Error> {
+    use amper_assets::AlphaMode;
+    use amper_render::TargetFrame;
+    let (device, queue) = device()?;
+    let gpu = GpuCx::new(&device, &queue);
+    let [solid, cut] = [ModelId(0xfe00), ModelId(0xfe01)];
+    let mut setup = RenderSetup::default();
+    let mut whole = pierced(1.0, false, AlphaMode::Opaque);
+    whole.materials[0].base_color_texture = None;
+    setup.register_model(solid, whole);
+    setup.register_model(cut, pierced(1.0, false, AlphaMode::Mask(0.5)));
+    let draw = |order: [ModelId; 2], x: f32| -> Result<[Vec<u8>; 2], Error> {
+        let mut renderer = Renderer::new(&gpu, FORMAT, Preset::Medium, &setup)?;
+        assert_eq!(renderer.opaque_fragments(solid), ["amper_opaque_forward"]);
+        assert_eq!(renderer.opaque_fragments(cut), ["forward"]);
+        let mut pictures = [vec![], vec![]];
+        for id in order {
+            let mut target = renderer.create_target(&gpu, [SIDE; 2])?;
+            let mut scene = Scene::default();
+            let place = Affine3A::from_scale(Vec3::new(x, 1.0, 1.0));
+            scene.mesh(id, place, &Look::default());
+            let mut encoder = device.create_command_encoder(&Default::default());
+            renderer.encode_target(
+                &gpu,
+                &mut encoder,
+                &mut target,
+                &TargetFrame {
+                    view: preview_camera(),
+                    time: Default::default(),
+                    scene: &scene,
+                    palettes: &PaletteArena::new(0, 0),
+                },
+                &Assets::default(),
+            )?;
+            pictures[usize::from(id == cut)] =
+                read_targets(&device, &queue, encoder, [target.color().texture()])?;
+        }
+        Ok(pictures)
+    };
+    let covered = |picture: &[u8]| {
+        let pixels = picture.as_chunks::<4>().0;
+        pixels.iter().filter(|pixel| pixel[3] > 0).count()
+    };
+    for x in [1.0, -1.0] {
+        let solid_first = draw([solid, cut], x)?;
+        let cut_first = draw([cut, solid], x)?;
+        assert!(solid_first == cut_first, "{x}: the order shows");
+        let [whole, holes] = solid_first.map(|picture| covered(&picture));
+        assert!(holes > 50 && whole > holes + 50, "{x}: {whole}, {holes}");
+    }
+    Ok(())
+}
+
 #[test]
 fn a_short_palette_skips_only_the_primitive_that_would_read_the_next_rig() -> Result<(), Error> {
     let (device, queue) = device()?;
