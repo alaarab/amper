@@ -97,6 +97,8 @@ change a JSON key.
 
 ### Fixed
 
+- With hot reload, a screen saved while the time controls pause or slow the game appears at once. A cue file saved
+  together with a new effect or impact preset that it names is loaded, and no longer refused until it is saved again.
 - Settings that a crash or power cut damaged are replaced by the save before them at the next start. A player who had
   set a render scale by hand could not save anything after that. The damaged file stays next to it as
   `settings.json.bad`.
