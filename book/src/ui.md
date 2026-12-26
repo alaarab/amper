@@ -71,7 +71,7 @@ the screen's position in the stack.
 
 A screen loaded from disk can refer to a theme and to named fragments. The filesystem loader resolves adjacent
 `theme.json` and `fragments/<name>.json` files. Reloading a screen with the same name replaces its tree and keeps
-its stack position, which is what live reload does in a development build.
+its stack position. If the screen is closing, it leaves the stack at the original exit time.
 
 ## Animating a menu
 

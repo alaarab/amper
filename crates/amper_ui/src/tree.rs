@@ -1939,7 +1939,12 @@ impl Ui {
             live.remember(path, assets, &doc, snapshot.map(|(saved, _)| saved));
         }
         let mut screen = Screen {
-            playback: None,
+            // An accepted pop still owns the stack entry until its original deadline.
+            playback: self
+                .screens
+                .get(&name)
+                .and_then(|old| old.playback)
+                .filter(|play| play.exit),
             sheet_start: None,
             doc,
             dom,

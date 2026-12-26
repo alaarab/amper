@@ -9,6 +9,7 @@ change a JSON key.
 
 ### Fixed
 
+- Reloading a closing screen keeps its exit animation running and removes it on time.
 - Popping a screen with an exit animation now plays its close sound once when the exit starts.
 
 ## [0.3.25] - 2026-12-26
