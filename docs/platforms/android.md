@@ -78,3 +78,18 @@ Android ends it or offers to close it. What the game saved in
 `Game::suspended` is kept. A process that Android ends in the background is
 no problem: the next start is a new one. After the game quits by itself, a
 start in the same process, if Android kept it, fails.
+
+## Back
+
+Android's Back button and gesture press and release `Escape` in the action map.
+Bind `Escape` to the action that opens and closes the game's menu. Back does
+not leave the app by itself, so give the menu a way out. While the on-screen
+keyboard is open, Android offers Back to the keyboard first, which closes it.
+
+For an app that targets API 36, Android 16 no longer sends this key unless the
+manifest sets `android:enableOnBackInvokedCallback="false"` on the activity.
+The exporter and the starter script do. Add it to a manifest of your own.
+
+## Controllers
+
+There is no controller support on Android yet.

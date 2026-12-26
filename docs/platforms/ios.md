@@ -217,3 +217,7 @@ class is `AmperSceneDelegate`. `scripts/ios-app` and `amper export ios` both
 write it. The client registers that class before UIKit starts and puts each
 window into the scene once both exist. Keep the declaration in a game's own
 Info.plist.
+
+## Controllers
+
+There is no controller support on iOS yet.

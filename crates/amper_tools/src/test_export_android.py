@@ -35,6 +35,8 @@ class AndroidExport(unittest.TestCase):
         app = root.find("application")
         self.assertEqual(app.get(android + "label"), 'A & "B"')
         self.assertEqual(app.get(android + "debuggable"), "false")
+        # Without it Android 16 does not send the Back key.
+        self.assertEqual(app.find("activity").get(android + "enableOnBackInvokedCallback"), "false")
         self.assertEqual(app.find("activity/meta-data").get(android + "value"), "my_game")
 
     def test_no_change_of_the_device_restarts_the_activity(self):

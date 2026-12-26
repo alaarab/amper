@@ -87,5 +87,7 @@ control is captured by it until it lifts; a captured finger does not also click
 and reports no gestures. Control values reach the action map like a key or a
 gamepad, so `state().held` and `state().axis` read them, and `state(id)` exposes
 the raw logical-pixel travel of a stick or drag pad. A control only drives an
-action while its context is active.
+action while its context is active, and captures no new finger while it is off,
+so a menu over the controls gets its taps. For a dialog in the same context,
+remove the controls with `set_touch_controls(None)` or switch the context off.
 

@@ -86,8 +86,8 @@ use amper_client_core::{DataPath, Error, FrameTime, glam::Vec2};
 use bindings::{ActionMap, ControlKey};
 use serde::{Deserialize, Serialize};
 use winit::{
-    event::{MouseScrollDelta, WindowEvent},
-    keyboard::{KeyCode, PhysicalKey},
+    event::{ElementState, MouseScrollDelta, WindowEvent},
+    keyboard::{Key, KeyCode, NamedKey, NativeKeyCode, PhysicalKey},
 };
 
 const MAX_ACTIONS: usize = 256;
@@ -268,6 +268,8 @@ pub struct Input {
     /// Holds a handoff carried in that no frame has published yet.
     frame_carried: [bool; MAX_ACTIONS],
     cursor: CursorState,
+    /// Where the window last saw the mouse, also while input is not accepted.
+    mouse: Option<Vec2>,
     wheel_pending: f32,
     wheel: f32,
     device: DeviceClass,
@@ -321,6 +323,28 @@ pub struct Input {
     platform_held: [bool; MAX_ACTIONS],
     /// The axis of each action a script holds through `set_action`.
     scripted: [Option<Vec2>; MAX_ACTIONS],
+    /// The host reports no release of a key let go while Command is down.
+    command_hides_releases: bool,
+}
+
+/// Whether this is a browser on a Mac: those send no `keyup` of other keys while Command is down.
+/// Elsewhere every release arrives, and a tap on the Windows key must not end a held key.
+#[cfg(target_arch = "wasm32")]
+fn mac_browser() -> bool {
+    web_sys::window()
+        .and_then(|window| window.navigator().user_agent().ok())
+        .is_some_and(|agent| mac_user_agent(&agent))
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+fn mac_user_agent(agent: &str) -> bool {
+    // Desktop-mode iPad keyup is unconfirmed. A stuck key is worse than pressing again.
+    agent.contains("Macintosh")
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn mac_browser() -> bool {
+    false
 }
 
 impl Default for Input {
@@ -340,6 +364,7 @@ impl Input {
             frame_edges: [ActionEdges::default(); MAX_ACTIONS],
             frame_carried: [false; MAX_ACTIONS],
             cursor: CursorState::default(),
+            mouse: None,
             wheel_pending: 0.0,
             wheel: 0.0,
             device: DeviceClass::default(),
@@ -377,6 +402,7 @@ impl Input {
             platform_context_changed: false,
             platform_held: [false; MAX_ACTIONS],
             scripted: [None; MAX_ACTIONS],
+            command_hides_releases: mac_browser(),
         }
     }
 
@@ -476,6 +502,8 @@ impl Input {
 
     /// Read overrides via the caller's settings store and report each rejected binding.
     /// A conflicting default wins, and ties between overrides use action file order.
+    /// If an action loses all its saved bindings for a device class, it gets back the free
+    /// defaults for that class. A class the player left empty stays empty.
     pub fn load_settings(
         &mut self,
         load: impl FnOnce() -> Result<Option<BindingSettings>, Error>,
@@ -632,8 +660,9 @@ impl Input {
     }
 
     /// Feed a cursor move in physical window pixels, for window adapters and scripted input.
-    /// Ignored while input is not accepted.
+    /// While input is not accepted the place is only remembered, for when it is again.
     pub fn queue_cursor(&mut self, pixels: Vec2) {
+        self.mouse = Some(pixels);
         if self.accepting_input() && self.cursor.pixels != Some(pixels) {
             self.cursor.pixels = Some(pixels);
             self.device = DeviceClass::KeyboardMouse;
@@ -642,6 +671,7 @@ impl Input {
 
     /// Place the cursor in physical window pixels, for scripted clients and tests.
     pub fn set_cursor_pixels(&mut self, pixels: Option<Vec2>) {
+        self.mouse = pixels;
         self.cursor.pixels = pixels;
     }
 
@@ -673,7 +703,7 @@ impl Input {
         CursorState {
             pixels: self.cursor_pixels(),
             visible: self.latch.captured
-                || self.suspended
+                || !self.accepting_input()
                 || self.device == DeviceClass::KeyboardMouse,
             confined: self.accepting_input()
                 && (fullscreen || (!self.latch.captured && lock_in_match && self.in_match)),
@@ -686,17 +716,23 @@ impl Input {
     pub fn set_gameplay_suspended(&mut self, suspended: bool) {
         let was_accepting = self.accepting_input();
         self.suspended = suspended;
-        if was_accepting && !self.accepting_input() {
-            self.release_controls();
-        }
+        self.accepting_changed(was_accepting);
     }
 
     /// Updates window focus and releases controls when input stops being accepted.
     pub fn set_focused(&mut self, focused: bool) {
         let was_accepting = self.accepting_input();
         self.focused = focused;
-        if was_accepting && !self.accepting_input() {
-            self.release_controls();
+        self.accepting_changed(was_accepting);
+    }
+
+    fn accepting_changed(&mut self, before: bool) {
+        match (before, self.accepting_input()) {
+            (true, false) => self.release_controls(),
+            // Windows and Wayland report no move for a mouse that rested, and the next click
+            // needs its place.
+            (false, true) => self.cursor.pixels = self.mouse,
+            _ => {}
         }
     }
 
@@ -706,14 +742,16 @@ impl Input {
             WindowEvent::CursorMoved { position, .. } => {
                 self.queue_cursor(Vec2::new(position.x as f32, position.y as f32));
             }
-            WindowEvent::CursorLeft { .. } => self.cursor.pixels = None,
+            WindowEvent::CursorLeft { .. } => self.set_cursor_pixels(None),
+            WindowEvent::Resized(_) => self.mouse = None,
             WindowEvent::MouseWheel { delta, .. } => self.queue_wheel(*delta),
             WindowEvent::Focused(focused) => self.set_focused(*focused),
-            WindowEvent::KeyboardInput { event, .. } if !event.repeat => {
-                if let PhysicalKey::Code(key) = event.physical_key {
-                    self.queue_key(key, event.state.is_pressed());
-                }
-            }
+            WindowEvent::KeyboardInput { event, .. } => self.queue_keyboard_input(
+                event.physical_key,
+                &event.logical_key,
+                event.state,
+                event.repeat,
+            ),
             WindowEvent::MouseInput { state, button, .. } => {
                 self.feed_button(*button, state.is_pressed(), None);
             }
@@ -729,9 +767,41 @@ impl Input {
         }
     }
 
+    fn queue_keyboard_input(
+        &mut self,
+        physical: PhysicalKey,
+        logical: &Key,
+        state: ElementState,
+        repeat: bool,
+    ) {
+        if repeat {
+            return;
+        }
+        let key = match physical {
+            PhysicalKey::Code(key) => key,
+            // Only the system Back button stands in for Escape.
+            PhysicalKey::Unidentified(NativeKeyCode::Android(4))
+                if *logical == Key::Named(NamedKey::BrowserBack) =>
+            {
+                KeyCode::Escape
+            }
+            PhysicalKey::Unidentified(_) => return,
+        };
+        self.queue_key(key, state.is_pressed());
+    }
+
     /// Feed a physical keyboard transition, for window adapters and scripted input.
+    /// In a browser on a Mac, releasing the last held Command key releases ordinary keys too.
+    /// The browser does not say which of them were let go while Command was down.
     pub fn queue_key(&mut self, key: KeyCode, held: bool) {
+        let releasing_command = self.command_hides_releases
+            && !held
+            && matches!(key, KeyCode::SuperLeft | KeyCode::SuperRight)
+            && self.map.super_held();
         self.feed_digital(ControlKey::Key(key), held);
+        if releasing_command && !self.map.super_held() && self.map.clear_plain_keys() {
+            self.resolve_actions();
+        }
     }
 
     /// Release every held keyboard key, as when a text field takes the keyboard: the
@@ -1139,4 +1209,108 @@ impl Input {
         self.release_gamepad();
         self.controller_changed();
     }
+}
+
+#[test]
+fn letting_go_of_command_in_a_mac_browser_releases_the_other_keys() {
+    for (agent, mac) in [("(Macintosh)", true), ("(X11)", false)] {
+        let mut input = Input {
+            command_hides_releases: mac_user_agent(agent),
+            ..Input::default()
+        };
+        input
+            .load_actions(&DataPath::from_bytes(
+                "command.json",
+                br#"{"contexts":{"play":{"actions":{
+                    "walk":{"kind":"button","bindings":[
+                        {"device":"keyboard_mouse","control":"KeyW"}
+                    ]},
+                    "sprint":{"kind":"button","bindings":[
+                        {"device":"keyboard_mouse","control":"ShiftLeft"}
+                    ]},
+                    "fire":{"kind":"button","bindings":[
+                        {"device":"keyboard_mouse","control":"MouseLeft"}
+                    ]}
+                }}}}"#
+                    .as_slice(),
+                0,
+            ))
+            .unwrap();
+        let [walk, sprint, fire] = ["walk", "sprint", "fire"].map(|name| input.action(name));
+        for key in [KeyCode::ShiftLeft, KeyCode::KeyW] {
+            input.queue_key(key, true);
+        }
+        input.feed_button(winit::event::MouseButton::Left, true, None);
+        input.sample(FrameTime::default());
+        input.queue_key(KeyCode::SuperLeft, true);
+        input.sample(FrameTime::default());
+        assert!(input.state().held(walk));
+        // W goes up here, and a browser on a Mac does not say so.
+        input.queue_key(KeyCode::SuperLeft, false);
+        input.sample(FrameTime::default());
+        assert_eq!(input.state().held(walk), !mac);
+        assert_eq!(input.state().released(walk), u32::from(mac));
+        assert!(input.state().held(sprint) && input.state().held(fire));
+        if mac {
+            input.queue_key(KeyCode::KeyW, true);
+            input.sample(FrameTime::default());
+            assert_eq!(input.state().pressed(walk), 1);
+
+            input.queue_key(KeyCode::SuperLeft, true);
+            input.queue_key(KeyCode::SuperRight, true);
+            input.queue_key(KeyCode::SuperLeft, false);
+            input.sample(FrameTime::default());
+            assert!(input.state().held(walk));
+            assert_eq!(input.state().released(walk), 0);
+            input.queue_key(KeyCode::SuperRight, false);
+            input.sample(FrameTime::default());
+            assert_eq!(input.state().released(walk), 1);
+        }
+    }
+}
+
+#[test]
+fn androids_back_acts_as_escape() {
+    use ElementState::{Pressed, Released};
+    let mut input = Input::default();
+    input
+        .load_actions(&DataPath::from_bytes(
+            "back.json",
+            br#"{"contexts":{"menu":{"actions":{
+                "close":{"kind":"button","bindings":[
+                    {"device":"keyboard_mouse","control":"Escape"}
+                ]},
+                "back":{"kind":"button","bindings":[
+                    {"device":"keyboard_mouse","control":"BrowserBack"}
+                ]}
+            }}}}"#
+                .as_slice(),
+            0,
+        ))
+        .unwrap();
+    let close = input.action("close");
+    let back = Key::Named(NamedKey::BrowserBack);
+    let android = PhysicalKey::Unidentified(NativeKeyCode::Android(4));
+    let linux = PhysicalKey::Unidentified(NativeKeyCode::Xkb(158));
+
+    // A window key event has private fields, so feed its parts.
+    input.queue_keyboard_input(linux, &back, Pressed, false);
+    input.queue_keyboard_input(android, &Key::Named(NamedKey::GoHome), Pressed, false);
+    input.queue_keyboard_input(android, &back, Pressed, true);
+    input.queue_keyboard_input(
+        PhysicalKey::Code(KeyCode::BrowserBack),
+        &back,
+        Pressed,
+        false,
+    );
+    input.sample(FrameTime::default());
+    assert_eq!(input.state().pressed(close), 0);
+    assert_eq!(input.state().pressed(input.action("back")), 1);
+
+    input.queue_keyboard_input(android, &back, Pressed, false);
+    input.sample(FrameTime::default());
+    assert_eq!(input.state().pressed(close), 1);
+    input.queue_keyboard_input(android, &back, Released, false);
+    input.sample(FrameTime::default());
+    assert_eq!(input.state().released(close), 1);
 }

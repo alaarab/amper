@@ -85,6 +85,7 @@ def manifest(args):
   <application{icon} android:label={quoteattr(args.label or args.package)} android:hasCode="false"
       android:extractNativeLibs="false" android:debuggable="{str(not args.release).lower()}">
     <activity android:name="android.app.NativeActivity" android:exported="true"
+        android:enableOnBackInvokedCallback="false"
         android:screenOrientation="{args.orientation}"
         android:configChanges="{CONFIG_CHANGES}">
       <meta-data android:name="android.app.lib_name" android:value="{args.lib}" />

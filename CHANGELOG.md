@@ -332,6 +332,23 @@ change a JSON key.
 - Ragdoll bones that just touch at the start can still collide during a fall.
 - Ragdolls reject a scaled root even when the first bone cancels its scale.
 - Ragdoll joints allow the starting pose and bones that overlap in that pose do not collide.
+- Developer freelook releases and shows the pointer when the window loses focus or the platform overlay opens.
+- After a touchscreen tap, the first click back in the window uses the mouse position again.
+- Releasing one Command key keeps movement going while the other Command key is held.
+- The first click after returning to a resized window or a new display scale no longer uses the old mouse position.
+- A saved gamepad button no longer prevents recovery of lost keyboard bindings, and vice versa.
+- A keyboard's Back key no longer triggers Escape.
+- The first click after coming back to the window or closing the platform's overlay has the place of the mouse, also if
+  the mouse did not move.
+- The mouse pointer stays visible over a game window in the background after playing with a controller.
+- A menu over an on-screen stick or button gets the taps at that place while the control's context is off. The hidden
+  control took them. A finger a control already holds stays with it.
+- Android's Back button and gesture reach the game as `Escape`. They did nothing. Exported games also ask Android 16
+  to keep sending the key. Add `android:enableOnBackInvokedCallback="false"` to an activity in a manifest of your own.
+- In a browser on a Mac, a key let go while Command is down no longer stays held. The browser does not report such a
+  release, so letting go of the last Command key now releases the other non-modifier keys.
+- A saved key that an update gives to another action no longer leaves the player's action without any key. If none of
+  its saved keys is left, the action gets back its defaults that are free. One the player emptied stays empty.
 
 ## [0.3.26] - 2026-12-26
 
