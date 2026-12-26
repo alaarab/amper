@@ -69,7 +69,7 @@ android:configChanges="assetsPaths|colorMode|density|fontScale|fontWeightAdjustm
 `assetsPaths` stands for the wallpaper colors and needs SDK platform 36 to build.
 Without it the starter script still restarts on that change.
 
-The shell follows a new window size and density. It does not read the system's
+The shell follows a new window size. It does not read the system's
 language, text size, bold text or dark mode, so the game keeps its own settings.
 
 Android can still destroy the activity on its own, for example with "Don't keep
