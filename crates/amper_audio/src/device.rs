@@ -1,9 +1,9 @@
-//! The sound device of a desktop computer: opens it, follows it, and looks for it again once it is gone.
+//! The sound device of a computer or a phone: opens it, follows it, and looks for it again once it is gone.
 //!
 //! Kira's own cpal backend gives up for good when the last device disappears or the next one does not open, and
 //! its renderer is lost with it. Here the renderer is only lent to a stream that plays. It comes back when the stream
 //! closes, so the same mix, with its loops and its music, goes on once there is a device again.
-//! Phones and browsers do not use this file.
+//! Browsers do not use this file.
 
 use std::{
     any::Any,
@@ -50,6 +50,9 @@ pub(crate) struct Found {
 pub(crate) trait Driver: Send {
     /// Whether the keeper must compare the default device with the one that plays. False if a stream follows it alone.
     fn watched(&self) -> bool;
+    /// Whether a stream without callbacks is dead. False where the system pauses one, as iOS does during a call, and
+    /// something else starts it again.
+    fn stalls(&self) -> bool;
     /// The default output device now.
     fn find(&mut self) -> Result<Found, Error>;
     /// Plays on the device found last, until the result is dropped.
@@ -136,6 +139,7 @@ impl Drop for Loan {
 pub(crate) struct Line {
     number: u32,
     broken: Arc<AtomicBool>,
+    stale: Arc<AtomicBool>,
     /// Counts the stream's callbacks.
     pulse: Arc<AtomicU32>,
     shared: Arc<Shared>,
@@ -146,6 +150,11 @@ impl Line {
     pub fn broke(&self) {
         self.broken.store(true, Ordering::SeqCst);
         self.hang_up();
+    }
+
+    /// The stream still plays, but another one is to take its place at the next check.
+    pub fn stale(&self) {
+        self.stale.store(true, Ordering::SeqCst);
     }
 
     fn hang_up(&self) {
@@ -212,6 +221,7 @@ impl Keeper {
         let line = Line {
             number: self.opened,
             broken: Arc::default(),
+            stale: Arc::default(),
             pulse: Arc::default(),
             shared: Arc::clone(&self.shared),
         };
@@ -259,7 +269,8 @@ impl Keeper {
                 playing.stalled += 1;
             }
             let lost = self.shared.live.load(Ordering::SeqCst) != playing.line.number
-                || playing.stalled >= STALLED_CHECKS;
+                || playing.line.stale.load(Ordering::SeqCst)
+                || (playing.stalled >= STALLED_CHECKS && self.driver.stalls());
             let moved = !lost
                 && self.driver.watched()
                 && (self.driver.find()).is_ok_and(|found| found != playing.found);
@@ -448,8 +459,15 @@ pub(crate) struct System(Option<(Device, StreamConfig)>);
 impl Driver for System {
     fn watched(&self) -> bool {
         // On macOS a stream follows the default device alone, and asking for the device while it plays can crackle
-        // (https://github.com/tesselode/kira/issues/38).
-        cfg!(not(target_os = "macos"))
+        // (https://github.com/tesselode/kira/issues/38). Android's default device and rate are constants here, and a
+        // stream reports there that its device changed.
+        cfg!(not(any(target_os = "macos", target_os = "android")))
+    }
+
+    fn stalls(&self) -> bool {
+        // An interruption stops the stream. amper_platform starts it again. A new one could take the sound from music
+        // that the player just chose.
+        cfg!(not(target_os = "ios"))
     }
 
     fn find(&mut self) -> Result<Found, Error> {
@@ -457,6 +475,10 @@ impl Driver for System {
             .default_output_device()
             .ok_or(Error::NoDefaultOutputDevice)?;
         let config = device.default_output_config()?.config();
+        if config.sample_rate == 0 {
+            // iOS without an audio session.
+            return Err(Error::NoDefaultOutputDevice);
+        }
         let found = Found {
             id: device
                 .id()
@@ -474,13 +496,11 @@ impl Driver for System {
             config,
             move |samples: &mut [f32], _| loan.render(samples, channels),
             // Other errors, such as an underrun, leave the stream playing. This may run on the audio thread.
-            move |error| {
-                if matches!(
-                    error.kind(),
-                    ErrorKind::DeviceNotAvailable | ErrorKind::StreamInvalidated
-                ) {
-                    line.broke();
-                }
+            move |error| match error.kind() {
+                // Another route or session category: the old stream plays until the new one is there.
+                ErrorKind::StreamInvalidated if cfg!(target_os = "ios") => line.stale(),
+                ErrorKind::DeviceNotAvailable | ErrorKind::StreamInvalidated => line.broke(),
+                _ => {}
             },
             None,
         )?;
@@ -507,6 +527,8 @@ mod tests {
         broken: bool,
         /// The next stream to close panics.
         panics: bool,
+        /// It pauses its stream during a call.
+        pauses: bool,
         opens: u32,
         /// What a refused stream was given, which nobody frees.
         leaked: Vec<Loan>,
@@ -575,6 +597,10 @@ mod tests {
     impl Driver for Fake {
         fn watched(&self) -> bool {
             true
+        }
+
+        fn stalls(&self) -> bool {
+            !self.0.lock().unwrap().pauses
         }
 
         fn find(&mut self) -> Result<Found, Error> {
@@ -971,6 +997,43 @@ mod tests {
         checks(&mut audio, 1);
         assert_eq!(fake.opens(), 2);
         checks(&mut audio, 2);
+        assert!(fake.loud().unwrap()[255] > 0.1);
+    }
+
+    #[test]
+    fn a_stream_that_the_system_pauses_during_a_call_stays() {
+        let fake = Fake::with("speaker");
+        fake.0.lock().unwrap().pauses = true;
+        let mut audio = audio(&fake);
+        play(&mut audio, "hum", Emit::Ui);
+        for now in 1..100 {
+            frame(&mut audio, f64::from(now));
+            check(&mut audio);
+        }
+        assert_eq!(fake.opens(), 1);
+        assert!(fake.loud().unwrap()[255] > 0.1);
+    }
+
+    #[test]
+    fn a_stream_with_an_old_route_plays_until_another_takes_its_place() {
+        let fake = Fake::with("phone");
+        let mut audio = audio(&fake);
+        play(&mut audio, "hum", Emit::Ui);
+        fake.loud().unwrap();
+        let line = fake.0.lock().unwrap().stream.as_ref().unwrap().1.clone();
+        line.stale();
+        frame(&mut audio, 1.0);
+        assert!(audio.has_output());
+        assert!(fake.hear().unwrap()[255] > 0.1);
+        // A call holds the output at that moment.
+        fake.refuse(1);
+        check(&mut audio);
+        frame(&mut audio, 1.1);
+        assert!(!audio.has_output());
+        check(&mut audio);
+        frame(&mut audio, 1.2);
+        assert!(audio.has_output());
+        assert_eq!(fake.opens(), 2);
         assert!(fake.loud().unwrap()[255] > 0.1);
     }
 

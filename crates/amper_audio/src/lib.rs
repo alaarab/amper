@@ -45,7 +45,7 @@
 #![allow(clippy::disallowed_methods)]
 
 mod bank;
-#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+#[cfg(not(target_arch = "wasm32"))]
 mod device;
 mod routing;
 pub use routing::{BusMix, Occlusion, Steal};
@@ -737,9 +737,8 @@ pub struct Audio {
     current_music: Option<usize>,
     score: score::Score,
     wants_output: bool,
-    /// Whether the output is running now, read every frame. A computer's output stands still while there is no sound
-    /// device. The browser's context starts suspended and can stop again at any time. On phones it runs from
-    /// [Audio::enable_output] on.
+    /// Whether the output is running now, read every frame. It stands still while there is no sound device. The
+    /// browser's context starts suspended and can stop again at any time.
     ready: bool,
     /// Whether the output has ever run: tells a context that stopped from one still waiting for its gesture.
     unlocked: bool,
@@ -844,7 +843,7 @@ impl Audio {
 
     /// Enables native device output or prepares browser output for [Self::unlock].
     /// Call during initialization, before loading banks or playing cues.
-    /// On a computer without a sound device it succeeds too, and sound begins once there is one; see
+    /// Without a sound device it succeeds too, and sound begins once there is one; see
     /// `Audio::has_output`.
     pub fn enable_output(&mut self) -> Result<(), Error> {
         amper_client_core::heap_scope!(Audio);
