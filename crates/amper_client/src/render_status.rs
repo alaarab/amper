@@ -345,10 +345,8 @@ impl RenderStatus {
         upload: impl FnOnce(&mut VecDeque<ModelId>, usize) -> Result<(), Error>,
     ) -> Result<(), Error> {
         let mut models = self.models();
-        if models.ahead.is_empty() {
-            return Ok(());
-        }
         let budget = models.budget.unwrap_or(UPLOAD_BUDGET);
+        // Also with an empty queue: a model that a draw began may still be half uploaded.
         upload(&mut models.ahead, budget)
     }
 

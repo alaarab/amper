@@ -2479,6 +2479,7 @@ impl Renderer {
     /// bytes were uploaded, counting those the last encode uploaded for its draws. A model above
     /// the budget goes over several calls: its textures in steps of up to 4 MiB, then its meshes
     /// in one piece. Models still loading stay queued. Uploaded, failed and unloaded ones leave.
+    /// What is left of `budget` goes to a model that a draw began. Call it after every frame.
     pub fn upload_ahead(
         &mut self,
         gpu: &GpuCx<'_>,
@@ -2517,6 +2518,12 @@ impl Renderer {
                 // Its pixels were released and are loading again, or it just failed.
                 queue.push_back(id);
             }
+        }
+        // One that a draw began and nothing draws any more would stay half in memory.
+        if let Some(half) = &self.half_model {
+            let id = half.id;
+            self.upload_in_steps(gpu, assets, id, budget);
+            gpu.queue.submit([]);
         }
         // A minimized window calls this again without encoding a frame.
         self.model_upload_bytes = 0;
