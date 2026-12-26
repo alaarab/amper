@@ -61,7 +61,7 @@ impl Session {
         };
         let session = ClientSession::new(
             rules::session_config(),
-            Some((World::new(&(), 1), 0, SEATS)),
+            Some((World::new(&rules::BUILT_IN, 1), 0, SEATS)),
             rules::bounds(),
         );
         // `keepaliveWorker=off`: a page with no `Worker`, so the transport's keepalive has only the
