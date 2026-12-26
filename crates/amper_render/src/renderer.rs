@@ -632,6 +632,11 @@ impl UploadedAhead {
     pub(crate) fn start_over(&mut self) {
         self.finished = 0;
         self.half = None;
+        self.forget_unowned();
+    }
+
+    /// Drops the views of textures that nobody holds any more.
+    fn forget_unowned(&mut self) {
         self.textures
             .retain(|_, (source, _)| source.strong_count() != 0);
     }
@@ -674,10 +679,12 @@ impl crate::RenderSetup {
         let mut cache = ProgramCache::default();
         let mut finished = 0;
         let mut half = None;
-        if let Some(ahead) = slot
+        if let Some(mut ahead) = slot
             .take()
             .filter(|ahead| same_device(&ahead.device, ahead.token.as_ref(), gpu))
         {
+            // The game can let go of a replaced texture later than of its material.
+            ahead.forget_unowned();
             cache.take_ahead(ahead.textures);
             finished = ahead.finished;
             half = ahead.half;
@@ -8853,6 +8860,20 @@ pub(crate) mod shared_texture_tests {
             assert_eq!(textures.len(), 2);
             assert_eq!(textures[&key].1, first);
         }
+
+        let held = |setup: &RenderSetup| {
+            let ahead = setup.ahead.lock().unwrap();
+            ahead.as_ref().unwrap().textures.len()
+        };
+        let kept = Arc::new(texture());
+        for textures in [Arc::clone(&kept), Arc::new(texture())] {
+            setup.set_material_module_with_textures(ModelId(2), sampled_module(), vec![textures]);
+            assert!(setup.upload_ahead(&gpu, std::time::Duration::MAX)?);
+        }
+        assert_eq!(held(&setup), 3, "the game still holds the replaced texture");
+        drop(kept);
+        assert!(setup.upload_ahead(&gpu, std::time::Duration::MAX)?);
+        assert_eq!(held(&setup), 2);
         Ok(())
     }
 

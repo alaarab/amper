@@ -708,6 +708,54 @@ pub struct Renderer {
     collector: crate::render::pipeline_stats::PipelineCollector,
 }
 
+/// A target's own lighting, from its view or its scene, comes before that of the main scene.
+fn target_lighting(
+    view: &crate::render::TargetView,
+    target: &crate::render::Scene,
+    main: &crate::render::Scene,
+) -> Option<crate::render::LightingFrame> {
+    view.lighting
+        .or_else(|| target.lighting_override())
+        .or_else(|| main.lighting_override())
+}
+
+#[test]
+fn a_target_prefers_its_own_lighting_to_the_main_scenes() {
+    use crate::{
+        glam::{Mat4, Vec3},
+        render::{FrameInputs, LightingFrame, Scene, TargetView},
+    };
+    let lit = |color: Vec3| {
+        let mut lighting = LightingFrame::default();
+        lighting.sun.color = color;
+        lighting
+    };
+    let scene = |color: Vec3| {
+        let mut scene = Scene::default();
+        scene.set_frame_inputs(FrameInputs {
+            lighting: Some(lit(color)),
+            ..Default::default()
+        });
+        scene
+    };
+    let (main, own) = (scene(Vec3::X), scene(Vec3::Y));
+    let mut view = TargetView {
+        view: Mat4::IDENTITY,
+        projection: Mat4::IDENTITY,
+        eye: Vec3::ZERO,
+        clear: Color::TRANSPARENT,
+        lighting: None,
+    };
+    let sun = |view: &TargetView, target: &Scene, main: &Scene| {
+        target_lighting(view, target, main).map(|lighting| lighting.sun.color)
+    };
+    assert_eq!(sun(&view, &own, &main), Some(Vec3::Y));
+    assert_eq!(sun(&view, &Scene::default(), &main), Some(Vec3::X));
+    assert_eq!(sun(&view, &Scene::default(), &Scene::default()), None);
+    view.lighting = Some(lit(Vec3::Z));
+    assert_eq!(sun(&view, &own, &main), Some(Vec3::Z));
+}
+
 /// Frames without a new picture after which a target frees everything but its last one.
 const TARGET_REST_FRAMES: u64 = 60;
 
@@ -1182,7 +1230,7 @@ impl Renderer {
                 }
                 let submission = frame.targets.get(id)?;
                 let (_, mut view) = submission.pending?;
-                view.lighting = view.lighting.or_else(|| frame.scene.lighting_override());
+                view.lighting = target_lighting(&view, &submission.scene, frame.scene);
                 Some(TargetBatchItem {
                     target: &mut image.target,
                     view,
