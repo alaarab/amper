@@ -268,7 +268,7 @@ where
     ///
     /// # Panics
     /// Requires a valid bus and slot with an unpoisoned command lock.
-    pub fn stop(&mut self, bus: impl Into<BusId>, handle: VoiceHandle, fade: f32) {
+    pub fn stop(&self, bus: impl Into<BusId>, handle: VoiceHandle, fade: f32) {
         let bus = bus.into();
         self.cues[bus.index()].stop(handle, fade);
     }

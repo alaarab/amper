@@ -692,6 +692,33 @@ mod tests {
     }
 
     #[test]
+    fn a_stopped_loop_does_not_return_with_the_device() {
+        // Stopped with a fade before the device goes, and while it is away.
+        for before in [true, false] {
+            let fake = Fake::with("headset");
+            let mut audio = audio(&fake);
+            let hum = play(&mut audio, "hum", Emit::Ui);
+            fake.loud().unwrap();
+            if before {
+                audio.stop(hum, 2.0);
+                assert!(fake.hear().unwrap()[255] > 0.1);
+            }
+            fake.unplug();
+            frame(&mut audio, 0.1);
+            check(&mut audio);
+            audio.stop(hum, 2.0);
+            frame(&mut audio, 10.0);
+            fake.plug("headset", 48_000);
+            check(&mut audio);
+            frame(&mut audio, 10.1);
+            assert!(audio.has_output());
+            for _ in 0..20 {
+                assert!(fake.hear().unwrap().iter().all(|s| s.abs() < 1e-4));
+            }
+        }
+    }
+
+    #[test]
     fn music_goes_on_where_the_device_left_it() {
         let blocks = |interrupted: bool| {
             let fake = Fake::with("headset");

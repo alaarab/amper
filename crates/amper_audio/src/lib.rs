@@ -2281,14 +2281,17 @@ impl Audio {
         });
         let (voices, now) = (&mut self.voices, self.now);
         self.fading.retain(|fading| {
-            let done = now >= fading.until
-                || output
-                    .as_ref()
-                    .is_none_or(|output| output.finished(fading.bus, fading.handle));
-            if done {
-                voices.release(fading.handle.slot());
+            if let Some(output) = output
+                && !output.finished(fading.bus, fading.handle)
+            {
+                if now < fading.until {
+                    return true;
+                }
+                // The mixer stood still, and would play the rest of the fade when it runs again.
+                output.stop(fading.bus, fading.handle, STEAL_FADE);
             }
-            !done
+            voices.release(fading.handle.slot());
+            false
         });
     }
 
@@ -2365,6 +2368,11 @@ impl Audio {
                 false
             });
             self.stats.dropped_while_suspended += dropped;
+            // Their fades are not to be heard after the silence either.
+            for fading in self.fading.drain(..) {
+                output.stop(fading.bus, fading.handle, STEAL_FADE);
+                self.voices.release(fading.handle.slot());
+            }
         }
     }
 }
