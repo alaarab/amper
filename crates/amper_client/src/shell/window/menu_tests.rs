@@ -23,6 +23,7 @@ enum Case {
     EncodeDeadline,
     FifoResize,
     FifoMiss,
+    FifoHide,
     CloseA,
     CloseB,
     WorkerError,
@@ -303,6 +304,10 @@ pub(super) fn drive<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 's
         advance(20);
         return;
     }
+    if case == Case::FifoHide {
+        hide_and_resize(app, events);
+        return;
+    }
     if case == Case::WarmPreset {
         let Some(preset) = REQUESTED.get() else {
             return;
@@ -579,6 +584,7 @@ pub(super) fn drive<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 's
         | Case::VideoFifoKeep
         | Case::FifoResize
         | Case::FifoMiss
+        | Case::FifoHide
         | Case::FifoPreset
         | Case::EncodeDeadline
         | Case::WarmPreset
@@ -708,6 +714,49 @@ fn suspend_and_save<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 's
     app.resumed(events);
     EXERCISED.set(true);
     events.exit();
+}
+
+/// Drops the held image more often than a swapchain has images, by hiding the window and by a resize
+/// to the same size. Every time the next frame must get one again from the real surface.
+fn hide_and_resize<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static>(
+    app: &mut App<G, F>,
+    events: &ActiveEventLoop,
+) {
+    let window = app.window.clone().unwrap();
+    app.limiter = Default::default();
+    let live = app.live.as_ref().unwrap();
+    assert!(live.surface.waits_for_display());
+    if !live.first_scene_marked {
+        return;
+    }
+    assert!(live.menu.is_none());
+    if live.acquired.is_none() {
+        // An outdated surface may skip a frame. An exhausted swapchain never recovers.
+        HANDOFF_FRAMES.set(HANDOFF_FRAMES.get() + 1);
+        assert!(
+            HANDOFF_FRAMES.get() < 4,
+            "no image after {} drops",
+            REQUESTS.get()
+        );
+        return;
+    }
+    HANDOFF_FRAMES.set(0);
+    if REQUESTS.get() == 12 {
+        EXERCISED.set(true);
+        events.exit();
+        return;
+    }
+    if REQUESTS.get().is_multiple_of(2) {
+        app.window_event(events, window.id(), WindowEvent::Occluded(true));
+        app.frame(events, &window).unwrap();
+        assert!(app.live.as_ref().unwrap().acquired.is_none());
+        app.window_event(events, window.id(), WindowEvent::Occluded(false));
+    } else {
+        let size = live.surface.size;
+        app.window_event(events, window.id(), WindowEvent::Resized(size.into()));
+    }
+    assert!(app.live.as_ref().unwrap().acquired.is_none());
+    REQUESTS.set(REQUESTS.get() + 1);
 }
 
 fn run_case(case: Case) {
@@ -900,6 +949,11 @@ fn fifo_applies_final_game_and_focus_edits_on_first_scene() {
 #[test]
 fn fifo_repeated_same_size_discards_fail_at_ceiling() {
     run_case(Case::FifoResize)
+}
+
+#[test]
+fn fifo_keeps_presenting_after_hides_and_same_size_resizes() {
+    run_case(Case::FifoHide)
 }
 
 #[test]
