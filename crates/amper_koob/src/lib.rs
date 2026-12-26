@@ -22,6 +22,7 @@
 //! then a part of the game, on every system. While you write the game on a computer, it loads
 //! them from their folder instead, and [`Rules::poll`] takes in each change.
 mod code;
+pub mod network;
 mod table;
 mod view;
 use amper_edit::{Component, SceneAdapter};

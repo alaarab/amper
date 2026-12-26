@@ -1,0 +1,257 @@
+//! Rust records for the types in a compiled folder.
+mod emit;
+mod table;
+
+use std::{collections::BTreeMap, fmt::Write, path::PathBuf};
+use table::{Record, Table, Type};
+
+/// Like [crate::code], also writing `FOLDER.network.rs` in OUT_DIR.
+/// Name the records and enums the game exchanges. Their field types come with them.
+pub fn network(folder: &str, names: &[&str]) {
+    Network::new(folder, names).build();
+}
+
+/// Build network types with conversions to records an existing game already sends.
+pub struct Network<'a> {
+    folder: &'a str,
+    names: &'a [&'a str],
+    bindings: Vec<Binding<'a>>,
+}
+
+struct Binding<'a> {
+    name: &'a str,
+    rust: &'a str,
+    paths: &'a [(&'a str, &'a str)],
+}
+
+impl<'a> Network<'a> {
+    /// Select Koob types as in [network()].
+    pub fn new(folder: &'a str, names: &'a [&'a str]) -> Self {
+        Self {
+            folder,
+            names,
+            bindings: Vec::new(),
+        }
+    }
+
+    /// Convert an integer record to and from an existing Rust record. Fields use
+    /// snake case unless a pair gives a Koob name and its Rust path, e.g.
+    /// `("moveX", "held.move_x")`. Narrowing checks every integer.
+    #[must_use]
+    pub fn bind(mut self, name: &'a str, rust: &'a str, paths: &'a [(&'a str, &'a str)]) -> Self {
+        self.bindings.push(Binding { name, rust, paths });
+        self
+    }
+
+    /// Compile the folder once and write the selected Rust types beside the built rules.
+    pub fn build(self) {
+        crate::code(self.folder);
+        let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("build script"));
+        let source = Table::read(self.folder, &out)
+            .and_then(|table| self.generate(&table))
+            .unwrap_or_else(|e| koob::build::stop(&e));
+        let file = out.join(format!("{}.network.rs", self.folder));
+        std::fs::write(&file, source)
+            .unwrap_or_else(|e| koob::build::stop(&format!("{}: {e}", file.display())));
+    }
+
+    fn generate(&self, table: &Table) -> Result<String, String> {
+        if self.names.is_empty() {
+            return Err("select at least one network type".into());
+        }
+        let mut generator = Generator {
+            table,
+            seen: BTreeMap::new(),
+            source: String::new(),
+            helpers: false,
+        };
+        for &name in self.names {
+            let record = table
+                .records
+                .iter()
+                .find(|r| r.name == name)
+                .ok_or_else(|| format!("{}: no Koob type named {name}", table.location(name)))?;
+            generator.record(record)?;
+        }
+        for binding in &self.bindings {
+            let name = binding.name;
+            let record = table
+                .records
+                .iter()
+                .find(|r| r.name == name && generator.seen.contains_key(name))
+                .ok_or_else(|| {
+                    format!("{}: select {name} before binding it", table.location(name))
+                })?;
+            binding
+                .emit(record, &mut generator.source)
+                .map_err(|e| format!("{}: {name}: {e}", table.location(name)))?;
+        }
+        let mut source = String::from("use amper_koob::network::Network as KoobNetwork;\n\n");
+        if generator.helpers {
+            source.push_str("pub mod values {\n");
+            source.push_str(&indent(include_str!("values.rs")));
+            source.push_str("}\n");
+        }
+        source.push_str(&generator.source);
+
+        // Include changes to function bodies as well as changes to the codec.
+        let mut hash = 14_695_981_039_346_656_037u64;
+        for (path, text) in &table.files {
+            for part in [path, text] {
+                for b in part.bytes().chain([0]) {
+                    hash = (hash ^ u64::from(b)).wrapping_mul(1_099_511_628_211);
+                }
+            }
+        }
+        writeln!(
+            source,
+            "pub const COMPATIBILITY: u64 = amper_core::wire::schema_fold(&[\n    {hash},"
+        )
+        .unwrap();
+        for name in generator.seen.keys() {
+            writeln!(source, "    <{name} as amper_core::wire::Wire>::SCHEMA,\n    <{name} as amper_core::wire::Delta>::SCHEMA,").unwrap();
+        }
+        source.push_str("]);\n");
+        Ok(format!(
+            "#[allow(non_snake_case, non_camel_case_types)]\nmod records {{\n{}}}\npub use records::*;\n",
+            indent(&source)
+        ))
+    }
+}
+
+#[derive(Clone)]
+struct Field {
+    rust: String,
+    copy: bool,
+    flat: bool,
+}
+
+struct Generator<'a> {
+    table: &'a Table,
+    // None means the type is still being visited.
+    seen: BTreeMap<&'a str, Option<Field>>,
+    source: String,
+    helpers: bool,
+}
+
+impl<'a> Generator<'a> {
+    fn field(&mut self, code: usize) -> Result<Field, String> {
+        let mut field = Field {
+            rust: String::new(),
+            copy: true,
+            flat: true,
+        };
+        field.rust = match self.table.ty(code)? {
+            Type::Int => "i64".into(),
+            Type::Bool => "bool".into(),
+            Type::Float if self.table.single => "f32".into(),
+            Type::Float => {
+                self.helpers = true;
+                "values::Number".into()
+            }
+            Type::Text => {
+                self.helpers = true;
+                field.copy = false;
+                "values::Text".into()
+            }
+            Type::List(item) => {
+                self.helpers = true;
+                field.copy = false;
+                field.flat = false;
+                format!("values::List<{}>", self.field(item)?.rust)
+            }
+            Type::Named(record) => return self.record(record),
+        };
+        Ok(field)
+    }
+
+    fn record(&mut self, record: &'a Record) -> Result<Field, String> {
+        let name = record.name.as_str();
+        if let Some(done) = self.seen.get(name) {
+            return done
+                .clone()
+                .ok_or_else(|| format!("recursive network type {name}"));
+        }
+        let location = || self.table.location(name);
+        if !identifier(name)
+            || matches!(
+                name,
+                "Id" | "NetId"
+                    | "Tick"
+                    | "Option"
+                    | "ArrayVec"
+                    | "String"
+                    | "Result"
+                    | "Self"
+                    | "KoobNetwork"
+                    | "Default"
+                    | "TryFrom"
+                    | "From"
+                    | "Vec"
+                    | "amper_core"
+                    | "amper_koob"
+                    | "amper_derive"
+                    | "values"
+                    | "COMPATIBILITY"
+            )
+        {
+            return Err(format!(
+                "{}: unsupported network type name {name}",
+                location()
+            ));
+        }
+        if self.table.records.iter().filter(|r| r.name == name).count() != 1 {
+            return Err(format!("{}: ambiguous network type {name}", location()));
+        }
+        if record.fields.is_empty() {
+            return Err(format!("{}: empty network type {name}", location()));
+        }
+        self.seen.insert(name, None);
+        let mut shape = Field {
+            rust: name.into(),
+            copy: true,
+            flat: true,
+        };
+        let mut types = Vec::new();
+        for (field, codes) in &record.fields {
+            if !identifier(field) {
+                return Err(format!(
+                    "{}: unsupported Rust name {name}.{field}",
+                    location()
+                ));
+            }
+            let mut group = Vec::new();
+            for &code in codes {
+                let ty = self
+                    .field(code)
+                    .map_err(|e| format!("{}: {name}.{field}: {e}", location()))?;
+                shape.copy &= ty.copy;
+                shape.flat &= !record.cases && ty.flat;
+                group.push(ty.rust);
+            }
+            types.push(group);
+        }
+        record.emit(&shape, &types, &mut self.source);
+        self.seen.insert(name, Some(shape.clone()));
+        Ok(shape)
+    }
+}
+
+fn indent(source: &str) -> String {
+    let mut out = String::new();
+    for line in source.lines() {
+        if !line.is_empty() {
+            out.push_str("    ");
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
+fn identifier(name: &str) -> bool {
+    const RESERVED: &str = "as break const continue crate else enum extern false fn for if impl in let loop match mod move mut pub ref return self Self static struct super trait true type unsafe use where while async await dyn abstract become box do final macro override priv typeof unsized virtual yield try gen _";
+    name.starts_with(|c: char| c == '_' || c.is_ascii_alphabetic())
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && !RESERVED.split_whitespace().any(|word| word == name)
+}
