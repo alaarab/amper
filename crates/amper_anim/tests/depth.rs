@@ -1,3 +1,4 @@
+#![allow(clippy::disallowed_methods)]
 use amper_anim::{
     Pose, RootMotion, Skeleton, SpringPreset,
     modifiers::{Modifiers, Solver},
