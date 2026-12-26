@@ -128,6 +128,17 @@ function update(world: World, actions: Actions, seconds: number): World {
         }
     }
     assert_eq!(rules.world().get("n").unwrap().int(), 100);
+    // One in a file that is gone again. What runs is then what the files hold, so nothing reloads.
+    let extra = folder.join("extra.koob");
+    std::fs::write(&extra, "function more(): int { return missing }").unwrap();
+    rules.poll().unwrap_err();
+    assert!(!rules.poll().unwrap());
+    let seen = rules.inspect();
+    assert_eq!(seen.problems[0].location, Some(("extra.koob".into(), 1)));
+    std::fs::remove_file(&extra).unwrap();
+    assert!(!rules.poll().unwrap());
+    let seen = rules.inspect();
+    assert!(seen.problems.is_empty() && seen.version == Version::Live);
 }
 
 #[test]
