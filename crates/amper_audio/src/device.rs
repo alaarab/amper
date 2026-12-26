@@ -1,16 +1,15 @@
 //! The sound device of a desktop computer: opens it, follows it, and looks for it again once it is gone.
 //!
 //! Kira's own cpal backend gives up for good when the last device disappears or the next one does not open, and
-//! its renderer is lost with it. Here the renderer is only lent to a stream. It comes back when the stream closes
-//! or fails to open, so the same mix, with its loops and its music, goes on once there is a device again.
+//! its renderer is lost with it. Here the renderer is only lent to a stream that plays. It comes back when the stream
+//! closes, so the same mix, with its loops and its music, goes on once there is a device again.
 //! Phones and browsers do not use this file.
 
 use std::{
     any::Any,
     sync::{
-        Arc,
+        Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, AtomicU32, Ordering},
-        mpsc::{Receiver, SyncSender, sync_channel},
     },
     time::Duration,
 };
@@ -30,8 +29,6 @@ const PATIENT_CHECK: Duration = Duration::from_secs(5);
 const EAGER_CHECKS: u32 = 120;
 /// The rate to mix at until there is a device.
 const RATE: u32 = 48_000;
-/// How long to wait for a closed stream to give the renderer back. If it takes longer, the next check has it.
-const RETURN: Duration = Duration::from_millis(200);
 
 /// The default output device: what tells it from another one.
 #[derive(Clone, Debug, PartialEq)]
@@ -58,29 +55,46 @@ struct Shared {
     /// Counts the game's frames.
     beat: AtomicU32,
     stop: AtomicBool,
+    /// Empty while a stream has it.
+    renderer: Mutex<Option<Renderer>>,
 }
 
-/// The renderer while a stream has it. Dropping it, on whichever thread, gives the renderer back.
+impl Shared {
+    fn renderer(&self) -> MutexGuard<'_, Option<Renderer>> {
+        self.renderer.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// What a stream's callback has. It takes the renderer only once the stream plays, because the system's libraries can
+/// leak the callback of a stream that failed to open. Dropping it, on whichever thread, gives the renderer back.
 pub(crate) struct Loan {
     renderer: Option<Renderer>,
-    back: SyncSender<Renderer>,
+    line: Line,
 }
 
 impl Loan {
-    /// Mixes the next interleaved samples. For the audio callback: no lock and no allocation.
+    /// Mixes the next interleaved samples. For the audio callback: it never waits for a lock and never allocates.
     pub fn render(&mut self, samples: &mut [f32], channels: u16) {
-        if let Some(renderer) = &mut self.renderer {
-            renderer.on_start_processing();
-            renderer.process(samples, channels);
+        let shared = &self.line.shared;
+        if self.renderer.is_none()
+            && shared.live.load(Ordering::SeqCst) == self.line.number
+            && let Ok(mut place) = shared.renderer.try_lock()
+        {
+            self.renderer = place.take();
         }
+        let Some(renderer) = &mut self.renderer else {
+            samples.fill(0.0);
+            return;
+        };
+        renderer.on_start_processing();
+        renderer.process(samples, channels);
     }
 }
 
 impl Drop for Loan {
     fn drop(&mut self) {
         if let Some(renderer) = self.renderer.take() {
-            // There is one renderer and room for one, so this only fails when the output is gone.
-            let _ = self.back.try_send(renderer);
+            *self.line.shared.renderer() = Some(renderer);
         }
     }
 }
@@ -118,10 +132,6 @@ struct Playing {
 struct Keeper {
     driver: Box<dyn Driver>,
     shared: Arc<Shared>,
-    /// Empty while a stream has it, and until a closed one has sent it `back`.
-    renderer: Option<Renderer>,
-    lend: SyncSender<Renderer>,
-    back: Receiver<Renderer>,
     rate: u32,
     opened: u32,
     playing: Option<Playing>,
@@ -132,13 +142,10 @@ struct Keeper {
 
 impl Keeper {
     fn new(driver: Box<dyn Driver>, shared: Arc<Shared>, renderer: Renderer, rate: u32) -> Self {
-        let (lend, back) = sync_channel(1);
+        *shared.renderer() = Some(renderer);
         Self {
             driver,
             shared,
-            renderer: Some(renderer),
-            lend,
-            back,
             rate,
             opened: 0,
             playing: None,
@@ -149,17 +156,16 @@ impl Keeper {
 
     fn open(&mut self) -> Result<(), Error> {
         let found = self.driver.find()?;
-        let Some(mut renderer) = self
-            .renderer
-            .take()
-            .or_else(|| self.back.recv_timeout(RETURN).ok())
-        else {
-            // The old stream is still closing.
-            return Err(Error::NoDefaultOutputDevice);
-        };
-        if found.rate != self.rate {
-            renderer.on_change_sample_rate(found.rate);
-            self.rate = found.rate;
+        {
+            let mut place = self.shared.renderer();
+            let Some(renderer) = place.as_mut() else {
+                // The old stream is still closing.
+                return Err(Error::NoDefaultOutputDevice);
+            };
+            if found.rate != self.rate {
+                renderer.on_change_sample_rate(found.rate);
+                self.rate = found.rate;
+            }
         }
         self.opened = self.opened.wrapping_add(1).max(1);
         let line = Line {
@@ -168,8 +174,8 @@ impl Keeper {
             shared: Arc::clone(&self.shared),
         };
         let loan = Loan {
-            renderer: Some(renderer),
-            back: self.lend.clone(),
+            renderer: None,
+            line: line.clone(),
         };
         let stream = self.driver.open(loan, line.clone())?;
         self.shared.live.store(self.opened, Ordering::SeqCst);
@@ -237,7 +243,7 @@ impl Keeper {
     }
 
     #[cfg(not(test))]
-    fn run(mut self, tried: SyncSender<()>) {
+    fn run(mut self, tried: std::sync::mpsc::SyncSender<()>) {
         let mut wait = self.attempt();
         let _ = tried.send(());
         loop {
@@ -290,7 +296,7 @@ impl Speaker {
         let keeper = Keeper::new(driver, Arc::clone(&self.shared), renderer, self.rate);
         #[cfg(not(test))]
         {
-            let (tried, first) = sync_channel(1);
+            let (tried, first) = std::sync::mpsc::sync_channel(1);
             let thread = std::thread::Builder::new()
                 .name("sound device".into())
                 .spawn(move || keeper.run(tried))
@@ -387,13 +393,14 @@ mod tests {
         mix_tests::{frame, level_wave, play},
         tests::pcm_wave,
     };
-    use std::sync::Mutex;
 
     #[derive(Default)]
     struct Desk {
         device: Option<Found>,
         /// How often the device still refuses to open.
         refusals: u32,
+        /// What a refused stream was given, which nobody frees.
+        leaked: Vec<Loan>,
         finds: u32,
         stream: Option<(Loan, Line)>,
     }
@@ -459,6 +466,7 @@ mod tests {
             let mut desk = self.0.lock().unwrap();
             if desk.refusals > 0 {
                 desk.refusals -= 1;
+                desk.leaked.push(loan);
                 return Err(Error::NoDefaultOutputDevice);
             }
             assert!(desk.stream.is_none(), "two streams at once");
@@ -590,6 +598,21 @@ mod tests {
         check(&mut audio);
         frame(&mut audio, 3.1);
         assert!(audio.has_output());
+        assert!(fake.hear().unwrap()[255] > 0.1);
+    }
+
+    #[test]
+    fn a_callback_leaked_by_a_failed_open_has_no_renderer() {
+        let fake = Fake::with("speakers");
+        fake.refuse(1);
+        let mut audio = audio(&fake);
+        play(&mut audio, "hum", Emit::Ui);
+        frame(&mut audio, 1.0);
+        check(&mut audio);
+        frame(&mut audio, 1.1);
+        let mut late = [1.0; 256];
+        fake.0.lock().unwrap().leaked[0].render(&mut late, 2);
+        assert_eq!(late, [0.0; 256]);
         assert!(fake.hear().unwrap()[255] > 0.1);
     }
 
