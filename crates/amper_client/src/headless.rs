@@ -2904,6 +2904,7 @@ mod tests {
         models: [ModelId; 2],
         budget: Option<usize>,
         portrait: bool,
+        groups: Option<[std::sync::Arc<crate::render::multimesh::MultiMesh>; 2]>,
         ahead: bool,
         uploaded: [bool; 2],
     }
@@ -2934,8 +2935,14 @@ mod tests {
             } else {
                 &mut *cx.scene
             };
-            for id in self.models {
-                scene.mesh(id, Affine3A::IDENTITY, &Look::default());
+            if let Some(groups) = &self.groups {
+                for (group, id) in groups.iter().zip(self.models) {
+                    group.submit(scene, id, [0.; 3], None);
+                }
+            } else {
+                for id in self.models {
+                    scene.mesh(id, Affine3A::IDENTITY, &Look::default());
+                }
             }
         }
         fn ui(&mut self, _: &mut UiCx<'_>) {}
@@ -2966,6 +2973,7 @@ mod tests {
                     ],
                     budget,
                     portrait,
+                    groups: None,
                     ahead: false,
                     uploaded: [false; 2],
                 })
@@ -2996,6 +3004,50 @@ mod tests {
         let mut target = draws_both(Some(1), true)?;
         target.step(1);
         assert_eq!(uploads(&target), [2]);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn lavapipe_registered_groups_share_the_draw_upload_budget() -> Result<(), Error> {
+        use crate::render::multimesh::{MultiMesh, Placement};
+
+        let grouped = |portrait| -> Result<_, Error> {
+            let mut client = draws_both(Some(1), portrait)?;
+            client.game().groups = Some([-0.5, 0.5].map(|x| {
+                let transform = Affine3A::from_translation(Vec3::new(x, 0., 0.5));
+                let placement = Placement::new(transform, [1.; 4], [0.; 4]);
+                std::sync::Arc::new(MultiMesh::new([placement], 1., 1., 0.))
+            }));
+            Ok(client)
+        };
+        let mut spread = grouped(false)?;
+        spread.step(1);
+        let first = spread.try_screenshot()?;
+        spread.step(2);
+        let uploads: Vec<_> = spread
+            .traces()
+            .rows()
+            .iter()
+            .map(|row| row.model_uploads)
+            .collect();
+        assert_eq!(uploads, [1, 1, 0]);
+        assert_eq!(spread.game().uploaded, [true; 2]);
+        let both = spread.try_screenshot()?;
+        assert_ne!(pixel_at(&first, 24, 5), pixel_at(&both, 24, 5));
+        for x in [8, 24] {
+            assert_ne!(pixel_at(&both, x, 5), pixel_at(&both, x, 13));
+        }
+
+        let mut target = grouped(true)?;
+        target.step(1);
+        assert_eq!(target.traces().rows()[0].model_uploads, 2);
+
+        let mut loading = grouped(false)?;
+        loading.game().ahead = true;
+        loading.step(3);
+        assert_eq!(loading.game().uploaded, [true; 2]);
+        assert_eq!(loading.try_screenshot()?, both);
         Ok(())
     }
 

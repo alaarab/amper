@@ -16,9 +16,9 @@ compile materials.
 A frame uploads up to 8 MiB of models. Change that with `cx.render.set_upload_budget(bytes)`. A model is
 uploaded whole, so a larger one still has a frame to itself.
 
-The budget also covers models you draw in the main scene without `upload_model`. Those that no longer fit are
-missing from the picture until a later frame has room. Forty characters that appear together can take forty
-frames.
+The budget also covers models you draw in the main scene without `upload_model`, including registered
+instance groups. Keep submitting the groups each frame. Models that no longer fit appear once a later
+frame has room. Forty characters that appear together can take forty frames.
 
 **If nothing may be missing when a match starts,** loading the models first is not enough, and
 neither is waiting for `model_complete`. Call `prepare_models` every frame of the loading screen, with every

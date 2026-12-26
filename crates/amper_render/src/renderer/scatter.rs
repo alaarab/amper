@@ -26,7 +26,11 @@ impl Renderer {
         let mut slot = 0;
         for entry in &frame.scene.multimeshes {
             let id = entry.model;
-            if entry.mesh.data.is_empty() || !self.prepare_model(gpu, assets, id)? {
+            // Only the main view supplies visibility. A preview may be drawn just once.
+            if entry.mesh.data.is_empty()
+                || (visibility.is_some() && self.upload_waits(assets, id))
+                || !self.prepare_model(gpu, assets, id)?
+            {
                 continue;
             }
             let model = &self.models[&id.0].1;
