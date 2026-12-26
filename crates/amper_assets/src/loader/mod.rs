@@ -10,7 +10,7 @@ use std::path::PathBuf;
 
 use amper_client_core::{DataPath, DataRoot, Error};
 
-use crate::{Mip, Model, StreamLease, Texture, TextureLayout};
+use crate::{Mip, Model, StreamLease, TextureLayout};
 
 mod files;
 mod secondary;
@@ -171,10 +171,10 @@ struct Slot {
     published_source: Option<(DataPath, Option<DataPath>)>,
     /// CPU upload data was dropped after the GPU took it.
     released: bool,
-    /// How often released data had to load again since this source was asked for.
+    /// How often released data came back since this source was asked for.
     recovered: u8,
-    /// Samples of the released textures of a model whose vertices are still here.
-    samples: Vec<(u32, Texture)>,
+    /// The load under way brings released data back.
+    recovering: bool,
     error: Option<String>,
     progress: Progress,
     #[cfg(all(feature = "dev", not(target_arch = "wasm32")))]
@@ -199,7 +199,7 @@ impl Slot {
         self.published_source = None;
         self.released = false;
         self.recovered = 0;
-        self.samples.clear();
+        self.recovering = false;
         self.error = None;
         self.progress = Progress::default();
         #[cfg(all(feature = "dev", not(target_arch = "wasm32")))]
@@ -472,7 +472,7 @@ impl Assets {
             published_source: None,
             released: false,
             recovered: 0,
-            samples: Vec::new(),
+            recovering: false,
             error: None,
             progress: Progress::default(),
             #[cfg(all(feature = "dev", not(target_arch = "wasm32")))]
@@ -582,6 +582,7 @@ impl Assets {
         slot.requested = requested;
         slot.progress = Progress::default();
         slot.error = None;
+        slot.recovering = recovery;
         if !recovery {
             slot.recovered = 0;
         }
@@ -707,7 +708,6 @@ impl Assets {
         if !(slot.released && (slot.requested == slot.published || slot.error.is_some())) {
             return Ok(());
         }
-        let recovered = slot.recovered.saturating_add(1);
         let Some((path, sidecar)) = slot.published_source.clone() else {
             return self.reload(id);
         };
@@ -715,9 +715,7 @@ impl Assets {
         let stream_mips = slot.stream_mips;
         #[cfg(not(target_arch = "wasm32"))]
         let stream_mips = false;
-        self.reload_from(id, path, sidecar, stream_mips, true)?;
-        self.slots[id.0 as usize].recovered = recovered;
-        Ok(())
+        self.reload_from(id, path, sidecar, stream_mips, true)
     }
 
     /// Drops the pixels of one texture of a large model while the renderer still uploads the rest.
@@ -734,35 +732,28 @@ impl Assets {
     /// texture and a revision that is not the published one change nothing.
     ///
     /// Does nothing for a model whose data had to load again twice: more than one renderer draws
-    /// it, and each would take from the others what they still have to upload.
+    /// it, and each would take from the others what they still have to upload. Nor for a generated
+    /// model, which has no source to load again from.
     pub fn release_texture(&mut self, id: ModelId, revision: u64, texture: u32) {
         amper_client_core::heap_scope!(Assets);
         let Some(slot) = self.slots.get_mut(id.0 as usize) else {
             return;
         };
-        if !slot.complete || slot.published != revision || slot.recovered >= SHARED {
+        if !slot.complete
+            || slot.published != revision
+            || slot.recovered >= SHARED
+            || slot.published_source.is_none()
+        {
             return;
         }
         let Some(model) = &mut slot.model else {
             return;
         };
         if let Some(pixels) = Arc::make_mut(model).textures.get_mut(texture as usize) {
-            slot.samples
-                .extend(pixels.samples().map(|samples| (texture, samples)));
             for mip in &mut pixels.mips {
                 slot.released |= !std::mem::take(&mut mip.bytes).is_empty();
             }
         }
-    }
-
-    /// Small copies of textures that [`release_texture`](Self::release_texture) dropped, with
-    /// their indices, for lighting that reads colours from the vertices still here.
-    #[doc(hidden)]
-    pub fn released_samples(&self, id: ModelId) -> &[(u32, Texture)] {
-        self.slots
-            .get(id.0 as usize)
-            .map(|slot| slot.samples.as_slice())
-            .unwrap_or_default()
     }
 
     /// Drops the published model's texture mip bytes after the GPU holds them.
@@ -838,7 +829,6 @@ impl Assets {
         }
         self.release_pixels(id);
         let slot = &mut self.slots[id.0 as usize];
-        slot.samples = Vec::new();
         if let Some(model) = &mut slot.model {
             // The renderer has consumed this revision's stream events by now, so the slot
             // normally holds the only reference and the buffers are cut in place.
@@ -1038,7 +1028,6 @@ impl Assets {
                         slot.published = revision;
                         slot.provisional = true;
                         slot.released = false;
-                        slot.samples.clear();
                     }
                     on_event(AssetEvent::GeometryReady {
                         id,
@@ -1124,7 +1113,10 @@ impl Assets {
                             slot.complete = true;
                             slot.published_source = Some((path, sidecar));
                             slot.released = false;
-                            slot.samples.clear();
+                            // One that failed brought nothing that a renderer could take.
+                            if std::mem::take(&mut slot.recovering) {
+                                slot.recovered = slot.recovered.saturating_add(1);
+                            }
                             #[cfg(target_arch = "wasm32")]
                             {
                                 slot.released = discarded_pixels

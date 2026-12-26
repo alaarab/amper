@@ -116,7 +116,7 @@ struct HalfModel {
     id: ModelId,
     revision: u64,
     upload: ModelUpload,
-    /// Of the last call that asked for it.
+    /// Of the last call that asked for it. It counts while the draws have none.
     budget: usize,
 }
 
@@ -371,8 +371,15 @@ pub struct Renderer {
     draw_upload_budget: Option<usize>,
     /// There is one at most, so only one model is on both sides at once.
     half_model: Option<HalfModel>,
-    /// Textures whose pixels the uploads in steps no longer need.
-    texture_uploads: Vec<(ModelId, u64, u32)>,
+    /// Models published again before all of the last version was uploaded. Until they are
+    /// unloaded they go in one piece: one that changes in every frame would never be complete.
+    restarted: Vec<ModelId>,
+    /// The front of the queue of [`upload_ahead`](Self::upload_ahead), which had no room in the
+    /// last frame. It goes first in the next one, so other uploads cannot take its room for good.
+    put_off: Option<ModelId>,
+    /// Textures whose pixels the uploads in steps no longer need, and whether real-time lighting
+    /// reads them.
+    texture_uploads: Vec<(ModelId, u64, u32, bool)>,
     counted_pipelines: (usize, f64),
     point_lights: usize,
     capture_classes: BTreeMap<u32, [u8; 3]>,
@@ -1833,6 +1840,8 @@ impl Renderer {
             model_upload_bytes: 0,
             draw_upload_budget: None,
             half_model: None,
+            restarted: Vec::new(),
+            put_off: None,
             texture_uploads: Vec::new(),
             // Setup made these, not a frame.
             counted_pipelines: collector.in_frames(),
@@ -2509,9 +2518,10 @@ impl Renderer {
 
     /// Whether this model is uploaded over several frames: it is above the budget, or began so.
     /// One of up to 4 MiB, a single step, always goes whole. So does a new version of a model
-    /// that is already drawn, which must not vanish.
+    /// that is already drawn, which must not vanish, and a restarted model.
     fn goes_in_steps(&self, assets: &Assets, id: ModelId, budget: usize) -> bool {
         if self.models.contains_key(&id.0)
+            || self.restarted.contains(&id)
             || assets.revision(id).as_ref() == self.failed_models.get(&id.0)
         {
             return false;
@@ -2582,7 +2592,9 @@ impl Renderer {
                 Ok((bytes, done)) => {
                     self.model_upload_bytes += bytes;
                     if let Some(texture) = done {
-                        self.texture_uploads.push((half.id, half.revision, texture));
+                        let lit = crate::gi::reads(model, texture);
+                        self.texture_uploads
+                            .push((half.id, half.revision, texture, lit));
                     }
                 }
                 Err(error) => break Some((half.id, half.revision, Err(error))),
@@ -2599,18 +2611,24 @@ impl Renderer {
     /// Goes on with a half-uploaded model before anything else of this frame uploads. Otherwise
     /// small uploads in every frame could keep its meshes, which need room in one frame, and all
     /// models behind it waiting without end. It also ends the upload of a model that nothing
-    /// asks for any more.
+    /// asks for any more. Without one, a model that was put off has its turn, for the same reason.
     fn continue_half_model(&mut self, gpu: &GpuCx<'_>, assets: &Assets) {
         if let Some(half) = &self.half_model {
             let (id, budget) = (half.id, half.budget);
+            let budget = self.draw_upload_budget.unwrap_or(budget);
             self.upload_in_steps(gpu, assets, id, budget);
+        } else if let Some(id) = self.put_off.take()
+            && let Err(error) = self.prepare_model(gpu, assets, id)
+        {
+            log::warn!("model {}: {error}", id.0);
         }
     }
 
     /// Uploads models from the front of `queue` that nothing has drawn yet, until about `budget`
     /// bytes were uploaded, counting those the last encode uploaded for its draws. A model above
     /// the budget goes over several calls: its textures in steps of up to 4 MiB, then its meshes
-    /// in one piece. Models still loading stay queued. Uploaded, failed and unloaded ones leave.
+    /// in one piece. Another one without room goes first in the next encode. Models still loading
+    /// stay queued. Uploaded, failed and unloaded ones leave.
     pub fn upload_ahead(
         &mut self,
         gpu: &GpuCx<'_>,
@@ -2642,6 +2660,7 @@ impl Renderer {
                     break;
                 }
             } else if self.over_upload_budget(model, budget) {
+                self.put_off = Some(id);
                 queue.push_front(id);
                 break;
             }
@@ -2658,7 +2677,8 @@ impl Renderer {
     /// Limits the bytes of models that the main view's draws upload in one frame. A draw whose
     /// model no longer fits is left out until a later frame has room. A model above the limit and
     /// above 4 MiB uploads over several frames and is drawn once it is complete. Without a limit,
-    /// the default, a frame uploads everything it draws.
+    /// the default, a frame uploads everything it draws. A model published again before all of it
+    /// was uploaded goes at once too.
     ///
     /// Static worlds, render targets and new revisions of a model that is already drawn upload
     /// at once: a target can be drawn a single time, and a drawn model must not vanish. With a
@@ -3082,6 +3102,7 @@ impl Renderer {
         if self.half_model.is_none() {
             self.half_model = previous.half_model.take();
         }
+        self.restarted.append(&mut previous.restarted);
         // Queued events keep their order; the revision filters drop any that are now stale.
         for event in previous.stream_deferred.drain(..).rev() {
             self.stream_deferred.push_front(event);
@@ -3104,9 +3125,12 @@ impl Renderer {
     }
 
     fn discard_unloaded(&mut self, assets: &Assets) {
-        let half = self.half_model.as_ref();
-        if half.is_some_and(|half| assets.revision(half.id) != Some(half.revision)) {
-            self.half_model = None;
+        self.restarted.retain(|&id| assets.revision(id).is_some());
+        let replaced = |half: &mut HalfModel| assets.revision(half.id) != Some(half.revision);
+        if let Some(half) = self.half_model.take_if(replaced)
+            && assets.revision(half.id).is_some()
+        {
+            self.restarted.push(half.id);
         }
         let epoch = assets.unload_epoch();
         if self.asset_unload_epoch == epoch {
@@ -3213,10 +3237,15 @@ impl Renderer {
     }
 
     /// Textures, by model, revision and index, that an upload over several frames has completed
-    /// since the last call. Their pixels can go before the rest of the model is uploaded: see
-    /// [`Assets::release_texture`].
-    pub fn take_texture_uploads(&mut self) -> std::vec::Drain<'_, (ModelId, u64, u32)> {
-        self.texture_uploads.drain(..)
+    /// since the last call. Their pixels can go before the rest of the model is uploaded:
+    /// [`Assets::release_texture`]. Those that real-time lighting reads are left out while it is
+    /// on, so they stay until the model is complete.
+    pub fn take_texture_uploads(&mut self) -> impl Iterator<Item = (ModelId, u64, u32)> + '_ {
+        let lighting = self.gi.iter().any(Option::is_some);
+        self.texture_uploads
+            .drain(..)
+            .filter(move |&(.., lit)| !(lighting && lit))
+            .map(|(id, revision, texture, _)| (id, revision, texture))
     }
 
     /// Released models this renderer could not upload, collected while preparing
@@ -9294,13 +9323,31 @@ pub(crate) mod shared_texture_tests {
         draw_sized_view(gpu, renderer, scene, [64; 2])
     }
 
+    /// As [`draw_test_view`], with loaded models.
+    pub(crate) fn draw_test_view_of(
+        gpu: &GpuCx<'_>,
+        renderer: &mut Renderer,
+        scene: &crate::Scene,
+        assets: &Assets,
+    ) -> Result<(), Error> {
+        let palettes = PaletteArena::new(0, 0);
+        draw_with_palettes(gpu, renderer, scene, [64; 2], &palettes, assets)
+    }
+
     fn draw_sized_view(
         gpu: &GpuCx<'_>,
         renderer: &mut Renderer,
         scene: &crate::Scene,
         size: [u32; 2],
     ) -> Result<(), Error> {
-        draw_with_palettes(gpu, renderer, scene, size, &PaletteArena::new(0, 0))
+        draw_with_palettes(
+            gpu,
+            renderer,
+            scene,
+            size,
+            &PaletteArena::new(0, 0),
+            &Assets::default(),
+        )
     }
 
     /// Draws and submits a test view with the given joint palettes.
@@ -9310,6 +9357,7 @@ pub(crate) mod shared_texture_tests {
         scene: &crate::Scene,
         size: [u32; 2],
         palettes: &PaletteArena,
+        assets: &Assets,
     ) -> Result<(), Error> {
         use glam::camera::rh;
         let output = target(
@@ -9338,7 +9386,7 @@ pub(crate) mod shared_texture_tests {
                 eye: Some(eye),
                 render_scale: 1.,
             },
-            &Assets::default(),
+            assets,
             Default::default(),
         )?;
         gpu.queue.submit([encoder.finish()]);

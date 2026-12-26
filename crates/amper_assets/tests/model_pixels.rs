@@ -388,6 +388,34 @@ fn renderers_that_take_pixels_from_each_other_both_finish() {
     panic!("the renderers reload the model without an end: {renderers:?}");
 }
 
+/// A recovery that failed is no sign of a second renderer, so the model still gives its memory
+/// back after the one that succeeds.
+#[test]
+fn a_failed_recovery_does_not_keep_the_pixels_for_good() {
+    let packed = write_zpak(&textured_model(), 8, &RustBlockEncoder).unwrap();
+    let path = std::env::temp_dir().join(format!("amper-recovery-{}.zpak", std::process::id()));
+    std::fs::write(&path, &packed).unwrap();
+    let mut assets = Assets::default();
+    let id = assets
+        .request_path(DataPath::new(&path), None, false)
+        .unwrap();
+    wait_for(&mut assets, id, |assets| assets.model_complete(id));
+    let first = assets.revision(id).unwrap();
+    assets.release_uploaded(id, first);
+
+    std::fs::remove_file(&path).unwrap();
+    assets.reload_released(id).unwrap();
+    wait_for(&mut assets, id, |assets| assets.error(id).is_some());
+    std::fs::write(&path, &packed).unwrap();
+    assets.reload_released(id).unwrap();
+    wait_for(&mut assets, id, |assets| assets.revision(id) != Some(first));
+    std::fs::remove_file(&path).unwrap();
+    assert!(assets.cpu_texture_bytes() > 0);
+
+    assets.release_uploaded(id, assets.revision(id).unwrap());
+    assert_eq!(assets.cpu_texture_bytes(), 0);
+}
+
 #[test]
 fn a_model_without_texture_bytes_is_not_marked_released() {
     let mut model = textured_model();

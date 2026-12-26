@@ -12,11 +12,12 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 mod support;
 
 #[cfg(not(target_arch = "wasm32"))]
-use amper_assets::TextureSupport;
+use amper_assets::{Assets, FileState, TextureSupport};
 use amper_assets::{
-    Assets, FileState, Mip, Model, PackStep, RustBlockEncoder, Texture, TextureFormat,
-    TextureUsage, ZpakStream, read_zpak, write_zpak,
+    Mip, Model, PackStep, RustBlockEncoder, Texture, TextureFormat, TextureUsage, ZpakStream,
+    read_zpak, write_zpak,
 };
+#[cfg(not(target_arch = "wasm32"))]
 use amper_client_core::DataPath;
 
 struct Counting;

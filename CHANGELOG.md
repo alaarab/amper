@@ -83,10 +83,11 @@ change a JSON key.
   is drawn, while a text field is edited, while a controller is in use or while something loads.
 - A game's own quality controls rebuild the renderer once a value has not changed for a quarter of a second, not at every
   step of a slider. A new point light budget needs no rebuild and changes with the next frame.
-- A model above the upload budget uploads over several frames and frees each texture once it is uploaded. It used to go
+- A model above the upload budget uploads over several frames and frees most textures once they are uploaded. It used to go
   in one frame, which paused the game and held the model in memory about three times. It appears once it is complete,
   a few frames later than before, also in a headless run that waits for `prepare_models`. A model for a static world, a
-  render target or a capture still uploads in one go, and so does one named in `prewarm_models`.
+  render target or a capture still uploads in one go, and so does one named in `prewarm_models` or published again
+  before it is complete.
 - On a phone or computer without the texture format of a pack, the full resolution, which it never shows, is no longer
   unpacked and kept. The conversion to RGBA8 moved from the frame that uploads the model to the loading thread. In a
   windowed game `Assets::model` then has the converted textures, unless `AppConfig::keep_model_pixels` is set.
@@ -266,6 +267,8 @@ change a JSON key.
 - When graphics memory runs out, drawing stops with a message that explains why. Browsers with WebGPU also offer a reload.
   WebGL2 does not report it. Outside browsers this covers a device that the driver gives up for want of memory.
 - `amper_xr` compiles for macOS and iOS. `amper_xr::native` is left out there, because it needs Vulkan.
+- A model asked for with `upload_model` or `prepare_models` no longer waits without end when the scene uploads another
+  one in every frame.
 
 ## [0.3.26] - 2026-12-26
 

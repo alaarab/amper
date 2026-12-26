@@ -1,6 +1,6 @@
 //! Conservative triangle / cell overlap. Keep each instance's occupied cells so
 //! removing one layer restores any surface underneath it.
-use amper_assets::{Assets, Model, Texture};
+use amper_assets::{Assets, Model};
 use glam::{Affine3A, IVec3, Mat4, Vec3};
 use std::collections::BTreeMap;
 const SIDE: usize = 32;
@@ -136,11 +136,9 @@ pub(crate) fn texel(texture: &amper_assets::Texture, uv: glam::Vec2) -> glam::Ve
         color
     }
 }
-/// `samples` stand in for textures of the model whose pixels are gone.
 fn model_cells(
     cells: &mut Cells,
     model: &Model,
-    samples: &[(u32, Texture)],
     root: Affine3A,
     origin: Vec3,
     scale: f32,
@@ -188,11 +186,7 @@ fn model_cells(
                         + glam::Vec2::from(p.uv_offset);
                     let sample = |r: Option<amper_assets::TextureRef>| {
                         r.filter(|r| r.uv_set == 0)
-                            .and_then(|r| {
-                                let kept = samples.iter().find(|(i, _)| *i == r.texture);
-                                kept.map(|(_, texture)| texture)
-                                    .or_else(|| model.textures.get(r.texture as usize))
-                            })
+                            .and_then(|r| model.textures.get(r.texture as usize))
                             .map_or(glam::Vec4::ONE, |t| texel(t, uv))
                     };
                     let base = glam::Vec4::from(m.base_color) * sample(m.base_color_texture);
@@ -276,26 +270,17 @@ impl Field {
             .filter(|s| s.rig.is_none() && s.billboard.is_none())
             .filter_map(|s| {
                 let rev = assets.revision(s.model)?;
-                let samples = assets.released_samples(s.model);
-                Some((
-                    s.model.0 as usize,
-                    rev,
-                    s.root,
-                    assets.model(s.model)?,
-                    samples,
-                ))
+                Some((s.model.0 as usize, rev, s.root, assets.model(s.model)?))
             });
-        let no_samples: &[(u32, Texture)] = &[];
         let generated = scene.gi_meshes.iter().map(|s| {
             (
                 std::sync::Arc::as_ptr(&s.model) as usize,
                 s.revision,
                 s.transform,
                 s.model.as_ref(),
-                no_samples,
             )
         });
-        for (id, rev, root, model, samples) in loaded.chain(generated) {
+        for (id, rev, root, model) in loaded.chain(generated) {
             let key = (id, rev, root);
             let same = self.layers.get(count).is_some_and(|(k, _)| *k == key);
             if moved || !same {
@@ -306,7 +291,7 @@ impl Field {
                 } else {
                     Retained::default()
                 };
-                model_cells(&mut cells, model, samples, root, origin, scale, kept);
+                model_cells(&mut cells, model, root, origin, scale, kept);
                 let layer = (key, cells);
                 if count == self.layers.len() {
                     self.layers.push(layer);
@@ -435,15 +420,7 @@ fn scroll_matches_a_clean_rebuild() {
     let root = Affine3A::from_scale(Vec3::splat(48.));
     let mut origin = Vec3::splat(-16.);
     let mut current = Cells::new();
-    model_cells(
-        &mut current,
-        &model,
-        &[],
-        root,
-        origin,
-        1.,
-        Retained::default(),
-    );
+    model_cells(&mut current, &model, root, origin, 1., Retained::default());
     for shift in [
         IVec3::new(-4, 0, 4),
         IVec3::new(4, 4, 0),
@@ -452,12 +429,11 @@ fn scroll_matches_a_clean_rebuild() {
         origin -= shift.as_vec3();
         let kept = scroll(&mut current, shift);
         assert!(!current.is_empty());
-        model_cells(&mut current, &model, &[], root, origin, 1., kept);
+        model_cells(&mut current, &model, root, origin, 1., kept);
         let mut reference = Cells::new();
         model_cells(
             &mut reference,
             &model,
-            &[],
             root,
             origin,
             1.,
@@ -495,22 +471,41 @@ fn terrain_submission_keeps_overlapping_chunks() {
     assert_eq!(field.update_ground(None, true), 1);
 }
 
-/// Lighting may read a model between two steps of its upload.
-#[test]
-fn a_model_whose_pixels_are_gone_keeps_its_colours() {
-    use amper_assets::{AlphaMode, Material, Mip, TextureFormat, TextureRef, TextureUsage, Wrap};
+/// Draws one frame, which uploads the picture of a model and leaves its meshes for the next.
+/// Returns the voxels of the model before and after it, and whether pixels are gone.
+#[cfg(test)]
+fn half_uploaded(
+    preset: crate::Preset,
+    volume: bool,
+) -> Result<([Vec<[u32; 2]>; 2], bool), amper_client_core::Error> {
+    use crate::renderer::{Renderer, shared_texture_tests as views};
+    use amper_assets::{
+        AlphaMode, BlockEncoder, Material, Mip, RustBlockEncoder, Texture, TextureFormat,
+        TextureRef, TextureSupport, TextureUsage, Wrap, write_zpak,
+    };
 
-    let mut model = crate::primitives::cuboid();
+    let block = |color: [u8; 4]| {
+        let mip = Mip {
+            width: 4,
+            height: 4,
+            bytes: color.repeat(16),
+        };
+        RustBlockEncoder.encode_level(TextureFormat::Bc7Srgb, &mip)
+    };
     // Green on the left, holes on the right.
-    let row = [[[20, 200, 40, 255]; 32], [[255, 255, 255, 0]; 32]].concat();
+    let row = [
+        block([20, 200, 40, 255])?.repeat(256),
+        block([255, 255, 255, 0])?.repeat(256),
+    ];
+    let mut model = crate::primitives::cuboid();
     model.textures = vec![Texture {
         name: "leaf".into(),
         usage: TextureUsage::Color,
-        format: TextureFormat::Rgba8Srgb,
+        format: TextureFormat::Bc7Srgb,
         mips: vec![Mip {
-            width: 64,
-            height: 64,
-            bytes: row.concat().repeat(64),
+            width: 2048,
+            height: 2048,
+            bytes: row.concat().repeat(512),
         }],
     }];
     model.materials = vec![Material {
@@ -531,21 +526,77 @@ fn a_model_whose_pixels_are_gone_keeps_its_colours() {
         vertex.uv = [if index / 4 % 2 == 0 { 16_000 } else { 49_000 }, 32_000];
     }
     let mut assets = Assets::default();
-    let id = assets.reserve_terrain().unwrap();
-    assets.publish_terrain(id, model);
-    let cells = |assets: &Assets| {
-        let mut scene = crate::Scene::default();
-        let root = Affine3A::from_scale(Vec3::splat(4.));
-        scene.mesh(id, root, &crate::Look::default());
+    // Such a device gets 4 MiB of pixels that lighting can read.
+    assets.set_texture_support(TextureSupport {
+        bc: false,
+        astc: false,
+        max_edge: 8192,
+    });
+    let pack = write_zpak(&model, 2048, &RustBlockEncoder)?;
+    let source = amper_client_core::DataPath::from_bytes("leaf.zpak", pack, 0);
+    let id = assets.request_path(source, None, false)?;
+    // wall-clock: hang guard
+    let started = std::time::Instant::now();
+    while !assets.model_complete(id) {
+        assets.poll(|_| {});
+        assert_eq!(assets.error(id), None);
+        assert!(started.elapsed().as_secs() < 60, "the model does not load");
+        std::thread::yield_now();
+    }
+
+    let mut scene = crate::Scene::default();
+    let root = Affine3A::from_scale(Vec3::splat(4.));
+    scene.mesh(id, root, &crate::Look::default());
+    scene.gi_volume = volume.then(Default::default);
+    let voxels = |assets: &Assets| {
         let mut field = Field::default();
         field.update(&scene, assets, Vec3::ZERO, super::Volume::default());
         field.values
     };
-    let whole = cells(&assets);
-    let green = whole.iter().filter(|value| value[0] != 0).count();
-    assert!(green > 0);
-    let revision = assets.revision(id).unwrap();
-    assets.release_texture(id, revision, 0);
-    assert!(assets.pixels_released(id));
-    assert!(cells(&assets) == whole, "another colour or no holes");
+    let before = voxels(&assets);
+    let (device, queue) = views::device()?;
+    let gpu = crate::GpuCx::new(&device, &queue);
+    let setup = crate::RenderSetup {
+        preset,
+        ..Default::default()
+    };
+    let output = wgpu::TextureFormat::Rgba8Unorm;
+    let mut renderer = Renderer::new(&gpu, output, preset, &setup)?;
+    renderer.set_draw_upload_budget(Some(4 << 20));
+    views::draw_test_view_of(&gpu, &mut renderer, &scene, &assets)?;
+    assert_eq!(renderer.take_uploads().count(), 0, "the meshes are left");
+    for (id, revision, texture) in renderer.take_texture_uploads() {
+        assets.release_texture(id, revision, texture);
+    }
+    let after = voxels(&assets);
+    let released = assets.pixels_released(id);
+    views::draw_test_view_of(&gpu, &mut renderer, &scene, &assets)?;
+    assert_eq!(renderer.take_uploads().count(), 1);
+    Ok(([before, after], released))
+}
+
+#[test]
+fn a_half_uploaded_model_keeps_its_colours_and_holes_while_lighting_is_on()
+-> Result<(), amper_client_core::Error> {
+    let ([before, after], released) = half_uploaded(crate::Preset::High, true)?;
+    assert!(!released && before == after);
+    // The faces with holes let light through, the others are green.
+    let solid = after.iter().filter(|value| value[0] != 0);
+    assert!(solid.clone().count() > 0);
+    for [color, _] in solid {
+        let [red, green, ..] = color.to_le_bytes();
+        assert!(green > 2 * red, "{color:x}");
+    }
+    Ok(())
+}
+
+#[test]
+fn the_first_texture_goes_early_without_lighting() -> Result<(), amper_client_core::Error> {
+    use crate::Preset;
+    // The mobile preset has no real-time lighting, whatever the scene asks for.
+    for (preset, volume) in [(Preset::High, false), (Preset::Mobile, true)] {
+        let (_, released) = half_uploaded(preset, volume)?;
+        assert!(released, "{preset:?}");
+    }
+    Ok(())
 }
