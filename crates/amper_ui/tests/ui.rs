@@ -101,6 +101,35 @@ fn a_reordered_enabled_row_emits_its_current_index_and_viewport_pointer() {
 }
 
 #[test]
+fn a_declared_row_field_wins_over_a_slot_of_the_same_name() {
+    let mut ui = Ui::default();
+    let wide = ui.model().declare("wide", Kind::Bool);
+    ui.model().set_bool(wide, true);
+    let rows = ui.model().declare("rows", Kind::List);
+    ui.declare_item_field("rows", "wide", Kind::Bool);
+    ui.model().set_len(rows, 2);
+    for (i, shown) in [false, true].into_iter().enumerate() {
+        let mut row = ui.model().item(rows, i);
+        let field = row.declare("wide", Kind::Bool);
+        row.set_bool(field, shown);
+    }
+    let hud = ui
+        .load_screen(&screen(
+            r#"{"screen":"hud","layer":"hud","root":{"box":{"children":[
+                {"box":{"visible":"wide","interactive":true,"style":{"size":[100,50]}}},
+                {"repeat":{"list":"rows","item":{"box":{"visible":"wide","interactive":true,
+                    "style":{"size":[100,50]}}}}}]}}}"#,
+        ))
+        .unwrap();
+    ui.push(hud);
+    ui.layout([2560, 1440]);
+    // The slot outside the list, then only the second row.
+    assert!(ui.hit(Vec2::new(10., 25.)).is_some());
+    assert!(ui.hit(Vec2::new(10., 75.)).is_some());
+    assert!(ui.hit(Vec2::new(10., 125.)).is_none());
+}
+
+#[test]
 fn row_widgets_follow_their_key_between_layout_and_dispatch() {
     use amper_ui::{Draw2d, Model, NodeView, TextRef, UiAction, Widget};
 

@@ -86,6 +86,36 @@ const MENU: &str = r#"{"screen":"menu","layer":"menu","default_focus":"go",
     ]}}}"#;
 
 #[test]
+fn a_reload_keeps_the_chosen_tab_while_the_screen_has_it() {
+    let dir = Scratch::new("tab");
+    let doc = r#"{"screen":"menu","layer":"menu","root":{"box":{"children":[
+        {"button":{"id":"items","tab":0,"style":{"size":[100,50]}}},
+        {"button":{"id":"details","tab":1,"style":{"size":[100,50]}}},
+        {"box":{"id":"first","panel":0,"style":{"size":[100,50]}}},
+        {"box":{"id":"second","panel":1,"style":{"size":[100,50]}}}]}}}"#;
+    let path = dir.write("screens/menu.json", doc);
+    let mut ui = Ui::default();
+    ui.set_live_reload(true);
+    let menu = ui.load_screen(&DataPath::new(&path)).unwrap();
+    ui.push(menu);
+    ui.layout(REFERENCE);
+    ui.focus(ui.node(menu, "details").unwrap());
+    assert!(ui.input(UiInput::Accept));
+    let shown = |ui: &mut Ui| {
+        ui.layout(REFERENCE);
+        ["first", "second"].map(|name| ui.node_rect(ui.node(menu, name).unwrap()).is_some())
+    };
+    assert_eq!(shown(&mut ui), [false, true]);
+    dir.write("screens/menu.json", &doc.replace("[100,50]", "[120,60]"));
+    ui.reload_files(&[&path]);
+    assert_eq!(shown(&mut ui), [false, true]);
+    // Without that tab nothing could be chosen, so the first one shows.
+    dir.write("screens/menu.json", &doc.replace(r#""tab":1,"#, ""));
+    ui.reload_files(&[&path]);
+    assert_eq!(shown(&mut ui), [true, false]);
+}
+
+#[test]
 fn a_reload_keeps_focus_scroll_and_the_text_being_edited_by_id() {
     let dir = Scratch::new("state");
     let path = dir.write("screens/menu.json", MENU);
