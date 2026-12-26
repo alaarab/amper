@@ -171,6 +171,30 @@ struct Slot {
     dependencies: Vec<PathBuf>,
 }
 
+impl Slot {
+    /// Stops the load in flight and forgets what was published. Revisions keep counting.
+    fn reset(&mut self) {
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.pack_request = None;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(pending) = self.superseded.take() {
+            pending.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.published = 0;
+        self.provisional = false;
+        self.model = None;
+        self.complete = false;
+        self.published_source = None;
+        self.released = false;
+        self.error = None;
+        self.progress = Progress::default();
+        #[cfg(all(feature = "dev", not(target_arch = "wasm32")))]
+        self.dependencies.clear();
+    }
+}
+
 struct Job {
     id: ModelId,
     revision: u64,
@@ -377,12 +401,15 @@ impl Assets {
         self.reserve_path(DataPath::new("generated-terrain"), None, false)
     }
 
-    /// Publish generated geometry using the same eviction epoch as disk models.
+    /// Publishes generated geometry, or a new version of it. The renderer replaces a version it
+    /// already draws in the same frame, whatever is left of its upload budget.
     pub fn publish_terrain(&mut self, id: ModelId, model: Model) {
-        self.unload(id);
         let slot = &mut self.slots[id.0 as usize];
-        slot.requested = slot.unloaded_through + 1;
-        slot.published = slot.requested;
+        // Not an unload: that takes the version on screen away before the new one is uploaded.
+        let revision = slot.requested.max(slot.unloaded_through) + 1;
+        slot.reset();
+        slot.requested = revision;
+        slot.published = revision;
         slot.model = Some(Arc::new(model));
         slot.complete = true;
     }
@@ -542,24 +569,7 @@ impl Assets {
             return;
         }
         slot.unloaded_through = std::mem::take(&mut slot.requested);
-        #[cfg(target_arch = "wasm32")]
-        {
-            slot.pack_request = None;
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Some(pending) = slot.superseded.take() {
-            pending.store(true, std::sync::atomic::Ordering::Relaxed);
-        }
-        slot.published = 0;
-        slot.provisional = false;
-        slot.model = None;
-        slot.complete = false;
-        slot.published_source = None;
-        slot.released = false;
-        slot.error = None;
-        slot.progress = Progress::default();
-        #[cfg(all(feature = "dev", not(target_arch = "wasm32")))]
-        slot.dependencies.clear();
+        slot.reset();
         self.unload_epoch = self.unload_epoch.wrapping_add(1);
     }
 
@@ -1380,6 +1390,33 @@ mod tests {
                 return events;
             }
         }
+    }
+
+    #[test]
+    fn new_generated_geometry_replaces_the_old_without_unloading_it() {
+        let version = |name: &str| Model {
+            warnings: vec![name.to_owned()],
+            ..Model::default()
+        };
+        let mut assets = Assets::default();
+        let id = assets.reserve_terrain().unwrap();
+        assets.publish_terrain(id, version("first"));
+        let first = assets.revision(id).unwrap();
+        let epoch = assets.unload_epoch();
+
+        assets.publish_terrain(id, version("second"));
+        let second = assets.revision(id).unwrap();
+        assert!(second > first);
+        assert_eq!(assets.model(id).unwrap().warnings, ["second"]);
+        assert!(!assets.revision_unloaded(id, first), "still on screen");
+        assert_eq!(assets.unload_epoch(), epoch);
+
+        assets.unload(id);
+        assert!(assets.revision_unloaded(id, first) && assets.revision_unloaded(id, second));
+        assets.publish_terrain(id, version("third"));
+        let third = assets.revision(id).unwrap();
+        assert!(third > second && !assets.revision_unloaded(id, third));
+        assert!(assets.model_complete(id));
     }
 
     #[test]

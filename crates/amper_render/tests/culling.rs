@@ -160,6 +160,7 @@ struct Stage {
     device: Device,
     queue: Queue,
     renderer: Renderer,
+    assets: Assets,
     /// How far above the ground the camera stands.
     height: f32,
     perspective: bool,
@@ -173,6 +174,7 @@ impl Stage {
             device,
             queue,
             renderer,
+            assets: Assets::default(),
             height: 5.0,
             perspective: false,
         })
@@ -236,7 +238,7 @@ impl Stage {
                 eye: Some(eye),
                 render_scale: 1.0,
             },
-            &Assets::default(),
+            &self.assets,
             SceneOverlays::default(),
         )?;
         encoder.copy_texture_to_buffer(
@@ -457,6 +459,36 @@ fn the_presets_draw_distance_leaves_an_orthographic_camera_alone() -> Result<(),
             "the game's own distance holds for every camera, in a group {group}: {chosen}"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn new_generated_geometry_shows_at_once_when_the_upload_budget_is_spent() -> Result<(), Error> {
+    let mut assets = Assets::default();
+    let [other, page] = [assets.reserve_terrain()?, assets.reserve_terrain()?];
+    let mut setup = setup();
+    setup.set_material_module(other, caster());
+    setup.set_material_module(page, caster());
+    let mut stage = Stage::new(&setup)?;
+    stage.assets = assets;
+    stage.renderer.set_draw_upload_budget(Some(1));
+
+    let mut scene = Scene::default();
+    scene.mesh(GROUND, Affine3A::IDENTITY, &Look::default());
+    scene.mesh(page, at(0.0, 0.0), &Look::default());
+    stage.assets.publish_terrain(page, square(0.3));
+    let first = stage.shoot(&scene, Vec3::ZERO)?.brightness(0.0, 0.15);
+    assert!(first < 16.0, "the page is drawn: {first}");
+
+    // Another model comes first and spends the budget. The page has a new version.
+    scene.clear();
+    scene.mesh(GROUND, Affine3A::IDENTITY, &Look::default());
+    scene.mesh(other, at(100.0, 100.0), &Look::default());
+    scene.mesh(page, at(0.0, 0.0), &Look::default());
+    stage.assets.publish_terrain(other, square(0.3));
+    stage.assets.publish_terrain(page, square(0.2));
+    let second = stage.shoot(&scene, Vec3::ZERO)?.brightness(0.0, 0.15);
+    assert!(second < 16.0, "the page does not vanish: {second}");
     Ok(())
 }
 
@@ -738,6 +770,7 @@ fn mip_and_pose_updates_need_no_new_static_uploads_or_pipelines() -> Result<(), 
             device: device.clone(),
             queue: queue.clone(),
             renderer,
+            assets: Assets::default(),
             height: 5.0,
             perspective: false,
         };
