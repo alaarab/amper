@@ -114,6 +114,11 @@ a phone. Tests check the counts of render passes, draws, uploads and bytes.
   opens and closes your menu.
 - The first click after coming back to the window or closing the platform's overlay has the place of the mouse, also if
   the mouse did not move.
+- iPhone and iPad: a field for a new password had no keyboard after the player left the game and came back, and a tap on
+  the field didn't bring it. The engine now closes that keyboard when the game goes to the background, and the first tap
+  on the field opens it again. The text stays, and other fields keep their keyboard, as before.
+- iPhone and iPad: if the system refuses the keyboard for a form, the field asks again for one second. If that doesn't
+  help, the editing ends, so that the next tap starts it again.
 - The mouse pointer stays visible over a game window in the background after playing with a controller.
 - In a browser on a Mac, a key let go while Command is down no longer stays held. The browser does not report such a
   release, so letting go of the last Command key now releases the other keys, except modifiers.
