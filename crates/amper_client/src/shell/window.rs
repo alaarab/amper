@@ -938,10 +938,6 @@ impl<G: Game> DisplayHost for DisplayApplier<'_, G> {
         self.startup.rebuild_allowed()
     }
 
-    fn device_lost(&self) -> bool {
-        self.surface.gpu.health.only_lost()
-    }
-
     fn defer(&mut self, display: DisplaySettings) {
         self.runtime.video_caps.deferred = true;
         self.startup.defer_display(display);
