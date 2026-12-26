@@ -315,3 +315,37 @@ fn contact_marks_of_a_full_body_clip_choose_the_standing_foot() -> Result<(), Er
     assert!(right < 0.08, "the right foot stands: {right}");
     Ok(())
 }
+
+#[test]
+fn a_rig_without_a_size_for_a_frame_gets_its_legs_back() -> Result<(), Error> {
+    let at = Vec3::new(4.0, 0.0, 9.0);
+    let none = Affine3A::from_scale_rotation_translation(Vec3::ZERO, Quat::IDENTITY, at);
+    let mut stage = Stage::new(GRAPH)?;
+    let [still, every, quarter] = std::array::from_fn(|_| stage.add(RigConfig::default()));
+    stage.anim.rig(quarter).set_update_rate(UpdateRate::Quarter);
+    // Growing in, and later for a moment, on frames that evaluate the slow rig and that do not.
+    for frame in 0..40 {
+        let gone = frame == 0 || (20..24).contains(&frame);
+        for rig in [every, quarter] {
+            if gone {
+                stage.anim.rig(rig).set_root(none);
+            } else {
+                stage.place(rig, at);
+            }
+        }
+        stage.step(1);
+        for rig in [every, quarter] {
+            if gone {
+                assert!(
+                    stage
+                        .balls(rig)
+                        .iter()
+                        .all(|ball| ball.abs_diff_eq(at, 1e-4))
+                );
+            } else if !(1..5).contains(&frame) {
+                stage.assert_stands_like(rig, still, at);
+            }
+        }
+    }
+    Ok(())
+}
