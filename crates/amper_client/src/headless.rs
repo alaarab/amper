@@ -490,7 +490,11 @@ impl<G: Game> Headless<G> {
                     return Ok(sample);
                 }
                 let _ = (target, frame);
-                Ok(Default::default())
+                // Without a GPU no later frame draws the targets either.
+                Ok(crate::app::RenderSample {
+                    targets_done: true,
+                    ..Default::default()
+                })
             },
         )?;
         #[cfg(not(target_arch = "wasm32"))]
@@ -3302,8 +3306,8 @@ mod tests {
         client.try_step()?;
         assert_eq!(
             pixel_at(&client.try_screenshot()?, 16, 8),
-            [0, 0, 0, 255],
-            "the removed lifetime's image must not reappear"
+            [0, 0, 255, 255],
+            "the submission of the hidden frame is drawn, not the removed lifetime's image"
         );
 
         client.game().phase = 3;
@@ -3313,6 +3317,91 @@ mod tests {
             [255, 0, 0, 255],
             "the recreated target draws once it is submitted again"
         );
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_portrait_drawn_once_survives_a_new_renderer() -> Result<(), Error> {
+        use crate::{
+            render::{TargetId, TargetView, wgpu::Color},
+            shell::gpu::Renderer,
+        };
+
+        struct Portrait(Option<Color>);
+        impl Game for Portrait {
+            fn simulate(&mut self, _: &mut SimCx<'_>) {}
+            fn present(&mut self, cx: &mut PresentCx<'_>) {
+                if let Some(clear) = self.0.take() {
+                    cx.render_target(
+                        TargetId(0),
+                        [8, 8],
+                        TargetView {
+                            view: Mat4::IDENTITY,
+                            projection: Mat4::IDENTITY,
+                            eye: Vec3::ZERO,
+                            clear,
+                            lighting: None,
+                        },
+                    );
+                }
+            }
+            fn ui(&mut self, _: &mut UiCx<'_>) {}
+        }
+        fn rebuild(client: &mut Headless<Portrait>) -> Result<(), Error> {
+            let (target, renderer) = client.target.as_mut().expect("real GPU");
+            let mut rebuilt =
+                Renderer::new(&target.gpu, OFFSCREEN_FORMAT, client.runtime.render_setup())?;
+            rebuilt.take_models(&target.gpu, renderer);
+            *renderer = rebuilt;
+            Ok(())
+        }
+
+        let green = Color {
+            g: 1.0,
+            ..Color::BLACK
+        };
+        let blue = Color {
+            b: 1.0,
+            ..Color::BLACK
+        };
+        let mut client = Headless::new(
+            HeadlessConfig {
+                gpu: Gpu::Lavapipe,
+                size: [32, 16],
+                ..Default::default()
+            },
+            |cx| {
+                cx.render.preset = Preset::Medium;
+                cx.render.set_clear_color([0.0, 0.0, 0.0, 1.0]);
+                cx.ui.register_target_image("portrait", TargetId(0));
+                let screen = cx.ui.load_screen(&DataPath::from_bytes(
+                    "portrait.screen.json",
+                    &br#"{"screen":"portrait","layer":"hud","root":{"image":{"image":"portrait","style":{"size":["100%","100%"],"background":[0,0,0,1]}}}}"#[..],
+                    0,
+                ))?;
+                cx.ui.push(screen);
+                Ok(Portrait(Some(green)))
+            },
+        )?;
+        client.try_step()?;
+        // Twice: the second renderer has only the picture, and no target of its own.
+        for _ in 0..2 {
+            rebuild(&mut client)?;
+            client.try_step()?;
+            assert_eq!(pixel_at(&client.try_screenshot()?, 16, 8), [0, 255, 0, 255]);
+        }
+
+        // Submitted once while hidden, with a new renderer before the next drawn frame.
+        client.set_minimized(true);
+        client.game().0 = Some(blue);
+        client.try_step()?;
+        rebuild(&mut client)?;
+        client.set_minimized(false);
+        for _ in 0..2 {
+            client.try_step()?;
+            assert_eq!(pixel_at(&client.try_screenshot()?, 16, 8), [0, 0, 255, 255]);
+        }
         Ok(())
     }
 

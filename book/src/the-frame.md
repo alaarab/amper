@@ -70,8 +70,9 @@ start-up log marks the end.
 
 Before Warm, `present`, animation, `after_anim`, VFX updates and `ui` still run.
 The renderer skips scene encoding, scene targets, VFX overlays, scene profiling
-and capture masks. UI cannot sample a scene target yet. Submit the whole scene
-and its targets again on the first warm frame. Before the first scene, your game
+and capture masks. UI cannot sample a scene target yet. Submit the whole
+scene again on the first warm frame. The last submission of each target waits for
+that frame. Before the first scene, your game
 may see a new model revision in its asset state before it is resident on the GPU.
 
 The shell preserves static world edits and replays current asset uploads.

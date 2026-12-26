@@ -26,6 +26,7 @@ change a JSON key.
   packs BC7. A device without ASTC decodes to RGBA8 at half resolution. `pack.color_encoding` in `art.json` takes the
   same names.
 - `TextureFormat::is_astc` and `TextureFormat::block_edge`.
+- `PresentCx::render_target_waits` tells whether a render target's last submission is still to be drawn.
 
 ### Changed
 
@@ -125,6 +126,8 @@ change a JSON key.
 - Damage numbers in a theme's `number_style` keep their digits while they pop and from frame to frame. Each size of the
   pop drew the whole alphabet, and numbers with `features` were shaped again in every frame.
 - Rich text is sharp again when its rectangle or scroll position is not on a whole pixel.
+- A render target that is submitted once is drawn in the next frame that is drawn, also if the window was hidden or
+  the renderer not ready, and its picture survives a change of the quality.
 
 ## [0.3.26] - 2026-12-26
 
