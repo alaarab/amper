@@ -287,8 +287,13 @@ impl Debugger {
     }
     fn inspect_rules(&mut self) {
         let connected = self.live.as_ref().is_some_and(DebugSession::connected);
-        if !connected {
+        self.script.held.set(connected && self.capture.paused);
+        let trouble = self.live.as_ref().and_then(|live| live.trouble.clone());
+        if !connected || trouble.is_some() {
             self.script.rules.take();
+        }
+        self.script.trouble.replace(trouble.filter(|_| connected));
+        if !connected {
             return;
         }
         if let Some(rules) = self

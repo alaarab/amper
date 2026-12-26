@@ -11,6 +11,10 @@ use std::{
 pub struct PreviewState {
     pub(super) project: std::cell::OnceCell<PathBuf>,
     pub(super) rules: std::cell::RefCell<Option<amper_edit::rules::Snapshot>>,
+    /// Why the game sent no rules.
+    pub(super) trouble: std::cell::RefCell<Option<String>>,
+    /// The debugger holds the game.
+    pub(super) held: Cell<bool>,
     pub(super) inspecting_rules: Cell<bool>,
     pub(super) remote_conditions: std::cell::RefCell<
         std::collections::BTreeMap<String, std::collections::BTreeMap<usize, String>>,
@@ -1416,7 +1420,7 @@ impl EditorPanel<PanelCx<'_>> for Script {
         self.open.inspecting_rules.set(self.rules.is_some());
         if let Some(panel) = &mut self.rules {
             panel.refresh(&self.main, &self.open);
-            panel.show(cx, b, self.open.rules.borrow().as_ref());
+            panel.show(cx, b, &self.open);
             return;
         }
         #[cfg(test)]
@@ -2275,6 +2279,80 @@ fn koob_page_opens_only_with_something_to_show() -> io::Result<()> {
         std::fs::write(real.join("a.koob"), "first")?;
         std::os::unix::fs::symlink(&real, dir.path().join("rules"))?;
         assert!(koob::Panel::open(&tab).is_some());
+    }
+    Ok(())
+}
+
+#[test]
+fn koob_page_says_what_it_leaves_out() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().join("rules");
+    std::fs::create_dir(&root)?;
+    let path = dir.path().join("scene.json");
+    let open = Toggle::default();
+    let page = |open: &Toggle, name: &str| {
+        let tab = Script::new(open.clone(), &path);
+        let mut panel = koob::Panel::open(&tab).unwrap();
+        while panel.name() != name && panel.next() {}
+        assert_eq!(panel.name(), name);
+        let mut frame = Default::default();
+        panel.show(
+            &mut PanelCx {
+                resource_bounds: None,
+                scene: &mut JsonScene::new(path.clone(), Default::default()),
+                editor: &mut Default::default(),
+                frame: &mut frame,
+                cursor: None,
+                pressed: false,
+                held: false,
+                released: false,
+                focused: &mut true,
+                keys: &[],
+                wheel: 0.,
+            },
+            Bounds {
+                x: 0.,
+                y: 0.,
+                width: 1100.,
+                height: 600.,
+            },
+            open,
+        );
+        let labels = frame.labels.iter().map(|l| l.1.as_str());
+        let code: Vec<_> = frame.code.iter().map(|l| l.1.clone()).collect();
+        (labels.collect::<Vec<_>>().join("\n"), code)
+    };
+    // Over Rhai's limit, which isn't Koob's.
+    std::fs::write(root.join("a.koob"), "// a line\n".repeat(7000))?;
+    let (labels, code) = page(&open, "a.koob");
+    assert!(code[0].contains("// a line") && !labels.contains("64 KiB"));
+    assert!(!labels.contains("paused") && !labels.contains("Not all files"));
+    std::fs::File::create(root.join("b.koob"))?.set_len((4 << 20) + 1)?;
+    let (labels, code) = page(&open, "b.koob");
+    assert!(code.is_empty() && labels.contains("over 4 MiB"));
+    #[cfg(unix)]
+    {
+        // Koob loads a link to a file, and doesn't follow one to a folder.
+        std::fs::write(dir.path().join("shared.koob"), "// shared")?;
+        std::os::unix::fs::symlink("../shared.koob", root.join("c.koob"))?;
+        std::os::unix::fs::symlink("..", root.join("circle"))?;
+        let (labels, code) = page(&open, "c.koob");
+        assert!(code[0].contains("// shared") && !labels.contains("circle"));
+    }
+    open.held.set(true);
+    open.trouble.replace(Some("Snapshot exceeds".into()));
+    for i in 0..1025 {
+        std::fs::write(root.join(format!("{i}.txt")), "")?;
+    }
+    let tab = Script::new(open.clone(), &path);
+    let name = koob::Panel::open(&tab).map(|panel| panel.name().to_owned());
+    let (labels, _) = page(&open, &name.unwrap_or_default());
+    for said in [
+        "paused, nothing reloads",
+        "Snapshot exceeds",
+        "Not all files",
+    ] {
+        assert!(labels.contains(said), "{said}: {labels}");
     }
     Ok(())
 }

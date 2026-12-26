@@ -1,6 +1,6 @@
 //! Read-only source and the last inspection from the game.
 use super::*;
-use amper_edit::rules::{Problem, Snapshot, Version};
+use amper_edit::rules::{Problem, Version};
 use std::{collections::BTreeMap, time::Instant};
 
 #[derive(Default)]
@@ -8,6 +8,10 @@ pub(super) struct Panel {
     files: BTreeMap<String, PathBuf>,
     name: String,
     source: String,
+    /// Why there is no source.
+    unread: String,
+    /// A folder had more in it than `files` looks at.
+    cut: bool,
     top: usize,
     column: usize,
     field: usize,
@@ -15,15 +19,25 @@ pub(super) struct Panel {
     pub(super) scan: Option<Instant>,
 }
 
-fn files(root: &Path, nested: bool) -> BTreeMap<String, PathBuf> {
+/// Koob has no limit. This one is for the editor, which reads the file again and again.
+const LARGEST: u64 = 4 << 20;
+const ENTRIES: usize = 1024;
+
+/// The files that Koob loads, and whether there are more.
+fn files(root: &Path, nested: bool) -> (BTreeMap<String, PathBuf>, bool) {
     let mut pending = vec![root.to_owned()];
     let mut result = BTreeMap::new();
-    for _ in 0..1024 {
+    let mut cut = false;
+    for _ in 0..ENTRIES {
         let Some(dir) = pending.pop() else { break };
         let Ok(entries) = std::fs::read_dir(dir) else {
             continue;
         };
-        for entry in entries.flatten().take(1024) {
+        for (i, entry) in entries.flatten().enumerate() {
+            if i == ENTRIES {
+                cut = true;
+                break;
+            }
             let path = entry.path();
             // This doesn't follow links, so none can lead back. The root itself may be one.
             let Ok(kind) = entry.file_type() else {
@@ -31,7 +45,7 @@ fn files(root: &Path, nested: bool) -> BTreeMap<String, PathBuf> {
             };
             if nested && kind.is_dir() {
                 pending.push(path);
-            } else if kind.is_file()
+            } else if (kind.is_file() || kind.is_symlink() && path.is_file())
                 && path.extension().is_some_and(|e| e == "koob")
                 && entry.file_name() != "amper.koob"
                 && let Ok(name) = path.strip_prefix(root)
@@ -40,7 +54,7 @@ fn files(root: &Path, nested: bool) -> BTreeMap<String, PathBuf> {
             }
         }
     }
-    result
+    (result, cut || !pending.is_empty())
 }
 
 impl Panel {
@@ -60,12 +74,12 @@ impl Panel {
         self.scan = Some(Instant::now());
         let scene = main.parent().unwrap_or(Path::new("."));
         let project = open.project.get().map_or(scene, PathBuf::as_path);
-        self.files = files(&project.join("rules"), true);
+        (self.files, self.cut) = files(&project.join("rules"), true);
         if self.files.is_empty() && scene != project {
-            self.files = files(&scene.join("rules"), true);
+            (self.files, self.cut) = files(&scene.join("rules"), true);
         }
         if self.files.is_empty() {
-            self.files = files(scene, false);
+            (self.files, self.cut) = files(scene, false);
         }
         if !self.files.contains_key(&self.name) {
             self.name = self.files.keys().next().cloned().unwrap_or_default();
@@ -77,11 +91,27 @@ impl Panel {
     }
 
     fn load(&mut self) {
-        self.source = self.files.get(&self.name).map_or_else(String::new, |p| {
-            read(p)
-                .map(|text| text.unwrap_or_default())
-                .unwrap_or_else(|e| e.to_string())
-        });
+        self.source.clear();
+        self.unread.clear();
+        let Some(path) = self.files.get(&self.name) else {
+            return;
+        };
+        let read = || {
+            if path.metadata()?.len() > LARGEST {
+                let error = "This file is over 4 MiB, too large to show. The game still loads it.";
+                return Err(io::Error::other(error));
+            }
+            std::fs::read_to_string(path)
+        };
+        match read() {
+            Ok(text) => self.source = text,
+            Err(e) => self.unread = e.to_string(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn name(&self) -> &str {
+        &self.name
     }
 
     pub(super) fn next(&mut self) -> bool {
@@ -108,7 +138,9 @@ impl Panel {
         }
     }
 
-    pub(super) fn show(&mut self, cx: &mut PanelCx<'_>, b: Bounds, snapshot: Option<&Snapshot>) {
+    pub(super) fn show(&mut self, cx: &mut PanelCx<'_>, b: Bounds, open: &PreviewState) {
+        let snapshot = open.rules.borrow();
+        let snapshot = snapshot.as_ref();
         let origin = Vec2::new(b.x, b.y);
         cx.frame
             .panels
@@ -159,10 +191,15 @@ impl Panel {
             Some(Version::Previous) => "Previous rules • reload failed",
             None => "No game data",
         };
+        let held = if open.held.get() {
+            " • paused, nothing reloads until it goes on"
+        } else {
+            ""
+        };
         label(
             12.,
             6.,
-            &format!("Koob   {mode}   No stepping   F6 Next   Esc Back"),
+            &format!("Koob   {mode}{held}   No stepping   F6 Next   Esc Back"),
             cyan,
         );
         let mut names = if self.name.is_empty() {
@@ -170,6 +207,9 @@ impl Panel {
         } else {
             format!("[{}]", self.name)
         };
+        if self.cut {
+            names = format!("Not all files: over {ENTRIES} entries   {names}");
+        }
         for name in self.files.keys().filter(|n| **n != self.name) {
             if names.len() > (split / 8.) as usize {
                 break;
@@ -191,6 +231,9 @@ impl Panel {
                 &format!("{key} = {value}"),
                 white,
             );
+        }
+        if !self.unread.is_empty() {
+            label(12., 56., &fit(&self.unread), red);
         }
         for (i, body) in self.source.lines().enumerate().skip(self.top).take(rows) {
             let bad = errors.iter().any(|p| here(p) == Some(i + 1));
@@ -216,6 +259,8 @@ impl Panel {
                 .as_ref()
                 .map_or_else(String::new, |(file, line)| format!("{file}:{line}  "));
             label(12., b.height - 34., &format!("{prefix}{}", p.message), red);
+        } else if let Some(trouble) = &*open.trouble.borrow() {
+            label(12., b.height - 34., &format!("No rules: {trouble}"), red);
         } else {
             label(
                 12.,
