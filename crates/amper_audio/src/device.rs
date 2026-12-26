@@ -1,16 +1,15 @@
-//! The sound device of a desktop computer: opens it, follows it, and looks for it again once it is gone.
+//! The sound device of a computer or a phone: opens it, follows it, and looks for it again once it is gone.
 //!
 //! Kira's own cpal backend gives up for good when the last device disappears or the next one does not open, and
-//! its renderer is lost with it. Here the renderer is only lent to a stream. It comes back when the stream closes
-//! or fails to open, so the same mix, with its loops and its music, goes on once there is a device again.
-//! Phones and browsers do not use this file.
+//! its renderer is lost with it. Here the renderer is only lent to a stream that plays. It comes back when the stream
+//! closes, so the same mix, with its loops and its music, goes on once there is a device again.
+//! Browsers do not use this file.
 
 use std::{
     any::Any,
     sync::{
-        Arc,
+        Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, AtomicU32, Ordering},
-        mpsc::{Receiver, SyncSender, sync_channel},
     },
     time::Duration,
 };
@@ -28,10 +27,17 @@ const CHECK: Duration = Duration::from_millis(500);
 const PATIENT_CHECK: Duration = Duration::from_secs(5);
 /// A minute of `CHECK`.
 const EAGER_CHECKS: u32 = 120;
+/// Checks in a row without a callback after which a stream counts as dead. Four seconds leave room for the largest
+/// buffers and for a device that takes long to wake. Checks and not the clock, so that a computer that slept or a
+/// game that a debugger held does not look like one.
+const STALLED_CHECKS: u32 = 8;
 /// The rate to mix at until there is a device.
 const RATE: u32 = 48_000;
-/// How long to wait for a closed stream to give the renderer back. If it takes longer, the next check has it.
-const RETURN: Duration = Duration::from_millis(200);
+/// Silent frames at the start of a stream. The mixer stood still, so volumes set meanwhile, such as a mute, only now
+/// begin their ramp of 5 ms.
+const QUIET: u32 = 480;
+/// Frames over which a stream then becomes loud, so that a sound in its middle starts without a click.
+const RISE: u32 = 480;
 
 /// The default output device: what tells it from another one.
 #[derive(Clone, Debug, PartialEq)]
@@ -44,6 +50,9 @@ pub(crate) struct Found {
 pub(crate) trait Driver: Send {
     /// Whether the keeper must compare the default device with the one that plays. False if a stream follows it alone.
     fn watched(&self) -> bool;
+    /// Whether a stream without callbacks is dead. False where the system pauses one, as iOS does during a call, and
+    /// something else starts it again.
+    fn stalls(&self) -> bool;
     /// The default output device now.
     fn find(&mut self) -> Result<Found, Error>;
     /// Plays on the device found last, until the result is dropped.
@@ -55,23 +64,62 @@ pub(crate) trait Driver: Send {
 struct Shared {
     /// The number of the stream that plays, 0 for none.
     live: AtomicU32,
+    /// The number of the last stream the game knows of. Until then a stream is silent: the cues that the lost one left
+    /// in the mixer would sound late, and all at once.
+    known: AtomicU32,
     /// Counts the game's frames.
     beat: AtomicU32,
+    /// The app is in the background.
+    resting: AtomicBool,
+    /// The app came back from there.
+    woken: AtomicBool,
     stop: AtomicBool,
+    /// Empty while a stream has it.
+    renderer: Mutex<Option<Renderer>>,
 }
 
-/// The renderer while a stream has it. Dropping it, on whichever thread, gives the renderer back.
+impl Shared {
+    fn renderer(&self) -> MutexGuard<'_, Option<Renderer>> {
+        self.renderer.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// What a stream's callback has. It takes the renderer only once the stream plays and the game knows, because the
+/// system's libraries can leak the callback of a stream that failed to open. Dropping it, on whichever thread, gives
+/// the renderer back.
 pub(crate) struct Loan {
     renderer: Option<Renderer>,
-    back: SyncSender<Renderer>,
+    /// Frames mixed so far, up to the end of the rise.
+    mixed: u32,
+    line: Line,
 }
 
 impl Loan {
-    /// Mixes the next interleaved samples. For the audio callback: no lock and no allocation.
+    /// Mixes the next interleaved samples. For the audio callback: it never waits for a lock and never allocates.
     pub fn render(&mut self, samples: &mut [f32], channels: u16) {
-        if let Some(renderer) = &mut self.renderer {
-            renderer.on_start_processing();
-            renderer.process(samples, channels);
+        self.line.pulse.fetch_add(1, Ordering::Relaxed);
+        let shared = &self.line.shared;
+        if self.renderer.is_none()
+            && shared.known.load(Ordering::SeqCst) == self.line.number
+            && let Ok(mut place) = shared.renderer.try_lock()
+        {
+            self.renderer = place.take();
+        }
+        let Some(renderer) = &mut self.renderer else {
+            samples.fill(0.0);
+            return;
+        };
+        renderer.on_start_processing();
+        renderer.process(samples, channels);
+        for frame in samples.chunks_mut(usize::from(channels.max(1))) {
+            if self.mixed == QUIET + RISE {
+                break;
+            }
+            let gain = self.mixed.saturating_sub(QUIET) as f32 / RISE as f32;
+            for sample in frame {
+                *sample *= gain;
+            }
+            self.mixed += 1;
         }
     }
 }
@@ -79,9 +127,10 @@ impl Loan {
 impl Drop for Loan {
     fn drop(&mut self) {
         if let Some(renderer) = self.renderer.take() {
-            // There is one renderer and room for one, so this only fails when the output is gone.
-            let _ = self.back.try_send(renderer);
+            *self.line.shared.renderer() = Some(renderer);
         }
+        // Without its callback a stream plays nothing more, whether or not the system reported an error.
+        self.line.broke();
     }
 }
 
@@ -90,6 +139,9 @@ impl Drop for Loan {
 pub(crate) struct Line {
     number: u32,
     broken: Arc<AtomicBool>,
+    stale: Arc<AtomicBool>,
+    /// Counts the stream's callbacks.
+    pulse: Arc<AtomicU32>,
     shared: Arc<Shared>,
 }
 
@@ -98,6 +150,11 @@ impl Line {
     pub fn broke(&self) {
         self.broken.store(true, Ordering::SeqCst);
         self.hang_up();
+    }
+
+    /// The stream still plays, but another one is to take its place at the next check.
+    pub fn stale(&self) {
+        self.stale.store(true, Ordering::SeqCst);
     }
 
     fn hang_up(&self) {
@@ -110,77 +167,82 @@ impl Line {
 
 struct Playing {
     _stream: Box<dyn Any + Send>,
-    number: u32,
+    line: Line,
     found: Found,
+    /// [`Line::pulse`] at the last check.
+    pulse: u32,
+    /// Checks in a row without a callback.
+    stalled: u32,
 }
 
 /// Holds the stream, on a thread of its own: opening a device can take long, and the system calls block.
 struct Keeper {
     driver: Box<dyn Driver>,
     shared: Arc<Shared>,
-    /// Empty while a stream has it, and until a closed one has sent it `back`.
-    renderer: Option<Renderer>,
-    lend: SyncSender<Renderer>,
-    back: Receiver<Renderer>,
     rate: u32,
     opened: u32,
     playing: Option<Playing>,
     beat: u32,
-    /// Checks without a device in a row.
+    /// Checks in a row without a device that plays.
     missing: u32,
+    /// The log says that there is no device.
+    told: bool,
 }
 
 impl Keeper {
     fn new(driver: Box<dyn Driver>, shared: Arc<Shared>, renderer: Renderer, rate: u32) -> Self {
-        let (lend, back) = sync_channel(1);
+        *shared.renderer() = Some(renderer);
         Self {
             driver,
             shared,
-            renderer: Some(renderer),
-            lend,
-            back,
             rate,
             opened: 0,
             playing: None,
             beat: 0,
             missing: 0,
+            told: false,
         }
     }
 
     fn open(&mut self) -> Result<(), Error> {
         let found = self.driver.find()?;
-        let Some(mut renderer) = self
-            .renderer
-            .take()
-            .or_else(|| self.back.recv_timeout(RETURN).ok())
-        else {
-            // The old stream is still closing.
-            return Err(Error::NoDefaultOutputDevice);
-        };
-        if found.rate != self.rate {
-            renderer.on_change_sample_rate(found.rate);
-            self.rate = found.rate;
+        {
+            let mut place = self.shared.renderer();
+            let Some(renderer) = place.as_mut() else {
+                // The old stream is still closing.
+                return Err(Error::NoDefaultOutputDevice);
+            };
+            if found.rate != self.rate {
+                renderer.on_change_sample_rate(found.rate);
+                self.rate = found.rate;
+            }
         }
         self.opened = self.opened.wrapping_add(1).max(1);
         let line = Line {
             number: self.opened,
             broken: Arc::default(),
+            stale: Arc::default(),
+            pulse: Arc::default(),
             shared: Arc::clone(&self.shared),
         };
         let loan = Loan {
-            renderer: Some(renderer),
-            back: self.lend.clone(),
+            renderer: None,
+            mixed: 0,
+            line: line.clone(),
         };
         let stream = self.driver.open(loan, line.clone())?;
         self.shared.live.store(self.opened, Ordering::SeqCst);
         // The device may have gone before the line above.
         if line.broken.load(Ordering::SeqCst) {
             line.hang_up();
+            return Err(Error::NoDefaultOutputDevice);
         }
         self.playing = Some(Playing {
             _stream: stream,
-            number: self.opened,
+            line,
             found,
+            pulse: 0,
+            stalled: 0,
         });
         Ok(())
     }
@@ -188,18 +250,41 @@ impl Keeper {
     /// Closes a stream that lost its device or plays on the wrong one, and opens the default device if there is one.
     /// Returns the time to the next check.
     fn check(&mut self) -> Duration {
+        if self.shared.resting.load(Ordering::SeqCst) {
+            // Waking up ends the wait early.
+            return PATIENT_CHECK;
+        }
         let beat = self.shared.beat.load(Ordering::Relaxed);
-        let frames = std::mem::replace(&mut self.beat, beat) != beat;
-        if let Some(playing) = &self.playing {
-            let lost = self.shared.live.load(Ordering::SeqCst) != playing.number;
+        let mut frames = std::mem::replace(&mut self.beat, beat) != beat;
+        if self.shared.woken.swap(false, Ordering::SeqCst) {
+            frames = true;
+            self.missing = 0;
+        }
+        if let Some(playing) = &mut self.playing {
+            let pulse = playing.line.pulse.load(Ordering::Relaxed);
+            let plays = std::mem::replace(&mut playing.pulse, pulse) != pulse;
+            if plays {
+                playing.stalled = 0;
+            } else if frames {
+                playing.stalled += 1;
+            }
+            let lost = self.shared.live.load(Ordering::SeqCst) != playing.line.number
+                || playing.line.stale.load(Ordering::SeqCst)
+                || (playing.stalled >= STALLED_CHECKS && self.driver.stalls());
             let moved = !lost
                 && self.driver.watched()
                 && (self.driver.find()).is_ok_and(|found| found != playing.found);
             if !lost && !moved {
-                return CHECK;
+                if plays {
+                    self.missing = 0;
+                    if std::mem::take(&mut self.told) {
+                        log::info!("the sound device is back");
+                    }
+                }
+                return self.pace();
             }
             self.shared.live.store(0, Ordering::SeqCst);
-            self.playing = None;
+            drop(self.playing.take());
         } else if !frames {
             // The game stands still, perhaps on a sleeping computer: leave the hardware alone.
             return self.wait();
@@ -210,25 +295,25 @@ impl Keeper {
     /// Opens the default device. Returns the time to the next check.
     fn attempt(&mut self) -> Duration {
         match self.open() {
-            Ok(()) => {
-                if self.missing > 0 {
-                    log::info!("the sound device is back");
-                }
-                self.missing = 0;
-                CHECK
-            }
+            // Only a callback shows that it plays. A device that opens and fails again and again is a missing one.
+            Ok(()) => {}
             Err(error) => {
-                if self.missing == 0 {
+                if !std::mem::replace(&mut self.told, true) {
                     log::warn!("no sound device to play on, looking for one: {error}");
                 }
-                self.wait()
             }
         }
+        self.wait()
     }
 
-    /// Counts a check without a device and returns the time to the next one, longer after a minute.
+    /// Counts a check without a device that plays and returns the time to the next one.
     fn wait(&mut self) -> Duration {
         self.missing = self.missing.saturating_add(1);
+        self.pace()
+    }
+
+    /// The time to the next check, longer after a minute without a device that plays.
+    fn pace(&self) -> Duration {
         if self.missing > EAGER_CHECKS {
             PATIENT_CHECK
         } else {
@@ -236,16 +321,23 @@ impl Keeper {
         }
     }
 
+    /// Runs a step that calls into the system. Some of its libraries panic, for example when the audio service is gone
+    /// while a stream closes. The stream then counts as lost, and the next check goes on.
+    fn guarded(&mut self, step: fn(&mut Self) -> Duration) -> Duration {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| step(self)))
+            .unwrap_or_else(|_| self.wait())
+    }
+
     #[cfg(not(test))]
-    fn run(mut self, tried: SyncSender<()>) {
-        let mut wait = self.attempt();
+    fn run(mut self, tried: std::sync::mpsc::SyncSender<()>) {
+        let mut wait = self.guarded(Self::attempt);
         let _ = tried.send(());
         loop {
             std::thread::park_timeout(wait);
             if self.shared.stop.load(Ordering::SeqCst) {
                 return;
             }
-            wait = self.check();
+            wait = self.guarded(Self::check);
         }
     }
 }
@@ -253,6 +345,8 @@ impl Keeper {
 /// The output's end of the keeper.
 pub(crate) struct Speaker {
     shared: Arc<Shared>,
+    /// The stream that played at the last call of [`Speaker::running`].
+    seen: AtomicU32,
     rate: u32,
     driver: Option<Box<dyn Driver>>,
     #[cfg(not(test))]
@@ -268,6 +362,7 @@ impl Speaker {
         let rate = driver.find().map_or(RATE, |found| found.rate);
         let speaker = Self {
             shared: Arc::default(),
+            seen: AtomicU32::new(0),
             rate,
             driver: Some(driver),
             #[cfg(not(test))]
@@ -290,7 +385,7 @@ impl Speaker {
         let keeper = Keeper::new(driver, Arc::clone(&self.shared), renderer, self.rate);
         #[cfg(not(test))]
         {
-            let (tried, first) = sync_channel(1);
+            let (tried, first) = std::sync::mpsc::sync_channel(1);
             let thread = std::thread::Builder::new()
                 .name("sound device".into())
                 .spawn(move || keeper.run(tried))
@@ -307,15 +402,41 @@ impl Speaker {
         Ok(())
     }
 
-    /// Whether a device plays. Call it once a frame: without frames nobody looks for a missing device.
+    /// Whether a device plays. Call it once a frame: without frames nobody looks for a missing device. False once for
+    /// a stream that replaced another between two calls. The caller then clears the mixer of what must not sound late,
+    /// and its next call lets the new stream play.
     pub fn running(&self) -> bool {
         self.shared.beat.fetch_add(1, Ordering::Relaxed);
-        self.shared.live.load(Ordering::SeqCst) != 0
+        let live = self.shared.live.load(Ordering::SeqCst);
+        let seen = self.seen.load(Ordering::Relaxed);
+        if live == 0 || (seen != 0 && seen != live) {
+            self.seen.store(0, Ordering::Relaxed);
+            return false;
+        }
+        self.seen.store(live, Ordering::Relaxed);
+        self.shared.known.store(live, Ordering::SeqCst);
+        true
+    }
+
+    /// Leaves the device alone while the app is in the background. When it is back, looks at once whether the device
+    /// still plays, and for a missing one as often as at first.
+    pub fn rest(&self, resting: bool) {
+        self.shared.resting.store(resting, Ordering::SeqCst);
+        if !resting {
+            self.shared.woken.store(true, Ordering::SeqCst);
+            #[cfg(not(test))]
+            if let Some(thread) = &self.thread {
+                thread.unpark();
+            }
+        }
     }
 
     #[cfg(test)]
     pub fn check(&mut self) -> Duration {
-        self.keeper.as_mut().expect("started").check()
+        self.keeper
+            .as_mut()
+            .expect("started")
+            .guarded(Keeper::check)
     }
 }
 
@@ -338,8 +459,15 @@ pub(crate) struct System(Option<(Device, StreamConfig)>);
 impl Driver for System {
     fn watched(&self) -> bool {
         // On macOS a stream follows the default device alone, and asking for the device while it plays can crackle
-        // (https://github.com/tesselode/kira/issues/38).
-        cfg!(not(target_os = "macos"))
+        // (https://github.com/tesselode/kira/issues/38). Android's default device and rate are constants here, and a
+        // stream reports there that its device changed.
+        cfg!(not(any(target_os = "macos", target_os = "android")))
+    }
+
+    fn stalls(&self) -> bool {
+        // An interruption stops the stream. amper_platform starts it again. A new one could take the sound from music
+        // that the player just chose.
+        cfg!(not(target_os = "ios"))
     }
 
     fn find(&mut self) -> Result<Found, Error> {
@@ -347,6 +475,10 @@ impl Driver for System {
             .default_output_device()
             .ok_or(Error::NoDefaultOutputDevice)?;
         let config = device.default_output_config()?.config();
+        if config.sample_rate == 0 {
+            // iOS without an audio session.
+            return Err(Error::NoDefaultOutputDevice);
+        }
         let found = Found {
             id: device
                 .id()
@@ -364,13 +496,11 @@ impl Driver for System {
             config,
             move |samples: &mut [f32], _| loan.render(samples, channels),
             // Other errors, such as an underrun, leave the stream playing. This may run on the audio thread.
-            move |error| {
-                if matches!(
-                    error.kind(),
-                    ErrorKind::DeviceNotAvailable | ErrorKind::StreamInvalidated
-                ) {
-                    line.broke();
-                }
+            move |error| match error.kind() {
+                // Another route or session category: the old stream plays until the new one is there.
+                ErrorKind::StreamInvalidated if cfg!(target_os = "ios") => line.stale(),
+                ErrorKind::DeviceNotAvailable | ErrorKind::StreamInvalidated => line.broke(),
+                _ => {}
             },
             None,
         )?;
@@ -387,13 +517,21 @@ mod tests {
         mix_tests::{frame, level_wave, play},
         tests::pcm_wave,
     };
-    use std::sync::Mutex;
 
     #[derive(Default)]
     struct Desk {
         device: Option<Found>,
         /// How often the device still refuses to open.
         refusals: u32,
+        /// It opens, but loses every stream at once.
+        broken: bool,
+        /// The next stream to close panics.
+        panics: bool,
+        /// It pauses its stream during a call.
+        pauses: bool,
+        opens: u32,
+        /// What a refused stream was given, which nobody frees.
+        leaked: Vec<Loan>,
         finds: u32,
         stream: Option<(Loan, Line)>,
     }
@@ -434,6 +572,10 @@ mod tests {
             self.0.lock().unwrap().finds
         }
 
+        fn opens(&self) -> u32 {
+            self.0.lock().unwrap().opens
+        }
+
         /// The next 128 stereo frames the device plays, or `None` while nothing is open.
         fn hear(&self) -> Option<[f32; 256]> {
             let mut desk = self.0.lock().unwrap();
@@ -442,11 +584,23 @@ mod tests {
             loan.render(&mut samples, 2);
             Some(samples)
         }
+
+        /// A block at full loudness, after the quiet start of a stream.
+        fn loud(&self) -> Option<[f32; 256]> {
+            for _ in 0..(QUIET + RISE).div_ceil(128) {
+                self.hear()?;
+            }
+            self.hear()
+        }
     }
 
     impl Driver for Fake {
         fn watched(&self) -> bool {
             true
+        }
+
+        fn stalls(&self) -> bool {
+            !self.0.lock().unwrap().pauses
         }
 
         fn find(&mut self) -> Result<Found, Error> {
@@ -459,9 +613,14 @@ mod tests {
             let mut desk = self.0.lock().unwrap();
             if desk.refusals > 0 {
                 desk.refusals -= 1;
+                desk.leaked.push(loan);
                 return Err(Error::NoDefaultOutputDevice);
             }
             assert!(desk.stream.is_none(), "two streams at once");
+            desk.opens += 1;
+            if desk.broken {
+                line.broke();
+            }
             desk.stream = Some((loan, line));
             Ok(Box::new(Open(self.clone())))
         }
@@ -471,7 +630,12 @@ mod tests {
 
     impl Drop for Open {
         fn drop(&mut self) {
-            self.0.0.lock().unwrap().stream = None;
+            let panics = {
+                let mut desk = self.0.0.lock().unwrap();
+                desk.stream = None;
+                std::mem::take(&mut desk.panics)
+            };
+            assert!(!panics, "the test's stream panics while it closes");
         }
     }
 
@@ -515,7 +679,7 @@ mod tests {
         let mut audio = audio(&fake);
         assert!(audio.has_output());
         play(&mut audio, "hum", Emit::Ui);
-        let alone = fake.hear().unwrap();
+        let alone = fake.loud().unwrap();
         assert!(alone[255] > 0.1);
 
         fake.unplug();
@@ -540,9 +704,86 @@ mod tests {
         frame(&mut audio, 1.2);
         assert!(audio.has_output());
         assert_eq!(audio.active_voices(Bus::Master), 1);
-        same(&fake.hear().unwrap(), &alone);
+        same(&fake.loud().unwrap(), &alone);
         play(&mut audio, "shot", Emit::Ui);
         assert!(fake.hear().unwrap()[255] > alone[255] + 0.1);
+    }
+
+    #[test]
+    fn cues_do_not_sound_late_when_the_device_returns_before_the_next_frame() {
+        let fake = Fake::with("headset");
+        let mut audio = audio(&fake);
+        play(&mut audio, "hum", Emit::Ui);
+        let alone = fake.loud().unwrap();
+        // One long frame.
+        for _ in 0..4 {
+            play(&mut audio, "shot", Emit::Ui);
+        }
+        fake.unplug();
+        fake.plug("headset", 48_000);
+        check(&mut audio);
+        assert_eq!(fake.hear().unwrap(), [0.0; 256]);
+        frame(&mut audio, 1.0);
+        assert!(!audio.has_output());
+        assert_eq!(fake.hear().unwrap(), [0.0; 256]);
+        frame(&mut audio, 1.1);
+        assert!(audio.has_output());
+        assert_eq!(audio.active_voices(Bus::Master), 1);
+        same(&fake.loud().unwrap(), &alone);
+    }
+
+    #[test]
+    fn a_returning_device_starts_without_a_click_and_keeps_a_mute_set_meanwhile() {
+        for muted in [false, true] {
+            let fake = Fake::with("headset");
+            let mut audio = audio(&fake);
+            play(&mut audio, "hum", Emit::Ui);
+            fake.loud().unwrap();
+            fake.unplug();
+            frame(&mut audio, 0.1);
+            check(&mut audio);
+            audio.set_muted(muted);
+            fake.plug("headset", 48_000);
+            frame(&mut audio, 0.2);
+            check(&mut audio);
+            frame(&mut audio, 0.3);
+            let mut last = 0.0;
+            for _ in 0..10 {
+                for frame in fake.hear().unwrap().chunks(2) {
+                    assert!((frame[0] - last).abs() < 0.002, "a step from {last}");
+                    last = frame[0];
+                    assert!(!muted || last.abs() < 1e-4, "{last} while muted");
+                }
+            }
+            assert_eq!(last > 0.1, !muted);
+        }
+    }
+
+    #[test]
+    fn a_stopped_loop_does_not_return_with_the_device() {
+        // Stopped with a fade before the device goes, and while it is away.
+        for before in [true, false] {
+            let fake = Fake::with("headset");
+            let mut audio = audio(&fake);
+            let hum = play(&mut audio, "hum", Emit::Ui);
+            fake.loud().unwrap();
+            if before {
+                audio.stop(hum, 2.0);
+                assert!(fake.hear().unwrap()[255] > 0.1);
+            }
+            fake.unplug();
+            frame(&mut audio, 0.1);
+            check(&mut audio);
+            audio.stop(hum, 2.0);
+            frame(&mut audio, 10.0);
+            fake.plug("headset", 48_000);
+            check(&mut audio);
+            frame(&mut audio, 10.1);
+            assert!(audio.has_output());
+            for _ in 0..20 {
+                assert!(fake.hear().unwrap().iter().all(|s| s.abs() < 1e-4));
+            }
+        }
     }
 
     #[test]
@@ -551,7 +792,7 @@ mod tests {
             let fake = Fake::with("headset");
             let mut audio = audio(&fake);
             audio.music(audio.sound("theme"), 0.0);
-            let mut heard = vec![fake.hear().unwrap()];
+            let mut heard = vec![fake.loud().unwrap()];
             if interrupted {
                 fake.unplug();
                 for now in 1..40 {
@@ -563,7 +804,7 @@ mod tests {
                 check(&mut audio);
                 frame(&mut audio, 40.1);
             }
-            heard.push(fake.hear().unwrap());
+            heard.push(fake.loud().unwrap());
             heard
         };
         let through = blocks(false);
@@ -571,6 +812,40 @@ mod tests {
         for (block, expected) in blocks(true).iter().zip(&through) {
             same(block, expected);
         }
+    }
+
+    #[test]
+    fn a_track_queued_for_a_beat_waits_for_that_beat_after_an_interruption() {
+        let fake = Fake::with("headset");
+        let mut audio = audio(&fake);
+        let (theme, next) = (audio.sound("theme"), audio.sound("hum"));
+        let current = |audio: &Audio| {
+            let lane = audio.current_music.unwrap();
+            audio.music[lane].map(|track| track.sound)
+        };
+        audio.music(theme, 0.0);
+        frame(&mut audio, 0.25);
+        // Half a beat to go.
+        assert_eq!(
+            audio.music_on(next, 0.0, 120.0, crate::Boundary::Beat),
+            Some(0.5)
+        );
+        fake.unplug();
+        frame(&mut audio, 0.25);
+        check(&mut audio);
+        frame(&mut audio, 5.0);
+        assert_eq!(current(&audio), theme);
+        fake.plug("headset", 48_000);
+        check(&mut audio);
+        frame(&mut audio, 10.25);
+        frame(&mut audio, 10.375);
+        assert_eq!(current(&audio), theme);
+        frame(&mut audio, 10.5);
+        assert_eq!(current(&audio), next);
+        assert_eq!(
+            audio.music_on(theme, 0.0, 120.0, crate::Boundary::Beat),
+            Some(11.0)
+        );
     }
 
     #[test]
@@ -590,7 +865,22 @@ mod tests {
         check(&mut audio);
         frame(&mut audio, 3.1);
         assert!(audio.has_output());
-        assert!(fake.hear().unwrap()[255] > 0.1);
+        assert!(fake.loud().unwrap()[255] > 0.1);
+    }
+
+    #[test]
+    fn a_callback_leaked_by_a_failed_open_has_no_renderer() {
+        let fake = Fake::with("speakers");
+        fake.refuse(1);
+        let mut audio = audio(&fake);
+        play(&mut audio, "hum", Emit::Ui);
+        frame(&mut audio, 1.0);
+        check(&mut audio);
+        frame(&mut audio, 1.1);
+        let mut late = [1.0; 256];
+        fake.0.lock().unwrap().leaked[0].render(&mut late, 2);
+        assert_eq!(late, [0.0; 256]);
+        assert!(fake.loud().unwrap()[255] > 0.1);
     }
 
     #[test]
@@ -613,13 +903,15 @@ mod tests {
         assert!(audio.has_output());
         assert!(audio.music_layers()[0].is_some());
         assert_eq!(audio.active_voices(Bus::Master), 1);
-        assert!(fake.hear().unwrap()[255] > 0.1);
+        assert!(fake.loud().unwrap()[255] > 0.1);
     }
 
     #[test]
     fn a_missing_device_is_looked_for_less_often_after_a_minute_and_never_without_frames() {
         let fake = Fake::with("headset");
         let mut audio = audio(&fake);
+        fake.hear().unwrap();
+        assert_eq!(check(&mut audio), CHECK);
         fake.unplug();
         let mut waited = Duration::ZERO;
         let mut now = 0.0;
@@ -640,8 +932,170 @@ mod tests {
         // The first frames after that find it again.
         fake.plug("headset", 48_000);
         frame(&mut audio, now + 2.0);
-        assert_eq!(check(&mut audio), CHECK);
+        check(&mut audio);
         frame(&mut audio, now + 3.0);
+        assert!(audio.has_output());
+        fake.hear().unwrap();
+        assert_eq!(check(&mut audio), CHECK);
+    }
+
+    #[test]
+    fn a_stream_that_ends_without_a_report_is_opened_again() {
+        let fake = Fake::with("speakers");
+        let mut audio = audio(&fake);
+        play(&mut audio, "hum", Emit::Ui);
+        fake.hear().unwrap();
+        // The system's thread for it ends and drops the callback, while the device stays the same.
+        drop(fake.0.lock().unwrap().stream.take());
+        frame(&mut audio, 1.0);
+        assert!(!audio.has_output());
+        check(&mut audio);
+        frame(&mut audio, 1.1);
+        assert!(audio.has_output());
+        assert!(fake.loud().unwrap()[255] > 0.1);
+    }
+
+    #[test]
+    fn a_panic_while_a_stream_closes_does_not_end_the_search() {
+        let fake = Fake::with("headset");
+        let mut audio = audio(&fake);
+        play(&mut audio, "hum", Emit::Ui);
+        fake.0.lock().unwrap().panics = true;
+        fake.unplug();
+        fake.plug("speaker", 48_000);
+        for now in 1..4 {
+            frame(&mut audio, f64::from(now));
+            check(&mut audio);
+        }
+        assert!(audio.has_output());
+        assert!(fake.loud().unwrap()[255] > 0.1);
+    }
+
+    #[test]
+    fn a_stream_that_stands_still_is_opened_again_but_not_a_slow_one() {
+        let fake = Fake::with("speakers");
+        let mut audio = audio(&fake);
+        play(&mut audio, "hum", Emit::Ui);
+        let mut now = 0.0;
+        let mut checks = |audio: &mut Audio, count: u32| {
+            for _ in 0..count {
+                now += 0.5;
+                frame(audio, now);
+                check(audio);
+            }
+        };
+        for _ in 0..5 {
+            fake.hear().unwrap();
+            checks(&mut audio, STALLED_CHECKS);
+        }
+        assert_eq!(fake.opens(), 1);
+        // A game that stands still too says nothing about the stream.
+        for _ in 0..100 {
+            check(&mut audio);
+        }
+        assert_eq!(fake.opens(), 1);
+        checks(&mut audio, 1);
+        assert_eq!(fake.opens(), 2);
+        checks(&mut audio, 2);
+        assert!(fake.loud().unwrap()[255] > 0.1);
+    }
+
+    #[test]
+    fn a_stream_that_the_system_pauses_during_a_call_stays() {
+        let fake = Fake::with("speaker");
+        fake.0.lock().unwrap().pauses = true;
+        let mut audio = audio(&fake);
+        play(&mut audio, "hum", Emit::Ui);
+        for now in 1..100 {
+            frame(&mut audio, f64::from(now));
+            check(&mut audio);
+        }
+        assert_eq!(fake.opens(), 1);
+        assert!(fake.loud().unwrap()[255] > 0.1);
+    }
+
+    #[test]
+    fn a_stream_with_an_old_route_plays_until_another_takes_its_place() {
+        let fake = Fake::with("phone");
+        let mut audio = audio(&fake);
+        play(&mut audio, "hum", Emit::Ui);
+        fake.loud().unwrap();
+        let line = fake.0.lock().unwrap().stream.as_ref().unwrap().1.clone();
+        line.stale();
+        frame(&mut audio, 1.0);
+        assert!(audio.has_output());
+        assert!(fake.hear().unwrap()[255] > 0.1);
+        // A call holds the output at that moment.
+        fake.refuse(1);
+        check(&mut audio);
+        frame(&mut audio, 1.1);
+        assert!(!audio.has_output());
+        check(&mut audio);
+        frame(&mut audio, 1.2);
+        assert!(audio.has_output());
+        assert_eq!(fake.opens(), 2);
+        assert!(fake.loud().unwrap()[255] > 0.1);
+    }
+
+    #[test]
+    fn a_device_that_loses_every_stream_at_once_is_tried_less_often_after_a_minute() {
+        let fake = Fake::with("speakers");
+        fake.0.lock().unwrap().broken = true;
+        let mut audio = audio(&fake);
+        let mut now = 0.0;
+        let mut waited = Duration::ZERO;
+        while waited < Duration::from_secs(120) {
+            now += 0.5;
+            frame(&mut audio, now);
+            assert!(!audio.has_output());
+            waited += check(&mut audio);
+        }
+        assert!(fake.opens() < 140, "{} streams", fake.opens());
+    }
+
+    #[test]
+    fn an_app_in_the_background_leaves_the_device_alone_and_looks_at_once_when_it_is_back() {
+        let fake = Fake::with("headset");
+        let mut audio = audio(&fake);
+        play(&mut audio, "hum", Emit::Ui);
+        frame(&mut audio, 0.1);
+        audio.set_suspended(true);
+        fake.unplug();
+        fake.plug("speaker", 48_000);
+        let finds = fake.finds();
+        for _ in 0..200 {
+            check(&mut audio);
+        }
+        assert_eq!(fake.finds(), finds);
+
+        // A call still holds the output when the player comes back.
+        fake.refuse(1);
+        audio.set_suspended(false);
+        assert_eq!(check(&mut audio), CHECK);
+        assert!(fake.hear().is_none());
+        frame(&mut audio, 0.2);
+        check(&mut audio);
+        frame(&mut audio, 0.3);
+        assert!(audio.has_output());
+        assert!(fake.loud().unwrap()[255] > 0.1);
+    }
+
+    #[test]
+    fn a_device_missing_for_long_is_looked_for_often_again_when_the_app_is_back() {
+        let fake = Fake::default();
+        let mut audio = audio(&fake);
+        let mut now = 0.0;
+        while check(&mut audio) != PATIENT_CHECK {
+            now += 0.5;
+            frame(&mut audio, now);
+        }
+        audio.set_suspended(true);
+        audio.set_suspended(false);
+        assert_eq!(check(&mut audio), CHECK);
+        fake.plug("speaker", 48_000);
+        frame(&mut audio, now + 0.5);
+        check(&mut audio);
+        frame(&mut audio, now + 1.0);
         assert!(audio.has_output());
     }
 
@@ -654,6 +1108,7 @@ mod tests {
         check(&mut audio);
         old.broke();
         frame(&mut audio, 1.0);
+        frame(&mut audio, 1.1);
         assert!(audio.has_output());
     }
 }

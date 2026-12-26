@@ -96,7 +96,18 @@ change a JSON key.
 
 - On Windows, macOS and Linux sound returns after the last sound device was unplugged or switched off, for example a
   monitor that slept, and after a device that another program held becomes free. The game stayed silent until it was
-  started again. Loops and music go on from their place, and one-shots asked for during the silence are skipped.
+  started again. Loops and music go on from their place, and one-shots asked for during the silence are skipped. A
+  change to another device also cuts the one-shots that play at that moment. The sound rises within 20 ms instead of
+  starting with a click.
+- Sound also returns when it stopped without a word from the system, for example after the Windows audio service was
+  restarted or a computer with Linux woke from sleep. A device that keeps failing is tried less often after a minute.
+- A sound stopped with a fade no longer comes back for the rest of its fade when the sound device or the browser's
+  audio returns after an interruption.
+- Music queued with `Audio::music_on` still changes on the beat after the output stood still for a while.
+- On iPhone, iPad and Android the sound no longer stays away until the game is started again when the output cannot be
+  opened at once, for example right after a headset was unplugged, during a call that changes the sample rate, or after
+  the system restarted its audio service. The game looks for it twice a second while it is shown, and at once when the
+  player comes back to it. `Audio::has_output` is false until then.
 - A game started on a computer without a sound device plays sound once there is one. `Audio::enable_output` succeeds
   there, `Audio::has_output` is false until a device plays, and one-shots return no voice until then.
 - One-shots played on a rig while the window is minimized no longer fill the voices and sound all at once when it is

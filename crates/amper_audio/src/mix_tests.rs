@@ -320,17 +320,23 @@ fn rig_cues_played_while_minimized_do_not_sound_together_afterwards() {
     for index in 1..=20 {
         frame(&mut audio, f64::from(index) * 0.1);
         play(&mut audio, "hit", rig);
-        assert!(audio.active_voices(Bus::Sfx) <= 3, "the cues pile up");
+        assert!(audio.active_voices(Bus::Sfx) <= 2, "the cues pile up");
     }
-    frame(&mut audio, 2.5);
+    // Shown again 50 ms after the last cue, whose frame could still have come: only that one sounds.
+    frame(&mut audio, 2.05);
     let now = FrameTime {
         index: 1,
-        now: 2.5,
+        now: 2.05,
         ..FrameTime::default()
     };
     audio.update_spatial(now, Vec3::ZERO.into(), &RigAt(Vec3::ZERO), &[]);
-    assert_eq!(audio.active_voices(Bus::Sfx), 0);
+    assert_eq!(audio.active_voices(Bus::Sfx), 1);
+    for _ in 0..3 {
+        render(&mut audio);
+    }
     assert!(render(&mut audio).iter().all(|&sample| sample == 0.0));
+    frame(&mut audio, 2.2);
+    assert_eq!(audio.active_voices(Bus::Sfx), 0);
     // The loop still runs, and a cue of a visible frame starts as usual.
     assert!(audio.voice_mix(engine).is_some());
     play(&mut audio, "hit", rig);

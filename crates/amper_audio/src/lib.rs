@@ -45,7 +45,7 @@
 #![allow(clippy::disallowed_methods)]
 
 mod bank;
-#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+#[cfg(not(target_arch = "wasm32"))]
 mod device;
 mod routing;
 pub use routing::{BusMix, Occlusion, Steal};
@@ -394,6 +394,8 @@ pub struct Voice {
     resolved: Option<Vec3>,
     /// A rig cue no update has placed yet. Its position comes from the sockets, which only an update has.
     unplaced: bool,
+    /// An unplaced cue that was there when a frame began.
+    waited: bool,
     model: DistanceModel,
     doppler: bool,
     previous: Option<f32>,
@@ -684,10 +686,6 @@ const DECODE_BUDGET_MS: f64 = 3.0;
 #[cfg(target_arch = "wasm32")]
 const RESUME_RETRY: f64 = 1.0;
 
-/// Seconds a one-shot on a rig waits beyond its own length for the update that starts it. A cue played after a frame's
-/// update waits for the next frame.
-const UNPLACED_GRACE: f64 = 0.25;
-
 /// An audio device being opened on its own thread, from [`Audio::open_output`].
 #[cfg(not(target_arch = "wasm32"))]
 pub struct OpeningOutput {
@@ -739,9 +737,8 @@ pub struct Audio {
     current_music: Option<usize>,
     score: score::Score,
     wants_output: bool,
-    /// Whether the output is running now, read every frame. A computer's output stands still while there is no sound
-    /// device. The browser's context starts suspended and can stop again at any time. On phones it runs from
-    /// [Audio::enable_output] on.
+    /// Whether the output is running now, read every frame. It stands still while there is no sound device. The
+    /// browser's context starts suspended and can stop again at any time.
     ready: bool,
     /// Whether the output has ever run: tells a context that stopped from one still waiting for its gesture.
     unlocked: bool,
@@ -846,7 +843,7 @@ impl Audio {
 
     /// Enables native device output or prepares browser output for [Self::unlock].
     /// Call during initialization, before loading banks or playing cues.
-    /// On a computer without a sound device it succeeds too, and sound begins once there is one; see
+    /// Without a sound device it succeeds too, and sound begins once there is one; see
     /// `Audio::has_output`.
     pub fn enable_output(&mut self) -> Result<(), Error> {
         amper_client_core::heap_scope!(Audio);
@@ -1675,6 +1672,7 @@ impl Audio {
             at,
             resolved,
             unplaced,
+            waited: false,
             model: self.space.model,
             doppler: self.space.doppler,
             previous,
@@ -2014,12 +2012,17 @@ impl Audio {
     /// Silences the mixer while the host has the app in the background: the master bus drops to
     /// zero and cues that arrive are not heard, while voices, loops and music keep their place.
     /// Clearing it restores the volumes the sliders and [`Self::set_muted`] ask for, so a game's
-    /// mute setting survives a suspend and resume. The client shell calls this from its suspend
+    /// mute setting survives a suspend and resume. Meanwhile no sound device is looked for, and clearing it looks at
+    /// once whether there is one to play on. The client shell calls this from its suspend
     /// and resume handlers; a game can call it too.
     pub fn set_suspended(&mut self, suspended: bool) {
         if self.suspended != suspended {
             self.suspended = suspended;
             self.apply_volumes();
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(output) = &mut self.output {
+                output.rest(suspended);
+            }
         }
     }
 
@@ -2142,6 +2145,18 @@ impl Audio {
     /// Callers driving frames themselves must advance [FrameTime::index] between frames: the deferred decode pass
     /// runs once per index, so repeating the default index stalls attachment.
     pub fn begin_frame(&mut self, time: FrameTime) {
+        // A cue on a rig waits for the update of its frame, or of the next one if it was played after that. A frame
+        // without an update belongs to a minimized window, and its cues must not all sound late when it is shown.
+        self.voices.retain(|voice| {
+            !voice.unplaced
+                || voice.pending.is_none()
+                || voice.ends_at.is_none()
+                || !std::mem::replace(&mut voice.waited, true)
+        });
+        self.advance(time);
+    }
+
+    fn advance(&mut self, time: FrameTime) {
         amper_client_core::heap_scope!(Audio);
         if time.now.is_finite() {
             self.now = self.now.max(time.now);
@@ -2151,13 +2166,13 @@ impl Audio {
         }
         self.retire_voices();
         self.retire_music();
-        self.advance_score();
         #[cfg(target_arch = "wasm32")]
         self.sync_output();
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(running) = self.output.as_mut().and_then(|output| output.running()) {
             self.output_running(running);
         }
+        self.advance_score();
         if self.last_decode_frame != Some(time.index) {
             self.last_decode_frame = Some(time.index);
             self.attach_decoded();
@@ -2206,7 +2221,7 @@ impl Audio {
         sockets: Option<&dyn Sockets>,
         events: &[AnimEvent],
     ) {
-        self.begin_frame(time);
+        self.advance(time);
         listener.right = listener.right.try_normalize().unwrap_or(Vec3::X);
         self.listener = listener;
 
@@ -2267,28 +2282,26 @@ impl Audio {
     fn retire_voices(&mut self) {
         let output = &self.output;
         self.voices.retain(|voice| {
-            if voice.pending.is_some() {
-                // A loop waits for the output or its first update. A one-shot that no update started in time is over:
-                // the window is minimized, and it must not sound late with all the others.
-                voice
-                    .ends_at
-                    .is_none_or(|end| end + UNPLACED_GRACE > self.now)
-            } else if let Some(output) = output {
-                !output.finished(voice.bus, voice.handle)
-            } else {
-                voice.ends_at.is_none_or(|end| end > self.now)
-            }
+            // A pending voice waits for the output or for its first update.
+            voice.pending.is_some()
+                || match output {
+                    Some(output) => !output.finished(voice.bus, voice.handle),
+                    None => voice.ends_at.is_none_or(|end| end > self.now),
+                }
         });
         let (voices, now) = (&mut self.voices, self.now);
         self.fading.retain(|fading| {
-            let done = now >= fading.until
-                || output
-                    .as_ref()
-                    .is_none_or(|output| output.finished(fading.bus, fading.handle));
-            if done {
-                voices.release(fading.handle.slot());
+            if let Some(output) = output
+                && !output.finished(fading.bus, fading.handle)
+            {
+                if now < fading.until {
+                    return true;
+                }
+                // The mixer stood still, and would play the rest of the fade when it runs again.
+                output.stop(fading.bus, fading.handle, STEAL_FADE);
             }
-            !done
+            voices.release(fading.handle.slot());
+            false
         });
     }
 
@@ -2348,10 +2361,12 @@ impl Audio {
                     rule.trigger(voice.class.event(), self.now);
                 }
             });
+            self.resume_score();
             // Waits for clips that are still decoding instead of rejecting the request on unlock.
             self.flush_pending_music();
             self.apply_volumes();
         } else {
+            self.score.stopped = Some(self.now);
             let mut dropped = 0;
             self.voices.retain(|voice| {
                 if voice.ends_at.is_none() {
@@ -2365,6 +2380,11 @@ impl Audio {
                 false
             });
             self.stats.dropped_while_suspended += dropped;
+            // Their fades are not to be heard after the silence either.
+            for fading in self.fading.drain(..) {
+                output.stop(fading.bus, fading.handle, STEAL_FADE);
+                self.voices.release(fading.handle.slot());
+            }
         }
     }
 }

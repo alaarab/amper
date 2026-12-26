@@ -38,9 +38,8 @@ use std::sync::Mutex;
 
 #[cfg(not(target_arch = "wasm32"))]
 impl crate::Audio {
-    /// Whether [`Self::play_stream`] has an output to play on. False until output is enabled, and on a
-    /// computer without a sound device. On a computer it follows the device: false from the frame after the last
-    /// one is unplugged until one plays again. Browsers do not have this method, because a page cannot tell
+    /// Whether [`Self::play_stream`] has an output to play on. False until output is enabled, and without a sound
+    /// device: from the frame after the last one is unplugged until one plays again. Browsers do not have this method, because a page cannot tell
     /// whether there is a device: its audio context exists without one.
     pub fn has_output(&self) -> bool {
         self.output.is_some() && self.ready
@@ -268,7 +267,7 @@ where
     ///
     /// # Panics
     /// Requires a valid bus and slot with an unpoisoned command lock.
-    pub fn stop(&mut self, bus: impl Into<BusId>, handle: VoiceHandle, fade: f32) {
+    pub fn stop(&self, bus: impl Into<BusId>, handle: VoiceHandle, fade: f32) {
         let bus = bus.into();
         self.cues[bus.index()].stop(handle, fade);
     }
@@ -545,9 +544,9 @@ mod web;
 /// A backend that renders only when a test asks for a block.
 #[cfg(any(test, not(target_arch = "wasm32")))]
 pub(crate) mod offline {
-    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    #[cfg(not(target_arch = "wasm32"))]
     use crate::device::Speaker;
-    #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
+    #[cfg(target_arch = "wasm32")]
     use kira::DefaultBackend as Speaker;
     use kira::backend::{Backend, Renderer};
 
@@ -565,20 +564,27 @@ pub(crate) mod offline {
         #[cfg_attr(test, default)]
         Offline,
         #[cfg(test)]
-        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+        #[cfg(not(target_arch = "wasm32"))]
         Given(Box<dyn crate::device::Driver>),
     }
 
     impl Render {
         /// Whether a device plays now. Counts as the frame without which no missing device is looked for. `None`
-        /// where that is not known: phones, and output that is rendered by hand.
+        /// for output that is rendered by hand.
         #[cfg(not(target_arch = "wasm32"))]
         pub(crate) fn running(&self) -> Option<bool> {
-            #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
             if let Self::Device(speaker) = self {
                 return Some(speaker.running());
             }
             None
+        }
+
+        /// Whether to leave the device alone, because the app is in the background.
+        #[cfg(not(target_arch = "wasm32"))]
+        pub(crate) fn rest(&self, resting: bool) {
+            if let Self::Device(speaker) = self {
+                speaker.rest(resting);
+            }
         }
     }
 
@@ -591,18 +597,14 @@ pub(crate) mod offline {
             match settings {
                 Settings::Offline => Ok((Self::Offline(None), 48_000)),
                 #[cfg(not(test))]
-                #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+                #[cfg(not(target_arch = "wasm32"))]
                 Settings::Device => {
                     let (speaker, rate) =
                         Speaker::setup(Box::new(crate::device::System::default()));
                     Ok((Self::Device(speaker), rate))
                 }
-                #[cfg(not(test))]
-                #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
-                Settings::Device => Speaker::setup(Default::default(), size)
-                    .map(|(speaker, rate)| (Self::Device(speaker), rate)),
                 #[cfg(test)]
-                #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+                #[cfg(not(target_arch = "wasm32"))]
                 Settings::Given(driver) => {
                     let (speaker, rate) = Speaker::setup(driver);
                     Ok((Self::Device(speaker), rate))
@@ -679,10 +681,15 @@ pub(crate) mod offline {
         pub(crate) fn running(&mut self) -> Option<bool> {
             self.manager.backend_mut().running()
         }
+
+        /// [`Render::rest`] of this output's backend.
+        pub(crate) fn rest(&mut self, resting: bool) {
+            self.manager.backend_mut().rest(resting);
+        }
     }
 
     #[cfg(test)]
-    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    #[cfg(not(target_arch = "wasm32"))]
     impl crate::Audio {
         /// [`crate::Audio::enable_output`] with a test's sound device.
         pub(crate) fn enable_driver(
@@ -701,7 +708,7 @@ pub(crate) mod offline {
     }
 
     #[cfg(test)]
-    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    #[cfg(not(target_arch = "wasm32"))]
     impl super::Output<Render> {
         /// The look at the device that the keeper's thread takes, now.
         pub(crate) fn check_device(&mut self) -> std::time::Duration {
