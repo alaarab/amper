@@ -246,6 +246,48 @@ fn a_half_turn_allows_both_quaternion_signs() {
     }
 }
 #[cfg(feature = "physics")]
+fn joint_between<'a>(
+    world: &'a World,
+    doll: &Ragdoll,
+    parent: usize,
+    child: usize,
+) -> &'a GenericJoint {
+    let handles = doll.bodies();
+    &world
+        .joints
+        .joints_between(handles[parent], handles[child])
+        .next()
+        .unwrap()
+        .1
+        .data
+}
+#[cfg(feature = "physics")]
+#[test]
+fn knees_without_toes_follow_only_a_clear_bend_at_the_fall() {
+    let s = rig(vec![
+        ("pelvis".into(), None, Vec3::ZERO),
+        ("left".into(), Some(0), Vec3::NEG_X * 0.16),
+        ("left_knee".into(), Some(1), Vec3::NEG_Y * 0.55),
+        ("left_foot".into(), Some(2), Vec3::NEG_Y * 0.55),
+        ("right".into(), Some(0), Vec3::X * 0.16),
+        ("right_knee".into(), Some(4), Vec3::NEG_Y * 0.55),
+        ("right_foot".into(), Some(5), Vec3::NEG_Y * 0.55),
+    ]);
+    for sign in [1., -1.] {
+        let mut pose = Pose::rest(&s);
+        pose.rotations[1] = Quat::from_rotation_x(-0.3 * sign);
+        pose.rotations[2] = Quat::from_rotation_x(0.6 * sign);
+        pose.rotations[5] = Quat::from_rotation_x(0.001);
+        let (world, doll) = weightless(&s, &pose, 0.05);
+        let knee = joint_between(&world, &doll, 1, 2);
+        let axis = knee.local_frame2.rotation * vector![1., 0., 0.];
+        assert!(axis.x * sign > 0.99);
+        assert!(knee.limits(JointAxis::AngX).unwrap().min > -0.1);
+        let straight = joint_between(&world, &doll, 4, 5);
+        assert!(straight.limits(JointAxis::AngY).unwrap().max > 1.);
+    }
+}
+#[cfg(feature = "physics")]
 #[test]
 fn a_fall_starts_in_the_pose_it_was_given() {
     // A knee drawn up to 130 degrees and an arm-like joint turned by 120.

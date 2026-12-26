@@ -66,9 +66,48 @@ impl Limits {
     }
 }
 
+/// Measure both segments in the knee's local frame so a turned hip or root cannot flip the bend.
+fn knee_limits(
+    skeleton: &Skeleton,
+    pose: &Pose,
+    knee: usize,
+    lower: usize,
+    forward: Vec3,
+) -> Option<Limits> {
+    let segments = |p: &Pose| {
+        let thigh = p.rotations[knee].normalize().inverse() * p.translations[knee];
+        Some((
+            thigh.try_normalize()?,
+            p.translations[lower].try_normalize()?,
+        ))
+    };
+    let (thigh, shin) = segments(&skeleton.rest)?;
+    let toes = forward.length_squared() >= 1e-6;
+    let mut axis = if toes {
+        forward.cross(shin).try_normalize()?
+    } else {
+        let (upper, lower) = segments(pose)?;
+        let bend = upper.cross(lower);
+        // Within about ten degrees of straight or fully folded, the direction is unclear.
+        if bend.length() < 0.17 {
+            return None;
+        }
+        bend.normalize()
+    };
+    let mut bent = thigh.cross(shin).dot(axis).atan2(thigh.dot(shin));
+    // A creature whose rest pose shows a knee that bends away from the toes.
+    if toes && bent < -0.17 {
+        (axis, bent) = (-axis, -bent);
+    }
+    // From just past straight to the calf against the thigh.
+    let angles = [[-0.05 - bent, 2.6 - bent], [-0.2, 0.2], [-0.2, 0.2]];
+    let axes = Quat::from_rotation_arc(Vec3::X, axis);
+    Some(Limits { axes, angles })
+}
+
 /// The lower legs the names and the hierarchy show, each with a hinge that lets the shin go
 /// backwards only. Empty for a rig without recognizable legs.
-fn knees(skeleton: &Skeleton) -> Vec<(usize, Limits)> {
+fn knees(skeleton: &Skeleton, pose: &Pose) -> Vec<(usize, Limits)> {
     let Ok(map) = auto_map(skeleton.skin(), None) else {
         return Vec::new();
     };
@@ -79,36 +118,19 @@ fn knees(skeleton: &Skeleton) -> Vec<(usize, Limits)> {
         map.bones[index].map(|bone| bone as usize)
     };
     let at = |bone: usize| rest[bone].w_axis.truncate();
-    // The toes point forward. Without them, forward is across the hips.
     let toes = ["l", "r"].into_iter().filter_map(|side| {
         let toes = at(bone("toes", side)?);
         Some(toes - at(bone("foot", side)?))
     });
     let mut forward = toes.sum::<Vec3>();
     forward.y = 0.;
-    if forward.length_squared() < 1e-6
-        && let (Some(left), Some(right)) = (bone("upper_leg", "l"), bone("upper_leg", "r"))
-    {
-        forward = (at(left) - at(right)).cross(Vec3::Y);
-    }
     ["l", "r"]
         .into_iter()
         .filter_map(|side| {
             let knee = bone("lower_leg", side)?;
-            let thigh = at(knee) - at(bone("upper_leg", side)?);
-            let shin = at(bone("foot", side)?) - at(knee);
-            // A positive turn about this axis moves the shin backwards.
-            let mut axis = forward.cross(shin).try_normalize()?;
-            let mut bent = thigh.cross(shin).dot(axis).atan2(thigh.dot(shin));
-            // A creature whose rest pose shows a knee that bends the other way.
-            if bent < -0.17 {
-                (axis, bent) = (-axis, -bent);
-            }
-            let axis = rotation(rest[knee]).inverse() * axis;
-            // From just past straight to the calf against the thigh.
-            let angles = [[-0.05 - bent, 2.6 - bent], [-0.2, 0.2], [-0.2, 0.2]];
-            let axes = Quat::from_rotation_arc(Vec3::X, axis);
-            Some((knee, Limits { axes, angles }))
+            let foot = bone("foot", side)?;
+            let local = rotation(rest[knee]).inverse() * forward;
+            Some((knee, knee_limits(skeleton, pose, knee, foot, local)?))
         })
         .collect()
 }
@@ -139,7 +161,7 @@ impl Ragdoll {
                 spans[j] = pose.translations[i]
             }
         }
-        let mut knees = knees(skeleton);
+        let mut knees = knees(skeleton, pose);
         let mut bodies = Vec::with_capacity(globals.len());
         let mut shapes: Vec<(Isometry<Real>, SharedShape)> = Vec::with_capacity(globals.len());
         for (i, m) in globals.into_iter().enumerate() {

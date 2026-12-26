@@ -94,6 +94,7 @@ change a JSON key.
 
 ### Fixed
 
+- Without toes, a ragdoll knee follows a clear bend at the start of the fall and otherwise stays loose.
 - A limb turned halfway around at the start of a fall no longer jerks as the joint takes over.
 - Independent ragdoll roots that start overlapped no longer keep each other awake.
 - Ragdoll bones that just touch at the start can still collide during a fall.
