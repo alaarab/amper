@@ -477,12 +477,17 @@ pub(crate) const STOCK_ENTRIES: [(&str, &str); 2] = [
     ),
 ];
 
-fn is_solid(fragment: &str) -> bool {
+/// The step of `emissive_forward` that its solid twin leaves out besides the cut-out path.
+const STOCK_SHADING: &str = "fn stock_shading(v: Fragment, paint: StockSurface) -> vec4<f32> {
+    return stock_lit(v, paint, false);
+}";
+
+pub(crate) fn is_solid(fragment: &str) -> bool {
     SOLID_TWINS.iter().any(|(_, solid)| *solid == fragment)
 }
 
 /// The fragment `solid` stands in for, or the name itself.
-fn cut_out_twin(fragment: &'static str) -> &'static str {
+pub(crate) fn cut_out_twin(fragment: &'static str) -> &'static str {
     SOLID_TWINS
         .iter()
         .find(|(_, solid)| *solid == fragment)
@@ -502,7 +507,7 @@ fn cut_out_path() -> &'static str {
 /// The solid twin of `fragment`, if `source` still has the stock text between the two. What a
 /// game changed in the cut-out path would be missing from the twin; what it changed anywhere
 /// else is in both.
-fn solid_twin(source: &str, fragment: &str) -> Option<&'static str> {
+pub(crate) fn solid_twin(source: &str, fragment: &str) -> Option<&'static str> {
     let (_, solid) = SOLID_TWINS.iter().find(|(name, _)| *name == fragment)?;
     let path = cut_out_path();
     let [(stock, graph), (solid_stock, solid_graph)] = STOCK_ENTRIES;
@@ -510,7 +515,10 @@ fn solid_twin(source: &str, fragment: &str) -> Option<&'static str> {
         (source.contains(path) && source.contains(solid_stock))
             || (source.contains(&path.replace(stock, graph)) && source.contains(solid_graph))
     } else {
-        source.contains(path) && source.contains(EMISSIVE_MATERIAL_WGSL)
+        // The glowing material adds a way into the cut-out path that has no twin of its own.
+        source.contains(path)
+            && source.contains(STOCK_SHADING)
+            && source.contains(EMISSIVE_MATERIAL_WGSL)
     };
     intact.then_some(*solid)
 }
@@ -1519,8 +1527,9 @@ pub(crate) struct Program {
     /// shadow passes. Negative infinity where the program has no such pass.
     pub reach: [f32; 2],
     pub can_occlude: bool,
-    /// Whether the opaque passes keep the nearest surface whole, colour and depth, so that a sky
-    /// drawn after them ends on the same picture as one drawn before.
+    /// Whether the opaque passes keep the nearest surface whole, colour and depth, and place it
+    /// where its bounds are, so that a sky drawn after them ends on the same picture as one drawn
+    /// before.
     pub hides_sky: bool,
     /// A custom vertex entry point may read `instance_index`.
     pub reads_instance_index: bool,
@@ -1535,6 +1544,10 @@ pub(crate) fn cull_slack(slack: f32) -> f32 {
 }
 
 impl Program {
+    pub(crate) fn draws_opaque(&self) -> bool {
+        (self.pipelines.iter()).any(|pipeline| pipeline.state.phase == MaterialPhase::Opaque)
+    }
+
     /// Extra texture views bound from group 1, binding 6 onward. The tests that read it need lavapipe.
     #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn extra(&self) -> &[TextureView] {
@@ -2917,16 +2930,14 @@ impl Program {
             material_layout: module.material_layout(),
             reach,
             reads_instance_index: module.source.contains("instance_index"),
-            reads_scene_depth: ["scene_depth", "@group(2)"]
-                .iter()
-                .any(|name| module.source.contains(name)),
-            // Depth-fail stencil operations and through-wall passes can contribute
-            // even when their entire bounds are behind a solid surface.
+            reads_scene_depth: names_scene_depth(&module.source),
             hides_sky: !module.source.contains("frag_depth")
                 && module
                     .passes
                     .iter()
                     .all(|pass| pass.phase != MaterialPhase::Opaque || hides_sky(pass)),
+            // Depth-fail stencil operations and through-wall passes can contribute
+            // even when their entire bounds are behind a solid surface.
             can_occlude: !module.source.contains("frag_depth")
                 && module.passes.iter().all(|pass| {
                     pass.phase == MaterialPhase::Shadow
@@ -3073,9 +3084,30 @@ fn pass_states(module: &MaterialModule, format: &GeometryFormat) -> Vec<Material
         .collect()
 }
 
-/// See [`Program::hides_sky`]. A stencil test only leaves pixels out, which both orders show.
+/// Whether a module's own WGSL names the scene depth, or may declare a binding of its group under
+/// another name: with any group that is not plainly 0 or 1.
+fn names_scene_depth(source: &str) -> bool {
+    let other_group = |attribute: &str| {
+        let attribute = attribute.trim_start();
+        let Some(rest) = attribute.strip_prefix("group") else {
+            // A comment may hide the name.
+            return attribute.starts_with('/');
+        };
+        let index = (rest.trim_start().strip_prefix('('))
+            .and_then(|rest| rest.split_once(')'))
+            .map(|(index, _)| index.trim().trim_end_matches(',').trim_end());
+        !matches!(index, Some("0" | "0u" | "0i" | "1" | "1u" | "1i"))
+    };
+    source.contains("scene_depth") || source.split('@').skip(1).any(other_group)
+}
+
+/// See [`Program::hides_sky`]. A stencil test only leaves pixels out, which both orders show. A
+/// vertex entry of a game may write any depth, such as that of the far plane, and a depth bias may
+/// push a surface there.
 fn hides_sky(pass: &MaterialPass) -> bool {
-    pass.fragment.is_some()
+    matches!(pass.vertex, "mesh_vertex" | "vegetation_vertex")
+        && pass.depth_bias == DepthBiasState::default()
+        && pass.fragment.is_some()
         && pass.depth_write
         && pass.blend.is_none()
         && pass.color_write == ColorWrites::ALL
@@ -5356,6 +5388,31 @@ mod tests {
     }
 
     #[test]
+    fn a_reader_of_the_scene_depth_is_known_however_it_declares_it() {
+        for source in [
+            "let near = load_scene_depth(pixel);",
+            "@group(2) @binding(2) var depth: texture_2d<f32>;",
+            "@binding(2) @group( 2 ) var depth: texture_2d<f32>;",
+            "@ group\n(2u,) @binding(2) var depth: texture_2d<f32>;",
+            "const DEPTH = 2; @group(DEPTH) @binding(2) var depth: texture_2d<f32>;",
+            "@group(/* depth */ 2) @binding(2) var depth: texture_2d<f32>;",
+            "@group /* depth */ (2) @binding(2) var depth: texture_2d<f32>;",
+            "@group(0) @binding(2) var<uniform> own: vec4f; @group(1 + 1) @binding(2) var d: f32;",
+        ] {
+            assert!(names_scene_depth(source), "{source}");
+        }
+        for source in [
+            "",
+            "@group(0) @binding(2) var<uniform> own: vec4f;",
+            "@group( 1u, ) @binding(6) var own: texture_2d<f32>;",
+            "@fragment fn glass(v: Fragment) -> @location(0) vec4f { return vec4f(1.); }",
+        ] {
+            assert!(!names_scene_depth(source), "{source}");
+        }
+        assert!(!names_scene_depth(&MaterialModule::stock_opaque().source));
+    }
+
+    #[test]
     fn an_edited_cut_out_path_keeps_its_entry_point() {
         let edited = |from: &str, to: &str| {
             let mut module = MaterialModule::stock_opaque();
@@ -5373,6 +5430,21 @@ mod tests {
         ] {
             assert_eq!(edited(from, to), "forward", "{from}");
         }
+    }
+
+    #[test]
+    fn an_edited_stock_shading_keeps_the_glowing_entry_point() {
+        let call = "return stock_lit(v, paint, false);";
+        let edit = |mut module: MaterialModule| {
+            assert_eq!(module.source.matches(call).count(), 1);
+            module.source = module.source.replace(call, "return vec4(1.0);").into();
+            main_fragment(&module.solid())
+        };
+        let [stock, ..] = family();
+        let glowing = Program::emissive_module(&stock);
+        assert_eq!(edit(glowing), "emissive_forward");
+        // Only the glowing material shades through this function.
+        assert_eq!(edit(stock), "amper_opaque_forward");
     }
 
     #[test]

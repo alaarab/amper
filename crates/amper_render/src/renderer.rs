@@ -379,6 +379,9 @@ pub struct Renderer {
     picks: Vec<Pick>,
     /// One past the last order a job of this frame was given, drawn or not.
     job_orders: usize,
+    /// Whether an opaque draw among `draws` may come so near the far plane that a sky drawn after
+    /// it would cover it.
+    nears_far_plane: bool,
     instance_data: Vec<Instance>,
     draws: Vec<Draw>,
     transparent: Vec<TransparentJob>,
@@ -1839,6 +1842,7 @@ impl Renderer {
             world_runs: Vec::new(),
             picks: Vec::with_capacity(4096),
             job_orders: 0,
+            nears_far_plane: false,
             instance_data: Vec::with_capacity(4096),
             draws: Vec::with_capacity(256),
             transparent: Vec::with_capacity(128),
@@ -3423,7 +3427,7 @@ impl Renderer {
                 .as_ref()
                 .filter(|_| frame.scene.sky.is_some())
                 .map(|(_, sky)| sky);
-            let sky_last = self.sky_last(frame.view_projection);
+            let sky_last = self.sky_last();
             if !sky_last && let Some(sky) = sky {
                 sky.draw(&mut render);
             }
@@ -4242,18 +4246,20 @@ impl Renderer {
             && self.fog.is_some()
             && targets.fog.is_some();
         // The copy costs a pass, and it keeps outlines and transparent parts out of the opaque one.
-        let depth_read = self.warming
-            || foggy
-            || ao.is_some()
-            || self.reflections.is_some()
-            || active
-            || targets.mask.is_some()
-            || vfx.is_some_and(|contributor| contributor.reads_scene_depth())
-            || ui.is_some_and(|contributor| contributor.reads_scene_depth())
-            || self
-                .transparent
-                .iter()
-                .any(|job| self.reads_scene_depth(job));
+        // A debug view has no jobs of its own: the list is that of an older frame's draws.
+        let depth_read = normal_frame
+            && (self.warming
+                || foggy
+                || ao.is_some()
+                || self.reflections.is_some()
+                || active
+                || targets.mask.is_some()
+                || vfx.is_some_and(|contributor| contributor.reads_scene_depth())
+                || ui.is_some_and(|contributor| contributor.reads_scene_depth())
+                || self
+                    .transparent
+                    .iter()
+                    .any(|job| self.reads_scene_depth(job)));
         // With nothing in between, the opaque pass draws the scene to its end and resolves it.
         let finished = !separate
             && normal_frame
@@ -4289,11 +4295,14 @@ impl Renderer {
                 {
                     color.ops.store = StoreOp::Discard;
                 }
-                if let Some(ops) = &mut depth.stencil_ops {
-                    ops.store = StoreOp::Discard;
-                }
-                if !depth_read && let Some(ops) = &mut depth.depth_ops {
-                    ops.store = StoreOp::Discard;
+                // Dropping only one of the two costs a pass that clears it again.
+                if !depth_read {
+                    if let Some(ops) = &mut depth.depth_ops {
+                        ops.store = StoreOp::Discard;
+                    }
+                    if let Some(ops) = &mut depth.stencil_ops {
+                        ops.store = StoreOp::Discard;
+                    }
                 }
             }
             let desc = RenderPassDescriptor {
@@ -4309,7 +4318,7 @@ impl Renderer {
                 normal_frame && frame.scene.sky.is_some() && !frame.scene.sky_reflections_only
             });
             total_draws += usize::from(sky.is_some());
-            let sky_last = self.sky_last(frame.view_projection);
+            let sky_last = self.sky_last();
             if !sky_last && let Some(sky) = sky {
                 sky.draw(&mut pass);
             }
@@ -4479,11 +4488,13 @@ impl Renderer {
             if last {
                 if let Some(snapshot) = snapshot.take() {
                     if let Some(msaa) = targets.msaa.as_ref() {
-                        drop(encoder.begin_render_pass(&RenderPassDescriptor {
+                        let desc = RenderPassDescriptor {
                             label: Some("resolve opaque colour for refraction"),
                             color_attachments: &[attachment(msaa, Some(snapshot), LoadOp::Load)],
+                            timestamp_writes: timing(14),
                             ..Default::default()
-                        }));
+                        };
+                        drop(stats.begin_pass(encoder, &desc, FrameStage::Opaque));
                     } else {
                         encoder.copy_texture_to_texture(
                             targets.color.texture().as_image_copy(),
@@ -4523,11 +4534,11 @@ impl Renderer {
             if last && late.is_empty() {
                 targets.drop_samples(&mut color, &mut depth);
             }
-            let (stage, time) = match [occlusion, outlines, fog] {
-                [true, ..] => (FrameStage::Post, Some(10)),
-                [_, true, _] => (FrameStage::Opaque, Some(3)),
-                [_, _, true] => (FrameStage::Post, None),
-                _ => (FrameStage::Transparent, Some(4)),
+            let (stage, slot) = match [occlusion, outlines, fog] {
+                [true, ..] => (FrameStage::Post, 10),
+                [_, true, _] => (FrameStage::Opaque, 3),
+                [_, _, true] => (FrameStage::Post, 13),
+                _ => (FrameStage::Transparent, 4),
             };
             let desc = RenderPassDescriptor {
                 label: Some(match (separate, stage) {
@@ -4539,7 +4550,7 @@ impl Renderer {
                 }),
                 color_attachments: &[color],
                 depth_stencil_attachment: drawn.then_some(depth),
-                timestamp_writes: time.and_then(&timing),
+                timestamp_writes: timing(slot),
                 ..Default::default()
             };
             let mut pass = stats.begin_pass(encoder, &desc, stage);
@@ -5182,6 +5193,8 @@ impl Renderer {
     ) -> Result<(), Error> {
         self.dynamic_jobs.clear();
         self.pose_spheres.clear();
+        self.nears_far_plane = false;
+        let far = crate::sky::FarPlane::new(frame.view_projection);
         let view = target
             .map(|target| target.view)
             .or_else(|| self.frame_view(frame));
@@ -5343,6 +5356,9 @@ impl Renderer {
                             if !reaches_a_view(&clearance, program.reach, cascades) {
                                 continue;
                             }
+                            self.nears_far_plane |= clearance[0] + program.reach[0] >= 0.
+                                && far.touches_sphere(center, radius + program.reach[0])
+                                && program.draws_opaque();
                             clearance
                         }
                         None => [f32::INFINITY; VIEWS],
@@ -5484,6 +5500,13 @@ impl Renderer {
                         if !reaches_a_view(&clearance, job.reach, cascades) {
                             continue;
                         }
+                        self.nears_far_plane |= clearance[0] + job.reach[0] >= 0.
+                            && far.touches_sphere(job.center, job.radius + job.reach[0])
+                            && {
+                                let (model, mesh, primitive, ..) = job.key;
+                                let mesh = &self.models[&model].1.meshes[mesh];
+                                self.programs[mesh.primitives[primitive].program].draws_opaque()
+                            };
                         clearance
                     }
                     None => [f32::INFINITY; VIEWS],
@@ -6103,13 +6126,8 @@ impl Renderer {
     ) -> usize {
         pass.set_bind_group(0, &self.frame_groups[0], &[]);
         pass.set_bind_group(2, &targets.samples, &[]);
-        let draws = self.draw(cache, pass, MaterialPhase::Outline)
-            + self.draw(cache, pass, MaterialPhase::Silhouette);
-        if self.format.depth.has_stencil_aspect() {
-            // A new pass starts at zero, and what follows here counts on it.
-            pass.set_stencil_reference(0);
-        }
-        draws
+        self.draw(cache, pass, MaterialPhase::Outline)
+            + self.draw(cache, pass, MaterialPhase::Silhouette)
     }
 
     fn reads_scene_depth(&self, job: &TransparentJob) -> bool {
@@ -6130,6 +6148,11 @@ impl Renderer {
         vfx: Option<&'p dyn PassContributor>,
         cache: Option<&PipelineCache>,
     ) -> usize {
+        if !jobs.is_empty() && self.format.depth.has_stencil_aspect() {
+            // A new pass starts at zero, and a contributor counts on it. Here opaque parts and
+            // outlines may have been drawn before.
+            pass.set_stencil_reference(0);
+        }
         for job in jobs {
             pass.stage(match job.source {
                 TransparentSource::Contributor(_) => FrameStage::Vfx,
@@ -6175,9 +6198,27 @@ impl Renderer {
             .count()
     }
 
+    /// The fragment entry points that draw a model's opaque parts, one for each part and pass.
+    #[doc(hidden)]
+    pub fn opaque_fragments(&self, id: ModelId) -> Vec<&'static str> {
+        (self.models.get(&id.0).into_iter())
+            .flat_map(|(_, model)| &model.meshes)
+            .flat_map(|mesh| &mesh.primitives)
+            .flat_map(|part| &self.programs[part.program].pipelines)
+            .filter(|pipeline| pipeline.state.phase == MaterialPhase::Opaque)
+            .filter_map(|pipeline| pipeline.state.fragment)
+            .collect()
+    }
+
+    /// Whether a sky of the last frame waited for the opaque parts.
+    #[doc(hidden)]
+    pub fn drew_sky_last(&self) -> bool {
+        self.sky_last()
+    }
+
     /// Whether the sky can wait until the opaque parts are drawn, and then fill only what they
     /// left free. The picture is the same as with the sky below them.
-    fn sky_last(&self, view_projection: Mat4) -> bool {
+    fn sky_last(&self) -> bool {
         let start = self
             .draws
             .partition_point(|d| d.phase < MaterialPhase::Opaque);
@@ -6185,8 +6226,7 @@ impl Renderer {
             .draws
             .partition_point(|d| d.phase <= MaterialPhase::Opaque);
         let mut opaque = self.draws[start..stop].iter();
-        opaque.all(|draw| self.programs[draw.program].hides_sky)
-            && crate::sky::far_plane_is_empty(view_projection)
+        !self.nears_far_plane && opaque.all(|draw| self.programs[draw.program].hides_sky)
     }
 
     fn draw_view(
@@ -6308,7 +6348,7 @@ impl Renderer {
         mask.valid.then_some(&mask.image)
     }
 
-    fn pass_labels(&self) -> [&'static str; 13] {
+    fn pass_labels(&self) -> [&'static str; PASS_NAMES.len()] {
         let mut labels = PASS_NAMES;
         if self.ssao.as_ref().is_some_and(|ao| ao.horizon.is_some()) {
             labels[9] = "GTAO estimate";
@@ -8903,7 +8943,7 @@ pub(crate) fn blit(
     pass.draw(0..3, 0..1);
 }
 
-const PASS_NAMES: [&str; 13] = [
+const PASS_NAMES: [&str; 15] = [
     "Shadow",
     "Opaque",
     "Scene depth",
@@ -8917,6 +8957,8 @@ const PASS_NAMES: [&str; 13] = [
     "SSAO composite",
     "Capture mask",
     "Camera effects",
+    "Fog",
+    "Opaque snapshot",
 ];
 
 struct Timings {
@@ -8931,7 +8973,7 @@ struct Timings {
     staging: Buffer,
     count: u32,
     #[cfg(not(target_arch = "wasm32"))]
-    active: [bool; 13],
+    active: [bool; PASS_NAMES.len()],
 }
 
 impl Timings {
@@ -8958,6 +9000,8 @@ impl Timings {
             _ssao,
             _mask,
             false,
+            true,
+            true,
         ];
         let bytes = u64::from(count) * 8;
         device

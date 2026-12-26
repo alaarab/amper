@@ -13,7 +13,7 @@ struct SkyView {
 
 // On the far plane, so that everything drawn before it hides it.
 @vertex fn behind(@builtin(vertex_index) index: u32) -> Screen {
-    var screen = fullscreen(index);
+    var screen = fullscreen_triangle(index);
     screen.position.z = 1.0;
     return screen;
 }

@@ -5,8 +5,8 @@ use amper_client_core::{Error, PaletteArena};
 use amper_render::environment::Effects;
 use amper_render::{
     FilmGrain, FrameGpu, GpuCx, Look, MaterialModule, MaterialPass, MaterialPhase, ModelId,
-    PassContributor, PassId, Preset, RenderSetup, Renderer, Scene, SceneOverlays, ScreenMultiply,
-    SsaoNormals, SsaoSettings, wgpu::*,
+    PassContributor, PassId, Preset, RenderSetup, Renderer, Scene, SceneGpu, SceneOverlays,
+    ScreenMultiply, SsaoNormals, SsaoSettings, TransparentDraw, wgpu::*,
 };
 use glam::{Affine3A, Mat4, Vec3, camera::rh};
 use pollster::block_on;
@@ -1026,16 +1026,18 @@ fn passes_move_only_what_a_scene_needs() -> Result<(), Error> {
     let gpu = GpuCx::new(&device, &queue);
     // Passes begun, attachments loaded and attachments stored. A frame has a pass for the shadows,
     // one for the scene and one for the picture. A reader of the scene depth adds its copy and a
-    // pass after that.
+    // pass after that. The outlined model gives the depth a stencil, which moves along with it.
     let once = [3, 0, 3];
-    let after_depth = |loads| [5, loads, 6];
+    let after_depth = |loads| [5, loads, 7];
     let cases = [
         ("empty", once),
         ("plain", once),
         ("outlined", once),
         ("glass", once),
         ("foggy", after_depth(1)),
-        ("soft", after_depth(2)),
+        ("soft", after_depth(3)),
+        // Nothing draws after the copy, so the scene is still finished in one pass.
+        ("read by the interface", [4, 0, 6]),
     ];
     let transparent = |entry: &'static str, color: &str| MaterialModule {
         label: entry.into(),
@@ -1058,6 +1060,8 @@ fn passes_move_only_what_a_scene_needs() -> Result<(), Error> {
             "vec4(0., load_scene_depth(vec2<i32>(v.clip.xy)) * 0.5, 0., 0.5)",
         ),
     ];
+    // It reads the scene depth, as every contributor does that does not say otherwise.
+    let reader = Overlay::new(&device, PassId::Ui, [0., 0., 64., 16.]);
     for preset in [Preset::High, Preset::Medium, Preset::Mobile] {
         let renderer = |timed: bool| {
             let (mut setup, _) = corner();
@@ -1101,7 +1105,10 @@ fn passes_move_only_what_a_scene_needs() -> Result<(), Error> {
             } else {
                 scene.skip_fog();
             }
-            let overlays = SceneOverlays::default;
+            let overlays = || SceneOverlays {
+                ui: (name == "read by the interface").then_some(&reader as &dyn PassContributor),
+                ..Default::default()
+            };
             let picture = capture(&gpu, &mut joined, &scene, overlays())?;
             let stats = joined.frame_stats();
             let moved = [
@@ -1116,6 +1123,245 @@ fn passes_move_only_what_a_scene_needs() -> Result<(), Error> {
             pictures.push(picture);
         }
     }
+    Ok(())
+}
+
+/// Covers what is left at zero in the stencil, without setting a reference of its own.
+struct Unmarked {
+    pipeline: Option<RenderPipeline>,
+    draws: [TransparentDraw; 1],
+}
+
+impl PassContributor for Unmarked {
+    fn reads_scene_depth(&self) -> bool {
+        false
+    }
+
+    fn prepare(&mut self, _: &GpuCx<'_>, _: &FrameGpu<'_>) {}
+
+    fn prepare_scene(&mut self, gpu: &GpuCx<'_>, _: &FrameGpu<'_>, scene: &SceneGpu<'_>) {
+        assert!(scene.depth_format.has_stencil_aspect());
+        let shader = gpu.device.create_shader_module(ShaderModuleDescriptor {
+            label: Some("unmarked"),
+            source: ShaderSource::Wgsl(
+                concat!(
+                    include_str!("../shaders/fullscreen.wgsl"),
+                    "@fragment fn blue() -> @location(0) vec4<f32> { return vec4(0., 0., 1., 1.); }",
+                )
+                .into(),
+            ),
+        });
+        let equal = StencilFaceState {
+            compare: CompareFunction::Equal,
+            ..Default::default()
+        };
+        let pipeline = gpu
+            .device
+            .create_render_pipeline(&RenderPipelineDescriptor {
+                label: Some("unmarked"),
+                layout: None,
+                vertex: VertexState {
+                    module: &shader,
+                    entry_point: Some("fullscreen"),
+                    buffers: &[],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(FragmentState {
+                    module: &shader,
+                    entry_point: Some("blue"),
+                    targets: &[Some(scene.preset.color_format().into())],
+                    compilation_options: Default::default(),
+                }),
+                primitive: PrimitiveState::default(),
+                depth_stencil: Some(DepthStencilState {
+                    format: scene.depth_format,
+                    depth_write_enabled: Some(false),
+                    depth_compare: Some(CompareFunction::Always),
+                    stencil: StencilState {
+                        front: equal,
+                        back: equal,
+                        read_mask: 0xff,
+                        write_mask: 0,
+                    },
+                    bias: Default::default(),
+                }),
+                multisample: MultisampleState {
+                    count: scene.preset.samples(),
+                    ..Default::default()
+                },
+                multiview_mask: None,
+                cache: None,
+            });
+        self.pipeline = Some(pipeline);
+    }
+
+    fn draw<'p>(&'p self, _: PassId, _: &mut RenderPass<'p>) {}
+
+    fn transparent_draws(&self) -> &[TransparentDraw] {
+        &self.draws
+    }
+
+    fn draw_transparent<'p>(&'p self, _: usize, pass: &mut RenderPass<'p>) {
+        pass.set_pipeline(self.pipeline.as_ref().unwrap());
+        pass.draw(0..3, 0..1);
+    }
+}
+
+/// An opaque part's stencil reference does not reach a contributor in the same pass.
+#[test]
+fn transparent_parts_start_with_a_stencil_reference_of_zero() -> Result<(), Error> {
+    const MARKED: ModelId = ModelId(0xff02);
+    let (device, queue) = device_with(Features::TIMESTAMP_QUERY)?;
+    let gpu = GpuCx::new(&device, &queue);
+    let replace = StencilFaceState {
+        compare: CompareFunction::Always,
+        pass_op: StencilOperation::Replace,
+        ..Default::default()
+    };
+    let mut module = MaterialModule::stock_opaque();
+    for pass in &mut module.passes {
+        if pass.phase == MaterialPhase::Opaque {
+            pass.stencil = StencilState {
+                front: replace,
+                back: replace,
+                read_mask: 0xff,
+                write_mask: 0xff,
+            };
+            pass.stencil_reference = 1;
+        }
+    }
+    for preset in [Preset::High, Preset::Mobile] {
+        let draw = |timed: bool, covered: bool| -> Result<_, Error> {
+            let (mut setup, _) = corner();
+            setup.post.ao = amper_render::Ao::Off;
+            setup.post.ssao = None;
+            setup.profile_passes = timed;
+            setup.register_static_model(MARKED, crease(), module.clone(), Vec::new());
+            let mut renderer = Renderer::new(&gpu, FORMAT, preset, &setup)?;
+            let mut scene = Scene::default();
+            let half = Affine3A::from_scale(Vec3::splat(0.5));
+            scene.mesh(MARKED, half, &Look::default());
+            let mut unmarked = Unmarked {
+                pipeline: None,
+                draws: [TransparentDraw {
+                    queue: 3000,
+                    depth: 0.,
+                }],
+            };
+            let overlays = SceneOverlays {
+                vfx: covered.then_some(&mut unmarked as &mut dyn PassContributor),
+                ui: None,
+            };
+            let image = capture(&gpu, &mut renderer, &scene, overlays)?;
+            Ok((image, renderer.frame_stats().passes))
+        };
+        let (together, passes) = draw(false, true)?;
+        assert_eq!(passes, 3, "{preset:?}");
+        assert!(together == draw(true, true)?.0, "{preset:?}");
+        // The part itself, in the middle, stays as it was. What is around it does not.
+        let (plain, _) = draw(false, false)?;
+        let at =
+            |image: &[u8], x: u32, y: u32| image[((y * SIDE + x) * 4) as usize..][..4].to_vec();
+        let middle = SIDE / 2;
+        assert_eq!(at(&together, middle, middle), at(&plain, middle, middle));
+        assert_ne!(at(&together, 1, 1), at(&plain, 1, 1), "{preset:?}");
+    }
+    Ok(())
+}
+
+/// Asks for a copy of the opaque picture and draws nothing.
+struct Snapshot(TextureView);
+
+impl PassContributor for Snapshot {
+    fn opaque_snapshot(&self) -> Option<&TextureView> {
+        Some(&self.0)
+    }
+
+    fn reads_scene_depth(&self) -> bool {
+        false
+    }
+
+    fn prepare(&mut self, _: &GpuCx<'_>, _: &FrameGpu<'_>) {}
+
+    fn draw<'p>(&'p self, _: PassId, _: &mut RenderPass<'p>) {}
+}
+
+#[test]
+fn fog_and_the_opaque_snapshot_have_a_time_and_a_count() -> Result<(), Error> {
+    let (device, queue) = device_with(Features::TIMESTAMP_QUERY)?;
+    let gpu = GpuCx::new(&device, &queue);
+    let (mut setup, mut scene) = corner();
+    setup.post.ao = amper_render::Ao::Off;
+    setup.post.ssao = None;
+    setup.fog = Some(Default::default());
+    setup.volumetric_fog = false;
+    setup.profile_passes = true;
+    let mut renderer = Renderer::new(&gpu, FORMAT, Preset::High, &setup)?;
+    let snapshot = device.create_texture(&TextureDescriptor {
+        label: Some("snapshot"),
+        size: Extent3d {
+            width: SIDE,
+            height: SIDE,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: TextureDimension::D2,
+        format: Preset::High.color_format(),
+        usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let mut contributor = Snapshot(snapshot.create_view(&Default::default()));
+    // Shadow, opaque, the snapshot, the resolve, the picture and the overlays. Fog adds the depth
+    // copy, and its own pass resolves the snapshot along the way.
+    for (foggy, passes) in [(true, 7), (false, 6)] {
+        if foggy {
+            scene.set_fog_medium(0.3, [0., 0., 1.]);
+        } else {
+            scene.skip_fog();
+        }
+        let overlays = SceneOverlays {
+            vfx: Some(&mut contributor),
+            ui: None,
+        };
+        capture(&gpu, &mut renderer, &scene, overlays)?;
+        assert_eq!(renderer.frame_stats().passes, passes, "foggy: {foggy}");
+        let times = renderer.read_timings(&gpu)?;
+        let timed = |name: &str| times.iter().any(|(label, _)| *label == name);
+        assert_eq!(timed("Fog"), foggy);
+        assert_eq!(timed("Opaque snapshot"), !foggy);
+    }
+    Ok(())
+}
+
+/// The transparent jobs of the last normal frame name draws that a debug view may not have.
+#[test]
+fn a_debug_view_ignores_the_transparent_parts_of_the_frame_before() -> Result<(), Error> {
+    use amper_render::DebugView;
+    const GLASS: ModelId = ModelId(0xff03);
+    let (device, queue) = device()?;
+    let gpu = GpuCx::new(&device, &queue);
+    let (mut setup, mut scene) = corner();
+    setup.register_model(GLASS, crease());
+    setup.set_material_module(
+        GLASS,
+        MaterialModule {
+            label: "glass".into(),
+            source: "@fragment fn glass(v: Fragment) -> @location(0) vec4<f32> { return vec4(0., 0.2, 0., 0.5); }".into(),
+            passes: vec![MaterialPass::new(
+                MaterialPhase::Transparent,
+                "mesh_vertex",
+                Some("glass"),
+            )],
+            textures: vec![],
+        },
+    );
+    scene.mesh(GLASS, Affine3A::IDENTITY, &Look::default());
+    let mut renderer = Renderer::new(&gpu, FORMAT, Preset::High, &setup)?;
+    capture(&gpu, &mut renderer, &scene, SceneOverlays::default())?;
+    let mut empty = Scene::default();
+    empty.set_debug_view(DebugView::Albedo);
+    capture(&gpu, &mut renderer, &empty, SceneOverlays::default())?;
     Ok(())
 }
 

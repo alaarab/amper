@@ -371,7 +371,7 @@ fn opaque_materials_look_the_same_without_the_cut_out_test() -> Result<(), Error
     let (device, queue) = device()?;
     let gpu = GpuCx::new(&device, &queue);
     let [stock, own] = [ModelId(0xff50), ModelId(0xff51)];
-    let draw = |shading, emissive, alpha| -> Result<[Vec<u8>; 3], Error> {
+    let draw = |shading, emissive, alpha, fragments: [&str; 2]| -> Result<[Vec<u8>; 3], Error> {
         let mut model = quad();
         model.meshes[0].primitives[0].material = Some(0);
         model.materials.push(Material {
@@ -392,6 +392,13 @@ fn opaque_materials_look_the_same_without_the_cut_out_test() -> Result<(), Error
             setup.set_material_module(own, builtin_module());
         }
         let mut renderer = Renderer::new(&gpu, FORMAT, Preset::High, &setup)?;
+        for (id, fragment) in [stock, own].into_iter().zip(fragments) {
+            assert_eq!(
+                renderer.opaque_fragments(id),
+                [fragment],
+                "{shading:?} {id:?}"
+            );
+        }
         let mut pictures = [vec![], vec![], vec![]];
         for (picture, id) in pictures.iter_mut().zip([Some(stock), Some(own), None]) {
             let mut scene = Scene::default();
@@ -403,34 +410,50 @@ fn opaque_materials_look_the_same_without_the_cut_out_test() -> Result<(), Error
         Ok(pictures)
     };
     for shading in [Shading::Stylized, Shading::Pbr] {
-        let [solid, cut_out, empty] = draw(shading, false, AlphaMode::Opaque)?;
-        assert_eq!(solid, cut_out, "{shading:?}");
+        let cut_out = AlphaMode::Mask(0.5);
+        let (solid, own) = ("amper_opaque_forward", "forward");
+        let [solid, cut, empty] = draw(shading, false, AlphaMode::Opaque, [solid, own])?;
+        assert_eq!(solid, cut, "{shading:?}");
         assert_ne!(solid, empty, "{shading:?} drew nothing");
         // A material with a cutoff above its alpha is all hole.
-        let [masked, _, empty] = draw(shading, false, AlphaMode::Mask(0.5))?;
+        let [masked, _, empty] = draw(shading, false, cut_out, ["forward", own])?;
         assert_eq!(masked, empty, "{shading:?}");
-        let [glowing, _, empty] = draw(shading, true, AlphaMode::Opaque)?;
+        // Without a module of its own the other model has the stock program.
+        let names = ["amper_opaque_emissive", "amper_opaque_forward"];
+        let [glowing, _, empty] = draw(shading, true, AlphaMode::Opaque, names)?;
         assert_ne!(glowing, empty, "{shading:?} glowing drew nothing");
-        let [glowing, _, empty] = draw(shading, true, AlphaMode::Mask(0.5))?;
+        let [glowing, _, empty] = draw(shading, true, cut_out, ["emissive_forward", "forward"])?;
         assert_eq!(glowing, empty, "{shading:?} glowing");
     }
     Ok(())
 }
 
 /// The sky goes behind the opaque parts after they are drawn, except in a frame with a material
-/// that blends over what is there. One that blends by replacing must look the same.
+/// that blends over what is there, moves its depth or places its vertices itself. One that blends
+/// by replacing, by a bias too small to see or with the stock position must look the same.
 #[test]
 fn the_sky_looks_the_same_drawn_before_or_after() -> Result<(), Error> {
     let (device, queue) = device()?;
     let gpu = GpuCx::new(&device, &queue);
-    let [after, before] = [ModelId(0xff50), ModelId(0xff51)];
+    let [after, blended, biased, placed] = [0xff50, 0xff51, 0xff52, 0xff53].map(ModelId);
     let mut setup = base_setup();
-    for id in [after, before] {
+    for id in [after, blended, biased, placed] {
         let mut module = MaterialModule::stock_opaque();
-        if id == before {
-            for pass in &mut module.passes {
-                if pass.phase == MaterialPhase::Opaque {
-                    pass.blend = Some(BlendState::REPLACE);
+        if id == placed {
+            module.source.to_mut().push_str(
+                "\n@vertex fn own_vertex(v: Vertex) -> Fragment { return world_vertex(v); }\n",
+            );
+        }
+        for pass in &mut module.passes {
+            if pass.phase == MaterialPhase::Opaque {
+                match id {
+                    _ if id == blended => pass.blend = Some(BlendState::REPLACE),
+                    _ if id == biased => pass.depth_bias.constant = 1,
+                    _ if id == placed => {
+                        pass.vertex = "own_vertex";
+                        pass.vertex_slack = 0.0;
+                    }
+                    _ => {}
                 }
             }
         }
@@ -439,24 +462,41 @@ fn the_sky_looks_the_same_drawn_before_or_after() -> Result<(), Error> {
     }
     let sky = amper_render::sky::Sky::default().load(|_| unreachable!())?;
     let projection = rh::proj::directx::perspective(1.2, 1.0, 0.1, 100.0);
+    // Its edges cross pixels, and one corner leaves the picture.
+    let turned = glam::Quat::from_rotation_z(0.4) * glam::Quat::from_rotation_x(0.7);
+    let near = Affine3A::from_rotation_translation(turned, Vec3::new(1.1, 0.3, 0.5));
+    // The eye stands at 4, so this is 0.2 before the far plane.
+    let distant = Affine3A::from_scale_rotation_translation(
+        Vec3::new(40.0, 40.0, 1.0),
+        glam::Quat::IDENTITY,
+        Vec3::new(0.0, 0.0, -95.8),
+    );
     for preset in [Preset::High, Preset::Mobile] {
         let mut renderer = Renderer::new(&gpu, FORMAT, preset, &setup)?;
-        let mut picture = |id: Option<ModelId>| {
+        let mut picture = |part: Option<(ModelId, Affine3A)>| -> Result<(Vec<u8>, bool), Error> {
             let mut scene = Scene::default();
             scene.set_sky(&sky);
-            if let Some(id) = id {
-                // Its edges cross pixels, and one corner leaves the picture.
-                let turned = glam::Quat::from_rotation_z(0.4) * glam::Quat::from_rotation_x(0.7);
-                let at = Affine3A::from_rotation_translation(turned, Vec3::new(1.1, 0.3, 0.5));
+            if let Some((id, at)) = part {
                 scene.mesh(id, at, &Look::default());
             }
-            capture_through(&gpu, &mut renderer, &scene, projection)
+            let image = capture_through(&gpu, &mut renderer, &scene, projection)?;
+            Ok((image, renderer.drew_sky_last()))
         };
         // The bake of the first frame may finish later than its picture.
         picture(None)?;
-        let [with_after, with_before] = [picture(Some(after))?, picture(Some(before))?];
-        assert!(with_after == with_before, "{preset:?}");
-        assert!(with_after != picture(None)?, "{preset:?}: no quad");
+        let (empty, last) = picture(None)?;
+        assert!(last, "{preset:?}: nothing opaque");
+        let (expected, last) = picture(Some((after, near)))?;
+        assert!(last, "{preset:?}");
+        assert!(expected != empty, "{preset:?}: no quad");
+        for id in [blended, biased, placed] {
+            let (image, last) = picture(Some((id, near)))?;
+            assert!(!last, "{preset:?}, {id:?}");
+            assert!(image == expected, "{preset:?}, {id:?}");
+        }
+        let (image, last) = picture(Some((after, distant)))?;
+        assert!(!last, "{preset:?}: at the far plane");
+        assert!(image != empty, "{preset:?}: the sky covers the far quad");
     }
     Ok(())
 }

@@ -234,8 +234,9 @@ materials without an alpha cutoff name entry points that never reach one: `amper
 one pipeline between both.
 
 The sky is the last draw of the opaque pass, on the far plane, unless an opaque draw of the frame does not hide what is
-behind it (no depth write, a blend state, a partial colour mask, another depth compare than `Less` or `LessEqual`,
-`frag_depth`), or the camera's far plane is so far that distant objects round to its depth.
+behind it (no depth write, a blend state, a partial colour mask, another depth compare than `Less` or `LessEqual`, a
+depth bias, `frag_depth`, a vertex entry point of the game), or the bounds of one come so near the far plane that its
+depth may round to that of the plane. In a usual view that is the last percent of the distance or less.
 
 A tile-based GPU loads and stores every attachment at the borders of a pass, so a frame only begins the passes it has
 something to draw in. The MSAA resolve has no pass of its own: the last pass that draws the scene does it, and drops
@@ -251,7 +252,7 @@ pass of its own.
 That pass exists only because shaders cannot read the depth the opaque pass still writes. When nothing in the frame
 reads the scene depth, there is no copy of it, and the opaque pass itself draws the outlines and the transparent parts
 and resolves. Readers are occlusion, fog, reflections, camera effects, the capture mask, transparent materials whose
-source names `scene_depth` or `@group(2)`, and contributors that return true from
+source names `scene_depth` or declares a binding in any group but 0 and 1, and contributors that return true from
 `PassContributor::reads_scene_depth`, which is the default. `amper_vfx` returns true for ground quads, soft particles,
 GPU particles and quad shaders that may read it, `amper_ui` for world UI that the scene can hide. Reflections, diffuse
 scattering and an `opaque_snapshot` also keep the later passes apart.
