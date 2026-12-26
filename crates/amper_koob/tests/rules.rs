@@ -225,6 +225,33 @@ fn new_rules_go_on_with_the_same_state() {
 }
 
 #[test]
+fn a_mistake_is_said_once_for_each_change() {
+    let (folder, mut rules, _) = setup(RULES);
+    let file = folder.path().join("rules.koob");
+    let bad = RULES.replace("s.left--", "s.left = nothing");
+    std::fs::write(&file, &bad).unwrap();
+    rules.poll().unwrap_err();
+    for _ in 0..3 {
+        assert!(!rules.poll().unwrap());
+    }
+    // The same mistake after another change is news, also if that is in another file.
+    std::fs::write(&file, format!("{bad}\n")).unwrap();
+    rules.poll().unwrap_err();
+    let other = folder.path().join("more");
+    std::fs::create_dir(&other).unwrap();
+    std::fs::write(
+        other.join("more.koob"),
+        "function more(): int { return 1 }\n",
+    )
+    .unwrap();
+    rules.poll().unwrap_err();
+    assert!(!rules.poll().unwrap());
+    std::fs::write(&file, RULES.replace("score: 0,", "score: more(),")).unwrap();
+    assert!(rules.poll().unwrap());
+    assert!(!rules.poll().unwrap());
+}
+
+#[test]
 fn generated_names_preserve_authored_objects() {
     let (_folder, mut rules, mut scene) = setup(RULES);
     let rock = scene.entities.remove("rock").unwrap();
