@@ -3,7 +3,7 @@
 # simulator, and turn it to check the safe area. Needs a Mac with Xcode and XcodeGen. Results,
 # pictures and logs go to ios-autofill/.
 # Usage: ci/ios-autofill.sh [REV ...]   checks this checkout, then the same sample on each older REV
-# for comparison, where a failure is only reported.
+# for comparison, where a failure is only reported. AUTOFILL_TESTS names the tests to run.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 root=$PWD out=$PWD/ios-autofill
@@ -64,7 +64,7 @@ failed=0
 for name in "${names[@]}"; do
   mkdir -p "$out/$name"
   xcrun simctl install "$udid" "$work/$name.app"
-  for test in testMargins testFillFromTheUsername testFillFromThePassword; do
+  for test in ${AUTOFILL_TESTS:-testMargins testFillFromTheUsername testFillFromThePassword}; do
     if ! check "$test" "$out/$name"; then
       echo "$name $test: FAILED"
       [ "$name" != this ] || failed=1

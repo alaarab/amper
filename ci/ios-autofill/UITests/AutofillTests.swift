@@ -74,6 +74,7 @@ final class AutofillTests: XCTestCase {
         for path in [state, fields] { try? FileManager.default.removeItem(atPath: path) }
         game.launchEnvironment["AMPER_SIGN_IN_STATE"] = state
         game.launchEnvironment["AMPER_SIGN_IN_FIELDS"] = fields
+        game.launchEnvironment["AMPER_SIGN_IN_USER"] = ""
         XCUIDevice.shared.orientation = .portrait
         game.launch()
         sleep(4)

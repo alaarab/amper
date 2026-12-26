@@ -56,7 +56,9 @@ impl SignIn {
         let username = model.declare("username", Kind::Text);
         let password = model.declare("password", Kind::Text);
         let status = model.declare("status", Kind::Text);
-        model.set_text(username, "player");
+        // The AutoFill check (ci/ios-autofill.sh) also starts with an empty form.
+        let user = std::env::var("AMPER_SIGN_IN_USER").unwrap_or_else(|_| "player".into());
+        model.set_text(username, &user);
         let screen = cx
             .ui
             .load_screen(&DataPath::from_bytes("sign_in.screen.json", SCREEN, 0))?;
