@@ -2445,7 +2445,8 @@ impl Renderer {
                     self.custom.get(&id.0).copied().unwrap_or_default(),
                     &self.programs,
                     &self.defaults,
-                );
+                )
+                .map_err(|error| format!("model {} geometry: {error}", id.0))?;
                 self.models.insert(id.0, revision, model);
             }
             AssetEvent::MipReady {

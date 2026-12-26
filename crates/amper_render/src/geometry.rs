@@ -3427,7 +3427,7 @@ impl GpuModel {
 
     /// Uploads a complete model and binds its textures and material programs.
     /// # Errors
-    /// Fails when texture data cannot be uploaded, including invalid mip sizes.
+    /// Fails for invalid texture data or mesh buffers larger than the device allows.
     pub fn upload(
         uploads: &AssetUploads<'_>,
         model: &Model,
@@ -3440,14 +3440,14 @@ impl GpuModel {
             .iter()
             .map(|texture| upload_texture(uploads, texture))
             .collect::<Result<Vec<_>, _>>()?;
-        Ok(Self::upload_meshes(
+        Self::upload_meshes(
             uploads,
             model,
             custom,
             programs,
             defaults,
             UploadTextures::Resident(&textures),
-        ))
+        )
     }
 
     /// Points a static model's primitives at a rebuilt renderer's program and rebinds.
@@ -3471,7 +3471,7 @@ impl GpuModel {
         custom: ModelStyle,
         programs: &[Program],
         defaults: &AssetDefaults,
-    ) -> Self {
+    ) -> Result<Self, Error> {
         Self::upload_meshes(
             uploads,
             model,
@@ -3489,7 +3489,7 @@ impl GpuModel {
         programs: &[Program],
         defaults: &AssetDefaults,
         textures: UploadTextures<'_>,
-    ) -> Self {
+    ) -> Result<Self, Error> {
         #[cfg(all(target_arch = "wasm32", feature = "load-profile"))]
         let _timer = amper_assets::load_profile::Stage::Upload.time();
         amper_client_core::heap_scope!(Render);
@@ -3554,16 +3554,16 @@ impl GpuModel {
                             smoothed.as_ref().map(|p| p[index].as_slice()),
                         )
                     })
-                    .collect();
-                GpuMesh {
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(GpuMesh {
                     part: mesh.part_name().and_then(|name| parts.get(name).copied()),
                     transform: mesh.transform,
                     lod: mesh.lod,
                     skinned: mesh.skinned,
                     primitives,
-                }
+                })
             })
-            .collect();
+            .collect::<Result<Vec<_>, Error>>()?;
         let uploaded = match textures {
             UploadTextures::Resident(textures) => textures
                 .iter()
@@ -3582,13 +3582,13 @@ impl GpuModel {
             .map_or(glam::Vec3::ZERO, |j| {
                 j.inverse_bind.inverse().w_axis.truncate()
             });
-        Self {
+        Ok(Self {
             world_generation: 0,
             first_bind_position,
             meshes,
             stream: matches!(textures, UploadTextures::Streamed).then(Default::default),
             textures: uploaded,
-        }
+        })
     }
 
     /// Whether the model still holds incremental texture upload state.
@@ -3733,16 +3733,15 @@ impl GpuPrimitive {
         program: (usize, &Program, [f32; 2]),
         defaults: &AssetDefaults,
         smoothed: Option<&[[i16; 2]]>,
-    ) -> Self {
+    ) -> Result<Self, Error> {
         let gpu = uploads.gpu;
         let device = gpu.device;
         let (program_index, program, edge) = program;
-        let buffer = |label, contents, usage| uploads.buffer(label, contents, usage);
-        let vertices = buffer(
+        let vertices = uploads.buffer(
             "mesh vertices",
             bytemuck::cast_slice(&raw.vertices),
             BufferUsages::VERTEX,
-        );
+        )?;
         let outline_normals = raw
             .vertices
             .iter()
@@ -3759,11 +3758,11 @@ impl GpuPrimitive {
                 [x, y, u, w]
             })
             .collect::<Vec<_>>();
-        let normals = buffer(
+        let normals = uploads.buffer(
             "outline normals",
             bytemuck::cast_slice(&outline_normals),
             BufferUsages::VERTEX,
-        );
+        )?;
         let (bytes, index_format) = match &raw.indices {
             Indices::U16(data) => (bytemuck::cast_slice(data), IndexFormat::Uint16),
             Indices::U32(data) => (bytemuck::cast_slice(data), IndexFormat::Uint32),
@@ -3793,7 +3792,7 @@ impl GpuPrimitive {
                 start = end;
             }
         }
-        let indices = buffer(
+        let indices = uploads.buffer(
             "mesh indices",
             if combined.is_empty() {
                 bytes
@@ -3801,7 +3800,7 @@ impl GpuPrimitive {
                 &combined
             },
             BufferUsages::INDEX,
-        );
+        )?;
         let get = |index| match textures {
             UploadTextures::Resident(textures) => textures.get(index as usize),
             UploadTextures::Streamed => None,
@@ -3809,7 +3808,7 @@ impl GpuPrimitive {
         let mut bindings =
             MaterialBindings::new(device, raw, material, defaults, get, program.emissive, edge);
         let material = bindings.bind(gpu, program, defaults, get);
-        Self {
+        Ok(Self {
             vertices,
             normals,
             indices,
@@ -3823,7 +3822,7 @@ impl GpuPrimitive {
             center: (raw.bounds.min + raw.bounds.max) * 0.5,
             radius: (raw.bounds.max - raw.bounds.min).length() * 0.5,
             bindings: Box::new(bindings),
-        }
+        })
     }
 }
 
@@ -4540,6 +4539,34 @@ fn create_model_texture(
     })
 }
 
+// Both upload paths round the allocation up, including an odd number of 16-bit indices.
+fn mesh_buffer_size(label: &str, bytes: usize, limit: u64) -> Result<u64, Error> {
+    let size = (bytes as u64)
+        .checked_next_multiple_of(COPY_BUFFER_ALIGNMENT)
+        .ok_or("mesh buffer size overflow")?;
+    if size > limit {
+        return Err(format!("{label} needs {size} bytes, device buffer limit is {limit}").into());
+    }
+    Ok(size)
+}
+
+#[test]
+fn mesh_buffers_fit_at_the_limit_but_not_one_element_above() {
+    for stride in [
+        size_of::<Vertex>(),
+        size_of::<[i16; 4]>(),
+        size_of::<u16>(),
+        size_of::<u32>(),
+    ] {
+        let bytes = 4 * stride;
+        let limit = bytes as u64;
+        assert_eq!(mesh_buffer_size("mesh", bytes, limit).unwrap(), limit);
+        assert!(mesh_buffer_size("mesh", bytes + stride, limit).is_err());
+    }
+    assert_eq!(mesh_buffer_size("indices", 6, 8).unwrap(), 8);
+    assert!(mesh_buffer_size("indices", 6, 6).is_err());
+}
+
 /// Batches asset uploads on GL, where wgpu can use a Rust heap allocation for
 /// each queued write. Normal frame writes still share the frame submission.
 pub(crate) struct AssetUploads<'a> {
@@ -4575,24 +4602,28 @@ impl<'a> AssetUploads<'a> {
         }
     }
 
-    fn buffer(&self, label: &str, contents: &[u8], usage: BufferUsages) -> Buffer {
+    fn buffer(&self, label: &str, contents: &[u8], usage: BufferUsages) -> Result<Buffer, Error> {
         amper_client_core::heap_scope!(Wgpu);
+        let size = mesh_buffer_size(
+            label,
+            contents.len(),
+            self.gpu.device.limits().max_buffer_size,
+        )?;
         if self.budget.0.is_none() {
-            return self
+            return Ok(self
                 .gpu
                 .device
                 .create_buffer_init(&util::BufferInitDescriptor {
                     label: Some(label),
                     contents,
                     usage,
-                });
+                }));
         }
 
         const ALIGN: usize = COPY_BUFFER_ALIGNMENT as usize;
-        let size = contents.len().next_multiple_of(ALIGN);
         let buffer = self.gpu.device.create_buffer(&BufferDescriptor {
             label: Some(label),
-            size: size as u64,
+            size,
             usage: usage | BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -4614,7 +4645,7 @@ impl<'a> AssetUploads<'a> {
             }
             offset += aligned as u64;
         }
-        buffer
+        Ok(buffer)
     }
 
     fn mip(&self, image: &Texture, level: u32, mip: &amper_assets::Mip) {
