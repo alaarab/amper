@@ -14,6 +14,8 @@ change a JSON key.
 - An object with a negative scale shows and lights its outside. It was drawn inside out, or lit from behind when its
   material has two sides. Bake occluders again if a scene mirrors one-sided walls.
 - Water and wind of a `SceneBatch` no longer jump every 4.5 hours.
+- The shadow of a lamp is drawn again only where something changed. All faces of all lamps were drawn in every frame.
+  Skinned characters, instance groups, cutout materials and custom shadow shaders still count as changed.
 
 ## [0.3.25] - 2026-12-26
 

@@ -30,14 +30,24 @@
    `penumbra` sets the inward fade in radians. Select the lamp.
    The gold outline follows local negative Z. The rim shows where the
    cone meets the range limit.
-5. Check your lowest preset. High refreshes up to 12 faces at 512 pixels
-   per side each frame. Medium refreshes six at 256 pixels. A point needs
+5. Check your lowest preset. High keeps up to 12 faces at 512 pixels
+   per side. Medium keeps six at 256 pixels. A point needs
    six faces together. A spot needs one face below about 89.43 degrees
    and six for wider cones. The atlas takes 12 MiB on High and
    2 MiB on Medium, from the first frame a light casts a shadow. A game
    without such lights never allocates it. Other lamps still
    shine within the light limit. Mobile and GL skip local shadows.
    The default light limits are 32 on High, eight on Medium and four on Mobile.
+
+## Keep still lamps cheap
+
+A face is drawn again only when something in it changed: the place or range of
+the lamp, or an object that joined, left, moved or changed its shape. Colour and
+brightness of a lamp cost nothing here. A face with one of these objects in
+reach is drawn in every frame: skinned characters, instance groups, cutout
+materials, and materials whose shadow pass has a fragment stage, its own vertex
+stage or a shader graph that moves vertices. Finding out what changed still
+tests every object against the view of each face.
 
 ## When a shadow is missing
 

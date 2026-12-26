@@ -347,6 +347,10 @@ pub struct Renderer {
     transparent: Vec<TransparentJob>,
     shadow: TextureView,
     local_depth: TextureView,
+    /// What each tile of `local_depth` shows, or `None` if it has to be drawn again.
+    local_marks: [Option<crate::shadows::Mark>; 12],
+    /// Clears one tile. Made when a frame first keeps some tiles and draws others.
+    clear_tile: Option<RenderPipeline>,
     local: crate::shadows::LocalAtlas,
     shadow_sampler: Sampler,
     depth_copy: DepthCopy,
@@ -1578,6 +1582,8 @@ impl Renderer {
             manual_scale: None,
             // The first light that casts a shadow brings the atlas.
             local_depth: local_shadow_atlas(device, [1; 2], format.shadow),
+            local_marks: [None; 12],
+            clear_tile: None,
             reflections: setup
                 .reflections
                 .as_ref()
@@ -3041,6 +3047,7 @@ impl Renderer {
             )?;
             Ok(draws)
         })();
+        self.keep_local_shadows(&result);
         self.finish_stats(stats);
         if !self.warming {
             self.stream_decoded = 0;
@@ -3327,7 +3334,8 @@ impl Renderer {
         })
     }
 
-    /// Encodes the complete scene and final overlay. The caller submits the encoder.
+    /// Encodes the complete scene and final overlay. The caller submits the encoder: later frames
+    /// keep the lamp shadows it draws.
     ///
     /// A renderer encodes at most one main view per queue submission: calling this again
     /// before submitting overwrites shared GPU inputs such as frame uniforms and palettes.
@@ -3352,6 +3360,7 @@ impl Renderer {
         self.palette_upload_bytes = self.upload_shared_palette(gpu, frame.palettes);
         stats.record_cpu(FrameStage::Prep, prep.elapsed());
         let result = self.encode_main(gpu, encoder, (output, frame, assets), overlays, &mut stats);
+        self.keep_local_shadows(&result);
         self.finish_stats(stats);
         if !self.warming {
             self.stream_decoded = 0;
@@ -3819,13 +3828,28 @@ impl Renderer {
             }
         }
         let ctx = PipelineCtx::with_cache(gpu.device, &self.collector, gpu.cache);
-        if self.local.owners.iter().any(Option::is_some) {
+        let marks = self.mark_local_shadows();
+        let owned = self.local.owners.map(|owner| owner.is_some());
+        let stale: [bool; 12] = std::array::from_fn(|i| {
+            owned[i] && (marks[i].is_none() || marks[i] != self.local_marks[i])
+        });
+        if stale.contains(&true) {
+            // Clearing the whole atlas costs least, so it is the way unless a tile stays.
+            let keep = stale != owned;
+            if keep && self.clear_tile.is_none() {
+                self.clear_tile = Some(tile_clear(ctx, self.format.shadow));
+            }
+            let clear = self.clear_tile.as_ref().filter(|_| keep);
             let desc = RenderPassDescriptor {
                 label: Some("local shadow atlas"),
                 depth_stencil_attachment: Some(RenderPassDepthStencilAttachment {
                     view: &self.local_depth,
                     depth_ops: Some(Operations {
-                        load: LoadOp::Clear(1.),
+                        load: if keep {
+                            LoadOp::Load
+                        } else {
+                            LoadOp::Clear(1.)
+                        },
                         store: StoreOp::Store,
                     }),
                     stencil_ops: None,
@@ -3835,18 +3859,27 @@ impl Renderer {
             let mut pass = stats.begin_pass(encoder, &desc, FrameStage::Shadow);
             let tile = self.local.tile;
             let mut view = self.settings.count;
-            for (i, key) in self.local.owners.iter().enumerate() {
-                if key.is_none() {
+            for (i, (&owned, &stale)) in owned.iter().zip(&stale).enumerate() {
+                if !owned {
+                    continue;
+                }
+                if !stale {
+                    view += 1;
                     continue;
                 }
                 let x = i as u32 % 4 * tile;
                 let y = i as u32 / 4 * tile;
                 pass.set_viewport(x as f32, y as f32, tile as f32, tile as f32, 0., 1.);
                 pass.set_scissor_rect(x, y, tile, tile);
+                if let Some(clear) = clear {
+                    pass.set_pipeline(clear);
+                    pass.draw(0..3, 0..1);
+                }
                 pass.set_bind_group(0, &self.frame_groups[5 + i], &[]);
                 total_draws += self.draw_cascade(gpu.cache, &mut pass, view);
                 view += 1;
             }
+            self.local_marks = marks;
         }
         if let Some(cascade) = cascade {
             let desc = RenderPassDescriptor {
@@ -4367,6 +4400,13 @@ impl Renderer {
             timings.resolve(encoder);
         }
         Ok(total_draws + 1)
+    }
+
+    /// Nobody submits a frame that failed, so the atlas does not show what it recorded.
+    fn keep_local_shadows(&mut self, encoded: &Result<usize, Error>) {
+        if encoded.is_err() {
+            self.local_marks = [None; 12];
+        }
     }
 
     /// Allocates the local shadow atlas once a light has tiles in it. Most scenes never do, and
@@ -5696,14 +5736,111 @@ impl Renderer {
         pass: &mut FramePass<'_, '_>,
         cascade: usize,
     ) -> usize {
-        let phase = MaterialPhase::Shadow;
-        let start = self.draws.partition_point(|draw| draw.phase < phase);
-        let stop = self.draws.partition_point(|draw| draw.phase <= phase);
-        self.draws[start..stop]
+        self.shadow_draws()
             .iter()
             .filter(|draw| usize::from(draw.view) == 1 + cascade)
             .filter(|draw| self.encode_draw(pass, draw, &self.instances, DrawView::Main, cache))
             .count()
+    }
+
+    fn shadow_draws(&self) -> &[Draw] {
+        let phase = MaterialPhase::Shadow;
+        let start = self.draws.partition_point(|draw| draw.phase < phase);
+        let stop = self.draws.partition_point(|draw| draw.phase <= phase);
+        &self.draws[start..stop]
+    }
+
+    /// What the frame's draws put in each tile of the local shadow atlas, or `None` where that
+    /// can differ from one frame to the next without a sign.
+    ///
+    /// Marks hold the identity of the atlas, of the pipelines, which carry the bias, and of the
+    /// buffers. Nothing writes to a mesh buffer after its upload: a new pose or a reload makes
+    /// another. So whatever replaces one of these changes the mark by itself.
+    fn mark_local_shadows(&self) -> [Option<crate::shadows::Mark>; 12] {
+        use std::hash::{Hash, Hasher};
+        let mut marks = [None; 12];
+        // Views number the tiles in use, in their order.
+        let mut tiles = [0; 12];
+        let mut count = 0;
+        for (tile, owner) in self.local.owners.iter().enumerate() {
+            if owner.is_some() {
+                let mut mark = crate::shadows::Mark::default();
+                self.local_depth.hash(&mut mark);
+                mark.write(bytemuck::bytes_of(&self.local.clips[tile]));
+                marks[tile] = Some(mark);
+                tiles[count] = tile;
+                count += 1;
+            }
+        }
+        if count == 0 {
+            return marks;
+        }
+        // The draws of one caster in several views follow each other.
+        let mut last = None;
+        for draw in self.shadow_draws() {
+            let Some(&tile) = usize::from(draw.view)
+                .checked_sub(1 + self.settings.count)
+                .and_then(|view| tiles[..count].get(view))
+            else {
+                continue;
+            };
+            let Some(mark) = marks[tile] else {
+                continue;
+            };
+            let id = (draw.key, draw.pipeline, draw.scatter);
+            let caster = match last {
+                Some((known, caster)) if known == id => caster,
+                _ => self.mark_caster(draw),
+            };
+            last = Some((id, caster));
+            let instances = if draw.static_instance {
+                &self.world_jobs.instances
+            } else {
+                &self.instance_data
+            };
+            let start = draw.instance as usize;
+            marks[tile] = caster.and_then(|caster| {
+                let mut drawn = instances[start..start + draw.count as usize].iter();
+                drawn.try_fold(mark, |mark, instance| {
+                    let mut placed = caster;
+                    placed.write(bytemuck::bytes_of(instance.rigid_root()?));
+                    Some(mark.with(placed))
+                })
+            });
+        }
+        marks
+    }
+
+    /// What a shadow draw is apart from its instances, or `None` if that does not tell what it
+    /// puts in the shadow map.
+    fn mark_caster(&self, draw: &Draw) -> Option<crate::shadows::Mark> {
+        use std::hash::Hash;
+        // Instance groups can move in the wind. Marks leave out the order of the draws, so it
+        // must not show either.
+        if draw.scatter.is_some() || !draw.nearest_wins {
+            return None;
+        }
+        let (model, mesh, primitive, _, level, mirrored) = draw.key;
+        let part = &self.models[&model].1.meshes[mesh].primitives[primitive];
+        let program = &self.programs[part.program];
+        let pipeline = &program.pipelines[draw.pipeline];
+        let gpu = &pipeline.facing(mirrored).gpu;
+        if !program.casts_plainly(&pipeline.state) || !gpu.is_ready() || gpu.failed() {
+            return None;
+        }
+        let indices = if level == 0 {
+            0..part.count
+        } else {
+            part.levels[level as usize - 1].indices.clone()
+        };
+        let mut mark = crate::shadows::Mark::default();
+        gpu.get().hash(&mut mark);
+        part.vertices.hash(&mut mark);
+        part.normals.hash(&mut mark);
+        part.indices.hash(&mut mark);
+        part.index_format.hash(&mut mark);
+        indices.hash(&mut mark);
+        Some(mark)
     }
 
     fn draw_view(
@@ -7687,6 +7824,45 @@ impl MaskTarget {
     }
 }
 
+/// Sets the depth inside the viewport to the far end. A pass can only clear its whole target.
+fn tile_clear(ctx: PipelineCtx<'_>, depth: TextureFormat) -> RenderPipeline {
+    let module = ctx.create_shader_module(ShaderModuleDescriptor {
+        label: Some("clear shadow tile"),
+        source: ShaderSource::Wgsl(
+            "@vertex fn clear_tile(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+                let corner = vec2(f32((i << 1u) & 2u), f32(i & 2u));
+                return vec4(corner * 2.0 - 1.0, 1.0, 1.0);
+            }"
+            .into(),
+        ),
+    });
+    ctx.create_render_pipeline(
+        crate::pipeline_stats::PipelineOrigin::Post,
+        &RenderPipelineDescriptor {
+            label: Some("clear shadow tile"),
+            layout: None,
+            vertex: VertexState {
+                module: &module,
+                entry_point: Some("clear_tile"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: None,
+            primitive: PrimitiveState::default(),
+            depth_stencil: Some(DepthStencilState {
+                format: depth,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(CompareFunction::Always),
+                stencil: StencilState::default(),
+                bias: DepthBiasState::default(),
+            }),
+            multisample: MultisampleState::default(),
+            multiview_mask: None,
+            cache: ctx.cache,
+        },
+    )
+}
+
 fn local_shadow_atlas(device: &Device, extent: [u32; 2], format: TextureFormat) -> TextureView {
     target(
         device,
@@ -8632,6 +8808,15 @@ pub(crate) mod shared_texture_tests {
         scene.shadowed_point_light(1, light);
         assert_eq!(edge(&scene), [2048, 1536]);
         assert_eq!(edge(&crate::Scene::default()), [2048, 1536], "kept after");
+        // Another atlas holds nothing of what the last one showed, whoever replaces it.
+        edge(&scene);
+        let before = renderer.mark_local_shadows();
+        assert_eq!(before, renderer.mark_local_shadows());
+        assert_eq!(before.iter().flatten().count(), 6);
+        renderer.local_depth = local_shadow_atlas(&device, [1; 2], renderer.format.shadow);
+        renderer.allocate_local_shadows(&device);
+        let after = renderer.mark_local_shadows();
+        assert!((before.iter().zip(&after)).all(|(a, b)| a.is_none() || a != b));
         Ok(())
     }
 
