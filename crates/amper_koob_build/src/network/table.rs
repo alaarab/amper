@@ -31,12 +31,14 @@ const FORMAT_ERROR: &str = "unknown Koob build format (expected version 3)";
 
 impl Table {
     pub fn read(folder: &str, out: &Path) -> Result<Self, String> {
-        let package = std::env::var("CARGO_PKG_NAME").map_err(|e| e.to_string())?;
-        let id: String = format!("built_{package}_{folder}")
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-            .collect();
-        let c = fs::read_to_string(out.join(format!("{id}.c"))).map_err(|e| e.to_string())?;
+        let load = |name: String| {
+            let path = out.join(name);
+            fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))
+        };
+        // What `built!` includes says what Koob called the C, which differs between its versions.
+        let built = load(format!("{folder}.built.rs"))?;
+        let id = library(&built).ok_or(FORMAT_ERROR)?;
+        let c = load(format!("{id}.c"))?;
         if !c.contains(&format!("const Built {id} = {{3, about,")) {
             return Err(FORMAT_ERROR.into());
         }
@@ -117,6 +119,12 @@ impl Table {
             .first()
             .map_or_else(|| "rules:1".into(), |(file, _)| format!("{file}:1"))
     }
+}
+
+/// The name in `#[link(name = "...")]`.
+fn library(built: &str) -> Option<&str> {
+    let (_, rest) = built.split_once("#[link(name = \"")?;
+    Some(rest.split_once('"')?.0)
 }
 
 // Unsigned LEB128. Both sequences and UTF-8 strings start with their length.

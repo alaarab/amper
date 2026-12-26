@@ -138,10 +138,10 @@ as in `examples/practice-koob/build.rs`. Send the original Rust records. The gen
 
 Send `&movement::COMPATIBILITY.to_le_bytes()` with `Join::with_body`. After `is_join`,
 call `amper_koob::network::check_join(movement::COMPATIBILITY, &frame[2..])` and refuse
-the connection on error **before** offering a seat. The value covers the compiled sources
-and generated layouts. Include the schemas of any other wire records in the check with
-`amper_core::wire::schema_fold`. Use the built rules for remote matches and rebuild both
-ends when the rules change.
+the connection on error **before** offering a seat. The value covers the compiled sources,
+the version of Koob and the generated layouts. Include the schemas of any other wire records
+in the check with `amper_core::wire::schema_fold`. Use the built rules for remote matches and
+rebuild both ends when the rules change.
 
 ## Change rules while the game runs
 
