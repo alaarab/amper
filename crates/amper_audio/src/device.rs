@@ -101,7 +101,9 @@ impl Shared {
         while self.live.load(Ordering::SeqCst) != 0
             && self.starting.load(Ordering::SeqCst) != 0
             && elapsed() < FIRST_CALLBACK
-        {}
+        {
+            std::hint::spin_loop();
+        }
     }
 }
 
