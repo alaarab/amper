@@ -148,6 +148,19 @@ pub struct Assets {
 /// a model's data from each other, which would never end.
 const SHARED: u8 = 2;
 
+/// Whether a masked or see-through material takes its opacity from this texture, in a format whose
+/// pixels lighting reads. A small copy would close or widen the holes.
+fn has_readable_holes(model: &Model, texture: u32) -> bool {
+    let pixels = model.textures.get(texture as usize);
+    pixels.is_some_and(|pixels| !pixels.format.is_block_compressed())
+        && model.materials.iter().any(|material| {
+            material.alpha != crate::AlphaMode::Opaque
+                && material
+                    .base_color_texture
+                    .is_some_and(|base| base.texture == texture)
+        })
+}
+
 struct Slot {
     path: DataPath,
     sidecar: Option<DataPath>,
@@ -171,8 +184,10 @@ struct Slot {
     published_source: Option<(DataPath, Option<DataPath>)>,
     /// CPU upload data was dropped after the GPU took it.
     released: bool,
-    /// How often released data had to load again since this source was asked for.
+    /// How often released data came back since this source was asked for.
     recovered: u8,
+    /// The load under way brings released data back.
+    recovering: bool,
     /// Samples of the released textures of a model whose vertices are still here.
     samples: Vec<(u32, Texture)>,
     error: Option<String>,
@@ -443,6 +458,7 @@ impl Assets {
             published_source: None,
             released: false,
             recovered: 0,
+            recovering: false,
             samples: Vec::new(),
             error: None,
             progress: Progress::default(),
@@ -553,6 +569,7 @@ impl Assets {
         slot.requested = requested;
         slot.progress = Progress::default();
         slot.error = None;
+        slot.recovering = recovery;
         if !recovery {
             slot.recovered = 0;
         }
@@ -586,6 +603,7 @@ impl Assets {
         slot.published_source = None;
         slot.released = false;
         slot.recovered = 0;
+        slot.recovering = false;
         slot.samples.clear();
         slot.error = None;
         slot.progress = Progress::default();
@@ -697,7 +715,6 @@ impl Assets {
         if !(slot.released && (slot.requested == slot.published || slot.error.is_some())) {
             return Ok(());
         }
-        let recovered = slot.recovered.saturating_add(1);
         let Some((path, sidecar)) = slot.published_source.clone() else {
             return self.reload(id);
         };
@@ -705,16 +722,16 @@ impl Assets {
         let stream_mips = slot.stream_mips;
         #[cfg(not(target_arch = "wasm32"))]
         let stream_mips = false;
-        self.reload_from(id, path, sidecar, stream_mips, true)?;
-        self.slots[id.0 as usize].recovered = recovered;
-        Ok(())
+        self.reload_from(id, path, sidecar, stream_mips, true)
     }
 
     /// Drops the mip bytes of one texture of a complete revision, whose other textures the
     /// renderer still uploads. From then on [`pixels_released`](Self::pixels_released) is true.
     ///
     /// Does nothing for a model whose data had to load again twice: more than one renderer draws
-    /// it, and each would take from the others what they still have to upload.
+    /// it, and each would take from the others what they still have to upload. Nor for a generated
+    /// model, which has no source to load again from, nor for uncompressed pixels with holes,
+    /// which lighting reads until the vertices go too.
     #[doc(hidden)]
     pub fn release_texture(&mut self, id: ModelId, revision: u64, texture: u32) {
         amper_client_core::heap_scope!(Assets);
@@ -724,7 +741,11 @@ impl Assets {
         if !slot.complete || slot.published != revision || slot.recovered >= SHARED {
             return;
         }
-        let Some(model) = &mut slot.model else {
+        let Some(model) = slot
+            .model
+            .as_mut()
+            .filter(|model| slot.published_source.is_some() && !has_readable_holes(model, texture))
+        else {
             return;
         };
         if let Some(pixels) = Arc::make_mut(model).textures.get_mut(texture as usize) {
@@ -1103,6 +1124,10 @@ impl Assets {
                             slot.published_source = Some((path, sidecar));
                             slot.released = false;
                             slot.samples.clear();
+                            // One that failed brought nothing that a renderer could take.
+                            if std::mem::take(&mut slot.recovering) {
+                                slot.recovered = slot.recovered.saturating_add(1);
+                            }
                             #[cfg(target_arch = "wasm32")]
                             {
                                 slot.released = discarded_pixels

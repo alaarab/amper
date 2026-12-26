@@ -497,24 +497,26 @@ fn terrain_submission_keeps_overlapping_chunks() {
 
 /// Lighting may read a model between two steps of its upload.
 #[test]
-fn a_model_whose_pixels_are_gone_keeps_its_colours() {
-    use amper_assets::{AlphaMode, Material, Mip, TextureFormat, TextureRef, TextureUsage, Wrap};
+fn a_half_uploaded_model_keeps_its_colours_and_holes() {
+    use amper_assets::{
+        AlphaMode, Material, Mip, RustBlockEncoder, TextureFormat, TextureRef, TextureSupport,
+        TextureUsage, Wrap, write_zpak,
+    };
 
     let mut model = crate::primitives::cuboid();
     // Green on the left, holes on the right.
-    let row = [[[20, 200, 40, 255]; 32], [[255, 255, 255, 0]; 32]].concat();
+    let row = [[[20, 200, 40, 255]; 64], [[255, 255, 255, 0]; 64]].concat();
     model.textures = vec![Texture {
         name: "leaf".into(),
         usage: TextureUsage::Color,
         format: TextureFormat::Rgba8Srgb,
         mips: vec![Mip {
-            width: 64,
-            height: 64,
-            bytes: row.concat().repeat(64),
+            width: 128,
+            height: 128,
+            bytes: row.concat().repeat(128),
         }],
     }];
     model.materials = vec![Material {
-        alpha: AlphaMode::Mask(0.5),
         base_color_texture: Some(TextureRef {
             texture: 0,
             uv_set: 0,
@@ -530,22 +532,41 @@ fn a_model_whose_pixels_are_gone_keeps_its_colours() {
         // Every other face shows the holes.
         vertex.uv = [if index / 4 % 2 == 0 { 16_000 } else { 49_000 }, 32_000];
     }
-    let mut assets = Assets::default();
-    let id = assets.reserve_terrain().unwrap();
-    assets.publish_terrain(id, model);
-    let cells = |assets: &Assets| {
-        let mut scene = crate::Scene::default();
-        let root = Affine3A::from_scale(Vec3::splat(4.));
-        scene.mesh(id, root, &crate::Look::default());
-        let mut field = Field::default();
-        field.update(&scene, assets, Vec3::ZERO, super::Volume::default());
-        field.values
-    };
-    let whole = cells(&assets);
-    let green = whole.iter().filter(|value| value[0] != 0).count();
-    assert!(green > 0);
-    let revision = assets.revision(id).unwrap();
-    assets.release_texture(id, revision, 0);
-    assert!(assets.pixels_released(id));
-    assert!(cells(&assets) == whole, "another colour or no holes");
+    for alpha in [AlphaMode::Opaque, AlphaMode::Mask(0.5), AlphaMode::Blend] {
+        model.materials[0].alpha = alpha;
+        let pack = write_zpak(&model, 128, &RustBlockEncoder).unwrap();
+        let mut assets = Assets::default();
+        // Such a device gets pixels that lighting can read.
+        assets.set_texture_support(TextureSupport {
+            bc: false,
+            astc: false,
+            max_edge: 8192,
+        });
+        let source = amper_client_core::DataPath::from_bytes("leaf.zpak", pack, 0);
+        let id = assets.request_path(source, None, false).unwrap();
+        // wall-clock: hang guard
+        let started = std::time::Instant::now();
+        while !assets.model_complete(id) {
+            assets.poll(|_| {});
+            assert_eq!(assets.error(id), None);
+            assert!(started.elapsed().as_secs() < 60, "the model does not load");
+            std::thread::yield_now();
+        }
+        let cells = |assets: &Assets| {
+            let mut scene = crate::Scene::default();
+            let root = Affine3A::from_scale(Vec3::splat(4.));
+            scene.mesh(id, root, &crate::Look::default());
+            let mut field = Field::default();
+            field.update(&scene, assets, Vec3::ZERO, super::Volume::default());
+            field.values
+        };
+        let whole = cells(&assets);
+        assert!(whole.iter().any(|value| value[0] != 0));
+        let revision = assets.revision(id).unwrap();
+        assets.release_texture(id, revision, 0);
+        assert_eq!(assets.pixels_released(id), alpha == AlphaMode::Opaque);
+        assert!(cells(&assets) == whole, "{alpha:?}: other colours or holes");
+        assets.release_uploaded(id, revision);
+        assert_eq!(assets.cpu_texture_bytes(), 0);
+    }
 }
