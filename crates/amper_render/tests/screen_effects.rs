@@ -972,6 +972,43 @@ fn multiply_modulates_vfx_before_ui_and_preserves_alpha() -> Result<(), Error> {
     Ok(())
 }
 
+/// The final picture and what lies over it share a render pass, which saves a phone's GPU a
+/// trip to memory with the whole window. Pass timers keep a pass each, so they show the
+/// picture that two passes give.
+#[test]
+fn overlays_drawn_in_the_post_pass_look_the_same() -> Result<(), Error> {
+    let (device, queue) = device_with(Features::TIMESTAMP_QUERY)?;
+    let gpu = GpuCx::new(&device, &queue);
+    for preset in [Preset::High, Preset::Medium, Preset::Mobile] {
+        for clip in [None, Some([0.25, 0.25, 0.75, 1.0])] {
+            let draw = |timed: bool| -> Result<(Vec<u8>, usize), Error> {
+                let (mut setup, mut scene) = corner();
+                setup.profile_passes = timed;
+                let mut renderer = Renderer::new(&gpu, FORMAT, preset, &setup)?;
+                scene.viewport_clip = clip;
+                scene.set_multiply(ScreenMultiply {
+                    color: [0.0, 0.5, 1.0],
+                    alpha: 0.5,
+                    ..ScreenMultiply::default()
+                });
+                let mut vfx = Overlay::new(&device, PassId::Vfx, [0.0, 0.0, 32.0, 64.0]);
+                let ui = Overlay::new(&device, PassId::Ui, [0.0, 0.0, 64.0, 16.0]);
+                let overlays = SceneOverlays {
+                    vfx: Some(&mut vfx),
+                    ui: Some(&ui),
+                };
+                let image = capture(&gpu, &mut renderer, &scene, overlays)?;
+                Ok((image, renderer.frame_stats().passes))
+            };
+            let (together, passes) = draw(false)?;
+            let (apart, timed) = draw(true)?;
+            assert!(together == apart, "{preset:?}, clip {clip:?}");
+            assert_eq!(passes + 1, timed, "{preset:?}, clip {clip:?}");
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn scene_multiply_respects_focus_rim_and_transparent_queue() -> Result<(), Error> {
     use amper_render::SceneMultiply;
