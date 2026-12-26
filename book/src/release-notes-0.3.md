@@ -197,6 +197,29 @@ and adding one `[patch.crates-io]` line for `wgpu-hal` to the root `Cargo.toml` 
   `AccessibilitySettings::screen_shake` is now a `ScreenShake` instead of an `f32`: use
   `f32::from(level)` for the old strength. Saved numbers load as the nearest level.
 
+## 0.3.27
+
+Tagged `v0.3.27`. Move from `v0.3.26` by changing the tag, **including** the `wgpu-hal` line under
+`[patch.crates-io]`. A game that skips 0.3.26 also follows the section below. No call that a game uses was removed or
+renamed, and network packets, replay files and save files keep their format. This version brings fixes for drawing,
+the interface, effects, animation and loading. The changelog lists them all.
+
+Check these in your game:
+
+- **The first tap with the keyboard up.** In phone apps a finger now moves the focus when it lifts, not when it goes
+  down. A button such as Sign in works at the first tap while the on-screen keyboard is up, and scrolling a form from
+  one of its fields opens no keyboard.
+- **Still menus on phones.** A menu in which nothing moves is drawn at 30 frames per second. It needs
+  `Input::set_in_match(false)` outside a match, and `Scene::clear_world` once a menu no longer shows the static world.
+  Return false from `Game::slow_still_menus` to keep the full rate.
+- **Effect recipes.** A recipe with an unknown telegraph shape no longer loads. The error names the shape.
+- **Texture formats.** A `match` over `TextureFormat` without a wildcard needs the four new ASTC variants.
+
+Worth using:
+
+- `amper pack --color-encoding astc` packs textures for phones that cannot read BC7, such as every iPhone before the
+  A17 Pro. They then show the full resolution instead of half. Such a pack needs 0.3.27 or later to load.
+
 ## 0.3.26
 
 Tagged `v0.3.26`. Move from `v0.3.25` by changing the tag, **including** the `wgpu-hal` line under
