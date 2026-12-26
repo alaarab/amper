@@ -317,7 +317,7 @@ pub struct UiStats {
     pub cpu: Duration,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum RowKey {
     Position(usize),
     Model(u64),
@@ -327,6 +327,7 @@ struct Row {
     key: RowKey,
     node: usize,
     seen: u64,
+    next: Option<usize>,
 }
 
 /// Keep both UTF-8 and UTF-16 offsets identical in the canvas and HTML input.
@@ -732,6 +733,8 @@ struct Instance {
     parent: Option<usize>,
     children: Range<usize>,
     rows: Vec<Row>,
+    row_order: Vec<usize>,
+    duplicate_keys: bool,
     visible: bool,
     enabled: bool,
     selected: bool,
@@ -775,6 +778,9 @@ struct Dom {
     children: Vec<usize>,
     root: usize,
     tick: u64,
+    row_slots: IdMap<RowKey, Option<usize>>,
+    #[cfg(test)]
+    direct_matches: usize,
     dirty: bool,
     /// The window size, layout scale and safe rectangle of the last layout, `None` before
     /// the first.
@@ -789,6 +795,9 @@ impl Dom {
             children: Vec::with_capacity(doc.nodes.len()),
             root: 0,
             tick: 0,
+            row_slots: IdMap::new(),
+            #[cfg(test)]
+            direct_matches: 0,
             tab: 0,
             dirty: true,
             laid_out: None,
@@ -818,6 +827,8 @@ impl Dom {
             parent,
             children: 0..0,
             rows: Vec::new(),
+            row_order: Vec::new(),
+            duplicate_keys: false,
             visible: true,
             enabled: true,
             selected: false,
@@ -1254,6 +1265,53 @@ impl Dom {
         }
     }
 
+    /// Match before syncing any nested lists, which share the slot index.
+    fn match_rows(&mut self, i: usize, keys: impl ExactSizeIterator<Item = RowKey> + Clone) {
+        let list = &mut self.instances[i];
+        if !list.duplicate_keys
+            && list.row_order.len() == keys.len()
+            && list
+                .row_order
+                .iter()
+                .zip(keys.clone())
+                .all(|(&slot, key)| list.rows[slot].key == key)
+        {
+            #[cfg(test)]
+            {
+                self.direct_matches += keys.len();
+            }
+            return;
+        }
+        list.row_order.clear();
+        if list.rows.is_empty() {
+            list.row_order.extend(0..keys.len());
+            return;
+        }
+        // Keep every requested key out of the spare pool. Link slots in
+        // retained order so duplicate keys still take the first unused row.
+        self.row_slots.clear();
+        self.row_slots.extend(keys.clone().map(|key| (key, None)));
+        list.duplicate_keys = self.row_slots.len() < keys.len();
+        let mut spare = None;
+        for (slot, row) in list.rows.iter_mut().enumerate().rev() {
+            let head = self.row_slots.get_mut(&row.key).unwrap_or(&mut spare);
+            row.next = head.replace(slot);
+        }
+        let mut next = list.rows.len();
+        for key in keys {
+            let head = self.row_slots.get_mut(&key).unwrap();
+            let source = if head.is_some() { head } else { &mut spare };
+            let slot = if let Some(slot) = *source {
+                *source = list.rows[slot].next;
+                slot
+            } else {
+                next += 1;
+                next - 1
+            };
+            list.row_order.push(slot);
+        }
+    }
+
     /// Syncs a list's rows. `stale`: the list's layout went out of date since its last sync (a
     /// size class switch or a resize), so its height is set again.
     fn repeat(
@@ -1301,28 +1359,18 @@ impl Dom {
             start = (self.instances[i].scroll / height).floor() as usize;
             end = end.min(start + (list_height / height).ceil() as usize + 2);
         }
-        // Reuse the high-water mark of row instances, including their text buffers.
-        for (index, model) in models.iter().enumerate().take(end).skip(start) {
-            let key = model.key.map_or(RowKey::Position(index), RowKey::Model);
-            let rows = &self.instances[i].rows;
-            let slot = rows
-                .iter()
-                .position(|row| row.key == key && row.seen != self.tick)
-                .or_else(|| {
-                    rows.iter().position(|r| {
-                        r.seen != self.tick
-                            && !models[start..end].iter().enumerate().any(|(n, m)| {
-                                m.key.map_or(RowKey::Position(start + n), RowKey::Model) == r.key
-                            })
-                    })
-                });
-            let child = if let Some(slot) = slot {
-                let row = &mut self.instances[i].rows[slot];
+        let window = models.iter().enumerate().take(end).skip(start);
+        let keys = window
+            .clone()
+            .map(|(index, model)| model.key.map_or(RowKey::Position(index), RowKey::Model));
+        self.match_rows(i, keys.clone());
+        for ((index, model), key) in window.zip(keys) {
+            let slot = self.instances[i].row_order[index - start];
+            let child = if let Some(row) = self.instances[i].rows.get_mut(slot) {
                 row.seen = self.tick;
-                let recycled = row.key != key;
-                row.key = key;
                 let child = row.node;
-                if recycled {
+                if row.key != key {
+                    row.key = key;
                     self.recycle(child, cx.next);
                 }
                 child
@@ -1332,6 +1380,7 @@ impl Dom {
                     key,
                     node: child,
                     seen: self.tick,
+                    next: None,
                 });
                 self.tree
                     .add_child(node, self.instances[child].node)
@@ -5033,6 +5082,43 @@ mod paint_tests {
                 .to_string();
             assert!(error.contains(expected), "{style}: {error}");
         }
+    }
+
+    #[test]
+    fn unchanged_repeats_match_each_row_in_its_own_slot() {
+        let mut ui = Ui::default();
+        let rows = ui.model().declare("rows", Kind::List);
+        ui.model().set_len(rows, MAX_ROWS);
+        for i in 0..MAX_ROWS {
+            ui.model().item(rows, i).set_key(i as u64);
+        }
+        let json = br#"{"screen":"menu","layer":"menu","root":{"repeat":{
+            "list":"rows","item":{"box":{}}}}}"#;
+        let menu = ui
+            .load_screen(&DataPath::from_bytes("rows.json", &json[..], 0))
+            .unwrap();
+        ui.push(menu);
+        ui.layout([2560, 1440]);
+        let first = ui.instance(ui.placed[1]).id;
+        let last = ui.instance(ui.placed[MAX_ROWS]).id;
+        ui.layout([2560, 1440]);
+        assert_eq!(ui.screen(menu).unwrap().dom.direct_matches, MAX_ROWS);
+        assert_eq!(ui.stats.layout_passes, 0);
+        assert!(ui.model().swap_items(rows, 0, MAX_ROWS - 1));
+        ui.layout([2560, 1440]);
+        assert_eq!(ui.instance(ui.placed[1]).id, last);
+        assert_eq!(ui.instance(ui.placed[MAX_ROWS]).id, first);
+        ui.layout([2560, 1440]);
+        assert_eq!(ui.screen(menu).unwrap().dom.direct_matches, 2 * MAX_ROWS);
+        // A duplicate takes the first remaining slot in retained order.
+        ui.model().set_len(rows, 3);
+        ui.model().item(rows, 0).set_key(1);
+        ui.model().item(rows, 1).set_key(1);
+        ui.layout([2560, 1440]);
+        let distinct = ui.instance(ui.placed[1]).id;
+        assert_ne!(distinct, ui.instance(ui.placed[2]).id);
+        ui.layout([2560, 1440]);
+        assert_eq!(ui.instance(ui.placed[2]).id, distinct);
     }
 
     #[test]

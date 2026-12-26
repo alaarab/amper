@@ -111,3 +111,25 @@ fn tabbing_inside_a_scroll_view_reuses_storage() {
     assert!(next());
     assert_eq!(allocations(), start);
 }
+
+#[test]
+fn unchanged_repeats_reuse_their_slots_after_a_swap() {
+    let mut ui = Ui::default();
+    let rows = ui.model().declare("rows", Kind::List);
+    ui.model().set_len(rows, 64);
+    for i in 0..64 {
+        ui.model().item(rows, i).set_key(i as u64);
+    }
+    let json = br#"{"screen":"menu","layer":"menu","root":{"repeat":{
+        "list":"rows","item":{"box":{}}}}}"#;
+    let menu = ui
+        .load_screen(&DataPath::from_bytes("rows.json", &json[..], 0))
+        .unwrap();
+    ui.push(menu);
+    ui.layout([2560, 1440]);
+    assert!(ui.model().swap_items(rows, 0, 63));
+    ui.layout([2560, 1440]);
+    let start = allocations();
+    ui.layout([2560, 1440]);
+    assert_eq!(allocations(), start);
+}
