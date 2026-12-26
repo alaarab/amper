@@ -130,6 +130,7 @@ change a JSON key.
 - Damage numbers in a theme's `number_style` keep their digits while they pop and from frame to frame. Each size of the
   pop drew the whole alphabet, and numbers with `features` were shaped again in every frame.
 - Rich text is sharp again when its rectangle or scroll position is not on a whole pixel.
+- Bold italic text now uses the family's loaded variable italic face when it can draw the bold weight.
 - At text quality Medium and High, a style with a `weight` and `[b]` in rich text draw a variable font at that weight.
   The letters had the spacing of the bold and the shape of the regular weight.
 - A name given with `Ui::load_font_as` plays the file it was loaded from, also when two files share their family, weight

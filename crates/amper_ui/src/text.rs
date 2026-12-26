@@ -531,31 +531,38 @@ fn attributes<'a>(
     };
     // The family may have a bold or italic cut for what was asked. Without one the role keeps
     // its own face and not an equal one.
-    let cut = (weight.is_some() || slant.is_some())
-        .then(|| best_match(db, &attrs))
-        .flatten()
-        .and_then(|id| db.face(id))
-        .filter(|cut| {
-            let own = face
-                .weights
-                .is_some_and(|[min, max]| (min..=max).contains(&attrs.weight.0));
-            (cut.weight, cut.stretch, cut.style) != (face.weight, face.stretch, face.style)
-                && (cut.weight == attrs.weight || !own)
-        });
-    if let Some(cut) = cut {
-        if cut.weight != attrs.weight {
-            let weights = db
-                .with_face_data(cut.id, amper_assets::font::weight_range)
-                .flatten();
-            attrs.weight = drawn_weight(attrs.weight, cut.weight, weights);
-        }
-    } else {
-        attrs.family = Family::Name(&face.own);
-        if attrs.weight != face.weight {
-            attrs.weight = drawn_weight(attrs.weight, face.weight, face.weights);
+    if (weight.is_some() || slant.is_some())
+        && let Some(cut) = best_match(db, &attrs).and_then(|id| db.face(id))
+        && (cut.weight, cut.stretch, cut.style) != (face.weight, face.stretch, face.style)
+    {
+        let drawn = cut_weight(db, cut, attrs.weight);
+        let own = face
+            .weights
+            .is_some_and(|[min, max]| (min..=max).contains(&attrs.weight.0));
+        if drawn == attrs.weight || !own {
+            attrs.weight = drawn;
+            return attrs;
         }
     }
+    attrs.family = Family::Name(&face.own);
+    if attrs.weight != face.weight {
+        attrs.weight = drawn_weight(attrs.weight, face.weight, face.weights);
+    }
     attrs
+}
+
+fn cut_weight(
+    db: &fontdb::Database,
+    cut: &fontdb::FaceInfo,
+    asked: fontdb::Weight,
+) -> fontdb::Weight {
+    if cut.weight == asked {
+        return asked;
+    }
+    let weights = db
+        .with_face_data(cut.id, amper_assets::font::weight_range)
+        .flatten();
+    drawn_weight(asked, cut.weight, weights)
 }
 
 fn best_match(db: &fontdb::Database, attrs: &Attrs<'_>) -> Option<fontdb::ID> {
@@ -2446,6 +2453,36 @@ mod tests {
         };
         let digit = text.ascii(b'1', &style, TextSize::new(20, 1.25)).unwrap();
         digit.glyph.unwrap().key
+    }
+
+    fn rich_glyph(text: &mut Text, markup: &str) -> CacheKey {
+        let mut paragraph = RichText::new(markup, "body", 20);
+        text.queue_rich(&mut paragraph, Rect::new(Vec2::ZERO, Vec2::splat(400.)), 0.);
+        let line = text.shaping.layout_runs().next().unwrap();
+        line.glyphs[0].physical((0., line.line_y), 1.).cache_key
+    }
+
+    #[test]
+    fn bold_italic_uses_the_variable_italic_face() {
+        let upright = crate::test_font("NotoSansArabic.ttf");
+        let mut italic = upright.read().unwrap().into_owned();
+        let [os2, _] = table(&italic, b"OS/2");
+        // Set italic and clear regular in fsSelection.
+        italic[os2 + 63] = 1;
+        let mut text = Text::default();
+        text.load_font_as("body", &upright).unwrap();
+        text.load_font(&DataPath::from_bytes("italic.ttf", italic, 0))
+            .unwrap();
+        let id = text
+            .fonts
+            .db()
+            .faces()
+            .find(|face| face.style == fontdb::Style::Italic)
+            .unwrap()
+            .id;
+        let key = rich_glyph(&mut text, "[b][i]1[/i][/b]");
+        assert_eq!(key.font_id, id);
+        assert_eq!(key.font_weight, fontdb::Weight::BOLD);
     }
 
     #[test]
