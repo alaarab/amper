@@ -54,3 +54,14 @@ Rendering, audio and lifecycle behavior on an emulator or device still need
 runtime verification. Winit permits one event loop per Android process, so
 relaunch after full activity destruction in a surviving process is a known
 limitation.
+
+## Back
+
+Android's Back button and gesture press and release `Escape` in the action map.
+Bind `Escape` to the action that opens and closes the game's menu. Back does
+not leave the app by itself, so give the menu a way out. While the on-screen
+keyboard is open, Android offers Back to the keyboard first, which closes it.
+
+For an app that targets API 36, Android 16 no longer sends this key unless the
+manifest sets `android:enableOnBackInvokedCallback="false"` on the activity.
+The exporter and the starter script do. Add it to a manifest of your own.

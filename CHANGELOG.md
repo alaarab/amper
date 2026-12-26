@@ -97,6 +97,8 @@ change a JSON key.
 
 ### Fixed
 
+- Android's Back button and gesture reach the game as `Escape`. They did nothing. Exported games also ask Android 16
+  to keep sending the key. Add `android:enableOnBackInvokedCallback="false"` to an activity in a manifest of your own.
 - In a browser on a Mac, a key let go while Command is down no longer stays held. The browser does not report such a
   release, so letting go of Command now releases every key that is not a modifier.
 - A saved key that an update gives to another action no longer leaves the player's action without any key. If none of

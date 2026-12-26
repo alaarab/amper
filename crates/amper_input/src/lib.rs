@@ -87,7 +87,7 @@ use bindings::{ActionMap, ControlKey};
 use serde::{Deserialize, Serialize};
 use winit::{
     event::{MouseScrollDelta, WindowEvent},
-    keyboard::{KeyCode, PhysicalKey},
+    keyboard::{Key, KeyCode, NamedKey, PhysicalKey},
 };
 
 const MAX_ACTIONS: usize = 256;
@@ -323,6 +323,17 @@ pub struct Input {
     scripted: [Option<Vec2>; MAX_ACTIONS],
     /// The host reports no release of a key let go while Command is down.
     command_hides_releases: bool,
+}
+
+/// The key a window event stands for in bindings. Android's Back has no physical key; it acts
+/// as Escape, which games bind to their menus.
+fn key_code(physical: PhysicalKey, logical: &Key) -> Option<KeyCode> {
+    match physical {
+        PhysicalKey::Code(key) => Some(key),
+        PhysicalKey::Unidentified(_) => {
+            (*logical == Key::Named(NamedKey::BrowserBack)).then_some(KeyCode::Escape)
+        }
+    }
 }
 
 /// Whether this is a browser on a Mac: those send no `keyup` of other keys while Command is down.
@@ -728,7 +739,7 @@ impl Input {
             WindowEvent::MouseWheel { delta, .. } => self.queue_wheel(*delta),
             WindowEvent::Focused(focused) => self.set_focused(*focused),
             WindowEvent::KeyboardInput { event, .. } if !event.repeat => {
-                if let PhysicalKey::Code(key) = event.physical_key {
+                if let Some(key) = key_code(event.physical_key, &event.logical_key) {
                     self.queue_key(key, event.state.is_pressed());
                 }
             }
@@ -1212,4 +1223,16 @@ fn letting_go_of_command_in_a_mac_browser_releases_the_other_keys() {
             assert_eq!(input.state().pressed(walk), 1);
         }
     }
+}
+
+#[test]
+fn androids_back_acts_as_escape() {
+    use winit::keyboard::NativeKeyCode;
+    let unknown = PhysicalKey::Unidentified(NativeKeyCode::Android(4));
+    let back = Key::Named(NamedKey::BrowserBack);
+    assert_eq!(key_code(unknown, &back), Some(KeyCode::Escape));
+    assert_eq!(key_code(unknown, &Key::Named(NamedKey::GoHome)), None);
+    // A keyboard's own Back key keeps its place.
+    let key = PhysicalKey::Code(KeyCode::BrowserBack);
+    assert_eq!(key_code(key, &back), Some(KeyCode::BrowserBack));
 }

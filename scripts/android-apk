@@ -76,6 +76,7 @@ cat > "$work/AndroidManifest.xml" <<MANIFEST
   <application android:label="Hello, Amper" android:hasCode="false"
       android:extractNativeLibs="false" android:debuggable="true">
     <activity android:name="android.app.NativeActivity" android:exported="true"
+        android:enableOnBackInvokedCallback="false"
         android:configChanges="orientation|keyboardHidden|screenSize">
       <meta-data android:name="android.app.lib_name" android:value="$library" />
       <intent-filter>
