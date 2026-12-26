@@ -330,8 +330,9 @@ impl Draw<'_> {
         let mut prev = None::<(Vec3, f32)>;
         let mut last_tip = None;
         let mut samples = 0;
-        for p in self.instance.trail.iter() {
-            let time = p.ages[index];
+        let trail = self.instance.trails.iter().find(|t| t.layer == index);
+        for p in trail.into_iter().flat_map(|trail| trail.iter()) {
+            let time = p.age;
             if let Some((a, previous_time)) = prev {
                 if time <= previous_time {
                     continue;
