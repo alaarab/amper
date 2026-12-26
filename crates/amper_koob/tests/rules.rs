@@ -251,6 +251,22 @@ fn a_mistake_is_said_once_for_each_change() {
     assert!(!rules.poll().unwrap());
 }
 
+#[cfg(unix)]
+#[test]
+fn a_mistake_in_a_linked_folder_can_be_mended() {
+    let (real, ..) = setup(RULES);
+    let dir = tempfile::tempdir().unwrap();
+    let link = dir.path().join("rules");
+    std::os::unix::fs::symlink(real.path(), &link).unwrap();
+    let mut rules = Rules::open(link.as_path()).unwrap();
+    let file = link.join("rules.koob");
+    std::fs::write(&file, RULES.replace("s.left--", "s.left = nothing")).unwrap();
+    rules.poll().unwrap_err();
+    assert!(!rules.poll().unwrap());
+    std::fs::write(&file, RULES.replace("score: 0,", "score: 1,")).unwrap();
+    assert!(rules.poll().unwrap());
+}
+
 #[test]
 fn generated_names_preserve_authored_objects() {
     let (_folder, mut rules, mut scene) = setup(RULES);
