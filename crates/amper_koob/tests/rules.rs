@@ -640,3 +640,18 @@ fn making_an_inspector_component_leaves_physics_alone() {
     rules.component("Ship", &["speed"]).unwrap();
     assert!(physics.lock().unwrap().world.snapshot() == before);
 }
+
+#[test]
+fn a_reordered_place_cannot_swap_position_and_scale() {
+    let (folder, mut rules, mut scene) = setup(RULES);
+    let mut host = Player(vec![("right", 1)], vec![]);
+    rules.tick(&mut scene, &mut host).unwrap();
+    let types = amper_koob::TYPES.replace(
+        "position: Vec3, rotation: Quat, scale: Vec3",
+        "scale: Vec3, rotation: Quat, position: Vec3",
+    );
+    std::fs::write(folder.path().join("amper.koob"), types).unwrap();
+    rules.poll().unwrap_err();
+    rules.tick(&mut scene, &mut host).unwrap();
+    assert_eq!(scene.entities["ship"].transform.translation.x, 2.);
+}

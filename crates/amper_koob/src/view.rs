@@ -318,6 +318,8 @@ koob::cases! {
 
 koob::fields! {
     struct Position { x: f32, y: f32, z: f32 }
+    struct Rotation { x: f32, y: f32, z: f32, w: f32 }
+    pub(crate) struct Place { position: Position, rotation: Rotation, scale: Position }
     pub(crate) struct Command { act: Act, thing: i64, name: String, value: f64, at: Position }
 }
 

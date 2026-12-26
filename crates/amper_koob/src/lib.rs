@@ -452,8 +452,11 @@ fn tables(script: &Script) -> Result<Vec<Table>, String> {
             return Err(format!("World needs {name}: {kind}"));
         }
     }
-    // Even an empty column checks the command's fields and enum cases.
-    script.make("World")?.read::<view::Command>("out", "")?;
+    // Poses cross as arrays.
+    // Even empty columns check the field names, order and enum cases.
+    let world = script.make("World")?;
+    world.read::<view::Place>("scene.places", "")?;
+    world.read::<view::Command>("out", "")?;
     Table::all(script)
 }
 
