@@ -94,6 +94,8 @@ change a JSON key.
 
 ### Fixed
 
+- A ragdoll no longer jerks when it starts. Its joints allow the pose it is given, and bones that overlap in that pose
+  do not collide. Its knees bend one way, on rigs whose feet have a name like `foot_l` or `LeftFoot`.
 - Returning to the visible quality while a confirmed change waits now starts a trial that can expire.
 - Selecting presets in quick succession now applies the last preset's quality settings.
 - Render scale stays at its current value until the new quality takes effect.

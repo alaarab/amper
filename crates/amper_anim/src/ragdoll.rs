@@ -1,9 +1,11 @@
 //! Physical bones for a rigid, unit-scale simulation skeleton.
 use crate::{Pose, Skeleton};
+use amper_assets::retarget::profile::{auto_map, canonical};
 use amper_physics::{
     World,
     rapier::{
         na::{Quaternion, UnitQuaternion},
+        parry::query::intersection_test,
         prelude::*,
     },
 };
@@ -25,8 +27,92 @@ fn rigid(m: Mat4) -> bool {
 fn rotation(m: Mat4) -> Quat {
     m.to_scale_rotation_translation().1.normalize()
 }
+
+fn isometry(at: Vec3, q: Quat) -> Isometry<Real> {
+    Isometry::from_parts(
+        at.to_array().into(),
+        UnitQuaternion::new_normalize(Quaternion::new(q.w, q.x, q.y, q.z)),
+    )
+}
+
+/// How far a joint may turn about each axis of its frame, in radians.
+struct Limits {
+    /// The axes of the joint in the bone's rest frame.
+    axes: Quat,
+    angles: [[f32; 2]; 3],
+}
+
+impl Limits {
+    const LOOSE: Self = Self {
+        axes: Quat::IDENTITY,
+        angles: [[-1.55, 1.55]; 3],
+    };
+
+    /// Makes room for `turn`, the bone's rotation from its rest pose. The solver would turn a
+    /// joint that starts outside its limits back within one tick, which throws the body.
+    fn include(&mut self, turn: Quat) {
+        let turn = self.axes.inverse() * turn * self.axes;
+        let turn = if turn.w < 0. { -turn } else { turn };
+        for ([low, high], sine) in self.angles.iter_mut().zip([turn.x, turn.y, turn.z]) {
+            let angle = 2. * sine.clamp(-1., 1.).asin();
+            *low = low.min(angle);
+            *high = high.max(angle);
+        }
+    }
+}
+
+/// The lower legs the names and the hierarchy show, each with a hinge that lets the shin go
+/// backwards only. Empty for a rig without recognizable legs.
+fn knees(skeleton: &Skeleton) -> Vec<(usize, Limits)> {
+    let Ok(map) = auto_map(skeleton.skin(), None) else {
+        return Vec::new();
+    };
+    let mut rest = vec![Mat4::IDENTITY; skeleton.bone_count()];
+    skeleton.globals(&skeleton.rest, Mat4::IDENTITY, &mut rest);
+    let bone = |name: &str, side: &str| {
+        let index = canonical(&format!("{name}_{side}"))?;
+        map.bones[index].map(|bone| bone as usize)
+    };
+    let at = |bone: usize| rest[bone].w_axis.truncate();
+    // The toes point forward. Without them, forward is across the hips.
+    let toes = ["l", "r"].into_iter().filter_map(|side| {
+        let toes = at(bone("toes", side)?);
+        Some(toes - at(bone("foot", side)?))
+    });
+    let mut forward = toes.sum::<Vec3>();
+    forward.y = 0.;
+    if forward.length_squared() < 1e-6
+        && let (Some(left), Some(right)) = (bone("upper_leg", "l"), bone("upper_leg", "r"))
+    {
+        forward = (at(left) - at(right)).cross(Vec3::Y);
+    }
+    ["l", "r"]
+        .into_iter()
+        .filter_map(|side| {
+            let knee = bone("lower_leg", side)?;
+            let thigh = at(knee) - at(bone("upper_leg", side)?);
+            let shin = at(bone("foot", side)?) - at(knee);
+            // A positive turn about this axis moves the shin backwards.
+            let mut axis = forward.cross(shin).try_normalize()?;
+            let mut bent = thigh.cross(shin).dot(axis).atan2(thigh.dot(shin));
+            // A creature whose rest pose shows a knee that bends the other way.
+            if bent < -0.17 {
+                (axis, bent) = (-axis, -bent);
+            }
+            let axis = rotation(rest[knee]).inverse() * axis;
+            // From just past straight to the calf against the thigh.
+            let angles = [[-0.05 - bent, 2.6 - bent], [-0.2, 0.2], [-0.2, 0.2]];
+            let axes = Quat::from_rotation_arc(Vec3::X, axis);
+            Some((knee, Limits { axes, angles }))
+        })
+        .collect()
+}
+
 impl Ragdoll {
     /// Spawn at the current animated pose. Use a reduced simulation rig without sockets.
+    ///
+    /// Knees are found by the names of the feet and bend one way. The pose at the spawn is always
+    /// within the limits of the joints, and bones that overlap in it never collide.
     pub fn spawn(
         world: &mut World,
         skeleton: &Skeleton,
@@ -47,13 +133,11 @@ impl Ragdoll {
                 spans[j] = pose.translations[i]
             }
         }
+        let mut knees = knees(skeleton);
         let mut bodies = Vec::with_capacity(globals.len());
+        let mut shapes: Vec<(Isometry<Real>, SharedShape)> = Vec::with_capacity(globals.len());
         for (i, m) in globals.into_iter().enumerate() {
-            let q = rotation(m);
-            let iso = Isometry::from_parts(
-                m.w_axis.truncate().to_array().into(),
-                UnitQuaternion::new_normalize(Quaternion::new(q.w, q.x, q.y, q.z)),
-            );
+            let iso = isometry(m.w_axis.truncate(), rotation(m));
             let h = world.bodies.insert(
                 RigidBodyBuilder::dynamic()
                     .position(iso)
@@ -62,27 +146,38 @@ impl Ragdoll {
             let d = spans[i];
             let shape = if d.length() > 2. * radius {
                 let end = d.normalize() * radius;
-                ColliderBuilder::new(SharedShape::capsule(
-                    end.to_array().into(),
-                    (d - end).to_array().into(),
-                    radius,
-                ))
+                SharedShape::capsule(end.to_array().into(), (d - end).to_array().into(), radius)
             } else {
-                ColliderBuilder::ball(radius)
+                SharedShape::ball(radius)
             };
-            world.attach(h, shape.density(900.));
+            world.attach(h, ColliderBuilder::new(shape.clone()).density(900.));
+            // A joint that holds nothing, only to keep the pair from colliding.
+            for (j, (other, other_shape)) in shapes.iter().enumerate() {
+                if skeleton.parents[i] != Some(j)
+                    && intersection_test(&iso, &*shape, other, &**other_shape).unwrap_or(false)
+                {
+                    let apart = GenericJointBuilder::new(JointAxesMask::empty());
+                    world
+                        .joints
+                        .insert(bodies[j], h, apart.contacts_enabled(false), true);
+                }
+            }
+            shapes.push((iso, shape));
             if let Some(j) = skeleton.parents[i] {
                 // The child rest frame defines zero swing, including authored bone roll.
-                let rest = skeleton.rest.rotations[i];
-                let frame = Isometry::from_parts(
-                    pose.translations[i].to_array().into(),
-                    UnitQuaternion::new_normalize(Quaternion::new(rest.w, rest.x, rest.y, rest.z)),
-                );
+                let rest = skeleton.rest.rotations[i].normalize();
+                let mut limits = knees
+                    .iter()
+                    .position(|&(knee, _)| knee == i)
+                    .map_or(Limits::LOOSE, |at| knees.swap_remove(at).1);
+                limits.include(rest.inverse() * pose.rotations[i].normalize());
                 let mut joint = SphericalJointBuilder::new()
                     .contacts_enabled(false)
-                    .local_frame1(frame);
-                for axis in [JointAxis::AngX, JointAxis::AngY, JointAxis::AngZ] {
-                    joint = joint.limits(axis, [-1.55, 1.55]);
+                    .local_frame1(isometry(pose.translations[i], rest * limits.axes))
+                    .local_frame2(isometry(Vec3::ZERO, limits.axes));
+                let axes = [JointAxis::AngX, JointAxis::AngY, JointAxis::AngZ];
+                for (axis, angles) in axes.into_iter().zip(limits.angles) {
+                    joint = joint.limits(axis, angles);
                 }
                 world.joints.insert(bodies[j], h, joint, true);
             }
