@@ -41,10 +41,12 @@ change a JSON key.
 
 ### Fixed
 
+- Missing letters get another chance to appear sooner when the text shrinks while pages are being cleared.
+- Repeated copies of a letter count only once when deciding whether the visible text will fit.
+- Changing the draw order of labels on a crowded screen no longer restarts page clearing.
 - Floating numbers without an outline or shadow keep their usual edges as they scale.
 - Spaced digits in floating numbers no longer jump apart as the scale changes near the minimum font size.
 - Floating numbers stay visible when rounding a very large scale up to the next font size would overflow.
-- New letters get another chance to appear within a few frames when the text on a crowded screen changes.
 - Scrolling through more letters than fit on screen no longer keeps a growing list of missing letters in memory.
 - Drawing a smaller world immediately after dropping a large one now frees the large world's buffers.
 - Scrollbars no longer show through a panel that covers their list.

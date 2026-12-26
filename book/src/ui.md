@@ -55,9 +55,10 @@ Glow radius and shadow softness each take 0 to 16 reference pixels. A radius of 
 Omit `softness` or set it to zero for a hard shadow.
 An outline adds eight quads per visible glyph. All eight share the same glyph tile.
 An unchanged run keeps its tiles across frames. Drawing it keeps their atlas pages in use.
-When a new letter finds no room, the next frames empty one page each before they draw, so it can appear up to three
-frames late. If the text still needs more room than all the pages hold, retries pause until the visible letters
-change or 256 frames pass.
+When a letter finds no room, the next three frames each empty one page before drawing, stopping as soon as all
+letters fit. If letters are still missing, the space needed by distinct visible glyphs determines when to try
+again. When they look likely to fit, rounds start 16 frames apart. The gap doubles after each unsuccessful retry
+up to 256 frames. Larger sets wait the full 256 frames. Once all letters fit, the gap resets to 16 frames.
 
 ## Loading a screen
 
