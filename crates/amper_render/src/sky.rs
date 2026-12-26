@@ -934,7 +934,7 @@ mod tests {
             let source = Source { sky, pixels: None };
             let light = crate::DirectionalLight {
                 direction: Vec3::Y,
-                ..Default::default()
+                color: Vec3::ONE,
             };
             let inverse = glam::Mat4::IDENTITY;
             pass.update(&gpu, &cube, &source, light, inverse, &mut shared);
@@ -952,6 +952,7 @@ mod tests {
             // The other kind of sky is in the pass at this point, or none.
             show(&mut pass, sky(0.5));
             assert!(pass.current.as_ref().unwrap().source.sky == sky(0.5));
+            let initial = pass.sh;
             let group = pass.group.clone();
             for frame in 1..=20 {
                 show(&mut pass, sky(0.5 + frame as f32 * 0.01));
@@ -978,6 +979,7 @@ mod tests {
             let mut fresh = view();
             show(&mut fresh, last.clone());
             assert!(pass.current.as_ref().unwrap().source.sky == last);
+            assert_ne!(pass.sh, initial, "the fade changes the ambient light");
             assert_eq!(pass.sh, fresh.sh);
         }
         assert!(pass.table.is_some());
