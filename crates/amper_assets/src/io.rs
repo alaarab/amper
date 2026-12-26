@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 use amper_client_core::{DataPath, Error, asset_path::relative_uri};
 
-use crate::{AnimSidecar, Model, import, pack::read_zpak_from};
+use crate::{AnimSidecar, Model, import::ParsedGlb, pack::read_zpak_from};
 
 fn dependency_path(source: &DataPath, uri: &str) -> Result<PathBuf, Error> {
     let directory = source.as_path().parent().unwrap_or_else(|| Path::new(""));
@@ -12,7 +12,7 @@ fn dependency_path(source: &DataPath, uri: &str) -> Result<PathBuf, Error> {
 /// External buffers and material images read by a full GLB import, resolved beside the source.
 /// The source itself and any animation sidecar are separate inputs.
 pub fn glb_dependencies(source: &DataPath) -> Result<Vec<PathBuf>, Error> {
-    let glb = crate::import::ParsedGlb::new(&source.read()?)?;
+    let glb = ParsedGlb::new(&source.read()?)?;
     glb.dependencies()
         .into_iter()
         .map(|uri| dependency_path(source, uri))
@@ -21,7 +21,7 @@ pub fn glb_dependencies(source: &DataPath) -> Result<Vec<PathBuf>, Error> {
 
 /// Synchronous GLB or APAK loading. GLBs use the adjacent .anim.json when no sidecar is given.
 pub fn read_model(source: &DataPath, sidecar: Option<&DataPath>) -> Result<Model, Error> {
-    read_model_tracking(source, sidecar, &mut Vec::new(), &|| false)
+    read_model_sources(source, sidecar, &mut Vec::new(), &|| false).map(|(model, _)| model)
 }
 
 /// The error a load ends with when its slot stopped wanting it. Nobody is shown it: the result is dropped.
@@ -29,12 +29,12 @@ pub(crate) const SUPERSEDED: &str = "asset request was superseded or unloaded";
 
 /// `superseded` is asked between decode steps of a pack and before a GLB import starts, which then runs to
 /// its end: the importer has no step to stop at.
-pub(crate) fn read_model_tracking(
+pub(crate) fn read_model_sources(
     source: &DataPath,
     sidecar: Option<&DataPath>,
     dependencies: &mut Vec<PathBuf>,
     superseded: &dyn Fn() -> bool,
-) -> Result<Model, Error> {
+) -> Result<(Model, Vec<usize>), Error> {
     amper_client_core::heap_scope!(Assets);
     if is_pack(source.as_path()) {
         if sidecar.is_some() {
@@ -49,7 +49,9 @@ pub(crate) fn read_model_tracking(
                     read_zpak_from(file, len, superseded)
                 }),
         };
-        return model.map_err(|error| source.error(error));
+        return model
+            .map(|model| (model, Vec::new()))
+            .map_err(|error| source.error(error));
     }
     let bytes = source.read()?;
     let metadata = if let Some(sidecar) = sidecar {
@@ -75,14 +77,17 @@ pub(crate) fn read_model_tracking(
     if superseded() {
         return Err(source.error(SUPERSEDED));
     }
-    import(&bytes, metadata, |uri| {
-        let path = dependency_path(source, uri)?;
-        if !dependencies.contains(&path) {
-            dependencies.push(path.clone());
-        }
-        Ok(DataPath::new(path).read()?.into_owned())
-    })
-    .map_err(|error| source.error(error))
+    ParsedGlb::new(&bytes)
+        .and_then(|glb| {
+            glb.import(metadata, &mut |uri| {
+                let path = dependency_path(source, uri)?;
+                if !dependencies.contains(&path) {
+                    dependencies.push(path.clone());
+                }
+                Ok(DataPath::new(path).read()?.into_owned())
+            })
+        })
+        .map_err(|error| source.error(error))
 }
 
 pub(crate) fn default_sidecar(path: &Path) -> PathBuf {

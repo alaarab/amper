@@ -6,6 +6,10 @@ When glTF primitives share vertex data, each keeps its referenced vertices in so
 Bounds and texture coordinate ranges are local to that primitive. The decoded vertices, indices,
 second UVs and vertex colours together have a 256 MiB limit across the model.
 
+For GLB models, the native asset worker builds a full mip chain for each PNG using the same
+colour, normal or data filtering as packing. The browser loader only reduces PNGs that exceed
+2048 pixels on either axis. Synchronous import and `read_model` keep the original PNG level.
+
 ## Browser downloads
 
 Serve assets with an `ETag` or a `Last-Modified` date. For cross-origin requests the browser hides the

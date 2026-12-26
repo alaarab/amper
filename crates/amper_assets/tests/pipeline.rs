@@ -455,6 +455,64 @@ fn rejects_invalid_index_and_position_accessors_instead_of_panicking() {
     assert!(import(&glb(doc, bin), None, |_| unreachable!()).is_err());
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn native_glb_png_mips_match_packing_for_each_usage() {
+    use amper_assets::{Assets, BlockEncoder, read_model};
+    use amper_client_core::{DataPath, Error};
+
+    // Compare filtered pixels before block compression.
+    struct Rgba;
+    impl BlockEncoder for Rgba {
+        fn format(&self, texture: &Texture) -> TextureFormat {
+            texture.format
+        }
+
+        fn encode_level(&self, _: TextureFormat, mip: &Mip) -> Result<Vec<u8>, Error> {
+            Ok(mip.bytes.clone())
+        }
+    }
+
+    let mut png = Vec::new();
+    let mut encoder = png::Encoder::new(&mut png, 4, 4);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder
+        .write_header()
+        .unwrap()
+        .write_image_data(&[255, 128, 128, 255, 128, 255, 128, 64].repeat(8))
+        .unwrap();
+    let doc = json!({
+        "asset":{"version":"2.0"}, "buffers":[{"byteLength":png.len()}],
+        "bufferViews":[{"buffer":0,"byteLength":png.len()}],
+        "images":[{"bufferView":0,"mimeType":"image/png"}], "textures":[{"source":0}],
+        "materials":[{"pbrMetallicRoughness":{"baseColorTexture":{"index":0},
+            "metallicRoughnessTexture":{"index":0}}, "normalTexture":{"index":0}}]
+    });
+    let bytes = glb(doc, png);
+    let imported = import(&bytes, None, |_| unreachable!()).unwrap();
+    assert_eq!(imported.textures.len(), 3);
+    assert!(imported.textures.iter().all(|t| t.mips.len() == 1));
+    let path = DataPath::from_bytes("surface.glb", bytes, 0);
+    let source = read_model(&path, None).unwrap();
+    assert_eq!(source, imported);
+    let packed = write_zpak(&imported, 4, &Rgba).unwrap();
+    assert_eq!(write_zpak(&source, 4, &Rgba).unwrap(), packed);
+
+    let mut assets = Assets::default();
+    let id = assets.request_path(path, None, false).unwrap();
+    support::until("the textured GLB", || {
+        assets.poll(|event| {
+            if let amper_assets::AssetEvent::Failed { error, .. } = event {
+                panic!("{error}");
+            }
+        });
+        assets.model(id).is_some()
+    });
+    let loaded = assets.model(id).unwrap();
+    assert!(loaded.textures.iter().all(|t| t.mips.len() == 3));
+    assert_eq!(loaded.textures, read_zpak(&packed).unwrap().textures);
+}
+
 #[test]
 fn selected_lod_resolves_only_its_material_images() {
     let doc = json!({

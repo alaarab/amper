@@ -24,7 +24,9 @@ pub fn import(
     mut resolve: impl FnMut(&str) -> Result<Vec<u8>, Error>,
 ) -> Result<Model, Error> {
     amper_client_core::heap_scope!(Assets);
-    ParsedGlb::new(bytes)?.import(sidecar, &mut resolve)
+    ParsedGlb::new(bytes)?
+        .import(sidecar, &mut resolve)
+        .map(|(model, _)| model)
 }
 
 /// Imports only the requested mesh LOD and reads only images its materials reference.
@@ -34,7 +36,9 @@ pub fn import_lod(
     mut resolve: impl FnMut(&str) -> Result<Vec<u8>, Error>,
 ) -> Result<Model, Error> {
     amper_client_core::heap_scope!(Assets);
-    ParsedGlb::new(bytes)?.import_selected(None, &mut resolve, Some(lod))
+    ParsedGlb::new(bytes)?
+        .import_selected(None, &mut resolve, Some(lod))
+        .map(|(model, _)| model)
 }
 
 pub(crate) struct ParsedGlb {
@@ -88,11 +92,13 @@ impl ParsedGlb {
         buffers.chain(images).collect()
     }
 
+    // Only runtime loads need the PNG slots. A single uncompressed mip
+    // can also be authored in a KTX2 and must be left alone.
     pub(crate) fn import(
         self,
         sidecar: Option<AnimSidecar>,
         resolve: &mut impl FnMut(&str) -> Result<Vec<u8>, Error>,
-    ) -> Result<Model, Error> {
+    ) -> Result<(Model, Vec<usize>), Error> {
         self.import_selected(sidecar, resolve, None)
     }
 
@@ -101,7 +107,7 @@ impl ParsedGlb {
         sidecar: Option<AnimSidecar>,
         resolve: &mut impl FnMut(&str) -> Result<Vec<u8>, Error>,
         lod: Option<u8>,
-    ) -> Result<Model, Error> {
+    ) -> Result<(Model, Vec<usize>), Error> {
         let Self { document, mut blob } = self;
         let mut sidecar = sidecar.unwrap_or_default();
         sidecar.validate()?;
@@ -155,9 +161,11 @@ impl ParsedGlb {
             &mut warnings,
         )?;
         let mut remaining_texture_bytes = crate::pack::MAX_DECODED_SIZE;
+        let mut pngs = Vec::new();
         let textures = images
             .into_iter()
-            .map(|(index, usage)| {
+            .enumerate()
+            .map(|(slot, (index, usage))| {
                 let source = document.images().nth(index).ok_or("invalid image index")?;
                 let name = source
                     .name()
@@ -173,10 +181,13 @@ impl ParsedGlb {
                         &external
                     }
                 };
+                if !bytes.starts_with(&ktx2::MAGIC) {
+                    pngs.push(slot);
+                }
                 Texture::from_bytes_with_budget(name, usage, bytes, &mut remaining_texture_bytes)
             })
             .collect::<Result<Vec<_>, Error>>()?;
-        Ok(Model {
+        let model = Model {
             lods,
             meshes,
             skin,
@@ -185,7 +196,8 @@ impl ParsedGlb {
             materials,
             textures,
             warnings,
-        })
+        };
+        Ok((model, pngs))
     }
 }
 
