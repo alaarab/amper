@@ -81,7 +81,7 @@ change a JSON key.
 - Replacing a material or model now frees textures uploaded in advance once their sources have no owners left.
 - Scenes inherit changes to renderer lighting until the override is cleared.
 - Glow leaves scene brightness unchanged when bloom is unavailable.
-- Unchanged repeated lists now match rows in linear time and keep their identities when reordered.
+- Unchanged repeated lists now match rows in linear time and keep their identities when reordered. Rows that share a key keep theirs too.
 - Very small row heights no longer overflow the visible row count on 32-bit devices.
 - Virtual lists can scroll past the first 2,048 items while keeping at most 2,048 rows at a time.
 - Moving up in a virtual list reveals the preceding row, and Tab follows the displayed order after a reorder.
