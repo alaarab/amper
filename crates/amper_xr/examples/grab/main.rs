@@ -1,4 +1,4 @@
-//! Grab a ball in VR. It needs Vulkan, so on Apple systems it only says so.
+//! Grab a ball in VR. It needs Vulkan, which Amper does not use on Apple systems.
 #[cfg(not(target_vendor = "apple"))]
 mod demo;
 
@@ -9,5 +9,5 @@ fn main() -> amper_xr::native::Result<()> {
 
 #[cfg(target_vendor = "apple")]
 fn main() {
-    eprintln!("This example needs OpenXR on Vulkan, which Apple systems do not have.");
+    eprintln!("This example needs OpenXR on Vulkan. Amper draws with Metal on Apple systems.");
 }
