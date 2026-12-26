@@ -3579,6 +3579,7 @@ impl Ui {
         amper_client_core::heap_scope!(Ui);
         if self.paint.instances.is_empty() {
             if let Some(renderer) = &mut self.renderer {
+                renderer.shrink_images(gpu, &self.images);
                 renderer.upload_targets(gpu, &[], color);
             }
             return FrameUploads::default();

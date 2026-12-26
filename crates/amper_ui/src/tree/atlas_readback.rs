@@ -169,6 +169,60 @@ fn atlas_texels_match_sources_at_every_height() {
             }
         }
     }
+
+    // Once the second page is empty the atlas gives it back. The first keeps its images.
+    assert_eq!(ui.renderer.as_ref().unwrap().image_pages(), 2);
+    for name in ["rows2", "columns2"] {
+        assert!(ui.unregister_image(name));
+    }
+    ui.upload(&gpu);
+    assert_eq!(ui.renderer.as_ref().unwrap().image_pages(), 1);
+    let frame = readback(&ui, &gpu);
+    let pixels = frame.as_chunks::<4>().0;
+    for (i, source) in sources.iter().take(2).enumerate() {
+        for (y, row) in source.iter().enumerate() {
+            let start = (96 + y) * 128 + 16 * i;
+            assert_eq!(&pixels[start..start + 8], row, "image {i}, row {y}");
+        }
+    }
+}
+
+#[test]
+fn a_frame_without_interface_gives_empty_image_pages_back() {
+    let instance = w::Instance::default();
+    let adapter = ready(instance.request_adapter(&Default::default())).unwrap();
+    let (device, queue) = ready(adapter.request_device(&Default::default())).unwrap();
+    let gpu = GpuCx::new(&device, &queue);
+    let mut ui = Ui::default();
+    ui.set_target_format(w::TextureFormat::Rgba8Unorm);
+    ui.compose([128, 128], Mat4::IDENTITY);
+    let full = vec![255; 2046 * 2046 * 4];
+    for name in ["kept", "a", "b", "c"] {
+        ui.register_image(name, [2046, 2046], &full).unwrap();
+    }
+    let draw = |ui: &mut Ui| {
+        ui.images.draw(
+            "kept",
+            Rect::new(Vec2::ZERO, Vec2::splat(128.)),
+            Default::default(),
+            [1.; 4],
+            &mut ui.paint,
+        );
+        ui.ui_range = 0..ui.paint.instances.len() as u32;
+        ui.upload(&gpu);
+    };
+    draw(&mut ui);
+    assert_eq!(ui.renderer.as_ref().unwrap().image_layers(), 4);
+
+    for name in ["b", "c"] {
+        assert!(ui.unregister_image(name));
+    }
+    ui.paint.instances.clear();
+    ui.upload(&gpu);
+    assert_eq!(ui.renderer.as_ref().unwrap().image_layers(), 2);
+    draw(&mut ui);
+    let frame = readback(&ui, &gpu);
+    assert_eq!(frame[(64 * 128 + 64) * 4..][..4], [255; 4]);
 }
 
 #[test]
