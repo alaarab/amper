@@ -94,6 +94,7 @@ change a JSON key.
 
 ### Fixed
 
+- Slow sound devices get at least 15 seconds to start and report ready only after requesting samples.
 - On Windows, macOS and Linux sound returns after the last sound device was unplugged or switched off, for example a
   monitor that slept, and after a device that another program held becomes free. The game stayed silent until it was
   started again. Loops and music go on from their place, and one-shots asked for during the silence are skipped. A

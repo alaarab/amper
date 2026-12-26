@@ -31,6 +31,8 @@ const EAGER_CHECKS: u32 = 120;
 /// buffers and for a device that takes long to wake. Checks and not the clock, so that a computer that slept or a
 /// game that a debugger held does not look like one.
 const STALLED_CHECKS: u32 = 8;
+/// Give a new device at least fifteen seconds to start, even if the keeper wakes early.
+const STARTUP: Duration = Duration::from_secs(15);
 /// The rate to mix at until there is a device.
 const RATE: u32 = 48_000;
 /// Silent frames at the start of a stream. The mixer stood still, so volumes set meanwhile, such as a mute, only now
@@ -64,6 +66,8 @@ pub(crate) trait Driver: Send {
 struct Shared {
     /// The number of the stream that plays, 0 for none.
     live: AtomicU32,
+    /// The stream still waiting for its first callback, or zero.
+    starting: AtomicU32,
     /// The number of the last stream the game knows of. Until then a stream is silent: the cues that the lost one left
     /// in the mixer would sound late, and all at once.
     known: AtomicU32,
@@ -97,8 +101,15 @@ pub(crate) struct Loan {
 impl Loan {
     /// Mixes the next interleaved samples. For the audio callback: it never waits for a lock and never allocates.
     pub fn render(&mut self, samples: &mut [f32], channels: u16) {
-        self.line.pulse.fetch_add(1, Ordering::Relaxed);
         let shared = &self.line.shared;
+        if self.line.pulse.fetch_add(1, Ordering::Relaxed) == 0 {
+            let _ = shared.starting.compare_exchange(
+                self.line.number,
+                0,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            );
+        }
         if self.renderer.is_none()
             && shared.known.load(Ordering::SeqCst) == self.line.number
             && let Ok(mut place) = shared.renderer.try_lock()
@@ -169,6 +180,7 @@ struct Playing {
     _stream: Box<dyn Any + Send>,
     line: Line,
     found: Found,
+    opened_at: std::time::Instant,
     /// [`Line::pulse`] at the last check.
     pulse: u32,
     /// Checks in a row without a callback.
@@ -230,6 +242,7 @@ impl Keeper {
             mixed: 0,
             line: line.clone(),
         };
+        self.shared.starting.store(line.number, Ordering::SeqCst);
         let stream = self.driver.open(loan, line.clone())?;
         self.shared.live.store(self.opened, Ordering::SeqCst);
         // The device may have gone before the line above.
@@ -241,6 +254,8 @@ impl Keeper {
             _stream: stream,
             line,
             found,
+            // wall-clock: minimum startup time before replacing a silent device
+            opened_at: std::time::Instant::now(),
             pulse: 0,
             stalled: 0,
         });
@@ -270,7 +285,10 @@ impl Keeper {
             }
             let lost = self.shared.live.load(Ordering::SeqCst) != playing.line.number
                 || playing.line.stale.load(Ordering::SeqCst)
-                || (playing.stalled >= STALLED_CHECKS && self.driver.stalls());
+                || (playing.stalled >= STALLED_CHECKS
+                    && self.driver.stalls()
+                    && (self.shared.starting.load(Ordering::SeqCst) == 0
+                        || playing.opened_at.elapsed() >= STARTUP));
             let moved = !lost
                 && self.driver.watched()
                 && (self.driver.find()).is_ok_and(|found| found != playing.found);
@@ -409,7 +427,10 @@ impl Speaker {
         self.shared.beat.fetch_add(1, Ordering::Relaxed);
         let live = self.shared.live.load(Ordering::SeqCst);
         let seen = self.seen.load(Ordering::Relaxed);
-        if live == 0 || (seen != 0 && seen != live) {
+        if live == 0
+            || self.shared.starting.load(Ordering::SeqCst) != 0
+            || (seen != 0 && seen != live)
+        {
             self.seen.store(0, Ordering::Relaxed);
             return false;
         }
@@ -525,6 +546,8 @@ mod tests {
         refusals: u32,
         /// It opens, but loses every stream at once.
         broken: bool,
+        /// The device waits for the test to request its first samples.
+        slow: bool,
         /// The next stream to close panics.
         panics: bool,
         /// It pauses its stream during a call.
@@ -609,7 +632,7 @@ mod tests {
             desk.device.clone().ok_or(Error::NoDefaultOutputDevice)
         }
 
-        fn open(&mut self, loan: Loan, line: Line) -> Result<Box<dyn Any + Send>, Error> {
+        fn open(&mut self, mut loan: Loan, line: Line) -> Result<Box<dyn Any + Send>, Error> {
             let mut desk = self.0.lock().unwrap();
             if desk.refusals > 0 {
                 desk.refusals -= 1;
@@ -620,6 +643,9 @@ mod tests {
             desk.opens += 1;
             if desk.broken {
                 line.broke();
+            }
+            if !desk.slow {
+                loan.render(&mut [0.0; 256], 2);
             }
             desk.stream = Some((loan, line));
             Ok(Box::new(Open(self.clone())))
@@ -968,6 +994,28 @@ mod tests {
             check(&mut audio);
         }
         assert!(audio.has_output());
+        assert!(fake.loud().unwrap()[255] > 0.1);
+    }
+
+    #[test]
+    fn a_slow_device_gets_fifteen_seconds_and_only_plays_after_its_first_callback() {
+        let fake = Fake::with("headset");
+        fake.0.lock().unwrap().slow = true;
+        let mut audio = audio(&fake);
+        assert!(!audio.has_output());
+        play(&mut audio, "hum", Emit::Ui);
+        let shot = audio.sound("shot").unwrap();
+        for tick in 1..30 {
+            frame(&mut audio, f64::from(tick) * 0.5);
+            check(&mut audio);
+            assert!(!audio.has_output());
+            assert!(audio.play(shot, Emit::Ui, &PlayParams::default()).is_none());
+        }
+        assert_eq!(fake.opens(), 1);
+        assert_eq!(fake.hear().unwrap(), [0.0; 256]);
+        frame(&mut audio, 15.0);
+        assert!(audio.has_output());
+        assert_eq!(audio.active_voices(Bus::Master), 1);
         assert!(fake.loud().unwrap()[255] > 0.1);
     }
 

@@ -8,6 +8,10 @@ Choose a bus for each sound and set limits for overlapping cues. On the web, che
 Compare two readings to check whether the output is pulling samples.
 Silence and muting still advance the count. Without a mixer it returns `None`.
 
+On a native device, `Audio::has_output()` stays false until the first callback.
+A new device gets at least 15 seconds to start. While it starts, one-shots
+are skipped and loops and music wait.
+
 If browser audio stops temporarily, `audio.music(None, 0.0)` still stops the
 current track and cancels any queued track before playback resumes.
 
