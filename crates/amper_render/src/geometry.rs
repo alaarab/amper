@@ -1335,8 +1335,19 @@ impl Pipeline {
 
     /// Whether the device rejected the pipeline, or the one mirrored draws asked for.
     fn rejected(&self) -> bool {
-        let mirrored = self.mirror.as_ref().and_then(|m| m.pipeline.get());
-        self.gpu.failed() || mirrored.is_some_and(|pipeline| pipeline.gpu.failed())
+        let failed = |pipeline: &Self| {
+            pipeline.gpu.failed()
+                || pipeline.variants.as_ref().is_some_and(|variants| {
+                    variants.take_checks();
+                    variants.failed.get().is_some()
+                })
+        };
+        failed(self)
+            || self
+                .mirror
+                .as_ref()
+                .and_then(|m| m.pipeline.get())
+                .is_some_and(failed)
     }
 
     /// Creates or reuses an off-screen variant, returning none for blended passes or missing
@@ -2717,13 +2728,7 @@ impl Program {
     /// Whether the device rejected a pipeline of this program, built on first use or shared with
     /// a program that was checked before.
     pub(crate) fn failed(&self) -> bool {
-        self.pipelines.iter().any(|pipeline| {
-            pipeline.rejected()
-                || pipeline.variants.as_ref().is_some_and(|variants| {
-                    variants.take_checks();
-                    variants.failed.get().is_some()
-                })
-        })
+        self.pipelines.iter().any(Pipeline::rejected)
     }
 
     pub(crate) fn validate_variants(&self, gpu: &GpuCx<'_>, format: &GeometryFormat) {
@@ -5758,6 +5763,34 @@ mod tests {
         for (label, error) in answers(waiting.pending) {
             assert_eq!(error, None, "{label}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_pending_mirrored_debug_error_rejects_the_program() -> Result<(), Error> {
+        let (device, queue) = device()?;
+        let gpu = GpuCx::new(&device, &queue);
+        let mut module = warmup_modules().swap_remove(0);
+        module.passes[1].debug_terms = Some("absent_terms");
+        let waiting = waiting(&gpu, &[module])?;
+        let program = &waiting.pending[0].program;
+        let pass = program
+            .pipelines
+            .iter()
+            .find(|pipeline| pipeline.state.phase == MaterialPhase::Opaque)
+            .unwrap();
+        assert!(!program.failed());
+        assert!(pass.mirror.as_ref().unwrap().pipeline.get().is_none());
+        let mirrored = pass.facing(true);
+        let variants = mirrored.variants.as_ref().unwrap();
+        // Queue the validation result just as a browser does on first use.
+        let ctx = crate::pipeline_stats::PipelineCtx::new(&device, &gpu.collector);
+        let (_, check) =
+            checked_creation(&device, || mirrored.create_debug(variants, ctx, &format()));
+        variants.checks.lock().unwrap().push(check);
+        assert!(program.failed());
+        assert!(variants.failed.get().is_some());
+        assert!(pass.variants.as_ref().unwrap().failed.get().is_none());
         Ok(())
     }
 
