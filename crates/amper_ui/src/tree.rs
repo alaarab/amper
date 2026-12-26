@@ -740,7 +740,6 @@ struct Instance {
     children: Range<usize>,
     rows: Vec<Row>,
     row_order: Vec<usize>,
-    duplicate_keys: bool,
     visible: bool,
     enabled: bool,
     selected: bool,
@@ -837,7 +836,6 @@ impl Dom {
             children: 0..0,
             rows: Vec::new(),
             row_order: Vec::new(),
-            duplicate_keys: false,
             visible: true,
             enabled: true,
             selected: false,
@@ -1303,8 +1301,7 @@ impl Dom {
         virtual_list: bool,
     ) {
         let list = &mut self.instances[i];
-        if !list.duplicate_keys
-            && list.row_order.len() == keys.len()
+        if list.row_order.len() == keys.len()
             && list
                 .row_order
                 .iter()
@@ -1317,21 +1314,32 @@ impl Dom {
             }
             return;
         }
-        list.row_order.clear();
         if list.rows.is_empty() {
+            list.row_order.clear();
             list.row_order.extend(0..keys.len());
             return;
         }
-        // Keep every requested key out of the spare pool. Link slots in
-        // retained order so duplicate keys still take the first unused row.
+        // Keep every requested key out of the spare pool. Rows with the same key are linked in
+        // the order they were last shown, so each keeps its own slot.
         self.row_slots.clear();
         self.row_slots.extend(keys.clone().map(|key| (key, None)));
-        list.duplicate_keys = self.row_slots.len() < keys.len();
+        let shown = list.row_order.first().map(|&slot| list.rows[slot].seen);
         let mut spare = None;
         for (slot, row) in list.rows.iter_mut().enumerate().rev() {
-            let head = self.row_slots.get_mut(&row.key).unwrap_or(&mut spare);
+            let head = match self.row_slots.get_mut(&row.key) {
+                Some(_) if Some(row.seen) == shown => continue,
+                Some(head) => head,
+                None => &mut spare,
+            };
             row.next = head.replace(slot);
         }
+        for &slot in list.row_order.iter().rev() {
+            let row = &mut list.rows[slot];
+            if let Some(head) = self.row_slots.get_mut(&row.key) {
+                row.next = head.replace(slot);
+            }
+        }
+        list.row_order.clear();
         let mut next = list.rows.len();
         for key in keys {
             let head = self.row_slots.get_mut(&key).unwrap();
@@ -5200,15 +5208,35 @@ mod paint_tests {
         assert_eq!(ui.instance(ui.placed[MAX_ROWS]).id, first);
         ui.layout([2560, 1440]);
         assert_eq!(ui.screen(menu).unwrap().dom.direct_matches, 2 * MAX_ROWS);
-        // A duplicate takes the first remaining slot in retained order.
+    }
+
+    #[test]
+    fn rows_with_the_same_key_keep_their_identity() {
+        let mut ui = Ui::default();
+        let rows = ui.model().declare("rows", Kind::List);
         ui.model().set_len(rows, 3);
+        for i in 0..3 {
+            ui.model().item(rows, i).set_key(i as u64);
+        }
+        let json = br#"{"screen":"menu","layer":"menu","root":{"repeat":{
+            "list":"rows","item":{"box":{}}}}}"#;
+        let menu = ui
+            .load_screen(&DataPath::from_bytes("rows.json", &json[..], 0))
+            .unwrap();
+        ui.push(menu);
+        ui.layout([2560, 1440]);
+        // The first row takes over the slot that has this key, the second another one.
         ui.model().item(rows, 0).set_key(1);
-        ui.model().item(rows, 1).set_key(1);
         ui.layout([2560, 1440]);
-        let distinct = ui.instance(ui.placed[1]).id;
-        assert_ne!(distinct, ui.instance(ui.placed[2]).id);
+        let ids = [1, 2, 3].map(|i| ui.instance(ui.placed[i]).id);
+        assert_ne!(ids[0], ids[1]);
         ui.layout([2560, 1440]);
-        assert_eq!(ui.instance(ui.placed[2]).id, distinct);
+        assert_eq!([1, 2, 3].map(|i| ui.instance(ui.placed[i]).id), ids);
+        // A new row does not swap them either.
+        ui.model().set_len(rows, 4);
+        ui.model().item(rows, 3).set_key(9);
+        ui.layout([2560, 1440]);
+        assert_eq!([1, 2, 3].map(|i| ui.instance(ui.placed[i]).id), ids);
     }
 
     #[test]
