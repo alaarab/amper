@@ -85,6 +85,26 @@ impl WindowSession {
         WINDOW.with_borrow(Weak::upgrade)
     }
 
+    pub(crate) fn missing_monitor(&self) -> bool {
+        self.confirmed.chosen.monitor.0.is_some() && self.confirmed.used.monitor.0.is_none()
+    }
+
+    // Cycling back to the live value is an explicit choice too.
+    pub(crate) fn accept(&mut self, monitor: bool, mode: bool) -> bool {
+        let mut choice = self.confirmed.clone();
+        if monitor {
+            choice.chosen.monitor.clone_from(&choice.used.monitor);
+        }
+        if mode {
+            choice.chosen.mode = choice.used.mode;
+        }
+        if choice.chosen == self.confirmed.chosen {
+            return false;
+        }
+        self.trial = Some(choice);
+        true
+    }
+
     pub(crate) fn preview(&mut self, asked: &DisplaySettings, used: &DisplaySettings) {
         self.trial
             .get_or_insert_with(|| self.confirmed.clone())

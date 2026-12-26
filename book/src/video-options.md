@@ -76,7 +76,9 @@ that order. Closing before the first scene leaves direct saves on disk.
    The shell remembers the choice even if you replace `cx.settings` with a new value
    containing the same display. A direct save from a callback using the same key
    updates the choice for each window setting you change. A fresh `Settings::load`
-   reads the saved choice.
+   reads the saved choice. To keep a fallback, cycle the control back to Auto or
+   Borderless and select Apply. Reset also selects the defaults for these controls
+   where the page lets you edit them.
    Only a new window mode, resolution or monitor moves or resizes a window. Every other
    change leaves it as it is.
    A game does not have to save dragged sizes itself. On Wayland the window system controls placement and

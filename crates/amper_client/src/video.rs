@@ -3,7 +3,7 @@ use crate::{
     DataPath, Error,
     app::UiCx,
     render::Ao,
-    settings::{DisplaySettings, QualityPreset, Resolution, ScreenShake},
+    settings::{DisplaySettings, QualityPreset, Resolution, ScreenShake, WindowSession},
     shell::{DisplayStatus, PresentMode, ShellRequests, WindowMode},
     ui::{Kind, LayerName, ScreenAssets, ScreenId, SlotId, Ui},
 };
@@ -95,6 +95,8 @@ pub struct Video {
     menu: Option<crate::ui::MenuActions>,
     pending: bool,
     submitted: bool,
+    edited_monitor: bool,
+    edited_mode: bool,
     modes: Vec<PresentMode>,
     last: Option<DisplayStatus>,
     gl: bool,
@@ -259,6 +261,8 @@ impl Video {
             menu: None,
             pending: false,
             submitted: false,
+            edited_monitor: false,
+            edited_mode: false,
             modes: vec![PresentMode::Fifo, PresentMode::Immediate],
             last: None,
             gl,
@@ -401,6 +405,8 @@ impl Video {
                 .is_some_and(|prev| s.error.is_some() && prev.error != s.error)
         {
             self.draft = Some(live.clone());
+            self.edited_monitor = false;
+            self.edited_mode = false;
         }
         if !trial
             && !opening
@@ -456,13 +462,11 @@ impl Video {
                         shell.revert_display = true;
                     }
                     d.clone_from(live);
+                    self.edited_monitor = false;
+                    self.edited_mode = false;
                 }
                 "apply" | "reset" if self.recovering => {
                     shell.revert_display = true;
-                    break;
-                }
-                "apply" if !trial && self.save_failed && d == live => {
-                    shell.save_settings = true;
                     break;
                 }
                 "apply" if ready => {
@@ -470,6 +474,18 @@ impl Video {
                         shell.confirm_display = true;
                     } else {
                         self.submitted = *live != *d;
+                        if let Some(window) = WindowSession::active() {
+                            let mut window = window.borrow_mut();
+                            if window.accept(self.edited_monitor, self.edited_mode)
+                                && !self.submitted
+                            {
+                                window.finish(true);
+                                shell.save_settings = true;
+                            }
+                        }
+                        shell.save_settings |= self.save_failed && !self.submitted;
+                        self.edited_monitor = false;
+                        self.edited_mode = false;
                     }
                     break;
                 }
@@ -493,6 +509,9 @@ impl Video {
                         d.monitor = live.monitor;
                         d.monitor_name.clone_from(&live.monitor_name);
                         d.resolution = live.resolution;
+                    } else {
+                        self.edited_monitor = true;
+                        self.edited_mode = true;
                     }
                     if self.gl || !self.hdr_msaa {
                         d.quality.hdr = false;
@@ -520,6 +539,8 @@ impl Video {
                     if !self.particles && key == "preset" {
                         d.quality.particles = d.preset.quality().particles;
                     }
+                    self.edited_monitor |= key == "monitor";
+                    self.edited_mode |= matches!(key, "window" | "resolution");
                     change(key, d, s, self.gl || (key == "preset" && !self.hdr_msaa));
                     if !self.particles {
                         d.quality.particles = particles;
@@ -554,12 +575,22 @@ impl Video {
                 model.set_bool(row.enabled, !trial);
                 continue;
             }
-            let (mut label, enabled) = label(
+            let (mut label, mut enabled) = label(
                 row.key,
                 d,
                 s,
                 self.gl || (row.key == "preset" && !self.hdr_msaa),
             );
+            if row.key == "monitor"
+                && s.placement
+                && s.outputs.len() == 1
+                && WindowSession::active().is_some_and(|w| w.borrow().missing_monitor())
+            {
+                enabled = true;
+                if d.monitor.is_none() {
+                    label = "Monitor    /    Auto".into();
+                }
+            }
             if managed && matches!(row.key, "window" | "monitor" | "resolution") {
                 model.set_fmt(
                     row.text,
@@ -1275,6 +1306,47 @@ mod tests {
         ui.recover_focus(page.screen);
         ui.input(UiInput::Accept);
         assert_eq!(ui.action_name(ui.actions()[0].name), Some("video.sync"));
+        Ok(())
+    }
+
+    #[test]
+    fn applying_auto_and_borderless_can_replace_missing_choices() -> Result<(), Error> {
+        let status = DisplayStatus {
+            placement: true,
+            outputs: vec![DisplayOutput::default()],
+            ..Default::default()
+        };
+        for (key, monitor, mode) in [
+            ("monitor", None, WindowMode::Exclusive),
+            ("window", Some(1), WindowMode::Borderless),
+            ("reset", None, WindowMode::Borderless),
+        ] {
+            let mut live = DisplaySettings::default();
+            if key != "reset" {
+                live.resolution = None;
+            }
+            let chosen = DisplaySettings {
+                monitor: Some(1),
+                monitor_name: Some("Desk".into()),
+                window_mode: WindowMode::Exclusive,
+                ..live.clone()
+            };
+            let session = WindowSession::open("game", &chosen, &live);
+            let mut ui = Ui::default();
+            let mut page = Video::build(&mut ui, THEME, false, false)?;
+            let mut shell = ShellRequests::default();
+            page.frame(&mut ui, &mut live, &status, &mut shell);
+            for action in [key, key, "apply"] {
+                ui.layout([1280, 720]);
+                ui.focus(ui.node(page.screen, action).unwrap());
+                ui.input(crate::ui::UiInput::Accept);
+                page.frame(&mut ui, &mut live, &status, &mut shell);
+                ui.clear_actions();
+            }
+            assert!(shell.save_settings);
+            let saved = session.borrow().confirmed.chosen_display(&live);
+            assert_eq!((saved.monitor, saved.window_mode), (monitor, mode));
+        }
         Ok(())
     }
 

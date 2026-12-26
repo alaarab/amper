@@ -97,6 +97,7 @@ change a JSON key.
 
 ### Fixed
 
+- Applying Auto or Borderless in Video can replace a saved choice even when that fallback is already in use.
 - Saving during a monitor preview or reverting it keeps the previously chosen resolution.
 - A maximized window that moves to a monitor with another scale no longer replaces the resolution in `settings.display`
   or reports that its size was refused.
