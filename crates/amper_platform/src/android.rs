@@ -507,10 +507,8 @@ mod copy_tests {
         let first = copy_once(&dir.0, 1, PATH, 1, &mut &[1u8][..]).unwrap();
         assert!(theirs.exists(), "still being written");
 
-        // wall-clock: the age of a file on disk
-        let old = std::time::SystemTime::now() - 2 * ABANDONED;
         let file = fs::File::options().write(true).open(&theirs).unwrap();
-        file.set_modified(old).unwrap();
+        file.set_modified(std::time::UNIX_EPOCH).unwrap();
         drop(file);
         let second = copy_once(&dir.0, 1, "map.zpak", 1, &mut &[2u8][..]).unwrap();
         assert!(!theirs.exists() && first.exists() && second.exists());
