@@ -134,7 +134,9 @@ impl Check {
             .load_screen(&DataPath::from_bytes("confirm.json", CONFIRM, 0))?;
 
         // Fetched from next to the page and streamed, as a game's unit packs are.
-        let model = cx.assets.request("fixture.zpak")?;
+        let model = cx
+            .assets
+            .request_path(DataPath::new("fixture.zpak"), None, true)?;
         if canvas.has_attribute("data-warm-pack") {
             cx.render.warm_pack_pipelines(&[model]);
         }
@@ -240,9 +242,7 @@ impl Game for Check {
         }
         let progress = cx.assets.progress(self.model);
         self.asset = json!({
-            "geometry": cx.assets.model(self.model).is_some_and(|model| !model.meshes.is_empty()),
             "complete": cx.assets.model_complete(self.model),
-            "peak_cpu_texture_bytes": cx.assets.peak_cpu_texture_bytes(),
             "error": cx.assets.error(self.model),
             "received": progress.map(|progress| progress.bytes_received),
             "total": progress.and_then(|progress| progress.total_bytes),

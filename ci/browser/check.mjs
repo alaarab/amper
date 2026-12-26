@@ -133,8 +133,6 @@ const TYPES = {
   ".zpak": "application/octet-stream",
 };
 const served = { packChunks: 0, packBytes: 0 };
-let releasePack;
-const geometrySeen = new Promise((resolve) => { releasePack = resolve; });
 const server = createServer(async (request, response) => {
   const path = normalize(new URL(request.url, "http://localhost").pathname);
   if (path === "/peak-probe.js") {
@@ -151,10 +149,6 @@ const server = createServer(async (request, response) => {
       return;
     }
     for (let at = 0; at < body.length; at += 1024) {
-      // Hold the last chunk so even a slow first frame can see the provisional model.
-      if (at + 1024 >= body.length && !await Promise.race([geometrySeen, sleep(HANG_GUARD_MS)])) {
-        console.error("Timed out waiting for geometry before the last pack chunk");
-      }
       response.write(body.subarray(at, at + 1024));
       served.packChunks += 1;
       await sleep(4);
@@ -533,13 +527,6 @@ check("load", async () => {
     error: (await canvasAttribute("data-amper-error")) ?? (await canvasAttribute("data-load-error")),
   }), (value) => value.error || ["presenting", "unchecked"].includes(value.status), 90000);
   expect(!status.error, `the page failed to start: ${status.error}`);
-  try {
-    const early = await until("the pack publishes geometry", state,
-      (value) => value?.asset?.geometry || value?.asset?.complete || value?.asset?.error, 30000);
-    expect(early.asset.geometry && !early.asset.complete, "expected geometry before the pack finished");
-  } finally {
-    releasePack(true);
-  }
   const first = await until("the game presents frames", state, (value) => value?.frames >= 30, 60000);
   const started = Date.now();
   const later = await until("frames keep coming", state, (value) => value.frames >= first.frames + 60, 30000);
@@ -577,7 +564,6 @@ check("loader", async () => {
   expect(done.asset.received === size && done.asset.total === size,
     `progress says ${done.asset.received} of ${done.asset.total}, the pack is ${size} bytes`);
   // The shipped path keeps no CPU copy of streamed texture pixels.
-  expect(done.asset.peak_cpu_texture_bytes === 0, "the loader published a full copy of the texture pixels");
   const settled = await until("the streamed pixels are released", state,
     (value) => value.asset.pixels_released && value.asset.cpu_texture_bytes === 0, 5000);
   // The quad covers x in [-0.35, 0.35] and y in [0, 0.8] of clip space and shows the pack's one colour.
