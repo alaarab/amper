@@ -121,6 +121,127 @@ fn physical_chain_falls_and_blends() {
     assert_eq!(world.bodies.len(), 0);
     assert_eq!(world.joints.len(), 0);
 }
+/// Two straight legs under a pelvis, with the toes and so the front towards `front` on Z.
+#[cfg(feature = "physics")]
+fn legs(front: f32) -> Skeleton {
+    let mut bones = vec![("pelvis".to_owned(), None, Vec3::ZERO)];
+    for (side, x) in [("l", 0.1), ("r", -0.1)] {
+        let hip = bones.len() as u32;
+        for (name, parent, offset) in [
+            ("thigh", 0, Vec3::new(x * front, 0., 0.)),
+            ("calf", hip, Vec3::new(0., -0.45, 0.)),
+            ("foot", hip + 1, Vec3::new(0., -0.45, 0.)),
+            ("toes", hip + 2, Vec3::new(0., -0.05, 0.15 * front)),
+        ] {
+            bones.push((format!("{name}_{side}"), Some(parent), offset));
+        }
+    }
+    rig(bones)
+}
+#[cfg(feature = "physics")]
+fn rig(bones: Vec<(String, Option<u32>, Vec3)>) -> Skeleton {
+    let bones = bones
+        .into_iter()
+        .map(|(name, parent, translation)| Bone {
+            name,
+            parent,
+            rest: Trs {
+                translation,
+                rotation: Quat::IDENTITY,
+                scale: Vec3::ONE,
+            },
+        })
+        .collect();
+    Skeleton::from_skin(&Skin {
+        bones,
+        joints: vec![],
+        sockets: vec![],
+    })
+    .unwrap()
+}
+/// A ragdoll without weight, so that only its joints and contacts move it.
+#[cfg(feature = "physics")]
+fn weightless(skeleton: &Skeleton, pose: &Pose, radius: f32) -> (World, Ragdoll) {
+    let mut world = World::new();
+    world.gravity = vector![0., 0., 0.];
+    let doll = Ragdoll::spawn(&mut world, skeleton, pose, Mat4::IDENTITY, radius).unwrap();
+    (world, doll)
+}
+/// The turn of a bone about the X axis of its rest frame, in radians.
+#[cfg(feature = "physics")]
+fn pitch(world: &World, doll: &Ragdoll, skeleton: &Skeleton, bone: usize) -> f32 {
+    let mut pose = Pose::rest(skeleton);
+    assert!(doll.blend(world, &mut pose, Mat4::IDENTITY, 1.));
+    let q = pose.rotations[bone];
+    2. * (q.x * q.w.signum()).clamp(-1., 1.).asin()
+}
+#[cfg(feature = "physics")]
+#[test]
+fn a_fall_starts_in_the_pose_it_was_given() {
+    // A knee drawn up to 130 degrees and an arm-like joint turned by 120.
+    let s = legs(1.);
+    let knee = s.find("calf_l").unwrap();
+    let hip = s.find("thigh_r").unwrap();
+    let mut pose = Pose::rest(&s);
+    pose.rotations[knee] = Quat::from_rotation_x(130_f32.to_radians());
+    pose.rotations[hip] = Quat::from_rotation_z(-120_f32.to_radians());
+    let (mut world, doll) = weightless(&s, &pose, 0.05);
+    for _ in 0..10 {
+        world.step(&mut vec![]);
+        for &body in doll.bodies() {
+            let spin = world.bodies[body].angvel().norm();
+            assert!(spin < 1., "{spin} rad/s");
+        }
+    }
+    let mut now = Pose::rest(&s);
+    assert!(doll.blend(&world, &mut now, Mat4::IDENTITY, 1.));
+    for bone in [knee, hip] {
+        let moved = pose.rotations[bone].angle_between(now.rotations[bone]);
+        assert!(moved < 5_f32.to_radians(), "{moved} rad");
+    }
+}
+#[cfg(feature = "physics")]
+#[test]
+fn a_knee_bends_only_backwards() {
+    for front in [1., -1.] {
+        let s = legs(front);
+        let knee = s.find("calf_l").unwrap();
+        for (kick, bends) in [(10., true), (-10., false)] {
+            let (mut world, doll) = weightless(&s, &Pose::rest(&s), 0.05);
+            world.bodies[doll.bodies()[knee]].set_angvel(vector![kick * front, 0., 0.], true);
+            let mut furthest = [0_f32; 2];
+            for _ in 0..30 {
+                world.step(&mut vec![]);
+                let angle = pitch(&world, &doll, &s, knee) * front;
+                furthest = [furthest[0].min(angle), furthest[1].max(angle)];
+            }
+            assert!(furthest[0] > -0.2, "{front} {kick}: {furthest:?}");
+            assert_eq!(furthest[1] > 1., bends, "{front} {kick}: {furthest:?}");
+        }
+    }
+}
+#[cfg(feature = "physics")]
+#[test]
+fn bones_that_overlap_at_the_start_do_not_push_each_other_apart() {
+    let mut bones = vec![("palm".to_owned(), None, Vec3::ZERO)];
+    for i in 0..4u8 {
+        let offset = Vec3::new(0.02 * f32::from(i), -0.1, 0.);
+        bones.push((format!("digit{i}"), Some(0), offset));
+    }
+    let s = rig(bones);
+    let (mut world, doll) = weightless(&s, &Pose::rest(&s), 0.07);
+    for _ in 0..60 {
+        world.step(&mut vec![]);
+    }
+    for &body in doll.bodies() {
+        let speed = world.bodies[body].linvel().norm();
+        assert!(speed < 0.01, "{speed} m/s");
+        let moved = world.bodies[body].translation() - world.bodies[doll.bodies()[0]].translation();
+        assert!(moved.norm() < 0.13, "{moved:?}");
+    }
+    doll.remove(&mut world);
+    assert_eq!(world.joints.len(), 0);
+}
 #[test]
 fn displacement_uses_pre_turn_heading() {
     let mut root = Affine3A::IDENTITY;
