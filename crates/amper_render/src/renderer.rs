@@ -5622,7 +5622,8 @@ impl Renderer {
             self.world_jobs.arrived |= previous.is_none() && now.is_some();
             self.world_jobs.models[slot].1 = now;
         }
-        stale |= self.world_jobs.arrived && !(may_wait && self.world_jobs.waits(Instant::now()));
+        let kept = &self.world_jobs;
+        stale |= kept.arrived && !(may_wait && kept.waits(kept.now()));
         if stale {
             let Some(desc) = self.worlds[world].as_ref() else {
                 return Ok(());
@@ -5693,7 +5694,7 @@ impl Renderer {
             });
             stats.static_resolved += kept.jobs.len();
             kept.arrived = false;
-            kept.at = Some(Instant::now());
+            kept.at = Some(kept.now());
         }
         self.world_jobs.resolved = true;
         Ok(())
@@ -6913,6 +6914,8 @@ struct WorldJobs {
     arrived: bool,
     /// When `jobs` was resolved.
     at: Option<Instant>,
+    #[cfg(test)]
+    test_time: Option<Instant>,
     /// The index into `models` of each world mesh.
     slots: Vec<u32>,
     jobs: Vec<WorldJob>,
@@ -6923,6 +6926,14 @@ struct WorldJobs {
 }
 
 impl WorldJobs {
+    fn now(&self) -> Instant {
+        #[cfg(test)]
+        if let Some(now) = self.test_time {
+            return now;
+        }
+        Instant::now()
+    }
+
     /// Whether the models that arrived wait for others: something of the world is on screen,
     /// models are still missing, and the last resolve is less than [`WORLD_PAUSE`] ago.
     fn waits(&self, now: Instant) -> bool {
@@ -8687,6 +8698,54 @@ pub(crate) mod shared_texture_tests {
             Default::default(),
         )?;
         gpu.queue.submit([encoder.finish()]);
+        Ok(())
+    }
+
+    #[test]
+    fn models_that_arrive_one_by_one_do_not_resolve_the_world_each_time() -> Result<(), Error> {
+        const MODELS: u32 = 40;
+        let (device, queue) = device()?;
+        let gpu = GpuCx::new(&device, &queue);
+        let id = |i: u32| ModelId(0x5000 + i);
+        let mut setup = RenderSetup::default();
+        setup.register_model(id(0), quad());
+        let desc = StaticWorldDesc {
+            meshes: (0..=MODELS)
+                .map(|i| (id(i), glam::Affine3A::IDENTITY, crate::Look::default()))
+                .collect(),
+        };
+        let mut scene = Scene::default();
+        scene.set_world(setup.build_static_world(&desc));
+        let mut renderer = Renderer::new(&gpu, TextureFormat::Rgba8Unorm, Preset::High, &setup)?;
+        renderer.set_draw_upload_budget(Some(usize::MAX));
+        let start = Instant::now();
+        renderer.world_jobs.test_time = Some(start);
+        draw_test_view(&gpu, &mut renderer, &scene)?;
+        assert_eq!(renderer.frame_stats().static_resolved, 1);
+
+        for i in 0..MODELS {
+            renderer.asset_event(
+                &gpu,
+                AssetEvent::GeometryReady {
+                    id: id(i + 1),
+                    revision: 1,
+                    model: Arc::new(quad()),
+                },
+            )?;
+            // Arrivals at 0, 11, ..., 99 ms in each 100 ms interval.
+            let ms = 100 * (i / 10) + 11 * (i % 10);
+            renderer.world_jobs.test_time =
+                Some(start + std::time::Duration::from_millis(u64::from(ms)));
+            draw_test_view(&gpu, &mut renderer, &scene)?;
+            let expected = match ms {
+                100 => 12,
+                200 => 22,
+                300 => 32,
+                399 => 41, // The last model completes the world before the next interval.
+                _ => 0,
+            };
+            assert_eq!(renderer.frame_stats().static_resolved, expected, "{ms} ms");
+        }
         Ok(())
     }
 

@@ -786,7 +786,7 @@ fn a_kept_world_is_resolved_again_when_a_model_arrives_or_is_replaced() -> Resul
 }
 
 #[test]
-fn models_that_arrive_one_by_one_do_not_resolve_the_world_each_time() -> Result<(), Error> {
+fn model_replacements_and_uploads_without_a_budget_do_not_wait() -> Result<(), Error> {
     const MODELS: u32 = 40;
     let id = |i: u32| ModelId(0x5000 + i);
     let mut setup = setup();
@@ -795,27 +795,6 @@ fn models_that_arrive_one_by_one_do_not_resolve_the_world_each_time() -> Result<
         let place = at(-0.8 + 0.04 * i as f32, 0.0);
         (id(i), place, Look::default())
     }));
-    let scene = scene_of(setup.build_static_world(&desc));
-    let mut stage = Stage::new(&setup)?;
-    stage.renderer.set_draw_upload_budget(Some(usize::MAX));
-    assert_eq!(stage.shoot(&scene, Vec3::ZERO)?.static_resolved, 1);
-
-    #[allow(clippy::disallowed_methods, reason = "count the pauses that passed")]
-    let started = std::time::Instant::now();
-    let mut resolves = 0;
-    let mut last = 0;
-    for i in 0..MODELS {
-        stage.stream(id(i), 1, square(0.02))?;
-        last = stage.shoot(&scene, Vec3::ZERO)?.static_resolved;
-        resolves += usize::from(last > 0);
-    }
-    let pauses = started.elapsed().as_millis() as usize / 100;
-    assert!(
-        resolves <= pauses + 2,
-        "{resolves} resolves in {pauses} pauses"
-    );
-    // The last one completes the world at once.
-    assert_eq!(last, 1 + MODELS as usize);
 
     // A new revision of a model on screen does not wait, even if another one is missing.
     desc.meshes
