@@ -10,6 +10,8 @@ const settled = 60000;
 // So many of these reloads are allowed in so many milliseconds, whatever the reason for each.
 const most = 3;
 const within = 300000;
+// A loss this soon after the page came back into view counts as one in a hidden page, in milliseconds.
+const waking = 5000;
 const failures = ["adapter-failed", "device-failed", "device-lost", "render-failed", "device-timeout"];
 let restarting = false;
 
@@ -122,25 +124,37 @@ export default async function init() {
 
     // When the first scene was drawn.
     let ranSince = null;
+    // When the page last came back into view. The browser may tell of a loss only then.
+    let shownAt = -Infinity;
+    document.addEventListener("visibilitychange", () => {
+        if (!document.hidden) shownAt = Date.now();
+    });
+    const asleep = () => document.hidden || Date.now() - shownAt < waking;
+    // A hidden page waits before it goes away, or the next one could lose its device as well.
+    const whenVisible = go => {
+        const look = () => {
+            if (document.hidden) return;
+            document.removeEventListener("visibilitychange", look);
+            go();
+        };
+        document.addEventListener("visibilitychange", look);
+        look();
+    };
     // Listeners run before the page goes away, so a game can store what it must not lose.
     const announce = (event, next) =>
         window.dispatchEvent(new CustomEvent("amper-restart", {detail: {reason: event, backend: next}}));
     // The browser took the device of a game that ran, often while its tab was hidden. The same
-    // page works again after a reload. A hidden one waits, or it could lose the device again.
+    // page works again after a reload.
     const resume = event => {
         restarting = true;
         announce(event, backend);
-        const reload = () => {
-            if (document.hidden) return;
-            document.removeEventListener("visibilitychange", reload);
+        whenVisible(() => {
             const next = new URL(location.href);
             next.searchParams.set(resumedKey, [...recent(), Date.now()].join("."));
             if (retried) next.searchParams.set(retryKey, retry);
             history.replaceState(history.state, "", next);
             location.reload();
-        };
-        document.addEventListener("visibilitychange", reload);
-        reload();
+        });
     };
 
     let timer;
@@ -160,7 +174,8 @@ export default async function init() {
             ranSince ??= Date.now();
             report(backend, event === "Mobile" ? "low" : event.toLowerCase(), reasons);
         } else if (event === "device-lost" && ranSince !== null && recent().length < most
-            && (!resumed || Date.now() - ranSince >= settled)) {
+            && (!resumed || Date.now() - ranSince >= settled || asleep())) {
+            // A loss in a hidden page says nothing about the device, so only `most` limits it.
             resume(event);
         } else if (backend === "webgpu") {
             // A canvas cannot change context type. Tear down the old wasm event loop too.
@@ -169,7 +184,9 @@ export default async function init() {
             next.searchParams.set(retryKey, event);
             if (resumed) next.searchParams.set(resumedKey, times);
             announce(event, "webgl2");
-            location.replace(next);
+            const leave = () => location.replace(next);
+            if (event === "device-lost") whenVisible(leave);
+            else leave();
         } else {
             const detail = canvas?.getAttribute("data-amper-error");
             const message = event === "device-lost" ? "The browser stopped the game’s graphics. Reload to go on."
