@@ -101,6 +101,7 @@ change a JSON key.
 - Startup skips repair if the settings file has changed since the damage was found.
 - Invalid text inside a saved string now triggers recovery from the backup.
 - A window made smaller to fit a monitor opens at its chosen size again unless the player resized it.
+- A window that the window system gave another size opens where the player left it, also on a second monitor.
 - Applying Auto or Borderless in Video can replace a saved choice even when that fallback is already in use.
 - Saving during a monitor preview or reverting it keeps the previously chosen resolution.
 - A maximized window moving to a monitor with another scale now takes its new size without reporting a refusal.

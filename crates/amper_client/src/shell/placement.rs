@@ -73,15 +73,6 @@ impl Place {
         }
         let known = |output: &&DisplayOutput| !output.size.contains(&0);
         let mut place = self.clone();
-        // The original size fits again. Only a later drag should take precedence over it.
-        if let Some(size) = asked.size
-            && self.asked.chosen == Some(size)
-            && self.asked.size == Some(self.size)
-        {
-            place.size = size;
-            place.position = None;
-            return Some(place);
-        }
         let chosen = display.monitor.and_then(|index| outputs.get(index));
         let position = self
             .position
@@ -95,6 +86,18 @@ impl Place {
                 .max_by_key(|(area, _)| *area)
                 .map(|(_, output)| (at, output))
         });
+        // The original size fits again. Only a later drag should take precedence over it. An
+        // output with room for it stays, and its window system may give the same size as before.
+        if let Some(size) = asked.size
+            && self.asked.chosen == Some(size)
+            && self.asked.size == Some(self.size)
+        {
+            place.size = size;
+            place.position = holding
+                .filter(|(_, output)| bounded(size, output) == size)
+                .map(|(at, output)| inside(output, at, self.size));
+            return Some(place);
+        }
         place.position = None;
         if let Some((at, output)) = holding {
             place.size = bounded(self.size, output);
@@ -375,6 +378,35 @@ mod tests {
             let display = windowed(Some(size), None);
             assert_eq!(restored(&placement, &display, &desk()).is_some(), found);
         }
+    }
+
+    #[test]
+    fn a_window_that_was_given_another_size_reopens_where_it_was() {
+        // A panel leaves less than the 1920x1080 the player chose, on each start.
+        let given = windowed(Some([1920, 1017]), None);
+        let chosen = windowed(Some([1920, 1080]), None);
+        let mut placement = Placement::default();
+        for (at, found) in [([2000, 40], Some([2000, 40])), ([100, 40], Some([16, 40]))] {
+            placement.record(&given, Some([1920, 1080]), [1920, 1017], Some(at), false);
+            assert_eq!(
+                restored(&placement, &chosen, &desk()),
+                Some(([1920, 1080], found))
+            );
+        }
+        // The output it was on has no room for the size, so the window system picks the place.
+        let chosen = windowed(Some([2560, 1440]), None);
+        let small = windowed(Some([1920, 1080]), None);
+        placement.record(
+            &small,
+            Some([2560, 1440]),
+            [1920, 1080],
+            Some([0, 0]),
+            false,
+        );
+        assert_eq!(
+            restored(&placement, &chosen, &desk()),
+            Some(([2560, 1440], None))
+        );
     }
 
     #[test]
