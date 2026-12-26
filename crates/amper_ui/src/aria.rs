@@ -582,8 +582,10 @@ impl Bridge {
                 },
             );
         }
+        // Remove the elements left over now, so their records are ignored too.
+        drop(old);
         if let Some(order) = &self.order {
-            // Ignore our own moves and insertions before dispatching focus events.
+            // Ignore our own changes before dispatching focus events.
             order.changed.set(false);
             let _ = order.observer.take_records();
         } else {
