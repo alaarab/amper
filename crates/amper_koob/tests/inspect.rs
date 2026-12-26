@@ -68,26 +68,69 @@ function update(world: World, actions: Actions, seconds: number): World { return
     let file = folder.join("rules.koob");
     std::fs::write(&file, code).unwrap();
     let mut rules = Rules::open(&*folder).unwrap();
+    // Gives back whether `poll` had something to say when the folder was there again.
     let trip = |rules: &mut Rules| {
         std::fs::rename(&folder, &away).unwrap();
         rules.poll().unwrap_err();
         assert_eq!(rules.inspect().problems[0].location, None);
         std::fs::rename(&away, &folder).unwrap();
-        assert!(!rules.poll().unwrap());
-        rules.inspect()
+        (rules.poll().is_err(), rules.inspect())
     };
-    let back = trip(&mut rules);
-    assert!(back.problems.is_empty());
+    let (said, back) = trip(&mut rules);
+    assert!(!said && back.problems.is_empty());
     assert_eq!(back.version, Version::Live);
-    // A mistake that is still in the files stays listed, also one that has no line.
+    // A mistake that is still in the files is back too, also one that has no line.
     std::fs::write(&file, code.replace("return world", "return nothing")).unwrap();
     rules.poll().unwrap_err();
-    let back = trip(&mut rules);
+    let (said, back) = trip(&mut rules);
+    assert!(said);
     assert_eq!(back.version, Version::Previous);
     assert_eq!(back.problems[0].location, Some(("rules.koob".into(), 4)));
     std::fs::write(&file, b"\xff").unwrap();
     rules.poll().unwrap_err();
-    let back = trip(&mut rules);
+    let (said, back) = trip(&mut rules);
+    assert!(said);
     assert_eq!(back.version, Version::Previous);
     assert_eq!(back.problems.len(), 1);
+}
+
+/// `poll` says a mistake once for each change, and the editor sees it for as long as it is there.
+fn a_mistake_stays(folder: &std::path::Path) {
+    let code = r#"
+interface World { scene: Scene, out: Command[], n: int }
+function start(): World { return { scene: Amper.scene(), out: [], n: 0 } }
+function update(world: World, actions: Actions, seconds: number): World {
+    world.n++
+    return world
+}"#;
+    let bad = code.replace("world.n++", "world.n = missing");
+    let file = folder.join("rules.koob");
+    std::fs::write(&file, code).unwrap();
+    let mut rules = Rules::open(folder).unwrap();
+    // The same mistake twice, with the mend in between.
+    for _ in 0..2 {
+        std::fs::write(&file, &bad).unwrap();
+        rules.poll().unwrap_err();
+        for _ in 0..50 {
+            assert!(!rules.poll().unwrap());
+            rules.tick_alone(&mut Player).unwrap();
+            let seen = rules.inspect();
+            assert_eq!(seen.version, Version::Previous);
+            assert_eq!(seen.problems.len(), 1);
+            assert_eq!(seen.problems[0].location, Some(("rules.koob".into(), 5)));
+        }
+        std::fs::write(&file, code).unwrap();
+        assert!(rules.poll().unwrap());
+        for _ in 0..50 {
+            assert!(!rules.poll().unwrap());
+            let seen = rules.inspect();
+            assert!(seen.problems.is_empty() && seen.version == Version::Live);
+        }
+    }
+    assert_eq!(rules.world().get("n").unwrap().int(), 100);
+}
+
+#[test]
+fn a_mistake_stays_until_it_is_mended() {
+    a_mistake_stays(tempfile::tempdir().unwrap().path());
 }

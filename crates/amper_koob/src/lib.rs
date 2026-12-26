@@ -39,7 +39,7 @@ pub use koob::{Engine, Quick, Script, Value};
 use std::{
     collections::BTreeSet,
     hash::{DefaultHasher, Hash, Hasher},
-    path::{Path, PathBuf},
+    path::Path,
     sync::{Arc, Mutex, OnceLock},
 };
 use table::Table;
@@ -96,7 +96,6 @@ pub struct Rules {
     initial: Arc<OnceLock<Document>>,
     /// Signals from outside since the last step.
     signals: BTreeSet<String>,
-    folder: Option<PathBuf>,
     /// The hash of the files that had a mistake. Koob would compile them again in each poll.
     refused: Option<u64>,
 }
@@ -181,8 +180,7 @@ impl Rules {
     /// Says what is wrong in the rules, and where.
     pub fn open(code: impl Into<Code>) -> Result<Self, Error> {
         let code = code.into();
-        let folder = code.folder().map(Path::to_path_buf);
-        if let Some(folder) = &folder {
+        if let Some(folder) = code.folder() {
             write_types(folder)?;
         }
         let reach = Arc::<Mutex<Reach>>::default();
@@ -198,7 +196,6 @@ impl Rules {
             signals: BTreeSet::new(),
             script,
             reach,
-            folder,
             refused: None,
         })
     }
@@ -243,7 +240,7 @@ impl Rules {
             }
         }
         let mut hash = DefaultHasher::new();
-        if let Some(folder) = &self.folder {
+        if let Some(folder) = &self.reload.folder {
             add(folder, &mut hash);
         }
         hash.finish()
