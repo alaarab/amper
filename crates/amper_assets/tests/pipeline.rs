@@ -628,6 +628,61 @@ fn streams_first_texture_mip_before_later_texture_headers() {
 }
 
 #[test]
+fn a_large_mip_decodes_in_steps_with_one_reservation() {
+    let model = Model {
+        textures: vec![Texture {
+            name: "paint".into(),
+            usage: TextureUsage::Data,
+            format: TextureFormat::Bc7,
+            mips: vec![Mip {
+                width: 1024,
+                height: 1024,
+                bytes: vec![7; 1 << 20],
+            }],
+        }],
+        ..Model::default()
+    };
+    let pack = write_zpak(&model, 1024, &RustBlockEncoder).unwrap();
+    let expected = amper_assets::Ktx2::new(&pack[texture_start(&pack)..])
+        .unwrap()
+        .read_mip(0)
+        .unwrap();
+    let mut stream = ZpakStream::with_source_len(pack.len());
+    let mut input = pack.as_slice();
+    let mut reserved = false;
+    let mut steps = 0;
+    for _ in 0..256 {
+        if let Some(bytes) = stream.next_mip_bytes() {
+            assert!(!reserved, "a second charge for the same level");
+            assert_eq!(bytes, expected.bytes.len());
+            reserved = true;
+        }
+        match stream.advance().unwrap() {
+            PackStep::NeedBytes => {
+                assert!(!reserved);
+                let (head, tail) = input.split_at(stream.input_needed());
+                stream.push(head).unwrap();
+                input = tail;
+            }
+            PackStep::Decoding if reserved => {
+                assert!(stream.source_capacity() > 0);
+                steps += 1;
+            }
+            PackStep::Model | PackStep::Decoding => {}
+            PackStep::Mip { level: 0, mip, .. } => {
+                assert!(steps >= 16, "only {steps} steps for one MiB");
+                assert_eq!(mip, &expected);
+                assert_eq!(stream.source_capacity(), 0);
+                assert_eq!(stream.finish().unwrap().textures, model.textures);
+                return;
+            }
+            other => panic!("unexpected step {other:?}"),
+        }
+    }
+    panic!("the texture level did not finish in 256 steps");
+}
+
+#[test]
 fn streams_padded_ktx_input_in_small_units_and_transfers_mips() {
     let mut pack = texture_pack(1);
     let expected = read_zpak(&pack).unwrap();

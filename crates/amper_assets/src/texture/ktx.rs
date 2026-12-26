@@ -729,6 +729,10 @@ impl MipIndex {
         (start..end, entry.uncompressed_byte_length as usize)
     }
 
+    pub(crate) fn is_supercompressed(&self) -> bool {
+        self.header.supercompression_scheme.is_some()
+    }
+
     pub(crate) fn read_level(&self, level: usize, bytes: &[u8]) -> Result<Mip, Error> {
         let entry = self.levels[level];
         decode_level(

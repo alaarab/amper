@@ -28,6 +28,8 @@
    fourth time in five minutes, it starts over on GL, and a GL page stops with a message.
    Unsaved game state is lost each time.
    See [Save before the restart](#save-before-the-restart).
+   If the device reports that it ran out of graphics memory, drawing stops and the page offers
+   a reload. Close other tabs first to free memory.
 5. To check the snapshots, export `terrain_web` to `.scratch/valley`.
    Install `playwright-core` under `.scratch` with npm. Set `AMPER_CHROME` to a Chromium
    executable with SwiftShader. Run

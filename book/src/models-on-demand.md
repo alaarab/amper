@@ -46,6 +46,9 @@ prepare large ones on the loading screen:
 - a new version of a model that is already on screen,
 - everything in a capture, and in a headless run unless the game sets a budget.
 
+Once the complete model is uploaded, the loader frees its copies of the vertices and indices,
+including the index lists in `Model::lods`. Reloading the model restores them.
+
 A static world on screen shows models that arrive every 100 ms, and at once when none is missing any more, because
 each time the whole world is sorted and uploaded again. A replaced model or world shows in the next frame.
 

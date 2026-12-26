@@ -133,6 +133,18 @@ test("a page that may not change its address ends with a message", async () => {
   assert.deepEqual(page.window.amper.capabilities.reasons, ["device-lost"]);
 });
 
+test("running out of graphics memory leaves the reload prompt in place", async () => {
+  const page = await open("http://localhost/game");
+  page.draw();
+  page.window.amper.graphics("out-of-memory");
+  // The device often goes with the memory. A reload would run into the same limit.
+  page.lose();
+  assert.deepEqual(page.log, []);
+  assert.deepEqual(page.alerts, [], "the game shows its own");
+  assert.deepEqual(page.window.amper.capabilities.reasons, ["out-of-memory"]);
+  assert.equal(page.window.amper.capabilities.backend, "none");
+});
+
 test("a page that reloaded and loses its device at once ends with a message", async () => {
   const first = await open("http://localhost/game?amper-resumed=1");
   assert.equal(first.href, "http://localhost/game", "a reload by hand starts afresh");
