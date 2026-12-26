@@ -42,6 +42,9 @@ pub(crate) mod live;
 mod velocity;
 mod world_chunks;
 
+/// The stock programs of one family: opaque, cut out and blended, each one- and two-sided.
+const STOCK_PERMUTATIONS: usize = 6;
+
 fn prepare_batch(
     queue: &mut VecDeque<LazyPipeline>,
     max_pipelines: usize,
@@ -370,6 +373,9 @@ pub struct Renderer {
     picks: Vec<Pick>,
     /// One past the last order a job of this frame was given, drawn or not.
     job_orders: usize,
+    /// Whether an opaque draw among `draws` may come so near the far plane that a sky drawn after
+    /// it would cover it.
+    nears_far_plane: bool,
     instance_data: Vec<Instance>,
     draws: Vec<Draw>,
     transparent: Vec<TransparentJob>,
@@ -1216,20 +1222,6 @@ impl Renderer {
         fallback.sh[0] = Vec3::from_array(setup.lighting.ambient);
         let lighting = setup.frame_inputs.lighting.unwrap_or(fallback);
         let workers = crate::pipeline_stats::pipeline_threads(device);
-        let build_ssao = || {
-            screen_occlusion.then(|| {
-                Ssao::new(
-                    device,
-                    ssao_normals,
-                    horizon,
-                    preset.color_format(),
-                    preset.samples(),
-                    &collector,
-                    gpu.cache,
-                )
-            })
-        };
-        let ssao = (workers < 2).then(build_ssao).flatten();
         let layouts = Layouts::new(device, texture_palette);
         let game_size = setup.game_uniform_size;
         if game_size == 0
@@ -1326,6 +1318,28 @@ impl Renderer {
                 .map(customize)
                 .collect::<Vec<_>>()
         });
+        // The hook saw the entry points it knows. From here on the programs for materials
+        // without an alpha cutoff, one- and two-sided, never `discard`.
+        let solid = |(index, module): (usize, MaterialModule)| {
+            if index % STOCK_PERMUTATIONS < 2 {
+                module.solid()
+            } else {
+                module
+            }
+        };
+        let customized = customized.map(|modules| {
+            modules
+                .into_iter()
+                .enumerate()
+                .map(solid)
+                .collect::<Vec<_>>()
+        });
+        let default_modules: Vec<_> = default_modules.into_iter().enumerate().map(solid).collect();
+        let emissive_modules: Vec<_> = emissive_modules
+            .into_iter()
+            .enumerate()
+            .map(solid)
+            .collect();
         let needs_stencil = default_modules
             .iter()
             .chain(&emissive_modules)
@@ -1360,6 +1374,20 @@ impl Renderer {
             capture_mask: setup.capture_vfx || !setup.capture_classes.is_empty(),
             capture_vfx: setup.capture_vfx,
         };
+        let build_ssao = || {
+            screen_occlusion.then(|| {
+                Ssao::new(
+                    device,
+                    ssao_normals,
+                    horizon,
+                    preset.color_format(),
+                    (preset.samples(), format.depth),
+                    &collector,
+                    gpu.cache,
+                )
+            })
+        };
+        let ssao = (workers < 2).then(build_ssao).flatten();
         // Pipeline preparation and final assembly must see the same revision.
         #[cfg(all(debug_assertions, feature = "dev", not(target_arch = "wasm32")))]
         let published: BTreeMap<_, _> = setup
@@ -1612,7 +1640,7 @@ impl Renderer {
             environment: crate::environment::Live::new(
                 setup,
                 quality,
-                preset,
+                (preset, format.depth),
                 device,
                 workers,
                 initial,
@@ -1633,6 +1661,7 @@ impl Renderer {
                     preset,
                     fog,
                     setup.volumetric_fog,
+                    format.depth,
                 )
             }),
             format,
@@ -1739,6 +1768,7 @@ impl Renderer {
             world_runs: Vec::new(),
             picks: Vec::with_capacity(4096),
             job_orders: 0,
+            nears_far_plane: false,
             instance_data: Vec::with_capacity(4096),
             draws: Vec::with_capacity(256),
             transparent: Vec::with_capacity(128),
@@ -3320,20 +3350,28 @@ impl Renderer {
                 ..Default::default()
             };
             let mut render = stats.begin_pass(encoder, &desc, FrameStage::Opaque);
-            if frame.scene.sky.is_some()
-                && let Some((_, sky)) = &target.sky
-            {
+            let sky = target
+                .sky
+                .as_ref()
+                .filter(|_| frame.scene.sky.is_some())
+                .map(|(_, sky)| sky);
+            let sky_last = self.sky_last();
+            if !sky_last && let Some(sky) = sky {
                 sky.draw(&mut render);
             }
             render.set_bind_group(0, &groups[0], &[]);
             render.set_bind_group(2, &pass.samples, &[]);
-            self.draw_view(
+            let draws = self.draw_view(
                 &mut render,
                 MaterialPhase::Opaque,
                 &target.instances,
                 DrawView::Target(gpu.device, target),
                 gpu.cache,
-            )
+            );
+            if sky_last && let Some(sky) = sky {
+                sky.draw(&mut render);
+            }
+            draws
         };
         self.post
             .target_environment(gpu.queue, &work.post_params, frame.scene.environment);
@@ -3873,7 +3911,8 @@ impl Renderer {
         if recording && self.timings.is_none() {
             self.timings = Timings::new(gpu.device, false, false, false, false);
         }
-        // An empty pass still loads and stores the multisampled colour and depth.
+        // A pass timer covers a whole pass, so while passes are timed each step keeps its own.
+        let separate = recording || self.explicit_timings;
         let outlined = self.draws.iter().any(|draw| {
             matches!(
                 draw.phase,
@@ -3881,7 +3920,10 @@ impl Renderer {
             )
         });
         if let Some(t) = &mut self.timings {
-            t.outlined = outlined;
+            // A debug view leaves the last times as they are.
+            if normal_frame {
+                *t.used.get_mut() = 0;
+            }
             t.limit = match preset {
                 Preset::Mobile => 2,
                 Preset::Medium => 3,
@@ -4136,35 +4178,100 @@ impl Renderer {
             pass.set_bind_group(0, &self.frame_groups[0], &[]);
             total_draws += self.draw(gpu.cache, &mut pass, MaterialPhase::DepthNormals);
         }
+        let bloom = self.bloom.as_ref().zip(targets.bloom.as_ref());
+        // Bloom reads the picture without the last jobs.
+        let split = self
+            .post
+            .highlights
+            .overlay_queue
+            .filter(|_| bloom.is_some())
+            .map_or(self.transparent.len(), |queue| {
+                self.transparent.partition_point(|job| job.queue < queue)
+            });
+        let (early, late) = self.transparent.split_at(split);
+        let mut snapshot = vfx
+            .filter(|_| normal_frame)
+            .and_then(|contributor| contributor.opaque_snapshot());
+        let foggy = !self.warming
+            && !self.environment.skip_fog(frame.scene)
+            && self.fog.is_some()
+            && targets.fog.is_some();
+        // The copy costs a pass, and it keeps outlines and transparent parts out of the opaque one.
+        // A debug view has no jobs of its own: the list is that of an older frame's draws.
+        let depth_read = normal_frame
+            && (self.warming
+                || foggy
+                || ao.is_some()
+                || self.reflections.is_some()
+                || active
+                || targets.mask.is_some()
+                || vfx.is_some_and(|contributor| contributor.reads_scene_depth())
+                || ui.is_some_and(|contributor| contributor.reads_scene_depth())
+                || self
+                    .transparent
+                    .iter()
+                    .any(|job| self.reads_scene_depth(job)));
+        // With nothing in between, the opaque pass draws the scene to its end and resolves it.
+        let finished = !separate
+            && normal_frame
+            && ao.is_none()
+            && diffusion.is_none()
+            && self.reflections.is_none()
+            && snapshot.is_none()
+            && !foggy
+            && (!depth_read || (!outlined && early.is_empty()));
+        let encoded = finished && !depth_read;
+        if encoded && let Some(contributor) = vfx {
+            contributor.before_transparents(encoder);
+        }
         {
+            let mut color = attachment(
+                targets.draw_color(),
+                targets
+                    .msaa
+                    .as_ref()
+                    .and_then(|_| ao.and_then(|(_, t)| Ssao::resolve(t)))
+                    .or_else(|| diffusion.map(|_| &targets.color))
+                    .or_else(|| targets.resolve().filter(|_| finished)),
+                LoadOp::Clear(if normal_frame {
+                    frame.scene.clear_override.unwrap_or(self.clear)
+                } else {
+                    Color::BLACK
+                }),
+            );
+            let mut depth = targets.depth(true);
+            if finished && late.is_empty() {
+                if targets.msaa.is_some()
+                    && let Some(color) = &mut color
+                {
+                    color.ops.store = StoreOp::Discard;
+                }
+                // Dropping only one of the two costs a pass that clears it again.
+                if !depth_read {
+                    if let Some(ops) = &mut depth.depth_ops {
+                        ops.store = StoreOp::Discard;
+                    }
+                    if let Some(ops) = &mut depth.stencil_ops {
+                        ops.store = StoreOp::Discard;
+                    }
+                }
+            }
             let desc = RenderPassDescriptor {
                 label: Some("opaque"),
-                color_attachments: &[attachment(
-                    targets.draw_color(),
-                    targets
-                        .msaa
-                        .as_ref()
-                        .and_then(|_| ao.and_then(|(_, t)| Ssao::resolve(t)))
-                        .or_else(|| diffusion.map(|_| &targets.color)),
-                    LoadOp::Clear(if normal_frame {
-                        frame.scene.clear_override.unwrap_or(self.clear)
-                    } else {
-                        Color::BLACK
-                    }),
-                )],
-                depth_stencil_attachment: Some(targets.depth(true)),
+                color_attachments: &[color],
+                depth_stencil_attachment: Some(depth),
                 timestamp_writes: timing(1),
                 ..Default::default()
             };
             let mut pass = stats.begin_pass(encoder, &desc, FrameStage::Opaque);
             clip_scene(&mut pass, size);
-            if normal_frame
-                && frame.scene.sky.is_some()
-                && !frame.scene.sky_reflections_only
-                && let Some(sky) = &self.sky
-            {
+            let sky = self.sky.as_ref().filter(|_| {
+                normal_frame && frame.scene.sky.is_some() && !frame.scene.sky_reflections_only
+            });
+            total_draws += usize::from(sky.is_some());
+            let sky_last = self.sky_last();
+            if !sky_last && let Some(sky) = sky {
                 sky.draw(&mut pass);
-                total_draws += 1;
             }
             pass.set_bind_group(0, &self.frame_groups[0], &[]);
             pass.set_bind_group(2, &targets.samples, &[]);
@@ -4179,6 +4286,15 @@ impl Renderer {
                 },
                 gpu.cache,
             );
+            if sky_last && let Some(sky) = sky {
+                sky.draw(&mut pass);
+            }
+            if finished && outlined {
+                total_draws += self.draw_outlines(&mut pass, targets, gpu.cache);
+            }
+            if finished {
+                total_draws += self.draw_transparents(early, &mut pass, targets, vfx, gpu.cache);
+            }
         }
         if let Some(sss) = diffusion {
             let [bind, vertical_bind] = sss.inputs.as_ref().expect("diffusion inputs");
@@ -4211,7 +4327,7 @@ impl Renderer {
             pass.draw(0..3, 0..1);
             total_draws += 1;
         }
-        if normal_frame || ao.is_some() {
+        if (normal_frame && depth_read) || ao.is_some() {
             blit(
                 encoder,
                 "scene depth copy",
@@ -4238,11 +4354,20 @@ impl Renderer {
                         self.ao_previous.2.wrapping_add(1),
                     );
                 }
-                ssao.composite(encoder, ao_targets, targets.draw_color(), timing(10), stats);
                 total_draws += 2;
             }
         }
         if !normal_frame {
+            if let Some((ssao, ao_targets)) = ao {
+                let desc = RenderPassDescriptor {
+                    label: Some("debug view occlusion"),
+                    color_attachments: &[attachment(targets.draw_color(), None, LoadOp::Load)],
+                    depth_stencil_attachment: Some(targets.unread_depth()),
+                    ..Default::default()
+                };
+                let mut pass = stats.begin_pass(encoder, &desc, FrameStage::Post);
+                ssao.draw(&mut pass, ao_targets);
+            }
             if let Some(resolve) = targets.resolve() {
                 stats.begin_pass(
                     encoder,
@@ -4273,25 +4398,7 @@ impl Renderer {
             );
             return Ok(total_draws + 1);
         }
-        if outlined {
-            let desc = RenderPassDescriptor {
-                label: Some("outline and silhouette"),
-                color_attachments: &[attachment(targets.draw_color(), None, LoadOp::Load)],
-                depth_stencil_attachment: Some(targets.depth(false)),
-                timestamp_writes: timing(3),
-                ..Default::default()
-            };
-            let mut pass = stats.begin_pass(encoder, &desc, FrameStage::Opaque);
-            clip_scene(&mut pass, size);
-            pass.set_bind_group(0, &self.frame_groups[0], &[]);
-            pass.set_bind_group(2, &targets.samples, &[]);
-            total_draws += self.draw(gpu.cache, &mut pass, MaterialPhase::Outline);
-            total_draws += self.draw(gpu.cache, &mut pass, MaterialPhase::Silhouette);
-        }
-        if !self.warming
-            && !self.environment.skip_fog(frame.scene)
-            && let Some((fog, inputs)) = self.fog.as_mut().zip(targets.fog.as_ref())
-        {
+        if foggy && let Some((fog, inputs)) = self.fog.as_mut().zip(targets.fog.as_ref()) {
             let hazy = frame.scene.sky.is_some() && !frame.scene.sky_reflections_only;
             let previous = self
                 .environment
@@ -4307,114 +4414,142 @@ impl Renderer {
                         fog.swap_medium((density, ambient))
                     }
                 });
-            fog.encode(
-                gpu.queue,
-                encoder,
-                inputs,
-                targets.draw_color(),
-                frame.view_projection,
-                stats,
-            );
+            fog.prepare(gpu.queue, encoder, inputs, frame.view_projection);
             if let Some(medium) = previous {
                 fog.swap_medium(medium);
             }
-            total_draws += 1;
         }
-        if normal_frame && let Some(snapshot) = vfx.and_then(|v| v.opaque_snapshot()) {
-            if let Some(msaa) = targets.msaa.as_ref() {
-                drop(encoder.begin_render_pass(&RenderPassDescriptor {
-                    label: Some("resolve opaque colour for refraction"),
-                    color_attachments: &[attachment(msaa, Some(snapshot), LoadOp::Load)],
-                    ..Default::default()
-                }));
+        // What is drawn over the opaque picture shares a pass. Transparent parts need their own
+        // when something copies the picture without them.
+        let steps =
+            [ao.is_some(), outlined, foggy, !early.is_empty()].map(|step| step && !finished);
+        let ends: &[usize] = if separate {
+            &[1, 2, 3, 4]
+        } else if snapshot.is_some() {
+            &[3, 4]
+        } else {
+            &[4]
+        };
+        let mut start = 0;
+        for &end in ends {
+            let covers = |step: usize| (start..end).contains(&step) && steps[step];
+            let [occlusion, outlines, fog, jobs] = [0, 1, 2, 3].map(covers);
+            start = end;
+            let last = end == steps.len();
+            if last {
+                if let Some(snapshot) = snapshot.take() {
+                    if let Some(msaa) = targets.msaa.as_ref() {
+                        let desc = RenderPassDescriptor {
+                            label: Some("resolve opaque colour for refraction"),
+                            color_attachments: &[attachment(msaa, Some(snapshot), LoadOp::Load)],
+                            timestamp_writes: timing(14),
+                            ..Default::default()
+                        };
+                        drop(stats.begin_pass(encoder, &desc, FrameStage::Opaque));
+                    } else {
+                        encoder.copy_texture_to_texture(
+                            targets.color.texture().as_image_copy(),
+                            snapshot.texture().as_image_copy(),
+                            Extent3d {
+                                width: size[0],
+                                height: size[1],
+                                depth_or_array_layers: 1,
+                            },
+                        );
+                    }
+                }
+                if !encoded && let Some(contributor) = vfx {
+                    contributor.before_transparents(encoder);
+                }
+            }
+            let drawn = occlusion || outlines || fog || jobs;
+            // Without anything to draw a pass is there only to resolve the samples.
+            if !drawn && (!last || finished || targets.msaa.is_none()) {
+                continue;
+            }
+            let resolve = if last {
+                targets.resolve()
+            } else if end == 3 && targets.msaa.is_some() {
+                snapshot.take()
             } else {
-                encoder.copy_texture_to_texture(
-                    targets.color.texture().as_image_copy(),
-                    snapshot.texture().as_image_copy(),
-                    Extent3d {
-                        width: size[0],
-                        height: size[1],
-                        depth_or_array_layers: 1,
-                    },
-                );
-            }
-        }
-        if let Some(contributor) = vfx {
-            contributor.before_transparents(encoder);
-        }
-        let bloom = self.bloom.as_ref().zip(targets.bloom.as_ref());
-        let split = self
-            .post
-            .highlights
-            .overlay_queue
-            .filter(|_| bloom.is_some())
-            .map_or(self.transparent.len(), |queue| {
-                self.transparent.partition_point(|job| job.queue < queue)
-            });
-        for (index, jobs) in [&self.transparent[..split], &self.transparent[split..]]
-            .into_iter()
-            .enumerate()
-        {
-            if index == 1 {
-                if let Some((filter, inputs)) = bloom {
-                    total_draws += filter.encode(encoder, inputs, timing(7), stats);
-                }
-                if jobs.is_empty() {
-                    break;
-                }
-            }
-            let mut color = attachment(targets.draw_color(), targets.resolve(), LoadOp::Load);
-            let mut depth = targets.depth(false);
+                None
+            };
+            let mut color = attachment(targets.draw_color(), resolve, LoadOp::Load);
+            let mut depth = if outlines || jobs {
+                targets.depth(false)
+            } else {
+                targets.unread_depth()
+            };
             // Later passes read the resolved colour and the encoded depth, so the last use of
             // the attachments themselves need not write them back to memory.
-            if index == 1 || split == self.transparent.len() {
-                if targets.msaa.is_some()
-                    && let Some(color) = &mut color
-                {
-                    color.ops.store = StoreOp::Discard;
-                }
-                if let Some(ops) = &mut depth.depth_ops {
-                    ops.store = StoreOp::Discard;
-                }
-                if let Some(ops) = &mut depth.stencil_ops {
-                    ops.store = StoreOp::Discard;
-                }
+            if last && late.is_empty() {
+                targets.drop_samples(&mut color, &mut depth);
             }
+            let (stage, slot) = match [occlusion, outlines, fog] {
+                [true, ..] => (FrameStage::Post, 10),
+                [_, true, _] => (FrameStage::Opaque, 3),
+                [_, _, true] => (FrameStage::Post, 13),
+                _ => (FrameStage::Transparent, 4),
+            };
             let desc = RenderPassDescriptor {
-                label: Some("transparents and resolve"),
+                label: Some(match (separate, stage) {
+                    (false, _) => "effects, transparents and resolve",
+                    (_, FrameStage::Transparent) => "transparents and resolve",
+                    (_, FrameStage::Opaque) => "outline and silhouette",
+                    _ if occlusion => "occlusion",
+                    _ => "fog",
+                }),
+                color_attachments: &[color],
+                depth_stencil_attachment: drawn.then_some(depth),
+                timestamp_writes: timing(slot),
+                ..Default::default()
+            };
+            let mut pass = stats.begin_pass(encoder, &desc, stage);
+            // Occlusion and fog cover the whole target, the scene keeps to its viewport.
+            let whole = |pass: &mut crate::pipeline_stats::FramePass<'_, '_>| {
+                if frame.scene.viewport_clip.is_some() {
+                    pass.set_scissor_rect(0, 0, size[0], size[1]);
+                }
+            };
+            if occlusion && let Some((ssao, ao_targets)) = ao {
+                ssao.draw(&mut pass, ao_targets);
+            }
+            if outlines {
+                pass.stage(FrameStage::Opaque);
+                clip_scene(&mut pass, size);
+                total_draws += self.draw_outlines(&mut pass, targets, gpu.cache);
+                whole(&mut pass);
+            }
+            if fog && let Some((fog, inputs)) = self.fog.as_ref().zip(targets.fog.as_ref()) {
+                pass.stage(FrameStage::Post);
+                fog.draw(&mut pass, inputs);
+                total_draws += 1;
+            }
+            if jobs {
+                clip_scene(&mut pass, size);
+                total_draws += self.draw_transparents(early, &mut pass, targets, vfx, gpu.cache);
+            }
+        }
+        if let Some((filter, inputs)) = bloom {
+            total_draws += filter.encode(encoder, inputs, timing(7), stats);
+        }
+        if !late.is_empty() {
+            let mut color = attachment(targets.draw_color(), targets.resolve(), LoadOp::Load);
+            let mut depth = targets.depth(false);
+            targets.drop_samples(&mut color, &mut depth);
+            let desc = RenderPassDescriptor {
+                label: Some("transparents after bloom"),
                 color_attachments: &[color],
                 depth_stencil_attachment: Some(depth),
-                timestamp_writes: if index == 0 { timing(4) } else { None },
+                // Timed as the transparent pass if no pass before bloom was.
+                timestamp_writes: (early.is_empty() && targets.msaa.is_none())
+                    .then(|| timing(4))
+                    .flatten(),
                 ..Default::default()
             };
             let mut pass = stats.begin_pass(encoder, &desc, FrameStage::Transparent);
             clip_scene(&mut pass, size);
-            for job in jobs {
-                pass.stage(match job.source {
-                    TransparentSource::Contributor(_) => FrameStage::Vfx,
-                    _ => FrameStage::Transparent,
-                });
-                match job.source {
-                    TransparentSource::SceneMultiply => self.scene_multiply.draw(&mut pass),
-                    TransparentSource::Material(index) => {
-                        pass.set_bind_group(0, &self.frame_groups[0], &[]);
-                        pass.set_bind_group(2, &targets.transparent_samples, &[]);
-                        self.encode_draw(
-                            &mut pass,
-                            &self.draws[index],
-                            &self.instances,
-                            DrawView::Main,
-                            gpu.cache,
-                        );
-                    }
-                    TransparentSource::Contributor(index) => {
-                        if let Some(vfx) = vfx {
-                            vfx.draw_transparent_counted(index, &mut pass);
-                        }
-                    }
-                }
-                total_draws += 1;
-            }
+            total_draws += self.draw_transparents(late, &mut pass, targets, vfx, gpu.cache);
         }
         self.post.area(gpu.queue, frame.scene.arena_ev);
         // Only the visible part of the scene counts. An empty clip keeps the last reading.
@@ -4448,10 +4583,9 @@ impl Renderer {
         self.post.update_grain(gpu.queue, frame.time.now);
         let post_group = camera_post.as_ref().unwrap_or(&targets.post);
         // The picture and the overlays share a pass: a phone's GPU would otherwise write the
-        // whole window to memory in between and read it back. Timers need a pass each.
-        let split = recording || self.explicit_timings;
+        // whole window to memory in between and read it back.
         let post_time = timing(5);
-        if split {
+        if separate {
             blit(
                 encoder,
                 "post",
@@ -4464,7 +4598,7 @@ impl Renderer {
         }
         {
             let desc = RenderPassDescriptor {
-                label: Some(if split {
+                label: Some(if separate {
                     "overlays"
                 } else {
                     "post and overlays"
@@ -4472,22 +4606,22 @@ impl Renderer {
                 color_attachments: &[attachment(
                     output,
                     None,
-                    if split {
+                    if separate {
                         LoadOp::Load
                     } else {
                         LoadOp::Clear(Color::BLACK)
                     },
                 )],
-                timestamp_writes: split.then(|| timing(6)).flatten(),
+                timestamp_writes: separate.then(|| timing(6)).flatten(),
                 ..Default::default()
             };
-            let stage = if split {
+            let stage = if separate {
                 FrameStage::Vfx
             } else {
                 FrameStage::Post
             };
             let mut pass = stats.begin_pass(encoder, &desc, stage);
-            if !split {
+            if !separate {
                 pass.set_pipeline(&self.post.pipeline);
                 pass.set_bind_group(0, post_group, &[]);
                 pass.draw(0..3, 0..1);
@@ -5017,6 +5151,8 @@ impl Renderer {
     ) -> Result<(), Error> {
         self.dynamic_jobs.clear();
         self.pose_spheres.clear();
+        self.nears_far_plane = false;
+        let far = crate::sky::FarPlane::new(frame.view_projection);
         let view = target
             .map(|target| target.view)
             .or_else(|| self.frame_view(frame));
@@ -5192,6 +5328,9 @@ impl Renderer {
                             if !reaches_a_view(&clearance, program.reach, cascades) {
                                 continue;
                             }
+                            self.nears_far_plane |= clearance[0] + program.reach[0] >= 0.
+                                && far.touches_sphere(center, radius + program.reach[0])
+                                && program.draws_opaque();
                             clearance
                         }
                         None => [f32::INFINITY; VIEWS],
@@ -5328,6 +5467,13 @@ impl Renderer {
                         if !reaches_a_view(&clearance, job.reach, cascades) {
                             continue;
                         }
+                        self.nears_far_plane |= clearance[0] + job.reach[0] >= 0.
+                            && far.touches_sphere(job.center, job.radius + job.reach[0])
+                            && {
+                                let (model, mesh, primitive, ..) = job.key;
+                                let mesh = &self.models[&model].1.meshes[mesh];
+                                self.programs[mesh.primitives[primitive].program].draws_opaque()
+                            };
                         clearance
                     }
                     None => [f32::INFINITY; VIEWS],
@@ -5964,6 +6110,69 @@ impl Renderer {
         self.draw_view(pass, phase, &self.instances, DrawView::Main, cache)
     }
 
+    fn draw_outlines(
+        &self,
+        pass: &mut FramePass<'_, '_>,
+        targets: &Targets,
+        cache: Option<&PipelineCache>,
+    ) -> usize {
+        pass.set_bind_group(0, &self.frame_groups[0], &[]);
+        pass.set_bind_group(2, &targets.samples, &[]);
+        self.draw(cache, pass, MaterialPhase::Outline)
+            + self.draw(cache, pass, MaterialPhase::Silhouette)
+    }
+
+    fn reads_scene_depth(&self, job: &TransparentJob) -> bool {
+        let TransparentSource::Material(index) = job.source else {
+            return false;
+        };
+        let (model, mesh, primitive, ..) = self.draws[index].key;
+        let part = &self.models[&model].1.meshes[mesh].primitives[primitive];
+        self.programs[part.program].reads_scene_depth
+    }
+
+    /// Draws the transparent jobs in their order and returns how many there were.
+    fn draw_transparents<'p>(
+        &self,
+        jobs: &[TransparentJob],
+        pass: &mut FramePass<'_, 'p>,
+        targets: &Targets,
+        vfx: Option<&'p dyn PassContributor>,
+        cache: Option<&PipelineCache>,
+    ) -> usize {
+        if !jobs.is_empty() && self.format.depth.has_stencil_aspect() {
+            // A new pass starts at zero, and a contributor counts on it. Here opaque parts and
+            // outlines may have been drawn before.
+            pass.set_stencil_reference(0);
+        }
+        for job in jobs {
+            pass.stage(match job.source {
+                TransparentSource::Contributor(_) => FrameStage::Vfx,
+                _ => FrameStage::Transparent,
+            });
+            match job.source {
+                TransparentSource::SceneMultiply => self.scene_multiply.draw(pass),
+                TransparentSource::Material(index) => {
+                    pass.set_bind_group(0, &self.frame_groups[0], &[]);
+                    pass.set_bind_group(2, &targets.transparent_samples, &[]);
+                    self.encode_draw(
+                        pass,
+                        &self.draws[index],
+                        &self.instances,
+                        DrawView::Main,
+                        cache,
+                    );
+                }
+                TransparentSource::Contributor(index) => {
+                    if let Some(vfx) = vfx {
+                        vfx.draw_transparent_counted(index, pass);
+                    }
+                }
+            }
+        }
+        jobs.len()
+    }
+
     /// Shadow draws carry the cascade whose bounds their instances passed.
     fn draw_cascade(
         &self,
@@ -6076,6 +6285,37 @@ impl Renderer {
         part.index_format.hash(&mut mark);
         indices.hash(&mut mark);
         Some(mark)
+    }
+
+    /// The fragment entry points that draw a model's opaque parts, one for each part and pass.
+    #[doc(hidden)]
+    pub fn opaque_fragments(&self, id: ModelId) -> Vec<&'static str> {
+        (self.models.get(&id.0).into_iter())
+            .flat_map(|(_, model)| &model.meshes)
+            .flat_map(|mesh| &mesh.primitives)
+            .flat_map(|part| &self.programs[part.program].pipelines)
+            .filter(|pipeline| pipeline.state.phase == MaterialPhase::Opaque)
+            .filter_map(|pipeline| pipeline.state.fragment)
+            .collect()
+    }
+
+    /// Whether a sky of the last frame waited for the opaque parts.
+    #[doc(hidden)]
+    pub fn drew_sky_last(&self) -> bool {
+        self.sky_last()
+    }
+
+    /// Whether the sky can wait until the opaque parts are drawn, and then fill only what they
+    /// left free. The picture is the same as with the sky below them.
+    fn sky_last(&self) -> bool {
+        let start = self
+            .draws
+            .partition_point(|d| d.phase < MaterialPhase::Opaque);
+        let stop = self
+            .draws
+            .partition_point(|d| d.phase <= MaterialPhase::Opaque);
+        let mut opaque = self.draws[start..stop].iter();
+        !self.nears_far_plane && opaque.all(|draw| self.programs[draw.program].hides_sky)
     }
 
     fn draw_view(
@@ -6194,7 +6434,7 @@ impl Renderer {
         mask.valid.then_some(&mask.image)
     }
 
-    fn pass_labels(&self) -> [&'static str; 13] {
+    fn pass_labels(&self) -> [&'static str; PASS_NAMES.len()] {
         let mut labels = PASS_NAMES;
         if self.ssao.as_ref().is_some_and(|ao| ao.horizon.is_some()) {
             labels[9] = "GTAO estimate";
@@ -6230,16 +6470,17 @@ impl Renderer {
         let staging = std::mem::replace(&mut t.staging, next);
         let mapped = staging.clone();
         let pool = t.pool.clone();
-        let outlined = t.outlined;
+        let used = t.uses();
         let period = f64::from(gpu.queue.get_timestamp_period());
         staging.slice(..).map_async(MapMode::Read, move |result| {
             if result.is_ok() {
                 if let Ok(data) = mapped.slice(..).get_mapped_range() {
-                    for (name, pair) in labels
+                    for (index, (name, pair)) in labels
                         .into_iter()
                         .zip(bytemuck::cast_slice::<_, u64>(&data).as_chunks::<2>().0)
+                        .enumerate()
                     {
-                        if pair[1] != 0 && pair[0] != 0 && (outlined || name != OUTLINE_PASS) {
+                        if pair[1] != 0 && pair[0] != 0 && used & (1u32 << index) != 0 {
                             amper_debug::pass(
                                 frame,
                                 name,
@@ -8629,6 +8870,48 @@ impl Targets {
         self.msaa.as_ref().map(|_| &self.color)
     }
 
+    /// Depth for a pass that neither tests nor changes it. It keeps its contents.
+    fn unread_depth(&self) -> RenderPassDepthStencilAttachment<'_> {
+        RenderPassDepthStencilAttachment {
+            view: &self.depth,
+            depth_ops: None,
+            stencil_ops: None,
+        }
+    }
+
+    /// For the last pass over the scene: its samples and depth stay in the tiles.
+    fn drop_samples(
+        &self,
+        color: &mut Option<RenderPassColorAttachment<'_>>,
+        depth: &mut RenderPassDepthStencilAttachment<'_>,
+    ) {
+        if self.msaa.is_some()
+            && let Some(color) = color
+        {
+            color.ops.store = StoreOp::Discard;
+        }
+        // Without operations nothing in the pass looks at what the attachment holds, and a clear
+        // is the only load that costs nothing.
+        let unread = depth.depth_ops.is_none();
+        depth.depth_ops = Some(Operations {
+            load: if unread {
+                LoadOp::Clear(1.0)
+            } else {
+                LoadOp::Load
+            },
+            store: StoreOp::Discard,
+        });
+        depth.stencil_ops =
+            (self.depth.texture().format().has_stencil_aspect()).then_some(Operations {
+                load: if unread {
+                    LoadOp::Clear(0)
+                } else {
+                    LoadOp::Load
+                },
+                store: StoreOp::Discard,
+            });
+    }
+
     fn depth(&self, clear: bool) -> RenderPassDepthStencilAttachment<'_> {
         RenderPassDepthStencilAttachment {
             view: &self.depth,
@@ -8741,12 +9024,11 @@ pub(crate) fn blit(
     pass.draw(0..3, 0..1);
 }
 
-const OUTLINE_PASS: &str = "Outline/silhouette";
-const PASS_NAMES: [&str; 13] = [
+const PASS_NAMES: [&str; 15] = [
     "Shadow",
     "Opaque",
     "Scene depth",
-    OUTLINE_PASS,
+    "Outline/silhouette",
     "Transparent/resolve",
     "Post",
     "UI",
@@ -8756,6 +9038,8 @@ const PASS_NAMES: [&str; 13] = [
     "SSAO composite",
     "Capture mask",
     "Camera effects",
+    "Fog",
+    "Opaque snapshot",
 ];
 
 struct Timings {
@@ -8763,14 +9047,14 @@ struct Timings {
     allocated: usize,
     limit: usize,
     live: bool,
-    /// Whether the frame had an outline pass. Its slot keeps an older frame's times otherwise.
-    outlined: bool,
+    /// The slots this frame has a pass for, one bit each. The others keep an older frame's times.
+    used: std::sync::atomic::AtomicU32,
     query: QuerySet,
     buffer: Buffer,
     staging: Buffer,
     count: u32,
     #[cfg(not(target_arch = "wasm32"))]
-    active: [bool; 13],
+    active: [bool; PASS_NAMES.len()],
 }
 
 impl Timings {
@@ -8797,6 +9081,8 @@ impl Timings {
             _ssao,
             _mask,
             false,
+            true,
+            true,
         ];
         let bytes = u64::from(count) * 8;
         device
@@ -8807,7 +9093,7 @@ impl Timings {
                 allocated: 1,
                 limit: 4,
                 live: false,
-                outlined: true,
+                used: Default::default(),
                 query: device.create_query_set(&QuerySetDescriptor {
                     label: Some("scene pass timestamps"),
                     ty: QueryType::Timestamp,
@@ -8826,7 +9112,13 @@ impl Timings {
             })
     }
 
+    fn uses(&self) -> u32 {
+        self.used.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     fn pass(&self, index: u32) -> RenderPassTimestampWrites<'_> {
+        self.used
+            .fetch_or(1 << index, std::sync::atomic::Ordering::Relaxed);
         RenderPassTimestampWrites {
             query_set: &self.query,
             beginning_of_pass_write_index: Some(index * 2),
@@ -8857,12 +9149,14 @@ impl Timings {
             names[9] = "GTAO estimate";
             names[10] = "GTAO composite";
         }
+        let used = self.uses();
         let result = names
             .into_iter()
             .zip(query.as_chunks::<2>().0)
             .zip(self.active)
-            .filter(|((label, _), enabled)| *enabled && (self.outlined || *label != OUTLINE_PASS))
-            .map(|((label, times), _)| {
+            .enumerate()
+            .filter(|(index, (_, enabled))| *enabled && used & (1u32 << *index) != 0)
+            .map(|(_, ((label, times), _))| {
                 (
                     label,
                     times[1].saturating_sub(times[0]) as f64 * period / 1_000_000.0,

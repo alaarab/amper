@@ -10,6 +10,12 @@ fn emissive_surface(v: Fragment) -> StockSurface {
     return stock_shading(v, emissive_surface(v));
 }
 
+// `emissive_forward` for a material that is never cut out: see `amper_opaque_forward`.
+@fragment fn amper_opaque_emissive(v: Fragment, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    if surface.mode.x > 0.0 { return amper_solid_pbr(v, front, pbr_base(v)); }
+    return amper_solid_lit(v, emissive_surface(v), false);
+}
+
 fn emissive_debug_terms(v: Fragment, front: bool) -> DebugTerms {
     if surface.mode.x > 0.0 { return pbr_terms(v, front, pbr_base(v)); }
     return stock_terms(v, emissive_surface(v));

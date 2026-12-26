@@ -615,17 +615,18 @@ impl Pass {
             min_filter: FilterMode::Linear,
             ..Default::default()
         });
-        let pipeline = crate::post::fullscreen_with_state(
+        // Works before the opaque parts, on cleared depth, and after them.
+        let pipeline = crate::post::fullscreen_tested(
             PipelineCtx::with_cache(device, &gpu.collector, gpu.cache),
             "sky",
             concat!(
                 include_str!("../shaders/fullscreen.wgsl"),
                 include_str!("../shaders/sky.wgsl")
             ),
-            "background",
+            ("behind", "background"),
             &layout,
-            (preset.samples(), Some(depth)),
-            preset.color_format().into(),
+            (preset.samples(), Some((depth, CompareFunction::LessEqual))),
+            &[Some(preset.color_format().into())],
         );
         Self {
             pipeline,
@@ -835,6 +836,40 @@ impl Pass {
     }
 }
 
+/// The part of a camera's view whose depth can round to that of the far plane, where a sky drawn
+/// last would cover it. In an ordinary view that is the last percent of the distance or less. A
+/// camera whose far plane is a million times farther than its near plane loses half of it.
+pub(crate) struct FarPlane(glam::DVec4);
+
+impl FarPlane {
+    pub(crate) fn new(view_projection: glam::Mat4) -> Self {
+        let clip = view_projection.as_dmat4();
+        // The smallest steps of a depth near one, some for the arithmetic of the vertex stage.
+        let nearly = 1. - f64::powi(2., -20);
+        // Not negative where the depth, z over w, is at least that.
+        Self(clip.row(2) - clip.row(3) * nearly)
+    }
+
+    /// Whether part of a sphere may lie there. A bound that is not finite does.
+    pub(crate) fn touches_sphere(&self, center: Vec3, radius: f32) -> bool {
+        let reach = self.0.truncate().length() * f64::from(radius);
+        self.touches(center, reach)
+    }
+
+    /// Whether part of a box may lie there, given by its corners and grown by `margin`.
+    pub(crate) fn touches_box(&self, min: Vec3, max: Vec3, margin: f32) -> bool {
+        let normal = self.0.truncate();
+        let half = (max - min).as_dvec3() * 0.5;
+        let reach = normal.abs().dot(half) + normal.length() * f64::from(margin);
+        self.touches((min + max) * 0.5, reach)
+    }
+
+    fn touches(&self, center: Vec3, reach: f64) -> bool {
+        let clear = self.0.dot(center.as_dvec3().extend(1.)) + reach < 0.;
+        !clear
+    }
+}
+
 /// Whether the sun is over 15 degrees from where it was for a bake. A whole day in half
 /// a minute moves it less than that in the frames one bake takes.
 fn sun_cut(baked: Vec3, sun: Vec3) -> bool {
@@ -902,6 +937,42 @@ mod tests {
         Ok(pollster::block_on(
             adapter.request_device(&DeviceDescriptor::default()),
         )?)
+    }
+    #[test]
+    fn only_what_nears_the_far_plane_touches_it() {
+        use glam::camera::rh::{proj::directx, view};
+        let eye = Vec3::new(30., 20., 50.);
+        let look = view::look_at_mat4(eye, Vec3::ZERO, Vec3::Y);
+        let ahead = -eye.normalize();
+        let perspective = |near, far| directx::perspective(1., 1.6, near, far) * look;
+        let flat = |near, far| directx::orthographic(-20., 20., -10., 10., near, far) * look;
+        for (clip, far, clear) in [
+            (perspective(0.1, 500.), 500., 495.),
+            (perspective(0.5, 5000.), 5000., 4900.),
+            (perspective(0.01, 100_000.), 100_000., 5000.),
+            (flat(0.1, 500.), 500., 499.9),
+        ] {
+            let plane = FarPlane::new(clip);
+            // One metre thick, and one metre short of the distance.
+            let touches = |distance: f32| {
+                let center = eye + ahead * (distance - 1.);
+                let sphere = plane.touches_sphere(center, 1.);
+                assert_eq!(sphere, plane.touches_box(center, center, 1.));
+                sphere
+            };
+            assert!(!touches(clear), "{far}");
+            assert!(touches(far), "{far}");
+            assert!(touches(far * 1.1), "{far}");
+            assert!(!touches(-far), "behind the camera, {far}");
+        }
+        let far = FarPlane::new(perspective(0.1, 500.));
+        assert!(far.touches_sphere(Vec3::ZERO, f32::INFINITY));
+        assert!(far.touches_sphere(Vec3::NAN, 1.));
+        assert!(FarPlane::new(glam::Mat4::ZERO).touches_sphere(Vec3::ZERO, 1.));
+        // Without a far plane only the depths that round to one count.
+        let endless = FarPlane::new(directx::perspective_infinite(1., 1.6, 0.1) * look);
+        assert!(!endless.touches_sphere(Vec3::ZERO, 1.));
+        assert!(endless.touches_sphere(eye + ahead * 200_000., 1.));
     }
     #[test]
     fn only_a_cut_to_another_hour_skips_the_spread_bake() {

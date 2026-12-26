@@ -4464,7 +4464,7 @@ fn bright_ui_has_no_bloom_halo() -> Result<(), Error> {
 }
 
 #[test]
-fn a_frame_without_outlines_skips_their_pass_and_repeats_exactly() -> Result<(), Error> {
+fn outlines_need_no_pass_of_their_own_and_leave_no_trace() -> Result<(), Error> {
     const OUTLINED: ModelId = ModelId(0xffa0);
     let (device, queue) = device()?;
     let gpu = GpuCx::new(&device, &queue);
@@ -4487,7 +4487,8 @@ fn a_frame_without_outlines_skips_their_pass_and_repeats_exactly() -> Result<(),
         let first = frame(&gpu, &mut renderer, &plain, 0.)?;
         let passes = renderer.frame_stats().passes;
         let other = frame(&gpu, &mut renderer, &outlined, 0.)?;
-        assert_eq!(renderer.frame_stats().passes, passes + 1);
+        // Nothing reads the scene depth, so the opaque pass draws them.
+        assert_eq!(renderer.frame_stats().passes, passes);
         assert!(first != other);
         // The attachments are not written back, so nothing of the last frame can show.
         assert!(first == frame(&gpu, &mut renderer, &plain, 0.)?);

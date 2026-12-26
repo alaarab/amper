@@ -871,12 +871,13 @@ impl Graph {
             .split_once("    let stamp = project_decals(receiver,")
             .ok_or("Missing PBR hook")?;
         let (_, after) = rest.split_once('\n').ok_or("Missing decal call")?;
+        let mut before = before.to_owned();
+        for (stock, graph) in crate::geometry::STOCK_ENTRIES {
+            before = before.replace(stock, graph);
+        }
         module.source = format!(
             "{}{}{}\n{}",
-            before.replace(
-                "return stock_forward(v, front);",
-                "return pbr_forward(v, front);"
-            ),
+            before,
             code,
             after,
             include_str!("graph_noise.wgsl")

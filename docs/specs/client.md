@@ -226,6 +226,37 @@ maximum render scale and resized only when the window resizes; dynamic resolutio
 Passes 4, 5, 9 and 10 take contributors (`trait PassContributor`, 10.2): `amper_vfx` and `amper_ui` register their batches;
 the renderer owns the order.
 
+A fragment shader with a `discard` makes a tile-based GPU settle depth only after shading. So the stock programs for
+materials without an alpha cutoff name entry points that never reach one: `amper_opaque_forward`,
+`amper_opaque_emissive` and `amper_opaque_normals`. Cut-out materials, and every module a game registers with
+`forward`, keep the test. A `RenderSetup::stock_material` hook sees `forward`. If it edits the cut-out path in
+`default_material.wgsl`, its programs keep `forward` too. Preview targets, diffuse scattering and debug views share
+one pipeline between both.
+
+The sky is the last draw of the opaque pass, on the far plane, unless an opaque draw of the frame does not hide what is
+behind it (no depth write, a blend state, a partial colour mask, another depth compare than `Less` or `LessEqual`, a
+depth bias, `frag_depth`, a vertex entry point of the game), or the bounds of one come so near the far plane that its
+depth may round to that of the plane. In a usual view that is the last percent of the distance or less.
+
+A tile-based GPU loads and stores every attachment at the borders of a pass, so a frame only begins the passes it has
+something to draw in. The MSAA resolve has no pass of its own: the last pass that draws the scene does it, and drops
+the samples. If that is a pass without access to the samples' resolve target, such as reflections, a pass without
+depth follows.
+
+Occlusion, outlines and silhouettes, fog and the transparent parts share one pass, in this order. The occlusion
+estimate, the fog grid and `PassContributor::before_transparents` are recorded before it. A contributor with an
+`opaque_snapshot` splits it before the transparent parts, and so does bloom before the draws of the overlay queue. The
+fullscreen draws in it have the scene's depth attached but do not test it. While pass timers run, each step keeps a
+pass of its own.
+
+That pass exists only because shaders cannot read the depth the opaque pass still writes. When nothing in the frame
+reads the scene depth, there is no copy of it, and the opaque pass itself draws the outlines and the transparent parts
+and resolves. Readers are occlusion, fog, reflections, camera effects, the capture mask, transparent materials whose
+source names `scene_depth` or declares a binding in any group but 0 and 1, and contributors that return true from
+`PassContributor::reads_scene_depth`, which is the default. `amper_vfx` returns true for ground quads, soft particles,
+GPU particles and quad shaders that may read it, `amper_ui` for world UI that the scene can hide. Reflections, diffuse
+scattering and an `opaque_snapshot` also keep the later passes apart.
+
 #### Shadow fitting
 
 `RenderSetup::set_shadow_settings(preset, ShadowSettings)` chooses how the shadow map is fitted. By default the
@@ -1851,8 +1882,9 @@ For matched runs, use the same steady frame range from one replay. Read `draws` 
 `state_calls` counts the pipeline, bind group, vertex buffer, index buffer and stencil reference calls the draw
 recorders make; `state_calls_forwarded` counts those that reach wgpu, because a pass skips a call that repeats what
 it already has bound. `FrameStats::passes`, which has no column, counts the render passes of a frame. One without
-outlines or silhouettes has no pass for them. The final picture and the overlays share a pass, except while pass
-timers run: these need a pass each.
+outlines, silhouettes, fog, occlusion or transparent parts has no pass for them, and otherwise they share one (3.1). `attachment_loads` and
+`attachment_stores` count the attachments those passes read from memory and write to it, resolve targets included. The
+final picture and the overlays share a pass too. While pass timers run, each step has its own.
 `uniform_bytes` and `instance_bytes` cover frame buffer writes, while `palette_bytes` covers skin matrices.
 The `render_*_ms` columns measure CPU preparation and command encoding. Depth and outlines count toward opaque,
 and fullscreen effects count toward post. `render_finish_ms` is closing the frame's command encoder and

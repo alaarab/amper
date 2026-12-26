@@ -614,6 +614,30 @@ pub(crate) fn fullscreen_targets(
     (samples, depth): (u32, Option<TextureFormat>),
     targets: &[Option<ColorTargetState>],
 ) -> RenderPipeline {
+    fullscreen_tested(
+        ctx,
+        label,
+        source,
+        ("fullscreen", fragment),
+        layout,
+        (
+            samples,
+            depth.map(|format| (format, CompareFunction::Always)),
+        ),
+        targets,
+    )
+}
+
+/// A full-screen pass with a vertex entry of its own, which places it in depth.
+pub(crate) fn fullscreen_tested(
+    ctx: crate::pipeline_stats::PipelineCtx<'_>,
+    label: &str,
+    source: &str,
+    (vertex, fragment): (&str, &str),
+    layout: &BindGroupLayout,
+    (samples, depth): (u32, Option<(TextureFormat, CompareFunction)>),
+    targets: &[Option<ColorTargetState>],
+) -> RenderPipeline {
     let device = ctx.device;
     let module = ctx.create_shader_module(ShaderModuleDescriptor {
         label: Some(label),
@@ -631,7 +655,7 @@ pub(crate) fn fullscreen_targets(
             layout: Some(&layout),
             vertex: VertexState {
                 module: &module,
-                entry_point: Some("fullscreen"),
+                entry_point: Some(vertex),
                 buffers: &[],
                 compilation_options: Default::default(),
             },
@@ -642,10 +666,10 @@ pub(crate) fn fullscreen_targets(
                 compilation_options: Default::default(),
             }),
             primitive: PrimitiveState::default(),
-            depth_stencil: depth.map(|format| DepthStencilState {
+            depth_stencil: depth.map(|(format, compare)| DepthStencilState {
                 format,
                 depth_write_enabled: Some(false),
-                depth_compare: Some(CompareFunction::Always),
+                depth_compare: Some(compare),
                 stencil: StencilState::default(),
                 bias: DepthBiasState::default(),
             }),

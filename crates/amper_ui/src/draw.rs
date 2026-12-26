@@ -278,10 +278,19 @@ impl Instance {
         self.colour = top;
         self.border = bottom;
     }
+
+    /// Whether the scene may hide this quad, for world UI.
+    pub(crate) fn hidden_by_scene(&self) -> bool {
+        self.parameters[3] >= 0.0
+    }
 }
 
 #[cfg(test)]
 impl Instance {
+    pub(crate) fn show_through_scene(&mut self) {
+        self.parameters[3] = -1.0;
+    }
+
     pub(crate) fn glyph_pixels(&self, pages: &[&[u8]]) -> Vec<Vec<f32>> {
         let [kind, page, radius, _] = self.parameters;
         let [x, y, right, bottom] = self.uv.map(|v| (v * GLYPH_SIDE as f32) as usize);

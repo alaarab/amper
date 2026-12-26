@@ -25,6 +25,7 @@ impl Renderer {
         let cascades = visibility.map_or(0, |v| v.count + v.faces);
         let depth_axis = crate::TransparentDraw::depth_axis(frame.view_projection, frame.view);
         let distance = visibility.and_then(|v| v.eye.zip(v.draw_distance));
+        let far = crate::sky::FarPlane::new(frame.view_projection);
         let mut slot = 0;
         for entry in &frame.scene.multimeshes {
             let id = entry.model;
@@ -46,6 +47,21 @@ impl Renderer {
                 self.format.preset,
                 distance,
             );
+            let slack = (model.meshes.iter())
+                .flat_map(|mesh| &mesh.primitives)
+                .map(|primitive| &self.programs[primitive.program])
+                .filter(|program| program.draws_opaque())
+                .map(|program| program.reach[0])
+                .reduce(f32::max);
+            if let Some(slack) = slack {
+                // The visible ranges are those of chunks, in the same order.
+                let mut visible = self.scatter_ranges.iter().peekable();
+                self.nears_far_plane |= entry.mesh.chunks.iter().any(|chunk| {
+                    let start = chunk.range.start;
+                    (visible.next_if(|(range, _)| range.start == start)).is_some()
+                        && far.touches_box(chunk.min, chunk.max, slack)
+                });
+            }
             for (index, mesh) in model.meshes.iter().enumerate() {
                 if !levels.contains(&Some(mesh.lod)) {
                     continue;
