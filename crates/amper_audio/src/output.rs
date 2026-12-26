@@ -592,8 +592,11 @@ pub(crate) mod offline {
                 Settings::Offline => Ok((Self::Offline(None), 48_000)),
                 #[cfg(not(test))]
                 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
-                Settings::Device => Speaker::setup(Box::new(crate::device::System::default()))
-                    .map(|(speaker, rate)| (Self::Device(speaker), rate)),
+                Settings::Device => {
+                    let (speaker, rate) =
+                        Speaker::setup(Box::new(crate::device::System::default()));
+                    Ok((Self::Device(speaker), rate))
+                }
                 #[cfg(not(test))]
                 #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
                 Settings::Device => Speaker::setup(Default::default(), size)
@@ -601,7 +604,8 @@ pub(crate) mod offline {
                 #[cfg(test)]
                 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
                 Settings::Given(driver) => {
-                    Speaker::setup(driver).map(|(speaker, rate)| (Self::Device(speaker), rate))
+                    let (speaker, rate) = Speaker::setup(driver);
+                    Ok((Self::Device(speaker), rate))
                 }
             }
         }

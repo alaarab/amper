@@ -846,6 +846,8 @@ impl Audio {
 
     /// Enables native device output or prepares browser output for [Self::unlock].
     /// Call during initialization, before loading banks or playing cues.
+    /// On a computer without a sound device it succeeds too, and sound begins once there is one; see
+    /// `Audio::has_output`.
     pub fn enable_output(&mut self) -> Result<(), Error> {
         amper_client_core::heap_scope!(Audio);
         if self.wants_output {

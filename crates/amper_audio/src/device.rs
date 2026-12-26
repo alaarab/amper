@@ -28,6 +28,8 @@ const CHECK: Duration = Duration::from_millis(500);
 const PATIENT_CHECK: Duration = Duration::from_secs(5);
 /// A minute of `CHECK`.
 const EAGER_CHECKS: u32 = 120;
+/// The rate to mix at until there is a device.
+const RATE: u32 = 48_000;
 /// How long to wait for a closed stream to give the renderer back. If it takes longer, the next check has it.
 const RETURN: Duration = Duration::from_millis(200);
 
@@ -202,6 +204,11 @@ impl Keeper {
             // The game stands still, perhaps on a sleeping computer: leave the hardware alone.
             return self.wait();
         }
+        self.attempt()
+    }
+
+    /// Opens the default device. Returns the time to the next check.
+    fn attempt(&mut self) -> Duration {
         match self.open() {
             Ok(()) => {
                 if self.missing > 0 {
@@ -230,13 +237,9 @@ impl Keeper {
     }
 
     #[cfg(not(test))]
-    fn run(mut self, first: SyncSender<Result<(), Error>>) {
-        let opened = self.open();
-        let failed = opened.is_err();
-        if first.send(opened).is_err() || failed {
-            return;
-        }
-        let mut wait = CHECK;
+    fn run(mut self, tried: SyncSender<()>) {
+        let mut wait = self.attempt();
+        let _ = tried.send(());
         loop {
             std::thread::park_timeout(wait);
             if self.shared.stop.load(Ordering::SeqCst) {
@@ -260,30 +263,25 @@ pub(crate) struct Speaker {
 }
 
 impl Speaker {
-    /// Finds the device. Returns the rate to mix at.
-    ///
-    /// # Errors
-    /// Fails without a device.
-    pub fn setup(mut driver: Box<dyn Driver>) -> Result<(Self, u32), Error> {
-        let rate = driver.find()?.rate;
-        Ok((
-            Self {
-                shared: Arc::default(),
-                rate,
-                driver: Some(driver),
-                #[cfg(not(test))]
-                thread: None,
-                #[cfg(test)]
-                keeper: None,
-            },
+    /// Finds the device. Returns the rate to mix at, which can change with the device.
+    pub fn setup(mut driver: Box<dyn Driver>) -> (Self, u32) {
+        let rate = driver.find().map_or(RATE, |found| found.rate);
+        let speaker = Self {
+            shared: Arc::default(),
             rate,
-        ))
+            driver: Some(driver),
+            #[cfg(not(test))]
+            thread: None,
+            #[cfg(test)]
+            keeper: None,
+        };
+        (speaker, rate)
     }
 
-    /// Opens the device and waits until it plays.
+    /// Opens the device and waits until it plays. Without one, starts to look for it.
     ///
     /// # Errors
-    /// Fails if the device does not open.
+    /// Fails if the thread cannot start.
     ///
     /// # Panics
     /// The speaker starts once.
@@ -292,20 +290,21 @@ impl Speaker {
         let keeper = Keeper::new(driver, Arc::clone(&self.shared), renderer, self.rate);
         #[cfg(not(test))]
         {
-            let (first, opened) = sync_channel(1);
+            let (tried, first) = sync_channel(1);
             let thread = std::thread::Builder::new()
                 .name("sound device".into())
-                .spawn(move || keeper.run(first))
+                .spawn(move || keeper.run(tried))
                 .map_err(|error| {
                     cpal::Error::with_message(ErrorKind::ResourceExhausted, error.to_string())
                 })?;
             self.thread = Some(thread.thread().clone());
-            opened.recv().unwrap_or(Err(Error::NoDefaultOutputDevice))
+            let _ = first.recv();
         }
         #[cfg(test)]
         {
-            self.keeper.insert(Box::new(keeper)).open()
+            self.keeper.insert(Box::new(keeper)).attempt();
         }
+        Ok(())
     }
 
     /// Whether a device plays. Call it once a frame: without frames nobody looks for a missing device.
@@ -591,6 +590,29 @@ mod tests {
         check(&mut audio);
         frame(&mut audio, 3.1);
         assert!(audio.has_output());
+        assert!(fake.hear().unwrap()[255] > 0.1);
+    }
+
+    #[test]
+    fn a_game_started_without_a_device_plays_on_the_first_one() {
+        let fake = Fake::default();
+        let mut audio = audio(&fake);
+        assert!(!audio.has_output());
+        play(&mut audio, "hum", Emit::Ui);
+        audio.music(audio.sound("theme"), 0.0);
+        let shot = audio.sound("shot").unwrap();
+        assert!(audio.play(shot, Emit::Ui, &PlayParams::default()).is_none());
+        frame(&mut audio, 1.0);
+        check(&mut audio);
+        assert!(fake.hear().is_none());
+
+        fake.plug("headset", 44_100);
+        frame(&mut audio, 2.0);
+        check(&mut audio);
+        frame(&mut audio, 2.1);
+        assert!(audio.has_output());
+        assert!(audio.music_layers()[0].is_some());
+        assert_eq!(audio.active_voices(Bus::Master), 1);
         assert!(fake.hear().unwrap()[255] > 0.1);
     }
 
