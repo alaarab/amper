@@ -31,8 +31,7 @@ pub fn read_asset(app: &android_activity::AndroidApp, path: &str) -> io::Result<
 /// returns where it is. The first call after an install or update copies, and deletes the copies
 /// of the version before. Later calls only look. The files are not part of the user's backup.
 ///
-/// Threads may call it at the same time. Two processes of one app must not copy the same file at
-/// the same time.
+/// Threads and processes of the app may call it at the same time.
 ///
 /// # Errors
 ///
@@ -48,18 +47,34 @@ pub fn unpack_asset(app: &android_activity::AndroidApp, path: &str) -> io::Resul
     let dir = files.with_file_name("no_backup").join("amper-assets");
     let installed = package::installed(app).map_err(|error| io::Error::other(error.to_string()))?;
     let len = asset.length() as u64;
-    copy_once(&dir, &installed.to_string(), path, len, &mut asset)
+    copy_once(&dir, installed, path, len, &mut asset)
 }
 
-/// Copies `source` to `dir/version/path` unless it is there, and deletes all other versions.
+/// Where this process writes a file before it gets its name, apart from the finished ones, which
+/// can have any name.
+fn part_of(dir: &Path) -> PathBuf {
+    dir.join("copying").join(std::process::id().to_string())
+}
+
+/// A copy that nothing was written to for this long belongs to a process that is gone.
+const ABANDONED: std::time::Duration = std::time::Duration::from_secs(600);
+
+fn abandoned(file: &fs::DirEntry) -> bool {
+    file.metadata()
+        .and_then(|file| file.modified())
+        // wall-clock: the age of a file on disk
+        .is_ok_and(|written| written.elapsed().is_ok_and(|age| age > ABANDONED))
+}
+
+/// Copies `source` to `dir/version/path` unless it is there, and deletes older versions.
 fn copy_once(
     dir: &Path,
-    version: &str,
+    version: i64,
     path: &str,
     len: u64,
     source: &mut impl Read,
 ) -> io::Result<PathBuf> {
-    // Two threads must not write the same file.
+    // The threads of a process share one unfinished file.
     static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
     let _one = ONE_AT_A_TIME
         .lock()
@@ -72,19 +87,26 @@ fn copy_once(
         return Err(io::Error::new(io::ErrorKind::InvalidInput, path.to_owned()));
     }
     // First, so that an update finds the room its copies take.
-    for old in fs::read_dir(dir).into_iter().flatten().flatten() {
-        if old.file_name() != version {
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let other = name.to_str().and_then(|name| name.parse::<i64>().ok());
+        if other.is_some_and(|other| other < version) {
             // A version that stays costs storage, not the game.
-            let _ = fs::remove_dir_all(old.path());
+            let _ = fs::remove_dir_all(entry.path());
         }
     }
-    let copy = dir.join(version).join(path);
+    let part = part_of(dir);
+    let parts = part.parent().expect("inside dir");
+    for entry in fs::read_dir(parts).into_iter().flatten().flatten() {
+        if abandoned(&entry) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+    let copy = dir.join(version.to_string()).join(path);
     if fs::metadata(&copy).is_ok_and(|file| file.is_file() && file.len() == len) {
         return Ok(copy);
     }
-    let mut part = copy.clone().into_os_string();
-    part.push(".part");
-    let part = PathBuf::from(part);
+    fs::create_dir_all(parts)?;
     fs::create_dir_all(copy.parent().expect("inside dir"))?;
     // The name appears only once every byte is stored, so a copy that was cut off is never read.
     let copied = write_all(&part, len, source).and_then(|()| fs::rename(&part, &copy));
@@ -445,18 +467,18 @@ mod copy_tests {
         // More than one piece.
         let first = vec![3u8; 700_000];
         let len = first.len() as u64;
-        let copy = copy_once(&dir.0, "1", PATH, len, &mut first.as_slice()).unwrap();
+        let copy = copy_once(&dir.0, 1, PATH, len, &mut first.as_slice()).unwrap();
         assert!(copy.ends_with(PATH), "{}", copy.display());
         assert!(fs::read(&copy).unwrap() == first);
         // The second call reads nothing from the package.
-        let again = copy_once(&dir.0, "1", PATH, len, &mut io::empty()).unwrap();
+        let again = copy_once(&dir.0, 1, PATH, len, &mut io::empty()).unwrap();
         assert_eq!(again, copy);
-        let other = copy_once(&dir.0, "1", "map.zpak", 2, &mut &[1u8, 2][..]).unwrap();
+        let other = copy_once(&dir.0, 1, "map.zpak", 2, &mut &[1u8, 2][..]).unwrap();
         assert_eq!(dir.files().len(), 2, "one file does not push out another");
 
         // An update can hold a file of the same length. It takes the place of the old copies.
         let second = vec![4u8; first.len()];
-        let new = copy_once(&dir.0, "2", PATH, len, &mut second.as_slice()).unwrap();
+        let new = copy_once(&dir.0, 2, PATH, len, &mut second.as_slice()).unwrap();
         assert!(fs::read(&new).unwrap() == second);
         assert_eq!(dir.files(), [new]);
         assert!(!copy.exists() && !other.exists());
@@ -467,34 +489,73 @@ mod copy_tests {
         let dir = Dir::new("copy-cut-off");
         let bytes = [7u8; 100];
         // The package ends early, as when reading it fails.
-        assert!(copy_once(&dir.0, "1", PATH, 100, &mut &bytes[..60]).is_err());
+        assert!(copy_once(&dir.0, 1, PATH, 100, &mut &bytes[..60]).is_err());
         assert!(dir.files().is_empty(), "{:?}", dir.files());
-        // The app was killed while it copied.
-        let part = dir.0.join("1").join(format!("{PATH}.part"));
-        fs::write(&part, [7; 200]).unwrap();
-        let copy = copy_once(&dir.0, "1", PATH, 100, &mut &bytes[..]).unwrap();
+        // The app was killed while it copied, and later gets the same process number.
+        fs::write(part_of(&dir.0), [7; 200]).unwrap();
+        let copy = copy_once(&dir.0, 1, PATH, 100, &mut &bytes[..]).unwrap();
         assert_eq!(fs::read(&copy).unwrap(), bytes);
         assert_eq!(dir.files(), [copy]);
+    }
+
+    #[test]
+    fn a_copy_of_another_process_stays_until_it_is_abandoned() {
+        let dir = Dir::new("copy-other-process");
+        let theirs = dir.0.join("copying").join("other");
+        fs::create_dir_all(theirs.parent().unwrap()).unwrap();
+        fs::write(&theirs, "half").unwrap();
+        let first = copy_once(&dir.0, 1, PATH, 1, &mut &[1u8][..]).unwrap();
+        assert!(theirs.exists(), "still being written");
+
+        // wall-clock: the age of a file on disk
+        let old = std::time::SystemTime::now() - 2 * ABANDONED;
+        let file = fs::File::options().write(true).open(&theirs).unwrap();
+        file.set_modified(old).unwrap();
+        drop(file);
+        let second = copy_once(&dir.0, 1, "map.zpak", 1, &mut &[2u8][..]).unwrap();
+        assert!(!theirs.exists() && first.exists() && second.exists());
+    }
+
+    #[test]
+    fn only_older_versions_are_deleted() {
+        let dir = Dir::new("copy-versions");
+        for name in ["1", "3", "downloads"] {
+            fs::create_dir_all(dir.0.join(name)).unwrap();
+            fs::write(dir.0.join(name).join("file"), name).unwrap();
+        }
+        copy_once(&dir.0, 2, PATH, 1, &mut &[1u8][..]).unwrap();
+        assert!(!dir.0.join("1").exists());
+        assert!(dir.0.join("3/file").exists() && dir.0.join("downloads/file").exists());
+    }
+
+    #[test]
+    fn packaged_names_cannot_meet_an_unfinished_copy() {
+        let dir = Dir::new("copy-names");
+        let named = format!("{PATH}.part");
+        let first = copy_once(&dir.0, 1, &named, 1, &mut &[1u8][..]).unwrap();
+        let second = copy_once(&dir.0, 1, PATH, 1, &mut &[2u8][..]).unwrap();
+        assert_eq!(fs::read(first).unwrap(), [1]);
+        assert_eq!(fs::read(second).unwrap(), [2]);
     }
 
     #[cfg(target_os = "linux")]
     #[test]
     fn a_full_disk_is_an_error_and_leaves_nothing() {
         let dir = Dir::new("copy-full");
-        let part = dir.0.join("1").join(format!("{PATH}.part"));
+        let part = part_of(&dir.0);
         fs::create_dir_all(part.parent().unwrap()).unwrap();
         std::os::unix::fs::symlink("/dev/full", &part).unwrap();
-        let error = copy_once(&dir.0, "1", PATH, 4, &mut &[1u8; 4][..]).unwrap_err();
+        let error = copy_once(&dir.0, 1, PATH, 4, &mut &[1u8; 4][..]).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::StorageFull);
         assert!(dir.files().is_empty());
-        assert!(copy_once(&dir.0, "1", PATH, 4, &mut &[1u8; 4][..]).is_ok());
+        assert!(copy_once(&dir.0, 1, PATH, 4, &mut &[1u8; 4][..]).is_ok());
     }
 
     #[test]
     fn a_path_cannot_leave_the_directory() {
         let dir = Dir::new("copy-outside");
         for path in ["", "../secret", "/etc/hosts", "models/../../secret"] {
-            let error = copy_once(&dir.0, "1", path, 1, &mut &[1u8][..]).unwrap_err();
+            let error = copy_once(&dir.0, 1, path, 1, &mut &[1u8][..]).unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{path}");
         }
         assert!(dir.files().is_empty());
