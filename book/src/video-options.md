@@ -173,7 +173,7 @@ Window and presentation changes still go through the normal game trial.
 ## Saved settings
 
 On native platforms a damaged `settings.json` can be recovered from `settings.json.bak`.
-The shell keeps the damaged bytes in `settings.json.bad` when it replaces the file.
+This includes invalid UTF-8 inside a string. The shell keeps the damaged bytes in `settings.json.bad` when it replaces the file.
 If storage is temporarily unwritable, the next save can still use the recovered
 Video profile, including a manual scale above 100%.
 

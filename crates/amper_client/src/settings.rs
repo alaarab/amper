@@ -1305,12 +1305,14 @@ pub fn data_local_dir() -> Option<std::path::PathBuf> {
 #[cfg(not(target_arch = "wasm32"))]
 fn read(key: &str, repair: bool) -> Result<Option<String>, Error> {
     let data = match std::fs::read(settings_path(key)?) {
-        Ok(value) => String::from_utf8_lossy(&value).into_owned(),
+        Ok(value) => String::from_utf8(value),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.into()),
     };
     // Save validation still needs the last valid Video profile if startup could not repair it.
-    if backup_suffix(&data) == "bad"
+    if !data
+        .as_deref()
+        .is_ok_and(|text| backup_suffix(text) == "bak")
         && let Ok(Some(backup)) = read_beside(key, "settings.json.bak")
         && backup_suffix(&backup) == "bak"
     {
@@ -1322,7 +1324,7 @@ fn read(key: &str, repair: bool) -> Result<Option<String>, Error> {
         }
         return Ok(Some(backup));
     }
-    Ok(Some(data))
+    Ok(Some(data?))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1712,7 +1714,13 @@ mod tests {
         settings.audio.master = 0.5;
         settings.save("game")?;
         let path = settings_path("game")?;
-        for damaged in [&b""[..], b"{\"audio\": {\"mas", b"\0\0\0\0", b"\xff\xfe"] {
+        for damaged in [
+            &b""[..],
+            b"{\"audio\": {\"mas",
+            b"\0\0\0\0",
+            b"\xff\xfe",
+            b"{\"game\":{\"name\":\"bad\xff\"}}",
+        ] {
             fs::write(&path, damaged)?;
             assert_eq!(Settings::load("game")?.audio.master, 0.25, "{damaged:?}");
             assert_eq!(fs::read(path.with_extension("json.bad"))?, damaged);
@@ -1986,7 +1994,12 @@ mod tests {
             path.with_extension("json.bad"),
             path.with_extension("json.bak"),
         );
-        for truncated in [&br#"{"audio": {"master": 0.4"#[..], b"[1, 2]", b"\xff\xfe"] {
+        for truncated in [
+            &br#"{"audio": {"master": 0.4"#[..],
+            b"[1, 2]",
+            b"\xff\xfe",
+            b"{\"game\":{\"name\":\"bad\xff\"}}",
+        ] {
             fs::write(&path, truncated)?;
             let _ = fs::remove_file(&bak);
             assert!(
