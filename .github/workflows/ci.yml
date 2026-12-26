@@ -43,6 +43,7 @@ jobs:
           printf '#!/bin/sh\nexec node "%s/gltf-validator.mjs" "$@"\n' "$dir" > "$dir/bin/gltf_validator"
           chmod +x "$dir/bin/gltf_validator"
           echo "$dir/bin" >> "$GITHUB_PATH"
+      - run: node --test ci/browser/launcher_tests.mjs
       - run: cargo clippy --workspace --all-targets -- -D warnings
       # Software Vulkan handles portable tests. Exact captures need the pinned Mesa image, and gi::tests::gameplay
       # asserts frame-time budgets that a shared 4-core runner can't hold; the gitboy heavy pipeline runs all three.
