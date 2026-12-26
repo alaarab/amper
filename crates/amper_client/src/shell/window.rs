@@ -3971,6 +3971,8 @@ mod tests {
         assert_eq!(frame_cap(Some(60), false, true, Some(144.0)), Some(60));
         assert_eq!(frame_cap(Some(60), false, false, Some(60.0)), Some(60));
         assert_eq!(frame_cap(None, true, true, Some(60.0)), Some(30));
+        assert_eq!(frame_cap(Some(120), true, false, Some(144.0)), Some(30));
+        assert_eq!(frame_cap(Some(20), true, false, Some(144.0)), Some(20));
     }
 
     #[cfg(not(target_arch = "wasm32"))]
