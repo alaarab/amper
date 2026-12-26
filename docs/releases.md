@@ -7,7 +7,7 @@ Use `gh issue list` for planning. Replace `DATE` below with the active release d
 2. Run `git fetch origin` and `git switch -c feature-name origin/release/DATE`.
    Run `scripts/precheck`, focused tests and Clippy, push your branch and run
    `gh pr create --base release/DATE --fill`. Review the quick GitHub Actions
-   checks on every push and pull request.
+   checks on your pull request.
 3. After integration the lead runs `gh pr create --base engine --head release/DATE --fill`.
    Require both Actions and the **gitboy/heavy** commit status on the latest
    release head before merging. Check with `gh pr checks`. A successful trigger
