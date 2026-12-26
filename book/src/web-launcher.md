@@ -24,8 +24,9 @@
    the device is lost before the first scene, the page starts over once on GL. Reload manually
    to try WebGPU again. A browser can also take the device from a game that ran, often on a
    phone while the tab is hidden. Then the page reloads on the same backend, as soon as it is
-   visible. If it loses the device again within a minute, it starts over on GL, and a GL page
-   stops with a message. Unsaved game state is lost each time.
+   visible. If it loses the device again within a minute while the player looks, or for the
+   fourth time in five minutes, it starts over on GL, and a GL page stops with a message.
+   Unsaved game state is lost each time.
    See [Save before the restart](#save-before-the-restart).
 5. To check the snapshots, export `terrain_web` to `.scratch/valley`.
    Install `playwright-core` under `.scratch` with npm. Set `AMPER_CHROME` to a Chromium
@@ -44,7 +45,8 @@ window.addEventListener("amper-restart", ({detail}) => {
 });
 ```
 
-The page goes away when the listeners return, so finish the work there. `localStorage` and `sessionStorage` are safe.
+A visible page goes away when the listeners return, so finish the work there. A hidden one stays until the player
+comes back, and the event is not sent again. `localStorage` and `sessionStorage` are safe.
 A promise is not awaited. The game may be in the middle of a frame, so read data you already keep in JavaScript
 instead of calling into the wasm module.
 

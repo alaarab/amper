@@ -69,16 +69,19 @@ impl HealthState {
     fn lose(&self, cause: &str) {
         self.lost.store(true, std::sync::atomic::Ordering::Release);
         let action = if cfg!(target_arch = "wasm32") {
-            "Reload the page."
+            " Reload the page."
+        } else if cfg!(target_os = "ios") {
+            // The alert of `show_stopped` says what to do.
+            ""
         } else {
-            "Restart the game."
+            " Restart the game."
         };
         let mut first = self
             .message
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         // The loss explains any error recorded just before it.
-        *first = Some(format!("the graphics device was lost: {cause}. {action}"));
+        *first = Some(format!("the graphics device was lost: {cause}.{action}"));
     }
 }
 

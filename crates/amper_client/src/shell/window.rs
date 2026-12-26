@@ -1405,6 +1405,11 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
             #[cfg(target_os = "ios")]
             live.runtime.set_audio_suspended(true);
         }
+        // The opening may already play before the game is live.
+        #[cfg(target_os = "ios")]
+        if let Some(started) = &mut self.started {
+            started.runtime.set_audio_suspended(true);
+        }
         #[cfg(target_os = "ios")]
         if let Some(window) = &self.window {
             amper_platform::ios::show_stopped(window, &error.to_string());
