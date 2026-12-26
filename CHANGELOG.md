@@ -7,6 +7,9 @@ change a JSON key.
 
 ## [Unreleased]
 
+Games stall far less while they load. In our test, loading a 101 MB pack, the longest frame fell from 118 to 21 ms. That
+was on a computer with a software renderer, so other devices will show other numbers.
+
 What this version saves on phones (memory, drawing time, heat and battery) is calculated from the code, not measured on
 a phone. Tests check the counts of render passes, draws, uploads and bytes.
 
@@ -22,6 +25,8 @@ a phone. Tests check the counts of render passes, draws, uploads and bytes.
 - On the Mobile preset, an orthographic camera now shows the whole scene. The preset's draw distance of 60 m counted
   from the camera, however far away it stood, and cut off the far part of the picture. It now limits perspective cameras
   only. Set `RenderSetup::draw_distance` if you want a limit for an orthographic camera.
+- A perspective camera set with `Camera::set_view_projection` alone now has the draw distance too. It drew everything.
+  Set `RenderSetup::draw_distance` if 60 m is too near for your game on Mobile.
 - Some text looks different, because fonts now play the file and weight a style names. Look at styles with a `weight`
   or `[b]`, at names given with `Ui::load_font_as`, and at text with fallback fonts. See Fixed.
 - A model larger than the upload budget and than 4 MiB appears a few frames later than before, also in a headless run
@@ -34,9 +39,9 @@ a phone. Tests check the counts of render passes, draws, uploads and bytes.
   second, then after twice as long each time, up to 30 seconds. The call in which a try fails returns the error, the
   first one if several fail, and the other pages go on loading.
 - A pack whose compressed data does not match its checksum no longer loads. If one of yours reports that, pack it again.
-- An effect recipe with a mesh box whose material the recipe does not have no longer loads, and the error names it. Such
-  a box was never drawn. The log also names a material in the recipe that the mesh's own model does not have.
 - On Android, load packs with `app::android_asset` instead of `read_asset`, which keeps all bytes of the file in memory.
+- An Android game with a manifest of its own needs two settings on its activity: the `android:configChanges` list from
+  the Android page of the book and `android:enableOnBackInvokedCallback="false"`. The exporter writes both.
 
 ### Added
 
@@ -88,6 +93,27 @@ a phone. Tests check the counts of render passes, draws, uploads and bytes.
   last sound device goes away during a film, the picture goes on after half a second, and the sound joins in again at
   the film's position once the output works.
 - The mouse wheel over a list with nothing to scroll moves the page around it. It did nothing there.
+- A finger scrolls a list also from a disabled row, and so does a mouse in a list with `momentum`. The error sound of
+  such a row waits until a finger taps it. A disabled list lets the page around it scroll.
+- A finger that stops a coasting list no longer presses the row it lands on.
+- A menu over an on-screen stick or button gets the taps at that place while the control's context is off. The hidden
+  control took them. A finger a control already holds stays with it.
+- A finger that lifts no longer takes the focus back from a control that a key or controller chose during the press.
+- A text field stays open when a second finger goes down beside it in the frame in which the first one lifts.
+- On Android a game no longer stops responding when a controller or keyboard connects, dark mode switches on, the window
+  is split or folded, or the text size, display size, language or wallpaper colors change. Android restarted the
+  activity for these, which the game could not survive.
+- On Android the picture follows a window that was resized while the game was paused, as when the screen is split.
+- Android's Back button and gesture press `Escape` in the action map. They did nothing. Bind `Escape` to the action that
+  opens and closes your menu.
+- The first click after coming back to the window or closing the platform's overlay has the place of the mouse, also if
+  the mouse did not move.
+- The mouse pointer stays visible over a game window in the background after playing with a controller.
+- In a browser on a Mac, a key let go while Command is down no longer stays held. The browser does not report such a
+  release, so letting go of the last Command key now releases the other keys, except modifiers.
+- A saved key that an update gives to another action no longer leaves the player's action without any key. If none of
+  its saved keyboard and mouse controls is left, the action gets back its defaults that are free, and the same holds for
+  controller buttons. What the player emptied stays empty.
 - On Windows, films no longer open console windows when they start, seek or loop.
 - A page of streamed terrain no longer vanishes for some frames when it changes its detail while other models load.
   `Assets::publish_terrain` replaces the geometry that is drawn instead of unloading it first.
@@ -146,6 +172,9 @@ a phone. Tests check the counts of render passes, draws, uploads and bytes.
 - Damage numbers in a theme's `number_style` share the digits of a few sizes, whatever `Number::scale` a game gives
   them. Each pixel size drew its own digits, which pushed other text out of memory again and again in a fight.
 - Loading a font file again under the name that plays it already no longer lays out all text again.
+- Particles that follow each other with the same draw settings and depth are sorted as one, not one by one. The picture
+  is the same.
+- Nameplates over empty parts of the screen are no longer compared with every quad of the HUD.
 - Buffers and shaders are used again: the buffer of an instance group that is moved or recoloured and keeps its number
   of instances, up to four upload buffers of the 2D canvas, and one field shader for all chunks and detail levels of a
   terrain.
@@ -166,14 +195,29 @@ a phone. Tests check the counts of render passes, draws, uploads and bytes.
 - Selecting presets in quick succession applies the quality of the last one, and the render scale stays as it is until
   the new quality takes effect. Going back to the visible quality while a kept change waits asks for its own
   confirmation, which can expire.
-- A field declared with `Ui::declare_item_field` wins in its list over a model slot of the same name. Every row showed
-  the slot, also in the friends list of the online screens.
-- `Ui::focus` takes a control of a screen that was just pushed over another one. It was ignored before the first layout.
+- A field declared with `Ui::declare_item_field` wins in its list over a model slot of the same name, also in a list
+  inside another list's rows. Every row showed the slot, also in the friends list of the online screens. A name with a
+  dot still means the slot.
+- `Ui::focus` takes a control of a screen that was just pushed over another one, and the first layout scrolls it into
+  view. It was ignored before the first layout.
 - A `nav` direction that names a hidden or disabled control goes to the nearest control that way. It did nothing.
+- A custom `Widget` gets `UiInput::PointerLeft` when a press on it ends in any other way than a release over it. Before,
+  it heard nothing and could stay held.
 - Saving a screen's file during development keeps the chosen tab. The first tab showed after each save.
 - A ragdoll no longer jerks when it starts. Its joints allow the pose it is given, and bones that overlap in that pose
-  do not collide. Its knees bend one way, on rigs whose feet have a name like `foot_l` or `LeftFoot`.
-- Scaling a perspective matrix by a small positive factor no longer removes the 60 m draw distance on Mobile.
+  do not collide.
+- The knees of a ragdoll bend one way. A leg is found by the name of its foot, like `foot_l` or `LeftFoot`. With more
+  than two legs or extra joints such as hocks, the knee needs a name of its own, like `front_knee_l`. The toes show the
+  direction, or without toes a clear bend at the start of the fall. Other knees stay as loose as before.
+- A camera set with `Camera::set_view_projection` alone has the right sun shadows, highlights and depth of field, also
+  in custom materials and a `PassContributor`. The shadows were missing or cut off, depending on where the camera
+  looked, and faded with the distance from the origin of the world. An orthographic matrix does not tell where the eye
+  is, so use `Camera::set_matrices` to place it exactly.
+- Billboards and particles face the camera also when it is set with one matrix whose projection is off centre.
+- A perspective camera without a far plane has sun shadows, and `Camera::screen_to_ground` finds the ground with it.
+- Effect recipes skip a mesh box whose material they do not have, as before, and now the log names it once. The log also
+  names a material in the recipe that the mesh's own model does not have.
+- Developer freelook releases and shows the pointer when the window loses focus or the platform's overlay opens.
 - More than 24 boxes in `Scene::gi_solids`, a box without thickness or an invalid GI volume no longer ends the game. The
   first 24 valid boxes are used and the last valid volume stays. The log names each case once.
 - An invalid second GI volume no longer makes distant probes override nearby lighting, and thin GI boxes still block
@@ -198,7 +242,6 @@ a phone. Tests check the counts of render passes, draws, uploads and bytes.
   after ten, and its error says when the video is incomplete.
 - The picture server of `capture::headless` starts a new client after a request that failed. It went on with the failed
   one, so after a lost graphics device every later request of that size failed too.
-- `amper_xr` compiles for macOS and iOS. `amper_xr::native` is left out there, because it needs Vulkan.
 - Outside browsers, the log says why streamed music stopped when its file is damaged.
 
 ## [0.3.27]
