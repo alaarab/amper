@@ -9,22 +9,22 @@
 use amper_client::{
     DataPath, Error,
     app::{self, AppConfig, Game, InitCx, PresentCx, SimCx, UiCx},
-    ui::{Kind, ScreenId, SlotId},
+    ui::{Kind, ScreenId, SlotId, UiScale},
 };
 
 const FONT: &[u8] = include_bytes!("assets/Inter-Regular.ttf");
 
 const SCREEN: &[u8] = br#"{"screen":"sign_in","layer":"menu","default_focus":"password",
-  "root":{"box":{"style":{"size":["100%","100%"],"flex":"column","align":"center","gap":16,"padding":48},
+  "root":{"box":{"style":{"size":["100%","100%"],"flex":"column","align":"center","gap":8,"padding":16},
     "children":[
-      {"box":{"style":{"size":[480,300]}}},
-      {"text":{"text":"Username","style":{"size":[480,40],"font_size":28}}},
+      {"box":{"style":{"size":["100%",48]}}},
+      {"text":{"text":"Username","style":{"size":[320,24],"font_size":18}}},
       {"text_input":{"id":"username","bind":"username","autofill":"username",
-        "style":{"size":[480,64],"font_size":30,"background":[0.16,0.2,0.26,1.0]}}},
-      {"text":{"text":"Password","style":{"size":[480,40],"font_size":28}}},
+        "style":{"size":[320,44],"font_size":18,"background":[0.16,0.2,0.26,1.0]}}},
+      {"text":{"text":"Password","style":{"size":[320,24],"font_size":18}}},
       {"text_input":{"id":"password","bind":"password","password":true,
-        "style":{"size":[480,64],"font_size":30,"background":[0.16,0.2,0.26,1.0]}}},
-      {"text":{"bind":"status","style":{"size":[480,80],"wrap":true,"font_size":24,"colour":[0.7,0.85,1.0,1.0]}}}
+        "style":{"size":[320,44],"font_size":18,"background":[0.16,0.2,0.26,1.0]}}},
+      {"text":{"bind":"status","style":{"size":[320,60],"wrap":true,"font_size":16,"colour":[0.7,0.85,1.0,1.0]}}}
     ]}}}"#;
 
 fn main() {
@@ -52,6 +52,7 @@ impl SignIn {
     fn new(cx: &mut InitCx<'_>) -> Result<Self, Error> {
         cx.ui
             .load_font(&DataPath::from_bytes("Inter-Regular.ttf", FONT, 0))?;
+        cx.ui.set_scale_policy(UiScale::Auto);
         let model = cx.ui.model();
         let username = model.declare("username", Kind::Text);
         let password = model.declare("password", Kind::Text);
