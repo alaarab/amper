@@ -253,6 +253,8 @@ pub struct WorldUi {
     visible: Vec<Call>,
     projected: Vec<ProjectedCall>,
     hud_bounds: Vec<Rect>,
+    #[cfg(test)]
+    hud_tests: usize,
     plates: Vec<std::ops::Range<usize>>,
     strings: IdMap<String, LabelText>,
     markers: IdMap<String, MarkerStyle>,
@@ -273,6 +275,8 @@ impl Default for WorldUi {
             pending: Vec::with_capacity(RESERVED_CALLS),
             visible: Vec::with_capacity(RESERVED_CALLS),
             hud_bounds: Vec::new(),
+            #[cfg(test)]
+            hud_tests: 0,
             plates: Vec::new(),
             projected: Vec::with_capacity(RESERVED_CALLS),
             strings: IdMap::new(),
@@ -338,9 +342,27 @@ impl WorldUi {
             return end;
         }
         let (world, hud) = paint.instances.split_at_mut(end as usize);
+        // One bit per cell. Include both endpoints and fold off-screen coordinates into
+        // the edge cells so the grid can only add candidates, never discard a hit.
+        let mut occupied = [0u32; 18];
+        let scale = Vec2::new(32., 18.) / paint.clip.size.max(Vec2::ONE);
+        let cells = |rect: Rect| {
+            let min = rect.min * scale;
+            let max = rect.max() * scale;
+            let rows = (min.y as usize).min(17)..=(max.y as usize).min(17);
+            let columns =
+                (u32::MAX << (min.x as u32).min(31)) & (u32::MAX >> (31 - (max.x as u32).min(31)));
+            (rows, columns)
+        };
         self.hud_bounds.clear();
-        self.hud_bounds
-            .extend(hud.iter().map(crate::draw::Instance::visible_bounds));
+        self.hud_bounds.extend(hud.iter().map(|quad| {
+            let bounds = quad.visible_bounds();
+            let (rows, columns) = cells(bounds);
+            for row in rows {
+                occupied[row] |= columns;
+            }
+            bounds
+        }));
         let mut read = 0;
         let mut write = 0;
         for plate in &self.plates {
@@ -354,7 +376,17 @@ impl WorldUi {
             else {
                 continue;
             };
-            if self.hud_bounds.iter().any(|&item| bounds.intersects(item)) {
+            let (mut rows, columns) = cells(bounds);
+            if !rows.any(|row| occupied[row] & columns != 0) {
+                continue;
+            }
+            if self.hud_bounds.iter().any(|&item| {
+                #[cfg(test)]
+                {
+                    self.hud_tests += 1;
+                }
+                bounds.intersects(item)
+            }) {
                 world.copy_within(read..plate.start, write);
                 write += plate.start - read;
                 read = plate.end;
@@ -921,6 +953,122 @@ fn draw_marker(paint: &mut Paint, at: Vec2, size: f32, colour: Rgb, style: Marke
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::draw::{Instance, Rotation};
+
+    // Compare the compacted world prefix and the untouched screen suffix byte for byte.
+    fn compare_hud_scan(world: &mut WorldUi, paint: &mut Paint, end: usize) -> (usize, usize) {
+        let (prefix, hud) = paint.instances.split_at(end);
+        let screen = hud.to_vec();
+        let bounds: Vec<_> = hud.iter().map(Instance::visible_bounds).collect();
+        let mut expected = Vec::new();
+        let mut tests = 0;
+        let mut read = 0;
+        for plate in &world.plates {
+            let Some(rect) = prefix[plate.clone()]
+                .iter()
+                .map(Instance::visible_bounds)
+                .reduce(|a, b| {
+                    let min = a.min.min(b.min);
+                    Rect::new(min, a.max().max(b.max()) - min)
+                })
+            else {
+                continue;
+            };
+            if bounds.iter().any(|&item| {
+                tests += 1;
+                rect.intersects(item)
+            }) {
+                expected.extend_from_slice(&prefix[read..plate.start]);
+                read = plate.end;
+            }
+        }
+        expected.extend_from_slice(&prefix[read..]);
+        world.hud_tests = 0;
+        let kept = world.exclude_hud(paint, end as u32) as usize;
+        let bytes = bytemuck::cast_slice::<Instance, u8>;
+        assert_eq!(bytes(&paint.instances[..kept]), bytes(&expected));
+        assert_eq!(bytes(&paint.instances[end..]), bytes(&screen));
+        assert!(world.hud_tests <= tests);
+        (world.hud_tests, tests)
+    }
+
+    #[test]
+    fn hud_grid_matches_a_full_scan_across_clips_rotations_and_screen_edges() {
+        let mut world = WorldUi::default();
+        let mut paint = Paint::default();
+        let mut seed = 17u32;
+        let mut random = |limit: u32| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            ((seed >> 8) % limit) as f32
+        };
+        let rounded = Brush::Solid {
+            radius: 6.,
+            border: [0.; 4],
+            width: 0.,
+        };
+        for frame in 0..64 {
+            paint.clear();
+            world.plates.clear();
+            let viewport = Rect::new(Vec2::ZERO, Vec2::new(1024., 576.));
+            let extended = Rect::new(Vec2::splat(-128.), viewport.size + 256.);
+            paint.clip = extended;
+            paint.rotation = Rotation::IDENTITY;
+            for i in 0..100 {
+                // Straddle, touch and miss cell boundaries, including outside the viewport.
+                let at = if frame < 4 {
+                    Vec2::new((i % 36) as f32 * 32. - 64., (i / 36) as f32 * 288.)
+                } else {
+                    Vec2::new(random(1200), random(760)) - 96.
+                };
+                let start = paint.instances.len();
+                paint.add(Rect::new(at, Vec2::splat(16.)), [1.; 4], Brush::SOLID);
+                if i % 3 == 0 {
+                    paint.add(Rect::new(at + 20., Vec2::splat(8.)), [1.; 4], rounded);
+                }
+                if i % 7 != 0 {
+                    world.plates.push(start..paint.instances.len());
+                }
+            }
+            let end = paint.instances.len();
+            if frame < 4 {
+                let offset = [0., 16., 15.999, 16.001][frame];
+                for i in 0..36 {
+                    let at = Vec2::new(i as f32 * 32. - 64. + offset, 0.);
+                    paint.add(Rect::new(at, Vec2::splat(12.)), [1.; 4], rounded);
+                }
+            } else {
+                for _ in 0..128 {
+                    let at = Vec2::new(random(1200), random(760)) - 96.;
+                    let rect = Rect::new(at, Vec2::new(random(120), random(80)) + 1.);
+                    paint.rotation = Rotation::IDENTITY.about(random(360), rect.center());
+                    paint.clip = if random(2) == 0. { extended } else { viewport };
+                    paint.clip_text(Rect::new(at + 4., rect.size * 0.7));
+                    paint.add(rect, [1.; 4], rounded);
+                }
+            }
+            paint.clip = viewport;
+            compare_hud_scan(&mut world, &mut paint, end);
+        }
+    }
+
+    #[test]
+    fn hud_grid_skips_all_exact_tests_for_plates_in_clear_cells() {
+        let mut world = WorldUi::default();
+        let mut paint = Paint {
+            clip: Rect::new(Vec2::ZERO, Vec2::new(1920., 1080.)),
+            ..Paint::default()
+        };
+        for i in 0..200 {
+            let at = Vec2::new((i % 10) as f32 * 180., 200. + (i / 10) as f32 * 30.);
+            paint.add(Rect::new(at, DEFAULT_BAR_SIZE), [1.; 4], Brush::SOLID);
+            world.plates.push(i..i + 1);
+        }
+        for i in 0..2500 {
+            let at = Vec2::new((i % 250) as f32 * 7., (i / 250) as f32 * 8.);
+            paint.add(Rect::new(at, Vec2::splat(8.)), [1.; 4], Brush::SOLID);
+        }
+        assert_eq!(compare_hud_scan(&mut world, &mut paint, 200), (0, 500_000));
+    }
 
     /// The quads one bar at the middle of a 1000 px viewport draws.
     fn bar_quads(options: BarOptions, scale: f32) -> Vec<[f32; 4]> {

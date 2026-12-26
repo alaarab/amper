@@ -41,6 +41,7 @@ change a JSON key.
 
 ### Fixed
 
+- Nameplates in clear areas of the screen no longer check every HUD quad for overlap.
 - Scrollbars no longer show through a panel that covers their list.
 - The interface gives picture memory back once enough pictures are unregistered, also in frames that draw no interface.
 - Resizing the window, or turning depth of field, motion blur or temporal anti-aliasing off and on again, no longer

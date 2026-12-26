@@ -618,6 +618,7 @@ The anchor is the top centre of the health bar. The name sits below it. Both use
 Alpha falls linearly from full at 12 world units to zero at 30. Off-screen anchors are skipped
 before layout. Plates share the world UI atlas draw. If any part touches a screen UI quad the
 whole plate is suppressed. Bounds are conservative, including transparent areas of images.
+The UI skips the overlap scan when the plate covers only empty cells of a 32 by 18 screen grid.
 Ordinary `bar` and `label` submissions keep their original compositing behaviour.
 
 ## Sprite sheets and nine-slice frames
