@@ -4660,6 +4660,7 @@ fn vertices(model: &Model) -> usize {
 }
 
 impl ModelUpload {
+    /// Starts an upload of `model` that goes on over several frames.
     pub fn new(model: &Model) -> Self {
         Self {
             textures: Vec::with_capacity(model.textures.len()),
@@ -4803,6 +4804,7 @@ impl AssetUploadBudget {
 }
 
 impl<'a> AssetUploads<'a> {
+    /// The most bytes that wait in staging memory before they are submitted.
     pub const MAX_STAGING_BYTES: usize = 4 * 1024 * 1024;
 
     /// Pairs an upload queue with the staging budget shared by asset transfers.
