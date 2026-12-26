@@ -115,6 +115,7 @@ pub struct Debugger {
     pub(super) script: super::script::Toggle,
     sent: Value,
     refresh_stack: bool,
+    last_rules: Option<std::time::Instant>,
     anchor: Option<u64>,
     choice_offset: usize,
     zoom: u32,
@@ -156,6 +157,7 @@ impl Debugger {
             script: Default::default(),
             sent: Default::default(),
             refresh_stack: false,
+            last_rules: None,
             anchor: None,
             choice_offset: 0,
             zoom: 0,
@@ -212,6 +214,8 @@ impl Debugger {
     }
     fn reset(&mut self) {
         self.sent = Value::Null;
+        self.last_rules = None;
+        self.script.rules.take();
         self.drafts.clear();
         self.selected = None;
         self.node.clear();
@@ -278,6 +282,38 @@ impl Debugger {
                     self.status = "Exited".into()
                 }
                 Err(e) => self.error(e),
+            }
+        }
+    }
+    fn inspect_rules(&mut self) {
+        let connected = self.live.as_ref().is_some_and(DebugSession::connected);
+        self.script.connected.set(connected);
+        if !connected {
+            self.script.rules.take();
+            return;
+        }
+        if let Some(rules) = self
+            .capture
+            .diagnostics
+            .as_object_mut()
+            .and_then(|d| d.remove("rules"))
+        {
+            self.script
+                .rules
+                .replace(serde_json::from_value(rules).ok());
+        }
+        if self.script.get()
+            && self.script.inspecting_rules.get()
+            && let Some(live) = self.live.as_mut().filter(|live| live.ready())
+            && self.capture.diagnostics["script"] != true
+            && self
+                .last_rules
+                .is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(250))
+        {
+            self.last_rules = Some(std::time::Instant::now());
+            // Keep the visible stack and memory data until the new reply arrives.
+            if let Err(e) = live.command(json!({"op":"diagnostics"})) {
+                self.error(e);
             }
         }
     }
@@ -433,6 +469,7 @@ impl EditorPanel<PanelCx<'_>> for Debugger {
             self.refresh_stack = false;
             self.command(json!({"op":"diagnostics"}));
         }
+        self.inspect_rules();
         self.keys(*cx.focused && !cx.pressed, cx.keys);
         let w = b.width;
         // Panel rectangles are composited over strokes. Paint the chart background first.

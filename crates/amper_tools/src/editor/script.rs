@@ -1,4 +1,5 @@
 //! Scene-local script workspace.
+mod koob;
 use super::*;
 use amper_script::{API, LIMIT, Program, SAMPLE};
 use std::{cell::Cell, io, path::PathBuf, rc::Rc};
@@ -8,6 +9,10 @@ use std::{
 };
 #[derive(Default)]
 pub struct PreviewState {
+    pub(super) project: std::cell::OnceCell<PathBuf>,
+    pub(super) rules: std::cell::RefCell<Option<amper_edit::rules::Snapshot>>,
+    pub(super) inspecting_rules: Cell<bool>,
+    pub(super) connected: Cell<bool>,
     pub(super) remote_conditions: std::cell::RefCell<
         std::collections::BTreeMap<String, std::collections::BTreeMap<usize, String>>,
     >,
@@ -101,6 +106,7 @@ struct CallSite {
     top: usize,
 }
 pub struct Script {
+    rules: Option<koob::Panel>,
     last_scan: Option<std::time::Instant>,
     breaks: BTreeSet<usize>,
     callers: Vec<CallSite>,
@@ -220,6 +226,7 @@ impl Script {
             Err(e) => (None, e.to_string(), String::new()),
         };
         Self {
+            rules: None,
             last_scan: None,
             trial: None,
             session: None,
@@ -986,6 +993,21 @@ impl Script {
         let PhysicalKey::Code(code) = key.physical else {
             return;
         };
+        if let Some(panel) = &mut self.rules {
+            if key.pressed {
+                match code {
+                    Escape => self.rules = None,
+                    F6 => {
+                        if !panel.next() {
+                            self.rules = None;
+                            self.switch(String::new());
+                        }
+                    }
+                    _ => panel.scroll(code),
+                }
+            }
+            return;
+        }
         if code == ArrowRight {
             self.right = key.pressed;
             if self.running {
@@ -1126,6 +1148,16 @@ impl Script {
                     .iter()
                     .position(|k| k == &self.resource)
                     .unwrap_or_default();
+                if index + 1 == keys.len()
+                    && let Some(panel) = koob::Panel::open(self)
+                {
+                    self.running = false;
+                    self.ctrl = false;
+                    self.shift = false;
+                    self.right = false;
+                    self.rules = Some(panel);
+                    return;
+                }
                 let key = keys[(index + 1) % keys.len()].clone();
                 self.switch(key);
             }
@@ -1325,9 +1357,10 @@ impl EditorPanel<PanelCx<'_>> for Script {
             *cx.focused = true;
             self.was_open = true;
         }
-        if self
-            .last_scan
-            .is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(50))
+        if self.rules.is_none()
+            && self
+                .last_scan
+                .is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(50))
         {
             self.last_scan = Some(std::time::Instant::now());
             let changed = self.refresh();
@@ -1381,6 +1414,12 @@ impl EditorPanel<PanelCx<'_>> for Script {
             self.key(key, cx)
         }
         self.open.focused.set(*cx.focused);
+        self.open.inspecting_rules.set(self.rules.is_some());
+        if let Some(panel) = &mut self.rules {
+            panel.refresh(&self.main, &self.open);
+            panel.show(cx, b, self.open.rules.borrow().as_ref());
+            return;
+        }
         #[cfg(test)]
         self.open.stop.set((
             self.session.as_ref().map_or(0, |s| s.line),
@@ -2126,4 +2165,94 @@ fn local_script_trial_publishes_attached_world_poses() {
         .unwrap();
     script.update_trial().unwrap();
     assert_eq!(script.open.transform("p/c").unwrap().translation.x, 13.);
+}
+
+#[test]
+fn koob_panel_follows_live_data_without_editing_or_stepping() -> io::Result<()> {
+    use amper_edit::rules::{Problem, Snapshot, Version};
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().join("rules");
+    std::fs::create_dir_all(root.join("logic"))?;
+    std::fs::write(root.join("amper.koob"), "generated")?;
+    std::fs::write(root.join("a.koob"), "first")?;
+    let file = root.join("logic/b.koob");
+    std::fs::write(&file, "function score(): int {\n  return missing\n}")?;
+    let path = dir.path().join("scene.json");
+    let mut tab = Script::new(Default::default(), &path);
+    tab.open.set(true);
+    let mut scene = JsonScene::new(path, Default::default());
+    let next = [KeyStroke::text(F6, "", true)];
+    let mut cx = PanelCx {
+        resource_bounds: None,
+        scene: &mut scene,
+        editor: &mut Default::default(),
+        frame: &mut Default::default(),
+        cursor: None,
+        pressed: false,
+        held: false,
+        released: false,
+        focused: &mut true,
+        keys: &next,
+        wheel: 0.,
+    };
+    let bounds = Bounds {
+        x: 0.,
+        y: 0.,
+        width: 1100.,
+        height: 600.,
+    };
+    tab.key(&next[0], &mut cx);
+    assert_eq!(tab.resource, "enemy");
+    let source = tab.source.clone();
+    tab.show(&mut cx, bounds);
+    assert!(
+        cx.frame
+            .labels
+            .iter()
+            .any(|(_, s, _)| s == "[a.koob]   logic/b.koob")
+    );
+    let data = Snapshot {
+        version: Version::Previous,
+        world: vec![("score".into(), "6".into())],
+        problems: vec![Problem {
+            location: Some(("logic/b.koob".into(), 2)),
+            message: "unknown name".into(),
+        }],
+    };
+    tab.open.rules.replace(Some(data));
+    *cx.frame = Default::default();
+    tab.show(&mut cx, bounds);
+    let has = |s: &str| cx.frame.labels.iter().any(|(_, text, _)| text.contains(s));
+    assert!(has("Previous rules") && has("No stepping") && has("score = 6"));
+    assert!(has("logic/b.koob:2  unknown name"));
+    assert!(
+        cx.frame
+            .code
+            .iter()
+            .any(|(_, s, _)| s.starts_with("!   2") && s.contains("missing"))
+    );
+    for code in [F2, F4, F10, KeyX] {
+        tab.key(&KeyStroke::text(code, "x", true), &mut cx);
+    }
+    assert!(!tab.running && tab.session.is_none() && tab.trial.is_none());
+    assert_eq!(tab.source, source);
+    assert!(!tab.unsaved());
+    std::fs::write(&file, "fixed")?;
+    tab.open.rules.replace(Some(Snapshot {
+        version: Version::Live,
+        problems: vec![],
+        world: vec![("score".into(), "7".into())],
+    }));
+    tab.rules.as_mut().unwrap().scan = None;
+    *cx.frame = Default::default();
+    cx.keys = &[];
+    tab.show(&mut cx, bounds);
+    assert!(cx.frame.labels.iter().any(|(_, s, _)| s == "score = 7"));
+    assert!(cx.frame.labels.iter().any(|(_, s, _)| s.contains("Live")));
+    assert_eq!(cx.frame.code.len(), 1);
+    assert!(cx.frame.code[0].1.ends_with("fixed"));
+    assert!(!cx.frame.code[0].1.contains('!'));
+    tab.key(&next[0], &mut cx);
+    assert!(tab.rules.is_none() && tab.resource.is_empty());
+    Ok(())
 }

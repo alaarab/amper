@@ -347,6 +347,9 @@ impl DebugSession {
     pub(super) fn native_ready(&self) -> bool {
         self.child.is_some() && self.ready()
     }
+    pub(super) fn connected(&self) -> bool {
+        self.socket.is_some()
+    }
     pub fn ready(&self) -> bool {
         self.socket.is_some() && self.pending.is_none()
     }
@@ -497,6 +500,14 @@ mod tests {
                 health = edit.value.as_i64().ok_or("Expected integer")?;
                 Ok(())
             });
+            session.diagnostics(|| {
+                let rules = amper_edit::rules::Snapshot {
+                    version: amper_edit::rules::Version::BuiltIn,
+                    problems: vec![],
+                    world: vec![("health".into(), health.to_string())],
+                };
+                json!({"rules": rules})
+            });
             if action != Action::Hold {
                 tick += 1
             }
@@ -527,6 +538,37 @@ mod tests {
         }
         panic!("timeout waiting for game: {:?}", c.logs)
     }
+    #[test]
+    fn running_rules_reach_the_script_panel() {
+        use std::path::Path;
+        let mut debugger = super::super::Debugger::new(Path::new("."), Path::new("scene.json"));
+        let mut live = DebugSession::spawn(
+            Command::new(std::env::current_exe().unwrap())
+                .args(["editor::debugger::wire::tests::test_game", "--nocapture"])
+                .env("AMPER_TEST_CHILD", "1"),
+        )
+        .unwrap();
+        await_packet(&mut live, &mut debugger.capture, |c| !c.nodes.is_empty());
+        debugger.live = Some(live);
+        debugger.script.set(true);
+        debugger.script.inspecting_rules.set(true);
+        debugger.inspect_rules();
+        await_packet(
+            debugger.live.as_mut().unwrap(),
+            &mut debugger.capture,
+            |c| !c.diagnostics["rules"].is_null(),
+        );
+        debugger.inspect_rules();
+        assert!(!debugger.capture.paused);
+        let data = debugger.script.rules.take().unwrap();
+        assert_eq!(data.version, amper_edit::rules::Version::BuiltIn);
+        assert_eq!(data.world, [("health".into(), "80".into())]);
+        debugger.script.rules.replace(Some(data));
+        debugger.live = None;
+        debugger.inspect_rules();
+        assert!(debugger.script.rules.borrow().is_none());
+    }
+
     #[test]
     fn launch_pause_edit_step_resume() {
         let mut live = DebugSession::spawn(
