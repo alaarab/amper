@@ -99,6 +99,11 @@ impl VideoPipe {
         }
         let child = command
             .args(["-threads", "5", "-c:v", "libx264", "-pix_fmt", pixel_format])
+            // Without these the encoder uses the matrix of standard definition, while players take
+            // a file without tags for BT.709. The stored values keep the captured sRGB curve.
+            .args(["-vf", "scale=out_color_matrix=bt709:out_range=tv"])
+            .args(["-colorspace", "bt709", "-color_primaries", "bt709"])
+            .args(["-color_trc", "iec61966-2-1", "-color_range", "tv"])
             .arg(output)
             .stdin(Stdio::piped())
             .spawn()
@@ -219,6 +224,44 @@ mod tests {
         assert!(blocked.finish().is_err());
         Ok(())
     }
+    #[test]
+    fn recorded_colors_use_the_matrix_that_the_file_names() -> Result<(), Error> {
+        let path =
+            std::env::temp_dir().join(format!("amper-recorded-colors-{}.mp4", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let pixels = 1280 * 720;
+        let mut pipe = VideoPipe::new(&path, [1280, 720], 30)?;
+        pipe.send([255, 0, 0, 255].repeat(pixels), DEADLINE)?;
+        pipe.finish()?;
+
+        let probe = Command::new("ffprobe")
+            .args(["-v", "error", "-of", "json", "-show_entries"])
+            .arg("stream=color_range,color_space,color_transfer,color_primaries")
+            .arg(&path)
+            .output()?;
+        let info: serde_json::Value = serde_json::from_slice(&probe.stdout)?;
+        let stream = &info["streams"][0];
+        assert_eq!(stream["color_range"], "tv", "{stream}");
+        assert_eq!(stream["color_space"], "bt709", "{stream}");
+        assert_eq!(stream["color_transfer"], "iec61966-2-1", "{stream}");
+        assert_eq!(stream["color_primaries"], "bt709", "{stream}");
+
+        // The stored planes themselves, without a conversion back.
+        let stored = Command::new("ffmpeg")
+            .args(["-nostdin", "-v", "error", "-i"])
+            .arg(&path)
+            .args(["-pix_fmt", "yuv420p", "-f", "rawvideo", "pipe:1"])
+            .output()?
+            .stdout;
+        assert_eq!(stored.len(), pixels * 3 / 2);
+        let red = [stored[0], stored[pixels], stored[pixels * 5 / 4]];
+        for (value, expected) in red.into_iter().zip([63, 102, 240]) {
+            assert!(value.abs_diff(expected) <= 3, "{red:?}");
+        }
+        let _ = std::fs::remove_file(&path);
+        Ok(())
+    }
+
     #[test]
     fn output_paths_are_literal_absolute_files() -> Result<(), Error> {
         for name in ["-capture.mp4", "pipe:1.mp4", "tcp://server/out.mp4"] {
