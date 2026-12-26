@@ -2259,12 +2259,7 @@ impl Renderer {
         }
         let commands = core::mem::take(&mut worlds.commands);
         for command in commands {
-            let id = match command {
-                crate::WorldCommand::Build(id)
-                | crate::WorldCommand::Replace(id)
-                | crate::WorldCommand::Drop(id) => id,
-            };
-            let index = id.0 as usize;
+            let index = command.id().0 as usize;
             if self.worlds.len() <= index {
                 self.worlds.resize_with(index + 1, || None);
                 self.world_revisions.resize(index + 1, 0);

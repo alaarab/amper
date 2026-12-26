@@ -1402,12 +1402,27 @@ pub(crate) enum WorldCommand {
     Drop(StaticWorldId),
 }
 
+impl WorldCommand {
+    pub(crate) fn id(self) -> StaticWorldId {
+        match self {
+            Self::Build(id) | Self::Replace(id) | Self::Drop(id) => id,
+        }
+    }
+}
+
 impl StaticWorlds {
+    /// Queues the latest change of a world. The renderer copies what the world holds by then, so
+    /// an earlier change that still waits, for example while the window is hidden, is not needed.
+    fn queue(&mut self, command: WorldCommand) {
+        self.commands.retain(|waiting| waiting.id() != command.id());
+        self.commands.push(command);
+    }
+
     /// Builds a world and queues it for the renderer. It draws once a scene sets it.
     pub fn build(&mut self, desc: &StaticWorldDesc) -> StaticWorldId {
         amper_client_core::heap_scope!(Render);
         let id = self.allocate(desc);
-        self.commands.push(WorldCommand::Build(id));
+        self.queue(WorldCommand::Build(id));
         id
     }
 
@@ -1422,7 +1437,7 @@ impl StaticWorlds {
             return false;
         }
         *slot = Some(desc.clone());
-        self.commands.push(WorldCommand::Replace(id));
+        self.queue(WorldCommand::Replace(id));
         true
     }
 
@@ -1435,7 +1450,7 @@ impl StaticWorlds {
         if slot.take().is_none() {
             return false;
         }
-        self.commands.push(WorldCommand::Drop(id));
+        self.queue(WorldCommand::Drop(id));
         true
     }
 
@@ -2951,4 +2966,20 @@ fn spot_cones_follow_sorted_lights() {
     scene.clear();
     scene.light(lamp);
     assert_eq!(scene.cones[0], [0.; 4]);
+}
+
+#[test]
+fn a_static_world_waits_with_its_latest_change_only() {
+    let mut worlds = StaticWorlds::default();
+    let desc = StaticWorldDesc::default();
+    let [kept, dropped] = [(); 2].map(|()| worlds.build(&desc));
+    for _ in 0..100 {
+        assert!(worlds.replace(kept, &desc));
+        assert!(worlds.replace(dropped, &desc));
+    }
+    assert!(worlds.drop(dropped));
+    assert!(matches!(
+        worlds.commands[..],
+        [WorldCommand::Replace(a), WorldCommand::Drop(b)] if a == kept && b == dropped
+    ));
 }

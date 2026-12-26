@@ -131,6 +131,8 @@ change a JSON key.
 - A static world that is on screen while its models still load shows new ones every 100 ms, and at once when the last
   one is there. It was sorted and uploaded as a whole for each model that arrived. Captures and headless runs without
   an upload budget still show each model in the next frame.
+- A static world that a game replaces again and again while its window is hidden is copied once when the window comes
+  back, not once for each change.
 - New text no longer stays without letters while older text on screen keeps every letter page in use. It was most likely
   with Chinese, Japanese or Korean names, several sizes, and in browsers, where the pages are smaller.
 - When the pages for letters are full, they are emptied in turn. It was always the first one, which holds the letters of
