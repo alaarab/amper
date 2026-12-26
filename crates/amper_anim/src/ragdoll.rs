@@ -57,6 +57,11 @@ impl Limits {
             let angle = 2. * sine.clamp(-1., 1.).asin();
             *low = low.min(angle);
             *high = high.max(angle);
+            // At a half-turn, reconstructing the body frames can select either quaternion sign.
+            if turn.w <= 1e-5 {
+                *low = low.min(-angle);
+                *high = high.max(-angle);
+            }
         }
     }
 }

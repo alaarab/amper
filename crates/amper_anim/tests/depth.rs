@@ -226,6 +226,27 @@ fn overlapping_roots_can_sleep_independently() {
 }
 #[cfg(feature = "physics")]
 #[test]
+fn a_half_turn_allows_both_quaternion_signs() {
+    let s = rig(vec![
+        ("parent".into(), None, Vec3::ZERO),
+        ("child".into(), Some(0), Vec3::NEG_Y),
+    ]);
+    for w in [0., 1e-7, -1e-7] {
+        let mut pose = Pose::rest(&s);
+        pose.rotations[1] = Quat::from_xyzw(-0.8, -0.6, 0., w).normalize();
+        let (mut world, doll) = weightless(&s, &pose, 0.05);
+        let (_, joint) = world.joints.iter().next().unwrap();
+        let limit = joint.data.limits(JointAxis::AngX).unwrap();
+        assert!(limit.min < -1.85 && limit.max > 1.85);
+        world.step(&mut vec![]);
+        for &body in doll.bodies() {
+            let spin = world.bodies[body].angvel().norm();
+            assert!(spin < 1., "{spin} rad/s");
+        }
+    }
+}
+#[cfg(feature = "physics")]
+#[test]
 fn a_fall_starts_in_the_pose_it_was_given() {
     // A knee drawn up to 130 degrees and an arm-like joint turned by 120.
     let s = legs(1.);
