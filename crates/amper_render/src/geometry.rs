@@ -477,6 +477,11 @@ pub(crate) const STOCK_ENTRIES: [(&str, &str); 2] = [
     ),
 ];
 
+/// The step of `emissive_forward` that its solid twin leaves out besides the cut-out path.
+const STOCK_SHADING: &str = "fn stock_shading(v: Fragment, paint: StockSurface) -> vec4<f32> {
+    return stock_lit(v, paint, false);
+}";
+
 fn is_solid(fragment: &str) -> bool {
     SOLID_TWINS.iter().any(|(_, solid)| *solid == fragment)
 }
@@ -510,7 +515,10 @@ fn solid_twin(source: &str, fragment: &str) -> Option<&'static str> {
         (source.contains(path) && source.contains(solid_stock))
             || (source.contains(&path.replace(stock, graph)) && source.contains(solid_graph))
     } else {
-        source.contains(path) && source.contains(EMISSIVE_MATERIAL_WGSL)
+        // The glowing material adds a way into the cut-out path that has no twin of its own.
+        source.contains(path)
+            && source.contains(STOCK_SHADING)
+            && source.contains(EMISSIVE_MATERIAL_WGSL)
     };
     intact.then_some(*solid)
 }
@@ -5422,6 +5430,21 @@ mod tests {
         ] {
             assert_eq!(edited(from, to), "forward", "{from}");
         }
+    }
+
+    #[test]
+    fn an_edited_stock_shading_keeps_the_glowing_entry_point() {
+        let call = "return stock_lit(v, paint, false);";
+        let edit = |mut module: MaterialModule| {
+            assert_eq!(module.source.matches(call).count(), 1);
+            module.source = module.source.replace(call, "return vec4(1.0);").into();
+            main_fragment(&module.solid())
+        };
+        let [stock, ..] = family();
+        let glowing = Program::emissive_module(&stock);
+        assert_eq!(edit(glowing), "emissive_forward");
+        // Only the glowing material shades through this function.
+        assert_eq!(edit(stock), "amper_opaque_forward");
     }
 
     #[test]
