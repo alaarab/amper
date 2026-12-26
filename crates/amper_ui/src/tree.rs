@@ -1863,6 +1863,10 @@ impl Placement<'_> {
     }
 }
 
+/// Logical pixels per second above which a finger on a coasting list only stops it. Slower, the
+/// list has less than six pixels to go and looks at rest.
+const STILL_COASTS: f32 = 50.;
+
 /// A press that drags a list.
 #[derive(Clone, Copy)]
 struct ScrollDrag {
@@ -1870,7 +1874,7 @@ struct ScrollDrag {
     /// The pointer's height on the list when it last moved it.
     y: f32,
     /// `None` for a mouse. For a finger, whether it scrolls: it does not until it has moved
-    /// further than a tap may.
+    /// further than a tap may, unless the list was still coasting.
     finger: Option<bool>,
 }
 
@@ -1930,6 +1934,8 @@ pub struct Ui {
     pointer: Option<Vec2>,
     hover: Option<NodeRef>,
     pressed: Option<NodeRef>,
+    /// Where the pressed control was, in case it is gone before the press ends.
+    held: Option<Placed>,
     /// The node focused by a pointer press, or by the game since then. Keys and assistive
     /// technology that move the focus clear it.
     pub(crate) pointer_focus: Option<NodeRef>,
@@ -2005,6 +2011,7 @@ impl Default for Ui {
             pointer: None,
             hover: None,
             pressed: None,
+            held: None,
             pointer_focus: None,
             focus_on_lift: false,
             pointer_captured: false,
@@ -2302,7 +2309,7 @@ impl Ui {
             .screen(screen)
             .is_some_and(|s| s.doc.layer == LayerName::Modal)
         {
-            self.pressed = None;
+            self.end_press();
             self.hover = None;
             self.scroll_drag = None;
         }
@@ -2349,7 +2356,7 @@ impl Ui {
             reduced,
         });
         if duration > 0. && (blocked || exit) {
-            self.pressed = None;
+            self.end_press();
             self.hover = None;
             self.scroll_drag = None;
             self.pointer_captured = false;
@@ -2406,6 +2413,13 @@ impl Ui {
             self.cue(id, self.screen(id).unwrap().doc.root, SoundEvent::Close);
             if self.play(id, true) {
                 return;
+            }
+            if self
+                .pressed
+                .and_then(|id| self.placed_node(id))
+                .is_some_and(|p| p.screen == id)
+            {
+                self.end_press();
             }
             self.stack.remove(i);
             self.placed.retain(|node| node.screen != id);
@@ -3911,6 +3925,14 @@ impl Ui {
         )
     }
 
+    /// The nearest list still coasting visibly, `p` itself or one around it.
+    fn coasting(&self, p: Placed) -> Option<Placed> {
+        let limit = STILL_COASTS * self.scale_factor;
+        std::iter::once(p)
+            .chain(self.scroll_ancestors(p))
+            .find(|&list| list.enabled && self.instance(list).velocity.abs() > limit)
+    }
+
     /// Scrolls each container around `p` until its rect is in view, nearest container first.
     fn reveal(&mut self, p: Placed) {
         let mut rect = p.rect;
@@ -3951,11 +3973,15 @@ impl Ui {
     }
 
     /// Fills `out` with what [Self::hit] tests, topmost first, or leaves it empty while no text
-    /// field can be pressed.
+    /// field can be pressed. A finger on a field in a coasting list only stops the list.
     #[cfg(any(target_arch = "wasm32", test))]
     pub(crate) fn touch_targets(&self, out: &mut Vec<TouchTarget>) {
         out.clear();
-        let is_field = |p: Placed| self.spec(p).kind == WidgetKind::TextInput && self.focusable(p);
+        let is_field = |p: Placed| {
+            self.spec(p).kind == WidgetKind::TextInput
+                && self.focusable(p)
+                && self.coasting(p).is_none()
+        };
         let in_reach = |p: &Placed| self.in_scope(p.screen) && self.takes_pointer(*p);
         if self.blocked() || !self.placed.iter().any(|p| in_reach(p) && is_field(*p)) {
             return;
@@ -4555,6 +4581,23 @@ impl Ui {
         }
     }
 
+    /// Forgets the press. A custom widget learns that no release will come.
+    pub(crate) fn end_press(&mut self) {
+        let held = self.held.take();
+        let Some(id) = self.pressed.take() else {
+            return;
+        };
+        if let Some(p) = self.placed_node(id) {
+            self.custom_input(p, &UiInput::PointerLeft);
+        } else if let Some(p) = held.filter(|p| {
+            let screen = self.screen(p.screen);
+            screen.is_some_and(|screen| p.i < screen.dom.instances.len())
+        }) {
+            // The node is gone, and with it whatever an action would name.
+            self.widget_input(p, id, &UiInput::PointerLeft);
+        }
+    }
+
     fn slider_at(&mut self, p: Placed, pointer: Vec2) {
         let value = ((p.rotation.inverse(pointer).x - p.rect.min.x) / p.rect.size.x.max(1.0))
             .clamp(0.0, 1.0);
@@ -4562,12 +4605,17 @@ impl Ui {
     }
 
     fn custom_input(&mut self, p: Placed, event: &UiInput) {
-        let node = self.spec(p);
-        let Some(index) = node.widget else {
-            return;
-        };
-        let instance = self.instance(p);
-        let id = instance.id;
+        if let Some(action) = self.widget_input(p, self.instance(p).id, event) {
+            let pointer = match event {
+                UiInput::Pointer(_) | UiInput::Press | UiInput::Release => self.pointer,
+                _ => None,
+            };
+            self.emit(p, action.name, pointer, action.value);
+        }
+    }
+
+    fn widget_input(&mut self, p: Placed, id: NodeRef, event: &UiInput) -> Option<UiAction> {
+        let index = self.spec(p).widget?;
         let (doc, widgets) = (&self.screens, &mut self.widgets);
         let screen = doc.get_index(p.screen.0 as usize).unwrap().1;
         let spec = &screen.doc.nodes[screen.dom.instances[p.i].def];
@@ -4578,20 +4626,14 @@ impl Ui {
             }
             _ => *event,
         };
-        if let Some(action) = widget.input(
+        widget.input(
             &NodeView {
                 id,
                 name: &spec.name,
                 size: p.rect.size,
             },
             &local,
-        ) {
-            let pointer = match event {
-                UiInput::Pointer(_) | UiInput::Press | UiInput::Release => self.pointer,
-                _ => None,
-            };
-            self.emit(p, action.name, pointer, action.value);
-        }
+        )
     }
 
     /// The container a wheel moves: like a finger, the nearest one with something to scroll.
@@ -4631,13 +4673,15 @@ impl Ui {
             return;
         }
         let moved = (at - p.rotation.inverse(start)).abs();
-        self.scroll_drag = (moved.y > moved.x).then(|| {
+        self.scroll_drag = None;
+        if moved.y > moved.x {
+            self.end_press();
             self.pressed = Some(drag.node);
-            ScrollDrag {
+            self.scroll_drag = Some(ScrollDrag {
                 finger: Some(true),
                 ..drag
-            }
-        });
+            });
+        }
     }
 
     fn fling(&mut self, p: Placed, pixels: f32, speed: f32) {
@@ -4716,6 +4760,9 @@ impl Ui {
                         if self.pressed != Some(drag.node) && delta.abs() < 4. {
                             return true;
                         }
+                        if self.pressed != Some(drag.node) {
+                            self.end_press();
+                        }
                         self.pressed = Some(drag.node);
                     }
                     self.fling(p, delta, 30.);
@@ -4733,7 +4780,7 @@ impl Ui {
                 self.pointer = None;
                 self.hover = None;
                 self.pointer_captured = false;
-                self.pressed = None;
+                self.end_press();
                 self.scroll_drag = None;
                 modal
             }
@@ -4743,14 +4790,43 @@ impl Ui {
                 let Some(p) = hit else {
                     return modal;
                 };
-                self.feedback(
-                    p,
-                    if p.enabled {
-                        SoundEvent::Press
-                    } else {
-                        SoundEvent::Error
-                    },
-                );
+                let slider = self.spec(p).kind == WidgetKind::Slider;
+                // A disabled row still scrolls its list, a disabled list the one around it.
+                let target = if self.finger.is_some() {
+                    // The nearest list with something to scroll, also from one of its rows.
+                    std::iter::once(p)
+                        .filter(|&p| self.spec(p).kind.scrolls())
+                        .chain(self.scroll_ancestors(p))
+                        .find(|&list| list.enabled && self.scroll_limit(list) > 0.)
+                } else if slider {
+                    None
+                } else if p.enabled && self.spec(p).kind.scrolls() {
+                    Some(p)
+                } else {
+                    self.scroll_ancestors(p)
+                        .find(|&a| a.enabled && self.spec(a).momentum)
+                };
+                if self.finger.is_some()
+                    && let Some(list) = self.coasting(p)
+                {
+                    // The finger stops the list, or drags it on, and presses nothing.
+                    self.screen_mut(list.screen).dom.instances[list.i].velocity = 0.;
+                    let node = self.instance(list).id;
+                    self.focus_on_lift = false;
+                    self.pressed = Some(node);
+                    self.held = None;
+                    self.scroll_drag = Some(ScrollDrag {
+                        node,
+                        y: list.rotation.inverse(self.pointer.unwrap()).y,
+                        finger: Some(true),
+                    });
+                    return true;
+                }
+                if p.enabled {
+                    self.feedback(p, SoundEvent::Press);
+                } else if self.finger.is_none() || target.is_none() {
+                    self.feedback(p, SoundEvent::Error);
+                }
                 if p.enabled {
                     let id = self.instance(p).id;
                     let focusable = self.focusable(p);
@@ -4764,28 +4840,18 @@ impl Ui {
                         self.pointer_focus = Some(id);
                     }
                     self.pressed = Some(id);
-                    let slider = self.spec(p).kind == WidgetKind::Slider;
-                    let target = if self.finger.is_some() {
-                        // The nearest list with something to scroll, also from one of its rows.
-                        std::iter::once(p)
-                            .filter(|&p| self.spec(p).kind.scrolls())
-                            .chain(self.scroll_ancestors(p))
-                            .find(|&list| self.scroll_limit(list) > 0.)
-                    } else if slider {
-                        None
-                    } else if self.spec(p).kind.scrolls() {
-                        Some(p)
-                    } else {
-                        self.scroll_ancestors(p).find(|&a| self.spec(a).momentum)
-                    };
-                    if let Some(container) = target {
-                        self.screen_mut(container.screen).dom.instances[container.i].velocity = 0.;
-                        self.scroll_drag = Some(ScrollDrag {
-                            node: self.instance(container).id,
-                            y: container.rotation.inverse(self.pointer.unwrap()).y,
-                            finger: self.finger.map(|_| false),
-                        });
-                    } else if slider {
+                    self.held = Some(p);
+                }
+                if let Some(container) = target {
+                    self.screen_mut(container.screen).dom.instances[container.i].velocity = 0.;
+                    self.scroll_drag = Some(ScrollDrag {
+                        node: self.instance(container).id,
+                        y: container.rotation.inverse(self.pointer.unwrap()).y,
+                        finger: self.finger.map(|_| false),
+                    });
+                }
+                if p.enabled {
+                    if slider && target.is_none() {
                         self.slider_at(p, self.pointer.unwrap());
                     }
                     self.custom_input(p, &event);
@@ -4796,14 +4862,16 @@ impl Ui {
                 self.pointer_captured = false;
                 let finger = self.scroll_drag.take().and_then(|drag| drag.finger);
                 let scrolled = finger == Some(true);
-                let pressed = self.pressed.take();
+                let pressed = self.pressed;
                 let focus = std::mem::take(&mut self.focus_on_lift);
                 let hit = self.pointer.and_then(|point| self.hit_placed(point));
-                if let Some(p) = hit
-                    && !scrolled
-                    && pressed == Some(self.instance(p).id)
-                    && p.enabled
-                {
+                let tapped =
+                    hit.filter(|&p| !scrolled && pressed == Some(self.instance(p).id) && p.enabled);
+                if tapped.is_none() {
+                    self.end_press();
+                }
+                self.pressed = None;
+                if let Some(p) = tapped {
                     if focus && self.focusable(p) {
                         self.focus_placed(p);
                         self.pointer_focus = pressed;
@@ -4814,6 +4882,13 @@ impl Ui {
                     }
                     self.custom_input(p, &event);
                     self.activate(p, self.pointer);
+                } else if let Some(p) = hit
+                    && finger == Some(false)
+                    && pressed.is_none()
+                    && !p.enabled
+                {
+                    // A tap on a disabled row: it waited to see whether the finger scrolls.
+                    self.feedback(p, SoundEvent::Error);
                 }
                 pressed.is_some() || hit.is_some() || modal
             }

@@ -659,6 +659,9 @@ draw and input for one node. The `custom` node names the registered widget, and 
 `Ui::immediate`. This is the escape hatch for cooldown sweeps, minimaps and other game-specific shapes. The UI still
 owns the node's layout and input routing; the game owns the pixels.
 
+A widget that starts a drag on `UiInput::Press` ends it on `UiInput::Release` and on `UiInput::PointerLeft`. The
+second arrives when the pointer lifts elsewhere, the list around the widget scrolls, or a dialog opens.
+
 The UI crate is documented in `crates/amper_ui/src/lib.rs`, and the full list of style keys is in
 `docs/specs/client.md` section 6.6. The examples in `crates/amper_client/examples/` are the shortest way to see a
 screen, a model binding and an action together.

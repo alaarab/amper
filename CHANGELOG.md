@@ -317,6 +317,11 @@ change a JSON key.
 - With the on-screen keyboard up, the first tap on a button such as Sign in presses it. Before, on iOS, the keyboard
   closed as soon as the finger went down, the screen moved, and the finger lifted beside the button. In phone apps a
   finger now moves the focus when it lifts, so scrolling a form from one of its fields opens no keyboard either.
+- A finger scrolls a list also from a disabled row, and a mouse one with `momentum`. The error sound of a disabled row
+  waits until a finger taps it.
+- A finger that stops a coasting list no longer presses the row it lands on.
+- A custom `Widget` gets `UiInput::PointerLeft` when a press on it ends in any other way than a release over it. Before,
+  it heard nothing and could stay held.
 
 ## [0.3.26] - 2026-12-26
 

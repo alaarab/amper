@@ -1257,7 +1257,7 @@ pub use web::WebIme;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use amper_client_core::{DataPath, FrameTime};
+    use amper_client_core::{DataPath, FrameTime, RigId, SocketId, Sockets};
     use glam::Vec2;
     use winit::event::TouchPhase;
 
@@ -1390,6 +1390,16 @@ mod tests {
         }
     }
 
+    struct NoRigs;
+    impl Sockets for NoRigs {
+        fn socket(&self, _: RigId, _: SocketId) -> Option<glam::Affine3A> {
+            None
+        }
+        fn root(&self, _: RigId) -> Option<glam::Affine3A> {
+            None
+        }
+    }
+
     /// A screen under fingers, with a host that takes the keyboard's room off the bottom while a
     /// field is edited, as an iPhone does.
     struct Phone {
@@ -1397,6 +1407,7 @@ mod tests {
         screen: crate::ScreenId,
         input: Input,
         actions: MenuActions,
+        now: f64,
     }
 
     impl Phone {
@@ -1423,6 +1434,7 @@ mod tests {
                 screen,
                 input,
                 actions,
+                now: 0.,
             };
             phone.layout();
             phone
@@ -1452,9 +1464,16 @@ mod tests {
             for &(id, phase, at) in events {
                 self.input.queue_touch(id, phase, at);
             }
-            self.input.sample(FrameTime::default());
+            self.now += 1. / 60.;
+            let time = FrameTime {
+                now: self.now,
+                dt: 1. / 60.,
+                ..FrameTime::default()
+            };
+            self.input.sample(time);
             self.ui.clear_actions();
             self.actions.dispatch(&self.input, &mut self.ui);
+            self.ui.update(time, &NoRigs, glam::Mat4::IDENTITY);
             self.layout();
             self.ui.actions().len()
         }
@@ -1541,17 +1560,129 @@ mod tests {
     }
 
     #[test]
-    fn a_list_coasts_when_the_last_move_and_the_lift_share_a_frame() {
-        use amper_client_core::{RigId, SocketId, Sockets};
-        struct NoRigs;
-        impl Sockets for NoRigs {
-            fn socket(&self, _: RigId, _: SocketId) -> Option<glam::Affine3A> {
-                None
-            }
-            fn root(&self, _: RigId) -> Option<glam::Affine3A> {
-                None
-            }
+    fn a_disabled_row_or_list_scrolls_what_is_around_it_and_complains_only_about_a_tap() {
+        let buy = r#"{"button":{"id":"buy","enabled":false,"on":{"activate":"buy"},"sounds":{"error":{"sound":"no"}},"style":{"size":[800,300],"shrink":0}}}"#;
+        let inner = format!(
+            r#"{{"scroll":{{"enabled":false,"style":{{"size":[800,400],"shrink":0}},"children":[{{"box":{{"style":{{"size":["100%","auto"],"flex":"column"}},"children":[{buy},{{"box":{{"style":{{"size":[800,900],"shrink":0}}}}}}]}}}}]}}}}"#
+        );
+        for first in [buy, inner.as_str()] {
+            complains_only_about_a_tap(first);
         }
+    }
+
+    /// `first` is the first thing in a list and holds the disabled button `buy`.
+    fn complains_only_about_a_tap(first: &str) {
+        use TouchPhase::{Ended, Moved, Started};
+        let mut phone = Phone::new(&format!(
+            r#"{{"scroll":{{"style":{{"size":["100%","100%"]}},"children":[{{"box":{{"style":{{"size":["100%","auto"],"flex":"column"}},"children":[
+                {first},
+                {{"box":{{"style":{{"size":[800,4000],"shrink":0}}}}}}]}}}}]}}}}"#
+        ));
+        let sounds = |phone: &mut Phone| {
+            let mut count = 0;
+            phone.ui.drain_sounds(0., |_, _, _, _| count += 1);
+            count
+        };
+        let start = phone.at("buy");
+        let mut fired = phone.frame(&[(1, Started, start)]);
+        for up in [20., 40.] {
+            fired += phone.frame(&[(1, Moved, start - Vec2::new(0., up))]);
+        }
+        fired += phone.frame(&[(1, Ended, start - Vec2::new(0., 40.))]);
+        assert!(phone.at("buy").y < start.y - 30., "the list follows");
+        assert_eq!((fired, sounds(&mut phone)), (0, 0));
+
+        let at = phone.at("buy");
+        fired = phone.frame(&[(1, Started, at)]) + phone.frame(&[(1, Ended, at)]);
+        assert_eq!((fired, sounds(&mut phone)), (0, 1));
+    }
+
+    #[test]
+    fn a_finger_that_stops_a_coasting_list_presses_nothing() {
+        use TouchPhase::{Ended, Moved, Started};
+        let rows: Vec<_> = (0..40)
+            .map(
+                |_| r#"{"button":{"on":{"activate":"buy"},"style":{"size":[800,300],"shrink":0}}}"#,
+            )
+            .collect();
+        let mut phone = Phone::new(&format!(
+            r#"{{"scroll":{{"momentum":true,"style":{{"size":["100%","100%"]}},"children":[{{"box":{{"id":"rows","style":{{"size":["100%","auto"],"flex":"column"}},"children":[{}]}}}}]}}}}"#,
+            rows.join(",")
+        ));
+        let at = |y| Vec2::new(100., y);
+        phone.frame(&[(1, Started, at(400.))]);
+        phone.frame(&[(1, Moved, at(360.))]);
+        phone.frame(&[(1, Moved, at(320.)), (1, Ended, at(320.))]);
+        let lifted = phone.at("rows").y;
+        phone.frame(&[]);
+        assert!(phone.at("rows").y < lifted - 5., "the list coasts");
+
+        let mut fired = phone.frame(&[(1, Started, at(320.))]);
+        let stopped = phone.at("rows").y;
+        fired += phone.frame(&[]);
+        fired += phone.frame(&[(1, Ended, at(320.))]);
+        fired += phone.frame(&[]);
+        assert_eq!((fired, phone.at("rows").y), (0, stopped));
+
+        phone.frame(&[(1, Started, at(320.))]);
+        assert_eq!(phone.frame(&[(1, Ended, at(320.))]), 1, "the next tap");
+    }
+
+    #[test]
+    fn a_finger_on_a_list_inside_a_coasting_page_stops_the_page() {
+        use TouchPhase::{Ended, Moved, Started};
+        let row = r#"{"button":{"on":{"activate":"buy"},"style":{"size":[800,300],"shrink":0}}}"#;
+        let mut phone = Phone::new(&format!(
+            r#"{{"scroll":{{"momentum":true,"style":{{"size":["100%","100%"]}},"children":[{{"box":{{"id":"page","style":{{"size":["100%","auto"],"flex":"column"}},"children":[
+                {row},
+                {{"scroll":{{"style":{{"size":[800,600],"shrink":0}},"children":[{{"box":{{"style":{{"size":["100%","auto"],"flex":"column"}},"children":[{row},{row},{row}]}}}}]}}}},
+                {{"box":{{"style":{{"size":[800,4000],"shrink":0}}}}}}]}}}}]}}}}"#
+        ));
+        let at = |y| Vec2::new(100., y);
+        phone.frame(&[(1, Started, at(130.))]);
+        phone.frame(&[(1, Moved, at(90.))]);
+        phone.frame(&[(1, Moved, at(50.)), (1, Ended, at(50.))]);
+        phone.frame(&[]);
+
+        // One of the inner rows is under the finger, at rest itself.
+        let mut fired = phone.frame(&[(1, Started, at(200.))]);
+        let stopped = phone.at("page").y;
+        fired += phone.frame(&[]);
+        fired += phone.frame(&[(1, Ended, at(200.))]);
+        assert_eq!((fired, phone.at("page").y), (0, stopped));
+        phone.frame(&[(1, Started, at(200.))]);
+        assert_eq!(phone.frame(&[(1, Ended, at(200.))]), 1, "the next tap");
+    }
+
+    #[test]
+    fn a_field_in_a_coasting_list_opens_no_keyboard() {
+        use TouchPhase::{Ended, Moved, Started};
+        let mut phone = Phone::new(
+            r#"{"scroll":{"momentum":true,"style":{"size":["100%","100%"]},"children":[{"box":{"style":{"size":["100%","auto"],"flex":"column"},"children":[
+                {"box":{"style":{"size":[800,1000],"shrink":0}}},
+                {"text_input":{"id":"name","style":{"size":[800,300],"shrink":0}}},
+                {"box":{"style":{"size":[800,4000],"shrink":0}}}]}}]}}"#,
+        );
+        let at = |y| Vec2::new(100., y);
+        let field = |phone: &Phone| {
+            let mut targets = Vec::new();
+            phone.ui.touch_targets(&mut targets);
+            crate::tree::TouchTarget::field_at(&targets, phone.at("name")).is_some()
+        };
+        assert!(field(&phone));
+        phone.frame(&[(1, Started, at(400.))]);
+        phone.frame(&[(1, Moved, at(360.))]);
+        phone.frame(&[(1, Moved, at(320.)), (1, Ended, at(320.))]);
+        phone.frame(&[]);
+        assert!(!field(&phone), "the list coasts");
+        for _ in 0..60 {
+            phone.frame(&[]);
+        }
+        assert!(field(&phone), "the list rests");
+    }
+
+    #[test]
+    fn a_list_coasts_when_the_last_move_and_the_lift_share_a_frame() {
         let mut ui = Ui::default();
         let screen = ui.load_screen(&DataPath::from_bytes(
             "list.json",

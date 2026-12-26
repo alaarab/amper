@@ -493,6 +493,88 @@ fn custom_widget_accept_ignores_the_last_pointer_position() {
 }
 
 #[test]
+fn a_custom_widget_hears_how_every_press_on_it_ends() {
+    use amper_ui::{Draw2d, LayerName, Model, NodeView, UiAction, Widget};
+    use std::{cell::RefCell, rc::Rc};
+
+    struct Dial(Rc<RefCell<Vec<UiInput>>>);
+    impl Widget for Dial {
+        fn measure(&self, _: &NodeView<'_>, _: Vec2) -> Vec2 {
+            Vec2::new(120.0, 44.0)
+        }
+
+        fn draw(&self, _: &NodeView<'_>, _: &Model, _: &mut Draw2d<'_>) {}
+
+        fn input(&mut self, _: &NodeView<'_>, event: &UiInput) -> Option<UiAction> {
+            if !matches!(event, UiInput::Pointer(_)) {
+                self.0.borrow_mut().push(*event);
+            }
+            None
+        }
+    }
+
+    let heard = Rc::new(RefCell::new(Vec::new()));
+    let mut ui = Ui::default();
+    let shown = ui.model().declare("shown", Kind::Bool);
+    ui.model().set_bool(shown, true);
+    ui.register_widget("dial", Box::new(Dial(heard.clone())));
+    let hud = ui
+        .load_screen(&screen(
+            r#"{
+        "screen":"hud", "layer":"hud",
+        "root":{"scroll":{"momentum":true,"style":{"size":[400,200]},"children":[
+            {"custom":{"id":"dial","widget":"dial","interactive":true,"visible":"shown","style":{"size":[120,44],"shrink":0}}},
+            {"box":{"style":{"size":[120,2000],"shrink":0}}}
+        ]}}
+    }"#,
+        ))
+        .unwrap();
+    let dialog = ui
+        .load_screen(&screen(
+            r#"{"screen":"dialog", "layer":"modal", "root":{"box":{}}}"#,
+        ))
+        .unwrap();
+    let mut press = |end: &dyn Fn(&mut Ui, Vec2)| {
+        ui.push(hud);
+        ui.layout([1280, 800]);
+        let at = ui
+            .node_rect(ui.node(hud, "dial").unwrap())
+            .unwrap()
+            .center();
+        ui.input(UiInput::Pointer(at));
+        ui.input(UiInput::Press);
+        end(&mut ui, at);
+        ui.input(UiInput::Release);
+        ui.pop(LayerName::Modal);
+        heard.take()
+    };
+    let left = [UiInput::Press, UiInput::PointerLeft];
+    assert_eq!(press(&|_, _| ()), [UiInput::Press, UiInput::Release]);
+    let away = |ui: &mut Ui, at: Vec2| {
+        // Sideways, so the list does not take the drag over.
+        ui.input(UiInput::Pointer(at + Vec2::new(300.0, 0.0)));
+    };
+    assert_eq!(press(&away), left, "lifted elsewhere");
+    let cancel = |ui: &mut Ui, _: Vec2| {
+        ui.input(UiInput::PointerLeft);
+    };
+    assert_eq!(press(&cancel), left, "cancelled");
+    let open = |ui: &mut Ui, _: Vec2| ui.push(dialog);
+    assert_eq!(press(&open), left, "a dialog opened");
+    let close = |ui: &mut Ui, _: Vec2| ui.pop(LayerName::Hud);
+    assert_eq!(press(&close), left, "its screen closed");
+    let scroll = |ui: &mut Ui, at: Vec2| {
+        ui.input(UiInput::Pointer(at - Vec2::new(0.0, 8.0)));
+    };
+    assert_eq!(press(&scroll), left, "the list scrolled");
+    let hide = |ui: &mut Ui, _: Vec2| {
+        ui.model().set_bool(shown, false);
+        ui.layout([1280, 800]);
+    };
+    assert_eq!(press(&hide), left, "the widget is gone");
+}
+
+#[test]
 fn a_presentation_scale_override_wins_over_the_saved_scale_until_cleared() {
     let mut ui = Ui::default();
     let hud = ui
