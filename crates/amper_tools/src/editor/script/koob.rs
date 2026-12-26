@@ -20,14 +20,12 @@ fn files(root: &Path, nested: bool) -> BTreeMap<String, PathBuf> {
     let mut result = BTreeMap::new();
     for _ in 0..1024 {
         let Some(dir) = pending.pop() else { break };
-        if dir.is_symlink() {
-            continue;
-        }
         let Ok(entries) = std::fs::read_dir(dir) else {
             continue;
         };
         for entry in entries.flatten().take(1024) {
             let path = entry.path();
+            // This doesn't follow links, so none can lead back. The root itself may be one.
             let Ok(kind) = entry.file_type() else {
                 continue;
             };
@@ -49,10 +47,7 @@ impl Panel {
     pub(super) fn open(script: &Script) -> Option<Self> {
         let mut panel = Self::default();
         panel.refresh(&script.main, &script.open);
-        (!panel.files.is_empty()
-            || script.open.connected.get()
-            || script.open.rules.borrow().is_some())
-        .then_some(panel)
+        (!panel.files.is_empty() || script.open.rules.borrow().is_some()).then_some(panel)
     }
 
     pub(super) fn refresh(&mut self, main: &Path, open: &PreviewState) {

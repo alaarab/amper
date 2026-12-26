@@ -287,7 +287,6 @@ impl Debugger {
     }
     fn inspect_rules(&mut self) {
         let connected = self.live.as_ref().is_some_and(DebugSession::connected);
-        self.script.connected.set(connected);
         if !connected {
             self.script.rules.take();
             return;
@@ -303,7 +302,8 @@ impl Debugger {
                 .replace(serde_json::from_value(rules).ok());
         }
         if self.script.get()
-            && self.script.inspecting_rules.get()
+            // Ask once without the page too, so that it can open for a game without local files.
+            && (self.script.inspecting_rules.get() || self.last_rules.is_none())
             && let Some(live) = self.live.as_mut().filter(|live| live.ready())
             && self.capture.diagnostics["script"] != true
             && self

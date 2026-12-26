@@ -12,7 +12,6 @@ pub struct PreviewState {
     pub(super) project: std::cell::OnceCell<PathBuf>,
     pub(super) rules: std::cell::RefCell<Option<amper_edit::rules::Snapshot>>,
     pub(super) inspecting_rules: Cell<bool>,
-    pub(super) connected: Cell<bool>,
     pub(super) remote_conditions: std::cell::RefCell<
         std::collections::BTreeMap<String, std::collections::BTreeMap<usize, String>>,
     >,
@@ -2254,5 +2253,28 @@ fn koob_panel_follows_live_data_without_editing_or_stepping() -> io::Result<()> 
     assert!(!cx.frame.code[0].1.contains('!'));
     tab.key(&next[0], &mut cx);
     assert!(tab.rules.is_none() && tab.resource.is_empty());
+    Ok(())
+}
+
+#[test]
+fn koob_page_opens_only_with_something_to_show() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let tab = Script::new(Default::default(), &dir.path().join("scene.json"));
+    assert!(koob::Panel::open(&tab).is_none());
+    tab.open.rules.replace(Some(amper_edit::rules::Snapshot {
+        version: amper_edit::rules::Version::BuiltIn,
+        problems: vec![],
+        world: vec![],
+    }));
+    assert!(koob::Panel::open(&tab).is_some());
+    tab.open.rules.take();
+    #[cfg(unix)]
+    {
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real)?;
+        std::fs::write(real.join("a.koob"), "first")?;
+        std::os::unix::fs::symlink(&real, dir.path().join("rules"))?;
+        assert!(koob::Panel::open(&tab).is_some());
+    }
     Ok(())
 }
