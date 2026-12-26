@@ -93,7 +93,9 @@ property (`username`, `password`, `new_password`), and a masked field uses
 secure entry. When the edited field has a partner on the same screen (the
 password beside a username, or the username beside a password), a second
 native field sits over the partner without taking touches, so an AutoFill
-that fills both reaches both game fields. Name the fields this way on any
+that fills both reaches both game fields. Both lie beside the game's view in its
+window: inside a view that takes typed text itself, as the game's does, iOS fills
+only the edited field. Name the fields this way on any
 sign-in or create-account screen; the account and online screens do.
 
 A native field keeps its role. Moving between a form's two fields moves only

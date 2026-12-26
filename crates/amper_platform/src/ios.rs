@@ -837,8 +837,8 @@ pub fn set_audio_session(session: AudioSession) -> Result<(), String> {
 }
 
 /// An iPhone's insets for the way its view is held. iOS 27.2 can keep those of the other
-/// orientation: a game that is sideways as it starts gets an upright phone's, with the camera's
-/// room at the top. The camera is on a short edge, so held sideways both sides keep its room.
+/// orientation: held sideways, winit's window has an upright phone's, with the camera's room at
+/// the top. The camera is on a short edge, so held sideways both sides keep its room.
 #[cfg(any(test, target_os = "ios"))]
 fn turned([top, right, bottom, left]: [f32; 4], [width, height]: [f64; 2]) -> [f32; 4] {
     /// The smallest inset beside a camera. A status bar without one is lower.

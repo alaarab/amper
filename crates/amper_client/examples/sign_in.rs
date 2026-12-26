@@ -9,7 +9,7 @@
 use amper_client::{
     DataPath, Error,
     app::{self, AppConfig, Game, InitCx, PresentCx, SimCx, UiCx},
-    ui::{Kind, ScreenId, SlotId, UiScale},
+    ui::{Kind, MenuActions, ScreenId, SlotId, UiScale},
 };
 
 const FONT: &[u8] = include_bytes!("assets/Inter-Regular.ttf");
@@ -26,6 +26,9 @@ const SCREEN: &[u8] = br#"{"screen":"sign_in","layer":"menu","default_focus":"pa
         "style":{"size":[320,44],"font_size":18,"background":[0.16,0.2,0.26,1.0]}}},
       {"text":{"bind":"status","style":{"size":[320,60],"wrap":true,"font_size":16,"colour":[0.7,0.85,1.0,1.0]}}}
     ]}}}"#;
+
+const ACTIONS: &[u8] = br#"{"contexts":{"menu":{"actions":{"ui_pointer":{"kind":"button",
+  "bindings":[{"device":"keyboard_mouse","control":"MouseLeft"}]}}}}}"#;
 
 fn main() {
     app::run(config(), SignIn::new);
@@ -45,6 +48,7 @@ struct SignIn {
     status: SlotId,
     area: String,
     screen: ScreenId,
+    menu: MenuActions,
     fields: String,
 }
 
@@ -60,10 +64,24 @@ impl SignIn {
         // The AutoFill check (ci/ios-autofill.sh) also starts with an empty form.
         let user = std::env::var("AMPER_SIGN_IN_USER").unwrap_or_else(|_| "player".into());
         model.set_text(username, &user);
-        let screen = cx
-            .ui
-            .load_screen(&DataPath::from_bytes("sign_in.screen.json", SCREEN, 0))?;
+        // Set, the password is one being chosen, as on a create-account form.
+        let text = String::from_utf8_lossy(SCREEN);
+        let text = if std::env::var_os("AMPER_SIGN_IN_NEW").is_some() {
+            text.replace(
+                r#""password":true"#,
+                r#""password":true,"autofill":"new_password""#,
+            )
+        } else {
+            text.into_owned()
+        };
+        let screen = cx.ui.load_screen(&DataPath::from_bytes(
+            "sign_in.screen.json",
+            text.into_bytes(),
+            0,
+        ))?;
         cx.ui.push(screen);
+        cx.input
+            .load_actions(&DataPath::from_bytes("sign_in.actions.json", ACTIONS, 0))?;
         cx.render.set_clear_color([0.07, 0.10, 0.14, 1.0]);
         Ok(Self {
             username,
@@ -71,6 +89,7 @@ impl SignIn {
             status,
             area: String::new(),
             screen,
+            menu: MenuActions::new(cx.input),
             fields: String::new(),
         })
     }
@@ -82,6 +101,7 @@ impl Game for SignIn {
     fn present(&mut self, _: &mut PresentCx<'_>) {}
 
     fn ui(&mut self, cx: &mut UiCx<'_>) {
+        self.menu.dispatch(cx.input, cx.ui);
         // The simulator check (ci/ios-autofill.sh) reads the safe area from this file.
         let area = cx.ui.safe_area();
         let [width, height] = cx.ui.viewport();

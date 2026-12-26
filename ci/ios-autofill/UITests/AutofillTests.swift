@@ -68,9 +68,13 @@ final class AutofillTests: XCTestCase {
 
     func testFillFromTheUsername() { fillTwice(password: false) }
     func testFillFromThePassword() { fillTwice(password: true) }
+    func testFillNewAccount() {
+        game.launchEnvironment["AMPER_SIGN_IN_NEW"] = "1"
+        fillTwice(password: false, prefix: "new-account-")
+    }
 
-    private func fillTwice(password: Bool) {
-        let name = password ? "password-first" : "username-first"
+    private func fillTwice(password: Bool, prefix: String = "") {
+        let name = prefix + (password ? "password-first" : "username-first")
         for path in [state, fields] { try? FileManager.default.removeItem(atPath: path) }
         game.launchEnvironment["AMPER_SIGN_IN_STATE"] = state
         game.launchEnvironment["AMPER_SIGN_IN_FIELDS"] = fields

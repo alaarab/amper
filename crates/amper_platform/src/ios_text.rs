@@ -134,7 +134,7 @@ define_class!(
     }
 );
 
-/// The two native fields, added to winit's view. Main thread only.
+/// The two native fields, above winit's view. Main thread only.
 pub struct TextFields {
     view: Retained<AnyObject>,
     /// The form's fields in reading order: a password comes after its username.
@@ -156,7 +156,7 @@ pub struct TextFields {
 const RETURN_TIME: Duration = Duration::from_secs(1);
 
 impl TextFields {
-    /// Adds two hidden fields to `window`'s view. `None` off the main thread or for a
+    /// Adds two hidden fields above `window`'s view. `None` off the main thread or for a
     /// window with no UIKit view.
     pub fn new(window: &winit::window::Window) -> Option<Self> {
         use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -472,7 +472,10 @@ impl Drop for TextFields {
     }
 }
 
-/// A hidden field with clear text on top of `view`, which takes no touches yet.
+/// A hidden field with clear text above `view`, which takes no touches yet.
+///
+/// It goes beside the view, into its window. Winit's view takes typed text itself, and iOS fills
+/// only the edited field of a form inside such a view: the other half of the login is lost.
 ///
 /// # Safety
 ///
@@ -490,7 +493,9 @@ unsafe fn new_field(view: &AnyObject, delegate: &Delegate) -> Option<Retained<An
         let _: () = msg_send![&*field, setDelegate: delegate];
         let _: () = msg_send![&*field, setHidden: true];
         let _: () = msg_send![&*field, setUserInteractionEnabled: false];
-        let _: () = msg_send![view, addSubview: &*field];
+        let window: Option<Retained<AnyObject>> = msg_send![view, window];
+        let parent = window.as_deref().unwrap_or(view);
+        let _: () = msg_send![parent, addSubview: &*field];
         Some(field)
     }
 }

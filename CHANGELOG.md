@@ -20,10 +20,11 @@ Two repairs for iPhone and iPad since 0.3.25. Nothing else changed.
 
 ### Fixed
 
-- On iOS a password manager's login goes to the username and password fields it was meant for, also when the player
-  moved between them, or when the login arrives after the password manager's sheet closed.
-- An iPhone held sideways always reports the camera's room at its sides. iOS 27.2 kept the insets of an upright phone in
-  a game that was sideways as it started.
+- On iOS a password manager fills the username and the password in one go. Before, only the field being edited was
+  filled and the other half was lost, because iOS does not look for it inside a view that takes typed text itself.
+- Each half of a login goes to the field it was meant for, also when the player moved between them, or when the login
+  arrives after the password manager's sheet closed.
+- An iPhone held sideways always reports the camera's room at its sides. iOS 27.2 kept the insets of an upright phone.
 
 ## [0.3.25] - 2026-12-26
 
