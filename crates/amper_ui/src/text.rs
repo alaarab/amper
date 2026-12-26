@@ -35,6 +35,7 @@ struct Warming {
 #[derive(Clone, Copy)]
 struct Glyph {
     key: CacheKey,
+    tile: Option<Tile>,
     at: Vec2,
     cluster: usize,
     end: usize,
@@ -238,6 +239,7 @@ pub struct TextMetrics {
 pub(crate) struct Run {
     truncated: bool,
     glyphs: Vec<Glyph>,
+    resolved: Option<(u64, u16)>,
     pub(crate) text: String,
     format: Option<RunFormat>,
     pub(crate) size: Vec2,
@@ -396,6 +398,8 @@ pub(crate) struct Text {
     swash: SwashCache,
     shaping: Buffer,
     atlas: Atlas,
+    #[cfg(test)]
+    pub(crate) tile_lookups: usize,
     fast: IdMap<(usize, TextSize), FastRun>,
     warming: std::collections::VecDeque<Warming>,
     sdf: [(Option<Tile>, f32); SDF.len()],
@@ -427,6 +431,8 @@ impl Default for Text {
             swash: SwashCache::new(),
             shaping: Buffer::new_empty(Metrics::new(22.0, 27.5)),
             atlas: Atlas::default(),
+            #[cfg(test)]
+            tile_lookups: 0,
             fast: IdMap::new(),
             warming: std::collections::VecDeque::with_capacity(WARM_QUEUE),
             sdf: [(None, 0.0); SDF.len()],
@@ -735,6 +741,7 @@ impl Text {
             let p = glyph.physical((0.0, run.line_y), 1.0);
             Glyph {
                 key: p.cache_key,
+                tile: None,
                 at: Vec2::new(p.x as f32, p.y as f32),
                 cluster: 0,
                 end: 1,
@@ -849,6 +856,7 @@ impl Text {
         run.text.clear();
         run.text.push_str(text);
         run.glyphs.clear();
+        run.resolved = None;
         run.size = Vec2::ZERO;
         if self.revision == 0 {
             return;
@@ -910,6 +918,7 @@ impl Text {
                 let physical = glyph.physical((shift, line.line_y), 1.0);
                 run.glyphs.push(Glyph {
                     key: physical.cache_key,
+                    tile: None,
                     at: Vec2::new(physical.x as f32, physical.y as f32),
                     cluster: glyph.start,
                     end: glyph.end,
@@ -928,11 +937,11 @@ impl Text {
     /// Reflow against the final box, keeping the intrinsic run available for layout.
     pub(crate) fn fit<'a>(
         &mut self,
-        source: &'a Run,
+        source: &'a mut Run,
         style: &FontStyle,
         fit: Fit,
         cache: &'a mut FittedRun,
-    ) -> &'a Run {
+    ) -> &'a mut Run {
         let Fit {
             wrap,
             overflow,
@@ -948,7 +957,7 @@ impl Text {
             && cache.fit == Some(fit)
             && cache.run.text == source.text
         {
-            return &cache.run;
+            return &mut cache.run;
         }
         cache.source_format = source.format;
         cache.fit = Some(fit);
@@ -957,6 +966,7 @@ impl Text {
         run.truncated = false;
         run.text.clone_from(&source.text);
         run.glyphs.clear();
+        run.resolved = None;
         run.size = Vec2::ZERO;
         let Some((_, px, _, revision, spacing)) = source.format else {
             return run;
@@ -1064,6 +1074,7 @@ impl Text {
             let physical = glyph.physical((0.0, top + line.line_y), 1.0);
             Glyph {
                 key: physical.cache_key,
+                tile: None,
                 at: Vec2::new(physical.x as f32, physical.y as f32),
                 cluster: glyph.start,
                 end: glyph.end,
@@ -1075,18 +1086,27 @@ impl Text {
         run.size.y = run.size.y.max(top + line.line_top + line.line_height);
     }
 
+    fn field_em(&self) -> u16 {
+        if cfg!(feature = "webgl2") {
+            return 0;
+        }
+        match self.quality {
+            amper_render::Preset::Mobile => 0,
+            amper_render::Preset::Medium => 32,
+            _ => 48,
+        }
+    }
+
     fn tile(&mut self, key: CacheKey) -> Option<Tile> {
-        if !cfg!(feature = "webgl2") && key.flags.is_empty() {
-            let em = match self.quality {
-                amper_render::Preset::Mobile => 0,
-                amper_render::Preset::Medium => 32,
-                _ => 48,
-            };
-            if em != 0
-                && let Some(tile) = self.msdf(key, em)
-            {
-                return Some(tile);
-            }
+        self.tile_at(key, self.field_em())
+    }
+
+    fn tile_at(&mut self, key: CacheKey, em: u16) -> Option<Tile> {
+        if em != 0
+            && key.flags.is_empty()
+            && let Some(tile) = self.msdf(key, em)
+        {
+            return Some(tile);
         }
         self.tile_with_field(key, 0)
     }
@@ -1147,6 +1167,10 @@ impl Text {
     }
 
     fn msdf(&mut self, mut key: CacheKey, em: u16) -> Option<Tile> {
+        #[cfg(test)]
+        {
+            self.tile_lookups += 1;
+        }
         let scale = f32::from_bits(key.font_size_bits) / f32::from(em);
         // One field serves every position, so the fraction of a pixel moves the quad instead.
         let fraction = Vec2::new(key.x_bin.as_float(), key.y_bin.as_float());
@@ -1191,6 +1215,10 @@ impl Text {
     }
 
     fn tile_with_field(&mut self, key: CacheKey, spread: u32) -> Option<Tile> {
+        #[cfg(test)]
+        {
+            self.tile_lookups += 1;
+        }
         let cache = (key, spread);
         if let Some(tile) = self.atlas.glyphs.get(&cache).copied() {
             let tile = tile?;
@@ -1249,16 +1277,30 @@ impl Text {
         Some(tile)
     }
 
+    // Hard shadows, outline steps and the face draw in layer order from the same tiles.
+    // Gradients use coverage even when the other layers use distance fields.
+    fn resolve(&mut self, run: &mut Run, em: u16) {
+        let key = (self.atlas.frame, em);
+        if run.resolved == Some(key) {
+            return;
+        }
+        for glyph in &mut run.glyphs {
+            glyph.tile = self.tile_at(glyph.key, em);
+        }
+        run.resolved = Some(key);
+    }
+
     pub(crate) fn draw(
         &mut self,
-        run: &Run,
+        run: &mut Run,
         origin: Vec2,
         scale: f32,
         colour: Rgba,
         paint: &mut Paint,
     ) {
+        self.resolve(run, self.field_em());
         for glyph in &run.glyphs {
-            if let Some(tile) = self.tile(glyph.key) {
+            if let Some(tile) = glyph.tile {
                 draw_tile(paint, tile, origin + glyph.at * scale, scale, colour, false);
             }
         }
@@ -1266,13 +1308,14 @@ impl Text {
 
     pub(crate) fn draw_gradient(
         &mut self,
-        run: &Run,
+        run: &mut Run,
         origin: Vec2,
         scale: f32,
         colour: Rgba,
         gradient: [Rgba; 2],
         paint: &mut Paint,
     ) {
+        self.resolve(run, 0);
         let ends = gradient.map(|ink| std::array::from_fn(|i| ink[i] * colour[i]));
         for line in run.glyphs.chunk_by(|a, b| a.line_top == b.line_top) {
             // Include clipped glyphs in the line bounds so scrolling cannot shift the colours.
@@ -1280,7 +1323,7 @@ impl Text {
             let mut first = f32::INFINITY;
             let mut last = f32::NEG_INFINITY;
             for glyph in line {
-                if let Some(tile) = self.tile_with_field(glyph.key, 0) {
+                if let Some(tile) = glyph.tile {
                     let at = origin + glyph.at * scale;
                     let y = at.y + tile.offset.y * scale;
                     first = first.min(y + 0.5 * scale);
@@ -1334,7 +1377,7 @@ impl Text {
 
     pub(crate) fn draw_label_effects(
         &mut self,
-        run: &Run,
+        run: &mut Run,
         origin: Vec2,
         scale: f32,
         colour: Rgba,
