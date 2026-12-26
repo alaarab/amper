@@ -223,7 +223,7 @@ impl Renderer2D {
                     mapped_at_creation: true,
                 });
                 // Mapping fails when the device refused the memory, which it reports itself.
-                // The copies below then do nothing.
+                // The copies below then make the device refuse all commands of this frame.
                 if let Ok(mut view) = upload.get_mapped_range_mut(..) {
                     let header = header as usize;
                     if header > 0 {
