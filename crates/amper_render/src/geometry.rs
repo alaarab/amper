@@ -4559,7 +4559,7 @@ enum CpuDecode {
 }
 
 impl TextureCaps {
-    pub fn new(device: &Device) -> Self {
+    pub(crate) fn new(device: &Device) -> Self {
         Self {
             features: device.features(),
             max_edge: crate::renderer::content_limit(device),
