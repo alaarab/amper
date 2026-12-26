@@ -5,6 +5,14 @@ All notable changes to Amper are recorded here. The format follows
 follow semantic versioning yet: one release may rename a method, add a field or
 change a JSON key.
 
+## [Unreleased]
+
+### Fixed
+
+- Native films with sound play silently to their end on a computer without a sound output instead of failing. When the
+  last sound device goes away during a film, the picture goes on after half a second, and the sound joins in again at
+  the film's position once the output works.
+
 ## [0.3.25] - 2026-12-26
 
 The engine since 0.3.24: the fixes of a full review, and rules in Koob as an optional crate.
