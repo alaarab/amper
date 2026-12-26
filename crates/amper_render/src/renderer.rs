@@ -4405,7 +4405,7 @@ impl Renderer {
         let post_group = camera_post.as_ref().unwrap_or(&targets.post);
         // The picture and the overlays share a pass: a phone's GPU would otherwise write the
         // whole window to memory in between and read it back. Timers need a pass each.
-        let split = self.timings.is_some();
+        let split = recording || self.explicit_timings;
         let post_time = timing(5);
         if split {
             blit(
