@@ -1723,6 +1723,11 @@ impl<G: Game> Runtime<G> {
         }
     }
 
+    /// Frees graphics memory at once: in the background no frame follows to do it.
+    pub(crate) fn release_graphics_memory(&mut self, gpu: &GpuDevice, renderer: &mut Renderer) {
+        renderer.release_memory(gpu, &mut self.vfx);
+    }
+
     pub(crate) fn memory_warning(&mut self) {
         #[cfg(not(target_arch = "wasm32"))]
         self.audio.release_idle_samples();

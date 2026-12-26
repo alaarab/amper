@@ -1663,6 +1663,7 @@ stays free and the request is retried each frame. Hidden while the gamepad is th
 | --- | --- | --- |
 | winit `suspended` (Android surface destroyed, iOS resign active, web pagehide into bfcache) | Stops presenting and the frame loop, drops the frame's surface texture, releases the surface, silences the mixer, pauses the frame clock, then calls `Game::suspended`. On Android the window goes too. | Device, queue, renderer, pipelines, assets and game state |
 | winit `resumed` | Makes a surface for the window the platform gives back (a new one on Android), configures it, restores audio and the clock, then calls `Game::resumed`. Game init does not run again. | the same, plus the game's saved state |
+| memory warning (iOS, Android), in the foreground or the background | Frees the main view's buffers, the shadow atlas of the local lights, the working buffers of render targets, particle storage and idle decoded sounds, then calls `Game::memory_warning`. Submits no graphics work. The next frame makes the buffers again. | Models, textures, pipelines and the pictures of render targets. Effects that build up over frames start over. |
 | browser tab hidden (`visibilitychange`) | Not a suspend: frames, audio and the net session behave as before this change (see Web visibility). | nothing |
 | browser tab shown | Resumes as above. | |
 | during startup | A suspend before the game exists drops the half-made surface request; the resume builds one for the window that is here. | settings, the game factory |

@@ -25,6 +25,7 @@ amper_assets.workspace = true
 amper_render.workspace = true
 glam.workspace = true
 bytemuck.workspace = true
+log.workspace = true
 # WGSL validation of registered VFX shaders. Direct, not wgpu's re-export: the WebGPU browser build has no wgpu-core.
 naga = { version = "30.0.2", features = ["wgsl-in"] }
 

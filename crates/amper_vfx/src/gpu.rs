@@ -250,6 +250,13 @@ impl Emitters {
             && l.max_compute_workgroups_per_dimension >= 8192;
     }
 
+    /// Drops every emitter's storage. Particles follow from their age, so nothing is lost.
+    pub fn release(&mut self) {
+        if let Some(r) = &mut self.resources {
+            r.slots.clear();
+        }
+    }
+
     /// Clears jobs, draw metadata and drop counts and restores the preset budgets.
     pub fn reset(&mut self, preset: Preset) {
         self.jobs.clear();
@@ -704,7 +711,6 @@ impl Emitters {
             self.resources = Some(Resources::new(g, scene.preset, scene.depth_format));
         }
         let r = self.resources.as_mut().unwrap();
-        r.slots.truncate(self.jobs.len());
         let mut bytes = 0;
         for (i, j) in self.jobs.iter_mut().enumerate() {
             j.data[10][3] =
@@ -715,17 +721,18 @@ impl Emitters {
             }
             let data = bytemuck::cast_slice(&j.data);
             let size = (data.len() + j.triangles.as_ref().map_or(0, |t| size_of_val(&**t))) as u64;
-            if r.slots
-                .get(i)
-                .is_none_or(|s| s.params.size() != size || s.keys.size() != 8 * j.padded as u64)
-            {
+            // Emitters move up when an earlier one ends. Each then finds its storage further
+            // back. What no emitter takes gathers at the end and goes below.
+            let fits =
+                |s: &Slot| s.params.size() == size && s.keys.size() == 8 * u64::from(j.padded);
+            let found = r.slots[i..].iter().position(fits);
+            if found.is_none() {
                 let slot = Slot::new(r, scene.scene_depth, size, j.padded);
-                if i == r.slots.len() {
-                    r.slots.push(slot);
-                } else {
-                    r.slots[i] = slot;
-                }
-            } else if r.slots[i].depth != *scene.scene_depth {
+                r.slots.push(slot);
+            }
+            let from = found.map_or(r.slots.len() - 1, |offset| i + offset);
+            r.slots.swap(i, from);
+            if r.slots[i].depth != *scene.scene_depth {
                 let s = &r.slots[i];
                 let group =
                     Slot::simulation(r, &s.params, &s.particles, &s.keys, scene.scene_depth);
@@ -748,6 +755,7 @@ impl Emitters {
             g.queue.write_buffer(&slot.params, 0, data);
             bytes += data.len();
         }
+        r.slots.truncate(self.jobs.len());
         bytes
     }
 

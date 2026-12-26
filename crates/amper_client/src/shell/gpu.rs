@@ -1084,6 +1084,22 @@ impl Renderer {
         self.collector.counts()
     }
 
+    /// Frees what the next frame can make again: the view's buffers, the working buffers of
+    /// the render targets, and particle storage. The targets keep their pictures.
+    ///
+    /// This can run in the background, where iOS ends an app that sends work to the graphics
+    /// chip. It submits nothing: the poll only collects what finished frames still held.
+    pub(crate) fn release_memory(&mut self, gpu: &GpuDevice, vfx: &mut crate::vfx::Vfx) {
+        if let Some(scene) = &mut self.scene {
+            scene.release_view_memory(&gpu.device);
+        }
+        vfx.release_view_memory();
+        for image in self.targets.values_mut() {
+            image.target.rest();
+        }
+        let _ = gpu.device.poll(PollType::Poll);
+    }
+
     /// Encode and submit a frame into the supplied target view at the given pixel size.
     ///
     /// # Errors

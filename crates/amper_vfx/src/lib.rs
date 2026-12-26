@@ -1114,7 +1114,16 @@ impl Vfx {
             .copied()
     }
 
-    /// Registers an sRGB, tightly packed RGBA8 atlas or decal at load time.
+    /// Frees the storage of GPU particles and the scene depth effects sample, for a system
+    /// that is short of memory. The next frame makes both again and draws the same picture.
+    pub fn release_view_memory(&mut self) {
+        self.batch.release_depth(None);
+        self.compute.release();
+    }
+
+    /// Registers an sRGB, tightly packed RGBA8 atlas or decal at load time. Keep both sides
+    /// within 2048 pixels, which every device can hold. Effects with an image larger than the
+    /// player's device allows are not drawn, and the log names it once.
     pub fn register_texture(
         &mut self,
         name: &str,
@@ -1863,6 +1872,7 @@ impl amper_render::PassContributor for Vfx {
         scene: &amper_render::SceneGpu<'_>,
     ) -> FrameUploads {
         self.compute.begin(gpu.device, scene.preset);
+        self.batch.release_depth(Some(scene.scene_depth));
         if self.frame_quads.is_empty()
             && self.frame_telegraphs.is_empty()
             && self.instances.is_empty()

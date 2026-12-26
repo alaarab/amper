@@ -1045,8 +1045,7 @@ mod pair_tests {
 
 #[cfg(all(test, target_os = "linux"))]
 mod motion_tests {
-    use super::*;
-    use glam::camera::rh;
+    use super::{shared_texture_tests::draw_test_view as draw, *};
 
     const MODEL: ModelId = ModelId(7);
 
@@ -1066,40 +1065,6 @@ mod motion_tests {
             });
         }
         scene
-    }
-
-    fn draw(gpu: &GpuCx<'_>, r: &mut Renderer, scene: &Scene) -> Result<(), Error> {
-        let output = target(
-            gpu.device,
-            "motion test",
-            [64; 2],
-            TextureFormat::Rgba8Unorm,
-            1,
-            TextureUsages::empty(),
-        );
-        let eye = Vec3::Z * 4.;
-        let view = rh::view::look_at_mat4(eye, Vec3::ZERO, Vec3::Y);
-        let projection = rh::proj::directx::orthographic(-1., 1., -1., 1., 0.1, 10.);
-        let mut encoder = gpu.device.create_command_encoder(&Default::default());
-        r.encode(
-            gpu,
-            &mut encoder,
-            &output,
-            &FrameGpu {
-                time: FrameTime::default(),
-                size: [64; 2],
-                scene,
-                palettes: &PaletteArena::new(0, 0),
-                view_projection: projection * view,
-                view: Some(view),
-                eye: Some(eye),
-                render_scale: 1.,
-            },
-            &Assets::default(),
-            Default::default(),
-        )?;
-        gpu.queue.submit([encoder.finish()]);
-        Ok(())
     }
 
     fn storage(r: &Renderer) -> (Buffer, Texture) {

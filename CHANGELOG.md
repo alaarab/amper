@@ -54,6 +54,14 @@ change a JSON key.
 - A model upload now returns an error if a mesh buffer exceeds the device limit.
 - Textures now repeat correctly when the second set of texture coordinates spans multiple tiles.
 - Material variants now preserve the separate clearcoat normal when they inherit a packed normal map.
+- The buffers for diffuse scattering are freed after 60 frames in which nothing scatters light.
+- When one GPU particle emitter ends, the others keep their buffers.
+- Effects no longer hold the scene depth of an old window size when none is on screen.
+- An effect texture larger than the graphics device allows no longer ends the program. Its effects are left out, and the
+  log names it once.
+- Render targets and the main view share the texture of the same baked light. Each had its own copy.
+- A memory warning from iOS or Android now also frees the graphics buffers that the next frame can make again. Before,
+  it freed only sounds.
 
 ## [0.3.26] - 2026-12-26
 
