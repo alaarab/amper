@@ -4,7 +4,7 @@ Generated from `Cargo.lock` by `cargo run -p amper_tools --bin amper -- third-pa
 stale. It lists every locked registry crate for every target, so a given build links a subset. Vendored
 source ports are in [third-party.md](third-party.md); the licence policy is `deny.toml`.
 
-874 crates.
+875 crates.
 
 ## Licences
 
@@ -42,7 +42,7 @@ source ports are in [third-party.md](third-party.md); the licence policy is `den
 | MIT / Apache-2.0 | 3 |
 | MIT AND BSD-3-Clause | 1 |
 | MIT AND Zlib | 1 |
-| MIT OR Apache-2.0 | 376 |
+| MIT OR Apache-2.0 | 377 |
 | MIT OR Apache-2.0 OR BSD-1-Clause | 1 |
 | MIT OR Apache-2.0 OR LGPL-2.1-or-later | 2 |
 | MIT OR Apache-2.0 OR Zlib | 8 |
@@ -737,6 +737,7 @@ source ports are in [third-party.md](third-party.md); the licence policy is `den
 | target-lexicon | 0.13.6 | Apache-2.0 WITH LLVM-exception | crates.io |
 | tempfile | 3.27.0 | MIT OR Apache-2.0 | crates.io |
 | termcolor | 1.4.1 | Unlicense OR MIT | crates.io |
+| texture2ddecoder | 0.1.2 | MIT OR Apache-2.0 | crates.io |
 | thin-vec | 0.2.21 | MIT OR Apache-2.0 | crates.io |
 | thiserror | 1.0.69 | MIT OR Apache-2.0 | crates.io |
 | thiserror | 2.0.21 | MIT OR Apache-2.0 | crates.io |

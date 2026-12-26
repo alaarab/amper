@@ -406,7 +406,7 @@ impl GpuDevice {
             _ => Compiler::Other,
         };
         let required_limits = required_limits(info.backend, adapter.limits());
-        let mut optional = Features::TEXTURE_COMPRESSION_BC;
+        let mut optional = Features::TEXTURE_COMPRESSION_BC | Features::TEXTURE_COMPRESSION_ASTC;
         if info.backend != Backend::Gl {
             optional |= Features::TIMESTAMP_QUERY | Features::DEPTH32FLOAT_STENCIL8;
         }

@@ -218,7 +218,7 @@ become the output, export and unit folders (absolute) and `{name}` the unit's na
 | `export.texture` | With the shared exporter, a PNG that replaces every material with one material embedding it. Tokens are replaced; a relative path is relative to the unit folder. |
 | `export.material_extras` | glTF extras written on that one material. |
 | `pack.max_texture_size` | `amper pack --max-texture-size`, above 0. Default 1024. |
-| `pack.color_encoding` | `bc7` (default), `legacy` or `rgba8`. |
+| `pack.color_encoding` | `bc7` (default), `legacy`, `rgba8`, or for phones `astc` and `astc4x4`. |
 | `references` | Images the model should match, relative to the unit folder. Any format Blender reads, at most 16384 pixels on a side. |
 | `style` | Free-text style notes for the critic. |
 | `portraits` | Optional list of portraits, in sheet order. An empty list skips the step. |

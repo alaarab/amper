@@ -12,11 +12,20 @@ change a JSON key.
 - On phones and tablets, a menu in which nothing moves is drawn at 30 frames per second. It needs
   `Input::set_in_match(false)` outside a match, and `Scene::clear_world` once a menu no longer shows the static world.
   Return false from `Game::slow_still_menus` to keep the full rate.
+- `TextureFormat` has four new variants, `Astc4x4`, `Astc4x4Srgb`, `Astc5x5` and `Astc5x5Srgb`. A `match` over it
+  without a wildcard needs them.
+- Packs with ASTC textures need this version or a later one to load. All other packs stay as they are.
 
 ### Added
 
 - `Game::slow_still_menus`, `Input::in_match`, `Ui::is_still`, `Scene::is_empty`, `Scene::background`, `Vfx::is_idle`
   and `Assets::is_loading`.
+- ASTC textures for phones. `amper pack --color-encoding astc` stores color and data in 5×5 blocks and normal maps in
+  4×4 blocks, and `astc4x4` uses 4×4 blocks for all. Phones without BC, such as every iPhone before the A17 Pro, then
+  show the full resolution instead of half. The tool runs Arm's `astcenc`, which you install; without it, it warns and
+  packs BC7. A device without ASTC decodes to RGBA8 at half resolution. `pack.color_encoding` in `art.json` takes the
+  same names.
+- `TextureFormat::is_astc` and `TextureFormat::block_edge`.
 
 ### Changed
 
