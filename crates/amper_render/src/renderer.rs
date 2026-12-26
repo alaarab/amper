@@ -2284,10 +2284,11 @@ impl Renderer {
         if !assets.model_complete(id) || self.failed_models.get(&id.0) == Some(&revision) {
             return Ok(false);
         }
-        if self.stream_queued(id, revision) {
-            return Ok(false);
-        }
         if assets.pixels_released(id) {
+            // Its streamed data waits for a turn. A second download would only bring it again.
+            if self.stream_queued(id, revision) {
+                return Ok(false);
+            }
             // One request per released revision; a failure clears it so the model is retried.
             if self.requested_reloads.get(&id.0) == Some(&revision) {
                 return Ok(false);
