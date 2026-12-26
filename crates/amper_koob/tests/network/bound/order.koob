@@ -1,2 +1,4 @@
 interface Order { moveX: int, press: int, aim: int }
+// Cases can have names that the generated code uses itself.
+enum Word { None, base, Some(string), v0(int) }
 function echo(order: Order): Order { return order }

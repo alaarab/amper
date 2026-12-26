@@ -191,6 +191,21 @@ fn a_bound_record_comes_back_whole_from_its_nested_ones() {
     assert_eq!(Whole::try_from(wide), Err(error));
 }
 
+#[test]
+fn a_case_can_have_a_name_that_the_generated_code_uses() {
+    use bound::Word;
+    let words = [
+        Word::None,
+        Word::base,
+        Word::Some(bound::values::Text("a".into())),
+        Word::v0(-1),
+    ];
+    assert_eq!(Word::default(), Word::None);
+    for before in &words {
+        words.iter().for_each(|word| round_trip(before, word));
+    }
+}
+
 /// `amper.koob` isn't in Git, so a fresh checkout only builds if `Network::rules` writes it.
 #[test]
 fn rules_with_the_types_of_amper_give_network_types() {

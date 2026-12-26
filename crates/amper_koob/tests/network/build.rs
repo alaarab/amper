@@ -2,7 +2,7 @@
 fn main() {
     amper_koob_build::network("packets", &["Packet"]);
     amper_koob_build::network("single", &["Sample"]);
-    amper_koob_build::Network::new("bound", &["Order"])
+    amper_koob_build::Network::new("bound", &["Order", "Word"])
         .bind(
             "Order",
             "crate::Whole",

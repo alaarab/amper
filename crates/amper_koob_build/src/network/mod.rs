@@ -144,7 +144,7 @@ impl<'a> Network<'a> {
         }
         source.push_str("]);\n");
         Ok(format!(
-            "#[allow(non_snake_case, non_camel_case_types)]\nmod records {{\n{}}}\npub use records::*;\n",
+            "#[allow(non_snake_case, non_camel_case_types, bindings_with_variant_name)]\nmod records {{\n{}}}\npub use records::*;\n",
             indent(&source)
         ))
     }
@@ -280,7 +280,7 @@ fn indent(source: &str) -> String {
 /// Words that Rust reads as something else.
 const RESERVED: &str = "as break const continue crate else enum extern false fn for if impl in let loop match mod move mut pub ref return self Self static struct super trait true type unsafe use where while async await dyn abstract become box do final macro override priv typeof unsized virtual yield try gen _";
 /// Types that would hide those the generated code uses, or that `amper_derive` knows by name.
-const TYPES: &str = "i8 i16 i32 i64 i128 isize u8 u16 u32 u64 u128 usize f32 f64 bool char str std Id NetId Tick Option ArrayVec String Result KoobNetwork Default TryFrom From Vec amper_core amper_koob amper_derive values COMPATIBILITY";
+const TYPES: &str = "i8 i16 i32 i64 i128 isize u8 u16 u32 u64 u128 usize f32 f64 bool char str std Id NetId Tick Option ArrayVec String Result KoobNetwork Default TryFrom From Vec amper_core amper_koob amper_derive values records COMPATIBILITY";
 /// `let NAME = ...` compares with these instead of making a variable.
 const FIELDS: &str = "None Some Ok Err COMPATIBILITY";
 
@@ -381,7 +381,7 @@ mod tests {
             Some(error.strip_prefix("rules/order.koob: ").unwrap().to_owned())
         };
         for name in [
-            "u64", "i64", "bool", "f32", "str", "std", "Vec", "Self", "Option",
+            "u64", "i64", "bool", "f32", "str", "std", "records", "Vec", "Self", "Option",
         ] {
             assert_eq!(
                 error(name, false, "x").unwrap(),

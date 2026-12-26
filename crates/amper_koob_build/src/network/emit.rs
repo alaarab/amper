@@ -9,6 +9,7 @@ impl Record {
         let derive = match (self.cases, shape.flat) {
             (false, _) => "Default, amper_derive::Wire, amper_derive::Delta",
             (true, true) => "Default, amper_derive::DeltaEnum",
+            (true, false) if self.fields[0].1.is_empty() => "Default, amper_derive::Wire",
             (true, false) => "amper_derive::Wire",
         };
         if shape.flat {
@@ -23,7 +24,7 @@ impl Record {
         .unwrap();
         for (i, ((field, _), group)) in self.fields.iter().zip(types).enumerate() {
             if self.cases {
-                if shape.flat && i == 0 {
+                if i == 0 && group.is_empty() {
                     definition.push_str("    #[default]\n");
                 }
                 writeln!(definition, "    {field}{},", args(group)).unwrap();
@@ -120,13 +121,16 @@ impl Record {
     fn payload_delta(&self, out: &mut String) {
         let name = &self.name;
         let (first, fields) = &self.fields[0];
-        let defaults = vec!["Default::default()".to_string(); fields.len()];
-        writeln!(
-            out,
-            "impl Default for {name} {{\n    fn default() -> Self {{ Self::{first}{} }}\n}}",
-            args(&defaults)
-        )
-        .unwrap();
+        // Clippy wants a case without fields to be derived.
+        if !fields.is_empty() {
+            let defaults = vec!["Default::default()".to_string(); fields.len()];
+            writeln!(
+                out,
+                "impl Default for {name} {{\n    fn default() -> Self {{ Self::{first}{} }}\n}}",
+                args(&defaults)
+            )
+            .unwrap();
+        }
         writeln!(out, "impl amper_core::wire::Delta for {name} {{").unwrap();
         out.push_str("    const SCHEMA: u64 = <Self as amper_core::wire::Wire>::SCHEMA;\n\n    fn same(&self, base: &Self) -> bool {\n        match (self, base) {\n");
         for (case, fields) in &self.fields {
