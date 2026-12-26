@@ -464,6 +464,9 @@ Each primitive has one front face for the whole draw. The renderer checks the fi
 joint blends in index order. It uses the first that still has volume after applying the instance root.
 If two parts of a one-sided mesh can reflect independently, put them in separate primitives.
 
+Publish enough joints for every weighted index in the primitive, including its detail levels.
+The renderer skips primitives whose palette is too short and logs the first mismatch.
+
 ## What to try
 
 Give the wave a second clip and a graph state that switches on a parameter, scale the rig root, or load a glTF

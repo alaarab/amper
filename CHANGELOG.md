@@ -26,6 +26,7 @@ change a JSON key.
 - Skinned primitives keep their visible side when a weighted joint reflects them in either palette space.
 - Flattened objects keep the same visible face as the projection direction changes.
 - Collapsing a joint no longer hides a mirrored primitive when another sampled joint blend still has volume.
+- A skinned primitive with a short palette is skipped before it can read another rig’s joints.
 
 ## [0.3.25] - 2026-12-26
 

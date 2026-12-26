@@ -578,6 +578,41 @@ fn lopsided(x: f32, double_sided: bool) -> Model {
 }
 
 #[test]
+fn a_short_palette_skips_only_the_primitive_that_would_read_the_next_rig() -> Result<(), Error> {
+    let (device, queue) = device()?;
+    let gpu = GpuCx::new(&device, &queue);
+    let mut setup = RenderSetup::default();
+    let mut model = unit();
+    let parts = &mut model.meshes[0].primitives;
+    for v in &mut parts[0].vertices {
+        v.joints[1] = 1; // Zero weight, so this part needs only joint 0.
+    }
+    let mut second = parts[0].clone();
+    second.vertices[3].weights = [0, 255, 0, 0];
+    parts.push(second);
+    setup.register_model(UNIT, model);
+    setup.set_material_module(UNIT, primitives::unlit_material([1.; 3]));
+    let mut renderer = Renderer::new(&gpu, FORMAT, Preset::Medium, &setup)?;
+    let mut scene = Scene::default();
+    let rig = RigId(1);
+    let root = Affine3A::from_scale(Vec3::new(-1., 1., 1.));
+    let look = Look::default();
+    scene.skinned_at(UNIT, Lod::Lod0, rig, root, &look, look.payload());
+    let mut palettes = PaletteArena::new(2, 2);
+    for count in [1, 1, 2] {
+        palettes.begin_frame();
+        palettes
+            .write_model_joints(rig, count)
+            .unwrap()
+            .fill(glam::Mat4::IDENTITY);
+        palettes.write_model_joints(RigId(2), 1).unwrap()[0] = glam::Mat4::IDENTITY;
+        frame_with(&gpu, &mut renderer, &scene, 0., &palettes)?;
+        assert_eq!(renderer.frame_stats().jobs, count);
+    }
+    Ok(())
+}
+
+#[test]
 fn two_primitives_follow_the_winding_of_their_own_joint() -> Result<(), Error> {
     let (device, queue) = device()?;
     let gpu = GpuCx::new(&device, &queue);

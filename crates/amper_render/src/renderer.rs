@@ -271,6 +271,7 @@ pub struct Renderer {
     world_revisions: Vec<u64>,
     /// Worlds whose id a scene set but which are dropped or were never built, logged once.
     warned_worlds: BTreeSet<u32>,
+    warned_short_palette: bool,
     layouts: Layouts,
     uniforms: FrameUniforms,
     frame_groups: [BindGroup; FrameUniforms::FRAME_RANGES],
@@ -1602,6 +1603,7 @@ impl Renderer {
             worlds: setup.worlds.descs.clone(),
             world_revisions: vec![0; setup.worlds.descs.len()],
             warned_worlds: BTreeSet::new(),
+            warned_short_palette: false,
             layouts,
             gi: [None, None],
             uniforms,
@@ -4958,6 +4960,20 @@ impl Renderer {
                     orders += 1;
                     let program = &self.programs[primitive.program];
                     skinned_primitives += usize::from(rig.is_some());
+                    if let Some((_, pose, _)) = joints
+                        && pose.len() < primitive.required_joints()
+                    {
+                        if !self.warned_short_palette {
+                            self.warned_short_palette = true;
+                            log::warn!(
+                                "skipping model {} mesh {mesh_index} primitive {primitive_index}: needs {} joints, palette has {}",
+                                submission.model.0,
+                                primitive.required_joints(),
+                                pose.len()
+                            );
+                        }
+                        continue;
+                    }
                     // A posed mesh leaves its bind bounds: a skinned primitive is tested
                     // with the sphere its joints can carry the LOD's bounds to.
                     let clearance = match &visibility {
