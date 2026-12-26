@@ -17,7 +17,8 @@
    [Stream a large terrain](terrain-stream.md) with
    `Stream::fetch("./world", 49 * PAGE_BYTES, 0.7).await?`.
    Fetch is read only. Keep calling update and draw on animation frames.
-   A jump can show incomplete ground while new regions arrive.
+   A jump or a lost connection can show incomplete ground while regions
+   load. The sample keeps drawing during retries and allows a minute per stop.
    Set `cache.set_mesh_budget(Duration::from_millis(2))` to use the default.
    Zero pauses new meshes. One page can finish past the deadline.
    Fetch, decoding and GPU submission take additional time.

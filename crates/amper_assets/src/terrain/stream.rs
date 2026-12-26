@@ -8,6 +8,7 @@ use std::{
     path::{Path, PathBuf},
     sync::mpsc,
 };
+use web_time::{Duration, Instant};
 
 /// Zero-based `[x, z]` indices in chunks for pages, samples for heights or cells for holes.
 pub type Key = [usize; 2];
@@ -321,6 +322,8 @@ pub struct Stream {
     requests: Box<dyn RegionSource>,
     results: mpsc::Receiver<Reply>,
     pending: Vec<Key>,
+    // Next attempt and delay after the last failure, only for wanted pages.
+    retries: BTreeMap<Key, (Instant, Duration)>,
     revision: u64,
 }
 
@@ -407,6 +410,7 @@ impl Stream {
             requests,
             results,
             pending: Vec::new(),
+            retries: BTreeMap::new(),
             revision: 0,
         })
     }
@@ -428,7 +432,13 @@ impl Stream {
     }
 
     /// Poll once per frame. Dirty pages stay pinned until save succeeds.
+    /// A failed page reports an error after other requests have advanced. Keep polling
+    /// to retry it after one second, doubling the delay up to thirty seconds.
     pub fn update(&mut self, focus: [f32; 2], radius: usize) -> io::Result<bool> {
+        self.update_at(focus, radius, Instant::now())
+    }
+
+    fn update_at(&mut self, focus: [f32; 2], radius: usize, now: Instant) -> io::Result<bool> {
         if radius > 256 || !focus.iter().all(|v| v.is_finite()) {
             return Err(invalid());
         }
@@ -472,7 +482,9 @@ impl Stream {
             return Err(io::Error::other("save terrain edits before eviction"));
         }
         self.pages.retain(|k, p| p.dirty || keys.contains(k));
-        while !self.pending.is_empty() {
+        self.retries.retain(|key, _| keys.contains(key));
+        let mut failure = None;
+        for _ in 0..self.pending.len() {
             let (key, result) = match self.results.try_recv() {
                 Ok(v) => v,
                 Err(mpsc::TryRecvError::Empty) => break,
@@ -480,50 +492,74 @@ impl Stream {
             };
             self.pending.retain(|&k| k != key);
             if keys.contains(&key) {
-                let mut page = result?;
-                self.revision += 1;
-                page.revision = self.revision;
-                page.rim_revision = self.revision;
-                let [x, z] = key;
-                for (side, k) in [
-                    [x.wrapping_sub(1), z],
-                    [x + 1, z],
-                    [x, z.wrapping_sub(1)],
-                    [x, z + 1],
-                ]
-                .into_iter()
-                .enumerate()
-                {
-                    if let Some(other) = self.pages.get(&k) {
-                        for i in 0..=N {
-                            let edge = |p: &Page, side| match side {
-                                0 => p.sample(0, i),
-                                1 => p.sample(N, i),
-                                2 => p.sample(i, 0),
-                                _ => p.sample(i, N),
-                            };
-                            if edge(&page, side) != edge(other, side ^ 1) {
-                                return Err(io::Error::new(
-                                    io::ErrorKind::InvalidData,
-                                    format!("terrain seam mismatch {key:?} and {k:?}"),
-                                ));
-                            }
-                        }
+                match result.and_then(|page| self.insert_page(key, page)) {
+                    Ok(()) => {
+                        self.retries.remove(&key);
+                    }
+                    Err(error) => {
+                        let delay = self
+                            .retries
+                            .get(&key)
+                            .map_or(Duration::from_secs(1), |&(_, delay)| {
+                                (delay * 2).min(Duration::from_secs(30))
+                            });
+                        self.retries.insert(key, (now + delay, delay));
+                        failure.get_or_insert(error);
                     }
                 }
-                self.pages.insert(key, page);
             }
         }
         for (_, key) in wanted {
             if self.pending.len() >= 4 || self.pages.len() + self.pending.len() >= self.capacity {
                 break;
             }
-            if !self.pages.contains_key(&key) && !self.pending.contains(&key) {
+            if !self.pages.contains_key(&key)
+                && !self.pending.contains(&key)
+                && self.retries.get(&key).is_none_or(|&(at, _)| now >= at)
+            {
                 self.requests.request(key)?;
                 self.pending.push(key);
             }
         }
+        if let Some(error) = failure {
+            return Err(error);
+        }
         Ok(!keys.is_empty() && self.pages.len() == keys.len() + pinned)
+    }
+
+    fn insert_page(&mut self, key: Key, mut page: Page) -> io::Result<()> {
+        let [x, z] = key;
+        for (side, k) in [
+            [x.wrapping_sub(1), z],
+            [x + 1, z],
+            [x, z.wrapping_sub(1)],
+            [x, z + 1],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if let Some(other) = self.pages.get(&k) {
+                for i in 0..=N {
+                    let edge = |p: &Page, side| match side {
+                        0 => p.sample(0, i),
+                        1 => p.sample(N, i),
+                        2 => p.sample(i, 0),
+                        _ => p.sample(i, N),
+                    };
+                    if edge(&page, side) != edge(other, side ^ 1) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("terrain seam mismatch {key:?} and {k:?}"),
+                        ));
+                    }
+                }
+            }
+        }
+        self.revision += 1;
+        page.revision = self.revision;
+        page.rim_revision = self.revision;
+        self.pages.insert(key, page);
+        Ok(())
     }
 
     /// Apply absolute world sample heights atomically across all resident borders.
@@ -642,6 +678,73 @@ impl Stream {
             .get(&[x / N, z / N])
             .is_some_and(|p| p.walkable_cells()[z % N * N + x % N])
     }
+}
+
+#[test]
+fn failed_page_backs_off_while_neighbours_load() {
+    let (send, results) = mpsc::channel();
+    let (attempt, tries) = mpsc::channel();
+    let (recover, online) = mpsc::channel();
+    let dispatch = move |url: String, done: Box<dyn FnOnce(io::Result<Vec<u8>>)>| {
+        if url == "world/0-0.json" {
+            attempt.send(()).unwrap();
+            if online.try_recv().is_err() {
+                done(Err(io::Error::other("offline")));
+                return;
+            }
+        }
+        done(Ok(serde_json::to_vec(&Data {
+            paint: Vec::new(),
+            heights: vec![0.; W * W].into(),
+            holes: vec![false; N * N].into(),
+        })
+        .unwrap()));
+    };
+    let source = Fetch {
+        base: "world".into(),
+        rise: 1.,
+        send,
+        dispatch,
+    };
+    let mut s = Stream::new(
+        None,
+        Index {
+            version: 1,
+            chunks: [6, 1],
+            spacing: 1.,
+        },
+        6 * PAGE_BYTES,
+        1.,
+        Box::new(source),
+        results,
+    )
+    .unwrap();
+    // wall-clock: epoch for the simulated retry clock.
+    let mut now = Instant::now();
+    let focus = [1., 1.];
+    assert!(!s.update_at(focus, 5, now).unwrap());
+    let delays = [1, 2, 4, 8, 16, 30, 30];
+    for (index, seconds) in delays.into_iter().enumerate() {
+        assert_eq!(tries.try_iter().count(), 1);
+        assert!(s.update_at(focus, 5, now).is_err());
+        assert_eq!(s.reserved_bytes(), 5 * PAGE_BYTES);
+        let next = now + Duration::from_secs(seconds);
+        for frame in 0..60 {
+            assert!(
+                !s.update_at(focus, 5, next - Duration::from_millis(60 - frame))
+                    .unwrap()
+            );
+        }
+        assert_eq!(s.pages.len(), 5);
+        assert!(tries.try_recv().is_err());
+        if index + 1 == delays.len() {
+            recover.send(()).unwrap();
+        }
+        now = next;
+        assert!(!s.update_at(focus, 5, now).unwrap());
+    }
+    assert!(s.update_at(focus, 5, now).unwrap());
+    assert!(s.retries.is_empty());
 }
 
 #[test]

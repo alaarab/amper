@@ -22,7 +22,10 @@
 3. After clearing the scene, call both functions every frame.
 
    ```rust
-   let ready = land.update([eye.x, eye.z], 4)?;
+   let ready = land.update([eye.x, eye.z], 4).unwrap_or_else(|error| {
+       eprintln!("Terrain unavailable ({error})");
+       false
+   });
    cache.draw(&mut assets, &mut scene, &land, eye, preset, webgl2)?;
    ```
 
@@ -39,7 +42,11 @@
    High, Medium and Mobile keep full detail within three, two and one
    chunk widths. WebGL2 uses Mobile distances. Browser streams fetch up to four regions at a time.
    Each request expires after ten seconds of active browser time.
-   Handle a fetch error and call update again to retry.
+   Keep drawing after a page error. Other pages keep loading. While the
+   page stays in range, `update` retries after one second and doubles the
+   delay on each failure up to thirty seconds. It reports the first error
+   of the frame. On desktop, handle a stopped worker by reopening the stream
+   and a full budget of unsaved edits by saving them.
    The outer vertices always match even when the interior skips samples.
 4. Query `land.height_at(x, z)` in metres. Holes and missing cells return
    `None`. Use `land.walkable([i, j])` for a global cell or read a page's
