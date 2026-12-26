@@ -84,6 +84,11 @@ there. An update deletes the copies of the version before, also those of files t
 for. The copies take storage a second time, are not part of the user's backup, and make the first start
 after an install longer. When the storage is full, the bytes stay in memory as with `read_asset`.
 
+That first copy can take seconds for large packs, and Android waits for the thread that runs `android_main`: if the
+player touches the screen or switches away meanwhile, Android can report that the app is not responding. Copy large
+packs on a thread of your own with a clone of the activity, show a loading screen, and request each model once its
+path is there.
+
 For later reads, clone the activity before passing it to the shell.
 
 From your game workspace with a current Cargo.lock, run:

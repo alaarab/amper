@@ -31,6 +31,9 @@ pub fn read_asset(app: &android_activity::AndroidApp, path: &str) -> io::Result<
 /// returns where it is. The first call after an install or update copies, and deletes the copies
 /// of the version before. Later calls only look. The files are not part of the user's backup.
 ///
+/// Threads may call it at the same time. Two processes of one app must not copy the same file at
+/// the same time.
+///
 /// # Errors
 ///
 /// Fails for a file that is not packaged, a path that leaves the asset directory, and when the
