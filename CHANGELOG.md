@@ -42,6 +42,7 @@ change a JSON key.
 ### Fixed
 
 - Scrollbars no longer show through a panel that covers their list.
+- Outside browsers, the log now says why streamed music stopped when its file is damaged.
 - The interface gives picture memory back once enough pictures are unregistered, also in frames that draw no interface.
 - Resizing the window, or turning depth of field, motion blur or temporal anti-aliasing off and on again, no longer
   compiles their graphics pipelines again. The same holds for diffuse scattering after a resize.
