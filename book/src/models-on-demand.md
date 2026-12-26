@@ -16,9 +16,12 @@ compile materials.
 A frame uploads up to 8 MiB of models. Change that with `cx.render.set_upload_budget(bytes)`. A model is
 uploaded whole, so a larger one still has a frame to itself.
 
-The budget also covers models you draw in the main scene without `upload_model`. Those that no longer fit are
-missing from the picture until a later frame has room. Forty characters that appear together can take forty
-frames.
+Each vertex, normal and index buffer must fit the device’s buffer size limit. The index buffer
+includes the indices for all uploaded detail levels. If a buffer is too large, the model fails to upload.
+
+The budget also covers models you draw in the main scene without `upload_model`, including registered
+instance groups. Keep submitting the groups each frame. Models that no longer fit appear once a later
+frame has room. Forty characters that appear together can take forty frames.
 
 **If nothing may be missing when a match starts,** loading the models first is not enough, and
 neither is waiting for `model_complete`. Call `prepare_models` every frame of the loading screen, with every
@@ -47,11 +50,20 @@ These upload at once, whatever their size:
 - Not the bytes of a pack embedded with `DataPath::from_bytes`. Use files, or point the ID at a
   file path with `cx.assets.replace_source` until you load it again.
 
+Before the renderer starts, `RenderSetup::upload_ahead` can upload shared material textures.
+Changing a registration releases cached uploads whose source has no owners left.
+Textures still shared by other materials keep their uploads.
+
 ## Portraits
 
 Draw a portrait once with `cx.render_target` and show it with `Ui::register_target_image`. Then stop drawing it.
 After 60 frames the target frees its working buffers and keeps the picture, even if the model is unloaded.
 `cx.remove_render_target` frees the picture too.
+
+If the window is hidden or the renderer is not ready, the portrait waits for the next frame that is drawn. It then
+shows the pose of that frame. Keep its model and its rig, and keep the rig seen, until `cx.render_target_waits`
+returns false: a model without them is left out of the picture. The picture stays when the player changes the
+quality. If the graphics device is lost, draw the portrait again.
 
 ## Find what pauses a game
 

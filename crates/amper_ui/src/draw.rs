@@ -1,6 +1,7 @@
 use amper_client_core::{Error, IdMap};
 use amper_render::pipeline_stats::{FramePass, FrameUploads};
 use amper_render::{GpuCx, TargetId, WorldUiDepth, wgpu::*};
+use arrayvec::ArrayVec;
 use bytemuck::{Pod, Zeroable};
 use glam::Vec2;
 use std::{collections::BTreeMap, ops::Range};
@@ -101,17 +102,46 @@ impl Rotation {
     }
 }
 
-/// The quads of `new` from the first to the last that `old` does not already hold in its place.
-fn changed(old: &[Instance], new: &[Instance]) -> std::ops::Range<usize> {
-    let differs = |at: &usize| {
-        old.get(*at)
-            .is_none_or(|old| bytemuck::bytes_of(old) != bytemuck::bytes_of(&new[*at]))
+/// Keep at most seven gaps worth skipping between the first and last changed quads.
+fn changed(old: &[Instance], new: &[Instance]) -> ArrayVec<Range<usize>, 8> {
+    let mut ranges = ArrayVec::<Range<usize>, 8>::new();
+    let mut changes = (0..old.len().min(new.len()))
+        .filter(|&i| bytemuck::bytes_of(&old[i]) != bytemuck::bytes_of(&new[i]))
+        // A new tail is one contiguous change.
+        .chain((new.len() > old.len()).then_some(old.len()));
+    let Some(first) = changes.next() else {
+        return ranges;
     };
-    let Some(first) = (0..new.len()).find(differs) else {
-        return 0..0;
-    };
-    let last = (first..new.len()).rfind(differs).unwrap_or(first);
-    first..last + 1
+    let mut start = first;
+    let mut end = first + 1;
+    for at in changes {
+        if at - end >= 16 {
+            ranges.push(start..end);
+            start = at;
+            if ranges.is_full() {
+                // Join the closest neighbours, including the new gap in the choice.
+                let gap = |i: usize| ranges[i].start - ranges[i - 1].end;
+                let i = (1..ranges.len()).min_by_key(|&i| gap(i)).unwrap();
+                if at - end <= gap(i) {
+                    start = ranges.pop().unwrap().start;
+                } else {
+                    let next = ranges.remove(i);
+                    ranges[i - 1].end = next.end;
+                }
+            }
+        }
+        end = at + 1;
+    }
+    if new.len() > old.len() {
+        end = new.len();
+    }
+    ranges.push(start..end);
+    // One write when splitting saves at most an eighth of the span.
+    if ranges.len() > 1 && ranges.iter().map(Range::len).sum::<usize>() * 8 >= (end - first) * 7 {
+        ranges.truncate(1);
+        ranges[0].end = end;
+    }
+    ranges
 }
 
 #[test]
@@ -120,13 +150,54 @@ fn only_the_quads_between_the_first_and_last_change_are_sent() {
         let quad = |&mark| bytemuck::pod_read_unaligned(&[mark; size_of::<Instance>()]);
         marks.iter().map(quad).collect()
     };
-    let sent = |old: &[u8], new: &[u8]| changed(&quads(old), &quads(new));
+    let sent = |old: &[u8], new: &[u8]| {
+        let ranges = changed(&quads(old), &quads(new));
+        match ranges.as_slice() {
+            [] => 0..0,
+            [range] if !range.is_empty() => range.clone(),
+            _ => panic!("expected at most one nonempty upload"),
+        }
+    };
     assert_eq!(sent(&[], &[1, 2]), 0..2);
     assert_eq!(sent(&[1, 2, 3], &[1, 2, 3]), 0..0);
     assert_eq!(sent(&[1, 2, 3], &[1, 2]), 0..0);
     assert_eq!(sent(&[1, 2, 3, 4], &[1, 9, 3, 9]), 1..4);
     assert_eq!(sent(&[1, 2, 3, 4], &[1, 9, 3, 4]), 1..2);
     assert_eq!(sent(&[1, 2], &[1, 2, 3, 4]), 2..4);
+}
+
+#[test]
+fn distant_quad_changes_send_two_small_ranges() {
+    let old = vec![Instance::zeroed(); 3001];
+    let mut new = old.clone();
+    new[1].colour[0] = 1.;
+    new[3000].colour[0] = 1.;
+    assert_eq!(changed(&old, &new).as_slice(), [1..2, 3000..3001]);
+    assert_eq!(changed(&old[..3000], &new).as_slice(), [1..2, 3000..3001]);
+    new[17].colour[0] = 1.;
+    assert_eq!(changed(&old, &new).as_slice(), [1..18, 3000..3001]);
+}
+
+#[test]
+fn quad_uploads_bound_the_write_count_and_keep_dense_changes_together() {
+    let old = vec![Instance::zeroed(); 512];
+    let mut new = old.clone();
+    for i in (0..256).step_by(32) {
+        new[i].colour[0] = 1.;
+    }
+    new[511].colour[0] = 1.;
+    let ranges = changed(&old, &new);
+    assert_eq!(ranges.len(), 8);
+    assert_eq!(ranges[7], 511..512);
+    assert_eq!(ranges.iter().map(Range::len).sum::<usize>(), 9 + 31);
+
+    for quad in &mut new {
+        quad.colour[0] = 1.;
+    }
+    new[200..220].copy_from_slice(&old[200..220]);
+    let ranges = changed(&old, &new);
+    assert_eq!(ranges.len(), 1);
+    assert_eq!(ranges[0], 0..512);
 }
 
 #[repr(C)]
@@ -336,6 +407,7 @@ pub(crate) struct ImageFill {
 }
 
 pub(crate) struct Paint {
+    pub(crate) limit: usize,
     pub(crate) multiply: Vec<Range<u32>>,
     pub(crate) instances: Vec<Instance>,
     pub(crate) targets: Vec<(u32, TargetId, bool)>,
@@ -349,6 +421,7 @@ pub(crate) struct Paint {
 impl Default for Paint {
     fn default() -> Self {
         Self {
+            limit: MAX_QUADS,
             instances: Vec::with_capacity(MAX_QUADS),
             targets: Vec::new(),
             multiply: Vec::new(),
@@ -363,6 +436,7 @@ impl Default for Paint {
 
 impl Paint {
     pub(crate) fn clear(&mut self) {
+        self.limit = MAX_QUADS;
         self.instances.clear();
         self.targets.clear();
         self.multiply.clear();
@@ -383,7 +457,7 @@ impl Paint {
                 && !matches!(brush, Brush::Gradient { border, width, to, .. }
                     if to[3] > 0.0 || (width > 0.0 && border[3] > 0.0)))
             || !self.rotation.bounds(rect).intersects(self.clip)
-            || self.instances.len() == MAX_QUADS
+            || self.instances.len() >= self.limit
         {
             return;
         }
@@ -722,6 +796,11 @@ impl Images {
         (self.pages.len() as u32).min(self.page_limit)
     }
 
+    /// Forgets empty pages at the end, so the next texture can be smaller.
+    fn trim(&mut self) {
+        while self.pages.pop_if(|page| page.live == 0).is_some() {}
+    }
+
     fn allocate(&mut self, w: u32, h: u32) -> Result<ImageRegion, Error> {
         for (page, atlas) in self
             .pages
@@ -776,6 +855,7 @@ impl Images {
             };
             if let Some(previous) = previous {
                 self.pages[previous.page as usize].release(previous.blit);
+                self.trim();
                 *self.names.get_mut(name).unwrap() = image;
             } else {
                 self.names.insert(name.to_owned(), image);
@@ -833,6 +913,7 @@ impl Images {
             return false;
         };
         self.pages[region.page as usize].release(region.blit);
+        self.trim();
         true
     }
 
@@ -847,6 +928,7 @@ impl Images {
                 true
             }
         });
+        self.trim();
         before - self.names.len() - self.targets.len()
     }
 
@@ -1030,6 +1112,10 @@ pub(crate) struct Renderer {
     instances: Buffer,
     /// What `instances` holds. Quads a shorter frame left behind stay in both.
     sent: Vec<Instance>,
+    /// How many quads the last upload drew. `sent` keeps the longest list.
+    drawn: usize,
+    /// Whether the last upload left the picture as the one before it.
+    pub(crate) still: bool,
     viewport: Buffer,
     atlas: Texture,
     images: Texture,
@@ -1090,6 +1176,18 @@ fn array_layers(pages: u32, gl: bool) -> u32 {
     if gl { pages.max(2) } else { pages.max(1) }
 }
 
+/// How many image pages the texture should hold when it has `held` and `needed` are in use.
+/// It gives memory back only when half would do, so it does not grow and shrink in turn,
+/// and keeps one page once it had any.
+fn image_layers(held: u32, needed: u32) -> u32 {
+    let needed = needed.max(held.min(1));
+    if needed * 2 <= held {
+        needed
+    } else {
+        needed.max(held)
+    }
+}
+
 fn glyph_texture(device: &Device, pages: u32, height: u32) -> Texture {
     texture(
         device,
@@ -1100,11 +1198,14 @@ fn glyph_texture(device: &Device, pages: u32, height: u32) -> Texture {
     )
 }
 
-fn image_texture(device: &Device, pages: u32, height: u32) -> Texture {
+fn image_texture_layers(device: &Device, pages: u32) -> u32 {
     let gl = device.adapter_info().backend == Backend::Gl;
     // The limit clamp only guards an adapter that cannot hold two array layers, where the
     // D2Array glyph binding is unsupported anyway.
-    let layers = array_layers(pages, gl).min(device.limits().max_texture_array_layers.max(1));
+    array_layers(pages, gl).min(device.limits().max_texture_array_layers.max(1))
+}
+
+fn image_texture(device: &Device, pages: u32, height: u32) -> Texture {
     texture(
         device,
         "UI image atlas",
@@ -1113,12 +1214,12 @@ fn image_texture(device: &Device, pages: u32, height: u32) -> Texture {
         } else {
             [IMAGE_SIDE, height]
         },
-        layers,
+        image_texture_layers(device, pages),
         TextureFormat::Rgba8Unorm,
     )
 }
 
-/// Copies what an outgrown atlas holds into the same place of its replacement.
+/// Copies what an atlas holds into the same place of its replacement.
 fn copy_layers(gpu: &GpuCx<'_>, old: &Texture, new: &Texture) {
     let layers = old.depth_or_array_layers().min(new.depth_or_array_layers());
     amper_client_core::heap_scope!(Wgpu, {
@@ -1340,23 +1441,8 @@ impl Renderer {
             cache,
             Some(&layout),
         );
-        let buffer = |label, usage, size| {
-            amper_client_core::heap_scope!(
-                Wgpu,
-                device.create_buffer(&BufferDescriptor {
-                    label: Some(label),
-                    size,
-                    usage: usage | BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                })
-            )
-        };
-        let instances = buffer(
-            "UI instances",
-            BufferUsages::VERTEX,
-            (MAX_QUADS * size_of::<Instance>()) as u64,
-        );
-        let viewport = buffer("UI viewport", BufferUsages::UNIFORM, 16);
+        let instances = Self::instance_buffer(device, MAX_QUADS);
+        let viewport = Self::buffer(device, "UI viewport", BufferUsages::UNIFORM, 16);
         let atlas = glyph_texture(device, text.atlas_layers(), text.atlas_height());
         let limits = device.limits();
         images.page_limit = if limits.max_texture_dimension_2d < IMAGE_SIDE {
@@ -1382,6 +1468,8 @@ impl Renderer {
             format,
             instances,
             sent: Vec::with_capacity(2_048),
+            drawn: 0,
+            still: false,
             viewport,
             atlas,
             images,
@@ -1393,6 +1481,80 @@ impl Renderer {
         }
     }
 
+    /// Fits the image texture to the pages in use, keeping what it holds. True if there is a
+    /// new texture, which must be bound.
+    fn fit_images(&mut self, gpu: &GpuCx<'_>, images: &Images, new: bool) -> bool {
+        let pages = image_layers(self.image_pages, images.allocated_layers());
+        let mut height = images.height();
+        if pages >= self.image_pages {
+            height = height.max(self.images.height());
+        }
+        let was = std::mem::replace(&mut self.image_pages, pages);
+        // Another page count can need the same layers, because GL pads one page to two.
+        let resized = pages > 0
+            && (self.images.height() < height
+                || was != pages
+                    && (was == 0
+                        || height < self.images.height()
+                        || self.images.depth_or_array_layers()
+                            != image_texture_layers(gpu.device, pages)));
+        if resized {
+            let texture = image_texture(gpu.device, pages, height);
+            // A new renderer's texture holds nothing yet, and one without pages is a placeholder.
+            if !new && was > 0 {
+                copy_layers(gpu, &self.images, &texture);
+            }
+            self.images = texture;
+        }
+        if resized || was != pages {
+            // The page count is part of the viewport uniform: write it with the next quads.
+            self.size = [0; 2];
+        }
+        resized
+    }
+
+    /// Gives empty image pages back in a frame that draws nothing.
+    pub(crate) fn shrink_images(&mut self, gpu: &GpuCx<'_>, images: &Images) {
+        if image_layers(self.image_pages, images.allocated_layers()) < self.image_pages
+            && self.fit_images(gpu, images, false)
+        {
+            self.rebind(gpu.device);
+        }
+    }
+
+    fn rebind(&mut self, device: &Device) {
+        self.group = bind_textures(
+            device,
+            &self.pipeline,
+            &self.viewport,
+            &self.atlas,
+            &self.images,
+            &self.sampler,
+        );
+        self.target_groups.clear();
+    }
+
+    fn instance_buffer(device: &Device, quads: usize) -> Buffer {
+        Self::buffer(
+            device,
+            "UI instances",
+            BufferUsages::VERTEX,
+            (quads * size_of::<Instance>()) as u64,
+        )
+    }
+
+    fn buffer(device: &Device, label: &str, usage: BufferUsages, size: u64) -> Buffer {
+        amper_client_core::heap_scope!(
+            Wgpu,
+            device.create_buffer(&BufferDescriptor {
+                label: Some(label),
+                size,
+                usage: usage | BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        )
+    }
+
     pub(crate) fn upload(
         &mut self,
         gpu: &GpuCx<'_>,
@@ -1402,18 +1564,8 @@ impl Renderer {
         text: &mut crate::text::Text,
         new: bool,
     ) -> FrameUploads {
-        let image_pages = images.allocated_layers();
-        let image_height = images.height().max(self.images.height());
-        let grew = self.image_pages < image_pages
-            || (image_pages > 0 && self.images.height() < image_height);
-        if grew {
-            let grown = image_texture(gpu.device, image_pages, image_height);
-            // A new renderer's texture holds nothing yet, and one without pages is a placeholder.
-            if !new && self.image_pages > 0 {
-                copy_layers(gpu, &self.images, &grown);
-            }
-            self.images = grown;
-        }
+        let resized = self.fit_images(gpu, images, new);
+        let image_pages = self.image_pages;
         let glyph_pages = text.atlas_layers();
         let glyph_height = text.atlas_height().max(self.atlas.height());
         let glyphs_grew =
@@ -1421,21 +1573,12 @@ impl Renderer {
         if glyphs_grew {
             self.atlas = glyph_texture(gpu.device, glyph_pages, glyph_height);
         }
-        if grew || glyphs_grew {
-            self.group = bind_textures(
-                gpu.device,
-                &self.pipeline,
-                &self.viewport,
-                &self.atlas,
-                &self.images,
-                &self.sampler,
-            );
-            self.image_pages = image_pages;
-            self.target_groups.clear();
+        if resized || glyphs_grew {
+            self.rebind(gpu.device);
         }
         // A replacement texture needs even the clean pages from previous frames.
         text.upload(self, gpu.queue, new || glyphs_grew);
-        let viewport_changed = self.size != size || grew;
+        let viewport_changed = self.size != size;
         if viewport_changed {
             let [w, h] = size;
             amper_client_core::heap_scope!(
@@ -1453,18 +1596,32 @@ impl Renderer {
             );
             self.size = size;
         }
+        // Only a modal above a busy screen can need a second budget. A fresh buffer
+        // also needs the prefix that matched the previous frame.
+        if size_of_val(paint.instances.as_slice()) as u64 > self.instances.size() {
+            self.instances = Self::instance_buffer(gpu.device, 2 * MAX_QUADS);
+            self.sent.clear();
+        }
         let changed = changed(&self.sent, &paint.instances);
-        if !changed.is_empty() {
-            let known = self.sent.len().min(changed.end);
-            self.sent[changed.start..known].copy_from_slice(&paint.instances[changed.start..known]);
+        self.still = !new
+            && !viewport_changed
+            && !images.dirty
+            && changed.is_empty()
+            && self.drawn == paint.instances.len();
+        self.drawn = paint.instances.len();
+        let mut instance_bytes = 0;
+        for range in changed {
+            instance_bytes += range.len() * size_of::<Instance>();
+            let known = self.sent.len().min(range.end);
+            self.sent[range.start..known].copy_from_slice(&paint.instances[range.start..known]);
             self.sent
-                .extend_from_slice(&paint.instances[known..changed.end]);
+                .extend_from_slice(&paint.instances[known..range.end]);
             amper_client_core::heap_scope!(
                 Wgpu,
                 gpu.queue.write_buffer(
                     &self.instances,
-                    (changed.start * size_of::<Instance>()) as u64,
-                    bytemuck::cast_slice(&paint.instances[changed.clone()]),
+                    (range.start * size_of::<Instance>()) as u64,
+                    bytemuck::cast_slice(&paint.instances[range]),
                 )
             );
         }
@@ -1492,7 +1649,7 @@ impl Renderer {
         }
         FrameUploads {
             uniform_bytes: usize::from(viewport_changed) * size_of::<[f32; 4]>(),
-            instance_bytes: changed.len() * size_of::<Instance>(),
+            instance_bytes,
         }
     }
 
@@ -1810,6 +1967,15 @@ impl Images {
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 impl Renderer {
+    pub(crate) fn image_pages(&self) -> u32 {
+        self.image_pages
+    }
+
+    /// Layers the image texture really has.
+    pub(crate) fn image_layers(&self) -> u32 {
+        self.images.depth_or_array_layers()
+    }
+
     pub(crate) fn assert_atlas_heights(&self, height: u32) {
         assert_eq!(self.images.height(), height);
         assert_eq!(self.atlas.height(), height);
@@ -1971,6 +2137,35 @@ mod tests {
             assert_eq!(images.allocate(510, 510).unwrap().page, i / 16);
         }
         assert!(images.allocate(510, 510).is_err());
+    }
+
+    #[test]
+    fn image_pages_go_back_when_half_would_do() -> Result<(), Error> {
+        assert_eq!(image_layers(0, 0), 0);
+        assert_eq!(image_layers(0, 3), 3);
+        assert_eq!(image_layers(3, 8), 8);
+        assert_eq!(image_layers(8, 5), 8);
+        assert_eq!(image_layers(8, 4), 4);
+        assert_eq!(image_layers(8, 0), 1);
+        assert_eq!(image_layers(1, 0), 1);
+
+        // Only pages at the end can go: images keep their place.
+        let mut images = Images::default();
+        let size = [1200, 1200];
+        let rgba = vec![255; (size[0] * size[1] * 4) as usize];
+        for name in ["a", "b", "c", "d"] {
+            images.register(name, size, &rgba)?;
+        }
+        assert_eq!(images.allocated_layers(), 4);
+        images.unregister("c");
+        assert_eq!(images.allocated_layers(), 4);
+        images.unregister("d");
+        assert_eq!(images.allocated_layers(), 2);
+        images.register("b", [8, 8], &[255; 8 * 8 * 4])?;
+        assert_eq!(images.allocated_layers(), 1);
+        images.clear("");
+        assert_eq!(images.allocated_layers(), 0);
+        Ok(())
     }
 
     #[test]

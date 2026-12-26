@@ -154,7 +154,7 @@ struct Uniforms {
 }
 
 #[derive(Default, Clone, Copy, Debug)]
-/// Lighting and depth interaction for particle billboards.
+/// Lighting and depth interaction for particle billboards simulated on the CPU.
 pub struct ParticleSettings {
     /// Apply scene lighting to particle sprites.
     pub lit: bool,
@@ -252,6 +252,8 @@ struct Texture {
     size: [u32; 2],
     rgba: Vec<u8>,
     group: Option<BindGroup>,
+    /// The graphics device cannot hold an image this large.
+    refused: bool,
 }
 
 struct Shader {
@@ -273,8 +275,9 @@ struct Resources {
     image_layout: BindGroupLayout,
     pipeline_layout: PipelineLayout,
     sampler: Sampler,
-    frame: BindGroup,
-    depth_view: TextureView,
+    /// The scene depth quads sample, and the frame inputs bound with it. None while no quad
+    /// has drawn with the current depth, so that nothing holds on to an old one.
+    frame: Option<(TextureView, BindGroup)>,
 }
 
 pub(crate) struct Batch {
@@ -329,6 +332,7 @@ impl Batch {
                     size: [1, 1],
                     rgba: vec![255; 4],
                     group: None,
+                    refused: false,
                 },
             )]),
             shaders: IdMap::from([(
@@ -376,6 +380,7 @@ impl Batch {
                 size,
                 rgba,
                 group: None,
+                refused: false,
             },
         );
         Ok(TextureId(id as u32))
@@ -552,6 +557,7 @@ impl Batch {
         if self.jobs.is_empty() {
             return FrameUploads::default();
         }
+        self.release_depth(Some(scene.scene_depth));
         self.ensure_resources(gpu, scene);
         let device = gpu.device;
         let resources = self.resources.as_mut().expect("batch allocated");
@@ -575,9 +581,10 @@ impl Batch {
                 .then(a.vertex.cmp(&b.vertex))
         });
         for job in &self.jobs {
-            let texture = &mut self.textures[job.key.texture.0 as usize];
-            if texture.group.is_none() {
-                texture.group = Some(resources.texture(gpu, texture));
+            let index = job.key.texture.0 as usize;
+            let (name, texture) = self.textures.get_index_mut(index).expect("known texture");
+            if !resources.prepare(gpu, name, texture) {
+                continue;
             }
             let shader = &mut self.shaders[job.key.shader.0 as usize];
             if shader.pipelines.is_none() {
@@ -632,17 +639,28 @@ impl Batch {
             }
             for texture in self.textures.values_mut() {
                 texture.group = None;
+                texture.refused = false;
             }
         }
         let resources = self.resources.as_mut().expect("batch allocated");
-        if resources.depth_view != *scene.scene_depth {
-            resources.frame = frame_group(
+        if resources.frame.is_none() {
+            let group = frame_group(
                 device,
                 &resources.frame_layout,
                 &resources.uniform,
                 scene.scene_depth,
             );
-            resources.depth_view = scene.scene_depth.clone();
+            resources.frame = Some((scene.scene_depth.clone(), group));
+        }
+    }
+
+    /// Lets go of the scene depth unless it is `current`. The renderer replaces it when the
+    /// view changes size, and the next quad binds the new one.
+    pub(crate) fn release_depth(&mut self, current: Option<&TextureView>) {
+        if let Some(resources) = &mut self.resources {
+            resources
+                .frame
+                .take_if(|(depth, _)| Some(&*depth) != current);
         }
     }
 
@@ -706,7 +724,8 @@ impl Batch {
         pass.set_pipeline(
             &pipelines.as_ref().expect("uploaded shader")[usize::from(key.projected)],
         );
-        pass.set_bind_group(0, &r.frame, &[]);
+        let (_, frame) = r.frame.as_ref().expect("bound frame inputs");
+        pass.set_bind_group(0, frame, &[]);
         pass.set_bind_group(1, texture.group.as_ref().expect("uploaded image"), &[]);
         // Slice the instance vertex stream so WebGL2 never needs base-instance.
         let stride = size_of::<Vertex>() as u64;
@@ -722,23 +741,25 @@ impl Batch {
 /// Compiles each quad shader's colour pipelines during loading. The capture mask pipelines
 /// are left to their first use: only offline capture tools draw them, and warming them here
 /// would add their compile time to every player's startup.
-pub(crate) struct Warmup<'a>(pub &'a mut Batch);
+pub(crate) struct Warmup<'a>(pub &'a mut Batch, pub Option<&'a mut crate::gpu::Emitters>);
 
 impl PassContributor for Warmup<'_> {
     fn prepare(&mut self, _: &GpuCx<'_>, _: &FrameGpu<'_>) {}
 
     fn prepare_scene(&mut self, gpu: &GpuCx<'_>, frame: &FrameGpu<'_>, scene: &SceneGpu<'_>) {
+        if let Some(particles) = &mut self.1 {
+            particles.ensure_resources(gpu, scene);
+        }
         let batch = &mut self.0;
         batch.clear();
+        batch.release_depth(Some(scene.scene_depth));
         batch.ensure_resources(gpu, scene);
         let view = View::new(frame.view_projection, scene.view);
         batch.push(Quad::default(), &view);
         batch.vertices.extend_from_slice(&batch.unsorted);
         let resources = batch.resources.as_ref().expect("batch allocated");
-        for texture in batch.textures.values_mut() {
-            if texture.group.is_none() {
-                texture.group = Some(resources.texture(gpu, texture));
-            }
+        for (name, texture) in batch.textures.iter_mut() {
+            resources.prepare(gpu, name, texture);
         }
         let pipelines = |shader: &Shader| {
             resources.pipelines(gpu.device, shader, None, &gpu.collector, gpu.cache)
@@ -871,8 +892,7 @@ impl Resources {
             vfx_capture_depth: scene.vfx_capture_depth,
             uniform: uniform.clone(),
             vertices,
-            frame: frame_group(device, &frame_layout, &uniform, scene.scene_depth),
-            depth_view: scene.scene_depth.clone(),
+            frame: None,
             frame_layout,
             image_layout,
             pipeline_layout,
@@ -882,6 +902,25 @@ impl Resources {
                 ..Default::default()
             }),
         }
+    }
+
+    /// Uploads the image at its first use. False if the device cannot hold it: quads with it
+    /// stay out of the picture, and the log names it once.
+    fn prepare(&self, gpu: &GpuCx<'_>, name: &str, texture: &mut Texture) -> bool {
+        if texture.group.is_none() && !texture.refused {
+            let limit = gpu.device.limits().max_texture_dimension_2d;
+            let [width, height] = texture.size;
+            if width.max(height) > limit {
+                texture.refused = true;
+                log::warn!(
+                    "VFX texture {name:?} is {width}x{height} and this device allows {limit}. \
+                     Effects with it are not drawn."
+                );
+            } else {
+                texture.group = Some(self.texture(gpu, texture));
+            }
+        }
+        !texture.refused
     }
 
     fn texture(&self, gpu: &GpuCx<'_>, texture: &Texture) -> BindGroup {
@@ -1050,6 +1089,129 @@ mod tests {
         eprintln!("skipping: {reason}");
     }
 
+    use crate::{Anchor, SpawnParams};
+    use amper_client_core::{
+        DataPath, HitStop, HitStopLimits, RigId, SocketId, Sockets, TimelineId, Timelines,
+    };
+    use glam::Affine3A;
+
+    struct NoRigs;
+    impl Sockets for NoRigs {
+        fn root(&self, _: RigId) -> Option<Affine3A> {
+            None
+        }
+        fn socket(&self, _: RigId, _: SocketId) -> Option<Affine3A> {
+            None
+        }
+    }
+
+    /// The quads of trail `layers` whose anchor has moved along X at 1 m/s for `halves` half
+    /// seconds. `paused` stops the source clock for the last 0.4 s.
+    fn trail_quads(
+        layers: &str,
+        rate: u64,
+        halves: u64,
+        paused: bool,
+    ) -> Result<Vec<Vertex>, Error> {
+        let mut fx = Vfx::with_capacity(1);
+        let recipe = format!(
+            r#"{{"recipe":"trail","anchor":"event","clock":"world","life":10,"priority":"minor",
+            "layers":{layers}}}"#
+        );
+        fx.load_recipes(&DataPath::from_bytes("trail.json", recipe.into_bytes(), 0))?;
+        let rig = RigId(1);
+        let handle = fx.spawn(
+            fx.recipe("trail").unwrap(),
+            Anchor::Point(Vec3::ZERO),
+            &SpawnParams {
+                source: Some(rig),
+                ..Default::default()
+            },
+        );
+        let mut timelines = Timelines::new(1);
+        assert!(timelines.set_hit_stop_limits(HitStopLimits {
+            window: 1.,
+            max_held: 1.,
+        }));
+        let dt = 1. / rate as f32;
+        let last = rate * halves / 2;
+        for index in 0..=last {
+            let frame = crate::FrameTime {
+                index,
+                now: index as f64 / rate as f64,
+                dt,
+                real_dt: dt,
+                ..Default::default()
+            };
+            timelines.begin(frame);
+            if paused && index == last - rate * 2 / 5 {
+                assert!(timelines.hold(
+                    TimelineId::Rig(rig),
+                    HitStop {
+                        seconds: 1.,
+                        scale: 0.,
+                    },
+                ));
+            }
+            fx.keep(
+                handle,
+                Anchor::Point(Vec3::X * (index as f32 * dt)),
+                &crate::LiveParams::default(),
+            );
+            fx.update(frame, &timelines, &NoRigs);
+            timelines.end_frame();
+        }
+        fx.build_quads(&View::new(Mat4::IDENTITY, None), Preset::Medium);
+        Ok(fx.batch.unsorted.clone())
+    }
+
+    #[test]
+    fn trail_covers_its_envelope_at_low_and_high_frame_rates() -> Result<(), Error> {
+        for rate in [60, 240] {
+            let quads = trail_quads(r#"[{"trail":{}}]"#, rate, 1, false)?;
+            let tail = quads.first().unwrap();
+            assert!((0.5 - tail.origin[0] - 0.205).abs() < 0.205 / 14.);
+            assert!(tail.tint[3] < 0.09);
+            let head = quads.last().unwrap();
+            assert!((head.origin[0] + head.right[0] - 0.5).abs() < 1e-6);
+            if rate == 60 {
+                assert_eq!(quads.len(), 13);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_short_trail_is_the_same_beside_a_long_one() -> Result<(), Error> {
+        let look = |quads: &[Vertex]| -> Vec<_> {
+            quads
+                .iter()
+                .map(|quad| [quad.origin, quad.right, quad.up, quad.tint])
+                .collect()
+        };
+        for rate in [60, 240] {
+            let alone = trail_quads(r#"[{"trail":{}}]"#, rate, 5, false)?;
+            assert!(alone.len() >= 12, "{} pieces", alone.len());
+            for (long, paused) in [
+                (r#"{"seconds":3}"#, false),
+                (r#"{"seconds":3,"clock":"source"}"#, true),
+                (r#"{"seconds":3,"time_scale":0.1}"#, false),
+            ] {
+                let layers = format!(r#"[{{"trail":{{}}}},{{"trail":{long}}}]"#);
+                let both = trail_quads(&layers, rate, 5, paused)?;
+                let (short, long) = both.split_at(alone.len());
+                assert_eq!(look(short), look(&alone), "{layers} at {rate}");
+                // The long trail still reaches back to where the effect started.
+                let tail = long.first().unwrap();
+                assert!((tail.origin[0] - tail.right[0]).abs() < 1e-6);
+                let head = long.last().unwrap();
+                let end = if paused { 2.1 } else { 2.5 };
+                assert!((head.origin[0] + head.right[0] - end).abs() < 1.5 / rate as f32);
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn orthographic_alpha_quads_use_camera_distance() {
         let mut batch = Batch::new(2);
@@ -1194,6 +1356,109 @@ mod tests {
         Ok(())
     }
 
+    fn scene_depth(device: &Device) -> TextureView {
+        device
+            .create_texture(&TextureDescriptor {
+                label: None,
+                size: Extent3d::default(),
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: TextureDimension::D2,
+                format: TextureFormat::Rgba8Unorm,
+                usage: TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
+            .create_view(&Default::default())
+    }
+
+    /// Uploads this frame's quads for a view with the given scene depth.
+    fn prepare(fx: &mut Vfx, gpu: &GpuCx<'_>, scene_depth: &TextureView) {
+        fx.prepare_scene(
+            gpu,
+            &FrameGpu {
+                time: Default::default(),
+                size: [1; 2],
+                scene: &Scene::default(),
+                palettes: &PaletteArena::new(1, 1),
+                view_projection: Mat4::IDENTITY,
+                view: None,
+                eye: None,
+                render_scale: 1.0,
+            },
+            &SceneGpu {
+                sun: Default::default(),
+                points: &[],
+                cones: &[],
+                preset: Preset::Medium,
+                depth_format: TextureFormat::Depth32Float,
+                scene_depth,
+                vfx_capture_depth: None,
+                size: [1; 2],
+                view: None,
+            },
+        );
+    }
+
+    #[test]
+    fn an_old_scene_depth_goes_without_a_new_quad() -> Result<(), Error> {
+        let instance = Instance::default();
+        let Ok(adapter) =
+            pollster::block_on(instance.request_adapter(&RequestAdapterOptions::default()))
+        else {
+            skip("no GPU adapter for the scene depth test");
+            return Ok(());
+        };
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&DeviceDescriptor::default()))?;
+        let gpu = GpuCx::new(&device, &queue);
+        let mut fx = Vfx::default();
+        let held = |fx: &Vfx| {
+            let resources = fx.batch.resources.as_ref().unwrap();
+            resources.frame.as_ref().map(|(depth, _)| depth.clone())
+        };
+        let first = scene_depth(&device);
+        fx.frame_quads.push(Quad::default());
+        prepare(&mut fx, &gpu, &first);
+        assert_eq!(held(&fx), Some(first));
+
+        fx.frame_quads.clear();
+        fx.batch.clear();
+        let second = scene_depth(&device);
+        prepare(&mut fx, &gpu, &second);
+        assert_eq!(held(&fx), None, "nothing keeps the old depth");
+        fx.frame_quads.push(Quad::default());
+        prepare(&mut fx, &gpu, &second);
+        assert_eq!(held(&fx), Some(second));
+        Ok(())
+    }
+
+    #[test]
+    fn a_texture_the_device_cannot_hold_leaves_only_its_own_quads_out() -> Result<(), Error> {
+        let instance = Instance::default();
+        let Ok(adapter) =
+            pollster::block_on(instance.request_adapter(&RequestAdapterOptions::default()))
+        else {
+            skip("no GPU adapter for the texture limit test");
+            return Ok(());
+        };
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&DeviceDescriptor::default()))?;
+        let gpu = GpuCx::new(&device, &queue);
+        let mut fx = Vfx::default();
+        let width = device.limits().max_texture_dimension_2d + 1;
+        let texture = fx.register_texture("wide", [width, 1], vec![255; width as usize * 4])?;
+        let wide = Quad {
+            texture,
+            ..Quad::default()
+        };
+        fx.frame_quads.extend([wide, Quad::default(), wide]);
+        prepare(&mut fx, &gpu, &scene_depth(&device));
+        assert_eq!(fx.batch.draws().len(), 1);
+        assert_eq!(fx.batch.vertices.len(), 1);
+        assert!(fx.batch.textures["wide"].refused);
+        Ok(())
+    }
+
     #[test]
     fn late_vfx_pipelines_charge_the_active_collector_after_a_same_format_rebuild()
     -> Result<(), Error> {
@@ -1261,20 +1526,6 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn coverage_includes_visible_recipe_quads_and_transparent_meshes() -> Result<(), Error> {
-        use crate::{Anchor, SpawnParams};
-        use amper_client_core::{DataPath, RigId, SocketId, Sockets, Timelines};
-        use glam::Affine3A;
-
-        struct NoRigs;
-        impl Sockets for NoRigs {
-            fn root(&self, _: RigId) -> Option<Affine3A> {
-                None
-            }
-            fn socket(&self, _: RigId, _: SocketId) -> Option<Affine3A> {
-                None
-            }
-        }
-
         let mut instance_desc = InstanceDescriptor::new_without_display_handle_from_env();
         instance_desc.backends = Backends::VULKAN;
         let instance = Instance::new(instance_desc);

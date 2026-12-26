@@ -325,6 +325,8 @@ Spawn `sweep` at an `Anchor::Socket` on the same rig as the numeric
 `tip_socket` in the recipe. Set that index to the second socket on your rig.
 Each trail sample joins the previous pair with two triangles. Missing poses
 break the strip. Ordinary trails still use a camera-facing width.
+Each trail layer keeps up to 16 samples of its own, spaced over its duration
+(`seconds`, default 0.205 s) on its own clock.
 
 Spawn `shockwave`, `scorch` and `blood` at a point on the ground.
 The ring uses a decal size curve in metres and requires opaque scene depth.

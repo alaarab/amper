@@ -763,7 +763,7 @@ struct LazyPipelineState {
 
 /// How often frames ask WebGL2 for a pipeline that is still compiling. Asking repeats part of
 /// its setup.
-const ASK_AGAIN: std::time::Duration = std::time::Duration::from_millis(50);
+pub(crate) const ASK_AGAIN: std::time::Duration = std::time::Duration::from_millis(50);
 
 struct PipelineBuild {
     device: Device,
@@ -3371,13 +3371,14 @@ impl GpuModel {
                                 }
                             }
                             values[4][1] = f32::from(bits);
-                            values[4][2] = f32::from(maps[1].is_some());
+                            if let Some(m) = material.filter(|_| overrides[1].is_some()) {
+                                values[4][2] = normal_mode(m);
+                            }
                         }
                         for (i, color) in values[0].iter_mut().enumerate() {
                             *color *= paint[i] * variant.tint[i];
                         }
-                        let bc5 =
-                            maps[1].is_some_and(|map| map.format == TextureFormat::Bc5RgUnorm);
+                        let bc5 = maps[1].is_some_and(|map| stores_normal_xy(map.format));
                         let uniform = MaterialBindings::uniform(
                             gpu.device,
                             values,
@@ -3427,7 +3428,7 @@ impl GpuModel {
 
     /// Uploads a complete model and binds its textures and material programs.
     /// # Errors
-    /// Fails when texture data cannot be uploaded, including invalid mip sizes.
+    /// Fails for invalid texture data or mesh buffers larger than the device allows.
     pub fn upload(
         uploads: &AssetUploads<'_>,
         model: &Model,
@@ -3440,14 +3441,14 @@ impl GpuModel {
             .iter()
             .map(|texture| upload_texture(uploads, texture))
             .collect::<Result<Vec<_>, _>>()?;
-        Ok(Self::upload_meshes(
+        Self::upload_meshes(
             uploads,
             model,
             custom,
             programs,
             defaults,
             UploadTextures::Resident(&textures),
-        ))
+        )
     }
 
     /// Points a static model's primitives at a rebuilt renderer's program and rebinds.
@@ -3471,7 +3472,7 @@ impl GpuModel {
         custom: ModelStyle,
         programs: &[Program],
         defaults: &AssetDefaults,
-    ) -> Self {
+    ) -> Result<Self, Error> {
         Self::upload_meshes(
             uploads,
             model,
@@ -3489,7 +3490,7 @@ impl GpuModel {
         programs: &[Program],
         defaults: &AssetDefaults,
         textures: UploadTextures<'_>,
-    ) -> Self {
+    ) -> Result<Self, Error> {
         #[cfg(all(target_arch = "wasm32", feature = "load-profile"))]
         let _timer = amper_assets::load_profile::Stage::Upload.time();
         amper_client_core::heap_scope!(Render);
@@ -3554,16 +3555,16 @@ impl GpuModel {
                             smoothed.as_ref().map(|p| p[index].as_slice()),
                         )
                     })
-                    .collect();
-                GpuMesh {
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(GpuMesh {
                     part: mesh.part_name().and_then(|name| parts.get(name).copied()),
                     transform: mesh.transform,
                     lod: mesh.lod,
                     skinned: mesh.skinned,
                     primitives,
-                }
+                })
             })
-            .collect();
+            .collect::<Result<Vec<_>, Error>>()?;
         let uploaded = match textures {
             UploadTextures::Resident(textures) => textures
                 .iter()
@@ -3582,13 +3583,13 @@ impl GpuModel {
             .map_or(glam::Vec3::ZERO, |j| {
                 j.inverse_bind.inverse().w_axis.truncate()
             });
-        Self {
+        Ok(Self {
             world_generation: 0,
             first_bind_position,
             meshes,
             stream: matches!(textures, UploadTextures::Streamed).then(Default::default),
             textures: uploaded,
-        }
+        })
     }
 
     /// Whether the model still holds incremental texture upload state.
@@ -3621,7 +3622,7 @@ impl GpuModel {
                     .meshes
                     .iter()
                     .flat_map(|mesh| &mesh.primitives)
-                    .any(|p| p.bindings.textures[1] == Some(texture));
+                    .any(|p| p.bindings.is_plain_normal_map(texture));
                 entry.insert(StreamTexture::new(uploads.gpu, layout, normal)?)
             }
         };
@@ -3667,6 +3668,13 @@ impl GpuModel {
                 .collect();
         }
     }
+}
+
+// Keep the original signed 16-bit precision on each axis that fits, including lightmaps.
+fn uv1_scale(coords: &[[f32; 2]]) -> [f32; 2] {
+    coords
+        .iter()
+        .fold([1.; 2], |[x, y], &[u, v]| [u.abs().max(x), v.abs().max(y)])
 }
 
 impl GpuPrimitive {
@@ -3733,37 +3741,33 @@ impl GpuPrimitive {
         program: (usize, &Program, [f32; 2]),
         defaults: &AssetDefaults,
         smoothed: Option<&[[i16; 2]]>,
-    ) -> Self {
+    ) -> Result<Self, Error> {
         let gpu = uploads.gpu;
         let device = gpu.device;
         let (program_index, program, edge) = program;
-        let buffer = |label, contents, usage| uploads.buffer(label, contents, usage);
-        let vertices = buffer(
+        let vertices = uploads.buffer(
             "mesh vertices",
             bytemuck::cast_slice(&raw.vertices),
             BufferUsages::VERTEX,
-        );
+        )?;
+        let uv1 = raw.uv1.as_deref().unwrap_or_default();
+        let [su, sv] = uv1_scale(uv1);
         let outline_normals = raw
             .vertices
             .iter()
             .enumerate()
             .map(|(i, v)| {
                 let [x, y] = smoothed.map_or(v.normal, |normals| normals[i]);
-                let [u, w] = raw
-                    .uv1
-                    .as_ref()
-                    .and_then(|uv| uv.get(i))
-                    .copied()
-                    .unwrap_or_default()
-                    .map(|f| (f * 32767.).round() as i16);
-                [x, y, u, w]
+                let [u, v] = uv1.get(i).copied().unwrap_or_default();
+                let [u, v] = [u / su, v / sv].map(|f| (f * 32767.).round() as i16);
+                [x, y, u, v]
             })
             .collect::<Vec<_>>();
-        let normals = buffer(
+        let normals = uploads.buffer(
             "outline normals",
             bytemuck::cast_slice(&outline_normals),
             BufferUsages::VERTEX,
-        );
+        )?;
         let (bytes, index_format) = match &raw.indices {
             Indices::U16(data) => (bytemuck::cast_slice(data), IndexFormat::Uint16),
             Indices::U32(data) => (bytemuck::cast_slice(data), IndexFormat::Uint32),
@@ -3793,7 +3797,7 @@ impl GpuPrimitive {
                 start = end;
             }
         }
-        let indices = buffer(
+        let indices = uploads.buffer(
             "mesh indices",
             if combined.is_empty() {
                 bytes
@@ -3801,15 +3805,25 @@ impl GpuPrimitive {
                 &combined
             },
             BufferUsages::INDEX,
-        );
+        )?;
         let get = |index| match textures {
             UploadTextures::Resident(textures) => textures.get(index as usize),
             UploadTextures::Streamed => None,
         };
-        let mut bindings =
-            MaterialBindings::new(device, raw, material, defaults, get, program.emissive, edge);
+        let [sx, sy] = raw.uv_scale;
+        let [ox, oy] = raw.uv_offset;
+        let transforms = [[sx, sy, ox, oy], [su, sv, 0., 0.]];
+        let mut bindings = MaterialBindings::new(
+            device,
+            transforms,
+            material,
+            defaults,
+            get,
+            program.emissive,
+            edge,
+        );
         let material = bindings.bind(gpu, program, defaults, get);
-        Self {
+        Ok(Self {
             vertices,
             normals,
             indices,
@@ -3823,7 +3837,7 @@ impl GpuPrimitive {
             center: (raw.bounds.min + raw.bounds.max) * 0.5,
             radius: (raw.bounds.max - raw.bounds.min).length() * 0.5,
             bindings: Box::new(bindings),
-        }
+        })
     }
 }
 
@@ -3866,12 +3880,17 @@ impl TeamChannel {
     }
 }
 
+// The normal map can also carry the coat's XY pair in its blue and alpha channels.
+fn normal_mode(material: &Material) -> f32 {
+    f32::from(material.normal_texture.is_some()) + f32::from(material.lobes.packed_coat)
+}
+
 #[derive(Clone)]
 struct MaterialBindings {
     team: TeamChannel,
     active_team: TeamChannel,
     uniform: Buffer,
-    values: [[f32; 4]; 8],
+    values: [[f32; 4]; 9],
     sampler: Sampler,
     emission_sampler: Option<Sampler>,
     pbr_samplers: [Option<Sampler>; 5],
@@ -3885,9 +3904,15 @@ impl MaterialBindings {
         self.values[4][0] > 0.
     }
 
+    /// Whether `texture` is the normal map and holds one normal. With a packed clearcoat it holds
+    /// two, in all four channels, and must not be read as one.
+    fn is_plain_normal_map(&self, texture: u32) -> bool {
+        self.textures[1] == Some(texture) && self.values[4][2] <= 1.
+    }
+
     fn new<'a>(
         device: &Device,
-        raw: &Primitive,
+        [uv, uv1]: [[f32; 4]; 2],
         material: Option<&Material>,
         defaults: &AssetDefaults,
         get: impl Fn(u32) -> Option<&'a ModelTexture>,
@@ -3903,12 +3928,6 @@ impl MaterialBindings {
             };
             [cutoff, m.normal_scale, m.metallic, m.roughness]
         });
-        let uv = [
-            raw.uv_scale[0],
-            raw.uv_scale[1],
-            raw.uv_offset[0],
-            raw.uv_offset[1],
-        ];
         let albedo = material.and_then(|m| m.base_color_texture);
         let normal = material.and_then(|m| m.normal_texture);
         // Stock shading only needs the cutoff. Reuse its remaining slots so
@@ -3927,7 +3946,7 @@ impl MaterialBindings {
         };
         let bc5_normal = normal
             .and_then(|reference| get(reference.texture))
-            .is_some_and(|texture| texture.format == TextureFormat::Bc5RgUnorm);
+            .is_some_and(|texture| stores_normal_xy(texture.format));
         let mut maps = [albedo, normal, mask, None, None];
         let mut glow_ao = [0.; 4];
         if let Some(m) = material.filter(|_| pbr) {
@@ -3942,13 +3961,13 @@ impl MaterialBindings {
         let mode = [
             f32::from(pbr),
             f32::from(uv_sets),
-            f32::from(normal.is_some()) + f32::from(material.is_some_and(|m| m.lobes.packed_coat)),
+            material.map_or(0., normal_mode),
             material.map_or(0., |m| m.lobes.transmission_depth.clamp(0., 1.)),
         ];
         let l = material.map(|m| m.lobes.active()).unwrap_or_default();
         let [coat, grain, scatter] =
             layer_values(l, material.is_some_and(|m| m.alpha != AlphaMode::Blend));
-        let values = [color, uv, params, glow_ao, mode, coat, grain, scatter];
+        let values = [color, uv, params, glow_ao, mode, coat, grain, scatter, uv1];
         let textures = maps.map(|reference| reference.map(|r| r.texture));
         let team = material.map_or(TeamChannel::Off, |m| TeamChannel::new(m, emissive));
         let active_team = if team == TeamChannel::Off {
@@ -3984,7 +4003,7 @@ impl MaterialBindings {
 
     fn uniform(
         device: &Device,
-        [color, uv, params, glow_ao, mode, coat, grain, scatter]: [[f32; 4]; 8],
+        [color, uv, params, glow_ao, mode, coat, grain, scatter, uv1]: [[f32; 4]; 9],
         bc5_normal: bool,
         edge: [f32; 2],
         team: TeamChannel,
@@ -4000,7 +4019,7 @@ impl MaterialBindings {
             device.create_buffer_init(&util::BufferInitDescriptor {
                 label: Some("material parameters"),
                 contents: bytemuck::cast_slice(&[
-                    color, uv, params, flags, glow_ao, mode, coat, grain, scatter
+                    color, uv, params, flags, glow_ao, mode, coat, grain, scatter, uv1
                 ]),
                 // Streamed maps can change the BC5 and team flags.
                 usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
@@ -4016,7 +4035,7 @@ impl MaterialBindings {
         get: impl Fn(u32) -> Option<&'a ModelTexture>,
     ) -> BindGroup {
         let maps = self.textures.map(|reference| reference.and_then(&get));
-        let bc5_normal = maps[1].is_some_and(|map| map.format == TextureFormat::Bc5RgUnorm);
+        let bc5_normal = maps[1].is_some_and(|map| stores_normal_xy(map.format));
         let team = self.team.active(&maps);
         if bc5_normal != self.bc5_normal || team != self.active_team {
             let flags = [
@@ -4198,12 +4217,10 @@ impl StreamTexture {
             return Err("invalid stream mip count".into());
         }
         let compressed = layout.format.is_block_compressed();
-        let without_bc = compressed
-            && !gpu
-                .device
-                .features()
-                .contains(Features::TEXTURE_COMPRESSION_BC);
-        let half = without_bc && layout.levels == 1;
+        let gpu_format = gpu_texture_format(layout.format);
+        let unsupported =
+            compressed && !(gpu.device.features()).contains(gpu_format.required_features());
+        let half = unsupported && layout.levels == 1;
         let dimensions = |level: u32| {
             let shift = level + u32::from(half);
             [
@@ -4212,11 +4229,12 @@ impl StreamTexture {
             ]
         };
         let max = crate::renderer::content_limit(gpu.device);
-        let base = (u32::from(without_bc && !half)..layout.levels)
+        let base = (u32::from(unsupported && !half)..layout.levels)
             .find(|&level| dimensions(level).into_iter().all(|edge| edge <= max))
             .ok_or("stream has no mip that fits the adapter")?;
         let size = dimensions(base);
-        let decode = without_bc || compressed && size.iter().any(|edge| !edge.is_multiple_of(4));
+        let block = layout.format.block_edge();
+        let decode = unsupported || size.iter().any(|edge| !edge.is_multiple_of(block));
         let format = if decode {
             if layout.format.is_srgb() {
                 TextureFormat::Rgba8UnormSrgb
@@ -4224,7 +4242,7 @@ impl StreamTexture {
                 TextureFormat::Rgba8Unorm
             }
         } else {
-            gpu_texture_format(layout.format)
+            gpu_format
         };
         let usage = if layout.format.is_srgb() {
             TextureUsage::Color
@@ -4318,7 +4336,23 @@ fn gpu_texture_format(format: amper_assets::TextureFormat) -> TextureFormat {
         AssetFormat::Bc5 => TextureFormat::Bc5RgUnorm,
         AssetFormat::Bc7 => TextureFormat::Bc7RgbaUnorm,
         AssetFormat::Bc7Srgb => TextureFormat::Bc7RgbaUnormSrgb,
+        AssetFormat::Astc4x4 => astc(AstcBlock::B4x4, AstcChannel::Unorm),
+        AssetFormat::Astc4x4Srgb => astc(AstcBlock::B4x4, AstcChannel::UnormSrgb),
+        AssetFormat::Astc5x5 => astc(AstcBlock::B5x5, AstcChannel::Unorm),
+        AssetFormat::Astc5x5Srgb => astc(AstcBlock::B5x5, AstcChannel::UnormSrgb),
     }
+}
+
+fn astc(block: AstcBlock, channel: AstcChannel) -> TextureFormat {
+    TextureFormat::Astc { block, channel }
+}
+
+/// Whether a normal map of this format holds only X and Y, so the shader works out Z.
+fn stores_normal_xy(format: TextureFormat) -> bool {
+    matches!(
+        format,
+        TextureFormat::Bc5RgUnorm | TextureFormat::Astc { .. }
+    )
 }
 
 /// Uploads one texture for a holder that tracks its own GPU copy.
@@ -4404,29 +4438,78 @@ fn write_texture(
     })
 }
 
+/// What a device takes of a model's textures.
+#[derive(Clone, Copy)]
+pub(crate) struct TextureCaps {
+    features: Features,
+    max_edge: u32,
+}
+
+/// How a compressed texture is decoded on the CPU for a device that cannot take it.
+enum CpuDecode {
+    /// From its second level on, or its only level at half the size.
+    Half,
+    Full,
+}
+
+impl TextureCaps {
+    pub(crate) fn new(device: &Device) -> Self {
+        Self {
+            features: device.features(),
+            max_edge: crate::renderer::content_limit(device),
+        }
+    }
+
+    fn first_fitting(self, mips: &[amper_assets::Mip]) -> Option<usize> {
+        mips.iter()
+            .position(|mip| mip.width <= self.max_edge && mip.height <= self.max_edge)
+    }
+
+    fn decode(self, texture: &amper_assets::Texture) -> Option<CpuDecode> {
+        if !texture.format.is_block_compressed() {
+            return None;
+        }
+        let needed = gpu_texture_format(texture.format).required_features();
+        if !self.features.contains(needed) {
+            return Some(CpuDecode::Half);
+        }
+        // WebGPU requires the top-level dimensions of a compressed texture to be block-aligned.
+        let block = texture.format.block_edge();
+        let top = &texture.mips[self.first_fitting(&texture.mips)?];
+        (!top.width.is_multiple_of(block) || !top.height.is_multiple_of(block))
+            .then_some(CpuDecode::Full)
+    }
+
+    /// The RGBA8 bytes of the levels an upload decodes, or `None` for a texture that uploads as
+    /// it is.
+    pub fn decoded_bytes(self, texture: &amper_assets::Texture) -> Option<usize> {
+        let skipped = match self.decode(texture)? {
+            CpuDecode::Half => usize::from(texture.mips.len() > 1),
+            CpuDecode::Full => 0,
+        };
+        let levels = texture.mips.iter().skip(skipped);
+        Some(
+            levels
+                .map(|mip| mip.width as usize * mip.height as usize * 4)
+                .sum(),
+        )
+    }
+}
+
 /// The texture in a format `device` takes, with its first level that fits, once the whole chain
 /// below that level is valid.
 fn uploadable<'a>(
     device: &Device,
     mut source: Cow<'a, amper_assets::Texture>,
 ) -> Result<(Cow<'a, amper_assets::Texture>, usize), Error> {
-    let max = crate::renderer::content_limit(device);
-    let first_fitting = |mips: &[amper_assets::Mip]| {
-        mips.iter()
-            .position(|mip| mip.width <= max && mip.height <= max)
-    };
-    if source.format.is_block_compressed() {
-        if !device.features().contains(Features::TEXTURE_COMPRESSION_BC) {
-            source = Cow::Owned(source.to_rgba8_half()?);
-        } else if first_fitting(&source.mips).is_some_and(|index| {
-            let mip = &source.mips[index];
-            !mip.width.is_multiple_of(4) || !mip.height.is_multiple_of(4)
-        }) {
-            // WebGPU requires the top-level BC dimensions to be block-aligned.
-            source = Cow::Owned(source.to_rgba8_full()?);
-        }
+    let caps = TextureCaps::new(device);
+    match caps.decode(&source) {
+        Some(CpuDecode::Half) => source = Cow::Owned(source.to_rgba8_half()?),
+        Some(CpuDecode::Full) => source = Cow::Owned(source.to_rgba8_full()?),
+        None => {}
     }
-    let first = first_fitting(&source.mips)
+    let first = caps
+        .first_fitting(&source.mips)
         .ok_or_else(|| format!("{} has no mip that fits the adapter", source.name))?;
     let mips = &source.mips[first..];
     let base = &mips[0];
@@ -4540,6 +4623,34 @@ fn create_model_texture(
     })
 }
 
+// Both upload paths round the allocation up, including an odd number of 16-bit indices.
+fn mesh_buffer_size(label: &str, bytes: usize, limit: u64) -> Result<u64, Error> {
+    let size = (bytes as u64)
+        .checked_next_multiple_of(COPY_BUFFER_ALIGNMENT)
+        .ok_or("mesh buffer size overflow")?;
+    if size > limit {
+        return Err(format!("{label} needs {size} bytes, device buffer limit is {limit}").into());
+    }
+    Ok(size)
+}
+
+#[test]
+fn mesh_buffers_fit_at_the_limit_but_not_one_element_above() {
+    for stride in [
+        size_of::<Vertex>(),
+        size_of::<[i16; 4]>(),
+        size_of::<u16>(),
+        size_of::<u32>(),
+    ] {
+        let bytes = 4 * stride;
+        let limit = bytes as u64;
+        assert_eq!(mesh_buffer_size("mesh", bytes, limit).unwrap(), limit);
+        assert!(mesh_buffer_size("mesh", bytes + stride, limit).is_err());
+    }
+    assert_eq!(mesh_buffer_size("indices", 6, 8).unwrap(), 8);
+    assert!(mesh_buffer_size("indices", 6, 6).is_err());
+}
+
 /// Batches asset uploads on GL, where wgpu can use a Rust heap allocation for
 /// each queued write. Normal frame writes still share the frame submission.
 pub(crate) struct AssetUploads<'a> {
@@ -4575,24 +4686,28 @@ impl<'a> AssetUploads<'a> {
         }
     }
 
-    fn buffer(&self, label: &str, contents: &[u8], usage: BufferUsages) -> Buffer {
+    fn buffer(&self, label: &str, contents: &[u8], usage: BufferUsages) -> Result<Buffer, Error> {
         amper_client_core::heap_scope!(Wgpu);
+        let size = mesh_buffer_size(
+            label,
+            contents.len(),
+            self.gpu.device.limits().max_buffer_size,
+        )?;
         if self.budget.0.is_none() {
-            return self
+            return Ok(self
                 .gpu
                 .device
                 .create_buffer_init(&util::BufferInitDescriptor {
                     label: Some(label),
                     contents,
                     usage,
-                });
+                }));
         }
 
         const ALIGN: usize = COPY_BUFFER_ALIGNMENT as usize;
-        let size = contents.len().next_multiple_of(ALIGN);
         let buffer = self.gpu.device.create_buffer(&BufferDescriptor {
             label: Some(label),
-            size: size as u64,
+            size,
             usage: usage | BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -4614,7 +4729,7 @@ impl<'a> AssetUploads<'a> {
             }
             offset += aligned as u64;
         }
-        buffer
+        Ok(buffer)
     }
 
     fn mip(&self, image: &Texture, level: u32, mip: &amper_assets::Mip) {
@@ -4694,6 +4809,15 @@ pub(crate) fn write_image(
         },
         crate::renderer::extent(size),
     );
+}
+
+#[cfg(test)]
+#[test]
+fn uv1_scale_expands_only_tiled_axes() {
+    assert_eq!(uv1_scale(&[]), [1., 1.]);
+    assert_eq!(uv1_scale(&[[-1., 0.25], [0.5, 1.]]), [1., 1.]);
+    assert_eq!(uv1_scale(&[[-7., 0.25], [1.75, 1.]]), [7., 1.]);
+    assert_eq!(uv1_scale(&[[0., -2.], [0.5, 4.]]), [1., 4.]);
 }
 
 #[cfg(test)]
@@ -5524,6 +5648,49 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn decoded_levels_count_with_their_uncompressed_size() {
+        use amper_assets::TextureFormat::{Bc1, Rgba8};
+
+        let texture = |format, edges: &[u32]| amper_assets::Texture {
+            name: "map".into(),
+            usage: amper_assets::TextureUsage::Data,
+            format,
+            mips: edges
+                .iter()
+                .map(|&edge| amper_assets::Mip {
+                    width: edge,
+                    height: edge,
+                    bytes: Vec::new(),
+                })
+                .collect(),
+        };
+        let caps = |bc, max_edge| TextureCaps {
+            features: if bc {
+                Features::TEXTURE_COMPRESSION_BC
+            } else {
+                Features::empty()
+            },
+            max_edge,
+        };
+        let chain = texture(Bc1, &[16, 8, 4]);
+        assert_eq!(caps(true, 16).decoded_bytes(&chain), None);
+        assert_eq!(
+            caps(false, 16).decoded_bytes(&chain),
+            Some((64 + 16) * 4),
+            "the first level is left out"
+        );
+        assert_eq!(
+            caps(false, 16).decoded_bytes(&texture(Bc1, &[16])),
+            Some(256 * 4)
+        );
+        // Aligned at the top, but not at the first level that fits.
+        let odd = texture(Bc1, &[12, 6, 3]);
+        assert_eq!(caps(true, 16).decoded_bytes(&odd), None);
+        assert_eq!(caps(true, 8).decoded_bytes(&odd), Some((144 + 36 + 9) * 4));
+        assert_eq!(caps(false, 8).decoded_bytes(&texture(Rgba8, &[8])), None);
+    }
+
     #[cfg(all(debug_assertions, feature = "dev"))]
     #[test]
     fn a_large_level_uploads_in_steps_and_goes_on_at_its_next_row() -> Result<(), Error> {
@@ -5802,6 +5969,66 @@ mod tests {
         again.upload_ahead(&uploads, &texture)?;
         let bound = again.shared_textures(&uploads, std::slice::from_ref(&texture))?;
         assert_eq!(bound, [first]);
+        Ok(())
+    }
+
+    #[test]
+    fn astc_reaches_the_gpu_as_blocks_or_as_half_size_texels() -> Result<(), Error> {
+        let mut descriptor = InstanceDescriptor::new_without_display_handle_from_env();
+        descriptor.backends = Backends::VULKAN;
+        let instance = wgpu::Instance::new(descriptor);
+        let adapter = pollster::block_on(instance.request_adapter(&RequestAdapterOptions {
+            force_fallback_adapter: true,
+            ..Default::default()
+        }))?;
+        let astc = Features::TEXTURE_COMPRESSION_ASTC;
+        // A block of one colour.
+        let mut white = [0xFF; 16];
+        white[..2].copy_from_slice(&[0xFC, 0xFD]);
+        let source = amper_assets::Texture {
+            name: "phone".into(),
+            usage: amper_assets::TextureUsage::Color,
+            format: amper_assets::TextureFormat::Astc5x5Srgb,
+            mips: [10_u32, 5, 2, 1]
+                .map(|edge| amper_assets::Mip {
+                    width: edge,
+                    height: edge,
+                    bytes: white.repeat(edge.div_ceil(5).pow(2) as usize),
+                })
+                .to_vec(),
+        };
+        for features in [Features::empty(), adapter.features() & astc] {
+            let (device, queue) = pollster::block_on(adapter.request_device(&DeviceDescriptor {
+                required_features: features,
+                required_limits: Limits::downlevel_defaults(),
+                ..Default::default()
+            }))?;
+            let gpu = GpuCx::new(&device, &queue);
+            let budget = AssetUploadBudget::new(&device);
+            let uploads = AssetUploads::new(&gpu, &budget);
+            let scope = device.push_error_scope(ErrorFilter::Validation);
+            let whole = upload_texture(&uploads, &source)?;
+            let layout = amper_assets::TextureLayout {
+                format: source.format,
+                width: 10,
+                height: 10,
+                levels: 4,
+            };
+            let mut streamed = StreamTexture::new(&gpu, layout, false)?;
+            for level in (0..4).rev() {
+                let mip = source.mips[level as usize].clone();
+                streamed.upload(&uploads, level, layout, mip)?;
+            }
+            assert!(pollster::block_on(scope.pop()).is_none());
+            let (format, edge) = if features.contains(astc) {
+                (gpu_texture_format(source.format), 10)
+            } else {
+                (TextureFormat::Rgba8UnormSrgb, 5)
+            };
+            for image in [whole.view.texture(), &streamed.image] {
+                assert_eq!((image.format(), image.width()), (format, edge));
+            }
+        }
         Ok(())
     }
 

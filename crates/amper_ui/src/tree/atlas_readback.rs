@@ -169,6 +169,60 @@ fn atlas_texels_match_sources_at_every_height() {
             }
         }
     }
+
+    // Once the second page is empty the atlas gives it back. The first keeps its images.
+    assert_eq!(ui.renderer.as_ref().unwrap().image_pages(), 2);
+    for name in ["rows2", "columns2"] {
+        assert!(ui.unregister_image(name));
+    }
+    ui.upload(&gpu);
+    assert_eq!(ui.renderer.as_ref().unwrap().image_pages(), 1);
+    let frame = readback(&ui, &gpu);
+    let pixels = frame.as_chunks::<4>().0;
+    for (i, source) in sources.iter().take(2).enumerate() {
+        for (y, row) in source.iter().enumerate() {
+            let start = (96 + y) * 128 + 16 * i;
+            assert_eq!(&pixels[start..start + 8], row, "image {i}, row {y}");
+        }
+    }
+}
+
+#[test]
+fn a_frame_without_interface_gives_empty_image_pages_back() {
+    let instance = w::Instance::default();
+    let adapter = ready(instance.request_adapter(&Default::default())).unwrap();
+    let (device, queue) = ready(adapter.request_device(&Default::default())).unwrap();
+    let gpu = GpuCx::new(&device, &queue);
+    let mut ui = Ui::default();
+    ui.set_target_format(w::TextureFormat::Rgba8Unorm);
+    ui.compose([128, 128], Mat4::IDENTITY);
+    let full = vec![255; 2046 * 2046 * 4];
+    for name in ["kept", "a", "b", "c"] {
+        ui.register_image(name, [2046, 2046], &full).unwrap();
+    }
+    let draw = |ui: &mut Ui| {
+        ui.images.draw(
+            "kept",
+            Rect::new(Vec2::ZERO, Vec2::splat(128.)),
+            Default::default(),
+            [1.; 4],
+            &mut ui.paint,
+        );
+        ui.ui_range = 0..ui.paint.instances.len() as u32;
+        ui.upload(&gpu);
+    };
+    draw(&mut ui);
+    assert_eq!(ui.renderer.as_ref().unwrap().image_layers(), 4);
+
+    for name in ["b", "c"] {
+        assert!(ui.unregister_image(name));
+    }
+    ui.paint.instances.clear();
+    ui.upload(&gpu);
+    assert_eq!(ui.renderer.as_ref().unwrap().image_layers(), 2);
+    draw(&mut ui);
+    let frame = readback(&ui, &gpu);
+    assert_eq!(frame[(64 * 128 + 64) * 4..][..4], [255; 4]);
 }
 
 #[test]
@@ -225,4 +279,91 @@ fn a_sourced_image_keeps_no_pixels_and_survives_growth_and_a_new_renderer() {
     ui.upload(&gpu);
     assert_eq!(shown(&ui), [255; 4]);
     assert_eq!(calls.get(), 2);
+}
+
+#[test]
+fn an_interface_is_still_only_while_nothing_on_it_changes() {
+    let instance = w::Instance::default();
+    let adapter = ready(instance.request_adapter(&Default::default())).unwrap();
+    let (device, queue) = ready(adapter.request_device(&Default::default())).unwrap();
+    let gpu = GpuCx::new(&device, &queue);
+    let mut ui = Ui::default();
+    ui.set_target_format(w::TextureFormat::Rgba8Unorm);
+    let mut show = |size: [u32; 2], quads: &[f32], image: bool| {
+        for &x in quads {
+            ui.immediate().quads.push(crate::Quad {
+                at: Vec2::new(x, 0.),
+                size: Vec2::splat(8.),
+                color: [1.; 3],
+            });
+        }
+        ui.compose(size, Mat4::IDENTITY);
+        if image {
+            ui.register_image("late", [2, 2], &[255; 16]).unwrap();
+        }
+        ui.upload(&gpu);
+        ui.is_still()
+    };
+    let size = [128, 128];
+    assert!(!show(size, &[0., 20.], false), "the first frame");
+    assert!(show(size, &[0., 20.], false));
+    assert!(!show(size, &[0., 21.], false), "a quad moved");
+    assert!(show(size, &[0., 21.], false));
+    assert!(!show(size, &[0.], false), "a quad left");
+    assert!(show(size, &[0.], false));
+    assert!(!show(size, &[0., 21.], false), "it came back unchanged");
+    assert!(show(size, &[0., 21.], false));
+    assert!(!show([128, 96], &[0., 21.], false), "the window turned");
+    assert!(show([128, 96], &[0., 21.], false));
+    assert!(!show([128, 96], &[0., 21.], true), "a picture arrived");
+    assert!(show([128, 96], &[0., 21.], false));
+    assert!(!show([128, 96], &[], false), "nothing is drawn");
+}
+
+#[test]
+fn an_interface_that_waits_or_is_edited_is_not_still() {
+    let instance = w::Instance::default();
+    let adapter = ready(instance.request_adapter(&Default::default())).unwrap();
+    let (device, queue) = ready(adapter.request_device(&Default::default())).unwrap();
+    let gpu = GpuCx::new(&device, &queue);
+    let mut ui = Ui::default();
+    ui.set_target_format(w::TextureFormat::Rgba8Unorm);
+    ui.load_font(&crate::test_font("Inter-Regular.ttf"))
+        .unwrap();
+    ui.model().declare("name", crate::Kind::Text);
+    // Draws the same picture until nothing changes in it, and asks then.
+    let still = |ui: &mut Ui| {
+        for _ in 0..3 {
+            ui.immediate().quads.push(crate::Quad {
+                at: Vec2::ZERO,
+                size: Vec2::splat(8.),
+                color: [1.; 3],
+            });
+            ui.compose([128, 128], Mat4::IDENTITY);
+            ui.upload(&gpu);
+        }
+        assert!(ui.renderer.as_ref().unwrap().still, "the picture stays");
+        ui.is_still()
+    };
+    let load = |ui: &mut Ui, json: &'static [u8]| {
+        ui.load_screen(&DataPath::from_bytes("menu.json", json, 0))
+            .unwrap()
+    };
+    assert!(still(&mut ui));
+    let entry = load(
+        &mut ui,
+        br#"{"screen":"entry","layer":"hud","root":{"box":{"enter":{"fade":true,"duration":1,"delay":5}}}}"#,
+    );
+    ui.push(entry);
+    assert!(!still(&mut ui), "a transition waits for its delay");
+    ui.pop(LayerName::Hud);
+    assert!(still(&mut ui));
+    let form = load(
+        &mut ui,
+        br#"{"screen":"form","layer":"modal","default_focus":"field","root":{"text_input":{"id":"field","bind":"name"}}}"#,
+    );
+    ui.push(form);
+    assert!(!still(&mut ui), "a field is edited");
+    assert!(ui.end_editing());
+    assert!(still(&mut ui));
 }

@@ -7,9 +7,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use amper_assets::TexturePacking;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+
+use crate::pack::ColorEncoding;
 
 /// The file `amper art` reads in a unit's folder.
 pub const FILE: &str = "art.json";
@@ -355,7 +356,7 @@ pub struct Export {
 pub struct Pack {
     /// `amper pack --max-texture-size`.
     pub max_texture_size: u32,
-    /// `amper pack --color-encoding`: bc7, legacy or rgba8.
+    /// `amper pack --color-encoding`: bc7, legacy, rgba8, astc or astc4x4.
     pub color_encoding: String,
 }
 
@@ -369,16 +370,17 @@ impl Default for Pack {
 }
 
 impl Pack {
-    /// Resolve the configured colour encoding to the engine's texture packing mode.
+    /// Resolve the configured colour encoding.
     ///
     /// # Errors
     ///
-    /// Rejects unsupported encodings outside `bc7`, `legacy` and `rgba8`.
-    pub fn texture_packing(&self) -> Result<TexturePacking, String> {
-        crate::pack::texture_packing(&self.color_encoding).map_err(|_| {
+    /// Rejects names `amper pack --color-encoding` does not take.
+    pub(crate) fn encoding(&self) -> Result<ColorEncoding, String> {
+        ColorEncoding::from_name(&self.color_encoding).map_err(|_| {
             format!(
-                "pack.color_encoding is {:?}; expected bc7, legacy or rgba8",
-                self.color_encoding
+                "pack.color_encoding is {:?}; expected {}",
+                self.color_encoding,
+                ColorEncoding::NAMES
             )
         })
     }
@@ -618,7 +620,7 @@ impl UnitConfig {
         if self.pack.max_texture_size == 0 {
             problem("pack.max_texture_size must be more than 0".into());
         }
-        if let Err(error) = self.pack.texture_packing() {
+        if let Err(error) = self.pack.encoding() {
             problem(error);
         }
         if !(1..=36).contains(&self.review.turntable) {

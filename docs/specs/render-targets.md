@@ -63,8 +63,19 @@ impl Ui {
 ```
 
 Submit the model and pedestal using the regular `mesh` or `skinned` calls on
-the returned scene. Its submissions reset each frame. Main-scene draws still go
-to `cx.scene`. Repeat the call with the panel's pixel size to render each frame
+the returned scene. Its submissions reset once a frame has drawn them. A frame
+that is not drawn (hidden window, no surface image, renderer not ready) keeps
+them for the next one. Submitting the target again replaces what waits, so a
+target holds one submission at most. A frame that fails to encode drops it.
+
+Rigs are not copied. A submission that waited is drawn with the poses of the
+frame that draws it, its socket attachments included. A rig that was removed or
+is not seen publishes no palette, so its models are left out; rig IDs are not
+reused, so no other rig can take its place. An unloaded model or a dropped
+static world is left out the same way. A game that removes a rig after its
+portrait waits until `cx.render_target_waits` is false.
+
+Main-scene draws still go to `cx.scene`. Repeat the call with the panel's pixel size to render each frame
 and resize as needed. An idle target retains its last image. Remove it when
 the panel is finished with it. Use the registered name in an image or icon node
 or in its existing model binding. The node stretches the image to its rect and
@@ -93,7 +104,9 @@ submitted to the target scene.
 WebGL2 uses the renderer's Medium preset and texture-backed joint palettes.
 High uses the existing four-sample color resolve on WebGPU and native. A target
 belongs to the renderer that created it. Invalid sizes return an error. After
-a renderer rebuild the client recreates targets when they are next submitted.
+a renderer rebuild on the same device, such as a quality change, the client
+keeps showing the finished pictures and recreates targets when they are next
+submitted. A lost device loses the pictures.
 
 Preview passes omit shadows, SSAO, bloom, outlines, blended material passes,
 multiply effects, VFX and capture masks. A low-level caller encodes each target

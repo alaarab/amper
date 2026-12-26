@@ -221,6 +221,59 @@ fn a_frame_that_decodes_to_less_than_it_claims_never_gets_its_claim() {
 }
 
 #[test]
+fn vertex_color_sets_are_bounded_and_checked_before_the_next_set() {
+    use ruzstd::encoding::{CompressionLevel, compress_to_vec};
+    use serde_json::json;
+
+    fn blob(payload: &mut Vec<u8>, bytes: &[u8]) {
+        payload.extend((bytes.len() as u32).to_le_bytes());
+        payload.extend_from_slice(bytes);
+    }
+
+    let _alone = alone();
+    let pack = |sets: u32, lengths: &[usize]| {
+        let mut payload = Vec::new();
+        for info in [
+            json!({"skin":null,"sidecar":amper_assets::AnimSidecar::default(),
+                   "materials":[],"textures":[],"warnings":[]}),
+            json!({"lod":0,"transform":amper_client_core::glam::Mat4::IDENTITY,"skinned":false}),
+        ] {
+            blob(&mut payload, &serde_json::to_vec(&info).unwrap());
+            payload.extend(1_u32.to_le_bytes());
+        }
+        blob(&mut payload, br#"{"material":null,"bounds":{"min":[0,0,0],"max":[0,0,0]},"uv_scale":[1,1],"uv_offset":[0,0]}"#);
+        blob(&mut payload, &[0; 3 * size_of::<amper_assets::Vertex>()]);
+        payload.push(0);
+        blob(&mut payload, &[0, 0, 1, 0, 2, 0]);
+        payload.push(0);
+        payload.extend(sets.to_le_bytes());
+        for &len in lengths {
+            blob(&mut payload, &vec![0; 4 * len]);
+        }
+        payload.extend(0_u32.to_le_bytes());
+        let frame = compress_to_vec(payload.as_slice(), CompressionLevel::Fastest);
+        let mut pack = header(frame.len() as u32, payload.len() as u32);
+        pack.extend(frame);
+        pack
+    };
+
+    assert!(read_zpak(&pack(8, &[3; 8])).is_ok());
+    for sets in [9, 60_000_000] {
+        rejects(
+            "too many colors",
+            &pack(sets, &[]),
+            "too many APAK vertex color sets",
+        );
+    }
+    // The missing later sets must never be read after the first wrong length.
+    rejects(
+        "empty colors",
+        &pack(8, &[3, 0]),
+        "invalid APAK vertex color count",
+    );
+}
+
+#[test]
 fn texture_sizes_are_checked_against_the_pack() {
     let _alone = alone();
     let pack = textured();

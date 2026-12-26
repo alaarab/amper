@@ -15,7 +15,7 @@ use amper_render::{FrameGpu, GpuCx, PassContributor, PassId, TargetId, WorldUiDe
 use arrayvec::ArrayString;
 use glam::{Mat4, Vec2};
 use std::{fmt::Write, ops::Range, time::Duration};
-use taffy::prelude::*;
+use taffy::{MaybeResolve, prelude::*};
 use unicode_segmentation::UnicodeSegmentation;
 
 // The `dev` tools are children of this module, so they reach its private types, in files
@@ -317,7 +317,7 @@ pub struct UiStats {
     pub cpu: Duration,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum RowKey {
     Position(usize),
     Model(u64),
@@ -327,6 +327,7 @@ struct Row {
     key: RowKey,
     node: usize,
     seen: u64,
+    next: Option<usize>,
 }
 
 /// Keep both UTF-8 and UTF-16 offsets identical in the canvas and HTML input.
@@ -698,7 +699,13 @@ fn row_model<'a>(
         let list = &instances[parent];
         if let Some(row) = list.rows.iter().find(|row| row.node == i) {
             let (owner, slot) = match screen.doc.nodes[list.def].list.as_ref()? {
-                crate::data::Binding::Root(slot) => (root, *slot),
+                crate::data::Binding::Root(slot) => {
+                    // A nested list may read the root even after its outer row vanished.
+                    if list.repeated.is_some() {
+                        row_model(screen, parent, root)?;
+                    }
+                    (root, *slot)
+                }
                 crate::data::Binding::Item(field) => {
                     let (owner, _) = row_model(screen, parent, root)?;
                     let slot = owner.find(&field.name)?;
@@ -732,6 +739,7 @@ struct Instance {
     parent: Option<usize>,
     children: Range<usize>,
     rows: Vec<Row>,
+    row_order: Vec<usize>,
     visible: bool,
     enabled: bool,
     selected: bool,
@@ -754,7 +762,6 @@ struct Instance {
     edit: Option<Edit>,
     tile_override: Option<Option<f32>>,
     multiply_override: Option<bool>,
-    font_override: Option<usize>,
     rotation_override: Option<(f32, Vec2)>,
     mask_override: Option<Option<String>>,
     tween: Option<Tween>,
@@ -775,6 +782,11 @@ struct Dom {
     children: Vec<usize>,
     root: usize,
     tick: u64,
+    row_slots: IdMap<RowKey, Option<usize>>,
+    /// List, model length and rows selected before the parent was measured.
+    virtual_windows: Vec<(usize, usize, Range<usize>)>,
+    #[cfg(test)]
+    direct_matches: usize,
     dirty: bool,
     /// The window size, layout scale and safe rectangle of the last layout, `None` before
     /// the first.
@@ -789,6 +801,10 @@ impl Dom {
             children: Vec::with_capacity(doc.nodes.len()),
             root: 0,
             tick: 0,
+            row_slots: IdMap::new(),
+            virtual_windows: Vec::new(),
+            #[cfg(test)]
+            direct_matches: 0,
             tab: 0,
             dirty: true,
             laid_out: None,
@@ -818,6 +834,7 @@ impl Dom {
             parent,
             children: 0..0,
             rows: Vec::new(),
+            row_order: Vec::new(),
             visible: true,
             enabled: true,
             selected: false,
@@ -840,7 +857,6 @@ impl Dom {
             edit: (spec.kind == WidgetKind::TextInput).then(Edit::default),
             tile_override: None,
             multiply_override: None,
-            font_override: None,
             rotation_override: None,
             mask_override: None,
             tween: None,
@@ -956,7 +972,28 @@ impl Dom {
         }
     }
 
-    fn calculate(&mut self, doc: &Compiled, cx: &mut Build<'_>) -> bool {
+    fn calculate(&mut self, doc: &Compiled, cx: &mut Build<'_>) -> usize {
+        if !self.layout_pass(doc, cx) {
+            return 0;
+        }
+        // A parent can grow through bindings or flex layout without a resize.
+        // Only repeat layout if the measured viewport needs a different window.
+        let changed = self.virtual_windows.iter().any(|(i, len, window)| {
+            let list = &self.instances[*i];
+            let height = self.tree.layout(list.node).unwrap().size.height;
+            let row = doc.nodes[list.def].row_height.unwrap();
+            let scroll = list.scroll.min((list.content_extent - height).max(0.));
+            height > 0. && virtual_rows(*len, row, height, scroll) != *window
+        });
+        if changed {
+            cx.resized = false;
+            return 1 + usize::from(self.layout_pass(doc, cx));
+        }
+        1
+    }
+
+    fn layout_pass(&mut self, doc: &Compiled, cx: &mut Build<'_>) -> bool {
+        self.virtual_windows.clear();
         self.tick = self.tick.wrapping_add(1);
         self.sync(doc, self.root, cx.model, None, cx);
         if !self.dirty && !cx.resized {
@@ -1168,7 +1205,7 @@ impl Dom {
             } else {
                 None
             };
-            let index = instance.font_override.unwrap_or(spec.visual.font);
+            let index = spec.visual.font;
             let font = cx.fonts.get_index(index).unwrap().0;
             cx.text
                 .layout(index, font, cx.scale, width, bound_text, &mut instance.run);
@@ -1228,7 +1265,7 @@ impl Dom {
         instance.velocity = 0.;
         instance.tile_override = None;
         instance.multiply_override = None;
-        instance.font_override = None;
+        instance.run.spacing_override = None;
         instance.rotation_override = None;
         instance.mask_override = None;
         instance.tween = None;
@@ -1254,6 +1291,82 @@ impl Dom {
         }
     }
 
+    /// Match before syncing any nested lists, which share the slot index.
+    fn match_rows(
+        &mut self,
+        i: usize,
+        keys: impl ExactSizeIterator<Item = RowKey> + Clone,
+        virtual_list: bool,
+    ) {
+        let list = &mut self.instances[i];
+        if list.row_order.len() == keys.len()
+            && list
+                .row_order
+                .iter()
+                .zip(keys.clone())
+                .all(|(&slot, key)| list.rows[slot].key == key)
+        {
+            #[cfg(test)]
+            {
+                self.direct_matches += keys.len();
+            }
+            return;
+        }
+        if list.rows.is_empty() {
+            list.row_order.clear();
+            list.row_order.extend(0..keys.len());
+            return;
+        }
+        // Keep every requested key out of the spare pool. Rows with the same key are linked in
+        // the order they were last shown, so each keeps its own slot.
+        self.row_slots.clear();
+        self.row_slots.extend(keys.clone().map(|key| (key, None)));
+        let shown = list.row_order.first().map(|&slot| list.rows[slot].seen);
+        let mut spare = None;
+        for (slot, row) in list.rows.iter_mut().enumerate().rev() {
+            let head = match self.row_slots.get_mut(&row.key) {
+                Some(_) if Some(row.seen) == shown => continue,
+                Some(head) => head,
+                None => &mut spare,
+            };
+            row.next = head.replace(slot);
+        }
+        for &slot in list.row_order.iter().rev() {
+            let row = &mut list.rows[slot];
+            if let Some(head) = self.row_slots.get_mut(&row.key) {
+                row.next = head.replace(slot);
+            }
+        }
+        list.row_order.clear();
+        let mut next = list.rows.len();
+        for key in keys {
+            let head = self.row_slots.get_mut(&key).unwrap();
+            let source = if head.is_some() { head } else { &mut spare };
+            let slot = if let Some(slot) = *source {
+                *source = list.rows[slot].next;
+                slot
+            } else {
+                next += 1;
+                next - 1
+            };
+            list.row_order.push(slot);
+        }
+        // A retained key can have more copies than the new window requests.
+        // Reuse those surplus copies before exceeding the virtual list's limit.
+        if virtual_list && next > MAX_ROWS {
+            let rows = &list.rows;
+            let mut surplus = self
+                .row_slots
+                .values()
+                .flat_map(|&head| std::iter::successors(head, move |&slot| rows[slot].next));
+            for slot in &mut list.row_order {
+                if *slot >= MAX_ROWS {
+                    *slot = surplus.next().unwrap();
+                }
+            }
+        }
+    }
+
     /// Syncs a list's rows. `stale`: the list's layout went out of date since its last sync (a
     /// size class switch or a resize), so its height is set again.
     fn repeat(
@@ -1267,12 +1380,15 @@ impl Dom {
     ) {
         let spec = &doc.nodes[self.instances[i].def];
         let node = self.instances[i].node;
-        let mut start = 0;
-        let mut end = models.len().min(MAX_ROWS);
-        if let Some(height) = spec.row_height {
+        let window = if let Some(height) = spec.row_height {
             // Before layout, the cached height still belongs to the previous size class.
             let height_override = if stale || cx.resized {
-                self.tree.style(node).unwrap().size.height.into_option()
+                let dimension = self.tree.style(node).unwrap().size.height;
+                if i == self.root && !spec.style.size.height.is_auto() {
+                    dimension.maybe_resolve(Some(cx.viewport.y / cx.scale), |_, _| 0.0)
+                } else {
+                    dimension.into_option()
+                }
             } else {
                 None
             };
@@ -1280,7 +1396,7 @@ impl Dom {
                 .or_else(|| self.tree.layout(node).ok().map(|layout| layout.size.height))
                 .filter(|&height| height > 0.0)
                 .unwrap_or(360.0);
-            let extent = end as f32 * height;
+            let extent = models.len() as f32 * height;
             let size_auto = spec.style.size.height.is_auto();
             let max_height = spec
                 .style
@@ -1298,31 +1414,30 @@ impl Dom {
                 self.dirty = true;
             }
             self.instances[i].content_extent = extent;
-            start = (self.instances[i].scroll / height).floor() as usize;
-            end = end.min(start + (list_height / height).ceil() as usize + 2);
-        }
-        // Reuse the high-water mark of row instances, including their text buffers.
-        for (index, model) in models.iter().enumerate().take(end).skip(start) {
-            let key = model.key.map_or(RowKey::Position(index), RowKey::Model);
-            let rows = &self.instances[i].rows;
-            let slot = rows
-                .iter()
-                .position(|row| row.key == key && row.seen != self.tick)
-                .or_else(|| {
-                    rows.iter().position(|r| {
-                        r.seen != self.tick
-                            && !models[start..end].iter().enumerate().any(|(n, m)| {
-                                m.key.map_or(RowKey::Position(start + n), RowKey::Model) == r.key
-                            })
-                    })
-                });
-            let child = if let Some(slot) = slot {
-                let row = &mut self.instances[i].rows[slot];
+            let window = virtual_rows(models.len(), height, list_height, self.instances[i].scroll);
+            if spec.style.size.height.into_option().is_none() && !spec.style.size.height.is_auto() {
+                self.virtual_windows.push((i, models.len(), window.clone()));
+            }
+            window
+        } else {
+            0..models.len().min(MAX_ROWS)
+        };
+        let start = window.start;
+        let window = models[window]
+            .iter()
+            .enumerate()
+            .map(|(n, model)| (start + n, model));
+        let keys = window
+            .clone()
+            .map(|(index, model)| model.key.map_or(RowKey::Position(index), RowKey::Model));
+        self.match_rows(i, keys.clone(), spec.row_height.is_some());
+        for ((index, model), key) in window.zip(keys) {
+            let slot = self.instances[i].row_order[index - start];
+            let child = if let Some(row) = self.instances[i].rows.get_mut(slot) {
                 row.seen = self.tick;
-                let recycled = row.key != key;
-                row.key = key;
                 let child = row.node;
-                if recycled {
+                if row.key != key {
+                    row.key = key;
                     self.recycle(child, cx.next);
                 }
                 child
@@ -1332,6 +1447,7 @@ impl Dom {
                     key,
                     node: child,
                     seen: self.tick,
+                    next: None,
                 });
                 self.tree
                     .add_child(node, self.instances[child].node)
@@ -1372,6 +1488,19 @@ impl Dom {
             }
         }
     }
+}
+
+fn virtual_rows(len: usize, height: f32, viewport: f32, scroll: f32) -> Range<usize> {
+    let first = ((scroll / height).floor() as usize).min(len);
+    let remaining = len - first;
+    let visible = ((viewport / height).ceil() as usize).min(remaining);
+    // Keep a navigation target above the viewport when visible rows leave room.
+    let above = usize::from(first > 0 && visible < MAX_ROWS);
+    let count = visible
+        .saturating_add(2)
+        .min(remaining)
+        .min(MAX_ROWS - above);
+    first - above..first + count
 }
 
 fn available_width(space: AvailableSpace, fallback: f32) -> f32 {
@@ -1443,14 +1572,42 @@ impl Screen {
         if !self.class_hides(i, class) {
             return;
         }
-        let name = &self.doc.nodes[self.dom.instances[i].def].name;
-        if name.is_empty() {
+        let instances = &self.dom.instances;
+        let from = &self.doc.nodes[instances[i].def];
+        if from.name.is_empty() {
             return;
         }
-        if let Some(copy) = self.named(name, class)
-            && !self.class_hides(copy, class)
-        {
-            self.focus = Some(self.dom.instances[copy].id);
+        // The same item field in another row belongs to a different model.
+        let row = |mut child: usize| {
+            while let Some(parent) = instances[child].parent {
+                if self.doc.nodes[instances[parent].def].item == Some(instances[child].def) {
+                    return Some(child);
+                }
+                child = parent;
+            }
+            None
+        };
+        let owner = match &from.bind {
+            Some(crate::data::Binding::Item(_)) if from.kind == WidgetKind::TextInput => row(i),
+            _ => None,
+        };
+        if let Some(copy) = (0..instances.len()).find(|&j| {
+            self.doc.nodes[instances[j].def].name == from.name
+                && !self.class_hides(j, class)
+                && (owner.is_none() || row(j) == owner)
+        }) {
+            self.focus = Some(instances[copy].id);
+            let to = &self.doc.nodes[instances[copy].def];
+            if from.kind == WidgetKind::TextInput
+                && to.kind == WidgetKind::TextInput
+                && from.bind.is_some()
+                && from.bind == to.bind
+                && from.password == to.password
+            {
+                // Move the entire edit, including the write counters, undo stacks and preedit.
+                let edit = self.dom.instances[i].edit.replace(Edit::default());
+                self.dom.instances[copy].edit = edit;
+            }
         }
     }
 
@@ -1499,6 +1656,8 @@ struct Placed {
     tint: Rgba,
     foreground: Option<Rgba>,
     mask: Option<Mask>,
+    /// How many of the elements that follow are inside this one.
+    inside: usize,
 }
 
 /// Something a finger can land on, copied out of the layout for a browser event that comes
@@ -1668,10 +1827,11 @@ impl Placement<'_> {
                 .or(spec.visual.selected_colour.filter(|_| instance.selected))
                 .or_else(|| spec.visual.explicit_colour.then_some(spec.visual.colour))
                 .or(parent.foreground),
+            inside: 0,
         };
-        if self.out.len() < self.out.capacity() {
-            self.out.push(placed);
-        }
+        let slot = self.out.len();
+        // Keep the high-water capacity across frames, including newly expanded rows.
+        self.out.push(placed);
 
         let mut child = placed;
         let mut offset = Vec2::ZERO;
@@ -1691,13 +1851,14 @@ impl Placement<'_> {
         for place in instance.children.clone() {
             self.walk(screen, screen.dom.children[place], child, offset);
         }
-        // Taffy assigns the positions of reordered rows. Traverse the same order
-        // for rendering and directional/tab navigation.
-        for slot in instance.children.len()..instance.children.len() + instance.rows.len() {
-            let layout_id = screen.dom.tree.child_at_index(instance.node, slot).unwrap();
-            if let Some(&row) = screen.dom.tree.get_node_context(layout_id) {
-                self.walk(screen, row, child, offset);
-            }
+        // Absolute row positions can change without changing the layout tree's
+        // child order. Walk the current model order for paint and navigation.
+        for &slot in &instance.row_order {
+            self.walk(screen, instance.rows[slot].node, child, offset);
+        }
+        let inside = self.out.len().saturating_sub(slot + 1);
+        if let Some(placed) = self.out.get_mut(slot) {
+            placed.inside = inside;
         }
     }
 }
@@ -1738,6 +1899,9 @@ pub struct Ui {
     #[cfg(feature = "dev")]
     previews: Vec<crate::draw::Instance>,
     placed: Vec<Placed>,
+    /// Scrollbars waiting for their content to be painted, each with the place in its screen
+    /// where that content ends.
+    scrollbars: Vec<(usize, Placed)>,
     renderer: Option<Renderer>,
     target: wgpu::TextureFormat,
     world_range: Range<u32>,
@@ -1808,6 +1972,7 @@ impl Default for Ui {
             #[cfg(feature = "dev")]
             previews: Vec::new(),
             placed: Vec::with_capacity(8192),
+            scrollbars: Vec::new(),
             renderer: None,
             target: wgpu::TextureFormat::Rgba8UnormSrgb,
             world_range: 0..0,
@@ -1939,7 +2104,12 @@ impl Ui {
             live.remember(path, assets, &doc, snapshot.map(|(saved, _)| saved));
         }
         let mut screen = Screen {
-            playback: None,
+            // An accepted pop still owns the stack entry until its original deadline.
+            playback: self
+                .screens
+                .get(&name)
+                .and_then(|old| old.playback)
+                .filter(|play| play.exit),
             sheet_start: None,
             doc,
             dom,
@@ -2225,11 +2395,12 @@ impl Ui {
             .iter()
             .rposition(|&id| !self.exiting(id) && self.screen(id).unwrap().doc.layer == layer)
         {
-            if self.play(self.stack[i], true) {
+            let id = self.stack[i];
+            self.cue(id, self.screen(id).unwrap().doc.root, SoundEvent::Close);
+            if self.play(id, true) {
                 return;
             }
-            let id = self.stack.remove(i);
-            self.cue(id, self.screen(id).unwrap().doc.root, SoundEvent::Close);
+            self.stack.remove(i);
             self.placed.retain(|node| node.screen != id);
         }
     }
@@ -2642,14 +2813,7 @@ impl Ui {
         }
         for (_, screen) in &mut self.screens {
             if let Some(i) = screen.dom.instances.iter_mut().find(|i| i.id == node) {
-                let mut font = self
-                    .fonts
-                    .get_index(screen.doc.nodes[i.def].visual.font)
-                    .unwrap()
-                    .0
-                    .clone();
-                font.spacing_bits = spacing.to_bits();
-                i.font_override = Some(self.fonts.insert_full(font, ()).0);
+                i.run.spacing_override = Some(spacing);
                 return true;
             }
         }
@@ -2859,7 +3023,7 @@ impl Ui {
                 resized: resized || restyled,
                 focus: screen.focus,
             };
-            self.stats.layout_passes += usize::from(screen.dom.calculate(&screen.doc, &mut build));
+            self.stats.layout_passes += screen.dom.calculate(&screen.doc, &mut build);
             let parent = Placed {
                 screen: id,
                 i: screen.dom.root,
@@ -2876,6 +3040,7 @@ impl Ui {
                 tint: [1.0; 4],
                 foreground: None,
                 mask: None,
+                inside: 0,
             };
             Placement {
                 window: safe.size,
@@ -2969,8 +3134,18 @@ impl Ui {
         self.track_faces();
         let now = self.time.now;
         let focus_screen = self.focus_screen();
+        let modal = self.top(LayerName::Modal);
         for group in self.placed.chunk_by(|a, b| a.screen == b.screen) {
-            for placed in group {
+            // Lower screens can use the entire frame budget before the modal that owns input. The
+            // raised limit holds for the rest of the frame, for its tooltip and rich text.
+            if Some(group[0].screen) == modal {
+                self.paint.limit = self.paint.instances.len() + crate::draw::MAX_QUADS;
+            }
+            for (index, placed) in group.iter().enumerate() {
+                // A scrollbar lies over its own content and under whatever comes after it.
+                while let Some((_, bar)) = self.scrollbars.pop_if(|(end, _)| *end <= index) {
+                    paint_scrollbar(&self.screens, bar, &mut self.paint);
+                }
                 // Text is laid out at its own screen's scale.
                 let scale = self.screen_scale(placed.screen).unwrap();
                 let screen = self
@@ -2980,6 +3155,9 @@ impl Ui {
                     .1;
                 let instance = &mut screen.dom.instances[placed.i];
                 let spec = &screen.doc.nodes[instance.def];
+                if spec.scrollbar && spec.kind.scrolls() {
+                    self.scrollbars.push((index + 1 + placed.inside, *placed));
+                }
                 self.paint.mask = placed.mask;
                 self.paint.rotation = placed.rotation;
                 self.paint.clip = placed.clip;
@@ -3232,11 +3410,8 @@ impl Ui {
                     {
                         self.paint.clip_text(rect);
                         self.text.fit(
-                            &instance.run,
-                            self.fonts
-                                .get_index(instance.font_override.unwrap_or(spec.visual.font))
-                                .unwrap()
-                                .0,
+                            &mut instance.run,
+                            self.fonts.get_index(spec.visual.font).unwrap().0,
                             Fit {
                                 wrap: spec.visual.wrap,
                                 overflow,
@@ -3245,7 +3420,7 @@ impl Ui {
                             instance.fitted.get_or_insert_with(Box::default),
                         )
                     } else {
-                        &instance.run
+                        &mut instance.run
                     };
                     let input = spec.kind == WidgetKind::TextInput;
                     let mut available = if spec.visual.overflow.is_some() && !input {
@@ -3283,7 +3458,7 @@ impl Ui {
                     if focused && let Some(edit) = &instance.edit {
                         paint_edit(
                             &mut self.paint,
-                            &instance.run,
+                            run,
                             edit,
                             at,
                             motion_scale,
@@ -3382,39 +3557,8 @@ impl Ui {
                     }
                 }
             }
-            // Draw after content, below any higher screen.
-            for p in group {
-                let screen = self.screens.get_index(p.screen.0 as usize).unwrap().1;
-                let inst = &screen.dom.instances[p.i];
-                let spec = &screen.doc.nodes[inst.def];
-                if !spec.scrollbar || !spec.kind.scrolls() {
-                    continue;
-                }
-                let layout = screen.dom.tree.layout(inst.node).unwrap();
-                let height = layout.size.height;
-                let range = if spec.row_height.is_some() {
-                    inst.content_extent - height
-                } else {
-                    layout.scroll_height()
-                };
-                if range <= 0. {
-                    continue;
-                }
-                let h = (p.rect.size.y * height / (height + range))
-                    .max(12. * p.scale)
-                    .min(p.rect.size.y);
-                let y = (p.rect.size.y - h) * (inst.scroll / range).clamp(0., 1.);
-                self.paint.clip = p.clip;
-                self.paint.rotation = p.rotation;
-                self.paint.mask = p.mask;
-                self.paint.local_clip = None;
-                let width = (4. * p.scale).max(2.);
-                let at = p.rect.min + Vec2::new(p.rect.size.x - width, y);
-                self.paint.add(
-                    Rect::new(at, Vec2::new(width, h)),
-                    alpha(spec.visual.colour, p.opacity * 0.8),
-                    Brush::SOLID,
-                );
+            for (_, bar) in self.scrollbars.drain(..).rev() {
+                paint_scrollbar(&self.screens, bar, &mut self.paint);
             }
         }
         self.paint.clip = viewport;
@@ -3552,7 +3696,7 @@ impl Ui {
                 },
             );
             self.text.draw(
-                &instance.run,
+                &mut instance.run,
                 (min + padding).round(),
                 1.0,
                 [1.0; 4],
@@ -3588,6 +3732,8 @@ impl Ui {
         amper_client_core::heap_scope!(Ui);
         if self.paint.instances.is_empty() {
             if let Some(renderer) = &mut self.renderer {
+                renderer.still = false;
+                renderer.shrink_images(gpu, &self.images);
                 renderer.upload_targets(gpu, &[], color);
             }
             return FrameUploads::default();
@@ -3613,6 +3759,39 @@ impl Ui {
         );
         renderer.upload_targets(gpu, &self.paint.targets, color);
         uploads
+    }
+}
+
+impl Ui {
+    /// Whether the last upload drew the same interface as the one before it and nothing on it is
+    /// about to move. False while a text field is edited, because its caret and the keyboard
+    /// answer the player, and while the interface shows a render target.
+    pub fn is_still(&self) -> bool {
+        self.renderer
+            .as_ref()
+            .is_some_and(|renderer| renderer.still)
+            && self.paint.targets.is_empty()
+            && !self.is_editing()
+            && !self.is_animating()
+    }
+
+    /// Whether a transition, tween or image sheet runs, also between two of its steps.
+    fn is_animating(&self) -> bool {
+        let now = self.time.now;
+        self.stack.iter().any(|&id| !self.transition_done(id))
+            || self.placed.iter().any(|&placed| {
+                let instance = self.instance(placed);
+                instance
+                    .tween
+                    .is_some_and(|tween| now < tween.start + f64::from(tween.duration))
+                    || instance
+                        .fade
+                        .is_some_and(|fade| now < fade.start + f64::from(fade.seconds))
+                    || self.spec(placed).visual.sheet.is_some_and(|sheet| {
+                        let start = self.screen(placed.screen).and_then(|s| s.sheet_start);
+                        start.is_none_or(|start| sheet.runs(now - start))
+                    })
+            })
     }
 }
 
@@ -3965,6 +4144,13 @@ impl Ui {
             })
     }
 
+    /// Input uses the last placement, but the model may already have dropped its row.
+    fn row_removed(&mut self, p: Placed) -> bool {
+        let screen = self.screens.get_index(p.screen.0 as usize).unwrap().1;
+        screen.dom.instances[p.i].repeated.is_some()
+            && row_model(screen, p.i, &mut self.model).is_none()
+    }
+
     /// Replace the whole value of the laid-out text field `node`, focused or not, as if the
     /// player had typed it: the bound slot takes it and the field's `change` action fires.
     /// For text the platform filled in, such as AutoFill writing a username and password
@@ -3974,6 +4160,9 @@ impl Ui {
         let Some(p) = self.placed_node(node) else {
             return false;
         };
+        if self.row_removed(p) {
+            return false;
+        }
         let Some(edit) = self.screen_mut(p.screen).dom.instances[p.i].edit.as_mut() else {
             return false;
         };
@@ -4044,6 +4233,9 @@ impl Ui {
         input: bool,
     ) {
         let Some(p) = self.focused() else { return };
+        if self.row_removed(p) {
+            return;
+        }
         let Some(edit) = self.screen_mut(p.screen).dom.instances[p.i].edit.as_mut() else {
             return;
         };
@@ -4181,6 +4373,9 @@ impl Ui {
         let Some(p) = self.focused() else {
             return false;
         };
+        if self.row_removed(p) {
+            return false;
+        }
         let instance = &mut self.screen_mut(p.screen).dom.instances[p.i];
         let Some(edit) = &mut instance.edit else {
             return false;
@@ -4262,6 +4457,9 @@ impl Ui {
     }
 
     fn change(&mut self, p: Placed, value: f32, pointer: Option<Vec2>) {
+        if self.row_removed(p) {
+            return;
+        }
         let screen = self.screens.get_index(p.screen.0 as usize).unwrap().1;
         let spec = &screen.doc.nodes[screen.dom.instances[p.i].def];
         let name = spec.change.or(spec.activate);
@@ -4691,6 +4889,38 @@ impl Ui {
     }
 }
 
+/// Paints how far `p` is scrolled along its right edge, when there is more than it shows.
+fn paint_scrollbar(screens: &IdMap<String, Screen>, p: Placed, paint: &mut Paint) {
+    let screen = screens.get_index(p.screen.0 as usize).unwrap().1;
+    let instance = &screen.dom.instances[p.i];
+    let spec = &screen.doc.nodes[instance.def];
+    let layout = screen.dom.tree.layout(instance.node).unwrap();
+    let height = layout.size.height;
+    let range = if spec.row_height.is_some() {
+        instance.content_extent - height
+    } else {
+        layout.scroll_height()
+    };
+    if range <= 0. {
+        return;
+    }
+    let bar = (p.rect.size.y * height / (height + range))
+        .max(12. * p.scale)
+        .min(p.rect.size.y);
+    let y = (p.rect.size.y - bar) * (instance.scroll / range).clamp(0., 1.);
+    paint.clip = p.clip;
+    paint.rotation = p.rotation;
+    paint.mask = p.mask;
+    paint.local_clip = None;
+    let width = (4. * p.scale).max(2.);
+    let at = p.rect.min + Vec2::new(p.rect.size.x - width, y);
+    paint.add(
+        Rect::new(at, Vec2::new(width, bar)),
+        alpha(spec.visual.colour, p.opacity * 0.8),
+        Brush::SOLID,
+    );
+}
+
 fn paint_edit(
     paint: &mut Paint,
     run: &Run,
@@ -5045,6 +5275,228 @@ mod paint_tests {
     }
 
     #[test]
+    fn unchanged_repeats_match_each_row_in_its_own_slot() {
+        let mut ui = Ui::default();
+        let rows = ui.model().declare("rows", Kind::List);
+        ui.model().set_len(rows, MAX_ROWS);
+        for i in 0..MAX_ROWS {
+            ui.model().item(rows, i).set_key(i as u64);
+        }
+        let json = br#"{"screen":"menu","layer":"menu","root":{"repeat":{
+            "list":"rows","item":{"box":{}}}}}"#;
+        let menu = ui
+            .load_screen(&DataPath::from_bytes("rows.json", &json[..], 0))
+            .unwrap();
+        ui.push(menu);
+        ui.layout([2560, 1440]);
+        let first = ui.instance(ui.placed[1]).id;
+        let last = ui.instance(ui.placed[MAX_ROWS]).id;
+        ui.layout([2560, 1440]);
+        assert_eq!(ui.screen(menu).unwrap().dom.direct_matches, MAX_ROWS);
+        assert_eq!(ui.stats.layout_passes, 0);
+        assert!(ui.model().swap_items(rows, 0, MAX_ROWS - 1));
+        ui.layout([2560, 1440]);
+        assert_eq!(ui.instance(ui.placed[1]).id, last);
+        assert_eq!(ui.instance(ui.placed[MAX_ROWS]).id, first);
+        ui.layout([2560, 1440]);
+        assert_eq!(ui.screen(menu).unwrap().dom.direct_matches, 2 * MAX_ROWS);
+    }
+
+    #[test]
+    fn rows_with_the_same_key_keep_their_identity() {
+        let mut ui = Ui::default();
+        let rows = ui.model().declare("rows", Kind::List);
+        ui.model().set_len(rows, 3);
+        for i in 0..3 {
+            ui.model().item(rows, i).set_key(i as u64);
+        }
+        let json = br#"{"screen":"menu","layer":"menu","root":{"repeat":{
+            "list":"rows","item":{"box":{}}}}}"#;
+        let menu = ui
+            .load_screen(&DataPath::from_bytes("rows.json", &json[..], 0))
+            .unwrap();
+        ui.push(menu);
+        ui.layout([2560, 1440]);
+        // The first row takes over the slot that has this key, the second another one.
+        ui.model().item(rows, 0).set_key(1);
+        ui.layout([2560, 1440]);
+        let ids = [1, 2, 3].map(|i| ui.instance(ui.placed[i]).id);
+        assert_ne!(ids[0], ids[1]);
+        ui.layout([2560, 1440]);
+        assert_eq!([1, 2, 3].map(|i| ui.instance(ui.placed[i]).id), ids);
+        // A new row does not swap them either.
+        ui.model().set_len(rows, 4);
+        ui.model().item(rows, 3).set_key(9);
+        ui.layout([2560, 1440]);
+        assert_eq!([1, 2, 3].map(|i| ui.instance(ui.placed[i]).id), ids);
+    }
+
+    #[test]
+    fn tiny_row_heights_bound_the_visible_count_before_overscan() {
+        for height in [1.0e-8, f32::MIN_POSITIVE] {
+            assert_eq!(virtual_rows(40, height, 100., 0.), 0..40);
+            assert_eq!(virtual_rows(40, height, 100., height), 0..40);
+            assert_eq!(virtual_rows(40, height, 100., 2. * height), 1..40);
+            assert_eq!(virtual_rows(0, height, 100., 0.), 0..0);
+        }
+    }
+
+    fn button_list(count: usize) -> (Ui, crate::SlotId) {
+        let mut ui = Ui::default();
+        let rows = ui.model().declare("rows", Kind::List);
+        ui.model().set_len(rows, count);
+        for i in 0..count {
+            ui.model().item(rows, i).set_key(i as u64);
+        }
+        let json = br#"{"screen":"menu","layer":"menu","root":{"list":{
+            "bind":"rows","row_height":50,"style":{"size":[300,100]},
+            "item":{"button":{"on":{"activate":"pick"}}}}}}"#;
+        let menu = ui
+            .load_screen(&DataPath::from_bytes("rows.json", &json[..], 0))
+            .unwrap();
+        ui.push(menu);
+        ui.layout([2560, 1440]);
+        (ui, rows)
+    }
+
+    #[test]
+    fn virtual_lists_reach_items_beyond_the_retained_row_limit() {
+        let (mut ui, _) = button_list(MAX_ROWS + 1);
+        let point = ui.placed[0].rect.min + Vec2::new(20., 75.);
+        ui.input(UiInput::Pointer(point));
+        assert!(ui.input(UiInput::Scroll(200_000.)));
+        ui.layout([2560, 1440]);
+        assert!(ui.input(UiInput::Press));
+        assert!(ui.input(UiInput::Release));
+        assert_eq!(ui.actions()[0].index, Some(MAX_ROWS));
+        assert!(ui.instance(ui.placed[0]).rows.len() <= 4);
+        assert_eq!(virtual_rows(MAX_ROWS + 1, 1., 3000., 0.).len(), MAX_ROWS);
+    }
+
+    #[test]
+    fn moving_up_in_a_virtual_list_reveals_the_previous_row() {
+        let (mut ui, _) = button_list(8);
+        let point = ui.placed[0].rect.min + Vec2::new(20., 25.);
+        let first = ui.hit(point).unwrap();
+        ui.input(UiInput::Pointer(point));
+        assert!(ui.input(UiInput::Scroll(50.)));
+        ui.layout([2560, 1440]);
+        let second = ui.hit(point).unwrap();
+        assert_ne!(second, first);
+        ui.focus(second);
+        assert!(ui.input(UiInput::Move(Direction::Up)));
+        ui.layout([2560, 1440]);
+        assert_eq!(ui.instance(ui.focused().unwrap()).id, first);
+        assert_eq!(ui.hit(point), Some(first));
+    }
+
+    #[test]
+    fn tab_follows_virtual_rows_in_model_order_after_a_swap() {
+        let (mut ui, rows) = button_list(4);
+        let first = ui.instance(ui.placed[1]).id;
+        let second = ui.instance(ui.placed[2]).id;
+        assert!(ui.model().swap_items(rows, 0, 1));
+        ui.layout([2560, 1440]);
+        ui.focus(second);
+        assert!(ui.input(UiInput::Tab { backwards: false }));
+        assert_eq!(ui.instance(ui.focused().unwrap()).id, first);
+        assert!(ui.input(UiInput::Tab { backwards: true }));
+        assert_eq!(ui.instance(ui.focused().unwrap()).id, second);
+    }
+
+    #[test]
+    fn removed_rows_cannot_write_root_bindings_before_layout() {
+        let mut ui = Ui::default();
+        let rows = ui.model().declare("rows", Kind::List);
+        let enabled = ui.model().declare("enabled", Kind::Bool);
+        let label = ui.model().declare("label", Kind::Text);
+        ui.model().set_len(rows, 2);
+        ui.model().item(rows, 0).set_key(10);
+        ui.model().item(rows, 1).set_key(20);
+        let json = br#"{"screen":"menu","layer":"menu","root":{"repeat":{
+            "list":"rows","item":{"box":{"children":[
+                {"toggle":{"id":"toggle","bind":"enabled","on":{"change":"toggle"},"style":{"size":[120,40]}}},
+                {"text_input":{"id":"field","bind":"label","on":{"change":"edit"},"style":{"size":[120,40]}}}
+            ]}}}}}"#;
+        let menu = ui
+            .load_screen(&DataPath::from_bytes("rows.json", &json[..], 0))
+            .unwrap();
+        ui.push(menu);
+        ui.layout([2560, 1440]);
+        let toggle = ui.node(menu, "toggle").unwrap();
+        let field = ui.node(menu, "field").unwrap();
+        ui.focus(toggle);
+        assert!(ui.model().swap_items(rows, 0, 1));
+        ui.model().set_len(rows, 1);
+        assert!(ui.input(UiInput::Accept));
+        ui.focus(field);
+        assert!(ui.is_editing());
+        ui.edit(ImeEdit::Commit("x"));
+        ui.fill_text(field, "y");
+        assert_eq!(ui.edit_value().unwrap().0, "");
+        assert_eq!(ui.values().bool(enabled), Some(false));
+        assert_eq!(ui.values().text(label), Some(""));
+        assert!(ui.actions().is_empty());
+    }
+
+    #[test]
+    fn a_percentage_list_fills_the_root_in_one_pass() {
+        let mut ui = Ui::default();
+        let rows = ui.model().declare("rows", Kind::List);
+        ui.model().set_len(rows, 50);
+        let json = br#"{"screen":"menu","layer":"menu","root":{"list":{
+            "bind":"rows","row_height":40,"style":{"size":[300,"100%"]},
+            "item":{"button":{}}}}}"#;
+        let menu = ui
+            .load_screen(&DataPath::from_bytes("rows.json", &json[..], 0))
+            .unwrap();
+        ui.push(menu);
+        ui.layout([2560, 1440]);
+        let point = Vec2::new(20., 1420.);
+        let last = ui.hit_placed(point).unwrap();
+        assert_eq!(ui.instance(last).repeated, Some(35));
+        assert_eq!(ui.stats.layout_passes, 1);
+        ui.input(UiInput::Pointer(point));
+        assert!(ui.input(UiInput::Scroll(40.)));
+        ui.layout([2560, 1440]);
+        assert_eq!(ui.stats.layout_passes, 1);
+        assert_eq!(
+            ui.instance(ui.hit_placed(point).unwrap()).repeated,
+            Some(36)
+        );
+        ui.layout([2560, 1440]);
+        assert_eq!(ui.stats.layout_passes, 0);
+    }
+
+    #[test]
+    fn a_percentage_list_fills_its_parent_as_soon_as_it_grows() {
+        let mut ui = Ui::default();
+        let rows = ui.model().declare("rows", Kind::List);
+        ui.model().set_len(rows, 50);
+        let height = ui.model().declare("height", Kind::Float);
+        ui.model().set_f32(height, 80.);
+        let json = br#"{"screen":"menu","layer":"menu","root":{"box":{
+            "style":{"size":[300,80]},"position_bind":{"height":"height"},
+            "children":[{"list":{"bind":"rows","row_height":40,
+                "style":{"size":[300,"100%"]},"item":{"button":{}}}}]}}}"#;
+        let menu = ui
+            .load_screen(&DataPath::from_bytes("rows.json", &json[..], 0))
+            .unwrap();
+        ui.push(menu);
+        ui.layout([2560, 1440]);
+        let point = Vec2::new(20., 780.);
+        assert!(ui.hit(point).is_none());
+        ui.model().set_f32(height, 800.);
+        ui.layout([2560, 1440]);
+        assert_eq!(
+            ui.instance(ui.hit_placed(point).unwrap()).repeated,
+            Some(19)
+        );
+        ui.layout([2560, 1440]);
+        assert_eq!(ui.stats.layout_passes, 0);
+    }
+
+    #[test]
     fn a_taller_size_class_fills_the_list_on_the_first_frame() {
         let mut ui = Ui::default();
         let rows = ui.model().declare("rows", Kind::List);
@@ -5063,6 +5515,117 @@ mod paint_tests {
         ui.set_scale_factor(4.);
         ui.compose([2560, 1440], Mat4::IDENTITY);
         assert!(ui.placed.len() >= 11, "expected the list and ten rows");
+    }
+
+    fn field_copies(password: bool, other: &str) -> Ui {
+        let mut ui = Ui::default();
+        ui.model().declare("value", Kind::Text);
+        ui.model().declare("other", Kind::Text);
+        let source = r#"{"screen":"menu","layer":"menu","default_focus":"entry",
+            "size_classes":[{"name":"small","max_width":1000}],
+            "root":{"box":{"children":[
+                {"text_input":{"id":"entry","bind":"value","password":MASK,
+                    "size_classes":{"small":{"visible":false}}}},
+                {"text_input":{"id":"entry","bind":"OTHER","visible":false,
+                    "size_classes":{"small":{"visible":true}}}}
+            ]}}}"#
+            .replace("MASK", &password.to_string())
+            .replace("OTHER", other);
+        let menu = ui
+            .load_screen(&DataPath::from_bytes("menu.json", source.into_bytes(), 0))
+            .unwrap();
+        ui.push(menu);
+        ui.layout([2560, 1440]);
+        ui
+    }
+
+    #[test]
+    fn field_copies_share_the_active_edit_across_size_classes() {
+        let mut ui = field_copies(false, "value");
+        let slot = ui.model().find("value").unwrap();
+        assert!(ui.edit(ImeEdit::Commit("A")));
+        ui.layout([800, 600]);
+        assert!(ui.edit(ImeEdit::Commit("B")));
+        ui.layout([2560, 1440]);
+        assert!(ui.edit(ImeEdit::Commit("C")));
+        ui.layout([2560, 1440]);
+        assert_eq!(ui.model().text(slot), Some("ABC"));
+        assert_eq!(ui.edit_value(), Some(("ABC", 3..3)));
+        assert_eq!(ui.instance(ui.focused().unwrap()).run.text, "ABC");
+
+        ui.edit(ImeEdit::Move {
+            direction: Direction::Left,
+            extend: true,
+        });
+        ui.edit(ImeEdit::Preedit("xy", Some(1)));
+        ui.layout([800, 600]);
+        assert_eq!(ui.edit_value(), Some(("ABC", 2..3)));
+        let field = ui.instance(ui.focused().unwrap());
+        assert_eq!(field.run.text, "ABxyC");
+        assert_eq!(field.edit.as_ref().unwrap().composition_cursor, Some(1));
+        ui.edit(ImeEdit::Commit("D"));
+        ui.layout([2560, 1440]);
+        assert_eq!(ui.edit_value(), Some(("ABD", 3..3)));
+        ui.undo_edit(false);
+        assert_eq!(ui.edit_value(), Some(("ABC", 2..3)));
+        ui.layout([800, 600]);
+        ui.undo_edit(true);
+        assert_eq!(ui.edit_value(), Some(("ABD", 3..3)));
+
+        ui.model().replace_text(slot, "new");
+        ui.layout([2560, 1440]);
+        assert_eq!(ui.edit_value(), Some(("new", 3..3)));
+    }
+
+    #[test]
+    fn a_field_copy_keeps_the_edit_in_its_own_row() {
+        let mut ui = Ui::default();
+        let list = ui.model().declare("items", Kind::List);
+        ui.model().set_len(list, 2);
+        for i in 0..2 {
+            ui.model().item(list, i).declare("name", Kind::Text);
+        }
+        let source = br#"{"screen":"menu","layer":"menu","size_classes":[{"name":"small","max_width":1000}],
+            "root":{"repeat":{"list":"items","item":{"box":{"children":[
+                {"text_input":{"id":"entry","bind":"name","size_classes":{"small":{"visible":false}}}},
+                {"text_input":{"id":"entry","bind":"name","visible":false,"size_classes":{"small":{"visible":true}}}}
+            ]}}}}}"#;
+        let menu = ui
+            .load_screen(&DataPath::from_bytes("menu.json", &source[..], 0))
+            .unwrap();
+        ui.push(menu);
+        ui.layout([2560, 1440]);
+        let second = ui
+            .placed
+            .iter()
+            .copied()
+            .find(|&p| ui.instance(p).repeated == Some(1) && ui.spec(p).name == "entry")
+            .unwrap();
+        ui.focus(ui.instance(second).id);
+        assert!(ui.edit(ImeEdit::Commit("A")));
+        ui.layout([800, 600]);
+        assert_eq!(ui.instance(ui.focused().unwrap()).repeated, Some(1));
+        assert_eq!(ui.edit_value(), Some(("A", 1..1)));
+    }
+
+    #[test]
+    fn password_copies_stay_masked_and_never_transfer_to_another_binding() {
+        let mut ui = field_copies(true, "value");
+        ui.edit(ImeEdit::Commit("pin"));
+        ui.edit(ImeEdit::Preedit("x", None));
+        ui.layout([800, 600]);
+        assert!(ui.editing_password());
+        assert_eq!(ui.instance(ui.focused().unwrap()).run.text, "••••");
+
+        let mut ui = field_copies(true, "other");
+        ui.edit(ImeEdit::Commit("pin"));
+        ui.edit(ImeEdit::Preedit("x", None));
+        ui.layout([800, 600]);
+        assert!(!ui.editing_password());
+        assert_eq!(ui.edit_value(), Some(("", 0..0)));
+        assert!(ui.instance(ui.focused().unwrap()).run.text.is_empty());
+        ui.undo_edit(false);
+        assert_eq!(ui.edit_value(), Some(("", 0..0)));
     }
 
     #[test]
@@ -5239,6 +5802,77 @@ mod skin_tests {
     }
 
     #[test]
+    fn a_delayed_entry_and_a_tween_count_as_animation_until_they_end() {
+        let (mut ui, id) =
+            fixture(r#"{"box":{"id":"a","enter":{"fade":true,"duration":1,"delay":5}}}"#);
+        frame(&mut ui, 1.);
+        assert!(ui.is_animating(), "it waits for its delay");
+        frame(&mut ui, 7.);
+        assert!(!ui.is_animating());
+        let node = ui.node(id, "a").unwrap();
+        assert!(ui.tween(node, Motion::default(), 2., Easing::Linear));
+        frame(&mut ui, 8.);
+        assert!(ui.is_animating());
+        frame(&mut ui, 10.);
+        assert!(!ui.is_animating());
+    }
+
+    #[test]
+    fn a_full_quad_buffer_still_leaves_room_for_the_active_modal() {
+        struct Full;
+        impl Widget for Full {
+            fn measure(&self, _: &NodeView<'_>, _: Vec2) -> Vec2 {
+                Vec2::splat(10.)
+            }
+            fn draw(&self, _: &NodeView<'_>, _: &Model, draw: &mut Draw2d<'_>) {
+                draw.quads.resize(
+                    crate::draw::MAX_QUADS,
+                    Quad {
+                        at: Vec2::ZERO,
+                        size: Vec2::ONE,
+                        color: [1.; 3],
+                    },
+                );
+            }
+        }
+
+        let mut ui = Ui::default();
+        ui.register_widget("full", Box::new(Full));
+        let hud = ui
+            .load_screen(&DataPath::from_bytes(
+                "hud.json",
+                &br#"{"screen":"hud","layer":"hud","root":{"custom":{"widget":"full"}}}"#[..],
+                0,
+            ))
+            .unwrap();
+        let dialog = ui
+            .load_screen(&DataPath::from_bytes(
+                "dialog.json",
+                &br#"{"screen":"dialog","layer":"modal",
+                "root":{"box":{"style":{"size":[100,50],"background":[1,0,0,1]},
+                "children":[{"tooltip":{"text":"Help"}}]}}}"#[..],
+                0,
+            ))
+            .unwrap();
+        ui.push(hud);
+        ui.push(dialog);
+        ui.compose([2560, 1440], Mat4::IDENTITY);
+        assert_eq!(ui.paint.instances.len(), crate::draw::MAX_QUADS + 1);
+        assert_eq!(
+            ui.paint.instances.last().unwrap().colour(),
+            [1., 0., 0., 1.]
+        );
+        // The tooltip of the modal comes after every screen.
+        let owner = ui.placed.iter().find(|p| p.screen == dialog).unwrap();
+        ui.pointer = Some(owner.rect.min + owner.rect.size * 0.5);
+        ui.compose([2560, 1440], Mat4::IDENTITY);
+        assert!(ui.paint.instances.len() > crate::draw::MAX_QUADS + 1);
+        ui.pointer = None;
+        ui.compose([2560, 1440], Mat4::IDENTITY);
+        assert_eq!(ui.paint.instances.len(), crate::draw::MAX_QUADS + 1);
+    }
+
+    #[test]
     fn screen_stagger_and_replace() {
         let (mut ui, old) = fixture(r#"{"box":{"exit":{"fade":true,"duration":1}}}"#);
         let next = ui
@@ -5347,6 +5981,42 @@ mod skin_tests {
         frame(&mut plain, 0.1);
         frame(&mut plain, 0.2);
         assert_eq!(rect(&plain, id, "long").min.y, -40.);
+    }
+
+    #[test]
+    fn scrollbars_lie_over_their_list_and_under_what_comes_later() {
+        // An outer list that starts with an inner one, then a panel over both.
+        let (mut ui, _) = fixture(
+            r#"{"box":{"style":{"size":[400,300]},"children":[
+{"scroll":{"scrollbar":true,"style":{"size":[200,100],"colour":[1,0,0,1]},"children":[
+{"scroll":{"scrollbar":true,"style":{"size":[100,50],"shrink":0,"colour":[0,0,1,1]},"children":[
+{"box":{"style":{"size":[90,200],"shrink":0,"background":[0,1,1,1]}}}]}},
+{"box":{"style":{"size":[150,600],"shrink":0,"background":[0,1,0,1]}}}]}},
+{"box":{"style":{"position":"absolute","left":0,"top":0,"size":[400,300],"background":[1,1,1,1]}}}]}}"#,
+        );
+        frame(&mut ui, 0.);
+        let order: Vec<_> = ui
+            .paint
+            .instances
+            .iter()
+            .map(|quad| quad.colour().map(|part| part > 0.5))
+            .collect();
+        let at = |r, g, b| {
+            let found: Vec<_> = (0..order.len())
+                .filter(|&i| order[i][..3] == [r, g, b])
+                .collect();
+            assert_eq!(found.len(), 1, "{order:?}");
+            found[0]
+        };
+        let painted = [
+            at(false, true, true),
+            at(false, false, true),
+            at(false, true, false),
+            at(true, false, false),
+            at(true, true, true),
+        ];
+        assert!(painted.is_sorted(), "{painted:?}");
+        assert!(ui.scrollbars.is_empty());
     }
 
     #[test]
@@ -5550,6 +6220,47 @@ mod skin_tests {
             .register_label_style("override", "display", 32, [1.; 4]);
         ui.world().set_number_style(id);
         assert_eq!(draw(&mut ui), default);
+    }
+
+    #[test]
+    fn numbers_rise_and_shrink_unless_motion_is_reduced_and_always_fade() {
+        let mut ui = Ui::default();
+        ui.load_font_as("display", &font("Inter-Regular.ttf"))
+            .unwrap();
+        let mut draw = |reduce: bool| {
+            ui.set_reduce_motion(reduce);
+            [0., 0.5, 0.9].map(|age| {
+                ui.world().number_with(
+                    glam::Vec3::ZERO,
+                    &crate::Number {
+                        value: 8,
+                        color: [1.; 3],
+                        scale: 1.,
+                    },
+                    crate::NumberOptions {
+                        age: Some(age),
+                        ..Default::default()
+                    },
+                );
+                frame(&mut ui, 0.);
+                assert_eq!(ui.paint.instances.len(), 1);
+                let digit = &ui.paint.instances[0];
+                (digit.bounds(), digit.colour()[3])
+            })
+        };
+        let [start, middle, end] = draw(false);
+        let width = |[left, _, right, _]: [f32; 4]| right - left;
+        assert!(width(start.0) > width(middle.0), "it pops at first");
+        assert!(
+            start.0[3] > middle.0[3] && middle.0[3] > end.0[3],
+            "it rises"
+        );
+        assert!(middle.1 > end.1, "it fades");
+
+        let [start, middle, end] = draw(true);
+        assert_eq!(start.0, middle.0);
+        assert_eq!(middle.0, end.0);
+        assert!(middle.1 > end.1, "it still fades");
     }
 
     #[test]
@@ -6204,6 +6915,32 @@ mod skin_tests {
         assert_eq!(names, ["start", "blocked", "end"]);
     }
     #[test]
+    fn replace_queues_close_once_before_open_even_during_an_exit() {
+        for duration in [0, 1] {
+            let (mut ui, old) = fixture(&format!(
+                r#"{{"box":{{"sounds":{{"close":{{"sound":"end"}}}},"exit":{{"duration":{duration}}}}}}}"#
+            ));
+            let next = ui
+                .load_screen(&DataPath::from_bytes(
+                    "next.json",
+                    &br#"{"screen":"next","layer":"hud","sounds":{"open":{"sound":"start"}},
+                    "enter":{"duration":1},"root":{"box":{}}}"#[..],
+                    0,
+                ))
+                .unwrap();
+            ui.replace(next);
+            assert_eq!(ui.transition_done(old), duration == 0);
+            let mut names = Vec::new();
+            ui.drain_sounds(0., |name, _, _, _| names.push(name.to_owned()));
+            assert_eq!(names, ["end", "start"]);
+            frame(&mut ui, 1.);
+            assert!(ui.transition_done(old));
+            ui.drain_sounds(1., |name, _, _, _| names.push(name.to_owned()));
+            assert_eq!(names, ["end", "start"]);
+        }
+    }
+
+    #[test]
     fn sound_edges_and_silent_default() {
         for declared in [false, true] {
             let sounds = if declared {
@@ -6432,6 +7169,41 @@ mod skin_tests {
     }
 
     #[test]
+    fn letter_spacing_reuses_digit_metrics_and_follows_the_class_font() {
+        let mut ui = Ui::default();
+        ui.load_font(&crate::test_font("Inter-Regular.ttf"))
+            .unwrap();
+        let screen = ui.load_screen(&DataPath::from_bytes(
+            "spacing.json",
+            &br#"{"screen":"hud","layer":"hud","size_classes":[{"name":"wide","min_width":3000}],
+                "root":{"text":{"id":"score","text":"123","style":{"font_size":24},
+                    "size_classes":{"wide":{"style":{"font_size":48}}}}}}"#[..],
+            0,
+        )).unwrap();
+        ui.push(screen);
+        ui.layout([2560, 1440]);
+        let score = ui.node(screen, "score").unwrap();
+        let styles = ui.fonts.len();
+        let bytes = ui.text.cpu_font_bytes();
+        for i in 1..=10_000 {
+            assert!(ui.set_letter_spacing(score, i as f32 / 2500.));
+            ui.layout([2560, 1440]);
+        }
+        assert_eq!(ui.fonts.len(), styles);
+        assert_eq!(ui.text.cpu_font_bytes(), bytes);
+
+        ui.compose([3200, 1440], Mat4::IDENTITY);
+        let spaced = ui.text_metrics(score).unwrap();
+        assert_eq!(spaced.font_size, 48.);
+        assert!(ui.set_letter_spacing(score, 0.));
+        ui.compose([3200, 1440], Mat4::IDENTITY);
+        assert_eq!(
+            spaced.measured.x,
+            ui.text_metrics(score).unwrap().measured.x + 8.
+        );
+    }
+
+    #[test]
     fn tabular_digits_keep_a_counter_the_same_width_in_running_text() {
         let (mut ui, screen) = fixture(
             r#"{"box":{"children":[
@@ -6620,6 +7392,19 @@ mod skin_tests {
     }
 
     #[test]
+    fn outlined_text_looks_up_each_letter_once() {
+        let (mut ui, _) = fixture(
+            r#"{"text":{"text":"ABCDEFGHIJ","style":{"font_size":40,"text_outline":{"colour":[1,0,0]}}}}"#,
+        );
+        // Exclude font warming from the draw count.
+        ui.layout([2560, 1440]);
+        ui.text.tile_lookups = 0;
+        frame(&mut ui, 0.);
+        assert_eq!(ui.text.tile_lookups, 10);
+        assert_eq!(ui.paint.instances.len(), 90);
+    }
+
+    #[test]
     fn legacy_text_bytes() {
         let (mut ui, _) = fixture(
             r#"{"text":{"text":"Hi","style":{"font_size":40,"text_shadow":{"colour":[0,0,0]},"text_outline":{"colour":[1,0,0]}}}}"#,
@@ -6772,6 +7557,13 @@ mod skin_tests {
         assert!(!ui.set_image_tile(node, Some(1.)));
         frame(&mut ui, 1.);
         assert_eq!(quads(&ui, screen, "a")[0].uv(), [(u + r) / 2., v, r, b]);
+        assert!(!ui.is_animating(), "a sheet that played once has ended");
+        let (mut ui, _) = fixture(
+            r#"{"image":{"id":"a","image":"tile","style":{"size":[80,40],"sheet":{"columns":2,"rows":1,"frames":2,"fps":0.25,"loop":true}}}}"#,
+        );
+        frame(&mut ui, 0.);
+        frame(&mut ui, 3.);
+        assert!(ui.is_animating(), "a slow sheet runs between its steps");
         let (mut ui, screen) =
             fixture(r#"{"image":{"id":"a","image":"tile","style":{"size":[80,40]}}}"#);
         frame(&mut ui, 99.);

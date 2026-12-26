@@ -177,6 +177,16 @@ pub trait Game: 'static {
         false
     }
 
+    /// Whether a phone may draw a still menu at 30 frames per second. On by default.
+    ///
+    /// It does so only outside a match ([`Input::set_in_match`]), while no scene, target or
+    /// effect is drawn, nothing loads, no controller is in use and the interface has not changed
+    /// for two seconds. The first touch or change brings the full rate back. Return false to keep
+    /// the full rate.
+    fn slow_still_menus(&self) -> bool {
+        true
+    }
+
     /// Developer shortcuts and inspector text entry before normal keyboard handling.
     #[cfg(feature = "dev")]
     fn dev_key(&mut self, _key: &KeyStroke) -> bool {
@@ -291,7 +301,8 @@ impl InitCx<'_> {
     /// Simulation, input, audio and asset loading run from the first frame. Until
     /// [`RenderStatus::pipelines_warm`] returns true, drawing includes the clear, any
     /// diagnostic triangle and both UI layers. Scene targets are unavailable to UI.
-    /// Submit the scene and targets anew on the first warm frame.
+    /// Submit the scene anew on the first warm frame. The last submission of each target waits
+    /// for it.
     pub fn menu_first(&mut self) {
         self.menu_first = true;
     }
@@ -469,7 +480,13 @@ impl PresentCx<'_> {
         self.scene.set_debug_view(view);
     }
 
-    /// Submits a view at the requested pixel size and returns its scene for this frame.
+    /// Submits a view at the requested pixel size and returns its scene to fill this frame.
+    ///
+    /// One submission is enough for a picture that stays. If this frame is not drawn, because
+    /// the window is hidden or the renderer is not ready, the view waits for the next frame
+    /// that is, unless the target is submitted again or removed before. A view that waits is
+    /// drawn as the game then is: a rig in its pose of that frame, and without the models whose
+    /// rig was removed or is not seen. Keep them until [`Self::render_target_waits`] is false.
     pub fn render_target(&mut self, id: TargetId, size: [u32; 2], view: TargetView) -> &mut Scene {
         amper_client_core::heap_scope!(Render);
         let target = match self.targets.entry(id) {
@@ -478,14 +495,26 @@ impl PresentCx<'_> {
                 *self.target_generation = self.target_generation.wrapping_add(1);
                 entry.insert(TargetSubmission {
                     pending: None,
+                    waiting: false,
                     generation: *self.target_generation,
                     scene: Scene::with_capacity(self.scene_capacity),
                 })
             }
         };
+        // A new submission replaces the one that no frame has drawn.
+        if core::mem::take(&mut target.waiting) {
+            target.clear();
+        }
         target.scene.set_instance_budget(self.scene_budget);
         target.pending = Some((size, view));
         &mut target.scene
+    }
+
+    /// Whether the target's last submission is not drawn yet.
+    pub fn render_target_waits(&self, id: TargetId) -> bool {
+        self.targets
+            .get(&id)
+            .is_some_and(|target| target.pending.is_some())
     }
 
     /// Removes the target and releases its retained image.
@@ -498,9 +527,19 @@ impl PresentCx<'_> {
 
 pub(crate) struct TargetSubmission {
     pub pending: Option<([u32; 2], TargetView)>,
+    // `pending` is from an earlier frame that was not drawn.
+    waiting: bool,
     // Distinguishes this target lifetime from an earlier one with the same ID.
     pub generation: u64,
     pub scene: Scene,
+}
+
+impl TargetSubmission {
+    fn clear(&mut self) {
+        self.pending = None;
+        self.scene.clear();
+        self.scene.clear_world();
+    }
 }
 
 /// The post-animation context: final sockets, animation events and mutable VFX, audio, camera
@@ -695,6 +734,8 @@ pub(crate) struct RenderSample {
     pub presented: bool,
     pub palette_bytes: usize,
     pub model_uploads: usize,
+    /// The submitted render targets need no later frame.
+    pub targets_done: bool,
 }
 
 /// The public settings are the pending value. Keep only the renderer's
@@ -784,6 +825,11 @@ pub(crate) struct Runtime<G> {
     keep_model_clips: bool,
     /// What the renderer recorded for the latest frame; zero for a frame that drew nothing.
     last_render: crate::render::pipeline_stats::FrameStats,
+    /// Whether to look for still menus at all. Only a phone with the automatic cap does.
+    watch_still: bool,
+    /// Whether the last frame showed a still menu, see [`Game::slow_still_menus`].
+    still_menu: bool,
+    last_background: Option<crate::core::Rgb>,
     /// Set when the scene first grew past `scene_capacity`, so the log line is printed once.
     scene_growth_reported: bool,
     /// The UI reload failures last logged, so the same failure is not logged on every retry.
@@ -979,6 +1025,9 @@ impl<G: Game> Runtime<G> {
             render_status: render_status.unwrap_or_default(),
             keep_model_clips: config.keep_model_clips,
             last_render: Default::default(),
+            watch_still: false,
+            still_menu: false,
+            last_background: None,
             scene_growth_reported: false,
             #[cfg(all(feature = "dev", not(target_arch = "wasm32")))]
             ui_failures: Vec::new(),
@@ -999,6 +1048,7 @@ impl<G: Game> Runtime<G> {
         mut on_asset: impl FnMut(&mut T, AssetEvent),
         render: impl FnOnce(&mut T, FrameRender<'_>) -> Result<RenderSample, Error>,
     ) -> Result<(), Error> {
+        self.still_menu = false;
         #[cfg(not(target_arch = "wasm32"))]
         self.render_status.begin_frame();
         let mut stepping = false;
@@ -1449,6 +1499,19 @@ impl<G: Game> Runtime<G> {
             } else {
                 visible.legacy_scale()
             };
+            let quiet = self.watch_still
+                && options.draw_ui
+                && self.input.last_device() != crate::input::DeviceClass::Gamepad
+                && !self.input.in_match()
+                && self.game.slow_still_menus()
+                && self.scene.is_empty()
+                && self.vfx.is_idle()
+                && self.targets.values().all(|target| target.pending.is_none())
+                && self.render_status.pipelines_warm()
+                && !self.render_status.preparing()
+                && !self.assets.is_loading()
+                && self.last_background == self.scene.background();
+            self.last_background = self.scene.background();
             let render_scope = amper_debug::scope("render");
             let result = render(
                 target,
@@ -1469,6 +1532,11 @@ impl<G: Game> Runtime<G> {
                     ui: options.draw_ui.then_some(&mut self.ui),
                 },
             );
+            self.still_menu = quiet
+                && self.ui.is_still()
+                && result
+                    .as_ref()
+                    .is_ok_and(|sample| sample.presented && sample.model_uploads == 0);
             if let Some(scope) = &render_scope
                 && let Ok(sample) = &result
             {
@@ -1539,10 +1607,17 @@ impl<G: Game> Runtime<G> {
             );
         }
         self.scene.clear();
+        // A frame that failed is not repeated: it could fail each time.
+        let targets_wait = matches!(&result, Ok(sample) if !sample.targets_done);
         for target in self.targets.values_mut() {
-            if target.pending.take().is_some() {
-                target.scene.clear();
-                target.scene.clear_world();
+            if target.pending.is_none() {
+                continue;
+            }
+            if targets_wait {
+                target.scene.unresolve_sockets();
+                target.waiting = true;
+            } else {
+                target.clear();
             }
         }
         self.timelines.end_frame();
@@ -1685,6 +1760,11 @@ impl<G: Game> Runtime<G> {
         if !suspended {
             amper_platform::ios::resume_audio();
         }
+    }
+
+    /// Frees graphics memory at once: in the background no frame follows to do it.
+    pub(crate) fn release_graphics_memory(&mut self, gpu: &GpuDevice, renderer: &mut Renderer) {
+        renderer.release_memory(gpu, &mut self.vfx);
     }
 
     pub(crate) fn memory_warning(&mut self) {
@@ -2080,6 +2160,16 @@ impl<G: Game> Runtime<G> {
         self.last_render
     }
 
+    /// Turns the search for still menus on or off. Off, it costs nothing.
+    pub(crate) fn watch_still_menu(&mut self, watch: bool) {
+        self.watch_still = watch;
+    }
+
+    /// Whether the last frame showed a menu in which nothing moves.
+    pub(crate) fn still_menu(&self) -> bool {
+        self.still_menu
+    }
+
     /// Inspect resources registered for rendering during startup.
     pub fn render_setup(&self) -> &RenderSetup {
         &self.render
@@ -2181,6 +2271,7 @@ mod tests {
         glam::Vec3,
         input::{ActionId, ActionValue},
         platform::PlatformKind,
+        render::wgpu::Color,
         vfx::{Anchor, RecipeId, SpawnParams},
     };
 
@@ -2471,6 +2562,104 @@ mod tests {
     }
 
     #[test]
+    fn a_target_submitted_once_waits_for_a_frame_that_is_drawn() -> Result<(), Error> {
+        struct Portraits {
+            submit: Vec<(u32, usize)>,
+            waits: bool,
+        }
+
+        impl Game for Portraits {
+            fn simulate(&mut self, _: &mut SimCx<'_>) {}
+            fn present(&mut self, cx: &mut PresentCx<'_>) {
+                self.waits = cx.render_target_waits(TargetId(0));
+                for (width, meshes) in self.submit.drain(..) {
+                    let scene = cx.render_target(
+                        TargetId(0),
+                        [width, 8],
+                        TargetView {
+                            view: crate::glam::Mat4::IDENTITY,
+                            projection: crate::glam::Mat4::IDENTITY,
+                            eye: Vec3::ZERO,
+                            clear: Color::BLACK,
+                            lighting: None,
+                        },
+                    );
+                    for _ in 0..meshes {
+                        scene.mesh(
+                            crate::render::ModelId(0),
+                            crate::glam::Affine3A::IDENTITY,
+                            &crate::render::Look::default(),
+                        );
+                    }
+                }
+            }
+            fn ui(&mut self, _: &mut UiCx<'_>) {}
+        }
+
+        let mut runtime = Runtime::new(
+            &AppConfig::default(),
+            Settings::default(),
+            Box::new(crate::platform::Desktop),
+            None,
+            false,
+            |_| {
+                Ok(Portraits {
+                    submit: Vec::new(),
+                    waits: false,
+                })
+            },
+        )?;
+        let mut clock = Clock::fixed(0.016);
+        let mut traces = Traces::default();
+        // Runs one frame and returns what a renderer is given: the width and the instances.
+        let mut frame =
+            |runtime: &mut Runtime<Portraits>, submit: &[(u32, usize)], hidden, done| {
+                let mut given = None;
+                runtime.game.submit = submit.to_vec();
+                runtime.frame(
+                    &mut clock,
+                    &mut traces,
+                    frame_options(hidden),
+                    &mut (),
+                    |(), _| (),
+                    |(), frame| {
+                        given = frame.targets.get(&TargetId(0)).and_then(|target| {
+                            let (size, _) = target.pending?;
+                            Some((size[0], target.scene.instance_count()))
+                        });
+                        Ok(RenderSample {
+                            targets_done: done,
+                            ..Default::default()
+                        })
+                    },
+                )?;
+                Ok::<_, Error>(given)
+            };
+
+        // Hidden, then without a surface image, then drawn, and then not again.
+        assert_eq!(frame(&mut runtime, &[(8, 3)], true, false)?, None);
+        assert_eq!(frame(&mut runtime, &[], false, false)?, Some((8, 3)));
+        assert!(runtime.game.waits);
+        assert_eq!(frame(&mut runtime, &[], false, true)?, Some((8, 3)));
+        assert_eq!(frame(&mut runtime, &[], false, true)?, None);
+        assert!(!runtime.game.waits);
+
+        // Submitted each frame while hidden, only the last one is kept.
+        for meshes in 1..5 {
+            assert_eq!(frame(&mut runtime, &[(16, meshes)], true, false)?, None);
+            let held = &runtime.targets[&TargetId(0)].scene;
+            assert_eq!(held.instance_count(), meshes);
+        }
+        assert_eq!(
+            frame(&mut runtime, &[(32, 1), (32, 1)], false, true)?,
+            Some((32, 2)),
+            "a new submission replaces the waiting one, and two of one frame add up"
+        );
+        assert_eq!(frame(&mut runtime, &[], false, true)?, None);
+        Ok(())
+    }
+
+    #[test]
     fn only_a_successful_playable_scene_dispatches_secondary_files() -> Result<(), Error> {
         use crate::assets::{FileId, FileState, StreamPack};
         struct Streaming(StreamPack, FileId);
@@ -2699,6 +2888,179 @@ mod tests {
         runtime.game_resumed();
         assert_eq!(mixer(&runtime), (false, 1.0));
         assert_eq!((runtime.game.suspended, runtime.game.resumed), (1, 1));
+        Ok(())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn only_a_menu_in_which_nothing_moves_counts_as_still() -> Result<(), Error> {
+        use crate::{
+            input::{PadControl, PadEvent, PadId},
+            render::{GpuCx, wgpu},
+        };
+
+        struct Menu {
+            in_match: bool,
+            slow: bool,
+            scene: bool,
+            effect: bool,
+            target: bool,
+            load: bool,
+            background: f32,
+            quad: f32,
+        }
+
+        impl Game for Menu {
+            fn slow_still_menus(&self) -> bool {
+                self.slow
+            }
+            fn simulate(&mut self, cx: &mut SimCx<'_>) {
+                cx.input.set_in_match(self.in_match);
+            }
+            fn present(&mut self, cx: &mut PresentCx<'_>) {
+                cx.scene.set_background([self.background; 3]);
+                if self.scene {
+                    cx.scene.mesh(
+                        crate::assets::ModelId(0),
+                        crate::glam::Affine3A::IDENTITY,
+                        &Default::default(),
+                    );
+                }
+                if self.effect {
+                    cx.vfx.spawn(
+                        RecipeId(0),
+                        Anchor::Point(Vec3::ZERO),
+                        &SpawnParams::default(),
+                    );
+                }
+                if self.target {
+                    let view = TargetView {
+                        view: crate::glam::Mat4::IDENTITY,
+                        projection: crate::glam::Mat4::IDENTITY,
+                        eye: Vec3::ZERO,
+                        clear: wgpu::Color::BLACK,
+                        lighting: None,
+                    };
+                    cx.render_target(TargetId(0), [8, 8], view);
+                }
+                if self.load {
+                    // Only the next frame asks whether it arrived.
+                    let late = DataPath::from_bytes("late.glb", &b""[..], 0);
+                    cx.assets.request_path(late, None, false).unwrap();
+                }
+            }
+            fn ui(&mut self, cx: &mut UiCx<'_>) {
+                cx.ui.immediate().quads.push(crate::ui::Quad {
+                    at: crate::glam::Vec2::new(self.quad, 0.0),
+                    size: crate::glam::Vec2::splat(8.0),
+                    color: [1.0; 3],
+                });
+            }
+        }
+
+        let instance = wgpu::Instance::default();
+        let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
+        let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
+        let mut runtime = Runtime::new(
+            &AppConfig::default(),
+            Settings::default(),
+            Box::new(crate::platform::Desktop),
+            None,
+            false,
+            |cx| {
+                cx.vfx.load_recipes(&DataPath::from_bytes(
+                    "short.json",
+                    &br#"{"recipe":"short","anchor":"event","clock":"world","life":0.05,"priority":"minor","layers":[{"quad":{"shape":"glow"}}]}"#[..],
+                    0,
+                ))?;
+                Ok(Menu {
+                    in_match: false,
+                    slow: true,
+                    scene: false,
+                    effect: false,
+                    target: false,
+                    load: false,
+                    background: 0.0,
+                    quad: 0.0,
+                })
+            },
+        )?;
+        runtime.render_status.set_warm(true);
+        let mut clock = Clock::fixed(0.016);
+        let mut traces = Traces::default();
+        let mut step = |runtime: &mut Runtime<Menu>, presented: bool| -> Result<bool, Error> {
+            runtime.frame(
+                &mut clock,
+                &mut traces,
+                FrameOptions {
+                    draw_ui: true,
+                    ..frame_options(false)
+                },
+                &mut (),
+                |(), _| (),
+                |(), frame| {
+                    frame.ui.unwrap().upload(&GpuCx::new(&device, &queue));
+                    Ok(RenderSample {
+                        presented,
+                        targets_done: true,
+                        ..Default::default()
+                    })
+                },
+            )?;
+            Ok(runtime.still_menu())
+        };
+
+        step(&mut runtime, true)?;
+        assert!(!step(&mut runtime, true)?, "nobody asked");
+        runtime.watch_still_menu(true);
+        assert!(step(&mut runtime, true)?);
+        runtime.game.background = 0.5;
+        assert!(!step(&mut runtime, true)?, "the background changed");
+        assert!(step(&mut runtime, true)?);
+        runtime.game.quad = 1.0;
+        assert!(!step(&mut runtime, true)?, "the interface moved");
+        assert!(step(&mut runtime, true)?);
+        runtime.game.in_match = true;
+        assert!(!step(&mut runtime, true)?, "a match runs");
+        runtime.game.in_match = false;
+        assert!(step(&mut runtime, true)?);
+        runtime.game.slow = false;
+        assert!(!step(&mut runtime, true)?, "the game keeps the full rate");
+        runtime.game.slow = true;
+        runtime.game.scene = true;
+        assert!(!step(&mut runtime, true)?, "a scene is drawn");
+        runtime.game.scene = false;
+        assert!(step(&mut runtime, true)?);
+        runtime.game.effect = true;
+        assert!(!step(&mut runtime, true)?, "an effect is alive");
+        runtime.game.effect = false;
+        for _ in 0..8 {
+            step(&mut runtime, true)?;
+        }
+        assert!(step(&mut runtime, true)?, "the effect ended");
+        runtime.game.target = true;
+        assert!(!step(&mut runtime, true)?, "a target is drawn");
+        runtime.game.target = false;
+        assert!(step(&mut runtime, true)?);
+        let pad = PadId(1);
+        runtime.input.replay_pad_events(&[
+            PadEvent::Connected(pad),
+            PadEvent::Button {
+                pad,
+                control: PadControl::South,
+                pressed: true,
+            },
+        ]);
+        assert!(!step(&mut runtime, true)?, "a controller is in use");
+        runtime.input.queue_cursor(crate::glam::Vec2::ONE);
+        assert!(step(&mut runtime, true)?);
+        assert!(!step(&mut runtime, false)?, "nothing was presented");
+        runtime.render_status.set_warm(false);
+        assert!(!step(&mut runtime, true)?, "the renderer still builds");
+        runtime.render_status.set_warm(true);
+        assert!(step(&mut runtime, true)?);
+        runtime.game.load = true;
+        assert!(!step(&mut runtime, true)?, "a model is on its way");
         Ok(())
     }
 

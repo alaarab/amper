@@ -4,7 +4,8 @@
 use amper_client_core::{DataPath, FrameTime, RigId, SocketId, Sockets};
 use amper_input::Input;
 use amper_ui::{
-    Direction, Easing, ImeEdit, Kind, MenuActions, Motion, RELOAD_QUIET, ScreenId, Ui, UiInput,
+    Direction, Easing, ImeEdit, Kind, LayerName, MenuActions, Motion, RELOAD_QUIET, ScreenId, Ui,
+    UiInput,
 };
 use glam::{Affine3A, Mat4, Vec2};
 use std::{
@@ -1406,6 +1407,36 @@ fn a_reload_keeps_a_mask_the_game_set() {
         ui.node_info(frame_node).unwrap().mask.as_deref(),
         Some("diagonal")
     );
+}
+
+#[test]
+fn a_reload_keeps_a_modal_exiting_until_its_original_deadline() {
+    let dir = Scratch::new("exit");
+    let source = r#"{"screen":"notice","layer":"modal","default_focus":"ok",
+        "exit":{"fade":true,"duration":1,"input":"allow"},
+        "root":{"button":{"id":"ok","style":{"size":[200,60]}}}}"#;
+    let path = dir.write("screens/notice.json", source);
+    let mut ui = Ui::default();
+    ui.set_live_reload(true);
+    let modal = ui.load_screen(&DataPath::new(&path)).unwrap();
+    ui.push(modal);
+    frame(&mut ui, 2.);
+    ui.pop(LayerName::Modal);
+    frame(&mut ui, 2.5);
+    dir.write("screens/notice.json", &source.replace("200", "240"));
+    assert_eq!(
+        ui.reload_files(&[&path]).reloaded,
+        [(modal, "notice".to_owned())]
+    );
+    frame(&mut ui, 2.5);
+    let ok = ui.node(modal, "ok").unwrap();
+    assert!((ui.node_info(ok).unwrap().opacity - 0.5).abs() < 1e-3);
+    assert_eq!(ui.top(LayerName::Modal), None);
+    assert!(!ui.transition_done(modal));
+    frame(&mut ui, 3.);
+    assert!(ui.transition_done(modal));
+    assert!(ui.node_rect(ok).is_none());
+    assert_eq!(ui.top(LayerName::Modal), None);
 }
 
 #[test]

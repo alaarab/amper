@@ -70,8 +70,9 @@ start-up log marks the end.
 
 Before Warm, `present`, animation, `after_anim`, VFX updates and `ui` still run.
 The renderer skips scene encoding, scene targets, VFX overlays, scene profiling
-and capture masks. UI cannot sample a scene target yet. Submit the whole scene
-and its targets again on the first warm frame. Before the first scene, your game
+and capture masks. UI cannot sample a scene target yet. Submit the whole
+scene again on the first warm frame. The last submission of each target waits for
+that frame. Before the first scene, your game
 may see a new model revision in its asset state before it is resident on the GPU.
 
 The shell preserves static world edits and replays current asset uploads.
@@ -330,6 +331,11 @@ the capture tools. That is why a screenshot taken with `lit_scene --screenshot` 
 scenario script can drive a real game without a desktop. When a bug only appears in a capture, the path through
 the frame is usually the same one the player takes.
 
+Use `RenderSetup::set_capture_class` to tag models, then read the mask with
+`Headless::screenshot_mask`. The mask uses the internal scene resolution.
+Model classes and effect coverage both follow `Scene::viewport_clip`.
+Debug views skip the mask pass, so `screenshot_mask` returns `Ok(None)` for those frames.
+
 ### Time a headless frame
 
 `HeadlessConfig::step_seconds` advances the game clock. To measure elapsed
@@ -351,6 +357,8 @@ For a three-frame freeze at 60 Hz, request
 `cx.timelines.hold_layer(PresentationLayer::Animation, HitStop { seconds: 0.05, scale: 0.0 })`.
 Repeat for `Vfx` or `Simulation` as needed. Use scale 0.25 for quarter speed.
 Each request returns false for invalid parameters or exhausted hit-stop limits.
+To slow one rig, use `cx.timelines.hold(TimelineId::Rig(rig), stop)`.
+The clock keeps its history until the rig is removed and leaves world time unchanged.
 
 Animation and VFX ages consume their layer automatically. The slowest local or
 layer hold wins during overlap. VFX release cleanup still uses real time.
@@ -650,7 +658,8 @@ integrate height fog analytically. Their shafts sample visible sky
 toward an on-screen sun, so frame the sun in a perspective view and leave gaps open to
 the cleared depth buffer. These paths skip local volumes and point-light scattering.
 
-Particle settings affect built-in bursts, streams and volume layers. Flat sprites use
+Particle settings affect built-in bursts, streams and volumes simulated on the CPU.
+Particles simulated on the GPU ignore lighting and soft intersection fades. Flat sprites use
 a single normal. Turning on `sprite_normal` curves it over the sprite so a nearby point
 light catches one edge. The preset limits how many point lights contribute. With the
 settings above, smoke fades out over the last 40 cm before an opaque surface. Set

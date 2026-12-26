@@ -51,7 +51,7 @@ pub fn pack(unit: &Unit) -> Result<Vec<u8>> {
     )
     .map_err(|error| format!("{}: {error}", glb.display()))?;
     let pack = &unit.config.pack;
-    write_zpak(&model, pack.max_texture_size, &pack.texture_packing()?)
+    write_zpak(&model, pack.max_texture_size, &pack.encoding()?.encoder())
         .map_err(|error| format!("{}: {error}", glb.display()))
 }
 

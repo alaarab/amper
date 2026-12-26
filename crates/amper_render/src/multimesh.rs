@@ -1,5 +1,8 @@
 //! Persistent instanced batches for indexed meshes. Mesh vertices are xyz positions.
-use crate::Preset;
+use crate::{
+    Preset,
+    pipeline_stats::{PipelineCollector, PipelineCtx, PipelineOrigin},
+};
 use glam::{Affine3A, Mat4, Vec3};
 use std::{collections::BTreeMap, ops::Range};
 use wgpu::{util::DeviceExt, *};
@@ -141,6 +144,7 @@ impl MultiMesh {
         })
     }
     /// Errors are cumulative object-space deviations, base first. Only reject fully hidden bounds.
+    /// The height supplies the pixel scale for both axes.
     pub fn visible<'a>(
         &'a self,
         vp: Mat4,
@@ -149,13 +153,13 @@ impl MultiMesh {
         errors: &'a [f32],
         occluded: impl FnMut(&Chunk) -> bool + 'a,
     ) -> impl Iterator<Item = (Range<u32>, usize)> + 'a {
-        visibility(&self.chunks, vp, height, preset, errors, occluded)
+        visibility(&self.chunks, vp, [height; 2], preset, errors, occluded)
     }
 }
-fn visibility<'a>(
+pub(crate) fn visibility<'a>(
     chunks: &'a [Chunk],
     vp: Mat4,
-    height: u32,
+    size: [u32; 2],
     preset: Preset,
     errors: &'a [f32],
     mut occluded: impl FnMut(&Chunk) -> bool + 'a,
@@ -168,18 +172,26 @@ fn visibility<'a>(
         Preset::Medium => 2.,
         Preset::Mobile => 4.,
     };
+    let pixels = size.map(|edge| edge as f32 * 0.5);
+    let fixed =
+        (errors.len() <= 1 || errors.last() == Some(&0.)).then_some(errors.len().saturating_sub(1));
     chunks.iter().filter_map(move |chunk| {
         let c = ((chunk.max + chunk.min) * 0.5).extend(1.);
         let e = ((chunk.max - chunk.min) * 0.5).extend(0.);
         if planes.iter().any(|p| p.dot(c) + p.abs().dot(e) < 0.) || occluded(chunk) {
             return None;
         }
-        let near = (w.dot(c) - w.abs().dot(e)).max(1e-6);
-        let pixels = 0.5 * height as f32 * y.truncate().length() * chunk.scale / near;
-        let lod = errors
-            .iter()
-            .rposition(|err| err * pixels <= budget)
-            .unwrap_or(0);
+        let lod = fixed.unwrap_or_else(|| {
+            let Some(scale) = crate::lod::projected_scale(vp, c.truncate(), e.truncate(), pixels)
+            else {
+                return 0;
+            };
+            let scale = scale * chunk.scale;
+            errors
+                .iter()
+                .rposition(|err| err * scale <= budget)
+                .unwrap_or(0)
+        });
         Some((chunk.range.clone(), lod))
     })
 }
@@ -230,7 +242,18 @@ impl Batch {
         preset: Preset,
         occluded: impl FnMut(&Chunk) -> bool,
     ) {
-        for (range, lod) in visibility(&self.chunks, vp, height, preset, &self.errors, occluded) {
+        self.draw_in(pass, vp, [height; 2], preset, occluded);
+    }
+
+    fn draw_in(
+        &self,
+        pass: &mut RenderPass<'_>,
+        vp: Mat4,
+        size: [u32; 2],
+        preset: Preset,
+        occluded: impl FnMut(&Chunk) -> bool,
+    ) {
+        for (range, lod) in visibility(&self.chunks, vp, size, preset, &self.errors, occluded) {
             // Rebase the slot for WebGL2, which lacks first_instance.
             pass.set_vertex_buffer(
                 1,
@@ -275,10 +298,12 @@ pub fn pipeline(
     preset: Preset,
     webgl: bool,
 ) -> RenderPipeline {
-    make_pipeline(device, format, depth, surface, preset, webgl, false)
+    let collector = PipelineCollector::default();
+    let ctx = PipelineCtx::new(device, &collector);
+    make_pipeline(ctx, format, depth, surface, preset, webgl, false)
 }
 fn make_pipeline(
-    device: &Device,
+    ctx: PipelineCtx<'_>,
     format: TextureFormat,
     depth: Option<TextureFormat>,
     surface: Surface,
@@ -305,7 +330,7 @@ fn make_pipeline(
             "const detail = 2;"
         },
     );
-    let shader = device.create_shader_module(ShaderModuleDescriptor {
+    let shader = ctx.create_shader_module(ShaderModuleDescriptor {
         label: Some("Scatter"),
         source: ShaderSource::Wgsl(source.into()),
     });
@@ -341,26 +366,29 @@ fn make_pipeline(
         compilation_options: Default::default(),
         targets: &[Some(target)],
     };
-    device.create_render_pipeline(&RenderPipelineDescriptor {
-        label: Some("Scatter"),
-        layout: None,
-        vertex,
-        fragment: Some(fragment),
-        primitive: Default::default(),
-        multisample: MultisampleState {
-            count: if scene_pass { preset.samples() } else { 1 },
-            ..Default::default()
+    ctx.create_render_pipeline(
+        PipelineOrigin::Vfx,
+        &RenderPipelineDescriptor {
+            label: Some("Scatter"),
+            layout: None,
+            vertex,
+            fragment: Some(fragment),
+            primitive: Default::default(),
+            multisample: MultisampleState {
+                count: if scene_pass { preset.samples() } else { 1 },
+                ..Default::default()
+            },
+            depth_stencil: depth.map(|format| DepthStencilState {
+                format,
+                depth_write_enabled: Some(!matches!(surface, Surface::Water)),
+                depth_compare: Some(CompareFunction::LessEqual),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multiview_mask: None,
+            cache: ctx.cache,
         },
-        depth_stencil: depth.map(|format| DepthStencilState {
-            format,
-            depth_write_enabled: Some(!matches!(surface, Surface::Water)),
-            depth_compare: Some(CompareFunction::LessEqual),
-            stencil: Default::default(),
-            bias: Default::default(),
-        }),
-        multiview_mask: None,
-        cache: None,
-    })
+    )
 }
 
 /// Conservative occlusion against the current opaque view. Each tile holds its
@@ -472,18 +500,23 @@ impl SceneBatch {
             view: Mat4::IDENTITY,
         }
     }
-    fn resources(&self, device: &Device, s: &crate::SceneGpu<'_>) -> SceneState {
+    fn resources(&self, gpu: &crate::GpuCx<'_>, s: &crate::SceneGpu<'_>) -> SceneState {
+        let device = gpu.device;
         let preset = s.preset;
         let format = preset.color_format();
-        let pipeline = make_pipeline(
-            device,
-            format,
-            Some(s.depth_format),
-            self.surface,
-            preset,
-            false,
-            true,
-        );
+        // Only the snapshot and its bindings depend on the size.
+        let pipeline = match &self.state {
+            Some(old) if (old.key.1, old.key.2) == (preset, s.depth_format) => old.pipeline.clone(),
+            _ => make_pipeline(
+                PipelineCtx::with_cache(device, &gpu.collector, gpu.cache),
+                format,
+                Some(s.depth_format),
+                self.surface,
+                preset,
+                false,
+                true,
+            ),
+        };
         let uniform = |size| {
             device.create_buffer(&BufferDescriptor {
                 label: Some("MultiMesh frame"),
@@ -568,7 +601,7 @@ impl crate::PassContributor for SceneBatch {
         if self.state.as_ref().is_none_or(|state| {
             state.key != (s.size, s.preset, s.depth_format) || state.depth != *s.scene_depth
         }) {
-            self.state = Some(self.resources(gpu.device, s));
+            self.state = Some(self.resources(gpu, s));
         }
         let state = self.state.as_ref().unwrap();
         self.view = frame.view_projection;
@@ -598,7 +631,7 @@ impl crate::PassContributor for SceneBatch {
         pass.set_vertex_buffer(0, self.positions.slice(..));
         pass.set_index_buffer(self.indices.slice(..), IndexFormat::Uint32);
         self.batch
-            .draw(pass, self.view, s.key.0[1], s.key.1, |_| false);
+            .draw_in(pass, self.view, s.key.0, s.key.1, |_| false);
     }
 }
 

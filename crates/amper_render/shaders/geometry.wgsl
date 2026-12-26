@@ -20,6 +20,7 @@ struct Surface {
     coat: vec4<f32>,
     grain: vec4<f32>,
     scatter: vec4<f32>,
+    uv1_scale: vec4<f32>,
 }
 
 @group(0) @binding(0) var<uniform> frame: Frame;
@@ -107,9 +108,10 @@ fn world_vertex(v: Vertex) -> Fragment {
     let tangent = oct_decode(clamp(vec2<f32>(v.tangent & vec2(-1, -2)) / 32767.0, vec2(-1.0), vec2(1.0)));
     let handedness = select(1.0, -1.0, (v.tangent.y & 1) != 0);
     let n = normalize(cofactor * oct_decode(v.normal) * orientation);
+    let uv1 = v.outline_uv.zw * surface.uv1_scale.xy;
     var baked = vec4(0.0);
     if v.sh_b.z != 0u {
-        baked = vec4(v.outline_uv.zw, 0.0, 1.0);
+        baked = vec4(uv1, 0.0, 1.0);
     } else if any(v.sh_a != vec4(0u)) || any(v.sh_b.xy != vec2(0u)) {
         let a0 = probe_pair(v.sh_a.x);
         let b0 = probe_pair(v.sh_a.y);
@@ -123,7 +125,7 @@ fn world_vertex(v: Vertex) -> Fragment {
     return /* graph vertex */Fragment(frame.view_projection * world, world.xyz, n,
         vec4(normalize(mat3x3(a, b, c) * tangent), handedness * orientation),
         v.uv * surface.uv_transform.xy + surface.uv_transform.zw, v.payload_a, v.payload_b,
-        normalize(cofactor * oct_decode(v.outline_uv.xy) * orientation), v.capture_class, baked, v.outline_uv.zw/* graph values */)/* graph end */;
+        normalize(cofactor * oct_decode(v.outline_uv.xy) * orientation), v.capture_class, baked, uv1/* graph values */)/* graph end */;
 }
 
 @vertex fn mesh_vertex(v: Vertex) -> Fragment {

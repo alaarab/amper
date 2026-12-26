@@ -656,10 +656,15 @@ impl Input {
     }
 
     /// Tell the cursor whether a match is being played. The "lock cursor in match"
-    /// setting confines the cursor only then, so menus leave it free in a window. True
-    /// until the game says otherwise.
+    /// setting confines the cursor only then, so menus leave it free in a window. A phone
+    /// draws a still menu less often only outside a match. True until the game says otherwise.
     pub fn set_in_match(&mut self, in_match: bool) {
         self.in_match = in_match;
+    }
+
+    /// Whether a match is being played, as the game last said with [`Self::set_in_match`].
+    pub fn in_match(&self) -> bool {
+        self.in_match
     }
 
     /// Compute hardware cursor visibility and confinement for this window: confined in

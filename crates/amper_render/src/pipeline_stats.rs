@@ -23,7 +23,7 @@ pub enum PipelineOrigin {
     Materials,
     /// Fullscreen post, bloom, SSAO and multiply passes.
     Post,
-    /// VFX quad pipelines.
+    /// VFX quads and scene batches such as water.
     Vfx,
     /// UI pipelines.
     Ui,
@@ -44,7 +44,7 @@ pub struct PipelineCounts {
     pub materials: usize,
     /// Render pipelines created for fullscreen and post effects.
     pub post: usize,
-    /// Render pipelines created for VFX quads.
+    /// Render pipelines created for VFX quads and scene batches.
     pub vfx: usize,
     /// Render pipelines created for the UI.
     pub ui: usize,
@@ -306,6 +306,21 @@ impl PipelineCollector {
         device: &Device,
         desc: ShaderModuleDescriptor<'_>,
     ) -> ShaderModule {
+        let source = match &desc.source {
+            ShaderSource::Wgsl(source) => KEPT_SHADERS.with_borrow(|kept| {
+                let kept = kept.as_ref()?;
+                Some(match kept.get(source.as_ref()) {
+                    Some(module) => Ok(module.clone()),
+                    None => Err(source.to_string()),
+                })
+            }),
+            _ => None,
+        };
+        let source = match source {
+            Some(Ok(module)) => return module,
+            Some(Err(source)) => Some(source),
+            None => None,
+        };
         let desc = match desc.source {
             ShaderSource::Wgsl(source) if device.adapter_info().backend == Backend::Dx12 => {
                 ShaderModuleDescriptor {
@@ -328,6 +343,13 @@ impl PipelineCollector {
             .unwrap_or_else(|e| e.into_inner())
             .1 += elapsed;
         self.record_shader_module();
+        if let Some(source) = source {
+            KEPT_SHADERS.with_borrow_mut(|kept| {
+                if let Some(kept) = kept {
+                    kept.insert(source, module.clone());
+                }
+            });
+        }
         module
     }
 
@@ -362,7 +384,15 @@ impl PipelineCollector {
 
 /// Runs `create` without blocking on GL. True if the driver is still compiling: discard the
 /// invalid pipeline and create it again in a later frame.
+///
+/// GL finds the program it has started only through the same shader modules. Repeat the creation
+/// inside [`keeping_shaders`], or with modules of your own.
 pub(crate) fn without_waiting<T>(create: impl FnOnce() -> T) -> (T, bool) {
+    #[cfg(test)]
+    if let Some(left) = PRETEND_COMPILING.get().checked_sub(1) {
+        PRETEND_COMPILING.set(left);
+        return (create(), true);
+    }
     #[cfg(any(not(target_arch = "wasm32"), feature = "webgl2"))]
     {
         wgpu::hal::without_waiting(create)
@@ -371,7 +401,31 @@ pub(crate) fn without_waiting<T>(create: impl FnOnce() -> T) -> (T, bool) {
     (create(), false)
 }
 
+/// Shader modules by their source.
+pub(crate) type Shaders = std::collections::BTreeMap<String, ShaderModule>;
+
+/// Runs `create`, which takes its shader modules from `shaders` and leaves new ones there.
+pub(crate) fn keeping_shaders<T>(shaders: &mut Shaders, create: impl FnOnce() -> T) -> T {
+    struct Restore(Option<Shaders>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            KEPT_SHADERS.set(self.0.take());
+        }
+    }
+    let _restore = Restore(KEPT_SHADERS.replace(Some(std::mem::take(shaders))));
+    let result = create();
+    *shaders = KEPT_SHADERS.take().unwrap_or_default();
+    result
+}
+
+#[cfg(test)]
 thread_local! {
+    /// How many of the next [`without_waiting`] calls report a driver that is still compiling.
+    pub(crate) static PRETEND_COMPILING: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+thread_local! {
+    static KEPT_SHADERS: std::cell::RefCell<Option<Shaders>> = const { std::cell::RefCell::new(None) };
     static UNCOUNTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static BESIDE_FRAMES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
