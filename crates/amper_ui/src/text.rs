@@ -1623,9 +1623,7 @@ impl Text {
         }
     }
 
-    /// The run was laid out at `scale`. Motion scales its quads about the origin. A `resized` run
-    /// stands at another size than its own, so its face comes from distance fields even without
-    /// effects: their edges stay sharp.
+    /// Motion scales the face and its effects together about the origin.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn draw_label_effects(
         &mut self,
@@ -1635,11 +1633,10 @@ impl Text {
         motion: f32,
         colour: Rgba,
         effects: LabelEffects,
-        resized: bool,
         paint: &mut Paint,
     ) {
         let effects = effects.layers();
-        if !resized && effects.clone().next().is_none() {
+        if effects.clone().next().is_none() {
             self.draw(run, origin, motion, colour, paint);
             return;
         }

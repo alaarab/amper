@@ -41,6 +41,7 @@ change a JSON key.
 
 ### Fixed
 
+- Floating numbers without an outline or shadow keep their usual edges as they scale.
 - Spaced digits in floating numbers no longer jump apart as the scale changes near the minimum font size.
 - Floating numbers stay visible when rounding a very large scale up to the next font size would overflow.
 - New letters get another chance to appear within a few frames when the text on a crowded screen changes.

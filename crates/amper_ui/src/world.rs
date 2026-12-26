@@ -671,7 +671,6 @@ impl WorldUi {
                                 pop,
                                 alpha(style.colour, opacity),
                                 style.effects,
-                                shrink != 1.0,
                                 paint,
                             );
                         }
@@ -805,7 +804,7 @@ fn draw_label(
 ) {
     text.layout(usize::MAX - style, font, scale, None, value, run);
     let origin = (anchor - Vec2::X * run.size.x * 0.5).round();
-    text.draw_label_effects(run, origin, scale, 1.0, colour, effects, false, paint);
+    text.draw_label_effects(run, origin, scale, 1.0, colour, effects, paint);
 }
 
 pub fn project(matrix: Mat4, viewport: Vec2, world: Vec3) -> Option<Vec2> {
@@ -1207,6 +1206,26 @@ mod tests {
         assert!((width(1.001) - start).abs() <= 1.);
         // Same font step, but each of the nine gaps has grown by one pixel.
         assert_eq!(width(1.125) - start, 9.);
+    }
+
+    #[test]
+    fn resized_numbers_without_effects_only_draw_the_face() {
+        let (mut world, mut text) = themed(serde_json::json!({}));
+        world.theme_number.as_mut().unwrap().0.effects = LabelEffects::default();
+        let number = [(1, 0.5, None)];
+        let rest = scaled_quads(&mut world, &mut text, &number, 1.);
+        assert_eq!(rest.len(), 1);
+        assert_eq!(text.cached_tiles(), 1);
+        let resized = scaled_quads(&mut world, &mut text, &number, 1.001);
+        assert_eq!(resized.len(), 1);
+        assert_eq!(
+            text.cached_tiles(),
+            2,
+            "one face per size and no extra field"
+        );
+        let step = scaled_quads(&mut world, &mut text, &number, 1.25);
+        assert_eq!(step.len(), 1);
+        assert!((resized[0].size - step[0].size * 0.8).abs().max_element() < 0.001);
     }
 
     #[test]
