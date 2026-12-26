@@ -17,6 +17,9 @@ change a JSON key.
 - A character whose size is 0 for a frame, for example while it grows in, gets its legs back afterwards.
 - The chest no longer leans for a single frame when a running character comes back into sight.
 - The feet and hips of large and small characters move at the pace of their size.
+- Rig hit-stop clocks now use binary search to avoid scanning every clock in a crowd.
+- When a model arrives after its rigs, asset sync now reports why binding failed once per model and graph.
+- After a model or graph reload, sockets now follow the rig's world position immediately, even out of sight.
 
 ## [0.3.25] - 2026-12-26
 
