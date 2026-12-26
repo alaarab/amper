@@ -273,8 +273,9 @@ struct Resources {
     image_layout: BindGroupLayout,
     pipeline_layout: PipelineLayout,
     sampler: Sampler,
-    frame: BindGroup,
-    depth_view: TextureView,
+    /// The scene depth quads sample, and the frame inputs bound with it. None while no quad
+    /// has drawn with the current depth, so that nothing holds on to an old one.
+    frame: Option<(TextureView, BindGroup)>,
 }
 
 pub(crate) struct Batch {
@@ -552,6 +553,7 @@ impl Batch {
         if self.jobs.is_empty() {
             return FrameUploads::default();
         }
+        self.release_depth(Some(scene.scene_depth));
         self.ensure_resources(gpu, scene);
         let device = gpu.device;
         let resources = self.resources.as_mut().expect("batch allocated");
@@ -635,14 +637,24 @@ impl Batch {
             }
         }
         let resources = self.resources.as_mut().expect("batch allocated");
-        if resources.depth_view != *scene.scene_depth {
-            resources.frame = frame_group(
+        if resources.frame.is_none() {
+            let group = frame_group(
                 device,
                 &resources.frame_layout,
                 &resources.uniform,
                 scene.scene_depth,
             );
-            resources.depth_view = scene.scene_depth.clone();
+            resources.frame = Some((scene.scene_depth.clone(), group));
+        }
+    }
+
+    /// Lets go of the scene depth unless it is `current`. The renderer replaces it when the
+    /// view changes size, and the next quad binds the new one.
+    pub(crate) fn release_depth(&mut self, current: Option<&TextureView>) {
+        if let Some(resources) = &mut self.resources {
+            resources
+                .frame
+                .take_if(|(depth, _)| Some(&*depth) != current);
         }
     }
 
@@ -706,7 +718,8 @@ impl Batch {
         pass.set_pipeline(
             &pipelines.as_ref().expect("uploaded shader")[usize::from(key.projected)],
         );
-        pass.set_bind_group(0, &r.frame, &[]);
+        let (_, frame) = r.frame.as_ref().expect("bound frame inputs");
+        pass.set_bind_group(0, frame, &[]);
         pass.set_bind_group(1, texture.group.as_ref().expect("uploaded image"), &[]);
         // Slice the instance vertex stream so WebGL2 never needs base-instance.
         let stride = size_of::<Vertex>() as u64;
@@ -730,6 +743,7 @@ impl PassContributor for Warmup<'_> {
     fn prepare_scene(&mut self, gpu: &GpuCx<'_>, frame: &FrameGpu<'_>, scene: &SceneGpu<'_>) {
         let batch = &mut self.0;
         batch.clear();
+        batch.release_depth(Some(scene.scene_depth));
         batch.ensure_resources(gpu, scene);
         let view = View::new(frame.view_projection, scene.view);
         batch.push(Quad::default(), &view);
@@ -871,8 +885,7 @@ impl Resources {
             vfx_capture_depth: scene.vfx_capture_depth,
             uniform: uniform.clone(),
             vertices,
-            frame: frame_group(device, &frame_layout, &uniform, scene.scene_depth),
-            depth_view: scene.scene_depth.clone(),
+            frame: None,
             frame_layout,
             image_layout,
             pipeline_layout,
@@ -1191,6 +1204,82 @@ mod tests {
             (after.passes, after.draws, after.uploads.instance_bytes),
             (live.passes, live.draws, live.uploads.instance_bytes)
         );
+        Ok(())
+    }
+
+    fn scene_depth(device: &Device) -> TextureView {
+        device
+            .create_texture(&TextureDescriptor {
+                label: None,
+                size: Extent3d::default(),
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: TextureDimension::D2,
+                format: TextureFormat::Rgba8Unorm,
+                usage: TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
+            .create_view(&Default::default())
+    }
+
+    /// Uploads this frame's quads for a view with the given scene depth.
+    fn prepare(fx: &mut Vfx, gpu: &GpuCx<'_>, scene_depth: &TextureView) {
+        fx.prepare_scene(
+            gpu,
+            &FrameGpu {
+                time: Default::default(),
+                size: [1; 2],
+                scene: &Scene::default(),
+                palettes: &PaletteArena::new(1, 1),
+                view_projection: Mat4::IDENTITY,
+                view: None,
+                eye: None,
+                render_scale: 1.0,
+            },
+            &SceneGpu {
+                sun: Default::default(),
+                points: &[],
+                cones: &[],
+                preset: Preset::Medium,
+                depth_format: TextureFormat::Depth32Float,
+                scene_depth,
+                vfx_capture_depth: None,
+                size: [1; 2],
+                view: None,
+            },
+        );
+    }
+
+    #[test]
+    fn an_old_scene_depth_goes_without_a_new_quad() -> Result<(), Error> {
+        let instance = Instance::default();
+        let Ok(adapter) =
+            pollster::block_on(instance.request_adapter(&RequestAdapterOptions::default()))
+        else {
+            skip("no GPU adapter for the scene depth test");
+            return Ok(());
+        };
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&DeviceDescriptor::default()))?;
+        let gpu = GpuCx::new(&device, &queue);
+        let mut fx = Vfx::default();
+        let held = |fx: &Vfx| {
+            let resources = fx.batch.resources.as_ref().unwrap();
+            resources.frame.as_ref().map(|(depth, _)| depth.clone())
+        };
+        let first = scene_depth(&device);
+        fx.frame_quads.push(Quad::default());
+        prepare(&mut fx, &gpu, &first);
+        assert_eq!(held(&fx), Some(first));
+
+        fx.frame_quads.clear();
+        fx.batch.clear();
+        let second = scene_depth(&device);
+        prepare(&mut fx, &gpu, &second);
+        assert_eq!(held(&fx), None, "nothing keeps the old depth");
+        fx.frame_quads.push(Quad::default());
+        prepare(&mut fx, &gpu, &second);
+        assert_eq!(held(&fx), Some(second));
         Ok(())
     }
 

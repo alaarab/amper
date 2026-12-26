@@ -16,6 +16,8 @@ change a JSON key.
 - A `SceneBatch` of water keeps its graphics pipeline when the window size changes, and the pipeline statistics count
   it.
 - The buffers for diffuse scattering are freed after 60 frames in which nothing scatters light.
+- When one GPU particle emitter ends, the others keep their buffers.
+- Effects no longer hold the scene depth of an old window size when none is on screen.
 
 ## [0.3.25] - 2026-12-26
 

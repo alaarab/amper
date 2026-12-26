@@ -1855,6 +1855,7 @@ impl amper_render::PassContributor for Vfx {
         scene: &amper_render::SceneGpu<'_>,
     ) -> FrameUploads {
         self.compute.begin(gpu.device, scene.preset);
+        self.batch.release_depth(Some(scene.scene_depth));
         if self.frame_quads.is_empty()
             && self.frame_telegraphs.is_empty()
             && self.instances.is_empty()

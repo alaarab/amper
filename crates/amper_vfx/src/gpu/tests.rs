@@ -373,6 +373,83 @@ fn mesh_gradient_and_death_on_device() -> Result<(), Error> {
     Ok(())
 }
 
+fn view_depth(device: &Device) -> TextureView {
+    device
+        .create_texture(&TextureDescriptor {
+            label: None,
+            size: Extent3d::default(),
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::R32Float,
+            usage: TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        })
+        .create_view(&Default::default())
+}
+
+fn view_scene(scene_depth: &TextureView) -> SceneGpu<'_> {
+    SceneGpu {
+        sun: Default::default(),
+        points: &[],
+        cones: &[],
+        preset: Preset::High,
+        depth_format: TextureFormat::Depth32Float,
+        scene_depth,
+        vfx_capture_depth: None,
+        size: [1, 1],
+        view: None,
+    }
+}
+
+#[test]
+fn emitters_keep_their_storage_when_an_earlier_one_ends() -> Result<(), Error> {
+    let instance = Instance::default();
+    let Ok(adapter) =
+        pollster::block_on(instance.request_adapter(&RequestAdapterOptions::default()))
+    else {
+        assert!(std::env::var_os("CI").is_none());
+        return Ok(());
+    };
+    let (device, queue) = pollster::block_on(adapter.request_device(&DeviceDescriptor::default()))?;
+    let gpu = GpuCx::new(&device, &queue);
+    let depth = view_depth(&device);
+    let scene = view_scene(&depth);
+    let mut fx = effect(1, false)?;
+    let layers = [100, 200, 300].map(|n| serde_json::json!({"burst": {"count": n, "gpu": {}}}));
+    let recipe = serde_json::json!({
+        "recipe": "mist", "life": 2, "anchor": "point", "priority": "ambient", "clock": "world",
+        "layers": layers
+    });
+    let recipe = serde_json::to_vec(&recipe)?;
+    fx.load_recipes(&DataPath::from_bytes("mist.json", recipe, 0))?;
+    let pos = Vec3::Z * 0.5;
+    let handle = fx.spawn(
+        fx.recipe("mist").unwrap(),
+        Anchor::Point(pos),
+        &Default::default(),
+    );
+    fx.instances.get_mut(handle).unwrap().resolved = Some(Anchored::point(pos));
+    let view = crate::batch::View::new(Mat4::IDENTITY, None);
+    let mut upload = |ended: usize| {
+        fx.compute.begin(&device, scene.preset);
+        fx.build_quads(&view, scene.preset);
+        let counts: Vec<_> = fx.compute.jobs.iter().map(|job| job.count).collect();
+        assert_eq!(counts, [100, 200, 300]);
+        fx.compute.jobs.drain(..ended);
+        fx.compute.upload(&gpu, &scene, &[]);
+        let slots = &fx.compute.resources.as_ref().unwrap().slots;
+        slots
+            .iter()
+            .map(|slot| slot.particles.clone())
+            .collect::<Vec<_>>()
+    };
+    let all = upload(0);
+    assert!(upload(1) == all[1..], "the other two keep theirs");
+    assert_eq!(upload(0).len(), 3);
+    Ok(())
+}
+
 #[test]
 fn paused_birth_keeps_its_first_pose() {
     let layer = crate::recipe::QuadLayer {
