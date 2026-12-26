@@ -366,8 +366,8 @@ pub fn headless<G: amper_client::app::Game>(
                 create(req)?
             }
         };
-        // A setup that stopped halfway may have sent keys or pointer events. They wait for the next
-        // step, and no reset can take them back, so its client is not kept either.
+        // A setup that stopped halfway may have sent keys or pointer events to the interface. They
+        // wait for the next step, and `Headless` cannot drop them, so its client goes too.
         setup(&mut client, req)?;
         for _ in 0..req.frames {
             client
@@ -417,6 +417,25 @@ mod tests {
         // Without a GPU the frames run and the screenshot fails.
         for requests in 1..=2 {
             assert!(render(&sample()).is_err());
+            assert_eq!(created.get(), requests);
+        }
+
+        // Keys of a setup that stopped halfway must not reach the next request.
+        created.set(0);
+        let mut render = headless(
+            |_| {
+                created.set(created.get() + 1);
+                headless::Headless::new(headless::HeadlessConfig::default(), |_| Ok(Empty))
+                    .map_err(|e| io::Error::other(e.to_string()))
+            },
+            |client, _| {
+                client.type_text("a");
+                Err(io::Error::other("unknown screen"))
+            },
+        );
+        for requests in 1..=2 {
+            let error = render(&sample()).unwrap_err();
+            assert_eq!(error.to_string(), "unknown screen");
             assert_eq!(created.get(), requests);
         }
     }
