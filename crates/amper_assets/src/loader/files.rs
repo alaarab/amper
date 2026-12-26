@@ -190,6 +190,13 @@ impl Files {
         self.source_bytes.get()
     }
 
+    /// Whether a requested file has yet to arrive.
+    pub(super) fn is_loading(&self) -> bool {
+        self.slots
+            .values()
+            .any(|slot| matches!(slot, FileSlot::Loading { .. }))
+    }
+
     pub(super) fn poll(&mut self) {
         while let Ok(Completed { index, result, .. }) = self.receive.try_recv() {
             if let Some(slot @ FileSlot::Loading { .. }) = self.slots.get_mut(&index) {

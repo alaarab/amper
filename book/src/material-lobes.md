@@ -22,6 +22,8 @@ A candle material can start this small.
 
 Set `coat_normal_texture` beside `base_color`. It takes a project-relative path. The importer stores the base and coat XY pairs together at the base resolution or higher. Both use the same UVs. Use matching dimensions to keep fine detail.
 
+A tint-only material variant keeps both normals. If a variant replaces the normal map, the replacement material determines whether the map also supplies a coat normal.
+
 Set `scattering_radius` from 0 to 1 metre. The default is 0.065. Set `wax_mix` to 0 for skin, 1 for wax or 2 for marble.
 
 Other keys inside `lobes` are `clearcoat`, `coat_roughness`, `coat_x`, `coat_y`, `anisotropy` and `flow_degrees`. Set `transmission_depth` between 0 and 1 metre. Set `mask_albedo_alpha` to true to use the mask. Strengths run from 0 to 1. Normal offsets run from −1 to 1. The direct coat highlight uses at least 0.06 roughness. Use consistent mesh tangents for brushed metal. Mirrored UVs reverse the bitangent. A degenerate tangent falls back to a perpendicular axis. Turn Flow by 90 degrees for the opposite brushing direction. Omit the whole object to turn the features off.

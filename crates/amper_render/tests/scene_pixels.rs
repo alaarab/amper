@@ -253,6 +253,42 @@ fn ground(look: Look) -> Scene {
 }
 
 #[test]
+fn renderer_lighting_fills_in_for_the_scene_and_clears_to_setup() -> Result<(), Error> {
+    use amper_render::{FrameInputs, LightingFrame};
+
+    let (device, queue) = device()?;
+    let gpu = GpuCx::new(&device, &queue);
+    let inputs = |color| {
+        let mut lighting = LightingFrame::default();
+        lighting.sun.color = color;
+        FrameInputs {
+            lighting: Some(lighting),
+            ..Default::default()
+        }
+    };
+    let mut setup = setup();
+    setup.frame_inputs = inputs(Vec3::X);
+    let mut renderer = Renderer::new(&gpu, FORMAT, Preset::Medium, &setup)?;
+    let mut scene = ground(Look::default());
+    let center = |renderer: &mut Renderer, scene: &Scene| -> Result<_, Error> {
+        Ok(at(&frame(&gpu, renderer, scene, 0.)?, 0, 0))
+    };
+    let original = center(&mut renderer, &scene)?;
+    assert!(original[0] > original[1]);
+    renderer.set_frame_inputs(inputs(Vec3::Y))?;
+    let updated = center(&mut renderer, &scene)?;
+    assert!(updated[1] > updated[0]);
+    scene.set_frame_inputs(inputs(Vec3::Z));
+    let own = center(&mut renderer, &scene)?;
+    assert!(own[2] > own[1]);
+    scene.set_frame_inputs(FrameInputs::default());
+    assert_eq!(center(&mut renderer, &scene)?, updated);
+    renderer.set_frame_inputs(FrameInputs::default())?;
+    assert_eq!(center(&mut renderer, &scene)?, original);
+    Ok(())
+}
+
+#[test]
 fn sun_toward_y_lights_an_upward_quad() -> Result<(), Error> {
     let (device, queue) = device()?;
     let gpu = GpuCx::new(&device, &queue);
@@ -1720,11 +1756,16 @@ fn pbr_normal_uses_its_own_uv_wrap_and_scale() -> Result<(), Error> {
     let flat = linear_strip(&pbr_panel(&gpu, model.clone(), 0., 1.)?, 0)[0];
     model.materials[0].normal_scale = 1.;
     model.materials[0].normal_texture.as_mut().unwrap().wrap = [Wrap::Repeat; 2];
-    let repeated = linear_strip(&pbr_panel(&gpu, model, 0., 1.)?, 0)[0];
+    let repeated = linear_strip(&pbr_panel(&gpu, model.clone(), 0., 1.)?, 0)[0];
     assert!(
         flat > 70. && tilted < 20. && (flat - repeated).abs() < 2.,
         "{flat} {tilted} {repeated}"
     );
+    // Clamping to 1 before wrapping also picks the first texel at 1.25.
+    let primitive = &mut model.meshes[0].primitives[0];
+    primitive.uv1.as_mut().unwrap().fill([1.75, 0.]);
+    let second = linear_strip(&pbr_panel(&gpu, model, 0., 1.)?, 0)[0];
+    assert!((tilted - second).abs() < 2., "{tilted} {second}");
     Ok(())
 }
 
@@ -2180,8 +2221,10 @@ fn lobe_frames(measure: bool) -> Result<(), Error> {
                 Vec3::new(0.45, 1., 0.2)
             }),
         );
+        let white = (name == "coat_map")
+            .then(|| setup.register_material_variant(amper_render::MaterialVariant::default()));
         let mut renderer = Renderer::new(&gpu, FORMAT, preset, &setup)?;
-        let draw = |renderer: &mut Renderer, angle| {
+        let draw = |renderer: &mut Renderer, angle, variant| {
             let mut scene = Scene::default();
             let transform = if candle {
                 Affine3A::from_scale_rotation_translation(
@@ -2196,7 +2239,8 @@ fn lobe_frames(measure: bool) -> Result<(), Error> {
                     Vec3::ZERO,
                 )
             };
-            scene.mesh(BALL, transform, &Look::default());
+            let look = Look::default();
+            scene.mesh_variant(BALL, Lod::Lod0, transform, &look, look.payload(), variant);
             if candle {
                 for (id, width, height, z) in
                     [(UNIT, 0.045, 0.24, -0.47), (CARD, 0.145, 0.34, -0.71)]
@@ -2233,16 +2277,16 @@ fn lobe_frames(measure: bool) -> Result<(), Error> {
                 frame(&gpu, renderer, &scene, 0.)
             }
         };
-        let a = draw(&mut renderer, 0.)?;
+        let a = draw(&mut renderer, 0., None)?;
         let memory = device.generate_allocator_report();
-        let b = draw(&mut renderer, std::f32::consts::FRAC_PI_2)?;
+        let b = draw(&mut renderer, std::f32::consts::FRAC_PI_2, None)?;
         if measure {
             let mut frames = [std::time::Duration::ZERO; 5];
             for elapsed in &mut frames {
                 #[allow(clippy::disallowed_methods, reason = "measure real GPU readback time")]
                 // wall-clock: real time for opt-in GPU measurement
                 let start = std::time::Instant::now();
-                let _ = draw(&mut renderer, 0.)?;
+                let _ = draw(&mut renderer, 0., None)?;
                 *elapsed = start.elapsed();
             }
             frames.sort();
@@ -2261,6 +2305,9 @@ fn lobe_frames(measure: bool) -> Result<(), Error> {
         }
         if let (Some(before), Some(after)) = (memory, device.generate_allocator_report()) {
             assert!(after.total_allocated_bytes <= before.total_allocated_bytes + 1024 * 1024);
+        }
+        if let Some(white) = white {
+            assert_eq!(a, draw(&mut renderer, 0., Some(white))?);
         }
         if let Some(dir) = std::env::var_os("AMPER_LOBE_CAPTURE") {
             for (i, pixels) in [&a, &b].iter().enumerate() {
@@ -3218,6 +3265,77 @@ fn read_targets<const N: usize>(
         encoder.write_header()?.write_image_data(&pixels)?;
     }
     Ok(pixels)
+}
+
+#[test]
+fn capture_classes_and_effects_share_the_scene_clip() -> Result<(), Error> {
+    let (device, queue) = device()?;
+    let gpu = GpuCx::new(&device, &queue);
+    let mut setup = RenderSetup::default();
+    setup.register_model(GROUND, primitives::plane());
+    setup.set_capture_class(GROUND, [255, 0, 0]);
+    setup.enable_vfx_capture();
+    let mut module = primitives::unlit_material([1.; 3]);
+    // The same white quad writes effect coverage into green over its red class.
+    module.passes.push(MaterialPass {
+        cull: None,
+        color_write: ColorWrites::GREEN,
+        ..MaterialPass::new(
+            MaterialPhase::VfxCoverage,
+            "mesh_vertex",
+            Some("primitive_unlit"),
+        )
+    });
+    setup.set_material_module(GROUND, module);
+    let mut renderer = Renderer::new(&gpu, FORMAT, Preset::High, &setup)?;
+    renderer.set_main_view_scale(Some(0.5));
+    let mut scene = ground(Look::default());
+    scene.viewport_clip = Some([0., 0., 0.5, 1.]);
+    frame(&gpu, &mut renderer, &scene, 0.)?;
+
+    let mask = renderer.capture_mask().expect("class mask");
+    assert_eq!(mask.width(), SIDE / 2);
+    let encoder = device.create_command_encoder(&Default::default());
+    let bytes = read_targets(&device, &queue, encoder, [mask])?;
+    for x in 0..mask.width() {
+        let i = ((mask.height() / 2 * SIDE + x) * 4) as usize;
+        let expected = if x < mask.width() / 2 {
+            [255, 255, 0]
+        } else {
+            [0; 3]
+        };
+        assert_eq!(&bytes[i..i + 3], &expected, "column {x}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_debug_view_returns_no_capture_mask() -> Result<(), Error> {
+    use amper_render::DebugView;
+
+    let (device, queue) = device()?;
+    let gpu = GpuCx::new(&device, &queue);
+    let mut setup = RenderSetup::default();
+    setup.register_model(GROUND, primitives::plane());
+    setup.set_capture_class(GROUND, [255, 0, 0]);
+    let mut renderer = Renderer::new(&gpu, FORMAT, Preset::High, &setup)?;
+    let mut scene = ground(Look::default());
+    for view in [
+        DebugView::Off,
+        DebugView::Albedo,
+        DebugView::Off,
+        DebugView::ShadowMap0,
+        DebugView::Off,
+    ] {
+        scene.set_debug_view(view);
+        frame(&gpu, &mut renderer, &scene, 0.)?;
+        assert_eq!(
+            renderer.capture_mask().is_some(),
+            view == DebugView::Off,
+            "{view:?}"
+        );
+    }
+    Ok(())
 }
 
 #[test]

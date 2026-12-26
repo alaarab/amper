@@ -1000,21 +1000,26 @@ pub struct CameraEffects {
 /// transparency so those passes see ordinary opaque colour and coverage.
 pub(crate) struct Diffusion {
     pub temp: TextureView,
+    pub view: TextureView,
+    pub pipelines: DiffusionPipelines,
+    pub inputs: Option<[BindGroup; 2]>,
+    /// Frames since something last scattered light.
+    idle: u32,
+}
+
+/// The two directional blur passes. They do not depend on the size, so a renderer makes them
+/// once, when something first scatters light.
+#[derive(Clone)]
+pub(crate) struct DiffusionPipelines {
+    layout: BindGroupLayout,
     vertical_layout: BindGroupLayout,
     pub horizontal: RenderPipeline,
-    pub view: TextureView,
-    pub pipeline: RenderPipeline,
-    layout: BindGroupLayout,
-    pub inputs: Option<[BindGroup; 2]>,
+    pub vertical: RenderPipeline,
 }
+
 impl Diffusion {
-    /// Creates the High-tier diffuse lighting targets and the two directional blur passes.
-    pub fn new(
-        ctx: crate::pipeline_stats::PipelineCtx<'_>,
-        size: [u32; 2],
-        preserve_tags: bool,
-    ) -> Self {
-        let device = ctx.device;
+    /// Creates the High-tier diffuse lighting targets for a view of this size.
+    pub fn new(device: &Device, size: [u32; 2], pipelines: &DiffusionPipelines) -> Self {
         let preset = Preset::High;
         let view = crate::renderer::target(
             device,
@@ -1032,6 +1037,70 @@ impl Diffusion {
             1,
             TextureUsages::TEXTURE_BINDING,
         );
+        Self {
+            temp,
+            view,
+            pipelines: pipelines.clone(),
+            inputs: None,
+            idle: 0,
+        }
+    }
+
+    /// Notes whether this frame scatters light. False once enough frames did not, when the
+    /// targets are only in the way.
+    pub fn in_use(&mut self, scatters: bool) -> bool {
+        const REST_FRAMES: u32 = 60;
+        self.idle = if scatters { 0 } else { self.idle + 1 };
+        self.idle < REST_FRAMES
+    }
+
+    /// Binds the scene's colour, samples and depth again after one of them changed.
+    pub fn bind(
+        &mut self,
+        device: &Device,
+        color: &TextureView,
+        samples: &TextureView,
+        depth: &TextureView,
+        frame: BindingResource,
+    ) {
+        let bind = device.create_bind_group(&BindGroupDescriptor {
+            label: Some("diffusion inputs"),
+            layout: &self.pipelines.layout,
+            entries: &[
+                view_entry(0, color),
+                view_entry(5, samples),
+                view_entry(1, &self.view),
+                view_entry(3, depth),
+                BindGroupEntry {
+                    binding: 4,
+                    resource: frame.clone(),
+                },
+            ],
+        });
+        let vertical_bind = device.create_bind_group(&BindGroupDescriptor {
+            label: Some("vertical diffusion"),
+            layout: &self.pipelines.vertical_layout,
+            entries: &[
+                view_entry(0, color),
+                view_entry(1, &self.view),
+                view_entry(2, &self.temp),
+                view_entry(3, depth),
+                BindGroupEntry {
+                    binding: 4,
+                    resource: frame,
+                },
+            ],
+        });
+        self.inputs = Some([bind, vertical_bind]);
+    }
+}
+
+impl DiffusionPipelines {
+    /// Compiles both passes. With `preserve_tags` the second leaves the alpha channel alone,
+    /// where the samples carry reflection tags.
+    pub fn new(ctx: crate::pipeline_stats::PipelineCtx<'_>, preserve_tags: bool) -> Self {
+        let device = ctx.device;
+        let preset = Preset::High;
         let depth_entry = entry(
             3,
             ShaderStages::FRAGMENT,
@@ -1093,53 +1162,10 @@ impl Diffusion {
             )
         };
         Self {
-            view,
             horizontal: filter("horizontal_scene", &layout, 1),
-            pipeline: filter("diffuse_scene", &vertical_layout, preset.samples()),
-            vertical_layout,
-            temp,
+            vertical: filter("diffuse_scene", &vertical_layout, preset.samples()),
             layout,
-            inputs: None,
+            vertical_layout,
         }
-    }
-
-    /// Binds the scene's colour, samples and depth again after one of them changed.
-    pub fn bind(
-        &mut self,
-        device: &Device,
-        color: &TextureView,
-        samples: &TextureView,
-        depth: &TextureView,
-        frame: BindingResource,
-    ) {
-        let bind = device.create_bind_group(&BindGroupDescriptor {
-            label: Some("diffusion inputs"),
-            layout: &self.layout,
-            entries: &[
-                view_entry(0, color),
-                view_entry(5, samples),
-                view_entry(1, &self.view),
-                view_entry(3, depth),
-                BindGroupEntry {
-                    binding: 4,
-                    resource: frame.clone(),
-                },
-            ],
-        });
-        let vertical_bind = device.create_bind_group(&BindGroupDescriptor {
-            label: Some("vertical diffusion"),
-            layout: &self.vertical_layout,
-            entries: &[
-                view_entry(0, color),
-                view_entry(1, &self.view),
-                view_entry(2, &self.temp),
-                view_entry(3, depth),
-                BindGroupEntry {
-                    binding: 4,
-                    resource: frame,
-                },
-            ],
-        });
-        self.inputs = Some([bind, vertical_bind]);
     }
 }

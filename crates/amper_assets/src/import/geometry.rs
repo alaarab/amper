@@ -13,6 +13,7 @@ pub(super) fn meshes<'a>(
 ) -> Result<(Vec<Mesh>, bool), Error> {
     let mut meshes = Vec::new();
     let mut authored = false;
+    let mut remaining = crate::pack::MAX_DECODED_SIZE;
     for &index in &nodes.active {
         let node = &nodes.by_index[index];
         let Some(mesh) = node.mesh() else { continue };
@@ -35,7 +36,7 @@ pub(super) fn meshes<'a>(
         let primitives = mesh
             .primitives()
             .map(|primitive| {
-                read_primitive(primitive, joints, materials, data.clone())
+                read_primitive(primitive, joints, materials, data.clone(), &mut remaining)
                     .map_err(|err| -> Error { format!("mesh node {index} ({name}): {err}").into() })
             })
             .collect::<Result<Vec<_>, _>>()?;
@@ -54,11 +55,58 @@ fn parse_lod(name: &str) -> Option<u8> {
     name.rsplit_once("_LOD")?.1.parse().ok()
 }
 
+// An empty selection means the original order and all vertices. Otherwise
+// number the referenced vertices in accessor order, independent of draw order.
+fn compact_indices(indices: &mut [u32], count: usize) -> Result<Vec<usize>, Error> {
+    let mut remap = vec![u32::MAX; count];
+    let mut used = 0;
+    for &index in indices.iter() {
+        let slot = remap
+            .get_mut(index as usize)
+            .ok_or("invalid triangle indices")?;
+        if *slot == u32::MAX {
+            *slot = 0;
+            used += 1;
+        }
+    }
+    if used == count {
+        return Ok(Vec::new());
+    }
+    let mut selection = Vec::with_capacity(used);
+    for (index, slot) in remap.iter_mut().enumerate() {
+        if *slot != u32::MAX {
+            *slot = selection.len() as u32;
+            selection.push(index);
+        }
+    }
+    for index in indices {
+        *index = remap[*index as usize];
+    }
+    Ok(selection)
+}
+
+fn select<T: Copy>(values: Vec<T>, selection: &[usize]) -> Vec<T> {
+    if selection.is_empty() {
+        values
+    } else {
+        selection.iter().map(|&i| values[i]).collect()
+    }
+}
+
+fn charge(remaining: &mut usize, count: usize, stride: usize) -> Result<(), Error> {
+    *remaining = count
+        .checked_mul(stride)
+        .and_then(|bytes| remaining.checked_sub(bytes))
+        .ok_or("glTF geometry exceeds the decoded size limit")?;
+    Ok(())
+}
+
 fn read_primitive<'a>(
     source: gltf::Primitive<'a>,
     joints: usize,
     materials: &[Material],
     data: impl Fn(usize) -> Option<&'a [u8]> + Clone,
+    remaining: &mut usize,
 ) -> Result<Primitive, Error> {
     if source.mode() != Mode::Triangles || source.morph_targets().len() > 0 {
         return Err("expected triangles without morph targets".into());
@@ -70,29 +118,46 @@ fn read_primitive<'a>(
         return Err("more than four influences per vertex".into());
     }
     let reader = source.reader(|buffer| data(buffer.index()));
-    let positions: Vec<_> = reader
-        .read_positions()
-        .ok_or("missing mesh positions")?
-        .map(Vec3::from_array)
-        .collect();
-    let count = positions.len();
-    if count == 0 || positions.iter().any(|p| !p.is_finite()) {
-        return Err("empty or invalid mesh positions".into());
-    }
-    let indices: Vec<u32> = reader.read_indices().map_or_else(
-        || u32::try_from(count).map(|n| (0..n).collect()),
-        |i| Ok(i.into_u32().collect()),
-    )?;
-    if indices.is_empty()
-        || !indices.len().is_multiple_of(3)
-        || indices.iter().any(|&index| index as usize >= count)
-    {
+    let positions = reader.read_positions().ok_or("missing mesh positions")?;
+    let original = positions.len();
+    // Even compact indices need two bytes each. Check before widening the accessor.
+    let index_count = source.indices().map_or(original, |a| a.count());
+    charge(remaining, index_count, size_of::<u16>())?;
+    let (indices, selection) = if let Some(indices) = reader.read_indices() {
+        let mut indices: Vec<_> = indices.into_u32().collect();
+        let selection = compact_indices(&mut indices, original)?;
+        (indices, selection)
+    } else {
+        ((0..u32::try_from(original)?).collect(), Vec::new())
+    };
+    if indices.is_empty() || indices.len() != index_count || !indices.len().is_multiple_of(3) {
         return Err("invalid triangle indices".into());
     }
-    let normals = reader
-        .read_normals()
-        .map(|n| n.map(Vec3::from_array).collect())
-        .unwrap_or_else(|| generate_normals(&positions, &indices));
+    let count = if selection.is_empty() {
+        original
+    } else {
+        selection.len()
+    };
+    charge(remaining, count, size_of::<Vertex>())?;
+    let short = count <= usize::from(u16::MAX) + 1;
+    if !short {
+        charge(remaining, index_count, size_of::<u32>() - size_of::<u16>())?;
+    }
+
+    let positions: Vec<_> = positions.map(Vec3::from_array).collect();
+    if positions.len() != original || positions.iter().any(|p| !p.is_finite()) {
+        return Err("empty or invalid mesh positions".into());
+    }
+    let positions = select(positions, &selection);
+    let normals = if let Some(normals) = reader.read_normals() {
+        let normals: Vec<_> = normals.map(Vec3::from_array).collect();
+        if normals.len() != original {
+            return Err("invalid mesh normals or texture coordinates".into());
+        }
+        select(normals, &selection)
+    } else {
+        generate_normals(&positions, &indices)
+    };
     let uv0 = reader
         .read_tex_coords(0)
         .map(|uv| uv.into_f32().map(Vec2::from_array).collect::<Vec<_>>());
@@ -103,13 +168,17 @@ fn read_primitive<'a>(
         n.is_finite() && n.length_squared() > 0.0
     }) || uv0
         .as_ref()
-        .is_some_and(|uv| !valid_attribute(uv, count, |uv| uv.is_finite()))
-        || uv1
-            .as_ref()
-            .is_some_and(|uv| !valid_attribute(uv, count, |uv| Vec2::from_array(*uv).is_finite()))
+        .is_some_and(|uv| !valid_attribute(uv, original, |uv| uv.is_finite()))
+        || uv1.as_ref().is_some_and(|uv| {
+            !valid_attribute(uv, original, |uv| Vec2::from_array(*uv).is_finite())
+        })
     {
         return Err("invalid mesh normals or texture coordinates".into());
     }
+    if uv1.is_some() {
+        charge(remaining, count, size_of::<[f32; 2]>())?;
+    }
+    let uv1 = uv1.map(|uv| select(uv, &selection));
     let material = source.material().index().map(|index| index as u32);
     let mut tangent_uv = None;
     if let Some(m) = material.map(|index| &materials[index as usize]) {
@@ -137,9 +206,15 @@ fn read_primitive<'a>(
         }
         tangent_uv = m.normal_texture.map(|texture| texture.uv_set);
     }
-    let uv0 = uv0.unwrap_or_else(|| vec![Vec2::ZERO; count]);
+    let uv0 = uv0
+        .map(|uv| select(uv, &selection))
+        .unwrap_or_else(|| vec![Vec2::ZERO; count]);
     let tangents = if let Some(tangent) = reader.read_tangents() {
-        tangent.map(Vec4::from_array).collect()
+        let tangents: Vec<_> = tangent.map(Vec4::from_array).collect();
+        if tangents.len() != original {
+            return Err("invalid tangents".into());
+        }
+        select(tangents, &selection)
     } else if let Some(uv_set) = tangent_uv {
         let uv1 = uv1.as_ref().map(|uv| bytemuck::cast_slice(uv));
         let uv = if uv_set == 0 {
@@ -168,29 +243,31 @@ fn read_primitive<'a>(
             _ => None,
         })
     {
+        charge(remaining, count, size_of::<[u8; 4]>())?;
         let values: Vec<_> = reader
             .read_colors(set)
             .ok_or("invalid color accessor")?
             .into_rgba_f32()
             .map(|rgba| rgba.map(unorm8))
             .collect();
-        if values.len() != count || set as usize != colors.len() {
+        if values.len() != original || set as usize != colors.len() {
             return Err("invalid vertex color sets".into());
         }
-        colors.push(values);
+        colors.push(select(values, &selection));
     }
 
     let skin = match (reader.read_joints(0), reader.read_weights(0), joints) {
         (Some(bones), Some(weights), 1..) => {
             let bones = bones.into_u16();
             let weights = weights.into_f32();
-            if bones.len() != count || weights.len() != count {
+            if bones.len() != original || weights.len() != original {
                 return Err("skin influence count does not match vertex count".into());
             }
-            bones
+            let skin = bones
                 .zip(weights)
                 .map(|(bones, weights)| influences(bones, weights, joints))
-                .collect::<Result<Vec<_>, _>>()?
+                .collect::<Result<Vec<_>, _>>()?;
+            select(skin, &selection)
         }
         (None, None, 0) => vec![([0; 4], [0; 4]); count],
         _ => return Err("mesh has inconsistent skinning attributes".into()),
@@ -223,7 +300,7 @@ fn read_primitive<'a>(
             )
         })
         .collect();
-    let indices = if indices.iter().all(|&i| u16::try_from(i).is_ok()) {
+    let indices = if short {
         Indices::U16(indices.into_iter().map(|i| i as u16).collect())
     } else {
         Indices::U32(indices)
@@ -327,4 +404,39 @@ fn influences(
 
 fn unorm8(value: f32) -> u8 {
     (value.clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repeated_primitives_share_the_decoded_byte_limit() {
+        let gltf = gltf::Gltf::from_slice(br#"{
+            "asset":{"version":"2.0"},
+            "buffers":[{"uri":"mesh.bin","byteLength":36}],
+            "bufferViews":[{"buffer":0,"byteLength":36}],
+            "accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[0,0,0]}],
+            "meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}]
+        }"#).unwrap();
+        let mesh = gltf.document.meshes().next().unwrap();
+        let bytes = [0_u8; 36];
+        let mut remaining = 2 * (3 * size_of::<Vertex>() + 3 * size_of::<u16>()) - 1;
+        let mut read = || {
+            read_primitive(
+                mesh.primitives().next().unwrap(),
+                0,
+                &[],
+                |_| Some(bytes.as_slice()),
+                &mut remaining,
+            )
+        };
+        read().unwrap();
+        assert!(
+            read()
+                .unwrap_err()
+                .to_string()
+                .contains("decoded size limit")
+        );
+    }
 }

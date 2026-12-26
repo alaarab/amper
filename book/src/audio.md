@@ -36,7 +36,8 @@ shows the current size. Reloading a bank replaces its cues together. A shared
 encoded clip stays available while any cue in the old bank still uses it.
 
 On a memory warning from Android or iOS, the shell drops decoded samples of
-idle on-demand cues, keeping active voices and the configured budget. It
+idle on-demand cues, keeping active voices and the configured budget. It also
+frees the graphics buffers that the next frame can make again. It
 then calls `Game::memory_warning` so you can release optional resources.
 Set `cx.shell.save_settings = true` there to save before the callback returns.
 

@@ -154,7 +154,7 @@ crates/amper_2d/src/navigation.rs hole holes
 crates/amper_nav/examples/doorway.rs lane
 # XR device paths, controller poses and tracked joints.
 book/src/xr.md hand
-crates/amper_xr/examples/grab.rs hand
+crates/amper_xr/examples/grab/demo.rs hand
 crates/amper_xr/src/lib.rs hand
 crates/amper_xr/src/native.rs hand hands
 crates/amper_xr/webxr.mjs hand
