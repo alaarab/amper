@@ -58,6 +58,8 @@ change a JSON key.
 - The renderer reuses one list of visible ranges across instance groups and frames.
 - Instance groups keep finer detail when horizontal or depth changes would move points too far on screen.
 - A model upload now returns an error if a mesh buffer exceeds the device limit.
+- Textures now repeat correctly when the second set of texture coordinates spans multiple tiles.
+- Material variants now preserve the separate clearcoat normal when they inherit a packed normal map.
 
 ## [0.3.25] - 2026-12-26
 
