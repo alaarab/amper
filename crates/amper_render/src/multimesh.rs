@@ -141,6 +141,7 @@ impl MultiMesh {
         })
     }
     /// Errors are cumulative object-space deviations, base first. Only reject fully hidden bounds.
+    /// The height supplies the pixel scale for both axes.
     pub fn visible<'a>(
         &'a self,
         vp: Mat4,
@@ -149,13 +150,13 @@ impl MultiMesh {
         errors: &'a [f32],
         occluded: impl FnMut(&Chunk) -> bool + 'a,
     ) -> impl Iterator<Item = (Range<u32>, usize)> + 'a {
-        visibility(&self.chunks, vp, height, preset, errors, occluded)
+        visibility(&self.chunks, vp, [height; 2], preset, errors, occluded)
     }
 }
-fn visibility<'a>(
+pub(crate) fn visibility<'a>(
     chunks: &'a [Chunk],
     vp: Mat4,
-    height: u32,
+    size: [u32; 2],
     preset: Preset,
     errors: &'a [f32],
     mut occluded: impl FnMut(&Chunk) -> bool + 'a,
@@ -168,18 +169,26 @@ fn visibility<'a>(
         Preset::Medium => 2.,
         Preset::Mobile => 4.,
     };
+    let pixels = size.map(|edge| edge as f32 * 0.5);
+    let fixed =
+        (errors.len() <= 1 || errors.last() == Some(&0.)).then_some(errors.len().saturating_sub(1));
     chunks.iter().filter_map(move |chunk| {
         let c = ((chunk.max + chunk.min) * 0.5).extend(1.);
         let e = ((chunk.max - chunk.min) * 0.5).extend(0.);
         if planes.iter().any(|p| p.dot(c) + p.abs().dot(e) < 0.) || occluded(chunk) {
             return None;
         }
-        let near = (w.dot(c) - w.abs().dot(e)).max(1e-6);
-        let pixels = 0.5 * height as f32 * y.truncate().length() * chunk.scale / near;
-        let lod = errors
-            .iter()
-            .rposition(|err| err * pixels <= budget)
-            .unwrap_or(0);
+        let lod = fixed.unwrap_or_else(|| {
+            let Some(scale) = crate::lod::projected_scale(vp, c.truncate(), e.truncate(), pixels)
+            else {
+                return 0;
+            };
+            let scale = scale * chunk.scale;
+            errors
+                .iter()
+                .rposition(|err| err * scale <= budget)
+                .unwrap_or(0)
+        });
         Some((chunk.range.clone(), lod))
     })
 }
@@ -230,7 +239,18 @@ impl Batch {
         preset: Preset,
         occluded: impl FnMut(&Chunk) -> bool,
     ) {
-        for (range, lod) in visibility(&self.chunks, vp, height, preset, &self.errors, occluded) {
+        self.draw_in(pass, vp, [height; 2], preset, occluded);
+    }
+
+    fn draw_in(
+        &self,
+        pass: &mut RenderPass<'_>,
+        vp: Mat4,
+        size: [u32; 2],
+        preset: Preset,
+        occluded: impl FnMut(&Chunk) -> bool,
+    ) {
+        for (range, lod) in visibility(&self.chunks, vp, size, preset, &self.errors, occluded) {
             // Rebase the slot for WebGL2, which lacks first_instance.
             pass.set_vertex_buffer(
                 1,
@@ -598,7 +618,7 @@ impl crate::PassContributor for SceneBatch {
         pass.set_vertex_buffer(0, self.positions.slice(..));
         pass.set_index_buffer(self.indices.slice(..), IndexFormat::Uint32);
         self.batch
-            .draw(pass, self.view, s.key.0[1], s.key.1, |_| false);
+            .draw_in(pass, self.view, s.key.0, s.key.1, |_| false);
     }
 }
 

@@ -40,7 +40,7 @@ impl Renderer {
                 &mut self.scatter_ranges,
                 entry,
                 frame.view_projection,
-                frame.size[1],
+                frame.size,
                 self.format.preset,
                 distance,
             );
@@ -159,23 +159,26 @@ fn visible_ranges(
     ranges: &mut Vec<(std::ops::Range<u32>, usize)>,
     entry: &Registered,
     vp: Mat4,
-    height: u32,
+    size: [u32; 2],
     preset: Preset,
     distance: Option<(Vec3, f32)>,
 ) {
     ranges.clear();
-    ranges.extend(
-        entry
-            .mesh
-            .visible(vp, height, preset, &entry.errors, |chunk| {
-                distance.is_some_and(|(eye, limit)| {
-                    let nearest = eye.max(chunk.min).min(chunk.max);
-                    eye.distance_squared(nearest) > limit * limit
-                }) || entry.hidden.as_ref().is_some_and(|(camera, hidden)| {
-                    *camera == vp && hidden.contains(&chunk.range.start)
-                })
-            }),
-    );
+    ranges.extend(crate::multimesh::visibility(
+        &entry.mesh.chunks,
+        vp,
+        size,
+        preset,
+        &entry.errors,
+        |chunk| {
+            distance.is_some_and(|(eye, limit)| {
+                let nearest = eye.max(chunk.min).min(chunk.max);
+                eye.distance_squared(nearest) > limit * limit
+            }) || entry.hidden.as_ref().is_some_and(|(camera, hidden)| {
+                *camera == vp && hidden.contains(&chunk.range.start)
+            })
+        },
+    ));
 }
 
 // Keep consecutive cells in one draw. Directional casters can be in
@@ -263,12 +266,19 @@ fn scatter_reuses_visible_ranges_without_keeping_previous_groups() {
     let mut scene = Scene::default();
     for count in [2, 1] {
         let group = Arc::new(MultiMesh::new(vec![item; count], 1., 0.1, 0.));
-        group.submit(&mut scene, ModelId(0), [0., 1., 2.], None);
+        group.submit(&mut scene, ModelId(0), [0., 0.006, 2.], None);
     }
     let mut ranges = Vec::with_capacity(16);
     let storage = ranges.as_ptr();
     for (entry, end) in scene.multimeshes.iter().zip([2, 1]) {
-        visible_ranges(&mut ranges, entry, Mat4::IDENTITY, 100, Preset::High, None);
+        visible_ranges(
+            &mut ranges,
+            entry,
+            Mat4::IDENTITY,
+            [400, 100], // Only the horizontal error exceeds one pixel.
+            Preset::High,
+            None,
+        );
         assert_eq!(ranges, [(0..end, 0)]);
         assert_eq!(ranges.as_ptr(), storage);
     }
