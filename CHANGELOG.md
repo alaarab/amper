@@ -10,6 +10,8 @@ change a JSON key.
 ### Fixed
 
 - In browsers, a model whose streamed data still waits for its turn is no longer downloaded a second time.
+- In browsers other than Safari, assets keep loading during play in a game that nearly fills every frame. Idle time
+  under 2 ms was skipped again and again without an end.
 - Outside browsers, textures that have to be decoded before their upload count with their decoded size in the upload
   budget, so fewer of them load in one frame.
 
