@@ -480,6 +480,9 @@ struct Fading {
     until: f64,
 }
 
+/// How long a one-shot that is playing waits for another device when its own is gone, in seconds.
+const DEVICE_GRACE: f64 = 1.0;
+
 /// How long past its fade a stopped voice may keep its slot when the mixer has not reported the fade finished,
 /// which happens while the device or the browser context is not running.
 const FADE_GRACE: f64 = 0.5;
@@ -736,6 +739,8 @@ pub struct Audio {
     music: [Option<MusicTrack>; 2],
     current_music: Option<usize>,
     score: score::Score,
+    /// Frame-clock time at which the one-shots that wait for another device are stopped. Infinite when none do.
+    cut_at: f64,
     wants_output: bool,
     /// Whether the output is running now, read every frame. It stands still while there is no sound device. The
     /// browser's context starts suspended and can stop again at any time.
@@ -805,6 +810,7 @@ impl Audio {
             music: [None; 2],
             current_music: None,
             score: Default::default(),
+            cut_at: f64::INFINITY,
             wants_output: false,
             ready: false,
             unlocked: false,
@@ -2394,9 +2400,13 @@ impl Audio {
     /// sound device plays. Nothing else decides whether cues reach the mixer.
     ///
     /// Stopping: one-shots are removed, because the mixer would hold them frozen and play them all, late and at
-    /// once, when it runs again; while stopped, new one-shots are dropped and loops and music are held.
+    /// once, when it runs again; while stopped, new one-shots are dropped and loops and music are held. A one-shot that
+    /// a sound device was playing first waits `DEVICE_GRACE` for another one, and goes on there.
     /// Running again: held loops and music start, and loops and music that were playing continue.
     fn output_running(&mut self, running: bool) {
+        if self.now >= self.cut_at {
+            self.cut_one_shots(false);
+        }
         if running == self.ready {
             return;
         }
@@ -2405,6 +2415,7 @@ impl Audio {
         };
         self.ready = running;
         if running {
+            self.cut_at = f64::INFINITY;
             self.unlocked = true;
             drain_pending_cues(&mut self.voices, |voice, sample| {
                 output.start(voice.bus, voice.handle, sample);
@@ -2422,25 +2433,45 @@ impl Audio {
             }
         } else {
             self.score.stopped = Some(self.now);
-            let mut dropped = 0;
-            self.voices.retain(|voice| {
-                if voice.ends_at.is_none() {
-                    return true;
-                }
-                if voice.pending.is_none() {
-                    // The mixer applies this before it renders again, so the cue never sounds late.
-                    output.stop(voice.bus, voice.handle, 0.0);
-                }
-                dropped += 1;
-                false
-            });
-            self.stats.dropped_while_suspended += dropped;
+            #[cfg(not(target_arch = "wasm32"))]
+            let wait = output.can_change();
+            #[cfg(target_arch = "wasm32")]
+            let wait = false;
             // Their fades are not to be heard after the silence either.
             for fading in self.fading.drain(..) {
                 output.stop(fading.bus, fading.handle, STEAL_FADE);
                 self.voices.release(fading.handle.slot());
             }
+            self.cut_one_shots(wait);
         }
+    }
+
+    /// Removes the one-shots of an output that stands still. With `wait`, those the mixer had begun stay until
+    /// `DEVICE_GRACE` has passed.
+    fn cut_one_shots(&mut self, wait: bool) {
+        self.cut_at = if wait {
+            self.now + DEVICE_GRACE
+        } else {
+            f64::INFINITY
+        };
+        let Some(output) = &self.output else {
+            return;
+        };
+        let mut dropped = 0;
+        self.voices.retain(|voice| {
+            if voice.ends_at.is_none()
+                || (wait && voice.pending.is_none() && output.started(voice.bus, voice.handle))
+            {
+                return true;
+            }
+            if voice.pending.is_none() {
+                // The mixer applies this before it renders again, so the cue never sounds late.
+                output.stop(voice.bus, voice.handle, 0.0);
+            }
+            dropped += 1;
+            false
+        });
+        self.stats.dropped_while_suspended += dropped;
     }
 }
 

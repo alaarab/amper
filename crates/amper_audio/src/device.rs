@@ -526,6 +526,12 @@ impl Speaker {
             .store(self.seen.load(Ordering::Relaxed), Ordering::SeqCst);
     }
 
+    /// Whether an interruption stopped the output and it does not play again yet.
+    pub(crate) fn interrupted(&self) -> bool {
+        self.shared.interrupted.load(Ordering::SeqCst)
+            || self.shared.resuming.load(Ordering::SeqCst)
+    }
+
     #[cfg(any(target_os = "ios", test))]
     pub(crate) fn interrupt(&self, interrupted: bool) {
         if self.shared.interrupted.load(Ordering::SeqCst) != interrupted {
@@ -761,6 +767,7 @@ mod tests {
     const BANK: &[u8] = br#"{
         "hum":{"files":["hum.wav"],"bus":"ui","loop":true},
         "shot":{"files":["shot.wav"],"bus":"ui","limit":8},
+        "line":{"files":["line.wav"],"bus":"ui"},
         "theme":{"files":["ramp.wav"],"bus":"music","stream":false}
     }"#;
 
@@ -770,6 +777,12 @@ mod tests {
         audio.enable_driver(Box::new(fake.clone())).unwrap();
         audio
             .load_bank_with(&DataPath::from_bytes("bank.json", BANK, 0), |file| {
+                if file.ends_with("line.wav") {
+                    // Half a second.
+                    let mut line = pcm_wave(24_000, 1);
+                    line[44..].fill(160);
+                    return Ok(line.into());
+                }
                 if !file.ends_with("ramp.wav") {
                     return Ok(level_wave(160));
                 }
@@ -849,6 +862,68 @@ mod tests {
         assert!(audio.has_output());
         assert_eq!(audio.active_voices(Bus::Master), 1);
         same(&fake.loud().unwrap(), &alone);
+    }
+
+    #[test]
+    fn a_one_shot_goes_on_if_a_device_plays_within_a_second() {
+        // The second device plays in time, too late, and in time but with a frame that comes too late.
+        for (plugged, seen, goes_on) in [(0.5, 1.0, true), (1.2, 1.3, false), (0.5, 5.0, false)] {
+            let fake = Fake::with("headset");
+            let mut audio = audio(&fake);
+            play(&mut audio, "line", Emit::Ui);
+            let alone = fake.loud().unwrap();
+            assert!(alone[255] > 0.1);
+            fake.unplug();
+            // These never reached the lost device, and must not start late.
+            for _ in 0..3 {
+                play(&mut audio, "shot", Emit::Ui);
+            }
+            frame(&mut audio, 0.1);
+            assert!(!audio.has_output());
+            assert_eq!(audio.active_voices(Bus::Master), 1);
+            let shot = audio.sound("shot").unwrap();
+            assert!(audio.play(shot, Emit::Ui, &PlayParams::default()).is_none());
+            assert_eq!(audio.stats().dropped_while_suspended, 4);
+            check(&mut audio);
+            frame(&mut audio, plugged);
+            fake.plug("speaker", 48_000);
+            check(&mut audio);
+            frame(&mut audio, seen);
+            assert!(audio.has_output());
+            assert_eq!(audio.active_voices(Bus::Master), usize::from(goes_on));
+            let heard = fake.loud().unwrap();
+            if goes_on {
+                same(&heard, &alone);
+            } else {
+                assert!(heard.iter().all(|s| s.abs() < 1e-4));
+                assert_eq!(audio.stats().dropped_while_suspended, 5);
+            }
+        }
+    }
+
+    #[test]
+    fn a_one_shot_ends_with_a_call_and_when_the_silence_has_lasted_a_second() {
+        let fake = Fake::with("speaker");
+        let mut audio = audio(&fake);
+        play(&mut audio, "line", Emit::Ui);
+        fake.loud().unwrap();
+        audio.set_interrupted(true);
+        frame(&mut audio, 0.1);
+        assert_eq!(audio.active_voices(Bus::Master), 0);
+        audio.set_interrupted(false);
+        frame(&mut audio, 0.2);
+        fake.hear().unwrap();
+        frame(&mut audio, 0.3);
+        assert!(audio.has_output());
+        assert!(fake.loud().unwrap().iter().all(|s| s.abs() < 1e-4));
+
+        play(&mut audio, "line", Emit::Ui);
+        fake.loud().unwrap();
+        fake.unplug();
+        for (now, voices) in [(1.0, 1), (1.9, 1), (2.0, 0)] {
+            frame(&mut audio, now);
+            assert_eq!(audio.active_voices(Bus::Master), voices, "at {now}");
+        }
     }
 
     #[test]

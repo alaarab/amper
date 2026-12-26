@@ -293,6 +293,14 @@ where
         }
     }
 
+    /// Whether the mixer has taken the cue last started in this slot.
+    ///
+    /// # Panics
+    /// Requires a valid bus and slot with an unpoisoned command lock.
+    pub fn started(&self, bus: BusId, handle: VoiceHandle) -> bool {
+        self.cues[bus.index()].started(handle)
+    }
+
     /// Tests whether the mixer finished this voice generation.
     ///
     /// # Panics
@@ -691,6 +699,12 @@ pub(crate) mod offline {
         /// [`Render::running`] of this output's backend. Call it once a frame.
         pub(crate) fn running(&mut self) -> Option<bool> {
             self.manager.backend_mut().running()
+        }
+
+        /// Whether another device can take over soon. During a call none does, and a browser's context, which tests
+        /// play with output rendered by hand, has no device to change.
+        pub(crate) fn can_change(&mut self) -> bool {
+            matches!(self.manager.backend_mut(), Render::Device(speaker) if !speaker.interrupted())
         }
 
         pub(crate) fn acknowledge(&mut self) {

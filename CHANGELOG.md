@@ -108,8 +108,8 @@ change a JSON key.
 - On Windows, macOS and Linux sound returns after the last sound device was unplugged or switched off, for example a
   monitor that slept, and after a device that another program held becomes free. The game stayed silent until it was
   started again. Loops and music go on from their place, and one-shots asked for during the silence are skipped. A
-  change to another device also cuts the one-shots that play at that moment. The sound rises within 20 ms instead of
-  starting with a click.
+  one-shot that was playing goes on too if another device plays within a second. The sound rises within 20 ms instead
+  of starting with a click.
 - Sound also returns when it stopped without a word from the system, for example after the Windows audio service was
   restarted or a computer with Linux woke from sleep. A device that keeps failing is tried less often after a minute.
 - A sound stopped with a fade no longer comes back for the rest of its fade when the sound device or the browser's

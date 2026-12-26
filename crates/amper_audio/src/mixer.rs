@@ -139,6 +139,15 @@ impl CueMixerHandle {
         }
     }
 
+    /// Whether the mixer has taken the cue last started in this slot.
+    ///
+    /// # Panics
+    /// Requires an allocated slot with an unpoisoned command lock.
+    pub fn started(&self, handle: VoiceHandle) -> bool {
+        let slot = &self.0[handle.slot() as usize];
+        slot.command.lock().expect("audio command").start.is_none()
+    }
+
     /// Tests completion for this generation of the slot.
     ///
     /// # Panics
