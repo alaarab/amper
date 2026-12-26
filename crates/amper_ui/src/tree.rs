@@ -3054,11 +3054,13 @@ impl Ui {
                 inside: 0,
             };
             let focus = screen.focus;
+            let entering = screen.playback.is_some_and(|play| !play.exit);
             let start = self.placed.len();
             self.place_screen(parent);
             if pending.is_some()
                 && let Some(p) = focus.and_then(|node| self.placed_node(node))
-                && self.focusable(p)
+                // A fading or sliding screen may not take input yet, but it can already scroll.
+                && (self.focusable(p) || (entering && self.enabled_control(p)))
                 && self.reveal(p)
             {
                 // Use the new scroll offsets for both hit testing and painting this frame.
@@ -3907,12 +3909,15 @@ impl Ui {
         &s.doc.nodes[s.dom.instances[p.i].def]
     }
 
+    fn enabled_control(&self, p: Placed) -> bool {
+        p.enabled && (self.spec(p).kind.focusable() || self.spec(p).interactive)
+    }
+
     /// A control scrolled out of a visible scroll container stays focusable; focusing it
     /// scrolls it back into view.
     fn focusable(&self, p: Placed) -> bool {
-        p.enabled
+        self.enabled_control(p)
             && p.opacity > 0.0
-            && (self.spec(p).kind.focusable() || self.spec(p).interactive)
             && (p.rotation.bounds(p.rect).intersects(p.clip)
                 || self.scroll_ancestors(p).next().is_some_and(|scroll| {
                     scroll.rotation.bounds(scroll.rect).intersects(scroll.clip)
@@ -6132,6 +6137,21 @@ mod skin_tests {
         assert!(ui.input(UiInput::Scroll(-200.)));
         ui.layout([2560, 1440]);
         assert_eq!(ui.hit(Vec2::new(50., 25.)), ui.node(ask, "no"));
+    }
+
+    #[test]
+    fn the_first_layout_reveals_focus_even_when_a_screen_fades_in() {
+        let (mut ui, id) = fixture(
+            r#"{"scroll":{"enter":{"fade":true,"duration":1},"style":{"size":[200,100]},"children":[
+                {"box":{"style":{"size":[100,200],"shrink":0}}},
+                {"button":{"id":"end","style":{"size":[100,50],"shrink":0}}}]}}"#,
+        );
+        let end = ui.node(id, "end").unwrap();
+        ui.focus(end);
+        frame(&mut ui, 0.);
+        assert_eq!(rect(&ui, id, "end").max().y, 100.);
+        frame(&mut ui, 1.1);
+        assert_eq!(ui.hit(Vec2::new(50., 75.)), Some(end));
     }
 
     #[test]
