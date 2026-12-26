@@ -505,7 +505,9 @@ Steam Deck, mobile, browser and headless defaults stay the same.
 - **BC everywhere.** Every desktop GPU, desktop WebGPU (`texture-compression-bc`), Apple Silicon and the Steam Deck
   support BC. Without it (rare), BC7 is decoded to RGBA8 on the CPU at half resolution. Basis Universal would download
   4-6x smaller but needs the C++ transcoder; no pure-Rust transcoder is known (open question 3).
-- **Encoding** happens in `amper pack` using the pure Rust block encoder. BC7 fits endpoints along principal color axes,
+- **ASTC for phones.** `amper pack --color-encoding astc` writes ASTC for devices without BC. A device without ASTC
+  decodes it to RGBA8 at half resolution, as with BC. See "Textures for phones" below.
+- **Encoding** happens in `amper pack` using the pure Rust block encoder. ASTC is the exception: the tool runs `astcenc`. BC7 fits endpoints along principal color axes,
   refines them against the quantized indices, and ranks all 64 two-subset partitions for opaque color. Graded alpha
   can use a separate index stream. BC4 and BC5 refine both endpoint orders. Native workers encode independent blocks
   into fixed output ranges, so the thread count has no effect on pack bytes.
@@ -2399,6 +2401,24 @@ Run `cargo test --locked -p amper_client --example browser_check -- --nocapture`
 to compare the 256×256 test quad. Its BC7, opaque BC1 and RGBA8 packs measured
 67,213, 34,319 and 254,432 bytes respectively. The base mips take 65,536,
 32,768 and 262,144 bytes before driver allocation overhead.
+
+### Textures for phones
+
+Phones without BC show BC textures at half resolution: every iPhone before the
+A17 Pro and most Android phones. Their graphics chips read ASTC. `amper pack --color-encoding
+astc` stores color and data in 5×5 blocks and normal maps in 4×4 blocks, at 5.1
+and 8 bits a texel. Use `astc4x4` for a model on which 5×5 shows. Pack from the
+original images, because ASTC made from BC keeps the errors of both.
+
+Sides of 64 texels and more shrink to a multiple of the block, 1024 to 1020 for
+5×5. Smaller textures use 4×4 blocks. Texture coordinates do not change.
+
+The encoder is Arm's `astcenc` (Apache-2.0, https://github.com/ARM-software/astc-encoder).
+Install it on the machine that packs, on `PATH` or named in `AMPER_ASTCENC`. The
+engine does not contain it and games do not ship it. Without it the tool prints a
+warning and packs BC7. A device without ASTC decodes the pack to half-resolution
+RGBA8. So does a browser that does not offer ASTC. Give desktop builds BC packs.
+
 ## Browser load timing
 
 Enable the client feature `load-profile` (included in `dev`) on wasm. Read

@@ -3376,8 +3376,7 @@ impl GpuModel {
                         for (i, color) in values[0].iter_mut().enumerate() {
                             *color *= paint[i] * variant.tint[i];
                         }
-                        let bc5 =
-                            maps[1].is_some_and(|map| map.format == TextureFormat::Bc5RgUnorm);
+                        let bc5 = maps[1].is_some_and(|map| stores_normal_xy(map.format));
                         let uniform = MaterialBindings::uniform(
                             gpu.device,
                             values,
@@ -3621,7 +3620,7 @@ impl GpuModel {
                     .meshes
                     .iter()
                     .flat_map(|mesh| &mesh.primitives)
-                    .any(|p| p.bindings.textures[1] == Some(texture));
+                    .any(|p| p.bindings.is_plain_normal_map(texture));
                 entry.insert(StreamTexture::new(uploads.gpu, layout, normal)?)
             }
         };
@@ -3885,6 +3884,12 @@ impl MaterialBindings {
         self.values[4][0] > 0.
     }
 
+    /// Whether `texture` is the normal map and holds one normal. With a packed clearcoat it holds
+    /// two, in all four channels, and must not be read as one.
+    fn is_plain_normal_map(&self, texture: u32) -> bool {
+        self.textures[1] == Some(texture) && self.values[4][2] <= 1.
+    }
+
     fn new<'a>(
         device: &Device,
         raw: &Primitive,
@@ -3927,7 +3932,7 @@ impl MaterialBindings {
         };
         let bc5_normal = normal
             .and_then(|reference| get(reference.texture))
-            .is_some_and(|texture| texture.format == TextureFormat::Bc5RgUnorm);
+            .is_some_and(|texture| stores_normal_xy(texture.format));
         let mut maps = [albedo, normal, mask, None, None];
         let mut glow_ao = [0.; 4];
         if let Some(m) = material.filter(|_| pbr) {
@@ -4016,7 +4021,7 @@ impl MaterialBindings {
         get: impl Fn(u32) -> Option<&'a ModelTexture>,
     ) -> BindGroup {
         let maps = self.textures.map(|reference| reference.and_then(&get));
-        let bc5_normal = maps[1].is_some_and(|map| map.format == TextureFormat::Bc5RgUnorm);
+        let bc5_normal = maps[1].is_some_and(|map| stores_normal_xy(map.format));
         let team = self.team.active(&maps);
         if bc5_normal != self.bc5_normal || team != self.active_team {
             let flags = [
@@ -4198,12 +4203,10 @@ impl StreamTexture {
             return Err("invalid stream mip count".into());
         }
         let compressed = layout.format.is_block_compressed();
-        let without_bc = compressed
-            && !gpu
-                .device
-                .features()
-                .contains(Features::TEXTURE_COMPRESSION_BC);
-        let half = without_bc && layout.levels == 1;
+        let gpu_format = gpu_texture_format(layout.format);
+        let unsupported =
+            compressed && !(gpu.device.features()).contains(gpu_format.required_features());
+        let half = unsupported && layout.levels == 1;
         let dimensions = |level: u32| {
             let shift = level + u32::from(half);
             [
@@ -4212,11 +4215,12 @@ impl StreamTexture {
             ]
         };
         let max = crate::renderer::content_limit(gpu.device);
-        let base = (u32::from(without_bc && !half)..layout.levels)
+        let base = (u32::from(unsupported && !half)..layout.levels)
             .find(|&level| dimensions(level).into_iter().all(|edge| edge <= max))
             .ok_or("stream has no mip that fits the adapter")?;
         let size = dimensions(base);
-        let decode = without_bc || compressed && size.iter().any(|edge| !edge.is_multiple_of(4));
+        let block = layout.format.block_edge();
+        let decode = unsupported || size.iter().any(|edge| !edge.is_multiple_of(block));
         let format = if decode {
             if layout.format.is_srgb() {
                 TextureFormat::Rgba8UnormSrgb
@@ -4224,7 +4228,7 @@ impl StreamTexture {
                 TextureFormat::Rgba8Unorm
             }
         } else {
-            gpu_texture_format(layout.format)
+            gpu_format
         };
         let usage = if layout.format.is_srgb() {
             TextureUsage::Color
@@ -4318,7 +4322,23 @@ fn gpu_texture_format(format: amper_assets::TextureFormat) -> TextureFormat {
         AssetFormat::Bc5 => TextureFormat::Bc5RgUnorm,
         AssetFormat::Bc7 => TextureFormat::Bc7RgbaUnorm,
         AssetFormat::Bc7Srgb => TextureFormat::Bc7RgbaUnormSrgb,
+        AssetFormat::Astc4x4 => astc(AstcBlock::B4x4, AstcChannel::Unorm),
+        AssetFormat::Astc4x4Srgb => astc(AstcBlock::B4x4, AstcChannel::UnormSrgb),
+        AssetFormat::Astc5x5 => astc(AstcBlock::B5x5, AstcChannel::Unorm),
+        AssetFormat::Astc5x5Srgb => astc(AstcBlock::B5x5, AstcChannel::UnormSrgb),
     }
+}
+
+fn astc(block: AstcBlock, channel: AstcChannel) -> TextureFormat {
+    TextureFormat::Astc { block, channel }
+}
+
+/// Whether a normal map of this format holds only X and Y, so the shader works out Z.
+fn stores_normal_xy(format: TextureFormat) -> bool {
+    matches!(
+        format,
+        TextureFormat::Bc5RgUnorm | TextureFormat::Astc { .. }
+    )
 }
 
 /// Uploads one texture for a holder that tracks its own GPU copy.
@@ -4416,13 +4436,15 @@ fn uploadable<'a>(
             .position(|mip| mip.width <= max && mip.height <= max)
     };
     if source.format.is_block_compressed() {
-        if !device.features().contains(Features::TEXTURE_COMPRESSION_BC) {
+        let needed = gpu_texture_format(source.format).required_features();
+        let block = source.format.block_edge();
+        if !device.features().contains(needed) {
             source = Cow::Owned(source.to_rgba8_half()?);
         } else if first_fitting(&source.mips).is_some_and(|index| {
             let mip = &source.mips[index];
-            !mip.width.is_multiple_of(4) || !mip.height.is_multiple_of(4)
+            !mip.width.is_multiple_of(block) || !mip.height.is_multiple_of(block)
         }) {
-            // WebGPU requires the top-level BC dimensions to be block-aligned.
+            // WebGPU requires the top-level dimensions of a compressed texture to be block-aligned.
             source = Cow::Owned(source.to_rgba8_full()?);
         }
     }
@@ -5802,6 +5824,66 @@ mod tests {
         again.upload_ahead(&uploads, &texture)?;
         let bound = again.shared_textures(&uploads, std::slice::from_ref(&texture))?;
         assert_eq!(bound, [first]);
+        Ok(())
+    }
+
+    #[test]
+    fn astc_reaches_the_gpu_as_blocks_or_as_half_size_texels() -> Result<(), Error> {
+        let mut descriptor = InstanceDescriptor::new_without_display_handle_from_env();
+        descriptor.backends = Backends::VULKAN;
+        let instance = wgpu::Instance::new(descriptor);
+        let adapter = pollster::block_on(instance.request_adapter(&RequestAdapterOptions {
+            force_fallback_adapter: true,
+            ..Default::default()
+        }))?;
+        let astc = Features::TEXTURE_COMPRESSION_ASTC;
+        // A block of one colour.
+        let mut white = [0xFF; 16];
+        white[..2].copy_from_slice(&[0xFC, 0xFD]);
+        let source = amper_assets::Texture {
+            name: "phone".into(),
+            usage: amper_assets::TextureUsage::Color,
+            format: amper_assets::TextureFormat::Astc5x5Srgb,
+            mips: [10_u32, 5, 2, 1]
+                .map(|edge| amper_assets::Mip {
+                    width: edge,
+                    height: edge,
+                    bytes: white.repeat(edge.div_ceil(5).pow(2) as usize),
+                })
+                .to_vec(),
+        };
+        for features in [Features::empty(), adapter.features() & astc] {
+            let (device, queue) = pollster::block_on(adapter.request_device(&DeviceDescriptor {
+                required_features: features,
+                required_limits: Limits::downlevel_defaults(),
+                ..Default::default()
+            }))?;
+            let gpu = GpuCx::new(&device, &queue);
+            let budget = AssetUploadBudget::new(&device);
+            let uploads = AssetUploads::new(&gpu, &budget);
+            let scope = device.push_error_scope(ErrorFilter::Validation);
+            let whole = upload_texture(&uploads, &source)?;
+            let layout = amper_assets::TextureLayout {
+                format: source.format,
+                width: 10,
+                height: 10,
+                levels: 4,
+            };
+            let mut streamed = StreamTexture::new(&gpu, layout, false)?;
+            for level in (0..4).rev() {
+                let mip = source.mips[level as usize].clone();
+                streamed.upload(&uploads, level, layout, mip)?;
+            }
+            assert!(pollster::block_on(scope.pop()).is_none());
+            let (format, edge) = if features.contains(astc) {
+                (gpu_texture_format(source.format), 10)
+            } else {
+                (TextureFormat::Rgba8UnormSrgb, 5)
+            };
+            for image in [whole.view.texture(), &streamed.image] {
+                assert_eq!((image.format(), image.width()), (format, edge));
+            }
+        }
         Ok(())
     }
 

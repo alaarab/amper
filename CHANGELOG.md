@@ -5,6 +5,23 @@ All notable changes to Amper are recorded here. The format follows
 follow semantic versioning yet: one release may rename a method, add a field or
 change a JSON key.
 
+## [Unreleased]
+
+### Upgrading from 0.3.25
+
+- `TextureFormat` has four new variants, `Astc4x4`, `Astc4x4Srgb`, `Astc5x5` and `Astc5x5Srgb`. A `match` over it
+  without a wildcard needs them.
+- Packs with ASTC textures need this version or a later one to load. All other packs stay as they are.
+
+### Added
+
+- ASTC textures for phones. `amper pack --color-encoding astc` stores color and data in 5×5 blocks and normal maps in
+  4×4 blocks, and `astc4x4` uses 4×4 blocks for all. Phones without BC, such as every iPhone before the A17 Pro, then
+  show the full resolution instead of half. The tool runs Arm's `astcenc`, which you install; without it, it warns and
+  packs BC7. A device without ASTC decodes to RGBA8 at half resolution. `pack.color_encoding` in `art.json` takes the
+  same names.
+- `TextureFormat::is_astc` and `TextureFormat::block_edge`.
+
 ## [0.3.25] - 2026-12-26
 
 The engine since 0.3.24: the fixes of a full review, and rules in Koob as an optional crate.
