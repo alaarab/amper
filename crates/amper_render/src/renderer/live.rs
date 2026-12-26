@@ -1,6 +1,10 @@
 //! Native development shader reload. Keep drawing the previous program while a
 //! replacement compiles. Coalesce a burst of writes to one follow-up per model.
 use super::{GpuCx, MaterialModule, ModelId, Program, ProgramCache, RenderSetup, Renderer};
+use crate::{
+    MaterialPhase,
+    geometry::{cut_out_twin, is_solid, solid_twin},
+};
 use std::{
     path::{Path, PathBuf},
     sync::mpsc::{Receiver, TryRecvError, sync_channel},
@@ -55,6 +59,20 @@ impl RenderSetup {
         entry.module.source = std::fs::read_to_string(&path)?.into();
         self.shader_paths.insert(id.0, Watched::new(path));
         Ok(())
+    }
+}
+
+/// Takes over an edited source for a program of a graph. Its solid parts choose their entry point
+/// again, because only the cut-out one shows an edit of the cut-out path.
+fn replace_graph_source(module: &mut MaterialModule, source: &str) {
+    module.source = source.to_owned().into();
+    for pass in &mut module.passes {
+        if pass.phase == MaterialPhase::Opaque
+            && let Some(solid) = pass.fragment.filter(|fragment| is_solid(fragment))
+        {
+            let cut_out = cut_out_twin(solid);
+            pass.fragment = Some(solid_twin(source, cut_out).unwrap_or(cut_out));
+        }
     }
 }
 
@@ -173,6 +191,8 @@ impl Renderer {
             let mut module = shader.module.clone();
             let path = shader.watched.path.clone();
             let extra = shader.extra.clone();
+            // A module of the game keeps the entry points it names.
+            let graph = self.programs[shader.index].variants;
             // Some Vulkan drivers finish compiling at the first draw. Use a
             // resident primitive and private attachments before publishing.
             // All variants share bindings. A model may only use one of them,
@@ -214,7 +234,11 @@ impl Renderer {
                             return Err("live shader changed its binding layout".into());
                         }
                         let tagged = module.source.contains("const SSR_RECEIVER = true;");
-                        module.source = source.clone().into();
+                        if graph {
+                            replace_graph_source(&mut module, &source);
+                        } else {
+                            module.source = source.clone().into();
+                        }
                         if tagged {
                             module = crate::Reflections::tag_opaque(module);
                         }
@@ -485,4 +509,25 @@ fn an_edit_saved_while_materials_wait_moves_to_the_next_renderer()
     old.take_models(&gpu, &mut new);
     assert!(old.live_shaders[0].dirty && new.live_shaders[0].pending.is_none());
     Ok(())
+}
+
+#[test]
+fn a_reloaded_graph_chooses_its_solid_entry_point_again() {
+    let mut module = MaterialModule::stock_opaque().solid();
+    let stock = module.source.to_string();
+    let main = |module: &MaterialModule| {
+        let mut passes = module.passes.iter();
+        let pass = passes.find(|pass| pass.phase == MaterialPhase::Opaque);
+        pass.and_then(|pass| pass.fragment)
+    };
+    assert_eq!(main(&module), Some("amper_opaque_forward"));
+    replace_graph_source(
+        &mut module,
+        &stock.replace("(radiance)", "(radiance * 0.5)"),
+    );
+    assert_eq!(main(&module), Some("amper_opaque_forward"));
+    let call = "return stock_forward(v, front);";
+    assert!(stock.contains(call));
+    replace_graph_source(&mut module, &stock.replace(call, "return vec4(1.0);"));
+    assert_eq!(main(&module), Some("forward"));
 }

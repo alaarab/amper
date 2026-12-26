@@ -482,12 +482,12 @@ const STOCK_SHADING: &str = "fn stock_shading(v: Fragment, paint: StockSurface) 
     return stock_lit(v, paint, false);
 }";
 
-fn is_solid(fragment: &str) -> bool {
+pub(crate) fn is_solid(fragment: &str) -> bool {
     SOLID_TWINS.iter().any(|(_, solid)| *solid == fragment)
 }
 
 /// The fragment `solid` stands in for, or the name itself.
-fn cut_out_twin(fragment: &'static str) -> &'static str {
+pub(crate) fn cut_out_twin(fragment: &'static str) -> &'static str {
     SOLID_TWINS
         .iter()
         .find(|(_, solid)| *solid == fragment)
@@ -507,7 +507,7 @@ fn cut_out_path() -> &'static str {
 /// The solid twin of `fragment`, if `source` still has the stock text between the two. What a
 /// game changed in the cut-out path would be missing from the twin; what it changed anywhere
 /// else is in both.
-fn solid_twin(source: &str, fragment: &str) -> Option<&'static str> {
+pub(crate) fn solid_twin(source: &str, fragment: &str) -> Option<&'static str> {
     let (_, solid) = SOLID_TWINS.iter().find(|(name, _)| *name == fragment)?;
     let path = cut_out_path();
     let [(stock, graph), (solid_stock, solid_graph)] = STOCK_ENTRIES;
