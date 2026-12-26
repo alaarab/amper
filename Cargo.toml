@@ -65,7 +65,7 @@ sha2 = "0.11"
 amper_derive = { version = "0.3.25", path = "crates/amper_derive" }
 amper_edit = { version = "0.3.25", path = "crates/amper_edit" }
 amper_net = { version = "0.3.25", path = "crates/amper_net" }
-koob = { git = "https://github.com/alaarab/koob", rev = "f00b36b8881ab79f7f785a4bb590a441f93dd3ae", default-features = false }
+koob = { git = "https://github.com/alaarab/koob", rev = "c12c4067abf1df21139d074e063c68e6503d40f0", default-features = false }
 # M2 client (docs/specs/client.md)
 amper_client_core = { version = "0.3.25", path = "crates/amper_client_core" }
 amper_assets = { version = "0.3.25", path = "crates/amper_assets" }

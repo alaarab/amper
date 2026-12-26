@@ -4262,8 +4262,8 @@ dependencies = [
 
 [[package]]
 name = "koob"
-version = "0.1.0"
-source = "git+https://github.com/alaarab/koob?rev=f00b36b8881ab79f7f785a4bb590a441f93dd3ae#f00b36b8881ab79f7f785a4bb590a441f93dd3ae"
+version = "0.1.1"
+source = "git+https://github.com/alaarab/koob?rev=c12c4067abf1df21139d074e063c68e6503d40f0#c12c4067abf1df21139d074e063c68e6503d40f0"
 dependencies = [
  "ab_glyph",
  "blake3",
