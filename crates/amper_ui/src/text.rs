@@ -739,8 +739,13 @@ impl Text {
         let Some(mut info) = db.face(face.id).cloned() else {
             return;
         };
-        // Another role may have named this face already. The zero marks such names.
-        if let Some((own, _)) = info.families.iter().find(|(name, _)| name.contains('\0')) {
+        // Another role may have named this face already. A zero in the file's own name is no mark.
+        let named = |name: &str| {
+            name.strip_prefix(&face.family)
+                .and_then(|rest| rest.strip_prefix('\0'))
+                .is_some_and(|number| number.parse::<u64>().is_ok())
+        };
+        if let Some((own, _)) = info.families.iter().find(|(name, _)| named(name)) {
             face.own = own.clone();
             return;
         }
@@ -2572,6 +2577,36 @@ mod tests {
         assert_eq!(text.laid_out, laid_out + 2);
         let id = text.aliases["body"].id;
         assert_eq!(role_glyph(&mut text, "body", 400).font_id, id);
+    }
+
+    #[test]
+    fn a_zero_in_the_family_name_of_a_file_is_not_a_private_name() {
+        let mut first = crate::test_font("Inter-Regular.ttf")
+            .read()
+            .unwrap()
+            .into_owned();
+        let [names, _] = table(&first, b"name");
+        let strings = names + usize::from(first[names + 4]) * 256 + usize::from(first[names + 5]);
+        let count = usize::from(first[names + 3]);
+        for record in (0..count).map(|i| names + 6 + 12 * i) {
+            if first[record + 7] == 1 {
+                let field = |at: usize| usize::from(first[at]) * 256 + usize::from(first[at + 1]);
+                let end = strings + field(record + 10) + field(record + 8);
+                first[end - 2..end].fill(0);
+            }
+        }
+        let mut second = first.clone();
+        second.push(0);
+        let mut text = Text::default();
+        for (role, data) in [("body", first), ("label", second)] {
+            text.load_font_as(role, &DataPath::from_bytes(role, data, 0))
+                .unwrap();
+        }
+        assert_eq!(text.aliases["label"].family, "Inte\0");
+        for role in ["body", "label"] {
+            let id = text.aliases[role].id;
+            assert_eq!(role_glyph(&mut text, role, 400).font_id, id, "{role}");
+        }
     }
 
     #[test]
