@@ -138,7 +138,7 @@ impl Exposure {
         );
         let params = d.create_buffer(&BufferDescriptor {
             label: Some("exposure settings"),
-            size: 16,
+            size: 32,
             usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -191,12 +191,13 @@ impl Exposure {
         }
     }
 
-    /// Records luminance measurement and temporal adaptation for this frame.
+    /// Records luminance measurement and temporal adaptation for this frame. The meter reads
+    /// `area` of the scene, given as left, top, width and height in pixels.
     pub fn encode(
         &mut self,
         encoder: &mut CommandEncoder,
         queue: &Queue,
-        inputs: &MeterInputs,
+        (inputs, area): (&MeterInputs, [u32; 4]),
         now: f64,
         stats: &mut FrameStats,
     ) -> usize {
@@ -206,11 +207,9 @@ impl Exposure {
             .replace(now)
             .filter(|t| now >= *t)
             .map_or(1., |t| response(a.speed, (now - t) as f32));
-        queue.write_buffer(
-            &self.params,
-            0,
-            bytemuck::cast_slice(&[a.min_ev, a.max_ev, weight, 0.]),
-        );
+        let limits = [a.min_ev, a.max_ev, weight, 0.];
+        let settings = [limits, area.map(|v| v as f32)];
+        queue.write_buffer(&self.params, 0, bytemuck::cast_slice(&settings));
         let draws = match &self.meter {
             Meter::Compute(pipeline) => {
                 let mut pass = encoder.begin_compute_pass(&ComputePassDescriptor {
