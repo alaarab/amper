@@ -254,8 +254,6 @@ change a JSON key.
   was, also when a game falls back.
 - Uploading a model now frees the copies of its detail level indices in main memory.
 - Browsers can draw between steps while unpacking a large texture level from a model pack.
-- When graphics memory runs out, drawing stops with a message that explains why. Browsers with WebGPU also offer a reload.
-  WebGL2 does not report it.
 - `Headless` runs, films and screenshots end with an error when the graphics device is lost or its memory runs out. They
   used to go on and return a black picture.
 - Outside browsers, the log now says why streamed music stopped when its file is damaged.
@@ -265,6 +263,8 @@ change a JSON key.
   game fails to start.
 - The picture server of `capture::headless` starts a new client after a request that failed. It used to go on with the
   failed one, so every later request of that size failed too.
+- When graphics memory runs out, drawing stops with a message that explains why. Browsers with WebGPU also offer a reload.
+  WebGL2 does not report it. Outside browsers this covers a device that the driver gives up for want of memory.
 
 ## [0.3.26] - 2026-12-26
 

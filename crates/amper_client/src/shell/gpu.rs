@@ -48,6 +48,9 @@ const OUT_OF_MEMORY: &str = if cfg!(target_arch = "wasm32") {
     "This device ran out of graphics memory. Close other applications, then restart the game."
 };
 
+/// The text of `wgpu::hal::DeviceError::OutOfMemory`, which the device-lost callback receives.
+const HAL_OUT_OF_MEMORY: &str = "Out of memory";
+
 #[derive(Default)]
 struct HealthState {
     lost: std::sync::atomic::AtomicBool,
@@ -118,6 +121,26 @@ impl HealthState {
         }
     }
 
+    /// What wgpu's device-lost callback says.
+    fn lost_by_wgpu(&self, reason: DeviceLostReason, message: &str) {
+        let message = message.trim();
+        // wgpu gives the device up when memory runs out in a submit, a pipeline or a mapping, and
+        // says so with this text on every native backend. It reports the loss before the error,
+        // which `uncaptured` then drops. In browsers WebGL2 gives the same text when the context
+        // is lost, and WebGPU passes on words of the browser's own, so neither counts there.
+        if cfg!(not(target_arch = "wasm32"))
+            && matches!(reason, DeviceLostReason::Unknown)
+            && message == HAL_OUT_OF_MEMORY
+        {
+            self.fail(OUT_OF_MEMORY.into());
+        }
+        self.lose(match reason {
+            DeviceLostReason::Destroyed => "it was destroyed",
+            DeviceLostReason::Unknown if message.is_empty() => "the driver stopped it",
+            DeviceLostReason::Unknown => message,
+        });
+    }
+
     fn lose(&self, cause: &str) {
         self.lost.store(true, std::sync::atomic::Ordering::Release);
         let action = if cfg!(target_arch = "wasm32") {
@@ -154,12 +177,7 @@ impl DeviceHealth {
             // device stays the one to report.
             #[cfg(all(target_arch = "wasm32", feature = "webgpu"))]
             amper_graphics("device-lost");
-            let message = message.trim();
-            state.lose(match reason {
-                DeviceLostReason::Destroyed => "it was destroyed",
-                DeviceLostReason::Unknown if message.is_empty() => "the driver stopped it",
-                DeviceLostReason::Unknown => message,
-            });
+            state.lost_by_wgpu(reason, &message);
         });
         let state = std::sync::Arc::clone(&health.0);
         device.on_uncaptured_error(std::sync::Arc::new(move |error: wgpu::Error| {
@@ -2054,6 +2072,44 @@ mod tests {
         assert!(health.0.lost.load(Ordering::Acquire), "still a lost device");
         let error = health.check().unwrap_err().to_string();
         assert!(error.contains("ran out of graphics memory"), "{error}");
+    }
+
+    #[test]
+    fn a_device_lost_for_want_of_memory_says_so() {
+        use std::sync::atomic::Ordering;
+
+        assert_eq!(
+            wgpu::hal::DeviceError::OutOfMemory.to_string(),
+            HAL_OUT_OF_MEMORY
+        );
+        let report = |reason, message: &str| {
+            let health = DeviceHealth::default();
+            health.0.lost_by_wgpu(reason, message);
+            assert!(health.0.lost.load(Ordering::Acquire));
+            // The error of the call that lost the device follows the loss.
+            health.0.uncaptured(&wgpu::Error::OutOfMemory {
+                source: "Not enough memory left.".into(),
+            });
+            let failed = health.0.failed.load(Ordering::Acquire);
+            (failed, health.check().unwrap_err().to_string())
+        };
+        let unknown = DeviceLostReason::Unknown;
+        assert_eq!(
+            report(unknown, HAL_OUT_OF_MEMORY),
+            (true, OUT_OF_MEMORY.into())
+        );
+        for (reason, message, cause) in [
+            (unknown, "Device is lost", "Device is lost"),
+            (unknown, "", "the driver stopped it"),
+            (DeviceLostReason::Destroyed, "", "it was destroyed"),
+        ] {
+            let (failed, error) = report(reason, message);
+            assert!(!failed, "{error}");
+            assert!(
+                error.contains(&format!("device was lost: {cause}")),
+                "{error}"
+            );
+        }
     }
 
     #[test]
