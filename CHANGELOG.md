@@ -11,6 +11,8 @@ change a JSON key.
 
 - Resizing the window, or turning depth of field, motion blur or temporal anti-aliasing off and on again, no longer
   compiles their graphics pipelines again. The same holds for diffuse scattering after a resize.
+- Motion blur and temporal anti-aliasing keep the buffers for moving objects from frame to frame. They made new ones
+  every frame.
 
 ## [0.3.25] - 2026-12-26
 

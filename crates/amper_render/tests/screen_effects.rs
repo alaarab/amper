@@ -2578,6 +2578,27 @@ fn camera_effect_animated_character() -> Result<(), Error> {
     });
     shot(&mut r, false)?;
     let blur = shot(&mut r, true)?;
+    // Poses of a larger crowd stay behind in the pose texture. None of them may show.
+    let mut crowd = PaletteArena::new(600, 2);
+    for i in 0..600 {
+        let pose = Mat4::from_translation(Vec3::ONE);
+        crowd.write_rig(RigId(i)).unwrap().fill(pose);
+    }
+    for _ in 0..2 {
+        capture_pose::<false, 10>(
+            &gpu,
+            &mut r,
+            &scene,
+            SceneOverlays::default(),
+            0.,
+            [SIDE; 2],
+            (Vec3::ZERO, 1.),
+            &crowd,
+        )?;
+    }
+    r.reset_camera_history();
+    shot(&mut r, false)?;
+    assert!(shot(&mut r, true)? == blur, "old poses left a trace");
     r.set_camera_effects(CameraEffects {
         taa: true,
         ..Default::default()

@@ -211,7 +211,7 @@ impl Renderer {
                     .lock()
                     .unwrap()
                     .as_ref()
-                    .map(|l| l.bytes + l.palette_bytes)
+                    .map(|l| l.bytes + l.motion.as_ref().map_or(0, MotionInputs::pose_bytes))
             })
             .unwrap_or(0)
     }
@@ -411,6 +411,108 @@ impl Pipelines {
     }
 }
 
+/// The transforms and joints the motion vectors read. They keep their storage from frame to
+/// frame and grow in powers of two. Queue writes land before the submission that draws them,
+/// so they rely on [`Renderer::encode`]'s rule of one main view per submission, as the frame
+/// uniforms and the lens settings do.
+struct MotionInputs {
+    transforms: Buffer,
+    poses: Texture,
+    group: BindGroup,
+}
+
+impl MotionInputs {
+    /// Joints in a full row of the pose texture.
+    const ROW: usize = 256;
+
+    fn transforms(d: &Device, count: usize) -> Buffer {
+        d.create_buffer(&BufferDescriptor {
+            label: Some("motion transforms"),
+            size: (count.next_power_of_two() * size_of::<Transform>()) as u64,
+            usage: BufferUsages::VERTEX | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })
+    }
+
+    fn poses(d: &Device, layout: &BindGroupLayout, joints: usize) -> (Texture, BindGroup) {
+        let capacity = joints.max(1).next_power_of_two();
+        let width = capacity.min(Self::ROW);
+        // Four adjacent RGBA texels per matrix. Texture loads work
+        // on adapters with no vertex storage buffers.
+        let poses = d.create_texture(&TextureDescriptor {
+            label: Some("velocity poses"),
+            size: extent([width as u32 * 4, (capacity / width) as u32]),
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::Rgba32Float,
+            usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let group = d.create_bind_group(&BindGroupDescriptor {
+            label: Some("velocity joints"),
+            layout,
+            entries: &[view_entry(0, &poses.create_view(&Default::default()))],
+        });
+        (poses, group)
+    }
+
+    fn pose_bytes(&self) -> u64 {
+        u64::from(self.poses.width()) * u64::from(self.poses.height()) * 16
+    }
+
+    fn capacity(&self) -> usize {
+        self.pose_bytes() as usize / size_of::<Mat4>()
+    }
+
+    /// Writes this frame's inputs, into larger storage if they no longer fit. Pads `joints` to
+    /// whole rows when they take more than one.
+    fn write<'a>(
+        slot: &'a mut Option<Self>,
+        gpu: &GpuCx<'_>,
+        pipeline: &RenderPipeline,
+        matrices: &[Transform],
+        joints: &mut Vec<Mat4>,
+    ) -> &'a Self {
+        let d = gpu.device;
+        let layout = || pipeline.get_bind_group_layout(1);
+        let inputs = slot.get_or_insert_with(|| {
+            let (poses, group) = Self::poses(d, &layout(), joints.len());
+            Self {
+                transforms: Self::transforms(d, matrices.len()),
+                poses,
+                group,
+            }
+        });
+        if inputs.transforms.size() < size_of_val(matrices) as u64 {
+            inputs.transforms = Self::transforms(d, matrices.len());
+        }
+        if inputs.capacity() < joints.len() {
+            (inputs.poses, inputs.group) = Self::poses(d, &layout(), joints.len());
+        }
+        gpu.queue
+            .write_buffer(&inputs.transforms, 0, bytemuck::cast_slice(matrices));
+        if !joints.is_empty() {
+            let rows = joints.len().div_ceil(Self::ROW);
+            if rows > 1 {
+                joints.resize(rows * Self::ROW, Mat4::IDENTITY);
+            }
+            let columns = joints.len() / rows;
+            gpu.queue.write_texture(
+                inputs.poses.as_image_copy(),
+                bytemuck::cast_slice(joints.as_slice()),
+                TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some((columns * size_of::<Mat4>()) as u32),
+                    rows_per_image: None,
+                },
+                extent([columns as u32 * 4, rows as u32]),
+            );
+        }
+        inputs
+    }
+}
+
 pub(super) struct Lens {
     pub index: usize,
     pub output: [u32; 2],
@@ -422,7 +524,7 @@ pub(super) struct Lens {
     tiles: Option<(RenderPipeline, TextureView)>,
     roots: BTreeMap<MotionKey, Pose>,
     joints: Vec<Mat4>,
-    palette_bytes: u64,
+    motion: Option<MotionInputs>,
     vectors: Option<RenderPipeline>,
     velocity: TextureView,
     prior_velocity: TextureView,
@@ -523,7 +625,7 @@ impl Lens {
             tiles,
             roots: Default::default(),
             joints: Vec::new(),
-            palette_bytes: 0,
+            motion: None,
             vectors,
             velocity,
             prior_velocity,
@@ -738,7 +840,6 @@ impl Lens {
             } else {
                 self.joints.clear();
             }
-            self.palette_bytes = 0;
             let mut pass = stats.begin_pass(
                 encoder,
                 &RenderPassDescriptor {
@@ -754,43 +855,10 @@ impl Lens {
                 FrameStage::Post,
             );
             if !matrices.is_empty() {
-                let buffer = d.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("motion transforms"),
-                    contents: bytemuck::cast_slice(&matrices),
-                    usage: BufferUsages::VERTEX,
-                });
-                // Four adjacent RGBA texels per matrix. Texture loads work
-                // on adapters with no vertex storage buffers.
-                let width = self.joints.len().clamp(1, 256);
-                let height = self.joints.len().max(1).div_ceil(width);
-                self.joints.resize(width * height, Mat4::IDENTITY);
-                self.palette_bytes = (width * height * 64) as u64;
-                let atlas = d.create_texture_with_data(
-                    gpu.queue,
-                    &TextureDescriptor {
-                        label: Some("velocity poses"),
-                        size: Extent3d {
-                            width: width as u32 * 4,
-                            height: height as u32,
-                            depth_or_array_layers: 1,
-                        },
-                        mip_level_count: 1,
-                        sample_count: 1,
-                        dimension: TextureDimension::D2,
-                        format: TextureFormat::Rgba32Float,
-                        usage: TextureUsages::TEXTURE_BINDING,
-                        view_formats: &[],
-                    },
-                    wgpu::util::TextureDataOrder::default(),
-                    bytemuck::cast_slice(&self.joints),
-                );
-                let poses = d.create_bind_group(&BindGroupDescriptor {
-                    label: None,
-                    layout: &pipe.get_bind_group_layout(1),
-                    entries: &[view_entry(0, &atlas.create_view(&Default::default()))],
-                });
+                let inputs =
+                    MotionInputs::write(&mut self.motion, gpu, pipe, &matrices, &mut self.joints);
                 pass.set_pipeline(pipe);
-                pass.set_bind_group(1, &poses, &[]);
+                pass.set_bind_group(1, &inputs.group, &[]);
                 pass.set_bind_group(0, &bind(&t.color, &t.color, &t.color), &[]);
                 let mut first = 0;
                 for ((model, mesh, primitive, _, level), old, count) in batches {
@@ -798,7 +866,9 @@ impl Lens {
                     pass.set_vertex_buffer(0, part.vertices.slice(..));
                     pass.set_vertex_buffer(
                         1,
-                        buffer.slice(first * size_of::<Transform>() as u64..),
+                        inputs
+                            .transforms
+                            .slice(first * size_of::<Transform>() as u64..),
                     );
                     pass.set_vertex_buffer(2, old.slice(..));
                     pass.set_index_buffer(part.indices.slice(..), part.index_format);
@@ -970,5 +1040,125 @@ mod pair_tests {
         assert_eq!(pairs(&two, &[(3, 0.), (5, 0.)], false), [(3, 0), (5, 1)]);
         assert_eq!(pairs(&two, &[(0, 0.)], false), []);
         assert_eq!(pairs(&two, &[(0, 0.), (1, 0.), (2, 0.)], false), []);
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod motion_tests {
+    use super::*;
+    use glam::camera::rh;
+
+    const MODEL: ModelId = ModelId(7);
+
+    fn cubes(count: u64, step: f32) -> Scene {
+        let mut scene = Scene::default();
+        for id in 0..count {
+            scene.with_motion_id(id, |s| {
+                s.mesh(
+                    MODEL,
+                    glam::Affine3A::from_scale_rotation_translation(
+                        Vec3::splat(0.1),
+                        glam::Quat::IDENTITY,
+                        Vec3::new(id as f32 * 0.2 - 0.5 + step, 0., 0.),
+                    ),
+                    &Default::default(),
+                );
+            });
+        }
+        scene
+    }
+
+    fn draw(gpu: &GpuCx<'_>, r: &mut Renderer, scene: &Scene) -> Result<(), Error> {
+        let output = target(
+            gpu.device,
+            "motion test",
+            [64; 2],
+            TextureFormat::Rgba8Unorm,
+            1,
+            TextureUsages::empty(),
+        );
+        let eye = Vec3::Z * 4.;
+        let view = rh::view::look_at_mat4(eye, Vec3::ZERO, Vec3::Y);
+        let projection = rh::proj::directx::orthographic(-1., 1., -1., 1., 0.1, 10.);
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        r.encode(
+            gpu,
+            &mut encoder,
+            &output,
+            &FrameGpu {
+                time: FrameTime::default(),
+                size: [64; 2],
+                scene,
+                palettes: &PaletteArena::new(0, 0),
+                view_projection: projection * view,
+                view: Some(view),
+                eye: Some(eye),
+                render_scale: 1.,
+            },
+            &Assets::default(),
+            Default::default(),
+        )?;
+        gpu.queue.submit([encoder.finish()]);
+        Ok(())
+    }
+
+    fn storage(r: &Renderer) -> (Buffer, Texture) {
+        let lens = r.targets.as_ref().unwrap().lens.lock().unwrap();
+        let motion = lens.as_ref().unwrap().motion.as_ref().unwrap();
+        (motion.transforms.clone(), motion.poses.clone())
+    }
+
+    #[test]
+    fn moving_draws_reuse_their_storage_until_it_is_too_small() -> Result<(), Error> {
+        let (device, queue) = shared_texture_tests::device()?;
+        let gpu = GpuCx::new(&device, &queue);
+        let mut setup = RenderSetup::default();
+        setup.register_model(MODEL, crate::primitives::cuboid());
+        let mut r = Renderer::new(&gpu, TextureFormat::Rgba8Unorm, Preset::High, &setup)?;
+        r.set_camera_effects(CameraEffects {
+            shutter_angle: 180.,
+            ..Default::default()
+        });
+        draw(&gpu, &mut r, &cubes(1, 0.))?;
+        draw(&gpu, &mut r, &cubes(1, 0.1))?;
+        let first = storage(&r);
+        draw(&gpu, &mut r, &cubes(1, 0.2))?;
+        assert!(storage(&r) == first, "one moving draw keeps its storage");
+
+        // A draw has motion from its second frame on.
+        draw(&gpu, &mut r, &cubes(5, 0.))?;
+        draw(&gpu, &mut r, &cubes(5, 0.1))?;
+        let grown = storage(&r);
+        assert_eq!(grown.0.size(), 8 * size_of::<Transform>() as u64);
+        draw(&gpu, &mut r, &cubes(1, 0.2))?;
+        assert!(storage(&r) == grown, "fewer draws keep the larger storage");
+        Ok(())
+    }
+
+    #[test]
+    fn poses_grow_in_powers_of_two() -> Result<(), Error> {
+        let (device, queue) = shared_texture_tests::device()?;
+        let gpu = GpuCx::new(&device, &queue);
+        let pipeline = Pipelines::default().vectors(PipelineCtx::new(&device, &gpu.collector));
+        let mut slot = None;
+        let mut poses = |joints: usize| {
+            let mut joints = vec![Mat4::IDENTITY; joints];
+            let matrices = [Transform::zeroed()];
+            let inputs = MotionInputs::write(&mut slot, &gpu, &pipeline, &matrices, &mut joints);
+            queue.submit([]);
+            (
+                inputs.poses.clone(),
+                [inputs.poses.width(), inputs.poses.height()],
+            )
+        };
+        assert_eq!(poses(0).1, [4, 1]);
+        let (small, size) = poses(3);
+        assert_eq!(size, [16, 1]);
+        assert!(poses(4).0 == small);
+        let (large, size) = poses(700);
+        assert_eq!(size, [1024, 4]);
+        assert!(poses(1024).0 == large);
+        assert!(poses(5).0 == large);
+        Ok(())
     }
 }
