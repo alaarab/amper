@@ -35,6 +35,11 @@ const STALLED_CHECKS: u32 = 8;
 const STARTUP: Duration = Duration::from_secs(15);
 /// The rate to mix at until there is a device.
 const RATE: u32 = 48_000;
+
+fn stalled(checks: u32, callbacks: u32, age: Duration) -> bool {
+    checks >= STALLED_CHECKS && (callbacks != 0 || age >= STARTUP)
+}
+
 /// Ten milliseconds each for pending stops to settle and for sound to rise without a click.
 fn ramp_frames(rate: u32) -> u32 {
     rate.div_ceil(100).max(1)
@@ -339,9 +344,7 @@ impl Keeper {
             }
             let lost = self.shared.live.load(Ordering::SeqCst) != playing.line.number
                 || playing.line.stale.load(Ordering::SeqCst)
-                || (playing.stalled >= STALLED_CHECKS
-                    && (self.shared.starting.load(Ordering::SeqCst) == 0
-                        || playing.opened_at.elapsed() >= STARTUP));
+                || stalled(playing.stalled, pulse, playing.opened_at.elapsed());
             let moved = !lost
                 && self.driver.watched()
                 && (self.driver.find()).is_ok_and(|found| found != playing.found);
@@ -1201,6 +1204,9 @@ mod tests {
     #[test]
     fn a_slow_device_gets_fifteen_seconds_and_only_plays_after_its_first_callback() {
         let fake = Fake::with("headset");
+        assert!(!stalled(30, 0, Duration::from_millis(14_999)));
+        assert!(stalled(30, 0, Duration::from_secs(15)));
+        assert!(stalled(8, 1, Duration::from_secs(4)));
         fake.0.lock().unwrap().slow = true;
         let mut audio = audio(&fake);
         assert!(!audio.has_output());
