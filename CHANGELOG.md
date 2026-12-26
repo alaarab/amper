@@ -52,6 +52,8 @@ change a JSON key.
   dragged or maximized. Only a new window mode, resolution or monitor does.
 - In a browser, a new quality, window size or effect frees the buffers it replaces at once. They stayed until the page
   collected its garbage, so changing the quality a few times could use up a phone's memory.
+- A quality change frees the buffers of the old view before it builds the new renderer, so a phone does not need memory
+  for both.
 - Scrollbars no longer show through a panel that covers their list.
 - The interface gives picture memory back once enough pictures are unregistered, also in frames that draw no interface.
 - Resizing the window, or turning depth of field, motion blur or temporal anti-aliasing off and on again, no longer
