@@ -10,6 +10,7 @@ change a JSON key.
 ### Fixed
 
 - Rig hit-stop clocks now use binary search to avoid scanning every clock in a crowd.
+- When a model arrives after its rigs, asset sync now reports why binding failed once per model and graph.
 
 ## [0.3.25] - 2026-12-26
 

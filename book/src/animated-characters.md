@@ -249,9 +249,9 @@ The graph has one base layer and one state, named `loop`, that plays `wave` on t
 `add_rig` binds it to the model and returns the rig that owns one character's pose. For a single clip, the call
 above is the whole graph.
 
-`add_rig` returns a `RigId` even when the graph failed to bind, so the example checks `binding_error` and stops if
-the clip or a bone name did not resolve. Without that check, a bad name would leave an invisible character standing
-still. That check is the one piece of setup the helpers do not remove.
+If the model is ready and binding fails, `add_rig` returns `RigId(u32::MAX)` and `binding_error` gives the reason.
+If the model is still loading, the rig gets an ID immediately. When the model arrives, `sync_assets` reports
+any binding failure through `on_error` once per model and graph. The reason stays available through `binding_error`.
 
 ### A graph file
 

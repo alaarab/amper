@@ -322,6 +322,7 @@ pub struct Anim {
     models: IdMap<ModelId, ModelEntry>,
     rigs: Vec<Unit>,
     errors: IdMap<(ModelId, GraphId), String>,
+    pending_binding_errors: Vec<(ModelId, GraphId)>,
     failed_revisions: IdMap<ModelId, u64>,
     markers: IdMap<String, MarkerId>,
     sockets: IdMap<String, SocketId>,
@@ -394,6 +395,7 @@ impl Anim {
             models: IdMap::new(),
             rigs: Vec::with_capacity(rigs),
             errors: IdMap::new(),
+            pending_binding_errors: Vec::new(),
             failed_revisions: IdMap::new(),
             markers: IdMap::new(),
             sockets: IdMap::new(),
@@ -597,6 +599,7 @@ impl Anim {
         )?;
         let mut graphs = Vec::new();
         let mut rigs = Vec::new();
+        let mut failures = IdMap::new();
         for (index, unit) in self
             .rigs
             .iter()
@@ -613,7 +616,7 @@ impl Anim {
                 Ok(rig) => rigs.push((index, rig)),
                 Err(error) if unit.rig.is_some() => return Err(error),
                 Err(error) => {
-                    self.errors.insert((id, unit.graph), error.to_string());
+                    failures.entry(unit.graph).or_insert(error);
                 }
             }
         }
@@ -633,8 +636,20 @@ impl Anim {
             },
         );
         for (index, rig) in rigs {
-            self.errors.shift_remove(&(id, self.rigs[index].graph));
+            let graph = self.rigs[index].graph;
+            if !failures.contains_key(&graph) {
+                self.errors.shift_remove(&(id, graph));
+            }
             self.rigs[index].rig = Some(rig);
+        }
+        // Several rigs can share a graph, and only some configurations may fail.
+        for (graph, error) in failures {
+            let key = (id, graph);
+            if self.errors.insert(key, error.to_string()).is_none()
+                && !self.pending_binding_errors.contains(&key)
+            {
+                self.pending_binding_errors.push(key);
+            }
         }
         Ok(())
     }
@@ -667,6 +682,8 @@ impl Anim {
     }
 
     /// Synchronizes ready models and calls `on_error` once for each rejected revision.
+    /// A rig added before its model also reports a binding failure once per model
+    /// and graph, until that binding succeeds.
     ///
     /// Drops the skeleton, clips and graph bindings of an unloaded model once no rig uses
     /// it. They come back when the model loads again. A model registered by hand and never
@@ -698,6 +715,11 @@ impl Anim {
                 model.revision = Some(revision);
             } else {
                 self.failed_revisions.insert(id, revision);
+            }
+        }
+        for key in self.pending_binding_errors.drain(..) {
+            if let Some(reason) = self.errors.get(&key) {
+                on_error(key.0, reason.clone().into());
             }
         }
     }

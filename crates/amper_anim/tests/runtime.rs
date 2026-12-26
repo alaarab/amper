@@ -2,8 +2,8 @@ use amper_anim::{
     Anim, ClipId, LayerId, MarkerId, OverlaySample, Play, PoseEdit, PoseHooks, RigConfig, RigId,
 };
 use amper_assets::{
-    AnimSidecar, Bone, BoneTrack, Clip, ClipMarkers, Joint, Marker, Model, ModelId, Skin, Socket,
-    Track, Trs,
+    AnimSidecar, Assets, Bone, BoneTrack, Clip, ClipMarkers, Joint, Marker, Model, ModelId, Skin,
+    Socket, Track, Trs,
 };
 use amper_client_core::{
     AnimEvent, DataPath, Error, FrameTime, HitStop, PaletteArena, Sockets, TimelineId, Timelines,
@@ -1401,6 +1401,59 @@ fn inactive_layer_reports_zero_elapsed() -> Result<(), Error> {
     assert_eq!(inactive.weight(), 0.0);
     assert_eq!(inactive.state_name(), None);
     assert_eq!(inactive.elapsed(), 0.0);
+    Ok(())
+}
+
+#[test]
+fn sync_reports_deferred_binding_failures_once_per_model_and_graph() -> Result<(), Error> {
+    let mut assets = Assets::default();
+    let first = assets.reserve_terrain()?;
+    let second = assets.reserve_terrain()?;
+    let mut anim = Anim::with_capacity(6);
+    let wave = anim.single_clip_graph("wave");
+    let jump = anim.single_clip_graph("jump");
+    let idle = anim.single_clip_graph("idle");
+    for (id, graph) in [(first, wave), (first, wave), (first, jump), (second, wave)] {
+        assert_ne!(
+            anim.add_rig(id, graph, &RigConfig::default()),
+            RigId(u32::MAX)
+        );
+    }
+    let bad_config = RigConfig {
+        springs: Some("missing_springs".into()),
+        ..Default::default()
+    };
+    let unbound = anim.add_rig(first, idle, &bad_config);
+    let ready = anim.add_rig(first, idle, &RigConfig::default());
+    assets.publish_terrain(first, model());
+    anim.register_model(second, &model())?;
+    let mut errors = Vec::new();
+    anim.sync_assets(&assets, |id, error| errors.push((id, error.to_string())));
+    assert!(anim.pose(unbound).is_none());
+    assert!(anim.pose(ready).is_some());
+    assert_eq!(errors.len(), 4);
+    for (id, graph, missing) in [
+        (first, wave, "wave"),
+        (first, jump, "jump"),
+        (first, idle, "missing_springs"),
+        (second, wave, "wave"),
+    ] {
+        let reason = anim.binding_error(id, graph).unwrap();
+        assert!(reason.contains(missing));
+        assert!(
+            errors
+                .iter()
+                .any(|(model, message)| *model == id && message == reason)
+        );
+    }
+    anim.sync_assets(&assets, |_, error| panic!("{error}"));
+
+    let mut fixed = model();
+    fixed.clips[1].name = "wave".into();
+    assets.publish_terrain(first, fixed);
+    anim.sync_assets(&assets, |_, error| panic!("{error}"));
+    assert_eq!(anim.binding_error(first, wave), None);
+    assert!(anim.binding_error(first, jump).is_some());
     Ok(())
 }
 
