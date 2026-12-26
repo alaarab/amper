@@ -100,7 +100,7 @@ change a JSON key.
   one model partly overlap at exactly the same depth, another one can show now. Copies in the same place, transparent
   materials and materials with stencil keep their order.
 - Switching size classes keeps the current edit and password masking across copies of the same bound field.
-- A modal above a large screen stays visible and responds to clicks and Back.
+- A modal above a large screen stays visible with its tooltip and responds to clicks and Back.
 - Changing letter spacing reuses font metrics and keeps the font size of the current size class.
 - Reloading a closing screen keeps its exit animation running and removes it on time.
 - Popping a screen with an exit animation now plays its close sound once when the exit starts.

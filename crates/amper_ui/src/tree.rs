@@ -3128,7 +3128,8 @@ impl Ui {
         let focus_screen = self.focus_screen();
         let modal = self.top(LayerName::Modal);
         for group in self.placed.chunk_by(|a, b| a.screen == b.screen) {
-            // Lower screens can use the entire frame budget before the modal that owns input.
+            // Lower screens can use the entire frame budget before the modal that owns input. The
+            // raised limit holds for the rest of the frame, for its tooltip and rich text.
             if Some(group[0].screen) == modal {
                 self.paint.limit = self.paint.instances.len() + crate::draw::MAX_QUADS;
             }
@@ -3551,7 +3552,6 @@ impl Ui {
             for (_, bar) in self.scrollbars.drain(..).rev() {
                 paint_scrollbar(&self.screens, bar, &mut self.paint);
             }
-            self.paint.limit = crate::draw::MAX_QUADS;
         }
         self.paint.clip = viewport;
         self.paint.local_clip = None;
@@ -5821,7 +5821,8 @@ mod skin_tests {
             .load_screen(&DataPath::from_bytes(
                 "dialog.json",
                 &br#"{"screen":"dialog","layer":"modal",
-                "root":{"box":{"style":{"size":[100,50],"background":[1,0,0,1]}}}}"#[..],
+                "root":{"box":{"style":{"size":[100,50],"background":[1,0,0,1]},
+                "children":[{"tooltip":{"text":"Help"}}]}}}"#[..],
                 0,
             ))
             .unwrap();
@@ -5833,6 +5834,14 @@ mod skin_tests {
             ui.paint.instances.last().unwrap().colour(),
             [1., 0., 0., 1.]
         );
+        // The tooltip of the modal comes after every screen.
+        let owner = ui.placed.iter().find(|p| p.screen == dialog).unwrap();
+        ui.pointer = Some(owner.rect.min + owner.rect.size * 0.5);
+        ui.compose([2560, 1440], Mat4::IDENTITY);
+        assert!(ui.paint.instances.len() > crate::draw::MAX_QUADS + 1);
+        ui.pointer = None;
+        ui.compose([2560, 1440], Mat4::IDENTITY);
+        assert_eq!(ui.paint.instances.len(), crate::draw::MAX_QUADS + 1);
     }
 
     #[test]
