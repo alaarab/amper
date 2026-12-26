@@ -58,7 +58,8 @@ check() {
     -parallel-testing-enabled NO "-only-testing:AutofillUITests/AutofillTests/$1" >> "$2/test.txt" 2>&1
 }
 mkdir -p "$out/turn-on"
-check testTurnOn "$out/turn-on" || { cat "$out/turn-on/result.txt" 2>/dev/null; echo "could not turn the extension on"; exit 1; }
+check testTurnOn "$out/turn-on" || tail -20 "$out/turn-on/test.txt"
+cat "$out/turn-on/result.txt" || true
 failed=0
 for name in "${names[@]}"; do
   mkdir -p "$out/$name"

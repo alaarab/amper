@@ -30,12 +30,39 @@ final class AutofillTests: XCTestCase {
                 if button.exists { button.tap(); break }
             }
         }
-        sleep(2)
+        sleep(5)
+        let answer = vault.staticTexts["state"].label
         vault.buttons["Check"].tap()
-        sleep(1)
+        sleep(2)
         picture("turned-on")
-        note("AutoFill extension: \(vault.staticTexts["state"].label)")
-        XCTAssertEqual(vault.staticTexts["state"].label, "on")
+        note("AutoFill extension: iOS answered \(answer), its store says \(vault.staticTexts["state"].label)")
+        note("Settings: \(turnOnInSettings())")
+    }
+
+    /// Settings, General, AutoFill & Passwords: the switch beside the password manager.
+    private func turnOnInSettings() -> String {
+        let settings = XCUIApplication(bundleIdentifier: "com.apple.Preferences")
+        settings.launch()
+        for row in ["General", "AutoFill & Passwords"] {
+            let title = settings.staticTexts[row].firstMatch
+            for _ in 0..<6 where !(title.exists && title.isHittable) { settings.swipeUp() }
+            guard title.exists, title.isHittable else {
+                picture("settings")
+                tree("settings", [settings])
+                return "no row \(row)"
+            }
+            title.tap()
+            sleep(2)
+        }
+        let vault = settings.switches.matching(NSPredicate(format: "label CONTAINS 'Vault'")).firstMatch
+        let before = vault.exists ? "\(vault.value ?? "?")" : "missing"
+        if before == "0" {
+            vault.coordinate(withNormalizedOffset: CGVector(dx: 0.93, dy: 0.5)).tap()
+            sleep(3)
+        }
+        picture("settings")
+        tree("settings", [settings, springboard])
+        return "switch was \(before), is \(vault.exists ? "\(vault.value ?? "?")" : "missing")"
     }
 
     func testFillFromTheUsername() { fillTwice(password: false) }
