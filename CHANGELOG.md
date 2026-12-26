@@ -32,6 +32,8 @@ change a JSON key.
 
 ### Changed
 
+- In browsers, `Assets::request` now streams packs so `model(id)` and `revision(id)` can appear with the geometry before
+  textures arrive, while `model_complete(id)` still waits for all levels and `prepare_models` for upload.
 - The final picture and the overlays, UI included, are drawn in one render pass. On a phone this saves writing the whole
   window to memory and reading it back in every frame. The picture is the same. With `RenderSetup::profile_passes` or
   the live profiler they keep a pass each, so that both still have a time.

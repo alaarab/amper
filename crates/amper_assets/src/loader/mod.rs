@@ -346,9 +346,11 @@ impl Assets {
     }
 
     /// Queues a model at a root-relative path and returns its stable id immediately.
+    /// In browsers the first load of a pack publishes geometry before its texture levels.
+    /// Wait for [`Self::model_complete`] if the whole model is needed.
     pub fn request(&mut self, relative: impl AsRef<std::path::Path>) -> Result<ModelId, Error> {
         amper_client_core::heap_scope!(Assets);
-        self.request_path(self.root.path(relative), None, false)
+        self.request_path(self.root.path(relative), None, true)
     }
 
     /// Queues a GLB or APAK. Web streaming validates each texture's header and
@@ -619,7 +621,8 @@ impl Assets {
         self.slots.get(id.0 as usize)?.model.clone()
     }
 
-    /// The published model, or `None` while a reserved model has not been loaded or its first load is pending.
+    /// The published model, or `None` before its geometry arrives. A streamed model has no
+    /// textures until [`Self::model_complete`] and disappears if the stream fails.
     pub fn model(&self, id: ModelId) -> Option<&Model> {
         self.slots.get(id.0 as usize)?.model.as_deref()
     }

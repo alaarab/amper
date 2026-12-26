@@ -101,7 +101,11 @@ physics engine.
 
 Asset import, packing and asynchronous loading for glTF, KTX2, zstd and `.zpak`. One parser serves the runtime and
 the import tools, so a build step and the game read the same file the same way. `Assets::request` returns a stable
-`ModelId` before the data arrives; `Assets::poll` reports what finished or failed.
+`ModelId` before the data arrives. In a browser, the first load of a pack streams. `Assets::poll` reports
+`GeometryReady` and then each `MipReady` before `Ready`. At `GeometryReady`, `model(id)` and `revision(id)`
+are available and rigs can bind, but the texture list is empty. A failed stream withdraws that model.
+Wait for `model_complete(id)` to finish loading or use `prepare_models` to wait for upload too.
+For publication only at completion, use `request_path(path, None, false)`.
 
 After the GPU has the complete revision, call `assets.release_uploaded_to_path(id, revision)` only if
 the embedded model's path or browser URL serves the same content. This frees the slot's embedded source,

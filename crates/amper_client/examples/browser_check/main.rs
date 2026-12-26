@@ -28,6 +28,7 @@ fn main() {
     amper_client::app::run(
         amper_client::app::AppConfig {
             title: "Amper Browser Check",
+            assets: amper_client::DataRoot::default(),
             settings_key: "amper-browser-check",
             ..Default::default()
         },
