@@ -76,7 +76,9 @@ impl MultiMesh {
         }
         let mut data = Vec::new();
         let mut chunks = Vec::new();
-        for group in groups.into_values() {
+        for mut group in groups.into_values() {
+            // Mirrored placements draw with other pipelines, so keep them together.
+            group.sort_by_key(|p| amper_assets::occlusion::mirrored(&p.transform()));
             let start = data.len() as u32;
             let mut min = Vec3::splat(f32::INFINITY);
             let mut max = -min;
