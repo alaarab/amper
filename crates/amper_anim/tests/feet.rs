@@ -20,6 +20,15 @@ const GRAPH: &[u8] = br#"{
   ]
 }"#;
 
+/// The speed is measured, and the base state is not an idle one.
+const RUN: &[u8] = br#"{
+  "graph":"run",
+  "layers":[
+    {"name":"base","timeline":"world","states":{"run":{"clip":"stand","loop":true}}},
+    {"name":"act","timeline":"world","driven":true}
+  ]
+}"#;
+
 /// A pelvis 1 m up on two straight legs of 0.8 m, with a socket on each ball joint.
 fn legs() -> Model {
     let bone = |name: &str, parent, translation| Bone {
@@ -36,6 +45,16 @@ fn legs() -> Model {
     let still = |bone, translation| BoneTrack {
         bone,
         translation: Some(Track::Constant(translation)),
+        rotation: None,
+    };
+    // Up and down again 30 cm to the left.
+    let path = |bone, from: Vec3, height: f32| BoneTrack {
+        bone,
+        translation: Some(Track::Samples(vec![
+            from,
+            from + Vec3::new(0.15, height, 0.0),
+            from + Vec3::X * 0.3,
+        ])),
         rotation: None,
     };
     let swing = |bone, angle: f32| BoneTrack {
@@ -99,6 +118,8 @@ fn legs() -> Model {
             clip("walk", vec![swing(3, 0.4), swing(7, -0.4)]),
             clip("hop", vec![still(1, Vec3::Y * 1.5)]),
             clip("slide", shifted(0.03)),
+            clip("leap", vec![path(1, Vec3::Y, 0.3)]),
+            clip("step", vec![path(3, Vec3::X * 0.1, 0.2)]),
             clip("marked", shifted(0.1)),
             clip(
                 "crouch",
@@ -174,6 +195,16 @@ impl Stage {
             ..Default::default()
         };
         self.anim.rig(rig).play(self.act, clip, &play);
+    }
+
+    /// Plays a clip once. The layer then shows its last frame until it is stopped.
+    fn play_once(&mut self, rig: RigId, clip: &str) {
+        let clip = self.anim.clip(MODEL, clip).expect("clip");
+        self.anim.rig(rig).play(self.act, clip, &Default::default());
+    }
+
+    fn stop(&mut self, rig: RigId) {
+        self.anim.rig(rig).stop(self.act, 0.2);
     }
 
     /// The left and right ball joints.
@@ -296,6 +327,59 @@ fn a_standing_action_still_hides_a_small_slide() -> Result<(), Error> {
         // The left foot carries the weight here. The clip moves it by 3 cm.
         let [slid, stood] = [sliding, still].map(|rig| stage.balls(rig)[0]);
         assert!(slid.distance(stood) < 0.005, "{slid} beside {stood}");
+    }
+    Ok(())
+}
+
+#[test]
+fn feet_return_from_the_place_where_a_full_body_clip_ended() -> Result<(), Error> {
+    let mut stage = Stage::new(GRAPH)?;
+    let [still, once, chained] = std::array::from_fn(|_| stage.add(RigConfig::default()));
+    stage.step(30);
+    for rig in [once, chained] {
+        stage.play_once(rig, "leap");
+    }
+    stage.step(12);
+    // The next action begins while both feet are still in the air.
+    stage.play(chained, "slide");
+    stage.step(48);
+    for (aside, home) in stage.balls(once).into_iter().zip(stage.balls(still)) {
+        assert!(
+            (aside - home).abs_diff_eq(Vec3::X * 0.3, 0.04),
+            "{aside} beside {home}"
+        );
+    }
+    for rig in [once, chained] {
+        stage.stop(rig);
+    }
+    stage.step(60);
+    for rig in [once, chained] {
+        stage.assert_stands_like(rig, still, Vec3::ZERO);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_step_in_an_action_after_a_run_is_taken_back() -> Result<(), Error> {
+    let mut stage = Stage::new(RUN)?;
+    let [still, rig] = std::array::from_fn(|_| stage.add(RigConfig::default()));
+    let mut at = Vec3::ZERO;
+    for _ in 0..30 {
+        at.z += STEP;
+        stage.place(rig, at);
+        stage.step(1);
+    }
+    // Both feet stay where they are when the run stops.
+    stage.step(20);
+    let home = stage.balls(still).map(|ball| ball + at);
+    stage.play_once(rig, "step");
+    stage.step(60);
+    let left = stage.balls(rig)[0];
+    assert!(left.x - home[0].x > 0.25, "{left} beside {}", home[0]);
+    stage.stop(rig);
+    stage.step(60);
+    for (ball, home) in stage.balls(rig).into_iter().zip(home) {
+        assert!(ball.abs_diff_eq(home, 0.03), "{ball} beside {home}");
     }
     Ok(())
 }

@@ -13,7 +13,8 @@ change a JSON key.
 - A character that is moved to another place at once, or comes back into sight, stands there with both feet. One leg no
   longer reaches for the old place.
 - A jump, roll or fall that plays on a full-body layer over a standing character no longer keeps one foot on the ground.
-  When the clip has contact marks, they decide which foot stands.
+  When the clip has contact marks, they decide which foot stands. The feet return to the character's own stance while the
+  layer fades out.
 - A character whose size is 0 for a frame, for example while it grows in, gets its legs back afterwards.
 - The chest no longer leans for a single frame when a running character comes back into sight.
 - The feet and hips of large and small characters move at the pace of their size.

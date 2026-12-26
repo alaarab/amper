@@ -572,7 +572,8 @@ no lean, and that is not an error.
 
 While a later layer that is not additive shows the legs (a weight of at least 0.5 at both ankles), the contact marks
 of its clip decide which foot stands. Without marks the contacts of the locomotion layer go on, except for a foot
-that the clip lifts by more than 8 cm or moves by more than half a leg.
+that the clip lifts by more than 8 cm or moves by more than half a leg. A foot that came down under such a layer
+returns to the locomotion layer's stance while the layer fades out, unless the character moves.
 
 A game whose rigs name their legs differently loads a foot placement file once, before adding rigs, with
 `Anim::load_foot_placement_presets(&DataPath)`. It replaces the table for the rigs added after it. Each rig then

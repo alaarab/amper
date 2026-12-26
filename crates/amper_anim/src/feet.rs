@@ -470,6 +470,8 @@ struct LegState {
     lock: Lock,
     /// A clip on another layer took the foot off the ground, or moved it away.
     released: bool,
+    /// It was planted where a clip on another layer had it.
+    borrowed: bool,
     ankle: Vec3,
     toe: Vec3,
     rotation: Quat,
@@ -735,17 +737,20 @@ impl FootLocks {
             let toe_offset = toe - ankle;
             // Small slides stay hidden under a clip on another layer, but a foot that it lifts
             // or takes a step with goes along, until it is down again or the layer is gone.
+            // A standing rig's feet return to its own stance while the layer fades out.
             let covered = step.cover >= 0.5;
             let marked = step.marks.filter(|_| covered).map(|marks| marks[side]);
             let was_released = state.released;
-            let away = state.lock.blend > 0.0 && state.lock.anchor.distance(free) > 0.5 * reach;
+            let easing = state.lock.blend > 0.0;
+            let away = easing && state.lock.anchor.distance(free) > 0.5 * reach;
             state.released = match marked {
                 Some(contact) => !contact,
                 None if covered && (airborne || away) => true,
-                None => {
+                None if covered || moving => {
                     let down = toe.y <= step.ground[side] + 0.01 * world_scale;
-                    was_released && (state.lock.blend > 0.0 || (step.cover > 0.0 && !down))
+                    was_released && (easing || (step.cover > 0.0 && !down))
                 }
+                None => (was_released || state.borrowed) && (easing || step.cover > 0.0),
             };
             let contact = if state.released {
                 false
@@ -766,6 +771,12 @@ impl FootLocks {
                         && was_grounded
                         && !airborne)
             };
+            state.borrowed = contact
+                && if state.lock.planted {
+                    state.borrowed && step.cover > 0.0
+                } else {
+                    covered
+                };
             let reuse = self.have_feet && !was_released && (!moving || starting || was_grounded);
             let (mut landing, mut landing_rotation, anchor_toe) =
                 if reuse || (step.reverse_cycle && self.have_feet) {
