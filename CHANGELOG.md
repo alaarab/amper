@@ -7,6 +7,11 @@ change a JSON key.
 
 ## [Unreleased]
 
+### Changed
+
+- A program that calls `Renderer::encode` or `encode_with_targets` itself has to submit every encoder that comes back
+  without an error, because later frames keep the lamp shadows in it. The client shell already does.
+
 ### Fixed
 
 - A large wall or floor that reaches behind a lamp casts that lamp's shadow to all sides. Light went through it outside

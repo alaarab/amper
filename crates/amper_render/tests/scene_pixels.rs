@@ -3219,6 +3219,69 @@ fn lamp_shadows_are_drawn_again_only_where_something_changed() -> Result<(), Err
 }
 
 #[test]
+fn a_lamp_shadow_follows_the_detail_level_the_camera_picks() -> Result<(), Error> {
+    const SHEET: ModelId = ModelId(0xff4a);
+    let (device, queue) = device()?;
+    let gpu = GpuCx::new(&device, &queue);
+    let mut setup = setup();
+    setup.post.ssao = None;
+    setup.set_material_module(GROUND, MaterialModule::stock_opaque());
+    // The second level is one of the square's two triangles, further on in the same index buffer.
+    let mut sheet = primitives::plane();
+    sheet.lods.insert(
+        (0, 0),
+        vec![amper_assets::MeshLod {
+            error: 0.1,
+            indices: vec![0, 1, 2],
+        }],
+    );
+    setup.register_model(SHEET, sheet);
+    setup.set_material_module(SHEET, primitives::lit_material_shadowed([1.; 3]));
+
+    let mut scene = ground(Look::default());
+    scene.mesh(
+        SHEET,
+        Affine3A::from_scale_rotation_translation(
+            Vec3::splat(0.6),
+            Quat::IDENTITY,
+            Vec3::new(0.4, 0.4, 0.2),
+        ),
+        &Look::default(),
+    );
+    scene.shadowed_point_light(
+        1,
+        amper_render::PointLight {
+            position: Vec3::Y * 1.5,
+            color: [1.; 3],
+            intensity: 4.,
+            radius: 4.,
+        },
+    );
+    let palettes = PaletteArena::new(1, 1);
+    let draw = |renderer: &mut Renderer, half: f32| -> Result<_, Error> {
+        let projection = rh::proj::directx::orthographic(-half, half, -half, half, 1., 12.);
+        let pixels = projected_frame::<SIDE>(&gpu, renderer, &scene, 0., &palettes, projection)?;
+        // Beside the sheet, in the shadow of the corner that the second level leaves out.
+        let pixel = |metres: f32| (metres / half * SIDE as f32 / 2.) as i32;
+        let corner = at(&pixels, pixel(0.82), pixel(0.58))[0];
+        Ok((pixels, corner, renderer.frame_stats().passes))
+    };
+    let mut renderer = Renderer::new(&gpu, FORMAT, Preset::Medium, &setup)?;
+    let (_, near, passes) = draw(&mut renderer, 1.)?;
+    assert_eq!(draw(&mut renderer, 1.)?.2, passes - 1, "the shadow stays");
+    // The scene is the same. Twice the width halves the error on the screen.
+    let (kept, far, again) = draw(&mut renderer, 2.)?;
+    assert_eq!(again, passes, "another outline is another shadow");
+    let (fresh, ..) = draw(
+        &mut Renderer::new(&gpu, FORMAT, Preset::Medium, &setup)?,
+        2.,
+    )?;
+    assert!(kept == fresh, "the shadow of the old level stayed");
+    assert!(far > near.saturating_add(10), "{near} {far}");
+    Ok(())
+}
+
+#[test]
 fn physical_sky_zenith_pixels() -> Result<(), Error> {
     use amper_render::{FrameInputs, LightingFrame, sky};
     let (device, queue) = device()?;
