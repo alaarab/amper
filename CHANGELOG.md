@@ -42,6 +42,17 @@ change a JSON key.
 ### Fixed
 
 - Scrollbars no longer show through a panel that covers their list.
+- An orthographic camera no longer loses the far part of the picture on the Mobile preset. The preset's 60 m draw
+  distance counted from the camera, however far away it stood. It now limits perspective cameras only. A distance set
+  in `RenderSetup::draw_distance` still holds for every camera.
+- Scaling a perspective matrix by a small positive factor no longer removes the 60 m draw distance on Mobile.
+- More than 24 boxes in `Scene::gi_solids`, a box without thickness or an invalid GI volume no longer ends the game. The
+  first 24 valid boxes are used and the last valid volume stays. The log names each case once.
+- An invalid second GI volume no longer makes distant probes override nearby lighting in an open world.
+- Thin GI boxes still block light in a second room when the first volume cannot run.
+- A page of streamed terrain no longer vanishes for some frames when it changes its detail while other models load.
+  `Assets::publish_terrain` replaces the geometry that is drawn instead of unloading it first.
+- Replacing a streamed model with generated geometry no longer stalls other models when texture decoding is paused.
 - The interface gives picture memory back once enough pictures are unregistered, also in frames that draw no interface.
 - Resizing the window, or turning depth of field, motion blur or temporal anti-aliasing off and on again, no longer
   compiles their graphics pipelines again. The same holds for diffuse scattering after a resize.

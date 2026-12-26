@@ -222,6 +222,13 @@ pub(crate) struct CameraFrame {
     eye: Option<Vec3>,
 }
 
+/// Whether a view narrows towards an eye. In an orthographic view nothing on screen changes with
+/// the camera's distance.
+pub(crate) fn is_perspective(view_projection: Mat4) -> bool {
+    // Clip w varies with position at any nonzero scale of a perspective matrix.
+    view_projection.row(3).truncate() != Vec3::ZERO
+}
+
 impl CameraFrame {
     /// `view` takes world to view space. Without it the axes come from `view_projection`,
     /// which is exact for a projection centred on the view axis.
@@ -229,7 +236,7 @@ impl CameraFrame {
         let basis = view.unwrap_or(view_projection);
         let right = basis.row(0).truncate().normalize_or(Vec3::X);
         let back = right.cross(basis.row(1).truncate()).normalize_or(Vec3::Z);
-        let perspective = view_projection.row(3).truncate().length_squared() > 1e-12;
+        let perspective = is_perspective(view_projection);
         Self {
             right,
             up: back.cross(right),
@@ -496,7 +503,8 @@ pub struct Scene {
     pub gi_rays: u32,
     /// Enable open-world GI volume placement.
     pub gi_open_world: bool,
-    /// Box blockers for indirect lighting, limited to [`gi::MAX_SOLIDS`] per frame.
+    /// Box blockers for indirect lighting. The first [`gi::MAX_SOLIDS`] valid ones are used. The
+    /// others are left out, and the log says so once.
     pub gi_solids: Vec<gi::Solid>,
     /// Normalized scene edges (left, top, right, bottom). UI stays full screen.
     pub viewport_clip: Option<[f32; 4]>,
@@ -1521,9 +1529,9 @@ pub enum Preset {
     /// shadow cascade out to 28 m, 8 point lights, no draw distance and no instance budget.
     Medium,
     /// Phone and tablet quality: 0.7 render scale, no MSAA, 8-bit colour, one 512-texel
-    /// shadow cascade out to 20 m, four point lights, a 60 m draw distance and a soft
-    /// 2048-instance budget. A scene still grows past the budget; the first submission over
-    /// it logs once, and [`SceneStats::budget`] tells the game the number.
+    /// shadow cascade out to 20 m, four point lights, a 60 m draw distance for perspective
+    /// cameras and a soft 2048-instance budget. A scene still grows past the budget; the first
+    /// submission over it logs once, and [`SceneStats::budget`] tells the game the number.
     Mobile,
 }
 
@@ -1592,7 +1600,9 @@ impl Preset {
     }
 
     /// The main-view distance in metres past which geometry is culled, or `None` to draw to
-    /// the camera's far plane. The game can override it through [`RenderSetup::draw_distance`].
+    /// the camera's far plane. It limits perspective cameras only: an orthographic one shows
+    /// the same picture however far away it stands. The game can override it through
+    /// [`RenderSetup::draw_distance`].
     pub const fn draw_distance(self) -> Option<f32> {
         match self {
             Self::High | Self::Medium => None,
@@ -1690,7 +1700,9 @@ pub struct RenderSetup {
     /// for capture tools and tests that need a non-default bias.
     pub shadow_raster_bias: Option<(i32, f32)>,
     /// Overrides the preset's main-view draw distance, in metres. `None` uses
-    /// [`Preset::draw_distance`]; `Some(f32::INFINITY)` draws to the camera's far plane.
+    /// [`Preset::draw_distance`], which leaves orthographic cameras alone. A distance set here
+    /// counts from the eye of every camera, orthographic ones too; `Some(f32::INFINITY)` draws
+    /// to the camera's far plane.
     pub draw_distance: Option<f32>,
     /// Size of the game-defined frame uniform. Must be a multiple of 16.
     pub game_uniform_size: u64,
@@ -2591,6 +2603,17 @@ mod scene_tests {
             placed.matrix3.y_axis.into(),
             placed.matrix3.z_axis.into(),
         ]
+    }
+
+    #[test]
+    fn projection_scale_does_not_change_the_camera_kind() {
+        let (view, _) = looking_down(Vec3::ZERO);
+        let perspective = perspective(1.0, 1.0, 0.1, 100.0) * view;
+        let ortho = orthographic(-1.0, 1.0, -1.0, 1.0, 0.1, 100.0) * view;
+        for scale in [1.0_f32, 1.0 / 1_048_576.0] {
+            assert!(is_perspective(perspective * scale));
+            assert!(!is_perspective(ortho * scale));
+        }
     }
 
     #[test]

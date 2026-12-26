@@ -1,6 +1,7 @@
 //! Camera-relative diffuse probes over triangle voxels and optional box blockers.
 use crate::{GpuCx, PointLight, Preset};
 use glam::Vec3;
+use std::borrow::Cow;
 use wgpu::*;
 mod bake;
 pub use bake::{Bake, BakeRequest};
@@ -263,14 +264,14 @@ impl Gi {
         e: &mut CommandEncoder,
         view: &View,
         lights: &[PointLight],
-        dst: &Buffer,
-        offset: u64,
-    ) {
+        (dst, offset): (&Buffer, u64),
+        primary_encoded: bool,
+    ) -> bool {
         let eye = view.eye;
         let v = self.volume;
         let count = 128;
         if v.budget_us == 0 || !eye.is_finite() {
-            return;
+            return false;
         }
         let timer = self.timer.as_ref().filter(|t| t.ready(&mut self.probe_us));
         let batch = (v.budget_us / self.probe_us).clamp(1, count);
@@ -347,26 +348,48 @@ impl Gi {
         if self.secondary {
             const HEADER: u64 = 4 * 16;
             const PROBES: u64 = HEADER + MAX_SOLIDS as u64 * 3 * 16;
-            e.copy_buffer_to_buffer(src, 0, dst, offset, HEADER);
-            e.copy_buffer_to_buffer(src, PROBES, dst, offset + HEADER, BYTES - PROBES);
+            if !primary_encoded && !self.solids.is_empty() {
+                e.copy_buffer_to_buffer(src, HEADER, dst, offset + HEADER, PROBES - HEADER);
+            }
+            let secondary = offset + BYTES;
+            e.copy_buffer_to_buffer(src, 0, dst, secondary, HEADER);
+            e.copy_buffer_to_buffer(src, PROBES, dst, secondary + HEADER, BYTES - PROBES);
         } else {
             e.copy_buffer_to_buffer(src, 0, dst, offset, BYTES);
         }
         self.side ^= 1;
         self.cursor = (self.cursor + batch) % count;
+        true
     }
 }
+fn valid(s: &Solid) -> bool {
+    s.center.is_finite()
+        && s.half_extent.is_finite()
+        && s.half_extent.min_element() > 0.
+        && s.albedo.is_finite()
+        && s.albedo.min_element() >= 0.
+        && s.albedo.max_element() <= 1.
+}
+/// The boxes a frame can use: the first 24 valid ones, in order.
+pub(crate) fn usable_solids(solids: &[Solid]) -> Cow<'_, [Solid]> {
+    if validate(solids).is_ok() {
+        return solids.into();
+    }
+    let valid = solids.iter().copied().filter(valid);
+    valid.take(MAX_SOLIDS).collect::<Vec<_>>().into()
+}
+/// The region a frame can use: `wanted`, or if that is invalid the one before it.
+pub(crate) fn usable_volume(wanted: Volume, before: Option<Volume>) -> Option<Volume> {
+    if wanted.validate().is_ok() {
+        return Some(wanted);
+    }
+    before.map(|before| Volume {
+        budget_us: wanted.budget_us,
+        ..before
+    })
+}
 fn validate(solids: &[Solid]) -> Result<(), String> {
-    if solids.len() > MAX_SOLIDS
-        || solids.iter().any(|s| {
-            !s.center.is_finite()
-                || !s.half_extent.is_finite()
-                || s.half_extent.min_element() <= 0.
-                || !s.albedo.is_finite()
-                || s.albedo.min_element() < 0.
-                || s.albedo.max_element() > 1.
-        })
-    {
+    if solids.len() > MAX_SOLIDS || !solids.iter().all(valid) {
         return Err(
             "expected up to 24 finite GI boxes with positive extents and linear albedo in 0..1"
                 .into(),

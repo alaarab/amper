@@ -260,16 +260,29 @@ const COMPILING_ASIDE: usize = 2;
 /// Total streamed texture bytes a main view may upload per submission.
 const STREAM_UPLOAD_BUDGET: usize = 4 << 20;
 
+fn stream_revision(event: &AssetEvent) -> Option<(ModelId, u64)> {
+    match event {
+        AssetEvent::GeometryReady { id, revision, .. }
+        | AssetEvent::MipReady { id, revision, .. }
+        | AssetEvent::Ready { id, revision } => Some((*id, *revision)),
+        _ => None,
+    }
+}
+
 /// Fixed-pass scene renderer. Browsers create material pipelines as the scene uses them.
 pub struct Renderer {
     manual_scale: Option<f32>,
     gi: [Option<crate::gi::Gi>; 2],
+    /// Whether a refused volume and refused boxes were logged.
+    gi_warned: [bool; 2],
     #[cfg(all(debug_assertions, feature = "dev", not(target_arch = "wasm32")))]
     live_textures: Vec<(std::path::PathBuf, crate::TextureSource, TextureView)>,
     format: GeometryFormat,
     settings: ShadowSettings,
     /// Main-view distance past which instances are culled, or `None` for the camera's far plane.
     draw_distance: Option<f32>,
+    /// The game set `draw_distance`, so it holds for orthographic cameras too.
+    draw_distance_chosen: bool,
     shadow_parameters: [f32; 4],
     contact_cap: f32,
     shadow_offsets: [[f32; 4]; 2],
@@ -1619,6 +1632,7 @@ impl Renderer {
             format,
             settings,
             draw_distance,
+            draw_distance_chosen: setup.draw_distance.is_some(),
             shadow_parameters,
             contact_cap: contacts.map_or(0.0, |c| c.cap),
             shadow_offsets,
@@ -1630,6 +1644,7 @@ impl Renderer {
             warned_worlds: BTreeSet::new(),
             layouts,
             gi: [None, None],
+            gi_warned: [false; 2],
             uniforms,
             bake_atlases: Vec::new(),
             frame_groups,
@@ -2225,6 +2240,7 @@ impl Renderer {
 
     /// The main-view distance past which instances are culled, or `None` to draw to the
     /// camera's far plane: the game's [`RenderSetup::draw_distance`] override, or the preset's.
+    /// The preset's own does not apply to an orthographic camera.
     pub fn draw_distance(&self) -> Option<f32> {
         self.draw_distance
     }
@@ -2739,7 +2755,7 @@ impl Renderer {
 
     /// Applies queued streamed events until the frame's upload or decode budget is spent.
     /// The next mip can cross the budget, which lets large authored mips make progress.
-    fn pump_stream(&mut self, gpu: &GpuCx<'_>) {
+    fn pump_stream(&mut self, gpu: &GpuCx<'_>, assets: &Assets) {
         // Behind a warm-up `prepare_later` and `finish_drawn` do this.
         let waits = cfg!(not(target_arch = "wasm32")) && self.pending_warmup.is_some();
         if !waits && !self.pending_programs.is_empty() {
@@ -2749,6 +2765,16 @@ impl Renderer {
         #[cfg(all(debug_assertions, feature = "dev", not(target_arch = "wasm32")))]
         self.poll_shaders(gpu);
         while let Some(event) = self.stream_deferred.front() {
+            // Generated geometry can replace a stream without an unload. Even at zero
+            // decode budget, its old mips must let later geometry through.
+            if let Some((id, revision)) = stream_revision(event)
+                && assets
+                    .revision(id)
+                    .is_some_and(|current| current > revision)
+            {
+                self.stream_deferred.pop_front();
+                continue;
+            }
             if matches!(event, AssetEvent::MipReady { .. }) && self.stream_budget_spent() {
                 break;
             }
@@ -2842,11 +2868,8 @@ impl Renderer {
             .retain(|&id, revision| !unloaded(id, *revision));
         self.reload_requests
             .retain(|id| self.requested_reloads.contains_key(&id.0));
-        self.stream_deferred.retain(|event| match event {
-            AssetEvent::GeometryReady { id, revision, .. }
-            | AssetEvent::MipReady { id, revision, .. }
-            | AssetEvent::Ready { id, revision } => !unloaded(id.0, *revision),
-            _ => true,
+        self.stream_deferred.retain(|event| {
+            stream_revision(event).is_none_or(|(id, revision)| !unloaded(id.0, revision))
         });
     }
 
@@ -3069,7 +3092,7 @@ impl Renderer {
         let prep = Instant::now();
         if !self.warming {
             self.discard_unloaded(main.assets);
-            self.pump_stream(gpu);
+            self.pump_stream(gpu, main.assets);
         }
         self.palette_upload_bytes = self.upload_shared_palette(gpu, main.frame.palettes);
         stats.record_cpu(FrameStage::Prep, prep.elapsed());
@@ -3409,7 +3432,7 @@ impl Renderer {
         let prep = Instant::now();
         if !self.warming {
             self.discard_unloaded(assets);
-            self.pump_stream(gpu);
+            self.pump_stream(gpu, assets);
         }
         self.palette_upload_bytes = self.upload_shared_palette(gpu, frame.palettes);
         stats.record_cpu(FrameStage::Prep, prep.elapsed());
@@ -3714,29 +3737,53 @@ impl Renderer {
             instance_bytes: upload_instances(gpu, &mut self.instances, &self.instance_data),
         });
         let preset = self.preset();
+        let gi_offset = (self.uniforms.frame_offset(0) + std::mem::offset_of!(Uniforms, gi)) as u64;
         if (preset == Preset::Mobile || cfg!(all(target_arch = "wasm32", feature = "webgl2")))
             && let Some(bake) = &frame.scene.gi_bake
         {
-            bake.upload(
-                gpu.queue,
-                &self.uniforms.buffer,
-                (self.uniforms.frame_offset(0) + std::mem::offset_of!(Uniforms, gi)) as u64,
+            bake.upload(gpu.queue, &self.uniforms.buffer, gi_offset);
+        }
+        // Scene input the grids cannot use is left out. It must not end the frame.
+        let grids = crate::gi::grids(frame.scene);
+        let solids = crate::gi::usable_solids(&frame.scene.gi_solids);
+        let left_out = frame.scene.gi_solids.len() - solids.len();
+        if grids[0].is_some() && left_out > 0 && !std::mem::replace(&mut self.gi_warned[1], true) {
+            log::warn!(
+                "{left_out} GI boxes are left out: expected up to {} finite ones with positive \
+                 extents and linear albedo in 0..1",
+                crate::gi::MAX_SOLIDS
             );
         }
-        for (slot, settings) in crate::gi::grids(frame.scene).into_iter().enumerate() {
-            if let Some((volume, debug)) = settings.filter(|(v, _)| v.budget_us > 0) {
+        let mut primary_encoded = false;
+        for (slot, settings) in grids.into_iter().enumerate() {
+            if let Some((wanted, debug)) = settings.filter(|(v, _)| v.budget_us > 0) {
+                let mut capture = frame.scene.gi_capture.as_ref().filter(|_| slot == 0);
+                let mut far = slot == 1 && frame.scene.gi_secondary.is_none();
+                if let Err(error) = wanted.validate() {
+                    // The cached volume keeps its role in the lighting blend.
+                    far = self.gi[slot].as_ref().is_some_and(|gi| gi.far);
+                    if !std::mem::replace(&mut self.gi_warned[0], true) {
+                        log::warn!("{error}, the last valid one stays: {wanted:?}");
+                    }
+                    // A bake of another region than the one asked for would mislead.
+                    if let Some(request) = capture.take() {
+                        let _ = request.set(Err(error));
+                    }
+                }
+                let before = self.gi[slot].as_ref().map(|gi| gi.volume);
+                let Some(volume) = crate::gi::usable_volume(wanted, before) else {
+                    continue;
+                };
                 let high_gi = preset == Preset::High;
                 if self.gi[slot].is_none() {
-                    self.gi[slot] =
-                        crate::gi::Gi::new(gpu, preset, volume, &frame.scene.gi_solids)?;
+                    self.gi[slot] = crate::gi::Gi::new(gpu, preset, volume, &solids)?;
                 }
                 if let Some(gi) = &mut self.gi[slot] {
-                    volume.validate()?;
                     gi.secondary = slot == 1;
-                    gi.far = slot == 1 && frame.scene.gi_secondary.is_none();
+                    gi.far = far;
                     gi.volume = volume;
                     // Explicit bakes cover every slot even at the smallest live budget.
-                    if slot == 0 && frame.scene.gi_capture.is_some() {
+                    if capture.is_some() {
                         gi.volume.budget_us = u32::MAX;
                     }
                     gi.sky = frame.scene.gi_sky;
@@ -3745,7 +3792,7 @@ impl Renderer {
                         0 => 32,
                         r => r,
                     };
-                    gi.set_solids(&frame.scene.gi_solids)?;
+                    gi.set_solids(&solids)?;
                     gi.debug = debug;
                     gi.sync(frame.scene, assets, gi_view.eye, gpu.queue);
                     // Match the selected order of the cone and penumbra uniforms.
@@ -3760,24 +3807,21 @@ impl Renderer {
                         *light = frame.scene.lights[self.local.selected[i]];
                         light.intensity *= self.local.strengths[i];
                     }
-                    gi.encode(
+                    let encoded = gi.encode(
                         gpu.queue,
                         encoder,
                         &gi_view,
                         &lights[..count],
-                        &self.uniforms.buffer,
-                        (self.uniforms.frame_offset(0)
-                            + std::mem::offset_of!(Uniforms, gi)
-                            + slot * crate::gi::WORDS * 16) as u64,
+                        (&self.uniforms.buffer, gi_offset),
+                        primary_encoded,
                     );
-                    if slot == 0
-                        && let Some(request) = &frame.scene.gi_capture
-                    {
+                    if slot == 0 {
+                        primary_encoded = encoded;
+                    }
+                    if let Some(request) = capture {
                         gi.capture(gpu.device, encoder, request.clone());
                     }
-                } else if slot == 0
-                    && let Some(request) = &frame.scene.gi_capture
-                {
+                } else if let Some(request) = capture {
                     let _ = request.set(Err("Bake on a compute-capable preview".into()));
                 }
             } else {
@@ -4945,7 +4989,10 @@ impl Renderer {
                 &shadow,
                 self.settings,
                 frame.eye,
-                self.draw_distance,
+                // How far an orthographic camera stands says nothing about what it shows.
+                self.draw_distance.filter(|_| {
+                    self.draw_distance_chosen || crate::is_perspective(frame.view_projection)
+                }),
             )
         });
         let mut cascades = if target.is_some() {
@@ -8794,6 +8841,57 @@ pub(crate) mod shared_texture_tests {
         Ok(())
     }
 
+    #[test]
+    fn a_replaced_stream_cannot_hold_up_other_geometry_at_zero_budget() -> Result<(), Error> {
+        let (device, queue) = device()?;
+        let gpu = GpuCx::new(&device, &queue);
+        let mut renderer = Renderer::new(
+            &gpu,
+            TextureFormat::Rgba8Unorm,
+            Preset::Medium,
+            &RenderSetup::default(),
+        )?;
+        let mut assets = Assets::default();
+        let page = assets.reserve_terrain()?;
+        let other = assets.reserve_terrain()?;
+        assets.publish_terrain(page, quad());
+        let revision = assets.revision(page).unwrap();
+        let geometry = |id| AssetEvent::GeometryReady {
+            id,
+            revision,
+            model: Arc::new(quad()),
+        };
+        renderer.asset_event(&gpu, geometry(page))?;
+        renderer.set_stream_decode_budget(0);
+        renderer.asset_event(
+            &gpu,
+            AssetEvent::MipReady {
+                id: page,
+                revision,
+                texture: 0,
+                level: 0,
+                layout: amper_assets::TextureLayout {
+                    width: 2,
+                    height: 2,
+                    levels: 1,
+                    format: amper_assets::TextureFormat::Rgba8,
+                },
+                mip: texture().mips.pop().unwrap(),
+                lease: None,
+            },
+        )?;
+        renderer.asset_event(&gpu, geometry(other))?;
+        renderer.pump_stream(&gpu, &assets);
+        assert_eq!(renderer.deferred_stream_events(), 2);
+        assert!(!renderer.models.contains_key(&other.0));
+
+        assets.publish_terrain(page, quad());
+        renderer.pump_stream(&gpu, &assets);
+        assert_eq!(renderer.deferred_stream_events(), 0);
+        assert_eq!(renderer.models[&other.0].0, revision);
+        Ok(())
+    }
+
     fn texture() -> amper_assets::Texture {
         amper_assets::Texture {
             name: "shared".into(),
@@ -9075,6 +9173,42 @@ pub(crate) mod shared_texture_tests {
             first, second,
             "two constructors on one setup share one GPU texture per shared Arc"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn an_invalid_room_keeps_automatic_far_lighting() -> Result<(), Error> {
+        use crate::gi::{DebugView, Volume};
+        let (device, queue) = device()?;
+        let gpu = GpuCx::new(&device, &queue);
+        let mut renderer = Renderer::new(
+            &gpu,
+            TextureFormat::Rgba8Unorm,
+            Preset::High,
+            &RenderSetup::default(),
+        )?;
+        let mut scene = Scene {
+            gi_open_world: true,
+            gi_volume: Some((Volume::default(), DebugView::Off)),
+            ..Default::default()
+        };
+        draw_test_view(&gpu, &mut renderer, &scene)?;
+        let far = renderer.gi[1].as_ref().unwrap();
+        assert!(far.far);
+        let spacing = far.volume.spacing;
+
+        scene.gi_secondary = Some(Volume {
+            spacing: 0.,
+            ..Default::default()
+        });
+        draw_test_view(&gpu, &mut renderer, &scene)?;
+        let kept = renderer.gi[1].as_ref().unwrap();
+        assert_eq!(kept.volume.spacing, spacing);
+        assert!(kept.far);
+
+        scene.gi_secondary = Some(Volume::default());
+        draw_test_view(&gpu, &mut renderer, &scene)?;
+        assert!(!renderer.gi[1].as_ref().unwrap().far);
         Ok(())
     }
 

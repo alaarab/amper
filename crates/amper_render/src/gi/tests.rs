@@ -236,8 +236,8 @@ fn cornell() {
                     ..Default::default()
                 },
                 &[light],
-                &frame,
-                0,
+                (&frame, 0),
+                false,
             );
             q.submit([e.finish()]);
         }
@@ -825,4 +825,104 @@ fn world_shares_budget_and_yields_to_an_authored_room() {
         ..Default::default()
     });
     assert_eq!(grids(&scene)[1].unwrap().0.spacing, 0.25);
+}
+
+#[test]
+fn unusable_boxes_and_volumes_are_left_out() {
+    let numbered = |i: usize| Solid {
+        center: Vec3::X * i as f32,
+        half_extent: Vec3::ONE,
+        albedo: Vec3::splat(0.5),
+    };
+    let mut solids: Vec<_> = (0..MAX_SOLIDS).map(numbered).collect();
+    assert_eq!(*usable_solids(&solids), solids);
+    solids.push(numbered(MAX_SOLIDS));
+    assert_eq!(*usable_solids(&solids), solids[..MAX_SOLIDS]);
+    // Two that cannot be used make room for the last one.
+    solids[3].half_extent.y = 0.;
+    solids[7].albedo.x = f32::NAN;
+    let used = usable_solids(&solids);
+    assert_eq!(used.len(), MAX_SOLIDS - 1);
+    assert_eq!(used.last(), solids.last());
+    assert!(used.iter().all(valid));
+
+    let good = Volume::default();
+    let bad = Volume {
+        half_extent: Vec3::ZERO,
+        budget_us: 7,
+        ..good
+    };
+    assert!(usable_volume(bad, None).is_none());
+    let kept = usable_volume(bad, Some(good)).unwrap();
+    assert_eq!((kept.half_extent, kept.budget_us), (good.half_extent, 7));
+}
+
+#[test]
+fn unusable_gi_input_does_not_end_the_frame() -> Result<(), amper_client_core::Error> {
+    use crate::{FrameGpu, RenderSetup, Renderer, Scene, SceneOverlays};
+    let mut desc = InstanceDescriptor::new_without_display_handle_from_env();
+    desc.backends = Backends::VULKAN | Backends::METAL;
+    let instance = Instance::new(desc);
+    let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
+    let (d, q) = pollster::block_on(adapter.request_device(&DeviceDescriptor {
+        ..Default::default()
+    }))?;
+    let gpu = GpuCx::new(&d, &q);
+    let format = TextureFormat::Rgba8Unorm;
+    let target = d
+        .create_texture(&TextureDescriptor {
+            label: None,
+            size: Extent3d {
+                width: 64,
+                height: 64,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format,
+            usage: TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        })
+        .create_view(&Default::default());
+    let mut renderer = Renderer::new(&gpu, format, Preset::High, &RenderSetup::default())?;
+    let good = Volume::default();
+    let bad = Volume {
+        center: Vec3::NAN,
+        ..good
+    };
+    let boxes = vec![room()[0]; MAX_SOLIDS + 1];
+    // Refused before there is a grid, then valid with too many boxes, then refused again.
+    for volume in [bad, good, bad] {
+        let capture = BakeRequest::default();
+        let scene = Scene {
+            gi_volume: Some((volume, DebugView::Off)),
+            gi_solids: boxes.clone(),
+            gi_capture: Some(capture.clone()),
+            ..Default::default()
+        };
+        let mut encoder = d.create_command_encoder(&Default::default());
+        renderer.encode(
+            &gpu,
+            &mut encoder,
+            &target,
+            &FrameGpu {
+                time: Default::default(),
+                size: [64; 2],
+                scene: &scene,
+                palettes: &amper_client_core::PaletteArena::new(0, 0),
+                view_projection: glam::Mat4::IDENTITY,
+                view: None,
+                eye: Some(Vec3::ZERO),
+                render_scale: 1.,
+            },
+            &amper_assets::Assets::default(),
+            SceneOverlays::default(),
+        )?;
+        q.submit([encoder.finish()]);
+        if volume.validate().is_err() {
+            assert!(capture.get().is_some_and(Result::is_err), "answered");
+        }
+    }
+    Ok(())
 }
