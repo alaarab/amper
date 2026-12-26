@@ -559,8 +559,9 @@ impl Speaker {
         }
     }
 
+    /// One look at the device, as the keeper's thread takes it. Returns the time to the next one.
     #[cfg(test)]
-    pub fn check(&mut self) -> Duration {
+    pub(crate) fn check(&mut self) -> Duration {
         self.keeper
             .as_mut()
             .expect("started")
