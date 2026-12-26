@@ -37,7 +37,8 @@ pub use koob;
 pub use koob::{Engine, Quick, Script, Value};
 use std::{
     collections::BTreeSet,
-    path::Path,
+    hash::{DefaultHasher, Hash, Hasher},
+    path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock},
 };
 use table::Table;
@@ -93,7 +94,22 @@ pub struct Rules {
     initial: Arc<OnceLock<Document>>,
     /// Signals from outside since the last step.
     signals: BTreeSet<String>,
+    folder: Option<PathBuf>,
+    refused: Option<Refused>,
 }
+
+/// Files that had a mistake. Koob would compile them again in each poll.
+struct Refused {
+    /// Their hash. It only saves work: it doesn't know files outside of the folder, which the
+    /// rules can import, so Koob is still asked now and then.
+    files: u64,
+    mistake: Error,
+    /// How many polls there were since Koob was asked.
+    polls: u32,
+}
+/// After so many polls Koob is asked again, although the files look the same. This isn't a time,
+/// as browsers have no clock here.
+const ASK: u32 = 60;
 
 /// What one step comes to, before anything else has it.
 struct Step {
@@ -175,7 +191,8 @@ impl Rules {
     /// Says what is wrong in the rules, and where.
     pub fn open(code: impl Into<Code>) -> Result<Self, Error> {
         let code = code.into();
-        if let Some(folder) = code.folder() {
+        let folder = code.folder().map(Path::to_path_buf);
+        if let Some(folder) = &folder {
             write_types(folder)?;
         }
         let reach = Arc::<Mutex<Reach>>::default();
@@ -189,6 +206,8 @@ impl Rules {
             signals: BTreeSet::new(),
             script,
             reach,
+            folder,
+            refused: None,
         })
     }
 
@@ -196,8 +215,65 @@ impl Rules {
     /// did, which rules that are built in never do. A field that is new starts as what `start` gives it, or `newEnemy` in a row.
     ///
     /// # Errors
-    /// Says what is wrong in the new rules. The old ones stay in use.
+    /// Says what is wrong in the new rules, once for each change. The old ones stay in use.
+    /// After a mistake, a change in a file outside of the folder can take 60 polls to be seen.
     pub fn poll(&mut self) -> Result<bool, Error> {
+        let mut said = None;
+        if let Some(mut old) = self.refused.take()
+            && old.files == self.files()
+        {
+            old.polls += 1;
+            if old.polls < ASK {
+                self.refused = Some(old);
+                return Ok(false);
+            }
+            said = Some(old.mistake);
+        }
+        self.reload().or_else(|mut mistake| {
+            // Once more, with the hash from before: a file that changes meanwhile is new next time.
+            let files = self.files();
+            let known = said.as_ref() == Some(&mistake);
+            if !known {
+                match self.reload() {
+                    Ok(true) => return Ok(true),
+                    Ok(false) => {}
+                    Err(e) => mistake = e,
+                }
+            }
+            self.refused = Some(Refused {
+                files,
+                mistake: mistake.clone(),
+                polls: 0,
+            });
+            if known { Ok(false) } else { Err(mistake) }
+        })
+    }
+    /// A hash of the files in the rules' folder.
+    fn files(&self) -> u64 {
+        fn add(folder: &Path, hash: &mut DefaultHasher) {
+            let inside = std::fs::read_dir(folder).into_iter().flatten().flatten();
+            let mut inside: Vec<_> = inside.map(|f| (f.path(), f.file_type())).collect();
+            inside.sort_by(|a, b| a.0.cmp(&b.0));
+            for (path, kind) in inside {
+                path.hash(hash);
+                // Not a link to a folder, which could lead back here. The rules' own folder can be one.
+                if kind.is_ok_and(|kind| kind.is_dir()) {
+                    add(&path, hash);
+                } else if path.extension().is_some_and(|e| e == "koob") {
+                    std::fs::read(&path).ok().hash(hash);
+                }
+            }
+        }
+        let mut hash = DefaultHasher::new();
+        if let Some(folder) = &self.folder {
+            // It can be away, or be a single file.
+            folder.is_dir().hash(&mut hash);
+            std::fs::read(folder).ok().hash(&mut hash);
+            add(folder, &mut hash);
+        }
+        hash.finish()
+    }
+    fn reload(&mut self) -> Result<bool, Error> {
         let old = &self.world;
         let next = self.script.reload_with(|script| {
             let mut tables = tables(script)?;

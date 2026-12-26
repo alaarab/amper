@@ -407,7 +407,7 @@ source ports are in [third-party.md](third-party.md); the licence policy is `den
 | khronos_api | 3.1.0 | Apache-2.0 | crates.io |
 | kio | 0.6.4 | MIT OR Apache-2.0 | crates.io |
 | kira | 0.12.6 | MIT OR Apache-2.0 | crates.io |
-| koob | 0.1.0 | MIT OR Apache-2.0 | git+https://github.com/alaarab/koob?rev=f00b36b8881ab79f7f785a4bb590a441f93dd3ae#f00b36b8881ab79f7f785a4bb590a441f93dd3ae |
+| koob | 0.1.3 | MIT OR Apache-2.0 | git+https://github.com/alaarab/koob?tag=v0.1.3#b79dd42a886107e0f22c2f099db1bc4d18b79888 |
 | kqueue | 1.2.1 | MIT | crates.io |
 | kqueue-sys | 1.1.2 | MIT | crates.io |
 | ktx2 | 0.5.0 | Apache-2.0 | crates.io |
