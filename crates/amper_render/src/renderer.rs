@@ -4984,7 +4984,7 @@ impl Renderer {
                         }
                         None => [f32::INFINITY; VIEWS],
                     };
-                    let (instance, mirrored) = *packed.get_or_insert_with(|| {
+                    let (instance, rigid_mirror) = *packed.get_or_insert_with(|| {
                         let rgb = self
                             .capture_classes
                             .get(&submission.model.0)
@@ -5007,12 +5007,11 @@ impl Renderer {
                                 instance.sh = gi.packed_sample(transform.transform_point3(p));
                             }
                         }
-                        // A world pose holds the placement in its joints.
-                        let placement = match (palette, joint) {
-                            (Some((_, PaletteSpace::World)), Some(joint)) => joint,
-                            _ => transform,
-                        };
-                        (instance, mirrored(&placement))
+                        (instance, rig.is_none() && mirrored(&transform))
+                    });
+                    // The instance root is identity for world-space palettes.
+                    let mirrored = joints.map_or(rigid_mirror, |(_, pose, _)| {
+                        primitive.skinned_mirror(transform, pose)
                     });
                     skinned_kept += usize::from(rig.is_some());
                     let depth = if target.is_none() && program.has_transparent {

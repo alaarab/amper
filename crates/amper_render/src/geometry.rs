@@ -3211,6 +3211,9 @@ pub(crate) struct GpuMesh {
 #[derive(Clone)]
 pub(crate) struct GpuPrimitive {
     pub vertices: Buffer,
+    // One draw has one winding. Keep the actual blend of its first indexed
+    // corner, so unused vertices and joints cannot choose the visible face.
+    skin: ([u8; 4], [u8; 4]),
     pub normals: Buffer,
     pub indices: Buffer,
     pub index_format: IndexFormat,
@@ -3764,6 +3767,20 @@ impl GpuModel {
 }
 
 impl GpuPrimitive {
+    pub(crate) fn skinned_mirror(&self, root: Mat4, joints: &[Mat4]) -> bool {
+        let (indices, weights) = self.skin;
+        let total = weights.into_iter().map(f32::from).sum::<f32>();
+        let mut blend = Mat4::ZERO;
+        for (index, weight) in indices.into_iter().zip(weights) {
+            if weight != 0
+                && let Some(joint) = joints.get(usize::from(index))
+            {
+                blend += *joint * (f32::from(weight) / total);
+            }
+        }
+        amper_assets::occlusion::mirrored(&(root * blend))
+    }
+
     #[cfg(all(debug_assertions, feature = "dev", not(target_arch = "wasm32")))]
     pub(crate) fn preview_binding(
         &self,
@@ -3905,6 +3922,13 @@ impl GpuPrimitive {
         let material = bindings.bind(gpu, program, defaults, get);
         Self {
             vertices,
+            skin: raw
+                .indices
+                .iter()
+                .next()
+                .and_then(|i| raw.vertices.get(i as usize))
+                .map(|v| (v.joints, v.weights))
+                .unwrap_or_default(),
             normals,
             indices,
             index_format,

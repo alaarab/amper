@@ -460,6 +460,10 @@ the instance only for a model-space rig, which is a `RigConfig::model_space` rig
 instances can share one pose. A world-space rig's palette is already in world space, so `skinned_at` ignores the
 root you pass and `RigMut::set_root` is what places it.
 
+Each primitive has one front face for the whole draw. The renderer uses the joint weights of its first indexed
+vertex and the instance root to decide whether the pose reverses winding. If two parts of a one-sided mesh
+can reflect independently, put them in separate primitives.
+
 ## What to try
 
 Give the wave a second clip and a graph state that switches on a parameter, scale the rig root, or load a glTF

@@ -577,6 +577,66 @@ fn lopsided(x: f32, double_sided: bool) -> Model {
     model
 }
 
+#[test]
+fn two_primitives_follow_the_winding_of_their_own_joint() -> Result<(), Error> {
+    let (device, queue) = device()?;
+    let gpu = GpuCx::new(&device, &queue);
+    let mut setup = RenderSetup::default();
+    setup.set_clear_color([0., 0., 0., 1.]);
+    // Both squares start on the right. Only joint 1 moves its square to the left.
+    let mut model = primitives::plane();
+    let mesh = &mut model.meshes[0];
+    mesh.skinned = true;
+    let mut square = mesh.primitives.remove(0);
+    for v in &mut square.vertices {
+        v.position[0] += 0.5;
+        v.joints = [0, 1, 0, 0];
+    }
+    square.bounds.min.x += 0.5;
+    square.bounds.max.x += 0.5;
+    for weights in [[255, 0, 0, 0], [0, 255, 0, 0]] {
+        let mut part = square.clone();
+        for v in &mut part.vertices {
+            v.weights = weights;
+        }
+        mesh.primitives.push(part);
+    }
+    setup.register_model(UNIT, model);
+    let mut material = primitives::unlit_material([1.; 3]);
+    for pass in &mut material.passes {
+        pass.cull = Some(Face::Back);
+    }
+    setup.set_material_module(UNIT, material);
+    let mut renderer = Renderer::new(&gpu, FORMAT, Preset::Medium, &setup)?;
+    let mirror = Affine3A::from_scale(Vec3::new(-1., 1., 1.));
+    let joints = [glam::Mat4::IDENTITY, mirror.into()];
+    let (world, local) = (RigId(1), RigId(2));
+    let mut palettes = PaletteArena::new(2, 2);
+    palettes.begin_frame();
+    palettes.write_rig(world).unwrap().copy_from_slice(&joints);
+    palettes.rig_mut(local).unwrap().copy_from_slice(&joints);
+    let look = Look {
+        color: RED,
+        ..Look::default()
+    };
+    for (rig, root) in [
+        (world, Affine3A::IDENTITY),
+        (local, Affine3A::IDENTITY),
+        (local, mirror),
+    ] {
+        let mut scene = Scene::default();
+        scene.skinned_at(UNIT, Lod::Lod0, rig, root, &look, look.payload());
+        let pixels = frame_with(&gpu, &mut renderer, &scene, 0., &palettes)?;
+        for x in [-16, 16] {
+            assert!(
+                at(&pixels, x, 0)[0] > 150,
+                "missing square at {x} for {rig:?}, {root:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// A negative scale turns the winding of every triangle around. The object must still show and
 /// light its outside, however it reaches the frame, and nothing else may pay for it.
 #[test]
