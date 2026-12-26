@@ -66,6 +66,10 @@ struct Shared {
     known: AtomicU32,
     /// Counts the game's frames.
     beat: AtomicU32,
+    /// The app is in the background.
+    resting: AtomicBool,
+    /// The app came back from there.
+    woken: AtomicBool,
     stop: AtomicBool,
     /// Empty while a stream has it.
     renderer: Mutex<Option<Renderer>>,
@@ -236,8 +240,16 @@ impl Keeper {
     /// Closes a stream that lost its device or plays on the wrong one, and opens the default device if there is one.
     /// Returns the time to the next check.
     fn check(&mut self) -> Duration {
+        if self.shared.resting.load(Ordering::SeqCst) {
+            // Waking up ends the wait early.
+            return PATIENT_CHECK;
+        }
         let beat = self.shared.beat.load(Ordering::Relaxed);
-        let frames = std::mem::replace(&mut self.beat, beat) != beat;
+        let mut frames = std::mem::replace(&mut self.beat, beat) != beat;
+        if self.shared.woken.swap(false, Ordering::SeqCst) {
+            frames = true;
+            self.missing = 0;
+        }
         if let Some(playing) = &mut self.playing {
             let pulse = playing.line.pulse.load(Ordering::Relaxed);
             let plays = std::mem::replace(&mut playing.pulse, pulse) != pulse;
@@ -386,6 +398,19 @@ impl Speaker {
         self.seen.store(live, Ordering::Relaxed);
         self.shared.known.store(live, Ordering::SeqCst);
         true
+    }
+
+    /// Leaves the device alone while the app is in the background. When it is back, looks at once whether the device
+    /// still plays, and for a missing one as often as at first.
+    pub fn rest(&self, resting: bool) {
+        self.shared.resting.store(resting, Ordering::SeqCst);
+        if !resting {
+            self.shared.woken.store(true, Ordering::SeqCst);
+            #[cfg(not(test))]
+            if let Some(thread) = &self.thread {
+                thread.unpark();
+            }
+        }
     }
 
     #[cfg(test)]
@@ -930,6 +955,52 @@ mod tests {
             waited += check(&mut audio);
         }
         assert!(fake.opens() < 140, "{} streams", fake.opens());
+    }
+
+    #[test]
+    fn an_app_in_the_background_leaves_the_device_alone_and_looks_at_once_when_it_is_back() {
+        let fake = Fake::with("headset");
+        let mut audio = audio(&fake);
+        play(&mut audio, "hum", Emit::Ui);
+        frame(&mut audio, 0.1);
+        audio.set_suspended(true);
+        fake.unplug();
+        fake.plug("speaker", 48_000);
+        let finds = fake.finds();
+        for _ in 0..200 {
+            check(&mut audio);
+        }
+        assert_eq!(fake.finds(), finds);
+
+        // A call still holds the output when the player comes back.
+        fake.refuse(1);
+        audio.set_suspended(false);
+        assert_eq!(check(&mut audio), CHECK);
+        assert!(fake.hear().is_none());
+        frame(&mut audio, 0.2);
+        check(&mut audio);
+        frame(&mut audio, 0.3);
+        assert!(audio.has_output());
+        assert!(fake.loud().unwrap()[255] > 0.1);
+    }
+
+    #[test]
+    fn a_device_missing_for_long_is_looked_for_often_again_when_the_app_is_back() {
+        let fake = Fake::default();
+        let mut audio = audio(&fake);
+        let mut now = 0.0;
+        while check(&mut audio) != PATIENT_CHECK {
+            now += 0.5;
+            frame(&mut audio, now);
+        }
+        audio.set_suspended(true);
+        audio.set_suspended(false);
+        assert_eq!(check(&mut audio), CHECK);
+        fake.plug("speaker", 48_000);
+        frame(&mut audio, now + 0.5);
+        check(&mut audio);
+        frame(&mut audio, now + 1.0);
+        assert!(audio.has_output());
     }
 
     #[test]

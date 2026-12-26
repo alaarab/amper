@@ -586,6 +586,15 @@ pub(crate) mod offline {
             }
             None
         }
+
+        /// Whether to leave the device alone, because the app is in the background.
+        #[cfg(not(target_arch = "wasm32"))]
+        pub(crate) fn rest(&self, resting: bool) {
+            #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+            if let Self::Device(speaker) = self {
+                speaker.rest(resting);
+            }
+        }
     }
 
     impl Backend for Render {
@@ -684,6 +693,11 @@ pub(crate) mod offline {
         /// [`Render::running`] of this output's backend. Call it once a frame.
         pub(crate) fn running(&mut self) -> Option<bool> {
             self.manager.backend_mut().running()
+        }
+
+        /// [`Render::rest`] of this output's backend.
+        pub(crate) fn rest(&mut self, resting: bool) {
+            self.manager.backend_mut().rest(resting);
         }
     }
 
