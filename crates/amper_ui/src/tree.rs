@@ -2225,11 +2225,12 @@ impl Ui {
             .iter()
             .rposition(|&id| !self.exiting(id) && self.screen(id).unwrap().doc.layer == layer)
         {
-            if self.play(self.stack[i], true) {
+            let id = self.stack[i];
+            self.cue(id, self.screen(id).unwrap().doc.root, SoundEvent::Close);
+            if self.play(id, true) {
                 return;
             }
-            let id = self.stack.remove(i);
-            self.cue(id, self.screen(id).unwrap().doc.root, SoundEvent::Close);
+            self.stack.remove(i);
             self.placed.retain(|node| node.screen != id);
         }
     }
@@ -6158,6 +6159,32 @@ mod skin_tests {
         ui.drain_sounds(1., |name, _, _, _| names.push(name.to_owned()));
         assert_eq!(names, ["start", "blocked", "end"]);
     }
+    #[test]
+    fn replace_queues_close_once_before_open_even_during_an_exit() {
+        for duration in [0, 1] {
+            let (mut ui, old) = fixture(&format!(
+                r#"{{"box":{{"sounds":{{"close":{{"sound":"end"}}}},"exit":{{"duration":{duration}}}}}}}"#
+            ));
+            let next = ui
+                .load_screen(&DataPath::from_bytes(
+                    "next.json",
+                    &br#"{"screen":"next","layer":"hud","sounds":{"open":{"sound":"start"}},
+                    "enter":{"duration":1},"root":{"box":{}}}"#[..],
+                    0,
+                ))
+                .unwrap();
+            ui.replace(next);
+            assert_eq!(ui.transition_done(old), duration == 0);
+            let mut names = Vec::new();
+            ui.drain_sounds(0., |name, _, _, _| names.push(name.to_owned()));
+            assert_eq!(names, ["end", "start"]);
+            frame(&mut ui, 1.);
+            assert!(ui.transition_done(old));
+            ui.drain_sounds(1., |name, _, _, _| names.push(name.to_owned()));
+            assert_eq!(names, ["end", "start"]);
+        }
+    }
+
     #[test]
     fn sound_edges_and_silent_default() {
         for declared in [false, true] {

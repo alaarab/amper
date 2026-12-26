@@ -677,7 +677,7 @@ handshake, authoritative snapshots and two asset loads per player.
 
 Set `sounds` on a screen or widget. The widget wins for each event it defines.
 Supported events are `hover`, `press`, `focus_move`, `open`, `close`, `error` and
-`value_tick`. Omitted events are silent.
+`value_tick`. Omitted events are silent. A pop queues `close` once when the exit starts, before a replacement queues `open`.
 
 ```json
 {"sounds":{"press":{"sound":"click","volume":0.4,"pitch_jitter":0.1,"min_interval":0.05}}}
