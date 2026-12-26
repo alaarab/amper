@@ -5163,6 +5163,19 @@ impl Renderer {
             }
             None => None,
         };
+        // The world this view drew was dropped and no other took its place.
+        if world.is_none()
+            && let Some(last) = self.world_jobs.world
+            && self.worlds.get(last).is_none_or(Option::is_none)
+        {
+            self.world_jobs = WorldJobs::default();
+            self.world_instances = buffer(
+                gpu.device,
+                "world instances",
+                size_of::<Instance>() as u64,
+                BufferUsages::VERTEX,
+            );
+        }
         if let Some(world) = world {
             // A target can be drawn a single time, and a renderer without a budget draws everything
             // it has: neither waits for more models.

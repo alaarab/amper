@@ -8,7 +8,7 @@ use amper_client_core::{Error, PaletteArena};
 use amper_render::{
     FrameGpu, GpuCx, InstanceFilter, Lighting, Look, MaterialModule, MaterialPass, MaterialPhase,
     ModelId, Preset, RenderSetup, Renderer, Scene, SceneOverlays, StaticWorldDesc, StaticWorldId,
-    wgpu::*,
+    StaticWorlds, wgpu::*,
 };
 use glam::{Affine3A, Mat4, Vec3, camera::rh};
 use pollster::block_on;
@@ -834,6 +834,41 @@ fn models_that_arrive_one_by_one_do_not_resolve_the_world_each_time() -> Result<
         let resolved = stage.shoot(&scene, Vec3::ZERO)?.static_resolved;
         assert_eq!(resolved, 2 + i as usize);
     }
+    Ok(())
+}
+
+#[test]
+fn a_dropped_world_gives_its_memory_back_and_another_one_still_draws() -> Result<(), Error> {
+    const SLABS: usize = 2000;
+    let mut setup = setup();
+    setup.register_model(SLAB, square(0.1));
+    let mut stage = Stage::new(&setup)?;
+    let mut worlds = StaticWorlds::default();
+    let desc = world(far_slabs(SLABS));
+    let first = worlds.build(&desc);
+    stage.renderer.apply_worlds(&mut worlds);
+    let drawn = stage.shoot(&scene_of(first), Vec3::ZERO)?;
+    assert_eq!(drawn.static_resolved, SLABS + 1);
+
+    // A frame without the world keeps it for the next one that has it.
+    stage.shoot(&Scene::default(), Vec3::ZERO)?;
+    assert_eq!(
+        stage.shoot(&scene_of(first), Vec3::ZERO)?.static_resolved,
+        0
+    );
+
+    assert!(worlds.drop(first));
+    stage.renderer.apply_worlds(&mut worlds);
+    let before = stage.renderer.presentation_copy_bytes();
+    stage.shoot(&Scene::default(), Vec3::ZERO)?;
+    let freed = before.saturating_sub(stage.renderer.presentation_copy_bytes());
+    assert!(freed > SLABS * 100, "{freed} bytes");
+
+    let second = worlds.build(&desc);
+    stage.renderer.apply_worlds(&mut worlds);
+    let again = stage.shoot(&scene_of(second), Vec3::ZERO)?;
+    assert_eq!(again.static_resolved, SLABS + 1);
+    assert!(again.image == drawn.image);
     Ok(())
 }
 
