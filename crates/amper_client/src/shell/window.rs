@@ -3700,11 +3700,22 @@ fn attributes(config: &AppConfig, _display: &DisplaySettings) -> Result<WindowAt
 #[cfg(not(target_arch = "wasm32"))]
 fn trace_capacity() -> usize {
     const CAPACITY: usize = 32_768;
-    if cfg!(feature = "dev") || std::env::args_os().any(|arg| arg == "--trace") {
+    let trace = trace_requested(std::env::args_os(), std::env::var_os("AMPER_TRACE"));
+    if cfg!(feature = "dev") || trace {
         CAPACITY
     } else {
         0
     }
+}
+
+/// Whether the command line or a nonempty `AMPER_TRACE` asks for frame tracing.
+/// Android starts a game without arguments, so only the variable works there.
+#[cfg(not(target_arch = "wasm32"))]
+fn trace_requested(
+    mut args: impl Iterator<Item = std::ffi::OsString>,
+    variable: Option<std::ffi::OsString>,
+) -> bool {
+    variable.is_some_and(|value| !value.is_empty()) || args.any(|arg| arg == "--trace")
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -3883,6 +3894,18 @@ fn report(error: &Error) {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tracing_needs_the_argument_or_a_nonempty_variable() {
+        let requested = |args: &[&str], variable: Option<&str>| {
+            trace_requested(args.iter().map(Into::into), variable.map(Into::into))
+        };
+        assert!(!requested(&["game"], None));
+        assert!(!requested(&["game", "--traced"], Some("")));
+        assert!(requested(&["game", "--trace"], None));
+        assert!(requested(&["game"], Some("1")));
+        assert!(requested(&[], Some("1")), "no arguments, as on Android");
+    }
 
     #[test]
     fn worker_poll_distinguishes_pending_error_disconnect_and_fxc_stall() {

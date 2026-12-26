@@ -78,6 +78,10 @@ has a row for each frame. Look at the rows with the highest sum of `phase_1_ms` 
 | `pipelines`, `pipeline_ms` | Graphics pipelines created since the last frame, and the time that took |
 | `render_submit_ms` | Handing the frame to the graphics driver |
 
+Setting the environment variable `AMPER_TRACE=1` does the same as `--trace`. On Android, where a game gets no
+arguments, set it in `android_main` before `run_android`. A phone app does not quit, so read the rows in the game:
+during tracing `cx.previous` in `simulate` is the row of the frame before. Tracing stops after 32,768 frames.
+
 If `pipelines` is above zero in a slow frame, call `cx.render.prewarm(&[])` at startup. Without it, a desktop
 game creates the pipelines of render targets when it first draws one.
 

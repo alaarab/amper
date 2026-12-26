@@ -28,6 +28,8 @@ change a JSON key.
   packs BC7. A device without ASTC decodes to RGBA8 at half resolution. `pack.color_encoding` in `art.json` takes the
   same names.
 - `TextureFormat::is_astc` and `TextureFormat::block_edge`.
+- The environment variable `AMPER_TRACE` switches frame tracing on, like `--trace`. Android starts a game without
+  arguments, so tracing was not possible there without the `dev` feature.
 - `PresentCx::render_target_waits` tells whether a render target's last submission is still to be drawn.
 
 ### Changed
