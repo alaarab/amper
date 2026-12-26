@@ -7,7 +7,7 @@ change a JSON key.
 
 ## [Unreleased]
 
-### Upgrading from 0.3.25
+### Upgrading from 0.3.26
 
 - On phones and tablets, a menu in which nothing moves is drawn at 30 frames per second. It needs
   `Input::set_in_match(false)` outside a match, and `Scene::clear_world` once a menu no longer shows the static world.
@@ -15,6 +15,8 @@ change a JSON key.
 - `TextureFormat` has four new variants, `Astc4x4`, `Astc4x4Srgb`, `Astc5x5` and `Astc5x5Srgb`. A `match` over it
   without a wildcard needs them.
 - Packs with ASTC textures need this version or a later one to load. All other packs stay as they are.
+- Recipe files with an unknown telegraph shape no longer load, and the error names the shape. Check the recipes of your
+  effects.
 
 ### Added
 
@@ -108,7 +110,6 @@ change a JSON key.
 - Warm-up now builds GPU particle pipelines when a loaded recipe and the device support them.
 - Overlap dimming now also affects secondary particle colours, death bursts and flipbook accents.
 - Reloading an effect keeps its prepared mesh models and warns once if a change requires a restart, such as a first mesh layer.
-- Recipe files with an unknown telegraph shape no longer load, and the error names the shape.
 - Characters that share a pose (`PosePool`, `RigConfig::model_space`) no longer keep one foot pinned while they walk.
 - A character that is moved to another place at once, or comes back into sight, stands there with both feet. One leg no
   longer reaches for the old place.
