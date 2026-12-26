@@ -58,6 +58,12 @@
    For example, 10,000 placements across three one-mesh levels use
    3,480,000 bytes for the streams. Shadow views reuse the buffers but
    draw the base level for each view. Check draw counts with shadows on.
+   Flip placements at random if you like: an opaque or cutout material
+   draws a mirrored group with two draws where an ordinary one takes one.
+   Where a mirrored placement partly overlaps another at exactly the same
+   depth, it can show on top. Blended materials, stencil and shaders that
+   read the instance index keep the order within a cell, with one draw for
+   each change of side.
    For static batches with a dedicated
    position-only shader, follow the steps below.
 2. Call `MultiMesh::new` with a cell size, a local radius around the

@@ -3,6 +3,7 @@
 #[cfg(not(target_arch = "wasm32"))]
 mod later;
 mod scatter;
+mod windings;
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -12,12 +13,12 @@ use std::{
 use amper_assets::{AssetEvent, Assets, occlusion::mirrored};
 use amper_client_core::{Error, FrameTime, PaletteArena, PaletteSpace, RigId};
 use bytemuck::{Pod, Zeroable};
-use glam::{Mat4, Vec3};
+use glam::{Affine3A, Mat4, Vec3};
 use web_time::Instant;
 use wgpu::*;
 
 use crate::{
-    DebugView, FrameGpu, GpuCx, LightingFrame, MaterialVariant, MaterialVariantId, ModelId,
+    DebugView, FrameGpu, GpuCx, LightingFrame, Look, MaterialVariant, MaterialVariantId, ModelId,
     PassContributor, PassId, Preset, RenderQuality, RenderSetup, Scene, SceneGpu, ShadowFrame,
     ShadowSettings, SsaoNormals, SsaoSettings, StaticWorldDesc, StaticWorlds, WorldUiDepth,
     bloom::{Bloom, BloomTargets},
@@ -5962,20 +5963,24 @@ impl Renderer {
                 }
             }
             // Neighbours lie together where the order cannot show, so that the instances a view
-            // sees form few runs. Copies in one place keep the order they were built in.
-            let place = placer(&kept.jobs);
-            kept.jobs.sort_by_cached_key(|job| {
-                let (model, mesh, primitive, ..) = job.key;
+            // sees form few runs, and copies of one winding before the others, so that they
+            // share draws. Copies in one place keep the order they were built in.
+            let movable = |key: DrawKey| {
+                let (model, mesh, primitive, ..) = key;
                 let part = &self.models[&model].1.meshes[mesh].primitives[primitive];
-                let program = &self.programs[part.program];
-                let movable = !program.reads_instance_index
-                    && program
-                        .pipelines
-                        .iter()
-                        .all(|pass| settles_by_depth(&pass.state));
+                any_order(&self.programs[part.program])
+            };
+            let place = placer(&kept.jobs);
+            let batches = winding_batches(&kept.jobs, &desc.meshes, movable);
+            kept.jobs.sort_by_cached_key(|job| {
                 (
                     without_winding(job.key),
-                    if movable { place(job.center) } else { 0 },
+                    batches.get(job.order).copied().unwrap_or(0),
+                    if movable(job.key) {
+                        place(job.center)
+                    } else {
+                        0
+                    },
                     job.order,
                 )
             });
@@ -7932,6 +7937,52 @@ fn settles_by_depth(state: &MaterialPass) -> bool {
             state.depth_compare,
             Less | LessEqual | Greater | GreaterEqual
         )
+}
+
+/// Whether every pass of a program [settles by depth](settles_by_depth) and none counts its
+/// instances, so that only a tie shows in which order they were drawn.
+fn any_order(program: &Program) -> bool {
+    !program.reads_instance_index
+        && program
+            .pipelines
+            .iter()
+            .all(|pass| settles_by_depth(&pass.state))
+}
+
+/// The [batch](windings::Windings) of each job of a new world, in the order they were built in.
+/// Empty if nothing is mirrored. Primitives that keep their order, or have one winding, stay in
+/// the first batch.
+fn winding_batches(
+    jobs: &[WorldJob],
+    meshes: &[(ModelId, Affine3A, Look)],
+    movable: impl Fn(DrawKey) -> bool,
+) -> Vec<u32> {
+    if !jobs.iter().any(|job| job.key.5) {
+        return Vec::new();
+    }
+    let mut parts = BTreeMap::new();
+    for job in jobs {
+        let (radius, sides) = parts
+            .entry(without_winding(job.key))
+            .or_insert((f32::INFINITY, [false; 2]));
+        *radius = job.radius.min(*radius);
+        sides[usize::from(job.key.5)] = true;
+    }
+    let mut parts: BTreeMap<_, _> = parts
+        .into_iter()
+        .filter(|&(key, (_, sides))| sides == [true; 2] && movable(key))
+        .map(|(key, (radius, _))| (key, windings::Windings::new(radius)))
+        .collect();
+    jobs.iter()
+        .map(|job| {
+            parts
+                .get_mut(&without_winding(job.key))
+                .map_or(0, |windings| {
+                    let root = meshes[job.mesh].1.translation.into();
+                    windings.batch(job.key.5, &[job.center, root])
+                })
+        })
+        .collect()
 }
 
 /// Numbers places so that near ones mostly get near numbers: the bits of the three coordinates

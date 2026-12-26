@@ -1383,6 +1383,11 @@ impl Scene {
 #[derive(Debug, Clone, Default)]
 pub struct StaticWorldDesc {
     /// Model, world transform and appearance for each static instance in submission order.
+    ///
+    /// Copies of one model at one point are drawn in this order. Others are sorted by winding
+    /// and place if every pass of the material keeps the nearest or farthest depth, without
+    /// blending, stencil or an instance index. Where those partly overlap at exactly the same
+    /// depth, either can show.
     pub meshes: Vec<(ModelId, Affine3A, Look)>,
 }
 

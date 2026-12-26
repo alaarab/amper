@@ -78,6 +78,8 @@ fn mirrored_placements_keep_blend_order_within_a_cell() {
 impl MultiMesh {
     /// Radius is measured from the mesh origin. Include animation displacement in padding (world units).
     /// Groups placements into cubic cells of the given side length in world units.
+    /// In a cell they keep their order. [`submit`](Self::submit) says when the renderer draws in
+    /// another one.
     /// # Panics
     /// Panics for a nonpositive or nonfinite cell size or a negative or NaN radius or padding.
     pub fn new(
@@ -97,7 +99,8 @@ impl MultiMesh {
         }
         let mut data = Vec::new();
         let mut chunks = Vec::new();
-        // Keep blend order within each cell. Scene draws split contiguous winding runs.
+        // Keep blend order within each cell. The scene renderer sorts its own copy by winding
+        // where the material allows it.
         for group in groups.into_values() {
             let start = data.len() as u32;
             let mut min = Vec3::splat(f32::INFINITY);
@@ -126,6 +129,11 @@ impl MultiMesh {
     }
     /// Use registered materials, shadows and the scene renderer's instance batching.
     /// Payload vectors contain linear tint and custom data in that order.
+    ///
+    /// Mirrored placements are drawn after the others if every pass of the material keeps the
+    /// nearest or farthest depth, without blending, stencil or an instance index. Where two
+    /// placements partly overlap at exactly the same depth, the mirrored one can then show.
+    /// Placements at one point keep their order.
     pub fn submit(
         self: &std::sync::Arc<Self>,
         scene: &mut crate::Scene,

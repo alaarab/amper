@@ -18,3 +18,8 @@ uses refreshes its bounds and draws.
 After `Scene::set_world`, use `Scene::set_world_look` with a placement's
 index to change its look for one frame. The renderer batches these overrides
 separately so the other placements can still share a draw.
+
+A layout can mix mirrored and ordinary copies of a model freely. Copies of
+one winding share draws. Copies at one point keep the order of the layout.
+Where others partly overlap at exactly the same depth, do not count on which
+one shows. Move one of them a little instead.

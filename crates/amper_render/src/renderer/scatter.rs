@@ -9,8 +9,24 @@ pub(super) struct Cached {
     /// All that the stream takes from the model, which can change without it.
     key: (Mat4, [u8; 3]),
     pub(super) buffer: Buffer,
-    /// The mirrored instances, in order. Usually there are none.
-    mirrored: Vec<std::ops::Range<u32>>,
+    sides: Sides,
+}
+
+/// Where a stream keeps its mirrored instances.
+enum Sides {
+    /// Among the others, in the order of the placements. Usually there are none.
+    Placed(Vec<std::ops::Range<u32>>),
+    /// In batches of their own, for passes that settle by depth.
+    Batches(Vec<Batch>),
+}
+
+/// Instances of one winding that lie together in a stream.
+struct Batch {
+    mirrored: bool,
+    /// Where the batch starts in the stream.
+    start: u32,
+    /// The placement of each instance, in ascending order.
+    placements: Vec<u32>,
 }
 
 impl Renderer {
@@ -72,13 +88,20 @@ impl Renderer {
                 let key = (mesh.transform, rgb);
                 // Earlier slots already belong to this frame. Look past them, so a stream
                 // survives a change in the submission order.
-                let kept = self.scatter[slot..]
-                    .iter()
-                    .position(|item| item.key == key && Arc::ptr_eq(&item.mesh, &entry.mesh));
+                // Batches also need passes that cannot tell. A new material can change that.
+                let any_order = || {
+                    (mesh.primitives.iter())
+                        .all(|primitive| any_order(&self.programs[primitive.program]))
+                };
+                let kept = self.scatter[slot..].iter().position(|item| {
+                    item.key == key
+                        && Arc::ptr_eq(&item.mesh, &entry.mesh)
+                        && (matches!(item.sides, Sides::Placed(_)) || any_order())
+                });
                 if let Some(ahead) = kept {
                     self.scatter[slot..=slot + ahead].rotate_right(1);
                 } else {
-                    let instances: Vec<_> = entry
+                    let mut instances: Vec<_> = entry
                         .mesh
                         .data
                         .iter()
@@ -91,6 +114,24 @@ impl Renderer {
                             )
                         })
                         .collect();
+                    let mirrored = mirrored_runs(
+                        instances
+                            .iter()
+                            .map(|instance| mirrored(&instance.transform())),
+                    );
+                    let both = mirrored
+                        .first()
+                        .is_some_and(|run| run.len() < instances.len());
+                    let sides = if both && any_order() {
+                        let batches = sort_placements(&instances, &mesh.primitives);
+                        instances = (batches.iter())
+                            .flat_map(|batch| &batch.placements)
+                            .map(|&placement| instances[placement as usize])
+                            .collect();
+                        Sides::Batches(batches)
+                    } else {
+                        Sides::Placed(mirrored)
+                    };
                     let bytes = bytemuck::cast_slice(&instances);
                     let buffer = gpu
                         .device
@@ -109,15 +150,11 @@ impl Renderer {
                             mesh: entry.mesh.clone(),
                             key,
                             buffer,
-                            mirrored: mirrored_runs(
-                                instances
-                                    .iter()
-                                    .map(|instance| mirrored(&instance.transform())),
-                            ),
+                            sides,
                         },
                     );
                 }
-                let mirrored = &self.scatter[slot].mirrored;
+                let sides = &self.scatter[slot].sides;
                 for (part, primitive) in mesh.primitives.iter().enumerate() {
                     let pipelines = &self.programs[primitive.program].pipelines;
                     for (pipeline, program) in pipelines.iter().enumerate() {
@@ -144,7 +181,7 @@ impl Renderer {
                                 });
                             };
                             let mut draw = |range: std::ops::Range<u32>| {
-                                split_mirrored(range, mirrored, |range, mirrored| {
+                                sides.split(range, |range, mirrored, placements| {
                                     if state.instance_filter.is_none()
                                         && Reads::of(state) != Reads::Each
                                     {
@@ -152,8 +189,10 @@ impl Renderer {
                                         emit(range.start, count, 0., mirrored);
                                         return;
                                     }
-                                    for i in range {
-                                        let p = entry.mesh.data[i as usize];
+                                    for i in range.clone() {
+                                        let placement = placements
+                                            .map_or(i, |own| own[(i - range.start) as usize]);
+                                        let p = entry.mesh.data[placement as usize];
                                         if state.instance_filter.is_none_or(|filter| {
                                             filter.matches([p.colour, p.custom])
                                         }) {
@@ -228,6 +267,113 @@ fn mirrored_runs(flags: impl Iterator<Item = bool>) -> Vec<std::ops::Range<u32>>
         }
     }
     runs
+}
+
+/// Puts the instances of a group in [batches](windings::Windings) of one winding.
+fn sort_placements(instances: &[Instance], primitives: &[GpuPrimitive]) -> Vec<Batch> {
+    let spheres = |transform: Mat4| {
+        primitives
+            .iter()
+            .map(move |primitive| placed_sphere(transform, primitive))
+    };
+    let radius = (instances.iter())
+        .flat_map(|instance| spheres(instance.transform()))
+        .fold(f32::INFINITY, |least, (_, radius)| least.min(radius));
+    let mut windings = windings::Windings::new(radius);
+    let mut batches: Vec<Batch> = Vec::new();
+    let mut points = Vec::new();
+    for (placement, instance) in instances.iter().enumerate() {
+        let transform = instance.transform();
+        points.clear();
+        points.extend(spheres(transform).map(|(center, _)| center));
+        points.push(transform.w_axis.truncate());
+        let batch = windings.batch(mirrored(&transform), &points) as usize;
+        while batches.len() <= batch {
+            batches.push(Batch {
+                mirrored: batches.len() % 2 == 1,
+                start: 0,
+                placements: Vec::new(),
+            });
+        }
+        batches[batch].placements.push(placement as u32);
+    }
+    let mut start = 0;
+    for batch in &mut batches {
+        batch.start = start;
+        start += batch.placements.len() as u32;
+    }
+    batches
+}
+
+impl Sides {
+    /// Hands the placements in `range` on in parts of one winding: where a part lies in the
+    /// stream, whether it is mirrored, and its placements where they are not the same numbers.
+    fn split(
+        &self,
+        range: std::ops::Range<u32>,
+        mut draw: impl FnMut(std::ops::Range<u32>, bool, Option<&[u32]>),
+    ) {
+        let batches = match self {
+            Self::Placed(mirrored) => {
+                return split_mirrored(range, mirrored, |part, side| draw(part, side, None));
+            }
+            Self::Batches(batches) => batches,
+        };
+        for batch in batches {
+            let before = |end: u32| {
+                batch
+                    .placements
+                    .partition_point(|&placement| placement < end)
+            };
+            let (first, last) = (before(range.start), before(range.end));
+            if first < last {
+                draw(
+                    batch.start + first as u32..batch.start + last as u32,
+                    batch.mirrored,
+                    Some(&batch.placements[first..last]),
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn batches_hand_out_every_placement_of_a_range_once() {
+    // Placements 1, 2 and 5 are mirrored, and 3 comes after 2 in one place.
+    let batch = |start, placements: &[u32], mirrored| Batch {
+        mirrored,
+        start,
+        placements: placements.to_vec(),
+    };
+    let sides = Sides::Batches(vec![
+        batch(0, &[0, 4], false),
+        batch(2, &[1, 2, 5], true),
+        batch(5, &[3], false),
+    ]);
+    let split = |range| {
+        let mut parts = Vec::new();
+        sides.split(range, |part, mirrored, placements| {
+            parts.push((part, mirrored, placements.unwrap().to_vec()));
+        });
+        parts
+    };
+    assert_eq!(
+        split(0..6),
+        [
+            (0..2, false, vec![0, 4]),
+            (2..5, true, vec![1, 2, 5]),
+            (5..6, false, vec![3])
+        ]
+    );
+    assert_eq!(
+        split(2..5),
+        [
+            (1..2, false, vec![4]),
+            (3..4, true, vec![2]),
+            (5..6, false, vec![3])
+        ]
+    );
+    assert!(split(3..3).is_empty());
 }
 
 /// Hands `range` on in parts that are wholly inside or outside the `mirrored` runs.

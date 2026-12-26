@@ -197,6 +197,10 @@ change a JSON key.
 - Collapsing joints to hide a part of a mirrored character no longer turns the rest of the primitive inside out.
 - A skinned primitive with a short palette is skipped before it can read another rig’s joints.
 - Alternating mirrored instances share velocity draws and batch by winding in order-independent shadow passes.
+- Mirrored copies between others no longer cost a draw each in a static world or a `MultiMesh`: both sides take one
+  draw each, also in every shadow view. Where a mirrored copy partly overlaps another one of its model at exactly the
+  same depth, another one can show now. Copies in the same place, blended materials, materials with stencil and shaders
+  that read the instance index keep their order.
 - The shadow of a lamp is drawn again only where something changed. All faces of all lamps were drawn in every frame.
   Skinned characters, instance groups, cutout materials and custom shadow shaders still count as changed.
 - Glow leaves scene brightness unchanged when bloom is unavailable.

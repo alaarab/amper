@@ -1235,9 +1235,10 @@ fn a_static_world_draws_gaps_in_each_winding_run_from_the_first_upload() -> Resu
     material.source = TINT_ONLY.into();
     setup.set_material_module(SLAB, material);
 
-    // In spatial order, three runs of 36 with one filtered slab in each.
+    // Two rows of 36 with a mirrored one between them, and one filtered slab in each. The outer
+    // two lie together in the upload, so the three gaps leave five runs.
     // Submit the coincident pair first. The mirrored copy must win the tie
-    // even though the first run starts with the last slab submitted.
+    // even though it is uploaded with the last slabs submitted.
     let mut plain = Scene::default();
     let mut meshes = Vec::new();
     let mirror = Affine3A::from_scale(Vec3::new(-1., 1., 1.));
@@ -1267,8 +1268,8 @@ fn a_static_world_draws_gaps_in_each_winding_run_from_the_first_upload() -> Resu
         (again.static_resolved, again.instance_bytes, stats.pipelines),
         (0, 0, 0)
     );
-    assert_eq!(stats.instanced_draws, 6);
-    assert_eq!(again.draws, reference.draws + 5);
+    assert_eq!(stats.instanced_draws, 5);
+    assert_eq!(again.draws, reference.draws + 4);
     assert!(first.image == reference.image);
     assert!(again.image == reference.image);
     Ok(())
@@ -1306,6 +1307,138 @@ fn one_mirrored_slab_does_not_upload_a_still_world_again() -> Result<(), Error> 
     let submitted = stage.shoot(&submitted, Vec3::ZERO)?;
     assert!(first.image == submitted.image);
     assert!(again.image == submitted.image);
+    Ok(())
+}
+
+/// Slabs in a grid that do not touch, each in a colour of its own, with the given ones flipped.
+fn flipped_slabs(
+    count: usize,
+    flip: impl Fn(usize) -> bool,
+) -> impl Iterator<Item = (Affine3A, Look)> {
+    (0..count).map(move |i| {
+        let place = at(
+            -0.7 + 0.055 * (i % 25) as f32,
+            -0.7 + 0.055 * (i / 25) as f32,
+        );
+        let side = if flip(i) { -1.0 } else { 1.0 };
+        let shade = look([i as f32 / count as f32, 0.5, 0.2]);
+        (
+            place * Affine3A::from_scale(Vec3::new(side, 1.0, 1.0)),
+            shade,
+        )
+    })
+}
+
+/// One-sided slabs that cast shadows, of a material whose passes all settle by depth.
+fn sorted_slabs() -> RenderSetup {
+    let mut setup = setup();
+    let mut slab = square(0.02);
+    slab.meshes[0].primitives[0].indices = Indices::U16(vec![0, 2, 1, 0, 3, 2]);
+    setup.register_model(SLAB, slab);
+    let mut material = caster();
+    material.passes[1].fragment = Some("tint");
+    material.passes[1].cull = Some(Face::Back);
+    material.source = TINT_ONLY.into();
+    setup.set_material_module(SLAB, material);
+    setup
+}
+
+/// The ground and `slabs`, each submitted by itself.
+fn one_by_one(slabs: &[(Affine3A, Look)]) -> Scene {
+    let mut scene = Scene::default();
+    scene.mesh(GROUND, Affine3A::IDENTITY, &Look::default());
+    for (place, look) in slabs {
+        scene.mesh(SLAB, *place, look);
+    }
+    scene
+}
+
+#[test]
+fn five_hundred_alternating_props_of_a_world_take_two_draws_in_each_view() -> Result<(), Error> {
+    let mut setup = sorted_slabs();
+    let mut slabs: Vec<_> = flipped_slabs(500, |i| i % 2 == 1).collect();
+    // Copies in one place still take turns: the last one shows, whichever side it has.
+    let (place, _) = slabs[100];
+    let mirror = Affine3A::from_scale(Vec3::new(-1.0, 1.0, 1.0));
+    slabs.push((place * mirror, look([1.0, 0.0, 0.0])));
+    slabs.push((place, look([0.0, 0.0, 1.0])));
+    let tied = setup.build_static_world(&world(slabs.iter().copied()));
+    let alternating = setup.build_static_world(&world(slabs[..500].iter().copied()));
+    let ordinary = setup.build_static_world(&world(flipped_slabs(500, |_| false)));
+    let bare = setup.build_static_world(&world([]));
+    let mut stage = Stage::new(&setup)?;
+    let mut kept = |world| -> Result<Frame, Error> {
+        stage.shoot(&scene_of(world), Vec3::ZERO)?;
+        stage.shoot(&scene_of(world), Vec3::ZERO)
+    };
+    let bare = kept(bare)?;
+    let ordinary = kept(ordinary)?;
+    let alternating = kept(alternating)?;
+    let tied = kept(tied)?;
+    // One draw for the colour and one for each shadow view that sees the slabs.
+    let once = ordinary.draws - bare.draws;
+    assert!((2..=5).contains(&once), "{once}");
+    assert_eq!(alternating.draws, bare.draws + 2 * once);
+    assert_eq!(alternating.instance_bytes, 0);
+    // The ordinary copy that lies on the mirrored one comes after it, in a third draw.
+    assert_eq!(tied.draws, bare.draws + 3 * once);
+
+    let submitted = stage.shoot(&one_by_one(&slabs[..500]), Vec3::ZERO)?;
+    assert!(alternating.image == submitted.image);
+    let submitted = stage.shoot(&one_by_one(&slabs), Vec3::ZERO)?;
+    assert!(tied.image == submitted.image);
+    assert!(tied.image != alternating.image);
+    Ok(())
+}
+
+#[test]
+fn a_group_with_random_flips_takes_two_draws_in_each_view() -> Result<(), Error> {
+    use amper_render::multimesh::{MultiMesh, Placement};
+    // The bits of a fixed number, over and over: no order that a sort could profit from.
+    let flip = |i: usize| (0x9e37_79b9_7f4a_7c15_u64 >> (i % 61)) & 1 == 1;
+    let group = |slabs: &[(Affine3A, Look)]| {
+        let mut scene = Scene::default();
+        scene.mesh(GROUND, Affine3A::IDENTITY, &Look::default());
+        let placements = slabs.iter().map(|(place, look)| {
+            let [tint, custom] = look.payload();
+            Placement::new(*place, tint, custom)
+        });
+        let mesh = Arc::new(MultiMesh::new(placements, 1000.0, 0.03, 0.0));
+        mesh.submit(&mut scene, SLAB, [0.0; 3], None);
+        scene
+    };
+    // Away from the origin, where cells meet, so that one cell holds them all.
+    let centre = Vec3::new(5.0, 0.0, 5.0);
+    let moved =
+        |(place, look): (Affine3A, Look)| (Affine3A::from_translation(centre) * place, look);
+    let mut ground = sorted_slabs();
+    ground.register_model(GROUND, square(40.0));
+    let mut stage = Stage::new(&ground)?;
+    let mut bare = Scene::default();
+    bare.mesh(GROUND, Affine3A::IDENTITY, &Look::default());
+    let bare = stage.shoot(&bare, centre)?;
+
+    let ordinary: Vec<_> = flipped_slabs(500, |_| false).map(moved).collect();
+    let ordinary = stage.shoot(&group(&ordinary), centre)?;
+    let mut slabs: Vec<_> = flipped_slabs(500, flip).map(moved).collect();
+    let flipped = stage.shoot(&group(&slabs), centre)?;
+    let once = ordinary.draws - bare.draws;
+    assert!((2..=5).contains(&once), "{once}");
+    assert_eq!(flipped.draws, bare.draws + 2 * once);
+    let submitted = stage.shoot(&one_by_one(&slabs), centre)?;
+    assert!(flipped.image == submitted.image);
+
+    // Two copies in the place of an ordinary one: the last shows, and it is not mirrored.
+    let ordinary = (0..500).find(|&i| !flip(i)).unwrap();
+    let place = slabs[ordinary].0;
+    let mirror = Affine3A::from_scale(Vec3::new(-1.0, 1.0, 1.0));
+    slabs.push((place * mirror, look([1.0, 0.0, 0.0])));
+    slabs.push((place, look([0.0, 0.0, 1.0])));
+    let tied = stage.shoot(&group(&slabs), centre)?;
+    assert_eq!(tied.draws, bare.draws + 3 * once);
+    let submitted = stage.shoot(&one_by_one(&slabs), centre)?;
+    assert!(tied.image == submitted.image);
+    assert!(tied.image != flipped.image);
     Ok(())
 }
 
