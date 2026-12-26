@@ -1114,7 +1114,9 @@ impl Vfx {
             .copied()
     }
 
-    /// Registers an sRGB, tightly packed RGBA8 atlas or decal at load time.
+    /// Registers an sRGB, tightly packed RGBA8 atlas or decal at load time. Keep both sides
+    /// within 2048 pixels, which every device can hold. Effects with an image larger than the
+    /// player's device allows are not drawn, and the log names it once.
     pub fn register_texture(
         &mut self,
         name: &str,

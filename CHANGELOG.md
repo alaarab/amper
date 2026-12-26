@@ -18,6 +18,8 @@ change a JSON key.
 - The buffers for diffuse scattering are freed after 60 frames in which nothing scatters light.
 - When one GPU particle emitter ends, the others keep their buffers.
 - Effects no longer hold the scene depth of an old window size when none is on screen.
+- An effect texture larger than the graphics device allows no longer ends the program. Its effects are left out, and the
+  log names it once.
 
 ## [0.3.25] - 2026-12-26
 

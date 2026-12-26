@@ -252,6 +252,8 @@ struct Texture {
     size: [u32; 2],
     rgba: Vec<u8>,
     group: Option<BindGroup>,
+    /// The graphics device cannot hold an image this large.
+    refused: bool,
 }
 
 struct Shader {
@@ -377,6 +379,7 @@ impl Batch {
                 size,
                 rgba,
                 group: None,
+                refused: false,
             },
         );
         Ok(TextureId(id as u32))
@@ -577,9 +580,10 @@ impl Batch {
                 .then(a.vertex.cmp(&b.vertex))
         });
         for job in &self.jobs {
-            let texture = &mut self.textures[job.key.texture.0 as usize];
-            if texture.group.is_none() {
-                texture.group = Some(resources.texture(gpu, texture));
+            let index = job.key.texture.0 as usize;
+            let (name, texture) = self.textures.get_index_mut(index).expect("known texture");
+            if !resources.prepare(gpu, name, texture) {
+                continue;
             }
             let shader = &mut self.shaders[job.key.shader.0 as usize];
             if shader.pipelines.is_none() {
@@ -634,6 +638,7 @@ impl Batch {
             }
             for texture in self.textures.values_mut() {
                 texture.group = None;
+                texture.refused = false;
             }
         }
         let resources = self.resources.as_mut().expect("batch allocated");
@@ -749,10 +754,8 @@ impl PassContributor for Warmup<'_> {
         batch.push(Quad::default(), &view);
         batch.vertices.extend_from_slice(&batch.unsorted);
         let resources = batch.resources.as_ref().expect("batch allocated");
-        for texture in batch.textures.values_mut() {
-            if texture.group.is_none() {
-                texture.group = Some(resources.texture(gpu, texture));
-            }
+        for (name, texture) in batch.textures.iter_mut() {
+            resources.prepare(gpu, name, texture);
         }
         let pipelines = |shader: &Shader| {
             resources.pipelines(gpu.device, shader, None, &gpu.collector, gpu.cache)
@@ -895,6 +898,25 @@ impl Resources {
                 ..Default::default()
             }),
         }
+    }
+
+    /// Uploads the image at its first use. False if the device cannot hold it: quads with it
+    /// stay out of the picture, and the log names it once.
+    fn prepare(&self, gpu: &GpuCx<'_>, name: &str, texture: &mut Texture) -> bool {
+        if texture.group.is_none() && !texture.refused {
+            let limit = gpu.device.limits().max_texture_dimension_2d;
+            let [width, height] = texture.size;
+            if width.max(height) > limit {
+                texture.refused = true;
+                log::warn!(
+                    "VFX texture {name:?} is {width}x{height} and this device allows {limit}. \
+                     Effects with it are not drawn."
+                );
+            } else {
+                texture.group = Some(self.texture(gpu, texture));
+            }
+        }
+        !texture.refused
     }
 
     fn texture(&self, gpu: &GpuCx<'_>, texture: &Texture) -> BindGroup {
@@ -1280,6 +1302,33 @@ mod tests {
         fx.frame_quads.push(Quad::default());
         prepare(&mut fx, &gpu, &second);
         assert_eq!(held(&fx), Some(second));
+        Ok(())
+    }
+
+    #[test]
+    fn a_texture_the_device_cannot_hold_leaves_only_its_own_quads_out() -> Result<(), Error> {
+        let instance = Instance::default();
+        let Ok(adapter) =
+            pollster::block_on(instance.request_adapter(&RequestAdapterOptions::default()))
+        else {
+            skip("no GPU adapter for the texture limit test");
+            return Ok(());
+        };
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&DeviceDescriptor::default()))?;
+        let gpu = GpuCx::new(&device, &queue);
+        let mut fx = Vfx::default();
+        let width = device.limits().max_texture_dimension_2d + 1;
+        let texture = fx.register_texture("wide", [width, 1], vec![255; width as usize * 4])?;
+        let wide = Quad {
+            texture,
+            ..Quad::default()
+        };
+        fx.frame_quads.extend([wide, Quad::default(), wide]);
+        prepare(&mut fx, &gpu, &scene_depth(&device));
+        assert_eq!(fx.batch.draws().len(), 1);
+        assert_eq!(fx.batch.vertices.len(), 1);
+        assert!(fx.batch.textures["wide"].refused);
         Ok(())
     }
 
