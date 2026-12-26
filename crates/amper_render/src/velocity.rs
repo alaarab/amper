@@ -742,7 +742,7 @@ impl Lens {
                 pass.set_bind_group(1, &poses, &[]);
                 pass.set_bind_group(0, &bind(&t.color, &t.color, &t.color), &[]);
                 let mut first = 0;
-                for ((model, mesh, primitive, _, level), old, count) in batches {
+                for ((model, mesh, primitive, _, level, _), old, count) in batches {
                     let part = &r.models[&model].1.meshes[mesh].primitives[primitive];
                     pass.set_vertex_buffer(0, part.vertices.slice(..));
                     pass.set_vertex_buffer(
