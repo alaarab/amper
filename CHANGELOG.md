@@ -5,6 +5,28 @@ All notable changes to Amper are recorded here. The format follows
 follow semantic versioning yet: one release may rename a method, add a field or
 change a JSON key.
 
+## [0.3.26] - 2026-12-26
+
+Two repairs for iPhone and iPad since 0.3.25. Nothing else changed.
+
+### Upgrading from 0.3.25
+
+- Change the tag of the engine and of `wgpu-hal`. No call was removed or renamed, and a game's code and screens stay
+  as they are. `TextHost` has two new methods, both with defaults.
+- Mark a sign-in form's fields with `autofill`: `username` and `password`, or `new_password` for each field of a
+  password being chosen.
+- Remove a game's own correction of the sideways safe area. `Ui::safe_area` is in points: use
+  `ui.safe_area().physical(ui.scale_factor())` to compare it with pixels.
+
+### Fixed
+
+- On iOS a password manager fills the username and the password in one go. Before, only the field being edited was
+  filled and the other half was lost, because iOS does not look for it inside a view that takes typed text itself.
+- Each half of a login goes to the field it was meant for. After the player moved between the two fields, the password
+  could land in the username field, because the native fields swapped their roles. They keep them now, also when the
+  login arrives after the password manager's sheet closed.
+- An iPhone held sideways always reports the camera's room at its sides. iOS 27.2 kept the insets of an upright phone.
+
 ## [0.3.25] - 2026-12-26
 
 The engine since 0.3.24: the fixes of a full review, and rules in Koob as an optional crate.

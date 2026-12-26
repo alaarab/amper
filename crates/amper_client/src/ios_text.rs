@@ -71,6 +71,13 @@ impl TextHost for UiKit {
     fn focus(&mut self, primary: &HostField<'_>, partner: Option<&HostField<'_>>) {
         self.0.focus(&field(primary), partner.map(field).as_ref());
     }
+    fn switch(&mut self, primary: &HostField<'_>, _: &HostField<'_>) -> bool {
+        self.0.switch(primary.label);
+        true
+    }
+    fn partner_has_keyboard(&mut self) -> bool {
+        self.0.partner_has_keyboard()
+    }
     fn blur(&mut self) {
         self.0.blur();
     }
