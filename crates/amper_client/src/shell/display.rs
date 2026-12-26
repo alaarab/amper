@@ -321,7 +321,11 @@ impl WindowSize {
         maximized: bool,
         now: crate::clock::Instant,
     ) -> Option<[u32; 2]> {
-        self.asked = self.held.filter(|_| !maximized).map(|_| now);
+        if maximized {
+            self.asked = None;
+            return None;
+        }
+        self.asked = self.held.map(|_| now);
         self.held.or(self.opened)
     }
 
@@ -1819,7 +1823,7 @@ mod tests {
         // The size it gave is the one held from then on.
         assert_eq!(size.scale_changed(false, late), Some([3840, 1500]));
         // Maximized on another output: the size there is held, and was never refused.
-        assert_eq!(size.scale_changed(true, late), Some([3840, 1500]));
+        assert_eq!(size.scale_changed(true, late), None);
         assert!(!size.waiting());
         size.resized([2560, 1380]);
         assert_eq!(size.scale_changed(false, late), Some([2560, 1380]));

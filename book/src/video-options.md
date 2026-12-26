@@ -82,6 +82,7 @@ that order. Closing before the first scene leaves direct saves on disk.
    Borderless and select Apply. Reset also selects the defaults for these controls
    where the page lets you edit them. When a larger window fits again it opens at
    the chosen size, unless you dragged it to another size in the meantime.
+   A maximized window follows the new monitor's scale without requesting its old pixel size.
    Only a new window mode, resolution or monitor moves or resizes a window. Every other
    change leaves it as it is.
    A game does not have to save dragged sizes itself. On Wayland the window system controls placement and

@@ -103,8 +103,7 @@ change a JSON key.
 - A window made smaller to fit a monitor opens at its chosen size again unless the player resized it.
 - Applying Auto or Borderless in Video can replace a saved choice even when that fallback is already in use.
 - Saving during a monitor preview or reverting it keeps the previously chosen resolution.
-- A maximized window that moves to a monitor with another scale no longer replaces the resolution in `settings.display`
-  or reports that its size was refused.
+- A maximized window moving to a monitor with another scale now takes its new size without reporting a refusal.
 - Starting with a missing monitor, a smaller window or unavailable fullscreen keeps the saved display choice.
 - Code that lists every field of `Settings` can still construct it.
 - Replacing `cx.settings` while keeping the live display now preserves the player's original choice.
