@@ -59,6 +59,19 @@ jobs:
         run: cargo test --locked --release -p amper_core --lib --test simd_parity --target wasm32-wasip1 --config .cargo/simd.toml
       - run: cargo build --locked -p amper_client --target wasm32-unknown-unknown --features net,webgpu --config .cargo/simd.toml
       - run: cargo build --locked -p amper_client --target wasm32-unknown-unknown --features net,webgl2
+      # The lints below come last, so that one of them failing hides no test. They reuse the build scripts and macros
+      # compiled above. The two browser builds select different code, so each gets its own.
+      - name: Lint the browser code for WebGPU
+        run: cargo clippy --locked -p amper_client --target wasm32-unknown-unknown --features net,webgpu --config .cargo/simd.toml -- -D warnings
+      - name: Lint the browser code for WebGL2
+        if: success() || failure()
+        run: cargo clippy --locked -p amper_client --target wasm32-unknown-unknown --features net,webgl2 -- -D warnings
+      # Recording, the agent's half of a game and the golden runner are off by default.
+      - name: Lint the features that are off by default
+        if: success() || failure()
+        run: |
+          cargo clippy --locked -p amper_client --features capture,agent --all-targets -- -D warnings
+          cargo clippy --locked -p amper_tools --features golden --all-targets -- -D warnings
 
   # The two phone jobs only lint. They link nothing, so they need no app, signing or device. Clippy also takes the
   # engine crates that amper_client pulls in. `net` and `intro` are what a phone game turns on beside the defaults.
