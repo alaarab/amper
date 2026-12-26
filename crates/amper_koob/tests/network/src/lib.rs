@@ -241,3 +241,73 @@ fn hostile_packets_never_panic() {
     }
     assert!(taken > 1000 && refused > 1000, "{taken} {refused}");
 }
+
+/// Counts the memory that this thread asks for.
+mod memory {
+    use std::{
+        alloc::{GlobalAlloc, Layout, System},
+        cell::Cell,
+    };
+
+    thread_local!(static ASKED: Cell<usize> = const { Cell::new(0) });
+    struct Counting;
+
+    // SAFETY: every call goes on to System as it is. The rest of the trait uses these two.
+    #[allow(unsafe_code)]
+    unsafe impl GlobalAlloc for Counting {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            let _ = ASKED.try_with(|asked| asked.set(asked.get() + layout.size()));
+            // SAFETY: the caller's layout is valid.
+            unsafe { System.alloc(layout) }
+        }
+        unsafe fn dealloc(&self, at: *mut u8, layout: Layout) {
+            // SAFETY: this came from System with the same layout.
+            unsafe { System.dealloc(at, layout) }
+        }
+    }
+    #[global_allocator]
+    static COUNTING: Counting = Counting;
+
+    pub fn asked(during: impl FnOnce()) -> usize {
+        let before = ASKED.get();
+        during();
+        ASKED.get() - before
+    }
+}
+
+/// A count is only believed as far as there is something behind it.
+#[test]
+fn a_claimed_length_takes_no_memory() {
+    let cx = WireCx::default();
+    let empty = |read: &dyn Fn(&mut BitReader<'_>) -> bool, bytes: &[u8]| {
+        let asked = memory::asked(|| assert!(read(&mut BitReader::new(bytes)), "{bytes:?}"));
+        assert_eq!(asked, 0, "{bytes:?}");
+    };
+    // 64 items are allowed, 127 is the most that the count can say. For a text it is 256 and 511.
+    for count in [64, 127] {
+        empty(&|r| List::<i64>::read(r, &cx).is_err(), &[count]);
+        empty(&|r| List::<List<i64>>::read(r, &cx).is_err(), &[count]);
+        empty(
+            &|r| List::<i64>::read_change(&List::default(), r, &cx).is_err(),
+            &[count],
+        );
+    }
+    for count in [[0, 1], [255, 1]] {
+        empty(&|r| Text::read(r, &cx).is_err(), &count);
+    }
+    // The counter does count.
+    assert!(memory::asked(|| drop(vec![0_u8; 100])) >= 100);
+}
+
+#[test]
+fn bytes_behind_a_packet_are_refused() {
+    let cx = WireCx::default();
+    let mut buf = [0; 1024];
+    let mut writer = BitWriter::new(&mut buf);
+    Packet::default().write(&mut writer, &cx).unwrap();
+    let mut bytes = writer.as_bytes().to_vec();
+    bytes.push(0);
+    let mut reader = BitReader::new(&bytes);
+    Packet::read(&mut reader, &cx).unwrap();
+    assert!(reader.finish().is_err());
+}
