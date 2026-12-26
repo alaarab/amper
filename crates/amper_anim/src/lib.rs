@@ -40,8 +40,12 @@
 //! ```
 #![allow(clippy::disallowed_methods)]
 
+mod body;
 mod condition;
 mod feet;
+#[cfg(test)]
+#[path = "../tests/figure/mod.rs"]
+mod figure;
 mod graph;
 mod hooks;
 mod inertia;
@@ -926,7 +930,7 @@ impl Anim {
 
     /// Returns the current local pose of a bound rig, initially its rest pose.
     pub fn pose(&self, rig: RigId) -> Option<&Pose> {
-        Some(&self.unit(rig)?.rig.as_ref()?.pose)
+        Some(self.unit(rig)?.rig.as_ref()?.body.pose())
     }
 
     /// Reads one layer's state from the rig's last completed update, without
@@ -1072,8 +1076,9 @@ impl Anim {
                 palettes.write_joints(unit.id, joints.len())
             };
             if let Some(palette) = palette {
+                let globals = rig.body.globals();
                 for (entry, joint) in palette.iter_mut().zip(joints) {
-                    let global = rig.global[joint.bone as usize];
+                    let global = globals[joint.bone as usize];
                     *entry = carry.map_or(global, |carry| carry * global) * joint.inverse_bind;
                 }
                 let (skin, published) = (joints.len(), palette.len());
@@ -1177,7 +1182,7 @@ impl Sockets for Anim {
         let rig = unit.rig.as_ref()?;
         let model = &self.models.get(&unit.model)?.data;
         let (_, node) = model.socket_ids.iter().find(|(id, _)| *id == socket)?;
-        let global = rig.global[*node];
+        let global = rig.body.globals()[*node];
         Some(Affine3A::from_mat4(
             carry(&unit.config, unit.root, unit.evaluated_root)
                 .map_or(global, |carry| carry * global),

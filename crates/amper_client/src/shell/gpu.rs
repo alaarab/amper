@@ -48,6 +48,9 @@ const OUT_OF_MEMORY: &str = if cfg!(target_arch = "wasm32") {
     "This device ran out of graphics memory. Close other applications, then restart the game."
 };
 
+/// The text of `wgpu::hal::DeviceError::OutOfMemory`, which the device-lost callback receives.
+const HAL_OUT_OF_MEMORY: &str = "Out of memory";
+
 #[derive(Default)]
 struct HealthState {
     lost: std::sync::atomic::AtomicBool,
@@ -118,6 +121,26 @@ impl HealthState {
         }
     }
 
+    /// What wgpu's device-lost callback says.
+    fn lost_by_wgpu(&self, reason: DeviceLostReason, message: &str) {
+        let message = message.trim();
+        // wgpu gives the device up when memory runs out in a submit, a pipeline or a mapping, and
+        // says so with this text on every native backend. It reports the loss before the error,
+        // which `uncaptured` then drops. In browsers WebGL2 gives the same text when the context
+        // is lost, and WebGPU passes on words of the browser's own, so neither counts there.
+        if cfg!(not(target_arch = "wasm32"))
+            && matches!(reason, DeviceLostReason::Unknown)
+            && message == HAL_OUT_OF_MEMORY
+        {
+            self.fail(OUT_OF_MEMORY.into());
+        }
+        self.lose(match reason {
+            DeviceLostReason::Destroyed => "it was destroyed",
+            DeviceLostReason::Unknown if message.is_empty() => "the driver stopped it",
+            DeviceLostReason::Unknown => message,
+        });
+    }
+
     fn lose(&self, cause: &str) {
         self.lost.store(true, std::sync::atomic::Ordering::Release);
         let action = if cfg!(target_arch = "wasm32") {
@@ -149,16 +172,12 @@ impl DeviceHealth {
         let health = Self::default();
         let state = std::sync::Arc::clone(&health.0);
         device.set_device_lost_callback(move |reason, message| {
-            // Dropping or destroying a device also ends here. That is not a failure
-            // unless someone keeps drawing with it, and then the frame loop reports it.
+            // Destroying a device also ends here. Dropping it does not: wgpu then drops this
+            // callback without a call. So the message of a start that failed and dropped its
+            // device stays the one to report.
             #[cfg(all(target_arch = "wasm32", feature = "webgpu"))]
             amper_graphics("device-lost");
-            let message = message.trim();
-            state.lose(match reason {
-                DeviceLostReason::Destroyed => "it was destroyed",
-                DeviceLostReason::Unknown if message.is_empty() => "the driver stopped it",
-                DeviceLostReason::Unknown => message,
-            });
+            state.lost_by_wgpu(reason, &message);
         });
         let state = std::sync::Arc::clone(&health.0);
         device.on_uncaptured_error(std::sync::Arc::new(move |error: wgpu::Error| {
@@ -174,12 +193,26 @@ impl DeviceHealth {
         self.0.lose("the browser took the WebGL context away");
     }
 
-    /// Whether the driver took the device away. False if the device reported an error first, such
-    /// as no memory left, because the last change may have caused that.
-    pub(crate) fn only_lost(&self) -> bool {
-        use std::sync::atomic::Ordering;
+    /// What to report for `error`. A failed device explains the errors that follow from it, so its
+    /// own message comes first. The log keeps `error`, which can have a cause of its own.
+    pub(crate) fn explain(&self, error: Error) -> Error {
+        let Err(failure) = self.check() else {
+            return error;
+        };
+        let replaced = error.to_string();
+        if replaced != failure.to_string() {
+            log::error!("reported as a failure of the graphics device: {replaced}");
+        }
+        failure
+    }
 
-        self.0.lost.load(Ordering::Acquire) && !self.0.failed.load(Ordering::Acquire)
+    /// `result` of work on this device, or the device's failure. See [`explain`](Self::explain).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn outcome<T>(&self, result: Result<T, Error>) -> Result<T, Error> {
+        match result {
+            Ok(value) => self.check().map(|()| value),
+            Err(error) => Err(self.explain(error)),
+        }
     }
 
     /// The device's first unrecoverable error, if it has one. Costs two atomic loads while healthy.
@@ -1961,6 +1994,45 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_device_explains_the_error_of_a_frame() {
+        let health = DeviceHealth::default();
+        let error = health.explain("a frame failed".into());
+        assert_eq!(error.to_string(), "a frame failed");
+        health.0.uncaptured(&wgpu::Error::OutOfMemory {
+            source: "allocation failed".into(),
+        });
+        let error = health.explain("a frame failed".into());
+        assert_eq!(error.to_string(), OUT_OF_MEMORY);
+    }
+
+    #[test]
+    fn a_failed_device_decides_the_outcome_of_its_work() {
+        let health = DeviceHealth::default();
+        assert_eq!(health.outcome(Ok(1)).unwrap(), 1);
+        let failed = || Err::<u32, Error>("a frame failed".into());
+        let error = health.outcome(failed()).unwrap_err();
+        assert_eq!(error.to_string(), "a frame failed");
+        health.0.fail("no memory left".into());
+        for result in [Ok(1), failed()] {
+            let error = health.outcome(result).unwrap_err();
+            assert_eq!(error.to_string(), "no memory left");
+        }
+    }
+
+    #[test]
+    fn dropping_a_device_is_no_failure() -> Result<(), Error> {
+        let instance = vulkan_instance();
+        let Ok(gpu) = pollster::block_on(GpuDevice::new(&instance, None, true)) else {
+            skip("no adapter to drop");
+            return Ok(());
+        };
+        let health = gpu.health.clone();
+        drop(gpu);
+        assert!(health.check().is_ok());
+        Ok(())
+    }
+
+    #[test]
     fn the_first_device_failure_is_the_one_reported() {
         let health = DeviceHealth::default();
         assert!(health.check().is_ok());
@@ -1989,19 +2061,6 @@ mod tests {
     }
 
     #[test]
-    fn a_loss_after_another_error_is_not_only_a_loss() {
-        let health = DeviceHealth::default();
-        assert!(!health.only_lost());
-        health.0.lose("the driver stopped it");
-        assert!(health.only_lost());
-
-        let health = DeviceHealth::default();
-        health.0.fail("no memory left".into());
-        health.0.lose("Out of memory");
-        assert!(!health.only_lost());
-    }
-
-    #[test]
     fn exhausted_memory_stays_the_reason_when_the_device_is_lost_over_it() {
         use std::sync::atomic::Ordering;
 
@@ -2013,6 +2072,44 @@ mod tests {
         assert!(health.0.lost.load(Ordering::Acquire), "still a lost device");
         let error = health.check().unwrap_err().to_string();
         assert!(error.contains("ran out of graphics memory"), "{error}");
+    }
+
+    #[test]
+    fn a_device_lost_for_want_of_memory_says_so() {
+        use std::sync::atomic::Ordering;
+
+        assert_eq!(
+            wgpu::hal::DeviceError::OutOfMemory.to_string(),
+            HAL_OUT_OF_MEMORY
+        );
+        let report = |reason, message: &str| {
+            let health = DeviceHealth::default();
+            health.0.lost_by_wgpu(reason, message);
+            assert!(health.0.lost.load(Ordering::Acquire));
+            // The error of the call that lost the device follows the loss.
+            health.0.uncaptured(&wgpu::Error::OutOfMemory {
+                source: "Not enough memory left.".into(),
+            });
+            let failed = health.0.failed.load(Ordering::Acquire);
+            (failed, health.check().unwrap_err().to_string())
+        };
+        let unknown = DeviceLostReason::Unknown;
+        assert_eq!(
+            report(unknown, HAL_OUT_OF_MEMORY),
+            (true, OUT_OF_MEMORY.into())
+        );
+        for (reason, message, cause) in [
+            (unknown, "Device is lost", "Device is lost"),
+            (unknown, "", "the driver stopped it"),
+            (DeviceLostReason::Destroyed, "", "it was destroyed"),
+        ] {
+            let (failed, error) = report(reason, message);
+            assert!(!failed, "{error}");
+            assert!(
+                error.contains(&format!("device was lost: {cause}")),
+                "{error}"
+            );
+        }
     }
 
     #[test]

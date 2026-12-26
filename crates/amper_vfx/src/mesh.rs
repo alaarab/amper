@@ -237,6 +237,16 @@ impl MeshLayer {
                 .into());
             }
         }
+        // With an asset the boxes are not drawn.
+        if self.visual.asset.is_none()
+            && let Some(part) = self
+                .visual
+                .boxes
+                .iter()
+                .find(|part| !self.visual.materials.contains_key(&part.material))
+        {
+            return Err(format!("mesh box: unknown material {:?}", part.material).into());
+        }
         if self.scale.reference_meters <= 0.0 || self.scale.tile_meters <= 0.0 {
             return Err("mesh reference and tile lengths must be positive".into());
         }
@@ -317,38 +327,33 @@ pub(crate) fn register(
             .as_deref()
             .and_then(|path| std::path::Path::new(path).file_stem())
             .and_then(|name| name.to_str());
+        // Exporters may qualify the source slot as "<asset>.<slot>".
+        let short_name = |m: &amper_assets::Material| {
+            let name = m.name.strip_prefix(asset_name?)?.strip_prefix('.')?;
+            Some(name.to_owned())
+        };
+        for name in visual.materials.keys() {
+            let known = |m: &amper_assets::Material| {
+                m.name == *name || short_name(m).as_ref() == Some(name)
+            };
+            if !model.materials.iter().any(known) {
+                log::warn!(
+                    "VFX mesh {:?} has no material {name:?}, so its settings have no effect",
+                    visual.asset.as_deref().unwrap_or_default()
+                );
+            }
+        }
         // glTF geometry is already +Y up and -Z forward. Preserve its node transforms.
         for material in 0..=model.materials.len() {
-            let id = (material < model.materials.len()).then_some(material as u32);
-            let meshes = model
-                .meshes
-                .iter()
-                .filter_map(|mesh| {
-                    let primitives: Vec<_> = mesh
-                        .primitives
-                        .iter()
-                        .filter(|p| p.material == id)
-                        .cloned()
-                        .collect();
-                    (!primitives.is_empty()).then(|| Mesh {
-                        name: mesh.name.clone(),
-                        lod: mesh.lod,
-                        transform: mesh.transform,
-                        skinned: false,
-                        primitives,
-                    })
-                })
-                .collect::<Vec<_>>();
-            if !meshes.is_empty() {
+            if let Some(part) = material_part(model, material) {
                 let slot = model
                     .materials
                     .get(material)
                     .map_or_else(Slot::default, |m| {
-                        let authored = visual.materials.get(&m.name).or_else(|| {
-                            // Exporters may qualify the source slot as "<asset>.<slot>".
-                            let name = m.name.strip_prefix(asset_name?)?.strip_prefix('.')?;
-                            visual.materials.get(name)
-                        });
+                        let authored = visual
+                            .materials
+                            .get(&m.name)
+                            .or_else(|| visual.materials.get(&short_name(m)?));
                         authored.copied().unwrap_or(Slot {
                             color: Color::Linear(m.base_color),
                             emission: m.emissive_strength,
@@ -359,26 +364,6 @@ pub(crate) fn register(
                             ..Slot::default()
                         })
                     });
-                let mut part = Model {
-                    meshes,
-                    ..Model::default()
-                };
-                if let Some(m) = model.materials.get(material) {
-                    part.materials.push(m.clone());
-                    part.textures.clone_from(&model.textures);
-                }
-                for p in part.meshes.iter_mut().flat_map(|m| &mut m.primitives) {
-                    p.material = id.map(|_| 0);
-                    // Static VFX has no skin palette. The RGBA8 attribute carries the baked
-                    // vertex tint and coverage ramps in the material's vertex entry point.
-                    let colors = p.colors.first();
-                    for (index, vertex) in p.vertices.iter_mut().enumerate() {
-                        vertex.weights = colors
-                            .and_then(|colors| colors.get(index))
-                            .copied()
-                            .unwrap_or([255; 4]);
-                    }
-                }
                 out.push(register_part(setup, part, slot, next, queue)?);
             }
         }
@@ -411,6 +396,57 @@ pub(crate) fn register(
         }
     }
     Ok(out)
+}
+
+/// The primitives of `model` that use `material`, with that material alone and the textures it
+/// names. The index after the last material stands for primitives without one.
+fn material_part(model: &Model, material: usize) -> Option<Model> {
+    let own = model.materials.get(material);
+    let id = own.map(|_| material as u32);
+    let meshes: Vec<_> = model
+        .meshes
+        .iter()
+        .filter_map(|mesh| {
+            let primitives: Vec<_> = mesh
+                .primitives
+                .iter()
+                .filter(|p| p.material == id)
+                .cloned()
+                .collect();
+            (!primitives.is_empty()).then(|| Mesh {
+                name: mesh.name.clone(),
+                lod: mesh.lod,
+                transform: mesh.transform,
+                skinned: false,
+                primitives,
+            })
+        })
+        .collect();
+    if meshes.is_empty() {
+        return None;
+    }
+    let mut part = Model {
+        meshes,
+        ..Model::default()
+    };
+    if let Some(own) = own {
+        part.materials.push(own.clone());
+        part.textures.clone_from(&model.textures);
+    }
+    for p in part.meshes.iter_mut().flat_map(|m| &mut m.primitives) {
+        p.material = id.map(|_| 0);
+        // Static VFX has no skin palette. The RGBA8 attribute carries the baked
+        // vertex tint and coverage ramps in the material's vertex entry point.
+        let colors = p.colors.first();
+        for (index, vertex) in p.vertices.iter_mut().enumerate() {
+            vertex.weights = colors
+                .and_then(|colors| colors.get(index))
+                .copied()
+                .unwrap_or([255; 4]);
+        }
+    }
+    part.prune_textures();
+    Some(part)
 }
 
 fn register_part(
@@ -593,7 +629,52 @@ fn box_primitive(b: &BoxPart) -> Primitive {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use amper_assets::{Material, Mip, Texture, TextureFormat, TextureRef, TextureUsage, Wrap};
     use amper_render::Preset;
+
+    #[test]
+    fn a_part_holds_only_the_textures_of_its_material() {
+        let texture = |name: &str| Texture {
+            name: name.into(),
+            usage: TextureUsage::Color,
+            format: TextureFormat::Rgba8Srgb,
+            mips: vec![Mip {
+                width: 1,
+                height: 1,
+                bytes: vec![255; 4],
+            }],
+        };
+        let mut model = amper_render::primitives::cuboid();
+        let primitive = model.meshes[0].primitives[0].clone();
+        model.meshes[0].primitives = (0..2)
+            .map(|index| Primitive {
+                material: Some(index),
+                ..primitive.clone()
+            })
+            .collect();
+        model.materials = [1, 0]
+            .map(|texture| Material {
+                base_color_texture: Some(TextureRef {
+                    texture,
+                    uv_set: 0,
+                    wrap: [Wrap::Repeat; 2],
+                    min_filter: None,
+                    mag_filter: None,
+                }),
+                ..Material::default()
+            })
+            .into();
+        model.textures = vec![texture("bark"), texture("leaf")];
+        for (material, name) in [(0, "leaf"), (1, "bark")] {
+            let part = material_part(&model, material).unwrap();
+            let names: Vec<_> = part.textures.iter().map(|t| t.name.as_str()).collect();
+            assert_eq!(names, [name]);
+            assert_eq!(part.materials[0].base_color_texture.unwrap().texture, 0);
+            assert_eq!(part.meshes[0].primitives.len(), 1);
+        }
+        // Nothing is drawn without a material here.
+        assert!(material_part(&model, 2).is_none());
+    }
 
     #[test]
     fn slot_header_text_is_unchanged() {

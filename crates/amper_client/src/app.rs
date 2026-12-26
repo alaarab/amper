@@ -123,6 +123,9 @@ pub fn run_android<G: Game>(
 /// [`unpack_asset`](amper_platform::android::unpack_asset). If the storage is full, the path
 /// carries the bytes instead, and the next start tries again.
 ///
+/// Call it for large files from a thread of the game's own, with a clone of `app`. Android waits
+/// for the thread that runs `android_main`, and reports an app that does not answer for seconds.
+///
 /// # Errors
 ///
 /// Fails if the file is not packaged or cannot be read.

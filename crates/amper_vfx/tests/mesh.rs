@@ -167,6 +167,20 @@ fn render(preset: Preset, slots: &[Value], cap: f32) -> Result<f32, Error> {
 }
 
 #[test]
+fn a_box_with_an_unknown_material_is_an_error_that_names_it() {
+    let recipe = json!({"recipe":"probe","anchor":"event","clock":"world","life":1,"priority":"minor",
+        "layers":[{"mesh":{"materials":{"glass":{"blend":"opaque"}},
+            "boxes":[{"material":"glas","center":[0,0,0],"size":[1,1,1]}]}}]});
+    let path = DataPath::from_bytes("test.json", recipe.to_string().into_bytes(), 0);
+    let error = Vfx::with_capacity(1).load_recipes(&path).unwrap_err();
+    let error = error.to_string();
+    assert!(
+        error.contains("probe") && error.contains("\"glas\""),
+        "{error}"
+    );
+}
+
+#[test]
 fn legacy_alpha_keeps_its_emission_bias() -> Result<(), Error> {
     let alpha = json!({"blend":"alpha","color":[0.1,0.1,0.1],"opacity":0.5});
     let ratio = render(Preset::High, &[alpha], 0.)?;

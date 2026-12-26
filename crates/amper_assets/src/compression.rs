@@ -20,6 +20,18 @@ fn plausible(packed: usize, expected: usize) -> bool {
     expected <= packed.saturating_mul(UNPROVEN_RATIO)
 }
 
+/// Compares the checksum at the end of a frame with that of the decoded bytes, once all of them are read. The
+/// decoder keeps both but leaves the comparison to its caller. A frame without a checksum passes.
+fn verify(decoder: &FrameDecoder) -> Result<(), Error> {
+    match decoder.get_checksum_from_data() {
+        Some(stored) if decoder.get_calculated_checksum() != Some(stored) => Err(
+            "the file is damaged: a checksum does not match. Load it again, or reinstall the game"
+                .into(),
+        ),
+        _ => Ok(()),
+    }
+}
+
 pub(crate) fn compress(bytes: &[u8]) -> Vec<u8> {
     compress_to_vec(bytes, CompressionLevel::Fastest)
 }
@@ -40,6 +52,7 @@ pub(crate) fn decompress(bytes: &[u8], len: usize) -> Result<Vec<u8>, Error> {
     if decoder.read(&mut [0])? != 0 || !decoder.get_ref().is_empty() {
         return Err("invalid zstd frame length".into());
     }
+    verify(&decoder.decoder)?;
     Ok(decoded)
 }
 
@@ -133,6 +146,7 @@ impl FrameDecode {
         if extra != 0 || source.position() != source.get_ref().len() as u64 {
             return Err("invalid zstd frame length".into());
         }
+        verify(&decoder.decoder)?;
         self.decoder = None;
         Ok(Some(std::mem::take(&mut self.output)))
     }
@@ -182,5 +196,31 @@ mod tests {
         assert_eq!(decompress(&packed, bytes.len()).unwrap(), bytes);
         assert!(decompress(&packed, bytes.len() - 1).is_err());
         assert!(drive(FrameDecode::new(packed, bytes.len() + 1).unwrap()).is_err());
+    }
+
+    #[test]
+    fn a_changed_byte_is_an_error_and_a_frame_without_a_checksum_still_decodes() {
+        let plain: Vec<u8> = (0..5000_u32)
+            .flat_map(|i| i.wrapping_mul(2_654_435_761).to_le_bytes())
+            .collect();
+        // The second is proven before it is allocated, so it is decoded twice.
+        for bytes in [plain, vec![7; 3 * STEP]] {
+            let packed = compress(&bytes);
+            assert_eq!(packed[4] & 4, 4, "the encoder writes a checksum");
+            let mut damaged = packed.clone();
+            *damaged.last_mut().unwrap() ^= 1;
+            let whole = decompress(&damaged, bytes.len()).unwrap_err();
+            let steps = drive(FrameDecode::new(damaged, bytes.len()).unwrap()).unwrap_err();
+            for error in [whole, steps] {
+                assert!(error.to_string().contains("checksum"), "{error}");
+            }
+
+            let mut without = packed;
+            without[4] &= !4;
+            without.truncate(without.len() - 4);
+            assert_eq!(decompress(&without, bytes.len()).unwrap(), bytes);
+            let steps = drive(FrameDecode::new(without, bytes.len()).unwrap());
+            assert_eq!(steps.unwrap(), bytes);
+        }
     }
 }

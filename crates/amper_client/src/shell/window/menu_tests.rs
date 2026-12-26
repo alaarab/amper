@@ -22,6 +22,7 @@ enum Case {
     WarmPreset,
     FifoPreset,
     EncodeDeadline,
+    EncodeLoss,
     FifoResize,
     FifoMiss,
     FifoHide,
@@ -48,6 +49,7 @@ thread_local! {
     static STARTED: Cell<bool> = const { Cell::new(false) };
     static REQUESTED: Cell<Option<crate::settings::QualityPreset>> = const { Cell::new(None) };
     static HELD_SUBMISSION: RefCell<Option<Arc<std::sync::OnceLock<()>>>> = const { RefCell::new(None) };
+    static HEALTH: RefCell<Option<crate::shell::gpu::DeviceHealth>> = const { RefCell::new(None) };
     static HANDOFF_FRAMES: Cell<usize> = const { Cell::new(0) };
     static REQUESTS: Cell<usize> = const { Cell::new(0) };
     static WARMING: Cell<bool> = const { Cell::new(false) };
@@ -118,8 +120,10 @@ impl Game for Probe {
         }
     }
     fn shell_event(&mut self, event: &ShellEvent, cx: &mut crate::app::ShellCx<'_>) {
-        if matches!(CASE.get(), Some(Case::FifoPreset | Case::EncodeDeadline))
-            && REQUESTS.get() == 1
+        if matches!(
+            CASE.get(),
+            Some(Case::FifoPreset | Case::EncodeDeadline | Case::EncodeLoss)
+        ) && REQUESTS.get() == 1
             && matches!(event, ShellEvent::Focused(false))
         {
             cx.settings.display.frame_cap = Some(73);
@@ -146,9 +150,13 @@ impl Game for Probe {
 }
 
 pub(super) fn after_encode() {
-    if CASE.get() == Some(Case::EncodeDeadline) {
+    if matches!(CASE.get(), Some(Case::EncodeDeadline | Case::EncodeLoss)) {
         assert_eq!(REQUESTS.get(), 2);
         assert!(!EXERCISED.replace(true));
+        // The deadline below fails the same frame.
+        if let Some(health) = HEALTH.take() {
+            health.lose_context();
+        }
         advance(1);
     }
 }
@@ -249,7 +257,10 @@ pub(super) fn drive<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 's
         events.exit();
         return;
     }
-    if matches!(case, Case::FifoPreset | Case::EncodeDeadline) {
+    if matches!(
+        case,
+        Case::FifoPreset | Case::EncodeDeadline | Case::EncodeLoss
+    ) {
         let live = app.live.as_mut().unwrap();
         assert!(live.surface.waits_for_display());
         if stage == StartupStage::A {
@@ -264,8 +275,11 @@ pub(super) fn drive<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 's
             REQUESTS.set(1);
             event(app, WindowEvent::Focused(false));
             assert_eq!(REQUESTS.get(), 2);
-            if case == Case::EncodeDeadline {
+            if case != Case::FifoPreset {
                 let live = app.live.as_mut().unwrap();
+                if case == Case::EncodeLoss {
+                    HEALTH.set(Some(live.surface.gpu.health.clone()));
+                }
                 assert_eq!(
                     Some(live.runtime.menu_display.as_ref().unwrap().kept.preset),
                     REQUESTED.get()
@@ -633,6 +647,7 @@ pub(super) fn drive<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 's
         | Case::FifoHide
         | Case::FifoPreset
         | Case::EncodeDeadline
+        | Case::EncodeLoss
         | Case::WarmPreset
         | Case::ResidentReload
         | Case::ResidentReloadSuccess
@@ -863,7 +878,10 @@ fn run_case(case: Case) {
         },
         |cx| {
             cx.menu_first();
-            if matches!(CASE.get(), Some(Case::FifoPreset | Case::EncodeDeadline)) {
+            if matches!(
+                CASE.get(),
+                Some(Case::FifoPreset | Case::EncodeDeadline | Case::EncodeLoss)
+            ) {
                 use crate::settings::QualityPreset::{High, Low};
                 let d = &mut cx.settings.display;
                 d.set_preset(if d.preset == Low { High } else { Low });
@@ -906,6 +924,9 @@ fn run_case(case: Case) {
         Case::FifoResize | Case::FifoMiss | Case::EncodeDeadline => {
             Some("renderer startup timed out (stage Warm)")
         }
+        Case::EncodeLoss => Some(
+            "the graphics device was lost: the browser took the WebGL context away. Restart the game.",
+        ),
         Case::Deadline => Some("renderer startup timed out (stage A)"),
         Case::HiddenFxc | Case::VfxDeadline => Some("renderer startup timed out (stage Warming)"),
         _ => None,
@@ -933,6 +954,11 @@ fn a_live_light_edit_reaches_the_next_frame_and_keeps_the_dragged_size() {
 #[test]
 fn first_scene_encode_reaches_ceiling_before_present() {
     run_case(Case::EncodeDeadline)
+}
+
+#[test]
+fn a_device_lost_in_a_frame_explains_that_frames_error() {
+    run_case(Case::EncodeLoss)
 }
 
 #[test]

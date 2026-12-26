@@ -1155,7 +1155,14 @@ mod motion_tests {
                     Mat4::from_translation(Vec3::X * (id as f32 * 0.2));
                 scene.skinned(MODEL, crate::Lod::Lod0, rig, &Default::default());
             }
-            shared_texture_tests::draw_with_palettes(&gpu, renderer, &scene, [64; 2], &poses)
+            shared_texture_tests::draw_with_palettes(
+                &gpu,
+                renderer,
+                &scene,
+                [64; 2],
+                &poses,
+                &Assets::default(),
+            )
         };
         crowd(&mut r, 1)?;
         crowd(&mut r, 1)?;

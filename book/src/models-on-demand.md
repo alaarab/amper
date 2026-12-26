@@ -15,8 +15,12 @@ compile materials.
 
 A frame uploads up to 8 MiB of models. Change that with `cx.render.set_upload_budget(bytes)`. A larger model
 takes several frames: first its textures, in steps of up to 4 MiB, then all its meshes in one frame. The memory of a
-texture is freed as soon as that texture is uploaded, so there is never a full second copy. Nothing draws it, and
+texture is freed as soon as that texture is uploaded, so there is never a full second copy. Two kinds stay until the
+whole model is there: the textures of a model you generated, because nothing could load them again, and uncompressed
+textures while a scene has [real-time lighting](realtime-gi.md), which reads their colours. Nothing draws the model, and
 `uploaded` is false, until all of it is there. A model of up to 4 MiB always goes in one piece.
+A model published again before that is done goes in one piece from then on, until you unload it. So keep a model
+that changes every few frames small.
 
 Each vertex, normal and index buffer must fit the device’s buffer size limit. The index buffer
 includes the indices for all uploaded detail levels. If a buffer is too large, the model fails to upload.
@@ -43,7 +47,8 @@ calculated figure), so prepare large ones on the loading screen:
 
 - the models of a static world,
 - what a render target draws, because you may draw it only once,
-- a new version of a model that is already on screen,
+- a new version of a model that is already on screen, or whose last version is not complete yet,
+- a model whose textures a material variant uses,
 - models you name in `RenderSetup::prewarm_models` or `cx.shell.prewarm_models`,
 - everything in a capture, and in a headless run unless the game sets a budget.
 
@@ -65,6 +70,9 @@ times as much as ASTC with 5×5 blocks (calculated from the bytes per texel). A 
 the texels for that. See `amper pack --color-encoding`.
 
 ## What unloading frees
+
+After you drop a static world, each view frees its instance buffers the next time it draws, even if it draws
+another world right away.
 
 - The meshes and textures, in ordinary and in graphics memory.
 - The skeleton, clips and graph bindings, once no rig uses the model. A rig that stays keeps them.

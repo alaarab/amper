@@ -294,7 +294,7 @@ impl<G: Game> Headless<G> {
                 use crate::shell::gpu::{OFFSCREEN_FORMAT, Renderer};
                 let info = offscreen.gpu.adapter.get_info();
                 traces.set_adapter(format!("{:?}", info.backend), info.name);
-                let mut renderer = if use_display {
+                let built = if use_display {
                     let display = runtime.settings_mut().display.clone();
                     Renderer::new_with_collector(
                         &offscreen.gpu,
@@ -303,12 +303,16 @@ impl<G: Game> Headless<G> {
                         Some(&display),
                         Default::default(),
                         crate::render::Warmup::Now,
-                    )?
+                    )
                 } else {
-                    Renderer::new(&offscreen.gpu, OFFSCREEN_FORMAT, runtime.render_setup())?
+                    Renderer::new(&offscreen.gpu, OFFSCREEN_FORMAT, runtime.render_setup())
                 };
-                runtime.prepare_renderer(&offscreen.gpu, &mut renderer)?;
-                offscreen.gpu.health.check()?;
+                let built = built.and_then(|mut renderer| {
+                    runtime.prepare_renderer(&offscreen.gpu, &mut renderer)?;
+                    Ok(renderer)
+                });
+                // A failed device explains an error of the start.
+                let renderer = offscreen.gpu.health.outcome(built)?;
                 Ok((offscreen, renderer))
             })
             .transpose()?;
@@ -501,14 +505,17 @@ impl<G: Game> Headless<G> {
             },
         );
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some((target, renderer)) = &mut self.target {
-            if framed.is_ok() {
-                self.runtime
-                    .finish_models(&target.gpu, renderer, self.keep_model_pixels);
+        let framed = match &mut self.target {
+            Some((target, renderer)) => {
+                if framed.is_ok() {
+                    self.runtime
+                        .finish_models(&target.gpu, renderer, self.keep_model_pixels);
+                }
+                // A failed device explains an error of this frame.
+                target.gpu.health.outcome(framed)
             }
-            // A failed device explains an error of this frame.
-            target.gpu.health.check()?;
-        }
+            None => framed,
+        };
         framed?;
         #[cfg(all(feature = "agent", debug_assertions, not(target_arch = "wasm32")))]
         if self.target.is_some()
@@ -3228,18 +3235,33 @@ mod tests {
     #[cfg(target_os = "linux")]
     const MIB: usize = 1024 * 1024;
 
+    /// Colours as BC1 stores them.
+    #[cfg(target_os = "linux")]
+    const RED: u16 = 0xca82;
+    #[cfg(target_os = "linux")]
+    const BLUE: u16 = 0x115b;
+
+    /// A model with one texture of so many KiB.
+    #[cfg(target_os = "linux")]
+    fn painted(color: u16, kib: usize) -> Model {
+        let mut model = still(scene_model());
+        let [low, high] = color.to_le_bytes();
+        let paint = &mut model.textures[0];
+        paint.format = TextureFormat::Bc1Srgb;
+        paint.mips = vec![Mip {
+            width: 2048,
+            height: kib as u32,
+            // Both ends of each block, then its texels, which all take the first.
+            bytes: [low, high, low, high, 0, 0, 0, 0].repeat(kib * 128),
+        }];
+        model
+    }
+
     /// A model with three textures of 4 MiB, the first of which paints it.
     #[cfg(target_os = "linux")]
-    fn large_model(color: [u8; 4]) -> Model {
-        let mut model = still(scene_model());
-        let mut paint = model.textures[0].clone();
-        paint.format = TextureFormat::Rgba8Srgb;
-        paint.mips = vec![Mip {
-            width: 1024,
-            height: 1024,
-            bytes: color.repeat(1024 * 1024),
-        }];
-        model.textures = vec![paint; 3];
+    fn large_model(color: u16) -> Model {
+        let mut model = painted(color, 4096);
+        model.textures = vec![model.textures[0].clone(); 3];
         model
     }
 
@@ -3249,6 +3271,8 @@ mod tests {
         id: ModelId,
         budget: Option<usize>,
         show: Show,
+        /// Another model, which the scene draws before `id`.
+        first: Option<ModelId>,
         uploaded: bool,
     }
 
@@ -3258,6 +3282,7 @@ mod tests {
         Ahead,
         Scene,
         Portrait,
+        Nothing,
     }
 
     #[cfg(target_os = "linux")]
@@ -3268,6 +3293,9 @@ mod tests {
                 cx.render.set_upload_budget(bytes);
             }
             self.uploaded = cx.render.uploaded(cx.assets, self.id);
+            if let Some(first) = self.first {
+                cx.scene.mesh(first, Affine3A::IDENTITY, &Look::default());
+            }
             let view = TargetView {
                 view: Mat4::IDENTITY,
                 projection: Mat4::IDENTITY,
@@ -3276,6 +3304,7 @@ mod tests {
                 lighting: None,
             };
             let scene = match self.show {
+                Show::Nothing => return,
                 Show::Ahead => return cx.render.upload_model(self.id),
                 Show::Scene => &mut *cx.scene,
                 Show::Portrait => cx.render_target(TargetId(0), [8, 8], view),
@@ -3295,13 +3324,12 @@ mod tests {
                 ..Default::default()
             },
             |cx| {
-                let id = cx.assets.reserve_terrain()?;
-                cx.assets
-                    .publish_terrain(id, large_model([200, 80, 20, 255]));
+                let id = load_test_model(cx, &large_model(RED), 4096)?;
                 Ok(Large {
                     id,
                     budget,
                     show,
+                    first: None,
                     uploaded: false,
                 })
             },
@@ -3366,30 +3394,178 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn a_half_uploaded_model_can_be_replaced_unloaded_or_move_to_a_new_renderer()
+    fn large_models_drawn_together_upload_one_after_the_other() -> Result<(), Error> {
+        let mut client = large(Some(4 * MIB), Show::Scene)?;
+        let assets = client.runtime.assets_mut();
+        let first = assets.reserve_terrain()?;
+        assets.publish_terrain(first, large_model(BLUE));
+        client.game().first = Some(first);
+        client.step(4);
+        // Its vertices leave main memory once all of a model is uploaded.
+        let whole = |client: &Headless<Large>, id| {
+            let model = client.assets().model(id).unwrap();
+            model.meshes[0].primitives[0].vertices.is_empty()
+        };
+        let id = client.game().id;
+        assert_eq!(model_uploads(&client), [0, 0, 0, 1]);
+        assert!(whole(&client, first) && !whole(&client, id));
+        // The frame that took the meshes of the first began the second.
+        assert!(client.assets().pixels_released(id));
+        client.step(3);
+        assert_eq!(model_uploads(&client), [0, 0, 0, 1, 0, 0, 1]);
+        assert!(whole(&client, id));
+        assert_eq!(client.assets().cpu_texture_bytes(), 0);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn small_uploads_in_every_frame_do_not_hold_up_a_large_model() -> Result<(), Error> {
+        // The smallest budget: any other upload uses it up.
+        let mut client = large(Some(1), Show::Ahead)?;
+        let changing = client.runtime.assets_mut().reserve_terrain()?;
+        client.game().first = Some(changing);
+        for _ in 0..30 {
+            let assets = client.runtime.assets_mut();
+            assets.publish_terrain(changing, still(scene_model()));
+            client.step(1);
+            if client.game().uploaded {
+                return Ok(());
+            }
+        }
+        panic!("the large model waits behind the small ones");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_queued_model_without_room_beside_the_draws_goes_first_in_the_next_frame()
     -> Result<(), Error> {
+        // Too small for steps, and too large beside what each frame draws anew.
+        let mut client = large(Some(4 * MIB), Show::Ahead)?;
+        let assets = client.runtime.assets_mut();
+        let [queued, changing] = [assets.reserve_terrain()?, assets.reserve_terrain()?];
+        assets.publish_terrain(queued, painted(RED, 3584));
+        client.game().id = queued;
+        client.game().first = Some(changing);
+        for _ in 0..3 {
+            assert!(!client.game().uploaded);
+            let assets = client.runtime.assets_mut();
+            assets.publish_terrain(changing, painted(BLUE, 1024));
+            client.step(1);
+        }
+        assert!(client.game().uploaded);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_smaller_budget_counts_for_an_upload_under_way() -> Result<(), Error> {
+        let mut client = large(Some(8 * MIB), Show::Scene)?;
+        client.step(1);
+        assert_eq!(client.assets().cpu_texture_bytes(), 4 * MIB);
+        client.game().budget = Some(4 * MIB);
+        client.step(2);
+        // The last texture alone fills the second frame.
+        assert_eq!(model_uploads(&client), [0, 0, 1]);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_half_uploaded_generated_model_is_still_there_for_another_renderer() -> Result<(), Error> {
         use crate::shell::gpu::{OFFSCREEN_FORMAT, Renderer};
 
-        const BLUE: [u8; 4] = [20, 40, 220, 255];
         let mut whole = large(None, Show::Scene)?;
-        let id = whole.game().id;
-        whole
-            .runtime
-            .assets_mut()
-            .publish_terrain(id, large_model(BLUE));
-        whole.step(2);
-        let blue = whole.try_screenshot()?;
-
-        // The new version starts from the beginning and takes nothing from the old one.
+        whole.step(1);
         let mut client = large(Some(4 * MIB), Show::Ahead)?;
-        client.step(2);
+        let id = client.game().id;
         let assets = client.runtime.assets_mut();
-        assets.publish_terrain(id, large_model(BLUE));
-        assert!(!assets.pixels_released(id));
+        assets.publish_terrain(id, large_model(RED));
+        client.step(2);
+        assert!(!client.game().uploaded);
+        assert_eq!(client.assets().cpu_texture_bytes(), 12 * MIB);
+
+        // It takes nothing from the first one, like the renderer of a second device.
+        let (target, renderer) = client.target.as_mut().expect("real GPU");
+        *renderer = Renderer::new(&target.gpu, OFFSCREEN_FORMAT, client.runtime.render_setup())?;
+        client.step(5);
+        assert!(client.game().uploaded);
+        assert_eq!(client.assets().cpu_texture_bytes(), 0);
+        client.game().show = Show::Scene;
+        client.step(1);
+        assert_eq!(client.try_screenshot()?, whole.try_screenshot()?);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_large_model_published_in_every_frame_is_drawn_from_the_second_on() -> Result<(), Error> {
+        let mut whole = large(None, Show::Scene)?;
+        let mut client = large(Some(4 * MIB), Show::Scene)?;
+        for frame in 0..6 {
+            for client in [&mut whole, &mut client] {
+                let id = client.game().id;
+                let assets = client.runtime.assets_mut();
+                assets.publish_terrain(id, painted(RED, 5 * 1024));
+                client.step(1);
+            }
+            if frame > 0 {
+                assert_eq!(client.try_screenshot()?, whole.try_screenshot()?, "{frame}");
+            }
+        }
+        assert_eq!(model_uploads(&whole), [1; 6]);
+        assert_eq!(model_uploads(&client), [0, 1, 1, 1, 1, 1]);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_large_model_that_left_the_scene_half_way_still_ends_its_upload() -> Result<(), Error> {
+        let mut client = large(Some(4 * MIB), Show::Scene)?;
         client.step(1);
         assert_eq!(client.assets().cpu_texture_bytes(), 8 * MIB);
+        client.game().show = Show::Nothing;
+        client.step(1);
+        assert_eq!(client.assets().cpu_texture_bytes(), 4 * MIB);
+        client.step(3);
+        assert!(client.game().uploaded);
+        assert_eq!(client.assets().cpu_texture_bytes(), 0);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_half_uploaded_model_can_be_replaced() -> Result<(), Error> {
+        let mut whole = large(None, Show::Scene)?;
+        let mut client = large(Some(4 * MIB), Show::Ahead)?;
+        client.step(2);
+        let id = client.game().id;
+        for client in [&mut whole, &mut client] {
+            let assets = client.runtime.assets_mut();
+            assets.publish_terrain(id, large_model(BLUE));
+            assert!(!assets.pixels_released(id));
+            client.step(1);
+            assert_eq!(client.assets().cpu_texture_bytes(), 0, "in one piece");
+        }
+        client.game().show = Show::Scene;
+        client.step(1);
+        assert_eq!(client.try_screenshot()?, whole.try_screenshot()?);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_half_uploaded_model_can_be_unloaded_or_move_to_a_new_renderer() -> Result<(), Error> {
+        use crate::shell::gpu::{OFFSCREEN_FORMAT, Renderer};
+
+        let mut whole = large(None, Show::Scene)?;
+        whole.step(1);
+        let id = whole.game().id;
 
         // A new renderer on the same device goes on where the old one was.
+        let mut client = large(Some(4 * MIB), Show::Ahead)?;
+        client.step(1);
+        assert_eq!(client.assets().cpu_texture_bytes(), 8 * MIB);
         let (target, renderer) = client.target.as_mut().expect("real GPU");
         let mut rebuilt =
             Renderer::new(&target.gpu, OFFSCREEN_FORMAT, client.runtime.render_setup())?;
@@ -3401,7 +3577,7 @@ mod tests {
         assert!(client.game().uploaded);
         client.game().show = Show::Scene;
         client.step(1);
-        assert_eq!(client.try_screenshot()?, blue);
+        assert_eq!(client.try_screenshot()?, whole.try_screenshot()?);
 
         // Unloaded half way, it leaves nothing that a later draw could find.
         let mut client = large(Some(4 * MIB), Show::Scene)?;
@@ -6186,6 +6362,7 @@ mod tests {
         impl Game for Empty {
             fn simulate(&mut self, _: &mut SimCx<'_>) {}
             fn present(&mut self, _: &mut PresentCx<'_>) {}
+            fn ui(&mut self, _: &mut UiCx<'_>) {}
         }
 
         let mut client = Headless::new(

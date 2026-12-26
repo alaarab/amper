@@ -4016,12 +4016,15 @@ impl Ui {
             self.focus_placed(p);
             self.pointer_focus = by_pointer.then_some(node);
             self.reveal(p);
-        } else if self.placed.is_empty() {
-            for (_, s) in &mut self.screens {
-                if s.dom.instances.iter().any(|i| i.id == node) {
-                    s.focus = Some(node);
-                    break;
-                }
+        } else if let Some(index) = self
+            .screens
+            .values()
+            .position(|s| s.dom.instances.iter().any(|i| i.id == node))
+        {
+            // A screen that is not laid out yet, such as one just pushed, starts with this focus.
+            let id = ScreenId(index as u32);
+            if self.placed.iter().all(|p| p.screen != id) {
+                self.screen_mut(id).focus = Some(node);
             }
         }
     }
@@ -4584,14 +4587,20 @@ impl Ui {
         }
     }
 
+    /// The container a wheel moves: like a finger, the nearest one with something to scroll.
+    /// With none it is the topmost, which takes the event and stays where it is.
     fn scroll_target(&self, pointer: Vec2) -> Option<Placed> {
-        self.placed.iter().rev().copied().find(|&p| {
+        let top = self.placed.iter().rev().copied().find(|&p| {
             self.in_scope(p.screen)
                 && p.enabled
                 && p.rect.contains(p.rotation.inverse(pointer))
                 && p.clip.contains(pointer)
                 && self.spec(p).kind.scrolls()
-        })
+        })?;
+        std::iter::once(top)
+            .chain(self.scroll_ancestors(top))
+            .find(|&p| self.scroll_limit(p) > 0.)
+            .or(Some(top))
     }
 
     /// The finger that moves the pointer this frame, before the frame's pointer events.
@@ -4866,9 +4875,11 @@ impl Ui {
                     Direction::Up => &spec.nav.up,
                     Direction::Down => &spec.nav.down,
                 };
-                if let Some(name) = override_name {
-                    candidates.find(|&p| *self.spec(p).name == **name)
-                } else {
+                let named = override_name
+                    .as_deref()
+                    .and_then(|name| candidates.clone().find(|&p| self.spec(p).name == name));
+                // A hidden or disabled control must not close the direction.
+                named.or_else(|| {
                     let axis = direction.vector();
                     candidates
                         .filter_map(|p| {
@@ -4878,7 +4889,7 @@ impl Ui {
                         })
                         .min_by(|a, b| a.1.total_cmp(&b.1))
                         .map(|(p, _)| p)
-                }
+                })
             } else if let Some(target) = if backwards {
                 &self.spec(current).nav.previous
             } else {
@@ -5958,6 +5969,72 @@ mod skin_tests {
         assert!(ui.input(UiInput::PointerLeft));
         frame(&mut ui, 2.2);
         assert!(!ui.input(UiInput::Press));
+    }
+
+    #[test]
+    fn a_wheel_over_a_list_with_nothing_to_scroll_moves_the_page_around_it() {
+        let page = |inner: u32| {
+            format!(
+                r#"{{"scroll":{{"id":"page","style":{{"size":[200,200]}},"children":[
+{{"scroll":{{"id":"list","style":{{"size":[200,100],"shrink":0}},"children":[
+{{"box":{{"id":"row","style":{{"size":[200,{inner}],"shrink":0}}}}}}]}}}},
+{{"box":{{"style":{{"size":[200,600],"shrink":0}}}}}}]}}}}"#
+            )
+        };
+        let turn = |ui: &mut Ui| {
+            ui.input(UiInput::Pointer(Vec2::splat(20.)));
+            assert!(ui.input(UiInput::Scroll(30.)));
+            frame(ui, 0.1);
+        };
+        let (mut ui, id) = fixture(&page(50));
+        frame(&mut ui, 0.);
+        turn(&mut ui);
+        assert_eq!(rect(&ui, id, "list").min.y, -30.);
+        // A list that can move takes the wheel, also at its end, and the page stays.
+        let (mut ui, id) = fixture(&page(140));
+        frame(&mut ui, 0.);
+        for shown in [-30., -40., -40.] {
+            turn(&mut ui);
+            assert_eq!(rect(&ui, id, "row").min.y, shown);
+            assert_eq!(rect(&ui, id, "list").min.y, 0.);
+        }
+    }
+
+    #[test]
+    fn a_direction_whose_named_control_cannot_take_focus_goes_to_the_nearest() {
+        let (mut ui, id) = fixture(
+            r#"{"box":{"style":{"flex":"row"},"children":[
+{"button":{"id":"a","nav":{"right":"play"},"style":{"size":[100,50]}}},
+{"button":{"id":"b","style":{"size":[100,50]}}},
+{"button":{"id":"play","enabled":"can","style":{"size":[100,50]}}}]}}"#,
+        );
+        frame(&mut ui, 0.);
+        for (enabled, target) in [(false, "b"), (true, "play")] {
+            let can = ui.model().declare("can", Kind::Bool);
+            ui.model().set_bool(can, enabled);
+            frame(&mut ui, 0.);
+            ui.focus(ui.node(id, "a").unwrap());
+            assert!(ui.input(UiInput::Move(Direction::Right)));
+            assert_eq!(ui.screen(id).unwrap().focus, ui.node(id, target));
+        }
+    }
+
+    #[test]
+    fn a_screen_pushed_over_another_takes_focus_before_its_first_layout() {
+        let (mut ui, _) = fixture(r#"{"button":{"id":"open","style":{"size":[200,80]}}}"#);
+        frame(&mut ui, 0.);
+        let json =
+            br#"{"screen":"ask","layer":"modal","default_focus":"no","root":{"box":{"children":[
+            {"button":{"id":"no","style":{"size":[100,50]}}},
+            {"button":{"id":"yes","style":{"size":[100,50]}}}]}}}"#;
+        let ask = ui
+            .load_screen(&DataPath::from_bytes("ask.json", &json[..], 0))
+            .unwrap();
+        ui.push(ask);
+        let yes = ui.node(ask, "yes").unwrap();
+        ui.focus(yes);
+        frame(&mut ui, 0.1);
+        assert_eq!(ui.instance(ui.focused().unwrap()).id, yes);
     }
 
     #[test]

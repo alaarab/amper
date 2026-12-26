@@ -144,6 +144,10 @@ pub struct Assets {
     watcher: Option<watch::FileWatcher>,
 }
 
+/// One reload can follow from a renderer on a new device. A second one means that renderers take
+/// a model's data from each other, which would never end.
+const SHARED: u8 = 2;
+
 struct Slot {
     path: DataPath,
     sidecar: Option<DataPath>,
@@ -167,6 +171,10 @@ struct Slot {
     published_source: Option<(DataPath, Option<DataPath>)>,
     /// CPU upload data was dropped after the GPU took it.
     released: bool,
+    /// How often released data came back since this source was asked for.
+    recovered: u8,
+    /// The load under way brings released data back.
+    recovering: bool,
     error: Option<String>,
     progress: Progress,
     #[cfg(all(feature = "dev", not(target_arch = "wasm32")))]
@@ -190,6 +198,8 @@ impl Slot {
         self.complete = false;
         self.published_source = None;
         self.released = false;
+        self.recovered = 0;
+        self.recovering = false;
         self.error = None;
         self.progress = Progress::default();
         #[cfg(all(feature = "dev", not(target_arch = "wasm32")))]
@@ -461,6 +471,8 @@ impl Assets {
             complete: false,
             published_source: None,
             released: false,
+            recovered: 0,
+            recovering: false,
             error: None,
             progress: Progress::default(),
             #[cfg(all(feature = "dev", not(target_arch = "wasm32")))]
@@ -515,8 +527,6 @@ impl Assets {
     ) -> Result<(), Error> {
         #[cfg(not(target_arch = "wasm32"))]
         let _ = stream_mips;
-        #[cfg(all(not(feature = "dev"), not(target_arch = "wasm32")))]
-        let _ = recovery;
         let slot = self.slots.get(id.0 as usize).ok_or("unknown model id")?;
         let requested = slot
             .requested
@@ -572,6 +582,10 @@ impl Assets {
         slot.requested = requested;
         slot.progress = Progress::default();
         slot.error = None;
+        slot.recovering = recovery;
+        if !recovery {
+            slot.recovered = 0;
+        }
         Ok(())
     }
 
@@ -704,22 +718,39 @@ impl Assets {
         self.reload_from(id, path, sidecar, stream_mips, true)
     }
 
-    /// Drops the mip bytes of one texture of a complete revision, whose other textures the
-    /// renderer still uploads. From then on [`pixels_released`](Self::pixels_released) is true.
-    #[doc(hidden)]
+    /// Drops the pixels of one texture of a large model while the renderer still uploads the rest.
+    /// The windowed client does this itself. It is for a program that uses the renderer on its own.
+    ///
+    /// After each frame, call it for every entry of the renderer's `take_texture_uploads`, with the
+    /// revision and texture index given there. Do not call it for any other texture: the renderer
+    /// still reads those, and without their pixels the upload stops and the model has to load again.
+    /// Do not call it if you read the pixels yourself or upload the model with a second renderer.
+    ///
+    /// The size and format of the texture stay, and
+    /// [`pixels_released`](Self::pixels_released) is true from then on.
+    /// [`reload_released`](Self::reload_released) brings the pixels back. An unknown model or
+    /// texture and a revision that is not the published one change nothing.
+    ///
+    /// Does nothing for a model whose data had to load again twice: more than one renderer draws
+    /// it, and each would take from the others what they still have to upload. Nor for a generated
+    /// model, which has no source to load again from.
     pub fn release_texture(&mut self, id: ModelId, revision: u64, texture: u32) {
         amper_client_core::heap_scope!(Assets);
         let Some(slot) = self.slots.get_mut(id.0 as usize) else {
             return;
         };
-        if !slot.complete || slot.published != revision {
+        if !slot.complete
+            || slot.published != revision
+            || slot.recovered >= SHARED
+            || slot.published_source.is_none()
+        {
             return;
         }
         let Some(model) = &mut slot.model else {
             return;
         };
-        if let Some(texture) = Arc::make_mut(model).textures.get_mut(texture as usize) {
-            for mip in &mut texture.mips {
+        if let Some(pixels) = Arc::make_mut(model).textures.get_mut(texture as usize) {
+            for mip in &mut pixels.mips {
                 slot.released |= !std::mem::take(&mut mip.bytes).is_empty();
             }
         }
@@ -786,13 +817,14 @@ impl Assets {
 
     /// Drops the CPU upload payload after a renderer has uploaded this complete revision.
     /// Primitive bounds, mesh and material metadata, skins and animation clips remain available.
+    /// Keeps the payload of a model that several renderers draw, see `release_texture`.
     #[doc(hidden)]
     pub fn release_uploaded(&mut self, id: ModelId, revision: u64) {
         amper_client_core::heap_scope!(Assets);
         let Some(slot) = self.slots.get(id.0 as usize) else {
             return;
         };
-        if !slot.complete || slot.published != revision {
+        if !slot.complete || slot.published != revision || slot.recovered >= SHARED {
             return;
         }
         self.release_pixels(id);
@@ -1081,6 +1113,10 @@ impl Assets {
                             slot.complete = true;
                             slot.published_source = Some((path, sidecar));
                             slot.released = false;
+                            // One that failed brought nothing that a renderer could take.
+                            if std::mem::take(&mut slot.recovering) {
+                                slot.recovered = slot.recovered.saturating_add(1);
+                            }
                             #[cfg(target_arch = "wasm32")]
                             {
                                 slot.released = discarded_pixels

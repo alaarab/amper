@@ -55,8 +55,10 @@ Glow radius and shadow softness each take 0 to 16 reference pixels. A radius of 
 Omit `softness` or set it to zero for a hard shadow.
 An outline adds eight quads per visible glyph. All eight share the same glyph tile.
 An unchanged run keeps its tiles across frames. Drawing it keeps their atlas pages in use.
-When a new letter finds no room, the next frames empty one page each before they draw, so it can appear up to three
-frames late. Only text that needs more than all pages at once stays without some letters.
+When a letter finds no room, the next three frames each empty one page before drawing, stopping as soon as all
+letters fit. If letters are still missing, the space needed by distinct visible glyphs determines when to try
+again. When they look likely to fit, rounds start 16 frames apart. The gap doubles after each unsuccessful retry
+up to 256 frames. Larger sets wait the full 256 frames. Once all letters fit, the gap resets to 16 frames.
 
 ## Loading a screen
 
@@ -146,7 +148,8 @@ from left to right, wrapping as the available width changes.
 
 Scroll and list nodes can coast after a wheel or drag gesture. Reduced motion skips coasting.
 The optional scrollbar shows the visible fraction and position in the node's text colour.
-Use wheel or drag on content to move it.
+Use wheel or drag on content to move it. Over a list with nothing to scroll, the wheel
+moves the page around it.
 
 `MenuActions::dispatch` replays pointer presses and releases in order, even
 when several taps arrive between frames. `Input::pointer_events` exposes
@@ -229,9 +232,9 @@ cx.watch_ui("data/ui")?;
 let hud = cx.ui.load_screen(&DataPath::new("data/ui/screens/hud.json"))?;
 ```
 
-The screen is rebuilt in place and keeps what the player would notice: model values, focus, scroll offsets, the
-text being typed and what the game set in code, matched by node `id`. Node references the game holds stay valid
-for nodes whose `id` is still there. A save that does not parse or validate leaves the screen as it was and shows
+The screen is rebuilt in place and keeps what the player would notice: model values, the chosen tab, focus, scroll
+offsets, the text being typed and what the game set in code, matched by node `id`. Node references the game holds
+stay valid for nodes whose `id` is still there. A save that does not parse or validate leaves the screen as it was and shows
 the error in a red notice until every file it reads is good again; while something is broken, saving any `.json`
 file (`.JSON` too) tries again. A broken theme, strings or fragment file the game handed to the UI with
 `Ui::screen_assets` shows in the notice as `(ui assets)`. Changes are read once a file has been still for a tenth of
@@ -424,7 +427,8 @@ The engine bundles no fonts. A game loads the files it has a licence for:
 - `Ui::load_font(path)` registers a face by its family name, such as `"Inter"`. A style selects it with
   `"font": "Inter"`. A weight suffix such as `"Inter Bold"` selects another loaded file of the same family.
 - `Ui::load_font_as(name, path)` registers a role, such as `"display"` or `"body"`. A style names the role and the
-  game decides which file plays it.
+  game decides which file plays it. If the role's file lacks a requested `weight`, a loaded variable face of the
+  same family, width and style can supply it. This also applies to `[b]` in rich text.
 
 The first font loaded is the default face. A style with no `font`, or with a name that no loaded font answers to,
 uses it. If a glyph is missing from the selected face, the UI tries another loaded font that has it, which is how
@@ -455,9 +459,12 @@ The font supplies the actual alternates. A nonempty map shapes the whole string,
 For counters that only need steady widths, leave features out to keep the numeric fast path.
 
 Floating numbers take their face, size, weight, colour and effects from the named token.
-They still follow the submitted scale and fade. Any scale is fine: the digits are made in steps of 1.25 and the quads
-shrink to the size in between. Calling `WorldUi::set_number_style` takes
-priority and selects just the family, keeping the usual 42-pixel size and submitted colour.
+They follow the submitted scale and fade. The digits are made in steps of 1.25 and the quads shrink to the size
+in between. Letter spacing follows the requested scale even when the font stays at its minimum size. If the
+combined scale or spacing overflows, spacing and effects use the scale of the clamped font instead. If the
+spacing still overflows, the digits use their usual advance without extra spacing.
+Calling `WorldUi::set_number_style` takes priority and selects just the family, keeping the usual 42-pixel size
+and submitted colour.
 
 `hello_window` includes Inter with the example and ships its SIL Open Font License next to it. A game needs a
 font file before any text can be laid out; that is why the constructor loads one first.

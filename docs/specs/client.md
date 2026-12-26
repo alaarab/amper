@@ -567,10 +567,17 @@ Steam Deck, mobile, browser and headless defaults stay the same.
   size. Without the call (headless runs, `keep_model_pixels`) the renderer converts during the upload, as before.
 - **Uploads over several frames.** A finished model above the frame's upload budget and above 4 MiB (one step) uploads
   its textures in steps and its meshes last, in one piece. The renderer keeps one such model at a time apart from the
-  models it draws, so no draw, world or variant can find half of one. After each frame the host drops the pixels of
-  the textures that are done (`Assets::release_texture`), which marks the model as released: a renderer on another
-  device asks for a reload, one built on the same device takes the half-done model over. A new version or an unload
-  discards it. A static world, a render target or a run without a budget uploads what is left at once.
+  models it draws, so no draw, world or variant can find half of one. After each frame the host drops the pixels of the
+  textures that are done (`Assets::release_texture`), which marks the model as released: a renderer on another device
+  asks for a reload, one built on the same device takes the half-done model over. A generated model keeps its pixels
+  until it is complete, because it has no source to load again from. A new version or an unload discards it. A model
+  replaced that way goes in one piece until it is unloaded, because one that changes in every frame would never be
+  complete. A half-done model goes on before any other upload of a frame, so small uploads in every frame cannot hold it
+  up, and also when nothing draws it any more. A static world, a render target, a material variant's texture set, a
+  prewarmed model or a run without a budget uploads what is left at once. A model whose released data came back twice is
+  drawn by several renderers and keeps it from then on. While real-time lighting is on, the renderer does not name the
+  uncompressed textures it reads, so they stay until the model is complete. The mobile preset and WebGL2 have no such
+  lighting.
 - The pack report prints bytes and packing time per unit, map and VFX set.
 
 #### 3.9.1 Sidecar `<unit>.anim.json` (engine schema; the exporter writes it, arch 8)

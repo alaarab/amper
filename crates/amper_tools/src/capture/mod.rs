@@ -346,8 +346,8 @@ fn run(
     })
 }
 
-/// Create a client on the first request and whenever the pixel dimensions change. Run setup on
-/// every request.
+/// Create a client on the first request, whenever the pixel dimensions change and after a request
+/// that failed before its screenshot was taken. Run setup on every request.
 /// Build a lazy capture callback. The factory owns pack loading. The setup
 /// hook should restore presentation state, including input and fixture data.
 /// The headless clock continues between captures at the same resolution.
@@ -359,20 +359,28 @@ pub fn headless<G: amper_client::app::Game>(
     let mut cache = None;
     move |req| {
         req.validate()?;
-        if !matches!(&cache, Some((size,_)) if *size == req.size) {
-            drop(cache.take());
-            cache = Some((req.size, create(req)?));
-        }
-        let client = &mut cache.as_mut().unwrap().1;
-        setup(client, req)?;
+        let mut client = match cache.take() {
+            Some((size, client)) if size == req.size => client,
+            other => {
+                drop(other);
+                create(req)?
+            }
+        };
+        // A setup that stopped halfway may have sent keys or pointer events to the interface. They
+        // wait for the next step, and `Headless` cannot drop them, so its client goes too.
+        setup(&mut client, req)?;
         for _ in 0..req.frames {
             client
                 .try_step()
                 .map_err(|e| io::Error::other(e.to_string()))?;
         }
-        client
+        let image = client
             .try_screenshot()
-            .and_then(|image| image.save_png(&req.png))
+            .map_err(|e| io::Error::other(e.to_string()))?;
+        // A client that failed above is not kept: its graphics device may be gone.
+        cache = Some((req.size, client));
+        image
+            .save_png(&req.png)
             .map_err(|e| io::Error::other(e.to_string()))
     }
 }
@@ -383,6 +391,53 @@ mod tests {
 
     fn sample() -> Request {
         serde_json::from_str(r#"{"screen":"inventory","size":[320,200],"frames":2,"png":"/tmp/test.png","fixture":{"items":3}}"#).unwrap()
+    }
+
+    #[cfg(feature = "golden")]
+    #[test]
+    fn a_failed_client_is_replaced_for_the_next_request() {
+        use amper_client::{app, headless};
+
+        struct Empty;
+        impl app::Game for Empty {
+            fn simulate(&mut self, _: &mut app::SimCx<'_>) {}
+            fn present(&mut self, _: &mut app::PresentCx<'_>) {}
+            fn ui(&mut self, _: &mut app::UiCx<'_>) {}
+        }
+
+        let created = std::cell::Cell::new(0);
+        let mut render = headless(
+            |_| {
+                created.set(created.get() + 1);
+                headless::Headless::new(headless::HeadlessConfig::default(), |_| Ok(Empty))
+                    .map_err(|e| io::Error::other(e.to_string()))
+            },
+            |_, _| Ok(()),
+        );
+        // Without a GPU the frames run and the screenshot fails.
+        for requests in 1..=2 {
+            assert!(render(&sample()).is_err());
+            assert_eq!(created.get(), requests);
+        }
+
+        // Keys of a setup that stopped halfway must not reach the next request.
+        created.set(0);
+        let mut render = headless(
+            |_| {
+                created.set(created.get() + 1);
+                headless::Headless::new(headless::HeadlessConfig::default(), |_| Ok(Empty))
+                    .map_err(|e| io::Error::other(e.to_string()))
+            },
+            |client, _| {
+                client.type_text("a");
+                Err(io::Error::other("unknown screen"))
+            },
+        );
+        for requests in 1..=2 {
+            let error = render(&sample()).unwrap_err();
+            assert_eq!(error.to_string(), "unknown screen");
+            assert_eq!(created.get(), requests);
+        }
     }
 
     #[test]
