@@ -336,6 +336,7 @@ pub(crate) struct ImageFill {
 }
 
 pub(crate) struct Paint {
+    pub(crate) limit: usize,
     pub(crate) multiply: Vec<Range<u32>>,
     pub(crate) instances: Vec<Instance>,
     pub(crate) targets: Vec<(u32, TargetId, bool)>,
@@ -349,6 +350,7 @@ pub(crate) struct Paint {
 impl Default for Paint {
     fn default() -> Self {
         Self {
+            limit: MAX_QUADS,
             instances: Vec::with_capacity(MAX_QUADS),
             targets: Vec::new(),
             multiply: Vec::new(),
@@ -383,7 +385,7 @@ impl Paint {
                 && !matches!(brush, Brush::Gradient { border, width, to, .. }
                     if to[3] > 0.0 || (width > 0.0 && border[3] > 0.0)))
             || !self.rotation.bounds(rect).intersects(self.clip)
-            || self.instances.len() == MAX_QUADS
+            || self.instances.len() >= self.limit
         {
             return;
         }
@@ -1367,23 +1369,8 @@ impl Renderer {
             cache,
             Some(&layout),
         );
-        let buffer = |label, usage, size| {
-            amper_client_core::heap_scope!(
-                Wgpu,
-                device.create_buffer(&BufferDescriptor {
-                    label: Some(label),
-                    size,
-                    usage: usage | BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                })
-            )
-        };
-        let instances = buffer(
-            "UI instances",
-            BufferUsages::VERTEX,
-            (MAX_QUADS * size_of::<Instance>()) as u64,
-        );
-        let viewport = buffer("UI viewport", BufferUsages::UNIFORM, 16);
+        let instances = Self::instance_buffer(device, MAX_QUADS);
+        let viewport = Self::buffer(device, "UI viewport", BufferUsages::UNIFORM, 16);
         let atlas = glyph_texture(device, text.atlas_layers(), text.atlas_height());
         let limits = device.limits();
         images.page_limit = if limits.max_texture_dimension_2d < IMAGE_SIDE {
@@ -1475,6 +1462,27 @@ impl Renderer {
         self.target_groups.clear();
     }
 
+    fn instance_buffer(device: &Device, quads: usize) -> Buffer {
+        Self::buffer(
+            device,
+            "UI instances",
+            BufferUsages::VERTEX,
+            (quads * size_of::<Instance>()) as u64,
+        )
+    }
+
+    fn buffer(device: &Device, label: &str, usage: BufferUsages, size: u64) -> Buffer {
+        amper_client_core::heap_scope!(
+            Wgpu,
+            device.create_buffer(&BufferDescriptor {
+                label: Some(label),
+                size,
+                usage: usage | BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        )
+    }
+
     pub(crate) fn upload(
         &mut self,
         gpu: &GpuCx<'_>,
@@ -1515,6 +1523,12 @@ impl Renderer {
                 )
             );
             self.size = size;
+        }
+        // Only a modal above a busy screen can need a second budget. A fresh buffer
+        // also needs the prefix that matched the previous frame.
+        if size_of_val(paint.instances.as_slice()) as u64 > self.instances.size() {
+            self.instances = Self::instance_buffer(gpu.device, 2 * MAX_QUADS);
+            self.sent.clear();
         }
         let changed = changed(&self.sent, &paint.instances);
         self.still = !new

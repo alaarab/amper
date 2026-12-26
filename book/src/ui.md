@@ -24,6 +24,7 @@ reference viewport, scaled by
 
 The layer is one of `hud`, `menu`, `modal` or `toast`. The UI keeps one stack of screens, sorted by layer so a
 modal is above the HUD. `Ui::push` adds a screen and `Ui::pop` removes the top screen of a layer.
+Placement storage grows with the visible nodes. The active modal can draw up to 32,768 quads even when the screens below it use their full budget.
 
 A screen can also contain `image`, `nine` (a nine-slice), `button`, `toggle`, `slider`, `select`, `list`
 (virtualised and keyed), `scroll`, `text_input`, `progress` and `custom` nodes. Layout supports flex and grid.
@@ -71,7 +72,7 @@ the screen's position in the stack.
 
 A screen loaded from disk can refer to a theme and to named fragments. The filesystem loader resolves adjacent
 `theme.json` and `fragments/<name>.json` files. Reloading a screen with the same name replaces its tree and keeps
-its stack position, which is what live reload does in a development build.
+its stack position. If the screen is closing, it leaves the stack at the original exit time.
 
 ## Animating a menu
 
@@ -400,7 +401,8 @@ matches can merge them:
    in both places, each hidden with `"visible": false` where it does not belong. The copies can share an id:
    `Ui::node` returns the copy the window's class shows, and `default_focus` goes to it. A `NodeRef` names one
    copy, so a game that keeps one asks `Ui::node` again when `Ui::size_class` changes, and after the first frame
-   for one it took in init, before the window size was known.
+   for one it took in init, before the window size was known. Text inputs with the same id and binding carry
+   the current edit across the switch. If one copy masks a password, all copies of that field mask it.
 4. Load the one screen, push it once, and drop the code that popped and pushed per shape.
 
 A game that expanded its own templates in code before `load_screen` can move them into the screen: each template
@@ -477,6 +479,7 @@ after layout and user scaling, so a label can wrap onto more lines. The theme's 
 still sets the minimum in reference units.
 
 A style can set its own floor from 0 to 256. Zero turns off the theme floor for that node.
+`Ui::set_letter_spacing` sets the gap between glyphs in reference units and follows the font of the current size class.
 Use `line_height` to set the distance between baselines as a multiple of the font size.
 It defaults to 1.2 and accepts values from 0.5 to 4.
 
@@ -679,7 +682,7 @@ handshake, authoritative snapshots and two asset loads per player.
 
 Set `sounds` on a screen or widget. The widget wins for each event it defines.
 Supported events are `hover`, `press`, `focus_move`, `open`, `close`, `error` and
-`value_tick`. Omitted events are silent.
+`value_tick`. Omitted events are silent. A pop queues `close` once when the exit starts, before a replacement queues `open`.
 
 ```json
 {"sounds":{"press":{"sound":"click","volume":0.4,"pitch_jitter":0.1,"min_interval":0.05}}}

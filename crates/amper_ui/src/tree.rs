@@ -763,7 +763,6 @@ struct Instance {
     edit: Option<Edit>,
     tile_override: Option<Option<f32>>,
     multiply_override: Option<bool>,
-    font_override: Option<usize>,
     rotation_override: Option<(f32, Vec2)>,
     mask_override: Option<Option<String>>,
     tween: Option<Tween>,
@@ -860,7 +859,6 @@ impl Dom {
             edit: (spec.kind == WidgetKind::TextInput).then(Edit::default),
             tile_override: None,
             multiply_override: None,
-            font_override: None,
             rotation_override: None,
             mask_override: None,
             tween: None,
@@ -1209,7 +1207,7 @@ impl Dom {
             } else {
                 None
             };
-            let index = instance.font_override.unwrap_or(spec.visual.font);
+            let index = spec.visual.font;
             let font = cx.fonts.get_index(index).unwrap().0;
             cx.text
                 .layout(index, font, cx.scale, width, bound_text, &mut instance.run);
@@ -1269,7 +1267,7 @@ impl Dom {
         instance.velocity = 0.;
         instance.tile_override = None;
         instance.multiply_override = None;
-        instance.font_override = None;
+        instance.run.spacing_override = None;
         instance.rotation_override = None;
         instance.mask_override = None;
         instance.tween = None;
@@ -1566,14 +1564,42 @@ impl Screen {
         if !self.class_hides(i, class) {
             return;
         }
-        let name = &self.doc.nodes[self.dom.instances[i].def].name;
-        if name.is_empty() {
+        let instances = &self.dom.instances;
+        let from = &self.doc.nodes[instances[i].def];
+        if from.name.is_empty() {
             return;
         }
-        if let Some(copy) = self.named(name, class)
-            && !self.class_hides(copy, class)
-        {
-            self.focus = Some(self.dom.instances[copy].id);
+        // The same item field in another row belongs to a different model.
+        let row = |mut child: usize| {
+            while let Some(parent) = instances[child].parent {
+                if self.doc.nodes[instances[parent].def].item == Some(instances[child].def) {
+                    return Some(child);
+                }
+                child = parent;
+            }
+            None
+        };
+        let owner = match &from.bind {
+            Some(crate::data::Binding::Item(_)) if from.kind == WidgetKind::TextInput => row(i),
+            _ => None,
+        };
+        if let Some(copy) = (0..instances.len()).find(|&j| {
+            self.doc.nodes[instances[j].def].name == from.name
+                && !self.class_hides(j, class)
+                && (owner.is_none() || row(j) == owner)
+        }) {
+            self.focus = Some(instances[copy].id);
+            let to = &self.doc.nodes[instances[copy].def];
+            if from.kind == WidgetKind::TextInput
+                && to.kind == WidgetKind::TextInput
+                && from.bind.is_some()
+                && from.bind == to.bind
+                && from.password == to.password
+            {
+                // Move the entire edit, including the write counters, undo stacks and preedit.
+                let edit = self.dom.instances[i].edit.replace(Edit::default());
+                self.dom.instances[copy].edit = edit;
+            }
         }
     }
 
@@ -1796,9 +1822,8 @@ impl Placement<'_> {
             inside: 0,
         };
         let slot = self.out.len();
-        if slot < self.out.capacity() {
-            self.out.push(placed);
-        }
+        // Keep the high-water capacity across frames, including newly expanded rows.
+        self.out.push(placed);
 
         let mut child = placed;
         let mut offset = Vec2::ZERO;
@@ -2071,7 +2096,12 @@ impl Ui {
             live.remember(path, assets, &doc, snapshot.map(|(saved, _)| saved));
         }
         let mut screen = Screen {
-            playback: None,
+            // An accepted pop still owns the stack entry until its original deadline.
+            playback: self
+                .screens
+                .get(&name)
+                .and_then(|old| old.playback)
+                .filter(|play| play.exit),
             sheet_start: None,
             doc,
             dom,
@@ -2357,11 +2387,12 @@ impl Ui {
             .iter()
             .rposition(|&id| !self.exiting(id) && self.screen(id).unwrap().doc.layer == layer)
         {
-            if self.play(self.stack[i], true) {
+            let id = self.stack[i];
+            self.cue(id, self.screen(id).unwrap().doc.root, SoundEvent::Close);
+            if self.play(id, true) {
                 return;
             }
-            let id = self.stack.remove(i);
-            self.cue(id, self.screen(id).unwrap().doc.root, SoundEvent::Close);
+            self.stack.remove(i);
             self.placed.retain(|node| node.screen != id);
         }
     }
@@ -2774,14 +2805,7 @@ impl Ui {
         }
         for (_, screen) in &mut self.screens {
             if let Some(i) = screen.dom.instances.iter_mut().find(|i| i.id == node) {
-                let mut font = self
-                    .fonts
-                    .get_index(screen.doc.nodes[i.def].visual.font)
-                    .unwrap()
-                    .0
-                    .clone();
-                font.spacing_bits = spacing.to_bits();
-                i.font_override = Some(self.fonts.insert_full(font, ()).0);
+                i.run.spacing_override = Some(spacing);
                 return true;
             }
         }
@@ -3102,7 +3126,12 @@ impl Ui {
         self.track_faces();
         let now = self.time.now;
         let focus_screen = self.focus_screen();
+        let modal = self.top(LayerName::Modal);
         for group in self.placed.chunk_by(|a, b| a.screen == b.screen) {
+            // Lower screens can use the entire frame budget before the modal that owns input.
+            if Some(group[0].screen) == modal {
+                self.paint.limit = self.paint.instances.len() + crate::draw::MAX_QUADS;
+            }
             for (index, placed) in group.iter().enumerate() {
                 // A scrollbar lies over its own content and under whatever comes after it.
                 while let Some((_, bar)) = self.scrollbars.pop_if(|(end, _)| *end <= index) {
@@ -3368,10 +3397,7 @@ impl Ui {
                         self.paint.clip_text(rect);
                         self.text.fit(
                             &instance.run,
-                            self.fonts
-                                .get_index(instance.font_override.unwrap_or(spec.visual.font))
-                                .unwrap()
-                                .0,
+                            self.fonts.get_index(spec.visual.font).unwrap().0,
                             Fit {
                                 wrap: spec.visual.wrap,
                                 overflow,
@@ -3516,6 +3542,7 @@ impl Ui {
             for (_, bar) in self.scrollbars.drain(..).rev() {
                 paint_scrollbar(&self.screens, bar, &mut self.paint);
             }
+            self.paint.limit = crate::draw::MAX_QUADS;
         }
         self.paint.clip = viewport;
         self.paint.local_clip = None;
@@ -5453,6 +5480,117 @@ mod paint_tests {
         assert!(ui.placed.len() >= 11, "expected the list and ten rows");
     }
 
+    fn field_copies(password: bool, other: &str) -> Ui {
+        let mut ui = Ui::default();
+        ui.model().declare("value", Kind::Text);
+        ui.model().declare("other", Kind::Text);
+        let source = r#"{"screen":"menu","layer":"menu","default_focus":"entry",
+            "size_classes":[{"name":"small","max_width":1000}],
+            "root":{"box":{"children":[
+                {"text_input":{"id":"entry","bind":"value","password":MASK,
+                    "size_classes":{"small":{"visible":false}}}},
+                {"text_input":{"id":"entry","bind":"OTHER","visible":false,
+                    "size_classes":{"small":{"visible":true}}}}
+            ]}}}"#
+            .replace("MASK", &password.to_string())
+            .replace("OTHER", other);
+        let menu = ui
+            .load_screen(&DataPath::from_bytes("menu.json", source.into_bytes(), 0))
+            .unwrap();
+        ui.push(menu);
+        ui.layout([2560, 1440]);
+        ui
+    }
+
+    #[test]
+    fn field_copies_share_the_active_edit_across_size_classes() {
+        let mut ui = field_copies(false, "value");
+        let slot = ui.model().find("value").unwrap();
+        assert!(ui.edit(ImeEdit::Commit("A")));
+        ui.layout([800, 600]);
+        assert!(ui.edit(ImeEdit::Commit("B")));
+        ui.layout([2560, 1440]);
+        assert!(ui.edit(ImeEdit::Commit("C")));
+        ui.layout([2560, 1440]);
+        assert_eq!(ui.model().text(slot), Some("ABC"));
+        assert_eq!(ui.edit_value(), Some(("ABC", 3..3)));
+        assert_eq!(ui.instance(ui.focused().unwrap()).run.text, "ABC");
+
+        ui.edit(ImeEdit::Move {
+            direction: Direction::Left,
+            extend: true,
+        });
+        ui.edit(ImeEdit::Preedit("xy", Some(1)));
+        ui.layout([800, 600]);
+        assert_eq!(ui.edit_value(), Some(("ABC", 2..3)));
+        let field = ui.instance(ui.focused().unwrap());
+        assert_eq!(field.run.text, "ABxyC");
+        assert_eq!(field.edit.as_ref().unwrap().composition_cursor, Some(1));
+        ui.edit(ImeEdit::Commit("D"));
+        ui.layout([2560, 1440]);
+        assert_eq!(ui.edit_value(), Some(("ABD", 3..3)));
+        ui.undo_edit(false);
+        assert_eq!(ui.edit_value(), Some(("ABC", 2..3)));
+        ui.layout([800, 600]);
+        ui.undo_edit(true);
+        assert_eq!(ui.edit_value(), Some(("ABD", 3..3)));
+
+        ui.model().replace_text(slot, "new");
+        ui.layout([2560, 1440]);
+        assert_eq!(ui.edit_value(), Some(("new", 3..3)));
+    }
+
+    #[test]
+    fn a_field_copy_keeps_the_edit_in_its_own_row() {
+        let mut ui = Ui::default();
+        let list = ui.model().declare("items", Kind::List);
+        ui.model().set_len(list, 2);
+        for i in 0..2 {
+            ui.model().item(list, i).declare("name", Kind::Text);
+        }
+        let source = br#"{"screen":"menu","layer":"menu","size_classes":[{"name":"small","max_width":1000}],
+            "root":{"repeat":{"list":"items","item":{"box":{"children":[
+                {"text_input":{"id":"entry","bind":"name","size_classes":{"small":{"visible":false}}}},
+                {"text_input":{"id":"entry","bind":"name","visible":false,"size_classes":{"small":{"visible":true}}}}
+            ]}}}}}"#;
+        let menu = ui
+            .load_screen(&DataPath::from_bytes("menu.json", &source[..], 0))
+            .unwrap();
+        ui.push(menu);
+        ui.layout([2560, 1440]);
+        let second = ui
+            .placed
+            .iter()
+            .copied()
+            .find(|&p| ui.instance(p).repeated == Some(1) && ui.spec(p).name == "entry")
+            .unwrap();
+        ui.focus(ui.instance(second).id);
+        assert!(ui.edit(ImeEdit::Commit("A")));
+        ui.layout([800, 600]);
+        assert_eq!(ui.instance(ui.focused().unwrap()).repeated, Some(1));
+        assert_eq!(ui.edit_value(), Some(("A", 1..1)));
+    }
+
+    #[test]
+    fn password_copies_stay_masked_and_never_transfer_to_another_binding() {
+        let mut ui = field_copies(true, "value");
+        ui.edit(ImeEdit::Commit("pin"));
+        ui.edit(ImeEdit::Preedit("x", None));
+        ui.layout([800, 600]);
+        assert!(ui.editing_password());
+        assert_eq!(ui.instance(ui.focused().unwrap()).run.text, "••••");
+
+        let mut ui = field_copies(true, "other");
+        ui.edit(ImeEdit::Commit("pin"));
+        ui.edit(ImeEdit::Preedit("x", None));
+        ui.layout([800, 600]);
+        assert!(!ui.editing_password());
+        assert_eq!(ui.edit_value(), Some(("", 0..0)));
+        assert!(ui.instance(ui.focused().unwrap()).run.text.is_empty());
+        ui.undo_edit(false);
+        assert_eq!(ui.edit_value(), Some(("", 0..0)));
+    }
+
     #[test]
     fn a_size_class_repaints_its_nodes_and_switching_classes_keeps_the_tree() {
         let mut ui = Ui::default();
@@ -5640,6 +5778,52 @@ mod skin_tests {
         assert!(ui.is_animating());
         frame(&mut ui, 10.);
         assert!(!ui.is_animating());
+    }
+
+    #[test]
+    fn a_full_quad_buffer_still_leaves_room_for_the_active_modal() {
+        struct Full;
+        impl Widget for Full {
+            fn measure(&self, _: &NodeView<'_>, _: Vec2) -> Vec2 {
+                Vec2::splat(10.)
+            }
+            fn draw(&self, _: &NodeView<'_>, _: &Model, draw: &mut Draw2d<'_>) {
+                draw.quads.resize(
+                    crate::draw::MAX_QUADS,
+                    Quad {
+                        at: Vec2::ZERO,
+                        size: Vec2::ONE,
+                        color: [1.; 3],
+                    },
+                );
+            }
+        }
+
+        let mut ui = Ui::default();
+        ui.register_widget("full", Box::new(Full));
+        let hud = ui
+            .load_screen(&DataPath::from_bytes(
+                "hud.json",
+                &br#"{"screen":"hud","layer":"hud","root":{"custom":{"widget":"full"}}}"#[..],
+                0,
+            ))
+            .unwrap();
+        let dialog = ui
+            .load_screen(&DataPath::from_bytes(
+                "dialog.json",
+                &br#"{"screen":"dialog","layer":"modal",
+                "root":{"box":{"style":{"size":[100,50],"background":[1,0,0,1]}}}}"#[..],
+                0,
+            ))
+            .unwrap();
+        ui.push(hud);
+        ui.push(dialog);
+        ui.compose([2560, 1440], Mat4::IDENTITY);
+        assert_eq!(ui.paint.instances.len(), crate::draw::MAX_QUADS + 1);
+        assert_eq!(
+            ui.paint.instances.last().unwrap().colour(),
+            [1., 0., 0., 1.]
+        );
     }
 
     #[test]
@@ -6608,6 +6792,32 @@ mod skin_tests {
         assert_eq!(names, ["start", "blocked", "end"]);
     }
     #[test]
+    fn replace_queues_close_once_before_open_even_during_an_exit() {
+        for duration in [0, 1] {
+            let (mut ui, old) = fixture(&format!(
+                r#"{{"box":{{"sounds":{{"close":{{"sound":"end"}}}},"exit":{{"duration":{duration}}}}}}}"#
+            ));
+            let next = ui
+                .load_screen(&DataPath::from_bytes(
+                    "next.json",
+                    &br#"{"screen":"next","layer":"hud","sounds":{"open":{"sound":"start"}},
+                    "enter":{"duration":1},"root":{"box":{}}}"#[..],
+                    0,
+                ))
+                .unwrap();
+            ui.replace(next);
+            assert_eq!(ui.transition_done(old), duration == 0);
+            let mut names = Vec::new();
+            ui.drain_sounds(0., |name, _, _, _| names.push(name.to_owned()));
+            assert_eq!(names, ["end", "start"]);
+            frame(&mut ui, 1.);
+            assert!(ui.transition_done(old));
+            ui.drain_sounds(1., |name, _, _, _| names.push(name.to_owned()));
+            assert_eq!(names, ["end", "start"]);
+        }
+    }
+
+    #[test]
     fn sound_edges_and_silent_default() {
         for declared in [false, true] {
             let sounds = if declared {
@@ -6833,6 +7043,41 @@ mod skin_tests {
         frame(&mut ui, 0.1);
         assert_ne!(rect(&ui, screen, "title").size.x, before);
         assert!(ui.load_font_as("", &font("Inter-Regular.ttf")).is_err());
+    }
+
+    #[test]
+    fn letter_spacing_reuses_digit_metrics_and_follows_the_class_font() {
+        let mut ui = Ui::default();
+        ui.load_font(&crate::test_font("Inter-Regular.ttf"))
+            .unwrap();
+        let screen = ui.load_screen(&DataPath::from_bytes(
+            "spacing.json",
+            &br#"{"screen":"hud","layer":"hud","size_classes":[{"name":"wide","min_width":3000}],
+                "root":{"text":{"id":"score","text":"123","style":{"font_size":24},
+                    "size_classes":{"wide":{"style":{"font_size":48}}}}}}"#[..],
+            0,
+        )).unwrap();
+        ui.push(screen);
+        ui.layout([2560, 1440]);
+        let score = ui.node(screen, "score").unwrap();
+        let styles = ui.fonts.len();
+        let bytes = ui.text.cpu_font_bytes();
+        for i in 1..=10_000 {
+            assert!(ui.set_letter_spacing(score, i as f32 / 2500.));
+            ui.layout([2560, 1440]);
+        }
+        assert_eq!(ui.fonts.len(), styles);
+        assert_eq!(ui.text.cpu_font_bytes(), bytes);
+
+        ui.compose([3200, 1440], Mat4::IDENTITY);
+        let spaced = ui.text_metrics(score).unwrap();
+        assert_eq!(spaced.font_size, 48.);
+        assert!(ui.set_letter_spacing(score, 0.));
+        ui.compose([3200, 1440], Mat4::IDENTITY);
+        assert_eq!(
+            spaced.measured.x,
+            ui.text_metrics(score).unwrap().measured.x + 8.
+        );
     }
 
     #[test]
