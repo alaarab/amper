@@ -106,6 +106,7 @@ where
     ) -> Result<Self, Error> {
         let (filter, cutoff) = LowPass::new();
         let ports = crate::layout::Ports::new();
+        ports.gain(0, volumes[Bus::Master.index()]);
         let main_track_builder = MainTrackBuilder::new()
             .sound_capacity(1)
             .with_built_effect(Box::new(crate::layout::Master(ports.clone(), None)))
@@ -694,7 +695,7 @@ pub(crate) mod offline {
 
         pub(crate) fn acknowledge(&mut self) {
             if let Render::Device(speaker) = self.manager.backend_mut() {
-                speaker.acknowledge();
+                speaker.acknowledge(&self.ports);
             }
         }
 

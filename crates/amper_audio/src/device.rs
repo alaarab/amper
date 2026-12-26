@@ -35,11 +35,10 @@ const STALLED_CHECKS: u32 = 8;
 const STARTUP: Duration = Duration::from_secs(15);
 /// The rate to mix at until there is a device.
 const RATE: u32 = 48_000;
-/// Silent frames at the start of a stream. The mixer stood still, so volumes set meanwhile, such as a mute, only now
-/// begin their ramp of 5 ms.
-const QUIET: u32 = 480;
-/// Frames over which a stream then becomes loud, so that a sound in its middle starts without a click.
-const RISE: u32 = 480;
+/// Ten milliseconds each for pending stops to settle and for sound to rise without a click.
+fn ramp_frames(rate: u32) -> u32 {
+    rate.div_ceil(100).max(1)
+}
 
 /// The default output device: what tells it from another one.
 #[derive(Clone, Debug, PartialEq)]
@@ -81,6 +80,7 @@ struct Shared {
     stop: AtomicBool,
     /// Empty while a stream has it.
     renderer: Mutex<Option<Renderer>>,
+    ports: std::sync::OnceLock<Arc<crate::layout::Ports>>,
 }
 
 impl Shared {
@@ -96,6 +96,7 @@ pub(crate) struct Loan {
     renderer: Option<Renderer>,
     /// Frames mixed so far, up to the end of the rise.
     mixed: u32,
+    ramp: u32,
     line: Line,
 }
 
@@ -135,13 +136,31 @@ impl Loan {
             samples.fill(0.0);
             return;
         };
+        let ports = shared.ports.get().expect("acknowledged stream");
+        let width = usize::from(channels.max(1));
+        let quiet = (self.ramp.saturating_sub(self.mixed) as usize).saturating_mul(width);
+        let (silent, audible) = samples.split_at_mut(quiet.min(samples.len()));
+        if !silent.is_empty() {
+            ports.quiet.store(true, Ordering::Relaxed);
+            renderer.on_start_processing();
+            renderer.process(silent, channels);
+            ports.quiet.store(false, Ordering::Relaxed);
+            silent.fill(0.0);
+            self.mixed += (silent.len() / width) as u32;
+        }
+        if audible.is_empty() {
+            return;
+        }
         renderer.on_start_processing();
-        renderer.process(samples, channels);
-        for frame in samples.chunks_mut(usize::from(channels.max(1))) {
-            if self.mixed == QUIET + RISE {
+        renderer.process(audible, channels);
+        if self.mixed < self.ramp * 2 && ports.master_muted() {
+            audible.fill(0.0);
+        }
+        for frame in audible.chunks_mut(width) {
+            if self.mixed == self.ramp * 2 {
                 break;
             }
-            let gain = self.mixed.saturating_sub(QUIET) as f32 / RISE as f32;
+            let gain = (self.mixed - self.ramp) as f32 / self.ramp as f32;
             for sample in frame {
                 *sample *= gain;
             }
@@ -255,6 +274,7 @@ impl Keeper {
         let loan = Loan {
             renderer: None,
             mixed: 0,
+            ramp: ramp_frames(found.rate),
             line: line.clone(),
         };
         self.shared.starting.store(line.number, Ordering::SeqCst);
@@ -460,7 +480,8 @@ impl Speaker {
     }
 
     /// Release only the observed stream, once its recovery commands are queued.
-    pub(crate) fn acknowledge(&self) {
+    pub(crate) fn acknowledge(&self, ports: &Arc<crate::layout::Ports>) {
+        self.shared.ports.get_or_init(|| Arc::clone(ports));
         self.shared
             .known
             .store(self.seen.load(Ordering::Relaxed), Ordering::SeqCst);
@@ -642,7 +663,8 @@ mod tests {
 
         /// A block at full loudness, after the quiet start of a stream.
         fn loud(&self) -> Option<[f32; 256]> {
-            for _ in 0..(QUIET + RISE).div_ceil(128) {
+            let ramp = self.0.lock().unwrap().stream.as_ref()?.0.ramp;
+            for _ in 0..(2 * ramp).div_ceil(128) {
                 self.hear()?;
             }
             self.hear()
@@ -844,6 +866,34 @@ mod tests {
                 }
             }
             assert_eq!(last > 0.1, !muted);
+        }
+    }
+
+    #[test]
+    fn recovery_at_each_rate_settles_old_stops_but_keeps_a_fresh_click() {
+        for rate in [8_000, 48_000, 192_000] {
+            let fake = Fake::with("headset");
+            let mut audio = audio(&fake);
+            let hum = play(&mut audio, "hum", Emit::Ui);
+            fake.loud().unwrap();
+            audio.stop(hum, 2.0);
+            fake.unplug();
+            frame(&mut audio, 1.0);
+            fake.plug("speaker", rate);
+            check(&mut audio);
+            frame(&mut audio, 1.1);
+            play(&mut audio, "shot", Emit::Ui);
+            let quiet = rate as usize / 100 * 2;
+            let mut block = vec![1.0; quiet * 2];
+            let mut desk = fake.0.lock().unwrap();
+            desk.stream.as_mut().unwrap().0.render(&mut block, 2);
+            assert!(block[..quiet].iter().all(|&s| s == 0.0));
+            assert!(block[quiet..].iter().any(|&s| s > 0.05));
+            assert!(
+                block[quiet + quiet * 3 / 4..]
+                    .iter()
+                    .all(|&s| s.abs() < 1e-4)
+            );
         }
     }
 

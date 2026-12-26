@@ -195,6 +195,16 @@ impl Sound for CueMixer {
                     voice.fade_out(STEAL_FADE);
                 }
             }
+            // Process old stops during the silent startup ramp, but keep a new click's attack.
+            if command
+                .start
+                .as_ref()
+                .is_some_and(|(_, sample)| !sample.looped)
+                && command.stop.is_none()
+                && self.ports.quiet.load(Ordering::Relaxed)
+            {
+                continue;
+            }
             if let Some((generation, sample)) = command.start.take() {
                 *playing = Some(Playing {
                     generation,

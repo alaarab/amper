@@ -94,6 +94,7 @@ change a JSON key.
 
 ### Fixed
 
+- Sound fades in at the same speed at every sample rate without swallowing new clicks or leaking stopped loops.
 - A returning sound device waits for pending music changes and a closing device can no longer take the mixer.
 - Sound can recover if the first device lookup panics during startup.
 - Calls pause the score and discard one-shots so they cannot play together when the call ends.
