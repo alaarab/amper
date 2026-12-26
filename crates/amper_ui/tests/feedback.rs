@@ -148,7 +148,7 @@ fn tabbing_inside_a_scroll_view_reuses_storage() {
 }
 
 #[test]
-fn unchanged_repeats_reuse_their_slots_after_a_swap() {
+fn unchanged_repeats_lay_out_without_allocating_after_a_swap() {
     let mut ui = Ui::default();
     let rows = ui.model().declare("rows", Kind::List);
     ui.model().set_len(rows, 64);
