@@ -112,7 +112,9 @@ Then add a feature of your own that turns on `amper_koob/live` while you write t
 
 With `amper_core`, `amper_derive` and `amper_koob` as dependencies, call
 `amper_koob_build::network("rules", &["Input", "Checkpoint"])` in place of `code("rules")`
-in the build script. Include the result in the game.
+in the build script. Rules that use `amper.koob` need
+`Network::new("rules", &["Input"]).rules().build()` in place of `rules("rules")`.
+Include the result in the game.
 
 ```rust,ignore
 pub mod movement {

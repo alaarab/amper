@@ -19,6 +19,7 @@ pub fn network(folder: &str, names: &[&str]) {
 pub struct Network<'a> {
     folder: &'a str,
     names: &'a [&'a str],
+    types: bool,
     bindings: Vec<Binding<'a>>,
 }
 
@@ -34,8 +35,16 @@ impl<'a> Network<'a> {
         Self {
             folder,
             names,
+            types: false,
             bindings: Vec::new(),
         }
+    }
+
+    /// The folder holds rules for `Rules::open`: puts `amper.koob` there, as [`crate::rules`] does.
+    #[must_use]
+    pub fn rules(mut self) -> Self {
+        self.types = true;
+        self
     }
 
     /// Convert an integer record to and from an existing Rust record. Fields use
@@ -49,7 +58,11 @@ impl<'a> Network<'a> {
 
     /// Compile the folder once and write the selected Rust types beside the built rules.
     pub fn build(self) {
-        crate::code(self.folder);
+        if self.types {
+            crate::rules(self.folder);
+        } else {
+            crate::code(self.folder);
+        }
         let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("build script"));
         let source = Table::read(self.folder, &out)
             .and_then(|table| self.generate(&table))
@@ -227,6 +240,12 @@ impl<'a> Generator<'a> {
                 group.push(ty.rust);
             }
             types.push(group);
+        }
+        if record.cases && record.fields.len() > 256 {
+            return Err(format!(
+                "{}: {name} has more than 256 cases, which a byte can't count",
+                location()
+            ));
         }
         record.emit(&shape, &types, &mut self.source);
         self.seen.insert(name, Some(shape.clone()));
