@@ -38,8 +38,8 @@ It uploads them ahead and also gives the loading bar its numbers. A model that f
 hold the match back. An uploaded model is never held back by the budget. To upload everything in the frame
 that first draws it instead, with the pause that causes, call `cx.render.set_upload_budget(usize::MAX)`.
 
-These upload at once, whatever their size. That takes memory for about three copies of the model for a moment, so
-prepare large ones on the loading screen:
+These upload at once, whatever their size. For a moment that takes memory for about three copies of the model (a
+calculated figure), so prepare large ones on the loading screen:
 
 - the models of a static world,
 - what a render target draws, because you may draw it only once,
@@ -55,10 +55,14 @@ each time the whole world is sorted and uploaded again. A replaced model or worl
 
 ## Textures the device cannot take
 
-A device without the block format of a pack shows its textures as RGBA8 at half resolution. The loading thread converts
-them and leaves out the full resolution, so the model that `assets.model(id)` returns has the smaller textures. The same
-holds for levels above the largest texture the device allows. Such a model still takes up to four times the graphics
-memory of a pack in the right format. See `amper pack --color-encoding`.
+A device without the block format of a pack shows its textures as RGBA8 at half resolution. Outside browsers the loading
+thread converts them and leaves out the full resolution, so the model that `assets.model(id)` returns has the smaller
+textures. The same holds for levels above the largest texture the device allows. Set `AppConfig::keep_model_pixels` to
+get the textures of the pack instead. The renderer then converts them in the frame that uploads the model.
+
+RGBA8 at half resolution takes as much graphics memory as BC7 or ASTC with 4×4 blocks at full resolution, and about 1.6
+times as much as ASTC with 5×5 blocks (calculated from the bytes per texel). A pack in the right format shows four times
+the texels for that. See `amper pack --color-encoding`.
 
 ## What unloading frees
 
