@@ -349,6 +349,40 @@ impl Texture {
     }
 }
 
+impl Texture {
+    /// Every so many pixels of the first level, at most 32 by 32. `None` for a compressed texture
+    /// and for one without pixels.
+    pub(crate) fn samples(&self) -> Option<Self> {
+        const SIDE: u32 = 32;
+        let top = self.mips.first()?;
+        if self.format.is_block_compressed() || top.validate_rgba().is_err() {
+            return None;
+        }
+        let (width, height) = (top.width.min(SIDE), top.height.min(SIDE));
+        let middle = |i: u32, of: u32, from: u32| {
+            ((2 * u64::from(i) + 1) * u64::from(from) / (2 * u64::from(of))) as usize
+        };
+        let mut bytes = Vec::with_capacity(width as usize * height as usize * 4);
+        for y in 0..height {
+            let row = middle(y, height, top.height) * top.width as usize;
+            for x in 0..width {
+                let at = (row + middle(x, width, top.width)) * 4;
+                bytes.extend_from_slice(&top.bytes[at..at + 4]);
+            }
+        }
+        Some(Self {
+            name: String::new(),
+            usage: self.usage,
+            format: self.format,
+            mips: vec![Mip {
+                width,
+                height,
+                bytes,
+            }],
+        })
+    }
+}
+
 /// The format decoded pixels of `usage` have.
 fn rgba8(usage: TextureUsage) -> TextureFormat {
     if usage == TextureUsage::Color {

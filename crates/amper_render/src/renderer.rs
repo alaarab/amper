@@ -90,16 +90,14 @@ fn model_programs(
 }
 
 /// Bytes a model uploads: everything it holds but its clips. Texture levels that are decoded on
-/// the CPU first count with their decoded size, except in browsers.
+/// the CPU first count with their decoded size.
 fn upload_bytes(model: &amper_assets::Model, caps: TextureCaps) -> usize {
     let clips: usize = model.clips.iter().map(amper_assets::Clip::heap_bytes).sum();
     let mut bytes = model.heap_bytes() - clips;
-    if cfg!(not(target_arch = "wasm32")) {
-        for texture in &model.textures {
-            if let Some(decoded) = caps.decoded_bytes(texture) {
-                let packed: usize = texture.mips.iter().map(|mip| mip.bytes.capacity()).sum();
-                bytes = bytes - packed + decoded;
-            }
+    for texture in &model.textures {
+        if let Some(decoded) = caps.decoded_bytes(texture) {
+            let packed: usize = texture.mips.iter().map(|mip| mip.bytes.capacity()).sum();
+            bytes = bytes - packed + decoded;
         }
     }
     bytes
@@ -118,6 +116,8 @@ struct HalfModel {
     id: ModelId,
     revision: u64,
     upload: ModelUpload,
+    /// Of the last call that asked for it.
+    budget: usize,
 }
 
 /// A posed bound: (model, LOD, palette base) and the sphere that holds every skinned vertex.
@@ -2539,11 +2539,13 @@ impl Renderer {
                 id,
                 revision: assets.revision(id)?,
                 upload: ModelUpload::new(assets.model(id)?),
+                budget,
             })
         });
         let Some(mut half) = half else {
             return true;
         };
+        half.budget = budget;
         let own = half.id == id;
         let current = assets.revision(half.id) == Some(half.revision);
         let Some(model) = assets.model(half.id).filter(|_| current) else {
@@ -2570,6 +2572,7 @@ impl Renderer {
                     id,
                     revision,
                     upload,
+                    ..
                 } = half;
                 let model = upload.finish(&uploads, model, style, &self.programs, &self.defaults);
                 break Some((id, revision, model));
@@ -2592,11 +2595,21 @@ impl Renderer {
         own
     }
 
+    /// Goes on with a half-uploaded model before anything else of this frame uploads. Otherwise
+    /// small uploads in every frame could keep its meshes, which need room in one frame, and all
+    /// models behind it waiting without end. It also ends the upload of a model that nothing
+    /// asks for any more.
+    fn continue_half_model(&mut self, gpu: &GpuCx<'_>, assets: &Assets) {
+        if let Some(half) = &self.half_model {
+            let (id, budget) = (half.id, half.budget);
+            self.upload_in_steps(gpu, assets, id, budget);
+        }
+    }
+
     /// Uploads models from the front of `queue` that nothing has drawn yet, until about `budget`
     /// bytes were uploaded, counting those the last encode uploaded for its draws. A model above
     /// the budget goes over several calls: its textures in steps of up to 4 MiB, then its meshes
     /// in one piece. Models still loading stay queued. Uploaded, failed and unloaded ones leave.
-    /// What is left of `budget` goes to a model that a draw began. Call it after every frame.
     pub fn upload_ahead(
         &mut self,
         gpu: &GpuCx<'_>,
@@ -2635,12 +2648,6 @@ impl Renderer {
                 // Its pixels were released and are loading again, or it just failed.
                 queue.push_back(id);
             }
-        }
-        // One that a draw began and nothing draws any more would stay half in memory.
-        if let Some(half) = &self.half_model {
-            let id = half.id;
-            self.upload_in_steps(gpu, assets, id, budget);
-            gpu.queue.submit([]);
         }
         // A minimized window calls this again without encoding a frame.
         self.model_upload_bytes = 0;
@@ -3356,6 +3363,7 @@ impl Renderer {
         let prep = Instant::now();
         if !self.warming {
             self.discard_unloaded(main.assets);
+            self.continue_half_model(gpu, main.assets);
             self.pump_stream(gpu, main.assets);
         }
         self.palette_upload_bytes = self.upload_shared_palette(gpu, main.frame.palettes);
@@ -3704,6 +3712,7 @@ impl Renderer {
         let prep = Instant::now();
         if !self.warming {
             self.discard_unloaded(assets);
+            self.continue_half_model(gpu, assets);
             self.pump_stream(gpu, assets);
         }
         self.palette_upload_bytes = self.upload_shared_palette(gpu, frame.palettes);

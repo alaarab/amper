@@ -344,6 +344,50 @@ fn failed_replacement_pixel_recovery_uses_the_published_source() {
     );
 }
 
+/// Two renderers draw one model. Each takes a texture a turn, and drops the pixels it has
+/// uploaded, which the other may still need.
+#[test]
+fn renderers_that_take_pixels_from_each_other_both_finish() {
+    let mut model = textured_model();
+    model.textures = vec![model.textures[0].clone(); 3];
+    let packed = write_zpak(&model, 8, &RustBlockEncoder).unwrap();
+    let mut assets = Assets::default();
+    let source = DataPath::from_bytes("shared.zpak", packed, 0);
+    let id = assets.request_path(source, None, false).unwrap();
+    wait_for(&mut assets, id, |assets| assets.model_complete(id));
+
+    // The revision each one uploads, and how many of its textures are done.
+    let mut renderers = [(0, 0); 2];
+    for _ in 0..40 {
+        for renderer in &mut renderers {
+            let revision = assets.revision(id).unwrap();
+            if renderer.0 != revision {
+                *renderer = (revision, 0);
+            }
+            let textures = &assets.model(id).unwrap().textures;
+            if renderer.1 == textures.len() {
+                continue;
+            }
+            if textures[renderer.1].mips[0].bytes.is_empty() {
+                assets.reload_released(id).unwrap();
+                continue;
+            }
+            assets.release_texture(id, revision, renderer.1 as u32);
+            renderer.1 += 1;
+            if renderer.1 == 3 {
+                assets.release_uploaded(id, revision);
+            }
+        }
+        wait_for(&mut assets, id, |assets| {
+            assets.revision(id) == assets.requested_revision(id)
+        });
+        if renderers == [(assets.revision(id).unwrap(), 3); 2] {
+            return;
+        }
+    }
+    panic!("the renderers reload the model without an end: {renderers:?}");
+}
+
 #[test]
 fn a_model_without_texture_bytes_is_not_marked_released() {
     let mut model = textured_model();

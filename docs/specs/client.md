@@ -570,8 +570,11 @@ Steam Deck, mobile, browser and headless defaults stay the same.
   models it draws, so no draw, world or variant can find half of one. After each frame the host drops the pixels of
   the textures that are done (`Assets::release_texture`), which marks the model as released: a renderer on another
   device asks for a reload, one built on the same device takes the half-done model over. A new version or an unload
-  discards it. If nothing draws it any more, the upload goes on until it ends. A static world, a render target, a
-  material variant's texture set, a prewarmed model or a run without a budget uploads what is left at once.
+  discards it. It goes on before any other upload of a frame, so small uploads in every frame cannot hold it up, and
+  also when nothing draws it any more. A static world, a render target, a material variant's texture set, a prewarmed
+  model or a run without a budget uploads what is left at once. A model whose released data had to load again twice is
+  drawn by several renderers and keeps it from then on. Until the meshes are up, small copies of the released colour
+  textures serve real-time lighting.
 - The pack report prints bytes and packing time per unit, map and VFX set.
 
 #### 3.9.1 Sidecar `<unit>.anim.json` (engine schema; the exporter writes it, arch 8)

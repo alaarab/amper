@@ -1,6 +1,6 @@
 //! Conservative triangle / cell overlap. Keep each instance's occupied cells so
 //! removing one layer restores any surface underneath it.
-use amper_assets::{Assets, Model};
+use amper_assets::{Assets, Model, Texture};
 use glam::{Affine3A, IVec3, Mat4, Vec3};
 use std::collections::BTreeMap;
 const SIDE: usize = 32;
@@ -136,9 +136,11 @@ pub(crate) fn texel(texture: &amper_assets::Texture, uv: glam::Vec2) -> glam::Ve
         color
     }
 }
+/// `samples` stand in for textures of the model whose pixels are gone.
 fn model_cells(
     cells: &mut Cells,
     model: &Model,
+    samples: &[(u32, Texture)],
     root: Affine3A,
     origin: Vec3,
     scale: f32,
@@ -186,7 +188,11 @@ fn model_cells(
                         + glam::Vec2::from(p.uv_offset);
                     let sample = |r: Option<amper_assets::TextureRef>| {
                         r.filter(|r| r.uv_set == 0)
-                            .and_then(|r| model.textures.get(r.texture as usize))
+                            .and_then(|r| {
+                                let kept = samples.iter().find(|(i, _)| *i == r.texture);
+                                kept.map(|(_, texture)| texture)
+                                    .or_else(|| model.textures.get(r.texture as usize))
+                            })
                             .map_or(glam::Vec4::ONE, |t| texel(t, uv))
                     };
                     let base = glam::Vec4::from(m.base_color) * sample(m.base_color_texture);
@@ -270,17 +276,26 @@ impl Field {
             .filter(|s| s.rig.is_none() && s.billboard.is_none())
             .filter_map(|s| {
                 let rev = assets.revision(s.model)?;
-                Some((s.model.0 as usize, rev, s.root, assets.model(s.model)?))
+                let samples = assets.released_samples(s.model);
+                Some((
+                    s.model.0 as usize,
+                    rev,
+                    s.root,
+                    assets.model(s.model)?,
+                    samples,
+                ))
             });
+        let no_samples: &[(u32, Texture)] = &[];
         let generated = scene.gi_meshes.iter().map(|s| {
             (
                 std::sync::Arc::as_ptr(&s.model) as usize,
                 s.revision,
                 s.transform,
                 s.model.as_ref(),
+                no_samples,
             )
         });
-        for (id, rev, root, model) in loaded.chain(generated) {
+        for (id, rev, root, model, samples) in loaded.chain(generated) {
             let key = (id, rev, root);
             let same = self.layers.get(count).is_some_and(|(k, _)| *k == key);
             if moved || !same {
@@ -291,7 +306,7 @@ impl Field {
                 } else {
                     Retained::default()
                 };
-                model_cells(&mut cells, model, root, origin, scale, kept);
+                model_cells(&mut cells, model, samples, root, origin, scale, kept);
                 let layer = (key, cells);
                 if count == self.layers.len() {
                     self.layers.push(layer);
@@ -420,7 +435,15 @@ fn scroll_matches_a_clean_rebuild() {
     let root = Affine3A::from_scale(Vec3::splat(48.));
     let mut origin = Vec3::splat(-16.);
     let mut current = Cells::new();
-    model_cells(&mut current, &model, root, origin, 1., Retained::default());
+    model_cells(
+        &mut current,
+        &model,
+        &[],
+        root,
+        origin,
+        1.,
+        Retained::default(),
+    );
     for shift in [
         IVec3::new(-4, 0, 4),
         IVec3::new(4, 4, 0),
@@ -429,11 +452,12 @@ fn scroll_matches_a_clean_rebuild() {
         origin -= shift.as_vec3();
         let kept = scroll(&mut current, shift);
         assert!(!current.is_empty());
-        model_cells(&mut current, &model, root, origin, 1., kept);
+        model_cells(&mut current, &model, &[], root, origin, 1., kept);
         let mut reference = Cells::new();
         model_cells(
             &mut reference,
             &model,
+            &[],
             root,
             origin,
             1.,
@@ -469,4 +493,59 @@ fn terrain_submission_keeps_overlapping_chunks() {
     assert_eq!(shifted, snapshot(&field));
     field.terrain[0].1 = Vec3::X;
     assert_eq!(field.update_ground(None, true), 1);
+}
+
+/// Lighting may read a model between two steps of its upload.
+#[test]
+fn a_model_whose_pixels_are_gone_keeps_its_colours() {
+    use amper_assets::{AlphaMode, Material, Mip, TextureFormat, TextureRef, TextureUsage, Wrap};
+
+    let mut model = crate::primitives::cuboid();
+    // Green on the left, holes on the right.
+    let row = [[[20, 200, 40, 255]; 32], [[255, 255, 255, 0]; 32]].concat();
+    model.textures = vec![Texture {
+        name: "leaf".into(),
+        usage: TextureUsage::Color,
+        format: TextureFormat::Rgba8Srgb,
+        mips: vec![Mip {
+            width: 64,
+            height: 64,
+            bytes: row.concat().repeat(64),
+        }],
+    }];
+    model.materials = vec![Material {
+        alpha: AlphaMode::Mask(0.5),
+        base_color_texture: Some(TextureRef {
+            texture: 0,
+            uv_set: 0,
+            wrap: [Wrap::Repeat; 2],
+            min_filter: None,
+            mag_filter: None,
+        }),
+        ..Material::default()
+    }];
+    let primitive = &mut model.meshes[0].primitives[0];
+    primitive.material = Some(0);
+    for (index, vertex) in primitive.vertices.iter_mut().enumerate() {
+        // Every other face shows the holes.
+        vertex.uv = [if index / 4 % 2 == 0 { 16_000 } else { 49_000 }, 32_000];
+    }
+    let mut assets = Assets::default();
+    let id = assets.reserve_terrain().unwrap();
+    assets.publish_terrain(id, model);
+    let cells = |assets: &Assets| {
+        let mut scene = crate::Scene::default();
+        let root = Affine3A::from_scale(Vec3::splat(4.));
+        scene.mesh(id, root, &crate::Look::default());
+        let mut field = Field::default();
+        field.update(&scene, assets, Vec3::ZERO, super::Volume::default());
+        field.values
+    };
+    let whole = cells(&assets);
+    let green = whole.iter().filter(|value| value[0] != 0).count();
+    assert!(green > 0);
+    let revision = assets.revision(id).unwrap();
+    assets.release_texture(id, revision, 0);
+    assert!(assets.pixels_released(id));
+    assert!(cells(&assets) == whole, "another colour or no holes");
 }

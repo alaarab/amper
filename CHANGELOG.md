@@ -187,8 +187,8 @@ change a JSON key.
 - In browsers, a model whose streamed data still waits for its turn is no longer downloaded a second time.
 - In browsers other than Safari, assets keep loading during play in a game that nearly fills every frame. Idle time
   under 2 ms was skipped again and again without an end.
-- Outside browsers, textures that have to be decoded before their upload count with their decoded size in the upload
-  budget, so fewer of them load in one frame.
+- Textures that have to be decoded before their upload count with their decoded size in the upload budget, so fewer of
+  them load in one frame.
 - Trails keep their full length at high frame rates and when their clock slows down, each layer on its own clock.
 - Warm-up now builds GPU particle pipelines when a loaded recipe and the device support them.
 - Overlap dimming now also affects secondary particle colours, death bursts and flipbook accents.
