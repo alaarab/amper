@@ -129,17 +129,8 @@ fn answers(program: &Path) -> bool {
 
 fn encode(program: &Path, format: TextureFormat, mip: &Mip) -> Result<Vec<u8>, Error> {
     let folder = tempfile::tempdir()?;
-    let [input, output] = ["mip.png", "mip.astc"].map(|name| folder.path().join(name));
-    let mut writer = png::Encoder::new(
-        std::io::BufWriter::new(fs::File::create(&input)?),
-        mip.width,
-        mip.height,
-    );
-    writer.set_color(png::ColorType::Rgba);
-    writer.set_depth(png::BitDepth::Eight);
-    let mut writer = writer.write_header()?;
-    writer.write_image_data(&mip.bytes)?;
-    writer.finish()?;
+    let [input, output] = ["mip.tga", "mip.astc"].map(|name| folder.path().join(name));
+    fs::write(&input, tga(mip)?)?;
     let mode = if format.is_srgb() { "-cs" } else { "-cl" };
     let edge = format.block_edge();
     let block = format!("{edge}x{edge}");
@@ -159,6 +150,21 @@ fn encode(program: &Path, format: TextureFormat, mip: &Mip) -> Result<Vec<u8>, E
         .into());
     }
     blocks(&fs::read(&output)?, format, mip)
+}
+
+/// The mip as an uncompressed TGA file. The PNG reader of the macOS `astcenc` 5.7.1 refuses files
+/// that the Linux one takes.
+fn tga(mip: &Mip) -> Result<Vec<u8>, Error> {
+    let mut file = vec![0; 12];
+    file[2] = 2; // Uncompressed colour.
+    for side in [mip.width, mip.height] {
+        file.extend(u16::try_from(side)?.to_le_bytes());
+    }
+    // 32 bits a texel, 8 of them alpha, and the top row first.
+    file.extend([32, 0x28]);
+    let texels = mip.bytes.as_chunks::<4>().0;
+    file.extend(texels.iter().flat_map(|&[r, g, b, a]| [b, g, r, a]));
+    Ok(file)
 }
 
 /// The blocks of an `.astc` file, once its header agrees with what was asked for.
@@ -249,5 +255,18 @@ mod tests {
         assert_eq!(taken, (0..32).collect::<Vec<u8>>());
         assert!(blocks(&file, TextureFormat::Astc4x4, &mip).is_err());
         assert!(blocks(&file[..47], TextureFormat::Astc5x5, &mip).is_err());
+    }
+
+    #[test]
+    fn the_encoder_gets_the_top_row_first_in_blue_green_red_alpha() {
+        let mip = Mip {
+            width: 1,
+            height: 2,
+            bytes: vec![1, 2, 3, 4, 5, 6, 7, 8],
+        };
+        let file = tga(&mip).unwrap();
+        assert_eq!(file[..12], [0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(file[12..18], [1, 0, 2, 0, 32, 0x28]);
+        assert_eq!(file[18..], [3, 2, 1, 4, 7, 6, 5, 8]);
     }
 }
