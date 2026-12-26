@@ -25,19 +25,22 @@ impl Drop for Pipe {
         let _ = self.0.wait();
     }
 }
+/// Makes every command of this crate. Windows would open a console window for each one that a game
+/// without a console starts.
+fn command(program: &str) -> Command {
+    let mut command = Command::new(program);
+    command.args(["-v", "error", "-protocol_whitelist", "file"]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
+}
 fn decode(path: &Path, start: f64, args: &[&str]) -> io::Result<Pipe> {
-    let mut cmd = Command::new("ffmpeg");
-    cmd.args([
-        "-nostdin",
-        "-v",
-        "error",
-        "-protocol_whitelist",
-        "file",
-        "-threads",
-        "2",
-        "-filter_threads",
-        "1",
-    ]);
+    let mut cmd = command("ffmpeg");
+    cmd.args(["-nostdin", "-threads", "2", "-filter_threads", "1"]);
     // Seeking to zero can discard the first Opus packet with negative preroll.
     if start > 0. {
         cmd.args(["-ss", &start.to_string()]);
@@ -231,12 +234,8 @@ impl VideoPlayer {
         if !path.is_file() {
             return Err("expected a local WebM file".into());
         }
-        let probe = Command::new("ffprobe")
+        let probe = command("ffprobe")
             .args([
-                "-v",
-                "error",
-                "-protocol_whitelist",
-                "file",
                 "-f",
                 "matroska",
                 "-show_entries",
@@ -530,6 +529,12 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         panic!("timeout decoding at {clock}");
+    }
+
+    #[test]
+    fn every_command_is_made_without_a_console_window() {
+        let source = include_str!("native.rs");
+        assert_eq!(source.matches(concat!("Command", "::new(")).count(), 1);
     }
 
     #[test]

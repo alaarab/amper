@@ -12,6 +12,7 @@ change a JSON key.
 - Native films with sound play silently to their end on a computer without a sound output instead of failing. When the
   last sound device goes away during a film, the picture goes on after half a second, and the sound joins in again at
   the film's position once the output works.
+- On Windows, films no longer open console windows when they start, seek or loop.
 
 ## [0.3.25] - 2026-12-26
 
