@@ -122,7 +122,8 @@ impl Ragdoll {
     ) -> Result<Self, &'static str> {
         let mut globals = vec![Mat4::IDENTITY; skeleton.bone_count()];
         skeleton.globals(pose, root, &mut globals);
-        if !radius.is_finite() || radius <= 0. || globals.iter().any(|m| !rigid(*m)) {
+        if !rigid(root) || !radius.is_finite() || radius <= 0. || globals.iter().any(|m| !rigid(*m))
+        {
             return Err("physical bones need a positive radius and rigid transforms");
         }
         let mut spans = vec![Vec3::ZERO; globals.len()];

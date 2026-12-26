@@ -43,8 +43,8 @@
    call `pass.springs` with the bound chain, acceleration in local axes,
    elapsed seconds and influence. Zero influence pauses the spring state.
    Set the preset's bend cap in degrees. Start a new modifier pass after editing a pose externally.
-7. Call `Ragdoll::spawn` at the transition. Use a unit-scale skeleton without
-   helper bones. It creates one dynamic body per bone with a capsule toward
+7. Call `Ragdoll::spawn` at the transition. Use a rigid root and a unit-scale
+   skeleton without helper bones. It creates one dynamic body per bone with a capsule toward
    the longest child or a ball for short bones. Knees, found by the names of
    the feet (`foot_l`, `LeftFoot`, `ankle_r`), bend one way. Other joints turn
    up to 90 degrees. The pose at the spawn is always allowed, and bones that

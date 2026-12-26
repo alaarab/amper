@@ -94,6 +94,7 @@ change a JSON key.
 
 ### Fixed
 
+- Ragdolls reject a scaled root even when the first bone cancels its scale.
 - A ragdoll no longer jerks when it starts. Its joints allow the pose it is given, and bones that overlap in that pose
   do not collide. Its knees bend one way, on rigs whose feet have a name like `foot_l` or `LeftFoot`.
 - Returning to the visible quality while a confirmed change waits now starts a trial that can expire.

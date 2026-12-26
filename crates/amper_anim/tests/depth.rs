@@ -178,6 +178,17 @@ fn pitch(world: &World, doll: &Ragdoll, skeleton: &Skeleton, bone: usize) -> f32
 }
 #[cfg(feature = "physics")]
 #[test]
+fn a_bone_cannot_cancel_a_scaled_ragdoll_root() {
+    let mut skin = chain().skin().clone();
+    skin.bones[0].rest.scale.x = 0.5;
+    let s = Skeleton::from_skin(&skin).unwrap();
+    let root = Mat4::from_scale(Vec3::new(2., 1., 1.));
+    let mut world = World::new();
+    assert!(Ragdoll::spawn(&mut world, &s, &Pose::rest(&s), root, 0.1).is_err());
+    assert!(world.bodies.is_empty());
+}
+#[cfg(feature = "physics")]
+#[test]
 fn a_fall_starts_in_the_pose_it_was_given() {
     // A knee drawn up to 130 degrees and an arm-like joint turned by 120.
     let s = legs(1.);
