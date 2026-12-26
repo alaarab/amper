@@ -3156,7 +3156,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn lavapipe_decoded_textures_count_with_their_size_in_the_upload_budget() -> Result<(), Error> {
+    fn decoded_textures_count_with_their_size_in_the_upload_budget() -> Result<(), Error> {
         let mut model = scene_model();
         let paint = &mut model.textures[0];
         // The base is not block-aligned, so every adapter decodes the chain.
