@@ -141,6 +141,8 @@ change a JSON key.
 - Rich text is sharp again when its rectangle or scroll position is not on a whole pixel.
 - A render target that is submitted once is drawn in the next frame that is drawn, also if the window was hidden or
   the renderer not ready, and its picture survives a change of the quality.
+- A model asked for with `upload_model` or `prepare_models` no longer waits without end when the scene uploads another
+  one in every frame.
 
 ## [0.3.26] - 2026-12-26
 

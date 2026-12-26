@@ -113,7 +113,7 @@ struct HalfModel {
     id: ModelId,
     revision: u64,
     upload: ModelUpload,
-    /// Of the last call that asked for it.
+    /// Of the last call that asked for it. It counts while the draws have none.
     budget: usize,
 }
 
@@ -352,6 +352,9 @@ pub struct Renderer {
     /// Models published again before all of the last version was uploaded. Until they are
     /// unloaded they go in one piece: one that changes in every frame would never be complete.
     restarted: Vec<ModelId>,
+    /// The front of the queue of [`upload_ahead`](Self::upload_ahead), which had no room in the
+    /// last frame. It goes first in the next one, so other uploads cannot take its room for good.
+    put_off: Option<ModelId>,
     /// Textures whose pixels the uploads in steps no longer need.
     texture_uploads: Vec<(ModelId, u64, u32)>,
     counted_pipelines: (usize, f64),
@@ -1718,6 +1721,7 @@ impl Renderer {
             draw_upload_budget: None,
             half_model: None,
             restarted: Vec::new(),
+            put_off: None,
             texture_uploads: Vec::new(),
             // Setup made these, not a frame.
             counted_pipelines: collector.in_frames(),
@@ -2486,18 +2490,24 @@ impl Renderer {
     /// Goes on with a half-uploaded model before anything else of this frame uploads. Otherwise
     /// small uploads in every frame could keep its meshes, which need room in one frame, and all
     /// models behind it waiting without end. It also ends the upload of a model that nothing
-    /// asks for any more.
+    /// asks for any more. Without one, a model that was put off has its turn, for the same reason.
     fn continue_half_model(&mut self, gpu: &GpuCx<'_>, assets: &Assets) {
         if let Some(half) = &self.half_model {
             let (id, budget) = (half.id, half.budget);
+            let budget = self.draw_upload_budget.unwrap_or(budget);
             self.upload_in_steps(gpu, assets, id, budget);
+        } else if let Some(id) = self.put_off.take()
+            && let Err(error) = self.prepare_model(gpu, assets, id)
+        {
+            log::warn!("model {}: {error}", id.0);
         }
     }
 
     /// Uploads models from the front of `queue` that nothing has drawn yet, until about `budget`
     /// bytes were uploaded, counting those the last encode uploaded for its draws. A model above
     /// the budget goes over several calls: its textures in steps of up to 4 MiB, then its meshes
-    /// in one piece. Models still loading stay queued. Uploaded, failed and unloaded ones leave.
+    /// in one piece. Another one without room goes first in the next encode. Models still loading
+    /// stay queued. Uploaded, failed and unloaded ones leave.
     pub fn upload_ahead(
         &mut self,
         gpu: &GpuCx<'_>,
@@ -2529,6 +2539,7 @@ impl Renderer {
                     break;
                 }
             } else if self.over_upload_budget(model, budget) {
+                self.put_off = Some(id);
                 queue.push_front(id);
                 break;
             }

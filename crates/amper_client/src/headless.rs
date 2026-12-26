@@ -3327,6 +3327,40 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn a_queued_model_without_room_beside_the_draws_goes_first_in_the_next_frame()
+    -> Result<(), Error> {
+        // Too small for steps, and too large beside what each frame draws anew.
+        let mut client = large(Some(4 * MIB), Show::Ahead)?;
+        let assets = client.runtime.assets_mut();
+        let [queued, changing] = [assets.reserve_terrain()?, assets.reserve_terrain()?];
+        assets.publish_terrain(queued, painted(RED, 3584));
+        client.game().id = queued;
+        client.game().first = Some(changing);
+        for _ in 0..3 {
+            assert!(!client.game().uploaded);
+            let assets = client.runtime.assets_mut();
+            assets.publish_terrain(changing, painted(BLUE, 1024));
+            client.step(1);
+        }
+        assert!(client.game().uploaded);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_smaller_budget_counts_for_an_upload_under_way() -> Result<(), Error> {
+        let mut client = large(Some(8 * MIB), Show::Scene)?;
+        client.step(1);
+        assert_eq!(client.assets().cpu_texture_bytes(), 4 * MIB);
+        client.game().budget = Some(4 * MIB);
+        client.step(2);
+        // The last texture alone fills the second frame.
+        assert_eq!(model_uploads(&client), [0, 0, 1]);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn a_half_uploaded_generated_model_is_still_there_for_another_renderer() -> Result<(), Error> {
         use crate::shell::gpu::{OFFSCREEN_FORMAT, Renderer};
 
