@@ -170,6 +170,7 @@ pub(crate) struct OpusStream {
     position: usize,
     /// A packet a seek landed in, returned by the next decode.
     pending: Option<Vec<Frame>>,
+    failed: bool,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -190,6 +191,7 @@ impl OpusStream {
             frames,
             position: 0,
             pending: None,
+            failed: false,
         })
     }
 
@@ -240,7 +242,8 @@ impl kira::sound::streaming::Decoder for OpusStream {
         if let Some(chunk) = self.pending.take() {
             return Ok(chunk);
         }
-        self.next_frames().map_err(io_error)
+        self.next_frames()
+            .map_err(|error| crate::stream::report(&mut self.failed, error))
     }
 
     /// Restarts from the beginning and decodes up to `index`: Opus needs the packets before a point to decode it
@@ -490,6 +493,35 @@ mod tests {
             page[22..26].copy_from_slice(&sum.to_le_bytes());
             at = end;
         }
+    }
+
+    #[test]
+    fn a_damaged_packet_ends_streamed_music_with_a_report() {
+        // The third page holds the sound. Its packets are under 255 bytes, so each has one entry.
+        let page = MONO
+            .windows(4)
+            .enumerate()
+            .filter(|(_, tag)| *tag == b"OggS")
+            .nth(2)
+            .unwrap()
+            .0;
+        let table = &MONO[page + 27..page + 27 + usize::from(MONO[page + 26])];
+        assert!(table.iter().all(|&length| length < 255));
+        let packet =
+            page + 27 + table.len() + table[..13].iter().copied().map(usize::from).sum::<usize>();
+        // A packet that says it holds a stated number of frames, and then that there are none.
+        let mut bytes = MONO.to_vec();
+        bytes[packet] |= 3;
+        bytes[packet + 1] = 0;
+        seal(&mut bytes);
+        let mut stream = OpusStream::new(ClipBytes::from(Arc::<[u8]>::from(bytes))).unwrap();
+        let mut played = 0;
+        while let Ok(frames) = stream.decode() {
+            assert!(!stream.failed && !frames.is_empty());
+            played += frames.len();
+        }
+        assert!(stream.failed);
+        assert!((1..24_000).contains(&played), "{played}");
     }
 
     #[test]

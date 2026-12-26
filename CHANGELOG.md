@@ -247,6 +247,7 @@ change a JSON key.
   used to go on and return a black picture.
 - Memory that the device refuses for instance groups, morph poses or canvas quads no longer panics. The run ends with the
   same message as for a mesh.
+- Outside browsers, the log now says why streamed music stopped when its file is damaged.
 
 ## [0.3.26] - 2026-12-26
 

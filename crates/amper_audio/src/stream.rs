@@ -56,6 +56,7 @@ pub(crate) struct ClipStream {
     position: usize,
     /// A packet a seek landed in, returned by the next decode.
     pending: Option<Vec<Frame>>,
+    failed: bool,
 }
 
 impl ClipStream {
@@ -66,6 +67,7 @@ impl ClipStream {
             samples: Vec::new(),
             position: 0,
             pending: None,
+            failed: false,
         })
     }
 
@@ -106,6 +108,14 @@ impl ClipStream {
     }
 }
 
+/// Logs the first error of a stream. It ends the sound, but Kira can ask again until it has stopped.
+pub(crate) fn report(failed: &mut bool, error: Error) -> std::io::Error {
+    if !std::mem::replace(failed, true) {
+        log::warn!("streamed audio stopped: {error}");
+    }
+    io_error(error)
+}
+
 fn io_error(error: Error) -> std::io::Error {
     std::io::Error::other(error.to_string())
 }
@@ -125,7 +135,8 @@ impl kira::sound::streaming::Decoder for ClipStream {
         if let Some(chunk) = self.pending.take() {
             return Ok(chunk);
         }
-        self.next_frames().map_err(io_error)
+        self.next_frames()
+            .map_err(|error| report(&mut self.failed, error))
     }
 
     /// Opens the clip again and decodes up to `index`. Music seeks are rare: a loop returns to the start.
