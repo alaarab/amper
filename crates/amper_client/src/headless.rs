@@ -3145,8 +3145,8 @@ mod tests {
         id: ModelId,
         budget: Option<usize>,
         show: Show,
-        /// Another model the scene draws after `id`.
-        also: Option<ModelId>,
+        /// Another model, which the scene draws before `id`.
+        first: Option<ModelId>,
         uploaded: bool,
     }
 
@@ -3167,6 +3167,9 @@ mod tests {
                 cx.render.set_upload_budget(bytes);
             }
             self.uploaded = cx.render.uploaded(cx.assets, self.id);
+            if let Some(first) = self.first {
+                cx.scene.mesh(first, Affine3A::IDENTITY, &Look::default());
+            }
             let view = TargetView {
                 view: Mat4::IDENTITY,
                 projection: Mat4::IDENTITY,
@@ -3180,9 +3183,7 @@ mod tests {
                 Show::Scene => &mut *cx.scene,
                 Show::Portrait => cx.render_target(TargetId(0), [8, 8], view),
             };
-            for id in [Some(self.id), self.also].into_iter().flatten() {
-                scene.mesh(id, Affine3A::IDENTITY, &Look::default());
-            }
+            scene.mesh(self.id, Affine3A::IDENTITY, &Look::default());
         }
         fn ui(&mut self, _: &mut UiCx<'_>) {}
     }
@@ -3204,7 +3205,7 @@ mod tests {
                     id,
                     budget,
                     show,
-                    also: None,
+                    first: None,
                     uploaded: false,
                 })
             },
@@ -3272,14 +3273,43 @@ mod tests {
     fn large_models_drawn_together_upload_one_after_the_other() -> Result<(), Error> {
         let mut client = large(Some(4 * MIB), Show::Scene)?;
         let assets = client.runtime.assets_mut();
-        let second = assets.reserve_terrain()?;
-        assets.publish_terrain(second, large_model([20, 40, 220, 255]));
-        client.game().also = Some(second);
-        client.step(7);
-        // The frame that takes the meshes of the first begins the second.
+        let first = assets.reserve_terrain()?;
+        assets.publish_terrain(first, large_model([20, 40, 220, 255]));
+        client.game().first = Some(first);
+        client.step(4);
+        // Its vertices leave main memory once all of a model is uploaded.
+        let whole = |client: &Headless<Large>, id| {
+            let model = client.assets().model(id).unwrap();
+            model.meshes[0].primitives[0].vertices.is_empty()
+        };
+        let id = client.game().id;
+        assert_eq!(model_uploads(&client), [0, 0, 0, 1]);
+        assert!(whole(&client, first) && !whole(&client, id));
+        // The frame that took the meshes of the first began the second.
+        assert!(client.assets().pixels_released(id));
+        client.step(3);
         assert_eq!(model_uploads(&client), [0, 0, 0, 1, 0, 0, 1]);
+        assert!(whole(&client, id));
         assert_eq!(client.assets().cpu_texture_bytes(), 0);
         Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn small_uploads_in_every_frame_do_not_hold_up_a_large_model() -> Result<(), Error> {
+        // The smallest budget: any other upload uses it up.
+        let mut client = large(Some(1), Show::Ahead)?;
+        let changing = client.runtime.assets_mut().reserve_terrain()?;
+        client.game().first = Some(changing);
+        for _ in 0..30 {
+            let assets = client.runtime.assets_mut();
+            assets.publish_terrain(changing, still(scene_model()));
+            client.step(1);
+            if client.game().uploaded {
+                return Ok(());
+            }
+        }
+        panic!("the large model waits behind the small ones");
     }
 
     #[cfg(target_os = "linux")]
