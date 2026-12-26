@@ -1499,6 +1499,8 @@ struct Placed {
     tint: Rgba,
     foreground: Option<Rgba>,
     mask: Option<Mask>,
+    /// How many of the elements that follow are inside this one.
+    inside: usize,
 }
 
 /// Something a finger can land on, copied out of the layout for a browser event that comes
@@ -1668,8 +1670,10 @@ impl Placement<'_> {
                 .or(spec.visual.selected_colour.filter(|_| instance.selected))
                 .or_else(|| spec.visual.explicit_colour.then_some(spec.visual.colour))
                 .or(parent.foreground),
+            inside: 0,
         };
-        if self.out.len() < self.out.capacity() {
+        let slot = self.out.len();
+        if slot < self.out.capacity() {
             self.out.push(placed);
         }
 
@@ -1698,6 +1702,10 @@ impl Placement<'_> {
             if let Some(&row) = screen.dom.tree.get_node_context(layout_id) {
                 self.walk(screen, row, child, offset);
             }
+        }
+        let inside = self.out.len().saturating_sub(slot + 1);
+        if let Some(placed) = self.out.get_mut(slot) {
+            placed.inside = inside;
         }
     }
 }
@@ -1738,6 +1746,9 @@ pub struct Ui {
     #[cfg(feature = "dev")]
     previews: Vec<crate::draw::Instance>,
     placed: Vec<Placed>,
+    /// Scrollbars waiting for their content to be painted, each with the place in its screen
+    /// where that content ends.
+    scrollbars: Vec<(usize, Placed)>,
     renderer: Option<Renderer>,
     target: wgpu::TextureFormat,
     world_range: Range<u32>,
@@ -1808,6 +1819,7 @@ impl Default for Ui {
             #[cfg(feature = "dev")]
             previews: Vec::new(),
             placed: Vec::with_capacity(8192),
+            scrollbars: Vec::new(),
             renderer: None,
             target: wgpu::TextureFormat::Rgba8UnormSrgb,
             world_range: 0..0,
@@ -2876,6 +2888,7 @@ impl Ui {
                 tint: [1.0; 4],
                 foreground: None,
                 mask: None,
+                inside: 0,
             };
             Placement {
                 window: safe.size,
@@ -2970,7 +2983,11 @@ impl Ui {
         let now = self.time.now;
         let focus_screen = self.focus_screen();
         for group in self.placed.chunk_by(|a, b| a.screen == b.screen) {
-            for placed in group {
+            for (index, placed) in group.iter().enumerate() {
+                // A scrollbar lies over its own content and under whatever comes after it.
+                while let Some((_, bar)) = self.scrollbars.pop_if(|(end, _)| *end <= index) {
+                    paint_scrollbar(&self.screens, bar, &mut self.paint);
+                }
                 // Text is laid out at its own screen's scale.
                 let scale = self.screen_scale(placed.screen).unwrap();
                 let screen = self
@@ -2980,6 +2997,9 @@ impl Ui {
                     .1;
                 let instance = &mut screen.dom.instances[placed.i];
                 let spec = &screen.doc.nodes[instance.def];
+                if spec.scrollbar && spec.kind.scrolls() {
+                    self.scrollbars.push((index + 1 + placed.inside, *placed));
+                }
                 self.paint.mask = placed.mask;
                 self.paint.rotation = placed.rotation;
                 self.paint.clip = placed.clip;
@@ -3373,39 +3393,8 @@ impl Ui {
                     }
                 }
             }
-            // Draw after content, below any higher screen.
-            for p in group {
-                let screen = self.screens.get_index(p.screen.0 as usize).unwrap().1;
-                let inst = &screen.dom.instances[p.i];
-                let spec = &screen.doc.nodes[inst.def];
-                if !spec.scrollbar || !spec.kind.scrolls() {
-                    continue;
-                }
-                let layout = screen.dom.tree.layout(inst.node).unwrap();
-                let height = layout.size.height;
-                let range = if spec.row_height.is_some() {
-                    inst.content_extent - height
-                } else {
-                    layout.scroll_height()
-                };
-                if range <= 0. {
-                    continue;
-                }
-                let h = (p.rect.size.y * height / (height + range))
-                    .max(12. * p.scale)
-                    .min(p.rect.size.y);
-                let y = (p.rect.size.y - h) * (inst.scroll / range).clamp(0., 1.);
-                self.paint.clip = p.clip;
-                self.paint.rotation = p.rotation;
-                self.paint.mask = p.mask;
-                self.paint.local_clip = None;
-                let width = (4. * p.scale).max(2.);
-                let at = p.rect.min + Vec2::new(p.rect.size.x - width, y);
-                self.paint.add(
-                    Rect::new(at, Vec2::new(width, h)),
-                    alpha(spec.visual.colour, p.opacity * 0.8),
-                    Brush::SOLID,
-                );
+            for (_, bar) in self.scrollbars.drain(..).rev() {
+                paint_scrollbar(&self.screens, bar, &mut self.paint);
             }
         }
         self.paint.clip = viewport;
@@ -4682,6 +4671,38 @@ impl Ui {
     }
 }
 
+/// Paints how far `p` is scrolled along its right edge, when there is more than it shows.
+fn paint_scrollbar(screens: &IdMap<String, Screen>, p: Placed, paint: &mut Paint) {
+    let screen = screens.get_index(p.screen.0 as usize).unwrap().1;
+    let instance = &screen.dom.instances[p.i];
+    let spec = &screen.doc.nodes[instance.def];
+    let layout = screen.dom.tree.layout(instance.node).unwrap();
+    let height = layout.size.height;
+    let range = if spec.row_height.is_some() {
+        instance.content_extent - height
+    } else {
+        layout.scroll_height()
+    };
+    if range <= 0. {
+        return;
+    }
+    let bar = (p.rect.size.y * height / (height + range))
+        .max(12. * p.scale)
+        .min(p.rect.size.y);
+    let y = (p.rect.size.y - bar) * (instance.scroll / range).clamp(0., 1.);
+    paint.clip = p.clip;
+    paint.rotation = p.rotation;
+    paint.mask = p.mask;
+    paint.local_clip = None;
+    let width = (4. * p.scale).max(2.);
+    let at = p.rect.min + Vec2::new(p.rect.size.x - width, y);
+    paint.add(
+        Rect::new(at, Vec2::new(width, bar)),
+        alpha(spec.visual.colour, p.opacity * 0.8),
+        Brush::SOLID,
+    );
+}
+
 fn paint_edit(
     paint: &mut Paint,
     run: &Run,
@@ -5338,6 +5359,42 @@ mod skin_tests {
         frame(&mut plain, 0.1);
         frame(&mut plain, 0.2);
         assert_eq!(rect(&plain, id, "long").min.y, -40.);
+    }
+
+    #[test]
+    fn scrollbars_lie_over_their_list_and_under_what_comes_later() {
+        // An outer list that starts with an inner one, then a panel over both.
+        let (mut ui, _) = fixture(
+            r#"{"box":{"style":{"size":[400,300]},"children":[
+{"scroll":{"scrollbar":true,"style":{"size":[200,100],"colour":[1,0,0,1]},"children":[
+{"scroll":{"scrollbar":true,"style":{"size":[100,50],"shrink":0,"colour":[0,0,1,1]},"children":[
+{"box":{"style":{"size":[90,200],"shrink":0,"background":[0,1,1,1]}}}]}},
+{"box":{"style":{"size":[150,600],"shrink":0,"background":[0,1,0,1]}}}]}},
+{"box":{"style":{"position":"absolute","left":0,"top":0,"size":[400,300],"background":[1,1,1,1]}}}]}}"#,
+        );
+        frame(&mut ui, 0.);
+        let order: Vec<_> = ui
+            .paint
+            .instances
+            .iter()
+            .map(|quad| quad.colour().map(|part| part > 0.5))
+            .collect();
+        let at = |r, g, b| {
+            let found: Vec<_> = (0..order.len())
+                .filter(|&i| order[i][..3] == [r, g, b])
+                .collect();
+            assert_eq!(found.len(), 1, "{order:?}");
+            found[0]
+        };
+        let painted = [
+            at(false, true, true),
+            at(false, false, true),
+            at(false, true, false),
+            at(true, false, false),
+            at(true, true, true),
+        ];
+        assert!(painted.is_sorted(), "{painted:?}");
+        assert!(ui.scrollbars.is_empty());
     }
 
     #[test]
