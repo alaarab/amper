@@ -1263,6 +1263,8 @@ struct MaterialVariants {
     /// The browser's work on `diffusion`.
     compile: std::sync::Mutex<Compile>,
     debug: OnceLock<Option<RenderPipeline>>,
+    /// The same for mirrored draws, made when the first one appears.
+    mirrored: OnceLock<SharedMaterialVariants>,
 }
 
 impl MaterialVariants {
@@ -1280,7 +1282,17 @@ impl MaterialVariants {
             diffusion: OnceLock::new(),
             compile: Default::default(),
             debug: OnceLock::new(),
+            mirrored: OnceLock::new(),
         }
+    }
+
+    /// The variants of mirrored draws, which the solid and the cut-out twin share like these.
+    fn mirrored(&self) -> &SharedMaterialVariants {
+        self.mirrored.get_or_init(|| {
+            let variants = self.unbuilt();
+            let _ = variants.on_use.set(());
+            SharedMaterialVariants::new(variants)
+        })
     }
 
     fn create(
@@ -1388,6 +1400,7 @@ impl Pipeline {
                     diffusion: OnceLock::new(),
                     compile: Default::default(),
                     debug: OnceLock::new(),
+                    mirrored: OnceLock::new(),
                 })
             });
         Self {
@@ -1413,11 +1426,7 @@ impl Pipeline {
             Self {
                 state: self.state.clone(),
                 gpu: LazyPipeline::deferred(build),
-                variants: self.variants.as_ref().map(|variants| {
-                    let variants = variants.unbuilt();
-                    let _ = variants.on_use.set(());
-                    SharedMaterialVariants::new(variants)
-                }),
+                variants: self.variants.as_ref().map(|v| v.mirrored().clone()),
                 front_face: FrontFace::Cw,
                 mirror: None,
             }
@@ -5664,20 +5673,31 @@ mod tests {
     fn a_solid_program_adds_only_its_main_pipelines() -> Result<(), Error> {
         let (device, queue) = device()?;
         let [stock, mask, _] = family();
-        let built = |modules: &[MaterialModule]| -> Result<_, Error> {
+        let built = |modules: &[MaterialModule], mirrored: bool| -> Result<_, Error> {
             let gpu = GpuCx::new(&device, &queue);
+            let ctx = crate::pipeline_stats::PipelineCtx::new(&device, &gpu.collector);
             let layouts = Layouts::new(&device, false);
             let mut cache = ProgramCache::default();
             for module in modules {
-                Program::with_textures(&gpu, &layouts, &format(), module, vec![], &mut cache)?
-                    .validate_variants(&gpu, &format());
+                let program =
+                    Program::with_textures(&gpu, &layouts, &format(), module, vec![], &mut cache)?;
+                program.validate_variants(&gpu, &format());
+                for pipeline in program.pipelines.iter().filter(|_| mirrored) {
+                    let pipeline = pipeline.facing(true);
+                    pipeline.gpu.get();
+                    pipeline.debug(ctx, &format());
+                    pipeline.target(&device, &format(), &gpu.collector, None);
+                    pipeline.diffusion(ctx, &format());
+                }
             }
             Ok(gpu.collector.counts().materials)
         };
-        let shared = built(&[stock.clone(), mask.clone()])?;
+        let shared = built(&[stock.clone(), mask.clone()], false)?;
         // The opaque pass and the depth and normal pass. Target, scatter and debug are shared.
         for modules in [[stock.clone().solid(), mask.clone()], [mask, stock.solid()]] {
-            assert_eq!(built(&modules)?, shared + 2);
+            assert_eq!(built(&modules, false)?, shared + 2);
+            // Mirrored draws need each of them once more, and share the same ones.
+            assert_eq!(built(&modules, true)?, 2 * (shared + 2));
         }
         Ok(())
     }
