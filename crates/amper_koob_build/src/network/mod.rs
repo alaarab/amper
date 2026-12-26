@@ -180,30 +180,12 @@ impl<'a> Generator<'a> {
                 .clone()
                 .ok_or_else(|| format!("recursive network type {name}"));
         }
-        if !identifier(name)
-            || matches!(
-                name,
-                "Id" | "NetId"
-                    | "Tick"
-                    | "Option"
-                    | "ArrayVec"
-                    | "String"
-                    | "Result"
-                    | "Self"
-                    | "KoobNetwork"
-                    | "Default"
-                    | "TryFrom"
-                    | "From"
-                    | "Vec"
-                    | "amper_core"
-                    | "amper_koob"
-                    | "amper_derive"
-                    | "values"
-                    | "COMPATIBILITY"
-            )
-        {
-            return Err(format!("unsupported network type name {name}"));
+        if name.contains('<') {
+            return Err(format!(
+                "{name} has type parameters, so declare a type without them for the network"
+            ));
         }
+        usable(name, name, TYPES)?;
         if let Some(why) = self.table.ambiguous(name) {
             return Err(why);
         }
@@ -218,9 +200,9 @@ impl<'a> Generator<'a> {
         };
         let mut types = Vec::new();
         for (field, codes) in &record.fields {
-            if !identifier(field) {
-                return Err(format!("unsupported Rust name {name}.{field}"));
-            }
+            // A case stands behind the name of its enum, where it hides nothing.
+            let taken = if record.cases { "" } else { FIELDS };
+            usable(&format!("{name}.{field}"), field, taken)?;
             let mut group = Vec::new();
             for &code in codes {
                 let ty = self
@@ -272,11 +254,39 @@ fn indent(source: &str) -> String {
     out
 }
 
-fn identifier(name: &str) -> bool {
-    const RESERVED: &str = "as break const continue crate else enum extern false fn for if impl in let loop match mod move mut pub ref return self Self static struct super trait true type unsafe use where while async await dyn abstract become box do final macro override priv typeof unsized virtual yield try gen _";
+/// Words that Rust reads as something else.
+const RESERVED: &str = "as break const continue crate else enum extern false fn for if impl in let loop match mod move mut pub ref return self Self static struct super trait true type unsafe use where while async await dyn abstract become box do final macro override priv typeof unsized virtual yield try gen _";
+/// Types that would hide those the generated code uses, or that `amper_derive` knows by name.
+const TYPES: &str = "i8 i16 i32 i64 i128 isize u8 u16 u32 u64 u128 usize f32 f64 bool char str std Id NetId Tick Option ArrayVec String Result KoobNetwork Default TryFrom From Vec amper_core amper_koob amper_derive values COMPATIBILITY";
+/// `let NAME = ...` compares with these instead of making a variable.
+const FIELDS: &str = "None Some Ok Err COMPATIBILITY";
+
+fn word(list: &str, name: &str) -> bool {
+    list.split_whitespace().any(|word| word == name)
+}
+
+fn plain(name: &str) -> bool {
     name.starts_with(|c: char| c == '_' || c.is_ascii_alphabetic())
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-        && !RESERVED.split_whitespace().any(|word| word == name)
+}
+
+fn identifier(name: &str) -> bool {
+    plain(name) && !word(RESERVED, name)
+}
+
+/// Whether a name of the rules can be one in the generated code. `whole` is how an error calls it.
+fn usable(whole: &str, name: &str, taken: &str) -> Result<(), String> {
+    if !plain(name) {
+        return Err(format!(
+            "{whole} becomes a name in Rust, so it can only have letters from a to z, digits and _"
+        ));
+    }
+    if word(RESERVED, name) || word(taken, name) {
+        return Err(format!(
+            "{name} already means something in Rust, so give {whole} another name in the rules"
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -337,6 +347,43 @@ mod tests {
                 .unwrap_err(),
             "rules/order.koob: the rules declare no type Ordr, check the names for `network` \
              in the build script"
+        );
+    }
+
+    #[test]
+    fn names_that_rust_cannot_have_are_refused_with_what_to_do() {
+        let error = |name: &str, cases, field: &str| {
+            let table = Table::of("", &[(name, cases, &[(field, &[0])])]);
+            let error = Network::new("rules", &[name]).generate(&table).err()?;
+            Some(error.strip_prefix("rules/order.koob: ").unwrap().to_owned())
+        };
+        for name in [
+            "u64", "i64", "bool", "f32", "str", "std", "Vec", "Self", "Option",
+        ] {
+            assert_eq!(
+                error(name, false, "x").unwrap(),
+                format!(
+                    "{name} already means something in Rust, so give {name} another name in the rules"
+                )
+            );
+        }
+        for field in ["None", "Some", "COMPATIBILITY", "move", "self"] {
+            assert_eq!(
+                error("Order", false, field).unwrap(),
+                format!(
+                    "{field} already means something in Rust, so give Order.{field} another name in the rules"
+                )
+            );
+        }
+        assert_eq!(error("Order", true, "None"), None);
+        assert!(error("Order", true, "Self").is_some());
+        assert_eq!(
+            error("Order", true, "walk fast").unwrap(),
+            "Order.walk fast becomes a name in Rust, so it can only have letters from a to z, digits and _"
+        );
+        assert_eq!(
+            error("Box<int>", false, "x").unwrap(),
+            "Box<int> has type parameters, so declare a type without them for the network"
         );
     }
 
