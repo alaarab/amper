@@ -38,7 +38,8 @@ for rev in "$@"; do
   git worktree remove --force "$work/old"
 done
 
-(cd ci/ios-autofill && xcodegen generate --quiet --project "$work" --project-root .)
+cp -R ci/ios-autofill "$work/check"
+(cd "$work/check" && xcodegen generate --quiet)
 read -r runtime device < <(xcrun simctl list runtimes available -j | python3 -c '
 import json, re, sys
 rs = [r for r in json.load(sys.stdin)["runtimes"] if r["platform"] == "iOS"]
@@ -48,10 +49,10 @@ print(r["identifier"], phones[-1])')
 udid=$(xcrun simctl create "amper-autofill-$$" "$device" "$runtime")
 echo "simulator $udid ($device, $runtime)" | tee "$out/device.txt"
 xcrun simctl bootstatus "$udid" -b >/dev/null
-nice -n 19 xcodebuild build-for-testing -project "$work/AutofillCheck.xcodeproj" -scheme AutofillCheck \
+nice -n 19 xcodebuild build-for-testing -project "$work/check/AutofillCheck.xcodeproj" -scheme AutofillCheck \
   -destination "id=$udid" -derivedDataPath "$work/derived" > "$out/build-vault.txt" 2>&1 || { grep -E 'error:|FAILED' "$out/build-vault.txt" | head -20; exit 1; }
 check() {
-  TEST_RUNNER_AUTOFILL_OUT=$2 xcodebuild test-without-building -project "$work/AutofillCheck.xcodeproj" \
+  TEST_RUNNER_AUTOFILL_OUT=$2 xcodebuild test-without-building -project "$work/check/AutofillCheck.xcodeproj" \
     -scheme AutofillCheck -destination "id=$udid" -derivedDataPath "$work/derived" \
     -parallel-testing-enabled NO "-only-testing:AutofillUITests/AutofillTests/$1" >> "$2/test.txt" 2>&1
 }
