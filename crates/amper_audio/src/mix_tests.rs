@@ -261,6 +261,51 @@ fn a_rig_cue_starts_at_its_real_gain_and_pan() {
 }
 
 #[test]
+fn a_clip_with_samples_that_are_not_numbers_does_not_silence_its_bus() {
+    // 32-bit float WAV: 256 mono frames of 0.25, some of them NaN or infinite.
+    let mut samples = [0.25_f32; 256];
+    samples[10] = f32::NAN;
+    samples[11] = f32::INFINITY;
+    samples[12] = f32::NEG_INFINITY;
+    let mut wave = b"RIFF".to_vec();
+    wave.extend(1060_u32.to_le_bytes());
+    wave.extend(b"WAVEfmt \x10\0\0\0\x03\0\x01\0");
+    wave.extend(48_000_u32.to_le_bytes());
+    wave.extend(192_000_u32.to_le_bytes());
+    wave.extend(b"\x04\0\x20\0data");
+    wave.extend(1024_u32.to_le_bytes());
+    wave.extend(samples.iter().flat_map(|sample| sample.to_le_bytes()));
+
+    let mut audio = Audio::with_capacity(4);
+    audio
+        .register_bus(BusSpec::new("radio").low_pass_hz(2000.))
+        .unwrap();
+    audio.enable_output().unwrap();
+    let bank = br#"{
+        "damaged":{"files":["damaged.wav"],"bus":"radio"},
+        "good":{"files":["good.wav"],"bus":"radio","loop":true}
+    }"#;
+    audio
+        .load_bank_with(&DataPath::from_bytes("bank.json", &bank[..], 0), |file| {
+            Ok(if file.ends_with("damaged.wav") {
+                wave.clone().into()
+            } else {
+                level_wave(192)
+            })
+        })
+        .unwrap();
+    play(&mut audio, "damaged", Emit::Ui);
+    for _ in 0..3 {
+        assert!(render(&mut audio).iter().all(|sample| sample.is_finite()));
+    }
+    play(&mut audio, "good", Emit::Ui);
+    for _ in 0..3 {
+        render(&mut audio);
+    }
+    assert!(render(&mut audio)[255] > 0.1);
+}
+
+#[test]
 fn rig_cues_played_while_minimized_do_not_sound_together_afterwards() {
     let mut audio = rendered(
         4,

@@ -101,6 +101,8 @@ change a JSON key.
   there, `Audio::has_output` is false until a device plays, and one-shots return no voice until then.
 - One-shots played on a rig while the window is minimized no longer fill the voices and sound all at once when it is
   shown again.
+- A sound clip with samples that are not numbers no longer silences its bus until the game is started again. Those
+  samples are silent.
 - Returning to the visible quality while a confirmed change waits now starts a trial that can expire.
 - Selecting presets in quick succession now applies the last preset's quality settings.
 - Render scale stays at its current value until the new quality takes effect.

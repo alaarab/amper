@@ -3,7 +3,7 @@
 //! A seek opens the clip again. A decoder that keeps its state over a seek overlaps the last block it saw with
 //! the first one after it, so a loop of a lapped codec such as Vorbis would start late and with a gap.
 
-use crate::bank::{ClipBytes, probe};
+use crate::bank::{ClipBytes, finite, probe};
 use amper_client_core::Error;
 use kira::Frame;
 use symphonia::core::{
@@ -91,7 +91,7 @@ impl ClipStream {
                 let frames: Vec<Frame> = self
                     .samples
                     .chunks_exact(channels)
-                    .map(|frame| Frame::new(frame[0], frame[channels - 1]))
+                    .map(|frame| Frame::new(finite(frame[0]), finite(frame[channels - 1])))
                     .collect();
                 self.position += frames.len();
                 return Ok(frames);
