@@ -51,7 +51,7 @@ fn legs() -> Model {
         sample_count: 3,
         tracks,
     };
-    let shifted = |x| {
+    let shifted = |x: f32| {
         vec![
             still(3, Vec3::X * (0.1 + x)),
             still(7, Vec3::X * (-0.1 + x)),
