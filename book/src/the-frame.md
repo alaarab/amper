@@ -357,6 +357,8 @@ For a three-frame freeze at 60 Hz, request
 `cx.timelines.hold_layer(PresentationLayer::Animation, HitStop { seconds: 0.05, scale: 0.0 })`.
 Repeat for `Vfx` or `Simulation` as needed. Use scale 0.25 for quarter speed.
 Each request returns false for invalid parameters or exhausted hit-stop limits.
+To slow one rig, use `cx.timelines.hold(TimelineId::Rig(rig), stop)`.
+The clock keeps its history until the rig is removed and leaves world time unchanged.
 
 Animation and VFX ages consume their layer automatically. The slowest local or
 layer hold wins during overlap. VFX release cleanup still uses real time.
