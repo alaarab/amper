@@ -9,7 +9,8 @@ use amper_assets::{
 use amper_client_core::{Error, PaletteArena};
 use amper_render::{
     FrameGpu, GpuCx, Look, MaterialModule, MaterialPass, MaterialPhase, ModelId, Preset,
-    RenderSetup, Renderer, Scene, SceneOverlays, pipeline_stats::PipelineCollector, wgpu::*,
+    RenderSetup, Renderer, Scene, SceneOverlays, StaticWorldDesc,
+    pipeline_stats::PipelineCollector, wgpu::*,
 };
 use glam::{Affine3A, Mat4, Vec3, camera::rh};
 use pollster::block_on;
@@ -497,6 +498,55 @@ fn the_sky_looks_the_same_drawn_before_or_after() -> Result<(), Error> {
         let (image, last) = picture(Some((after, distant)))?;
         assert!(!last, "{preset:?}: at the far plane");
         assert!(image != empty, "{preset:?}: the sky covers the far quad");
+    }
+    Ok(())
+}
+
+/// Scattered placements and a static world are measured on ways of their own.
+#[test]
+fn scattered_and_static_parts_at_the_far_plane_keep_the_sky_first() -> Result<(), Error> {
+    use amper_render::multimesh::{MultiMesh, Placement};
+    const PART: ModelId = ModelId(0xff54);
+    let (device, queue) = device()?;
+    let gpu = GpuCx::new(&device, &queue);
+    // The eye stands at 4, so the far plane lies at -96.
+    let at = |z: f32| {
+        let size = Vec3::new(1.0 - z, 1.0 - z, 1.0);
+        Affine3A::from_scale_rotation_translation(size, glam::Quat::IDENTITY, Vec3::Z * z)
+    };
+    let [near, distant, beyond] = [0.0, -95.8, -300.0].map(at);
+    let mut setup = base_setup();
+    setup.register_model(PART, quad());
+    setup.set_material_module(PART, MaterialModule::stock_opaque());
+    let worlds = [near, distant].map(|root| {
+        setup.build_static_world(&StaticWorldDesc {
+            meshes: vec![(PART, root, Look::default())],
+        })
+    });
+    let sky = amper_render::sky::Sky::default().load(|_| unreachable!())?;
+    let projection = rh::proj::directx::perspective(1.2, 1.0, 0.1, 100.0);
+    let mut renderer = Renderer::new(&gpu, FORMAT, Preset::High, &setup)?;
+    let mut picture = |fill: &dyn Fn(&mut Scene)| -> Result<(Vec<u8>, bool), Error> {
+        let mut scene = Scene::default();
+        scene.set_sky(&sky);
+        fill(&mut scene);
+        let image = capture_through(&gpu, &mut renderer, &scene, projection)?;
+        Ok((image, renderer.drew_sky_last()))
+    };
+    // The bake of the first frame may finish later than its picture.
+    picture(&|_| {})?;
+    let (empty, _) = picture(&|_| {})?;
+    for (root, world, waits) in [(near, worlds[0], true), (distant, worlds[1], false)] {
+        let (image, last) = picture(&|scene| scene.set_world(world))?;
+        assert!(image != empty, "static, sky last: {waits}");
+        assert_eq!(last, waits, "static");
+        // The group beyond the far plane comes first and is not drawn, so it does not count.
+        let (image, last) = picture(&|scene| {
+            let places = [beyond, root].map(|root| Placement::new(root, [1.0; 4], [0.0; 4]));
+            Arc::new(MultiMesh::new(places, 1.0, 1.5, 0.0)).submit(scene, PART, [0.0; 3], None);
+        })?;
+        assert!(image != empty, "scattered, sky last: {waits}");
+        assert_eq!(last, waits, "scattered");
     }
     Ok(())
 }
