@@ -438,6 +438,72 @@ fn registered_cells_use_padded_draw_distance_and_still_cast_shadows() -> Result<
 }
 
 #[test]
+fn alternating_windings_share_shadow_draws_per_cascade() -> Result<(), Error> {
+    let mut setup = setup();
+    setup.register_model(SLAB, square(0.3));
+    let mut slab = caster();
+    slab.passes[1].fragment = Some("tint");
+    setup.set_material_module(SLAB, slab);
+    let mut stage = Stage::new(&setup)?;
+    let mut scene = Scene::default();
+    scene.mesh(GROUND, Affine3A::IDENTITY, &Look::default());
+    // Off screen so every slab draw is a shadow draw.
+    let place = at(-2., 0.);
+    let mirror = Affine3A::from_scale(Vec3::new(-1., 1., 1.));
+    let pair = |scene: &mut Scene| {
+        scene.mesh(SLAB, place, &Look::default());
+        scene.mesh(SLAB, place * mirror, &Look::default());
+    };
+    pair(&mut scene);
+    let reference = stage.shoot(&scene, Vec3::ZERO)?;
+    assert!(reference.brightness(0., 0.15) < 150.);
+    for _ in 0..7 {
+        pair(&mut scene);
+    }
+    let repeated = stage.shoot(&scene, Vec3::ZERO)?;
+    assert_eq!(repeated.jobs, 17);
+    assert_eq!(repeated.draws, reference.draws);
+    assert_eq!(repeated.image, reference.image);
+
+    // The same material also draws colour. A third run must still win a tie.
+    let mut visible = Scene::default();
+    let red = look([1., 0., 0.]);
+    let blue = look([0., 0., 1.]);
+    let place = at(0., 0.);
+    visible.mesh(SLAB, place, &red);
+    visible.mesh(SLAB, place * mirror, &blue);
+    visible.mesh(SLAB, place, &red);
+    assert!(stage.shoot(&visible, Vec3::ZERO)?.brightness(0., 0.15) > 200.);
+    Ok(())
+}
+
+#[test]
+fn alternating_moving_slabs_share_one_velocity_draw() -> Result<(), Error> {
+    let mut setup = setup();
+    setup.register_model(SLAB, square(0.1));
+    setup.set_material_module(SLAB, tinted());
+    let mut stage = Stage::new(&setup)?;
+    let mut shoot = |step: f32| -> Result<usize, Error> {
+        let mut scene = Scene::default();
+        scene.set_camera_effects(amper_render::CameraEffects {
+            shutter_angle: 180.,
+            ..Default::default()
+        });
+        for i in 0..8 {
+            let sign = if i & 1 == 0 { 1. } else { -1. };
+            let root = at(step, 0.) * Affine3A::from_scale(Vec3::new(sign, 1., 1.));
+            scene.with_motion_id(i, |s| s.mesh(SLAB, root, &Look::default()));
+        }
+        assert_eq!(stage.shoot(&scene, Vec3::ZERO)?.jobs, 8);
+        Ok(stage.renderer.frame_stats().instanced_draws)
+    };
+    // Every colour run is one slab. Only the second frame has motion.
+    let first = shoot(0.)?;
+    assert_eq!(shoot(0.1)?, first + 1);
+    Ok(())
+}
+
+#[test]
 fn an_off_screen_caster_keeps_its_shadow_and_loses_only_its_colour_draw() -> Result<(), Error> {
     let caster = caster();
     let empty = render(&caster, None)?;

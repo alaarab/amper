@@ -667,11 +667,14 @@ impl Lens {
                     // Object-only blur leaves unnamed draws sharp; anti-aliasing still needs them.
                     bases: [base, old.base, u32::from(id.is_some()), 0],
                 });
+                // Velocity uses one unculled pipeline, but the current level
+                // still determines the index range.
+                let batch = without_winding(j.key);
                 match batches.last_mut() {
-                    Some((key, buffer, count)) if *key == j.key && *buffer == old.vertices => {
+                    Some((key, buffer, count)) if *key == batch && *buffer == old.vertices => {
                         *count += 1
                     }
-                    _ => batches.push((j.key, old.vertices.clone(), 1u32)),
+                    _ => batches.push((batch, old.vertices.clone(), 1u32)),
                 }
             }
             self.roots = roots;

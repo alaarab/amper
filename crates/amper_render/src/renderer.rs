@@ -5243,21 +5243,20 @@ impl Renderer {
         self.instance_data.clear();
         self.draws.clear();
         let mut warmed = Vec::new();
-        // A world override changes buffers. Keep both buffer and winding
-        // runs in submission order so depth ties still pick the same colour.
-        for jobs in self
-            .jobs
-            .chunk_by(|a, b| a.key == b.key && a.is_static() == b.is_static())
-        {
+        let programs = &self.programs;
+        let mut batch = |jobs: &[Job], program: usize, grouped: Option<bool>| {
             let key = jobs[0].key;
             let static_batch = jobs[0].is_static();
-            let (model, mesh, primitive, ..) = key;
-            let primitive = &self.models[&model].1.meshes[mesh].primitives[primitive];
-            let pipelines = &self.programs[primitive.program].pipelines;
-            let drawn = pipelines.iter().enumerate().filter(|(_, pipeline)| {
-                target.is_none() || pipeline.state.phase == MaterialPhase::Opaque
-            });
-            let program = primitive.program;
+            let material = &programs[program];
+            let drawn = material
+                .pipelines
+                .iter()
+                .enumerate()
+                .filter(|(_, pipeline)| {
+                    let state = &pipeline.state;
+                    (target.is_none() || state.phase == MaterialPhase::Opaque)
+                        && grouped.is_none_or(|only| group_shadow(material, state) == only)
+                });
             let draw = |pipeline: usize, state: &MaterialPass| Draw {
                 key,
                 program,
@@ -5290,7 +5289,7 @@ impl Renderer {
                         });
                     }
                 }
-                continue;
+                return;
             }
 
             // The distinct selections the batch's passes make, and which jobs each one takes.
@@ -5429,6 +5428,38 @@ impl Renderer {
                     } else {
                         self.draws.push(draw);
                     }
+                }
+            }
+        };
+
+        // A world override changes buffers. Keep both buffer and winding
+        // runs in submission order so depth ties still pick the same colour.
+        for group in self.jobs.chunk_by(|a, b| {
+            without_winding(a.key) == without_winding(b.key) && a.is_static() == b.is_static()
+        }) {
+            let (model, mesh, primitive, ..) = group[0].key;
+            let program = self.models[&model].1.meshes[mesh].primitives[primitive].program;
+            let material = &programs[program];
+            let runs = || group.chunk_by(|a, b| a.key.5 == b.key.5);
+            // A third run repeats a winding. Only then is it worth packing
+            // separate instances for depth passes whose order cannot show.
+            let split = cascades > 0
+                && !self.warming
+                && runs().nth(2).is_some()
+                && material
+                    .pipelines
+                    .iter()
+                    .any(|p| group_shadow(material, &p.state));
+            for run in runs() {
+                batch(run, program, split.then_some(false));
+            }
+            if split {
+                // The merge has finished with this storage.
+                let scratch = &mut self.dynamic_jobs;
+                for mirrored in [false, true] {
+                    scratch.clear();
+                    scratch.extend(group.iter().filter(|job| job.key.5 == mirrored));
+                    batch(scratch, program, Some(true));
                 }
             }
         }
@@ -5781,10 +5812,7 @@ impl Renderer {
         });
         pass.set_bind_group(1, material, &[]);
         pass.set_vertex_buffer(0, part.vertices.slice(..));
-        // The stock entry points take only vertex attributes, even in a module
-        // that also defines a custom entry point with an instance index.
-        let reads_index = program.reads_instance_index
-            && !matches!(pipeline.state.vertex, "mesh_vertex" | "shadow_vertex");
+        let reads_index = reads_instance_index(program, &pipeline.state);
         let (offset, first) = if self.first_instance && !reads_index {
             (0, draw.instance)
         } else {
@@ -6788,6 +6816,16 @@ impl Reads {
             _ => Self::InOrder,
         }
     }
+}
+
+// The stock entry points take only vertex attributes, even in a module
+// that also defines a custom entry point with an instance index.
+fn reads_instance_index(program: &Program, state: &MaterialPass) -> bool {
+    program.reads_instance_index && !matches!(state.vertex, "mesh_vertex" | "shadow_vertex")
+}
+
+fn group_shadow(program: &Program, state: &MaterialPass) -> bool {
+    Reads::of(state) == Reads::AnyOrder && !reads_instance_index(program, state)
 }
 
 /// Whether a pass only keeps the nearest depth. Passes like this give the same depth whatever
