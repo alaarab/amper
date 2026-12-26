@@ -216,19 +216,19 @@ fn number_step(scale: f32) -> f32 {
 /// frame. Equal numbers share one.
 #[derive(Default)]
 struct NumberRuns {
-    /// By value, plus sign and the bits of the layout scale, with the frame that last drew it.
-    shown: IdMap<(i64, bool, u32), (Run, u64)>,
+    /// By value, plus sign, font pixels and spacing, with the frame that last drew it.
+    shown: IdMap<(i64, bool, u16, u32), (Run, u64)>,
     /// Buffers of numbers that are gone, never more than numbers are shown.
     spare: Vec<Run>,
     frame: u64,
 }
 
 impl NumberRuns {
-    fn get(&mut self, value: i64, plus: bool, scale: f32) -> &mut Run {
+    fn get(&mut self, value: i64, plus: bool, font: u16, spacing: f32) -> &mut Run {
         let spare = &mut self.spare;
         let (run, frame) = self
             .shown
-            .entry((value, plus, scale.to_bits()))
+            .entry((value, plus, font, spacing.to_bits()))
             .or_insert_with(|| (spare.pop().unwrap_or_default(), 0));
         *frame = self.frame;
         run.digits_only = true;
@@ -645,18 +645,29 @@ impl WorldUi {
                         let wanted = scale * number.scale;
                         if wanted > 0. {
                             let step = scale * number_step(number.scale);
-                            let pixels = |scale| f32::from(text.font_pixels(&style.font, scale));
-                            let shrink = pixels(wanted) / pixels(step);
+                            let font = text.font_pixels(&style.font, step);
+                            let shrink =
+                                f32::from(text.font_pixels(&style.font, wanted)) / f32::from(font);
+                            // Spacing and effects shrink with the quads, even at the minimum size.
+                            let layout_scale = wanted / shrink;
+                            let spacing = f32::from_bits(style.font.spacing_bits) * layout_scale;
                             // The pop scales the quads too, so that a number has one font size.
                             let pop = pop * shrink;
-                            let run = self.numbers.get(number.value, options.plus, step);
-                            text.layout(usize::MAX - index, &style.font, step, None, &value, run);
+                            let run = self.numbers.get(number.value, options.plus, font, spacing);
+                            text.layout_pixels(
+                                usize::MAX - index,
+                                &style.font,
+                                (font, spacing),
+                                None,
+                                &value,
+                                run,
+                            );
                             let origin = anchor
                                 - Vec2::new(run.size.x * 0.5 * pop, rise + run.baseline() * pop);
                             text.draw_label_effects(
                                 run,
                                 origin.round(),
-                                wanted / shrink,
+                                layout_scale,
                                 pop,
                                 alpha(style.colour, opacity),
                                 style.effects,
@@ -1178,6 +1189,24 @@ mod tests {
             }
         }
         assert_eq!(text.cached_tiles(), tiles);
+    }
+
+    #[test]
+    fn number_spacing_follows_the_requested_scale_at_the_minimum_font_size() {
+        let (mut world, mut text) = themed(serde_json::json!({}));
+        let font = &mut world.theme_number.as_mut().unwrap().0.font;
+        font.size = 22;
+        font.min_text_px_bits = 40.0f32.to_bits();
+        font.spacing_bits = 8.0f32.to_bits();
+        let mut width = |scale| {
+            let quads = scaled_quads(&mut world, &mut text, &[(1_111_111_111, 0.5, None)], scale);
+            assert_eq!(quads.len(), 20);
+            world.numbers.shown.values().next().unwrap().0.size.x
+        };
+        let start = width(1.);
+        assert!((width(1.001) - start).abs() <= 1.);
+        // Same font step, but each of the nine gaps has grown by one pixel.
+        assert_eq!(width(1.125) - start, 9.);
     }
 
     #[test]

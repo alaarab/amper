@@ -1033,12 +1033,23 @@ impl Text {
         text: &str,
         run: &mut Run,
     ) {
-        let px = TextSize::new(
-            self.font_pixels(style, scale),
-            f32::from_bits(style.line_height_bits),
-        );
-        let width = width.map(|w| w.round().max(1.0));
+        let font = self.font_pixels(style, scale);
         let spacing = run.spacing(style) * scale;
+        self.layout_pixels(index, style, (font, spacing), width, text, run);
+    }
+
+    /// Lay out a run with independently scaled font size and letter spacing in pixels.
+    pub(crate) fn layout_pixels(
+        &mut self,
+        index: usize,
+        style: &FontStyle,
+        (font, spacing): (u16, f32),
+        width: Option<f32>,
+        text: &str,
+        run: &mut Run,
+    ) {
+        let px = TextSize::new(font, f32::from_bits(style.line_height_bits));
+        let width = width.map(|w| w.round().max(1.0));
         let key = (
             index,
             px,
