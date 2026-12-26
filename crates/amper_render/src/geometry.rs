@@ -699,6 +699,11 @@ impl Instance {
         }
     }
 
+    /// Where the instance stands, or `None` if joints place its vertices.
+    pub(crate) fn rigid_root(&self) -> Option<&[[f32; 4]; 3]> {
+        (self.palette == u32::MAX).then_some(&self.root)
+    }
+
     pub(crate) fn transform(&self) -> Mat4 {
         Mat4::from_cols(
             self.root[0].into(),
@@ -1501,7 +1506,18 @@ pub(crate) struct Program {
     pub can_occlude: bool,
     /// A custom vertex entry point may read `instance_index`.
     pub reads_instance_index: bool,
+    /// A shader graph places the vertices, also those of the stock entry points.
+    graph_vertex: bool,
     extra: Vec<TextureView>,
+}
+
+impl Program {
+    /// Whether the depth a shadow pass draws depends on nothing but the mesh, the place of the
+    /// instance and the light's view. A fragment stage reads the material, and other vertex
+    /// stages can read the time or the game's uniforms.
+    pub(crate) fn casts_plainly(&self, pass: &MaterialPass) -> bool {
+        !self.graph_vertex && pass.vertex == "shadow_vertex" && pass.fragment.is_none()
+    }
 }
 
 /// A slack that is negative or not a number is read as unbounded.
@@ -2898,6 +2914,7 @@ impl Program {
             material_layout: module.material_layout(),
             reach,
             reads_instance_index: module.source.contains("instance_index"),
+            graph_vertex: module.source.contains("fn amper_graph_vertex("),
             // Depth-fail stencil operations and through-wall passes can contribute
             // even when their entire bounds are behind a solid surface.
             can_occlude: !module.source.contains("frag_depth")

@@ -3109,6 +3109,203 @@ fn baked_diffuse_survives_a_shadowed_lamp_and_bloom() -> Result<(), Error> {
     Ok(())
 }
 
+/// A floor for lamp shadows. Stylized surfaces have a full base light, which would hide them.
+fn lamp_floor() -> amper_assets::Model {
+    let mut model = primitives::plane();
+    model.meshes[0].primitives[0].material = Some(0);
+    model.materials = vec![amper_assets::Material {
+        shading: amper_assets::Shading::Pbr,
+        base_color: [0.3, 0.3, 0.3, 1.],
+        metallic: 0.,
+        ..Default::default()
+    }];
+    model
+}
+
+#[test]
+fn lamp_shadows_are_drawn_again_only_where_something_changed() -> Result<(), Error> {
+    const WINDY: ModelId = ModelId(0xff48);
+    const CUTOUT: ModelId = ModelId(0xff49);
+    const GRAPH: ModelId = ModelId(0xff4b);
+    let (device, queue) = device()?;
+    let gpu = GpuCx::new(&device, &queue);
+    let mut setup = setup();
+    setup.post.ssao = None;
+    let caster = primitives::lit_material_shadowed([1.; 3]);
+    setup.register_model(GROUND, lamp_floor());
+    setup.set_material_module(GROUND, MaterialModule::stock_opaque());
+    setup.set_material_module(BALL, caster.clone());
+    setup.set_material_module(UNIT, caster.clone());
+    setup.register_model(WINDY, primitives::sphere(16, 8));
+    // Vertices that a shader graph places can move with time, behind the stock shadow entry point.
+    let mut graph = caster.clone();
+    graph
+        .source
+        .to_mut()
+        .push_str("\nfn amper_graph_vertex(v: Fragment) -> Fragment { return v; }\n");
+    setup.register_model(GRAPH, primitives::sphere(16, 8));
+    setup.set_material_module(GRAPH, graph);
+    setup.set_material_module(WINDY, amper_render::multimesh::wind_material(caster, 0.1));
+    let mut cutout = panel(0.);
+    cutout.materials[0].alpha = amper_assets::AlphaMode::Mask(0.5);
+    setup.register_model(CUTOUT, cutout);
+
+    let rig = RigId(1);
+    let mut palettes = PaletteArena::new(2, 1);
+    palettes.begin_frame();
+    palettes.rig_mut(rig).expect("room for the rig")[0] = glam::Mat4::IDENTITY;
+
+    let look = Look::default();
+    let ball = |x: f32| {
+        Affine3A::from_scale_rotation_translation(
+            Vec3::splat(0.3),
+            Quat::IDENTITY,
+            Vec3::new(x, 0.4, 0.2),
+        )
+    };
+    let lit = |lamp: f32, more: &dyn Fn(&mut Scene)| {
+        let mut scene = ground(Look::default());
+        scene.mesh(BALL, ball(-0.4), &look);
+        scene.shadowed_point_light(
+            1,
+            amper_render::PointLight {
+                position: Vec3::new(lamp, 1.5, 0.),
+                color: [1.; 3],
+                intensity: 4.,
+                radius: 4.,
+            },
+        );
+        more(&mut scene);
+        scene
+    };
+    let square = |half: f32| rh::proj::directx::orthographic(-half, half, -half, half, 1., 12.);
+    let mut renderer = Renderer::new(&gpu, FORMAT, Preset::Medium, &setup)?;
+    // Returns the passes and draws a fresh renderer needed more than this one.
+    let mut check = |name: &str, scene: &Scene, half: f32| -> Result<(usize, usize), Error> {
+        let projection = square(half);
+        let draw = |renderer: &mut Renderer| -> Result<_, Error> {
+            let pixels = projected_frame::<SIDE>(&gpu, renderer, scene, 0., &palettes, projection)?;
+            Ok((pixels, renderer.frame_stats()))
+        };
+        let (kept, stats) = draw(&mut renderer)?;
+        let (fresh, all) = draw(&mut Renderer::new(&gpu, FORMAT, Preset::Medium, &setup)?)?;
+        assert!(kept == fresh, "{name}: the picture differs");
+        // Clearing single tiles is a draw as well.
+        Ok((
+            all.passes - stats.passes,
+            all.draws.saturating_sub(stats.draws),
+        ))
+    };
+
+    let one = lit(0., &|_| {});
+    assert_eq!(check("first frame", &one, 1.)?, (0, 0));
+    let (passes, still) = check("nothing moved", &one, 1.)?;
+    assert_eq!(passes, 1);
+    assert!(still >= 6, "{still}");
+    assert_eq!(check("another camera", &one, 0.3)?.0, 1);
+
+    let two = lit(0., &|scene| scene.mesh(BALL, ball(0.4), &look));
+    let (passes, saved) = check("a caster joins", &two, 1.)?;
+    assert_eq!(passes, 0);
+    assert!(saved > 0, "the faces without it stay");
+    assert_eq!(check("both stay", &two, 1.)?.0, 1);
+    let red = Look {
+        color: RED,
+        ..Look::default()
+    };
+    let painted = lit(0., &|scene| scene.mesh(BALL, ball(0.4), &red));
+    assert_eq!(check("a colour casts no shadow", &painted, 1.)?.0, 1);
+    let moved = lit(0., &|scene| scene.mesh(BALL, ball(0.5), &look));
+    assert_eq!(check("a caster moves", &moved, 1.)?.0, 0);
+    assert_eq!(check("a caster leaves", &one, 1.)?.0, 0);
+    assert_eq!(check("the lamp moves", &lit(0.2, &|_| {}), 1.)?.0, 0);
+    assert_eq!(check("no lamp", &ground(look), 1.)?.0, 0);
+    assert_eq!(check("the lamp returns", &lit(0.2, &|_| {}), 1.)?.0, 1);
+
+    let at = ball(0.4);
+    let always: [(&str, Scene); 4] = [
+        (
+            "skinned",
+            lit(0., &|scene| {
+                scene.skinned_at(UNIT, Lod::Lod0, rig, at, &look, look.payload())
+            }),
+        ),
+        ("wind", lit(0., &|scene| scene.mesh(WINDY, at, &look))),
+        ("graph", lit(0., &|scene| scene.mesh(GRAPH, at, &look))),
+        ("cutout", lit(0., &|scene| scene.mesh(CUTOUT, at, &look))),
+    ];
+    for (name, scene) in &always {
+        for _ in 0..3 {
+            assert_eq!(check(name, scene, 1.)?.0, 0, "{name} may have changed");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_lamp_shadow_follows_the_detail_level_the_camera_picks() -> Result<(), Error> {
+    const SHEET: ModelId = ModelId(0xff4a);
+    let (device, queue) = device()?;
+    let gpu = GpuCx::new(&device, &queue);
+    let mut setup = setup();
+    setup.post.ssao = None;
+    setup.register_model(GROUND, lamp_floor());
+    setup.set_material_module(GROUND, MaterialModule::stock_opaque());
+    // The second level is one of the square's two triangles, further on in the same index buffer.
+    let mut sheet = primitives::plane();
+    sheet.lods.insert(
+        (0, 0),
+        vec![amper_assets::MeshLod {
+            error: 0.1,
+            indices: vec![0, 1, 2],
+        }],
+    );
+    setup.register_model(SHEET, sheet);
+    setup.set_material_module(SHEET, primitives::lit_material_shadowed([1.; 3]));
+
+    let mut scene = ground(Look::default());
+    scene.mesh(
+        SHEET,
+        Affine3A::from_scale_rotation_translation(
+            Vec3::splat(0.6),
+            Quat::IDENTITY,
+            Vec3::new(0.4, 0.4, 0.2),
+        ),
+        &Look::default(),
+    );
+    scene.shadowed_point_light(
+        1,
+        amper_render::PointLight {
+            position: Vec3::Y * 1.5,
+            color: [1.; 3],
+            intensity: 4.,
+            radius: 4.,
+        },
+    );
+    let palettes = PaletteArena::new(1, 1);
+    let draw = |renderer: &mut Renderer, half: f32| -> Result<_, Error> {
+        let projection = rh::proj::directx::orthographic(-half, half, -half, half, 1., 12.);
+        let pixels = projected_frame::<SIDE>(&gpu, renderer, &scene, 0., &palettes, projection)?;
+        // Beside the sheet, in the shadow of the corner that the second level leaves out.
+        let pixel = |metres: f32| (metres / half * SIDE as f32 / 2.) as i32;
+        let corner = at(&pixels, pixel(0.82), pixel(0.58))[0];
+        Ok((pixels, corner, renderer.frame_stats().passes))
+    };
+    let mut renderer = Renderer::new(&gpu, FORMAT, Preset::Medium, &setup)?;
+    let (_, near, passes) = draw(&mut renderer, 1.)?;
+    assert_eq!(draw(&mut renderer, 1.)?.2, passes - 1, "the shadow stays");
+    // The scene is the same. Twice the width halves the error on the screen.
+    let (kept, far, again) = draw(&mut renderer, 2.)?;
+    assert_eq!(again, passes, "another outline is another shadow");
+    let (fresh, ..) = draw(
+        &mut Renderer::new(&gpu, FORMAT, Preset::Medium, &setup)?,
+        2.,
+    )?;
+    assert!(kept == fresh, "the shadow of the old level stayed");
+    assert!(far > near.saturating_add(10), "{near} {far}");
+    Ok(())
+}
+
 #[test]
 fn physical_sky_zenith_pixels() -> Result<(), Error> {
     use amper_render::{FrameInputs, LightingFrame, sky};
