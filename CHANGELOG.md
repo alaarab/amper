@@ -10,6 +10,8 @@ change a JSON key.
 ### Fixed
 
 - Text with `overflow` no longer blinks or gains a `…` for single frames while its screen or widget changes size.
+- Damage numbers in a theme's `number_style` keep their digits while they pop and from frame to frame. Each size of the
+  pop drew the whole alphabet, and numbers with `features` were shaped again in every frame.
 
 ## [0.3.25] - 2026-12-26
 
