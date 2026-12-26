@@ -478,9 +478,11 @@ pub fn endurance(code: Code) {
         input.step = i64::from(i % 7) - 3;
         input.send = i % 13 == 0;
         input.effects.clear();
+        // wall-clock: real time per Koob tick in the ignored benchmark
         let t = Instant::now();
         rules.tick(&mut scene, &mut input).unwrap();
         times[0] += t.elapsed();
+        // wall-clock: real time for the same update in Rust
         let t = Instant::now();
         let effects = model.update(&mut expected, &input);
         times[1] += t.elapsed();
