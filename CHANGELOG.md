@@ -73,17 +73,17 @@ a phone. Tests check the counts of render passes, draws, uploads and bytes.
   was, also when a game falls back.
 - On iPhone and iPad, a game that stops on an error such as a lost graphics device now says so in an alert. Before, it
   tried again without end behind a frozen picture, used the whole processor and called `Game::shell_failed` each time.
-- When graphics memory runs out, drawing stops with a message that explains why, also if the driver gives the device up
-  over it or the game fails to start. Outside browsers this includes memory for instance groups, morph poses and canvas
-  quads, which used to panic. In browsers only the instance groups a game registered no longer panic. Browsers with
-  WebGPU also offer a reload. WebGL2 does not report it.
+- When graphics memory runs out, drawing stops with a message that explains why, also if the game cannot start for it.
+  Outside browsers this includes a driver that gives the device up, and memory for instance groups, morph poses and
+  canvas quads, which used to panic. In browsers only the instance groups a game registered no longer panic. Browsers
+  with WebGPU also offer a reload. WebGL2 does not report it.
 - Changing the quality, vsync, the frame cap or another setting no longer moves, resizes or restores a window the player
   dragged or maximized. Only a new window mode, resolution or monitor does. After Escape leaves browser fullscreen, a
   changed setting no longer brings it back on the next click.
 - New text no longer stays without letters while older text on screen keeps every letter page in use. It was most likely
-  with Chinese, Japanese or Korean names, several sizes, and in browsers, where the pages are smaller. Full pages are now
-  emptied in turn, not always the one with the letters of the interface, and letters prepared for a new size no longer
-  push out letters on the screen.
+  with Chinese, Japanese or Korean names, several sizes, and in browsers, where the pages are smaller. Full pages are
+  now emptied in turn, not always the one with the letters of the interface, and letters prepared for a new size no
+  longer push out letters on the screen.
 - Native films with sound play silently to their end on a computer without a sound output instead of failing. When the
   last sound device goes away during a film, the picture goes on after half a second, and the sound joins in again at
   the film's position once the output works.
@@ -179,8 +179,8 @@ a phone. Tests check the counts of render passes, draws, uploads and bytes.
 - Packs compare the checksums they always carried. A damaged file ends with an error that names it, instead of wrong
   pixels or shapes. A pack whose bounds are inside out is an error too. Compressed data without a checksum loads as
   before.
-- A damaged font whose glyph box is empty or inside out, or which states no units per em, no longer reads outside memory.
-  That glyph is drawn without its distance field.
+- A damaged font whose glyph box is empty or inside out, or which states no units per em, no longer reads outside
+  memory. That glyph is drawn without its distance field.
 - A GLB that claims to be shorter than its own header gives an error instead of a panic in development builds.
 - A model asked for with `upload_model` or `prepare_models` no longer waits without end when the scene uploads another
   one in every frame.
