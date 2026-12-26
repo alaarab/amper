@@ -9,7 +9,7 @@ change a JSON key.
 
 ### Fixed
 
-- The interface gives picture memory back after a screen with many pictures is unloaded.
+- The interface gives picture memory back once enough pictures are unregistered, also in frames that draw no interface.
 
 ## [0.3.25] - 2026-12-26
 
