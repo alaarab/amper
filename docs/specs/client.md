@@ -233,6 +233,10 @@ materials without an alpha cutoff name entry points that never reach one: `amper
 `default_material.wgsl`, its programs keep `forward` too. Preview targets, diffuse scattering and debug views share
 one pipeline between both.
 
+The sky is the last draw of the opaque pass, on the far plane, unless an opaque draw of the frame does not hide what is
+behind it (no depth write, a blend state, a partial colour mask, another depth compare than `Less` or `LessEqual`,
+`frag_depth`), or the camera's far plane is so far that distant objects round to its depth.
+
 #### Shadow fitting
 
 `RenderSetup::set_shadow_settings(preset, ShadowSettings)` chooses how the shadow map is fitted. By default the

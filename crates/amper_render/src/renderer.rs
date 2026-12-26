@@ -3311,20 +3311,28 @@ impl Renderer {
                 ..Default::default()
             };
             let mut render = stats.begin_pass(encoder, &desc, FrameStage::Opaque);
-            if frame.scene.sky.is_some()
-                && let Some((_, sky)) = &target.sky
-            {
+            let sky = target
+                .sky
+                .as_ref()
+                .filter(|_| frame.scene.sky.is_some())
+                .map(|(_, sky)| sky);
+            let sky_last = self.sky_last(frame.view_projection);
+            if !sky_last && let Some(sky) = sky {
                 sky.draw(&mut render);
             }
             render.set_bind_group(0, &groups[0], &[]);
             render.set_bind_group(2, &pass.samples, &[]);
-            self.draw_view(
+            let draws = self.draw_view(
                 &mut render,
                 MaterialPhase::Opaque,
                 &target.instances,
                 DrawView::Target(gpu.device, target),
                 gpu.cache,
-            )
+            );
+            if sky_last && let Some(sky) = sky {
+                sky.draw(&mut render);
+            }
+            draws
         };
         self.post
             .target_environment(gpu.queue, &work.post_params, frame.scene.environment);
@@ -4097,13 +4105,13 @@ impl Renderer {
             };
             let mut pass = stats.begin_pass(encoder, &desc, FrameStage::Opaque);
             clip_scene(&mut pass, size);
-            if normal_frame
-                && frame.scene.sky.is_some()
-                && !frame.scene.sky_reflections_only
-                && let Some(sky) = &self.sky
-            {
+            let sky = self.sky.as_ref().filter(|_| {
+                normal_frame && frame.scene.sky.is_some() && !frame.scene.sky_reflections_only
+            });
+            total_draws += usize::from(sky.is_some());
+            let sky_last = self.sky_last(frame.view_projection);
+            if !sky_last && let Some(sky) = sky {
                 sky.draw(&mut pass);
-                total_draws += 1;
             }
             pass.set_bind_group(0, &self.frame_groups[0], &[]);
             pass.set_bind_group(2, &targets.samples, &[]);
@@ -4118,6 +4126,9 @@ impl Renderer {
                 },
                 gpu.cache,
             );
+            if sky_last && let Some(sky) = sky {
+                sky.draw(&mut pass);
+            }
         }
         if let Some(sss) = diffusion {
             let [bind, vertical_bind] = sss.inputs.as_ref().expect("diffusion inputs");
@@ -5848,6 +5859,20 @@ impl Renderer {
             .filter(|draw| usize::from(draw.view) == 1 + cascade)
             .filter(|draw| self.encode_draw(pass, draw, &self.instances, DrawView::Main, cache))
             .count()
+    }
+
+    /// Whether the sky can wait until the opaque parts are drawn, and then fill only what they
+    /// left free. The picture is the same as with the sky below them.
+    fn sky_last(&self, view_projection: Mat4) -> bool {
+        let start = self
+            .draws
+            .partition_point(|d| d.phase < MaterialPhase::Opaque);
+        let stop = self
+            .draws
+            .partition_point(|d| d.phase <= MaterialPhase::Opaque);
+        let mut opaque = self.draws[start..stop].iter();
+        opaque.all(|draw| self.programs[draw.program].hides_sky)
+            && crate::sky::far_plane_is_empty(view_projection)
     }
 
     fn draw_view(

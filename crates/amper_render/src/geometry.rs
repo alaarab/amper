@@ -1519,6 +1519,9 @@ pub(crate) struct Program {
     /// shadow passes. Negative infinity where the program has no such pass.
     pub reach: [f32; 2],
     pub can_occlude: bool,
+    /// Whether the opaque passes keep the nearest surface whole, colour and depth, so that a sky
+    /// drawn after them ends on the same picture as one drawn before.
+    pub hides_sky: bool,
     /// A custom vertex entry point may read `instance_index`.
     pub reads_instance_index: bool,
     extra: Vec<TextureView>,
@@ -2914,6 +2917,11 @@ impl Program {
             reads_instance_index: module.source.contains("instance_index"),
             // Depth-fail stencil operations and through-wall passes can contribute
             // even when their entire bounds are behind a solid surface.
+            hides_sky: !module.source.contains("frag_depth")
+                && module
+                    .passes
+                    .iter()
+                    .all(|pass| pass.phase != MaterialPhase::Opaque || hides_sky(pass)),
             can_occlude: !module.source.contains("frag_depth")
                 && module.passes.iter().all(|pass| {
                     pass.phase == MaterialPhase::Shadow
@@ -3058,6 +3066,18 @@ fn pass_states(module: &MaterialModule, format: &GeometryFormat) -> Vec<Material
                 && state.phase != MaterialPhase::SceneDepth
         })
         .collect()
+}
+
+/// See [`Program::hides_sky`]. A stencil test only leaves pixels out, which both orders show.
+fn hides_sky(pass: &MaterialPass) -> bool {
+    pass.fragment.is_some()
+        && pass.depth_write
+        && pass.blend.is_none()
+        && pass.color_write == ColorWrites::ALL
+        && matches!(
+            pass.depth_compare,
+            CompareFunction::Less | CompareFunction::LessEqual
+        )
 }
 
 /// What decides a pass's pipeline: the pass without its per-draw fields.

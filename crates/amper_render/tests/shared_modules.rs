@@ -204,6 +204,16 @@ fn counts(
 }
 
 fn capture(gpu: &GpuCx<'_>, renderer: &mut Renderer, scene: &Scene) -> Result<Vec<u8>, Error> {
+    let projection = rh::proj::directx::orthographic(-2.0, 2.0, -2.0, 2.0, 0.1, 10.0);
+    capture_through(gpu, renderer, scene, projection)
+}
+
+fn capture_through(
+    gpu: &GpuCx<'_>,
+    renderer: &mut Renderer,
+    scene: &Scene,
+    projection: Mat4,
+) -> Result<Vec<u8>, Error> {
     let size = Extent3d {
         width: SIDE,
         height: SIDE,
@@ -230,7 +240,6 @@ fn capture(gpu: &GpuCx<'_>, renderer: &mut Renderer, scene: &Scene) -> Result<Ve
         .create_command_encoder(&CommandEncoderDescriptor::default());
     let eye = Vec3::new(0.0, 0.0, 4.0);
     let view = rh::view::look_at_mat4(eye, Vec3::ZERO, Vec3::Y);
-    let projection = rh::proj::directx::orthographic(-2.0, 2.0, -2.0, 2.0, 0.1, 10.0);
     renderer.encode(
         gpu,
         &mut encoder,
@@ -404,6 +413,50 @@ fn opaque_materials_look_the_same_without_the_cut_out_test() -> Result<(), Error
         assert_ne!(glowing, empty, "{shading:?} glowing drew nothing");
         let [glowing, _, empty] = draw(shading, true, AlphaMode::Mask(0.5))?;
         assert_eq!(glowing, empty, "{shading:?} glowing");
+    }
+    Ok(())
+}
+
+/// The sky goes behind the opaque parts after they are drawn, except in a frame with a material
+/// that blends over what is there. One that blends by replacing must look the same.
+#[test]
+fn the_sky_looks_the_same_drawn_before_or_after() -> Result<(), Error> {
+    let (device, queue) = device()?;
+    let gpu = GpuCx::new(&device, &queue);
+    let [after, before] = [ModelId(0xff50), ModelId(0xff51)];
+    let mut setup = base_setup();
+    for id in [after, before] {
+        let mut module = MaterialModule::stock_opaque();
+        if id == before {
+            for pass in &mut module.passes {
+                if pass.phase == MaterialPhase::Opaque {
+                    pass.blend = Some(BlendState::REPLACE);
+                }
+            }
+        }
+        setup.register_model(id, quad());
+        setup.set_material_module(id, module);
+    }
+    let sky = amper_render::sky::Sky::default().load(|_| unreachable!())?;
+    let projection = rh::proj::directx::perspective(1.2, 1.0, 0.1, 100.0);
+    for preset in [Preset::High, Preset::Mobile] {
+        let mut renderer = Renderer::new(&gpu, FORMAT, preset, &setup)?;
+        let mut picture = |id: Option<ModelId>| {
+            let mut scene = Scene::default();
+            scene.set_sky(&sky);
+            if let Some(id) = id {
+                // Its edges cross pixels, and one corner leaves the picture.
+                let turned = glam::Quat::from_rotation_z(0.4) * glam::Quat::from_rotation_x(0.7);
+                let at = Affine3A::from_rotation_translation(turned, Vec3::new(1.1, 0.3, 0.5));
+                scene.mesh(id, at, &Look::default());
+            }
+            capture_through(&gpu, &mut renderer, &scene, projection)
+        };
+        // The bake of the first frame may finish later than its picture.
+        picture(None)?;
+        let [with_after, with_before] = [picture(Some(after))?, picture(Some(before))?];
+        assert!(with_after == with_before, "{preset:?}");
+        assert!(with_after != picture(None)?, "{preset:?}: no quad");
     }
     Ok(())
 }
