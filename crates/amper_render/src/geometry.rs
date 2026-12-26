@@ -3371,7 +3371,9 @@ impl GpuModel {
                                 }
                             }
                             values[4][1] = f32::from(bits);
-                            values[4][2] = f32::from(maps[1].is_some());
+                            if let Some(m) = material.filter(|_| overrides[1].is_some()) {
+                                values[4][2] = normal_mode(m);
+                            }
                         }
                         for (i, color) in values[0].iter_mut().enumerate() {
                             *color *= paint[i] * variant.tint[i];
@@ -3880,6 +3882,11 @@ impl TeamChannel {
     }
 }
 
+// The normal map can also carry the coat's XY pair in its blue and alpha channels.
+fn normal_mode(material: &Material) -> f32 {
+    f32::from(material.normal_texture.is_some()) + f32::from(material.lobes.packed_coat)
+}
+
 #[derive(Clone)]
 struct MaterialBindings {
     team: TeamChannel,
@@ -3950,7 +3957,7 @@ impl MaterialBindings {
         let mode = [
             f32::from(pbr),
             f32::from(uv_sets),
-            f32::from(normal.is_some()) + f32::from(material.is_some_and(|m| m.lobes.packed_coat)),
+            material.map_or(0., normal_mode),
             material.map_or(0., |m| m.lobes.transmission_depth.clamp(0., 1.)),
         ];
         let l = material.map(|m| m.lobes.active()).unwrap_or_default();

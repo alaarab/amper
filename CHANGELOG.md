@@ -10,6 +10,7 @@ change a JSON key.
 ### Fixed
 
 - Textures now repeat correctly when the second set of texture coordinates spans multiple tiles.
+- Material variants now preserve the separate clearcoat normal when they inherit a packed normal map.
 
 ## [0.3.25] - 2026-12-26
 

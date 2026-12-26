@@ -2185,8 +2185,10 @@ fn lobe_frames(measure: bool) -> Result<(), Error> {
                 Vec3::new(0.45, 1., 0.2)
             }),
         );
+        let white = (name == "coat_map")
+            .then(|| setup.register_material_variant(amper_render::MaterialVariant::default()));
         let mut renderer = Renderer::new(&gpu, FORMAT, preset, &setup)?;
-        let draw = |renderer: &mut Renderer, angle| {
+        let draw = |renderer: &mut Renderer, angle, variant| {
             let mut scene = Scene::default();
             let transform = if candle {
                 Affine3A::from_scale_rotation_translation(
@@ -2201,7 +2203,8 @@ fn lobe_frames(measure: bool) -> Result<(), Error> {
                     Vec3::ZERO,
                 )
             };
-            scene.mesh(BALL, transform, &Look::default());
+            let look = Look::default();
+            scene.mesh_variant(BALL, Lod::Lod0, transform, &look, look.payload(), variant);
             if candle {
                 for (id, width, height, z) in
                     [(UNIT, 0.045, 0.24, -0.47), (CARD, 0.145, 0.34, -0.71)]
@@ -2238,16 +2241,16 @@ fn lobe_frames(measure: bool) -> Result<(), Error> {
                 frame(&gpu, renderer, &scene, 0.)
             }
         };
-        let a = draw(&mut renderer, 0.)?;
+        let a = draw(&mut renderer, 0., None)?;
         let memory = device.generate_allocator_report();
-        let b = draw(&mut renderer, std::f32::consts::FRAC_PI_2)?;
+        let b = draw(&mut renderer, std::f32::consts::FRAC_PI_2, None)?;
         if measure {
             let mut frames = [std::time::Duration::ZERO; 5];
             for elapsed in &mut frames {
                 #[allow(clippy::disallowed_methods, reason = "measure real GPU readback time")]
                 // wall-clock: real time for opt-in GPU measurement
                 let start = std::time::Instant::now();
-                let _ = draw(&mut renderer, 0.)?;
+                let _ = draw(&mut renderer, 0., None)?;
                 *elapsed = start.elapsed();
             }
             frames.sort();
@@ -2266,6 +2269,9 @@ fn lobe_frames(measure: bool) -> Result<(), Error> {
         }
         if let (Some(before), Some(after)) = (memory, device.generate_allocator_report()) {
             assert!(after.total_allocated_bytes <= before.total_allocated_bytes + 1024 * 1024);
+        }
+        if let Some(white) = white {
+            assert_eq!(a, draw(&mut renderer, 0., Some(white))?);
         }
         if let Some(dir) = std::env::var_os("AMPER_LOBE_CAPTURE") {
             for (i, pixels) in [&a, &b].iter().enumerate() {
