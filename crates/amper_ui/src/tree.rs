@@ -1863,6 +1863,10 @@ impl Placement<'_> {
     }
 }
 
+/// Logical pixels per second above which a finger on a coasting list only stops it. Slower, the
+/// list has less than six pixels to go and looks at rest.
+const STILL_COASTS: f32 = 50.;
+
 /// A press that drags a list.
 #[derive(Clone, Copy)]
 struct ScrollDrag {
@@ -1870,7 +1874,7 @@ struct ScrollDrag {
     /// The pointer's height on the list when it last moved it.
     y: f32,
     /// `None` for a mouse. For a finger, whether it scrolls: it does not until it has moved
-    /// further than a tap may.
+    /// further than a tap may, unless the list was still coasting.
     finger: Option<bool>,
 }
 
@@ -4759,6 +4763,22 @@ impl Ui {
                 }
                 // A disabled row still scrolls its list.
                 .filter(|list| list.enabled);
+                if self.finger.is_some()
+                    && let Some(list) = target
+                    && self.instance(list).velocity.abs() > STILL_COASTS * self.scale_factor
+                {
+                    // The finger stops the list, or drags it on, and presses nothing.
+                    self.screen_mut(list.screen).dom.instances[list.i].velocity = 0.;
+                    let node = self.instance(list).id;
+                    self.focus_on_lift = false;
+                    self.pressed = Some(node);
+                    self.scroll_drag = Some(ScrollDrag {
+                        node,
+                        y: list.rotation.inverse(self.pointer.unwrap()).y,
+                        finger: Some(true),
+                    });
+                    return true;
+                }
                 if p.enabled {
                     self.feedback(p, SoundEvent::Press);
                 } else if self.finger.is_none() || target.is_none() {

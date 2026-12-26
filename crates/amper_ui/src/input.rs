@@ -1257,7 +1257,7 @@ pub use web::WebIme;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use amper_client_core::{DataPath, FrameTime};
+    use amper_client_core::{DataPath, FrameTime, RigId, SocketId, Sockets};
     use glam::Vec2;
     use winit::event::TouchPhase;
 
@@ -1390,6 +1390,16 @@ mod tests {
         }
     }
 
+    struct NoRigs;
+    impl Sockets for NoRigs {
+        fn socket(&self, _: RigId, _: SocketId) -> Option<glam::Affine3A> {
+            None
+        }
+        fn root(&self, _: RigId) -> Option<glam::Affine3A> {
+            None
+        }
+    }
+
     /// A screen under fingers, with a host that takes the keyboard's room off the bottom while a
     /// field is edited, as an iPhone does.
     struct Phone {
@@ -1397,6 +1407,7 @@ mod tests {
         screen: crate::ScreenId,
         input: Input,
         actions: MenuActions,
+        now: f64,
     }
 
     impl Phone {
@@ -1423,6 +1434,7 @@ mod tests {
                 screen,
                 input,
                 actions,
+                now: 0.,
             };
             phone.layout();
             phone
@@ -1452,9 +1464,16 @@ mod tests {
             for &(id, phase, at) in events {
                 self.input.queue_touch(id, phase, at);
             }
-            self.input.sample(FrameTime::default());
+            self.now += 1. / 60.;
+            let time = FrameTime {
+                now: self.now,
+                dt: 1. / 60.,
+                ..FrameTime::default()
+            };
+            self.input.sample(time);
             self.ui.clear_actions();
             self.actions.dispatch(&self.input, &mut self.ui);
+            self.ui.update(time, &NoRigs, glam::Mat4::IDENTITY);
             self.layout();
             self.ui.actions().len()
         }
@@ -1568,17 +1587,38 @@ mod tests {
     }
 
     #[test]
+    fn a_finger_that_stops_a_coasting_list_presses_nothing() {
+        use TouchPhase::{Ended, Moved, Started};
+        let rows: Vec<_> = (0..40)
+            .map(
+                |_| r#"{"button":{"on":{"activate":"buy"},"style":{"size":[800,300],"shrink":0}}}"#,
+            )
+            .collect();
+        let mut phone = Phone::new(&format!(
+            r#"{{"scroll":{{"momentum":true,"style":{{"size":["100%","100%"]}},"children":[{{"box":{{"id":"rows","style":{{"size":["100%","auto"],"flex":"column"}},"children":[{}]}}}}]}}}}"#,
+            rows.join(",")
+        ));
+        let at = |y| Vec2::new(100., y);
+        phone.frame(&[(1, Started, at(400.))]);
+        phone.frame(&[(1, Moved, at(360.))]);
+        phone.frame(&[(1, Moved, at(320.)), (1, Ended, at(320.))]);
+        let lifted = phone.at("rows").y;
+        phone.frame(&[]);
+        assert!(phone.at("rows").y < lifted - 5., "the list coasts");
+
+        let mut fired = phone.frame(&[(1, Started, at(320.))]);
+        let stopped = phone.at("rows").y;
+        fired += phone.frame(&[]);
+        fired += phone.frame(&[(1, Ended, at(320.))]);
+        fired += phone.frame(&[]);
+        assert_eq!((fired, phone.at("rows").y), (0, stopped));
+
+        phone.frame(&[(1, Started, at(320.))]);
+        assert_eq!(phone.frame(&[(1, Ended, at(320.))]), 1, "the next tap");
+    }
+
+    #[test]
     fn a_list_coasts_when_the_last_move_and_the_lift_share_a_frame() {
-        use amper_client_core::{RigId, SocketId, Sockets};
-        struct NoRigs;
-        impl Sockets for NoRigs {
-            fn socket(&self, _: RigId, _: SocketId) -> Option<glam::Affine3A> {
-                None
-            }
-            fn root(&self, _: RigId) -> Option<glam::Affine3A> {
-                None
-            }
-        }
         let mut ui = Ui::default();
         let screen = ui.load_screen(&DataPath::from_bytes(
             "list.json",
