@@ -13,6 +13,7 @@ change a JSON key.
   the direction that faced it straight on.
 - An object with a negative scale shows and lights its outside. It was drawn inside out, or lit from behind when its
   material has two sides. Bake occluders again if a scene mirrors one-sided walls.
+- Water and wind of a `SceneBatch` no longer jump every 4.5 hours.
 
 ## [0.3.25] - 2026-12-26
 
