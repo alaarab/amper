@@ -133,16 +133,38 @@ Fields and cases keep declaration order. An `int` is an `i64`, a `boolean` is a 
 `number` is `values::Number(f64)` or `f32` with `FLOAT_BITS = 32`. The codec preserves the bits.
 A `values::Text` holds up to 256 UTF-8 bytes and a `values::List` up to 64 items. Maps and recursive types stop the build.
 
+These stop it too, each with an error that says what to do:
+
+- a name in the build script that the rules don't declare. Koob's own `Input` and `Finger` don't count,
+- a type that several files declare under one name, or that has type parameters,
+- a name that Rust uses itself, such as a type `u64` or a field `move`. Give it another one in the rules.
+
+The error names the file, or the folder if the rules have more than one file, and the type and field.
+
 To keep existing wire widths and field codecs, use `Network::new(...).bind(...).build()`
 as in `examples/practice-koob/build.rs`. Send the original Rust records. The generated
 `From` and `TryFrom` convert their integer fields and check the ranges on the way back.
+For a path with a dot, such as `held.move_x`, `nested("Command", "held", "crate::Held")` gives the
+type of the record in between. Each field of the Rust records needs one in the rules. If one is
+missing, rustc says `missing field` in the generated file: add it to the rules, and to `bind` if
+its name differs.
 
 Send `&movement::COMPATIBILITY.to_le_bytes()` with `Join::with_body`. After `is_join`,
 call `amper_koob::network::check_join(movement::COMPATIBILITY, &frame[2..])` and refuse
 the connection on error **before** offering a seat. The value covers the compiled sources,
 the versions of Amper and Koob and the generated layouts. Include the schemas of any other
 wire records in the check with `amper_core::wire::schema_fold`. Use the built rules for remote
-matches and rebuild both ends when the rules change.
+matches and rebuild both ends when the rules change. A change of only a comment, a test or a file's
+name counts as well, but not whether lines end in LF or CRLF.
+
+`amper_net` refuses a packet with bytes behind the last record. For a frame that you read yourself,
+such as a message on the control channel, do the same:
+
+```rust,ignore
+let mut reader = BitReader::new(bytes);
+let order = movement::Move::read(&mut reader, &WireCx::default())?;
+reader.finish()?;
+```
 
 Any bits can arrive as a `number`, also NaN and infinity, and any value as an `int`. A server
 has to check what clients send before the rules get it:

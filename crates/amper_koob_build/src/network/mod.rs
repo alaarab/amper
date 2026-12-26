@@ -469,8 +469,11 @@ mod tests {
         let unix = fingerprint(&["1", "1"], &files("interface A {\n  x: int\n}\n"));
         let windows = fingerprint(&["1", "1"], &files("interface A {\r\n  x: int\r\n}\r\n"));
         assert_eq!(unix, windows);
-        let other = fingerprint(&["2", "1"], &files("interface A {\n  x: int\n}\n"));
-        assert_ne!(unix, other);
+        // Koob's version is the first one and Amper's the second.
+        for versions in [["2", "1"], ["1", "2"]] {
+            let other = fingerprint(&versions, &files("interface A {\n  x: int\n}\n"));
+            assert_ne!(unix, other, "{versions:?}");
+        }
     }
     /// The commit or version in a `Cargo.lock`.
     fn locked(lock: &str) -> &str {

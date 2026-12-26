@@ -230,20 +230,26 @@ fn hostile_packets_never_panic() {
         ]),
         rows: List(vec![List(vec![1, 2]), List(vec![])]),
     };
+    // The next packet changes one item, keeps one, and has more of them.
+    let mut next = real.clone();
+    next.changes.0[0] = Change::Move(point, 2);
+    next.changes.0.push(Change::Clear);
+    next.rows.0[1].0.push(3);
+    let empty = Packet::default();
+    // A whole one, a change from an empty one, and a change from a full one.
+    let bases = [None, Some(&empty), Some(&real)];
     let mut buf = [0; 4096];
-    let sent = [false, true].map(|delta| {
+    let sent = bases.map(|base| {
         let mut writer = BitWriter::new(&mut buf);
-        if delta {
-            let base = Packet::default();
-            real.write_change(&base, &mut writer, &cx).unwrap();
-        } else {
-            real.write(&mut writer, &cx).unwrap();
+        match base {
+            Some(base) => next.write_change(base, &mut writer, &cx).unwrap(),
+            None => next.write(&mut writer, &cx).unwrap(),
         }
         writer.as_bytes().to_vec()
     });
-    let (mut taken, mut refused) = (0, 0);
-    for i in 0..40_000 {
-        let delta = i % 2;
+    let (mut taken, mut refused) = ([0; 3], [0; 3]);
+    for i in 0..60_000 {
+        let way = i / 3 % 3;
         let bytes = match i % 3 {
             // Random bytes, and bytes that make long counts or many zeros.
             0 => (0..below(1200)).map(|_| below(256) as u8).collect(),
@@ -252,7 +258,7 @@ fn hostile_packets_never_panic() {
                 .collect(),
             // A real packet with up to three wrong bits.
             _ => {
-                let mut bytes = sent[delta].clone();
+                let mut bytes = sent[way].clone();
                 for _ in 0..=below(3) {
                     let at = below(bytes.len());
                     bytes[at] ^= 1 << below(8);
@@ -261,25 +267,25 @@ fn hostile_packets_never_panic() {
             }
         };
         let mut reader = BitReader::new(&bytes);
-        let packet = if delta == 1 {
-            Packet::read_change(&Packet::default(), &mut reader, &cx)
-        } else {
-            Packet::read(&mut reader, &cx)
+        let packet = match bases[way] {
+            Some(base) => Packet::read_change(base, &mut reader, &cx),
+            None => Packet::read(&mut reader, &cx),
         };
         let Ok(packet) = packet else {
-            refused += 1;
+            refused[way] += 1;
             continue;
         };
-        taken += 1;
+        taken[way] += 1;
         assert!(packet.title.0.len() <= 256 && packet.changes.0.len() <= 64);
         assert!(packet.rows.0.len() <= 64 && packet.rows.0.iter().all(|r| r.0.len() <= 64));
-        if taken % 8 == 0 {
+        if taken[way] % 8 == 0 {
             let value = packet.to_koob(&script).unwrap();
             let back = script.call("echo", [value]).unwrap();
             assert!(packet.same(&Packet::from_koob(back).unwrap()));
         }
     }
-    assert!(taken > 1000 && refused > 1000, "{taken} {refused}");
+    let enough = |counts: [i32; 3]| counts.iter().all(|&count| count > 1000);
+    assert!(enough(taken) && enough(refused), "{taken:?} {refused:?}");
 }
 
 /// Counts the memory that this thread asks for.
