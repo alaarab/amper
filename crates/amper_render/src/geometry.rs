@@ -1519,8 +1519,9 @@ pub(crate) struct Program {
     /// shadow passes. Negative infinity where the program has no such pass.
     pub reach: [f32; 2],
     pub can_occlude: bool,
-    /// Whether the opaque passes keep the nearest surface whole, colour and depth, so that a sky
-    /// drawn after them ends on the same picture as one drawn before.
+    /// Whether the opaque passes keep the nearest surface whole, colour and depth, and place it
+    /// where its bounds are, so that a sky drawn after them ends on the same picture as one drawn
+    /// before.
     pub hides_sky: bool,
     /// A custom vertex entry point may read `instance_index`.
     pub reads_instance_index: bool,
@@ -1535,6 +1536,10 @@ pub(crate) fn cull_slack(slack: f32) -> f32 {
 }
 
 impl Program {
+    pub(crate) fn draws_opaque(&self) -> bool {
+        (self.pipelines.iter()).any(|pipeline| pipeline.state.phase == MaterialPhase::Opaque)
+    }
+
     /// Extra texture views bound from group 1, binding 6 onward. The tests that read it need lavapipe.
     #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn extra(&self) -> &[TextureView] {
@@ -2920,13 +2925,13 @@ impl Program {
             reads_scene_depth: ["scene_depth", "@group(2)"]
                 .iter()
                 .any(|name| module.source.contains(name)),
-            // Depth-fail stencil operations and through-wall passes can contribute
-            // even when their entire bounds are behind a solid surface.
             hides_sky: !module.source.contains("frag_depth")
                 && module
                     .passes
                     .iter()
                     .all(|pass| pass.phase != MaterialPhase::Opaque || hides_sky(pass)),
+            // Depth-fail stencil operations and through-wall passes can contribute
+            // even when their entire bounds are behind a solid surface.
             can_occlude: !module.source.contains("frag_depth")
                 && module.passes.iter().all(|pass| {
                     pass.phase == MaterialPhase::Shadow
@@ -3073,9 +3078,13 @@ fn pass_states(module: &MaterialModule, format: &GeometryFormat) -> Vec<Material
         .collect()
 }
 
-/// See [`Program::hides_sky`]. A stencil test only leaves pixels out, which both orders show.
+/// See [`Program::hides_sky`]. A stencil test only leaves pixels out, which both orders show. A
+/// vertex entry of a game may write any depth, such as that of the far plane, and a depth bias may
+/// push a surface there.
 fn hides_sky(pass: &MaterialPass) -> bool {
-    pass.fragment.is_some()
+    matches!(pass.vertex, "mesh_vertex" | "vegetation_vertex")
+        && pass.depth_bias == DepthBiasState::default()
+        && pass.fragment.is_some()
         && pass.depth_write
         && pass.blend.is_none()
         && pass.color_write == ColorWrites::ALL

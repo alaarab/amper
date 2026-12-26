@@ -360,6 +360,9 @@ pub struct Renderer {
     picks: Vec<Pick>,
     /// One past the last order a job of this frame was given, drawn or not.
     job_orders: usize,
+    /// Whether an opaque draw among `draws` may come so near the far plane that a sky drawn after
+    /// it would cover it.
+    nears_far_plane: bool,
     instance_data: Vec<Instance>,
     draws: Vec<Draw>,
     transparent: Vec<TransparentJob>,
@@ -1743,6 +1746,7 @@ impl Renderer {
             world_runs: Vec::new(),
             picks: Vec::with_capacity(4096),
             job_orders: 0,
+            nears_far_plane: false,
             instance_data: Vec::with_capacity(4096),
             draws: Vec::with_capacity(256),
             transparent: Vec::with_capacity(128),
@@ -3317,7 +3321,7 @@ impl Renderer {
                 .as_ref()
                 .filter(|_| frame.scene.sky.is_some())
                 .map(|(_, sky)| sky);
-            let sky_last = self.sky_last(frame.view_projection);
+            let sky_last = self.sky_last();
             if !sky_last && let Some(sky) = sky {
                 sky.draw(&mut render);
             }
@@ -4176,7 +4180,7 @@ impl Renderer {
                 normal_frame && frame.scene.sky.is_some() && !frame.scene.sky_reflections_only
             });
             total_draws += usize::from(sky.is_some());
-            let sky_last = self.sky_last(frame.view_projection);
+            let sky_last = self.sky_last();
             if !sky_last && let Some(sky) = sky {
                 sky.draw(&mut pass);
             }
@@ -5046,6 +5050,8 @@ impl Renderer {
     ) -> Result<(), Error> {
         self.dynamic_jobs.clear();
         self.pose_spheres.clear();
+        self.nears_far_plane = false;
+        let far = crate::sky::FarPlane::new(frame.view_projection);
         let view = target
             .map(|target| target.view)
             .or_else(|| self.frame_view(frame));
@@ -5204,6 +5210,9 @@ impl Renderer {
                             if !reaches_a_view(&clearance, program.reach, cascades) {
                                 continue;
                             }
+                            self.nears_far_plane |= clearance[0] + program.reach[0] >= 0.
+                                && far.touches_sphere(center, radius + program.reach[0])
+                                && program.draws_opaque();
                             clearance
                         }
                         None => [f32::INFINITY; VIEWS],
@@ -5329,6 +5338,13 @@ impl Renderer {
                         if !reaches_a_view(&clearance, job.reach, cascades) {
                             continue;
                         }
+                        self.nears_far_plane |= clearance[0] + job.reach[0] >= 0.
+                            && far.touches_sphere(job.center, job.radius + job.reach[0])
+                            && {
+                                let (model, mesh, primitive, ..) = job.key;
+                                let mesh = &self.models[&model].1.meshes[mesh];
+                                self.programs[mesh.primitives[primitive].program].draws_opaque()
+                            };
                         clearance
                     }
                     None => [f32::INFINITY; VIEWS],
@@ -6013,9 +6029,27 @@ impl Renderer {
             .count()
     }
 
+    /// The fragment entry points that draw a model's opaque parts, one for each part and pass.
+    #[doc(hidden)]
+    pub fn opaque_fragments(&self, id: ModelId) -> Vec<&'static str> {
+        (self.models.get(&id.0).into_iter())
+            .flat_map(|(_, model)| &model.meshes)
+            .flat_map(|mesh| &mesh.primitives)
+            .flat_map(|part| &self.programs[part.program].pipelines)
+            .filter(|pipeline| pipeline.state.phase == MaterialPhase::Opaque)
+            .filter_map(|pipeline| pipeline.state.fragment)
+            .collect()
+    }
+
+    /// Whether a sky of the last frame waited for the opaque parts.
+    #[doc(hidden)]
+    pub fn drew_sky_last(&self) -> bool {
+        self.sky_last()
+    }
+
     /// Whether the sky can wait until the opaque parts are drawn, and then fill only what they
     /// left free. The picture is the same as with the sky below them.
-    fn sky_last(&self, view_projection: Mat4) -> bool {
+    fn sky_last(&self) -> bool {
         let start = self
             .draws
             .partition_point(|d| d.phase < MaterialPhase::Opaque);
@@ -6023,8 +6057,7 @@ impl Renderer {
             .draws
             .partition_point(|d| d.phase <= MaterialPhase::Opaque);
         let mut opaque = self.draws[start..stop].iter();
-        opaque.all(|draw| self.programs[draw.program].hides_sky)
-            && crate::sky::far_plane_is_empty(view_projection)
+        !self.nears_far_plane && opaque.all(|draw| self.programs[draw.program].hides_sky)
     }
 
     fn draw_view(

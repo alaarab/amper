@@ -41,8 +41,9 @@ change a JSON key.
   instead of `forward` in its own opaque pass. Each stock or graph family builds two more pipelines at the start, or
   four with `SsaoNormals::Prepass`.
 - The sky is drawn after the opaque parts of the scene and fills only what they left free. The picture is the same. A
-  frame in which an opaque pass blends, skips the depth or writes `frag_depth` draws the sky first, as before. So does a
-  camera whose far plane is more than about 80,000 times as far away as its near plane.
+  frame draws the sky first, as before, if an opaque pass in it blends, skips the depth, has a depth bias, writes
+  `frag_depth` or has a vertex entry point of its own, or if something opaque reaches the camera's far plane. Set the far
+  plane a little behind the scene to have the sky drawn last.
 - A frame without transparent parts has no render pass for them. With MSAA the last pass that draws the scene then also
   resolves it, so its samples stay in the tiles of a phone's GPU. The picture is the same.
 - Ambient occlusion, outlines, silhouettes, fog and transparent parts are drawn in one render pass instead of up to

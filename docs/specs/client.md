@@ -234,8 +234,9 @@ materials without an alpha cutoff name entry points that never reach one: `amper
 one pipeline between both.
 
 The sky is the last draw of the opaque pass, on the far plane, unless an opaque draw of the frame does not hide what is
-behind it (no depth write, a blend state, a partial colour mask, another depth compare than `Less` or `LessEqual`,
-`frag_depth`), or the camera's far plane is so far that distant objects round to its depth.
+behind it (no depth write, a blend state, a partial colour mask, another depth compare than `Less` or `LessEqual`, a
+depth bias, `frag_depth`, a vertex entry point of the game), or the bounds of one come so near the far plane that its
+depth may round to that of the plane. In a usual view that is the last percent of the distance or less.
 
 A tile-based GPU loads and stores every attachment at the borders of a pass, so a frame only begins the passes it has
 something to draw in. The MSAA resolve has no pass of its own: the last pass that draws the scene does it, and drops
