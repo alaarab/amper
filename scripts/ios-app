@@ -35,7 +35,25 @@ export SDKROOT
 export IPHONEOS_DEPLOYMENT_TARGET=${IPHONEOS_DEPLOYMENT_TARGET:-14.0}
 cd "$(dirname "$0")/.."
 target_dir=${CARGO_TARGET_DIR:-target}
-scripts/with-sccache cargo build "${args[@]}" --target "$target" --profile "$profile"
+linker=()
+if [[ "$sdk" == iphonesimulator ]]; then
+  # The simulator reads an app's identity from these sections, as Xcode writes them. Without
+  # one iOS does not offer a strong password for a new account.
+  identity="$target_dir/ios/$example.xcent"
+  mkdir -p "$target_dir/ios"
+  cat > "$identity" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>application-identifier</key><string>FAKETEAMID.$bundle_id</string>
+</dict></plist>
+PLIST
+  xcrun derq query -f xml -i "$identity" -o "$identity.der" --raw
+  identity=$(cd "$(dirname "$identity")" && pwd)/$(basename "$identity")
+  linker=(-- -C "link-arg=-Wl,-sectcreate,__TEXT,__entitlements,$identity"
+    -C "link-arg=-Wl,-sectcreate,__TEXT,__ents_der,$identity.der")
+fi
+scripts/with-sccache cargo rustc "${args[@]}" --target "$target" --profile "$profile" ${linker[@]+"${linker[@]}"}
 
 bundle="$target_dir/ios/$sdk/$output/$example.app"
 mkdir -p "$bundle"

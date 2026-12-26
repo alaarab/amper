@@ -7,7 +7,7 @@ change a JSON key.
 
 ## [Unreleased]
 
-### Upgrading from 0.3.25
+### Upgrading from 0.3.26
 
 - On phones and tablets, a menu in which nothing moves is drawn at 30 frames per second. It needs
   `Input::set_in_match(false)` outside a match, and `Scene::clear_world` once a menu no longer shows the static world.
@@ -26,6 +26,10 @@ change a JSON key.
   packs BC7. A device without ASTC decodes to RGBA8 at half resolution. `pack.color_encoding` in `art.json` takes the
   same names.
 - `TextureFormat::is_astc` and `TextureFormat::block_edge`.
+- `PresentCx::render_target_waits` tells whether a render target's last submission is still to be drawn.
+
+- A render target that is submitted once is drawn in the next frame that is drawn, also if the window was hidden or
+  the renderer not ready, and its picture survives a change of the quality.
 
 ### Changed
 
@@ -136,12 +140,28 @@ change a JSON key.
 - Damage numbers in a theme's `number_style` keep their digits while they pop and from frame to frame. Each size of the
   pop drew the whole alphabet, and numbers with `features` were shaped again in every frame.
 - Rich text is sharp again when its rectangle or scroll position is not on a whole pixel.
-### Added
 
-- `PresentCx::render_target_waits` tells whether a render target's last submission is still to be drawn.
+## [0.3.26] - 2026-12-26
 
-- A render target that is submitted once is drawn in the next frame that is drawn, also if the window was hidden or
-  the renderer not ready, and its picture survives a change of the quality.
+Two repairs for iPhone and iPad since 0.3.25. Nothing else changed.
+
+### Upgrading from 0.3.25
+
+- Change the tag of the engine and of `wgpu-hal`. No call was removed or renamed, and a game's code and screens stay
+  as they are. `TextHost` has two new methods, both with defaults.
+- Mark a sign-in form's fields with `autofill`: `username` and `password`, or `new_password` for each field of a
+  password being chosen.
+- Remove a game's own correction of the sideways safe area. `Ui::safe_area` is in points: use
+  `ui.safe_area().physical(ui.scale_factor())` to compare it with pixels.
+
+### Fixed
+
+- On iOS a password manager fills the username and the password in one go. Before, only the field being edited was
+  filled and the other half was lost, because iOS does not look for it inside a view that takes typed text itself.
+- Each half of a login goes to the field it was meant for. After the player moved between the two fields, the password
+  could land in the username field, because the native fields swapped their roles. They keep them now, also when the
+  login arrives after the password manager's sheet closed.
+- An iPhone held sideways always reports the camera's room at its sides. iOS 27.2 kept the insets of an upright phone.
 
 ## [0.3.25] - 2026-12-26
 

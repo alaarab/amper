@@ -292,6 +292,26 @@ mod layers {
         unsafe { msg_send![view, safeAreaInsets] }
     }
 
+    /// The view's size in points.
+    pub(super) fn size(view: &AnyObject) -> [f64; 2] {
+        // SAFETY: a UIView getter on a live view, on the main thread.
+        let bounds: Rect = unsafe { msg_send![view, bounds] };
+        [bounds.size.width, bounds.size.height]
+    }
+
+    /// Whether this is an iPhone and not an iPad.
+    pub(super) fn is_phone() -> bool {
+        // SAFETY: the device is a process-wide UIKit object; UIUserInterfaceIdiomPhone is 0.
+        unsafe {
+            let device: Option<Retained<AnyObject>> =
+                msg_send![objc2::class!(UIDevice), currentDevice];
+            device.is_some_and(|device| {
+                let idiom: isize = msg_send![&*device, userInterfaceIdiom];
+                idiom == 0
+            })
+        }
+    }
+
     /// One line describing the window, view and layer geometry, in points.
     pub(super) fn describe(view: &AnyObject) -> String {
         let mut out = String::new();
@@ -742,7 +762,12 @@ pub fn safe_area(window: &winit::window::Window) -> [f32; 4] {
     let mut area = match layers::view(window) {
         Some(view) => {
             let i = layers::safe_insets(&view);
-            [i.top, i.right, i.bottom, i.left].map(|v| v.max(0.) as f32)
+            let area = [i.top, i.right, i.bottom, i.left].map(|v| v.max(0.) as f32);
+            if layers::is_phone() {
+                turned(area, layers::size(&view))
+            } else {
+                area
+            }
         }
         None => winit_safe_area(window),
     };
@@ -811,6 +836,25 @@ pub fn set_audio_session(session: AudioSession) -> Result<(), String> {
     }
 }
 
+/// An iPhone's insets for the way its view is held. iOS 27.2 can keep those of the other
+/// orientation: held sideways, winit's window has an upright phone's, with the camera's room at
+/// the top. The camera is on a short edge, so held sideways both sides keep its room.
+#[cfg(any(test, target_os = "ios"))]
+fn turned([top, right, bottom, left]: [f32; 4], [width, height]: [f64; 2]) -> [f32; 4] {
+    /// The smallest inset beside a camera. A status bar without one is lower.
+    const CAMERA: f32 = 44.;
+    /// The home indicator's inset, upright and sideways.
+    const HOME: [f32; 2] = [34., 21.];
+    let side = left.max(right);
+    if width > height && top >= CAMERA && side == 0. {
+        [0., top, bottom.min(HOME[1]), top]
+    } else if width < height && side >= CAMERA && top < CAMERA {
+        [side, 0., if bottom > 0. { HOME[0] } else { 0. }, 0.]
+    } else {
+        [top, right, bottom, left]
+    }
+}
+
 fn insets(full: [u32; 2], safe: [u32; 2], offset: [i32; 2], scale: f32) -> [f32; 4] {
     let axis = |i: usize| {
         let gap = full[i].saturating_sub(safe[i]);
@@ -836,6 +880,20 @@ mod tests {
             insets([1688, 780], [1500, 738], [94, 0], 2.),
             [0., 47., 21., 47.]
         );
+    }
+
+    #[test]
+    fn a_turned_iphone_never_keeps_the_other_orientations_insets() {
+        let (upright, sideways) = ([440., 956.], [956., 440.]);
+        let (top, sides) = ([62., 0., 34., 0.], [0., 62., 20., 62.]);
+        assert_eq!(turned(top, upright), top);
+        assert_eq!(turned(sides, sideways), sides);
+        assert_eq!(turned(top, sideways), [0., 62., 21., 62.]);
+        assert_eq!(turned(sides, upright), [62., 0., 34., 0.]);
+        // A phone with a home button has only its status bar.
+        let bar = [20., 0., 0., 0.];
+        assert_eq!(turned(bar, sideways), bar);
+        assert_eq!(turned([0.; 4], sideways), [0.; 4]);
     }
 
     #[test]
