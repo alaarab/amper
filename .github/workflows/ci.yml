@@ -1,27 +1,19 @@
 name: CI
-on: [push, pull_request]
+on: [push]
 permissions:
   contents: read
 jobs:
   quick:
-    # Headless frames and lavapipe tests are pinned to Ubuntu 24.04 with Mesa 25.2.8, the same pins as ci/Dockerfile.
+    # A measuring branch only: peak memory while a large pack loads, before and after. Never merged, no pictures.
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 150
     env:
       CARGO_INCREMENTAL: "0"
-      CARGO_PROFILE_DEV_DEBUG: "0"
-      CARGO_PROFILE_TEST_DEBUG: "0"
-      LP_NUM_THREADS: "2"
-      RUST_TEST_THREADS: "2"
+      CARGO_PROFILE_RELEASE_LTO: "false"
     steps:
       - uses: actions/checkout@v4
-      - run: scripts/audit-public
-      - uses: actions/cache@v4
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-          key: cargo-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+          fetch-depth: 0
       - name: Install Linux build dependencies and the repository toolchain
         run: |
           # Mesa comes from the archive snapshot ci/Dockerfile pins, so lavapipe matches the reference image.
@@ -33,24 +25,10 @@ jobs:
             "mesa-vulkan-drivers=$mesa" "libgl1-mesa-dri=$mesa" "mesa-libgallium=$mesa" "libgbm1=$mesa" "libglx-mesa0=$mesa" "libegl-mesa0=$mesa"
           dpkg-query -W mesa-vulkan-drivers libgl1-mesa-dri
           rustup show active-toolchain
-          cargo fmt --all -- --check
-      - name: Install the glTF validator the art pipeline runs
+      - run: cargo clippy --locked -p amper_client --example load_peak -- -D warnings
+      - name: Measure both states
         run: |
-          dir="$RUNNER_TEMP/gltf-validator"
-          mkdir -p "$dir/bin"
-          npm install --prefix "$dir" --no-audit --no-fund gltf-validator@2.0.0-dev.3.10
-          cp ci/gltf-validator.mjs "$dir/"
-          printf '#!/bin/sh\nexec node "%s/gltf-validator.mjs" "$@"\n' "$dir" > "$dir/bin/gltf_validator"
-          chmod +x "$dir/bin/gltf_validator"
-          echo "$dir/bin" >> "$GITHUB_PATH"
-      - run: cargo clippy --workspace --all-targets -- -D warnings
-      # Software Vulkan handles portable tests. Exact captures need the pinned Mesa image, and gi::tests::gameplay
-      # asserts frame-time budgets that a shared 4-core runner can't hold; the gitboy heavy pipeline runs all three.
-      - run: cargo test --workspace --no-fail-fast -- --skip lavapipe_ --skip cosmetic_variants_golden --skip debug_views --skip gi::tests::gameplay
-      # The WebGPU build uses SIMD. Release code is where the compiler vectorises, so the rules run in that profile.
-      - name: Check that SIMD keeps the rules' bits
-        env:
-          CARGO_TARGET_WASM32_WASIP1_RUNNER: node --no-warnings --no-liftoff --no-wasm-dynamic-tiering ${{ github.workspace }}/crates/amper_tools/run-wasi.mjs
-        run: cargo test --locked --release -p amper_core --lib --test simd_parity --target wasm32-wasip1 --config .cargo/simd.toml
-      - run: cargo build --locked -p amper_client --target wasm32-unknown-unknown --features net,webgpu --config .cargo/simd.toml
-      - run: cargo build --locked -p amper_client --target wasm32-unknown-unknown --features net,webgl2
+          git worktree add -q "$RUNNER_TEMP/before" 396169b
+          git worktree add -q "$RUNNER_TEMP/after" 0488464
+          scripts/load-peak.sh "$RUNNER_TEMP/before" "$RUNNER_TEMP/after" "$RUNNER_TEMP/out"
+          cat "$RUNNER_TEMP/out/load-peak.csv"
