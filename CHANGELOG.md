@@ -24,6 +24,7 @@ change a JSON key.
 - Mirroring an instance preserves its detail level between the two switching thresholds.
 - Coincident opaque instances keep their submission order when their winding differs.
 - Skinned primitives keep their visible side when a weighted joint reflects them in either palette space.
+- Flattened objects keep the same visible face as the projection direction changes.
 
 ## [0.3.25] - 2026-12-26
 

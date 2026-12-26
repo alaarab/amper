@@ -164,7 +164,25 @@ impl Occluders {
 pub fn mirrored(transform: &Mat4) -> bool {
     let [x, y, z] =
         [transform.x_axis, transform.y_axis, transform.z_axis].map(|v| v.truncate().as_dvec3());
-    x.cross(y).dot(z) < 0.
+    // A projection onto a plane can round to either sign in the input columns.
+    // Scale the tolerance with each axis so thin, independent axes still count.
+    let scale = (x.length_squared() * y.length_squared() * z.length_squared()).sqrt();
+    x.cross(y).dot(z) < -2. * f64::from(f32::EPSILON) * scale
+}
+
+#[test]
+fn a_flat_projection_keeps_its_winding_as_the_direction_changes() {
+    for z in [1., 1.0001] {
+        let offset = Vec3::new(1., 1., z) / (2. + z);
+        let mut projection = Mat4::IDENTITY;
+        projection.x_axis -= offset.extend(0.);
+        projection.y_axis -= offset.extend(0.);
+        projection.z_axis -= offset.extend(0.);
+        assert!(!mirrored(&projection));
+        projection.x_axis *= 1e-8;
+        assert!(!mirrored(&projection));
+    }
+    assert!(mirrored(&Mat4::from_scale(Vec3::new(-1e-8, 1., 1.))));
 }
 
 #[test]
