@@ -5,7 +5,7 @@ use amper_physics::{
     World,
     rapier::{
         na::{Quaternion, UnitQuaternion},
-        parry::query::intersection_test,
+        parry::query::contact,
         prelude::*,
     },
 };
@@ -155,7 +155,8 @@ impl Ragdoll {
             // A joint that holds nothing, only to keep the pair from colliding.
             for (j, (other, other_shape)) in shapes.iter().enumerate() {
                 if skeleton.parents[i] != Some(j)
-                    && intersection_test(&iso, &*shape, other, &**other_shape).unwrap_or(false)
+                    && let Ok(Some(hit)) = contact(&iso, &*shape, other, &**other_shape, 0.)
+                    && hit.dist < 0.
                 {
                     let apart = GenericJointBuilder::new(JointAxesMask::empty());
                     world

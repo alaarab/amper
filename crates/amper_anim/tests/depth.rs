@@ -189,6 +189,23 @@ fn a_bone_cannot_cancel_a_scaled_ragdoll_root() {
 }
 #[cfg(feature = "physics")]
 #[test]
+fn hands_that_start_just_touching_still_collide() {
+    let s = rig(vec![
+        ("hand_l".into(), None, Vec3::ZERO),
+        ("hand_r".into(), None, Vec3::X * 0.25),
+    ]);
+    let (mut world, doll) = weightless(&s, &Pose::rest(&s), 0.125);
+    let hands = doll.bodies();
+    world.bodies[hands[0]].set_linvel(vector![1., 0., 0.], true);
+    world.bodies[hands[1]].set_linvel(vector![-1., 0., 0.], true);
+    for _ in 0..12 {
+        world.step(&mut vec![]);
+    }
+    let gap = world.bodies[hands[1]].translation().x - world.bodies[hands[0]].translation().x;
+    assert!(gap > 0.24, "{gap} m");
+}
+#[cfg(feature = "physics")]
+#[test]
 fn a_fall_starts_in_the_pose_it_was_given() {
     // A knee drawn up to 130 degrees and an arm-like joint turned by 120.
     let s = legs(1.);
