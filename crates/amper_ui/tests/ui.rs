@@ -515,13 +515,15 @@ fn a_custom_widget_hears_how_every_press_on_it_ends() {
 
     let heard = Rc::new(RefCell::new(Vec::new()));
     let mut ui = Ui::default();
+    let shown = ui.model().declare("shown", Kind::Bool);
+    ui.model().set_bool(shown, true);
     ui.register_widget("dial", Box::new(Dial(heard.clone())));
     let hud = ui
         .load_screen(&screen(
             r#"{
         "screen":"hud", "layer":"hud",
         "root":{"scroll":{"momentum":true,"style":{"size":[400,200]},"children":[
-            {"custom":{"id":"dial","widget":"dial","interactive":true,"style":{"size":[120,44],"shrink":0}}},
+            {"custom":{"id":"dial","widget":"dial","interactive":true,"visible":"shown","style":{"size":[120,44],"shrink":0}}},
             {"box":{"style":{"size":[120,2000],"shrink":0}}}
         ]}}
     }"#,
@@ -565,6 +567,11 @@ fn a_custom_widget_hears_how_every_press_on_it_ends() {
         ui.input(UiInput::Pointer(at - Vec2::new(0.0, 8.0)));
     };
     assert_eq!(press(&scroll), left, "the list scrolled");
+    let hide = |ui: &mut Ui, _: Vec2| {
+        ui.model().set_bool(shown, false);
+        ui.layout([1280, 800]);
+    };
+    assert_eq!(press(&hide), left, "the widget is gone");
 }
 
 #[test]

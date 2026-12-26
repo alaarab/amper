@@ -1934,6 +1934,8 @@ pub struct Ui {
     pointer: Option<Vec2>,
     hover: Option<NodeRef>,
     pressed: Option<NodeRef>,
+    /// Where the pressed control was, in case it is gone before the press ends.
+    held: Option<Placed>,
     /// The node focused by a pointer press, or by the game since then. Keys and assistive
     /// technology that move the focus clear it.
     pub(crate) pointer_focus: Option<NodeRef>,
@@ -2009,6 +2011,7 @@ impl Default for Ui {
             pointer: None,
             hover: None,
             pressed: None,
+            held: None,
             pointer_focus: None,
             focus_on_lift: false,
             pointer_captured: false,
@@ -4580,8 +4583,18 @@ impl Ui {
 
     /// Forgets the press. A custom widget learns that no release will come.
     pub(crate) fn end_press(&mut self) {
-        if let Some(p) = self.pressed.take().and_then(|id| self.placed_node(id)) {
+        let held = self.held.take();
+        let Some(id) = self.pressed.take() else {
+            return;
+        };
+        if let Some(p) = self.placed_node(id) {
             self.custom_input(p, &UiInput::PointerLeft);
+        } else if let Some(p) = held.filter(|p| {
+            let screen = self.screen(p.screen);
+            screen.is_some_and(|screen| p.i < screen.dom.instances.len())
+        }) {
+            // The node is gone, and with it whatever an action would name.
+            self.widget_input(p, id, &UiInput::PointerLeft);
         }
     }
 
@@ -4592,12 +4605,17 @@ impl Ui {
     }
 
     fn custom_input(&mut self, p: Placed, event: &UiInput) {
-        let node = self.spec(p);
-        let Some(index) = node.widget else {
-            return;
-        };
-        let instance = self.instance(p);
-        let id = instance.id;
+        if let Some(action) = self.widget_input(p, self.instance(p).id, event) {
+            let pointer = match event {
+                UiInput::Pointer(_) | UiInput::Press | UiInput::Release => self.pointer,
+                _ => None,
+            };
+            self.emit(p, action.name, pointer, action.value);
+        }
+    }
+
+    fn widget_input(&mut self, p: Placed, id: NodeRef, event: &UiInput) -> Option<UiAction> {
+        let index = self.spec(p).widget?;
         let (doc, widgets) = (&self.screens, &mut self.widgets);
         let screen = doc.get_index(p.screen.0 as usize).unwrap().1;
         let spec = &screen.doc.nodes[screen.dom.instances[p.i].def];
@@ -4608,20 +4626,14 @@ impl Ui {
             }
             _ => *event,
         };
-        if let Some(action) = widget.input(
+        widget.input(
             &NodeView {
                 id,
                 name: &spec.name,
                 size: p.rect.size,
             },
             &local,
-        ) {
-            let pointer = match event {
-                UiInput::Pointer(_) | UiInput::Press | UiInput::Release => self.pointer,
-                _ => None,
-            };
-            self.emit(p, action.name, pointer, action.value);
-        }
+        )
     }
 
     /// The container a wheel moves: like a finger, the nearest one with something to scroll.
@@ -4802,6 +4814,7 @@ impl Ui {
                     let node = self.instance(list).id;
                     self.focus_on_lift = false;
                     self.pressed = Some(node);
+                    self.held = None;
                     self.scroll_drag = Some(ScrollDrag {
                         node,
                         y: list.rotation.inverse(self.pointer.unwrap()).y,
@@ -4827,6 +4840,7 @@ impl Ui {
                         self.pointer_focus = Some(id);
                     }
                     self.pressed = Some(id);
+                    self.held = Some(p);
                 }
                 if let Some(container) = target {
                     self.screen_mut(container.screen).dom.instances[container.i].velocity = 0.;
@@ -4848,16 +4862,15 @@ impl Ui {
                 self.pointer_captured = false;
                 let finger = self.scroll_drag.take().and_then(|drag| drag.finger);
                 let scrolled = finger == Some(true);
-                let pressed = self.pressed.take();
+                let pressed = self.pressed;
                 let focus = std::mem::take(&mut self.focus_on_lift);
                 let hit = self.pointer.and_then(|point| self.hit_placed(point));
                 let tapped =
                     hit.filter(|&p| !scrolled && pressed == Some(self.instance(p).id) && p.enabled);
-                if tapped.is_none()
-                    && let Some(p) = pressed.and_then(|id| self.placed_node(id))
-                {
-                    self.custom_input(p, &UiInput::PointerLeft);
+                if tapped.is_none() {
+                    self.end_press();
                 }
+                self.pressed = None;
                 if let Some(p) = tapped {
                     if focus && self.focusable(p) {
                         self.focus_placed(p);
