@@ -2,7 +2,6 @@
 //! local transform, so each needs its own packed stream across all primitives.
 use super::*;
 use crate::multimesh::{MultiMesh, Registered};
-use wgpu::util::DeviceExt;
 
 pub(super) struct Cached {
     mesh: Arc<MultiMesh>,
@@ -72,13 +71,11 @@ impl Renderer {
                         })
                         .collect();
                     let bytes = bytemuck::cast_slice(&instances);
-                    let buffer = gpu
-                        .device
-                        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                            label: Some("registered MultiMesh"),
-                            contents: bytes,
-                            usage: BufferUsages::VERTEX,
-                        });
+                    let buffer = AssetUploads::new(gpu, &self.asset_upload_budget).buffer(
+                        "registered MultiMesh",
+                        bytes,
+                        BufferUsages::VERTEX,
+                    )?;
                     stats.record_uploads(FrameUploads {
                         instance_bytes: bytes.len(),
                         ..Default::default()

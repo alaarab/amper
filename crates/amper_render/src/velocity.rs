@@ -6,7 +6,6 @@ use crate::{
     geometry::{entry, texture, uniform},
 };
 use std::sync::OnceLock;
-use wgpu::util::DeviceExt;
 
 impl crate::Scene {
     /// Associate dynamic draws with a persistent entity. Keep draw order within
@@ -98,7 +97,8 @@ impl Renderer {
     /// Replace a primitive with a blended pose before skinning. Keep topology,
     /// joint indices, weights and conservative animation bounds unchanged.
     /// All draws of this model share the blend: give an instance that needs its own a copy from
-    /// [`Self::copy_model`]. Returns false on a size or ID mismatch.
+    /// [`Self::copy_model`]. Returns false on a size or ID mismatch, or if the device refuses
+    /// the memory.
     pub fn set_morph_vertices(
         &mut self,
         device: &Device,
@@ -119,11 +119,16 @@ impl Renderer {
         if size_of_val(vertices) as u64 != part.vertices.size() || vertices.is_empty() {
             return false;
         }
-        part.vertices = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        let buffer = device.create_buffer(&BufferDescriptor {
             label: Some("morph pose"),
-            contents: bytemuck::cast_slice(vertices),
+            size: part.vertices.size(),
             usage: BufferUsages::VERTEX,
+            mapped_at_creation: true,
         });
+        if crate::geometry::fill_mapped(&buffer, bytemuck::cast_slice(vertices)).is_err() {
+            return false;
+        }
+        part.vertices = buffer;
         true
     }
 

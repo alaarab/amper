@@ -222,19 +222,19 @@ impl Renderer2D {
                     usage: BufferUsages::COPY_SRC,
                     mapped_at_creation: true,
                 });
-                if header > 0 {
-                    upload
-                        .slice(..header)
-                        .get_mapped_range_mut()
-                        .expect("mapped header")
-                        .copy_from_slice(bytemuck::cast_slice(&data));
+                // Mapping fails when the device refused the memory, which it reports itself.
+                // The copies below then do nothing.
+                if let Ok(mut view) = upload.get_mapped_range_mut(..) {
+                    let header = header as usize;
+                    if header > 0 {
+                        view.slice(..header)
+                            .copy_from_slice(bytemuck::cast_slice(&data));
+                    }
+                    view.slice(header..)
+                        .copy_from_slice(bytemuck::cast_slice(quads));
+                    drop(view);
+                    upload.unmap();
                 }
-                upload
-                    .slice(header..)
-                    .get_mapped_range_mut()
-                    .expect("mapped quads")
-                    .copy_from_slice(bytemuck::cast_slice(quads));
-                upload.unmap();
                 if header > 0 {
                     encoder.copy_buffer_to_buffer(&upload, 0, &self.uniform, 0, header);
                 }
