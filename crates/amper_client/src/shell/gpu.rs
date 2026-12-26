@@ -42,6 +42,12 @@ pub(crate) struct CachePolicy;
 #[derive(Clone, Default)]
 pub struct DeviceHealth(std::sync::Arc<HealthState>);
 
+const OUT_OF_MEMORY: &str = if cfg!(target_arch = "wasm32") {
+    "This device ran out of graphics memory. Close other tabs, then reload."
+} else {
+    "This device ran out of graphics memory. Close other applications, then restart the game."
+};
+
 #[derive(Default)]
 struct HealthState {
     lost: std::sync::atomic::AtomicBool,
@@ -76,16 +82,11 @@ impl HealthState {
         }
         match error {
             wgpu::Error::OutOfMemory { .. } => {
-                let message = if cfg!(target_arch = "wasm32") {
-                    "This device ran out of graphics memory. Close other tabs, then reload."
-                } else {
-                    "This device ran out of graphics memory. Close other applications, then restart the game."
-                };
-                self.fail(message.into());
+                self.fail(OUT_OF_MEMORY.into());
                 #[cfg(target_arch = "wasm32")]
                 {
                     amper_graphics("out-of-memory");
-                    crate::assets::show_reload(message);
+                    crate::assets::show_reload(OUT_OF_MEMORY);
                 }
             }
             _ if cfg!(target_arch = "wasm32") => {
@@ -128,8 +129,14 @@ impl HealthState {
             .message
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // The loss explains any error recorded just before it.
-        *first = Some(format!("the graphics device was lost: {cause}. {action}"));
+        let loss = format!("the graphics device was lost: {cause}. {action}");
+        // The loss explains any error recorded just before it, except exhausted memory. That is
+        // what a driver gives up on, and what the player can do something about.
+        if first.as_deref() == Some(OUT_OF_MEMORY) {
+            log::error!("{loss}");
+        } else {
+            *first = Some(loss);
+        }
     }
 }
 
@@ -1915,6 +1922,20 @@ mod tests {
             .to_string();
         assert!(error.contains("graphics device was lost"), "{error}");
         assert!(error.contains("WebGL context"), "{error}");
+    }
+
+    #[test]
+    fn exhausted_memory_stays_the_reason_when_the_device_is_lost_over_it() {
+        use std::sync::atomic::Ordering;
+
+        let health = DeviceHealth::default();
+        health.0.uncaptured(&wgpu::Error::OutOfMemory {
+            source: "allocation failed".into(),
+        });
+        health.0.lose("the driver stopped it");
+        assert!(health.0.lost.load(Ordering::Acquire), "still a lost device");
+        let error = health.check().unwrap_err().to_string();
+        assert!(error.contains("ran out of graphics memory"), "{error}");
     }
 
     #[test]
