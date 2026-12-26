@@ -16,16 +16,23 @@ pub(crate) struct Body {
     /// pose changed since. A bone also has to be newer than its parent to hold.
     built: Vec<u32>,
     count: u32,
+    /// Bones still to look at, up to the root. As long as the deepest chain.
+    path: Vec<usize>,
 }
 
 impl Body {
     /// The rest pose at the origin.
     pub(crate) fn new(skeleton: &Skeleton) -> Self {
+        let mut depths: Vec<usize> = Vec::with_capacity(skeleton.bone_count());
+        for parent in &skeleton.parents {
+            depths.push(parent.map_or(0, |parent| depths[parent]) + 1);
+        }
         let mut body = Self {
             pose: Pose::rest(skeleton),
             globals: vec![Mat4::IDENTITY; skeleton.bone_count()],
             built: vec![0; skeleton.bone_count()],
             count: 0,
+            path: Vec::with_capacity(depths.into_iter().max().unwrap_or(0)),
         };
         body.evaluate(skeleton, Mat4::IDENTITY).finish();
         body
@@ -35,6 +42,7 @@ impl Body {
         self.pose.heap_bytes()
             + amper_client_core::vec_bytes(&self.globals)
             + amper_client_core::vec_bytes(&self.built)
+            + amper_client_core::vec_bytes(&self.path)
     }
 
     pub(crate) fn pose(&self) -> &Pose {
@@ -61,6 +69,12 @@ impl Body {
     #[cfg(test)]
     pub(crate) fn count(&self) -> usize {
         self.count as usize
+    }
+
+    /// [`count`](Self::count), and 0 from then on until the next evaluation.
+    #[cfg(test)]
+    pub(crate) fn take_count(&mut self) -> usize {
+        std::mem::take(&mut self.count) as usize
     }
 }
 
@@ -109,14 +123,30 @@ impl Evaluation<'_> {
         }
     }
 
-    /// Works out what is still missing and gives the transforms back to the rig.
-    pub(crate) fn finish(self) {}
+    /// Works out what is still missing and gives the transforms back to the rig, also while a
+    /// panic unwinds.
+    pub(crate) fn finish(self) {
+        std::mem::ManuallyDrop::new(self).complete();
+    }
 
-    fn refresh(&mut self, bone: usize) {
-        if let Some(parent) = self.skeleton.parents[bone] {
-            self.refresh(parent);
+    fn complete(&mut self) {
+        for bone in 0..self.skeleton.bone_count() {
+            self.build(bone);
         }
-        self.build(bone);
+    }
+
+    /// Brings a bone and everything above it up to date. Not recursive: nothing limits how deep a
+    /// loaded skeleton is.
+    fn refresh(&mut self, bone: usize) {
+        self.body.path.clear();
+        let mut next = Some(bone);
+        while let Some(bone) = next {
+            self.body.path.push(bone);
+            next = self.skeleton.parents[bone];
+        }
+        while let Some(bone) = self.body.path.pop() {
+            self.build(bone);
+        }
     }
 
     /// Brings one bone up to date below a parent that is.
@@ -136,11 +166,10 @@ impl Evaluation<'_> {
 
 impl Drop for Evaluation<'_> {
     fn drop(&mut self) {
-        // A hook that panicked may have left the pose with too few bones.
+        // Only an evaluation that was cut short ends here. A hook that panicked may have left the
+        // pose with too few bones.
         if !std::thread::panicking() {
-            for bone in 0..self.skeleton.bone_count() {
-                self.build(bone);
-            }
+            self.complete();
         }
     }
 }
@@ -307,6 +336,52 @@ mod tests {
             }),
             3
         );
+    }
+
+    #[test]
+    fn a_skeleton_may_be_deeper_than_the_stack() {
+        const BONES: usize = 100_000;
+        let bone = |i: usize| Bone {
+            name: String::new(),
+            parent: i.checked_sub(1).map(|parent| parent as _),
+            rest: Trs {
+                translation: Vec3::Y,
+                rotation: Quat::IDENTITY,
+                scale: Vec3::ONE,
+            },
+        };
+        let skeleton = Skeleton::from_skin(&Skin {
+            bones: (0..BONES).map(bone).collect(),
+            sockets: vec![],
+            joints: vec![],
+        })
+        .expect("a valid skeleton");
+        let mut body = Body::new(&skeleton);
+        let mut evaluation = body.evaluate(&skeleton, Mat4::IDENTITY);
+        assert_eq!(evaluation.global(BONES - 1).w_axis.y, BONES as f32);
+        evaluation.finish();
+        assert_eq!(body.count(), BONES);
+    }
+
+    #[test]
+    fn an_evaluation_finished_by_a_cleanup_during_a_panic_is_complete() {
+        struct Cleanup<'a>(&'a mut Body, &'a Skeleton);
+        impl Drop for Cleanup<'_> {
+            fn drop(&mut self) {
+                let mut evaluation = self.0.evaluate(self.1, Mat4::IDENTITY);
+                evaluation.set_rotation(1, Quat::from_rotation_z(0.3));
+                evaluation.finish();
+            }
+        }
+        let skeleton = chain();
+        let mut body = Body::new(&skeleton);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _cleanup = Cleanup(&mut body, &skeleton);
+            std::panic::resume_unwind(Box::new(()));
+        }));
+        assert!(result.is_err());
+        assert_ne!(body.pose().rotations[1], Quat::IDENTITY);
+        assert_whole(&body, &skeleton, Mat4::IDENTITY);
     }
 
     #[test]

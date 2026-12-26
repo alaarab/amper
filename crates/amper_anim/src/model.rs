@@ -6,7 +6,7 @@ use std::sync::OnceLock;
 use crate::{
     Clip, ClipId, MarkerId, Pose, Skeleton, SocketId,
     feet::{Feet, point},
-    pose::{rotation_delta, sample_frames, sample_time, shortest},
+    pose::{masked_out, rotation_delta, sample_frames, sample_time, shortest},
 };
 
 pub(crate) struct Model {
@@ -303,40 +303,39 @@ impl Model {
         self.markers.get(name).copied()
     }
 
-    pub(crate) fn reflect(&self, sample: &Pose, out: &mut Pose) {
-        for to in 0..self.mirror.len() {
+    /// Mirrors a pose. A bone that `mask` leaves out is not written.
+    pub(crate) fn reflect(&self, sample: &Pose, mask: &[f32], out: &mut Pose) {
+        for to in (0..self.mirror.len()).filter(|&to| !masked_out(mask, to)) {
             self.reflect_bone(to, sample, out);
         }
     }
 
-    /// Samples a mirrored take at per-output times, reflecting each override from its own source.
+    /// Samples a take mirrored at `seconds`, or each output bone at its own of `times`. A bone that
+    /// `mask` leaves out keeps its rest transform. Several bones may mirror the same one.
     pub(crate) fn sample_mirrored_at_times(
         &self,
         take: &Take,
         seconds: f32,
         times: &[Option<f32>],
+        mask: &[f32],
         scratch: &mut Pose,
         out: &mut Pose,
     ) {
-        self.skeleton
-            .sample_at_times(&take.clip, seconds, &[], &[], scratch);
-        self.reflect(scratch, out);
-        for (to, &time) in times.iter().enumerate() {
-            let Some(time) = time else { continue };
+        let rest = &self.skeleton.rest;
+        out.copy_from(rest);
+        for to in (0..self.mirror.len()).filter(|&to| !masked_out(mask, to)) {
+            let time = times.get(to).copied().flatten().unwrap_or(seconds);
             let source = self.mirror[to].0;
+            scratch.translations[source] = rest.translations[source];
+            scratch.rotations[source] = rest.rotations[source];
             let slots = take.track_slots[source];
-            if slots.translation.is_none() && slots.rotation.is_none() {
-                scratch.translations[source] = self.skeleton.rest.translations[source];
-                scratch.rotations[source] = self.skeleton.rest.rotations[source];
-            } else {
-                if let Some(track) = slots.translation {
-                    self.skeleton
-                        .sample_translation_at(&take.clip, track, time, scratch);
-                }
-                if let Some(track) = slots.rotation {
-                    self.skeleton
-                        .sample_rotation_at(&take.clip, track, time, scratch);
-                }
+            if let Some(track) = slots.translation {
+                self.skeleton
+                    .sample_translation_at(&take.clip, track, time, scratch);
+            }
+            if let Some(track) = slots.rotation {
+                self.skeleton
+                    .sample_rotation_at(&take.clip, track, time, scratch);
             }
             self.reflect_bone(to, scratch, out);
         }
@@ -536,7 +535,7 @@ mod tests {
         let mut out = Pose::rest(&model.skeleton);
         let mut times = vec![None; model.skeleton.bone_count()];
         times[2] = Some(0.0);
-        model.sample_mirrored_at_times(take, 0.0, &times, &mut scratch, &mut out);
+        model.sample_mirrored_at_times(take, 0.0, &times, &[], &mut scratch, &mut out);
         // The output takes the newer translation and the older track's rotation; sampling the rotation track
         // must not replay its stale translation.
         assert!((out.translations[2].x + 2.0).abs() < 1e-6);

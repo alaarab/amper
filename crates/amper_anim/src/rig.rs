@@ -692,7 +692,7 @@ mod tests {
     }
 
     /// The most transforms one rig works out in a frame of standing, turning, running and stopping,
-    /// and the bones it has.
+    /// and the bones it has. Every frame has to work out each bone at least once.
     fn most(parts: u32, config: &RigConfig, hook: bool) -> Result<(usize, usize), Error> {
         let mut anim = Anim::with_capacity(1);
         anim.register_model(MODEL, &figure::figure(0.0))?;
@@ -705,6 +705,13 @@ mod tests {
         let params =
             ["speed", "accel", "move_angle", "turn_angle"].map(|name| anim.param(graph, name));
         let bones = anim.pose(rig).expect("a bound rig").rotations.len();
+        let count = |anim: &mut Anim| {
+            let mut rig = anim.rig(rig);
+            let unit = rig.unit_mut().expect("a rig");
+            unit.rig.as_mut().expect("a bound rig").body.take_count()
+        };
+        // Making the rig worked out a rest pose. That is no frame's work.
+        count(&mut anim);
         let mut clocks = Timelines::new(1);
         let mut palettes = PaletteArena::new(1, bones);
         let mut nod = Nod;
@@ -731,8 +738,9 @@ mod tests {
             let hooks = hook.then_some(&mut nod as &mut dyn PoseHooks);
             anim.update_with_hooks(time, &clocks, &mut palettes, hooks);
             clocks.end_frame();
-            let unit = anim.unit(rig).expect("a rig");
-            most = most.max(unit.rig.as_ref().expect("a bound rig").body.count());
+            let count = count(&mut anim);
+            assert!(count >= bones, "frame {frame}: {count} for {bones} bones");
+            most = most.max(count);
         }
         Ok((most, bones))
     }
@@ -751,12 +759,19 @@ mod tests {
         assert_eq!(count, bones);
         // Two passes before: the feet read the pelvis and the legs, then move them.
         let (count, bones) = most(0, &plain, false)?;
-        assert!(count <= bones + 9, "{count} for {bones} bones");
-        // Five passes before: lean, hook, a turned pelvis, feet, and springs with look. What is
-        // worked out again is the pelvis and torso for the lean, the root for the hook, the pelvis,
-        // torso and legs for the turn, the legs for the feet and the spine for the look.
+        assert!(
+            (bones + 1..=bones + 9).contains(&count),
+            "{count} for {bones} bones"
+        );
+        // Five passes before: lean, hook, a turned pelvis, feet, and springs with look. Worked out
+        // again are the root and pelvis that the lean read before the hook (2), the pelvis and legs
+        // for the turn (9) and for the feet (9), the torso once (1) and the look's chain (3). The
+        // turn alone is more than the feet need without it.
         let (count, bones) = most(0b1101, &full, true)?;
-        assert!(count <= bones + 26, "{count} for {bones} bones");
+        assert!(
+            (bones + 10..=bones + 24).contains(&count),
+            "{count} for {bones} bones"
+        );
         Ok(())
     }
 }
