@@ -64,9 +64,13 @@ self.start = ready == total && effects == all;
 
 What you ask for is built next, before everything else. `Vfx::recipe_models` lists the models
 of an effect. A frame that draws a model too early is still complete: it waits for the
-pipelines and says so in the log. A change of the graphics preset works the same way and also
-takes the models you last asked for with the first ones. `amper:pipelines-ready` in the
-start-up log marks the end.
+pipelines and says so in the log. `amper:pipelines-ready` in the start-up log marks the end.
+
+On a desktop with Vulkan, D3D12 or Metal, after a menu-first start, a change of the graphics
+preset works the same way and also takes the models you last asked for with the first ones.
+On phones, on OpenGL and without a menu-first start, the picture stands still until all
+materials are ready. In a browser, a model is missing until its own are, and `pipelines_warm`
+stays true. There, offer the preset on a loading screen or in a menu without a scene.
 
 Before Warm, `present`, animation, `after_anim`, VFX updates and `ui` still run.
 The renderer skips scene encoding, scene targets, VFX overlays, scene profiling
