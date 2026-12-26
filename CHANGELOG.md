@@ -21,6 +21,13 @@ change a JSON key.
 - Water and wind of a `SceneBatch` no longer jump every 4.5 hours.
 - The shadow of a lamp is drawn again only where something changed. All faces of all lamps were drawn in every frame.
   Skinned characters, instance groups, cutout materials and custom shadow shaders still count as changed.
+- Glow leaves scene brightness unchanged when bloom is unavailable.
+- Automatic exposure measures only the part of the window inside `Scene::viewport_clip`. In the scene editor the area
+  behind the panels made the view too bright.
+- Render targets and the main view share the texture of the same sky panorama. Each converted and kept its own copy, up
+  to 64 MiB on High.
+- A gradient or physical sky whose colours fade spreads its reflections and ambient light over six frames, like a moving
+  sun. It baked them completely in each frame. Another sky and large steps still show at once.
 
 ## [0.3.25] - 2026-12-26
 

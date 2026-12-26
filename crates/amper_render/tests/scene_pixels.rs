@@ -1654,6 +1654,48 @@ fn image_fragment_meter_matches_compute_on_ldr() -> Result<(), Error> {
 }
 
 #[test]
+fn image_meter_reads_only_the_clipped_view() -> Result<(), Error> {
+    let render = |limits, clip| -> Result<u8, Error> {
+        let (device, queue) = device_with_limits(limits)?;
+        let gpu = GpuCx::new(&device, &queue);
+        let mut setup = RenderSetup::default();
+        setup.set_clear_color([0., 0., 0., 1.]);
+        setup.set_lighting(&Lighting {
+            sun_intensity: 0.,
+            ambient: [0.; 3],
+            ..Lighting::default()
+        });
+        let mut glowing = panel(1.);
+        glowing.materials[0].emissive = [0.5; 3];
+        setup.register_model(GROUND, glowing);
+        setup.set_emissive_material(GROUND);
+        setup.post.auto_exposure = Some(Default::default());
+        let mut renderer = Renderer::new(&gpu, FORMAT, Preset::Medium, &setup)?;
+        let mut scene = ground(Look::default());
+        scene.viewport_clip = clip;
+        let pixels = frame(&gpu, &mut renderer, &scene, 0.)?;
+        Ok(pixels[pixels.len() - 1][0])
+    };
+    // A corner of the view, away from the origin in both directions.
+    let corner = Some([0.75, 0.5, 1., 1.]);
+    for limits in [
+        Limits::downlevel_defaults(),
+        Limits::downlevel_webgl2_defaults(),
+    ] {
+        let whole = render(limits.clone(), None)?;
+        assert!(
+            whole.abs_diff(46) <= 2,
+            "the panel meets middle grey: {whole}"
+        );
+        let full_clip = render(limits.clone(), Some([0., 0., 1., 1.]))?;
+        assert_eq!(full_clip, whole);
+        let clipped = render(limits, corner)?;
+        assert!(clipped.abs_diff(whole) <= 1, "{clipped} {whole}");
+    }
+    Ok(())
+}
+
+#[test]
 fn stylized_golden() -> Result<(), Error> {
     let (device, queue) = device()?;
     let gpu = GpuCx::new(&device, &queue);
