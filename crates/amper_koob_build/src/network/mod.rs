@@ -73,6 +73,11 @@ impl<'a> Network<'a> {
     }
 
     fn generate(&self, table: &Table) -> Result<String, String> {
+        self.source(table)
+            .map_err(|e| format!("{}: {e}", table.place()))
+    }
+
+    fn source(&self, table: &Table) -> Result<String, String> {
         if self.names.is_empty() {
             return Err("select at least one network type".into());
         }
@@ -87,7 +92,7 @@ impl<'a> Network<'a> {
                 .records
                 .iter()
                 .find(|r| r.name == name)
-                .ok_or_else(|| format!("{}: no Koob type named {name}", table.location(name)))?;
+                .ok_or_else(|| format!("no Koob type named {name}"))?;
             generator.record(record)?;
         }
         for binding in &self.bindings {
@@ -96,12 +101,10 @@ impl<'a> Network<'a> {
                 .records
                 .iter()
                 .find(|r| r.name == name && generator.seen.contains_key(name))
-                .ok_or_else(|| {
-                    format!("{}: select {name} before binding it", table.location(name))
-                })?;
+                .ok_or_else(|| format!("select {name} before binding it"))?;
             binding
                 .emit(record, &mut generator.source)
-                .map_err(|e| format!("{}: {name}: {e}", table.location(name)))?;
+                .map_err(|e| format!("{name}: {e}"))?;
         }
         let mut source = String::from("use amper_koob::network::Network as KoobNetwork;\n\n");
         if generator.helpers {
@@ -182,7 +185,6 @@ impl<'a> Generator<'a> {
                 .clone()
                 .ok_or_else(|| format!("recursive network type {name}"));
         }
-        let location = || self.table.location(name);
         if !identifier(name)
             || matches!(
                 name,
@@ -205,16 +207,13 @@ impl<'a> Generator<'a> {
                     | "COMPATIBILITY"
             )
         {
-            return Err(format!(
-                "{}: unsupported network type name {name}",
-                location()
-            ));
+            return Err(format!("unsupported network type name {name}"));
         }
         if self.table.records.iter().filter(|r| r.name == name).count() != 1 {
-            return Err(format!("{}: ambiguous network type {name}", location()));
+            return Err(format!("ambiguous network type {name}"));
         }
         if record.fields.is_empty() {
-            return Err(format!("{}: empty network type {name}", location()));
+            return Err(format!("empty network type {name}"));
         }
         self.seen.insert(name, None);
         let mut shape = Field {
@@ -225,16 +224,13 @@ impl<'a> Generator<'a> {
         let mut types = Vec::new();
         for (field, codes) in &record.fields {
             if !identifier(field) {
-                return Err(format!(
-                    "{}: unsupported Rust name {name}.{field}",
-                    location()
-                ));
+                return Err(format!("unsupported Rust name {name}.{field}"));
             }
             let mut group = Vec::new();
             for &code in codes {
                 let ty = self
                     .field(code)
-                    .map_err(|e| format!("{}: {name}.{field}: {e}", location()))?;
+                    .map_err(|e| format!("{name}.{field}: {e}"))?;
                 shape.copy &= ty.copy;
                 shape.flat &= !record.cases && ty.flat;
                 group.push(ty.rust);
@@ -243,8 +239,7 @@ impl<'a> Generator<'a> {
         }
         if record.cases && record.fields.len() > 256 {
             return Err(format!(
-                "{}: {name} has more than 256 cases, which a byte can't count",
-                location()
+                "{name} has more than 256 cases, which a byte can't count"
             ));
         }
         record.emit(&shape, &types, &mut self.source);
@@ -293,6 +288,47 @@ fn identifier(name: &str) -> bool {
 mod tests {
     use super::*;
     use std::path::Path;
+
+    fn order(code: usize) -> Table {
+        // Neither the comment nor the string declares anything.
+        let text =
+            "/*\ninterface Order\n*/\nconst s = \"type Order\"\ninterface Order { items: int }";
+        Table::of(text, &[("Order", false, &[("items", &[code])])])
+    }
+
+    #[test]
+    fn an_error_names_the_file_and_the_type_but_no_line() {
+        let rules = Network::new("rules", &["Order"]);
+        let mut table = order(8);
+        for (code, cause) in [
+            (8, "maps have no network encoding"),
+            (7, "recursive network type Order"),
+        ] {
+            table.records[0].fields[0].1 = vec![code];
+            let error = rules.generate(&table).unwrap_err();
+            assert_eq!(error, format!("rules/order.koob: Order.items: {cause}"));
+        }
+        // With more files it can't know which one it is.
+        table.files.push(("rules/a.koob".into(), String::new()));
+        let error = rules.generate(&table).unwrap_err();
+        assert!(error.starts_with("rules: Order.items: "), "{error}");
+    }
+
+    #[test]
+    fn a_change_to_step_alone_changes_the_join() {
+        let rules = Network::new("rules", &["Order"]);
+        let mut table = order(0);
+        table.files[0]
+            .1
+            .push_str("\nfunction step(): int { return 1 }");
+        let first = rules.generate(&table).unwrap();
+        table.files[0].1 = table.files[0].1.replace("return 1", "return 2");
+        let second = rules.generate(&table).unwrap();
+        assert_ne!(
+            first.split_once("const COMPATIBILITY").unwrap().1,
+            second.split_once("const COMPATIBILITY").unwrap().1
+        );
+    }
 
     #[test]
     fn the_fingerprint_knows_the_version_but_not_the_line_ends() {
