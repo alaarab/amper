@@ -4,7 +4,8 @@ use crate::{
     bloom::Bloom,
     exposure::Exposure,
     fog::Fog,
-    pipeline_stats::PipelineCtx,
+    geometry::ASK_AGAIN,
+    pipeline_stats::{PipelineCtx, Shaders, keeping_shaders, without_waiting},
     sky::{SkyAsset, Source},
     ssao::{Horizon, Ssao},
 };
@@ -13,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
+use web_time::Instant;
 
 /// Shareable sky and effects resource for a world or camera.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -217,6 +219,8 @@ struct Build {
     bloom: crate::BloomSettings,
     exposure: crate::AutoExposure,
     fog: Option<crate::FogSettings>,
+    /// GL compiles beside the frames, and the build is repeated until it has finished.
+    repeats: bool,
 }
 
 impl Build {
@@ -262,12 +266,18 @@ impl Build {
         })
     }
 
-    fn start(&self, gpu: &GpuCx<'_>, cancel: &AtomicBool) -> Result<Option<Pending>, Error> {
+    /// None while a GL driver compiles. `unfinished` is then what the next call needs.
+    fn start(
+        &self,
+        gpu: &GpuCx<'_>,
+        cancel: &AtomicBool,
+        unfinished: &mut Unfinished,
+    ) -> Result<Option<Pending>, Error> {
         let validation = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
         let internal = gpu.device.push_error_scope(wgpu::ErrorFilter::Internal);
         let run = || self.run(gpu, cancel);
-        let (passes, compiling) = if gpu.device.adapter_info().backend == wgpu::Backend::Gl {
-            crate::pipeline_stats::without_waiting(run)
+        let (passes, compiling) = if self.repeats {
+            keeping_shaders(&mut unfinished.shaders, || without_waiting(run))
         } else if crate::compile::Compile::supported(gpu.device) {
             (crate::compile_aside(run), false)
         } else {
@@ -275,10 +285,17 @@ impl Build {
         };
         let internal = internal.pop();
         let validation = validation.pop();
-        // GL reports unfinished links as failed creations. Retry those handles only.
+        // GL reports unfinished links as failed creations. The next call finds each program again
+        // by its shader modules, and a finished one only while a pipeline still uses it.
         if compiling {
+            unfinished.attempt = Some(Attempt {
+                requested: self.missing,
+                asked: Instant::now(),
+                _finished: passes.ok(),
+            });
             return Ok(None);
         }
+        unfinished.attempt = None;
         let passes = passes?;
         Ok(Some(Pending {
             requested: self.missing,
@@ -296,6 +313,20 @@ impl Build {
 type Check = dyn Future<Output = Result<Passes, Error>>;
 #[cfg(not(target_arch = "wasm32"))]
 type Check = dyn Future<Output = Result<Passes, Error>> + Send;
+
+/// What a build on GL leaves for its repetition while the driver compiles.
+#[derive(Default)]
+struct Unfinished {
+    /// Kept for good: without them GL would start the programs again and never drop the old ones.
+    shaders: Shaders,
+    attempt: Option<Attempt>,
+}
+
+struct Attempt {
+    requested: Selection,
+    asked: Instant,
+    _finished: Option<Passes>,
+}
 
 struct Pending {
     requested: Selection,
@@ -346,6 +377,8 @@ pub(crate) struct Live {
     threaded: bool,
     #[cfg(not(target_arch = "wasm32"))]
     worker: Option<Worker>,
+    repeats: bool,
+    unfinished: Unfinished,
     pending: Option<Pending>,
     failed: Option<Selection>,
 }
@@ -398,6 +431,8 @@ impl Live {
             threaded: _workers > 1 && device.adapter_info().backend != wgpu::Backend::Gl,
             #[cfg(not(target_arch = "wasm32"))]
             worker: None,
+            repeats: device.adapter_info().backend == wgpu::Backend::Gl,
+            unfinished: Unfinished::default(),
             pending: None,
             failed: None,
         }
@@ -548,6 +583,13 @@ impl Live {
             }
             self.pending = None;
         }
+        if let Some(attempt) = &self.unfinished.attempt {
+            if !attempt.requested.same_pipelines(missing) {
+                self.unfinished.attempt = None;
+            } else if attempt.asked.elapsed() < ASK_AGAIN {
+                return Ok(None);
+            }
+        }
         if missing == Selection::default() {
             return Ok(Some(Passes::default()));
         }
@@ -559,6 +601,7 @@ impl Live {
             bloom: self.bloom,
             exposure: self.exposure,
             fog: missing.grid.map(|_| self.fog.clone().unwrap_or_default()),
+            repeats: self.repeats,
         };
         #[cfg(not(target_arch = "wasm32"))]
         if self.threaded {
@@ -580,6 +623,7 @@ impl Live {
                             token: None,
                         },
                         &stop,
+                        &mut Unfinished::default(),
                     )
                 })?;
             self.worker = Some(Worker {
@@ -590,7 +634,7 @@ impl Live {
             return Ok(None);
         }
         self.pending = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            build.start(gpu, &AtomicBool::new(false))
+            build.start(gpu, &AtomicBool::new(false), &mut self.unfinished)
         }))
         .map_err(|_| "environment pipeline creation panicked")??;
         self.validate()
@@ -665,6 +709,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     mod live {
         use super::*;
+        use crate::pipeline_stats::PRETEND_COMPILING;
         use crate::renderer::shared_texture_tests::device;
 
         fn live(device: &wgpu::Device) -> Live {
@@ -824,6 +869,39 @@ mod tests {
             assert!(next == gtao(true));
             assert!(passes.ao.unwrap().horizon.unwrap().ssgi);
             assert_eq!(gpu.collector.counts().render, 2);
+            Ok(())
+        }
+
+        #[test]
+        fn an_effect_arrives_after_the_driver_took_several_frames() -> Result<(), Error> {
+            let (device, queue) = device()?;
+            let gpu = GpuCx::new(&device, &queue);
+            let mut live = live(&device);
+            // As on GL, with a driver that is still compiling the first three times.
+            live.threaded = false;
+            live.repeats = true;
+            PRETEND_COMPILING.set(3);
+            let mut modules = None;
+            for left in (0..3).rev() {
+                assert!(!live.update(&gpu, BLOOM).0.bloom);
+                assert!(!live.ready);
+                assert_eq!(PRETEND_COMPILING.get(), left);
+                // GL would take a new module for another program and start again.
+                let made = gpu.collector.counts().shader_modules;
+                assert_eq!(*modules.get_or_insert(made), made);
+
+                // The next frames leave the driver alone for a while.
+                let attempt = live.unfinished.attempt.as_mut().unwrap();
+                assert!(attempt._finished.as_ref().unwrap().bloom.is_some());
+                attempt.asked += std::time::Duration::from_secs(3600);
+                assert!(!live.update(&gpu, BLOOM).0.bloom);
+                assert_eq!(PRETEND_COMPILING.get(), left);
+                live.unfinished.attempt.as_mut().unwrap().asked = Instant::now() - ASK_AGAIN;
+            }
+            let (next, passes) = live.update(&gpu, BLOOM);
+            assert!(next == BLOOM && passes.bloom.is_some());
+            assert!(live.ready && live.unfinished.attempt.is_none());
+            assert_eq!(Some(gpu.collector.counts().shader_modules), modules);
             Ok(())
         }
 

@@ -371,6 +371,46 @@ fn scatter_occlusion() {
     assert_eq!(count(&[0.4; 4]), 1);
 }
 
+/// A four metre square of scene water around the origin.
+fn water_quad(d: &Device) -> SceneBatch {
+    let mesh = MultiMesh::new(
+        [Placement::new(
+            Affine3A::IDENTITY,
+            [1.; 4],
+            [0., 0., 0., 1.],
+        )],
+        16.,
+        3.,
+        1.,
+    );
+    let batch = mesh.bake(
+        d,
+        &[Level {
+            indices: 0..6,
+            error: 0.,
+        }],
+    );
+    let buffer = |usage, contents: &[u8]| {
+        d.create_buffer_init(&util::BufferInitDescriptor {
+            label: None,
+            usage,
+            contents,
+        })
+    };
+    SceneBatch::new(
+        batch,
+        buffer(
+            BufferUsages::VERTEX,
+            bytemuck::cast_slice(&[[-2f32, 0., -2.], [2., 0., -2.], [2., 0., 2.], [-2., 0., 2.]]),
+        ),
+        buffer(
+            BufferUsages::INDEX,
+            bytemuck::cast_slice(&[0u32, 2, 1, 0, 3, 2]),
+        ),
+        Surface::Water,
+    )
+}
+
 #[test]
 fn scatter_scene_pass() -> Result<(), Error> {
     use amper_assets::Assets;
@@ -396,42 +436,7 @@ fn scatter_scene_pass() -> Result<(), Error> {
         view_formats: &[],
     });
     let view = image.create_view(&Default::default());
-    let mesh = MultiMesh::new(
-        [Placement::new(
-            Affine3A::IDENTITY,
-            [1.; 4],
-            [0., 0., 0., 1.],
-        )],
-        16.,
-        3.,
-        1.,
-    );
-    let batch = mesh.bake(
-        &d,
-        &[Level {
-            indices: 0..6,
-            error: 0.,
-        }],
-    );
-    let buffer = |usage, contents: &[u8]| {
-        d.create_buffer_init(&util::BufferInitDescriptor {
-            label: None,
-            usage,
-            contents,
-        })
-    };
-    let mut water = SceneBatch::new(
-        batch,
-        buffer(
-            BufferUsages::VERTEX,
-            bytemuck::cast_slice(&[[-2f32, 0., -2.], [2., 0., -2.], [2., 0., 2.], [-2., 0., 2.]]),
-        ),
-        buffer(
-            BufferUsages::INDEX,
-            bytemuck::cast_slice(&[0u32, 2, 1, 0, 3, 2]),
-        ),
-        Surface::Water,
-    );
+    let mut water = water_quad(&d);
     let eye = Vec3::new(0., 2., 1.);
     let camera = glam::camera::rh::view::look_at_mat4(eye, Vec3::ZERO, Vec3::Y);
     let vp = glam::camera::rh::proj::directx::perspective(0.9, 1., 0.1, 100.) * camera;
@@ -535,6 +540,59 @@ fn scatter_scene_pass() -> Result<(), Error> {
             }
             previous = pixels;
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn scene_water_compiles_once_across_sizes() -> Result<(), Error> {
+    use amper_client_core::PaletteArena;
+    use amper_render::{
+        FrameGpu, GpuCx, PassContributor, RenderSetup, Renderer, Scene, SceneOverlays,
+    };
+    let (d, q) = device()?;
+    let gpu = GpuCx::new(&d, &q);
+    let mut water = water_quad(&d);
+    let mut renderer = Renderer::new(&gpu, FORMAT, Preset::High, &RenderSetup::default())?;
+    for side in [SIDE, 2 * SIDE, SIDE] {
+        let output = d.create_texture(&TextureDescriptor {
+            label: None,
+            size: Extent3d {
+                width: side,
+                height: side,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: FORMAT,
+            usage: TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let mut encoder = d.create_command_encoder(&Default::default());
+        renderer.encode(
+            &gpu,
+            &mut encoder,
+            &output.create_view(&Default::default()),
+            &FrameGpu {
+                time: Default::default(),
+                size: [side; 2],
+                scene: &Scene::default(),
+                palettes: &PaletteArena::new(0, 0),
+                view_projection: Mat4::IDENTITY,
+                view: None,
+                eye: None,
+                render_scale: 1.,
+            },
+            &amper_assets::Assets::default(),
+            SceneOverlays {
+                vfx: Some(&mut water),
+                ui: None,
+            },
+        )?;
+        q.submit([encoder.finish()]);
+        assert_eq!(water.opaque_snapshot().unwrap().texture().width(), side);
+        assert_eq!(gpu.collector.counts().vfx, 1, "a new size compiles none");
     }
     Ok(())
 }

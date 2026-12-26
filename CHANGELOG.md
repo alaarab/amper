@@ -40,6 +40,14 @@ change a JSON key.
 
 - Scrollbars no longer show through a panel that covers their list.
 - The interface gives picture memory back once enough pictures are unregistered, also in frames that draw no interface.
+- Resizing the window, or turning depth of field, motion blur or temporal anti-aliasing off and on again, no longer
+  compiles their graphics pipelines again. The same holds for diffuse scattering after a resize.
+- Motion blur and temporal anti-aliasing keep the buffers for moving objects from frame to frame. They made new ones
+  every frame.
+- On WebGL2, bloom, auto exposure, ambient occlusion and fog now appear when a scene switches them on during play.
+  The renderer started their compilation again in every frame, so they could stay off for good and slow the game down.
+- A `SceneBatch` of water keeps its graphics pipeline when the window size changes, and the pipeline statistics count
+  it.
 
 ## [0.3.26] - 2026-12-26
 
