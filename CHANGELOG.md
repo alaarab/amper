@@ -41,7 +41,8 @@ change a JSON key.
 
 ### Fixed
 
-- When graphics memory runs out, drawing stops with a message that explains why and offers a reload in browsers.
+- When graphics memory runs out, drawing stops with a message that explains why. Browsers with WebGPU also offer a reload.
+  WebGL2 does not report it.
 - `Headless` runs, films and screenshots end with an error when the graphics device is lost or its memory runs out. They
   used to go on and return a black picture.
 - Memory that the device refuses for instance groups, morph poses or canvas quads no longer panics. The run ends with the
