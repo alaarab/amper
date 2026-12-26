@@ -565,9 +565,11 @@ for action in cx.ui.actions() {
 The UI's own navigation comes from the input action map's `menu` context: `ui_up`, `ui_down`, `ui_left`,
 `ui_right`, `ui_accept`, `ui_back`, `ui_tab_next` and `ui_tab_prev`. Keyboard, gamepad and platform controller
 actions therefore drive menus the same way. Focus is spatial by default: for a direction, the UI picks the nearest
-candidate whose centre lies ahead, with per-node overrides and a default focus per screen. A modal traps focus in
-its own scope. During a match the HUD stays non-modal; pointer events pass through to the game except over
-interactive HUD widgets.
+candidate whose centre lies ahead, with per-node overrides and a default focus per screen. When an override
+points to a hidden or disabled control, the fallback skips sliders that offer no way out with the arrow keys.
+Left and Right stay on a focused slider even at its limits. A modal traps focus in its own scope.
+During a match the HUD stays non-modal and pointer events pass through to the game except over interactive
+HUD widgets.
 
 Text fields use the same focus and input path. On native, an IME bridge handles dead keys, composition, the system
 clipboard and cursor movement by grapheme cluster. In a browser, one hidden `<input>` takes the keyboard and the

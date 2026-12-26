@@ -96,6 +96,7 @@ change a JSON key.
 
 ### Fixed
 
+- A disabled navigation target no longer redirects focus to a slider that traps it in a single row.
 - A nested repeat that reads a root list now uses the fields declared for that list.
 - A dotted binding in a list row still reads the root slot when a row field has the same name.
 - The mouse wheel over a list with nothing to scroll moves the page around it. It did nothing there.
@@ -103,7 +104,7 @@ change a JSON key.
 - For names without dots, a field declared with `Ui::declare_item_field` wins over a root slot of the same name.
 - Saving a screen's file keeps the chosen tab. The first tab showed after each save.
 - `Ui::focus` takes a control of a screen that was just pushed over another one. It was ignored before the first layout.
-- A `nav` direction that names a hidden or disabled control goes to the nearest control that way. It did nothing.
+- A `nav` direction that names a hidden or disabled control falls back to spatial navigation.
 - A material name in an effect mesh that its model does not have is reported in the log.
 - Returning to the visible quality while a confirmed change waits now starts a trial that can expire.
 - Selecting presets in quick succession now applies the last preset's quality settings.

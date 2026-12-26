@@ -4875,13 +4875,30 @@ impl Ui {
                     Direction::Up => &spec.nav.up,
                     Direction::Down => &spec.nav.down,
                 };
-                let named = override_name
-                    .as_deref()
-                    .and_then(|name| candidates.clone().find(|&p| self.spec(p).name == name));
+                let named = |name: &str| candidates.clone().find(|&p| self.spec(p).name == name);
                 // A hidden or disabled control must not close the direction.
-                named.or_else(|| {
+                override_name.as_deref().and_then(named).or_else(|| {
                     let axis = direction.vector();
+                    // A slider consumes Left and Right. In a single row, only an explicit
+                    // vertical link can get focus back out of it without Tab.
+                    let single_row = override_name.is_some()
+                        && axis.x != 0.
+                        && candidates
+                            .clone()
+                            .all(|p| p.rect.center().y == current.rect.center().y);
                     candidates
+                        .clone()
+                        .filter(|&p| {
+                            if !single_row || self.spec(p).kind != WidgetKind::Slider {
+                                return true;
+                            }
+                            let nav = &self.spec(p).nav;
+                            [nav.up.as_deref(), nav.down.as_deref()]
+                                .into_iter()
+                                .flatten()
+                                .filter_map(named)
+                                .any(|q| q.i != p.i)
+                        })
                         .filter_map(|p| {
                             let offset = p.rect.center() - current.rect.center();
                             let ahead = offset.dot(axis);
@@ -6017,6 +6034,33 @@ mod skin_tests {
             assert!(ui.input(UiInput::Move(Direction::Right)));
             assert_eq!(ui.screen(id).unwrap().focus, ui.node(id, target));
         }
+    }
+
+    #[test]
+    fn a_disabled_override_does_not_trap_focus_on_a_slider() {
+        let (mut ui, id) = fixture(
+            r#"{"box":{"style":{"flex":"row"},"children":[
+{"button":{"id":"a","nav":{"right":"play"},"style":{"size":[100,50]}}},
+{"slider":{"id":"level","style":{"size":[100,50]}}},
+{"button":{"id":"play","enabled":false,"style":{"size":[100,50]}}},
+{"button":{"id":"b","nav":{"left":"play"},"style":{"size":[100,50]}}}]}}"#,
+        );
+        frame(&mut ui, 0.);
+        ui.focus(ui.node(id, "a").unwrap());
+        for (direction, target) in [(Direction::Right, "b"), (Direction::Left, "a")] {
+            assert!(ui.input(UiInput::Move(direction)));
+            assert_eq!(
+                ui.instance(ui.focused().unwrap()).id,
+                ui.node(id, target).unwrap()
+            );
+        }
+        // A slider focused directly still takes Left at its lower limit.
+        let level = ui.node(id, "level").unwrap();
+        ui.focus(level);
+        assert!(ui.input(UiInput::Move(Direction::Left)));
+        assert_eq!(ui.instance(ui.focused().unwrap()).id, level);
+        assert!(ui.input(UiInput::Move(Direction::Right)));
+        assert_eq!(ui.instance(ui.focused().unwrap()).value, 0.05);
     }
 
     #[test]
