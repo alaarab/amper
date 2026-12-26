@@ -3112,7 +3112,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn lavapipe_registered_groups_share_the_draw_upload_budget() -> Result<(), Error> {
+    fn registered_groups_share_the_draw_upload_budget() -> Result<(), Error> {
         use crate::render::multimesh::{MultiMesh, Placement};
 
         let grouped = |portrait| -> Result<_, Error> {
