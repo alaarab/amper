@@ -87,16 +87,14 @@ fn model_programs(
 }
 
 /// Bytes a model uploads: everything it holds but its clips. Texture levels that are decoded on
-/// the CPU first count with their decoded size, except in browsers.
+/// the CPU first count with their decoded size.
 fn upload_bytes(model: &amper_assets::Model, caps: TextureCaps) -> usize {
     let clips: usize = model.clips.iter().map(amper_assets::Clip::heap_bytes).sum();
     let mut bytes = model.heap_bytes() - clips;
-    if cfg!(not(target_arch = "wasm32")) {
-        for texture in &model.textures {
-            if let Some(decoded) = caps.decoded_bytes(texture) {
-                let packed: usize = texture.mips.iter().map(|mip| mip.bytes.capacity()).sum();
-                bytes = bytes - packed + decoded;
-            }
+    for texture in &model.textures {
+        if let Some(decoded) = caps.decoded_bytes(texture) {
+            let packed: usize = texture.mips.iter().map(|mip| mip.bytes.capacity()).sum();
+            bytes = bytes - packed + decoded;
         }
     }
     bytes
