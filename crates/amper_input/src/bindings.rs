@@ -786,11 +786,13 @@ impl ActionMap {
         deadzones.validate()?;
         let mut warnings = Vec::new();
         let mut candidates = Vec::new();
-        // Actions the player gave controls of their own.
-        let mut chosen = vec![false; self.actions.len()];
+        // A device class the player left empty must stay empty.
+        let mut missing = vec![Vec::new(); self.actions.len()];
         for (index, (name, action)) in self.actions.iter().enumerate() {
             let saved = settings.bindings.shift_remove(name);
-            chosen[index] = saved.as_ref().is_some_and(|saved| !saved.is_empty());
+            if let Some(saved) = &saved {
+                missing[index].extend(saved.iter().map(|binding| binding.device));
+            }
             let defaults: Vec<_> = action
                 .defaults
                 .iter()
@@ -844,16 +846,16 @@ impl ActionMap {
                 });
             } else {
                 seen.push((action.context, key, ActionId(index as u32)));
+                missing[index].retain(|&device| device != binding.device);
                 bindings[index].push((slot, binding));
             }
         }
-        // An action whose saved controls are all taken must stay reachable, so it gets back the
-        // defaults nobody uses. One the player emptied stays empty.
+        // Restore free defaults only for classes that lost every saved binding.
         for (index, action) in self.actions.values().enumerate() {
-            if !chosen[index] || !bindings[index].is_empty() {
-                continue;
-            }
             for (slot, binding) in action.defaults.iter().enumerate() {
+                if !missing[index].contains(&binding.device) {
+                    continue;
+                }
                 let key = Source::parse(binding, action.kind)
                     .expect("validated default")
                     .chord;

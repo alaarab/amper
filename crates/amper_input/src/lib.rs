@@ -496,7 +496,8 @@ impl Input {
 
     /// Read overrides via the caller's settings store and report each rejected binding.
     /// A conflicting default wins, and ties between overrides use action file order.
-    /// An action that loses all its saved bindings gets back its defaults that are still free.
+    /// If an action loses all its saved bindings for a device class, it gets back the free
+    /// defaults for that class. A class the player left empty stays empty.
     pub fn load_settings(
         &mut self,
         load: impl FnOnce() -> Result<Option<BindingSettings>, Error>,

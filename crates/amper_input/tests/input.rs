@@ -1195,6 +1195,51 @@ fn an_action_that_loses_its_saved_key_to_a_new_default_gets_its_own_default_back
 }
 
 #[test]
+fn saved_bindings_recover_separately_for_keyboard_and_gamepad() {
+    let pad = |name: &str| Binding {
+        device: DeviceClass::Gamepad,
+        control: name.into(),
+    };
+    let load = |saved: Vec<Binding>| {
+        let mut input = Input::default();
+        input
+            .load_actions(&DataPath::from_bytes(
+                "menu.json",
+                br#"{"contexts":{"menu":{"actions":{
+                    "accept":{"kind":"button","bindings":[
+                        {"device":"keyboard_mouse","control":"Enter"},
+                        {"device":"gamepad","control":"South"}
+                    ]},
+                    "cancel":{"kind":"button","bindings":[
+                        {"device":"keyboard_mouse","control":"KeyC"},
+                        {"device":"gamepad","control":"East"}
+                    ]}
+                }}}}"#
+                    .as_slice(),
+                0,
+            ))
+            .unwrap();
+        let settings = BindingSettings {
+            bindings: [("accept".into(), saved)].into_iter().collect(),
+            deadzones: None,
+        };
+        let warnings = input.load_settings(|| Ok(Some(settings))).unwrap();
+        assert_eq!(warnings.len(), 1);
+        input.bindings(input.action("accept")).unwrap().to_vec()
+    };
+    assert_eq!(
+        load(vec![key("KeyC"), pad("South")]),
+        [key("Enter"), pad("South")]
+    );
+    assert_eq!(
+        load(vec![key("KeyJ"), pad("East")]),
+        [key("KeyJ"), pad("South")]
+    );
+    assert_eq!(load(vec![key("KeyC")]), [key("Enter")]);
+    assert_eq!(load(vec![pad("East")]), [pad("South")]);
+}
+
+#[test]
 fn the_first_click_after_coming_back_is_where_the_mouse_rests() {
     // Leaving the window, and the platform's overlay.
     let ways: [fn(&mut Input, bool); 2] = [Input::set_focused, |input, here| {
