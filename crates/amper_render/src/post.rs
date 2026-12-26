@@ -430,10 +430,10 @@ impl Post {
         &mut self,
         queue: &Queue,
         effects: Option<crate::environment::Effects>,
-        bloom_unavailable: bool,
+        bloom_pending: bool,
     ) {
         let mut values = self.values(effects);
-        if bloom_unavailable {
+        if bloom_pending {
             // The placeholder binding is scene colour. Adding it would brighten linear input.
             values[2] = 0.;
         }
