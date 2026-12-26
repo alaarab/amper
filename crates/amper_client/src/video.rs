@@ -781,7 +781,11 @@ fn change(key: &str, d: &mut DisplaySettings, s: &DisplayStatus, gl: bool) {
             if d.monitor.is_some() && index.saturating_add(1) >= s.outputs.len() {
                 d.monitor = None;
                 d.monitor_name = None;
-                d.resolution = None;
+                if d.window_mode != Windowed
+                    || !WindowSession::active().is_some_and(|w| w.borrow().missing_monitor())
+                {
+                    d.resolution = None;
+                }
                 return;
             }
             let next = d
@@ -1318,17 +1322,25 @@ mod tests {
         };
         for (key, monitor, mode) in [
             ("monitor", None, WindowMode::Exclusive),
+            ("monitor", None, WindowMode::Windowed),
             ("window", Some(1), WindowMode::Borderless),
             ("reset", None, WindowMode::Borderless),
         ] {
             let mut live = DisplaySettings::default();
-            if key != "reset" {
+            if mode == WindowMode::Windowed {
+                live.window_mode = mode;
+                live.resolution = Some(Resolution::default());
+            } else if key != "reset" {
                 live.resolution = None;
             }
             let chosen = DisplaySettings {
                 monitor: Some(1),
                 monitor_name: Some("Desk".into()),
-                window_mode: WindowMode::Exclusive,
+                window_mode: if mode == WindowMode::Windowed {
+                    mode
+                } else {
+                    WindowMode::Exclusive
+                },
                 ..live.clone()
             };
             let session = WindowSession::open("game", &chosen, &live);
@@ -1346,6 +1358,7 @@ mod tests {
             assert!(shell.save_settings);
             let saved = session.borrow().confirmed.chosen_display(&live);
             assert_eq!((saved.monitor, saved.window_mode), (monitor, mode));
+            assert_eq!(saved.resolution, chosen.resolution);
         }
         Ok(())
     }
