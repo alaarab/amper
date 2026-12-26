@@ -89,6 +89,8 @@ change a JSON key.
 - Outlined interface text now looks up each glyph tile once for all eight outline steps and the face.
 - Unchanged text reuses its glyph tiles across frames and refreshes them when the atlas recycles a page.
 - Distant changes to interface quads no longer force an upload of every quad between them.
+- With vsync on Vulkan, the picture no longer stops for good after the window was minimized or covered a few times.
+- With a frame cap, the game no longer stops for a moment about two seconds after loading or other slow frames.
 
 ## [0.3.26] - 2026-12-26
 

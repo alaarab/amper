@@ -674,6 +674,9 @@ pub struct SurfaceGpu {
     surface: Option<Surface<'static>>,
     config: SurfaceConfiguration,
     supported: Vec<WgpuMode>,
+    /// An acquired image was dropped without being presented. Vulkan never gets it back, so the
+    /// surface needs a new swapchain before the next acquire.
+    image_dropped: bool,
     /// Device and queue used to render this window.
     pub gpu: GpuDevice,
     /// Current physical width and height, with zero dimensions suppressing acquisition.
@@ -1009,6 +1012,7 @@ impl SurfaceGpu {
             dirty: false,
             config,
             supported,
+            image_dropped: false,
             gpu,
             size,
             recreated: 0,
@@ -1118,6 +1122,8 @@ impl SurfaceGpu {
     /// on Android) and configures it. The GPU device is reused, so a game does not re-initialise.
     pub fn restore(&mut self, window: &Arc<Window>) -> Result<(), Error> {
         self.size = drawable_size(window);
+        // Every way on from here configures the surface, or a later resize from size zero does.
+        self.image_dropped = false;
         #[cfg(not(target_arch = "wasm32"))]
         {
             if let Some(start) = self.paused_at.take() {
@@ -1198,7 +1204,15 @@ impl SurfaceGpu {
         }
     }
 
+    /// Gives up an image that will not be drawn. The surface is configured with the next acquire
+    /// and not here: the window may be minimized to nothing or suspended.
+    pub(super) fn discard(&mut self, image: Option<Acquired>) {
+        self.image_dropped |= image.is_some();
+    }
+
     pub(super) fn configure(&mut self, window: &Window) {
+        // A window without a size is not configured below.
+        self.image_dropped &= self.size.contains(&0);
         #[cfg(not(target_arch = "wasm32"))]
         if self.worker.is_some() {
             self.dirty = true;
@@ -1245,6 +1259,9 @@ impl SurfaceGpu {
         #[cfg(not(target_arch = "wasm32"))]
         if !self.handoff(window)? {
             return Ok(None);
+        }
+        if self.image_dropped {
+            self.configure(window);
         }
         let Some(surface) = self.surface.as_ref() else {
             return Ok(None);
