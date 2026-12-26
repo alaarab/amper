@@ -4107,18 +4107,20 @@ impl Renderer {
             && self.fog.is_some()
             && targets.fog.is_some();
         // The copy costs a pass, and it keeps outlines and transparent parts out of the opaque one.
-        let depth_read = self.warming
-            || foggy
-            || ao.is_some()
-            || self.reflections.is_some()
-            || active
-            || targets.mask.is_some()
-            || vfx.is_some_and(|contributor| contributor.reads_scene_depth())
-            || ui.is_some_and(|contributor| contributor.reads_scene_depth())
-            || self
-                .transparent
-                .iter()
-                .any(|job| self.reads_scene_depth(job));
+        // A debug view has no jobs of its own: the list is that of an older frame's draws.
+        let depth_read = normal_frame
+            && (self.warming
+                || foggy
+                || ao.is_some()
+                || self.reflections.is_some()
+                || active
+                || targets.mask.is_some()
+                || vfx.is_some_and(|contributor| contributor.reads_scene_depth())
+                || ui.is_some_and(|contributor| contributor.reads_scene_depth())
+                || self
+                    .transparent
+                    .iter()
+                    .any(|job| self.reads_scene_depth(job)));
         // With nothing in between, the opaque pass draws the scene to its end and resolves it.
         let finished = !separate
             && normal_frame

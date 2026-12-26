@@ -1119,6 +1119,37 @@ fn passes_move_only_what_a_scene_needs() -> Result<(), Error> {
     Ok(())
 }
 
+/// The transparent jobs of the last normal frame name draws that a debug view may not have.
+#[test]
+fn a_debug_view_ignores_the_transparent_parts_of_the_frame_before() -> Result<(), Error> {
+    use amper_render::DebugView;
+    const GLASS: ModelId = ModelId(0xff03);
+    let (device, queue) = device()?;
+    let gpu = GpuCx::new(&device, &queue);
+    let (mut setup, mut scene) = corner();
+    setup.register_model(GLASS, crease());
+    setup.set_material_module(
+        GLASS,
+        MaterialModule {
+            label: "glass".into(),
+            source: "@fragment fn glass(v: Fragment) -> @location(0) vec4<f32> { return vec4(0., 0.2, 0., 0.5); }".into(),
+            passes: vec![MaterialPass::new(
+                MaterialPhase::Transparent,
+                "mesh_vertex",
+                Some("glass"),
+            )],
+            textures: vec![],
+        },
+    );
+    scene.mesh(GLASS, Affine3A::IDENTITY, &Look::default());
+    let mut renderer = Renderer::new(&gpu, FORMAT, Preset::High, &setup)?;
+    capture(&gpu, &mut renderer, &scene, SceneOverlays::default())?;
+    let mut empty = Scene::default();
+    empty.set_debug_view(DebugView::Albedo);
+    capture(&gpu, &mut renderer, &empty, SceneOverlays::default())?;
+    Ok(())
+}
+
 /// Occlusion, outlines and fog lie over the opaque picture in one pass, each with its own
 /// scissor, and give the picture that a pass for each gives.
 #[test]
