@@ -995,10 +995,12 @@ impl<G: Game> DisplayHost for DisplayApplier<'_, G> {
         if !self.reverting {
             outputs::forget_stale_name(&mut display, applied);
         }
-        // Without its snapshot a rollback goes to a new place on the primary output.
         #[cfg(not(target_arch = "wasm32"))]
-        let kept =
-            display::same_window(&display, applied) && (!self.reverting || self.snapshot.is_some());
+        let change = display::WindowChange::edit(
+            &display,
+            applied,
+            self.reverting && self.snapshot.is_none(),
+        );
         #[cfg(not(target_arch = "wasm32"))]
         let (fitted, restored_size, placed) = display::apply_with_snapshot(
             self.window,
@@ -1006,11 +1008,7 @@ impl<G: Game> DisplayHost for DisplayApplier<'_, G> {
             self.runtime.display_mut(),
             if self.reverting { self.snapshot } else { None },
             self.placement.borrow().place(),
-            if kept {
-                display::WindowChange::Kept
-            } else {
-                display::WindowChange::Asked
-            },
+            change,
         );
         #[cfg(not(target_arch = "wasm32"))]
         if self.reverting && self.snapshot.is_some() && restored_size.is_none() {
@@ -1027,7 +1025,7 @@ impl<G: Game> DisplayHost for DisplayApplier<'_, G> {
         let display = fitted.display.clone();
         // Asking for a size again would count the player's own as a refusal.
         #[cfg(not(target_arch = "wasm32"))]
-        if !kept {
+        if change != display::WindowChange::Kept {
             self.window_size.request(&display, Instant::now());
             if self.reverting {
                 self.window_size.restored(restored_size);

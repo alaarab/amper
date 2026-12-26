@@ -367,7 +367,7 @@ pub(super) fn same_window(display: &DisplaySettings, applied: &DisplaySettings) 
 
 /// What [`apply_with_snapshot`] may do to the window.
 #[cfg(not(target_arch = "wasm32"))]
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum WindowChange {
     /// The window has just been made. It goes where the player left it.
     Opening,
@@ -375,6 +375,22 @@ pub(super) enum WindowChange {
     Asked,
     /// The settings ask for the window that is there: see [`same_window`].
     Kept,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl WindowChange {
+    /// A rollback without its snapshot needs a new place on the primary output.
+    pub(super) fn edit(
+        display: &DisplaySettings,
+        applied: &DisplaySettings,
+        fallback: bool,
+    ) -> Self {
+        if !fallback && same_window(display, applied) {
+            Self::Kept
+        } else {
+            Self::Asked
+        }
+    }
 }
 
 /// Fits `display` to the live outputs, applies it to the window, and returns what it applied.
@@ -1749,6 +1765,17 @@ mod tests {
         display.frame_latency = 2;
         display.render_scale = Some(0.6);
         assert!(same_window(&display, &applied));
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            assert_eq!(
+                WindowChange::edit(&display, &applied, false),
+                WindowChange::Kept
+            );
+            assert_eq!(
+                WindowChange::edit(&display, &applied, true),
+                WindowChange::Asked
+            );
+        }
 
         let changes: [fn(&mut DisplaySettings); 4] = [
             |display| display.resolution = windowed(1280, 720).resolution,
@@ -1761,6 +1788,11 @@ mod tests {
             change(&mut other);
             assert!(!same_window(&other, &applied));
             assert!(!same_window(&applied, &other));
+            #[cfg(not(target_arch = "wasm32"))]
+            assert_eq!(
+                WindowChange::edit(&other, &applied, false),
+                WindowChange::Asked
+            );
         }
     }
 
@@ -1809,26 +1841,19 @@ fn a_dragged_window_keeps_its_size(window: &Window) {
     };
     let mut display = applied.clone();
     display.quality.bloom = !display.quality.bloom;
-    // The player's drag. A window manager that tiles refuses it, and there is nothing to test.
+    // A tiling window manager can choose its own size. That size must also survive the edit.
     let dragged = PhysicalSize::new(500, 300);
     let _ = window.request_inner_size(dragged);
     // wall-clock: the window manager is another process
     std::thread::sleep(std::time::Duration::from_millis(100));
-    if window.inner_size() != dragged {
-        return;
-    }
+    let before = window.inner_size();
+    let change = WindowChange::edit(&display, &applied, false);
+    assert_eq!(change, WindowChange::Kept);
     let mut status = DisplayStatus::default();
-    let (fitted, ..) = apply_with_snapshot(
-        window,
-        &display,
-        &mut status,
-        None,
-        None,
-        WindowChange::Kept,
-    );
+    let (fitted, ..) = apply_with_snapshot(window, &display, &mut status, None, None, change);
     // wall-clock: as above
     std::thread::sleep(std::time::Duration::from_millis(100));
-    assert_eq!(window.inner_size(), dragged);
+    assert_eq!(window.inner_size(), before);
     assert_eq!(fitted.display.resolution, applied.resolution);
 }
 
