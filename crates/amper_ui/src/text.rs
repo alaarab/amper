@@ -14,6 +14,7 @@ use cosmic_text::{
 };
 use glam::Vec2;
 pub use rich::{RichText, TextAlign};
+use std::hash::BuildHasher;
 use unicode_segmentation::UnicodeSegmentation;
 
 const FAST: &[u8] = b"0123456789 .,/:+-%kmsx";
@@ -124,8 +125,11 @@ struct Atlas {
     frame: u64,
     generation: u64,
     retry_next_frame: bool,
-    /// Frames in a row that had no room for a glyph.
+    /// Position in the retry cycle while glyphs find no room.
     crowded: u32,
+    /// Order-independent fingerprints of glyph requests while crowded, including cache hits.
+    demand: u64,
+    tried_demand: u64,
     /// The size of each glyph that found no room, so that it is not rasterised in every frame.
     missing: IdMap<(CacheKey, u32), MissingGlyph, rustc_hash::FxBuildHasher>,
     /// The size of the last area that found no room.
@@ -160,17 +164,31 @@ impl Atlas {
         self.reset_page(i);
     }
 
+    fn request(&mut self, key: CacheKey, field: u32) {
+        if self.crowded != 0 {
+            let hash = self.glyphs.hasher().hash_one((key, field));
+            self.demand = self.demand.wrapping_add(hash);
+        }
+    }
+
     /// Empties a page before anything is drawn, after a frame in which a glyph found no room.
     /// Text that stays on screen pins its pages before the new text asks, so without this a page
     /// with one visible glyph would keep its dead ones for good. Three frames empty all pages. If
     /// the glyphs on screen need more than that, the next attempt waits.
     fn make_room(&mut self) {
-        if self.crowded % CROWDED_PAUSE < GLYPH_PAGES - 1
-            && let Some(i) = self.oldest()
-        {
-            self.evict(i);
+        let demand = std::mem::take(&mut self.demand);
+        // Compare a full frame without eviction with the text we last made room for.
+        // A change of draw order alone must not restart the retries.
+        if self.crowded >= GLYPH_PAGES && demand != self.tried_demand {
+            self.crowded = 0;
         }
-        self.crowded = self.crowded.wrapping_add(1);
+        if self.crowded < GLYPH_PAGES - 1 {
+            self.tried_demand = demand;
+            if let Some(i) = self.oldest() {
+                self.evict(i);
+            }
+        }
+        self.crowded = (self.crowded + 1) % CROWDED_PAUSE;
         self.generation = self.generation.wrapping_add(1);
     }
 
@@ -830,6 +848,7 @@ impl Text {
             self.atlas.make_room();
         } else {
             self.atlas.crowded = 0;
+            self.atlas.demand = 0;
             self.atlas.missing.clear();
             self.warm_glyphs(WARM_PER_FRAME);
         }
@@ -1288,6 +1307,7 @@ impl Text {
     }
 
     fn tile_at(&mut self, key: CacheKey, em: u16) -> Option<Tile> {
+        self.atlas.request(key, u32::from(em));
         if em != 0
             && key.flags.is_empty()
             && let Some(tile) = self.msdf(key, em)
@@ -1407,6 +1427,10 @@ impl Text {
     }
 
     fn tile_with_field(&mut self, key: CacheKey, spread: u32) -> Option<Tile> {
+        // Coverage, including a fallback, was already counted by tile_at.
+        if spread != 0 {
+            self.atlas.request(key, u32::MAX - spread);
+        }
         #[cfg(test)]
         {
             self.tile_lookups += 1;
@@ -2080,19 +2104,24 @@ mod tests {
         run
     }
 
-    #[test]
-    fn new_letters_find_room_while_old_ones_stay_on_every_page() {
-        let mut text = inter();
-        text.begin();
-        // Each page is full, and one of its letters stays on screen.
-        let mut old: Vec<_> = ["A", "B", "C"].map(|c| letter(&mut text, c)).into();
+    fn pin_full_pages(text: &mut Text, old: &mut [Run]) {
         for (page, run) in old.iter_mut().enumerate() {
             text.resolve(run, 0);
             assert_eq!(run.glyphs[0].tile.unwrap().page as usize, page);
             let shelf = &mut text.atlas.pages[page].shelf;
-            let rest = GLYPH_SIDE - shelf.occupied()[1] - 2;
-            shelf.place(GLYPH_SIDE - 2, rest, GLYPH_SIDE).unwrap();
+            if shelf.occupied()[1] < GLYPH_SIDE {
+                let rest = GLYPH_SIDE - shelf.occupied()[1] - 2;
+                shelf.place(GLYPH_SIDE - 2, rest, GLYPH_SIDE).unwrap();
+            }
         }
+    }
+
+    #[test]
+    fn new_letters_find_room_while_old_ones_stay_on_every_page() {
+        let mut text = inter();
+        text.begin();
+        let mut old = ["A", "B", "C"].map(|c| letter(&mut text, c));
+        pin_full_pages(&mut text, &mut old);
         let mut new = letter(&mut text, "D");
         text.resolve(&mut new, 0);
         assert!(new.glyphs[0].tile.is_none());
@@ -2109,6 +2138,37 @@ mod tests {
         let shown: Vec<_> = (0..6).map(|_| frame()).collect();
         assert!(shown[2..].iter().all(|(shown, _)| *shown), "{shown:?}");
         assert!(shown[3..].iter().all(|(_, g)| *g == shown[2].1), "settled");
+    }
+
+    #[test]
+    fn a_change_of_letters_restarts_retries_during_the_crowding_pause() {
+        let mut text = inter();
+        text.begin();
+        let mut old = ["A", "B", "C"].map(|c| letter(&mut text, c));
+        let mut missing = letter(&mut text, "D");
+        for _ in 0..GLYPH_PAGES {
+            pin_full_pages(&mut text, &mut old);
+            text.resolve(&mut missing, 0);
+            assert!(missing.glyphs[0].tile.is_none());
+            text.begin();
+        }
+        // A single letter pins each full page. Only the last request changes.
+        let mut new = letter(&mut text, "E");
+        for (page, run) in old.iter_mut().enumerate() {
+            text.resolve(run, 0);
+            assert_eq!(run.glyphs[0].tile.unwrap().page as usize, page);
+        }
+        text.resolve(&mut new, 0);
+        assert!(new.glyphs[0].tile.is_none());
+        for _ in 1..GLYPH_PAGES {
+            text.begin();
+            for run in &mut old {
+                text.resolve(run, 0);
+                assert!(run.glyphs[0].tile.is_some());
+            }
+            text.resolve(&mut new, 0);
+        }
+        assert!(new.glyphs[0].tile.is_some());
     }
 
     #[test]
