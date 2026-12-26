@@ -529,25 +529,45 @@ fn attributes<'a>(
     let Some(face) = role else {
         return attrs;
     };
+    let own = if attrs.weight == face.weight {
+        face.weight
+    } else {
+        drawn_weight(attrs.weight, face.weight, face.weights)
+    };
     // The family may have a bold or italic cut for what was asked. Without one the role keeps
     // its own face and not an equal one.
     if (weight.is_some() || slant.is_some())
         && let Some(cut) = best_match(db, &attrs).and_then(|id| db.face(id))
-        && (cut.weight, cut.stretch, cut.style) != (face.weight, face.stretch, face.style)
     {
-        let drawn = cut_weight(db, cut, attrs.weight);
-        let own = face
-            .weights
-            .is_some_and(|[min, max]| (min..=max).contains(&attrs.weight.0));
-        if drawn == attrs.weight || !own {
+        let different =
+            (cut.weight, cut.stretch, cut.style) != (face.weight, face.stretch, face.style);
+        let drawn = different.then(|| cut_weight(db, cut, attrs.weight));
+        if drawn == Some(attrs.weight) {
+            return attrs;
+        }
+        // The query compares stated weights. A file with the same stated weight as the
+        // role can still reach the requested weight on its axis.
+        if own != attrs.weight
+            && db.faces().any(|other| {
+                other.id != face.id
+                    && (!different || other.id != cut.id)
+                    && other.stretch == face.stretch
+                    && other.style == cut.style
+                    && other.families.iter().any(|(name, _)| name == &face.family)
+                    && cut_weight(db, other, attrs.weight) == attrs.weight
+            })
+        {
+            return attrs;
+        }
+        if let Some(drawn) = drawn
+            && (face.weights.is_none() || own != attrs.weight)
+        {
             attrs.weight = drawn;
             return attrs;
         }
     }
     attrs.family = Family::Name(&face.own);
-    if attrs.weight != face.weight {
-        attrs.weight = drawn_weight(attrs.weight, face.weight, face.weights);
-    }
+    attrs.weight = own;
     attrs
 }
 
@@ -2517,6 +2537,34 @@ mod tests {
     }
 
     #[test]
+    fn a_static_role_uses_a_variable_face_for_bold() {
+        let variable = crate::test_font("NotoSansArabic.ttf");
+        let mut regular = variable.read().unwrap().into_owned();
+        let [_, axes] = table(&regular, b"fvar");
+        regular[axes..axes + 4].copy_from_slice(b"fzzz");
+        let mut text = Text::default();
+        text.load_font_as("body", &DataPath::from_bytes("regular.ttf", regular, 0))
+            .unwrap();
+        text.load_font(&variable).unwrap();
+        let body = text.aliases["body"].id;
+        let id = text
+            .fonts
+            .db()
+            .faces()
+            .find(|face| face.id != body)
+            .unwrap()
+            .id;
+        assert_eq!(role_glyph(&mut text, "body", 400).font_id, body);
+        for key in [
+            rich_glyph(&mut text, "[b]1[/b]"),
+            role_glyph(&mut text, "body", 700),
+        ] {
+            assert_eq!(key.font_id, id);
+            assert_eq!(key.font_weight, fontdb::Weight::BOLD);
+        }
+    }
+
+    #[test]
     fn a_variable_role_keeps_its_file_beside_an_equal_one_and_a_semibold() {
         let first = crate::test_font("NotoSansArabic.ttf")
             .read()
@@ -2541,7 +2589,7 @@ mod tests {
             ("body", 700, "body"),
             ("label", 700, "label"),
             ("label", 600, "semibold"),
-            ("semibold", 700, "semibold"),
+            ("semibold", 700, "body"),
         ] {
             let key = role_glyph(&mut text, role, weight);
             assert_eq!(key.font_id, text.aliases[file].id, "{role} {weight}");
