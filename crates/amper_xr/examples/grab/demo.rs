@@ -180,7 +180,7 @@ impl Scene for Demo {
         pass.draw(0..3, eye..eye + 1);
     }
 }
-fn main() -> Result<()> {
+pub fn main() -> Result<()> {
     let mut headset = Headset::open(Preset::Medium, false)?;
     if !headset.floor_relative() {
         headset.origin.0 = glam::Mat4::from_translation(Vec3::Y * 1.55);

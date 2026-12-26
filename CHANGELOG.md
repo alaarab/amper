@@ -265,6 +265,7 @@ change a JSON key.
   failed one, so every later request of that size failed too.
 - When graphics memory runs out, drawing stops with a message that explains why. Browsers with WebGPU also offer a reload.
   WebGL2 does not report it. Outside browsers this covers a device that the driver gives up for want of memory.
+- `amper_xr` compiles for macOS and iOS. `amper_xr::native` is left out there, because it needs Vulkan.
 
 ## [0.3.26] - 2026-12-26
 
