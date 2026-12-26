@@ -105,6 +105,11 @@ presentation. The frame path reuses pre-sized storage.
 | `light` | A point light with `intensity`, `radius` (or `radius_meters`), `height`, `color` and optional `seconds`. Legacy light layers without intensity draw a billboard glow. Point lights affect the renderer's default material and opt-in game materials. |
 | `shake` | The loader accepts legacy camera trauma metadata. Camera kick remains presenter-owned. |
 
+Except with `alpha_over`, a mesh pixel darker than about `#2B2B2B` takes
+the layer tint. The shader checks the brightest channel after texture and
+vertex colour multiplication against 0.024 in linear RGB. If the tint is
+also below that threshold, the pixel turns orange.
+
 For smoke or a tinted shell, use a slot such as
 `{"blend":"alpha_over","color":[0.1,0.1,0.1],"opacity":0.5}`.
 It draws back to front with transparent effects. Each face contributes

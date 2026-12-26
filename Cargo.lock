@@ -783,6 +783,7 @@ dependencies = [
  "amper_render",
  "bytemuck",
  "glam 0.34.3",
+ "log",
  "naga 30.0.2",
  "pollster",
  "serde",

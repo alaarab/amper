@@ -807,6 +807,56 @@ impl Recipe {
                 .any(|layer| matches!(layer, Layer::Mesh(mesh) if mesh.state_bound()))
     }
 
+    fn reuse_meshes(&mut self, old: &Self) {
+        let mut previous: Vec<_> = old
+            .layers
+            .iter()
+            .filter_map(|layer| match layer {
+                Layer::Mesh(mesh) => Some((mesh.as_ref(), false)),
+                _ => None,
+            })
+            .collect();
+        if previous.iter().all(|(mesh, _)| mesh.models.is_empty()) {
+            return;
+        }
+
+        // Match appearances before assigning any fallback, so a moved layer
+        // keeps its own models even when another layer changed.
+        let mut edited = Vec::new();
+        for layer in &mut self.layers {
+            let Layer::Mesh(mesh) = layer else { continue };
+            let queue = mesh.common.queue(self.draw_order);
+            let same = previous
+                .iter_mut()
+                .filter(|(prior, _)| {
+                    prior.visual == mesh.visual && prior.common.queue(old.draw_order) == queue
+                })
+                .min_by_key(|(_, used)| *used);
+            if let Some((prior, used)) = same {
+                *used = true;
+                mesh.models.clone_from(&prior.models);
+                mesh.restart_required = prior.restart_required;
+            } else {
+                edited.push(mesh);
+            }
+        }
+        let warned = previous.iter().any(|(mesh, _)| mesh.restart_required);
+        let mut remaining = previous.into_iter().filter(|(_, used)| !used);
+        let restart = !edited.is_empty();
+        for mesh in edited {
+            if let Some((prior, _)) = remaining.next() {
+                mesh.models.clone_from(&prior.models);
+            }
+            mesh.restart_required = true;
+        }
+        if restart && !warned {
+            log::warn!(
+                "VFX recipe {:?} keeps its previous mesh models. Restart to apply the new appearance.",
+                self.recipe
+            );
+        }
+    }
+
     fn release_seconds(&self) -> f32 {
         self.release.unwrap_or(0.09)
     }
@@ -1041,6 +1091,11 @@ impl Vfx {
     /// Mesh material slots default to `"blend":"additive"`. Use `alpha_over` for
     /// premultiplied surface colour and coverage, including dark smoke. The legacy
     /// `alpha` mode adds 0.30 to emission and still composites additively.
+    /// Except with `alpha_over`, pixels darker than about `#2B2B2B` take the
+    /// layer tint, or orange if the tint is also that dark.
+    ///
+    /// Reloads reuse prepared models. Restart after editing mesh geometry,
+    /// materials or the draw queue to replace the previous models.
     ///
     /// Optional `emission_limit` must be finite and positive. Outside Medium it caps
     /// the opaque brightness multiplier (normally 1.28) or the brightest additive
@@ -1088,7 +1143,10 @@ impl Vfx {
             self.recipe_files
                 .insert(std::path::absolute(path.as_path())?);
         }
-        for r in recipes {
+        for mut r in recipes {
+            if let Some(old) = self.recipes.get(&r.recipe) {
+                r.reuse_meshes(old);
+            }
             self.recipes.insert(r.recipe.clone(), r);
         }
         Ok(())
@@ -1124,6 +1182,7 @@ impl Vfx {
         for recipe in self.recipes.values_mut() {
             for layer in &mut recipe.layers {
                 let Layer::Mesh(mesh) = layer else { continue };
+                mesh.restart_required = false;
                 let layer_queue = mesh.common.queue(recipe.draw_order);
                 if let Some((_, _, models)) = registered
                     .iter()
@@ -2078,21 +2137,61 @@ fn effects_out_of_view_leave_the_lights_of_visible_ones() -> Result<(), Error> {
     Ok(())
 }
 
+#[test]
+fn recipe_reload_matches_moved_meshes_before_falling_back() -> Result<(), Error> {
+    let mesh = |queue| {
+        serde_json::json!({"mesh":{
+            "queue":queue,"materials":{"spark":{}},
+            "boxes":[{"material":"spark","center":[0,0,0],"size":[1,1,1]}]
+        }})
+    };
+    let recipe = |queues: [i32; 2]| {
+        let json = serde_json::json!({
+            "recipe":"spark","anchor":"event","clock":"world","life":1,"priority":"minor",
+            "layers":queues.map(mesh)
+        });
+        DataPath::from_bytes("spark.json", json.to_string().into_bytes(), 0)
+    };
+    let mut fx = Vfx::with_capacity(1);
+    fx.load_recipes(&recipe([3010, 3011]))?;
+    let id = fx.recipe("spark").unwrap();
+    fx.prepare_meshes(&mut RenderSetup::default(), 100, |_| Ok(None))?;
+    let models: Vec<_> = fx.recipe_models(id).collect();
+    assert_eq!(models.len(), 2);
+    assert_ne!(models[0], models[1]);
+    for queues in [[3012, 3010], [3012, 3010], [3013, 3010]] {
+        fx.load_recipes(&recipe(queues))?;
+        assert!(fx.recipe_models(id).eq(models.iter().rev().copied()));
+        let layers = &definition(&fx.recipes, Some(id)).layers;
+        assert!(matches!(&layers[0], Layer::Mesh(m) if m.restart_required));
+        assert!(matches!(&layers[1], Layer::Mesh(m) if !m.restart_required));
+    }
+    Ok(())
+}
+
 #[cfg(all(debug_assertions, feature = "dev", not(target_arch = "wasm32")))]
 #[test]
 fn recipe_reload_keeps_ids_and_rejects_a_partial_bundle() {
     let file = std::env::temp_dir().join(format!("recipe-{}.json", std::process::id()));
-    let json = r#"{"recipe":"spark","anchor":"event","clock":"world","life":1,"priority":"minor","layers":[{"quad":{"shape":"glow"}}]}"#;
+    let json = r#"{"recipe":"spark","anchor":"event","clock":"world","life":1,"priority":"minor",
+        "layers":[{"quad":{"shape":"glow"}},{"mesh":{"materials":{"spark":{}},
+        "boxes":[{"material":"spark","center":[0,0,0],"size":[1,1,1]}]}}]}"#;
     std::fs::write(&file, json).unwrap();
     let mut fx = Vfx::default();
     fx.load_recipes(&DataPath::new(&file)).unwrap();
     let id = fx.recipe("spark").unwrap();
+    fx.prepare_meshes(&mut RenderSetup::default(), 100, |_| Ok(None))
+        .unwrap();
+    let models: Vec<_> = fx.recipe_models(id).collect();
+    assert_eq!(models.len(), 1);
     std::fs::write(&file, json.replace(":1", ":2")).unwrap();
     fx.reload_recipes(&file).unwrap();
     assert_eq!(definition(&fx.recipes, Some(id)).life, 2.0);
+    assert!(fx.recipe_models(id).eq(models.iter().copied()));
     std::fs::write(&file, format!("[{json},{}]", json.replace(":1", ":0"))).unwrap();
     assert!(fx.reload_recipes(&file).is_err());
     assert_eq!(definition(&fx.recipes, Some(id)).life, 2.0);
+    assert!(fx.recipe_models(id).eq(models));
     std::fs::remove_file(file).unwrap();
 }
 
