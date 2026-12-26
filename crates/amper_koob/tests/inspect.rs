@@ -55,3 +55,39 @@ function update(world: World, actions: Actions, seconds: number): World {
     assert_eq!(fixed.version, Version::Live);
     assert_eq!(fixed.world[2].1, "7");
 }
+
+#[test]
+fn a_folder_that_was_away_leaves_no_problem() {
+    let dir = tempfile::tempdir().unwrap();
+    let (folder, away) = (dir.path().join("rules"), dir.path().join("away"));
+    std::fs::create_dir(&folder).unwrap();
+    let code = r#"
+interface World { scene: Scene, out: Command[] }
+function start(): World { return { scene: Amper.scene(), out: [] } }
+function update(world: World, actions: Actions, seconds: number): World { return world }"#;
+    let file = folder.join("rules.koob");
+    std::fs::write(&file, code).unwrap();
+    let mut rules = Rules::open(&*folder).unwrap();
+    let trip = |rules: &mut Rules| {
+        std::fs::rename(&folder, &away).unwrap();
+        rules.poll().unwrap_err();
+        assert_eq!(rules.inspect().problems[0].location, None);
+        std::fs::rename(&away, &folder).unwrap();
+        assert!(!rules.poll().unwrap());
+        rules.inspect()
+    };
+    let back = trip(&mut rules);
+    assert!(back.problems.is_empty());
+    assert_eq!(back.version, Version::Live);
+    // A mistake that is still in the files stays listed, also one that has no line.
+    std::fs::write(&file, code.replace("return world", "return nothing")).unwrap();
+    rules.poll().unwrap_err();
+    let back = trip(&mut rules);
+    assert_eq!(back.version, Version::Previous);
+    assert_eq!(back.problems[0].location, Some(("rules.koob".into(), 4)));
+    std::fs::write(&file, b"\xff").unwrap();
+    rules.poll().unwrap_err();
+    let back = trip(&mut rules);
+    assert_eq!(back.version, Version::Previous);
+    assert_eq!(back.problems.len(), 1);
+}

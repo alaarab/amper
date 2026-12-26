@@ -5,7 +5,25 @@ use std::path::{Path, PathBuf};
 
 pub(super) struct Reload {
     folder: Option<PathBuf>,
+    /// What was wrong in the last files that Koob compiled.
     problems: Vec<Problem>,
+    /// Why Koob couldn't look for changes in the last poll.
+    unread: Option<Problem>,
+}
+
+/// Whether every file in the folder can be found, as Koob does before it compiles.
+fn found(path: &Path) -> std::io::Result<()> {
+    if !path.is_dir() {
+        return path.metadata().map(drop);
+    }
+    for entry in std::fs::read_dir(path)? {
+        let entry = entry?;
+        let path = entry.path();
+        if entry.file_type()?.is_dir() || path.extension().is_some_and(|e| e == "koob") {
+            found(&path)?;
+        }
+    }
+    Ok(())
 }
 
 impl Reload {
@@ -13,16 +31,28 @@ impl Reload {
         Self {
             folder: folder.map(Path::to_owned),
             problems: vec![],
+            unread: None,
         }
     }
 
     pub(super) fn record<T>(&mut self, result: &Result<Option<T>, String>) {
         match result {
             // An unchanged poll after a failed save still runs the previous rules.
-            Ok(None) => {}
-            Ok(Some(_)) => self.problems.clear(),
+            Ok(None) => self.unread = None,
+            Ok(Some(_)) => {
+                self.problems.clear();
+                self.unread = None;
+            }
             Err(error) => {
                 let folder = self.folder.as_deref().unwrap_or(Path::new(""));
+                if found(folder).is_err() {
+                    self.unread = Some(Problem {
+                        location: None,
+                        message: error.clone(),
+                    });
+                    return;
+                }
+                self.unread = None;
                 self.problems = error
                     .lines()
                     .filter_map(|line| {
@@ -55,9 +85,11 @@ impl Reload {
 impl Rules {
     /// A read-only snapshot for the editor. Call from the game's `debug_rules` hook.
     pub fn inspect(&self) -> Snapshot {
+        let unread = self.reload.unread.iter();
+        let problems: Vec<_> = unread.chain(&self.reload.problems).cloned().collect();
         let version = if self.reload.folder.is_none() {
             Version::BuiltIn
-        } else if self.reload.problems.is_empty() {
+        } else if problems.is_empty() {
             Version::Live
         } else {
             Version::Previous
@@ -74,7 +106,7 @@ impl Rules {
             .collect();
         Snapshot {
             version,
-            problems: self.reload.problems.clone(),
+            problems,
             world,
         }
     }
