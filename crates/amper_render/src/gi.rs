@@ -103,6 +103,19 @@ pub(crate) fn grids(scene: &crate::Scene) -> [Option<(Volume, DebugView)>; 2] {
     [Some((primary, debug)), detail.map(|v| (v, debug))]
 }
 
+/// Whether the voxels take colour, holes or glow from the pixels of this texture. They cannot
+/// read a compressed one.
+pub(crate) fn reads(model: &amper_assets::Model, texture: u32) -> bool {
+    let pixels = model.textures.get(texture as usize);
+    pixels.is_some_and(|pixels| !pixels.format.is_block_compressed())
+        && model.materials.iter().any(|material| {
+            [material.base_color_texture, material.emissive_texture]
+                .into_iter()
+                .flatten()
+                .any(|used| used.texture == texture)
+        })
+}
+
 /// One cache per main camera. Replace moving solids before each frame.
 pub struct Gi {
     pub(crate) volume: Volume,

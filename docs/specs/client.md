@@ -544,8 +544,9 @@ Steam Deck, mobile, browser and headless defaults stay the same.
   complete. A half-done model goes on before any other upload of a frame, so small uploads in every frame cannot hold it
   up, and also when nothing draws it any more. A static world, a render target, a material variant's texture set, a
   prewarmed model or a run without a budget uploads what is left at once. A model whose released data came back twice is
-  drawn by several renderers and keeps it from then on. Until the meshes are up, small copies of the released colour
-  textures serve real-time lighting, and uncompressed textures of masked and see-through materials stay whole for it.
+  drawn by several renderers and keeps it from then on. While real-time lighting is on, the renderer does not name the
+  uncompressed textures it reads, so they stay until the model is complete. The mobile preset and WebGL2 have no such
+  lighting.
 - The pack report prints bytes and packing time per unit, map and VFX set.
 
 #### 3.9.1 Sidecar `<unit>.anim.json` (engine schema; the exporter writes it, arch 8)

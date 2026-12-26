@@ -355,8 +355,9 @@ pub struct Renderer {
     /// The front of the queue of [`upload_ahead`](Self::upload_ahead), which had no room in the
     /// last frame. It goes first in the next one, so other uploads cannot take its room for good.
     put_off: Option<ModelId>,
-    /// Textures whose pixels the uploads in steps no longer need.
-    texture_uploads: Vec<(ModelId, u64, u32)>,
+    /// Textures whose pixels the uploads in steps no longer need, and whether real-time lighting
+    /// reads them.
+    texture_uploads: Vec<(ModelId, u64, u32, bool)>,
     counted_pipelines: (usize, f64),
     point_lights: usize,
     capture_classes: BTreeMap<u32, [u8; 3]>,
@@ -2473,7 +2474,9 @@ impl Renderer {
                 Ok((bytes, done)) => {
                     self.model_upload_bytes += bytes;
                     if let Some(texture) = done {
-                        self.texture_uploads.push((half.id, half.revision, texture));
+                        let lit = crate::gi::reads(model, texture);
+                        self.texture_uploads
+                            .push((half.id, half.revision, texture, lit));
                     }
                 }
                 Err(error) => break Some((half.id, half.revision, Err(error))),
@@ -3104,9 +3107,14 @@ impl Renderer {
 
     /// Textures, by model, revision and index, that an upload over several frames has completed
     /// since the last call. Their pixels can go before the rest of the model is uploaded:
-    /// `Assets::release_texture`.
-    pub fn take_texture_uploads(&mut self) -> std::vec::Drain<'_, (ModelId, u64, u32)> {
-        self.texture_uploads.drain(..)
+    /// `Assets::release_texture`. Those that real-time lighting reads are left out while it is
+    /// on, so they stay until the model is complete.
+    pub fn take_texture_uploads(&mut self) -> impl Iterator<Item = (ModelId, u64, u32)> + '_ {
+        let lighting = self.gi.iter().any(Option::is_some);
+        self.texture_uploads
+            .drain(..)
+            .filter(move |&(.., lit)| !(lighting && lit))
+            .map(|(id, revision, texture, _)| (id, revision, texture))
     }
 
     /// Released models this renderer could not upload, collected while preparing
@@ -8771,6 +8779,15 @@ pub(crate) mod shared_texture_tests {
         renderer: &mut Renderer,
         scene: &crate::Scene,
     ) -> Result<(), Error> {
+        draw_test_view_of(gpu, renderer, scene, &Assets::default())
+    }
+
+    pub(crate) fn draw_test_view_of(
+        gpu: &GpuCx<'_>,
+        renderer: &mut Renderer,
+        scene: &crate::Scene,
+        assets: &Assets,
+    ) -> Result<(), Error> {
         use glam::camera::rh;
         let output = target(
             gpu.device,
@@ -8798,7 +8815,7 @@ pub(crate) mod shared_texture_tests {
                 eye: Some(eye),
                 render_scale: 1.,
             },
-            &Assets::default(),
+            assets,
             Default::default(),
         )?;
         gpu.queue.submit([encoder.finish()]);

@@ -17,8 +17,8 @@ A frame uploads up to 8 MiB of models. Change that with `cx.render.set_upload_bu
 takes several frames: first its textures, in steps of up to 4 MiB, then all its meshes in one frame. The memory of a
 texture is freed as soon as that texture is uploaded, so there is never a full second copy. Two kinds stay until the
 whole model is there: the textures of a model you generated, because nothing could load them again, and uncompressed
-textures of a masked or see-through material, because real-time lighting reads their holes. Nothing draws the model,
-and `uploaded` is false, until all of it is there. A model of up to 4 MiB always goes in one piece.
+textures while a scene has [real-time lighting](realtime-gi.md), which reads their colours. Nothing draws the model, and
+`uploaded` is false, until all of it is there. A model of up to 4 MiB always goes in one piece.
 A model published again before that is done goes in one piece from then on, until you unload it. So keep a model
 that changes every few frames small.
 

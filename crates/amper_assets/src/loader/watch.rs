@@ -353,7 +353,6 @@ mod tests {
             released: false,
             recovered: 0,
             recovering: false,
-            samples: Vec::new(),
             error: None,
             progress: Default::default(),
             dependencies: Vec::new(),

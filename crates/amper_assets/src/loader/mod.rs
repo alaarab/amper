@@ -10,7 +10,7 @@ use std::path::PathBuf;
 
 use amper_client_core::{DataPath, DataRoot, Error};
 
-use crate::{Mip, Model, StreamLease, Texture, TextureLayout};
+use crate::{Mip, Model, StreamLease, TextureLayout};
 
 mod files;
 mod secondary;
@@ -148,19 +148,6 @@ pub struct Assets {
 /// a model's data from each other, which would never end.
 const SHARED: u8 = 2;
 
-/// Whether a masked or see-through material takes its opacity from this texture, in a format whose
-/// pixels lighting reads. A small copy would close or widen the holes.
-fn has_readable_holes(model: &Model, texture: u32) -> bool {
-    let pixels = model.textures.get(texture as usize);
-    pixels.is_some_and(|pixels| !pixels.format.is_block_compressed())
-        && model.materials.iter().any(|material| {
-            material.alpha != crate::AlphaMode::Opaque
-                && material
-                    .base_color_texture
-                    .is_some_and(|base| base.texture == texture)
-        })
-}
-
 struct Slot {
     path: DataPath,
     sidecar: Option<DataPath>,
@@ -188,8 +175,6 @@ struct Slot {
     recovered: u8,
     /// The load under way brings released data back.
     recovering: bool,
-    /// Samples of the released textures of a model whose vertices are still here.
-    samples: Vec<(u32, Texture)>,
     error: Option<String>,
     progress: Progress,
     #[cfg(all(feature = "dev", not(target_arch = "wasm32")))]
@@ -459,7 +444,6 @@ impl Assets {
             released: false,
             recovered: 0,
             recovering: false,
-            samples: Vec::new(),
             error: None,
             progress: Progress::default(),
             #[cfg(all(feature = "dev", not(target_arch = "wasm32")))]
@@ -604,7 +588,6 @@ impl Assets {
         slot.released = false;
         slot.recovered = 0;
         slot.recovering = false;
-        slot.samples.clear();
         slot.error = None;
         slot.progress = Progress::default();
         #[cfg(all(feature = "dev", not(target_arch = "wasm32")))]
@@ -730,41 +713,28 @@ impl Assets {
     ///
     /// Does nothing for a model whose data had to load again twice: more than one renderer draws
     /// it, and each would take from the others what they still have to upload. Nor for a generated
-    /// model, which has no source to load again from, nor for uncompressed pixels with holes,
-    /// which lighting reads until the vertices go too.
+    /// model, which has no source to load again from.
     #[doc(hidden)]
     pub fn release_texture(&mut self, id: ModelId, revision: u64, texture: u32) {
         amper_client_core::heap_scope!(Assets);
         let Some(slot) = self.slots.get_mut(id.0 as usize) else {
             return;
         };
-        if !slot.complete || slot.published != revision || slot.recovered >= SHARED {
+        if !slot.complete
+            || slot.published != revision
+            || slot.recovered >= SHARED
+            || slot.published_source.is_none()
+        {
             return;
         }
-        let Some(model) = slot
-            .model
-            .as_mut()
-            .filter(|model| slot.published_source.is_some() && !has_readable_holes(model, texture))
-        else {
+        let Some(model) = &mut slot.model else {
             return;
         };
         if let Some(pixels) = Arc::make_mut(model).textures.get_mut(texture as usize) {
-            slot.samples
-                .extend(pixels.samples().map(|samples| (texture, samples)));
             for mip in &mut pixels.mips {
                 slot.released |= !std::mem::take(&mut mip.bytes).is_empty();
             }
         }
-    }
-
-    /// Small copies of textures that [`release_texture`](Self::release_texture) dropped, with
-    /// their indices, for lighting that reads colours from the vertices still here.
-    #[doc(hidden)]
-    pub fn released_samples(&self, id: ModelId) -> &[(u32, Texture)] {
-        self.slots
-            .get(id.0 as usize)
-            .map(|slot| slot.samples.as_slice())
-            .unwrap_or_default()
     }
 
     /// Drops the published model's texture mip bytes after the GPU holds them.
@@ -840,7 +810,6 @@ impl Assets {
         }
         self.release_pixels(id);
         let slot = &mut self.slots[id.0 as usize];
-        slot.samples = Vec::new();
         if let Some(model) = &mut slot.model {
             // The renderer has consumed this revision's stream events by now, so the slot
             // normally holds the only reference and the buffers are cut in place.
@@ -1037,7 +1006,6 @@ impl Assets {
                         slot.published = revision;
                         slot.provisional = true;
                         slot.released = false;
-                        slot.samples.clear();
                     }
                     on_event(AssetEvent::GeometryReady {
                         id,
@@ -1123,7 +1091,6 @@ impl Assets {
                             slot.complete = true;
                             slot.published_source = Some((path, sidecar));
                             slot.released = false;
-                            slot.samples.clear();
                             // One that failed brought nothing that a renderer could take.
                             if std::mem::take(&mut slot.recovering) {
                                 slot.recovered = slot.recovered.saturating_add(1);
