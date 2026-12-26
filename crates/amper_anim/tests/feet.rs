@@ -259,3 +259,59 @@ fn a_fast_dash_keeps_a_planted_foot_where_it_is() -> Result<(), Error> {
     assert!(before.distance(after) < 0.05, "{before} then {after}");
     Ok(())
 }
+
+#[test]
+fn a_full_body_clip_lifts_both_feet_and_they_stand_again() -> Result<(), Error> {
+    let mut stage = Stage::new(GRAPH)?;
+    let [still, hopping] = std::array::from_fn(|_| stage.add(RigConfig::default()));
+    stage.step(30);
+    stage.play(hopping, "hop");
+    stage.step(60);
+    for (up, down) in stage.balls(hopping).into_iter().zip(stage.balls(still)) {
+        assert!(
+            (up - down).abs_diff_eq(Vec3::Y * 0.5, 0.01),
+            "{up} over {down}"
+        );
+    }
+    let act = stage.act;
+    stage.anim.rig(hopping).stop(act, 0.1);
+    stage.step(60);
+    for (landed, still) in stage.balls(hopping).into_iter().zip(stage.balls(still)) {
+        assert!(landed.abs_diff_eq(still, 0.01), "{landed} beside {still}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_standing_action_still_hides_a_small_slide() -> Result<(), Error> {
+    let mut stage = Stage::new(GRAPH)?;
+    let [still, same, sliding] = std::array::from_fn(|_| stage.add(RigConfig::default()));
+    stage.step(30);
+    stage.play(same, "stand");
+    stage.play(sliding, "slide");
+    for _ in 0..60 {
+        stage.step(1);
+        stage.assert_stands_like(same, still, Vec3::ZERO);
+        // The left foot carries the weight here. The clip moves it by 3 cm.
+        let [slid, stood] = [sliding, still].map(|rig| stage.balls(rig)[0]);
+        assert!(slid.distance(stood) < 0.005, "{slid} beside {stood}");
+    }
+    Ok(())
+}
+
+#[test]
+fn contact_marks_of_a_full_body_clip_choose_the_standing_foot() -> Result<(), Error> {
+    let mut stage = Stage::new(GRAPH)?;
+    let rig = stage.add(RigConfig::default());
+    stage.step(30);
+    let before = stage.balls(rig);
+    stage.play(rig, "marked");
+    stage.step(60);
+    let after = stage.balls(rig);
+    // The clip moves both feet by 10 cm and marks the right one, which is held once the clip
+    // shows more than the base layer does.
+    let [left, right] = [0, 1].map(|side| after[side].x - before[side].x);
+    assert!(left > 0.09, "the left foot goes along: {left}");
+    assert!(right < 0.08, "the right foot stands: {right}");
+    Ok(())
+}

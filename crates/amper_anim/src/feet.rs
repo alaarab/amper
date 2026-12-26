@@ -468,6 +468,8 @@ impl Lock {
 #[derive(Default)]
 struct LegState {
     lock: Lock,
+    /// A clip on another layer took the foot off the ground, or moved it away.
+    released: bool,
     ankle: Vec3,
     toe: Vec3,
     rotation: Quat,
@@ -524,6 +526,10 @@ pub(crate) struct Step {
     pub terrain: [Option<f32>; 2],
     pub contacts: [bool; 2],
     pub near_contact: [bool; 2],
+    /// How much of the legs other layers show instead of the one the contacts come from.
+    pub cover: f32,
+    /// The contacts of the clip that shows most of them, if it has any marks.
+    pub marks: Option<[bool; 2]>,
     pub cycle_seconds: Option<f32>,
     pub dt: f32,
     pub ease: f32,
@@ -727,7 +733,25 @@ impl FootLocks {
             let was_grounded = state.toe.y <= step.ground[side] + 0.08;
             let ankle_rotation = rotation(global[leg.ankle]);
             let toe_offset = toe - ankle;
-            let contact = if self.stopped {
+            // Small slides stay hidden under a clip on another layer, but a foot that it lifts
+            // or takes a step with goes along, until it is down again or the layer is gone.
+            let covered = step.cover >= 0.5;
+            let marked = step.marks.filter(|_| covered).map(|marks| marks[side]);
+            let was_released = state.released;
+            let away = state.lock.blend > 0.0 && state.lock.anchor.distance(free) > 0.5 * reach;
+            state.released = match marked {
+                Some(contact) => !contact,
+                None if covered && (airborne || away) => true,
+                None => {
+                    let down = toe.y <= step.ground[side] + 0.01 * world_scale;
+                    was_released && (state.lock.blend > 0.0 || (step.cover > 0.0 && !down))
+                }
+            };
+            let contact = if state.released {
+                false
+            } else if marked.is_some() {
+                true
+            } else if self.stopped {
                 !airborne || state.lock.planted || contacts[side]
             } else {
                 contacts[side] && (support || state.lock.planted || !airborne)
@@ -742,7 +766,7 @@ impl FootLocks {
                         && was_grounded
                         && !airborne)
             };
-            let reuse = self.have_feet && (!moving || starting || was_grounded);
+            let reuse = self.have_feet && !was_released && (!moving || starting || was_grounded);
             let (mut landing, mut landing_rotation, anchor_toe) =
                 if reuse || (step.reverse_cycle && self.have_feet) {
                     (state.ankle, state.rotation, state.toe - state.ankle)
@@ -838,7 +862,8 @@ impl FootLocks {
             }
             if let Some(terrain) = step.terrain[side] {
                 let floor = terrain - toe_offset.y;
-                goal.y = if step.queried[side] && (contact || support) && self.swing.is_none() {
+                let stands = contact || (support && !state.released);
+                goal.y = if step.queried[side] && stands && self.swing.is_none() {
                     floor
                 } else {
                     goal.y.max(floor)

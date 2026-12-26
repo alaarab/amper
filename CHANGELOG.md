@@ -12,6 +12,8 @@ change a JSON key.
 - Characters that share a pose (`PosePool`, `RigConfig::model_space`) no longer keep one foot pinned while they walk.
 - A character that is moved to another place at once, or comes back into sight, stands there with both feet. One leg no
   longer reaches for the old place.
+- A jump, roll or fall that plays on a full-body layer over a standing character no longer keeps one foot on the ground.
+  When the clip has contact marks, they decide which foot stands.
 
 ## [0.3.25] - 2026-12-26
 

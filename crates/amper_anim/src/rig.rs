@@ -475,6 +475,30 @@ impl Rig {
                         crate::model::contains(take.contacts(Some(feet), side ^ mirror), at)
                     })
                 });
+            // What the layers above the base layer leave of its legs, and which shows the most.
+            let mut uncovered = 1.0;
+            let mut cover = (0.0, None);
+            for (state, layer) in self
+                .layers
+                .iter()
+                .zip(&graph.layers)
+                .skip(graph.locomotion + 1)
+                .rev()
+                .filter(|(_, layer)| !layer.additive)
+            {
+                let [left, right] = feet.legs.map(|leg| state.weight * layer.mask[leg.ankle]);
+                let shown = uncovered * left.min(right);
+                if shown > cover.0 {
+                    cover = (shown, Some(state));
+                }
+                uncovered -= shown;
+            }
+            let marks = cover.1.and_then(|state| {
+                let take = model.take(state.playback?.clip)?;
+                (0..2)
+                    .any(|side| !take.contacts(Some(feet), side).is_empty())
+                    .then_some(state.contacts)
+            });
             let mut ground = ground;
             let query = base_state.is_some_and(|state| state.terrain);
             for (side, (height, weight)) in self.terrain.iter_mut().enumerate() {
@@ -527,6 +551,8 @@ impl Rig {
                     terrain: ground,
                     contacts: base.contacts,
                     near_contact,
+                    cover: 1.0 - uncovered,
+                    marks,
                     cycle_seconds,
                     dt: world_dt,
                     ease,
