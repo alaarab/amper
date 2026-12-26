@@ -1356,8 +1356,9 @@ impl Dom {
                 self.dirty = true;
             }
             self.instances[i].content_extent = extent;
-            start = (self.instances[i].scroll / height).floor() as usize;
-            end = end.min(start + (list_height / height).ceil() as usize + 2);
+            let window = virtual_rows(end, height, list_height, self.instances[i].scroll);
+            start = window.start;
+            end = window.end;
         }
         let window = models.iter().enumerate().take(end).skip(start);
         let keys = window
@@ -1421,6 +1422,14 @@ impl Dom {
             }
         }
     }
+}
+
+fn virtual_rows(len: usize, height: f32, viewport: f32, scroll: f32) -> Range<usize> {
+    let start = ((scroll / height).floor() as usize).min(len);
+    let remaining = len - start;
+    let visible = ((viewport / height).ceil() as usize).min(remaining);
+    let count = visible.saturating_add(2).min(remaining);
+    start..start + count
 }
 
 fn available_width(space: AvailableSpace, fallback: f32) -> f32 {
@@ -5119,6 +5128,15 @@ mod paint_tests {
         assert_ne!(distinct, ui.instance(ui.placed[2]).id);
         ui.layout([2560, 1440]);
         assert_eq!(ui.instance(ui.placed[2]).id, distinct);
+    }
+
+    #[test]
+    fn tiny_row_heights_bound_the_visible_count_before_overscan() {
+        for height in [1.0e-8, f32::MIN_POSITIVE] {
+            assert_eq!(virtual_rows(40, height, 100., 0.), 0..40);
+            assert_eq!(virtual_rows(40, height, 100., height), 1..40);
+            assert_eq!(virtual_rows(0, height, 100., 0.), 0..0);
+        }
     }
 
     #[test]

@@ -10,6 +10,7 @@ change a JSON key.
 ### Fixed
 
 - Unchanged repeated lists now match rows in linear time and keep their identities when reordered.
+- Very small row heights no longer overflow the visible row count on 32-bit devices.
 
 ## [0.3.25] - 2026-12-26
 
