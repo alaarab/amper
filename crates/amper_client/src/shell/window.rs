@@ -576,12 +576,8 @@ impl<G: Game> Live<G> {
         !obscured && !self.surface.size.contains(&0) && self.window.is_visible() != Some(false)
     }
 
-    fn discard_hidden_image(&mut self) {
-        #[cfg(not(target_arch = "wasm32"))]
-        if self.menu.is_some() && self.acquired.take().is_some() {
-            self.surface.configure(&self.window);
-        }
-        self.acquired = None;
+    fn discard_image(&mut self) {
+        self.surface.discard(self.acquired.take());
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1036,7 +1032,7 @@ impl<G: Game> DisplayHost for DisplayApplier<'_, G> {
                 self.window.set_maximized(true);
             }
         }
-        *self.acquired = None;
+        self.surface.discard(self.acquired.take());
         self.surface.apply(&display, self.window);
         self.runtime.video_caps = self.surface.video_caps();
         self.traces.set_present(
@@ -2164,7 +2160,7 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
         #[cfg(not(target_arch = "wasm32"))]
         let minimized = minimized || self.window_status.minimized;
         if minimized {
-            live.discard_hidden_image();
+            live.discard_image();
         }
 
         #[cfg(not(target_arch = "wasm32"))]
@@ -3175,7 +3171,7 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> Applicat
             WindowEvent::Occluded(occluded) => {
                 self.occluded = occluded;
                 if occluded && let Some(live) = &mut self.live {
-                    live.discard_hidden_image();
+                    live.discard_image();
                 }
             }
             WindowEvent::Resized(size) => {
@@ -3185,17 +3181,8 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> Applicat
                     amper_platform::ios::log_geometry(&window, "resized");
                 }
                 if let Some(live) = &mut self.live {
-                    // Repeatedly discarding FIFO images without reconfiguring can
-                    // exhaust the swapchain before the first scene on Wayland.
-                    #[cfg(not(target_arch = "wasm32"))]
-                    if live.startup.staged()
-                        && !live.first_scene_marked
-                        && live.surface.size == [size.width, size.height]
-                        && live.acquired.take().is_some()
-                    {
-                        live.surface.configure(&window);
-                    }
-                    live.acquired = None;
+                    // The size can be the old one, so `resize` below may not configure.
+                    live.discard_image();
                     // A rotation arrives as a resize with the dimensions swapped, and the
                     // browser's insets usually change with it.
                     #[cfg(target_arch = "wasm32")]
