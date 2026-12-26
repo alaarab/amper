@@ -13,6 +13,7 @@ change a JSON key.
 - Warm-up now builds GPU particle pipelines when a loaded recipe and the device support them.
 - Overlap dimming now also affects secondary particle colours, death bursts and flipbook accents.
 - Reloading an effect keeps its prepared mesh models and warns once if a change requires a restart.
+- Recipe files with an unknown telegraph shape no longer load, and the error names the shape.
 
 ## [0.3.25] - 2026-12-26
 

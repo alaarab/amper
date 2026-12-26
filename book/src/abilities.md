@@ -27,6 +27,10 @@ team colour for the fill and lightens it for the stroke. A dark border
 separates the stroke from light grass and grey stone. The stroke straddles
 the boundary. Its thickness has no effect on hits.
 
+In a recipe, a `telegraph` layer accepts `circle`, `ring`, `cone`, `line`,
+`dash` or `rect` as its `shape`. Omit the field for a circle. An unknown
+shape prevents the file from loading and the error names the shape.
+
 ## Line query on the hit tick
 
 For a cast that starts at tick 40 and resolves at 100, drive the fill from
