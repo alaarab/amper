@@ -4407,7 +4407,7 @@ fn write_texture(
 /// What a device takes of a model's textures.
 #[derive(Clone, Copy)]
 pub(crate) struct TextureCaps {
-    bc: bool,
+    features: Features,
     max_edge: u32,
 }
 
@@ -4421,7 +4421,7 @@ enum CpuDecode {
 impl TextureCaps {
     pub fn new(device: &Device) -> Self {
         Self {
-            bc: device.features().contains(Features::TEXTURE_COMPRESSION_BC),
+            features: device.features(),
             max_edge: crate::renderer::content_limit(device),
         }
     }
@@ -4435,7 +4435,8 @@ impl TextureCaps {
         if !texture.format.is_block_compressed() {
             return None;
         }
-        if !self.bc {
+        let needed = gpu_texture_format(texture.format).required_features();
+        if !self.features.contains(needed) {
             return Some(CpuDecode::Half);
         }
         // WebGPU requires the top-level BC dimensions to be block-aligned.
@@ -5587,7 +5588,14 @@ mod tests {
                 })
                 .collect(),
         };
-        let caps = |bc, max_edge| TextureCaps { bc, max_edge };
+        let caps = |bc, max_edge| TextureCaps {
+            features: if bc {
+                Features::TEXTURE_COMPRESSION_BC
+            } else {
+                Features::empty()
+            },
+            max_edge,
+        };
         let chain = texture(Bc1, &[16, 8, 4]);
         assert_eq!(caps(true, 16).decoded_bytes(&chain), None);
         assert_eq!(
