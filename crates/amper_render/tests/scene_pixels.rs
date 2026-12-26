@@ -3215,6 +3215,7 @@ fn lamp_floor() -> amper_assets::Model {
 fn lamp_shadows_are_drawn_again_only_where_something_changed() -> Result<(), Error> {
     const WINDY: ModelId = ModelId(0xff48);
     const CUTOUT: ModelId = ModelId(0xff49);
+    const GRAPH: ModelId = ModelId(0xff4b);
     let (device, queue) = device()?;
     let gpu = GpuCx::new(&device, &queue);
     let mut setup = setup();
@@ -3225,6 +3226,14 @@ fn lamp_shadows_are_drawn_again_only_where_something_changed() -> Result<(), Err
     setup.set_material_module(BALL, caster.clone());
     setup.set_material_module(UNIT, caster.clone());
     setup.register_model(WINDY, primitives::sphere(16, 8));
+    // Vertices that a shader graph places can move with time, behind the stock shadow entry point.
+    let mut graph = caster.clone();
+    graph
+        .source
+        .to_mut()
+        .push_str("\nfn amper_graph_vertex(v: Fragment) -> Fragment { return v; }\n");
+    setup.register_model(GRAPH, primitives::sphere(16, 8));
+    setup.set_material_module(GRAPH, graph);
     setup.set_material_module(WINDY, amper_render::multimesh::wind_material(caster, 0.1));
     let mut cutout = panel(0.);
     cutout.materials[0].alpha = amper_assets::AlphaMode::Mask(0.5);
@@ -3303,7 +3312,7 @@ fn lamp_shadows_are_drawn_again_only_where_something_changed() -> Result<(), Err
     assert_eq!(check("the lamp returns", &lit(0.2, &|_| {}), 1.)?.0, 1);
 
     let at = ball(0.4);
-    let always: [(&str, Scene); 3] = [
+    let always: [(&str, Scene); 4] = [
         (
             "skinned",
             lit(0., &|scene| {
@@ -3311,6 +3320,7 @@ fn lamp_shadows_are_drawn_again_only_where_something_changed() -> Result<(), Err
             }),
         ),
         ("wind", lit(0., &|scene| scene.mesh(WINDY, at, &look))),
+        ("graph", lit(0., &|scene| scene.mesh(GRAPH, at, &look))),
         ("cutout", lit(0., &|scene| scene.mesh(CUTOUT, at, &look))),
     ];
     for (name, scene) in &always {
