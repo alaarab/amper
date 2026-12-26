@@ -5215,9 +5215,11 @@ impl Renderer {
                             if !reaches_a_view(&clearance, program.reach, cascades) {
                                 continue;
                             }
-                            self.nears_far_plane |= clearance[0] + program.reach[0] >= 0.
-                                && far.touches_sphere(center, radius + program.reach[0])
-                                && program.draws_opaque();
+                            if !self.nears_far_plane {
+                                self.nears_far_plane = clearance[0] + program.reach[0] >= 0.
+                                    && far.touches_sphere(center, radius + program.reach[0])
+                                    && program.draws_opaque();
+                            }
                             clearance
                         }
                         None => [f32::INFINITY; VIEWS],
@@ -5343,13 +5345,15 @@ impl Renderer {
                         if !reaches_a_view(&clearance, job.reach, cascades) {
                             continue;
                         }
-                        self.nears_far_plane |= clearance[0] + job.reach[0] >= 0.
+                        if !self.nears_far_plane
+                            && clearance[0] + job.reach[0] >= 0.
                             && far.touches_sphere(job.center, job.radius + job.reach[0])
-                            && {
-                                let (model, mesh, primitive, ..) = job.key;
-                                let mesh = &self.models[&model].1.meshes[mesh];
-                                self.programs[mesh.primitives[primitive].program].draws_opaque()
-                            };
+                        {
+                            let (model, mesh, primitive, ..) = job.key;
+                            let mesh = &self.models[&model].1.meshes[mesh];
+                            let program = &self.programs[mesh.primitives[primitive].program];
+                            self.nears_far_plane = program.draws_opaque();
+                        }
                         clearance
                     }
                     None => [f32::INFINITY; VIEWS],

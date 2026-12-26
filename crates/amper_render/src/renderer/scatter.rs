@@ -51,10 +51,12 @@ impl Renderer {
                 .filter(|program| program.draws_opaque())
                 .map(|program| program.reach[0])
                 .reduce(f32::max);
-            if let Some(slack) = slack {
+            if !self.nears_far_plane
+                && let Some(slack) = slack
+            {
                 // The visible ranges are those of chunks, in the same order.
                 let mut visible = self.scatter_ranges.iter().peekable();
-                self.nears_far_plane |= entry.mesh.chunks.iter().any(|chunk| {
+                self.nears_far_plane = entry.mesh.chunks.iter().any(|chunk| {
                     let start = chunk.range.start;
                     (visible.next_if(|(range, _)| range.start == start)).is_some()
                         && far.touches_box(chunk.min, chunk.max, slack)

@@ -749,7 +749,11 @@ impl Pass {
 /// The part of a camera's view whose depth can round to that of the far plane, where a sky drawn
 /// last would cover it. In an ordinary view that is the last percent of the distance or less. A
 /// camera whose far plane is a million times farther than its near plane loses half of it.
-pub(crate) struct FarPlane(glam::DVec4);
+pub(crate) struct FarPlane {
+    plane: glam::DVec4,
+    /// The length of its normal, which turns a distance into one of its values.
+    scale: f64,
+}
 
 impl FarPlane {
     pub(crate) fn new(view_projection: glam::Mat4) -> Self {
@@ -757,25 +761,25 @@ impl FarPlane {
         // The smallest steps of a depth near one, some for the arithmetic of the vertex stage.
         let nearly = 1. - f64::powi(2., -20);
         // Not negative where the depth, z over w, is at least that.
-        Self(clip.row(2) - clip.row(3) * nearly)
+        let plane = clip.row(2) - clip.row(3) * nearly;
+        let scale = plane.truncate().length();
+        Self { plane, scale }
     }
 
     /// Whether part of a sphere may lie there. A bound that is not finite does.
     pub(crate) fn touches_sphere(&self, center: Vec3, radius: f32) -> bool {
-        let reach = self.0.truncate().length() * f64::from(radius);
-        self.touches(center, reach)
+        self.touches(center, self.scale * f64::from(radius))
     }
 
     /// Whether part of a box may lie there, given by its corners and grown by `margin`.
     pub(crate) fn touches_box(&self, min: Vec3, max: Vec3, margin: f32) -> bool {
-        let normal = self.0.truncate();
         let half = (max - min).as_dvec3() * 0.5;
-        let reach = normal.abs().dot(half) + normal.length() * f64::from(margin);
+        let reach = self.plane.truncate().abs().dot(half) + self.scale * f64::from(margin);
         self.touches((min + max) * 0.5, reach)
     }
 
     fn touches(&self, center: Vec3, reach: f64) -> bool {
-        let clear = self.0.dot(center.as_dvec3().extend(1.)) + reach < 0.;
+        let clear = self.plane.dot(center.as_dvec3().extend(1.)) + reach < 0.;
         !clear
     }
 }
