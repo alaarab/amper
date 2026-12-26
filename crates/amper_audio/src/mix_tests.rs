@@ -168,6 +168,28 @@ fn a_burst_of_fading_stops_never_rejects_a_cue() {
 }
 
 #[test]
+fn a_displaced_fade_on_another_bus_cannot_resume_after_its_deadline() {
+    let mut audio = rendered(
+        1,
+        br#"{
+        "hum":{"files":["half.wav"],"bus":"ui","loop":true},
+        "next":{"files":["silent.wav"],"bus":"sfx","loop":true}
+    }"#,
+    );
+    let hum = play(&mut audio, "hum", Emit::Ui);
+    near(render(&mut audio)[255], 0.5);
+    audio.stop(hum, 2.0);
+    play(&mut audio, "next", Emit::Ui);
+    audio.output_running(false);
+    frame(&mut audio, 10.0);
+    audio.output_running(true);
+    // Only the brief tail covered by the device's quiet start may remain.
+    near(render(&mut audio)[0], 0.5);
+    near(render(&mut audio)[255], 0.0);
+    assert!(render(&mut audio).iter().all(|&sample| sample == 0.0));
+}
+
+#[test]
 fn fades_and_displaced_voices_do_not_allocate() {
     let mut audio = rendered(4, FADES);
     let quarter = audio.sound("quarter").unwrap();

@@ -1650,8 +1650,7 @@ impl Audio {
         }
 
         // Voices still fading out hold every free slot: take one, so a burst of stops never rejects a cue. Each
-        // bus mixes its own slots, so a slot fading on another bus costs that fade nothing. Otherwise take the one
-        // nearest its end; the mixer fades what is left of it out in a few milliseconds beside the new voice.
+        // bus mixes its own slots. Prefer another bus so the new voice can start without displacing a tail.
         if self.voices.len() + self.fading.len() >= self.capacity
             && let Some(taken) = (0..self.fading.len()).min_by(|&a, &b| {
                 let (a, b) = (&self.fading[a], &self.fading[b]);
@@ -1661,6 +1660,12 @@ impl Audio {
             })
         {
             let fading = self.fading.swap_remove(taken);
+            // A start on another bus never reaches the old mixer to shorten its displaced fade.
+            if fading.bus != bus
+                && let Some(output) = &self.output
+            {
+                output.stop(fading.bus, fading.handle, STEAL_FADE);
+            }
             self.voices.release(fading.handle.slot());
         }
 
