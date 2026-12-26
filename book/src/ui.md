@@ -235,8 +235,8 @@ let hud = cx.ui.load_screen(&DataPath::new("data/ui/screens/hud.json"))?;
 
 The screen is rebuilt in place and keeps what the player would notice: model values, the chosen tab, focus, scroll
 offsets, the text being typed and what the game set in code, matched by node `id`. Node references the game holds
-stay valid for nodes whose `id` is still there. A save that does not parse or validate leaves the screen as it was
-and shows the error in a red notice until every file it reads is good again; while something is broken, saving any `.json`
+stay valid for nodes whose `id` is still there. A save that does not parse or validate leaves the screen as it was and shows
+the error in a red notice until every file it reads is good again; while something is broken, saving any `.json`
 file (`.JSON` too) tries again. A broken theme, strings or fragment file the game handed to the UI with
 `Ui::screen_assets` shows in the notice as `(ui assets)`. Changes are read once a file has been still for a tenth of
 a second, so an editor's half-written file never shows. Renaming a screen in its file loads it as a new screen and
