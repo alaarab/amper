@@ -71,6 +71,9 @@ that order. Closing before the first scene leaves direct saves on disk.
    maximized state the player left, on a connected output, unless the settings have since
    chosen another size or output. The engine keeps this in `window.json` next to the
    settings, so `resolution` still holds what the player chose, not what they dragged to.
+   If a start has to use another monitor, a smaller window or borderless instead of exclusive,
+   the page and `settings.display` show what is in use, and the file keeps the player's choice.
+   It is back when the monitor is.
    Only a new window mode, resolution or monitor moves or resizes a window. Every other
    change leaves it as it is.
    A game does not have to save dragged sizes itself. On Wayland the window system controls placement and

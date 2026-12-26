@@ -28,9 +28,38 @@ pub struct Settings {
     pub accessibility: AccessibilitySettings,
     /// Game-owned JSON fields stored alongside engine preferences.
     pub game: serde_json::Map<String, serde_json::Value>,
+    /// The window the player chose, while another one is in use. A save writes the chosen one.
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub window_choice: Option<WindowChoice>,
     /// Native only: disables the persistent Vulkan pipeline and DX12 shader caches until restart.
     #[cfg(not(target_arch = "wasm32"))]
     pub disable_pipeline_cache: bool,
+}
+
+/// The part of the display settings that the outputs and the window system can overrule.
+#[derive(Clone, Debug, PartialEq)]
+struct WindowPart {
+    monitor: (Option<usize>, Option<String>),
+    /// One without the other would mean something else.
+    mode: (WindowMode, Option<Resolution>),
+}
+
+impl WindowPart {
+    fn of(display: &DisplaySettings) -> Self {
+        Self {
+            monitor: (display.monitor, display.monitor_name.clone()),
+            mode: (display.window_mode, display.resolution),
+        }
+    }
+}
+
+/// What the player chose and what is in use for it.
+#[doc(hidden)]
+#[derive(Clone, Debug, PartialEq)]
+pub struct WindowChoice {
+    chosen: WindowPart,
+    used: WindowPart,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -180,6 +209,10 @@ impl Default for Resolution {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(from = "SavedDisplay")]
 /// Requested window, presentation and scene quality preferences.
+///
+/// While the game runs, the output, window mode and resolution are the ones in use. When the shell
+/// has to use others than the player chose, for example because a monitor is missing, a save still
+/// writes what the player chose.
 pub struct DisplaySettings {
     /// Graphics API preference at device startup.
     pub backend: Backend,
@@ -1008,12 +1041,74 @@ impl Settings {
         write(key, &self.encode(marked)?)
     }
 
+    /// The window opens: `asked` is what the settings file or the game wants, `used` what fits.
+    pub(crate) fn window_opened(&mut self, asked: &DisplaySettings, used: &DisplaySettings) {
+        self.window_choice.get_or_insert_with(|| WindowChoice {
+            chosen: WindowPart::of(asked),
+            used: WindowPart::of(asked),
+        });
+        self.window_fitted(asked, used);
+    }
+
+    /// The shell uses `used` for `asked`. That is no choice of the player where `asked` is what they
+    /// had before. Where they ask for something new, a save takes what they then keep.
+    pub(crate) fn window_fitted(&mut self, asked: &DisplaySettings, used: &DisplaySettings) {
+        let Some(WindowChoice { chosen, used: now }) = &mut self.window_choice else {
+            return;
+        };
+        let (asked, used) = (WindowPart::of(asked), WindowPart::of(used));
+        if asked.monitor == chosen.monitor || asked.monitor == now.monitor {
+            // The chosen output was found, perhaps at another index or by its name.
+            if asked.monitor == chosen.monitor && used.monitor.0.is_some() {
+                chosen.monitor.clone_from(&used.monitor);
+            }
+            now.monitor = used.monitor;
+        }
+        if asked.mode == chosen.mode || asked.mode == now.mode {
+            now.mode = used.mode;
+        }
+    }
+
+    /// `display` as a save writes it.
+    pub(crate) fn chosen_display(&self, display: &DisplaySettings) -> DisplaySettings {
+        let mut saved = display.clone();
+        if let Some(WindowChoice { chosen, used }) = &self.window_choice {
+            let part = WindowPart::of(display);
+            if part.monitor == used.monitor {
+                (saved.monitor, saved.monitor_name) = chosen.monitor.clone();
+            }
+            if part.mode == used.mode {
+                (saved.window_mode, saved.resolution) = chosen.mode;
+            }
+        }
+        saved
+    }
+
+    /// `display` was saved. Whatever the player changed in it is their choice from now on.
+    pub(crate) fn window_saved(&mut self, display: &DisplaySettings) {
+        let Some(WindowChoice { chosen, used }) = &mut self.window_choice else {
+            return;
+        };
+        let part = WindowPart::of(display);
+        if part.monitor != chosen.monitor && part.monitor != used.monitor {
+            chosen.monitor.clone_from(&part.monitor);
+            used.monitor = part.monitor;
+        }
+        if part.mode != chosen.mode && part.mode != used.mode {
+            (chosen.mode, used.mode) = (part.mode, part.mode);
+        }
+    }
+
     fn encode(&self, marked: bool) -> Result<String, Error> {
         self.validate_submission(marked)?;
+        let saved = Self {
+            display: self.chosen_display(&self.display),
+            ..self.clone()
+        };
         if !marked {
-            return Ok(serde_json::to_string_pretty(self)?);
+            return Ok(serde_json::to_string_pretty(&saved)?);
         }
-        let mut document = serde_json::to_value(self)?;
+        let mut document = serde_json::to_value(&saved)?;
         document["display"]["video"] = 1.into();
         Ok(serde_json::to_string_pretty(&document)?)
     }
@@ -1601,6 +1696,108 @@ mod tests {
         assert_eq!(Settings::load("game")?, settings);
         TEST_CONFIG.set(None);
         fs::remove_dir_all(config)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_start_without_the_chosen_monitor_does_not_change_the_saved_choice() -> Result<(), Error> {
+        use crate::shell::{DisplayOutput, outputs::fit};
+        let output = |name: &str, x: i32, size: [u32; 2]| DisplayOutput {
+            name: Some(name.into()),
+            position: [x, 0],
+            size,
+            ..Default::default()
+        };
+        let laptop = [output("Laptop", 0, [1920, 1080])];
+        let desk = [
+            output("Desk", 0, [3840, 2160]),
+            output("Laptop", 3840, [1920, 1080]),
+        ];
+        let size = |width, height| {
+            Some(Resolution {
+                width,
+                height,
+                refresh_millihz: None,
+            })
+        };
+        let written = |settings: &Settings| -> Result<DisplaySettings, Error> {
+            Ok(Settings::parse(&settings.encode(false)?)?.display)
+        };
+        for (mode, resolution) in [
+            (WindowMode::Windowed, size(2560, 1440)),
+            // The outputs above list no modes, so exclusive fullscreen becomes borderless.
+            (WindowMode::Exclusive, size(3840, 2160)),
+        ] {
+            let mut settings = Settings::default();
+            let chosen = DisplaySettings {
+                window_mode: mode,
+                monitor: Some(1),
+                monitor_name: Some("Desk".into()),
+                resolution,
+                ..Default::default()
+            };
+            let used = fit(&chosen, &laptop, Some(0), true).display;
+            assert_eq!(used.monitor, None);
+            settings.window_opened(&chosen, &used);
+            settings.display = used;
+            // The volume, then another display setting.
+            settings.audio.master = 0.5;
+            assert_eq!(written(&settings)?, chosen);
+            settings.display.frame_latency = 2;
+            settings.window_saved(&settings.display.clone());
+            let kept = written(&settings)?;
+            assert_eq!(kept.frame_latency, 2);
+            assert_eq!(WindowPart::of(&kept), WindowPart::of(&chosen));
+
+            // Back at the desk the output is found by its name, and the file gets its new index.
+            let mut later = Settings::default();
+            let found = fit(&kept, &desk, Some(1), true).display;
+            assert_eq!(found.monitor, Some(0));
+            later.window_opened(&kept, &found);
+            later.display = found;
+            assert_eq!(written(&later)?.monitor, Some(0));
+            assert_eq!(written(&later)?.window_mode, mode);
+
+            // A size the player picks on the laptop is saved. The output stays theirs.
+            let asked = DisplaySettings {
+                window_mode: WindowMode::Windowed,
+                resolution: size(1280, 720),
+                ..settings.display.clone()
+            };
+            let used = fit(&asked, &laptop, Some(0), true).display;
+            settings.window_fitted(&asked, &used);
+            settings.display = used;
+            settings.window_saved(&settings.display.clone());
+            let kept = written(&settings)?;
+            assert_eq!(kept.resolution, size(1280, 720));
+            assert_eq!(kept.window_mode, WindowMode::Windowed);
+            assert_eq!(kept.monitor_name.as_deref(), Some("Desk"));
+            // Going back to what was in use before is a choice as well.
+            settings.display.window_mode = WindowMode::Borderless;
+            settings.display.resolution = None;
+            settings.window_saved(&settings.display.clone());
+            assert_eq!(written(&settings)?.window_mode, WindowMode::Borderless);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_size_the_window_system_gave_is_used_but_not_saved() -> Result<(), Error> {
+        let mut settings = Settings::default();
+        settings.display.resolution = Some(Resolution::default());
+        let asked = settings.display.clone();
+        settings.window_opened(&asked, &asked);
+        settings.display.resolution = Some(Resolution {
+            width: 1900,
+            height: 1000,
+            refresh_millihz: None,
+        });
+        let given = settings.display.clone();
+        settings.window_fitted(&asked, &given);
+        settings.window_saved(&given);
+        let saved = Settings::parse(&settings.encode(false)?)?.display;
+        assert_eq!(saved.resolution, asked.resolution);
+        assert_eq!(settings.display, given);
         Ok(())
     }
 

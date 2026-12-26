@@ -378,10 +378,13 @@ fn save_if_asked<G: Game>(runtime: &mut Runtime<G>, confirmed: &DisplaySettings,
 
 fn save_display<G: Game>(runtime: &mut Runtime<G>, key: &str, display: DisplaySettings) {
     runtime.video_save_failed = false;
+    let saved = display.clone();
     if let Err(error) = runtime.save_settings(key, display) {
         runtime.video_save_failed = true;
         warn(&format!("could not save settings: {error}"));
+        return;
     }
+    runtime.settings_mut().window_saved(&saved);
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -996,6 +999,7 @@ impl<G: Game> DisplayHost for DisplayApplier<'_, G> {
         if !self.reverting {
             outputs::forget_stale_name(&mut display, applied);
         }
+        let asked = display.clone();
         #[cfg(not(target_arch = "wasm32"))]
         let change = display::WindowChange::edit(
             &display,
@@ -1024,6 +1028,7 @@ impl<G: Game> DisplayHost for DisplayApplier<'_, G> {
             Some(applied),
         );
         let display = fitted.display.clone();
+        self.runtime.settings_mut().window_fitted(&asked, &display);
         // Asking for a size again would count the player's own as a refusal.
         #[cfg(not(target_arch = "wasm32"))]
         if change != display::WindowChange::Kept {
@@ -2621,8 +2626,10 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
             return;
         }
         let position = window.outer_position().ok().map(Into::into);
+        let chosen = live.runtime.settings_mut().chosen_display(display);
         if placement.record(
             display,
+            chosen.resolution.map(|mode| [mode.width, mode.height]),
             window.inner_size().into(),
             position,
             window.is_maximized(),
@@ -2934,10 +2941,11 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> Applicat
         );
         #[cfg(not(target_arch = "wasm32"))]
         let (fitted, placed) = fitted;
-        let save_fitted = fitted.display != requested;
-        if save_fitted {
-            self.settings.as_mut().expect("initial settings").display = fitted.display.clone();
-        }
+        let settings = self.settings.as_mut().expect("initial settings");
+        settings.window_opened(&requested, &fitted.display);
+        settings.display = fitted.display.clone();
+        // The file gets the name and index of the chosen output, but never a substitute for it.
+        let save_output = settings.chosen_display(&fitted.display) != requested;
         let settings = fitted.display.clone();
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -2964,7 +2972,7 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> Applicat
         self.start_surface(event_loop, window);
         // A first-run window correction must not persist High before the native
         // adapter has selected the initial quality.
-        if save_fitted
+        if save_output
             && let Some(settings) = &self.settings
             && let Err(error) = settings.save(self.config.settings_key)
         {

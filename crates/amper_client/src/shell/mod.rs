@@ -109,7 +109,7 @@ mod marks;
 // Growing a page's memory; the arithmetic is unit-tested on the host too.
 #[cfg(any(target_arch = "wasm32", test))]
 mod memory;
-mod outputs;
+pub(crate) mod outputs;
 mod phone_rate;
 #[cfg(not(target_arch = "wasm32"))]
 mod placement;

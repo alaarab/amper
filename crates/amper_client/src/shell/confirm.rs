@@ -234,7 +234,12 @@ impl DisplayConfirm {
         // A same-frame mode edit must protect the requested geometry from a late refusal.
         let request = self.request(runtime, game);
         #[cfg(not(target_arch = "wasm32"))]
-        let save = given.is_some_and(|size| self.size_refused(runtime.requested_display(), size));
+        let save = given.is_some_and(|size| {
+            let asked = self.applied.clone();
+            let save = self.size_refused(runtime.requested_display(), size);
+            runtime.settings_mut().window_fitted(&asked, &self.applied);
+            save
+        });
         #[cfg(target_arch = "wasm32")]
         let save = {
             let _ = given;

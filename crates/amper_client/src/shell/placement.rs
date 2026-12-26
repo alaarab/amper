@@ -20,6 +20,8 @@ const FILE: &str = "window.json";
 #[serde(default)]
 struct Asked {
     size: Option<[u32; 2]>,
+    /// The size the player chose, if the outputs or the window system gave another one.
+    chosen: Option<[u32; 2]>,
     monitor: Option<usize>,
     monitor_name: Option<String>,
 }
@@ -28,9 +30,15 @@ impl Asked {
     fn of(display: &DisplaySettings) -> Self {
         Self {
             size: display.resolution.map(|mode| [mode.width, mode.height]),
+            chosen: None,
             monitor: display.monitor,
             monitor_name: display.monitor_name.clone(),
         }
+    }
+
+    /// Whether `size` is what the settings asked for then.
+    fn wanted(&self, size: Option<[u32; 2]>) -> bool {
+        size == self.size || size == self.chosen
     }
 
     fn same_monitor(&self, other: &Self) -> bool {
@@ -60,7 +68,7 @@ impl Place {
     /// ask for another size, or when nothing about the place applies.
     pub fn restore(&self, display: &DisplaySettings, outputs: &[DisplayOutput]) -> Option<Self> {
         let asked = Asked::of(display);
-        if self.size.contains(&0) || asked.size.is_some() && asked.size != self.asked.size {
+        if self.size.contains(&0) || asked.size.is_some() && !self.asked.wanted(asked.size) {
             return None;
         }
         let known = |output: &&DisplayOutput| !output.size.contains(&0);
@@ -168,10 +176,12 @@ impl Placement {
     }
 
     /// Takes in where the window is while `display` applies. Returns true when that is news.
-    /// A maximized window keeps the size and position it returns to.
+    /// A maximized window keeps the size and position it returns to. `chosen` is the resolution of
+    /// the player's choice, which `display` can differ from.
     pub fn record(
         &mut self,
         display: &DisplaySettings,
+        chosen: Option<[u32; 2]>,
         size: [u32; 2],
         position: Option<[i32; 2]>,
         maximized: bool,
@@ -180,7 +190,8 @@ impl Placement {
         if size.contains(&0) {
             return false;
         }
-        let asked = Asked::of(display);
+        let mut asked = Asked::of(display);
+        asked.chosen = chosen.filter(|_| chosen != asked.size);
         let place = if maximized {
             let normal = self.place.as_ref();
             Place {
@@ -254,7 +265,7 @@ mod tests {
 
     fn left_at(display: &DisplaySettings, size: [u32; 2], at: [i32; 2]) -> Placement {
         let mut placement = Placement::default();
-        assert!(placement.record(display, size, Some(at), false));
+        assert!(placement.record(display, None, size, Some(at), false));
         placement
     }
 
@@ -319,6 +330,28 @@ mod tests {
     }
 
     #[test]
+    fn a_size_the_window_system_changed_still_finds_its_place() {
+        // The player chose 1920x1080, the taskbar left 1920x1017.
+        let used = windowed(Some([1920, 1017]), None);
+        let mut placement = Placement::default();
+        placement.record(
+            &used,
+            Some([1920, 1080]),
+            [1411, 803],
+            Some([100, 77]),
+            false,
+        );
+        for (size, found) in [
+            ([1920, 1080], true),
+            ([1920, 1017], true),
+            ([1280, 720], false),
+        ] {
+            let display = windowed(Some(size), None);
+            assert_eq!(restored(&placement, &display, &desk()).is_some(), found);
+        }
+    }
+
+    #[test]
     fn a_window_never_opens_off_screen() {
         let display = windowed(None, None);
         let [left, _] = desk();
@@ -347,7 +380,7 @@ mod tests {
             Some(([1280, 720], None))
         );
         let mut wayland = Placement::default();
-        wayland.record(&display, [1411, 803], None, false);
+        wayland.record(&display, None, [1411, 803], None, false);
         assert_eq!(
             restored(&wayland, &display, &desk()),
             Some(([1411, 803], None))
@@ -358,13 +391,13 @@ mod tests {
     fn a_maximized_window_keeps_the_place_it_returns_to() {
         let display = windowed(None, None);
         let mut placement = left_at(&display, [1411, 803], [100, 77]);
-        assert!(placement.record(&display, [1920, 1017], Some([-8, -8]), true));
+        assert!(placement.record(&display, None, [1920, 1017], Some([-8, -8]), true));
         let place = placement.place().unwrap();
         assert!(place.maximized);
         assert_eq!((place.size, place.position), ([1411, 803], Some([100, 77])));
-        assert!(placement.record(&display, [1411, 803], Some([100, 77]), false));
+        assert!(placement.record(&display, None, [1411, 803], Some([100, 77]), false));
         assert!(!placement.place().unwrap().maximized);
-        assert!(!placement.record(&display, [1411, 803], Some([100, 77]), false));
+        assert!(!placement.record(&display, None, [1411, 803], Some([100, 77]), false));
     }
 
     #[test]
