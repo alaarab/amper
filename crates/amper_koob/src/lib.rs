@@ -37,7 +37,8 @@ pub use koob;
 pub use koob::{Engine, Quick, Script, Value};
 use std::{
     collections::BTreeSet,
-    path::Path,
+    hash::{DefaultHasher, Hash, Hasher},
+    path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock},
 };
 use table::Table;
@@ -93,6 +94,9 @@ pub struct Rules {
     initial: Arc<OnceLock<Document>>,
     /// Signals from outside since the last step.
     signals: BTreeSet<String>,
+    folder: Option<PathBuf>,
+    /// The hash of the files that had a mistake. Koob would compile them again in each poll.
+    refused: Option<u64>,
 }
 
 /// What one step comes to, before anything else has it.
@@ -175,7 +179,8 @@ impl Rules {
     /// Says what is wrong in the rules, and where.
     pub fn open(code: impl Into<Code>) -> Result<Self, Error> {
         let code = code.into();
-        if let Some(folder) = code.folder() {
+        let folder = code.folder().map(Path::to_path_buf);
+        if let Some(folder) = &folder {
             write_types(folder)?;
         }
         let reach = Arc::<Mutex<Reach>>::default();
@@ -189,6 +194,8 @@ impl Rules {
             signals: BTreeSet::new(),
             script,
             reach,
+            folder,
+            refused: None,
         })
     }
 
@@ -196,8 +203,48 @@ impl Rules {
     /// did, which rules that are built in never do. A field that is new starts as what `start` gives it, or `newEnemy` in a row.
     ///
     /// # Errors
-    /// Says what is wrong in the new rules. The old ones stay in use.
+    /// Says what is wrong in the new rules, once for each change. The old ones stay in use.
     pub fn poll(&mut self) -> Result<bool, Error> {
+        if self.refused.is_some_and(|files| files == self.files()) {
+            return Ok(false);
+        }
+        self.refused = None;
+        self.reload().or_else(|mistake| {
+            // Once more, with the hash from before: a file that changes meanwhile is new next time.
+            let files = self.files();
+            let next = self.reload();
+            if let Ok(true) = next {
+                return next;
+            }
+            self.refused = Some(files);
+            Err(next.err().unwrap_or(mistake))
+        })
+    }
+    /// A hash of the files in the rules' folder.
+    fn files(&self) -> u64 {
+        fn add(path: &Path, hash: &mut DefaultHasher) {
+            path.hash(hash);
+            // A link to a folder could lead back here.
+            if path.is_dir() && !path.is_symlink() {
+                let mut inside: Vec<_> = std::fs::read_dir(path)
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .map(|f| f.path())
+                    .collect();
+                inside.sort();
+                inside.iter().for_each(|path| add(path, hash));
+            } else if path.extension().is_some_and(|e| e == "koob") {
+                std::fs::read(path).ok().hash(hash);
+            }
+        }
+        let mut hash = DefaultHasher::new();
+        if let Some(folder) = &self.folder {
+            add(folder, &mut hash);
+        }
+        hash.finish()
+    }
+    fn reload(&mut self) -> Result<bool, Error> {
         let old = &self.world;
         let next = self.script.reload_with(|script| {
             let mut tables = tables(script)?;
