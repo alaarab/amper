@@ -1018,17 +1018,47 @@ fn overlays_drawn_in_the_post_pass_look_the_same() -> Result<(), Error> {
 /// step, so they show the picture that the separate passes give.
 #[test]
 fn passes_move_only_what_a_scene_needs() -> Result<(), Error> {
+    const PLAIN: ModelId = ModelId(0xff01);
     const OUTLINED: ModelId = ModelId(0xff02);
+    const GLASS: ModelId = ModelId(0xff03);
+    const SOFT: ModelId = ModelId(0xff04);
     let (device, queue) = device_with(Features::TIMESTAMP_QUERY)?;
     let gpu = GpuCx::new(&device, &queue);
-    // Passes begun, attachments loaded and attachments stored.
-    let sampled = [[4, 0, 5], [4, 0, 5], [5, 2, 6], [5, 1, 6]];
-    let single = [[4, 0, 5], [4, 0, 5], [5, 2, 6], [5, 1, 6]];
-    for (preset, traffic) in [
-        (Preset::High, sampled),
-        (Preset::Medium, single),
-        (Preset::Mobile, single),
-    ] {
+    // Passes begun, attachments loaded and attachments stored. A frame has a pass for the shadows,
+    // one for the scene and one for the picture. A reader of the scene depth adds its copy and a
+    // pass after that.
+    let once = [3, 0, 3];
+    let after_depth = |loads| [5, loads, 6];
+    let cases = [
+        ("empty", once),
+        ("plain", once),
+        ("outlined", once),
+        ("glass", once),
+        ("foggy", after_depth(1)),
+        ("soft", after_depth(2)),
+    ];
+    let transparent = |entry: &'static str, color: &str| MaterialModule {
+        label: entry.into(),
+        source: format!(
+            "@fragment fn {entry}(v: Fragment) -> @location(0) vec4<f32> {{ return {color}; }}"
+        )
+        .into(),
+        passes: vec![MaterialPass::new(
+            MaterialPhase::Transparent,
+            "mesh_vertex",
+            Some(entry),
+        )],
+        textures: vec![],
+    };
+    let models = [
+        ("glass", GLASS, "vec4(0., 0.2, 0., 0.5)"),
+        (
+            "soft",
+            SOFT,
+            "vec4(0., load_scene_depth(vec2<i32>(v.clip.xy)) * 0.5, 0., 0.5)",
+        ),
+    ];
+    for preset in [Preset::High, Preset::Medium, Preset::Mobile] {
         let renderer = |timed: bool| {
             let (mut setup, _) = corner();
             setup.post.ao = amper_render::Ao::Off;
@@ -1042,20 +1072,29 @@ fn passes_move_only_what_a_scene_needs() -> Result<(), Error> {
                 MaterialModule::stock_opaque().with_screen_outline(2., [1., 0., 0.]),
                 Vec::new(),
             );
+            for (entry, id, color) in models {
+                setup.register_model(id, crease());
+                setup.set_material_module(id, transparent(entry, color));
+            }
             Renderer::new(&gpu, FORMAT, preset, &setup)
         };
         let (mut joined, mut apart) = (renderer(false)?, renderer(true)?);
         let mut pictures = Vec::new();
-        for (name, expected) in ["empty", "plain", "outlined", "foggy"]
-            .into_iter()
-            .zip(traffic)
-        {
+        for (name, expected) in cases {
             let mut scene = Scene::default();
             let half = Affine3A::from_scale(Vec3::splat(0.5));
-            match name {
-                "empty" => {}
-                "outlined" => scene.mesh(OUTLINED, half, &Look::default()),
-                _ => scene.mesh(ModelId(0xff01), half, &Look::default()),
+            let near = Affine3A::from_scale_rotation_translation(
+                Vec3::splat(0.4),
+                Default::default(),
+                Vec3::Z,
+            );
+            if name == "outlined" {
+                scene.mesh(OUTLINED, half, &Look::default());
+            } else if name != "empty" {
+                scene.mesh(PLAIN, half, &Look::default());
+            }
+            if let Some((_, id, _)) = models.into_iter().find(|(entry, ..)| *entry == name) {
+                scene.mesh(id, near, &Look::default());
             }
             if name == "foggy" {
                 scene.set_fog_medium(0.3, [0., 0., 1.]);

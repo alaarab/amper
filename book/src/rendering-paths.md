@@ -2,7 +2,8 @@
 
 Use the [first scene](your-first-scene.md) for diffuse lighting, shadows and screen effects. Its custom shader does not sample PBR reflections.
 
-Every preset copies depth from the opaque pass. Existing materials can keep
+Every preset copies depth from the opaque pass in frames in which something reads it, for example fog, ambient
+occlusion, a ground decal or a material that names `scene_depth`. Existing materials can keep
 their `SceneDepth` entries. The renderer skips those entries when building
 pipelines. A separate `DepthNormals` pass can still supply surface normals.
 

@@ -3801,6 +3801,16 @@ impl PassContributor for Ui {
         self.upload(gpu);
     }
 
+    /// Only world UI that the scene can hide reads it.
+    fn reads_scene_depth(&self) -> bool {
+        let world = self.world_range.start as usize..self.world_range.end as usize;
+        self.paint.instances.get(world).is_none_or(|instances| {
+            instances
+                .iter()
+                .any(|instance| instance.parameters[3] >= 0.0)
+        })
+    }
+
     fn draw<'p>(&'p self, pass: PassId, rp: &mut wgpu::RenderPass<'p>) {
         self.draw_counted(pass, &mut FramePass::untracked(rp));
     }
@@ -6160,6 +6170,13 @@ mod skin_tests {
         frame(&mut ui, 103.);
         assert_eq!(ui.world_range.end, 3);
         assert_eq!(ui.paint.instances[0].colour()[3], 0.96);
+        assert!(ui.reads_scene_depth());
+        for instance in &mut ui.paint.instances {
+            instance.parameters[3] = -1.0;
+        }
+        assert!(!ui.reads_scene_depth(), "nothing in the scene hides it");
+        frame(&mut ui, 104.);
+        assert!(!ui.reads_scene_depth(), "no world UI");
     }
 
     #[test]

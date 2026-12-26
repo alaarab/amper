@@ -1524,6 +1524,8 @@ pub(crate) struct Program {
     pub hides_sky: bool,
     /// A custom vertex entry point may read `instance_index`.
     pub reads_instance_index: bool,
+    /// The module names the scene depth or its bind group.
+    pub reads_scene_depth: bool,
     extra: Vec<TextureView>,
 }
 
@@ -2915,6 +2917,9 @@ impl Program {
             material_layout: module.material_layout(),
             reach,
             reads_instance_index: module.source.contains("instance_index"),
+            reads_scene_depth: ["scene_depth", "@group(2)"]
+                .iter()
+                .any(|name| module.source.contains(name)),
             // Depth-fail stencil operations and through-wall passes can contribute
             // even when their entire bounds are behind a solid surface.
             hides_sky: !module.source.contains("frag_depth")

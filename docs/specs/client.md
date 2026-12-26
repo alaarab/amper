@@ -248,6 +248,14 @@ estimate, the fog grid and `PassContributor::before_transparents` are recorded b
 fullscreen draws in it have the scene's depth attached but do not test it. While pass timers run, each step keeps a
 pass of its own.
 
+That pass exists only because shaders cannot read the depth the opaque pass still writes. When nothing in the frame
+reads the scene depth, there is no copy of it, and the opaque pass itself draws the outlines and the transparent parts
+and resolves. Readers are occlusion, fog, reflections, camera effects, the capture mask, transparent materials whose
+source names `scene_depth` or `@group(2)`, and contributors that return true from
+`PassContributor::reads_scene_depth`, which is the default. `amper_vfx` returns true for ground quads, soft particles,
+GPU particles and quad shaders that may read it, `amper_ui` for world UI that the scene can hide. Reflections, diffuse
+scattering and an `opaque_snapshot` also keep the later passes apart.
+
 #### Shadow fitting
 
 `RenderSetup::set_shadow_settings(preset, ShadowSettings)` chooses how the shadow map is fitted. By default the

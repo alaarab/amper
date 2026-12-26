@@ -2010,6 +2010,12 @@ impl amper_render::PassContributor for Vfx {
         uploads
     }
 
+    /// Quads on the ground, soft particles, particles simulated on the GPU and quad shaders
+    /// that name the depth read it. The renderer finds meshes that do by their material.
+    fn reads_scene_depth(&self) -> bool {
+        !self.compute.is_empty() || self.batch.reads_scene_depth()
+    }
+
     fn before_transparents(&self, encoder: &mut amper_render::wgpu::CommandEncoder) {
         self.compute.encode(encoder);
     }

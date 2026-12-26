@@ -49,6 +49,12 @@ change a JSON key.
   four. On a phone this saves reading the picture from memory and writing it back for each of them. A `PassContributor`
   with an `opaque_snapshot` keeps a pass of its own for the transparent parts. With `RenderSetup::profile_passes` or the
   live profiler every step keeps its own pass and time. The picture is the same.
+- The scene depth is copied for effects only in frames in which something reads it: fog, ambient occlusion, reflections,
+  camera effects, decals on the ground, soft or GPU particles, world UI that the scene can hide, or a material that
+  names it. In all other frames outlines and transparent parts are drawn at the end of the opaque pass, so on a phone
+  the scene needs one pass and never leaves the tiles before it is finished. The picture is the same.
+- `PassContributor::reads_scene_depth` tells whether a contributor reads the scene depth. It is true by default, so an
+  own contributor works as before. Return false from it to save the copy.
 - `FrameStats::attachment_loads` and `FrameStats::attachment_stores` count what the render passes of a frame read from
   memory and write to it. The pass times leave out a pass that the frame did not have.
 - A phone draws a still menu at 30 frames per second instead of 60, to save battery and heat. The first touch, key or
