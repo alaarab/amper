@@ -1,7 +1,7 @@
 //! Persistent instance streams for registered rigid models. Each mesh has a
 //! local transform, so each needs its own packed stream across all primitives.
 use super::*;
-use crate::multimesh::MultiMesh;
+use crate::multimesh::{MultiMesh, Registered};
 use wgpu::util::DeviceExt;
 
 pub(super) struct Cached {
@@ -36,24 +36,14 @@ impl Renderer {
             let model = &self.models[&id.0].1;
             let levels = [crate::Lod::Lod0, crate::Lod::Lod1, crate::Lod::Lod2]
                 .map(|lod| nearest_lod(model, lod));
-            let vp = frame.view_projection;
-            let ranges: Vec<_> = entry
-                .mesh
-                .visible(
-                    vp,
-                    frame.size[1],
-                    self.format.preset,
-                    &entry.errors,
-                    |chunk| {
-                        distance.is_some_and(|(eye, limit)| {
-                            let nearest = eye.max(chunk.min).min(chunk.max);
-                            eye.distance_squared(nearest) > limit * limit
-                        }) || entry.hidden.as_ref().is_some_and(|(camera, hidden)| {
-                            *camera == vp && hidden.contains(&chunk.range.start)
-                        })
-                    },
-                )
-                .collect();
+            visible_ranges(
+                &mut self.scatter_ranges,
+                entry,
+                frame.view_projection,
+                frame.size[1],
+                self.format.preset,
+                distance,
+            );
             for (index, mesh) in model.meshes.iter().enumerate() {
                 if !levels.contains(&Some(mesh.lod)) {
                     continue;
@@ -147,7 +137,7 @@ impl Renderer {
                                     shadow_ranges(&entry.mesh, visibility, view, slack, draw);
                                 }
                             } else {
-                                for (range, level) in &ranges {
+                                for (range, level) in &self.scatter_ranges {
                                     if levels[*level] == Some(mesh.lod) {
                                         draw(range.clone())
                                     }
@@ -163,6 +153,29 @@ impl Renderer {
         self.scatter.truncate(slot);
         Ok(())
     }
+}
+
+fn visible_ranges(
+    ranges: &mut Vec<(std::ops::Range<u32>, usize)>,
+    entry: &Registered,
+    vp: Mat4,
+    height: u32,
+    preset: Preset,
+    distance: Option<(Vec3, f32)>,
+) {
+    ranges.clear();
+    ranges.extend(
+        entry
+            .mesh
+            .visible(vp, height, preset, &entry.errors, |chunk| {
+                distance.is_some_and(|(eye, limit)| {
+                    let nearest = eye.max(chunk.min).min(chunk.max);
+                    eye.distance_squared(nearest) > limit * limit
+                }) || entry.hidden.as_ref().is_some_and(|(camera, hidden)| {
+                    *camera == vp && hidden.contains(&chunk.range.start)
+                })
+            }),
+    );
 }
 
 // Keep consecutive cells in one draw. Directional casters can be in
@@ -241,4 +254,22 @@ fn scatter_shadow_ranges_keep_off_camera_casters() {
     };
     assert_eq!(ranges(1).as_slice(), std::slice::from_ref(&(1..4)));
     assert_eq!(ranges(visibility.count + 1), vec![1..2, 3..4]);
+}
+
+#[test]
+fn scatter_reuses_visible_ranges_without_keeping_previous_groups() {
+    use crate::multimesh::Placement;
+    let item = Placement::new(glam::Affine3A::IDENTITY, [1.; 4], [0.; 4]);
+    let mut scene = Scene::default();
+    for count in [2, 1] {
+        let group = Arc::new(MultiMesh::new(vec![item; count], 1., 0.1, 0.));
+        group.submit(&mut scene, ModelId(0), [0., 1., 2.], None);
+    }
+    let mut ranges = Vec::with_capacity(16);
+    let storage = ranges.as_ptr();
+    for (entry, end) in scene.multimeshes.iter().zip([2, 1]) {
+        visible_ranges(&mut ranges, entry, Mat4::IDENTITY, 100, Preset::High, None);
+        assert_eq!(ranges, [(0..end, 0)]);
+        assert_eq!(ranges.as_ptr(), storage);
+    }
 }

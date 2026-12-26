@@ -10,6 +10,7 @@ change a JSON key.
 ### Fixed
 
 - Registered instance groups now share the main view’s model upload budget.
+- The renderer reuses one list of visible ranges across instance groups and frames.
 
 ## [0.3.25] - 2026-12-26
 
