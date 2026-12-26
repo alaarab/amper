@@ -278,6 +278,11 @@ impl Instance {
         self.colour = top;
         self.border = bottom;
     }
+
+    /// Whether the scene may hide this quad, for world UI.
+    pub(crate) fn hidden_by_scene(&self) -> bool {
+        self.parameters[3] >= 0.0
+    }
 }
 
 #[cfg(test)]
@@ -330,11 +335,6 @@ impl Instance {
 
     pub(crate) fn colour(&self) -> Rgba {
         self.colour
-    }
-
-    /// Whether the scene may hide this quad, for world UI.
-    pub(crate) fn hidden_by_scene(&self) -> bool {
-        self.parameters[3] >= 0.0
     }
 
     pub(crate) fn is_glyph(&self) -> bool {
