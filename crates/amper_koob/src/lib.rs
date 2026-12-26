@@ -22,6 +22,7 @@
 //! then a part of the game, on every system. While you write the game on a computer, it loads
 //! them from their folder instead, and [`Rules::poll`] takes in each change.
 mod code;
+mod inspect;
 mod table;
 mod view;
 use amper_edit::{Component, SceneAdapter};
@@ -83,6 +84,7 @@ struct Reach {
 
 /// The rules of a game, and the state that they keep.
 pub struct Rules {
+    reload: inspect::Reload,
     script: Script,
     generation: Arc<()>,
     world: Value,
@@ -176,8 +178,10 @@ impl Rules {
             write_types(folder)?;
         }
         let reach = Arc::<Mutex<Reach>>::default();
+        let reload = inspect::Reload::new(code.folder());
         let script = code.script(engine(&reach))?;
         Ok(Self {
+            reload,
             generation: Arc::new(()),
             tables: tables(&script)?.into(),
             world: script.call("start", [])?,
@@ -207,6 +211,7 @@ impl Rules {
         // Constructors run speculatively to supply defaults. Their physics
         // queries must never advance the live simulation.
         self.undo_physics();
+        self.reload.record(&next);
         let next = next?;
         let changed = next.is_some();
         if let Some(next) = next {

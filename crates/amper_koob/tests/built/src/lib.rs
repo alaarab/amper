@@ -138,3 +138,9 @@ fn a_slice_keeps_the_lists_in_its_items() {
     let right = "[1, 5, 3] [6, 5, 3] [7, 5, 3] [[4, 2], [3]] [[4, 5], [3]]";
     assert_eq!(both("slices"), [right; 2]);
 }
+
+#[test]
+fn inspection_identifies_built_in_rules() {
+    let rules = Rules::open(code!("rules").built()).unwrap();
+    assert_eq!(rules.inspect().version, amper_edit::rules::Version::BuiltIn);
+}
