@@ -3,9 +3,6 @@ name: Pages
 # Publishes site/ at the root and the built book under /book.
 # Repository settings must use "GitHub Actions" as the Pages source.
 on:
-  push:
-    branches: [engine]
-    paths: ["site/**", "book/**", ".github/workflows/pages.yml"]
   workflow_dispatch:
 
 permissions: {}
