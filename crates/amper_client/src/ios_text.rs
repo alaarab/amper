@@ -20,6 +20,18 @@ impl IosText {
         }
     }
 
+    /// Closes the keyboard of a new password as the app goes to the background. After the
+    /// return UIKit shows no keyboard for such a field, although it still has the focus, and
+    /// the next field for a new password gets none either.
+    pub(crate) fn leave(&mut self, ui: &mut Ui) {
+        if ui.editing_autofill() == Autofill::NewPassword
+            && ui.end_editing()
+            && let Some(UiKit(fields)) = &mut self.fields
+        {
+            fields.blur();
+        }
+    }
+
     /// Syncs the native fields with the field being edited. Returns false when they could
     /// not be made, and the caller falls back to the window's IME.
     pub(crate) fn sync(
