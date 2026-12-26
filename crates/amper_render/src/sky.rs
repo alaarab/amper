@@ -574,6 +574,8 @@ pub(crate) struct Pass {
     inv: Buffer,
     /// The view and parameters `inv` holds.
     sent: Option<[glam::Vec4; 10]>,
+    /// The last submitted gradient or physical sky, even between bakes.
+    previous: Option<Sky>,
     current: Option<Model>,
     pending: Option<Bake>,
     pub sh: [Vec3; 9],
@@ -635,6 +637,7 @@ impl Pass {
             table: None,
             inv,
             sent: None,
+            previous: None,
             current: None,
             pending: None,
             sh: [Vec3::ZERO; 9],
@@ -731,6 +734,7 @@ impl Pass {
                 .write_buffer(&self.inv, 0, bytemuck::cast_slice(&view));
             self.sent = Some(view);
         }
+        self.previous = source.pixels.is_none().then_some(live.source.sky);
     }
     fn refresh(
         &mut self,
@@ -752,11 +756,15 @@ impl Pass {
         });
         // A cut to another hour or weather shows at once. A moving sun and a fade stay spread
         // over frames.
-        // A bake under way counts too: a jump back past the lighting in use can be far from it.
+        // A reversal can be close to both bakes but far from the last frame.
         let baked = self.current.iter();
         let mut baked = baked.chain(self.pending.as_ref().map(|bake| &bake.model));
         let cut = source.pixels.is_none()
-            && baked.any(|m| sun_cut(m.sun, sun) || sky_cut(&m.source.sky, &source.sky));
+            && (baked.any(|m| sun_cut(m.sun, sun) || sky_cut(&m.source.sky, &source.sky))
+                || self
+                    .previous
+                    .as_ref()
+                    .is_some_and(|sky| sky_cut(sky, &source.sky)));
         if changed || cut {
             self.pending = None;
         }
@@ -831,16 +839,16 @@ fn sun_cut(baked: Vec3, sun: Vec3) -> bool {
     baked.dot(sun) < 0.9659
 }
 
-/// Whether a sky differs from the one of a bake by more than a fade does.
+/// Whether a sky differs from a bake or the last frame by more than a fade does.
 ///
 /// The lighting in use is up to twelve frames old, two bakes, in which a fade that lasts one
 /// second covers a fifth of its way at 60 frames per second. A quarter is a cut. It is a
 /// quarter of the brighter sky, or of 1 in a dark one, where a fade up from black would
 /// otherwise look like a cut in each frame.
-fn sky_cut(baked: &Sky, sky: &Sky) -> bool {
+fn sky_cut(previous: &Sky, sky: &Sky) -> bool {
     let far = |a: Vec3, b: Vec3, scale: f32| (a - b).abs().max_element() > 0.25 * scale.max(1.);
     let number = |a: f32, b: f32| far(Vec3::splat(a), Vec3::splat(b), a.max(b));
-    match (baked, sky) {
+    match (previous, sky) {
         (
             &Sky::Procedural {
                 zenith,
@@ -983,6 +991,46 @@ mod tests {
             assert_eq!(pass.sh, fresh.sh);
         }
         assert!(pass.table.is_some());
+        Ok(())
+    }
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_colour_reversal_close_to_both_bakes_updates_at_once()
+    -> Result<(), amper_client_core::Error> {
+        let (device, queue) = device()?;
+        let gpu = GpuCx::new(&device, &queue);
+        let preset = Preset::Mobile;
+        let cube = cube(&gpu, preset);
+        let mut pass = Pass::new(&gpu, preset, TextureFormat::Depth32Float, &cube);
+        let mut shared = Panoramas::new();
+        let light = crate::DirectionalLight {
+            direction: Vec3::Y,
+            color: Vec3::ONE,
+        };
+        let sky = |v| Sky::Procedural {
+            zenith: Vec3::splat(v),
+            horizon: Vec3::ONE,
+            ground: Vec3::ZERO,
+            radius_degrees: 2.,
+        };
+        let mut show = |pass: &mut Pass, v| {
+            let source = Source {
+                sky: sky(v),
+                pixels: None,
+            };
+            let inverse = glam::Mat4::IDENTITY;
+            pass.update(&gpu, &cube, &source, light, inverse, &mut shared);
+        };
+        for v in [0.50, 0.55, 0.70] {
+            show(&mut pass, v);
+        }
+        assert_eq!(pass.current.as_ref().unwrap().source.sky, sky(0.50));
+        assert_eq!(pass.pending.as_ref().unwrap().model.source.sky, sky(0.55));
+        let initial = pass.sh;
+        show(&mut pass, 0.35);
+        assert!(pass.pending.is_none());
+        assert_eq!(pass.current.as_ref().unwrap().source.sky, sky(0.35));
+        assert_ne!(pass.sh, initial);
         Ok(())
     }
     #[test]

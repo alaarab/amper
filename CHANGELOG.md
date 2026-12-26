@@ -16,6 +16,7 @@ change a JSON key.
 - Browser builds no longer warn that a shared sky panorama cannot cross threads.
 - A gradient or physical sky whose colours fade spreads its reflections and ambient light over six frames, like a moving
   sun. It baked them completely in each frame. Another sky and large steps still show at once.
+- A large colour jump between frames now updates sky lighting immediately even when a fade reverses.
 - The sky fade test now checks that both gradient and physical skies change the ambient light.
 
 ## [0.3.25] - 2026-12-26
