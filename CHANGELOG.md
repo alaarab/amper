@@ -97,6 +97,7 @@ change a JSON key.
 
 ### Fixed
 
+- Sun shadows sharpen when a camera without a far plane zooms into a world box.
 - Orthographic shadows and focus respect a supplied eye and keep centred views at the origin.
 - A perspective camera set with one matrix now respects the draw distance.
 - Billboards and particles follow the camera axes even when a combined projection is off centre.
