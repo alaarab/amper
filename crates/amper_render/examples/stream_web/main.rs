@@ -174,7 +174,12 @@ async fn draw() -> Result<(), amper_client_core::Error> {
         let mut misses = 0;
         let mut done = false;
         let mut mesh_times = Vec::new();
-        for i in 1..=600 {
+        // Leave time for a request to expire and a reconnect to succeed.
+        let leg = web_time::Instant::now();
+        for i in 1..=14_400 {
+            if leg.elapsed().as_secs() >= 60 {
+                break;
+            }
             frame().await;
             let start = web_time::Instant::now();
             let x = if step == 0 {
@@ -186,9 +191,10 @@ async fn draw() -> Result<(), amper_client_core::Error> {
             let view = rh::view::look_at_mat4(eye, Vec3::new(x, 0., 2048.), Vec3::Y);
             let projection = rh::proj::directx::perspective(0.82, 1., 0.2, 500.);
             scene.clear();
-            let loaded = land
-                .update([x, 2048.], 3)
-                .inspect_err(|_| amper_graphics("world-failed"))?;
+            let loaded = land.update([x, 2048.], 3).unwrap_or_else(|error| {
+                web_sys::console::warn_1(&error.to_string().into());
+                false
+            });
             let mesh_start = web_time::Instant::now();
             world.draw(&mut assets, &mut scene, &land, eye, setup.preset, gl)?;
             let pages = if gl { 1 } else { 3 };

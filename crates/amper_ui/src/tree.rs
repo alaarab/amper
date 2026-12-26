@@ -3713,6 +3713,15 @@ impl Ui {
 }
 
 impl Ui {
+    /// Releases replaced browser atlases after submitting all draws since the last
+    /// upload. Call once before the next upload, including for a frame with no quads.
+    /// Skip this if any renderer or capture still has commands waiting to submit.
+    pub fn frame_submitted(&mut self) {
+        if let Some(renderer) = &mut self.renderer {
+            renderer.submitted();
+        }
+    }
+
     /// Upload the most recently composed quads to the render device.
     pub fn upload(&mut self, gpu: &GpuCx<'_>) {
         self.upload_with_targets(gpu, |_| None);
@@ -3735,6 +3744,9 @@ impl Ui {
         color: impl FnMut(TargetId) -> Option<&'a wgpu::TextureView>,
     ) -> FrameUploads {
         amper_client_core::heap_scope!(Ui);
+        if let Some(renderer) = &mut self.renderer {
+            renderer.begin_upload();
+        }
         if self.paint.instances.is_empty() {
             if let Some(renderer) = &mut self.renderer {
                 renderer.still = false;

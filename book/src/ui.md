@@ -580,6 +580,10 @@ The engine keeps a copy of every registered image's pixels in memory. For a larg
 drops its copy once the graphics card has the picture and calls `source` again when it makes a new renderer, so
 `source` must stay able to supply them.
 
+The client releases replaced image and glyph atlases after submitting the frame.
+If you submit your own commands, call `ui.frame_submitted()` after submitting every draw
+from that upload, including previews and captures. Skip the call if a draw is still pending.
+
 ## World UI
 
 `WorldUi` is a separate pass that draws over the 3D view. A game submits world positions and the pass projects

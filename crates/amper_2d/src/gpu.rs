@@ -1,5 +1,6 @@
 //! GPU rendering and resource statistics for canvas batches.
 use crate::{Canvas, Light2D, Preset, Quad, Vec2};
+use std::sync::{Arc, Mutex};
 use wgpu::*;
 
 /// Draws prepared canvas quads using a reusable instance buffer and a paired set of atlases.
@@ -8,6 +9,8 @@ pub struct Renderer2D {
     uniform: Buffer,
     instances: Buffer,
     bindings: [BindGroup; 2],
+    // Only remapped buffers live here. Pending copies belong to their encoder.
+    uploads: Arc<Mutex<Vec<Buffer>>>,
 }
 /// Work and buffer usage for one [`Renderer2D::draw`] call.
 #[derive(Debug)]
@@ -109,8 +112,51 @@ impl Renderer2D {
             uniform,
             instances: buffer(d, 1),
             bindings,
+            uploads: Default::default(),
         }
     }
+
+    fn upload_buffer(&self, device: &Device, size: u64) -> Buffer {
+        let mut ready = self.uploads.lock().unwrap();
+        if let Some(index) = ready.iter().position(|buffer| buffer.size() >= size) {
+            return ready.swap_remove(index);
+        }
+        // Make room when a larger batch outgrows the idle buffers.
+        let smaller = ready.pop();
+        drop(ready);
+        if let Some(buffer) = smaller {
+            buffer.destroy();
+        }
+        // Leave some room, so a batch that grows a little each frame keeps its buffer.
+        let step = (size.next_power_of_two() / 8).max(256);
+        let room = size
+            .next_multiple_of(step)
+            .min(device.limits().max_buffer_size);
+        device.create_buffer(&BufferDescriptor {
+            label: Some("Canvas upload"),
+            size: room,
+            usage: BufferUsages::COPY_SRC | BufferUsages::MAP_WRITE,
+            mapped_at_creation: true,
+        })
+    }
+
+    fn recycle(&self, encoder: &mut CommandEncoder, upload: Buffer) {
+        let uploads = Arc::downgrade(&self.uploads);
+        // Even two cameras drawn before a single submit need distinct sources.
+        encoder.map_buffer_on_submit(&upload.clone(), MapMode::Write, .., move |result| {
+            if result.is_ok()
+                && let Some(uploads) = uploads.upgrade()
+            {
+                let mut ready = uploads.lock().unwrap();
+                if ready.len() < 4 {
+                    ready.push(upload);
+                    return;
+                }
+            }
+            upload.destroy();
+        });
+    }
+
     /// Encode canvas uploads in pass order, including multiple draws per submission.
     pub fn draw(
         &mut self,
@@ -216,15 +262,10 @@ impl Renderer2D {
             let bytes = std::mem::size_of_val(quads) as u64;
             let header = if index == 0 { uniforms } else { 0 };
             if !quads.is_empty() {
-                let upload = d.create_buffer(&BufferDescriptor {
-                    label: Some("Canvas upload"),
-                    size: header + bytes,
-                    usage: BufferUsages::COPY_SRC,
-                    mapped_at_creation: true,
-                });
+                let upload = self.upload_buffer(d, header + bytes);
                 // Mapping fails when the device refused the memory, which it reports itself.
-                // The copies below then do nothing.
-                if let Ok(mut view) = upload.get_mapped_range_mut(..) {
+                // The copies below then do nothing. A reused buffer can be larger than the batch.
+                if let Ok(mut view) = upload.get_mapped_range_mut(..header + bytes) {
                     let header = header as usize;
                     if header > 0 {
                         view.slice(..header)
@@ -239,6 +280,7 @@ impl Renderer2D {
                     encoder.copy_buffer_to_buffer(&upload, 0, &self.uniform, 0, header);
                 }
                 encoder.copy_buffer_to_buffer(&upload, header, &self.instances, 0, bytes);
+                self.recycle(encoder, upload);
             }
             let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
                 label: Some("canvas"),
@@ -311,6 +353,111 @@ fn strengths(areas: &[f32], limit: usize) -> [f32; 16] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn two_cameras_reuse_uploads_only_after_submission() {
+        use crate::{Affine2, CanvasLayer};
+        let adapter = amper_render::instance::offscreen().unwrap().adapter;
+        let (device, queue) = pollster::block_on(adapter.request_device(&DeviceDescriptor {
+            required_limits: Limits::downlevel_webgl2_defaults(),
+            ..Default::default()
+        }))
+        .unwrap();
+        let format = TextureFormat::Rgba8Unorm;
+        let texture = |usage| {
+            device.create_texture(&TextureDescriptor {
+                label: None,
+                size: Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: TextureDimension::D2,
+                format,
+                usage,
+                view_formats: &[],
+            })
+        };
+        let atlas = texture(TextureUsages::TEXTURE_BINDING).create_view(&Default::default());
+        let mut renderer = Renderer2D::new(&device, format, &atlas, &atlas);
+        let targets =
+            [0, 1].map(|_| texture(TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC));
+        // A small batch follows a large one, and one that grew a little follows that.
+        let mut canvases = [100, 1, 101].map(|quads| {
+            let mut canvas = Canvas::new(Vec2::ONE);
+            for _ in 0..quads {
+                canvas.layer(CanvasLayer::default()).line(
+                    Affine2::IDENTITY,
+                    -Vec2::X,
+                    Vec2::X,
+                    2.,
+                    [1.; 4],
+                );
+            }
+            canvas
+        });
+        let read = device.create_buffer(&BufferDescriptor {
+            label: None,
+            size: 8,
+            usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut first = Vec::new();
+        for frame in 0..100 {
+            let canvas = &mut canvases[frame % 3];
+            let mut encoder = device.create_command_encoder(&Default::default());
+            for (index, target) in targets.iter().enumerate() {
+                canvas.ambient = if index == 0 {
+                    [1., 0., 0.]
+                } else {
+                    [0., 1., 0.]
+                };
+                renderer.draw(
+                    &device,
+                    &queue,
+                    &mut encoder,
+                    &target.create_view(&Default::default()),
+                    LoadOp::Clear(Color::BLACK),
+                    canvas,
+                );
+                encoder.copy_texture_to_buffer(
+                    target.as_image_copy(),
+                    TexelCopyBufferInfo {
+                        buffer: &read,
+                        layout: TexelCopyBufferLayout {
+                            offset: index as u64 * 4,
+                            ..Default::default()
+                        },
+                    },
+                    target.size(),
+                );
+            }
+            assert!(renderer.uploads.lock().unwrap().is_empty());
+            let id = queue.submit([encoder.finish()]);
+            read.slice(..)
+                .map_async(MapMode::Read, |result| result.unwrap());
+            device
+                .poll(PollType::Wait {
+                    submission_index: Some(id),
+                    timeout: Some(std::time::Duration::from_secs(15)),
+                })
+                .unwrap();
+            assert_eq!(
+                &read.slice(..).get_mapped_range().unwrap()[..],
+                &[255, 0, 0, 255, 0, 255, 0, 255]
+            );
+            read.unmap();
+            let ready = renderer.uploads.lock().unwrap();
+            assert_eq!(ready.len(), 2);
+            if frame == 0 {
+                first.clone_from(&ready);
+            }
+            assert!(ready.iter().all(|buffer| first.contains(buffer)));
+        }
+    }
 
     #[test]
     fn lights_change_places_in_the_dark() {

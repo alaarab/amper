@@ -56,7 +56,7 @@ impl RenderSetup {
             .iter_mut()
             .find(|entry| entry.id == id)
             .ok_or_else(|| std::io::Error::other("register a custom material before its shader"))?;
-        entry.module.source = std::fs::read_to_string(&path)?.into();
+        std::sync::Arc::make_mut(&mut entry.module).source = std::fs::read_to_string(&path)?.into();
         self.shader_paths.insert(id.0, Watched::new(path));
         Ok(())
     }

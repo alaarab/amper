@@ -268,6 +268,7 @@ struct Shader {
 
 struct Resources {
     device: Device,
+    token: Option<amper_render::DeviceToken>,
     preset: Preset,
     depth_format: TextureFormat,
     vfx_capture_depth: Option<TextureFormat>,
@@ -643,23 +644,32 @@ impl Batch {
 
     fn ensure_resources(&mut self, gpu: &GpuCx<'_>, scene: &SceneGpu<'_>) {
         let device = gpu.device;
-        if self.resources.as_ref().is_none_or(|r| {
-            r.device != *device
-                || r.preset != scene.preset
-                || r.depth_format != scene.depth_format
-                || r.vfx_capture_depth != scene.vfx_capture_depth
-        }) {
-            self.resources = Some(Resources::new(device, scene, self.vertices.capacity()));
-            for shader in self.shaders.values_mut() {
-                shader.pipelines = None;
-                shader.mask_pipelines = None;
-            }
+        let new_device = self
+            .resources
+            .as_ref()
+            .is_none_or(|r| !gpu.is_same_device(&r.device, r.token.as_ref()));
+        if new_device {
+            self.resources = Some(Resources::new(gpu, scene, self.vertices.capacity()));
             for texture in self.textures.values_mut() {
                 texture.group = None;
                 texture.refused = false;
             }
         }
         let resources = self.resources.as_mut().expect("batch allocated");
+        // The layouts and image bindings are independent of the render formats.
+        if new_device
+            || resources.preset != scene.preset
+            || resources.depth_format != scene.depth_format
+            || resources.vfx_capture_depth != scene.vfx_capture_depth
+        {
+            resources.preset = scene.preset;
+            resources.depth_format = scene.depth_format;
+            resources.vfx_capture_depth = scene.vfx_capture_depth;
+            for shader in self.shaders.values_mut() {
+                shader.pipelines = None;
+                shader.mask_pipelines = None;
+            }
+        }
         if resources.frame.is_none() {
             let group = frame_group(
                 device,
@@ -838,7 +848,8 @@ impl PassContributor for Warmup<'_> {
 }
 
 impl Resources {
-    fn new(device: &Device, scene: &SceneGpu<'_>, capacity: usize) -> Self {
+    fn new(gpu: &GpuCx<'_>, scene: &SceneGpu<'_>, capacity: usize) -> Self {
+        let device = gpu.device;
         let buffer = |label, size, usage| {
             amper_client_core::heap_scope!(
                 Wgpu,
@@ -904,6 +915,7 @@ impl Resources {
         });
         Self {
             device: device.clone(),
+            token: gpu.token.cloned(),
             preset: scene.preset,
             depth_format: scene.depth_format,
             vfx_capture_depth: scene.vfx_capture_depth,
@@ -1354,7 +1366,7 @@ mod tests {
         let submission = amper_client_core::heap_scope!(Wgpu, queue.submit([encoder.finish()]));
         device.poll(PollType::Wait {
             submission_index: Some(submission),
-            timeout: None,
+            timeout: Some(std::time::Duration::from_secs(60)),
         })?;
         assert_eq!(fx.batch.draws().len(), 2);
         assert_eq!(
@@ -1370,6 +1382,19 @@ mod tests {
             (after.passes, after.draws, after.uploads.instance_bytes),
             (live.passes, live.draws, live.uploads.instance_bytes)
         );
+        let mut mobile =
+            Renderer::new(&gpu, output_format, Preset::Mobile, &RenderSetup::default())?;
+        fx.submit_warmup(&gpu, &mut mobile, output_format)?;
+        assert_eq!(fx.batch.textures["atlas"].group.as_ref().unwrap(), &atlas);
+        assert_ne!(
+            fx.batch.shaders["glow"].pipelines.as_ref().unwrap(),
+            &warmed
+        );
+        // A caller that names the device draws on the same one.
+        let token = amper_render::DeviceToken::new();
+        let named = GpuCx::new(&device, &queue).with_token(&token);
+        fx.submit_warmup(&named, &mut mobile, output_format)?;
+        assert_eq!(fx.batch.textures["atlas"].group.as_ref().unwrap(), &atlas);
         Ok(())
     }
 

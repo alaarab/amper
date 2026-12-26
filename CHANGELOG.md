@@ -100,6 +100,13 @@ change a JSON key.
   collected its garbage, so changing the quality a few times could use up a phone's memory.
 - A quality change frees the buffers of the old view before it builds the new renderer, so a phone does not need memory
   for both.
+- Terrain saves now flush edited pages and the recovery journal to disk before renaming them.
+- Moving or recolouring a group of instances can now reuse its graphics buffer.
+- Changing quality on the same device no longer uploads effect textures again.
+- The 2D canvas now reuses upload buffers once their submitted copies finish.
+- Browsers release replaced image and glyph atlases after the interface frame is submitted.
+- A failed terrain page now waits longer between retries while other pages keep loading.
+- Terrain chunks and detail levels now share one copy of the field shader.
 - Scrollbars no longer show through a panel that covers their list.
 - An orthographic camera no longer loses the far part of the picture on the Mobile preset. The preset's 60 m draw
   distance counted from the camera, however far away it stood. It now limits perspective cameras only. A distance set

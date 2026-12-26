@@ -81,6 +81,9 @@ the GPU ignore the lighting and soft fade settings in `Vfx::set_particle_setting
 They appear in the scene but are missing from the green channel of the
 capture mask enabled by `RenderSetup::enable_vfx_capture`.
 
+Changing the quality preset on the same device reuses uploaded effect textures.
+Keep room for their original pixels in memory so a replacement device can reload them.
+
 The shared slot budgets are 32,768 on Mobile, 262,144 on Medium and
 1,048,576 on High. The first 0, 4,096 and 16,384 collision slots respectively
 can sample depth. Up to 64 GPU layers share the frame. Alpha layers round

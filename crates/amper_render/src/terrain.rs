@@ -82,6 +82,7 @@ impl Landscape {
             .map(|m| m.bytes.len())
             .sum::<usize>();
         let mut chunks = Vec::new();
+        let mut models = Vec::new();
         for row in zs.start..zs.end.min(d / CHUNK) {
             let z = row * CHUNK;
             for col in xs.start..xs.end.min(w / CHUNK) {
@@ -125,17 +126,30 @@ impl Landscape {
                 for level in 0..if cut { 1 } else { 3 } {
                     let (vertices, indices) = mesh(terrain, x, z, 1 << level, bottom);
                     gpu_bytes += std::mem::size_of_val(vertices.as_slice()) + indices.len() * 2;
-                    setup.register_model(
-                        ModelId(id.0 + level),
-                        primitives::model(vertices, indices),
-                    );
-                    setup.set_material_module_with_textures(
-                        ModelId(id.0 + level),
-                        module.clone(),
-                        maps.clone(),
-                    );
+                    models.push((ModelId(id.0 + level), primitives::model(vertices, indices)));
                 }
             }
+        }
+        // Cut chunks leave gaps between IDs. Replace only the levels we built.
+        if !models.is_empty() {
+            amper_client_core::heap_scope!(Render);
+            let keep = |id: ModelId| models.binary_search_by_key(&id.0, |(m, _)| m.0).is_err();
+            setup.models.retain(|(id, _)| keep(*id));
+            setup.static_models.retain(|model| keep(model.id));
+            setup.emissive_models.retain(|id| keep(*id));
+            setup.modules.retain(|entry| keep(entry.id));
+            debug_assert!(module.textures.is_empty());
+            let module = Arc::new(module);
+            setup
+                .modules
+                .extend(models.iter().map(|(id, _)| crate::renderer::ModuleEntry {
+                    id: *id,
+                    module: Arc::clone(&module),
+                    owned: Vec::new(),
+                    shared: maps.clone(),
+                }));
+            setup.models.extend(models);
+            setup.textures_changed();
         }
         Self {
             chunks,
@@ -541,6 +555,23 @@ mod tests {
             Ok(bytes)
         })
         .unwrap()
+    }
+
+    #[test]
+    fn field_levels_share_one_shader_allocation() {
+        let mut setup = RenderSetup::default();
+        let terrain = field();
+        Landscape::register(&mut setup, &terrain, ModelId(10), Shading::Pbr, false);
+        assert_eq!(setup.modules.len(), 6);
+        let source = setup.modules[0].module.source.as_ptr();
+        for entry in &setup.modules {
+            assert_eq!(entry.module.source.as_ptr(), source);
+        }
+        // Editing one level should add exactly one private module.
+        let before = setup.presentation_copy_bytes();
+        let private = Arc::make_mut(&mut setup.modules[0].module);
+        let extra = std::mem::size_of_val(private) + private.cpu_bytes();
+        assert_eq!(setup.presentation_copy_bytes(), before + extra);
     }
 
     #[test]

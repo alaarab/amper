@@ -11,7 +11,7 @@ fn ready<T>(future: impl Future<Output = T>) -> T {
     value
 }
 
-fn readback(ui: &Ui, gpu: &GpuCx<'_>) -> Vec<u8> {
+fn record(ui: &Ui, gpu: &GpuCx<'_>) -> (w::CommandBuffer, w::Buffer) {
     let size = w::Extent3d {
         width: 128,
         height: 128,
@@ -60,7 +60,15 @@ fn readback(ui: &Ui, gpu: &GpuCx<'_>) -> Vec<u8> {
         },
         size,
     );
-    let submission = gpu.queue.submit([encoder.finish()]);
+    (encoder.finish(), buffer)
+}
+
+fn readback(ui: &Ui, gpu: &GpuCx<'_>) -> Vec<u8> {
+    submit_readback(gpu, record(ui, gpu))
+}
+
+fn submit_readback(gpu: &GpuCx<'_>, (commands, buffer): (w::CommandBuffer, w::Buffer)) -> Vec<u8> {
+    let submission = gpu.queue.submit([commands]);
     buffer
         .slice(..)
         .map_async(w::MapMode::Read, |result| result.unwrap());
@@ -73,14 +81,7 @@ fn readback(ui: &Ui, gpu: &GpuCx<'_>) -> Vec<u8> {
     buffer.slice(..).get_mapped_range().unwrap().to_vec()
 }
 
-#[test]
-fn atlas_texels_match_sources_at_every_height() {
-    let instance = w::Instance::default();
-    let adapter = ready(instance.request_adapter(&Default::default())).unwrap();
-    let (device, queue) = ready(adapter.request_device(&Default::default())).unwrap();
-    let gpu = GpuCx::new(&device, &queue);
-    let mut ui = Ui::default();
-    ui.set_target_format(w::TextureFormat::Rgba8Unorm);
+fn compose_glyph(ui: &mut Ui) {
     ui.set_text_quality(amper_render::Preset::Mobile);
     ui.load_font(&crate::test_font("Inter-Regular.ttf"))
         .unwrap();
@@ -95,6 +96,17 @@ fn atlas_texels_match_sources_at_every_height() {
         .unwrap();
     ui.push(screen);
     ui.compose([1920, 1080], Mat4::IDENTITY);
+}
+
+#[test]
+fn atlas_texels_match_sources_at_every_height() {
+    let instance = w::Instance::default();
+    let adapter = ready(instance.request_adapter(&Default::default())).unwrap();
+    let (device, queue) = ready(adapter.request_device(&Default::default())).unwrap();
+    let gpu = GpuCx::new(&device, &queue);
+    let mut ui = Ui::default();
+    ui.set_target_format(w::TextureFormat::Rgba8Unorm);
+    compose_glyph(&mut ui);
     let glyph = &ui.paint.instances[0];
     let [left, top, right, bottom] = glyph.bounds();
     let coverage = glyph.glyph_pixels(&ui.text.atlas_pixels().collect::<Vec<_>>());
@@ -145,8 +157,15 @@ fn atlas_texels_match_sources_at_every_height() {
             ui.text.grow_coverage_page(height);
         }
         ui.upload(&gpu);
-        ui.renderer.as_ref().unwrap().assert_atlas_heights(height);
+        let renderer = ui.renderer.as_ref().unwrap();
+        renderer.assert_atlas_heights(height);
+        assert_eq!(
+            renderer.replaced_atlases(),
+            if height == 128 { 0 } else { 2 }
+        );
         let frame = readback(&ui, &gpu);
+        ui.frame_submitted();
+        assert_eq!(ui.renderer.as_ref().unwrap().replaced_atlases(), 0);
         let pixels = frame.as_chunks::<4>().0;
         for (i, source) in sources.iter().enumerate() {
             for (y, row) in source.iter().enumerate() {
@@ -188,6 +207,64 @@ fn atlas_texels_match_sources_at_every_height() {
 }
 
 #[test]
+fn another_submission_cannot_retire_atlases_in_a_recorded_capture() {
+    let instance = w::Instance::default();
+    let adapter = ready(instance.request_adapter(&Default::default())).unwrap();
+    let (device, queue) = ready(adapter.request_device(&Default::default())).unwrap();
+    let gpu = GpuCx::new(&device, &queue);
+    let mut ui = Ui::default();
+    ui.set_target_format(w::TextureFormat::Rgba8Unorm);
+    compose_glyph(&mut ui);
+    ui.viewport = [128, 128];
+    ui.paint.instances.clear();
+    ui.register_image("tile", [8, 8], &[255; 256]).unwrap();
+    ui.images.draw(
+        "tile",
+        Rect::new(Vec2::ZERO, Vec2::splat(8.)),
+        Default::default(),
+        [1.; 4],
+        &mut ui.paint,
+    );
+    // A target bind group also holds the old image atlas for masking.
+    let target = device
+        .create_texture(&w::TextureDescriptor {
+            label: None,
+            size: w::Extent3d::default(),
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: w::TextureDimension::D2,
+            format: w::TextureFormat::Rgba8Unorm,
+            usage: w::TextureUsages::TEXTURE_BINDING | w::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        })
+        .create_view(&Default::default());
+    ui.register_target_image("preview", TargetId(1));
+    assert!(ui.images.draw_target(
+        "preview",
+        Rect::new(Vec2::new(16., 0.), Vec2::splat(8.)),
+        0.,
+        false,
+        [1.; 4],
+        &mut ui.paint
+    ));
+    ui.ui_range = 0..ui.paint.instances.len() as u32;
+    ui.upload_with_targets(&gpu, |_| Some(&target));
+    let capture = record(&ui, &gpu);
+
+    // A second renderer submits with the same atlases before they grow.
+    ui.upload_with_targets(&gpu, |_| Some(&target));
+    assert_eq!(&readback(&ui, &gpu)[..4], &[255; 4]);
+    ui.frame_submitted();
+    ui.register_image("tall", [1, 1000], &[0; 4000]).unwrap();
+    ui.text.grow_coverage_page(1024);
+    ui.upload_with_targets(&gpu, |_| Some(&target));
+    assert_eq!(ui.renderer.as_ref().unwrap().replaced_atlases(), 0);
+    assert_eq!(&readback(&ui, &gpu)[..4], &[255; 4]);
+    ui.frame_submitted();
+    assert_eq!(&submit_readback(&gpu, capture)[..4], &[255; 4]);
+}
+
+#[test]
 fn a_frame_without_interface_gives_empty_image_pages_back() {
     let instance = w::Instance::default();
     let adapter = ready(instance.request_adapter(&Default::default())).unwrap();
@@ -220,6 +297,10 @@ fn a_frame_without_interface_gives_empty_image_pages_back() {
     ui.paint.instances.clear();
     ui.upload(&gpu);
     assert_eq!(ui.renderer.as_ref().unwrap().image_layers(), 2);
+    assert_eq!(ui.renderer.as_ref().unwrap().replaced_atlases(), 1);
+    queue.submit([]);
+    ui.frame_submitted();
+    assert_eq!(ui.renderer.as_ref().unwrap().replaced_atlases(), 0);
     draw(&mut ui);
     let frame = readback(&ui, &gpu);
     assert_eq!(frame[(64 * 128 + 64) * 4..][..4], [255; 4]);

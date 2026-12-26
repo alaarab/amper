@@ -1843,10 +1843,17 @@ impl RenderSetup {
                 .map(|texture| size_of_val(texture.as_ref()) + texture.heap_bytes())
                 .sum::<usize>()
         };
+        let mut seen_modules = BTreeSet::new();
         let modules = self
             .modules
             .iter()
-            .map(|entry| entry.cpu_bytes(&mut count_textures))
+            .map(|entry| {
+                let mut bytes = entry.cpu_bytes(&mut count_textures);
+                if seen_modules.insert(Arc::as_ptr(&entry.module)) {
+                    bytes += size_of_val(entry.module.as_ref()) + entry.module.cpu_bytes();
+                }
+                bytes
+            })
             .sum::<usize>();
         let static_models = self
             .static_models
@@ -2118,7 +2125,7 @@ impl RenderSetup {
             .collect();
         self.modules.push(renderer::ModuleEntry {
             id,
-            module,
+            module: module.into(),
             owned,
             shared: shared_textures,
         });
@@ -2345,6 +2352,16 @@ impl<'a> GpuCx<'a> {
     pub fn with_token(mut self, token: &'a DeviceToken) -> Self {
         self.token = Some(token);
         self
+    }
+
+    /// Whether this is the device that `device` and `token` were taken from. Tokens decide when
+    /// both sides have one. wgpu's comparison is the fallback, and it is only reliable within one
+    /// `wgpu::Instance`.
+    pub fn is_same_device(&self, device: &wgpu::Device, token: Option<&DeviceToken>) -> bool {
+        match (token, self.token) {
+            (Some(known), Some(current)) => known == current,
+            _ => device == self.device,
+        }
     }
 }
 
