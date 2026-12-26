@@ -1993,7 +1993,7 @@ impl<G: Game> Runtime<G> {
     /// The app is in the background now.
     #[cfg(target_os = "ios")]
     pub(crate) fn leave_ios_input(&mut self) {
-        self.ios_text.leave(&mut self.ui);
+        self.ios_text.leave(&mut self.ui, &mut self.input);
     }
 
     #[cfg(target_arch = "wasm32")]

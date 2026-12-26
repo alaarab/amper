@@ -753,6 +753,38 @@ mod tests {
         }
     }
 
+    #[test]
+    fn leaving_the_game_keeps_the_last_letters_of_a_new_password() {
+        let doc = SIGN_IN.replace(
+            r#""password":true"#,
+            r#""password":true,"autofill":"new_password""#,
+        );
+        assert_ne!(doc, SIGN_IN);
+        let (mut ui, screen, mut input) = form(&doc);
+        let mut ime = HostIme::default();
+        let mut host = Fake::default();
+        let node = ui.node(screen, "pass").unwrap();
+        ui.focus(node);
+        ime.sync(&mut ui, &mut input, &mut host);
+        assert_eq!(ui.editing_autofill(), Autofill::NewPassword);
+        host.type_in(false, "hun", 3);
+        ime.sync(&mut ui, &mut input, &mut host);
+        // No frame reads this letter: the app is suspended, then goes to the background.
+        host.type_in(false, "hunt", 4);
+        assert!(ui.end_editing());
+        ime.sync(&mut ui, &mut input, &mut host);
+        assert_eq!(values(&mut ui)[1], "hunt");
+        assert!(!host.keyboard);
+        // The first tap after the return opens the keyboard, with the text in place.
+        ui.focus(node);
+        ime.sync(&mut ui, &mut input, &mut host);
+        assert!(host.keyboard);
+        assert_eq!(host.text[0], "hunt");
+        host.type_in(false, "hunte", 5);
+        ime.sync(&mut ui, &mut input, &mut host);
+        assert_eq!(values(&mut ui)[1], "hunte");
+    }
+
     /// Fills by role: the native index of a role depends on which field is edited.
     fn fill(host: &mut Fake, editing_user: bool, user: &str, pass: &str) {
         host.type_in(!editing_user, user, user.len() as u32);

@@ -11,7 +11,7 @@ change a JSON key.
 
 - iPhone and iPad: a field for a new password had no keyboard after the player left the game and came back, and a tap on
   the field didn't bring it. The engine now closes that keyboard when the game goes to the background, and the first tap
-  on the field opens it again. Other fields keep their keyboard, as before.
+  on the field opens it again. The text stays, and other fields keep their keyboard, as before.
 - iPhone and iPad: if the system refuses the keyboard for a field, the field asks again for one second. If that doesn't
   help, the editing ends, so that the next tap starts it again.
 

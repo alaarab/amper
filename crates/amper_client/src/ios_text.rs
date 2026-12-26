@@ -23,12 +23,15 @@ impl IosText {
     /// Closes the keyboard of a new password as the app goes to the background. After the
     /// return UIKit shows no keyboard for such a field, although it still has the focus, and
     /// the next field for a new password gets none either.
-    pub(crate) fn leave(&mut self, ui: &mut Ui) {
+    ///
+    /// No frame has read the native fields since the app was suspended, so this takes over
+    /// their last letters first.
+    pub(crate) fn leave(&mut self, ui: &mut Ui, input: &mut Input) {
         if ui.editing_autofill() == Autofill::NewPassword
+            && let Some(fields) = &mut self.fields
             && ui.end_editing()
-            && let Some(UiKit(fields)) = &mut self.fields
         {
-            fields.blur();
+            self.ime.sync(ui, input, fields);
         }
     }
 
