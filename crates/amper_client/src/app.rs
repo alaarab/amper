@@ -1737,7 +1737,7 @@ impl<G: Game> Runtime<G> {
 
     pub(crate) fn cursor_state(&self, fullscreen: bool) -> CursorState {
         #[cfg(feature = "dev")]
-        if self.game.dev_freelook() {
+        if self.game.dev_freelook() && self.input.cursor_state(true, false).confined {
             return CursorState {
                 confined: true,
                 visible: false,
@@ -3203,6 +3203,42 @@ mod tests {
         })?;
         client.try_step()?;
         assert!(client.game().0);
+        Ok(())
+    }
+
+    #[cfg(feature = "dev")]
+    #[test]
+    fn freelook_releases_the_cursor_on_focus_loss_or_overlay() -> Result<(), Error> {
+        struct Freelook;
+        impl Game for Freelook {
+            fn dev_freelook(&self) -> bool {
+                true
+            }
+            fn simulate(&mut self, _: &mut SimCx<'_>) {}
+            fn present(&mut self, _: &mut PresentCx<'_>) {}
+            fn ui(&mut self, _: &mut UiCx<'_>) {}
+        }
+
+        let mut runtime = Runtime::new(
+            &AppConfig::default(),
+            Settings::default(),
+            Box::new(crate::platform::Desktop),
+            None,
+            false,
+            |_| Ok(Freelook),
+        )?;
+        let cursor = runtime.cursor_state(false);
+        assert!(cursor.confined && !cursor.visible);
+        runtime.input.set_focused(false);
+        let cursor = runtime.cursor_state(false);
+        assert!(cursor.visible && !cursor.confined);
+        runtime.input.set_gameplay_suspended(true);
+        runtime.input.set_focused(true);
+        let cursor = runtime.cursor_state(true);
+        assert!(cursor.visible && !cursor.confined);
+        runtime.input.set_gameplay_suspended(false);
+        let cursor = runtime.cursor_state(false);
+        assert!(cursor.confined && !cursor.visible);
         Ok(())
     }
 

@@ -97,6 +97,7 @@ change a JSON key.
 
 ### Fixed
 
+- Developer freelook releases and shows the pointer when the window loses focus or the platform overlay opens.
 - After a touchscreen tap, the first click back in the window uses the mouse position again.
 - Releasing one Command key keeps movement going while the other Command key is held.
 - The first click after returning to a resized window or a new display scale no longer uses the old mouse position.
