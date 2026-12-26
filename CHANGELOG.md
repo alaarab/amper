@@ -36,6 +36,10 @@ change a JSON key.
   change on the screen brings the full rate back at once. It never happens in a match, while a scene, target or effect
   is drawn, while a text field is edited, while a controller is in use or while something loads.
 
+### Fixed
+
+- Scrollbars no longer show through a panel that covers their list.
+
 ## [0.3.26] - 2026-12-26
 
 Two repairs for iPhone and iPad since 0.3.25. Nothing else changed.
