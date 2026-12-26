@@ -111,7 +111,8 @@ function update(world: World, actions: Actions, seconds: number): World {
     for _ in 0..2 {
         std::fs::write(&file, &bad).unwrap();
         rules.poll().unwrap_err();
-        for _ in 0..50 {
+        // Long enough for `poll` to ask Koob again in between.
+        for _ in 0..150 {
             assert!(!rules.poll().unwrap());
             rules.tick_alone(&mut Player).unwrap();
             let seen = rules.inspect();
@@ -127,7 +128,7 @@ function update(world: World, actions: Actions, seconds: number): World {
             assert!(seen.problems.is_empty() && seen.version == Version::Live);
         }
     }
-    assert_eq!(rules.world().get("n").unwrap().int(), 100);
+    assert_eq!(rules.world().get("n").unwrap().int(), 300);
     // One in a file that is gone again. What runs is then what the files hold, so nothing reloads.
     let extra = folder.join("extra.koob");
     std::fs::write(&extra, "function more(): int { return missing }").unwrap();

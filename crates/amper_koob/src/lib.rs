@@ -96,9 +96,21 @@ pub struct Rules {
     initial: Arc<OnceLock<Document>>,
     /// Signals from outside since the last step.
     signals: BTreeSet<String>,
-    /// The hash of the files that had a mistake. Koob would compile them again in each poll.
-    refused: Option<u64>,
+    refused: Option<Refused>,
 }
+
+/// Files that had a mistake. Koob would compile them again in each poll.
+struct Refused {
+    /// Their hash. It only saves work: it doesn't know files outside of the folder, which the
+    /// rules can import, so Koob is still asked now and then.
+    files: u64,
+    mistake: Error,
+    /// How many polls there were since Koob was asked.
+    polls: u32,
+}
+/// After so many polls Koob is asked again, although the files look the same. This isn't a time,
+/// as browsers have no clock here.
+const ASK: u32 = 60;
 
 /// What one step comes to, before anything else has it.
 struct Step {
@@ -205,20 +217,36 @@ impl Rules {
     ///
     /// # Errors
     /// Says what is wrong in the new rules, once for each change. The old ones stay in use.
+    /// After a mistake, a change in a file outside of the folder can take 60 polls to be seen.
     pub fn poll(&mut self) -> Result<bool, Error> {
-        if self.refused.is_some_and(|files| files == self.files()) {
-            return Ok(false);
+        let mut said = None;
+        if let Some(mut old) = self.refused.take()
+            && old.files == self.files()
+        {
+            old.polls += 1;
+            if old.polls < ASK {
+                self.refused = Some(old);
+                return Ok(false);
+            }
+            said = Some(old.mistake);
         }
-        self.refused = None;
-        self.reload().or_else(|mistake| {
+        self.reload().or_else(|mut mistake| {
             // Once more, with the hash from before: a file that changes meanwhile is new next time.
             let files = self.files();
-            let next = self.reload();
-            if let Ok(true) = next {
-                return next;
+            let known = said.as_ref() == Some(&mistake);
+            if !known {
+                match self.reload() {
+                    Ok(true) => return Ok(true),
+                    Ok(false) => {}
+                    Err(e) => mistake = e,
+                }
             }
-            self.refused = Some(files);
-            Err(next.err().unwrap_or(mistake))
+            self.refused = Some(Refused {
+                files,
+                mistake: mistake.clone(),
+                polls: 0,
+            });
+            if known { Ok(false) } else { Err(mistake) }
         })
     }
     /// A hash of the files in the rules' folder.
