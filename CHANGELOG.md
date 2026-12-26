@@ -11,6 +11,7 @@ change a JSON key.
 
 - Trails keep their full length at high frame rates and when their clock slows down.
 - Warm-up now builds GPU particle pipelines when a loaded recipe and the device support them.
+- Overlap dimming now also affects secondary particle colours, death bursts and flipbook accents.
 
 ## [0.3.25] - 2026-12-26
 

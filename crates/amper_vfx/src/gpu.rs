@@ -393,7 +393,9 @@ impl Emitters {
         let mut tint = f.tint;
         tint[3] *= f.release * l.opacity.unwrap_or(1.);
         data.push(tint);
-        let mut alt = l.secondary.map_or(tint, |c| d.instance.color(c));
+        let mut alt = l.secondary.map_or(tint, |c| {
+            crate::scale_rgb(d.instance.color(c), f.overlap_gain)
+        });
         if l.secondary.is_some() {
             alt[3] *=
                 f.release * l.opacity.unwrap_or(1.) * l.common.tint_alpha * d.instance.tint_alpha;
@@ -408,7 +410,7 @@ impl Emitters {
         );
         if let Some(child) = &o.death {
             data.push([child.speed, child.life, child.size, path_points]);
-            let mut color = child.color;
+            let mut color = crate::scale_rgb(child.color, f.overlap_gain);
             color[3] *=
                 f.release * d.instance.tint_alpha * l.opacity.unwrap_or(1.) * l.common.tint_alpha;
             data.push(color);

@@ -662,9 +662,17 @@ struct LayerFrame {
     age: f32,
     progress: f32,
     release: f32,
+    overlap_gain: f32,
     tint: [f32; 4],
     queue: i32,
     explicit_queue: bool,
+}
+
+fn scale_rgb(mut color: [f32; 4], gain: f32) -> [f32; 4] {
+    for channel in &mut color[..3] {
+        *channel *= gain;
+    }
+    color
 }
 
 impl Instance {
@@ -815,19 +823,20 @@ impl Recipe {
         });
         let mut tint = instance.color(layer.color);
         tint[3] *= layer.tint_alpha * instance.tint_alpha;
-        if layer.queue(self.draw_order) < OVERLAY_QUEUE
-            && !matches!(self.layers[index], Layer::Telegraph(_))
-        {
-            for channel in &mut tint[..3] {
-                *channel *= instance.overlap_gain.unwrap_or(1.);
-            }
-        }
+        let queue = layer.queue(self.draw_order);
+        let overlap_gain =
+            if queue < OVERLAY_QUEUE && !matches!(self.layers[index], Layer::Telegraph(_)) {
+                instance.overlap_gain.unwrap_or(1.)
+            } else {
+                1.
+            };
         Some(LayerFrame {
             age,
             progress: (age / lifetime).clamp(0.0, 1.0),
             release,
-            tint,
-            queue: layer.queue(self.draw_order),
+            tint: scale_rgb(tint, overlap_gain),
+            overlap_gain,
+            queue,
             explicit_queue: layer.queue.is_some(),
         })
     }

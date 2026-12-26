@@ -244,7 +244,9 @@ after extraction. UI already draws after grading. Mobile skips bloom.
 For recipe effects, call
 `vfx.set_overlap(Some((Overlap::for_preset(preset), projection * view)))`
 with the current camera before the effects update. Nearby projected anchors
-reduce ambient and minor RGB, including on Mobile. Major and critical recipes,
+reduce ambient and minor RGB, including on Mobile. The same gain applies to
+secondary colours, death bursts and flipbook accents. Alpha stays unchanged.
+Major and critical recipes,
 telegraphs and overlay layers keep their tint. The radius is in normalized
 device coordinates. It estimates coverage from centers, so tune it to the
 typical effect size in the shot. Pass `None` to restore all tints.
