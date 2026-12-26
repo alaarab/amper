@@ -1,6 +1,5 @@
 //! Physical bones for a rigid, unit-scale simulation skeleton.
 use crate::{Pose, Skeleton};
-use amper_assets::retarget::profile::{auto_map, canonical};
 use amper_physics::{
     World,
     rapier::{
@@ -105,41 +104,109 @@ fn knee_limits(
     Some(Limits { axes, angles })
 }
 
-/// The lower legs the names and the hierarchy show, each with a hinge that lets the shin go
-/// backwards only. Empty for a rig without recognizable legs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Part {
+    Base,
+    Knee,
+    Hock,
+    Foot,
+    Toes,
+    Helper,
+    Other,
+}
+
+// Match whole words in names such as front_knee_l and LeftFoot.
+fn leg_part(name: &str) -> Part {
+    let mut words = String::new();
+    let mut lower = false;
+    for c in name.chars() {
+        if lower && c.is_ascii_uppercase() {
+            words.push(' ');
+        }
+        words.push(c.to_ascii_lowercase());
+        lower = c.is_ascii_lowercase();
+    }
+    let mut part = Part::Other;
+    for word in words.split(|c: char| !c.is_ascii_alphabetic()) {
+        part = match word {
+            "ik" | "fk" | "target" | "pole" | "ctrl" | "ctl" | "mch" | "twist" | "roll"
+            | "helper" | "end" | "nub" | "tip" | "socket" | "ref" | "null" => {
+                return Part::Helper;
+            }
+            "hips" | "pelvis" | "root" => Part::Base,
+            "knee" => Part::Knee,
+            "hock" => Part::Hock,
+            "foot" | "ankle" if part != Part::Toes => Part::Foot,
+            "toe" | "toes" | "toebase" | "ball" => Part::Toes,
+            _ => part,
+        };
+    }
+    part
+}
+
+/// Follow each foot up to the point where its leg joins the body.
 fn knees(skeleton: &Skeleton, pose: &Pose) -> Vec<(usize, Limits)> {
-    let Ok(map) = auto_map(skeleton.skin(), None) else {
-        return Vec::new();
-    };
-    let mut rest = vec![Mat4::IDENTITY; skeleton.bone_count()];
+    let parts: Vec<_> = skeleton
+        .skin()
+        .bones
+        .iter()
+        .map(|bone| leg_part(&bone.name))
+        .collect();
+    let parents = &skeleton.parents;
+    let mut children = vec![0; parts.len()];
+    for &parent in parents.iter().flatten() {
+        children[parent] += 1;
+    }
+    let feet = parts
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &part)| (part == Part::Foot).then_some(i));
+    let infer_knees = feet.clone().count() <= 2;
+    let mut rest = vec![Mat4::IDENTITY; parts.len()];
     skeleton.globals(&skeleton.rest, Mat4::IDENTITY, &mut rest);
-    let bone = |name: &str, side: &str| {
-        let index = canonical(&format!("{name}_{side}"))?;
-        map.bones[index].map(|bone| bone as usize)
-    };
-    let at = |bone: usize| rest[bone].w_axis.truncate();
-    let toes = ["l", "r"].into_iter().filter_map(|side| {
-        let toes = at(bone("toes", side)?);
-        Some(toes - at(bone("foot", side)?))
-    });
-    let mut forward = toes.sum::<Vec3>();
-    forward.y = 0.;
-    ["l", "r"]
-        .into_iter()
-        .filter_map(|side| {
-            let knee = bone("lower_leg", side)?;
-            let foot = bone("foot", side)?;
-            let local = rotation(rest[knee]).inverse() * forward;
-            Some((knee, knee_limits(skeleton, pose, knee, foot, local)?))
-        })
-        .collect()
+    feet.filter_map(|foot| {
+        let mut named = None;
+        let mut lower = foot;
+        let mut segments = 0;
+        let mut plain = infer_knees;
+        for bone in std::iter::successors(parents[foot], |&i| parents[i]) {
+            if parts[bone] == Part::Base || children[bone] != 1 {
+                break;
+            }
+            if parts[bone] == Part::Knee {
+                if named.is_some() {
+                    return None;
+                }
+                named = Some((bone, lower));
+            }
+            plain &= parts[bone] == Part::Other;
+            lower = bone;
+            segments += 1;
+        }
+        let (knee, lower) = match named {
+            Some(pair) => pair,
+            None if plain && segments == 2 => (parents[foot]?, foot),
+            None => return None,
+        };
+        let mut forward = parts
+            .iter()
+            .enumerate()
+            .filter(|&(i, part)| parents[i] == Some(foot) && *part == Part::Toes)
+            .map(|(i, _)| (rest[i].w_axis - rest[foot].w_axis).truncate())
+            .sum::<Vec3>();
+        forward.y = 0.;
+        let local = rotation(rest[knee]).inverse() * forward;
+        Some((knee, knee_limits(skeleton, pose, knee, lower, local)?))
+    })
+    .collect()
 }
 
 impl Ragdoll {
     /// Spawn at the current animated pose. Use a reduced simulation rig without sockets.
     ///
-    /// Knees are found by the names of the feet and bend one way. The pose at the spawn is always
-    /// within the limits of the joints, and bones that overlap in it never collide.
+    /// Named knees and knees on simple two-bone legs bend one way when the toes or the
+    /// animated bend show the direction. The starting pose is always within the joint limits.
+    /// Bones that overlap in it never collide.
     pub fn spawn(
         world: &mut World,
         skeleton: &Skeleton,

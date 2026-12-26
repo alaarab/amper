@@ -44,11 +44,16 @@
    elapsed seconds and influence. Zero influence pauses the spring state.
    Set the preset's bend cap in degrees. Start a new modifier pass after editing a pose externally.
 7. Call `Ragdoll::spawn` at the transition. Use a rigid root and a unit-scale
-   skeleton without helper bones. It creates one dynamic body per bone with a capsule toward
-   the longest child or a ball for short bones. Knees, found by the names of
-   the feet (`foot_l`, `LeftFoot`, `ankle_r`), bend one way. Other joints turn
-   up to 90 degrees. The pose at the spawn is always allowed, and bones that
-   overlap in it do not collide with each other. Inspect the handles through
+   skeleton without helper bones. Each bone gets a dynamic body with a capsule
+   toward the longest child or a ball for short bones. Each foot (`foot_l`,
+   `LeftFoot`, `ankle_r`) identifies a leg. Name its knee explicitly, for
+   example `front_knee_l`, on rigs with more than two legs or extra joints
+   such as hocks. On a plain two-bone leg the foot's parent is the knee.
+   The toes show which way the knee bends. Without toes, the pose at the
+   start of the fall must show a clear bend. Unclear knees keep the same
+   limits as other joints, about 90 degrees in each direction. Limits always
+   allow the starting pose. Bones that overlap at the start ignore each other,
+   while bones that just touch can still collide. Inspect the handles through
    `bodies()` to set initial velocity. Step the world at its fixed tick.
    Call `blend` on a fresh animation pose each frame. Ramp weight from zero
    to one for a fall. For recovery, align the animation root to the pelvis,

@@ -253,13 +253,12 @@ fn joint_between<'a>(
     child: usize,
 ) -> &'a GenericJoint {
     let handles = doll.bodies();
-    &world
+    let (_, joint) = world
         .joints
         .joints_between(handles[parent], handles[child])
         .next()
-        .unwrap()
-        .1
-        .data
+        .unwrap();
+    &joint.data
 }
 #[cfg(feature = "physics")]
 #[test]
@@ -285,6 +284,67 @@ fn knees_without_toes_follow_only_a_clear_bend_at_the_fall() {
         assert!(knee.limits(JointAxis::AngX).unwrap().min > -0.1);
         let straight = joint_between(&world, &doll, 4, 5);
         assert!(straight.limits(JointAxis::AngY).unwrap().max > 1.);
+    }
+}
+#[cfg(feature = "physics")]
+#[test]
+fn a_hock_never_takes_the_knee_limit() {
+    for (name, named) in [
+        ("LeftKnee", true),
+        ("segment_l", false),
+        ("knee_ctrl_l", false),
+    ] {
+        let s = rig(vec![
+            ("pelvis".into(), None, Vec3::ZERO),
+            ("thigh_l".into(), Some(0), Vec3::X),
+            (name.into(), Some(1), Vec3::NEG_Y),
+            ("hock_l".into(), Some(2), Vec3::NEG_Y),
+            ("LeftFoot".into(), Some(3), Vec3::NEG_Y),
+            ("LeftToes".into(), Some(4), Vec3::Z),
+        ]);
+        let (world, doll) = weightless(&s, &Pose::rest(&s), 0.05);
+        let knee = joint_between(&world, &doll, 1, 2);
+        let hock = joint_between(&world, &doll, 2, 3);
+        assert_eq!(knee.limits(JointAxis::AngY).unwrap().max < 0.3, named);
+        assert!(hock.limits(JointAxis::AngY).unwrap().max > 1.);
+    }
+}
+#[cfg(feature = "physics")]
+#[test]
+fn each_leg_needs_its_own_identifiable_knee() {
+    for pairs in [2, 3] {
+        let mut bones = vec![("pelvis".into(), None, Vec3::ZERO)];
+        let mut legs = Vec::new();
+        for (pair, prefix) in ["front", "rear", "middle"]
+            .into_iter()
+            .take(pairs)
+            .enumerate()
+        {
+            for (side, x) in [("l", -1.), ("r", 1.)] {
+                let thigh = bones.len() as u32;
+                let name = if side == "l" { "knee" } else { "segment" };
+                let sign = if pair == 0 { 1. } else { -1. };
+                for (part, parent, offset) in [
+                    ("thigh", 0, Vec3::new(x, 0., pair as f32 * 2.)),
+                    (name, thigh, Vec3::NEG_Y),
+                    ("foot", thigh + 1, Vec3::NEG_Y),
+                    ("toes", thigh + 2, Vec3::Z * sign),
+                ] {
+                    bones.push((format!("{prefix}_{part}_{side}"), Some(parent), offset));
+                }
+                legs.push((thigh as usize, side == "l", sign));
+            }
+        }
+        let s = rig(bones);
+        let (world, doll) = weightless(&s, &Pose::rest(&s), 0.05);
+        for (thigh, named, sign) in legs {
+            let knee = joint_between(&world, &doll, thigh, thigh + 1);
+            assert_eq!(knee.limits(JointAxis::AngY).unwrap().max < 0.3, named);
+            if named {
+                let axis = knee.local_frame2.rotation * vector![1., 0., 0.];
+                assert!(axis.x * sign > 0.99);
+            }
+        }
     }
 }
 #[cfg(feature = "physics")]
