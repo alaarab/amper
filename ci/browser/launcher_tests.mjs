@@ -87,7 +87,7 @@ test("a game that loses its device later reloads on the same backend, once its t
     seen.lose();
     seen.lose();
     assert.deepEqual(seen.log, [`store for ${backend}`, "reload"]);
-    assert.equal(seen.href, `http://localhost/game${query}&amper-resumed=1#hash`);
+    assert.match(seen.href.replace(`http://localhost/game${query}`, ""), /^&amper-resumed=\d+#hash$/);
     assert.deepEqual(seen.alerts, []);
 
     const slept = await open(`http://localhost/game${query}`, true);
@@ -127,7 +127,35 @@ test("a page that reloaded may do so again after it ran for a minute", async () 
     page.lose();
     assert.deepEqual(page.log, ["store for webgl2", "reload"]);
     // The next page keeps to the backend that worked.
-    assert.equal(page.href, "http://localhost/game?amper-resumed=1&amper-retry=device-failed");
+    assert.equal(page.href, "http://localhost/game?amper-resumed=1060000&amper-retry=device-failed");
+  } finally {
+    Date.now = now;
+  }
+});
+
+test("a page that loses its device again and again ends with a message", async () => {
+  const now = Date.now;
+  let time = 1e6;
+  Date.now = () => time;
+  try {
+    const reload = ["store for webgpu", "reload"];
+    let page = { href: "http://localhost/game" };
+    const lose = async after => {
+      page = await open(page.href);
+      page.draw();
+      time += after;
+      page.lose();
+      return page.log;
+    };
+    for (let i = 0; i < 3; i += 1) assert.deepEqual(await lose(61000), reload);
+    assert.deepEqual(await lose(61000), ["store for webgl2", "replace"]);
+    // The reloads on WebGPU count for the WebGL2 page too.
+    assert.deepEqual(await lose(1000), []);
+    assert.deepEqual(page.alerts, ["The browser stopped the game’s graphics. Reload to go on."]);
+
+    // Some minutes later they no longer do.
+    page = { href: "http://localhost/game" };
+    for (let i = 0; i < 6; i += 1) assert.deepEqual(await lose(101000), reload);
   } finally {
     Date.now = now;
   }

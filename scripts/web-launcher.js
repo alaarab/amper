@@ -3,10 +3,13 @@ const file = new URL(import.meta.url).pathname.split("/").pop();
 const amper = window.amper ??= {};
 const url = new URL(location.href);
 const retryKey = "amper-retry";
-// Marks a page that reloaded itself after its device was lost.
+// Marks a page that reloaded itself after its device was lost, with the times when it did.
 const resumedKey = "amper-resumed";
 // How long such a page has to run before it may reload itself again, in milliseconds.
 const settled = 60000;
+// So many of these reloads are allowed in so many milliseconds, whatever the reason for each.
+const most = 3;
+const within = 300000;
 const failures = ["adapter-failed", "device-failed", "device-lost", "render-failed", "device-timeout"];
 let restarting = false;
 
@@ -93,7 +96,9 @@ export default async function init() {
     }
     const retry = url.searchParams.get(retryKey);
     const retried = failures.includes(retry);
-    const resumed = url.searchParams.has(resumedKey);
+    const times = url.searchParams.get(resumedKey);
+    const resumed = times !== null;
+    const recent = () => (times ?? "").split(".").filter(time => Date.now() - time < within);
     if (retried) url.searchParams.delete(retryKey);
     if (resumed) url.searchParams.delete(resumedKey);
     // A reload by hand starts afresh.
@@ -129,7 +134,7 @@ export default async function init() {
             if (document.hidden) return;
             document.removeEventListener("visibilitychange", reload);
             const next = new URL(location.href);
-            next.searchParams.set(resumedKey, "1");
+            next.searchParams.set(resumedKey, [...recent(), Date.now()].join("."));
             if (retried) next.searchParams.set(retryKey, retry);
             history.replaceState(history.state, "", next);
             location.reload();
@@ -154,7 +159,7 @@ export default async function init() {
         } else if (!failures.includes(event)) {
             ranSince ??= Date.now();
             report(backend, event === "Mobile" ? "low" : event.toLowerCase(), reasons);
-        } else if (event === "device-lost" && ranSince !== null
+        } else if (event === "device-lost" && ranSince !== null && recent().length < most
             && (!resumed || Date.now() - ranSince >= settled)) {
             resume(event);
         } else if (backend === "webgpu") {
@@ -162,7 +167,7 @@ export default async function init() {
             restarting = true;
             const next = new URL(location.href);
             next.searchParams.set(retryKey, event);
-            if (resumed) next.searchParams.set(resumedKey, "1");
+            if (resumed) next.searchParams.set(resumedKey, times);
             announce(event, "webgl2");
             location.replace(next);
         } else {
