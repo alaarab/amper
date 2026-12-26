@@ -729,8 +729,8 @@ impl FootLocks {
             // Contact intervals select the stance. A height check prevents grabbing a
             // foot during the airborne part of a transition into that interval.
             let toe = point(global[leg.toe]);
-            let airborne = toe.y > step.ground[side] + 0.08;
-            let was_grounded = state.toe.y <= step.ground[side] + 0.08;
+            let airborne = toe.y > step.ground[side] + 0.08 * world_scale;
+            let was_grounded = state.toe.y <= step.ground[side] + 0.08 * world_scale;
             let ankle_rotation = rotation(global[leg.ankle]);
             let toe_offset = toe - ankle;
             // Small slides stay hidden under a clip on another layer, but a foot that it lifts
@@ -875,7 +875,7 @@ impl FootLocks {
         self.drop = approach(
             self.drop,
             drop.min(drop_limit),
-            ((if drop > self.drop { 3.5_f32 } else { 1.5 }) * step.dt).min(0.040),
+            ((if drop > self.drop { 3.5_f32 } else { 1.5 }) * step.dt).min(0.040) * world_scale,
         );
         let parent = skeleton.parents[feet.pelvis].map_or(step.root, |node| global[node]);
         let raw_height = center.y - point(step.root).y;
@@ -883,7 +883,7 @@ impl FootLocks {
         // The clip and reach correction both move the pelvis. Limit their
         // combined vertical speed so entering or leaving contact stays smooth.
         self.hip_height = if self.have_feet {
-            approach(self.hip_height, wanted_height, 2.65 * step.dt)
+            approach(self.hip_height, wanted_height, 2.65 * world_scale * step.dt)
         } else {
             wanted_height
         };

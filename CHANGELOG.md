@@ -16,6 +16,7 @@ change a JSON key.
   When the clip has contact marks, they decide which foot stands.
 - A character whose size is 0 for a frame, for example while it grows in, gets its legs back afterwards.
 - The chest no longer leans for a single frame when a running character comes back into sight.
+- The feet and hips of large and small characters move at the pace of their size.
 
 ## [0.3.25] - 2026-12-26
 

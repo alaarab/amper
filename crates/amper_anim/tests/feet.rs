@@ -388,3 +388,28 @@ fn a_runner_that_comes_back_into_sight_does_not_lean() -> Result<(), Error> {
     assert!(most(&mut stage, speed, 1) > 0.2);
     Ok(())
 }
+
+#[test]
+fn a_giant_crouches_as_fast_as_its_clip_does_at_any_size() -> Result<(), Error> {
+    let mut stage = Stage::new(
+        br#"{"graph":"crouch","layers":[
+            {"name":"base","timeline":"world","states":{"idle":{"clip":"crouch"}}},
+            {"name":"act","timeline":"world","driven":true}]}"#,
+    )?;
+    let rigs = [1.0, 4.0, 0.25].map(|scale| {
+        let rig = stage.add(RigConfig::default());
+        let root = Affine3A::from_scale(Vec3::splat(scale));
+        stage.anim.rig(rig).set_root(root);
+        rig
+    });
+    for frame in 0..40 {
+        stage.step(1);
+        let [plain, giant, small] =
+            rigs.map(|rig| stage.anim.pose(rig).expect("pose").translations[PELVIS].y);
+        assert!(
+            (giant - plain).abs() < 0.02 && (small - plain).abs() < 0.02,
+            "frame {frame}: {plain}, {giant}, {small}"
+        );
+    }
+    Ok(())
+}
