@@ -159,13 +159,42 @@ impl Occluders {
     }
 }
 
-/// Whether `transform` turns the winding of triangles around. Flattened objects keep theirs:
-/// the sign of their determinant is only rounding. Shared by the engine's crates.
+/// Whether the linear part reverses winding. A thin shear can still preserve a whole face.
 #[doc(hidden)]
 pub fn mirrored(transform: &Mat4) -> bool {
-    let [x, y, z] = [transform.x_axis, transform.y_axis, transform.z_axis].map(|v| v.truncate());
-    let volume = x.cross(y).dot(z);
-    volume < 0. && volume < -1e-5 * x.length() * y.length() * z.length()
+    let [x, y, z] =
+        [transform.x_axis, transform.y_axis, transform.z_axis].map(|v| v.truncate().as_dvec3());
+    // A projection onto a plane can round to either sign in the input columns.
+    // Scale the tolerance with each axis so thin, independent axes still count.
+    let scale = (x.length_squared() * y.length_squared() * z.length_squared()).sqrt();
+    x.cross(y).dot(z) < -2. * f64::from(f32::EPSILON) * scale
+}
+
+#[test]
+fn a_flat_projection_keeps_its_winding_as_the_direction_changes() {
+    for z in [1., 1.0001] {
+        let offset = Vec3::new(1., 1., z) / (2. + z);
+        let mut projection = Mat4::IDENTITY;
+        projection.x_axis -= offset.extend(0.);
+        projection.y_axis -= offset.extend(0.);
+        projection.z_axis -= offset.extend(0.);
+        assert!(!mirrored(&projection));
+        projection.x_axis *= 1e-8;
+        assert!(!mirrored(&projection));
+    }
+    assert!(mirrored(&Mat4::from_scale(Vec3::new(-1e-8, 1., 1.))));
+}
+
+#[test]
+fn a_thin_shear_still_mirrors_the_xy_face() {
+    let mut transform = Mat4::from_scale(Vec3::new(-1., 1., 1.));
+    transform.z_axis.x = 1.;
+    transform.z_axis.z = 1e-6;
+    assert!(mirrored(&transform));
+    transform.z_axis.z = 0.;
+    assert!(!mirrored(&transform));
+    transform.z_axis.z = -1e-6;
+    assert!(!mirrored(&transform));
 }
 
 impl Occluders {
@@ -313,6 +342,8 @@ impl BakeSources {
 fn geometry_digest(model: &Model) -> [u8; 32] {
     use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
+    // Old bakes stored reflected one-sided faces in the opposite winding.
+    hash.update(b"occlusion geometry v2");
     hash.update([model.skin.is_some() as u8]);
     for mesh in &model.meshes {
         hash.update([mesh.lod, mesh.skinned as u8]);
@@ -355,4 +386,25 @@ fn round6_proxy_inherits_from_undrawn_parent() {
             .flat_map(Face::vertices)
             .all(|v| (v.x - 12.).abs() <= 1.)
     );
+}
+
+#[test]
+fn geometry_bakes_require_the_current_winding_revision() {
+    use sha2::{Digest, Sha256};
+    let model = Model::default();
+    let scene = b"{}";
+    let walls = Occluders::default();
+    let mut sources = BakeSources::new(scene);
+    let load = |sources: &BakeSources| {
+        BakeSources::load(scene, &sources.encode(&walls).unwrap(), |_| Some(&model))
+    };
+    // A proxy-only bake needs no geometry revision.
+    assert!(load(&sources).is_ok());
+    // The old digest of an empty model contained only its skin flag.
+    sources
+        .models
+        .insert("wall".into(), Sha256::digest([0]).into());
+    assert!(load(&sources).is_err());
+    sources.record("wall".into(), &model);
+    assert!(load(&sources).is_ok());
 }

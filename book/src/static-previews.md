@@ -14,3 +14,7 @@
 The main view reuses its static instance buffer across texture streaming,
 morph poses and uploads of unrelated models. Replacing a model the layout
 uses refreshes its bounds and draws.
+
+After `Scene::set_world`, use `Scene::set_world_look` with a placement's
+index to change its look for one frame. The renderer batches these overrides
+separately so the other placements can still share a draw.

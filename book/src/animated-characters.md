@@ -463,6 +463,13 @@ root you pass and `RigMut::set_root` is what places it.
 When a model or graph reload rebuilds a world-space rig, its sockets follow the current root in the rest
 pose until the next evaluation. This also applies while the rig is out of sight.
 
+Each primitive has one front face for the whole draw. The renderer checks the first four distinct nonzero
+joint blends in index order. It uses the first that still has volume after applying the instance root.
+If two parts of a one-sided mesh can reflect independently, put them in separate primitives.
+
+Publish enough joints for every weighted index in the primitive, including its detail levels.
+The renderer skips primitives whose palette is too short and logs the first mismatch.
+
 ## What to try
 
 Give the wave a second clip and a graph state that switches on a parameter, scale the rig root, or load a glTF

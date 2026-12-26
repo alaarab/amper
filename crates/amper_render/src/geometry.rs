@@ -1340,8 +1340,19 @@ impl Pipeline {
 
     /// Whether the device rejected the pipeline, or the one mirrored draws asked for.
     fn rejected(&self) -> bool {
-        let mirrored = self.mirror.as_ref().and_then(|m| m.pipeline.get());
-        self.gpu.failed() || mirrored.is_some_and(|pipeline| pipeline.gpu.failed())
+        let failed = |pipeline: &Self| {
+            pipeline.gpu.failed()
+                || pipeline.variants.as_ref().is_some_and(|variants| {
+                    variants.take_checks();
+                    variants.failed.get().is_some()
+                })
+        };
+        failed(self)
+            || self
+                .mirror
+                .as_ref()
+                .and_then(|m| m.pipeline.get())
+                .is_some_and(failed)
     }
 
     /// Creates or reuses an off-screen variant, returning none for blended passes or missing
@@ -2733,13 +2744,7 @@ impl Program {
     /// Whether the device rejected a pipeline of this program, built on first use or shared with
     /// a program that was checked before.
     pub(crate) fn failed(&self) -> bool {
-        self.pipelines.iter().any(|pipeline| {
-            pipeline.rejected()
-                || pipeline.variants.as_ref().is_some_and(|variants| {
-                    variants.take_checks();
-                    variants.failed.get().is_some()
-                })
-        })
+        self.pipelines.iter().any(Pipeline::rejected)
     }
 
     pub(crate) fn validate_variants(&self, gpu: &GpuCx<'_>, format: &GeometryFormat) {
@@ -3223,6 +3228,7 @@ pub(crate) struct GpuMesh {
 #[derive(Clone)]
 pub(crate) struct GpuPrimitive {
     pub vertices: Buffer,
+    skin: SkinBlends,
     pub normals: Buffer,
     pub indices: Buffer,
     pub index_format: IndexFormat,
@@ -3648,6 +3654,7 @@ impl GpuModel {
                             uploads,
                             (
                                 raw,
+                                mesh.skinned,
                                 model
                                     .lods
                                     .get(&(mesh_index, index))
@@ -3783,7 +3790,102 @@ fn uv1_scale(coords: &[[f32; 2]]) -> [f32; 2] {
         .fold([1.; 2], |[x, y], &[u, v]| [u.abs().max(x), v.abs().max(y)])
 }
 
+// A draw has one winding. Keep a few distinct indexed blends in case the
+// pose collapses the first part of the primitive to hide it.
+#[derive(Clone, Default)]
+struct SkinBlends {
+    required_joints: usize,
+    candidates: [([u8; 4], [u8; 4]); 4],
+}
+
+impl SkinBlends {
+    fn new(raw: &Primitive, lods: &[amper_assets::MeshLod]) -> Self {
+        let mut skin = Self::default();
+        let mut count = 0;
+        for vertex in raw
+            .indices
+            .iter()
+            .chain(lods.iter().flat_map(|lod| lod.indices.iter().copied()))
+            .filter_map(|i| raw.vertices.get(i as usize))
+        {
+            // The shader addresses the entire packed palette. Check every
+            // indexed influence, even after the winding samples are full.
+            for (index, weight) in vertex.joints.into_iter().zip(vertex.weights) {
+                if weight != 0 {
+                    skin.required_joints = skin.required_joints.max(usize::from(index) + 1);
+                }
+            }
+            let candidate = (vertex.joints, vertex.weights);
+            if count < skin.candidates.len()
+                && vertex.weights != [0; 4]
+                && !skin.candidates[..count].contains(&candidate)
+            {
+                skin.candidates[count] = candidate;
+                count += 1;
+            }
+        }
+        skin
+    }
+
+    fn mirrored(&self, root: Mat4, joints: &[Mat4]) -> bool {
+        use amper_assets::occlusion::mirrored;
+        for (indices, weights) in self.candidates {
+            if weights == [0; 4] {
+                break;
+            }
+            let total = weights.into_iter().map(f32::from).sum::<f32>();
+            let mut blend = Mat4::ZERO;
+            for (index, weight) in indices.into_iter().zip(weights) {
+                if weight != 0 {
+                    blend += joints[usize::from(index)] * (f32::from(weight) / total);
+                }
+            }
+            let mut placed = root * blend;
+            if mirrored(&placed) {
+                return true;
+            }
+            // A positive volume becomes negative when one axis flips. If
+            // neither sign clears the same tolerance, try the next blend.
+            placed.x_axis = -placed.x_axis;
+            if mirrored(&placed) {
+                return false;
+            }
+        }
+        false
+    }
+}
+
+#[test]
+fn collapsed_or_unweighted_corners_do_not_choose_the_visible_face() {
+    let mut model = crate::primitives::plane();
+    let part = &mut model.meshes[0].primitives[0];
+    part.vertices.extend_from_within(0..2);
+    part.indices = Indices::U16(vec![0, 1, 2, 3, 4, 5]);
+    let root = Mat4::from_scale(glam::Vec3::new(-1., 1., 1.));
+    let joints = [Mat4::from_scale(glam::Vec3::ZERO), Mat4::IDENTITY];
+    for v in &mut part.vertices[3..] {
+        v.joints[0] = 1;
+        v.weights[0] = 255;
+    }
+    for weight in [255, 0] {
+        for v in &mut part.vertices[..3] {
+            v.weights[0] = weight;
+        }
+        let skin = SkinBlends::new(part, &[]);
+        assert!(skin.mirrored(root, &joints));
+        assert!(!skin.mirrored(Mat4::IDENTITY, &joints));
+    }
+}
+
 impl GpuPrimitive {
+    pub(crate) fn required_joints(&self) -> usize {
+        self.skin.required_joints
+    }
+
+    pub(crate) fn skinned_mirror(&self, root: Mat4, joints: &[Mat4]) -> bool {
+        self.skin.mirrored(root, joints)
+    }
+
     #[cfg(all(debug_assertions, feature = "dev", not(target_arch = "wasm32")))]
     pub(crate) fn preview_binding(
         &self,
@@ -3841,7 +3943,7 @@ impl GpuPrimitive {
 
     fn upload(
         uploads: &AssetUploads<'_>,
-        (raw, lods): (&Primitive, &[amper_assets::MeshLod]),
+        (raw, skinned, lods): (&Primitive, bool, &[amper_assets::MeshLod]),
         material: Option<&Material>,
         textures: UploadTextures<'_>,
         program: (usize, &Program, [f32; 2]),
@@ -3931,6 +4033,11 @@ impl GpuPrimitive {
         let material = bindings.bind(gpu, program, defaults, get);
         Ok(Self {
             vertices,
+            skin: if skinned {
+                SkinBlends::new(raw, &lods[..levels.len()])
+            } else {
+                SkinBlends::default()
+            },
             normals,
             indices,
             index_format,
@@ -5942,6 +6049,34 @@ mod tests {
         for (label, error) in answers(waiting.pending) {
             assert_eq!(error, None, "{label}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_pending_mirrored_debug_error_rejects_the_program() -> Result<(), Error> {
+        let (device, queue) = device()?;
+        let gpu = GpuCx::new(&device, &queue);
+        let mut module = warmup_modules().swap_remove(0);
+        module.passes[1].debug_terms = Some("absent_terms");
+        let waiting = waiting(&gpu, &[module])?;
+        let program = &waiting.pending[0].program;
+        let pass = program
+            .pipelines
+            .iter()
+            .find(|pipeline| pipeline.state.phase == MaterialPhase::Opaque)
+            .unwrap();
+        assert!(!program.failed());
+        assert!(pass.mirror.as_ref().unwrap().pipeline.get().is_none());
+        let mirrored = pass.facing(true);
+        let variants = mirrored.variants.as_ref().unwrap();
+        // Queue the validation result just as a browser does on first use.
+        let ctx = crate::pipeline_stats::PipelineCtx::new(&device, &gpu.collector);
+        let (_, check) =
+            checked_creation(&device, || mirrored.create_debug(variants, ctx, &format()));
+        variants.checks.lock().unwrap().push(check);
+        assert!(program.failed());
+        assert!(variants.failed.get().is_some());
+        assert!(pass.variants.as_ref().unwrap().failed.get().is_none());
         Ok(())
     }
 

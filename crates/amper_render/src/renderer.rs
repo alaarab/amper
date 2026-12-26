@@ -294,6 +294,7 @@ pub struct Renderer {
     world_revisions: Vec<u64>,
     /// Worlds whose id a scene set but which are dropped or were never built, logged once.
     warned_worlds: BTreeSet<u32>,
+    warned_short_palette: bool,
     layouts: Layouts,
     uniforms: FrameUniforms,
     bake_atlases: BakeAtlases,
@@ -356,8 +357,6 @@ pub struct Renderer {
     lod_history: LodHistory,
     // The static world's levels in job order, which never changes.
     world_lod_history: Vec<Option<(DrawKey, u8)>>,
-    /// Scratch for grouping a key's dynamic and static jobs without allocating per frame.
-    job_scratch: Vec<Job>,
     /// This frame's posed bounds by (model, LOD, palette base), sorted by that key.
     pose_spheres: Vec<PoseSphere>,
     occlusion: crate::occlusion::DepthBuffer,
@@ -1649,6 +1648,7 @@ impl Renderer {
             worlds: setup.worlds.descs.clone(),
             world_revisions: vec![0; setup.worlds.descs.len()],
             warned_worlds: BTreeSet::new(),
+            warned_short_palette: false,
             layouts,
             gi: [None, None],
             gi_warned: [false; 2],
@@ -1729,7 +1729,6 @@ impl Renderer {
             dynamic_order: Vec::new(),
             lod_history: LodHistory::default(),
             world_lod_history: Vec::new(),
-            job_scratch: Vec::new(),
             pose_spheres: Vec::with_capacity(256),
             occlusion: Default::default(),
             world_jobs: WorldJobs::default(),
@@ -4954,7 +4953,6 @@ impl Renderer {
             + vec_bytes(&self.dynamic_order)
             + self.lod_history.heap_bytes()
             + vec_bytes(&self.world_lod_history)
-            + vec_bytes(&self.job_scratch)
             + vec_bytes(&self.scatter_ranges)
             + vec_bytes(&self.pose_spheres)
             + vec_bytes(&self.world_jobs.models)
@@ -5156,6 +5154,20 @@ impl Renderer {
                 for (primitive_index, primitive) in mesh.primitives.iter().enumerate() {
                     let order = orders;
                     orders += 1;
+                    if let Some((_, pose, _)) = joints
+                        && pose.len() < primitive.required_joints()
+                    {
+                        if !self.warned_short_palette {
+                            self.warned_short_palette = true;
+                            log::warn!(
+                                "skipping model {} mesh {mesh_index} primitive {primitive_index}: needs {} joints, palette has {}",
+                                submission.model.0,
+                                primitive.required_joints(),
+                                pose.len()
+                            );
+                        }
+                        continue;
+                    }
                     let program = &self.programs[primitive.program];
                     skinned_primitives += usize::from(rig.is_some());
                     // A posed mesh leaves its bind bounds: a skinned primitive is tested
@@ -5184,7 +5196,7 @@ impl Renderer {
                         }
                         None => [f32::INFINITY; VIEWS],
                     };
-                    let (instance, mirrored) = *packed.get_or_insert_with(|| {
+                    let (instance, rigid_mirror) = *packed.get_or_insert_with(|| {
                         let rgb = self
                             .capture_classes
                             .get(&submission.model.0)
@@ -5207,12 +5219,11 @@ impl Renderer {
                                 instance.sh = gi.packed_sample(transform.transform_point3(p));
                             }
                         }
-                        // A world pose holds the placement in its joints.
-                        let placement = match (palette, joint) {
-                            (Some((_, PaletteSpace::World)), Some(joint)) => joint,
-                            _ => transform,
-                        };
-                        (instance, mirrored(&placement))
+                        (instance, rig.is_none() && mirrored(&transform))
+                    });
+                    // The instance root is identity for world-space palettes.
+                    let mirrored = joints.map_or(rigid_mirror, |(_, pose, _)| {
+                        primitive.skinned_mirror(transform, pose)
                     });
                     skinned_kept += usize::from(rig.is_some());
                     let depth = if target.is_none() && program.has_transparent {
@@ -5253,7 +5264,7 @@ impl Renderer {
             indices.clear();
             indices.extend(0..self.dynamic_jobs.len());
         }
-        let key = |&i: &usize| (self.dynamic_jobs[i].key, i);
+        let key = |&i: &usize| (without_winding(self.dynamic_jobs[i].key), i);
         if !indices.is_sorted_by_key(key) {
             indices.sort_unstable_by_key(key);
         }
@@ -5322,7 +5333,9 @@ impl Renderer {
                     None => [f32::INFINITY; VIEWS],
                 };
                 // The frame's own instances were submitted first, so they lead an equal key.
-                while let Some(dynamic) = dynamic.next_if(|dynamic| dynamic.key <= job.key) {
+                while let Some(dynamic) = dynamic
+                    .next_if(|dynamic| without_winding(dynamic.key) <= without_winding(job.key))
+                {
                     self.jobs.push(*dynamic);
                 }
                 let mut instance = job.instance;
@@ -5374,7 +5387,10 @@ impl Renderer {
             self.lod_history.begin(dynamic_count);
             self.world_lod_history.resize(world_count, None);
         }
-        for group in self.jobs.chunk_by_mut(|a, b| a.key == b.key) {
+        for group in self
+            .jobs
+            .chunk_by_mut(|a, b| without_winding(a.key) == without_winding(b.key))
+        {
             let (id, mesh, primitive, ..) = group[0].key;
             let mesh = &self.models[&id].1.meshes[mesh];
             let part = &mesh.primitives[primitive];
@@ -5385,10 +5401,11 @@ impl Renderer {
                 if !part.levels.is_empty() {
                     let dynamic = job.order < dynamic_count;
                     let owner = (remember && dynamic).then(|| DrawOwner::of(job, frame.scene));
+                    let identity = without_winding(job.key);
                     let previous = match owner {
-                        Some(owner) => self.lod_history.level(job.order, job.key, owner),
+                        Some(owner) => self.lod_history.level(job.order, identity, owner),
                         None if remember => self.world_lod_history[job.order - dynamic_count]
-                            .filter(|(key, _)| *key == job.key)
+                            .filter(|(key, _)| *key == identity)
                             .map_or(0, |(_, level)| level),
                         None => 0,
                     };
@@ -5405,9 +5422,9 @@ impl Renderer {
                     };
                     let level = lod_view.select(transform, center, half, &part.levels, previous);
                     if let Some(owner) = owner {
-                        self.lod_history.keep(job.order, job.key, owner, level);
+                        self.lod_history.keep(job.order, identity, owner, level);
                     } else if remember {
-                        self.world_lod_history[job.order - dynamic_count] = Some((job.key, level));
+                        self.world_lod_history[job.order - dynamic_count] = Some((identity, level));
                     }
                     job.key.4 = level;
                 }
@@ -5424,13 +5441,7 @@ impl Renderer {
                 });
             }
         }
-        // A frame's look override makes one world job dynamic. Keep each key's jobs in one
-        // batch: group the dynamic ones first, preserving their order, which `order` carries.
-        let mixed = self
-            .jobs
-            .windows(2)
-            .any(|pair| pair[0].key == pair[1].key && pair[0].is_static() != pair[1].is_static());
-        if mixed {
+        if !frame.scene.world_looks.is_empty() || !frame.scene.world_decal_masks.is_empty() {
             self.group_jobs_by_source();
         }
         self.job_orders = orders;
@@ -5438,19 +5449,20 @@ impl Renderer {
         self.instance_data.clear();
         self.draws.clear();
         let mut warmed = Vec::new();
-        for jobs in self
-            .jobs
-            .chunk_by(|a, b| a.key == b.key && a.is_static() == b.is_static())
-        {
+        let programs = &self.programs;
+        let mut batch = |jobs: &[Job], program: usize, grouped: Option<bool>, order: usize| {
             let key = jobs[0].key;
             let static_batch = jobs[0].is_static();
-            let (model, mesh, primitive, ..) = key;
-            let primitive = &self.models[&model].1.meshes[mesh].primitives[primitive];
-            let pipelines = &self.programs[primitive.program].pipelines;
-            let drawn = pipelines.iter().enumerate().filter(|(_, pipeline)| {
-                target.is_none() || pipeline.state.phase == MaterialPhase::Opaque
-            });
-            let program = primitive.program;
+            let material = &programs[program];
+            let drawn = material
+                .pipelines
+                .iter()
+                .enumerate()
+                .filter(|(_, pipeline)| {
+                    let state = &pipeline.state;
+                    (target.is_none() || state.phase == MaterialPhase::Opaque)
+                        && grouped.is_none_or(|only| group_shadow(material, state) == only)
+                });
             let draw = |pipeline: usize, state: &MaterialPass| Draw {
                 key,
                 program,
@@ -5463,7 +5475,7 @@ impl Renderer {
                 instance: 0,
                 count: 0,
                 static_instance: false,
-                order: jobs[0].order,
+                order,
                 view: u8::from(state.phase == MaterialPhase::Shadow),
             };
             if self.warming {
@@ -5483,7 +5495,7 @@ impl Renderer {
                         });
                     }
                 }
-                continue;
+                return;
             }
 
             // The distinct selections the batch's passes make, and which jobs each one takes.
@@ -5519,9 +5531,9 @@ impl Renderer {
             if static_batch && !each {
                 // The world's instances are already uploaded: a selector whose instances lie in
                 // a few runs draws those, and only a view that leaves many gaps copies its
-                // survivors into the frame's data. A shader that reads the instance index
-                // counts through one draw.
-                let one_draw = self.programs[program].reads_instance_index;
+                // survivors into the frame's data. Keep a grouped shadow in one draw per
+                // winding. A shader that reads the instance index also needs one draw.
+                let one_draw = grouped == Some(true) || material.reads_instance_index;
                 for index in 0..self.selectors.len() {
                     let selector = self.selectors[index];
                     let most = if one_draw { 1 } else { selector.most_runs() };
@@ -5637,6 +5649,42 @@ impl Renderer {
                     } else {
                         self.draws.push(draw);
                     }
+                }
+            }
+        };
+
+        // Number runs in batch order. After spatial sorting, the first job's submission
+        // order could put a run behind the next one and reverse a tie at their boundary.
+        // Transparent draws still carry each job's original order.
+        let mut order = 0;
+        for group in self.jobs.chunk_by(|a, b| {
+            without_winding(a.key) == without_winding(b.key) && a.is_static() == b.is_static()
+        }) {
+            let (model, mesh, primitive, ..) = group[0].key;
+            let program = self.models[&model].1.meshes[mesh].primitives[primitive].program;
+            let material = &programs[program];
+            let runs = || group.chunk_by(|a, b| a.key.5 == b.key.5);
+            // A third run repeats a winding. Only then is it worth packing
+            // separate instances for depth passes whose order cannot show.
+            let split = cascades > 0
+                && !self.warming
+                && runs().nth(2).is_some()
+                && material
+                    .pipelines
+                    .iter()
+                    .any(|p| group_shadow(material, &p.state));
+            let first = order;
+            for run in runs() {
+                batch(run, program, split.then_some(false), order);
+                order += run.len();
+            }
+            if split {
+                // The merge has finished with this storage.
+                let scratch = &mut self.dynamic_jobs;
+                for mirrored in [false, true] {
+                    scratch.clear();
+                    scratch.extend(group.iter().filter(|job| job.key.5 == mirrored));
+                    batch(scratch, program, Some(true), first);
                 }
             }
         }
@@ -5776,7 +5824,7 @@ impl Renderer {
                         .iter()
                         .all(|pass| settles_by_depth(&pass.state));
                 (
-                    job.key,
+                    without_winding(job.key),
                     if movable { place(job.center) } else { 0 },
                     job.order,
                 )
@@ -5796,30 +5844,22 @@ impl Renderer {
         Ok(())
     }
 
-    /// Groups each key's dynamic jobs before its static ones, preserving the order within
-    /// each group. A look override makes one world job dynamic, and a batch is one slice of
-    /// `jobs`; this keeps the two kinds in one batch without allocating per frame.
+    // Overrides use the frame's instance buffer. Group them with the dynamic
+    // jobs without reordering windings within either source.
     fn group_jobs_by_source(&mut self) {
-        let mut start = 0;
-        while start < self.jobs.len() {
-            let key = self.jobs[start].key;
-            let mut end = start + 1;
-            while end < self.jobs.len() && self.jobs[end].key == key {
-                end += 1;
+        // The merge has finished with this storage.
+        let scratch = &mut self.dynamic_jobs;
+        for group in self
+            .jobs
+            .chunk_by_mut(|a, b| without_winding(a.key) == without_winding(b.key))
+        {
+            if group.is_sorted_by_key(Job::is_static) {
+                continue;
             }
-            let run = &mut self.jobs[start..end];
-            if run
-                .windows(2)
-                .any(|pair| pair[0].is_static() != pair[1].is_static())
-            {
-                self.job_scratch.clear();
-                self.job_scratch
-                    .extend(run.iter().filter(|job| !job.is_static()));
-                self.job_scratch
-                    .extend(run.iter().filter(|job| job.is_static()));
-                run.copy_from_slice(&self.job_scratch);
-            }
-            start = end;
+            scratch.clear();
+            scratch.extend(group.iter().filter(|job| !job.is_static()));
+            scratch.extend(group.iter().filter(|job| job.is_static()));
+            group.copy_from_slice(scratch);
         }
     }
 
@@ -6129,10 +6169,7 @@ impl Renderer {
         });
         pass.set_bind_group(1, material, &[]);
         pass.set_vertex_buffer(0, part.vertices.slice(..));
-        // The stock entry points take only vertex attributes, even in a module
-        // that also defines a custom entry point with an instance index.
-        let reads_index = program.reads_instance_index
-            && !matches!(pipeline.state.vertex, "mesh_vertex" | "shadow_vertex");
+        let reads_index = reads_instance_index(program, &pipeline.state);
         let (offset, first) = if self.first_instance && !reads_index {
             (0, draw.instance)
         } else {
@@ -6505,7 +6542,7 @@ mod tests {
             .map(|index| Job {
                 lod_pose: None,
                 submission_slot: usize::MAX,
-                key: (0, 0, 0, None, 0),
+                key: (0, 0, 0, None, 0, false),
                 instance: Instance::new(Mat4::IDENTITY, None, Default::default(), [0; 3]),
                 static_index: index,
                 depth: 0.0,
@@ -6646,7 +6683,7 @@ mod tests {
         } else {
             DrawOwner::Stands(None, root.to_cols_array().map(f32::to_bits))
         };
-        ((name % 2, 0, 0, None, 0), owner)
+        ((name % 2, 0, 0, None, 0, false), owner)
     }
 
     /// The history written plainly: a copy each frame and a search through all of it.
@@ -6862,6 +6899,12 @@ struct VariantBindings {
 /// Model, mesh, primitive, material variant, detail level, and whether the instances are mirrored:
 /// those need pipelines whose front faces wind the other way.
 type DrawKey = (u32, usize, usize, Option<MaterialVariantId>, u8, bool);
+
+// Winding selects a pipeline but does not identify a different primitive.
+fn without_winding(mut key: DrawKey) -> DrawKey {
+    key.5 = false;
+    key
+}
 
 /// Who a draw is from one frame to the next, as far as its submission tells.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -7383,6 +7426,16 @@ impl Reads {
     }
 }
 
+// The stock entry points take only vertex attributes, even in a module
+// that also defines a custom entry point with an instance index.
+fn reads_instance_index(program: &Program, state: &MaterialPass) -> bool {
+    program.reads_instance_index && !matches!(state.vertex, "mesh_vertex" | "shadow_vertex")
+}
+
+fn group_shadow(program: &Program, state: &MaterialPass) -> bool {
+    Reads::of(state) == Reads::AnyOrder && !reads_instance_index(program, state)
+}
+
 /// Whether a pass only keeps the nearest depth. Passes like this give the same depth whatever
 /// order they draw in, also among each other.
 fn nearest_wins(state: &MaterialPass) -> bool {
@@ -7408,9 +7461,10 @@ fn sort_draws(draws: &mut [Draw]) {
         (
             draw.phase,
             group,
-            draw.key,
+            without_winding(draw.key),
             draw.pipeline,
             draw.view,
+            draw.order,
             draw.instance,
         )
     });

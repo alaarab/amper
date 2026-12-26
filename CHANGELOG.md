@@ -157,6 +157,20 @@ change a JSON key.
 - An object with a negative scale shows and lights its outside. It was drawn inside out, or lit from behind when its
   material has two sides. Bake occluders again if a scene mirrors one-sided walls.
 - Water and wind of a `SceneBatch` no longer jump every 4.5 hours.
+- Older geometry bakes are rejected because a mirrored wall could hide objects through its back face.
+- A thin, sheared object with a negative scale keeps its visible face.
+- Overlapping translucent placements in a cell blend in submission order even when one is mirrored.
+- Scene uniforms keep water and wind moving smoothly across 16,384 seconds.
+- A rejected mirrored material variant now triggers the stock fallback in the browser.
+- Mirrored pipelines are created on the first mirrored frame and reused on later frames.
+- Casters entirely beyond the near plane of a sun shadow map still shade visible surfaces.
+- Mirroring an instance preserves its detail level between the two switching thresholds.
+- Coincident opaque instances keep their submission order when their winding differs.
+- Skinned primitives keep their visible side when a weighted joint reflects them in either palette space.
+- Flattened objects keep the same visible face as the projection direction changes.
+- Collapsing a joint no longer hides a mirrored primitive when another sampled joint blend still has volume.
+- A skinned primitive with a short palette is skipped before it can read another rig’s joints.
+- Alternating mirrored instances share velocity draws and batch by winding in order-independent shadow passes.
 - The shadow of a lamp is drawn again only where something changed. All faces of all lamps were drawn in every frame.
   Skinned characters, instance groups, cutout materials and custom shadow shaders still count as changed.
 - Glow leaves scene brightness unchanged when bloom is unavailable.

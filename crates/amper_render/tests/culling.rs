@@ -579,6 +579,72 @@ fn registered_cells_use_padded_draw_distance_and_still_cast_shadows() -> Result<
 }
 
 #[test]
+fn alternating_windings_share_shadow_draws_per_cascade() -> Result<(), Error> {
+    let mut setup = setup();
+    setup.register_model(SLAB, square(0.3));
+    let mut slab = caster();
+    slab.passes[1].fragment = Some("tint");
+    setup.set_material_module(SLAB, slab);
+    let mut stage = Stage::new(&setup)?;
+    let mut scene = Scene::default();
+    scene.mesh(GROUND, Affine3A::IDENTITY, &Look::default());
+    // Off screen so every slab draw is a shadow draw.
+    let place = at(-2., 0.);
+    let mirror = Affine3A::from_scale(Vec3::new(-1., 1., 1.));
+    let pair = |scene: &mut Scene| {
+        scene.mesh(SLAB, place, &Look::default());
+        scene.mesh(SLAB, place * mirror, &Look::default());
+    };
+    pair(&mut scene);
+    let reference = stage.shoot(&scene, Vec3::ZERO)?;
+    assert!(reference.brightness(0., 0.15) < 150.);
+    for _ in 0..7 {
+        pair(&mut scene);
+    }
+    let repeated = stage.shoot(&scene, Vec3::ZERO)?;
+    assert_eq!(repeated.jobs, 17);
+    assert_eq!(repeated.draws, reference.draws);
+    assert_eq!(repeated.image, reference.image);
+
+    // The same material also draws colour. A third run must still win a tie.
+    let mut visible = Scene::default();
+    let red = look([1., 0., 0.]);
+    let blue = look([0., 0., 1.]);
+    let place = at(0., 0.);
+    visible.mesh(SLAB, place, &red);
+    visible.mesh(SLAB, place * mirror, &blue);
+    visible.mesh(SLAB, place, &red);
+    assert!(stage.shoot(&visible, Vec3::ZERO)?.brightness(0., 0.15) > 200.);
+    Ok(())
+}
+
+#[test]
+fn alternating_moving_slabs_share_one_velocity_draw() -> Result<(), Error> {
+    let mut setup = setup();
+    setup.register_model(SLAB, square(0.1));
+    setup.set_material_module(SLAB, tinted());
+    let mut stage = Stage::new(&setup)?;
+    let mut shoot = |step: f32| -> Result<usize, Error> {
+        let mut scene = Scene::default();
+        scene.set_camera_effects(amper_render::CameraEffects {
+            shutter_angle: 180.,
+            ..Default::default()
+        });
+        for i in 0..8 {
+            let sign = if i & 1 == 0 { 1. } else { -1. };
+            let root = at(step, 0.) * Affine3A::from_scale(Vec3::new(sign, 1., 1.));
+            scene.with_motion_id(i, |s| s.mesh(SLAB, root, &Look::default()));
+        }
+        assert_eq!(stage.shoot(&scene, Vec3::ZERO)?.jobs, 8);
+        Ok(stage.renderer.frame_stats().instanced_draws)
+    };
+    // Every colour run is one slab. Only the second frame has motion.
+    let first = shoot(0.)?;
+    assert_eq!(shoot(0.1)?, first + 1);
+    Ok(())
+}
+
+#[test]
 fn an_off_screen_caster_keeps_its_shadow_and_loses_only_its_colour_draw() -> Result<(), Error> {
     let caster = caster();
     let empty = render(&caster, None)?;
@@ -723,6 +789,38 @@ fn world_meshes_no_view_can_see_are_never_built() -> Result<(), Error> {
     setup.set_material_module(SLAB, module("culling shifted", vec![shifted]));
     let undeclared = Stage::new(&setup)?.shoot(&scene_of(crowded), Vec3::ZERO)?;
     assert_eq!(undeclared.jobs, 504);
+    Ok(())
+}
+
+#[test]
+fn scattered_world_look_overrides_add_only_one_draw() -> Result<(), Error> {
+    let mut setup = setup();
+    setup.register_model(SLAB, square(0.025));
+    setup.set_material_module(SLAB, tinted());
+    let mut layout = StaticWorldDesc {
+        meshes: (0..500)
+            .map(|i| {
+                let x = (i % 25) as f32 * 0.06 - 0.72;
+                let z = (i / 25) as f32 * 0.06 - 0.57;
+                (SLAB, at(x, z), Look::default())
+            })
+            .collect(),
+    };
+    let mut scene = scene_of(setup.build_static_world(&layout));
+    let red = look([1., 0., 0.]);
+    for i in (2..500).step_by(5) {
+        scene.set_world_look(i, red);
+        layout.meshes[i].2 = red;
+    }
+    // The same colours baked into the world need just one slab draw.
+    let baked = scene_of(setup.build_static_world(&layout));
+    let mut stage = Stage::new(&setup)?;
+    let reference = stage.shoot(&baked, Vec3::ZERO)?;
+    let overridden = stage.shoot(&scene, Vec3::ZERO)?;
+    assert_eq!(overridden.jobs, 500);
+    assert_eq!(stage.renderer.frame_stats().instanced_draws, 2);
+    assert_eq!(overridden.draws, reference.draws + 1);
+    assert_eq!(overridden.image, reference.image);
     Ok(())
 }
 
@@ -1517,6 +1615,19 @@ fn a_still_object_keeps_its_detail_when_another_joins_or_leaves() -> Result<(), 
             .filter(|p| p[2] > p[1] && p[2] > p[0] && p[2] > 200)
             .count()
     };
+    // The same named draw crosses into the band while reversing its winding.
+    let mut stage = Stage::new(&setup)?;
+    for (pixels, sign) in [(0.7, 1.), (0.9, -1.)] {
+        let mut scene = Scene::default();
+        scene.set_debug_view(amper_render::DebugView::Lod);
+        let xf = Affine3A::from_scale(Vec3::new(sign, 1., 1.) * scale(pixels));
+        scene.with_motion_id(7, |s| s.mesh(SLAB, xf, &Look::default()));
+        let blue = coarse(&stage.shoot(&scene, Vec3::ZERO)?);
+        assert!(
+            blue > 500,
+            "X sign {sign} at {pixels} pixels: {blue} coarse pixels"
+        );
+    }
     for (name, frames) in [
         ("joins", [&[far][..], &[still][..], &[another, still][..]]),
         (

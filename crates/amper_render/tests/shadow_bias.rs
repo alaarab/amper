@@ -450,6 +450,60 @@ fn local_shadows_occlude_the_floor_inside_the_cone() -> Result<(), Error> {
     Ok(())
 }
 
+#[test]
+fn a_slab_beyond_the_sun_near_plane_still_shadows_the_floor() -> Result<(), Error> {
+    let (device, queue) = device()?;
+    let gpu = GpuCx::new(&device, &queue);
+    let ground = ModelId(0xff10);
+    let still = ModelId(0xff11);
+    let windy = ModelId(0xff12);
+    let mut setup = RenderSetup::default();
+    setup.preset = Preset::High;
+    setup.post.ssao = None;
+    setup.set_lighting(&Lighting::default().sun_toward(Vec3::Y));
+    setup.register_model(ground, ground_scene());
+    setup.set_material_module(ground, ground_module());
+    setup.register_model(still, slab_scene());
+    setup.set_material_module(still, caster_module());
+    setup.register_model(windy, slab_scene());
+    setup.set_material_module(
+        windy,
+        amper_render::multimesh::wind_material(caster_module(), 0.),
+    );
+
+    let eye = Vec3::Y * 5.;
+    let view = rh::view::look_at_mat4(eye, Vec3::ZERO, Vec3::Z);
+    let vp = rh::proj::directx::orthographic(-VIEW, VIEW, -VIEW, VIEW, 4.2, 5.2) * view;
+    let mut renderer = Renderer::new(&gpu, FORMAT, Preset::High, &setup)?;
+    let settings = renderer.shadow_settings();
+    let shadows = amper_render::ShadowFrame::fit(vp, view, Vec3::Y, settings);
+    let lift = Vec3::Y * 32.;
+    // With the sun overhead the entire slab has the same light-space depth.
+    for cascade in &shadows.cascades[..settings.count] {
+        assert!(cascade.clip.project_point3(lift).z < 0.);
+    }
+
+    let mut scene = Scene::default();
+    scene.mesh(ground, Affine3A::IDENTITY, &Look::default());
+    let band = [-0.1, 0.1];
+    let open = capture(&gpu, &mut renderer, &scene, vp, view, eye)?;
+    let lit = average(&open, vp, band, band);
+    assert!(lit > 240., "unobstructed floor: {lit}");
+    for slab in [still, windy] {
+        let mut scene = Scene::default();
+        scene.mesh(ground, Affine3A::IDENTITY, &Look::default());
+        scene.mesh(slab, Affine3A::from_translation(lift), &Look::default());
+        let image = capture(&gpu, &mut renderer, &scene, vp, view, eye)?;
+        let center = average(&image, vp, band, band);
+        let side = average(&image, vp, [0.64, 0.74], band);
+        assert!(
+            center < 0.5 * lit && side > 0.9 * lit,
+            "{center}, {side}, {lit}"
+        );
+    }
+    Ok(())
+}
+
 /// One quad for a whole wall reaches behind the lamp in the views to its sides. Its shadow must
 /// go on past the 45 degree edges of the view that looks straight at it.
 #[test]

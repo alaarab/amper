@@ -537,6 +537,49 @@ fn a_primitive_dissolves_rims_and_pulses_by_its_look() -> Result<(), Error> {
     Ok(())
 }
 
+#[test]
+fn coincident_opaque_quads_keep_submission_order_across_windings() -> Result<(), Error> {
+    use amper_render::multimesh::{MultiMesh, Placement};
+    let (device, queue) = device()?;
+    let gpu = GpuCx::new(&device, &queue);
+    let mut setup = RenderSetup::default();
+    setup.set_clear_color([0., 0., 0., 1.]);
+    setup.register_model(GROUND, primitives::plane());
+    setup.set_material_module(GROUND, primitives::unlit_material([1.; 3]));
+    let mirror = Affine3A::from_scale(Vec3::new(-1., 1., 1.));
+    let red = Look {
+        color: RED,
+        ..Look::default()
+    };
+    let blue = Look {
+        color: [0., 0., 1.],
+        ..Look::default()
+    };
+    let quads = [(GROUND, mirror, red), (GROUND, Affine3A::IDENTITY, blue)];
+    let mut dynamic = Scene::default();
+    for (id, transform, look) in quads {
+        dynamic.mesh(id, transform, &look);
+    }
+    let mut world = Scene::default();
+    world.set_world(setup.build_static_world(&amper_render::StaticWorldDesc {
+        meshes: quads.to_vec(),
+    }));
+    let mut scatter = Scene::default();
+    let placements = quads.map(|(_, transform, look)| {
+        let [tint, custom] = look.payload();
+        Placement::new(transform, tint, custom)
+    });
+    let group = std::sync::Arc::new(MultiMesh::new(placements, 4., 1., 0.));
+    group.submit(&mut scatter, GROUND, [0.; 3], None);
+    let mut renderer = Renderer::new(&gpu, FORMAT, Preset::Medium, &setup)?;
+    for (kind, scene) in [("dynamic", dynamic), ("world", world), ("scatter", scatter)] {
+        let pixels = frame(&gpu, &mut renderer, &scene, 0.)?;
+        let [r, _, b, _] = at(&pixels, 0, 0);
+        assert!(b > 150 && r < 30, "{kind}: red {r}, blue {b}");
+    }
+    Ok(())
+}
+
 /// A closed solid with no symmetry, lit from one side. `x` of -1 mirrors its vertices and winds
 /// its triangles the other way, so that it is an ordinary model of the mirrored shape.
 fn lopsided(x: f32, double_sided: bool) -> Model {
@@ -568,6 +611,127 @@ fn lopsided(x: f32, double_sided: bool) -> Model {
         ..Default::default()
     });
     model
+}
+
+#[test]
+fn a_short_palette_skips_only_the_primitive_that_would_read_the_next_rig() -> Result<(), Error> {
+    let (device, queue) = device()?;
+    let gpu = GpuCx::new(&device, &queue);
+    let mut setup = RenderSetup::default();
+    let mut model = unit();
+    let parts = &mut model.meshes[0].primitives;
+    for v in &mut parts[0].vertices {
+        v.joints[1] = 1; // Zero weight, so this part needs only joint 0.
+    }
+    let mut second = parts[0].clone();
+    second.vertices[3].weights = [0, 255, 0, 0];
+    parts.push(second);
+    // The coarser mesh has no other primitive to draw.
+    model.meshes[1].primitives[0].vertices[0].joints[0] = 1;
+    setup.register_model(UNIT, model);
+    setup.set_material_module(UNIT, primitives::unlit_material([1.; 3]));
+    let mut renderer = Renderer::new(&gpu, FORMAT, Preset::Medium, &setup)?;
+    let mut scene = Scene::default();
+    let rig = RigId(1);
+    let root = Affine3A::from_scale(Vec3::new(-1., 1., 1.));
+    let look = Look::default();
+    scene.skinned_at(UNIT, Lod::Lod0, rig, root, &look, look.payload());
+    let mut coarse = Scene::default();
+    coarse.skinned_at(UNIT, Lod::Lod1, rig, root, &look, look.payload());
+    let mut palettes = PaletteArena::new(2, 2);
+    for count in [1, 1, 2] {
+        palettes.begin_frame();
+        palettes
+            .write_model_joints(rig, count)
+            .unwrap()
+            .fill(glam::Mat4::IDENTITY);
+        palettes.write_model_joints(RigId(2), 1).unwrap()[0] = glam::Mat4::IDENTITY;
+        frame_with(&gpu, &mut renderer, &scene, 0., &palettes)?;
+        assert_eq!(renderer.frame_stats().jobs, count);
+        frame_with(&gpu, &mut renderer, &coarse, 0., &palettes)?;
+        let stats = renderer.frame_stats();
+        assert_eq!(stats.jobs, count - 1);
+        assert_eq!(stats.culled_skinned, 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn two_primitives_follow_the_winding_of_their_own_joint() -> Result<(), Error> {
+    let (device, queue) = device()?;
+    let gpu = GpuCx::new(&device, &queue);
+    let mut setup = RenderSetup::default();
+    setup.set_clear_color([0., 0., 0., 1.]);
+    // The squares start on the right. Joint 1 reflects them to the left.
+    let mut model = primitives::plane();
+    let mesh = &mut model.meshes[0];
+    mesh.skinned = true;
+    let mut square = mesh.primitives.remove(0);
+    for v in &mut square.vertices {
+        v.position[0] += 0.5;
+        v.joints = [0, 1, 0, 0];
+    }
+    square.bounds.min.x += 0.5;
+    square.bounds.max.x += 0.5;
+    // Leave vertex zero unused and give it the opposite winding.
+    square.vertices.insert(0, square.vertices[0]);
+    square.indices = amper_assets::Indices::U32(square.indices.iter().map(|i| i + 1).collect());
+    for weights in [[255, 0, 0, 0], [0, 255, 0, 0], [32, 223, 0, 0]] {
+        let mut part = square.clone();
+        part.vertices[0].weights = [weights[1], weights[0], 0, 0];
+        for v in &mut part.vertices[1..] {
+            v.weights = weights;
+        }
+        // The mixed strip sits below both squares. Its first influence
+        // preserves winding but the weighted result reverses it.
+        if weights[0] == 32 {
+            for v in &mut part.vertices {
+                v.position[2] = 0.75 + 0.4 * v.position[2];
+            }
+            part.bounds.min.z = 0.55;
+            part.bounds.max.z = 0.95;
+        }
+        mesh.primitives.push(part);
+    }
+    setup.register_model(UNIT, model);
+    let mut material = primitives::unlit_material([1.; 3]);
+    for pass in &mut material.passes {
+        pass.cull = Some(Face::Back);
+    }
+    setup.set_material_module(UNIT, material);
+    let mut renderer = Renderer::new(&gpu, FORMAT, Preset::Medium, &setup)?;
+    let mirror = Affine3A::from_scale(Vec3::new(-1., 1., 1.));
+    let joints = [glam::Mat4::IDENTITY, mirror.into()];
+    let (world, local) = (RigId(1), RigId(2));
+    let mut palettes = PaletteArena::new(2, 2);
+    palettes.begin_frame();
+    palettes.write_rig(world).unwrap().copy_from_slice(&joints);
+    palettes.rig_mut(local).unwrap().copy_from_slice(&joints);
+    let look = Look {
+        color: RED,
+        ..Look::default()
+    };
+    for (rig, root) in [
+        (world, Affine3A::IDENTITY),
+        (local, Affine3A::IDENTITY),
+        (local, mirror),
+    ] {
+        let mut scene = Scene::default();
+        scene.skinned_at(UNIT, Lod::Lod0, rig, root, &look, look.payload());
+        let pixels = frame_with(&gpu, &mut renderer, &scene, 0., &palettes)?;
+        for x in [-16, 16] {
+            assert!(
+                at(&pixels, x, 0)[0] > 150,
+                "missing square at {x} for {rig:?}, {root:?}"
+            );
+        }
+        let x = if root == mirror { 12 } else { -12 };
+        assert!(
+            at(&pixels, x, 24)[0] > 150,
+            "missing mixed strip for {rig:?}, {root:?}"
+        );
+    }
+    Ok(())
 }
 
 /// A negative scale turns the winding of every triangle around. The object must still show and
@@ -657,8 +821,13 @@ fn a_mirrored_instance_looks_like_a_model_of_the_mirrored_shape() -> Result<(), 
                     scene(&|s| s.skinned(SKINNED, Lod::Lod0, world_rig, &look)),
                 ),
             ];
-            for (way, scene) in &ways {
+            for (index, (way, scene)) in ways.iter().enumerate() {
                 let pixels = frame_with(&gpu, &mut renderer, scene, 0.0, &palettes)?;
+                if index == 0 {
+                    assert!(renderer.frame_stats().pipelines > 0, "first mirrored draw");
+                    frame_with(&gpu, &mut renderer, scene, 0.0, &palettes)?;
+                    assert_eq!(renderer.frame_stats().pipelines, 0, "same mirrored frame");
+                }
                 let different = pixels
                     .iter()
                     .zip(&expected)
