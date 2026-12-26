@@ -1,7 +1,8 @@
 # CI
 
 GitHub Actions checks every push and PR on Ubuntu with the repository
-toolchain. Mesa supplies software Vulkan. The heavy pipeline covers pinned
+toolchain. Mesa supplies software Vulkan. Two more jobs lint the phone code,
+see [Phones](#phones). The heavy pipeline covers pinned
 rendering checks, the full gate, Windows hardware, browser backends, FXC
 and a downstream build. See [Heavy CI setup](releases.md#heavy-ci-setup).
 The following sections also document standalone diagnostics.
@@ -9,6 +10,19 @@ The following sections also document standalone diagnostics.
 Actions also runs the `amper_core` tests as a release `wasm32-wasip1` module in Node with `.cargo/simd.toml`, the
 instruction set of the WebGPU browser build. `crates/amper_core/tests/simd_parity.rs` pins loops the compiler
 vectorises to the bits of the native build. The WebGL2 browser build has no SIMD, so browsers without it can still play.
+
+## Phones
+
+The Linux jobs never compile the code behind `target_os = "android"` or `"ios"`. Two GitHub Actions jobs run Clippy on
+`amper_client` and the engine crates it uses, with warnings as errors:
+
+| Job | Target | Runner | Also linted |
+| --- | --- | --- | --- |
+| `android` | `aarch64-linux-android`, API 26 | Ubuntu, its own NDK | `hello_window_android` |
+| `ios` | `aarch64-apple-ios` | macOS, its Xcode | `hello_window`, `touch_controls`, `sign_in` |
+
+They use the default features with `net` and `intro`. They link nothing and start nothing, and they compile no unit tests.
+A missing symbol, a wrong picture or a crash on a phone does not show here.
 
 ## Starter projects
 
