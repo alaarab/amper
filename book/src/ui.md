@@ -24,6 +24,7 @@ reference viewport, scaled by
 
 The layer is one of `hud`, `menu`, `modal` or `toast`. The UI keeps one stack of screens, sorted by layer so a
 modal is above the HUD. `Ui::push` adds a screen and `Ui::pop` removes the top screen of a layer.
+Placement storage grows with the visible nodes. The active modal can draw up to 32,768 quads even when the screens below it use their full budget.
 
 A screen can also contain `image`, `nine` (a nine-slice), `button`, `toggle`, `slider`, `select`, `list`
 (virtualised and keyed), `scroll`, `text_input`, `progress` and `custom` nodes. Layout supports flex and grid.

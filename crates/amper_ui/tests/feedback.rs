@@ -37,7 +37,7 @@ fn allocations() -> u64 {
 }
 
 use amper_client_core::{DataPath, FrameTime, RigId, SocketId, Sockets};
-use amper_ui::{Kind, Ui};
+use amper_ui::{Kind, Ui, UiInput};
 use glam::{Affine3A, Mat4};
 
 struct Empty;
@@ -89,6 +89,41 @@ fn changing_hud_values_allocate_nothing_after_warmup() {
         frame(i);
     }
     assert_eq!(allocations() - start, 0);
+}
+
+#[test]
+fn a_modal_above_8192_nodes_keeps_input_and_reuses_placements() {
+    let mut ui = Ui::default();
+    let hud = br#"{"screen":"hud","layer":"hud","root":{"box":{"children":[
+        {"for":{"index":"i","count":4096,"nodes":[{"box":{}}]}},
+        {"for":{"index":"j","count":4095,"nodes":[{"box":{}}]}}
+    ]}}}"#;
+    let dialog = br#"{"screen":"dialog","layer":"modal","on_back":"back",
+        "root":{"button":{"id":"cancel","on":{"activate":"cancel"},
+            "style":{"size":[200,60],"background":[1,0,0,1]}}}}"#;
+    let hud = ui
+        .load_screen(&DataPath::from_bytes("hud.json", &hud[..], 0))
+        .unwrap();
+    let dialog = ui
+        .load_screen(&DataPath::from_bytes("dialog.json", &dialog[..], 0))
+        .unwrap();
+    ui.push(hud);
+    ui.push(dialog);
+    ui.compose([2560, 1440], Mat4::IDENTITY);
+    let start = allocations();
+    ui.compose([2560, 1440], Mat4::IDENTITY);
+    assert_eq!(allocations(), start);
+    assert!(ui.stats().quads > 0);
+    let cancel = ui.node(dialog, "cancel").unwrap();
+    let point = ui.node_rect(cancel).unwrap().center();
+    assert_eq!(ui.hit(point), Some(cancel));
+    ui.input(UiInput::Pointer(point));
+    assert!(ui.input(UiInput::Press));
+    assert!(ui.input(UiInput::Release));
+    assert!(ui.input(UiInput::Back));
+    assert_eq!(ui.actions().len(), 2);
+    assert_eq!(ui.action_name(ui.actions()[0].name), Some("cancel"));
+    assert_eq!(ui.action_name(ui.actions()[1].name), Some("back"));
 }
 
 #[test]

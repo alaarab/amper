@@ -1667,9 +1667,8 @@ impl Placement<'_> {
                 .or_else(|| spec.visual.explicit_colour.then_some(spec.visual.colour))
                 .or(parent.foreground),
         };
-        if self.out.len() < self.out.capacity() {
-            self.out.push(placed);
-        }
+        // Keep the high-water capacity across frames, including newly expanded rows.
+        self.out.push(placed);
 
         let mut child = placed;
         let mut offset = Vec2::ZERO;
@@ -2966,7 +2965,12 @@ impl Ui {
         self.track_faces();
         let now = self.time.now;
         let focus_screen = self.focus_screen();
+        let modal = self.top(LayerName::Modal);
         for group in self.placed.chunk_by(|a, b| a.screen == b.screen) {
+            // Lower screens can use the entire frame budget before the modal that owns input.
+            if Some(group[0].screen) == modal {
+                self.paint.limit = self.paint.instances.len() + crate::draw::MAX_QUADS;
+            }
             for placed in group {
                 // Text is laid out at its own screen's scale.
                 let scale = self.screen_scale(placed.screen).unwrap();
@@ -3401,6 +3405,7 @@ impl Ui {
                     Brush::SOLID,
                 );
             }
+            self.paint.limit = crate::draw::MAX_QUADS;
         }
         self.paint.clip = viewport;
         self.paint.local_clip = None;
@@ -5221,6 +5226,52 @@ mod skin_tests {
         assert!(plain.transition_done(id));
         plain.pop(LayerName::Hud);
         assert!(plain.stack.is_empty());
+    }
+
+    #[test]
+    fn a_full_quad_buffer_still_leaves_room_for_the_active_modal() {
+        struct Full;
+        impl Widget for Full {
+            fn measure(&self, _: &NodeView<'_>, _: Vec2) -> Vec2 {
+                Vec2::splat(10.)
+            }
+            fn draw(&self, _: &NodeView<'_>, _: &Model, draw: &mut Draw2d<'_>) {
+                draw.quads.resize(
+                    crate::draw::MAX_QUADS,
+                    Quad {
+                        at: Vec2::ZERO,
+                        size: Vec2::ONE,
+                        color: [1.; 3],
+                    },
+                );
+            }
+        }
+
+        let mut ui = Ui::default();
+        ui.register_widget("full", Box::new(Full));
+        let hud = ui
+            .load_screen(&DataPath::from_bytes(
+                "hud.json",
+                &br#"{"screen":"hud","layer":"hud","root":{"custom":{"widget":"full"}}}"#[..],
+                0,
+            ))
+            .unwrap();
+        let dialog = ui
+            .load_screen(&DataPath::from_bytes(
+                "dialog.json",
+                &br#"{"screen":"dialog","layer":"modal",
+                "root":{"box":{"style":{"size":[100,50],"background":[1,0,0,1]}}}}"#[..],
+                0,
+            ))
+            .unwrap();
+        ui.push(hud);
+        ui.push(dialog);
+        ui.compose([2560, 1440], Mat4::IDENTITY);
+        assert_eq!(ui.paint.instances.len(), crate::draw::MAX_QUADS + 1);
+        assert_eq!(
+            ui.paint.instances.last().unwrap().colour(),
+            [1., 0., 0., 1.]
+        );
     }
 
     #[test]
