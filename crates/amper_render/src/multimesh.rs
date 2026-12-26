@@ -292,6 +292,21 @@ struct SceneEnvironment {
     phases: [[f32; 4]; 2],
 }
 
+impl SceneEnvironment {
+    fn new(frame: &crate::FrameGpu<'_>, wind: [f32; 4], water: [f32; 3]) -> Self {
+        let [a, b, c] = water;
+        Self {
+            frame: Environment {
+                view_projection: frame.view_projection.to_cols_array_2d(),
+                wind,
+                // The scene shader reads the phases, not the seconds.
+                water: [0., a, b, c],
+            },
+            phases: phases(frame.time.now, wind[2]),
+        }
+    }
+}
+
 /// The phases of the swells and the foam edge, then those of the gust, sway and flutter, `now`
 /// seconds in with wind of this `speed`. They are taken to one turn here, where the clock is
 /// still exact, so they never jump. The rates are those of scatter_time.wgsl.
@@ -310,7 +325,22 @@ fn scene_phases_run_on_at_every_time() {
     use std::f32::consts::{PI, TAU};
     let step = 0.01;
     for start in [0., 16384. - step / 2., 1e6] {
-        let [before, after] = [start, start + step].map(|now| phases(now, 1.));
+        let [before, after] = [start, start + step].map(|now| {
+            let frame = crate::FrameGpu {
+                time: amper_client_core::FrameTime {
+                    now,
+                    ..Default::default()
+                },
+                size: [1; 2],
+                scene: &crate::Scene::default(),
+                palettes: &amper_client_core::PaletteArena::new(0, 0),
+                view_projection: Mat4::IDENTITY,
+                view: None,
+                eye: None,
+                render_scale: 1.,
+            };
+            SceneEnvironment::new(&frame, [0., 0., 1., 0.], [0.; 3]).phases
+        });
         let rates = [3.7059, 5.5146, 7.7988, 1., 0.7, 1., 9., 0.];
         for ((a, b), rate) in before
             .as_flattened()
@@ -635,16 +665,7 @@ impl crate::PassContributor for SceneBatch {
         }
         let state = self.state.as_ref().unwrap();
         self.view = frame.view_projection;
-        let [a, b, c] = self.water;
-        let env = SceneEnvironment {
-            frame: Environment {
-                view_projection: self.view.to_cols_array_2d(),
-                wind: self.wind,
-                // The scene shader reads the phases, not the seconds.
-                water: [0., a, b, c],
-            },
-            phases: phases(frame.time.now, self.wind[2]),
-        };
+        let env = SceneEnvironment::new(frame, self.wind, self.water);
         gpu.queue
             .write_buffer(&state.settings, 0, bytemuck::bytes_of(&env));
         if state.snapshot.is_some() {

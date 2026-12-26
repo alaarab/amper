@@ -17,6 +17,7 @@ change a JSON key.
 - Older geometry bakes are rejected because a mirrored wall could hide objects through its back face.
 - A thin, sheared object with a negative scale keeps its visible face.
 - Overlapping translucent placements in a cell blend in submission order even when one is mirrored.
+- Scene uniforms keep water and wind moving smoothly across 16,384 seconds.
 
 ## [0.3.25] - 2026-12-26
 
