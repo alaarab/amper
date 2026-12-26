@@ -40,6 +40,8 @@ change a JSON key.
   once for each installed version, so a pack no longer stays in memory for as long as the game runs.
   `amper_platform::android::unpack_asset` does the copy.
 - `Assets::set_texture_support`, `TextureSupport`, and `render::texture_support`, which fills it in for a device.
+- `Assets::release_texture` frees the pixels of a texture that `Renderer::take_texture_uploads` names, while the rest of
+  a large model still uploads. The windowed client does this itself.
 - The environment variable `AMPER_TRACE` switches frame tracing on, like `--trace`. Android starts a game without
   arguments, so tracing was not possible there without the `dev` feature.
 

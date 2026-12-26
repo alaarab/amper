@@ -704,9 +704,18 @@ impl Assets {
         self.reload_from(id, path, sidecar, stream_mips, true)
     }
 
-    /// Drops the mip bytes of one texture of a complete revision, whose other textures the
-    /// renderer still uploads. From then on [`pixels_released`](Self::pixels_released) is true.
-    #[doc(hidden)]
+    /// Drops the pixels of one texture of a large model while the renderer still uploads the rest.
+    /// The windowed client does this itself. It is for a program that uses the renderer on its own.
+    ///
+    /// After each frame, call it for every entry of the renderer's `take_texture_uploads`, with the
+    /// revision and texture index given there. Do not call it for any other texture: the renderer
+    /// still reads those, and without their pixels the upload stops and the model has to load again.
+    /// Do not call it if you read the pixels yourself or upload the model with a second renderer.
+    ///
+    /// The size and format of the texture stay, and
+    /// [`pixels_released`](Self::pixels_released) is true from then on.
+    /// [`reload_released`](Self::reload_released) brings the pixels back. An unknown model or
+    /// texture and a revision that is not the published one change nothing.
     pub fn release_texture(&mut self, id: ModelId, revision: u64, texture: u32) {
         amper_client_core::heap_scope!(Assets);
         let Some(slot) = self.slots.get_mut(id.0 as usize) else {
