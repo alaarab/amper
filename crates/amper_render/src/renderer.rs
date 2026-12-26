@@ -632,6 +632,8 @@ impl UploadedAhead {
     pub(crate) fn start_over(&mut self) {
         self.finished = 0;
         self.half = None;
+        self.textures
+            .retain(|_, (source, _)| source.strong_count() != 0);
     }
 }
 
@@ -8810,6 +8812,36 @@ pub(crate) mod shared_texture_tests {
             .map(|_| short.upload_ahead(&gpu, std::time::Duration::from_nanos(1)))
             .collect::<Result<Vec<_>, Error>>()?;
         assert!(calls.contains(&true));
+        Ok(())
+    }
+
+    #[test]
+    fn replacing_a_registration_keeps_only_live_uploads_ahead() -> Result<(), Error> {
+        let (device, queue) = device()?;
+        let gpu = GpuCx::new(&device, &queue);
+        let mut setup = RenderSetup::default();
+        let shared = Arc::new(texture());
+        let key = Arc::as_ptr(&shared) as usize;
+        setup.set_material_module_with_textures(ModelId(1), sampled_module(), vec![shared]);
+        assert!(setup.upload_ahead(&gpu, std::time::Duration::MAX)?);
+        let first = setup.ahead.lock().unwrap().as_ref().unwrap().textures[&key]
+            .1
+            .clone();
+
+        for _ in 0..4 {
+            setup.set_material_module_with_textures(
+                ModelId(2),
+                sampled_module(),
+                vec![Arc::new(texture())],
+            );
+            // One step suffices for the replacement. The first view stays bound.
+            let left = std::cell::Cell::new(true);
+            assert!(setup.upload_ahead_while(&gpu, || left.replace(false))?);
+            let ahead = setup.ahead.lock().unwrap();
+            let textures = &ahead.as_ref().unwrap().textures;
+            assert_eq!(textures.len(), 2);
+            assert_eq!(textures[&key].1, first);
+        }
         Ok(())
     }
 
