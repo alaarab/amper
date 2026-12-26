@@ -1210,6 +1210,7 @@ impl Scene {
     }
 
     /// Call on the first frame after a camera cut, so nothing blends or blurs across it.
+    /// Automatic exposure is not reset: it goes on adapting from the shot before.
     pub fn cut_camera(&mut self) {
         self.camera_cut = true;
     }

@@ -77,6 +77,12 @@ change a JSON key.
 - Moving up in a virtual list reveals the preceding row, and Tab follows the displayed order after a reorder.
 - Controls in removed rows can no longer change shared values before the next layout.
 - Percentage-height virtual lists fill their viewport on the first frame and as soon as their parent grows.
+- Automatic exposure measures only the part of the window inside `Scene::viewport_clip`. In the scene editor the area
+  behind the panels made the view too bright.
+- Render targets and the main view share the texture of the same sky panorama. Each converted and kept its own copy, up
+  to 64 MiB on High.
+- A gradient or physical sky whose colours fade spreads its reflections and ambient light over six frames, like a moving
+  sun. It baked them completely in each frame. Another sky and large steps still show at once.
 
 ## [0.3.25] - 2026-12-26
 
