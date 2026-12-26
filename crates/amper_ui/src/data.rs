@@ -951,6 +951,17 @@ fn sheet_once_holds_the_final_cell() {
 }
 
 impl Sheet {
+    /// Whether another cell comes after the one shown `seconds` into the playback.
+    pub(crate) fn runs(self, seconds: f64) -> bool {
+        let count = u32::from(self.frames);
+        let last = if self.ping_pong {
+            2 * (count - 1)
+        } else {
+            count - 1
+        };
+        count > 1 && (self.repeat || seconds * f64::from(self.fps) < f64::from(last))
+    }
+
     pub(crate) fn cell(self, seconds: f64) -> [u32; 3] {
         let count = u32::from(self.frames);
         let period = if self.ping_pong && count > 1 {

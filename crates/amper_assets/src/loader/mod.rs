@@ -809,6 +809,16 @@ impl Assets {
             .sum()
     }
 
+    /// Whether a requested model or file has yet to arrive. A failed one no longer counts.
+    pub fn is_loading(&self) -> bool {
+        self.files.is_loading()
+            || self.slots.iter().any(|slot| {
+                slot.requested != 0
+                    && slot.error.is_none()
+                    && (slot.published != slot.requested || !slot.complete)
+            })
+    }
+
     /// Failure message for the current request, cleared when a new load starts.
     /// An unknown ID or a slot without a failure yields `None`.
     pub fn error(&self, id: ModelId) -> Option<&str> {

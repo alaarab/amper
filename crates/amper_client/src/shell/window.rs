@@ -209,6 +209,7 @@ where
         #[cfg(target_arch = "wasm32")]
         pacer: super::frame_pacer::FramePacer::default(),
         rate: super::phone_rate::PhoneRate::default(),
+        still_menu: super::phone_rate::StillMenu::default(),
         rate_cap: None,
         rate_epoch: Instant::now(),
         phone: crate::mobile::detect(),
@@ -1362,6 +1363,8 @@ struct App<G, F> {
     pacer: super::frame_pacer::FramePacer,
     /// Lowers the cap on a phone that needs it, with the cap it last chose.
     rate: super::phone_rate::PhoneRate,
+    /// Lowers it further while a phone shows a menu in which nothing moves.
+    still_menu: super::phone_rate::StillMenu,
     rate_cap: Option<u32>,
     /// The instant `rate` and the browser's `pacer` count from.
     rate_epoch: Instant,
@@ -2186,7 +2189,8 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
                         self.spare_power = amper_platform::ios::spare_power();
                     }
                 }
-                self.rate.cap(now, display.frame_cap, self.spare_power)
+                let cap = self.rate.cap(now, display.frame_cap, self.spare_power);
+                self.still_menu.cap(now, cap)
             } else {
                 display.frame_cap
             };
@@ -2257,6 +2261,8 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
         if !block_edits {
             live.runtime.begin_ios_input();
         }
+        let auto = live.confirm.applied().frame_cap_auto;
+        live.runtime.watch_still_menu(self.phone && auto);
         live.runtime.frame(
             &mut live.clock,
             &mut self.traces.borrow_mut(),
@@ -2504,7 +2510,9 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
         {
             self.limiter.record(phase_start, Instant::now());
             if self.phone {
-                self.rate.drew(self.rate_epoch.elapsed(), self.rate_cap);
+                let now = self.rate_epoch.elapsed();
+                self.rate.drew(now, self.rate_cap);
+                self.still_menu.drew(now, live.runtime.still_menu());
             }
             if live.runtime.debug_held() {
                 event_loop.set_control_flow(ControlFlow::WaitUntil(
@@ -3026,6 +3034,10 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> Applicat
         else {
             return;
         };
+        // Every other event may change what is shown, so a still menu answers it at once.
+        if !matches!(event, WindowEvent::RedrawRequested) {
+            self.still_menu.woke();
+        }
         #[cfg(target_arch = "wasm32")]
         shrink_event(&window, &mut event);
         let covered = self.config.intro == crate::Intro::Amperhall
@@ -3218,7 +3230,8 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> Applicat
                     let cap = if live.surface.playing() {
                         Some(60)
                     } else if display.frame_cap_auto && self.phone {
-                        self.rate.cap(now, display.frame_cap, false)
+                        let cap = self.rate.cap(now, display.frame_cap, false);
+                        self.still_menu.cap(now, cap)
                     } else {
                         display.frame_cap
                     };
@@ -3236,6 +3249,11 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> Applicat
                         self.pacer.drew(now);
                         if self.phone {
                             self.rate.drew(now, self.rate_cap);
+                            let still = self
+                                .live
+                                .as_ref()
+                                .is_some_and(|live| live.runtime.still_menu());
+                            self.still_menu.drew(now, still);
                         }
                         window.request_redraw();
                     }
