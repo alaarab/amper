@@ -533,6 +533,7 @@ impl DisplayConfirm {
         } else {
             let display = requested.clone();
             let warm = host.rebuild_allowed();
+            let had_waited = pending.is_some();
             // An edit to a live setting changes the request without restarting the wait.
             let since = match pending {
                 Some((last, since)) if last.same_renderer(&display) => since,
@@ -544,10 +545,8 @@ impl DisplayConfirm {
                 || display.same_renderer(&self.applied)
                 || now.saturating_duration_since(since) >= host.rebuild_settle();
             if warm && still {
-                let waited = game
-                    && !reverting
-                    && pending.is_some()
-                    && !display.same_renderer(&self.applied);
+                let waited =
+                    game && !reverting && had_waited && !display.same_renderer(&self.applied);
                 let kept = confirm || kept_early.as_ref() == Some(&display);
                 let applied = self.apply(host, display, now);
                 if !applied.ok && previous_fallback.is_some() {
