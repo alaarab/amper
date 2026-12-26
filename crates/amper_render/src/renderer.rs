@@ -7247,7 +7247,7 @@ mod tests {
         // wall-clock: epoch for the times this test passes in
         let at = Instant::now();
         let job = || WorldJob {
-            key: (0, 0, 0, None, 0),
+            key: (0, 0, 0, None, 0, false),
             instance: Instance::new(
                 Mat4::IDENTITY,
                 None,
