@@ -52,4 +52,6 @@ Use forward depth with near at zero and far at one. The renderer keeps clipped b
    scene.set_world_occlusion(wall_index, bake.mode("hall/wall"));
    ```
 
+Rebake scenes that use imported geometry after upgrading from 0.3.25 or earlier. Older bakes can hide objects through the back of a mirrored wall. Bakes made only from proxy shapes still work.
+
 The resolved document is the bake boundary. Even unrelated edits can mark it stale. Save and bake again before exporting. A missing mesh or an occluder-only node without opaque faces stops publication. The editor keeps the old file and draws the original mesh while the bake is stale.

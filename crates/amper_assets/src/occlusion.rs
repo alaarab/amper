@@ -313,6 +313,8 @@ impl BakeSources {
 fn geometry_digest(model: &Model) -> [u8; 32] {
     use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
+    // Old bakes stored reflected one-sided faces in the opposite winding.
+    hash.update(b"occlusion geometry v2");
     hash.update([model.skin.is_some() as u8]);
     for mesh in &model.meshes {
         hash.update([mesh.lod, mesh.skinned as u8]);
@@ -355,4 +357,25 @@ fn round6_proxy_inherits_from_undrawn_parent() {
             .flat_map(Face::vertices)
             .all(|v| (v.x - 12.).abs() <= 1.)
     );
+}
+
+#[test]
+fn geometry_bakes_require_the_current_winding_revision() {
+    use sha2::{Digest, Sha256};
+    let model = Model::default();
+    let scene = b"{}";
+    let walls = Occluders::default();
+    let mut sources = BakeSources::new(scene);
+    let load = |sources: &BakeSources| {
+        BakeSources::load(scene, &sources.encode(&walls).unwrap(), |_| Some(&model))
+    };
+    // A proxy-only bake needs no geometry revision.
+    assert!(load(&sources).is_ok());
+    // The old digest of an empty model contained only its skin flag.
+    sources
+        .models
+        .insert("wall".into(), Sha256::digest([0]).into());
+    assert!(load(&sources).is_err());
+    sources.record("wall".into(), &model);
+    assert!(load(&sources).is_ok());
 }
