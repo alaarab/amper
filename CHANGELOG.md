@@ -130,6 +130,8 @@ change a JSON key.
 - Rich text is sharp again when its rectangle or scroll position is not on a whole pixel.
 - A render target that is submitted once is drawn in the next frame that is drawn, also if the window was hidden or
   the renderer not ready, and its picture survives a change of the quality.
+- A download of an update waits half a second for the install's lock. A program that started at the wrong moment could
+  make it fail as if another copy were updating.
 
 ## [0.3.26] - 2026-12-26
 

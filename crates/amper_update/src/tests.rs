@@ -1,5 +1,8 @@
 use crate::{
-    swap::{JOURNAL, Recovered, Repair, Swap, lock, repair, take_name, undo_waiting, unprotected},
+    swap::{
+        BRIEF_TRIES, JOURNAL, Recovered, Repair, Swap, lock, repair, take_name, undo_waiting,
+        unprotected,
+    },
     *,
 };
 use std::{
@@ -1025,12 +1028,41 @@ fn a_file_that_cannot_be_read_stops_the_repair_and_changes_nothing() {
     assert_eq!(install.read("a.pak"), "a1");
 }
 
+/// A program that starts while a step ends holds the lock a moment longer.
+#[test]
+fn a_download_waits_for_a_lock_that_is_about_to_go() {
+    let (v1, _) = release(&[("data", "one")], "v1");
+    let (v2, remote) = release(&[("data", "two")], "v2");
+    let v2 = Release::new(&v2.0);
+    let install = Dir::new();
+    let dir = &install.0;
+    update(dir, &v1.0).unwrap();
+    let plan = plan(dir, &remote).unwrap();
+    for resumable in [false, true] {
+        let held = lock(dir, BRIEF_TRIES).unwrap();
+        let holder = std::thread::spawn(move || {
+            // wall-clock: longer than one try, shorter than all of them
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            drop(held);
+        });
+        let result = if resumable {
+            let mut fetch = fetch_from(&v2);
+            let mut fetch = |entry: &FileEntry, _: u64, out: &mut dyn Write| fetch(entry, out);
+            download_resumable(dir, &plan, &mut fetch, &mut |_| {})
+        } else {
+            download(dir, &plan, &mut fetch_from(&v2), &mut |_| {})
+        };
+        holder.join().unwrap();
+        result.unwrap();
+    }
+}
+
 #[test]
 fn two_copies_of_the_game_leave_each_others_update_alone() {
     let (install, (_, v2), old_plan) = interrupted_before_the_program();
     let dir = &install.0;
     // The first copy still works on it, and then waits to be replaced.
-    let held = lock(dir, 0).unwrap();
+    let held = lock(dir, BRIEF_TRIES).unwrap();
     assert_eq!(lock(dir, 0).unwrap_err().kind(), io::ErrorKind::WouldBlock);
     cleanup(dir);
     drop(held);
@@ -1041,7 +1073,7 @@ fn two_copies_of_the_game_leave_each_others_update_alone() {
     // One that is half done, with nothing waiting, would be undone if the lock did not hold.
     let (half, _, _) = interrupted_before_the_program();
     fs::remove_file(half.0.join("game.exe.update-new")).unwrap();
-    let held = lock(&half.0, 0).unwrap();
+    let held = lock(&half.0, BRIEF_TRIES).unwrap();
     cleanup(&half.0);
     assert_eq!(half.read("a.pak"), "a2");
     drop(held);
