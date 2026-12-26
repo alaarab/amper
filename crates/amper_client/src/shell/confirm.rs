@@ -1,6 +1,10 @@
 //! The display change rules: apply, defer while the renderer warms, keep, and revert on timeout.
 
-use crate::{Error, clock::Instant, settings::DisplaySettings};
+use crate::{
+    Error,
+    clock::Instant,
+    settings::{DisplaySettings, WindowSession},
+};
 use std::time::Duration;
 
 /// How long an applied display change waits for the player to keep it.
@@ -234,7 +238,19 @@ impl DisplayConfirm {
         // A same-frame mode edit must protect the requested geometry from a late refusal.
         let request = self.request(runtime, game);
         #[cfg(not(target_arch = "wasm32"))]
-        let save = given.is_some_and(|size| self.size_refused(runtime.requested_display(), size));
+        let save = given.is_some_and(|size| {
+            let asked = self.applied.clone();
+            let save = self.size_refused(runtime.requested_display(), size);
+            if let Some(window) = WindowSession::active() {
+                let mut window = window.borrow_mut();
+                if save {
+                    window.confirmed.fitted(&asked, &self.applied);
+                } else {
+                    window.preview(&asked, &self.applied);
+                }
+            }
+            save
+        });
         #[cfg(target_arch = "wasm32")]
         let save = {
             let _ = given;
@@ -298,6 +314,9 @@ impl DisplayConfirm {
                 return false;
             }
             host.release_video();
+            if let Some(window) = WindowSession::active() {
+                window.borrow_mut().finish(false);
+            }
             self.missing_since = None;
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -315,8 +334,13 @@ impl DisplayConfirm {
         runtime: &mut crate::app::Runtime<G>,
         kept: bool,
     ) {
-        if self.until.is_none() && !self.waiting && runtime.video_pending.take().is_some() && kept {
-            runtime.video_kept = true;
+        if self.until.is_none() && !self.waiting {
+            if let Some(window) = WindowSession::active() {
+                window.borrow_mut().finish(kept);
+            }
+            if runtime.video_pending.take().is_some() && kept {
+                runtime.video_kept = true;
+            }
         }
         runtime.publish_confirmed(
             &self.confirmed,
@@ -1062,7 +1086,7 @@ mod tests {
         assert!(!tracker.waiting());
         assert_eq!(tracker.refused([960, 540], 1., now + 2 * SECOND), None);
         // A later scale-factor event can independently rearm the size tracker.
-        tracker.scale_changed(now + 3 * SECOND);
+        tracker.scale_changed(false, now + 3 * SECOND);
         let given = tracker.refused([960, 540], 1., now + 4 * SECOND).unwrap();
         assert!(!state.size_refused(&mut host.requested, given));
         assert_eq!(state.applied().resolution.unwrap().width, 960);
@@ -1348,6 +1372,28 @@ mod tests {
         };
         // wall-clock: epoch, the base the tests add their own times to
         (DisplayConfirm::new(display), host, Instant::now())
+    }
+
+    #[test]
+    fn a_game_takeover_discards_the_pages_pending_mode_choice() {
+        let (mut state, mut host, now) = start(true);
+        let chosen = DisplaySettings {
+            window_mode: WindowMode::Exclusive,
+            ..Default::default()
+        };
+        let session = WindowSession::open("game", &chosen, state.confirmed());
+        assert!(session.borrow_mut().accept(false, true));
+        let game = DisplayRequest::Game {
+            keep: true,
+            revert: false,
+            takeover: true,
+        };
+        assert!(state.dispatch(&mut host, game, now));
+        session.borrow_mut().finish(true);
+        assert_eq!(
+            session.borrow().confirmed.chosen_display(state.confirmed()),
+            chosen
+        );
     }
 
     /// A display that differs from the default one, which is borderless.

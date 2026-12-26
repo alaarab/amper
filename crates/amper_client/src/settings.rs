@@ -7,6 +7,10 @@ use crate::{
     shell::{PresentMode, WindowMode},
 };
 use serde::{Deserialize, Serialize};
+use std::{
+    cell::RefCell,
+    rc::{Rc, Weak},
+};
 
 /// Persisted client settings, grouped by area. The shell loads it at startup, applies display
 /// changes live and saves it when the user confirms; `game` is free-form per-game storage.
@@ -31,6 +35,138 @@ pub struct Settings {
     /// Native only: disables the persistent Vulkan pipeline and DX12 shader caches until restart.
     #[cfg(not(target_arch = "wasm32"))]
     pub disable_pipeline_cache: bool,
+}
+
+/// The part of the display settings that the outputs and the window system can overrule.
+#[derive(Clone, Debug, PartialEq)]
+struct WindowPart {
+    monitor: (Option<usize>, Option<String>),
+    /// One without the other would mean something else.
+    mode: (WindowMode, Option<Resolution>),
+}
+
+impl WindowPart {
+    fn of(display: &DisplaySettings) -> Self {
+        Self {
+            monitor: (display.monitor, display.monitor_name.clone()),
+            mode: (display.window_mode, display.resolution),
+        }
+    }
+}
+
+// The event loop owns the session. A callback saving the same key can find it even
+// after replacing its settings. A closed window leaves no preferences behind.
+thread_local! {
+    static WINDOW: RefCell<Weak<RefCell<WindowSession>>> = const { RefCell::new(Weak::new()) };
+}
+
+pub(crate) struct WindowSession {
+    key: &'static str,
+    pub(crate) confirmed: WindowChoice,
+    trial: Option<WindowChoice>,
+}
+
+impl WindowSession {
+    pub(crate) fn open(
+        key: &'static str,
+        asked: &DisplaySettings,
+        used: &DisplaySettings,
+    ) -> Rc<RefCell<Self>> {
+        let window = Rc::new(RefCell::new(Self {
+            key,
+            confirmed: WindowChoice::new(asked, used),
+            trial: None,
+        }));
+        WINDOW.set(Rc::downgrade(&window));
+        window
+    }
+
+    pub(crate) fn active() -> Option<Rc<RefCell<Self>>> {
+        WINDOW.with_borrow(Weak::upgrade)
+    }
+
+    pub(crate) fn missing_monitor(&self) -> bool {
+        self.confirmed.chosen.monitor.0.is_some() && self.confirmed.used.monitor.0.is_none()
+    }
+
+    // Cycling back to the live value is an explicit choice too.
+    pub(crate) fn accept(&mut self, monitor: bool, mode: bool) -> bool {
+        let mut choice = self.confirmed.clone();
+        if monitor {
+            choice.chosen.monitor.clone_from(&choice.used.monitor);
+        }
+        if mode {
+            choice.chosen.mode = choice.used.mode;
+        }
+        if choice.chosen == self.confirmed.chosen {
+            return false;
+        }
+        self.trial = Some(choice);
+        true
+    }
+
+    pub(crate) fn preview(&mut self, asked: &DisplaySettings, used: &DisplaySettings) {
+        self.trial
+            .get_or_insert_with(|| self.confirmed.clone())
+            .fitted(asked, used);
+    }
+
+    pub(crate) fn finish(&mut self, kept: bool) {
+        if let Some(trial) = self.trial.take()
+            && kept
+        {
+            self.confirmed = trial;
+        }
+    }
+}
+
+/// What the player chose and what is in use for it.
+#[derive(Clone)]
+pub(crate) struct WindowChoice {
+    chosen: WindowPart,
+    used: WindowPart,
+}
+
+impl WindowChoice {
+    fn new(asked: &DisplaySettings, used: &DisplaySettings) -> Self {
+        let mut chosen = WindowPart::of(asked);
+        let used = WindowPart::of(used);
+        if used.monitor.0.is_some() {
+            chosen.monitor.0 = used.monitor.0;
+            // Duplicate names need the index now, but the name can be unique next time.
+            if used.monitor.1.is_some() {
+                chosen.monitor.1.clone_from(&used.monitor.1);
+            }
+        }
+        Self { chosen, used }
+    }
+
+    pub(crate) fn fitted(&mut self, asked: &DisplaySettings, used: &DisplaySettings) {
+        *self = Self::new(&self.chosen_display(asked), used);
+    }
+
+    pub(crate) fn chosen_display(&self, display: &DisplaySettings) -> DisplaySettings {
+        let mut saved = display.clone();
+        let part = WindowPart::of(display);
+        if part.monitor == self.used.monitor {
+            (saved.monitor, saved.monitor_name) = self.chosen.monitor.clone();
+        }
+        if part.mode == self.used.mode {
+            (saved.window_mode, saved.resolution) = self.chosen.mode;
+        }
+        saved
+    }
+
+    fn saved(&mut self, display: &DisplaySettings) {
+        let part = WindowPart::of(display);
+        if part.monitor != self.used.monitor {
+            self.chosen.monitor.clone_from(&part.monitor);
+            self.used.monitor = part.monitor;
+        }
+        if part.mode != self.used.mode {
+            (self.chosen.mode, self.used.mode) = (part.mode, part.mode);
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -180,6 +316,10 @@ impl Default for Resolution {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(from = "SavedDisplay")]
 /// Requested window, presentation and scene quality preferences.
+///
+/// While the game runs, the output, window mode and resolution are the ones in use. When the shell
+/// has to use others than the player chose, for example because a monitor is missing, a save still
+/// writes what the player chose.
 pub struct DisplaySettings {
     /// Graphics API preference at device startup.
     pub backend: Backend,
@@ -768,18 +908,9 @@ impl Settings {
         key: &str,
         migrate: impl FnOnce(&serde_json::Value, &mut Self),
     ) -> Result<Self, Error> {
-        let Some(data) = read(key)? else {
+        let Some(data) = read(key, true)? else {
             return Ok(Self::default());
         };
-        #[cfg(not(target_arch = "wasm32"))]
-        if backup_suffix(&data) == "bad"
-            && let Ok(Some(backup)) = read_beside(key, "settings.json.bak")
-            && backup_suffix(&backup) == "bak"
-        {
-            // A power cut can leave the file empty or cut short. The save before it is whole.
-            log::warn!("settings are damaged, using the save before them");
-            return Self::parse_with(&backup, migrate);
-        }
         Self::parse_with(&data, migrate)
     }
 
@@ -970,7 +1101,7 @@ impl Settings {
     ///
     /// Reports invalid settings, key, serialization or storage failures.
     pub fn save(&self, key: &str) -> Result<(), Error> {
-        let previous = read(key).ok().flatten();
+        let previous = read(key, false).ok().flatten();
         let marked = previous.as_deref().is_some_and(Self::video_marked);
         // An ordinary save can preserve an existing Video choice, but cannot
         // submit a different extended scale just because the key is marked.
@@ -983,7 +1114,7 @@ impl Settings {
                 self.display.validate()?;
             }
         }
-        write(key, &self.encode(marked)?)
+        self.persist(key, marked)
     }
 
     fn video_marked(data: &str) -> bool {
@@ -995,12 +1126,23 @@ impl Settings {
     // The shell already validated the confirmed scale, even if the file now differs.
     pub(crate) fn save_confirmed(&self, key: &str, video_kept: bool) -> Result<(), Error> {
         let marked = video_kept
-            || read(key)
+            || read(key, false)
                 .ok()
                 .flatten()
                 .as_deref()
                 .is_some_and(Self::video_marked);
-        write(key, &self.encode(marked)?)
+        self.persist(key, marked)
+    }
+
+    fn persist(&self, key: &str, marked: bool) -> Result<(), Error> {
+        let Some(window) = WindowSession::active().filter(|w| w.borrow().key == key) else {
+            return write(key, &self.encode(marked)?);
+        };
+        let mut saved = self.clone();
+        saved.display = window.borrow().confirmed.chosen_display(&self.display);
+        write(key, &saved.encode(marked)?)?;
+        window.borrow_mut().confirmed.saved(&self.display);
+        Ok(())
     }
 
     fn encode(&self, marked: bool) -> Result<String, Error> {
@@ -1165,12 +1307,33 @@ pub fn data_local_dir() -> Option<std::path::PathBuf> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn read(key: &str) -> Result<Option<String>, Error> {
-    match std::fs::read_to_string(settings_path(key)?) {
-        Ok(value) => Ok(Some(value)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e.into()),
+fn read(key: &str, repair: bool) -> Result<Option<String>, Error> {
+    let path = settings_path(key)?;
+    let data = match std::fs::read(&path) {
+        Ok(value) => String::from_utf8(value),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    // Save validation still needs the last valid Video profile if startup could not repair it.
+    if !data
+        .as_deref()
+        .is_ok_and(|text| backup_suffix(text) == "bak")
+        && let Ok(Some(backup)) = read_beside(key, "settings.json.bak")
+        && backup_suffix(&backup) == "bak"
+    {
+        if repair {
+            log::warn!("settings are damaged, using the save before them");
+            let damaged = match &data {
+                Ok(text) => text.as_bytes(),
+                Err(error) => error.as_bytes(),
+            };
+            if let Err(error) = write_file_if(&path, &backup, Some(damaged)) {
+                log::warn!("could not replace the damaged settings: {error}");
+            }
+        }
+        return Ok(Some(backup));
     }
+    Ok(Some(data?))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1180,6 +1343,11 @@ fn write(key: &str, value: &str) -> Result<(), Error> {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn write_file(path: &std::path::Path, value: &str) -> Result<(), Error> {
+    write_file_if(path, value, None)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn write_file_if(path: &std::path::Path, value: &str, damaged: Option<&[u8]>) -> Result<(), Error> {
     use std::{fs, io::ErrorKind};
     static WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _guard = WRITE_LOCK
@@ -1191,6 +1359,10 @@ fn write_file(path: &std::path::Path, value: &str) -> Result<(), Error> {
         Err(error) if error.kind() == ErrorKind::NotFound => None,
         Err(error) => return Err(error.into()),
     };
+    // Another copy may have saved after we read the damaged file.
+    if damaged.is_some() && previous.as_deref() != damaged {
+        return Ok(());
+    }
     fs::create_dir_all(path.parent().expect("settings path has a parent"))?;
     if let Some(previous) = previous {
         let text = std::str::from_utf8(&previous).ok();
@@ -1258,7 +1430,7 @@ fn storage() -> Result<web_sys::Storage, Error> {
 }
 
 #[cfg(target_arch = "wasm32")]
-fn read(key: &str) -> Result<Option<String>, Error> {
+fn read(key: &str, _repair: bool) -> Result<Option<String>, Error> {
     storage()?
         .get_item(valid_key(key)?)
         .map_err(|error| format!("reading localStorage: {error:?}").into())
@@ -1549,6 +1721,25 @@ mod tests {
     }
 
     #[test]
+    fn repair_leaves_a_changed_primary_and_its_backup_alone() -> Result<(), Error> {
+        use std::fs;
+        let dir = std::env::temp_dir().join(format!("settings-repair-{}", std::process::id()));
+        let path = dir.join("settings.json");
+        fs::create_dir_all(&dir)?;
+        let backup = path.with_extension("json.bak");
+        fs::write(&backup, "{}")?;
+        let damaged = b"{";
+        fs::write(&path, damaged)?;
+        let newer = r#"{"audio":{"master":0.25}}"#;
+        fs::write(&path, newer)?;
+        write_file_if(&path, "{}", Some(damaged))?;
+        assert_eq!(fs::read_to_string(&path)?, newer);
+        assert_eq!(fs::read_to_string(backup)?, "{}");
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
     fn damaged_settings_fall_back_to_the_save_before_them() -> Result<(), Error> {
         use std::fs;
         let config =
@@ -1560,15 +1751,299 @@ mod tests {
         settings.audio.master = 0.5;
         settings.save("game")?;
         let path = settings_path("game")?;
-        for damaged in ["", "{\"audio\": {\"mas", "\0\0\0\0"] {
+        for damaged in [
+            &b""[..],
+            b"{\"audio\": {\"mas",
+            b"\0\0\0\0",
+            b"\xff\xfe",
+            b"{\"game\":{\"name\":\"bad\xff\"}}",
+        ] {
             fs::write(&path, damaged)?;
             assert_eq!(Settings::load("game")?.audio.master, 0.25, "{damaged:?}");
+            assert_eq!(fs::read(path.with_extension("json.bad"))?, damaged);
         }
         // Without a backup it is still reported.
+        fs::write(&path, "")?;
         fs::remove_file(path.with_extension("json.bak"))?;
         assert!(Settings::load("game").is_err());
         TEST_CONFIG.set(None);
         fs::remove_dir_all(config)?;
+        Ok(())
+    }
+
+    #[test]
+    fn settings_from_a_backup_can_be_saved_with_a_render_scale_of_the_video_page()
+    -> Result<(), Error> {
+        use std::fs;
+        let config =
+            std::env::temp_dir().join(format!("amper-settings-scale-{}", std::process::id()));
+        TEST_CONFIG.set(Some(config.clone()));
+        let mut settings = Settings::default();
+        settings.display.render_scale = Some(1.5);
+        settings.display.quality.scale_range = [0.5, 2.0];
+        settings.save_confirmed("game", true)?;
+        settings.audio.master = 0.5;
+        settings.save_confirmed("game", false)?;
+        fs::write(settings_path("game")?, "")?;
+        let mut settings = Settings::load("game")?;
+        assert_eq!(settings.display.render_scale, Some(1.5));
+        settings.audio.master = 0.25;
+        settings.save_confirmed("game", false)?;
+        assert_eq!(Settings::load("game")?, settings);
+        TEST_CONFIG.set(None);
+        fs::remove_dir_all(config)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_repair_still_allows_saving_the_recovered_scale() -> Result<(), Error> {
+        use std::fs;
+        let config = std::env::temp_dir().join(format!("settings-retry-{}", std::process::id()));
+        TEST_CONFIG.set(Some(config.clone()));
+        let mut settings = Settings::default();
+        settings.display.render_scale = Some(1.5);
+        settings.display.quality.scale_range = [0.5, 2.0];
+        for key in ["direct", "confirmed"] {
+            settings.save_confirmed(key, true)?;
+            let path = settings_path(key)?;
+            fs::copy(&path, path.with_extension("json.bak"))?;
+            fs::write(&path, "{")?;
+            let blocked = path.with_extension("json.bad");
+            fs::create_dir(&blocked)?;
+            let mut recovered = Settings::load(key)?;
+            assert_eq!(recovered, settings);
+            assert_eq!(fs::read_to_string(&path)?, "{");
+            fs::remove_dir(&blocked)?;
+            recovered.audio.master = 0.25;
+            if key == "direct" {
+                recovered.display.render_scale = Some(1.75);
+                assert!(recovered.save(key).is_err());
+                recovered.display.render_scale = Some(1.5);
+                recovered.save(key)?;
+            } else {
+                recovered.save_confirmed(key, false)?;
+            }
+            assert_eq!(Settings::load(key)?, recovered);
+        }
+        TEST_CONFIG.set(None);
+        fs::remove_dir_all(config)?;
+        Ok(())
+    }
+
+    #[test]
+    fn replacing_settings_and_saving_directly_keep_the_latest_choice() -> Result<(), Error> {
+        let config = std::env::temp_dir().join(format!("settings-choice-{}", std::process::id()));
+        TEST_CONFIG.set(Some(config.clone()));
+        let asked = DisplaySettings {
+            window_mode: WindowMode::Exclusive,
+            ..Default::default()
+        };
+        let used = DisplaySettings {
+            window_mode: WindowMode::Borderless,
+            ..Default::default()
+        };
+        let window = WindowSession::open("game", &asked, &used);
+        let mut settings = Settings {
+            display: used.clone(),
+            debug_view: Default::default(),
+            audio: Default::default(),
+            input: Default::default(),
+            ui: Default::default(),
+            accessibility: Default::default(),
+            game: Default::default(),
+            disable_pipeline_cache: false,
+        };
+        settings.save_confirmed("game", false)?;
+        assert_eq!(Settings::load("game")?.display, asked);
+        settings.save("other")?;
+        assert_eq!(Settings::load("other")?.display, used);
+        for mode in [WindowMode::Windowed, WindowMode::Borderless] {
+            settings.display.window_mode = mode;
+            settings.save("game")?;
+            assert_eq!(Settings::load("game")?.display.window_mode, mode);
+        }
+        drop(window);
+        assert!(WindowSession::active().is_none());
+        // A direct edit can also select the original request before returning to the fallback.
+        let _window = WindowSession::open("game", &asked, &used);
+        settings.display.clone_from(&asked);
+        settings.save("game")?;
+        settings.display.clone_from(&used);
+        settings.save("game")?;
+        assert_eq!(Settings::load("game")?.display, used);
+        TEST_CONFIG.set(None);
+        std::fs::remove_dir_all(config)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_monitor_trial_only_changes_the_saved_fit_on_keep() -> Result<(), Error> {
+        let config = std::env::temp_dir().join(format!("settings-preview-{}", std::process::id()));
+        TEST_CONFIG.set(Some(config.clone()));
+        let windowed = |width, height, monitor| DisplaySettings {
+            window_mode: WindowMode::Windowed,
+            resolution: Some(Resolution {
+                width,
+                height,
+                refresh_millihz: None,
+            }),
+            monitor,
+            ..Default::default()
+        };
+        let chosen = windowed(2560, 1440, None);
+        let mut settings = Settings {
+            display: windowed(1920, 1080, None),
+            ..Default::default()
+        };
+        let session = WindowSession::open("game", &chosen, &settings.display);
+        let asked = windowed(1920, 1080, Some(1));
+        let trial = windowed(1280, 720, Some(1));
+        for keep in [false, true] {
+            session.borrow_mut().preview(&asked, &trial);
+            settings.save("game")?;
+            assert_eq!(Settings::load("game")?.display, chosen);
+            session.borrow_mut().finish(keep);
+            if keep {
+                settings.display.clone_from(&trial);
+            }
+            settings.save_confirmed("game", false)?;
+            assert_eq!(
+                Settings::load("game")?.display,
+                windowed(2560, 1440, settings.display.monitor)
+            );
+        }
+        TEST_CONFIG.set(None);
+        std::fs::remove_dir_all(config)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_temporary_duplicate_keeps_the_saved_monitor_name() {
+        use crate::shell::{DisplayOutput, outputs::fit};
+        let panel = DisplayOutput {
+            name: Some("Panel".into()),
+            ..Default::default()
+        };
+        let chosen = DisplaySettings {
+            monitor: Some(1),
+            monitor_name: panel.name.clone(),
+            ..Default::default()
+        };
+        let used = fit(&chosen, &[panel.clone(), panel.clone()], Some(0), true).display;
+        let choice = WindowChoice::new(&chosen, &used);
+        let saved = choice.chosen_display(&used);
+        assert_eq!(saved, chosen);
+        let later = [panel, DisplayOutput::default()];
+        assert_eq!(fit(&saved, &later, Some(1), true).monitor, Some(0));
+    }
+
+    #[test]
+    fn a_start_without_the_chosen_monitor_does_not_change_the_saved_choice() -> Result<(), Error> {
+        use crate::shell::{DisplayOutput, outputs::fit};
+        let output = |name: &str, x: i32, size: [u32; 2]| DisplayOutput {
+            name: Some(name.into()),
+            position: [x, 0],
+            size,
+            ..Default::default()
+        };
+        let laptop = [output("Laptop", 0, [1920, 1080])];
+        let desk = [
+            output("Desk", 0, [3840, 2160]),
+            output("Laptop", 3840, [1920, 1080]),
+        ];
+        let size = |width, height| {
+            Some(Resolution {
+                width,
+                height,
+                refresh_millihz: None,
+            })
+        };
+        let written =
+            |settings: &Settings, choice: &WindowChoice| -> Result<DisplaySettings, Error> {
+                let mut saved = settings.clone();
+                saved.display = choice.chosen_display(&settings.display);
+                Ok(Settings::parse(&saved.encode(false)?)?.display)
+            };
+        for (mode, resolution) in [
+            (WindowMode::Windowed, size(2560, 1440)),
+            // The outputs above list no modes, so exclusive fullscreen becomes borderless.
+            (WindowMode::Exclusive, size(3840, 2160)),
+        ] {
+            let mut settings = Settings::default();
+            let chosen = DisplaySettings {
+                window_mode: mode,
+                monitor: Some(1),
+                monitor_name: Some("Desk".into()),
+                resolution,
+                ..Default::default()
+            };
+            let used = fit(&chosen, &laptop, Some(0), true).display;
+            assert_eq!(used.monitor, None);
+            let mut choice = WindowChoice::new(&chosen, &used);
+            settings.display = used;
+            // The volume, then another display setting.
+            settings.audio.master = 0.5;
+            assert_eq!(written(&settings, &choice)?, chosen);
+            settings.display.frame_latency = 2;
+            choice.saved(&settings.display);
+            let kept = written(&settings, &choice)?;
+            assert_eq!(kept.frame_latency, 2);
+            assert_eq!(WindowPart::of(&kept), WindowPart::of(&chosen));
+
+            // Back at the desk the output is found by its name, and the file gets its new index.
+            let mut later = Settings::default();
+            let found = fit(&kept, &desk, Some(1), true).display;
+            assert_eq!(found.monitor, Some(0));
+            let returned = WindowChoice::new(&kept, &found);
+            later.display = found;
+            assert_eq!(written(&later, &returned)?.monitor, Some(0));
+            assert_eq!(written(&later, &returned)?.window_mode, mode);
+
+            // A size the player picks on the laptop is saved. The output stays theirs.
+            let asked = DisplaySettings {
+                window_mode: WindowMode::Windowed,
+                resolution: size(1280, 720),
+                ..settings.display.clone()
+            };
+            let used = fit(&asked, &laptop, Some(0), true).display;
+            choice.fitted(&asked, &used);
+            settings.display = used;
+            choice.saved(&settings.display);
+            let kept = written(&settings, &choice)?;
+            assert_eq!(kept.resolution, size(1280, 720));
+            assert_eq!(kept.window_mode, WindowMode::Windowed);
+            assert_eq!(kept.monitor_name.as_deref(), Some("Desk"));
+            // Going back to what was in use before is a choice as well.
+            settings.display.window_mode = WindowMode::Borderless;
+            settings.display.resolution = None;
+            choice.saved(&settings.display);
+            assert_eq!(
+                written(&settings, &choice)?.window_mode,
+                WindowMode::Borderless
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_size_the_window_system_gave_is_used_but_not_saved() -> Result<(), Error> {
+        let mut settings = Settings::default();
+        settings.display.resolution = Some(Resolution::default());
+        let asked = settings.display.clone();
+        let mut choice = WindowChoice::new(&asked, &asked);
+        settings.display.resolution = Some(Resolution {
+            width: 1900,
+            height: 1000,
+            refresh_millihz: None,
+        });
+        let given = settings.display.clone();
+        choice.fitted(&asked, &given);
+        choice.saved(&given);
+        let mut persisted = settings.clone();
+        persisted.display = choice.chosen_display(&given);
+        let saved = Settings::parse(&persisted.encode(false)?)?.display;
+        assert_eq!(saved.resolution, asked.resolution);
+        assert_eq!(settings.display, given);
         Ok(())
     }
 
@@ -1583,7 +2058,12 @@ mod tests {
             path.with_extension("json.bad"),
             path.with_extension("json.bak"),
         );
-        for truncated in [&br#"{"audio": {"master": 0.4"#[..], b"[1, 2]", b"\xff\xfe"] {
+        for truncated in [
+            &br#"{"audio": {"master": 0.4"#[..],
+            b"[1, 2]",
+            b"\xff\xfe",
+            b"{\"game\":{\"name\":\"bad\xff\"}}",
+        ] {
             fs::write(&path, truncated)?;
             let _ = fs::remove_file(&bak);
             assert!(

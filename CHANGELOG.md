@@ -181,6 +181,15 @@ a phone. Tests check the counts of render passes, draws, uploads and bytes.
 
 ### Fixed
 
+- Starting with a missing monitor, a smaller window or unavailable fullscreen keeps the display the player chose, and
+  the game returns to it once it is possible again. Applying another choice in Video replaces it, also when that is
+  what the game already uses.
+- A window made smaller to fit a monitor opens at its chosen size again unless the player resized it.
+- A maximized window moving to a monitor with another scale now takes its new size without reporting a refusal.
+- Text that is not valid UTF-8 in the settings file now counts as damage, and the save before it is used. The damaged
+  file is kept as `settings.json.bad`, and the player can save again afterwards.
+- Screen edits reload at the usual speed while play is paused or slowed.
+- A cue can use an effect or a newly added impact preset saved in the same frame.
 - On Windows, macOS and Linux sound returns after the last sound device was unplugged or switched off, for example a
   monitor that slept, and after a device that another program held becomes free. The game stayed silent until it was
   started again. Loops and music go on from their place. A one-shot that was playing goes on too if a device plays

@@ -863,6 +863,9 @@ pub(crate) struct Runtime<G> {
     /// The UI reload failures last logged, so the same failure is not logged on every retry.
     #[cfg(all(feature = "dev", not(target_arch = "wasm32")))]
     ui_failures: Vec<(String, String)>,
+    /// Times the wait for a saved UI file, which also ends while the game's time is paused.
+    #[cfg(all(feature = "dev", not(target_arch = "wasm32")))]
+    ui_clock: crate::clock::Instant,
 }
 
 // Keep the game factory's by-value result out of the runtime constructor's frame.
@@ -1059,6 +1062,8 @@ impl<G: Game> Runtime<G> {
             scene_growth_reported: false,
             #[cfg(all(feature = "dev", not(target_arch = "wasm32")))]
             ui_failures: Vec::new(),
+            #[cfg(all(feature = "dev", not(target_arch = "wasm32")))]
+            ui_clock: crate::clock::Instant::now(),
         }))
     }
 
@@ -1155,38 +1160,22 @@ impl<G: Game> Runtime<G> {
         #[cfg(all(debug_assertions, feature = "dev", not(target_arch = "wasm32")))]
         let watching = self.assets.watching_assets();
         #[cfg(all(debug_assertions, feature = "dev", not(target_arch = "wasm32")))]
-        let mut changed = Vec::new();
+        let (mut changed, mut data) = (Vec::new(), Vec::new());
+        #[cfg(all(feature = "dev", not(target_arch = "wasm32")))]
+        let ui_now = self.ui_clock.elapsed().as_secs_f64();
         let forward = |event: AssetEvent| {
             #[cfg(all(debug_assertions, feature = "dev", not(target_arch = "wasm32")))]
             match &event {
                 AssetEvent::FileChanged(path) if watching => {
                     changed.push(path.clone());
                 }
-                AssetEvent::DataChanged(path) => {
-                    let result = std::fs::read(path).map_err(Error::from).and_then(|bytes| {
-                        if self.cues.watched.as_ref() == Some(path) {
-                            self.cues.load(&bytes, &self.vfx, &self.audio, &self.feel)
-                        } else if self.feel.watched.as_ref() == Some(path) {
-                            self.feel.load(&bytes, &self.vfx, &self.audio, &self.cues)
-                        } else {
-                            self.game.reload_data(path, &bytes)
-                        }
-                    });
-                    if let Err(error) = &result {
-                        log::warn!("data {}: {error}", path.display());
-                    }
-                    let name = path.file_name().unwrap_or(path.as_os_str());
-                    self.ui.data_reloaded(
-                        &name.to_string_lossy(),
-                        result.err().map(|e| e.to_string()),
-                    );
-                }
+                AssetEvent::DataChanged(path) => data.push(path.clone()),
                 AssetEvent::WatchError(error) => log::warn!("asset watcher: {error}"),
                 _ => {}
             }
             #[cfg(all(feature = "dev", not(target_arch = "wasm32")))]
             if let AssetEvent::FileChanged(path) = &event {
-                self.ui.file_changed(path, time.now);
+                self.ui.file_changed(path, ui_now);
                 // The renderer also watches file-backed material textures.
                 #[cfg(debug_assertions)]
                 if !watching {
@@ -1216,12 +1205,13 @@ impl<G: Game> Runtime<G> {
                     log::warn!("recipes {}: {error}", path.display());
                 }
             }
+            self.reload_data(&data);
         }
         self.anim.sync_assets(&self.assets, |id, error| {
             log::warn!("animation model {}: {error}", id.0);
         });
         #[cfg(all(feature = "dev", not(target_arch = "wasm32")))]
-        self.reload_ui(time.now);
+        self.reload_ui(ui_now);
         self.timelines.begin_at(time.now);
         phase(&mut span, 1);
         if options.script.is_none() {
@@ -1660,6 +1650,42 @@ impl<G: Game> Runtime<G> {
             traces.finish(span);
         }
         result.map(|_| ())
+    }
+
+    /// Loads the data files saved since the last frame. It runs after the recipes, which cues and
+    /// impact presets name.
+    #[cfg(all(debug_assertions, feature = "dev", not(target_arch = "wasm32")))]
+    fn reload_data(&mut self, paths: &[std::path::PathBuf]) {
+        let mut results: Vec<_> = paths.iter().map(|path| self.reload_file(path)).collect();
+        // Cues and impact presets name each other, and either file can come first.
+        for (path, result) in paths.iter().zip(&mut results) {
+            let named = [&self.cues.watched, &self.feel.watched].map(|file| file.as_ref());
+            if result.is_err() && named.contains(&Some(path)) {
+                *result = self.reload_file(path);
+            }
+        }
+        for (path, result) in paths.iter().zip(results) {
+            if let Err(error) = &result {
+                log::warn!("data {}: {error}", path.display());
+            }
+            let name = path.file_name().unwrap_or(path.as_os_str());
+            self.ui.data_reloaded(
+                &name.to_string_lossy(),
+                result.err().map(|error| error.to_string()),
+            );
+        }
+    }
+
+    #[cfg(all(debug_assertions, feature = "dev", not(target_arch = "wasm32")))]
+    fn reload_file(&mut self, path: &std::path::Path) -> Result<(), Error> {
+        let bytes = std::fs::read(path)?;
+        if self.cues.watched.as_deref() == Some(path) {
+            self.cues.load(&bytes, &self.vfx, &self.audio, &self.feel)
+        } else if self.feel.watched.as_deref() == Some(path) {
+            self.feel.load(&bytes, &self.vfx, &self.audio, &self.cues)
+        } else {
+            self.game.reload_data(path, &bytes)
+        }
     }
 
     /// Rebuilds the screens whose files changed and settled, and logs the outcome: a failure

@@ -71,6 +71,18 @@ that order. Closing before the first scene leaves direct saves on disk.
    maximized state the player left, on a connected output, unless the settings have since
    chosen another size or output. The engine keeps this in `window.json` next to the
    settings, so `resolution` still holds what the player chose, not what they dragged to.
+   If a start has to use another monitor, a smaller window or borderless instead of exclusive,
+   the page and `settings.display` show what is in use, and the file keeps the player's choice.
+   The shell remembers the choice even if you replace `cx.settings` with a new value
+   containing the same display. A direct save from a callback using the same key
+   updates the choice for each window setting you change. A fresh `Settings::load`
+   reads the saved choice. Monitors with the same name use the saved index as a
+   tie-breaker and keep the name for later starts.
+   To keep a fallback, cycle the control back to Auto or Borderless and select Apply.
+   Reset also selects the defaults for these controls where the page lets you edit them.
+   When a larger window fits again it opens at the chosen size, unless you dragged it
+   to another size in the meantime.
+   A maximized window follows the new monitor's scale without requesting its old pixel size.
    Only a new window mode, resolution or monitor moves or resizes a window. Every other
    change leaves it as it is.
    A game does not have to save dragged sizes itself. On Wayland the window system controls placement and
@@ -163,6 +175,12 @@ Window and presentation changes still go through the normal game trial.
 
 ## Saved settings
 
+On native platforms a damaged `settings.json` can be recovered from `settings.json.bak`.
+This includes invalid UTF-8 inside a string. Before replacing the file the shell
+checks that it still contains the same damaged bytes and keeps them in `settings.json.bad`.
+If storage is temporarily unwritable, the next save can still use the recovered
+Video profile, including a manual scale above 100%.
+
 If a save names a `display.preset` and omits `display.quality`, both
 `Settings::load` and direct Serde deserialization use that preset's options.
 For a partial block, `Settings::load` fills gaps from the preset, while
@@ -173,9 +191,10 @@ and `Game::shell_event` holds the last confirmed preferences. The preview
 and any fallback window stay private to the shell. Read `cx.display.applied`
 for the fitted monitor, mode and framebuffer. The monitor is the output
 chosen by the fitter. The window system may place the window elsewhere.
-You can save audio or input changes with `cx.settings.save(key)` during a trial. After Keep, the next
-callback sees the new confirmed preferences. Save the live settings your
-callback receives. Saving a copy kept from an earlier frame overwrites newer
+You can save audio or input changes with `cx.settings.save(key)` during a trial.
+A smaller monitor in a preview leaves the saved resolution alone, even on timeout.
+After Keep, the next callback sees the new confirmed preferences.
+Save the live settings your callback receives. Saving a copy kept from an earlier frame overwrites newer
 choices, including a display the player has since kept.
 
 Only keeping a change made on this page creates `"video": 1` inside `display`.

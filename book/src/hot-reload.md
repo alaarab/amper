@@ -125,7 +125,12 @@ constructor, watch the tree that contains the files you load from disk.
 Load models through `cx.assets`, graphs through `cx.anim.load_graph` and effects through
 `cx.vfx.load_recipes`. Use `cx.watch_ui` separately for screens. The watcher waits for
 100 ms of quiet per file, including when an editor replaces a file by renaming it.
+Screen updates use elapsed time even when play is paused or slowed.
 A failed update logs a warning and leaves the previous version available. Fix it and save again.
+
+A watched cue can use a new effect or impact preset loaded in the same frame.
+To rename a preset that a cue uses, add the new name first, update the cue,
+then remove the old name. Each file must pass validation against the other loaded file.
 
 * Requested GLBs, their external textures and animation sidecars, and APAKs retain
   their model IDs. For a packed texture or clip, rebuild the pack. Code-created textures
