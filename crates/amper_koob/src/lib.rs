@@ -257,14 +257,8 @@ impl Rules {
             return Err(Error("this moment belongs to different rules".into()));
         }
         let world = moment.world.clone();
-        let names = world.read("scene.names", "")?;
-        self.view.publish(
-            &world,
-            Some(names),
-            &mut self.tables,
-            scene,
-            Some(&moment.tables),
-        )?;
+        self.view.restore(&world, &moment.tables, scene)?;
+        self.tables = moment.tables.clone();
         self.reach.lock().unwrap().names = self.view.names();
         self.world = world;
         self.signals.clone_from(&moment.signals);
@@ -309,13 +303,8 @@ impl Rules {
             self.reach.lock().unwrap().names = self.view.names();
         }
         let step = self.advance(host)?;
-        self.view.publish(
-            &step.world,
-            step.names.clone(),
-            &mut self.tables,
-            scene,
-            None,
-        )?;
+        self.view
+            .publish(&step.world, step.names.clone(), &mut self.tables, scene)?;
         Ok(step)
     }
 

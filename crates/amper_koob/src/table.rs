@@ -349,41 +349,41 @@ impl Table {
         Ok(())
     }
 
+    /// Restore membership and the original, unrounded inspector values.
+    pub fn restore(&self, names: &[String], entities: &mut amper_edit::Document) {
+        // A new table has not yet seen the scene.
+        if self.stale {
+            return;
+        }
+        let rows: BTreeMap<_, _> = self.things.iter().copied().zip(0..).collect();
+        for (thing, id) in names.iter().enumerate().filter(|(_, id)| !id.is_empty()) {
+            let components = &mut entities.get_mut(id).unwrap().components;
+            let Some(&row) = rows.get(&(thing as i64)) else {
+                components.remove(&self.row);
+                continue;
+            };
+            let mut fields = vec![];
+            for c in &self.columns {
+                let (kind, value) = c.scene.get(row);
+                if c.has[row] {
+                    fields.push((c.field.clone(), kind, value));
+                } else {
+                    Edits::Unshare(c.field.clone(), std::mem::discriminant(&value))
+                        .apply(&self.row, components);
+                }
+            }
+            Edits::Set(fields).apply(&self.row, components);
+        }
+    }
+
     /// What the rules changed since this was last the same as the scene, and the table as it
     /// will be when the scene has that too. `None` if nothing changed.
     pub fn publish(
         &self,
         world: &Value,
         edits: &mut Vec<(i64, String, Edits)>,
-        saved: Option<&Self>,
     ) -> Result<Option<Self>, Error> {
         let things: Vec<i64> = world.read(&self.list, "thing")?;
-        if let Some(saved) = saved.filter(|t| !t.stale && t.things == things) {
-            // A resurrected component may contain values from much later. Use
-            // the saved membership and the original (unrounded) editor values.
-            for (row, thing) in things.iter().enumerate() {
-                for c in saved.columns.iter().filter(|c| !c.has[row]) {
-                    let kind = std::mem::discriminant(&c.scene.get(row).1);
-                    edits.push((
-                        *thing,
-                        self.row.clone(),
-                        Edits::Unshare(c.field.clone(), kind),
-                    ));
-                }
-                let fields = saved
-                    .columns
-                    .iter()
-                    .filter(|c| c.has[row])
-                    .map(|c| {
-                        let (kind, value) = c.scene.get(row);
-                        (c.field.clone(), kind, value)
-                    })
-                    .collect();
-                edits.push((*thing, self.row.clone(), Edits::Set(fields)));
-            }
-            self.removals(things, edits);
-            return Ok(Some(saved.clone()));
-        }
         if things == self.things {
             let mut next = None;
             for (k, c) in self.columns.iter().enumerate() {

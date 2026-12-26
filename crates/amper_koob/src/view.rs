@@ -92,6 +92,22 @@ impl View {
         *self = Self { removed, ..before };
     }
 
+    fn remember(&mut self, removed: Vec<(String, Entity)>) {
+        if !removed.is_empty() {
+            let cache = Arc::make_mut(&mut self.removed);
+            cache.extend(removed);
+            while cache.len() > REMOVED {
+                cache.pop_first();
+            }
+        }
+    }
+
+    fn set_names(&mut self, names: Vec<String>) {
+        let all: BTreeSet<_> = names.iter().zip(0..).filter(|n| !n.0.is_empty()).collect();
+        self.order = Arc::new(all.into_iter().map(|n| n.1).collect());
+        self.names = Arc::new(names);
+    }
+
     /// The objects' ids, by the number that the rules use.
     pub fn names(&self) -> Vec<String> {
         self.names.as_ref().clone()
@@ -110,7 +126,7 @@ impl View {
         if starting {
             // Objects that `start` made.
             let names = settle(world, tables, scene.ids())?;
-            self.publish(world, names, tables, scene, None)?;
+            self.publish(world, names, tables, scene)?;
             self.started = true;
         }
         let copy: Document;
@@ -192,6 +208,46 @@ impl View {
         retired
     }
 
+    /// The inspector may have moved or removed objects since the last pull.
+    /// Reconcile the saved state with the scene as it is now.
+    pub fn restore(
+        &mut self,
+        world: &Value,
+        tables: &[Table],
+        scene: &mut dyn SceneAdapter,
+    ) -> Result<(), Error> {
+        let names: Vec<String> = world.read("scene.names", "")?;
+        let poses: Vec<Pose> = world.read("scene.places", "")?;
+        if names.len() != poses.len() {
+            return Err(Error(
+                "the saved scene has different numbers of places and names".into(),
+            ));
+        }
+        let mut entities = Document::new();
+        for (n, id) in names.iter().enumerate().filter(|(_, id)| !id.is_empty()) {
+            let mut e = scene
+                .read(id)
+                .or_else(|| self.removed.get(id).cloned())
+                .unwrap_or_default();
+            e.transform = transform(poses[n]);
+            entities.insert(id.clone(), e);
+        }
+        for table in tables {
+            table.restore(&names, &mut entities);
+        }
+        let removed = scene
+            .ids()
+            .into_iter()
+            .filter(|id| !entities.contains_key(id))
+            .filter_map(|id| scene.read(&id).map(|e| (id, e)))
+            .collect();
+        commit(JsonScene::new(Default::default(), entities), scene)?;
+        self.remember(removed);
+        self.set_names(names);
+        self.poses = Arc::new(poses);
+        Ok(())
+    }
+
     /// Changes the scene to what the world has. If that fails, nothing changes. `names` are the
     /// world's names, if they may differ from the scene's.
     pub fn publish(
@@ -200,7 +256,6 @@ impl View {
         names: Option<Vec<String>>,
         tables: &mut Arc<[Table]>,
         scene: &mut dyn SceneAdapter,
-        saved: Option<&[Table]>,
     ) -> Result<(), Error> {
         let poses: Vec<Pose> = world.read("scene.places", "")?;
         let names = names.filter(|names| names != self.names.as_ref());
@@ -225,13 +280,9 @@ impl View {
                     changes.entry(old(&n).into()).or_insert(None);
                 }
                 if !new(&n).is_empty() {
-                    let kept = saved
-                        .and_then(|_| self.removed.get(new(&n)))
-                        .cloned()
-                        .unwrap_or_default();
                     let e = Entity {
                         transform: transform(poses[n]),
-                        ..kept
+                        ..Entity::default()
                     };
                     changes.insert(new(&n).into(), Some(e));
                 }
@@ -247,9 +298,7 @@ impl View {
         let mut next = vec![];
         let mut edits = vec![];
         for (k, table) in tables.iter().enumerate() {
-            if let Some(new) =
-                table.publish(world, &mut edits, saved.and_then(|tables| tables.get(k)))?
-            {
+            if let Some(new) = table.publish(world, &mut edits)? {
                 next.push((k, new));
             }
         }
@@ -294,17 +343,9 @@ impl View {
         write(scene, changes, &moved)?;
 
         self.poses = Arc::new(poses);
-        if !removed.is_empty() {
-            let cache = Arc::make_mut(&mut self.removed);
-            cache.extend(removed);
-            while cache.len() > REMOVED {
-                cache.pop_first();
-            }
-        }
+        self.remember(removed);
         if let Some(names) = names {
-            let all: BTreeSet<_> = names.iter().zip(0..).filter(|n| !n.0.is_empty()).collect();
-            self.order = Arc::new(all.into_iter().map(|n| n.1).collect());
-            self.names = Arc::new(names);
+            self.set_names(names);
         }
         for (k, table) in next {
             Arc::make_mut(tables)[k] = table;

@@ -703,3 +703,21 @@ fn replaying_a_spawn_does_not_inherit_later_components() {
     rules.tick(&mut scene, &mut host).unwrap();
     assert_eq!(scene.entities, before);
 }
+
+#[test]
+fn restore_sees_inspector_changes_since_the_last_tick() {
+    let (_folder, mut rules, mut scene) = setup(RULES);
+    rules.tick(&mut scene, &mut Player::default()).unwrap();
+    let saved = rules.save();
+    let before = scene.entities.clone();
+    scene
+        .entities
+        .get_mut("rock")
+        .unwrap()
+        .transform
+        .translation
+        .x = 9.;
+    scene.entities.remove("ship");
+    rules.restore(&saved, &mut scene).unwrap();
+    assert_eq!(scene.entities, before);
+}
