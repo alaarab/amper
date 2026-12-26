@@ -27,6 +27,10 @@ const CHECK: Duration = Duration::from_millis(500);
 const PATIENT_CHECK: Duration = Duration::from_secs(5);
 /// A minute of `CHECK`.
 const EAGER_CHECKS: u32 = 120;
+/// Checks in a row without a callback after which a stream counts as dead. Four seconds leave room for the largest
+/// buffers and for a device that takes long to wake. Checks and not the clock, so that a computer that slept or a
+/// game that a debugger held does not look like one.
+const STALLED_CHECKS: u32 = 8;
 /// The rate to mix at until there is a device.
 const RATE: u32 = 48_000;
 
@@ -75,6 +79,7 @@ pub(crate) struct Loan {
 impl Loan {
     /// Mixes the next interleaved samples. For the audio callback: it never waits for a lock and never allocates.
     pub fn render(&mut self, samples: &mut [f32], channels: u16) {
+        self.line.pulse.fetch_add(1, Ordering::Relaxed);
         let shared = &self.line.shared;
         if self.renderer.is_none()
             && shared.live.load(Ordering::SeqCst) == self.line.number
@@ -96,6 +101,8 @@ impl Drop for Loan {
         if let Some(renderer) = self.renderer.take() {
             *self.line.shared.renderer() = Some(renderer);
         }
+        // Without its callback a stream plays nothing more, whether or not the system reported an error.
+        self.line.broke();
     }
 }
 
@@ -104,6 +111,8 @@ impl Drop for Loan {
 pub(crate) struct Line {
     number: u32,
     broken: Arc<AtomicBool>,
+    /// Counts the stream's callbacks.
+    pulse: Arc<AtomicU32>,
     shared: Arc<Shared>,
 }
 
@@ -124,8 +133,12 @@ impl Line {
 
 struct Playing {
     _stream: Box<dyn Any + Send>,
-    number: u32,
+    line: Line,
     found: Found,
+    /// [`Line::pulse`] at the last check.
+    pulse: u32,
+    /// Checks in a row without a callback.
+    stalled: u32,
 }
 
 /// Holds the stream, on a thread of its own: opening a device can take long, and the system calls block.
@@ -136,8 +149,10 @@ struct Keeper {
     opened: u32,
     playing: Option<Playing>,
     beat: u32,
-    /// Checks without a device in a row.
+    /// Checks in a row without a device that plays.
     missing: u32,
+    /// The log says that there is no device.
+    told: bool,
 }
 
 impl Keeper {
@@ -151,6 +166,7 @@ impl Keeper {
             playing: None,
             beat: 0,
             missing: 0,
+            told: false,
         }
     }
 
@@ -171,6 +187,7 @@ impl Keeper {
         let line = Line {
             number: self.opened,
             broken: Arc::default(),
+            pulse: Arc::default(),
             shared: Arc::clone(&self.shared),
         };
         let loan = Loan {
@@ -182,11 +199,14 @@ impl Keeper {
         // The device may have gone before the line above.
         if line.broken.load(Ordering::SeqCst) {
             line.hang_up();
+            return Err(Error::NoDefaultOutputDevice);
         }
         self.playing = Some(Playing {
             _stream: stream,
-            number: self.opened,
+            line,
             found,
+            pulse: 0,
+            stalled: 0,
         });
         Ok(())
     }
@@ -196,13 +216,27 @@ impl Keeper {
     fn check(&mut self) -> Duration {
         let beat = self.shared.beat.load(Ordering::Relaxed);
         let frames = std::mem::replace(&mut self.beat, beat) != beat;
-        if let Some(playing) = &self.playing {
-            let lost = self.shared.live.load(Ordering::SeqCst) != playing.number;
+        if let Some(playing) = &mut self.playing {
+            let pulse = playing.line.pulse.load(Ordering::Relaxed);
+            let plays = std::mem::replace(&mut playing.pulse, pulse) != pulse;
+            if plays {
+                playing.stalled = 0;
+            } else if frames {
+                playing.stalled += 1;
+            }
+            let lost = self.shared.live.load(Ordering::SeqCst) != playing.line.number
+                || playing.stalled >= STALLED_CHECKS;
             let moved = !lost
                 && self.driver.watched()
                 && (self.driver.find()).is_ok_and(|found| found != playing.found);
             if !lost && !moved {
-                return CHECK;
+                if plays {
+                    self.missing = 0;
+                    if std::mem::take(&mut self.told) {
+                        log::info!("the sound device is back");
+                    }
+                }
+                return self.pace();
             }
             self.shared.live.store(0, Ordering::SeqCst);
             self.playing = None;
@@ -216,25 +250,25 @@ impl Keeper {
     /// Opens the default device. Returns the time to the next check.
     fn attempt(&mut self) -> Duration {
         match self.open() {
-            Ok(()) => {
-                if self.missing > 0 {
-                    log::info!("the sound device is back");
-                }
-                self.missing = 0;
-                CHECK
-            }
+            // Only a callback shows that it plays. A device that opens and fails again and again is a missing one.
+            Ok(()) => {}
             Err(error) => {
-                if self.missing == 0 {
+                if !std::mem::replace(&mut self.told, true) {
                     log::warn!("no sound device to play on, looking for one: {error}");
                 }
-                self.wait()
             }
         }
+        self.wait()
     }
 
-    /// Counts a check without a device and returns the time to the next one, longer after a minute.
+    /// Counts a check without a device that plays and returns the time to the next one.
     fn wait(&mut self) -> Duration {
         self.missing = self.missing.saturating_add(1);
+        self.pace()
+    }
+
+    /// The time to the next check, longer after a minute without a device that plays.
+    fn pace(&self) -> Duration {
         if self.missing > EAGER_CHECKS {
             PATIENT_CHECK
         } else {
@@ -399,6 +433,9 @@ mod tests {
         device: Option<Found>,
         /// How often the device still refuses to open.
         refusals: u32,
+        /// It opens, but loses every stream at once.
+        broken: bool,
+        opens: u32,
         /// What a refused stream was given, which nobody frees.
         leaked: Vec<Loan>,
         finds: u32,
@@ -441,6 +478,10 @@ mod tests {
             self.0.lock().unwrap().finds
         }
 
+        fn opens(&self) -> u32 {
+            self.0.lock().unwrap().opens
+        }
+
         /// The next 128 stereo frames the device plays, or `None` while nothing is open.
         fn hear(&self) -> Option<[f32; 256]> {
             let mut desk = self.0.lock().unwrap();
@@ -470,6 +511,10 @@ mod tests {
                 return Err(Error::NoDefaultOutputDevice);
             }
             assert!(desk.stream.is_none(), "two streams at once");
+            desk.opens += 1;
+            if desk.broken {
+                line.broke();
+            }
             desk.stream = Some((loan, line));
             Ok(Box::new(Open(self.clone())))
         }
@@ -643,6 +688,8 @@ mod tests {
     fn a_missing_device_is_looked_for_less_often_after_a_minute_and_never_without_frames() {
         let fake = Fake::with("headset");
         let mut audio = audio(&fake);
+        fake.hear().unwrap();
+        assert_eq!(check(&mut audio), CHECK);
         fake.unplug();
         let mut waited = Duration::ZERO;
         let mut now = 0.0;
@@ -663,9 +710,72 @@ mod tests {
         // The first frames after that find it again.
         fake.plug("headset", 48_000);
         frame(&mut audio, now + 2.0);
-        assert_eq!(check(&mut audio), CHECK);
+        check(&mut audio);
         frame(&mut audio, now + 3.0);
         assert!(audio.has_output());
+        fake.hear().unwrap();
+        assert_eq!(check(&mut audio), CHECK);
+    }
+
+    #[test]
+    fn a_stream_that_ends_without_a_report_is_opened_again() {
+        let fake = Fake::with("speakers");
+        let mut audio = audio(&fake);
+        play(&mut audio, "hum", Emit::Ui);
+        fake.hear().unwrap();
+        // The system's thread for it ends and drops the callback, while the device stays the same.
+        drop(fake.0.lock().unwrap().stream.take());
+        frame(&mut audio, 1.0);
+        assert!(!audio.has_output());
+        check(&mut audio);
+        frame(&mut audio, 1.1);
+        assert!(audio.has_output());
+        assert!(fake.hear().unwrap()[255] > 0.1);
+    }
+
+    #[test]
+    fn a_stream_that_stands_still_is_opened_again_but_not_a_slow_one() {
+        let fake = Fake::with("speakers");
+        let mut audio = audio(&fake);
+        play(&mut audio, "hum", Emit::Ui);
+        let mut now = 0.0;
+        let mut checks = |audio: &mut Audio, count: u32| {
+            for _ in 0..count {
+                now += 0.5;
+                frame(audio, now);
+                check(audio);
+            }
+        };
+        for _ in 0..5 {
+            fake.hear().unwrap();
+            checks(&mut audio, STALLED_CHECKS);
+        }
+        assert_eq!(fake.opens(), 1);
+        // A game that stands still too says nothing about the stream.
+        for _ in 0..100 {
+            check(&mut audio);
+        }
+        assert_eq!(fake.opens(), 1);
+        checks(&mut audio, 1);
+        assert_eq!(fake.opens(), 2);
+        checks(&mut audio, 1);
+        assert!(fake.hear().unwrap()[255] > 0.1);
+    }
+
+    #[test]
+    fn a_device_that_loses_every_stream_at_once_is_tried_less_often_after_a_minute() {
+        let fake = Fake::with("speakers");
+        fake.0.lock().unwrap().broken = true;
+        let mut audio = audio(&fake);
+        let mut now = 0.0;
+        let mut waited = Duration::ZERO;
+        while waited < Duration::from_secs(120) {
+            now += 0.5;
+            frame(&mut audio, now);
+            assert!(!audio.has_output());
+            waited += check(&mut audio);
+        }
+        assert!(fake.opens() < 140, "{} streams", fake.opens());
     }
 
     #[test]
