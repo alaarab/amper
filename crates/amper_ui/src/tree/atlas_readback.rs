@@ -226,3 +226,42 @@ fn a_sourced_image_keeps_no_pixels_and_survives_growth_and_a_new_renderer() {
     assert_eq!(shown(&ui), [255; 4]);
     assert_eq!(calls.get(), 2);
 }
+
+#[test]
+fn an_interface_is_still_only_while_nothing_on_it_changes() {
+    let instance = w::Instance::default();
+    let adapter = ready(instance.request_adapter(&Default::default())).unwrap();
+    let (device, queue) = ready(adapter.request_device(&Default::default())).unwrap();
+    let gpu = GpuCx::new(&device, &queue);
+    let mut ui = Ui::default();
+    ui.set_target_format(w::TextureFormat::Rgba8Unorm);
+    let mut show = |size: [u32; 2], quads: &[f32], image: bool| {
+        for &x in quads {
+            ui.immediate().quads.push(crate::Quad {
+                at: Vec2::new(x, 0.),
+                size: Vec2::splat(8.),
+                color: [1.; 3],
+            });
+        }
+        ui.compose(size, Mat4::IDENTITY);
+        if image {
+            ui.register_image("late", [2, 2], &[255; 16]).unwrap();
+        }
+        ui.upload(&gpu);
+        ui.is_still()
+    };
+    let size = [128, 128];
+    assert!(!show(size, &[0., 20.], false), "the first frame");
+    assert!(show(size, &[0., 20.], false));
+    assert!(!show(size, &[0., 21.], false), "a quad moved");
+    assert!(show(size, &[0., 21.], false));
+    assert!(!show(size, &[0.], false), "a quad left");
+    assert!(show(size, &[0.], false));
+    assert!(!show(size, &[0., 21.], false), "it came back unchanged");
+    assert!(show(size, &[0., 21.], false));
+    assert!(!show([128, 96], &[0., 21.], false), "the window turned");
+    assert!(show([128, 96], &[0., 21.], false));
+    assert!(!show([128, 96], &[0., 21.], true), "a picture arrived");
+    assert!(show([128, 96], &[0., 21.], false));
+    assert!(!show([128, 96], &[], false), "nothing is drawn");
+}

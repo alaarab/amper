@@ -1705,6 +1705,7 @@ cursor confinement through `Game::lock_cursor` and `Input::set_in_match`.
 | Windowed resolution | width × height in physical pixels | The window opens at that size and keeps it when the scale factor changes (a Wayland compositor announces its scale after the window opens; a window dragged to an output with another scale), as it keeps a size the player dragged it to. If 0.5 s after a request the window is at another size (more than one logical pixel off), the settings take the size the window system gave and `DisplayApplied::fallback` is `WindowSizeRefused`. A window without a resolution opens at a logical 1280×720. |
 | Present mode | Fifo (VSync), FifoRelaxed, Mailbox, Immediate, AutoVsync, AutoNoVsync | falls back in that order of similarity when unsupported; the effective mode is shown (the spike's report) |
 | Frame cap | off, 60, 120, 141, 144, 165, 240, custom | for VRR: refresh minus 3; native only (the browser paces with requestAnimationFrame) |
+| Still menus on phones | 30 frames per second while the automatic cap is on | after two seconds outside a match without a scene, target, effect, text field, loading or change in the interface; any window event returns to the full rate for the next frame, without waiting for the low rate's deadline; `Game::slow_still_menus` turns it off |
 | Frame latency | 1 (default), 2 (throughput) | `desired_maximum_frame_latency` |
 | Defaults | dev PC: borderless, Fifo, latency 1; Steam Deck: fullscreen 1280×800, Medium, cap 60; web: Low on WebGL2, Medium on WebGPU | |
 

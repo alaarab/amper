@@ -3579,6 +3579,7 @@ impl Ui {
         amper_client_core::heap_scope!(Ui);
         if self.paint.instances.is_empty() {
             if let Some(renderer) = &mut self.renderer {
+                renderer.still = false;
                 renderer.upload_targets(gpu, &[], color);
             }
             return FrameUploads::default();
@@ -3604,6 +3605,17 @@ impl Ui {
         );
         renderer.upload_targets(gpu, &self.paint.targets, color);
         uploads
+    }
+}
+
+impl Ui {
+    /// Whether the last upload drew the same interface as the one before it. False while a text
+    /// field is edited, because its caret and the keyboard answer the player.
+    pub fn is_still(&self) -> bool {
+        self.renderer
+            .as_ref()
+            .is_some_and(|renderer| renderer.still)
+            && !self.is_editing()
     }
 }
 

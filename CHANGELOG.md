@@ -5,6 +5,25 @@ All notable changes to Amper are recorded here. The format follows
 follow semantic versioning yet: one release may rename a method, add a field or
 change a JSON key.
 
+## [Unreleased]
+
+### Upgrading from 0.3.25
+
+- On phones and tablets, a menu in which nothing moves is drawn at 30 frames per second. It needs
+  `Input::set_in_match(false)` outside a match, and `Scene::clear_world` once a menu no longer shows the static world.
+  Return false from `Game::slow_still_menus` to keep the full rate.
+
+### Added
+
+- `Game::slow_still_menus`, `Input::in_match`, `Ui::is_still`, `Scene::is_empty`, `Vfx::is_idle` and
+  `Assets::is_loading`.
+
+### Changed
+
+- A phone draws a still menu at 30 frames per second instead of 60, to save battery and heat. The first touch, key or
+  change on the screen brings the full rate back at once. It never happens in a match, while a scene, target or effect
+  is drawn, while a text field is edited or while something loads.
+
 ## [0.3.25] - 2026-12-26
 
 The engine since 0.3.24: the fixes of a full review, and rules in Koob as an optional crate.

@@ -1486,6 +1486,14 @@ impl Vfx {
         self.instances.len()
     }
 
+    /// Whether no effect is alive, waiting for a slot or drawn in this frame.
+    pub fn is_idle(&self) -> bool {
+        self.instances.is_empty()
+            && self.retained.is_empty()
+            && self.frame_quads.is_empty()
+            && self.frame_telegraphs.is_empty()
+    }
+
     /// Discards frame-local requests when the client skips rendering.
     pub fn discard_immediate(&mut self) {
         self.pending_quad_game = batch::FrameData::default();

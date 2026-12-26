@@ -1276,6 +1276,16 @@ impl Scene {
     pub fn instance_count(&self) -> usize {
         self.instances.len() + self.attachments.len()
     }
+    /// Whether this frame draws no world: no instance, static world, decal, sky or environment
+    /// was submitted.
+    pub fn is_empty(&self) -> bool {
+        self.instance_count() == 0
+            && self.multimeshes.is_empty()
+            && self.world.is_none()
+            && self.decals.is_empty()
+            && self.sky.is_none()
+            && self.environment.is_none()
+    }
     /// Clears per-frame submissions and overrides but keeps the selected world, GI bake and
     /// lifetime statistics. Call [`Self::clear_world`] to remove the world.
     pub fn clear(&mut self) {

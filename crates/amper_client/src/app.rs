@@ -177,6 +177,15 @@ pub trait Game: 'static {
         false
     }
 
+    /// Whether a phone may draw a still menu at 30 frames per second. On by default.
+    ///
+    /// It does so only outside a match ([`Input::set_in_match`]), while no scene, target or
+    /// effect is drawn, nothing loads and the interface has not changed for two seconds. The
+    /// first touch or change brings the full rate back. Return false to keep the full rate.
+    fn slow_still_menus(&self) -> bool {
+        true
+    }
+
     /// Developer shortcuts and inspector text entry before normal keyboard handling.
     #[cfg(feature = "dev")]
     fn dev_key(&mut self, _key: &KeyStroke) -> bool {
@@ -784,6 +793,8 @@ pub(crate) struct Runtime<G> {
     keep_model_clips: bool,
     /// What the renderer recorded for the latest frame; zero for a frame that drew nothing.
     last_render: crate::render::pipeline_stats::FrameStats,
+    /// Whether the last frame showed a still menu, see [`Game::slow_still_menus`].
+    still_menu: bool,
     /// Set when the scene first grew past `scene_capacity`, so the log line is printed once.
     scene_growth_reported: bool,
     /// The UI reload failures last logged, so the same failure is not logged on every retry.
@@ -979,6 +990,7 @@ impl<G: Game> Runtime<G> {
             render_status: render_status.unwrap_or_default(),
             keep_model_clips: config.keep_model_clips,
             last_render: Default::default(),
+            still_menu: false,
             scene_growth_reported: false,
             #[cfg(all(feature = "dev", not(target_arch = "wasm32")))]
             ui_failures: Vec::new(),
@@ -999,6 +1011,7 @@ impl<G: Game> Runtime<G> {
         mut on_asset: impl FnMut(&mut T, AssetEvent),
         render: impl FnOnce(&mut T, FrameRender<'_>) -> Result<RenderSample, Error>,
     ) -> Result<(), Error> {
+        self.still_menu = false;
         #[cfg(not(target_arch = "wasm32"))]
         self.render_status.begin_frame();
         let mut stepping = false;
@@ -1448,6 +1461,15 @@ impl<G: Game> Runtime<G> {
             } else {
                 visible.legacy_scale()
             };
+            let quiet = options.draw_ui
+                && !self.input.in_match()
+                && self.game.slow_still_menus()
+                && self.scene.is_empty()
+                && self.vfx.is_idle()
+                && self.targets.values().all(|target| target.pending.is_none())
+                && self.render_status.pipelines_warm()
+                && !self.render_status.preparing()
+                && !self.assets.is_loading();
             let render_scope = amper_debug::scope("render");
             let result = render(
                 target,
@@ -1468,6 +1490,11 @@ impl<G: Game> Runtime<G> {
                     ui: options.draw_ui.then_some(&mut self.ui),
                 },
             );
+            self.still_menu = quiet
+                && self.ui.is_still()
+                && result
+                    .as_ref()
+                    .is_ok_and(|sample| sample.presented && sample.model_uploads == 0);
             if let Some(scope) = &render_scope
                 && let Ok(sample) = &result
             {
@@ -2079,6 +2106,11 @@ impl<G: Game> Runtime<G> {
         self.last_render
     }
 
+    /// Whether the last frame showed a menu in which nothing moves.
+    pub(crate) fn still_menu(&self) -> bool {
+        self.still_menu
+    }
+
     /// Inspect resources registered for rendering during startup.
     pub fn render_setup(&self) -> &RenderSetup {
         &self.render
@@ -2687,6 +2719,127 @@ mod tests {
         runtime.game_resumed();
         assert_eq!(mixer(&runtime), (false, 1.0));
         assert_eq!((runtime.game.suspended, runtime.game.resumed), (1, 1));
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_menu_in_which_nothing_moves_counts_as_still() -> Result<(), Error> {
+        use crate::render::{GpuCx, wgpu};
+
+        struct Menu {
+            in_match: bool,
+            slow: bool,
+            scene: bool,
+            effect: bool,
+            quad: f32,
+        }
+
+        impl Game for Menu {
+            fn slow_still_menus(&self) -> bool {
+                self.slow
+            }
+            fn simulate(&mut self, cx: &mut SimCx<'_>) {
+                cx.input.set_in_match(self.in_match);
+            }
+            fn present(&mut self, cx: &mut PresentCx<'_>) {
+                if self.scene {
+                    cx.scene.mesh(
+                        crate::assets::ModelId(0),
+                        crate::glam::Affine3A::IDENTITY,
+                        &Default::default(),
+                    );
+                }
+                if self.effect {
+                    cx.vfx.spawn(
+                        RecipeId(0),
+                        Anchor::Point(Vec3::ZERO),
+                        &SpawnParams::default(),
+                    );
+                }
+            }
+            fn ui(&mut self, cx: &mut UiCx<'_>) {
+                cx.ui.immediate().quads.push(crate::ui::Quad {
+                    at: crate::glam::Vec2::new(self.quad, 0.0),
+                    size: crate::glam::Vec2::splat(8.0),
+                    color: [1.0; 3],
+                });
+            }
+        }
+
+        let instance = wgpu::Instance::default();
+        let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
+        let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
+        let mut runtime = Runtime::new(
+            &AppConfig::default(),
+            Settings::default(),
+            Box::new(crate::platform::Desktop),
+            None,
+            false,
+            |cx| {
+                cx.vfx.load_recipes(&DataPath::from_bytes(
+                    "short.json",
+                    &br#"{"recipe":"short","anchor":"event","clock":"world","life":0.05,"priority":"minor","layers":[{"quad":{"shape":"glow"}}]}"#[..],
+                    0,
+                ))?;
+                Ok(Menu {
+                    in_match: false,
+                    slow: true,
+                    scene: false,
+                    effect: false,
+                    quad: 0.0,
+                })
+            },
+        )?;
+        runtime.render_status.set_warm(true);
+        let mut clock = Clock::fixed(0.016);
+        let mut traces = Traces::default();
+        let mut step = |runtime: &mut Runtime<Menu>, presented: bool| -> Result<bool, Error> {
+            runtime.frame(
+                &mut clock,
+                &mut traces,
+                FrameOptions {
+                    draw_ui: true,
+                    ..frame_options(false)
+                },
+                &mut (),
+                |(), _| (),
+                |(), frame| {
+                    frame.ui.unwrap().upload(&GpuCx::new(&device, &queue));
+                    Ok(RenderSample {
+                        presented,
+                        ..Default::default()
+                    })
+                },
+            )?;
+            Ok(runtime.still_menu())
+        };
+
+        assert!(!step(&mut runtime, true)?, "the first frame");
+        assert!(step(&mut runtime, true)?);
+        runtime.game.quad = 1.0;
+        assert!(!step(&mut runtime, true)?, "the interface moved");
+        assert!(step(&mut runtime, true)?);
+        runtime.game.in_match = true;
+        assert!(!step(&mut runtime, true)?, "a match runs");
+        runtime.game.in_match = false;
+        assert!(step(&mut runtime, true)?);
+        runtime.game.slow = false;
+        assert!(!step(&mut runtime, true)?, "the game keeps the full rate");
+        runtime.game.slow = true;
+        runtime.game.scene = true;
+        assert!(!step(&mut runtime, true)?, "a scene is drawn");
+        runtime.game.scene = false;
+        assert!(step(&mut runtime, true)?);
+        runtime.game.effect = true;
+        assert!(!step(&mut runtime, true)?, "an effect is alive");
+        runtime.game.effect = false;
+        for _ in 0..8 {
+            step(&mut runtime, true)?;
+        }
+        assert!(step(&mut runtime, true)?, "the effect ended");
+        assert!(!step(&mut runtime, false)?, "nothing was presented");
+        runtime.render_status.set_warm(false);
+        assert!(!step(&mut runtime, true)?, "the renderer still builds");
         Ok(())
     }
 
