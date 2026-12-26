@@ -621,8 +621,13 @@ fn a_mirrored_instance_looks_like_a_model_of_the_mirrored_shape() -> Result<(), 
                     scene(&|s| s.skinned(SKINNED, Lod::Lod0, world_rig, &look)),
                 ),
             ];
-            for (way, scene) in &ways {
+            for (index, (way, scene)) in ways.iter().enumerate() {
                 let pixels = frame_with(&gpu, &mut renderer, scene, 0.0, &palettes)?;
+                if index == 0 {
+                    assert!(renderer.frame_stats().pipelines > 0, "first mirrored draw");
+                    frame_with(&gpu, &mut renderer, scene, 0.0, &palettes)?;
+                    assert_eq!(renderer.frame_stats().pipelines, 0, "same mirrored frame");
+                }
                 let different = pixels
                     .iter()
                     .zip(&expected)
