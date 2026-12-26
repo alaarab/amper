@@ -88,6 +88,13 @@ a phone. Tests check the counts of render passes, draws, uploads and bytes.
   last sound device goes away during a film, the picture goes on after half a second, and the sound joins in again at
   the film's position once the output works.
 - The mouse wheel over a list with nothing to scroll moves the page around it. It did nothing there.
+- On Windows, macOS and Linux sound returns after the last sound device was unplugged or switched off, for example a
+  monitor that slept, and after a device that another program held becomes free. The game stayed silent until it was
+  started again. Loops and music go on from their place, and one-shots asked for during the silence are skipped.
+- A game started on a computer without a sound device plays sound once there is one. `Audio::enable_output` succeeds
+  there, `Audio::has_output` is false until a device plays, and one-shots return no voice until then.
+- One-shots played on a rig while the window is minimized no longer fill the voices and sound all at once when it is
+  shown again.
 - On Windows, films no longer open console windows when they start, seek or loop.
 - A page of streamed terrain no longer vanishes for some frames when it changes its detail while other models load.
   `Assets::publish_terrain` replaces the geometry that is drawn instead of unloading it first.
@@ -187,6 +194,8 @@ a phone. Tests check the counts of render passes, draws, uploads and bytes.
 - In browsers too, textures that have to be decoded before their upload count with their decoded size in the upload
   budget, so fewer of them load in one frame.
 - Replacing a streamed model with generated geometry no longer stalls other models when texture decoding is paused.
+- A sound clip with samples that are not numbers no longer silences its bus until the game is started again. Those
+  samples are silent.
 - Seeking a native film to a point where only its sound goes on shows the last picture instead of failing.
 - Videos made with `VideoPipe` or `amper capture clip` keep the captured colours: they are converted with the BT.709
   matrix and carry matching colour tags, so strong reds and greens no longer shift in players.
