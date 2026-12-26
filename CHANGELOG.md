@@ -11,6 +11,8 @@ change a JSON key.
 
 - Videos made with `VideoPipe` keep the captured colours: they are converted with the BT.709 matrix and carry matching
   colour tags, so strong reds and greens no longer shift in players.
+- `VideoPipe::finish` gives a slow encoder up to 70 seconds for the frames it still holds instead of always stopping it
+  after ten, and its error says when the video is incomplete.
 
 ## [0.3.25] - 2026-12-26
 
