@@ -1816,10 +1816,17 @@ impl RenderSetup {
                 .map(|texture| size_of_val(texture.as_ref()) + texture.heap_bytes())
                 .sum::<usize>()
         };
+        let mut seen_modules = BTreeSet::new();
         let modules = self
             .modules
             .iter()
-            .map(|entry| entry.cpu_bytes(&mut count_textures))
+            .map(|entry| {
+                let mut bytes = entry.cpu_bytes(&mut count_textures);
+                if seen_modules.insert(Arc::as_ptr(&entry.module)) {
+                    bytes += size_of_val(entry.module.as_ref()) + entry.module.cpu_bytes();
+                }
+                bytes
+            })
             .sum::<usize>();
         let static_models = self
             .static_models
@@ -2091,7 +2098,7 @@ impl RenderSetup {
             .collect();
         self.modules.push(renderer::ModuleEntry {
             id,
-            module,
+            module: module.into(),
             owned,
             shared: shared_textures,
         });

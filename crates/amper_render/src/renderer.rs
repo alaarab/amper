@@ -420,7 +420,7 @@ pub struct Renderer {
 /// the shared ones.
 pub(crate) struct ModuleEntry {
     pub id: ModelId,
-    pub module: MaterialModule,
+    pub module: Arc<MaterialModule>,
     pub owned: Vec<OwnedTexture<ModuleUpload>>,
     pub shared: Vec<Arc<amper_assets::Texture>>,
 }
@@ -543,8 +543,7 @@ impl ModuleEntry {
     ) -> usize {
         use amper_client_core::vec_bytes;
 
-        self.module.cpu_bytes()
-            + vec_bytes(&self.owned)
+        vec_bytes(&self.owned)
             + self
                 .owned
                 .iter()
@@ -1313,7 +1312,7 @@ impl Renderer {
             .iter()
             .chain(&emissive_modules)
             .chain(customized.iter().flatten())
-            .chain(setup.modules.iter().map(|entry| &entry.module))
+            .chain(setup.modules.iter().map(|entry| entry.module.as_ref()))
             .chain(setup.static_models.iter().map(|model| &model.module))
             .flat_map(|module| &module.passes)
             .any(|pass| pass.stencil.is_enabled());
@@ -1359,7 +1358,7 @@ impl Renderer {
             if let Some(module) = published.get(&entry.id.0) {
                 return module;
             }
-            &entry.module
+            entry.module.as_ref()
         };
         // The fullscreen passes share nothing with the materials. With threads, theirs builds
         // them while the material pipelines compile; without, they are built further down.
