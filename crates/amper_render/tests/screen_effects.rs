@@ -531,6 +531,38 @@ fn environment_switches_auto_exposure() -> Result<(), Error> {
 }
 
 #[test]
+fn glow_leaves_linear_grey_unchanged_without_bloom() -> Result<(), Error> {
+    let (device, queue) = device()?;
+    let gpu = GpuCx::new(&device, &queue);
+    let mut setup = RenderSetup::default();
+    setup.set_clear_color([0.25, 0.25, 0.25, 1.]);
+    setup.post.input = amper_render::PostInput::Linear;
+    let glow = Effects {
+        glow: 0.5,
+        ..Default::default()
+    };
+    glow.configure(&mut setup);
+    let quality = amper_render::RenderQuality {
+        shadow_size: 512,
+        soft_shadows: false,
+        point_lights: 0,
+        bloom: false,
+        ao: None,
+        ssgi: false,
+    };
+    for (preset, quality) in [(Preset::Mobile, None), (Preset::High, Some(quality))] {
+        let mut renderer = Renderer::new_with_quality(&gpu, FORMAT, preset, &setup, quality)?;
+        let mut scene = Scene::default();
+        Effects::default().apply(&mut scene, [0.; 3]);
+        let grey = capture(&gpu, &mut renderer, &scene, SceneOverlays::default())?;
+        assert!((1..255).contains(&grey[0]));
+        glow.apply(&mut scene, [0.; 3]);
+        assert!(capture(&gpu, &mut renderer, &scene, SceneOverlays::default())? == grey);
+    }
+    Ok(())
+}
+
+#[test]
 fn environment_switches_bloom() -> Result<(), Error> {
     switch_environment(
         Effects::default(),
@@ -2761,6 +2793,43 @@ fn object_blur_ignores_the_camera_and_a_cut_clears_it() -> Result<(), Error> {
     assert_eq!(changed(&objects, 0..28), 0, "the still bar stays sharp");
     assert!(changed(&objects, 28..SIDE) > 0, "the moving bar blurs");
     assert_eq!(changed(&after_cut, 0..SIDE), 0, "a cut has no blur");
+    Ok(())
+}
+
+#[test]
+fn a_cut_in_a_debug_view_clears_object_blur() -> Result<(), Error> {
+    use amper_render::DebugView;
+
+    let (device, queue) = device()?;
+    let gpu = GpuCx::new(&device, &queue);
+    let mut setup = RenderSetup::default();
+    unlit(
+        &mut setup,
+        "@fragment fn bar(v: Fragment) -> @location(0) vec4<f32> { return vec4(1.0); }",
+    );
+    let mut renderer = Renderer::new(&gpu, FORMAT, Preset::High, &setup)?;
+    renderer.set_camera_effects(amper_render::CameraEffects {
+        shutter_angle: 360.,
+        object_blur_only: true,
+        ..Default::default()
+    });
+    let mut shot = |scene: &Scene| capture(&gpu, &mut renderer, scene, SceneOverlays::default());
+    let from = bars(0.);
+    let to = bars(8. / 32.);
+    let sharp = shot(&to)?;
+    shot(&from)?;
+    assert!(
+        shot(&to)? != sharp,
+        "the moving bar should blur without a cut"
+    );
+    for view in [DebugView::Albedo, DebugView::ShadowMap0] {
+        shot(&from)?;
+        let mut debug = bars(0.);
+        debug.set_debug_view(view);
+        debug.cut_camera();
+        shot(&debug)?;
+        assert!(shot(&to)? == sharp, "blur survived a cut in {view:?}");
+    }
     Ok(())
 }
 

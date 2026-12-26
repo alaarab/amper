@@ -65,6 +65,12 @@ change a JSON key.
 - An object with a negative scale shows and lights its outside. It was drawn inside out, or lit from behind when its
   material has two sides. Bake occluders again if a scene mirrors one-sided walls.
 - Water and wind of a `SceneBatch` no longer jump every 4.5 hours.
+- Debug views no longer return the previous frame’s capture mask.
+- Capture masks now clip model classes and effects to the scene viewport.
+- A camera cut during a debug view clears motion blur history for the next normal frame.
+- Replacing a material or model now frees textures uploaded in advance once their sources have no owners left.
+- Scenes inherit changes to renderer lighting until the override is cleared.
+- Glow leaves scene brightness unchanged when bloom is unavailable.
 
 ## [0.3.25] - 2026-12-26
 

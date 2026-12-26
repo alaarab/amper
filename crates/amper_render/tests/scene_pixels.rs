@@ -253,6 +253,42 @@ fn ground(look: Look) -> Scene {
 }
 
 #[test]
+fn renderer_lighting_fills_in_for_the_scene_and_clears_to_setup() -> Result<(), Error> {
+    use amper_render::{FrameInputs, LightingFrame};
+
+    let (device, queue) = device()?;
+    let gpu = GpuCx::new(&device, &queue);
+    let inputs = |color| {
+        let mut lighting = LightingFrame::default();
+        lighting.sun.color = color;
+        FrameInputs {
+            lighting: Some(lighting),
+            ..Default::default()
+        }
+    };
+    let mut setup = setup();
+    setup.frame_inputs = inputs(Vec3::X);
+    let mut renderer = Renderer::new(&gpu, FORMAT, Preset::Medium, &setup)?;
+    let mut scene = ground(Look::default());
+    let center = |renderer: &mut Renderer, scene: &Scene| -> Result<_, Error> {
+        Ok(at(&frame(&gpu, renderer, scene, 0.)?, 0, 0))
+    };
+    let original = center(&mut renderer, &scene)?;
+    assert!(original[0] > original[1]);
+    renderer.set_frame_inputs(inputs(Vec3::Y))?;
+    let updated = center(&mut renderer, &scene)?;
+    assert!(updated[1] > updated[0]);
+    scene.set_frame_inputs(inputs(Vec3::Z));
+    let own = center(&mut renderer, &scene)?;
+    assert!(own[2] > own[1]);
+    scene.set_frame_inputs(FrameInputs::default());
+    assert_eq!(center(&mut renderer, &scene)?, updated);
+    renderer.set_frame_inputs(FrameInputs::default())?;
+    assert_eq!(center(&mut renderer, &scene)?, original);
+    Ok(())
+}
+
+#[test]
 fn sun_toward_y_lights_an_upward_quad() -> Result<(), Error> {
     let (device, queue) = device()?;
     let gpu = GpuCx::new(&device, &queue);
@@ -3369,6 +3405,77 @@ fn read_targets<const N: usize>(
         encoder.write_header()?.write_image_data(&pixels)?;
     }
     Ok(pixels)
+}
+
+#[test]
+fn capture_classes_and_effects_share_the_scene_clip() -> Result<(), Error> {
+    let (device, queue) = device()?;
+    let gpu = GpuCx::new(&device, &queue);
+    let mut setup = RenderSetup::default();
+    setup.register_model(GROUND, primitives::plane());
+    setup.set_capture_class(GROUND, [255, 0, 0]);
+    setup.enable_vfx_capture();
+    let mut module = primitives::unlit_material([1.; 3]);
+    // The same white quad writes effect coverage into green over its red class.
+    module.passes.push(MaterialPass {
+        cull: None,
+        color_write: ColorWrites::GREEN,
+        ..MaterialPass::new(
+            MaterialPhase::VfxCoverage,
+            "mesh_vertex",
+            Some("primitive_unlit"),
+        )
+    });
+    setup.set_material_module(GROUND, module);
+    let mut renderer = Renderer::new(&gpu, FORMAT, Preset::High, &setup)?;
+    renderer.set_main_view_scale(Some(0.5));
+    let mut scene = ground(Look::default());
+    scene.viewport_clip = Some([0., 0., 0.5, 1.]);
+    frame(&gpu, &mut renderer, &scene, 0.)?;
+
+    let mask = renderer.capture_mask().expect("class mask");
+    assert_eq!(mask.width(), SIDE / 2);
+    let encoder = device.create_command_encoder(&Default::default());
+    let bytes = read_targets(&device, &queue, encoder, [mask])?;
+    for x in 0..mask.width() {
+        let i = ((mask.height() / 2 * SIDE + x) * 4) as usize;
+        let expected = if x < mask.width() / 2 {
+            [255, 255, 0]
+        } else {
+            [0; 3]
+        };
+        assert_eq!(&bytes[i..i + 3], &expected, "column {x}");
+    }
+    Ok(())
+}
+
+#[test]
+fn debug_views_do_not_return_the_previous_capture_mask() -> Result<(), Error> {
+    use amper_render::DebugView;
+
+    let (device, queue) = device()?;
+    let gpu = GpuCx::new(&device, &queue);
+    let mut setup = RenderSetup::default();
+    setup.register_model(GROUND, primitives::plane());
+    setup.set_capture_class(GROUND, [255, 0, 0]);
+    let mut renderer = Renderer::new(&gpu, FORMAT, Preset::High, &setup)?;
+    let mut scene = ground(Look::default());
+    for view in [
+        DebugView::Off,
+        DebugView::Albedo,
+        DebugView::Off,
+        DebugView::ShadowMap0,
+        DebugView::Off,
+    ] {
+        scene.set_debug_view(view);
+        frame(&gpu, &mut renderer, &scene, 0.)?;
+        assert_eq!(
+            renderer.capture_mask().is_some(),
+            view == DebugView::Off,
+            "{view:?}"
+        );
+    }
+    Ok(())
 }
 
 #[test]
