@@ -1342,7 +1342,18 @@ impl Text {
         {
             return Err("stale or invalid font atlas".into());
         }
-        self.imports.insert((face.id, atlas.em()), atlas);
+        let key = (face.id, atlas.em());
+        // The atlas of a file that no name plays any more goes. Names with the same file share one.
+        let faces = &self.aliases;
+        self.imports
+            .retain(|(id, _), _| faces.values().any(|face| face.id == *id));
+        let replaced = match self.imports.get_mut(&key) {
+            Some(shared) => shared.extend(atlas).err(),
+            None => Some(atlas),
+        };
+        if let Some(atlas) = replaced {
+            self.imports.insert(key, atlas);
+        }
         Ok(())
     }
 
@@ -2337,7 +2348,7 @@ mod tests {
                 assert_eq!(text.aliases[role].id, id, "{role}");
                 let key = glyph(&mut text, role);
                 assert_eq!(key.font_id, id, "{role}");
-                let baked = text.imports.get(&(key.font_id, 32)).unwrap();
+                let baked = text.imports.get(&(key.font_id, 32u16)).unwrap();
                 assert!(baked.get(key.glyph_id).is_some(), "{role}");
             }
             ids.push((first, id));
@@ -2480,6 +2491,43 @@ mod tests {
             let key = role_glyph(&mut text, role, weight);
             assert_eq!(key.font_id, text.aliases[file].id, "{role} {weight}");
         }
+    }
+
+    #[test]
+    fn roles_with_the_same_file_add_to_one_atlas_until_the_file_is_replaced() {
+        let regular = crate::test_font("Inter-Regular.ttf");
+        let mut changed = regular.read().unwrap().into_owned();
+        changed.push(0);
+        let changed = DataPath::from_bytes("changed.ttf", changed, 0);
+        let mut text = Text::default();
+        for role in ["display", "body"] {
+            text.load_font_as(role, &regular).unwrap();
+        }
+        let install = |text: &mut Text, role: &str, sample: &str| {
+            let atlas = text.bake_atlas(role, 32, &[sample]).unwrap();
+            text.install_atlas(role, atlas).unwrap();
+            let style = FontStyle {
+                family: role.into(),
+                ..Default::default()
+            };
+            let digit = text.ascii(sample.as_bytes()[0], &style, TextSize::new(20, 1.25));
+            digit.unwrap().glyph.unwrap().key.glyph_id
+        };
+        let a = install(&mut text, "display", "A");
+        let b = install(&mut text, "body", "B");
+        let old = (text.aliases["body"].id, 32u16);
+        assert!(text.imports[&old].get(a).is_some(), "both atlases are kept");
+        assert!(text.imports[&old].get(b).is_some());
+
+        // One name still plays the old file, then none.
+        text.load_font_as("display", &changed).unwrap();
+        install(&mut text, "display", "A");
+        let new = (text.aliases["display"].id, 32u16);
+        assert!(text.imports.contains_key(&old) && text.imports[&new].get(b).is_none());
+        text.load_font_as("body", &changed).unwrap();
+        install(&mut text, "body", "B");
+        assert_eq!(text.imports.len(), 1, "the new atlas replaces the old");
+        assert!(text.imports[&new].get(a).is_some() && text.imports[&new].get(b).is_some());
     }
 
     #[test]

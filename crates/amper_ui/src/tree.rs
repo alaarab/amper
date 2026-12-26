@@ -2603,7 +2603,8 @@ impl Ui {
         self.text.bake_atlas(name, em, samples)
     }
 
-    /// Install imported glyphs after loading the named font.
+    /// Install imported glyphs after loading the named font. Names that play the same file share
+    /// the glyphs of all atlases installed for it.
     pub fn install_font_atlas(
         &mut self,
         name: &str,

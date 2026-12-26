@@ -100,6 +100,8 @@ change a JSON key.
   `Headless::fast_forward`, and no longer all appear at once afterwards. What a game submits in such a frame is dropped,
   so a damage number that starts while the window is hidden can be missing unless the game submits it again.
 - Loading a font file again, for example when the language changes, no longer keeps another copy of it in memory.
+- When two names play the same font file, `Ui::install_font_atlas` for the second one adds its glyphs. It dropped those
+  of the first, which were then drawn during play.
 - On Windows with D3D12, a full shader store deletes its oldest shaders instead of never saving a new one again.
 - In browsers, a model whose streamed data still waits for its turn is no longer downloaded a second time.
 - In browsers other than Safari, assets keep loading during play in a game that nearly fills every frame. Idle time
