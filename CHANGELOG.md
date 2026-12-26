@@ -108,6 +108,15 @@ change a JSON key.
 - Overlap dimming now also affects secondary particle colours, death bursts and flipbook accents.
 - Reloading an effect keeps its prepared mesh models and warns once if a change requires a restart, such as a first mesh layer.
 - Recipe files with an unknown telegraph shape no longer load, and the error names the shape.
+- Characters that share a pose (`PosePool`, `RigConfig::model_space`) no longer keep one foot pinned while they walk.
+- A character that is moved to another place at once, or comes back into sight, stands there with both feet. One leg no
+  longer reaches for the old place.
+- A character whose size is 0 for a frame, for example while it grows in, gets its legs back afterwards.
+- The chest no longer leans for a single frame when a running character comes back into sight.
+- The feet and hips of large and small characters move at the pace of their size.
+- Rig hit-stop clocks now use binary search to avoid scanning every clock in a crowd.
+- When a model arrives after its rigs, asset sync now reports why binding failed once per model and graph.
+- After a model or graph reload, sockets now follow the rig's world position immediately, even out of sight.
 
 ## [0.3.26] - 2026-12-26
 

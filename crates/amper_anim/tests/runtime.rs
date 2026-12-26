@@ -2,8 +2,8 @@ use amper_anim::{
     Anim, ClipId, LayerId, MarkerId, OverlaySample, Play, PoseEdit, PoseHooks, RigConfig, RigId,
 };
 use amper_assets::{
-    AnimSidecar, Bone, BoneTrack, Clip, ClipMarkers, Joint, Marker, Model, ModelId, Skin, Socket,
-    Track, Trs,
+    AnimSidecar, Assets, Bone, BoneTrack, Clip, ClipMarkers, Joint, Marker, Model, ModelId, Skin,
+    Socket, Track, Trs,
 };
 use amper_client_core::{
     AnimEvent, DataPath, Error, FrameTime, HitStop, PaletteArena, Sockets, TimelineId, Timelines,
@@ -1405,6 +1405,59 @@ fn inactive_layer_reports_zero_elapsed() -> Result<(), Error> {
 }
 
 #[test]
+fn sync_reports_deferred_binding_failures_once_per_model_and_graph() -> Result<(), Error> {
+    let mut assets = Assets::default();
+    let first = assets.reserve_terrain()?;
+    let second = assets.reserve_terrain()?;
+    let mut anim = Anim::with_capacity(6);
+    let wave = anim.single_clip_graph("wave");
+    let jump = anim.single_clip_graph("jump");
+    let idle = anim.single_clip_graph("idle");
+    for (id, graph) in [(first, wave), (first, wave), (first, jump), (second, wave)] {
+        assert_ne!(
+            anim.add_rig(id, graph, &RigConfig::default()),
+            RigId(u32::MAX)
+        );
+    }
+    let bad_config = RigConfig {
+        springs: Some("missing_springs".into()),
+        ..Default::default()
+    };
+    let unbound = anim.add_rig(first, idle, &bad_config);
+    let ready = anim.add_rig(first, idle, &RigConfig::default());
+    assets.publish_terrain(first, model());
+    anim.register_model(second, &model())?;
+    let mut errors = Vec::new();
+    anim.sync_assets(&assets, |id, error| errors.push((id, error.to_string())));
+    assert!(anim.pose(unbound).is_none());
+    assert!(anim.pose(ready).is_some());
+    assert_eq!(errors.len(), 4);
+    for (id, graph, missing) in [
+        (first, wave, "wave"),
+        (first, jump, "jump"),
+        (first, idle, "missing_springs"),
+        (second, wave, "wave"),
+    ] {
+        let reason = anim.binding_error(id, graph).unwrap();
+        assert!(reason.contains(missing));
+        assert!(
+            errors
+                .iter()
+                .any(|(model, message)| *model == id && message == reason)
+        );
+    }
+    anim.sync_assets(&assets, |_, error| panic!("{error}"));
+
+    let mut fixed = model();
+    fixed.clips[1].name = "wave".into();
+    assets.publish_terrain(first, fixed);
+    anim.sync_assets(&assets, |_, error| panic!("{error}"));
+    assert_eq!(anim.binding_error(first, wave), None);
+    assert!(anim.binding_error(first, jump).is_some());
+    Ok(())
+}
+
+#[test]
 fn layer_view_requires_an_evaluated_frame() -> Result<(), Error> {
     let mut anim = Anim::with_capacity(1);
     let asset = model();
@@ -1430,6 +1483,34 @@ fn layer_view_requires_an_evaluated_frame() -> Result<(), Error> {
     );
     step.frame(&mut anim, 0.02, None);
     assert!(anim.layer_view(rig, base).is_some());
+    Ok(())
+}
+
+#[test]
+fn unseen_socket_follows_the_world_root_immediately_after_model_reload() -> Result<(), Error> {
+    let mut anim = Anim::with_capacity(1);
+    let mut asset = model();
+    asset.skin.as_mut().unwrap().bones[2].rest.translation = Vec3::Y;
+    anim.register_model(MODEL, &asset)?;
+    let graph = anim.single_clip_graph("idle");
+    let rig = anim.add_rig(MODEL, graph, &RigConfig::default());
+    let hand = anim.socket_id("socket_hand").unwrap();
+    let root = Affine3A::from_translation(Vec3::X * 20.0);
+    let offset = Affine3A::from_translation(Vec3::Y);
+    anim.rig(rig).set_root(root);
+    let mut step = Stepper::one();
+    step.frame(&mut anim, 0.02, None);
+    assert_eq!(anim.socket(rig, hand), Some(root * offset));
+
+    anim.rig(rig).set_seen(false);
+    asset.sidecar.clips.get_mut("hit").unwrap().events[0].name = "strike".into();
+    anim.register_model(MODEL, &asset)?;
+    assert!(anim.marker("strike").is_some());
+    assert_eq!(anim.socket(rig, hand), Some(root * offset));
+    let moved = Affine3A::from_translation(Vec3::Z * 5.0);
+    anim.rig(rig).set_root(moved);
+    step.frame(&mut anim, 0.02, None);
+    assert_eq!(anim.socket(rig, hand), Some(moved * offset));
     Ok(())
 }
 
@@ -1978,6 +2059,8 @@ fn rejected_graph_edits_keep_the_rig_running_until_a_valid_save() -> Result<(), 
     let id = anim.load_graph(&DataPath::new(&path), &Default::default())?;
     let base = anim.layer(id, "base").unwrap();
     let rig = anim.add_rig(MODEL, id, &RigConfig::default());
+    let root = Affine3A::from_translation(Vec3::X * 20.0);
+    anim.rig(rig).set_root(root);
     let mut step = Stepper::one();
     step.frame(&mut anim, 0.01, None);
     for edit in [
@@ -1996,6 +2079,8 @@ fn rejected_graph_edits_keep_the_rig_running_until_a_valid_save() -> Result<(), 
     fs::write(&path, graph.replace("rest", "ready"))?;
     anim.reload_graphs(&path)?;
     fs::remove_file(path)?;
+    let hand = anim.socket_id("socket_hand").unwrap();
+    assert_eq!(anim.socket(rig, hand), Some(root));
     step.frame(&mut anim, 0.01, None);
     assert_eq!(
         anim.layer_view(rig, base).unwrap().state_name(),
