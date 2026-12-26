@@ -23,7 +23,7 @@ pub enum PipelineOrigin {
     Materials,
     /// Fullscreen post, bloom, SSAO and multiply passes.
     Post,
-    /// VFX quad pipelines.
+    /// VFX quads and scene batches such as water.
     Vfx,
     /// UI pipelines.
     Ui,
@@ -44,7 +44,7 @@ pub struct PipelineCounts {
     pub materials: usize,
     /// Render pipelines created for fullscreen and post effects.
     pub post: usize,
-    /// Render pipelines created for VFX quads.
+    /// Render pipelines created for VFX quads and scene batches.
     pub vfx: usize,
     /// Render pipelines created for the UI.
     pub ui: usize,

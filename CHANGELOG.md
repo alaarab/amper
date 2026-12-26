@@ -13,6 +13,8 @@ change a JSON key.
   compiles their graphics pipelines again. The same holds for diffuse scattering after a resize.
 - Motion blur and temporal anti-aliasing keep the buffers for moving objects from frame to frame. They made new ones
   every frame.
+- A `SceneBatch` of water keeps its graphics pipeline when the window size changes, and the pipeline statistics count
+  it.
 
 ## [0.3.25] - 2026-12-26
 
