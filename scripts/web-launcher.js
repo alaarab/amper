@@ -12,6 +12,7 @@ const most = 3;
 const within = 300000;
 // A loss this soon after the page came back into view counts as one in a hidden page, in milliseconds.
 const waking = 5000;
+const stopped = "The browser stopped the game’s graphics. Reload to go on.";
 const failures = ["adapter-failed", "device-failed", "device-lost", "render-failed", "device-timeout"];
 let restarting = false;
 
@@ -160,7 +161,14 @@ export default async function init() {
             const next = new URL(location.href);
             mark(next, resumedKey, [...recent(), Date.now()].join("."));
             if (retried) mark(next, retryKey, retry);
-            history.replaceState(history.state, "", next);
+            try {
+                history.replaceState(history.state, "", next);
+            } catch {
+                // Some embedded pages may not change their address. Without the mark nothing would
+                // count the reloads.
+                stop(stopped, [...reasons, event]);
+                return;
+            }
             location.reload();
         });
     };
@@ -197,7 +205,7 @@ export default async function init() {
             else leave();
         } else {
             const detail = canvas?.getAttribute("data-amper-error");
-            const message = event === "device-lost" ? "The browser stopped the game’s graphics. Reload to go on."
+            const message = event === "device-lost" ? stopped
                 : "WebGL2 failed. Check hardware acceleration and reload.";
             stop(detail || message, [...reasons, event]);
         }

@@ -123,6 +123,16 @@ test("a restart leaves the rest of the address as it was", async () => {
   assert.equal((await open(again.href)).href, address);
 });
 
+test("a page that may not change its address ends with a message", async () => {
+  const page = await open("http://localhost/game");
+  globalThis.history.replaceState = () => { throw new Error("SecurityError"); };
+  page.draw();
+  page.lose();
+  assert.deepEqual(page.log, ["store for webgpu"]);
+  assert.deepEqual(page.alerts, ["The browser stopped the game’s graphics. Reload to go on."]);
+  assert.deepEqual(page.window.amper.capabilities.reasons, ["device-lost"]);
+});
+
 test("a page that reloaded and loses its device at once ends with a message", async () => {
   const first = await open("http://localhost/game?amper-resumed=1");
   assert.equal(first.href, "http://localhost/game", "a reload by hand starts afresh");
