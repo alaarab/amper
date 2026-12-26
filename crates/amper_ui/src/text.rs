@@ -519,14 +519,24 @@ fn fallback_spans<'a, 't>(
         spans.push((text, attrs(fonts.db(), family)));
         return;
     }
+    // The first name can be a role, a loaded family or empty for the default face.
+    let first = aliases
+        .get(family)
+        .map(|face| (face.id, face.weight))
+        .or_else(|| {
+            let attrs = attrs(fonts.db(), family);
+            Some((best_match(fonts.db(), &attrs)?, attrs.weight))
+        })
+        .map(|(id, weight)| (family, id, weight));
     // Keep combining sequences together and coalesce adjacent clusters so
     // ligatures, joining and kerning see the complete run in each face.
-    let faces = std::iter::once(family)
-        .chain(fallbacks.iter().map(String::as_str))
-        .filter_map(|name| {
+    let faces = first
+        .into_iter()
+        .chain(fallbacks.iter().filter_map(|name| {
             let face = aliases.get(name)?;
-            Some((name, fonts.get_font(face.id, face.weight)?))
-        })
+            Some((name.as_str(), face.id, face.weight))
+        }))
+        .filter_map(|(name, id, weight)| Some((name, fonts.get_font(id, weight)?)))
         .collect::<Vec<_>>();
 
     let mut current = family;

@@ -17,6 +17,8 @@ change a JSON key.
   The letters had the spacing of the bold and the shape of the regular weight.
 - A name given with `Ui::load_font_as` always plays the file it was loaded from, also when two files share their
   family, weight and style. The width of a face counts too, and loading a name again repoints it in that case as well.
+- Text with fallback fonts whose `font` is a family name, or empty for the default face, takes every letter from that
+  font first. Digits and spaces came from the first fallback that had them.
 
 ## [0.3.25] - 2026-12-26
 
