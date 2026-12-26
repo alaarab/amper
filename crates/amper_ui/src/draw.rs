@@ -1030,6 +1030,10 @@ pub(crate) struct Renderer {
     instances: Buffer,
     /// What `instances` holds. Quads a shorter frame left behind stay in both.
     sent: Vec<Instance>,
+    /// How many quads the last upload drew. `sent` keeps the longest list.
+    drawn: usize,
+    /// Whether the last upload left the picture as the one before it.
+    pub(crate) still: bool,
     viewport: Buffer,
     atlas: Texture,
     images: Texture,
@@ -1382,6 +1386,8 @@ impl Renderer {
             format,
             instances,
             sent: Vec::with_capacity(2_048),
+            drawn: 0,
+            still: false,
             viewport,
             atlas,
             images,
@@ -1454,6 +1460,12 @@ impl Renderer {
             self.size = size;
         }
         let changed = changed(&self.sent, &paint.instances);
+        self.still = !new
+            && !viewport_changed
+            && !images.dirty
+            && changed.is_empty()
+            && self.drawn == paint.instances.len();
+        self.drawn = paint.instances.len();
         if !changed.is_empty() {
             let known = self.sent.len().min(changed.end);
             self.sent[changed.start..known].copy_from_slice(&paint.instances[changed.start..known]);

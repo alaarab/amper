@@ -82,3 +82,19 @@ impl Limiter {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_higher_cap_draws_at_once_instead_of_waiting_for_the_old_one() {
+        let mut limiter = Limiter::default();
+        limiter.set_cap(Some(1));
+        let now = Instant::now();
+        limiter.record(now, now);
+        assert!(limiter.coarse_wake().is_some(), "waits under the low cap");
+        limiter.set_cap(Some(60));
+        assert!(limiter.coarse_wake().is_none());
+    }
+}
