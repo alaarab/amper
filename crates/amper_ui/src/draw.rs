@@ -365,6 +365,7 @@ impl Default for Paint {
 
 impl Paint {
     pub(crate) fn clear(&mut self) {
+        self.limit = MAX_QUADS;
         self.instances.clear();
         self.targets.clear();
         self.multiply.clear();
