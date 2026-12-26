@@ -13,7 +13,7 @@ mod support;
 
 use amper_assets::{
     Assets, FileState, Mip, Model, PackStep, RustBlockEncoder, Texture, TextureFormat,
-    TextureUsage, ZpakStream, read_zpak, write_zpak,
+    TextureSupport, TextureUsage, ZpakStream, read_zpak, write_zpak,
 };
 use amper_client_core::DataPath;
 
@@ -372,4 +372,70 @@ fn a_plain_file_is_held_once_while_it_loads() {
         peak < SIZE + FIXED,
         "an {SIZE} byte file held {peak} bytes while loading"
     );
+}
+
+/// Levels a device never uses must not be unpacked beside those it does, and a conversion must not
+/// find the whole model in memory twice.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_model_loads_without_the_levels_the_device_never_uses() {
+    let _alone = alone();
+    const EDGE: u32 = 2048;
+    let mips: Vec<_> = (0..=EDGE.ilog2())
+        .map(|level| {
+            let edge = EDGE >> level;
+            Mip {
+                width: edge,
+                height: edge,
+                bytes: vec![0; TextureFormat::Bc7Srgb.byte_len(edge, edge).unwrap()],
+            }
+        })
+        .collect();
+    let packed: Vec<usize> = mips.iter().map(|mip| mip.bytes.len()).collect();
+    let model = Model {
+        textures: vec![Texture {
+            name: "paint".into(),
+            usage: TextureUsage::Color,
+            format: TextureFormat::Bc7Srgb,
+            mips,
+        }],
+        ..Model::default()
+    };
+    let pack = write_zpak(&model, EDGE, &RustBlockEncoder).unwrap();
+    drop(model);
+    let below: usize = packed[1..].iter().sum();
+    for (bc, max_edge) in [(true, 8192), (true, EDGE / 2), (false, 8192)] {
+        let mut assets = Assets::default();
+        assets.set_texture_support(TextureSupport {
+            bc,
+            astc: false,
+            max_edge,
+        });
+        let source = DataPath::from_bytes("paint.zpak", pack.clone(), 0);
+        let (id, peak) = measured(|| {
+            let id = assets.request_path(source, None, false).unwrap();
+            support::until("the model", || {
+                assets.poll(|_| {});
+                assets.model_complete(id)
+            });
+            id
+        });
+        let texture = &assets.model(id).unwrap().textures[0];
+        let held = assets.cpu_texture_bytes();
+        let (first, expected, extra) = match (bc, max_edge) {
+            (true, 8192) => (EDGE, packed[0] + below, 0),
+            (true, _) => (EDGE / 2, below, 0),
+            // Four bytes a texel instead of one, and the packed form of one texture beside it.
+            (false, _) => (EDGE / 2, 4 * below, below),
+        };
+        println!("bc {bc}, up to {max_edge}: {held} bytes, peak {peak}");
+        assert_eq!(texture.mips[0].width, first);
+        assert_eq!(texture.format.is_block_compressed(), bc);
+        assert!(held.abs_diff(expected) < 256, "{held} of {expected}");
+        // Twice, since the window of a large level adds to the decoder's own memory.
+        assert!(
+            peak < expected + extra + 2 * FIXED,
+            "{peak} bytes for a model of {expected}"
+        );
+    }
 }

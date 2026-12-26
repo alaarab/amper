@@ -4,8 +4,8 @@ mod support;
 
 use amper_assets::{
     AlphaMode, AnimSidecar, Assets, Bounds, Clip, ClipMarkers, Indices, Material, Mesh, Mip, Model,
-    ModelId, Primitive, RustBlockEncoder, Texture, TextureFormat, TextureRef, TextureUsage, Vertex,
-    Wrap, write_zpak,
+    ModelId, Primitive, RustBlockEncoder, Texture, TextureFormat, TextureRef, TextureSupport,
+    TextureUsage, Vertex, Wrap, read_zpak, write_zpak,
 };
 use amper_client_core::{
     DataPath,
@@ -106,6 +106,89 @@ fn textured_model() -> Model {
         }],
         ..Model::default()
     }
+}
+
+#[test]
+fn a_format_the_device_lacks_arrives_as_the_renderer_would_convert_it() {
+    let pixels = |edge: u32| -> Vec<u8> {
+        (0..edge * edge * 4)
+            .map(|i| if i % 4 == 3 { 255 } else { (i * 7 % 251) as u8 })
+            .collect()
+    };
+    let mut model = textured_model();
+    let map = |name: &str, usage, format, edge, bytes| Texture {
+        name: name.into(),
+        usage,
+        format,
+        mips: vec![Mip {
+            width: edge,
+            height: edge,
+            bytes,
+        }],
+    };
+    model.textures = vec![
+        map(
+            "paint",
+            TextureUsage::Color,
+            TextureFormat::Rgba8Srgb,
+            64,
+            pixels(64),
+        ),
+        map(
+            "bumps",
+            TextureUsage::Normal,
+            TextureFormat::Rgba8,
+            64,
+            pixels(64),
+        ),
+        // Block textures keep the levels they have. A single one is halved.
+        map(
+            "mask",
+            TextureUsage::Data,
+            TextureFormat::Bc1,
+            8,
+            [0, 0xf8, 0x1f, 0, 0x1b, 0x2d, 0xe4, 0x72].repeat(4),
+        ),
+    ];
+    let packed = write_zpak(&model, 64, &RustBlockEncoder).unwrap();
+    let mut expected = read_zpak(&packed).unwrap();
+    assert!(
+        expected.textures[..2]
+            .iter()
+            .all(|texture| texture.format.is_block_compressed() && texture.mips.len() == 7)
+    );
+    for texture in &mut expected.textures {
+        *texture = texture.to_rgba8_half().unwrap();
+    }
+
+    let mut assets = Assets::default();
+    assets.set_texture_support(TextureSupport {
+        bc: false,
+        astc: false,
+        max_edge: 8192,
+    });
+    let source = DataPath::from_bytes("quad.zpak", packed, 0);
+    let id = assets.request_path(source, None, false).unwrap();
+    wait_for(&mut assets, id, |assets| assets.model(id).is_some());
+    let loaded = assets.model(id).unwrap();
+    assert_eq!(
+        loaded
+            .textures
+            .iter()
+            .map(|texture| texture.mips[0].width)
+            .collect::<Vec<_>>(),
+        [32, 32, 4]
+    );
+    assert!(*loaded == expected, "another picture");
+
+    // So does a model whose pixels were released.
+    let revision = assets.revision(id).unwrap();
+    assets.release_uploaded(id, revision);
+    assets.reload_released(id).unwrap();
+    wait_for(&mut assets, id, |assets| {
+        assets.revision(id) != Some(revision)
+    });
+    assert!(*assets.model(id).unwrap() == expected, "after a reload");
 }
 
 #[test]

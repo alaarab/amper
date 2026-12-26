@@ -13,8 +13,10 @@ compile materials.
 
 ## The upload budget
 
-A frame uploads up to 8 MiB of models. Change that with `cx.render.set_upload_budget(bytes)`. A model is
-uploaded whole, so a larger one still has a frame to itself.
+A frame uploads up to 8 MiB of models. Change that with `cx.render.set_upload_budget(bytes)`. A larger model
+takes several frames: first its textures, in steps of up to 4 MiB, then all its meshes in one frame. The memory of a
+texture is freed as soon as that texture is uploaded, so there is never a full second copy. Nothing draws it, and
+`uploaded` is false, until all of it is there. A model of up to 4 MiB always goes in one piece.
 
 Each vertex, normal and index buffer must fit the device’s buffer size limit. The index buffer
 includes the indices for all uploaded detail levels. If a buffer is too large, the model fails to upload.
@@ -36,7 +38,8 @@ It uploads them ahead and also gives the loading bar its numbers. A model that f
 hold the match back. An uploaded model is never held back by the budget. To upload everything in the frame
 that first draws it instead, with the pause that causes, call `cx.render.set_upload_budget(usize::MAX)`.
 
-These upload at once, whatever their size:
+These upload at once, whatever their size. That takes memory for about three copies of the model for a moment, so
+prepare large ones on the loading screen:
 
 - the models of a static world,
 - what a render target draws, because you may draw it only once,
@@ -45,6 +48,13 @@ These upload at once, whatever their size:
 
 A static world on screen shows models that arrive every 100 ms, and at once when none is missing any more, because
 each time the whole world is sorted and uploaded again. A replaced model or world shows in the next frame.
+
+## Textures the device cannot take
+
+A device without the block format of a pack shows its textures as RGBA8 at half resolution. The loading thread converts
+them and leaves out the full resolution, so the model that `assets.model(id)` returns has the smaller textures. The same
+holds for levels above the largest texture the device allows. Such a model still takes up to four times the graphics
+memory of a pack in the right format. See `amper pack --color-encoding`.
 
 ## What unloading frees
 

@@ -137,6 +137,8 @@ pub struct Assets {
     worker: Option<Sender<Job>>,
     #[cfg(not(target_arch = "wasm32"))]
     backlog: native::BacklogOwner,
+    #[cfg(not(target_arch = "wasm32"))]
+    texture_support: Arc<std::sync::Mutex<Option<crate::TextureSupport>>>,
     peak_cpu_texture_bytes: usize,
     #[cfg(all(feature = "dev", not(target_arch = "wasm32")))]
     watcher: Option<watch::FileWatcher>,
@@ -317,6 +319,8 @@ impl Assets {
             worker: None,
             #[cfg(not(target_arch = "wasm32"))]
             backlog: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            texture_support: Default::default(),
             peak_cpu_texture_bytes: 0,
             #[cfg(all(feature = "dev", not(target_arch = "wasm32")))]
             watcher: None,
@@ -331,6 +335,20 @@ impl Assets {
         self.backlog.0.set_limit(bytes);
         #[cfg(target_arch = "wasm32")]
         let _ = bytes;
+    }
+
+    /// Tells the native worker what the graphics device takes, for the models it starts from now on.
+    /// Levels of a pack that the device never uses are then not unpacked. Block textures in a format
+    /// it lacks arrive as RGBA8 at half resolution, which the renderer otherwise does in the frame
+    /// that uploads them, with both copies in memory. A windowed game has this set before it loads
+    /// anything, unless it keeps the pixels. The browser loader streams and ignores it.
+    pub fn set_texture_support(&mut self, support: crate::TextureSupport) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Ok(mut current) = self.texture_support.lock() {
+            *current = Some(support);
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = support;
     }
 
     /// Texture bytes the native worker has decoded that [`poll`](Self::poll) has not taken yet.
@@ -686,6 +704,27 @@ impl Assets {
         self.reload_from(id, path, sidecar, stream_mips, true)
     }
 
+    /// Drops the mip bytes of one texture of a complete revision, whose other textures the
+    /// renderer still uploads. From then on [`pixels_released`](Self::pixels_released) is true.
+    #[doc(hidden)]
+    pub fn release_texture(&mut self, id: ModelId, revision: u64, texture: u32) {
+        amper_client_core::heap_scope!(Assets);
+        let Some(slot) = self.slots.get_mut(id.0 as usize) else {
+            return;
+        };
+        if !slot.complete || slot.published != revision {
+            return;
+        }
+        let Some(model) = &mut slot.model else {
+            return;
+        };
+        if let Some(texture) = Arc::make_mut(model).textures.get_mut(texture as usize) {
+            for mip in &mut texture.mips {
+                slot.released |= !std::mem::take(&mut mip.bytes).is_empty();
+            }
+        }
+    }
+
     /// Drops the published model's texture mip bytes after the GPU holds them.
     /// Meshes, skin, clips and texture metadata remain available during reload.
     pub fn release_pixels(&mut self, id: ModelId) {
@@ -693,11 +732,11 @@ impl Assets {
         let Some(slot) = self.slots.get_mut(id.0 as usize) else {
             return;
         };
-        let Some(model) = slot
-            .model
-            .as_mut()
-            .filter(|_| slot.complete && !slot.released)
-        else {
+        let Some(model) = slot.model.as_mut().filter(|model| {
+            // Some textures may be gone already: `release_texture`.
+            let mut mips = model.textures.iter().flat_map(|texture| &texture.mips);
+            slot.complete && mips.any(|mip| !mip.bytes.is_empty())
+        }) else {
             return;
         };
         let mut dropped = 0;

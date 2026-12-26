@@ -69,6 +69,21 @@ files) under `assets/`. Paths are case sensitive. The exporter copies
 non-hidden files into the base module. It rejects symlinks and common
 keystore extensions. Keep source files and secrets outside this directory.
 Read assets by relative name. They are not ordinary filesystem paths.
+
+`read_asset` returns all bytes of a file, and a `DataPath` made from them holds them for as long as the
+game runs. That suits fonts and other small files. For models, use `android_asset` instead:
+
+```rust,ignore
+let hero = amper_client::app::android_asset(&activity, "models/hero.zpak")?;
+let id = cx.assets.request_path(hero, None, false)?;
+```
+
+It copies the file to the app's private storage the first time each installed version asks for it, and
+returns an ordinary path from which the model is unpacked piece by piece. Later starts find the copy
+there. An update deletes the copies of the version before, also those of files the game no longer asks
+for. The copies take storage a second time, are not part of the user's backup, and make the first start
+after an install longer. When the storage is full, the bytes stay in memory as with `read_asset`.
+
 For later reads, clone the activity before passing it to the shell.
 
 From your game workspace with a current Cargo.lock, run:

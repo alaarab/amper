@@ -35,6 +35,10 @@ change a JSON key.
 - `Renderer::set_point_lights` changes the point light budget of a finished renderer.
 - `Renderer::collect_replaced`, `destroy_replaced`, `rest_target` and `retire` let a host free replaced view textures at
   once. The client shell does so in browsers.
+- `app::android_asset` gives an Android game a packaged file as an ordinary path. The file is copied to private storage
+  once for each installed version, so a pack no longer stays in memory for as long as the game runs.
+  `amper_platform::android::unpack_asset` does the copy.
+- `Assets::set_texture_support`, `TextureSupport`, and `render::texture_support`, which fills it in for a device.
 
 ### Changed
 
@@ -69,6 +73,12 @@ change a JSON key.
   is drawn, while a text field is edited, while a controller is in use or while something loads.
 - A game's own quality controls rebuild the renderer once a value has not changed for a quarter of a second, not at every
   step of a slider. A new point light budget needs no rebuild and changes with the next frame.
+- A model above the upload budget uploads over several frames and frees each texture once it is uploaded. It used to go
+  in one frame, which paused the game and held the model in memory about three times. It appears once it is complete,
+  a few frames later than before. Static worlds, render targets and captures still upload at once.
+- On a phone or computer without the texture format of a pack, the full resolution, which it never shows, is no longer
+  unpacked and kept. The conversion to RGBA8 moved from the frame that uploads the model to the loading thread. In a
+  windowed game `Assets::model` then has the converted textures, unless `AppConfig::keep_model_pixels` is set.
 
 ### Fixed
 

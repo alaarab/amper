@@ -1440,6 +1440,8 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
         let mut menu_first = false;
         #[cfg(not(target_arch = "wasm32"))]
         let muted = settings.audio.mute_unfocused && !self.focused;
+        #[cfg(not(target_arch = "wasm32"))]
+        let keep_pixels = self.config.keep_model_pixels;
         #[cfg(all(feature = "capture", not(target_arch = "wasm32")))]
         {
             let gain = (self.config.intro == crate::Intro::Amperhall && !self.skip_intro)
@@ -1464,6 +1466,10 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
             make,
             #[cfg(not(target_arch = "wasm32"))]
             |cx| {
+                if !keep_pixels {
+                    let support = crate::render::texture_support(&surface.gpu.device);
+                    cx.assets.set_texture_support(support);
+                }
                 if let Some(frame) = first {
                     // Android starts the sting with the animation after blocking setup.
                     let silent = muted || self.skip_intro || cfg!(target_os = "android");

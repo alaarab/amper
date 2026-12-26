@@ -10,7 +10,7 @@ use super::{
 };
 use crate::compression::FrameDecode;
 use crate::texture::{MipHeader, MipIndex, validate_dfd};
-use crate::{Mip, Model, Texture, TextureLayout};
+use crate::{Mip, Model, Texture, TextureLayout, TextureSupport};
 
 /// Incremental pack decoder. Push downloaded bytes and advance at most one decode unit at a time.
 #[derive(Default)]
@@ -24,6 +24,7 @@ pub struct ZpakStream {
     texture_header: Option<TextureHeader>,
     texture: Option<TextureState>,
     mips: Vec<Mip>,
+    support: Option<TextureSupport>,
 }
 
 /// What is known about the pack's total length before its bytes arrive.
@@ -156,6 +157,8 @@ struct TextureState {
     start: usize,
     end: usize,
     index: MipIndex,
+    /// Larger levels are stepped over.
+    first: usize,
 }
 
 /// Progress reported by one call to [`ZpakStream::advance`].
@@ -207,6 +210,12 @@ impl ZpakStream {
             },
             ..Self::default()
         }
+    }
+
+    /// Leaves out the levels such a device never uses, without unpacking them, and converts a
+    /// texture it cannot take as [`Texture::to_rgba8_half`] does. For a reader of whole models.
+    pub(crate) fn set_support(&mut self, support: Option<TextureSupport>) {
+        self.support = support;
     }
 
     /// Appends the next contiguous chunk of pack bytes.
@@ -374,16 +383,20 @@ impl ZpakStream {
             let TextureHeader {
                 start, end, index, ..
             } = self.texture_header.take().expect("parsed texture header");
+            let index = index.expect("parsed texture index");
             self.texture = Some(TextureState {
                 start,
                 end,
-                index: index.expect("parsed texture index"),
+                first: self
+                    .support
+                    .map_or(0, |support| support.first_level(index.layout())),
+                index,
             });
             self.offset = end;
             return Ok(PackStep::Decoding);
         }
         let state = self.texture.as_ref().expect("indexed texture");
-        if self.mips.len() < state.index.len() {
+        if self.mips.len() < state.index.len() - state.first {
             let level = state.index.len() - self.mips.len() - 1;
             let (range, _) = state.index.level_range(level);
             let range = state.start + range.start..state.start + range.end;
@@ -410,12 +423,23 @@ impl ZpakStream {
             return Ok(self.input.wait_step());
         }
         self.mips.reverse();
-        model.textures.push(Texture {
+        let mut texture = Texture {
             name: entry.name.clone(),
             usage: entry.usage,
             format: state.index.layout().format,
             mips: std::mem::take(&mut self.mips),
-        });
+        };
+        if self
+            .support
+            .is_some_and(|support| !support.takes(texture.format))
+        {
+            texture = if state.first == 0 {
+                texture.to_rgba8_half()?
+            } else {
+                texture.to_rgba8_full()?
+            };
+        }
+        model.textures.push(texture);
         self.texture = None;
         Ok(PackStep::Texture)
     }

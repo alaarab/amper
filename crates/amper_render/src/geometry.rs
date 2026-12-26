@@ -4612,6 +4612,16 @@ pub(crate) struct TextureCaps {
     max_edge: u32,
 }
 
+/// What `device` takes of a model's textures, for `Assets::set_texture_support`.
+pub fn texture_support(device: &Device) -> amper_assets::TextureSupport {
+    let caps = TextureCaps::new(device);
+    amper_assets::TextureSupport {
+        bc: caps.features.contains(Features::TEXTURE_COMPRESSION_BC),
+        astc: caps.features.contains(Features::TEXTURE_COMPRESSION_ASTC),
+        max_edge: caps.max_edge,
+    }
+}
+
 /// How a compressed texture is decoded on the CPU for a device that cannot take it.
 enum CpuDecode {
     /// From its second level on, or its only level at half the size.
@@ -4703,11 +4713,12 @@ fn uploadable<'a>(
     Ok((source, first))
 }
 
-/// A decoded texture on its way to the GPU, at most 4 MiB a step. It gives the texture
-/// [`upload_view`] gives, and lets go of each level's pixels once they are written.
+/// A texture on its way to the GPU, at most 4 MiB a step. It gives the texture [`upload_view`]
+/// gives. Of pixels it owns, it lets go of each level once it is written.
 pub(crate) struct TextureUpload {
-    source: amper_assets::Texture,
-    /// The level of `source` that is level zero of `image`.
+    /// The pixels, unless the caller keeps them and hands them to each step.
+    source: Option<amper_assets::Texture>,
+    /// The level of the pixels that is level zero of `image`.
     first: usize,
     image: Texture,
     level: u32,
@@ -4718,33 +4729,64 @@ pub(crate) struct TextureUpload {
 impl TextureUpload {
     /// Creates the texture. Its pixels follow in steps.
     pub fn new(uploads: &AssetUploads<'_>, source: amper_assets::Texture) -> Result<Self, Error> {
-        amper_client_core::heap_scope!(TextureStream);
         let device = uploads.gpu.device;
         let (source, first) = uploadable(device, Cow::Owned(source))?;
-        let source = source.into_owned();
+        let mut upload = Self::begin(device, &source, first);
+        upload.source = Some(source.into_owned());
+        Ok(upload)
+    }
+
+    /// As [`new`](Self::new), but the caller hands the levels of `source` to each step. Only
+    /// pixels the device cannot take are converted, and then owned.
+    fn of(uploads: &AssetUploads<'_>, source: &amper_assets::Texture) -> Result<Self, Error> {
+        let device = uploads.gpu.device;
+        let (source, first) = uploadable(device, Cow::Borrowed(source))?;
+        let mut upload = Self::begin(device, &source, first);
+        if let Cow::Owned(converted) = source {
+            upload.source = Some(converted);
+        }
+        Ok(upload)
+    }
+
+    fn begin(device: &Device, source: &amper_assets::Texture, first: usize) -> Self {
+        amper_client_core::heap_scope!(TextureStream);
         let base = &source.mips[first];
-        let image = create_model_texture(
-            device,
-            &source.name,
-            [base.width, base.height],
-            (source.mips.len() - first) as u32,
-            gpu_texture_format(source.format),
-        );
-        Ok(Self {
-            source,
+        Self {
+            source: None,
             first,
-            image,
+            image: create_model_texture(
+                device,
+                &source.name,
+                [base.width, base.height],
+                (source.mips.len() - first) as u32,
+                gpu_texture_format(source.format),
+            ),
             level: 0,
             row: 0,
-        })
+        }
     }
 
     /// Writes the next rows. Returns the view with the last ones, and is not called again then.
     pub fn step(&mut self, uploads: &AssetUploads<'_>) -> Option<TextureView> {
+        self.write(uploads, &[]).1
+    }
+
+    /// Writes the next rows, from `shared` unless the pixels are its own. Returns their bytes,
+    /// and the view with the last ones.
+    fn write(
+        &mut self,
+        uploads: &AssetUploads<'_>,
+        shared: &[amper_assets::Mip],
+    ) -> (usize, Option<TextureView>) {
         #[cfg(all(target_arch = "wasm32", feature = "load-profile"))]
         let _timer = amper_assets::load_profile::Stage::Upload.time();
         amper_client_core::heap_scope!(TextureStream);
-        let mip = &mut self.source.mips[self.first + self.level as usize];
+        let level = self.first + self.level as usize;
+        let mips = self
+            .source
+            .as_ref()
+            .map_or(shared, |own| own.mips.as_slice());
+        let (mip, last) = (&mips[level], level + 1 == mips.len());
         let format = self.image.format();
         let (bw, bh) = format.block_dimensions();
         let row_bytes = mip.width.div_ceil(bw) * format.block_copy_size(None).unwrap();
@@ -4752,15 +4794,108 @@ impl TextureUpload {
         let step = (AssetUploads::MAX_STAGING_BYTES as u32 / row_bytes).max(1);
         let end = rows.min(self.row + step);
         uploads.mip_rows(&self.image, self.level, mip, self.row..end);
+        let bytes = ((end - self.row) * row_bytes) as usize;
         if end < rows {
             self.row = end;
-            return None;
+            return (bytes, None);
         }
-        mip.bytes = Vec::new();
+        if let Some(own) = &mut self.source {
+            own.mips[level].bytes = Vec::new();
+        }
         self.level += 1;
         self.row = 0;
-        (self.first + self.level as usize == self.source.mips.len())
-            .then(|| self.image.create_view(&Default::default()))
+        (
+            bytes,
+            last.then(|| self.image.create_view(&Default::default())),
+        )
+    }
+}
+
+/// A model on its way to the GPU over several frames: its textures first, at most 4 MiB a step,
+/// then its meshes. It is no [`GpuModel`] before that, so nothing can draw half of it. The
+/// textures that are done need no pixels any more.
+pub(crate) struct ModelUpload {
+    textures: Vec<ModelTexture>,
+    current: Option<TextureUpload>,
+    /// Vertices the model had at the start.
+    vertices: usize,
+}
+
+fn vertices(model: &Model) -> usize {
+    let primitives = model.meshes.iter().flat_map(|mesh| &mesh.primitives);
+    primitives.map(|primitive| primitive.vertices.len()).sum()
+}
+
+impl ModelUpload {
+    pub fn new(model: &Model) -> Self {
+        Self {
+            textures: Vec::with_capacity(model.textures.len()),
+            current: None,
+            vertices: vertices(model),
+        }
+    }
+
+    /// Whether only the meshes are left.
+    pub fn has_textures(&self, model: &Model) -> bool {
+        self.textures.len() == model.textures.len()
+    }
+
+    /// Whether the model still holds what is left to upload.
+    pub fn can_go_on(&self, model: &Model) -> bool {
+        let converted = self
+            .current
+            .as_ref()
+            .is_some_and(|now| now.source.is_some());
+        vertices(model) == self.vertices
+            && model
+                .textures
+                .get(self.textures.len())
+                .is_none_or(|next| converted || next.mips.iter().all(|mip| !mip.bytes.is_empty()))
+    }
+
+    /// Writes the next rows of a texture. Returns their bytes, and which texture they completed.
+    /// # Errors
+    /// Fails for invalid texture data.
+    pub fn step(
+        &mut self,
+        uploads: &AssetUploads<'_>,
+        model: &Model,
+    ) -> Result<(usize, Option<u32>), Error> {
+        let index = self.textures.len();
+        let source = &model.textures[index];
+        let mut now = match self.current.take() {
+            Some(now) => now,
+            None => TextureUpload::of(uploads, source)?,
+        };
+        let (bytes, view) = now.write(uploads, &source.mips);
+        let Some(view) = view else {
+            self.current = Some(now);
+            return Ok((bytes, None));
+        };
+        let format = now.image.format();
+        self.textures.push(ModelTexture { view, format });
+        Ok((bytes, Some(index as u32)))
+    }
+
+    /// Uploads the meshes and binds the textures, all of which are there.
+    /// # Errors
+    /// Fails for mesh buffers larger than the device allows.
+    pub fn finish(
+        self,
+        uploads: &AssetUploads<'_>,
+        model: &Model,
+        custom: ModelStyle,
+        programs: &[Program],
+        defaults: &AssetDefaults,
+    ) -> Result<GpuModel, Error> {
+        GpuModel::upload_meshes(
+            uploads,
+            model,
+            custom,
+            programs,
+            defaults,
+            UploadTextures::Resident(&self.textures),
+        )
     }
 }
 
@@ -4835,7 +4970,7 @@ impl AssetUploadBudget {
 }
 
 impl<'a> AssetUploads<'a> {
-    const MAX_STAGING_BYTES: usize = 4 * 1024 * 1024;
+    pub const MAX_STAGING_BYTES: usize = 4 * 1024 * 1024;
 
     /// Pairs an upload queue with the staging budget shared by asset transfers.
     pub fn new(gpu: &'a GpuCx<'a>, budget: &'a AssetUploadBudget) -> Self {

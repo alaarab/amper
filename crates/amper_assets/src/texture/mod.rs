@@ -63,6 +63,33 @@ pub enum TextureFormat {
     Astc5x5Srgb,
 }
 
+/// What a graphics device takes of a texture. See [`Assets::set_texture_support`](crate::Assets::set_texture_support).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TextureSupport {
+    /// Whether it takes the BC formats.
+    pub bc: bool,
+    /// Whether it takes the ASTC formats.
+    pub astc: bool,
+    /// The largest width and height of a texture, in texels.
+    pub max_edge: u32,
+}
+
+impl TextureSupport {
+    /// Returns whether a texture of this format needs no conversion.
+    pub fn takes(self, format: TextureFormat) -> bool {
+        !format.is_block_compressed() || if format.is_astc() { self.astc } else { self.bc }
+    }
+
+    /// The first level such a device uses. What it cannot take starts at the second.
+    pub(crate) fn first_level(self, layout: TextureLayout) -> usize {
+        let converts = !self.takes(layout.format) && layout.levels > 1;
+        (u32::from(converts)..layout.levels)
+            .find(|level| (layout.width.max(layout.height) >> level) <= self.max_edge)
+            // None fits, which the upload reports.
+            .unwrap_or(0) as usize
+    }
+}
+
 /// Full texture dimensions and level count, available before its first streamed mip.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TextureLayout {
