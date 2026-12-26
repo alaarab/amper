@@ -21,8 +21,12 @@
    checks for WebAssembly SIMD and a WebGPU adapter before downloading wasm. The
    WebGPU build needs both. Without SIMD the page uses the WebGL2 build, which is
    compiled without it, and `reasons` lists `simd-unavailable`. If device creation fails or
-   the device is lost, the page starts over once on GL. Unsaved game state is lost.
-   See [Save before the restart](#save-before-the-restart). Reload manually to try WebGPU again.
+   the device is lost before the first scene, the page starts over once on GL. Reload manually
+   to try WebGPU again. A browser can also take the device from a game that ran, often on a
+   phone while the tab is hidden. Then the page reloads on the same backend, as soon as it is
+   visible. If it loses the device again within a minute, it starts over on GL, and a GL page
+   stops with a message. Unsaved game state is lost each time.
+   See [Save before the restart](#save-before-the-restart).
 5. To check the snapshots, export `terrain_web` to `.scratch/valley`.
    Install `playwright-core` under `.scratch` with npm. Set `AMPER_CHROME` to a Chromium
    executable with SwiftShader. Run
@@ -30,8 +34,9 @@
 
 ## Save before the restart
 
-The page sends `amper-restart` to `window` before it starts over on GL. `detail.reason` is the failure,
-such as `device-lost`, and `detail.backend` is `webgl2`.
+The page sends `amper-restart` to `window` before it starts over on GL or reloads after a lost device.
+`detail.reason` is the failure, such as `device-lost`, and `detail.backend` is the backend that comes next,
+`webgpu` or `webgl2`.
 
 ```js
 window.addEventListener("amper-restart", ({detail}) => {
@@ -43,7 +48,7 @@ The page goes away when the listeners return, so finish the work there. `localSt
 A promise is not awaited. The game may be in the middle of a frame, so read data you already keep in JavaScript
 instead of calling into the wasm module.
 
-After the restart the reason is in `window.amper.capabilities.reasons`. The launcher rule has a test that needs
+After a restart on GL the reason is in `window.amper.capabilities.reasons`. The launcher rule has a test that needs
 no browser: `node --test ci/browser/launcher_tests.mjs`.
 
 ## Troubleshoot a launch
