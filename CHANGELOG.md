@@ -41,6 +41,7 @@ change a JSON key.
 
 ### Fixed
 
+- Terrain saves now flush edited pages and the recovery journal to disk before renaming them.
 - Moving or recolouring a group of instances can now reuse its graphics buffer.
 - Changing quality on the same device no longer uploads effect textures again.
 - The 2D canvas now reuses upload buffers once their submitted copies finish.

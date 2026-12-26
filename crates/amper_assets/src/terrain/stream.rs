@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     fs,
-    io::{self, Read},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     sync::mpsc,
 };
@@ -86,8 +86,19 @@ fn file(root: &Path, [x, z]: Key) -> PathBuf {
     root.join(format!("{x}-{z}.json"))
 }
 fn write(path: PathBuf, data: &impl Serialize) -> io::Result<()> {
+    write_then_publish(path, data, |_| Ok(()))
+}
+
+fn write_then_publish(
+    path: PathBuf,
+    data: &impl Serialize,
+    finish: impl FnOnce(&fs::File) -> io::Result<()>,
+) -> io::Result<()> {
     let tmp = path.with_extension("tmp");
-    fs::write(&tmp, serde_json::to_vec(data)?)?;
+    let mut output = fs::File::create(&tmp)?;
+    output.write_all(&serde_json::to_vec(data)?)?;
+    finish(&output)?;
+    drop(output);
     fs::rename(tmp, path)
 }
 impl Index {
@@ -622,17 +633,25 @@ impl Stream {
     /// # Errors
     /// Returns an error for a read-only stream or if recovery or writing fails.
     pub fn save(&mut self) -> io::Result<()> {
+        self.save_with(fs::File::sync_all)
+    }
+
+    fn save_with(&mut self, mut sync: impl FnMut(&fs::File) -> io::Result<()>) -> io::Result<()> {
         let root = self.root.as_deref().ok_or(io::ErrorKind::Unsupported)?;
         recover(root)?;
         let mut keys = Vec::new();
         for (&key, page) in &self.pages {
             if page.dirty {
-                write(file(root, key).with_extension("next"), &page.data)?;
+                write_then_publish(
+                    file(root, key).with_extension("next"),
+                    &page.data,
+                    &mut sync,
+                )?;
                 keys.push(key);
             }
         }
         if !keys.is_empty() {
-            write(root.join("pending.json"), &keys)?;
+            write_then_publish(root.join("pending.json"), &keys, sync)?;
             recover(root)?;
             for key in keys {
                 self.pages.get_mut(&key).unwrap().dirty = false;
@@ -678,6 +697,42 @@ impl Stream {
             .get(&[x / N, z / N])
             .is_some_and(|p| p.walkable_cells()[z % N * N + x % N])
     }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn failed_sync_keeps_edits_pinned_and_the_previous_page_intact() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../.scratch")
+        .join(format!("terrain-sync-{}", std::process::id()));
+    generate(&root, [1, 1], 1., |_, _| 0., |_, _| false).unwrap();
+    let key = [0, 0];
+    let original = file(&root, key);
+    let mut stream = Stream::open(&root, PAGE_BYTES, 1.).unwrap();
+    stream
+        .insert_page(key, load(original.clone(), 1.).unwrap())
+        .unwrap();
+    stream.edit(&[([1, 1], 2.)], &[]).unwrap();
+    for fail_at in [1, 2] {
+        let mut calls = 0;
+        let result = stream.save_with(|file| {
+            calls += 1;
+            assert!(file.metadata()?.len() > 0);
+            if calls == fail_at {
+                return Err(io::Error::other("sync failed"));
+            }
+            file.sync_all()
+        });
+        assert_eq!(result.unwrap_err().to_string(), "sync failed");
+        assert!(stream.pages[&key].dirty);
+        assert_eq!(original.with_extension("next").exists(), fail_at == 2);
+        assert!(!root.join("pending.json").exists());
+        assert_eq!(load(original.clone(), 1.).unwrap().sample(1, 1), 0.);
+    }
+    stream.save().unwrap();
+    assert_eq!(load(original, 1.).unwrap().sample(1, 1), 2.);
+    assert!(!stream.pages[&key].dirty);
+    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]

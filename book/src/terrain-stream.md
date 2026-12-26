@@ -60,7 +60,8 @@
    Call `land.save()?` outside the frame loop before moving away or closing.
    Browser streams reject both edits and saves.
    Unsaved pages stay pinned. Save before they crowd out the requested pages. Saving stages dirty files with a `.next`
-   extension. If a save stops after publishing `pending.json`, the next
+   extension. Each staged file and the journal are flushed to disk before
+   their renames. If a save stops after publishing `pending.json`, the next
    open or save finishes those replacements. Keep the journal and staged
    files together. This handles interrupted processes, not hardware failure.
 6. To generate terrain directly, use `stream::generate` with chunk counts,
