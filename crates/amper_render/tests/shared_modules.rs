@@ -354,6 +354,60 @@ fn module_with_the_builtin_source_reuses_the_default_programs() -> Result<(), Er
     Ok(())
 }
 
+/// The stock programs for opaque materials have a fragment of their own without `discard`. It
+/// must draw what the one that can cut out draws, which a module from the game still names.
+#[test]
+fn opaque_materials_look_the_same_without_the_cut_out_test() -> Result<(), Error> {
+    use amper_assets::{AlphaMode, Material, Shading};
+    let (device, queue) = device()?;
+    let gpu = GpuCx::new(&device, &queue);
+    let [stock, own] = [ModelId(0xff50), ModelId(0xff51)];
+    let draw = |shading, emissive, alpha| -> Result<[Vec<u8>; 3], Error> {
+        let mut model = quad();
+        model.meshes[0].primitives[0].material = Some(0);
+        model.materials.push(Material {
+            base_color: [0.7, 0.4, 0.2, 0.4],
+            emissive: [0.0, 0.1, 0.0],
+            metallic: 0.3,
+            roughness: 0.6,
+            alpha,
+            shading,
+            ..Default::default()
+        });
+        let mut setup = base_setup();
+        setup.register_model(stock, model.clone());
+        setup.register_model(own, model);
+        if emissive {
+            setup.set_emissive_material(stock);
+        } else {
+            setup.set_material_module(own, builtin_module());
+        }
+        let mut renderer = Renderer::new(&gpu, FORMAT, Preset::High, &setup)?;
+        let mut pictures = [vec![], vec![], vec![]];
+        for (picture, id) in pictures.iter_mut().zip([Some(stock), Some(own), None]) {
+            let mut scene = Scene::default();
+            if let Some(id) = id {
+                scene.mesh(id, Affine3A::IDENTITY, &Look::default());
+            }
+            *picture = capture(&gpu, &mut renderer, &scene)?;
+        }
+        Ok(pictures)
+    };
+    for shading in [Shading::Stylized, Shading::Pbr] {
+        let [solid, cut_out, empty] = draw(shading, false, AlphaMode::Opaque)?;
+        assert_eq!(solid, cut_out, "{shading:?}");
+        assert_ne!(solid, empty, "{shading:?} drew nothing");
+        // A material with a cutoff above its alpha is all hole.
+        let [masked, _, empty] = draw(shading, false, AlphaMode::Mask(0.5))?;
+        assert_eq!(masked, empty, "{shading:?}");
+        let [glowing, _, empty] = draw(shading, true, AlphaMode::Opaque)?;
+        assert_ne!(glowing, empty, "{shading:?} glowing drew nothing");
+        let [glowing, _, empty] = draw(shading, true, AlphaMode::Mask(0.5))?;
+        assert_eq!(glowing, empty, "{shading:?} glowing");
+    }
+    Ok(())
+}
+
 /// Modules with different sources stay distinct and render their own colour.
 #[test]
 fn distinct_sources_get_distinct_programs_and_render() -> Result<(), Error> {

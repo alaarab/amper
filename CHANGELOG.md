@@ -35,6 +35,11 @@ change a JSON key.
 - The final picture and the overlays, UI included, are drawn in one render pass. On a phone this saves writing the whole
   window to memory and reading it back in every frame. The picture is the same. With `RenderSetup::profile_passes` or
   the live profiler they keep a pass each, so that both still have a time.
+- Stock, glowing, graph and terrain materials without an alpha cutoff are drawn with a fragment shader that cannot
+  discard. A phone GPU then skips the shader of surfaces that others hide. The picture is the same. Material modules of
+  a game keep the entry points they name. A game whose model has no cut-out material can name `amper_opaque_forward`
+  instead of `forward` in its own opaque pass. Each stock or graph family builds two more pipelines at the start, or
+  four with `SsaoNormals::Prepass`.
 - A phone draws a still menu at 30 frames per second instead of 60, to save battery and heat. The first touch, key or
   change on the screen brings the full rate back at once. It never happens in a match, while a scene, target or effect
   is drawn, while a text field is edited, while a controller is in use or while something loads.

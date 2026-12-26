@@ -47,7 +47,7 @@ fn terrain_tile(i: u32, p: vec2<f32>) -> vec4<f32> {
     var color = sum.rgb / max(sum.a, 0.000001);
     if peak == 0.0 { color = terrain_tile(0u, BASE_UV).rgb; }
     DETAIL_APPLYif PBR_TERRAIN {
-        let t = pbr_terms(SURFACE_VERTEX, front, vec4(color, 1.0));
+        let t = amper_solid_terms(SURFACE_VERTEX, front, vec4(color, 1.0));
         return vec4(linear_to_display(t.direct_diffuse + t.direct_specular + t.ambient + t.emission), 1.0);
     }
     let stamp = project_decals(v, DecalPaint(color, n, 1.0, vec3(0.0), 1.0, 0.0), false);

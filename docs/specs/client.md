@@ -226,6 +226,13 @@ maximum render scale and resized only when the window resizes; dynamic resolutio
 Passes 4, 5, 9 and 10 take contributors (`trait PassContributor`, 10.2): `amper_vfx` and `amper_ui` register their batches;
 the renderer owns the order.
 
+A fragment shader with a `discard` makes a tile-based GPU settle depth only after shading. So the stock programs for
+materials without an alpha cutoff name entry points that never reach one: `amper_opaque_forward`,
+`amper_opaque_emissive` and `amper_opaque_normals`. Cut-out materials, and every module a game registers with
+`forward`, keep the test. A `RenderSetup::stock_material` hook sees `forward`. If it edits the cut-out path in
+`default_material.wgsl`, its programs keep `forward` too. Preview targets, diffuse scattering and debug views share
+one pipeline between both.
+
 #### Shadow fitting
 
 `RenderSetup::set_shadow_settings(preset, ShadowSettings)` chooses how the shadow map is fitted. By default the

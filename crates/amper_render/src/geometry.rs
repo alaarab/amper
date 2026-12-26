@@ -271,6 +271,10 @@ impl MaterialModule {
             }
             if pass.phase == MaterialPhase::Shadow {
                 pass.fragment = template.fragment;
+            } else if template.fragment.is_some_and(is_solid) {
+                pass.fragment = pass
+                    .fragment
+                    .map(|f| solid_twin(&self.source, f).unwrap_or(f));
             } else if template.phase == MaterialPhase::Transparent {
                 pass.phase = template.phase;
                 pass.blend = template.blend;
@@ -280,6 +284,20 @@ impl MaterialModule {
             true
         });
         result
+    }
+
+    /// Names the entry points without a `discard` in the stock opaque passes, for a program that
+    /// draws only materials without an alpha cutoff. [`stock_opaque`](Self::stock_opaque) keeps
+    /// the cut-out ones: a game's module draws every material of its model.
+    pub(crate) fn solid(mut self) -> Self {
+        for pass in &mut self.passes {
+            if pass.phase == MaterialPhase::Opaque
+                && let Some(solid) = pass.fragment.and_then(|f| solid_twin(&self.source, f))
+            {
+                pass.fragment = Some(solid);
+            }
+        }
+        self
     }
 
     pub(crate) fn fallback(&self) -> Self {
@@ -436,6 +454,66 @@ impl MaterialModule {
 
 /// The engine's material for asset models without a game material.
 pub(crate) const DEFAULT_MATERIAL_WGSL: &str = include_str!("../shaders/default_material.wgsl");
+const EMISSIVE_MATERIAL_WGSL: &str = include_str!("../shaders/emissive_material.wgsl");
+
+/// The stock fragments that can cut a surface out, each with its twin that never does. A twin
+/// lets a tile-based GPU settle depth before it shades. The twins replace the first ones in the
+/// opaque programs only, and share their preview-target and debug pipelines.
+pub(crate) const SOLID_TWINS: [(&str, &str); 2] = [
+    ("forward", "amper_opaque_forward"),
+    ("emissive_forward", "amper_opaque_emissive"),
+];
+
+/// How `forward` and its solid twin start, in the stock material and in a material graph, which
+/// always takes the PBR path.
+pub(crate) const STOCK_ENTRIES: [(&str, &str); 2] = [
+    (
+        "return stock_forward(v, front);",
+        "return pbr_forward(v, front);",
+    ),
+    (
+        "return amper_solid_forward(v, front);",
+        "return amper_solid_pbr(v, front, pbr_base(v));",
+    ),
+];
+
+fn is_solid(fragment: &str) -> bool {
+    SOLID_TWINS.iter().any(|(_, solid)| *solid == fragment)
+}
+
+/// The fragment `solid` stands in for, or the name itself.
+fn cut_out_twin(fragment: &'static str) -> &'static str {
+    SOLID_TWINS
+        .iter()
+        .find(|(_, solid)| *solid == fragment)
+        .map_or(fragment, |(cut_out, _)| *cut_out)
+}
+
+/// The part of the stock material that the solid path leaves out.
+fn cut_out_path() -> &'static str {
+    let (_, path) = DEFAULT_MATERIAL_WGSL
+        .split_once("// The cut-out path:")
+        .expect("the stock material marks its cut-out path");
+    path.split_once("// End of the cut-out path.")
+        .expect("the stock material marks the end of its cut-out path")
+        .0
+}
+
+/// The solid twin of `fragment`, if `source` still has the stock text between the two. What a
+/// game changed in the cut-out path would be missing from the twin; what it changed anywhere
+/// else is in both.
+fn solid_twin(source: &str, fragment: &str) -> Option<&'static str> {
+    let (_, solid) = SOLID_TWINS.iter().find(|(name, _)| *name == fragment)?;
+    let path = cut_out_path();
+    let [(stock, graph), (solid_stock, solid_graph)] = STOCK_ENTRIES;
+    let intact = if fragment == "forward" {
+        (source.contains(path) && source.contains(solid_stock))
+            || (source.contains(&path.replace(stock, graph)) && source.contains(solid_graph))
+    } else {
+        source.contains(path) && source.contains(EMISSIVE_MATERIAL_WGSL)
+    };
+    intact.then_some(*solid)
+}
 
 /// The WGSL a D3D12 device compiles. FXC, D3D12's shader compiler, inlines the indirect light at
 /// every call and takes minutes over the copies, so a D3D12 module reaches it through one shared
@@ -1262,6 +1340,23 @@ impl Pipeline {
         }
     }
 
+    /// Takes the off-screen, scatter and debug variants of the solid or cut-out twin, if one of
+    /// the `built` pipelines is that. Both programs draw them with the same fragments.
+    fn share_variants(&mut self, built: &[Self]) {
+        let named = |state: &MaterialPass| MaterialPass {
+            fragment: state.fragment.map(cut_out_twin),
+            ..state.clone()
+        };
+        let state = named(&self.state);
+        if self.variants.is_some()
+            && let Some(twin) = built.iter().find(|pipeline| {
+                pipeline.state.fragment != self.state.fragment && named(&pipeline.state) == state
+            })
+        {
+            self.variants = twin.variants.clone();
+        }
+    }
+
     /// Creates or reuses an off-screen variant, returning none for blended passes or missing
     /// variants.
     pub fn target(
@@ -1289,6 +1384,9 @@ impl Pipeline {
         ctx: crate::pipeline_stats::PipelineCtx<'_>,
         format: &GeometryFormat,
     ) -> RenderPipeline {
+        // Shared with the solid twin: a small picture is not worth a pipeline of its own.
+        let mut state = self.state.clone();
+        state.fragment = state.fragment.map(cut_out_twin);
         // A game may draw a portrait once and keep the picture, so this one is waited for.
         material_pipeline(
             ctx,
@@ -1296,7 +1394,7 @@ impl Pipeline {
             variants.shader.module.get(),
             &variants.layout,
             format,
-            &self.state,
+            &state,
             true,
         )
     }
@@ -1305,7 +1403,9 @@ impl Pipeline {
     fn diffusion_fragment(&self) -> Option<&'static str> {
         let source = &self.variants.as_ref()?.source;
         match self.state.fragment? {
-            "forward" if source.contains("fn stock_diffusion(") => Some("stock_diffusion"),
+            "forward" | "amper_opaque_forward" if source.contains("fn stock_diffusion(") => {
+                Some("stock_diffusion")
+            }
             "studio_forward" if source.contains("fn studio_diffusion(") => Some("studio_diffusion"),
             _ => None,
         }
@@ -2037,7 +2137,7 @@ impl ProgramCache {
                 .shader_cache(planned.plain)
                 .get_mut(&planned.module.source)
                 .expect("planning compiled the module");
-            let shared = Pipeline::shared(
+            let mut shared = Pipeline::shared(
                 planned.shared,
                 gpu,
                 &compiled.shader,
@@ -2045,11 +2145,9 @@ impl ProgramCache {
                 planned.layout,
                 false,
             );
-            compiled
-                .passes
-                .entry(planned.count)
-                .or_default()
-                .push(shared);
+            let built = compiled.passes.entry(planned.count).or_default();
+            shared.share_variants(built);
+            built.push(shared);
         }
     }
 }
@@ -2269,7 +2367,8 @@ impl<'p> WarmupJob<'p> {
                 return (Some(source), self.program.extra.len(), hook);
             }
             PassVariant::Diffusion => self.pipeline.diffusion_fragment(),
-            PassVariant::Main | PassVariant::Target => state.fragment,
+            PassVariant::Target => state.fragment.map(cut_out_twin),
+            PassVariant::Main => state.fragment,
         }
         .unwrap_or(state.vertex);
         (
@@ -2775,7 +2874,7 @@ impl Program {
                         false,
                     ))
                 };
-                let shared = Pipeline::shared(
+                let mut shared = Pipeline::shared(
                     compiled,
                     gpu,
                     shader,
@@ -2783,6 +2882,7 @@ impl Program {
                     pipeline_layout,
                     checked,
                 );
+                shared.share_variants(shared_pipelines);
                 let (gpu, variants) = (shared.gpu.clone(), shared.variants.clone());
                 shared_pipelines.push(shared);
                 Pipeline {
@@ -2831,8 +2931,13 @@ impl Program {
     pub fn emissive_module(stock: &MaterialModule) -> MaterialModule {
         let mut passes = stock.passes.clone();
         for pass in &mut passes {
-            if pass.fragment == Some("forward") {
-                pass.fragment = Some("emissive_forward");
+            let emissive = match pass.fragment {
+                Some("forward") => Some("emissive_forward"),
+                Some("amper_opaque_forward") => Some("amper_opaque_emissive"),
+                _ => None,
+            };
+            if emissive.is_some() {
+                pass.fragment = emissive;
                 pass.debug_terms = pass.debug_terms.map(|_| "emissive_debug_terms");
             }
         }
@@ -2887,6 +2992,7 @@ impl Program {
 /// its opaque passes, and none the format does not draw.
 fn pass_states(module: &MaterialModule, format: &GeometryFormat) -> Vec<MaterialPass> {
     let mut states = module.passes.clone();
+    let terrain = module.material_layout() == MaterialLayout::Terrain;
     if format.depth_normals
         && !states
             .iter()
@@ -2902,7 +3008,11 @@ fn pass_states(module: &MaterialModule, format: &GeometryFormat) -> Vec<Material
                     instance_filter: state.instance_filter,
                     vertex: state.vertex,
                     vertex_slack: state.vertex_slack,
-                    fragment: Some("depth_normals"),
+                    fragment: Some(match state.fragment {
+                        Some("terrain_fragment") if terrain => "amper_opaque_normals",
+                        Some(fragment) if is_solid(fragment) => "amper_opaque_normals",
+                        _ => "depth_normals",
+                    }),
                     cull: state.cull,
                     depth_write: true,
                     ..MaterialPass::new(
@@ -5141,6 +5251,126 @@ fn checked_workers_isolate_errors_and_share_repeated_sources() -> Result<(), Err
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+
+    /// Whether anything the fragment entry `name` runs can discard.
+    fn discards(source: &str, name: &str) -> bool {
+        fn block(module: &naga::Module, code: &naga::Block) -> bool {
+            code.iter().any(|statement| match statement {
+                naga::Statement::Kill => true,
+                naga::Statement::Block(inner) => block(module, inner),
+                naga::Statement::If { accept, reject, .. } => {
+                    block(module, accept) || block(module, reject)
+                }
+                naga::Statement::Switch { cases, .. } => {
+                    cases.iter().any(|case| block(module, &case.body))
+                }
+                naga::Statement::Loop {
+                    body, continuing, ..
+                } => block(module, body) || block(module, continuing),
+                naga::Statement::Call { function, .. } => {
+                    block(module, &module.functions[*function].body)
+                }
+                _ => false,
+            })
+        }
+        let module = naga::front::wgsl::parse_str(source)
+            .unwrap_or_else(|error| panic!("{name}: {}", error.emit_to_string(source)));
+        let entry = module.entry_points.iter().find(|e| e.name == name);
+        let entry = entry.unwrap_or_else(|| panic!("no entry point {name}"));
+        block(&module, &entry.function.body)
+    }
+
+    fn family() -> [MaterialModule; 3] {
+        [AlphaMode::Opaque, AlphaMode::Mask(0.5), AlphaMode::Blend]
+            .map(|alpha| Program::default_module(false, alpha))
+    }
+
+    fn main_fragment(module: &MaterialModule) -> &'static str {
+        let mut passes = module.passes.iter();
+        let main =
+            passes.find(|p| matches!(p.phase, MaterialPhase::Opaque | MaterialPhase::Transparent));
+        main.and_then(|pass| pass.fragment).expect("a main pass")
+    }
+
+    #[test]
+    fn solid_materials_never_reach_a_discard() {
+        let graph: crate::shader_graph::Graph =
+            serde_json::from_str(include_str!("../../../examples/editor/opal.shader.json"))
+                .unwrap();
+        let graph = graph.material().unwrap();
+        let [stock, mask, blend] = family();
+        let emissive = Program::emissive_module(&stock).solid();
+        let solid = stock.clone().solid();
+        let graph_solid = graph.graph_variant(&solid);
+        assert_eq!(main_fragment(&solid), "amper_opaque_forward");
+        assert_eq!(main_fragment(&emissive), "amper_opaque_emissive");
+        assert_eq!(main_fragment(&graph_solid), "amper_opaque_forward");
+        for preset in [Preset::High, Preset::Medium, Preset::Mobile] {
+            for texture_palette in [false, true] {
+                for module in [&solid, &emissive, &graph_solid] {
+                    let source = module.wgsl_source(preset, texture_palette);
+                    assert!(
+                        !discards(&source, main_fragment(module)),
+                        "{}",
+                        module.label
+                    );
+                    assert!(!discards(&source, "amper_opaque_normals"));
+                }
+                // What can be cut out still is.
+                for module in [&stock, &graph, &graph.graph_variant(&mask), &mask, &blend] {
+                    assert_eq!(main_fragment(module), "forward");
+                    let source = module.wgsl_source(preset, texture_palette);
+                    assert!(discards(&source, "forward"), "{}", module.label);
+                }
+                let source = Program::emissive_module(&mask).wgsl_source(preset, texture_palette);
+                assert!(discards(&source, "emissive_forward"));
+                assert!(discards(&source, "depth_normals"));
+                assert!(discards(&source, "shadow_mask"));
+            }
+        }
+    }
+
+    #[test]
+    fn an_edited_cut_out_path_keeps_its_entry_point() {
+        let edited = |from: &str, to: &str| {
+            let mut module = MaterialModule::stock_opaque();
+            assert!(module.source.contains(from), "{from}");
+            module.source = module.source.replace(from, to).into();
+            main_fragment(&module.solid())
+        };
+        // Both paths have this line.
+        let shared = edited("linear_to_display(radiance)", "radiance");
+        assert_eq!(shared, "amper_opaque_forward");
+        // The solid path would miss these.
+        for (from, to) in [
+            ("return stock_forward(v, front);", "return vec4(1.0);"),
+            ("let albedo = pbr_base(v);", "let albedo = vec4(1.0);"),
+        ] {
+            assert_eq!(edited(from, to), "forward", "{from}");
+        }
+    }
+
+    #[test]
+    fn a_solid_program_adds_only_its_main_pipelines() -> Result<(), Error> {
+        let (device, queue) = device()?;
+        let [stock, mask, _] = family();
+        let built = |modules: &[MaterialModule]| -> Result<_, Error> {
+            let gpu = GpuCx::new(&device, &queue);
+            let layouts = Layouts::new(&device, false);
+            let mut cache = ProgramCache::default();
+            for module in modules {
+                Program::with_textures(&gpu, &layouts, &format(), module, vec![], &mut cache)?
+                    .validate_variants(&gpu, &format());
+            }
+            Ok(gpu.collector.counts().materials)
+        };
+        let shared = built(&[stock.clone(), mask.clone()])?;
+        // The opaque pass and the depth and normal pass. Target, scatter and debug are shared.
+        for modules in [[stock.clone().solid(), mask.clone()], [mask, stock.solid()]] {
+            assert_eq!(built(&modules)?, shared + 2);
+        }
+        Ok(())
+    }
 
     fn device() -> Result<(Device, Queue), Error> {
         let mut descriptor = InstanceDescriptor::new_without_display_handle_from_env();

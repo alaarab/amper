@@ -42,6 +42,9 @@ pub(crate) mod live;
 mod velocity;
 mod world_chunks;
 
+/// The stock programs of one family: opaque, cut out and blended, each one- and two-sided.
+const STOCK_PERMUTATIONS: usize = 6;
+
 fn prepare_batch(
     queue: &mut VecDeque<LazyPipeline>,
     max_pipelines: usize,
@@ -1309,6 +1312,28 @@ impl Renderer {
                 .map(customize)
                 .collect::<Vec<_>>()
         });
+        // The hook saw the entry points it knows. From here on the programs for materials
+        // without an alpha cutoff, one- and two-sided, never `discard`.
+        let solid = |(index, module): (usize, MaterialModule)| {
+            if index % STOCK_PERMUTATIONS < 2 {
+                module.solid()
+            } else {
+                module
+            }
+        };
+        let customized = customized.map(|modules| {
+            modules
+                .into_iter()
+                .enumerate()
+                .map(solid)
+                .collect::<Vec<_>>()
+        });
+        let default_modules: Vec<_> = default_modules.into_iter().enumerate().map(solid).collect();
+        let emissive_modules: Vec<_> = emissive_modules
+            .into_iter()
+            .enumerate()
+            .map(solid)
+            .collect();
         let needs_stencil = default_modules
             .iter()
             .chain(&emissive_modules)

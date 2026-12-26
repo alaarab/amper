@@ -284,6 +284,11 @@ fn amper_normal_color(v: Fragment, front: bool) -> vec4<f32> {
     return amper_normal_color(v, front);
 }
 
+// `depth_normals` for a material that is never cut out: see `amper_opaque_forward`.
+@fragment fn amper_opaque_normals(v: Fragment, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    return amper_normal_color(v, front);
+}
+
 @fragment fn capture_mask(v: Fragment) -> @location(0) vec4<f32> {
     if surface.params.x >= 0.0 && textureSample(base_map, surface_sampler, material_uv(v, 1u)).a * surface.color.a < surface.params.x {
         discard;
