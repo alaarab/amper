@@ -5,10 +5,16 @@ All notable changes to Amper are recorded here. The format follows
 follow semantic versioning yet: one release may rename a method, add a field or
 change a JSON key.
 
-## [Unreleased]
+## [0.3.27] - 2026-12-26
+
+Many fixes for drawing, the interface, effects, animation and loading, and less work for phones in menus.
 
 ### Upgrading from 0.3.26
 
+- Change the tag of the engine and of `wgpu-hal`. No call that a game uses was removed or renamed.
+- In phone apps a text field or button takes the focus when the finger lifts, not when it goes down. A test that looks
+  between the two has to expect the old focus there.
+- `Cargo.lock` gains one outside package, `texture2ddecoder` 0.1.2. Add it to your list of licenses.
 - On phones and tablets, a menu in which nothing moves is drawn at 30 frames per second. It needs
   `Input::set_in_match(false)` outside a match, and `Scene::clear_world` once a menu no longer shows the static world.
   Return false from `Game::slow_still_menus` to keep the full rate.
