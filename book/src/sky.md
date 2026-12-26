@@ -54,6 +54,10 @@
 
 6. Enable fog in the render setup for aerial perspective. Put a smooth metallic sphere against the horizon. Leave one of the four PBR probe slots free for the sky. With four local probes reflected sky uses spherical harmonics. An extra view with its own target reflects the sky of its own scene, on WebGL2 also through spherical harmonics.
 
-High uses 64-pixel faces and up to 256 KiB for radiance. Medium uses 32 and 64 KiB. Mobile and WebGL2 use 16 and 16 KiB and evaluate scattering without the optical table. Panoramas use a separate background texture up to 4096, 2048 or 1024 pixels wide respectively. Large HDR images can use hundreds of MiB during import.
+High uses 64-pixel faces and up to 256 KiB for radiance. Medium uses 32 and 64 KiB. Mobile and WebGL2 use 16 and 16 KiB and evaluate scattering without the optical table. Panoramas use a separate background texture up to 4096, 2048 or 1024 pixels wide respectively. Views that show the same loaded source share it. Large HDR images can use hundreds of MiB during import.
 
 A new resource bakes immediately. For animation, set the sun direction each frame with `amper_render::sky::sun(hour)`. The background follows immediately. Reflections and ambient light update together after six frames. When the sun moves over 15 degrees at once, as in a cut to another hour, they update in the same frame.
+
+To fade a gradient or physical sky, load it again with slightly changed values each frame. The background follows immediately. Reflections, ambient light and the sky’s contribution to fog colour update together after six frames. A large jump updates all three immediately, even if the fade reverses.
+
+The renderer compares the new sky with the previous frame. For a gradient, a jump is large if any colour channel changes by more than a quarter of the brightest channel in either sky, with a minimum threshold of 0.25. For the sun radius, `rayleigh` and `mie`, the threshold is a quarter of the larger of the two values, again with a minimum of 0.25. It also compares the new sky with the lighting in use and with a bake in progress, at twice these thresholds. A fade that lasts a second stays below them at 30 frames per second.

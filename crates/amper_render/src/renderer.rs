@@ -9,7 +9,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use amper_assets::{AssetEvent, Assets};
+use amper_assets::{AssetEvent, Assets, occlusion::mirrored};
 use amper_client_core::{Error, FrameTime, PaletteArena, PaletteSpace, RigId};
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
@@ -338,6 +338,7 @@ pub struct Renderer {
     world_revisions: Vec<u64>,
     /// Worlds whose id a scene set but which are dropped or were never built, logged once.
     warned_worlds: BTreeSet<u32>,
+    warned_short_palette: bool,
     layouts: Layouts,
     uniforms: FrameUniforms,
     bake_atlases: BakeAtlases,
@@ -351,6 +352,7 @@ pub struct Renderer {
     /// The main view's sky radiance, once a target with a sky takes turns in the cube that
     /// materials sample. Before that the main view bakes into that cube itself.
     main_sky: Option<TextureView>,
+    panoramas: crate::sky::Panoramas,
     asset_upload_budget: AssetUploadBudget,
     texture_caps: TextureCaps,
     #[cfg(all(debug_assertions, feature = "dev", not(target_arch = "wasm32")))]
@@ -410,8 +412,6 @@ pub struct Renderer {
     lod_history: LodHistory,
     // The static world's levels in job order, which never changes.
     world_lod_history: Vec<Option<(DrawKey, u8)>>,
-    /// Scratch for grouping a key's dynamic and static jobs without allocating per frame.
-    job_scratch: Vec<Job>,
     /// This frame's posed bounds by (model, LOD, palette base), sorted by that key.
     pose_spheres: Vec<PoseSphere>,
     occlusion: crate::occlusion::DepthBuffer,
@@ -433,6 +433,10 @@ pub struct Renderer {
     transparent: Vec<TransparentJob>,
     shadow: TextureView,
     local_depth: TextureView,
+    /// What each tile of `local_depth` shows, or `None` if it has to be drawn again.
+    local_marks: [Option<crate::shadows::Mark>; 12],
+    /// Clears one tile. Made when a frame first keeps some tiles and draws others.
+    clear_tile: Option<RenderPipeline>,
     local: crate::shadows::LocalAtlas,
     shadow_sampler: Sampler,
     depth_copy: DepthCopy,
@@ -1766,6 +1770,8 @@ impl Renderer {
             manual_scale: None,
             // The first light that casts a shadow brings the atlas.
             local_depth: local_shadow_atlas(device, [1; 2], format.shadow),
+            local_marks: [None; 12],
+            clear_tile: None,
             reflections: setup
                 .reflections
                 .as_ref()
@@ -1792,6 +1798,7 @@ impl Renderer {
             worlds: setup.worlds.descs.clone(),
             world_revisions: vec![0; setup.worlds.descs.len()],
             warned_worlds: BTreeSet::new(),
+            warned_short_palette: false,
             layouts,
             gi: [None, None],
             gi_warned: [false; 2],
@@ -1804,6 +1811,7 @@ impl Renderer {
             defaults,
             sky: None,
             main_sky: None,
+            panoramas: Vec::new(),
             asset_upload_budget,
             texture_caps: TextureCaps::new(device),
             stock_programs: default_modules.len(),
@@ -1877,7 +1885,6 @@ impl Renderer {
             dynamic_order: Vec::new(),
             lod_history: LodHistory::default(),
             world_lod_history: Vec::new(),
-            job_scratch: Vec::new(),
             pose_spheres: Vec::with_capacity(256),
             occlusion: Default::default(),
             world_jobs: WorldJobs::default(),
@@ -3397,6 +3404,8 @@ impl Renderer {
     /// sized and uploaded once. Independently encoded targets use [`encode_target`](Self::encode_target)
     /// and their own palette storage.
     ///
+    /// The caller submits the encoder: later frames keep the lamp shadows it draws.
+    ///
     /// A renderer encodes at most one main view per queue submission: calling this again
     /// before submitting overwrites shared GPU inputs such as frame uniforms and palettes.
     pub fn encode_with_targets<'a>(
@@ -3447,6 +3456,7 @@ impl Renderer {
             )?;
             Ok(draws)
         })();
+        self.keep_local_shadows(&result);
         self.finish_stats(stats);
         if !self.warming {
             self.stream_decoded = 0;
@@ -3507,6 +3517,7 @@ impl Renderer {
                 source,
                 self.view_lighting(frame.scene, Some(view)).sun,
                 frame.view_projection.inverse(),
+                &mut self.panoramas,
             );
             let energy = frame.scene.environment.unwrap_or_default().ambient_energy;
             uniform.sh = sky.sh.map(|v| (v * energy).extend(0.).to_array());
@@ -3716,6 +3727,8 @@ impl Renderer {
         self.timings = timings;
         self.ao_previous = ao_previous;
         self.local.owners = shadow_owners;
+        // The synthetic scene may have drawn over the tiles.
+        self.local_marks = [None; 12];
         (
             self.frame_stats,
             self.counted_pipelines,
@@ -3742,7 +3755,9 @@ impl Renderer {
         })
     }
 
-    /// Encodes the complete scene and final overlay. The caller submits the encoder.
+    /// Encodes the complete scene and final overlay.
+    ///
+    /// The caller submits the encoder: later frames keep the lamp shadows it draws.
     ///
     /// A renderer encodes at most one main view per queue submission: calling this again
     /// before submitting overwrites shared GPU inputs such as frame uniforms and palettes.
@@ -3768,6 +3783,7 @@ impl Renderer {
         self.palette_upload_bytes = self.upload_shared_palette(gpu, frame.palettes);
         stats.record_cpu(FrameStage::Prep, prep.elapsed());
         let result = self.encode_main(gpu, encoder, (output, frame, assets), overlays, &mut stats);
+        self.keep_local_shadows(&result);
         self.finish_stats(stats);
         if !self.warming {
             self.stream_decoded = 0;
@@ -4052,7 +4068,14 @@ impl Renderer {
             let sky = self
                 .sky
                 .get_or_insert_with(|| crate::sky::Pass::new(gpu, preset, self.format.depth, cube));
-            sky.update(gpu, cube, source, sun, frame.view_projection.inverse());
+            sky.update(
+                gpu,
+                cube,
+                source,
+                sun,
+                frame.view_projection.inverse(),
+                &mut self.panoramas,
+            );
             if let Some(cube) = &self.main_sky {
                 crate::sky::copy_cube(encoder, cube, self.defaults.sky());
             }
@@ -4251,13 +4274,28 @@ impl Renderer {
             }
         }
         let ctx = PipelineCtx::with_cache(gpu.device, &self.collector, gpu.cache);
-        if self.local.owners.iter().any(Option::is_some) {
+        let marks = self.mark_local_shadows();
+        let owned = self.local.owners.map(|owner| owner.is_some());
+        let stale: [bool; 12] = std::array::from_fn(|i| {
+            owned[i] && (marks[i].is_none() || marks[i] != self.local_marks[i])
+        });
+        if stale.contains(&true) {
+            // Clearing the whole atlas costs least, so it is the way unless a tile stays.
+            let keep = stale != owned;
+            if keep && self.clear_tile.is_none() {
+                self.clear_tile = Some(tile_clear(ctx, self.format.shadow));
+            }
+            let clear = self.clear_tile.as_ref().filter(|_| keep);
             let desc = RenderPassDescriptor {
                 label: Some("local shadow atlas"),
                 depth_stencil_attachment: Some(RenderPassDepthStencilAttachment {
                     view: &self.local_depth,
                     depth_ops: Some(Operations {
-                        load: LoadOp::Clear(1.),
+                        load: if keep {
+                            LoadOp::Load
+                        } else {
+                            LoadOp::Clear(1.)
+                        },
                         store: StoreOp::Store,
                     }),
                     stencil_ops: None,
@@ -4267,18 +4305,28 @@ impl Renderer {
             let mut pass = stats.begin_pass(encoder, &desc, FrameStage::Shadow);
             let tile = self.local.tile;
             let mut view = self.settings.count;
-            for (i, key) in self.local.owners.iter().enumerate() {
-                if key.is_none() {
+            for (i, (&owned, &stale)) in owned.iter().zip(&stale).enumerate() {
+                if !owned {
+                    continue;
+                }
+                if !stale {
+                    view += 1;
                     continue;
                 }
                 let x = i as u32 % 4 * tile;
                 let y = i as u32 / 4 * tile;
                 pass.set_viewport(x as f32, y as f32, tile as f32, tile as f32, 0., 1.);
                 pass.set_scissor_rect(x, y, tile, tile);
+                if let Some(clear) = clear {
+                    pass.set_pipeline(clear);
+                    pass.draw(0..3, 0..1);
+                    total_draws += 1;
+                }
                 pass.set_bind_group(0, &self.frame_groups[5 + i], &[]);
                 total_draws += self.draw_cascade(gpu.cache, &mut pass, view);
                 view += 1;
             }
+            self.local_marks = marks;
         }
         if let Some(cascade) = cascade {
             let desc = RenderPassDescriptor {
@@ -4308,16 +4356,10 @@ impl Renderer {
             }
             return Ok(total_draws);
         }
-        let clip_scene = |pass: &mut crate::pipeline_stats::FramePass<'_, '_>, [w, h]: [u32; 2]| {
-            if let Some([l, t, r, b]) = frame.scene.viewport_clip {
-                let edge = |v: f32, n: u32| (v.clamp(0., 1.) * n as f32).round() as u32;
-                let (x, y) = (edge(l, w), edge(t, h));
-                pass.set_scissor_rect(
-                    x,
-                    y,
-                    edge(r, w).saturating_sub(x),
-                    edge(b, h).saturating_sub(y),
-                );
+        let clip_scene = |pass: &mut crate::pipeline_stats::FramePass<'_, '_>, size: [u32; 2]| {
+            if frame.scene.viewport_clip.is_some() {
+                let [x, y, width, height] = clip_rect(frame.scene.viewport_clip, size);
+                pass.set_scissor_rect(x, y, width, height);
             }
         };
         // Reuse MSAA colour and depth before the opaque clear. Only the resolved
@@ -4329,7 +4371,7 @@ impl Renderer {
                 if draw.phase != MaterialPhase::Opaque {
                     return false;
                 }
-                let (id, mesh, index, _, _) = draw.key;
+                let (id, mesh, index, ..) = draw.key;
                 let part = &self.models[&id].1.meshes[mesh].primitives[index];
                 part.scatters()
             });
@@ -4802,10 +4844,14 @@ impl Renderer {
             total_draws += self.draw_transparents(late, &mut pass, targets, vfx, gpu.cache);
         }
         self.post.area(gpu.queue, frame.scene.arena_ev);
+        // Only the visible part of the scene counts. An empty clip keeps the last reading.
+        let area = clip_rect(frame.scene.viewport_clip, targets.size);
         if !self.warming
+            && area[2] > 0
+            && area[3] > 0
             && let Some((meter, inputs)) = self.post.exposure.as_mut().zip(targets.meter.as_ref())
         {
-            total_draws += meter.encode(encoder, gpu.queue, inputs, frame.time.now, stats);
+            total_draws += meter.encode(encoder, gpu.queue, (inputs, area), frame.time.now, stats);
         }
         let mut lens = targets.lens.lock().unwrap();
         let camera_post = if active {
@@ -4830,7 +4876,7 @@ impl Renderer {
         self.post.environment(
             gpu.queue,
             frame.scene.environment,
-            self.environment.bloom_pending,
+            self.environment.bloom_pending || targets.bloom.is_none(),
         );
         self.post.update_grain(gpu.queue, frame.time.now);
         let post_group = camera_post.as_ref().unwrap_or(&targets.post);
@@ -4935,6 +4981,13 @@ impl Renderer {
             timings.resolve(encoder);
         }
         Ok(total_draws + 1)
+    }
+
+    /// Nobody submits a frame that failed, so the atlas does not show what it recorded.
+    fn keep_local_shadows(&mut self, encoded: &Result<usize, Error>) {
+        if encoded.is_err() {
+            self.local_marks = [None; 12];
+        }
     }
 
     /// Allocates the local shadow atlas once a light has tiles in it. Most scenes never do, and
@@ -5303,7 +5356,6 @@ impl Renderer {
             + vec_bytes(&self.dynamic_order)
             + self.lod_history.heap_bytes()
             + vec_bytes(&self.world_lod_history)
-            + vec_bytes(&self.job_scratch)
             + vec_bytes(&self.scatter_ranges)
             + vec_bytes(&self.pose_spheres)
             + vec_bytes(&self.world_jobs.models)
@@ -5508,6 +5560,20 @@ impl Renderer {
                 for (primitive_index, primitive) in mesh.primitives.iter().enumerate() {
                     let order = orders;
                     orders += 1;
+                    if let Some((_, pose, _)) = joints
+                        && pose.len() < primitive.required_joints()
+                    {
+                        if !self.warned_short_palette {
+                            self.warned_short_palette = true;
+                            log::warn!(
+                                "skipping model {} mesh {mesh_index} primitive {primitive_index}: needs {} joints, palette has {}",
+                                submission.model.0,
+                                primitive.required_joints(),
+                                pose.len()
+                            );
+                        }
+                        continue;
+                    }
                     let program = &self.programs[primitive.program];
                     skinned_primitives += usize::from(rig.is_some());
                     // A posed mesh leaves its bind bounds: a skinned primitive is tested
@@ -5541,7 +5607,7 @@ impl Renderer {
                         }
                         None => [f32::INFINITY; VIEWS],
                     };
-                    let instance = *packed.get_or_insert_with(|| {
+                    let (instance, rigid_mirror) = *packed.get_or_insert_with(|| {
                         let rgb = self
                             .capture_classes
                             .get(&submission.model.0)
@@ -5564,7 +5630,11 @@ impl Renderer {
                                 instance.sh = gi.packed_sample(transform.transform_point3(p));
                             }
                         }
-                        instance
+                        (instance, rig.is_none() && mirrored(&transform))
+                    });
+                    // The instance root is identity for world-space palettes.
+                    let mirrored = joints.map_or(rigid_mirror, |(_, pose, _)| {
+                        primitive.skinned_mirror(transform, pose)
                     });
                     skinned_kept += usize::from(rig.is_some());
                     let depth = if target.is_none() && program.has_transparent {
@@ -5578,7 +5648,14 @@ impl Renderer {
                     };
                     self.dynamic_jobs.push(Job {
                         submission_slot,
-                        key: (submission.model.0, mesh_index, primitive_index, variant, 0),
+                        key: (
+                            submission.model.0,
+                            mesh_index,
+                            primitive_index,
+                            variant,
+                            0,
+                            mirrored,
+                        ),
                         instance,
                         lod_pose: rig.and(posed),
                         static_index: Job::DYNAMIC,
@@ -5598,7 +5675,7 @@ impl Renderer {
             indices.clear();
             indices.extend(0..self.dynamic_jobs.len());
         }
-        let key = |&i: &usize| (self.dynamic_jobs[i].key, i);
+        let key = |&i: &usize| (without_winding(self.dynamic_jobs[i].key), i);
         if !indices.is_sorted_by_key(key) {
             indices.sort_unstable_by_key(key);
         }
@@ -5691,7 +5768,9 @@ impl Renderer {
                     None => [f32::INFINITY; VIEWS],
                 };
                 // The frame's own instances were submitted first, so they lead an equal key.
-                while let Some(dynamic) = dynamic.next_if(|dynamic| dynamic.key <= job.key) {
+                while let Some(dynamic) = dynamic
+                    .next_if(|dynamic| without_winding(dynamic.key) <= without_winding(job.key))
+                {
                     self.jobs.push(*dynamic);
                 }
                 let mut instance = job.instance;
@@ -5743,8 +5822,11 @@ impl Renderer {
             self.lod_history.begin(dynamic_count);
             self.world_lod_history.resize(world_count, None);
         }
-        for group in self.jobs.chunk_by_mut(|a, b| a.key == b.key) {
-            let (id, mesh, primitive, _, _) = group[0].key;
+        for group in self
+            .jobs
+            .chunk_by_mut(|a, b| without_winding(a.key) == without_winding(b.key))
+        {
+            let (id, mesh, primitive, ..) = group[0].key;
             let mesh = &self.models[&id].1.meshes[mesh];
             let part = &mesh.primitives[primitive];
             if part.levels.is_empty() && frame.scene.debug_view != DebugView::Lod {
@@ -5754,10 +5836,11 @@ impl Renderer {
                 if !part.levels.is_empty() {
                     let dynamic = job.order < dynamic_count;
                     let owner = (remember && dynamic).then(|| DrawOwner::of(job, frame.scene));
+                    let identity = without_winding(job.key);
                     let previous = match owner {
-                        Some(owner) => self.lod_history.level(job.order, job.key, owner),
+                        Some(owner) => self.lod_history.level(job.order, identity, owner),
                         None if remember => self.world_lod_history[job.order - dynamic_count]
-                            .filter(|(key, _)| *key == job.key)
+                            .filter(|(key, _)| *key == identity)
                             .map_or(0, |(_, level)| level),
                         None => 0,
                     };
@@ -5774,9 +5857,9 @@ impl Renderer {
                     };
                     let level = lod_view.select(transform, center, half, &part.levels, previous);
                     if let Some(owner) = owner {
-                        self.lod_history.keep(job.order, job.key, owner, level);
+                        self.lod_history.keep(job.order, identity, owner, level);
                     } else if remember {
-                        self.world_lod_history[job.order - dynamic_count] = Some((job.key, level));
+                        self.world_lod_history[job.order - dynamic_count] = Some((identity, level));
                     }
                     job.key.4 = level;
                 }
@@ -5793,13 +5876,7 @@ impl Renderer {
                 });
             }
         }
-        // A frame's look override makes one world job dynamic. Keep each key's jobs in one
-        // batch: group the dynamic ones first, preserving their order, which `order` carries.
-        let mixed = self
-            .jobs
-            .windows(2)
-            .any(|pair| pair[0].key == pair[1].key && pair[0].is_static() != pair[1].is_static());
-        if mixed {
+        if !frame.scene.world_looks.is_empty() || !frame.scene.world_decal_masks.is_empty() {
             self.group_jobs_by_source();
         }
         self.job_orders = orders;
@@ -5807,19 +5884,20 @@ impl Renderer {
         self.instance_data.clear();
         self.draws.clear();
         let mut warmed = Vec::new();
-        for jobs in self
-            .jobs
-            .chunk_by(|a, b| a.key == b.key && a.is_static() == b.is_static())
-        {
+        let programs = &self.programs;
+        let mut batch = |jobs: &[Job], program: usize, grouped: Option<bool>, order: usize| {
             let key = jobs[0].key;
             let static_batch = jobs[0].is_static();
-            let (model, mesh, primitive, _, _) = key;
-            let primitive = &self.models[&model].1.meshes[mesh].primitives[primitive];
-            let pipelines = &self.programs[primitive.program].pipelines;
-            let drawn = pipelines.iter().enumerate().filter(|(_, pipeline)| {
-                target.is_none() || pipeline.state.phase == MaterialPhase::Opaque
-            });
-            let program = primitive.program;
+            let material = &programs[program];
+            let drawn = material
+                .pipelines
+                .iter()
+                .enumerate()
+                .filter(|(_, pipeline)| {
+                    let state = &pipeline.state;
+                    (target.is_none() || state.phase == MaterialPhase::Opaque)
+                        && grouped.is_none_or(|only| group_shadow(material, state) == only)
+                });
             let draw = |pipeline: usize, state: &MaterialPass| Draw {
                 key,
                 program,
@@ -5832,7 +5910,7 @@ impl Renderer {
                 instance: 0,
                 count: 0,
                 static_instance: false,
-                order: jobs[0].order,
+                order,
                 view: u8::from(state.phase == MaterialPhase::Shadow),
             };
             if self.warming {
@@ -5852,7 +5930,7 @@ impl Renderer {
                         });
                     }
                 }
-                continue;
+                return;
             }
 
             // The distinct selections the batch's passes make, and which jobs each one takes.
@@ -5889,8 +5967,8 @@ impl Renderer {
                 // The world's instances are already uploaded: a selector whose instances lie in
                 // a few runs draws those, and only a view that leaves many gaps copies its
                 // survivors into the frame's data. A shader that reads the instance index
-                // counts through one draw.
-                let one_draw = self.programs[program].reads_instance_index;
+                // counts through one draw. No pass of a grouped shadow does.
+                let one_draw = grouped != Some(true) && material.reads_instance_index;
                 for index in 0..self.selectors.len() {
                     let selector = self.selectors[index];
                     let most = if one_draw { 1 } else { selector.most_runs() };
@@ -6008,6 +6086,42 @@ impl Renderer {
                     }
                 }
             }
+        };
+
+        // Number runs in batch order. After spatial sorting, the first job's submission
+        // order could put a run behind the next one and reverse a tie at their boundary.
+        // Transparent draws still carry each job's original order.
+        let mut order = 0;
+        for group in self.jobs.chunk_by(|a, b| {
+            without_winding(a.key) == without_winding(b.key) && a.is_static() == b.is_static()
+        }) {
+            let (model, mesh, primitive, ..) = group[0].key;
+            let program = self.models[&model].1.meshes[mesh].primitives[primitive].program;
+            let material = &programs[program];
+            let runs = || group.chunk_by(|a, b| a.key.5 == b.key.5);
+            // A third run repeats a winding. Only then is it worth packing
+            // separate instances for depth passes whose order cannot show.
+            let split = cascades > 0
+                && !self.warming
+                && runs().nth(2).is_some()
+                && material
+                    .pipelines
+                    .iter()
+                    .any(|p| group_shadow(material, &p.state));
+            let first = order;
+            for run in runs() {
+                batch(run, program, split.then_some(false), order);
+                order += run.len();
+            }
+            if split {
+                // The merge has finished with this storage.
+                let scratch = &mut self.dynamic_jobs;
+                for mirrored in [false, true] {
+                    scratch.clear();
+                    scratch.extend(group.iter().filter(|job| job.key.5 == mirrored));
+                    batch(scratch, program, Some(true), first);
+                }
+            }
         }
         if !self.warming {
             // Depth tiles were built before temporal jitter. Keep their exact
@@ -6029,7 +6143,9 @@ impl Renderer {
             for draw in &self.draws {
                 let (model, mesh, primitive, ..) = draw.key;
                 let part = &self.models[&model].1.meshes[mesh].primitives[primitive];
-                let gpu = &self.programs[part.program].pipelines[draw.pipeline].gpu;
+                let gpu = &self.programs[part.program].pipelines[draw.pipeline]
+                    .facing(draw.key.5)
+                    .gpu;
                 if cfg!(target_arch = "wasm32") {
                     gpu.drawable();
                 } else if !gpu.is_ready() {
@@ -6117,11 +6233,12 @@ impl Renderer {
                 {
                     let transform = Mat4::from(*root) * mesh.transform;
                     let instance = Instance::new(transform, None, look.payload(), rgb);
+                    let mirrored = mirrored(&transform);
                     for (primitive_index, primitive) in mesh.primitives.iter().enumerate() {
                         let (center, radius) = placed_sphere(transform, primitive);
                         let program = &self.programs[primitive.program];
                         kept.jobs.push(WorldJob {
-                            key: (id.0, mesh_index, primitive_index, None, 0),
+                            key: (id.0, mesh_index, primitive_index, None, 0, mirrored),
                             instance,
                             mesh: at,
                             center,
@@ -6147,7 +6264,7 @@ impl Renderer {
                         .iter()
                         .all(|pass| settles_by_depth(&pass.state));
                 (
-                    job.key,
+                    without_winding(job.key),
                     if movable { place(job.center) } else { 0 },
                     job.order,
                 )
@@ -6169,30 +6286,22 @@ impl Renderer {
         Ok(())
     }
 
-    /// Groups each key's dynamic jobs before its static ones, preserving the order within
-    /// each group. A look override makes one world job dynamic, and a batch is one slice of
-    /// `jobs`; this keeps the two kinds in one batch without allocating per frame.
+    // Overrides use the frame's instance buffer. Group them with the dynamic
+    // jobs without reordering windings within either source.
     fn group_jobs_by_source(&mut self) {
-        let mut start = 0;
-        while start < self.jobs.len() {
-            let key = self.jobs[start].key;
-            let mut end = start + 1;
-            while end < self.jobs.len() && self.jobs[end].key == key {
-                end += 1;
+        // The merge has finished with this storage.
+        let scratch = &mut self.dynamic_jobs;
+        for group in self
+            .jobs
+            .chunk_by_mut(|a, b| without_winding(a.key) == without_winding(b.key))
+        {
+            if group.is_sorted_by_key(Job::is_static) {
+                continue;
             }
-            let run = &mut self.jobs[start..end];
-            if run
-                .windows(2)
-                .any(|pair| pair[0].is_static() != pair[1].is_static())
-            {
-                self.job_scratch.clear();
-                self.job_scratch
-                    .extend(run.iter().filter(|job| !job.is_static()));
-                self.job_scratch
-                    .extend(run.iter().filter(|job| job.is_static()));
-                run.copy_from_slice(&self.job_scratch);
-            }
-            start = end;
+            scratch.clear();
+            scratch.extend(group.iter().filter(|job| !job.is_static()));
+            scratch.extend(group.iter().filter(|job| job.is_static()));
+            group.copy_from_slice(scratch);
         }
     }
 
@@ -6367,14 +6476,111 @@ impl Renderer {
         pass: &mut FramePass<'_, '_>,
         cascade: usize,
     ) -> usize {
-        let phase = MaterialPhase::Shadow;
-        let start = self.draws.partition_point(|draw| draw.phase < phase);
-        let stop = self.draws.partition_point(|draw| draw.phase <= phase);
-        self.draws[start..stop]
+        self.shadow_draws()
             .iter()
             .filter(|draw| usize::from(draw.view) == 1 + cascade)
             .filter(|draw| self.encode_draw(pass, draw, &self.instances, DrawView::Main, cache))
             .count()
+    }
+
+    fn shadow_draws(&self) -> &[Draw] {
+        let phase = MaterialPhase::Shadow;
+        let start = self.draws.partition_point(|draw| draw.phase < phase);
+        let stop = self.draws.partition_point(|draw| draw.phase <= phase);
+        &self.draws[start..stop]
+    }
+
+    /// What the frame's draws put in each tile of the local shadow atlas, or `None` where that
+    /// can differ from one frame to the next without a sign.
+    ///
+    /// Marks hold the identity of the atlas, of the pipelines, which carry the bias, and of the
+    /// buffers. Nothing writes to a mesh buffer after its upload: a new pose or a reload makes
+    /// another. So whatever replaces one of these changes the mark by itself.
+    fn mark_local_shadows(&self) -> [Option<crate::shadows::Mark>; 12] {
+        use std::hash::{Hash, Hasher};
+        let mut marks = [None; 12];
+        // Views number the tiles in use, in their order.
+        let mut tiles = [0; 12];
+        let mut count = 0;
+        for (tile, owner) in self.local.owners.iter().enumerate() {
+            if owner.is_some() {
+                let mut mark = crate::shadows::Mark::default();
+                self.local_depth.hash(&mut mark);
+                mark.write(bytemuck::bytes_of(&self.local.clips[tile]));
+                marks[tile] = Some(mark);
+                tiles[count] = tile;
+                count += 1;
+            }
+        }
+        if count == 0 {
+            return marks;
+        }
+        // The draws of one caster in several views follow each other.
+        let mut last = None;
+        for draw in self.shadow_draws() {
+            let Some(&tile) = usize::from(draw.view)
+                .checked_sub(1 + self.settings.count)
+                .and_then(|view| tiles[..count].get(view))
+            else {
+                continue;
+            };
+            let Some(mark) = marks[tile] else {
+                continue;
+            };
+            let id = (draw.key, draw.pipeline, draw.scatter);
+            let caster = match last {
+                Some((known, caster)) if known == id => caster,
+                _ => self.mark_caster(draw),
+            };
+            last = Some((id, caster));
+            let instances = if draw.static_instance {
+                &self.world_jobs.instances
+            } else {
+                &self.instance_data
+            };
+            let start = draw.instance as usize;
+            marks[tile] = caster.and_then(|caster| {
+                let mut drawn = instances[start..start + draw.count as usize].iter();
+                drawn.try_fold(mark, |mark, instance| {
+                    let mut placed = caster;
+                    placed.write(bytemuck::bytes_of(instance.rigid_root()?));
+                    Some(mark.with(placed))
+                })
+            });
+        }
+        marks
+    }
+
+    /// What a shadow draw is apart from its instances, or `None` if that does not tell what it
+    /// puts in the shadow map.
+    fn mark_caster(&self, draw: &Draw) -> Option<crate::shadows::Mark> {
+        use std::hash::Hash;
+        // Instance groups can move in the wind. Marks leave out the order of the draws, so it
+        // must not show either.
+        if draw.scatter.is_some() || !draw.nearest_wins {
+            return None;
+        }
+        let (model, mesh, primitive, _, level, mirrored) = draw.key;
+        let part = &self.models[&model].1.meshes[mesh].primitives[primitive];
+        let program = &self.programs[part.program];
+        let pipeline = &program.pipelines[draw.pipeline];
+        let gpu = &pipeline.facing(mirrored).gpu;
+        if !program.casts_plainly(&pipeline.state) || !gpu.is_ready() || gpu.failed() {
+            return None;
+        }
+        let indices = if level == 0 {
+            0..part.count
+        } else {
+            part.levels[level as usize - 1].indices.clone()
+        };
+        let mut mark = crate::shadows::Mark::default();
+        gpu.get().hash(&mut mark);
+        part.vertices.hash(&mut mark);
+        part.normals.hash(&mut mark);
+        part.indices.hash(&mut mark);
+        part.index_format.hash(&mut mark);
+        indices.hash(&mut mark);
+        Some(mark)
     }
 
     /// The fragment entry points that draw a model's opaque parts, one for each part and pass.
@@ -6446,22 +6652,23 @@ impl Renderer {
         } else {
             instances
         };
-        let (model, mesh, primitive, variant, level) = draw.key;
+        let (model, mesh, primitive, variant, level, mirrored) = draw.key;
         let part = &self.models[&model].1.meshes[mesh].primitives[primitive];
         let program = &self.programs[part.program];
         let pipeline = &program.pipelines[draw.pipeline];
+        let drawn = pipeline.facing(mirrored);
         let gpu = match view {
             DrawView::Main => {
-                if !pipeline.gpu.drawable() {
+                if !drawn.gpu.drawable() {
                     return false;
                 }
-                pipeline.gpu.get()
+                drawn.gpu.get()
             }
             DrawView::Diffusion(device) => {
                 if !part.scatters() && pipeline.state.fragment != Some("studio_forward") {
                     return false;
                 }
-                let Some(gpu) = pipeline.diffusion(
+                let Some(gpu) = drawn.diffusion(
                     PipelineCtx::with_cache(device, &self.collector, cache),
                     &self.format,
                 ) else {
@@ -6469,20 +6676,19 @@ impl Renderer {
                 };
                 gpu
             }
-            DrawView::Debug(device) => pipeline.debug(
+            DrawView::Debug(device) => drawn.debug(
                 PipelineCtx::with_cache(device, &self.collector, cache),
                 &self.format,
             ),
             DrawView::Target(device, _) => {
-                let Some(gpu) = pipeline.target(device, &self.format, &self.collector, cache)
-                else {
+                let Some(gpu) = drawn.target(device, &self.format, &self.collector, cache) else {
                     return false;
                 };
                 gpu
             }
         };
         // Checked on first use: the next frame draws this material with its stock program.
-        if pipeline.gpu.failed() {
+        if drawn.gpu.failed() {
             return false;
         }
         pass.set_pipeline(gpu);
@@ -6499,10 +6705,7 @@ impl Renderer {
         });
         pass.set_bind_group(1, material, &[]);
         pass.set_vertex_buffer(0, part.vertices.slice(..));
-        // The stock entry points take only vertex attributes, even in a module
-        // that also defines a custom entry point with an instance index.
-        let reads_index = program.reads_instance_index
-            && !matches!(pipeline.state.vertex, "mesh_vertex" | "shadow_vertex");
+        let reads_index = reads_instance_index(program, &pipeline.state);
         let (offset, first) = if self.first_instance && !reads_index {
             (0, draw.instance)
         } else {
@@ -7010,7 +7213,7 @@ mod tests {
             .map(|index| Job {
                 lod_pose: None,
                 submission_slot: usize::MAX,
-                key: (0, 0, 0, None, 0),
+                key: (0, 0, 0, None, 0, false),
                 instance: Instance::new(Mat4::IDENTITY, None, Default::default(), [0; 3]),
                 static_index: index,
                 depth: 0.0,
@@ -7140,7 +7343,7 @@ mod tests {
                 for phase in [MaterialPhase::Shadow, MaterialPhase::Opaque] {
                     draws.push(Draw {
                         scatter: None,
-                        key: (model, 0, 0, None, 0),
+                        key: (model, 0, 0, None, 0, false),
                         program: model as usize % 2,
                         pipeline: 0,
                         nearest_wins: nearest_wins && phase == MaterialPhase::Shadow,
@@ -7184,7 +7387,7 @@ mod tests {
         } else {
             DrawOwner::Stands(None, root.to_cols_array().map(f32::to_bits))
         };
-        ((name % 2, 0, 0, None, 0), owner)
+        ((name % 2, 0, 0, None, 0, false), owner)
     }
 
     /// The history written plainly: a copy each frame and a search through all of it.
@@ -7397,7 +7600,15 @@ struct VariantBindings {
     groups: Vec<Vec<BindGroup>>,
 }
 
-type DrawKey = (u32, usize, usize, Option<MaterialVariantId>, u8);
+/// Model, mesh, primitive, material variant, detail level, and whether the instances are mirrored:
+/// those need pipelines whose front faces wind the other way.
+type DrawKey = (u32, usize, usize, Option<MaterialVariantId>, u8, bool);
+
+// Winding selects a pipeline but does not identify a different primitive.
+fn without_winding(mut key: DrawKey) -> DrawKey {
+    key.5 = false;
+    key
+}
 
 /// Who a draw is from one frame to the next, as far as its submission tells.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -7949,6 +8160,16 @@ impl Reads {
     }
 }
 
+// The stock entry points take only vertex attributes, even in a module
+// that also defines a custom entry point with an instance index.
+fn reads_instance_index(program: &Program, state: &MaterialPass) -> bool {
+    program.reads_instance_index && !matches!(state.vertex, "mesh_vertex" | "shadow_vertex")
+}
+
+fn group_shadow(program: &Program, state: &MaterialPass) -> bool {
+    Reads::of(state) == Reads::AnyOrder && !reads_instance_index(program, state)
+}
+
 /// Whether a pass only keeps the nearest depth. Passes like this give the same depth whatever
 /// order they draw in, also among each other.
 fn nearest_wins(state: &MaterialPass) -> bool {
@@ -7967,16 +8188,17 @@ fn sort_draws(draws: &mut [Draw]) {
         .all(|draw| draw.phase != MaterialPhase::Shadow || draw.nearest_wins);
     draws.sort_unstable_by_key(|draw| {
         let group = if by_pipeline && draw.phase == MaterialPhase::Shadow {
-            (draw.program, draw.pipeline)
+            (draw.program, draw.pipeline, draw.key.5)
         } else {
-            (0, 0)
+            (0, 0, false)
         };
         (
             draw.phase,
             group,
-            draw.key,
+            without_winding(draw.key),
             draw.pipeline,
             draw.view,
+            draw.order,
             draw.instance,
         )
     });
@@ -8775,6 +8997,22 @@ impl PreviewWork {
     }
 }
 
+/// The pixels of [`Scene::viewport_clip`] as left, top, width and height, all of them
+/// without a clip.
+fn clip_rect(clip: Option<[f32; 4]>, [w, h]: [u32; 2]) -> [u32; 4] {
+    let Some([l, t, r, b]) = clip else {
+        return [0, 0, w, h];
+    };
+    let edge = |v: f32, n: u32| (v.clamp(0., 1.) * n as f32).round() as u32;
+    let (x, y) = (edge(l, w), edge(t, h));
+    [
+        x,
+        y,
+        edge(r, w).saturating_sub(x),
+        edge(b, h).saturating_sub(y),
+    ]
+}
+
 /// The largest side of a texture or shadow atlas a game's content may use. GL devices allow
 /// larger render targets, for large windows, but content keeps to WebGL2's portable size.
 pub(crate) fn content_limit(device: &Device) -> u32 {
@@ -8909,6 +9147,45 @@ impl MaskTarget {
             image,
         }
     }
+}
+
+/// Sets the depth inside the viewport to the far end. A pass can only clear its whole target.
+fn tile_clear(ctx: PipelineCtx<'_>, depth: TextureFormat) -> RenderPipeline {
+    let module = ctx.create_shader_module(ShaderModuleDescriptor {
+        label: Some("clear shadow tile"),
+        source: ShaderSource::Wgsl(
+            "@vertex fn clear_tile(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+                let corner = vec2(f32((i << 1u) & 2u), f32(i & 2u));
+                return vec4(corner * 2.0 - 1.0, 1.0, 1.0);
+            }"
+            .into(),
+        ),
+    });
+    ctx.create_render_pipeline(
+        crate::pipeline_stats::PipelineOrigin::Post,
+        &RenderPipelineDescriptor {
+            label: Some("clear shadow tile"),
+            layout: None,
+            vertex: VertexState {
+                module: &module,
+                entry_point: Some("clear_tile"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: None,
+            primitive: PrimitiveState::default(),
+            depth_stencil: Some(DepthStencilState {
+                format: depth,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(CompareFunction::Always),
+                stencil: StencilState::default(),
+                bias: DepthBiasState::default(),
+            }),
+            multisample: MultisampleState::default(),
+            multiview_mask: None,
+            cache: ctx.cache,
+        },
+    )
 }
 
 fn local_shadow_atlas(device: &Device, extent: [u32; 2], format: TextureFormat) -> TextureView {
@@ -10227,6 +10504,15 @@ pub(crate) mod shared_texture_tests {
         scene.shadowed_point_light(1, light);
         assert_eq!(edge(&scene), [2048, 1536]);
         assert_eq!(edge(&crate::Scene::default()), [2048, 1536], "kept after");
+        // Another atlas holds nothing of what the last one showed, whoever replaces it.
+        edge(&scene);
+        let before = renderer.mark_local_shadows();
+        assert_eq!(before, renderer.mark_local_shadows());
+        assert_eq!(before.iter().flatten().count(), 6);
+        renderer.local_depth = local_shadow_atlas(&device, [1; 2], renderer.format.shadow);
+        renderer.allocate_local_shadows(&device);
+        let after = renderer.mark_local_shadows();
+        assert!((before.iter().zip(&after)).all(|(a, b)| a.is_none() || a != b));
         Ok(())
     }
 

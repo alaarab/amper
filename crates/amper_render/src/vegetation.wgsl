@@ -24,7 +24,6 @@ fn vegetation_world(v: Vertex) -> Fragment {
     let scale = 1.-clamp(dot(out.normal,frame.sun_direction.xyz),0.,1.);
     let p = out.world + frame.sun_direction.xyz*frame.caster_bias.x
         + out.normal*(scale*frame.caster_bias.y);
-    out.clip = frame.view_projection*vec4f(p,1.);
-    out.clip.z = max(out.clip.z,0.);
+    out.clip = amper_caster_clip(p);
     return out;
 }

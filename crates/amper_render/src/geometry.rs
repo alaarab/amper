@@ -785,6 +785,11 @@ impl Instance {
         }
     }
 
+    /// Where the instance stands, or `None` if joints place its vertices.
+    pub(crate) fn rigid_root(&self) -> Option<&[[f32; 4]; 3]> {
+        (self.palette == u32::MAX).then_some(&self.root)
+    }
+
     pub(crate) fn transform(&self) -> Mat4 {
         Mat4::from_cols(
             self.root[0].into(),
@@ -824,6 +829,29 @@ pub(crate) struct Pipeline {
     pub state: MaterialPass,
     pub gpu: LazyPipeline,
     variants: Option<SharedMaterialVariants>,
+    front_face: FrontFace,
+    /// None on the pipeline of mirrored draws itself.
+    mirror: Option<SharedMirror>,
+}
+
+#[cfg(target_arch = "wasm32")]
+type SharedMirror = std::rc::Rc<Mirror>;
+#[cfg(not(target_arch = "wasm32"))]
+type SharedMirror = Arc<Mirror>;
+
+/// The pass for draws whose transform turns the winding around, made when the first one appears.
+struct Mirror {
+    build: PipelineBuild,
+    pipeline: OnceLock<Pipeline>,
+}
+
+impl Mirror {
+    fn shared(build: PipelineBuild) -> SharedMirror {
+        SharedMirror::new(Self {
+            build,
+            pipeline: OnceLock::new(),
+        })
+    }
 }
 
 /// A material pipeline, created at once or on first use. Clones share one pipeline.
@@ -851,6 +879,7 @@ struct LazyPipelineState {
 /// its setup.
 pub(crate) const ASK_AGAIN: std::time::Duration = std::time::Duration::from_millis(50);
 
+#[derive(Clone)]
 struct PipelineBuild {
     device: Device,
     collector: crate::pipeline_stats::PipelineCollector,
@@ -860,6 +889,7 @@ struct PipelineBuild {
     layout: PipelineLayout,
     format: GeometryFormat,
     state: MaterialPass,
+    front_face: FrontFace,
     /// Report a rejected pipeline through [`LazyPipeline::failed`], not the device's handler.
     checked: bool,
 }
@@ -928,6 +958,7 @@ impl PipelineBuild {
             &self.layout,
             &self.format,
             &self.state,
+            self.front_face,
             false,
         )
     }
@@ -1232,9 +1263,38 @@ struct MaterialVariants {
     /// The browser's work on `diffusion`.
     compile: std::sync::Mutex<Compile>,
     debug: OnceLock<Option<RenderPipeline>>,
+    /// The same for mirrored draws, made when the first one appears.
+    mirrored: OnceLock<SharedMaterialVariants>,
 }
 
 impl MaterialVariants {
+    /// The same shader with none of its variants built.
+    fn unbuilt(&self) -> Self {
+        Self {
+            shader: self.shader.clone(),
+            source: Arc::clone(&self.source),
+            layout: self.layout.clone(),
+            checked: self.checked,
+            on_use: OnceLock::new(),
+            failed: OnceLock::new(),
+            checks: Default::default(),
+            target: OnceLock::new(),
+            diffusion: OnceLock::new(),
+            compile: Default::default(),
+            debug: OnceLock::new(),
+            mirrored: OnceLock::new(),
+        }
+    }
+
+    /// The variants of mirrored draws, which the solid and the cut-out twin share like these.
+    fn mirrored(&self) -> &SharedMaterialVariants {
+        self.mirrored.get_or_init(|| {
+            let variants = self.unbuilt();
+            let _ = variants.on_use.set(());
+            SharedMaterialVariants::new(variants)
+        })
+    }
+
     fn create(
         &self,
         device: &Device,
@@ -1323,8 +1383,9 @@ impl Pipeline {
         shader: &MaterialShader,
         source: &Arc<Cow<'static, str>>,
         layout: PipelineLayout,
-        checked: bool,
+        build: PipelineBuild,
     ) -> Self {
+        let checked = build.checked;
         let variants =
             (state.phase == MaterialPhase::Opaque && state.fragment.is_some()).then(|| {
                 SharedMaterialVariants::new(MaterialVariants {
@@ -1339,13 +1400,54 @@ impl Pipeline {
                     diffusion: OnceLock::new(),
                     compile: Default::default(),
                     debug: OnceLock::new(),
+                    mirrored: OnceLock::new(),
                 })
             });
         Self {
             state,
             gpu,
             variants,
+            front_face: build.front_face,
+            mirror: Some(Mirror::shared(build)),
         }
+    }
+
+    /// The pass to draw with, which is another one for draws whose transform turns the winding
+    /// around, so that they show and light their outside like any other. Only its GPU pipelines
+    /// count: draws of several passes share it, and each keeps its own stencil reference and
+    /// filter.
+    pub fn facing(&self, mirrored: bool) -> &Self {
+        let Some(mirror) = self.mirror.as_ref().filter(|_| mirrored) else {
+            return self;
+        };
+        mirror.pipeline.get_or_init(|| {
+            let mut build = mirror.build.clone();
+            build.front_face = FrontFace::Cw;
+            Self {
+                state: self.state.clone(),
+                gpu: LazyPipeline::deferred(build),
+                variants: self.variants.as_ref().map(|v| v.mirrored().clone()),
+                front_face: FrontFace::Cw,
+                mirror: None,
+            }
+        })
+    }
+
+    /// Whether the device rejected the pipeline, or the one mirrored draws asked for.
+    fn rejected(&self) -> bool {
+        let failed = |pipeline: &Self| {
+            pipeline.gpu.failed()
+                || pipeline.variants.as_ref().is_some_and(|variants| {
+                    variants.take_checks();
+                    variants.failed.get().is_some()
+                })
+        };
+        failed(self)
+            || self
+                .mirror
+                .as_ref()
+                .and_then(|m| m.pipeline.get())
+                .is_some_and(failed)
     }
 
     /// Takes the off-screen, scatter and debug variants of the solid or cut-out twin, if one of
@@ -1403,6 +1505,7 @@ impl Pipeline {
             &variants.layout,
             format,
             &state,
+            self.front_face,
             true,
         )
     }
@@ -1448,6 +1551,7 @@ impl Pipeline {
             &variants.layout,
             format,
             &state,
+            self.front_face,
             false,
         )
     }
@@ -1506,6 +1610,7 @@ impl Pipeline {
             &variants.layout,
             format,
             &state,
+            self.front_face,
             false,
         )
     }
@@ -1533,9 +1638,20 @@ pub(crate) struct Program {
     pub hides_sky: bool,
     /// A custom vertex entry point may read `instance_index`.
     pub reads_instance_index: bool,
+    /// A shader graph places the vertices, also those of the stock entry points.
+    graph_vertex: bool,
     /// The module names the scene depth or its bind group.
     pub reads_scene_depth: bool,
     extra: Vec<TextureView>,
+}
+
+impl Program {
+    /// Whether the depth a shadow pass draws depends on nothing but the mesh, the place of the
+    /// instance and the light's view. A fragment stage reads the material, and other vertex
+    /// stages can read the time or the game's uniforms.
+    pub(crate) fn casts_plainly(&self, pass: &MaterialPass) -> bool {
+        !self.graph_vertex && pass.vertex == "shadow_vertex" && pass.fragment.is_none()
+    }
 }
 
 /// A slack that is negative or not a number is read as unbounded.
@@ -2138,6 +2254,7 @@ impl ProgramCache {
                     &pipeline.layout,
                     format,
                     &pipeline.state,
+                    FrontFace::Ccw,
                     false,
                 ));
             }
@@ -2146,7 +2263,7 @@ impl ProgramCache {
         // as the same failure does when the pipelines are built one after another.
         crate::pipeline_stats::drain_on_threads(workers.min(planned.len()), build);
         for (planned, pipeline) in planned.into_iter().zip(pipelines) {
-            let gpu = LazyPipeline::ready(
+            let main = LazyPipeline::ready(
                 pipeline
                     .into_inner()
                     .expect("every planned pipeline is built"),
@@ -2155,13 +2272,25 @@ impl ProgramCache {
                 .shader_cache(planned.plain)
                 .get_mut(&planned.module.source)
                 .expect("planning compiled the module");
+            let build = PipelineBuild {
+                device: device.clone(),
+                collector: gpu.collector.clone(),
+                cache: gpu.cache.cloned(),
+                label: planned.module.label.to_string(),
+                shader: compiled.shader.module.clone(),
+                layout: planned.layout.clone(),
+                format: format.clone(),
+                state: planned.state,
+                front_face: FrontFace::Ccw,
+                checked: false,
+            };
             let mut shared = Pipeline::shared(
                 planned.shared,
-                gpu,
+                main,
                 &compiled.shader,
                 &compiled.source,
                 planned.layout,
-                false,
+                build,
             );
             let built = compiled.passes.entry(planned.count).or_default();
             shared.share_variants(built);
@@ -2741,13 +2870,7 @@ impl Program {
     /// Whether the device rejected a pipeline of this program, built on first use or shared with
     /// a program that was checked before.
     pub(crate) fn failed(&self) -> bool {
-        self.pipelines.iter().any(|pipeline| {
-            pipeline.gpu.failed()
-                || pipeline.variants.as_ref().is_some_and(|variants| {
-                    variants.take_checks();
-                    variants.failed.get().is_some()
-                })
-        })
+        self.pipelines.iter().any(Pipeline::rejected)
     }
 
     pub(crate) fn validate_variants(&self, gpu: &GpuCx<'_>, format: &GeometryFormat) {
@@ -2828,6 +2951,8 @@ impl Program {
                         state,
                         gpu: pipeline.gpu.clone(),
                         variants: pipeline.variants.clone(),
+                        front_face: FrontFace::Ccw,
+                        mirror: pipeline.mirror.clone(),
                     };
                 }
                 // The debug-terms hook only shapes the lazily built debug pipeline: a pass that
@@ -2837,60 +2962,48 @@ impl Program {
                     .find(|pipeline| shares_pipeline(&pipeline.state, &compiled))
                 {
                     let gpu = pipeline.gpu.clone();
-                    let variants = pipeline.variants.as_ref().map(|shared| {
-                        SharedMaterialVariants::new(MaterialVariants {
-                            shader: shared.shader.clone(),
-                            source: Arc::clone(&shared.source),
-                            layout: shared.layout.clone(),
-                            checked: shared.checked,
-                            on_use: OnceLock::new(),
-                            failed: OnceLock::new(),
-                            checks: Default::default(),
-                            target: OnceLock::new(),
-                            diffusion: OnceLock::new(),
-                            compile: Default::default(),
-                            debug: OnceLock::new(),
-                        })
-                    });
+                    let variants = pipeline
+                        .variants
+                        .as_ref()
+                        .map(|shared| SharedMaterialVariants::new(shared.unbuilt()));
+                    // Its mirrored pass differs in the hook too, so it cannot be shared.
+                    let mirror = pipeline
+                        .mirror
+                        .as_ref()
+                        .map(|mirror| Mirror::shared(mirror.build.clone()));
                     shared_pipelines.push(Pipeline {
                         state: compiled,
                         gpu: gpu.clone(),
                         variants: variants.clone(),
+                        front_face: FrontFace::Ccw,
+                        mirror: mirror.clone(),
                     });
                     return Pipeline {
                         state,
                         gpu,
                         variants,
+                        front_face: FrontFace::Ccw,
+                        mirror,
                     };
                 }
                 let pipeline_layout =
                     pass_layout(device, layouts, &layout, &module.label, state.phase);
+                let build = PipelineBuild {
+                    device: device.clone(),
+                    collector: gpu.collector.clone(),
+                    cache: gpu.cache.cloned(),
+                    label: module.label.to_string(),
+                    shader: shader.module.clone(),
+                    layout: pipeline_layout.clone(),
+                    format: format.clone(),
+                    state: state.clone(),
+                    front_face: FrontFace::Ccw,
+                    checked,
+                };
                 let gpu = if defer {
-                    LazyPipeline::deferred(PipelineBuild {
-                        device: device.clone(),
-                        collector: gpu.collector.clone(),
-                        cache: gpu.cache.cloned(),
-                        label: module.label.to_string(),
-                        shader: shader.module.clone(),
-                        layout: pipeline_layout.clone(),
-                        format: format.clone(),
-                        state: state.clone(),
-                        checked,
-                    })
+                    LazyPipeline::deferred(build.clone())
                 } else {
-                    LazyPipeline::ready(material_pipeline(
-                        crate::pipeline_stats::PipelineCtx::with_cache(
-                            device,
-                            &gpu.collector,
-                            gpu.cache,
-                        ),
-                        &module.label,
-                        shader.module.get(),
-                        &pipeline_layout,
-                        format,
-                        &state,
-                        false,
-                    ))
+                    LazyPipeline::ready(build.create())
                 };
                 let mut shared = Pipeline::shared(
                     compiled,
@@ -2898,15 +3011,18 @@ impl Program {
                     shader,
                     compiled_material_source,
                     pipeline_layout,
-                    checked,
+                    build,
                 );
                 shared.share_variants(shared_pipelines);
-                let (gpu, variants) = (shared.gpu.clone(), shared.variants.clone());
+                let gpu = shared.gpu.clone();
+                let (variants, mirror) = (shared.variants.clone(), shared.mirror.clone());
                 shared_pipelines.push(shared);
                 Pipeline {
                     state,
                     gpu,
                     variants,
+                    front_face: FrontFace::Ccw,
+                    mirror,
                 }
             })
             .collect();
@@ -2930,6 +3046,7 @@ impl Program {
             material_layout: module.material_layout(),
             reach,
             reads_instance_index: module.source.contains("instance_index"),
+            graph_vertex: module.source.contains("fn amper_graph_vertex("),
             reads_scene_depth: names_scene_depth(&module.source),
             hides_sky: !module.source.contains("frag_depth")
                 && module
@@ -3158,6 +3275,7 @@ fn pass_layout(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn material_pipeline(
     ctx: crate::pipeline_stats::PipelineCtx<'_>,
     label: &str,
@@ -3165,6 +3283,7 @@ fn material_pipeline(
     layout: &PipelineLayout,
     format: &GeometryFormat,
     state: &MaterialPass,
+    front_face: FrontFace,
     target: bool,
 ) -> RenderPipeline {
     let shadow = state.phase == MaterialPhase::Shadow;
@@ -3228,6 +3347,7 @@ fn material_pipeline(
                 compilation_options: Default::default(),
             }),
             primitive: PrimitiveState {
+                front_face,
                 cull_mode: state.cull,
                 ..Default::default()
             },
@@ -3284,6 +3404,7 @@ pub(crate) struct GpuMesh {
 #[derive(Clone)]
 pub(crate) struct GpuPrimitive {
     pub vertices: Buffer,
+    skin: SkinBlends,
     pub normals: Buffer,
     pub indices: Buffer,
     pub index_format: IndexFormat,
@@ -3709,6 +3830,7 @@ impl GpuModel {
                             uploads,
                             (
                                 raw,
+                                mesh.skinned,
                                 model
                                     .lods
                                     .get(&(mesh_index, index))
@@ -3844,7 +3966,125 @@ fn uv1_scale(coords: &[[f32; 2]]) -> [f32; 2] {
         .fold([1.; 2], |[x, y], &[u, v]| [u.abs().max(x), v.abs().max(y)])
 }
 
+// A draw has one winding. Keep a few distinct indexed blends in case the
+// pose collapses the first part of the primitive to hide it.
+#[derive(Clone, Default)]
+struct SkinBlends {
+    required_joints: usize,
+    candidates: [([u8; 4], [u8; 4]); 4],
+}
+
+impl SkinBlends {
+    fn new(raw: &Primitive, lods: &[amper_assets::MeshLod]) -> Self {
+        let mut skin = Self::default();
+        let mut count = 0;
+        for vertex in raw
+            .indices
+            .iter()
+            .chain(lods.iter().flat_map(|lod| lod.indices.iter().copied()))
+            .filter_map(|i| raw.vertices.get(i as usize))
+        {
+            // The shader addresses the entire packed palette. Check every
+            // indexed influence, even after the winding samples are full.
+            for (index, weight) in vertex.joints.into_iter().zip(vertex.weights) {
+                if weight != 0 {
+                    skin.required_joints = skin.required_joints.max(usize::from(index) + 1);
+                }
+            }
+            let candidate = (vertex.joints, vertex.weights);
+            if count < skin.candidates.len()
+                && vertex.weights != [0; 4]
+                && !skin.candidates[..count].contains(&candidate)
+            {
+                skin.candidates[count] = candidate;
+                count += 1;
+            }
+        }
+        skin
+    }
+
+    fn mirrored(&self, root: Mat4, joints: &[Mat4]) -> bool {
+        use amper_assets::occlusion::mirrored;
+        // None if neither sign of the volume clears the tolerance.
+        let side = |mut placed: Mat4| {
+            if mirrored(&placed) {
+                return Some(true);
+            }
+            // A positive volume becomes negative when one axis flips.
+            placed.x_axis = -placed.x_axis;
+            mirrored(&placed).then_some(false)
+        };
+        for (indices, weights) in self.candidates {
+            if weights == [0; 4] {
+                break;
+            }
+            let total = weights.into_iter().map(f32::from).sum::<f32>();
+            let mut blend = Mat4::ZERO;
+            for (index, weight) in indices.into_iter().zip(weights) {
+                if weight != 0 {
+                    blend += joints[usize::from(index)] * (f32::from(weight) / total);
+                }
+            }
+            if let Some(mirrored) = side(root * blend) {
+                return mirrored;
+            }
+        }
+        // All of them belong to a hidden part. Ask the joints the rest can follow.
+        joints
+            .iter()
+            .take(self.required_joints)
+            .find_map(|joint| side(root * *joint))
+            .unwrap_or(false)
+    }
+}
+
+#[test]
+fn collapsed_or_unweighted_corners_do_not_choose_the_visible_face() {
+    let mut model = crate::primitives::plane();
+    let part = &mut model.meshes[0].primitives[0];
+    part.vertices.extend_from_within(0..2);
+    part.indices = Indices::U16(vec![0, 1, 2, 3, 4, 5]);
+    let root = Mat4::from_scale(glam::Vec3::new(-1., 1., 1.));
+    let joints = [Mat4::from_scale(glam::Vec3::ZERO), Mat4::IDENTITY];
+    for v in &mut part.vertices[3..] {
+        v.joints[0] = 1;
+        v.weights[0] = 255;
+    }
+    for weight in [255, 0] {
+        for v in &mut part.vertices[..3] {
+            v.weights[0] = weight;
+        }
+        let skin = SkinBlends::new(part, &[]);
+        assert!(skin.mirrored(root, &joints));
+        assert!(!skin.mirrored(Mat4::IDENTITY, &joints));
+    }
+    // A hidden part with more blends than the samples hold comes first.
+    let seen = part.vertices[3..].to_vec();
+    part.vertices.truncate(3);
+    part.vertices.extend_from_within(..);
+    for (weight, v) in (1..).zip(&mut part.vertices) {
+        v.joints = [0, 2, 0, 0];
+        v.weights = [255 - weight, weight, 0, 0];
+    }
+    part.vertices.extend(seen);
+    part.indices = Indices::U16((0..9).collect());
+    let hidden = Mat4::from_scale(glam::Vec3::ZERO);
+    let joints = [hidden, Mat4::IDENTITY, hidden];
+    let skin = SkinBlends::new(part, &[]);
+    assert!(skin.mirrored(root, &joints));
+    assert!(!skin.mirrored(Mat4::IDENTITY, &joints));
+    assert!(!skin.mirrored(root, &[hidden; 3]));
+}
+
 impl GpuPrimitive {
+    pub(crate) fn required_joints(&self) -> usize {
+        self.skin.required_joints
+    }
+
+    pub(crate) fn skinned_mirror(&self, root: Mat4, joints: &[Mat4]) -> bool {
+        self.skin.mirrored(root, joints)
+    }
+
     #[cfg(all(debug_assertions, feature = "dev", not(target_arch = "wasm32")))]
     pub(crate) fn preview_binding(
         &self,
@@ -3902,7 +4142,7 @@ impl GpuPrimitive {
 
     fn upload(
         uploads: &AssetUploads<'_>,
-        (raw, lods): (&Primitive, &[amper_assets::MeshLod]),
+        (raw, skinned, lods): (&Primitive, bool, &[amper_assets::MeshLod]),
         material: Option<&Material>,
         textures: UploadTextures<'_>,
         program: (usize, &Program, [f32; 2]),
@@ -3991,6 +4231,11 @@ impl GpuPrimitive {
         let material = bindings.bind(gpu, program, defaults, get);
         Ok(Self {
             vertices,
+            skin: if skinned {
+                SkinBlends::new(raw, &lods[..levels.len()])
+            } else {
+                SkinBlends::default()
+            },
             normals,
             indices,
             index_format,
@@ -5609,20 +5854,31 @@ mod tests {
     fn a_solid_program_adds_only_its_main_pipelines() -> Result<(), Error> {
         let (device, queue) = device()?;
         let [stock, mask, _] = family();
-        let built = |modules: &[MaterialModule]| -> Result<_, Error> {
+        let built = |modules: &[MaterialModule], mirrored: bool| -> Result<_, Error> {
             let gpu = GpuCx::new(&device, &queue);
+            let ctx = crate::pipeline_stats::PipelineCtx::new(&device, &gpu.collector);
             let layouts = Layouts::new(&device, false);
             let mut cache = ProgramCache::default();
             for module in modules {
-                Program::with_textures(&gpu, &layouts, &format(), module, vec![], &mut cache)?
-                    .validate_variants(&gpu, &format());
+                let program =
+                    Program::with_textures(&gpu, &layouts, &format(), module, vec![], &mut cache)?;
+                program.validate_variants(&gpu, &format());
+                for pipeline in program.pipelines.iter().filter(|_| mirrored) {
+                    let pipeline = pipeline.facing(true);
+                    pipeline.gpu.get();
+                    pipeline.debug(ctx, &format());
+                    pipeline.target(&device, &format(), &gpu.collector, None);
+                    pipeline.diffusion(ctx, &format());
+                }
             }
             Ok(gpu.collector.counts().materials)
         };
-        let shared = built(&[stock.clone(), mask.clone()])?;
+        let shared = built(&[stock.clone(), mask.clone()], false)?;
         // The opaque pass and the depth and normal pass. Target, scatter and debug are shared.
         for modules in [[stock.clone().solid(), mask.clone()], [mask, stock.solid()]] {
-            assert_eq!(built(&modules)?, shared + 2);
+            assert_eq!(built(&modules, false)?, shared + 2);
+            // Mirrored draws need each of them once more, and share the same ones.
+            assert_eq!(built(&modules, true)?, 2 * (shared + 2));
         }
         Ok(())
     }
@@ -6348,6 +6604,34 @@ mod tests {
         for (label, error) in answers(waiting.pending) {
             assert_eq!(error, None, "{label}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_pending_mirrored_debug_error_rejects_the_program() -> Result<(), Error> {
+        let (device, queue) = device()?;
+        let gpu = GpuCx::new(&device, &queue);
+        let mut module = warmup_modules().swap_remove(0);
+        module.passes[1].debug_terms = Some("absent_terms");
+        let waiting = waiting(&gpu, &[module])?;
+        let program = &waiting.pending[0].program;
+        let pass = program
+            .pipelines
+            .iter()
+            .find(|pipeline| pipeline.state.phase == MaterialPhase::Opaque)
+            .unwrap();
+        assert!(!program.failed());
+        assert!(pass.mirror.as_ref().unwrap().pipeline.get().is_none());
+        let mirrored = pass.facing(true);
+        let variants = mirrored.variants.as_ref().unwrap();
+        // Queue the validation result just as a browser does on first use.
+        let ctx = crate::pipeline_stats::PipelineCtx::new(&device, &gpu.collector);
+        let (_, check) =
+            checked_creation(&device, || mirrored.create_debug(variants, ctx, &format()));
+        variants.checks.lock().unwrap().push(check);
+        assert!(program.failed());
+        assert!(variants.failed.get().is_some());
+        assert!(pass.variants.as_ref().unwrap().failed.get().is_none());
         Ok(())
     }
 

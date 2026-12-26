@@ -132,13 +132,25 @@ fn world_vertex(v: Vertex) -> Fragment {
     return world_vertex(v);
 }
 
+// Where a shadow pass draws a caster. The sun's view is orthographic: a caster in front of its
+// near plane goes onto that plane and still casts. A lamp's view is a perspective one, whose
+// clipping needs the true depth of the vertices behind the lamp.
+fn amper_caster_clip(world: vec3<f32>) -> vec4<f32> {
+    var clip = frame.view_projection * vec4(world, 1.0);
+    let m = frame.view_projection;
+    let perspective = vec3(m[0].w, m[1].w, m[2].w);
+    if dot(perspective, perspective) <= 1e-12 {
+        clip.z = max(clip.z, 0.0);
+    }
+    return clip;
+}
+
 @vertex fn shadow_vertex(v: Vertex) -> Fragment {
     var out = world_vertex(v);
     let normal_scale = 1.0 - clamp(dot(out.normal, frame.sun_direction.xyz), 0.0, 1.0);
     let p = out.world + frame.sun_direction.xyz * frame.caster_bias.x
         + out.normal * (normal_scale * frame.caster_bias.y);
-    out.clip = frame.view_projection * vec4(p, 1.0);
-    out.clip.z = max(out.clip.z, 0.0);
+    out.clip = amper_caster_clip(p);
     return out;
 }
 

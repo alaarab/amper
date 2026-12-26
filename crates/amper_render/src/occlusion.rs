@@ -256,3 +256,19 @@ impl SceneBake {
         scene.set_last_occlusion(self.mode(id))
     }
 }
+
+#[test]
+fn baked_walls_keep_their_visible_side_when_mirrored() {
+    let floor = crate::primitives::plane();
+    for scale in [Vec3::ONE, Vec3::new(-1., 1., 1.), Vec3::new(1., 1., -2.)] {
+        let mut walls = Occluders::default();
+        walls.bake(&floor, Mat4::from_scale(scale));
+        assert_eq!(walls.faces().len(), 2, "{scale}");
+        for face in walls.faces() {
+            let [a, b, c] = face.vertices() else {
+                panic!("a triangle");
+            };
+            assert!((b - a).cross(c - a).y > 0., "{scale}");
+        }
+    }
+}
