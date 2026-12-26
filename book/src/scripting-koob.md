@@ -111,9 +111,9 @@ Then add a feature of your own that turns on `amper_koob/live` while you write t
 ## Use Koob types on the network
 
 With `amper_core`, `amper_derive` and `amper_koob` as dependencies, call
-`amper_koob_build::network("rules", &["Input", "Checkpoint"])` in place of `code("rules")`
+`amper_koob_build::network("rules", &["Move", "Checkpoint"])` in place of `code("rules")`
 in the build script. Rules that use `amper.koob` need
-`Network::new("rules", &["Input"]).rules().build()` in place of `rules("rules")`.
+`Network::new("rules", &["Move"]).rules().build()` in place of `rules("rules")`.
 Include the result in the game.
 
 ```rust,ignore
@@ -121,7 +121,7 @@ pub mod movement {
     include!(concat!(env!("OUT_DIR"), "/rules.network.rs"));
 }
 use amper_koob::network::Network;
-let input = movement::Input::from_koob(script.call("idle", [])?)?;
+let input = movement::Move::from_koob(script.call("idle", [])?)?;
 let value = input.to_koob(&script)?;
 ```
 
@@ -131,8 +131,17 @@ lists or payload cases. The game still decides what to capture and restore for p
 
 Fields and cases keep declaration order. An `int` is an `i64`, a `boolean` is a `bool` and a
 `number` is `values::Number(f64)` or `f32` with `FLOAT_BITS = 32`. The codec preserves the bits.
-Keep non-finite numbers out of the simulation. A `values::Text` holds up to 256 UTF-8 bytes
+A `values::Text` holds up to 256 UTF-8 bytes
 and a `values::List` up to 64 items. Maps and recursive types stop the build.
+
+Any bits can arrive as a `number`, also NaN and infinity, and any value as an `int`. A server
+has to check what clients send before the rules get it:
+
+```rust,ignore
+if !input.speed.0.is_finite() {
+    return Err("the speed isn't a number".into());
+}
+```
 
 To keep existing wire widths and field codecs, use `Network::new(...).bind(...).build()`
 as in `examples/practice-koob/build.rs`. Send the original Rust records. The generated
@@ -141,9 +150,11 @@ as in `examples/practice-koob/build.rs`. Send the original Rust records. The gen
 Send `&movement::COMPATIBILITY.to_le_bytes()` with `Join::with_body`. After `is_join`,
 call `amper_koob::network::check_join(movement::COMPATIBILITY, &frame[2..])` and refuse
 the connection on error **before** offering a seat. The value covers the compiled sources,
-the version of Koob and the generated layouts. Include the schemas of any other wire records
-in the check with `amper_core::wire::schema_fold`. Use the built rules for remote matches and
-rebuild both ends when the rules change.
+the version of Amper and the generated layouts. Another version of Koob within the same
+version of Amper, such as between two commits, isn't noticed: build both ends from the same
+commit. Include the schemas of any other wire records in the check with
+`amper_core::wire::schema_fold`. Use the built rules for remote matches and rebuild both
+ends when the rules change.
 
 ## Change rules while the game runs
 

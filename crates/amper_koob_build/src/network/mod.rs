@@ -5,10 +5,6 @@ mod table;
 use std::{collections::BTreeMap, fmt::Write, path::PathBuf};
 use table::{Record, Table, Type};
 
-/// The commit of Koob that the workspace uses. Another compiler or runtime can give other results
-/// for the same rules, so it is a part of `COMPATIBILITY`.
-const KOOB: &str = "f00b36b8881ab79f7f785a4bb590a441f93dd3ae";
-
 /// Like [crate::code], also writing `FOLDER.network.rs` in OUT_DIR.
 /// Name the records and enums the game exchanges. Their field types come with them.
 pub fn network(folder: &str, names: &[&str]) {
@@ -112,7 +108,7 @@ impl<'a> Network<'a> {
         source.push_str(&generator.source);
 
         // Include changes to function bodies as well as changes to the codec.
-        let hash = fingerprint(KOOB, &table.files);
+        let hash = fingerprint(env!("CARGO_PKG_VERSION"), &table.files);
         writeln!(
             source,
             "pub const COMPATIBILITY: u64 = amper_core::wire::schema_fold(&[\n    {hash},"
@@ -253,16 +249,17 @@ impl<'a> Generator<'a> {
     }
 }
 
-/// The same on every system: Git can write the line ends of a checkout as CRLF, and Koob already
+/// Each version of Amper has one version of Koob, and other ones can give other results for the
+/// same rules. The same on every system: Git can write the line ends of a checkout as CRLF, and Koob already
 /// gives the paths with `/`.
-fn fingerprint(koob: &str, files: &[(String, String)]) -> u64 {
+fn fingerprint(version: &str, files: &[(String, String)]) -> u64 {
     let mut hash = 14_695_981_039_346_656_037u64;
     let mut add = |part: &str| {
         for b in part.bytes().chain([0]) {
             hash = (hash ^ u64::from(b)).wrapping_mul(1_099_511_628_211);
         }
     };
-    add(koob);
+    add(version);
     for (path, text) in files {
         add(path);
         add(&text.replace("\r\n", "\n"));
@@ -292,24 +289,14 @@ fn identifier(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::Path;
 
     #[test]
-    fn the_fingerprint_knows_the_compiler_but_not_the_line_ends() {
+    fn the_fingerprint_knows_the_version_but_not_the_line_ends() {
         let files = |text: &str| vec![("rules/a.koob".to_owned(), text.to_owned())];
-        let unix = fingerprint(KOOB, &files("interface A {\n  x: int\n}\n"));
-        let windows = fingerprint(KOOB, &files("interface A {\r\n  x: int\r\n}\r\n"));
+        let unix = fingerprint("0.3.0", &files("interface A {\n  x: int\n}\n"));
+        let windows = fingerprint("0.3.0", &files("interface A {\r\n  x: int\r\n}\r\n"));
         assert_eq!(unix, windows);
-        let other = fingerprint("another", &files("interface A {\n  x: int\n}\n"));
+        let other = fingerprint("0.3.1", &files("interface A {\n  x: int\n}\n"));
         assert_ne!(unix, other);
-    }
-
-    /// Fails when the workspace moves to another commit of Koob: then `KOOB` has to follow.
-    #[test]
-    fn the_commit_of_koob_is_the_one_in_use() {
-        let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.toml");
-        let text = std::fs::read_to_string(workspace).unwrap();
-        let pin = text.lines().find(|line| line.starts_with("koob = "));
-        assert!(pin.unwrap().contains(&format!("rev = \"{KOOB}\"")));
     }
 }
