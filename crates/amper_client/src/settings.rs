@@ -132,7 +132,11 @@ impl WindowChoice {
         let mut chosen = WindowPart::of(asked);
         let used = WindowPart::of(used);
         if used.monitor.0.is_some() {
-            chosen.monitor.clone_from(&used.monitor);
+            chosen.monitor.0 = used.monitor.0;
+            // Duplicate names need the index now, but the name can be unique next time.
+            if used.monitor.1.is_some() {
+                chosen.monitor.1.clone_from(&used.monitor.1);
+            }
         }
         Self { chosen, used }
     }
@@ -1904,6 +1908,26 @@ mod tests {
         TEST_CONFIG.set(None);
         std::fs::remove_dir_all(config)?;
         Ok(())
+    }
+
+    #[test]
+    fn a_temporary_duplicate_keeps_the_saved_monitor_name() {
+        use crate::shell::{DisplayOutput, outputs::fit};
+        let panel = DisplayOutput {
+            name: Some("Panel".into()),
+            ..Default::default()
+        };
+        let chosen = DisplaySettings {
+            monitor: Some(1),
+            monitor_name: panel.name.clone(),
+            ..Default::default()
+        };
+        let used = fit(&chosen, &[panel.clone(), panel.clone()], Some(0), true).display;
+        let choice = WindowChoice::new(&chosen, &used);
+        let saved = choice.chosen_display(&used);
+        assert_eq!(saved, chosen);
+        let later = [panel, DisplayOutput::default()];
+        assert_eq!(fit(&saved, &later, Some(1), true).monitor, Some(0));
     }
 
     #[test]

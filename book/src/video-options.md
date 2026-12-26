@@ -76,7 +76,9 @@ that order. Closing before the first scene leaves direct saves on disk.
    The shell remembers the choice even if you replace `cx.settings` with a new value
    containing the same display. A direct save from a callback using the same key
    updates the choice for each window setting you change. A fresh `Settings::load`
-   reads the saved choice. To keep a fallback, cycle the control back to Auto or
+   reads the saved choice. Monitors with the same name use the saved index as a
+   tie-breaker and keep the name for later starts.
+   To keep a fallback, cycle the control back to Auto or
    Borderless and select Apply. Reset also selects the defaults for these controls
    where the page lets you edit them. When a larger window fits again it opens at
    the chosen size, unless you dragged it to another size in the meantime.
