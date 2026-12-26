@@ -778,6 +778,11 @@ impl Settings {
         {
             // A power cut can leave the file empty or cut short. The save before it is whole.
             log::warn!("settings are damaged, using the save before them");
+            // A later save looks for the Video page's mark in the file. This keeps the damaged one
+            // as `bad`.
+            if let Err(error) = write(key, &backup) {
+                log::warn!("could not replace the damaged settings: {error}");
+            }
             return Self::parse_with(&backup, migrate);
         }
         Self::parse_with(&data, migrate)
@@ -1166,8 +1171,9 @@ pub fn data_local_dir() -> Option<std::path::PathBuf> {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn read(key: &str) -> Result<Option<String>, Error> {
-    match std::fs::read_to_string(settings_path(key)?) {
-        Ok(value) => Ok(Some(value)),
+    match std::fs::read(settings_path(key)?) {
+        // Damage can leave bytes that are no text. The caller sees then that it cannot parse them.
+        Ok(value) => Ok(Some(String::from_utf8_lossy(&value).into_owned())),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e.into()),
     }
@@ -1560,13 +1566,39 @@ mod tests {
         settings.audio.master = 0.5;
         settings.save("game")?;
         let path = settings_path("game")?;
-        for damaged in ["", "{\"audio\": {\"mas", "\0\0\0\0"] {
+        for damaged in [&b""[..], b"{\"audio\": {\"mas", b"\0\0\0\0", b"\xff\xfe"] {
             fs::write(&path, damaged)?;
             assert_eq!(Settings::load("game")?.audio.master, 0.25, "{damaged:?}");
+            assert_eq!(fs::read(path.with_extension("json.bad"))?, damaged);
         }
         // Without a backup it is still reported.
+        fs::write(&path, "")?;
         fs::remove_file(path.with_extension("json.bak"))?;
         assert!(Settings::load("game").is_err());
+        TEST_CONFIG.set(None);
+        fs::remove_dir_all(config)?;
+        Ok(())
+    }
+
+    #[test]
+    fn settings_from_a_backup_can_be_saved_with_a_render_scale_of_the_video_page()
+    -> Result<(), Error> {
+        use std::fs;
+        let config =
+            std::env::temp_dir().join(format!("amper-settings-scale-{}", std::process::id()));
+        TEST_CONFIG.set(Some(config.clone()));
+        let mut settings = Settings::default();
+        settings.display.render_scale = Some(1.5);
+        settings.display.quality.scale_range = [0.5, 2.0];
+        settings.save_confirmed("game", true)?;
+        settings.audio.master = 0.5;
+        settings.save_confirmed("game", false)?;
+        fs::write(settings_path("game")?, "")?;
+        let mut settings = Settings::load("game")?;
+        assert_eq!(settings.display.render_scale, Some(1.5));
+        settings.audio.master = 0.25;
+        settings.save_confirmed("game", false)?;
+        assert_eq!(Settings::load("game")?, settings);
         TEST_CONFIG.set(None);
         fs::remove_dir_all(config)?;
         Ok(())
