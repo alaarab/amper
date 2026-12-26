@@ -273,6 +273,7 @@ pub struct Renderer {
     warned_worlds: BTreeSet<u32>,
     layouts: Layouts,
     uniforms: FrameUniforms,
+    bake_atlases: BakeAtlases,
     frame_groups: [BindGroup; FrameUniforms::FRAME_RANGES],
     palette: Palette,
     instances: Buffer,
@@ -1607,6 +1608,7 @@ impl Renderer {
             layouts,
             gi: [None, None],
             uniforms,
+            bake_atlases: Vec::new(),
             frame_groups,
             palette,
             instances,
@@ -3082,7 +3084,11 @@ impl Renderer {
             .uniforms
             .grid
             .upload_parameters(gpu, &frame.scene.graph_values)?;
-        if target.uniforms.sync_bake(gpu, frame.scene) || resized {
+        if target
+            .uniforms
+            .sync_bake(gpu, frame.scene, &mut self.bake_atlases)
+            || resized
+        {
             target.groups = None;
         }
         target.uniforms.set_game(game);
@@ -3511,7 +3517,11 @@ impl Renderer {
             .uniforms
             .grid
             .upload_parameters(gpu, &frame.scene.graph_values)?;
-        if self.uniforms.sync_bake(gpu, frame.scene) || resized {
+        if self
+            .uniforms
+            .sync_bake(gpu, frame.scene, &mut self.bake_atlases)
+            || resized
+        {
             self.frame_groups = self.palette.bind(gpu.device, &self.layouts, &self.uniforms);
         }
         let SceneOverlays { mut vfx, ui } = overlays;
@@ -7107,12 +7117,19 @@ struct EffectUniforms {
     previous_inverse: Mat4,
 }
 
+/// The atlases of baked light in use, for the views that draw with the same bake. They belong
+/// to those views: the last one to go frees the texture.
+type BakeAtlases = Vec<(
+    std::sync::Weak<amper_assets::bake::BakedGi>,
+    std::sync::Weak<TextureView>,
+)>;
+
 /// Frame, shadow cascade, and game uniforms share one buffer. Each bind
 /// group still sees an independently aligned frame range and the same game range.
 struct FrameUniforms {
     grid: crate::decal::Grid,
     bake: Option<std::sync::Weak<amper_assets::bake::BakedGi>>,
-    atlas: TextureView,
+    atlas: Arc<TextureView>,
     buffer: Buffer,
     bytes: Vec<u8>,
     stride: usize,
@@ -7142,12 +7159,24 @@ impl FrameUniforms {
         })
     }
 
-    fn sync_bake(&mut self, gpu: &GpuCx<'_>, scene: &Scene) -> bool {
+    fn sync_bake(&mut self, gpu: &GpuCx<'_>, scene: &Scene, shared: &mut BakeAtlases) -> bool {
         let next = scene.baked_gi.as_ref().filter(|gi| gi.layout().side > 0);
         match (&self.bake, next) {
             (None, None) => return false,
             (Some(old), Some(current)) if old.as_ptr() == Arc::as_ptr(current) => return false,
             _ => {}
+        }
+        self.bake = next.map(Arc::downgrade);
+        shared.retain(|(bake, atlas)| bake.strong_count() > 0 && atlas.strong_count() > 0);
+        let known = next.and_then(|gi| {
+            let (_, atlas) = shared
+                .iter()
+                .find(|(bake, _)| bake.as_ptr() == Arc::as_ptr(gi))?;
+            atlas.upgrade()
+        });
+        if let Some(atlas) = known {
+            self.atlas = atlas;
+            return true;
         }
         let side = next.map_or(1, |gi| gi.layout().side as u32);
         let texture = Self::atlas(gpu.device, side);
@@ -7163,8 +7192,10 @@ impl FrameUniforms {
                 texture.size(),
             );
         }
-        self.bake = next.map(Arc::downgrade);
-        self.atlas = texture.create_view(&Default::default());
+        self.atlas = Arc::new(texture.create_view(&Default::default()));
+        if let Some(gi) = next {
+            shared.push((Arc::downgrade(gi), Arc::downgrade(&self.atlas)));
+        }
         true
     }
 
@@ -7177,7 +7208,7 @@ impl FrameUniforms {
         Self {
             grid: crate::decal::Grid::new(device, usages),
             bake: None,
-            atlas: Self::atlas(device, 1).create_view(&Default::default()),
+            atlas: Arc::new(Self::atlas(device, 1).create_view(&Default::default())),
             buffer: buffer(
                 device,
                 "scene uniforms",
@@ -8661,6 +8692,48 @@ pub(crate) mod shared_texture_tests {
         scene.shadowed_point_light(1, light);
         assert_eq!(edge(&scene), [2048, 1536]);
         assert_eq!(edge(&crate::Scene::default()), [2048, 1536], "kept after");
+        Ok(())
+    }
+
+    #[test]
+    fn views_with_one_bake_share_its_atlas_and_free_it() -> Result<(), Error> {
+        use amper_assets::bake::{BakedGi, Layout};
+        let (device, queue) = device()?;
+        let gpu = GpuCx::new(&device, &queue);
+        let layout = Layout {
+            volumes: vec![amper_assets::bake::Volume {
+                min: -Vec3::ONE,
+                max: Vec3::ONE,
+                spacing: 2.,
+            }],
+            side: 8,
+            tile: 4,
+            charts: [("plane".into(), [0, 2])].into(),
+        };
+        let bake = || -> Result<_, Error> {
+            let probes = vec![[Vec3::ZERO; 4]; 8];
+            let gi = BakedGi::new(layout.clone(), probes, vec![0; 64 * 4])?;
+            Ok(Some(Arc::new(gi)))
+        };
+        let views = || FrameUniforms::new(&device, 0, Vec::new());
+        let (mut first, mut second) = (views(), views());
+        let mut shared = BakeAtlases::new();
+        let mut scene = crate::Scene {
+            baked_gi: bake()?,
+            ..Default::default()
+        };
+        assert!(first.sync_bake(&gpu, &scene, &mut shared));
+        assert!(second.sync_bake(&gpu, &scene, &mut shared));
+        assert!(Arc::ptr_eq(&first.atlas, &second.atlas));
+        assert!(!first.sync_bake(&gpu, &scene, &mut shared));
+
+        let old = Arc::downgrade(&first.atlas);
+        scene.baked_gi = bake()?;
+        assert!(first.sync_bake(&gpu, &scene, &mut shared));
+        assert!(!Arc::ptr_eq(&first.atlas, &second.atlas), "another bake");
+        scene.baked_gi = None;
+        assert!(second.sync_bake(&gpu, &scene, &mut shared));
+        assert_eq!(old.strong_count(), 0, "the last view frees the atlas");
         Ok(())
     }
 

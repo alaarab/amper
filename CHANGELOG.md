@@ -20,6 +20,7 @@ change a JSON key.
 - Effects no longer hold the scene depth of an old window size when none is on screen.
 - An effect texture larger than the graphics device allows no longer ends the program. Its effects are left out, and the
   log names it once.
+- Render targets and the main view share the texture of the same baked light. Each had its own copy.
 
 ## [0.3.25] - 2026-12-26
 
