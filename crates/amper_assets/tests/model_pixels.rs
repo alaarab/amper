@@ -3,9 +3,9 @@
 mod support;
 
 use amper_assets::{
-    AlphaMode, AnimSidecar, Assets, Bounds, Clip, ClipMarkers, Indices, Material, Mesh, Mip, Model,
-    ModelId, Primitive, RustBlockEncoder, Texture, TextureFormat, TextureRef, TextureUsage, Vertex,
-    Wrap, write_zpak,
+    AlphaMode, AnimSidecar, Assets, Bounds, Clip, ClipMarkers, Indices, Material, Mesh, MeshLod,
+    Mip, Model, ModelId, Primitive, RustBlockEncoder, Texture, TextureFormat, TextureRef,
+    TextureSupport, TextureUsage, Vertex, Wrap, read_zpak, write_zpak,
 };
 use amper_client_core::{
     DataPath,
@@ -106,6 +106,128 @@ fn textured_model() -> Model {
         }],
         ..Model::default()
     }
+}
+
+#[test]
+fn a_format_the_device_lacks_arrives_as_the_renderer_would_convert_it() {
+    let pixels = |edge: u32| -> Vec<u8> {
+        (0..edge * edge * 4)
+            .map(|i| if i % 4 == 3 { 255 } else { (i * 7 % 251) as u8 })
+            .collect()
+    };
+    let mut model = textured_model();
+    let map = |name: &str, usage, format, edge, bytes| Texture {
+        name: name.into(),
+        usage,
+        format,
+        mips: vec![Mip {
+            width: edge,
+            height: edge,
+            bytes,
+        }],
+    };
+    model.textures = vec![
+        map(
+            "paint",
+            TextureUsage::Color,
+            TextureFormat::Rgba8Srgb,
+            64,
+            pixels(64),
+        ),
+        map(
+            "bumps",
+            TextureUsage::Normal,
+            TextureFormat::Rgba8,
+            64,
+            pixels(64),
+        ),
+        // Block textures keep the levels they have. A single one is halved.
+        map(
+            "mask",
+            TextureUsage::Data,
+            TextureFormat::Bc1,
+            8,
+            [0, 0xf8, 0x1f, 0, 0x1b, 0x2d, 0xe4, 0x72].repeat(4),
+        ),
+    ];
+    let packed = write_zpak(&model, 64, &RustBlockEncoder).unwrap();
+    let mut expected = read_zpak(&packed).unwrap();
+    assert!(
+        expected.textures[..2]
+            .iter()
+            .all(|texture| texture.format.is_block_compressed() && texture.mips.len() == 7)
+    );
+    for texture in &mut expected.textures {
+        *texture = texture.to_rgba8_half().unwrap();
+    }
+
+    let mut assets = Assets::default();
+    assets.set_texture_support(TextureSupport {
+        bc: false,
+        astc: false,
+        max_edge: 8192,
+    });
+    let source = DataPath::from_bytes("quad.zpak", packed, 0);
+    let id = assets.request_path(source, None, false).unwrap();
+    wait_for(&mut assets, id, |assets| assets.model(id).is_some());
+    let loaded = assets.model(id).unwrap();
+    assert_eq!(
+        loaded
+            .textures
+            .iter()
+            .map(|texture| texture.mips[0].width)
+            .collect::<Vec<_>>(),
+        [32, 32, 4]
+    );
+    assert!(*loaded == expected, "another picture");
+
+    // So does a model whose pixels were released.
+    let revision = assets.revision(id).unwrap();
+    assets.release_uploaded(id, revision);
+    assets.reload_released(id).unwrap();
+    wait_for(&mut assets, id, |assets| {
+        assets.revision(id) != Some(revision)
+    });
+    assert!(*assets.model(id).unwrap() == expected, "after a reload");
+}
+
+#[test]
+fn a_released_texture_leaves_the_others_and_a_reload_restores_it() {
+    let mut model = textured_model();
+    let mut second = model.textures[0].clone();
+    second.name = "bumps".into();
+    model.textures.push(second);
+    let packed = write_zpak(&model, 8, &RustBlockEncoder).unwrap();
+    let mut assets = Assets::default();
+    let id = assets
+        .request_path(DataPath::from_bytes("quad.zpak", packed, 0), None, false)
+        .unwrap();
+    wait_for(&mut assets, id, |assets| assets.model(id).is_some());
+    let revision = assets.revision(id).unwrap();
+    let loaded = assets.model(id).unwrap().textures.clone();
+
+    // Another revision, texture or model releases nothing.
+    assets.release_texture(id, revision + 1, 0);
+    assets.release_texture(id, revision, 2);
+    assets.release_texture(ModelId(u32::MAX), revision, 0);
+    assert!(!assets.pixels_released(id));
+
+    assets.release_texture(id, revision, 0);
+    assert!(assets.pixels_released(id));
+    let released = &assets.model(id).unwrap().textures;
+    assert_eq!(released[0].mips.len(), loaded[0].mips.len());
+    for (mip, old) in released[0].mips.iter().zip(&loaded[0].mips) {
+        assert!(mip.bytes.is_empty());
+        assert_eq!((mip.width, mip.height), (old.width, old.height));
+    }
+    assert!(released[1] == loaded[1], "the other texture stays");
+
+    assets.reload_released(id).unwrap();
+    wait_for(&mut assets, id, |assets| {
+        assets.revision(id) != Some(revision)
+    });
+    assert!(assets.model(id).unwrap().textures == loaded);
+    assert!(!assets.pixels_released(id));
 }
 
 #[test]
@@ -222,6 +344,78 @@ fn failed_replacement_pixel_recovery_uses_the_published_source() {
     );
 }
 
+/// Two renderers draw one model. Each takes a texture a turn, and drops the pixels it has
+/// uploaded, which the other may still need.
+#[test]
+fn renderers_that_take_pixels_from_each_other_both_finish() {
+    let mut model = textured_model();
+    model.textures = vec![model.textures[0].clone(); 3];
+    let packed = write_zpak(&model, 8, &RustBlockEncoder).unwrap();
+    let mut assets = Assets::default();
+    let source = DataPath::from_bytes("shared.zpak", packed, 0);
+    let id = assets.request_path(source, None, false).unwrap();
+    wait_for(&mut assets, id, |assets| assets.model_complete(id));
+
+    // The revision each one uploads, and how many of its textures are done.
+    let mut renderers = [(0, 0); 2];
+    for _ in 0..40 {
+        for renderer in &mut renderers {
+            let revision = assets.revision(id).unwrap();
+            if renderer.0 != revision {
+                *renderer = (revision, 0);
+            }
+            let textures = &assets.model(id).unwrap().textures;
+            if renderer.1 == textures.len() {
+                continue;
+            }
+            if textures[renderer.1].mips[0].bytes.is_empty() {
+                assets.reload_released(id).unwrap();
+                continue;
+            }
+            assets.release_texture(id, revision, renderer.1 as u32);
+            renderer.1 += 1;
+            if renderer.1 == 3 {
+                assets.release_uploaded(id, revision);
+            }
+        }
+        wait_for(&mut assets, id, |assets| {
+            assets.revision(id) == assets.requested_revision(id)
+        });
+        if renderers == [(assets.revision(id).unwrap(), 3); 2] {
+            return;
+        }
+    }
+    panic!("the renderers reload the model without an end: {renderers:?}");
+}
+
+/// A recovery that failed is no sign of a second renderer, so the model still gives its memory
+/// back after the one that succeeds.
+#[test]
+fn a_failed_recovery_does_not_keep_the_pixels_for_good() {
+    let packed = write_zpak(&textured_model(), 8, &RustBlockEncoder).unwrap();
+    let path = std::env::temp_dir().join(format!("amper-recovery-{}.zpak", std::process::id()));
+    std::fs::write(&path, &packed).unwrap();
+    let mut assets = Assets::default();
+    let id = assets
+        .request_path(DataPath::new(&path), None, false)
+        .unwrap();
+    wait_for(&mut assets, id, |assets| assets.model_complete(id));
+    let first = assets.revision(id).unwrap();
+    assets.release_uploaded(id, first);
+
+    std::fs::remove_file(&path).unwrap();
+    assets.reload_released(id).unwrap();
+    wait_for(&mut assets, id, |assets| assets.error(id).is_some());
+    std::fs::write(&path, &packed).unwrap();
+    assets.reload_released(id).unwrap();
+    wait_for(&mut assets, id, |assets| assets.revision(id) != Some(first));
+    std::fs::remove_file(&path).unwrap();
+    assert!(assets.cpu_texture_bytes() > 0);
+
+    assets.release_uploaded(id, assets.revision(id).unwrap());
+    assert_eq!(assets.cpu_texture_bytes(), 0);
+}
+
 #[test]
 fn a_model_without_texture_bytes_is_not_marked_released() {
     let mut model = textured_model();
@@ -331,7 +525,15 @@ fn external_reload_releases_source_pixels_and_mesh_staging() {
 
 #[test]
 fn upload_retains_embedded_only_reload_by_default() {
-    let packed = write_zpak(&textured_model(), 8, &RustBlockEncoder).unwrap();
+    let mut model = textured_model();
+    model.lods.insert(
+        (0, 0),
+        vec![MeshLod {
+            error: 0.025,
+            indices: vec![0, 1, 2],
+        }],
+    );
+    let packed = write_zpak(&model, 8, &RustBlockEncoder).unwrap();
     let size = packed.len();
     let mut assets = Assets::default();
     let id = assets
@@ -344,9 +546,12 @@ fn upload_retains_embedded_only_reload_by_default() {
     wait_for(&mut assets, id, |a| a.model_complete(id));
     let revision = assets.revision(id).unwrap();
     let before = assets.model(id).unwrap().heap_bytes();
+    assert_eq!(assets.model(id).unwrap().lods, model.lods);
     assets.release_uploaded(id, revision);
+    assert!(assets.model(id).unwrap().lods.is_empty());
     assert_eq!(assets.retained_model_source_bytes(), size);
     assets.reload_released(id).unwrap();
     wait_for(&mut assets, id, |a| a.revision(id) != Some(revision));
+    assert_eq!(assets.model(id).unwrap().lods, model.lods);
     assert_eq!(assets.model(id).unwrap().heap_bytes(), before);
 }

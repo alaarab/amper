@@ -1,25 +1,168 @@
 //! NativeActivity assets and safe-area insets.
 
-#[cfg(target_os = "android")]
 use std::{
-    ffi::CString,
-    io::{self, Read},
+    fs,
+    io::{self, Read, Write},
+    path::{Component, Path, PathBuf},
+    sync::{Arc, Mutex},
 };
+
+#[cfg(target_os = "android")]
+fn open_asset(
+    app: &android_activity::AndroidApp,
+    path: &str,
+) -> io::Result<android_activity::ndk::asset::Asset> {
+    let name = std::ffi::CString::new(path)?;
+    app.asset_manager()
+        .open(&name)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, path.to_owned()))
+}
 
 /// Read a file relative to the exported asset directory, e.g. `models/tree.zpak`.
 #[cfg(target_os = "android")]
 pub fn read_asset(app: &android_activity::AndroidApp, path: &str) -> io::Result<Vec<u8>> {
-    let name = CString::new(path)?;
-    let mut asset = app
-        .asset_manager()
-        .open(&name)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, path.to_owned()))?;
+    let mut asset = open_asset(app, path)?;
     let mut bytes = vec![0; asset.length()];
     asset.read_exact(&mut bytes)?;
     Ok(bytes)
 }
 
-use std::sync::{Arc, Mutex};
+/// Copies a packaged file to the app's private storage, once for each installed version, and
+/// returns where it is. The first call after an install or update copies, and deletes the copies
+/// of the version before. Later calls only look. The files are not part of the user's backup.
+///
+/// Threads and processes of the app may call it at the same time.
+///
+/// # Errors
+///
+/// Fails for a file that is not packaged, a path that leaves the asset directory, and when the
+/// storage is full. An unfinished copy is deleted, and the next call starts again.
+#[cfg(target_os = "android")]
+pub fn unpack_asset(app: &android_activity::AndroidApp, path: &str) -> io::Result<PathBuf> {
+    let mut asset = open_asset(app, path)?;
+    let files = app
+        .internal_data_path()
+        .ok_or_else(|| io::Error::other("the app has no private storage"))?;
+    // What `Context.getNoBackupFilesDir` names.
+    let dir = files.with_file_name("no_backup").join("amper-assets");
+    let installed = package::installed(app).map_err(|error| io::Error::other(error.to_string()))?;
+    let len = asset.length() as u64;
+    copy_once(&dir, installed, path, len, &mut asset)
+}
+
+/// Where this process writes a file before it gets its name, apart from the finished ones, which
+/// can have any name. One that a killed process left goes with its version.
+fn part_of(dir: &Path, version: i64) -> PathBuf {
+    let copying = dir.join(version.to_string()).join("copying");
+    copying.join(std::process::id().to_string())
+}
+
+/// Copies `source` to `dir/version/files/path` unless it is there, and deletes older versions.
+fn copy_once(
+    dir: &Path,
+    version: i64,
+    path: &str,
+    len: u64,
+    source: &mut impl Read,
+) -> io::Result<PathBuf> {
+    // The threads of a process share one unfinished file.
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+    let _one = ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    let inside = Path::new(path)
+        .components()
+        .all(|part| matches!(part, Component::Normal(_)));
+    if !inside || path.is_empty() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, path.to_owned()));
+    }
+    // First, so that an update finds the room its copies take.
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        // Only names as this function writes them. "001" is somebody else's.
+        let older = name.to_str().is_some_and(|name| {
+            let number = name.parse::<i64>();
+            number.is_ok_and(|number| number < version && number.to_string() == name)
+        });
+        if older {
+            // A version that stays costs storage, not the game.
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+    let copy = dir.join(version.to_string()).join("files").join(path);
+    if fs::metadata(&copy).is_ok_and(|file| file.is_file() && file.len() == len) {
+        return Ok(copy);
+    }
+    let part = part_of(dir, version);
+    fs::create_dir_all(part.parent().expect("inside dir"))?;
+    fs::create_dir_all(copy.parent().expect("inside dir"))?;
+    // The name appears only once every byte is stored, so a copy that was cut off is never read.
+    let copied = write_all(&part, len, source).and_then(|()| fs::rename(&part, &copy));
+    if let Err(error) = copied {
+        let _ = fs::remove_file(&part);
+        return Err(error);
+    }
+    Ok(copy)
+}
+
+fn write_all(path: &Path, len: u64, source: &mut impl Read) -> io::Result<()> {
+    let mut file = fs::File::create(path)?;
+    let mut piece = vec![0; 256 * 1024];
+    let mut left = len;
+    while left > 0 {
+        let next = piece.len().min(usize::try_from(left).unwrap_or(usize::MAX));
+        source.read_exact(&mut piece[..next])?;
+        file.write_all(&piece[..next])?;
+        left -= next as u64;
+    }
+    file.sync_all()
+}
+
+#[cfg(target_os = "android")]
+mod package {
+    use android_activity::AndroidApp;
+    use jni::{errors::Result, jni_sig, jni_str, objects::JObject, refs::Global};
+
+    /// When this version of the app was installed. Unlike the version code it also changes when a
+    /// developer installs a new build under the same number.
+    #[allow(unsafe_code)]
+    pub(super) fn installed(app: &AndroidApp) -> Result<i64> {
+        // SAFETY: AndroidApp owns the VM handle and global Activity reference
+        // throughout this callback. Neither JNI reference escapes the local frame.
+        let vm = unsafe { jni::JavaVM::from_raw(app.vm_as_ptr().cast()) };
+        vm.attach_current_thread(|env| -> Result<i64> {
+            let raw = app.activity_as_ptr() as jni::sys::jobject;
+            let activity = unsafe { env.as_cast_raw::<Global<JObject>>(&raw)? };
+            let name = env
+                .call_method(
+                    activity.as_ref(),
+                    jni_str!("getPackageName"),
+                    jni_sig!("()Ljava/lang/String;"),
+                    &[],
+                )?
+                .l()?;
+            let manager = env
+                .call_method(
+                    activity.as_ref(),
+                    jni_str!("getPackageManager"),
+                    jni_sig!("()Landroid/content/pm/PackageManager;"),
+                    &[],
+                )?
+                .l()?;
+            let info = env
+                .call_method(
+                    &manager,
+                    jni_str!("getPackageInfo"),
+                    jni_sig!("(Ljava/lang/String;I)Landroid/content/pm/PackageInfo;"),
+                    &[jni::JValue::Object(&name), jni::JValue::Int(0)],
+                )?
+                .l()?;
+            env.get_field(&info, jni_str!("lastUpdateTime"), jni_sig!("J"))?
+                .j()
+        })
+    }
+}
 
 #[derive(Default)]
 struct Sample {
@@ -268,4 +411,138 @@ fn android_window_waits_for_one_ui_callback_without_blocking() {
     assert_eq!(replacement.safe_area(&ui, 2.), [0.; 4]);
     old(Some(([0, 0, 90, 0], [0; 4])));
     assert_eq!(replacement.safe_area(&ui, 2.), [0.; 4]);
+}
+
+#[cfg(test)]
+mod copy_tests {
+    use super::*;
+
+    struct Dir(PathBuf);
+
+    impl Dir {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("amper-{name}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            Self(dir)
+        }
+
+        fn files(&self) -> Vec<PathBuf> {
+            fn walk(dir: &Path, files: &mut Vec<PathBuf>) {
+                for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+                    if entry.path().is_dir() {
+                        walk(&entry.path(), files);
+                    } else {
+                        files.push(entry.path());
+                    }
+                }
+            }
+            let mut files = Vec::new();
+            walk(&self.0, &mut files);
+            files
+        }
+    }
+
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    const PATH: &str = "models/tree.zpak";
+
+    #[test]
+    fn a_packaged_file_is_copied_once_for_each_version() {
+        let dir = Dir::new("copy-once");
+        // More than one piece.
+        let first = vec![3u8; 700_000];
+        let len = first.len() as u64;
+        let copy = copy_once(&dir.0, 1, PATH, len, &mut first.as_slice()).unwrap();
+        assert!(copy.ends_with(PATH), "{}", copy.display());
+        assert!(fs::read(&copy).unwrap() == first);
+        // The second call reads nothing from the package.
+        let again = copy_once(&dir.0, 1, PATH, len, &mut io::empty()).unwrap();
+        assert_eq!(again, copy);
+        let other = copy_once(&dir.0, 1, "map.zpak", 2, &mut &[1u8, 2][..]).unwrap();
+        assert_eq!(dir.files().len(), 2, "one file does not push out another");
+
+        // An update can hold a file of the same length. It takes the place of the old copies.
+        let second = vec![4u8; first.len()];
+        let new = copy_once(&dir.0, 2, PATH, len, &mut second.as_slice()).unwrap();
+        assert!(fs::read(&new).unwrap() == second);
+        assert_eq!(dir.files(), [new]);
+        assert!(!copy.exists() && !other.exists());
+    }
+
+    #[test]
+    fn a_copy_that_was_cut_off_is_made_again() {
+        let dir = Dir::new("copy-cut-off");
+        let bytes = [7u8; 100];
+        // The package ends early, as when reading it fails.
+        assert!(copy_once(&dir.0, 1, PATH, 100, &mut &bytes[..60]).is_err());
+        assert!(dir.files().is_empty(), "{:?}", dir.files());
+        // The app was killed while it copied, and later gets the same process number.
+        fs::write(part_of(&dir.0, 1), [7; 200]).unwrap();
+        let copy = copy_once(&dir.0, 1, PATH, 100, &mut &bytes[..]).unwrap();
+        assert_eq!(fs::read(&copy).unwrap(), bytes);
+        assert_eq!(dir.files(), [copy]);
+    }
+
+    #[test]
+    fn an_unfinished_copy_of_another_process_stays_until_an_update() {
+        let dir = Dir::new("copy-other-process");
+        let theirs = part_of(&dir.0, 1).with_file_name("other");
+        fs::create_dir_all(theirs.parent().unwrap()).unwrap();
+        fs::write(&theirs, "half").unwrap();
+        copy_once(&dir.0, 1, PATH, 1, &mut &[1u8][..]).unwrap();
+        assert!(theirs.exists());
+        let new = copy_once(&dir.0, 2, PATH, 1, &mut &[2u8][..]).unwrap();
+        assert_eq!(dir.files(), [new]);
+    }
+
+    #[test]
+    fn only_older_versions_are_deleted() {
+        let dir = Dir::new("copy-versions");
+        for name in ["1", "3", "001", "+1", "downloads"] {
+            fs::create_dir_all(dir.0.join(name)).unwrap();
+            fs::write(dir.0.join(name).join("file"), name).unwrap();
+        }
+        copy_once(&dir.0, 2, PATH, 1, &mut &[1u8][..]).unwrap();
+        assert!(!dir.0.join("1").exists());
+        for name in ["3", "001", "+1", "downloads"] {
+            assert!(dir.0.join(name).join("file").exists(), "{name}");
+        }
+    }
+
+    #[test]
+    fn packaged_names_cannot_meet_an_unfinished_copy() {
+        let dir = Dir::new("copy-names");
+        let named = format!("{PATH}.part");
+        let first = copy_once(&dir.0, 1, &named, 1, &mut &[1u8][..]).unwrap();
+        let second = copy_once(&dir.0, 1, PATH, 1, &mut &[2u8][..]).unwrap();
+        assert_eq!(fs::read(first).unwrap(), [1]);
+        assert_eq!(fs::read(second).unwrap(), [2]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_full_disk_is_an_error_and_leaves_nothing() {
+        let dir = Dir::new("copy-full");
+        let part = part_of(&dir.0, 1);
+        fs::create_dir_all(part.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink("/dev/full", &part).unwrap();
+        let error = copy_once(&dir.0, 1, PATH, 4, &mut &[1u8; 4][..]).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::StorageFull);
+        assert!(dir.files().is_empty());
+        assert!(copy_once(&dir.0, 1, PATH, 4, &mut &[1u8; 4][..]).is_ok());
+    }
+
+    #[test]
+    fn a_path_cannot_leave_the_directory() {
+        let dir = Dir::new("copy-outside");
+        for path in ["", "../secret", "/etc/hosts", "models/../../secret"] {
+            let error = copy_once(&dir.0, 1, path, 1, &mut &[1u8][..]).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{path}");
+        }
+        assert!(dir.files().is_empty());
+    }
 }

@@ -392,6 +392,49 @@ pub fn log_geometry(window: &winit::window::Window, why: &str) {
 
 #[cfg(target_os = "ios")]
 #[allow(unsafe_code)]
+mod alert {
+    use objc2::{msg_send, rc::Retained, runtime::AnyObject};
+    use objc2_foundation::NSString;
+
+    /// Shows an alert without buttons over what `view`'s window shows.
+    pub(super) fn show(view: &AnyObject, title: &str, message: &str) {
+        /// `UIAlertControllerStyleAlert`.
+        const ALERT: isize = 1;
+        // SAFETY: UIKit calls on live objects, on the main thread. Both strings outlive the call
+        // that copies them, and a nil completion handler is allowed.
+        unsafe {
+            let window: Option<Retained<AnyObject>> = msg_send![view, window];
+            let Some(window) = window else { return };
+            let root: Option<Retained<AnyObject>> = msg_send![&*window, rootViewController];
+            let Some(mut top) = root else { return };
+            // UIKit ignores an alert from a controller that already shows another.
+            loop {
+                let shown: Option<Retained<AnyObject>> = msg_send![&*top, presentedViewController];
+                let Some(shown) = shown else { break };
+                top = shown;
+            }
+            let title = NSString::from_str(title);
+            let message = NSString::from_str(message);
+            let alert: Retained<AnyObject> = msg_send![objc2::class!(UIAlertController),
+                alertControllerWithTitle: &*title, message: &*message, preferredStyle: ALERT];
+            let _: () = msg_send![&*top, presentViewController: &*alert, animated: true,
+                completion: std::ptr::null::<AnyObject>()];
+        }
+    }
+}
+
+/// Tells the player that the game stopped on `error` and has to be opened again. iOS does not let
+/// an app exit, so the client shows this over the last picture. Call it on the main thread.
+#[cfg(target_os = "ios")]
+pub fn show_stopped(window: &winit::window::Window, error: &str) {
+    if let Some(view) = layers::view(window) {
+        let message = format!("Close the app and open it again.\n\n{error}");
+        alert::show(&view, "The game stopped", &message);
+    }
+}
+
+#[cfg(target_os = "ios")]
+#[allow(unsafe_code)]
 mod keyboard {
     use super::geom::Rect;
     use objc2::{
@@ -481,6 +524,11 @@ struct Outstanding(std::cell::Cell<Recovery>);
 
 #[cfg(any(target_os = "ios", test))]
 impl Outstanding {
+    // An end without "should resume" leaves this true until the player leaves the app and comes back.
+    fn interrupted(&self) -> bool {
+        matches!(self.0.get(), Recovery::Interrupted)
+    }
+
     fn began(&self) {
         self.0.set(Recovery::Interrupted);
     }
@@ -666,6 +714,10 @@ mod interruption {
         OUTSTANDING.with(|state| state.recover(activate, post_end));
     }
 
+    pub(super) fn interrupted() -> bool {
+        OUTSTANDING.with(super::Outstanding::interrupted)
+    }
+
     pub(super) fn poll(callbacks: u32) {
         OUTSTANDING.with(|state| {
             state.poll(callbacks, std::time::Instant::now(), || {
@@ -716,6 +768,12 @@ mod interruption {
 #[cfg(target_os = "ios")]
 pub fn resume_audio() {
     interruption::resume();
+}
+
+/// Whether an interruption still holds the audio session. Read on the main thread.
+#[cfg(target_os = "ios")]
+pub fn audio_interrupted() -> bool {
+    interruption::interrupted()
 }
 
 /// Check for mixer progress on an active frame. When the session came
@@ -915,7 +973,9 @@ mod tests {
 
         state.began();
         assert!(!recovers(false), "a call still holds the session");
+        assert!(state.interrupted());
         assert!(recovers(true), "iOS reported no end");
+        assert!(!state.interrupted());
         assert!(!recovers(true), "sound is back");
 
         state.began();
@@ -950,7 +1010,9 @@ mod tests {
         };
         state.began();
         poll(0, 8);
+        assert!(state.interrupted());
         state.ended(true, || true);
+        assert!(!state.interrupted());
         poll(100, 8);
         poll(150, 8);
         assert_eq!(attempts.get(), 0);
@@ -966,6 +1028,10 @@ mod tests {
             poll(second * 1000, 9);
         }
         assert_eq!(attempts.get(), 4, "at most three retries per activation");
+        assert!(
+            !state.interrupted(),
+            "the session is active even if the unit stalled"
+        );
         state.began();
         state.ended(false, || panic!("resume was not allowed"));
         poll(14000, 9);

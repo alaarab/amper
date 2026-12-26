@@ -22,6 +22,7 @@
 //! then a part of the game, on every system. While you write the game on a computer, it loads
 //! them from their folder instead, and [`Rules::poll`] takes in each change.
 mod code;
+mod inspect;
 mod table;
 mod view;
 use amper_edit::{Component, Document, JsonScene, SceneAdapter};
@@ -38,7 +39,7 @@ pub use koob::{Engine, Quick, Script, Value};
 use std::{
     collections::BTreeSet,
     hash::{DefaultHasher, Hash, Hasher},
-    path::{Path, PathBuf},
+    path::Path,
     sync::{Arc, Mutex, OnceLock},
 };
 use table::Table;
@@ -84,6 +85,7 @@ struct Reach {
 
 /// The rules of a game, and the state that they keep.
 pub struct Rules {
+    reload: inspect::Reload,
     script: Script,
     generation: Arc<()>,
     world: Value,
@@ -94,7 +96,6 @@ pub struct Rules {
     initial: Arc<OnceLock<Document>>,
     /// Signals from outside since the last step.
     signals: BTreeSet<String>,
-    folder: Option<PathBuf>,
     refused: Option<Refused>,
 }
 
@@ -191,13 +192,14 @@ impl Rules {
     /// Says what is wrong in the rules, and where.
     pub fn open(code: impl Into<Code>) -> Result<Self, Error> {
         let code = code.into();
-        let folder = code.folder().map(Path::to_path_buf);
-        if let Some(folder) = &folder {
+        if let Some(folder) = code.folder() {
             write_types(folder)?;
         }
         let reach = Arc::<Mutex<Reach>>::default();
+        let reload = inspect::Reload::new(code.folder());
         let script = code.script(engine(&reach))?;
         Ok(Self {
+            reload,
             generation: Arc::new(()),
             initial: Arc::default(),
             tables: tables(&script)?.into(),
@@ -206,7 +208,6 @@ impl Rules {
             signals: BTreeSet::new(),
             script,
             reach,
-            folder,
             refused: None,
         })
     }
@@ -235,8 +236,8 @@ impl Rules {
             let known = said.as_ref() == Some(&mistake);
             if !known {
                 match self.reload() {
-                    Ok(true) => return Ok(true),
-                    Ok(false) => {}
+                    // `false` too: then what runs is what the files hold by now.
+                    Ok(changed) => return Ok(changed),
                     Err(e) => mistake = e,
                 }
             }
@@ -265,7 +266,7 @@ impl Rules {
             }
         }
         let mut hash = DefaultHasher::new();
-        if let Some(folder) = &self.folder {
+        if let Some(folder) = &self.reload.folder {
             // It can be away, or be a single file.
             folder.is_dir().hash(&mut hash);
             std::fs::read(folder).ok().hash(&mut hash);
@@ -290,6 +291,7 @@ impl Rules {
         // Constructors run speculatively to supply defaults. Their physics
         // queries must never advance the live simulation.
         self.undo_physics();
+        self.reload.record(&next);
         let next = next?;
         let changed = next.is_some();
         if let Some(next) = next {

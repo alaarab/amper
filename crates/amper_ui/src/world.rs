@@ -199,23 +199,36 @@ struct LabelText {
     run: Run,
 }
 
+/// Font sizes of themed numbers grow by this factor.
+const NUMBER_STEP: f32 = 1.25;
+
+/// The scale a themed number is laid out at: its own, or the next larger of a few steps, so that
+/// a game that scales numbers freely does not fill the atlas with a set of digits for each pixel
+/// size. The quads shrink by the rest, to four fifths at most.
+fn number_step(scale: f32) -> f32 {
+    let steps = scale.ln() / NUMBER_STEP.ln();
+    // A step itself stays on its step in spite of rounding.
+    let step = NUMBER_STEP.powi((steps - 0.001).ceil() as i32);
+    if step.is_finite() { step } else { scale }
+}
+
 /// The runs of the themed numbers on screen, so that a number is laid out once and not in every
 /// frame. Equal numbers share one.
 #[derive(Default)]
 struct NumberRuns {
-    /// By value, plus sign and the bits of the layout scale, with the frame that last drew it.
-    shown: IdMap<(i64, bool, u32), (Run, u64)>,
+    /// By value, plus sign, font pixels and spacing, with the frame that last drew it.
+    shown: IdMap<(i64, bool, u16, u32), (Run, u64)>,
     /// Buffers of numbers that are gone, never more than numbers are shown.
     spare: Vec<Run>,
     frame: u64,
 }
 
 impl NumberRuns {
-    fn get(&mut self, value: i64, plus: bool, scale: f32) -> &mut Run {
+    fn get(&mut self, value: i64, plus: bool, font: u16, spacing: f32) -> &mut Run {
         let spare = &mut self.spare;
         let (run, frame) = self
             .shown
-            .entry((value, plus, scale.to_bits()))
+            .entry((value, plus, font, spacing.to_bits()))
             .or_insert_with(|| (spare.pop().unwrap_or_default(), 0));
         *frame = self.frame;
         run.digits_only = true;
@@ -253,6 +266,8 @@ pub struct WorldUi {
     visible: Vec<Call>,
     projected: Vec<ProjectedCall>,
     hud_bounds: Vec<Rect>,
+    #[cfg(test)]
+    hud_tests: usize,
     plates: Vec<std::ops::Range<usize>>,
     strings: IdMap<String, LabelText>,
     markers: IdMap<String, MarkerStyle>,
@@ -273,6 +288,8 @@ impl Default for WorldUi {
             pending: Vec::with_capacity(RESERVED_CALLS),
             visible: Vec::with_capacity(RESERVED_CALLS),
             hud_bounds: Vec::new(),
+            #[cfg(test)]
+            hud_tests: 0,
             plates: Vec::new(),
             projected: Vec::with_capacity(RESERVED_CALLS),
             strings: IdMap::new(),
@@ -338,9 +355,27 @@ impl WorldUi {
             return end;
         }
         let (world, hud) = paint.instances.split_at_mut(end as usize);
+        // One bit per cell. Include both endpoints and fold off-screen coordinates into
+        // the edge cells so the grid can only add candidates, never discard a hit.
+        let mut occupied = [0u32; 18];
+        let scale = Vec2::new(32., 18.) / paint.clip.size.max(Vec2::ONE);
+        let cells = |rect: Rect| {
+            let min = rect.min * scale;
+            let max = rect.max() * scale;
+            let rows = (min.y as usize).min(17)..=(max.y as usize).min(17);
+            let columns =
+                (u32::MAX << (min.x as u32).min(31)) & (u32::MAX >> (31 - (max.x as u32).min(31)));
+            (rows, columns)
+        };
         self.hud_bounds.clear();
-        self.hud_bounds
-            .extend(hud.iter().map(crate::draw::Instance::visible_bounds));
+        self.hud_bounds.extend(hud.iter().map(|quad| {
+            let bounds = quad.visible_bounds();
+            let (rows, columns) = cells(bounds);
+            for row in rows {
+                occupied[row] |= columns;
+            }
+            bounds
+        }));
         let mut read = 0;
         let mut write = 0;
         for plate in &self.plates {
@@ -354,7 +389,17 @@ impl WorldUi {
             else {
                 continue;
             };
-            if self.hud_bounds.iter().any(|&item| bounds.intersects(item)) {
+            let (mut rows, columns) = cells(bounds);
+            if !rows.any(|row| occupied[row] & columns != 0) {
+                continue;
+            }
+            if self.hud_bounds.iter().any(|&item| {
+                #[cfg(test)]
+                {
+                    self.hud_tests += 1;
+                }
+                bounds.intersects(item)
+            }) {
                 world.copy_within(read..plate.start, write);
                 write += plate.start - read;
                 read = plate.end;
@@ -629,17 +674,42 @@ impl WorldUi {
                     if self.number_style.0 == 0
                         && let Some((style, index)) = &self.theme_number
                     {
-                        // The pop scales the quads, so that a number has one font size.
-                        let scale = scale * number.scale;
-                        if scale > 0. {
-                            let run = self.numbers.get(number.value, options.plus, scale);
-                            text.layout(usize::MAX - index, &style.font, scale, None, &value, run);
+                        let wanted = scale * number.scale;
+                        if wanted > 0. {
+                            let step = scale * number_step(number.scale);
+                            let font = text.font_pixels(&style.font, step);
+                            let shrink =
+                                f32::from(text.font_pixels(&style.font, wanted)) / f32::from(font);
+                            // Spacing and effects shrink with the quads, even at the minimum size.
+                            let gap = f32::from_bits(style.font.spacing_bits);
+                            let mut layout_scale = wanted / shrink;
+                            let mut spacing = gap * layout_scale;
+                            if !layout_scale.is_finite() || !spacing.is_finite() {
+                                // The combined scale or the gap can overflow even though the
+                                // font has already reached its pixel limit.
+                                layout_scale = f32::from(font) / f32::from(style.font.size);
+                                spacing = gap * layout_scale;
+                                if !spacing.is_finite() {
+                                    spacing = 0.;
+                                }
+                            }
+                            // The pop scales the quads too, so that a number has one font size.
+                            let pop = pop * shrink;
+                            let run = self.numbers.get(number.value, options.plus, font, spacing);
+                            text.layout_pixels(
+                                usize::MAX - index,
+                                &style.font,
+                                (font, spacing),
+                                None,
+                                &value,
+                                run,
+                            );
                             let origin = anchor
                                 - Vec2::new(run.size.x * 0.5 * pop, rise + run.baseline() * pop);
                             text.draw_label_effects(
                                 run,
                                 origin.round(),
-                                scale,
+                                layout_scale,
                                 pop,
                                 alpha(style.colour, opacity),
                                 style.effects,
@@ -921,6 +991,122 @@ fn draw_marker(paint: &mut Paint, at: Vec2, size: f32, colour: Rgb, style: Marke
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::draw::{Instance, Rotation};
+
+    // Compare the compacted world prefix and the untouched screen suffix byte for byte.
+    fn compare_hud_scan(world: &mut WorldUi, paint: &mut Paint, end: usize) -> (usize, usize) {
+        let (prefix, hud) = paint.instances.split_at(end);
+        let screen = hud.to_vec();
+        let bounds: Vec<_> = hud.iter().map(Instance::visible_bounds).collect();
+        let mut expected = Vec::new();
+        let mut tests = 0;
+        let mut read = 0;
+        for plate in &world.plates {
+            let Some(rect) = prefix[plate.clone()]
+                .iter()
+                .map(Instance::visible_bounds)
+                .reduce(|a, b| {
+                    let min = a.min.min(b.min);
+                    Rect::new(min, a.max().max(b.max()) - min)
+                })
+            else {
+                continue;
+            };
+            if bounds.iter().any(|&item| {
+                tests += 1;
+                rect.intersects(item)
+            }) {
+                expected.extend_from_slice(&prefix[read..plate.start]);
+                read = plate.end;
+            }
+        }
+        expected.extend_from_slice(&prefix[read..]);
+        world.hud_tests = 0;
+        let kept = world.exclude_hud(paint, end as u32) as usize;
+        let bytes = bytemuck::cast_slice::<Instance, u8>;
+        assert_eq!(bytes(&paint.instances[..kept]), bytes(&expected));
+        assert_eq!(bytes(&paint.instances[end..]), bytes(&screen));
+        assert!(world.hud_tests <= tests);
+        (world.hud_tests, tests)
+    }
+
+    #[test]
+    fn hud_grid_matches_a_full_scan_across_clips_rotations_and_screen_edges() {
+        let mut world = WorldUi::default();
+        let mut paint = Paint::default();
+        let mut seed = 17u32;
+        let mut random = |limit: u32| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            ((seed >> 8) % limit) as f32
+        };
+        let rounded = Brush::Solid {
+            radius: 6.,
+            border: [0.; 4],
+            width: 0.,
+        };
+        for frame in 0..64 {
+            paint.clear();
+            world.plates.clear();
+            let viewport = Rect::new(Vec2::ZERO, Vec2::new(1024., 576.));
+            let extended = Rect::new(Vec2::splat(-128.), viewport.size + 256.);
+            paint.clip = extended;
+            paint.rotation = Rotation::IDENTITY;
+            for i in 0..100 {
+                // Straddle, touch and miss cell boundaries, including outside the viewport.
+                let at = if frame < 4 {
+                    Vec2::new((i % 36) as f32 * 32. - 64., (i / 36) as f32 * 288.)
+                } else {
+                    Vec2::new(random(1200), random(760)) - 96.
+                };
+                let start = paint.instances.len();
+                paint.add(Rect::new(at, Vec2::splat(16.)), [1.; 4], Brush::SOLID);
+                if i % 3 == 0 {
+                    paint.add(Rect::new(at + 20., Vec2::splat(8.)), [1.; 4], rounded);
+                }
+                if i % 7 != 0 {
+                    world.plates.push(start..paint.instances.len());
+                }
+            }
+            let end = paint.instances.len();
+            if frame < 4 {
+                let offset = [0., 16., 15.999, 16.001][frame];
+                for i in 0..36 {
+                    let at = Vec2::new(i as f32 * 32. - 64. + offset, 0.);
+                    paint.add(Rect::new(at, Vec2::splat(12.)), [1.; 4], rounded);
+                }
+            } else {
+                for _ in 0..128 {
+                    let at = Vec2::new(random(1200), random(760)) - 96.;
+                    let rect = Rect::new(at, Vec2::new(random(120), random(80)) + 1.);
+                    paint.rotation = Rotation::IDENTITY.about(random(360), rect.center());
+                    paint.clip = if random(2) == 0. { extended } else { viewport };
+                    paint.clip_text(Rect::new(at + 4., rect.size * 0.7));
+                    paint.add(rect, [1.; 4], rounded);
+                }
+            }
+            paint.clip = viewport;
+            compare_hud_scan(&mut world, &mut paint, end);
+        }
+    }
+
+    #[test]
+    fn hud_grid_skips_all_exact_tests_for_plates_in_clear_cells() {
+        let mut world = WorldUi::default();
+        let mut paint = Paint {
+            clip: Rect::new(Vec2::ZERO, Vec2::new(1920., 1080.)),
+            ..Paint::default()
+        };
+        for i in 0..200 {
+            let at = Vec2::new((i % 10) as f32 * 180., 200. + (i / 10) as f32 * 30.);
+            paint.add(Rect::new(at, DEFAULT_BAR_SIZE), [1.; 4], Brush::SOLID);
+            world.plates.push(i..i + 1);
+        }
+        for i in 0..2500 {
+            let at = Vec2::new((i % 250) as f32 * 7., (i / 250) as f32 * 8.);
+            paint.add(Rect::new(at, Vec2::splat(8.)), [1.; 4], Brush::SOLID);
+        }
+        assert_eq!(compare_hud_scan(&mut world, &mut paint, 200), (0, 500_000));
+    }
 
     /// The quads one bar at the middle of a 1000 px viewport draws.
     fn bar_quads(options: BarOptions, scale: f32) -> Vec<[f32; 4]> {
@@ -1098,6 +1284,25 @@ mod tests {
         text: &mut Text,
         numbers: &[(i64, f32, Option<f32>)],
     ) -> Vec<Rect> {
+        scaled_quads(world, text, numbers, 1.0)
+    }
+
+    fn scaled_quads(
+        world: &mut WorldUi,
+        text: &mut Text,
+        numbers: &[(i64, f32, Option<f32>)],
+        scale: f32,
+    ) -> Vec<Rect> {
+        scaled_quads_at(world, text, numbers, scale, 1.)
+    }
+
+    fn scaled_quads_at(
+        world: &mut WorldUi,
+        text: &mut Text,
+        numbers: &[(i64, f32, Option<f32>)],
+        scale: f32,
+        ui_scale: f32,
+    ) -> Vec<Rect> {
         let viewport = Vec2::splat(1000.0);
         let mut paint = Paint {
             clip: Rect::new(Vec2::ZERO, viewport),
@@ -1107,7 +1312,7 @@ mod tests {
             let number = Number {
                 value,
                 color: [1.0; 3],
-                scale: 1.0,
+                scale,
             };
             let options = NumberOptions {
                 age,
@@ -1117,7 +1322,7 @@ mod tests {
         }
         world.advance();
         text.begin();
-        world.draw(Mat4::IDENTITY, viewport, 1.0, false, text, &mut paint);
+        world.draw(Mat4::IDENTITY, viewport, ui_scale, false, text, &mut paint);
         let bounds = paint.instances.iter().map(|quad| quad.bounds());
         bounds
             .map(|[x, y, right, bottom]| {
@@ -1151,6 +1356,115 @@ mod tests {
             }
         }
         assert_eq!(text.cached_tiles(), tiles);
+    }
+
+    #[test]
+    fn number_spacing_follows_the_requested_scale_at_the_minimum_font_size() {
+        let (mut world, mut text) = themed(serde_json::json!({}));
+        let font = &mut world.theme_number.as_mut().unwrap().0.font;
+        font.size = 22;
+        font.min_text_px_bits = 40.0f32.to_bits();
+        font.spacing_bits = 8.0f32.to_bits();
+        let mut width = |scale| {
+            let quads = scaled_quads(&mut world, &mut text, &[(1_111_111_111, 0.5, None)], scale);
+            assert_eq!(quads.len(), 20);
+            world.numbers.shown.values().next().unwrap().0.size.x
+        };
+        let start = width(1.);
+        assert!((width(1.001) - start).abs() <= 1.);
+        // Same font step, but each of the nine gaps has grown by one pixel.
+        assert_eq!(width(1.125) - start, 9.);
+    }
+
+    #[test]
+    fn resized_numbers_without_effects_only_draw_the_face() {
+        let (mut world, mut text) = themed(serde_json::json!({}));
+        world.theme_number.as_mut().unwrap().0.effects = LabelEffects::default();
+        let number = [(1, 0.5, None)];
+        let rest = scaled_quads(&mut world, &mut text, &number, 1.);
+        assert_eq!(rest.len(), 1);
+        assert_eq!(text.cached_tiles(), 1);
+        let resized = scaled_quads(&mut world, &mut text, &number, 1.001);
+        assert_eq!(resized.len(), 1);
+        assert_eq!(
+            text.cached_tiles(),
+            2,
+            "one face per size and no extra field"
+        );
+        let step = scaled_quads(&mut world, &mut text, &number, 1.25);
+        assert_eq!(step.len(), 1);
+        assert!((resized[0].size - step[0].size * 0.8).abs().max_element() < 0.001);
+    }
+
+    #[test]
+    fn numbers_at_any_scale_share_the_digits_of_a_few_sizes() {
+        let (mut world, mut text) = themed(serde_json::json!({}));
+        let number = [(10, 0.5, None)];
+        // From one digit's outline to the next, free of the margin round each field.
+        let mut advance = |scale| {
+            let quads = scaled_quads(&mut world, &mut text, &number, scale);
+            assert_eq!(quads.len(), 4, "an outline and a face for each digit");
+            quads[1].min.x - quads[0].min.x
+        };
+        let one = advance(1.0);
+        for step in 1..=50 {
+            let scale = 1.0 + step as f32 / 50.0;
+            let ratio = advance(scale) / (one * scale);
+            assert!((ratio - 1.0).abs() < 0.12, "scale {scale}: {ratio}");
+        }
+        // Five sizes with a face and a field for each of the two digits.
+        let tiles = text.cached_tiles();
+        assert!(tiles <= 20, "{tiles} tiles");
+    }
+
+    #[test]
+    fn the_largest_finite_number_scale_still_draws_at_the_font_limit() {
+        assert_eq!(number_step(f32::MAX), f32::MAX);
+        let (mut world, mut text) = themed(serde_json::json!({}));
+        world.theme_number.as_mut().unwrap().0.effects = LabelEffects::default();
+        let number = [(8, 0.5, None)];
+        let clamped = scaled_quads(&mut world, &mut text, &number, 16.);
+        assert_eq!(clamped.len(), 1);
+        assert_eq!(
+            scaled_quads(&mut world, &mut text, &number, f32::MAX),
+            clamped
+        );
+    }
+
+    #[test]
+    fn numbers_keep_their_clamped_size_when_ui_scale_or_spacing_overflows() {
+        let (mut world, mut text) = themed(serde_json::json!({}));
+        world.theme_number.as_mut().unwrap().0.effects = LabelEffects::default();
+        let number = [(88, 0.5, None)];
+        let ui_scale = 2.;
+        let limit = 512. / 48. / ui_scale;
+        // The combined scale, the spacing alone, or even the clamped spacing can overflow.
+        for (scale, gap, expected) in [
+            (f32::MAX, 0f32, 0f32),
+            (f32::MAX / 2., 8., 8.),
+            (f32::MAX, f32::MAX, 0.),
+        ] {
+            world.theme_number.as_mut().unwrap().0.font.spacing_bits = expected.to_bits();
+            let clamped = scaled_quads_at(&mut world, &mut text, &number, limit, ui_scale);
+            assert_eq!(clamped.len(), 2);
+            world.theme_number.as_mut().unwrap().0.font.spacing_bits = gap.to_bits();
+            assert_eq!(
+                scaled_quads_at(&mut world, &mut text, &number, scale, ui_scale),
+                clamped
+            );
+        }
+    }
+
+    #[test]
+    fn a_number_is_laid_out_at_most_a_quarter_larger_than_shown() {
+        for scale in [0.8, 1.0, 1.25, 1.5625] {
+            assert!((number_step(scale) / scale - 1.0).abs() < 1e-5, "{scale}");
+        }
+        for i in 1..1000 {
+            let scale = i as f32 / 100.0;
+            let shrink = scale / number_step(scale);
+            assert!((0.7999..1.001).contains(&shrink), "{scale}: {shrink}");
+        }
     }
 
     #[test]

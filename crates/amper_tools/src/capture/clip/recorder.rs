@@ -84,9 +84,13 @@ impl Ffmpeg {
                 "2",
                 "-pix_fmt",
                 pixel_format,
-                "-f",
-                "mp4",
             ])
+            // The same colours as the client's `VideoPipe`: the BT.709 matrix, tags that name it,
+            // and the sRGB curve that the captured values already have.
+            .args(["-vf", "scale=out_color_matrix=bt709:out_range=tv"])
+            .args(["-colorspace", "bt709", "-color_primaries", "bt709"])
+            .args(["-color_trc", "iec61966-2-1", "-color_range", "tv"])
+            .args(["-f", "mp4"])
             .arg(temp.path())
             .stdin(Stdio::piped())
             .spawn()

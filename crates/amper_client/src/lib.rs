@@ -121,7 +121,7 @@ pub mod capture;
 pub mod camera {
     //! Main view transforms, pointer projection and shake for the scene camera.
     mod feel;
-    use crate::glam::{Mat4, Vec2, Vec3};
+    use crate::glam::{Mat3, Mat4, Vec2, Vec3};
     use amper_client_core::{FrameTime, Observer, Timelines};
     pub use feel::*;
 
@@ -176,6 +176,10 @@ pub mod camera {
         }
 
         /// Supply a world-to-clip transform and discard separate view and projection matrices.
+        /// The renderer derives the view, but [`Self::view`] and [`Self::eye`] stay unknown.
+        /// An orthographic matrix leaves the eye ambiguous. Without a view or eye override,
+        /// the renderer assumes the world origin if it projects to the centre within the depth
+        /// range, otherwise the centre of the near plane. Use [`Self::set_matrices`] for an exact eye.
         pub fn set_view_projection(&mut self, matrix: Mat4) {
             self.view_projection = Some(matrix);
             self.view = None;
@@ -215,12 +219,19 @@ pub mod camera {
             if width == 0 || height == 0 {
                 return None;
             }
-            let inverse = self.active_view_projection()?.inverse();
+            let matrix = self.active_view_projection()?;
+            let inverse = matrix.inverse();
             let clip = position / Vec2::new(width as f32, height as f32) * Vec2::new(2.0, -2.0)
                 + Vec2::new(-1.0, 1.0);
             let near = inverse.project_point3(clip.extend(0.0));
-            let far = inverse.project_point3(clip.extend(1.0));
-            let ray = far - near;
+            let ray = if matrix.row(2).truncate() == matrix.row(3).truncate() {
+                // At infinity world W is zero. Solve for clip X, Y and W without the
+                // translation, which can swallow the offset of a pixel near the eye.
+                let [x, y, w] = [0, 1, 3].map(|i| matrix.row(i).truncate());
+                Mat3::from_cols(x, y, w).transpose().inverse() * clip.extend(1.0)
+            } else {
+                inverse.project_point3(clip.extend(1.0)) - near
+            };
             let t = -near.y / ray.y;
             let ground = near + t * ray;
             (t >= 0.0 && ground.is_finite()).then_some(Vec2::new(ground.x, ground.z))
@@ -228,6 +239,76 @@ pub mod camera {
         /// Advance camera shake in real time so slow motion cannot prolong it.
         pub fn update(&mut self, time: FrameTime, _timelines: &Timelines) {
             self.advance_shake(time.real_dt);
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::glam::camera::rh;
+
+        #[test]
+        fn a_view_without_a_far_plane_finds_the_ground() {
+            for i in 0..24 {
+                let turn = i as f32 * 0.7;
+                let eye = Vec3::new(i as f32 * 4.0 - 50.0, 9.0, 20.0);
+                let ahead = Vec3::new(turn.sin(), -0.8, turn.cos());
+                let view = rh::view::look_at_mat4(eye, eye + ahead, Vec3::Y);
+                let ground = |projection: Mat4| {
+                    let mut camera = Camera::default();
+                    camera.set_matrices(view, projection);
+                    camera.screen_to_ground(Vec2::new(500.0, 300.0), [800, 600])
+                };
+                let deep = ground(rh::proj::directx::perspective(0.8, 4.0 / 3.0, 0.1, 500.0));
+                let endless = ground(rh::proj::directx::perspective_infinite(0.8, 4.0 / 3.0, 0.1));
+                let (deep, endless) = (deep.unwrap(), endless.unwrap());
+                assert!(deep.distance(endless) < 0.05, "{deep} {endless}");
+            }
+        }
+
+        #[test]
+        fn an_infinite_ray_keeps_the_pixel_offset_far_from_the_origin() {
+            let eye = Vec3::new(8192.0, 2.0, 0.0);
+            let mut projection = rh::proj::directx::perspective_infinite(1.0, 1.0, 1.0 / 32.0);
+            projection.x_axis.x = 1.0;
+            projection.y_axis.y = 1.0;
+            let mut camera = Camera::default();
+            camera.set_matrices(Mat4::from_translation(-eye), projection);
+            assert_eq!(
+                camera.screen_to_ground(Vec2::new(515.0, 544.0), [1024, 1024]),
+                Some(Vec2::new(eye.x + 0.1875, -32.0))
+            );
+        }
+
+        #[test]
+        fn a_far_plane_keeps_the_ground_point_to_the_last_bit() {
+            let size = Vec2::new(800.0, 600.0);
+            for i in 0..48 {
+                let step = i as f32;
+                let eye = Vec3::new(step * 4.0 - 90.0, 9.0 + step, 20.0);
+                let ahead = Vec3::new((step * 0.7).sin(), -0.8, (step * 0.7).cos());
+                let view = rh::view::look_at_mat4(eye, eye + ahead, Vec3::Y);
+                let projection = if i % 2 == 0 {
+                    rh::proj::directx::perspective(0.8, 4.0 / 3.0, 0.1, 500.0)
+                } else {
+                    rh::proj::directx::orthographic(-8.0, 8.0, -6.0, 6.0, 0.1, 500.0)
+                };
+                let pixel = Vec2::new(step * 16.0, 300.0 + step);
+                // The arithmetic from before views without a far plane.
+                let inverse = (projection * view).inverse();
+                let clip = pixel / size * Vec2::new(2.0, -2.0) + Vec2::new(-1.0, 1.0);
+                let near = inverse.project_point3(clip.extend(0.0));
+                let ray = inverse.project_point3(clip.extend(1.0)) - near;
+                let point = near + -near.y / ray.y * ray;
+                let mut camera = Camera::default();
+                camera.set_matrices(view, projection);
+                let found = camera.screen_to_ground(pixel, [800, 600]).unwrap();
+                assert_eq!(
+                    found.to_array().map(f32::to_bits),
+                    [point.x, point.z].map(f32::to_bits),
+                    "camera {i}"
+                );
+            }
         }
     }
 }

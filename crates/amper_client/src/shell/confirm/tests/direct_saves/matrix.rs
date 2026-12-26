@@ -660,7 +660,7 @@ fn cell(seed: Seed, init: Init, phase: Phase, action: Action) -> Result<(), Erro
             size.request(c.state.applied(), c.now);
             size.restored(None);
             assert!(!size.waiting());
-            assert_eq!(size.scale_changed(c.now), Some([1280, 720]));
+            assert_eq!(size.scale_changed(false, c.now), Some([1280, 720]));
             let given = size.refused([1200, 700], 1., c.now + SECOND).unwrap();
             c.public(|_| {}, Some(given))?;
             assert_eq!(c.state.applied().resolution.unwrap().width, 1200);

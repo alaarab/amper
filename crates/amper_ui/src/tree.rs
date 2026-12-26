@@ -1539,6 +1539,7 @@ struct Screen {
     doc: Compiled,
     dom: Dom,
     focus: Option<NodeRef>,
+    pending_focus: Option<NodeRef>,
 }
 
 impl Screen {
@@ -1863,6 +1864,10 @@ impl Placement<'_> {
     }
 }
 
+/// Logical pixels per second above which a finger on a coasting list only stops it. Slower, the
+/// list has less than six pixels to go and looks at rest.
+const STILL_COASTS: f32 = 50.;
+
 /// A press that drags a list.
 #[derive(Clone, Copy)]
 struct ScrollDrag {
@@ -1870,7 +1875,7 @@ struct ScrollDrag {
     /// The pointer's height on the list when it last moved it.
     y: f32,
     /// `None` for a mouse. For a finger, whether it scrolls: it does not until it has moved
-    /// further than a tap may.
+    /// further than a tap may, unless the list was still coasting.
     finger: Option<bool>,
 }
 
@@ -1930,6 +1935,8 @@ pub struct Ui {
     pointer: Option<Vec2>,
     hover: Option<NodeRef>,
     pressed: Option<NodeRef>,
+    /// Where the pressed control was, in case it is gone before the press ends.
+    held: Option<Placed>,
     /// The node focused by a pointer press, or by the game since then. Keys and assistive
     /// technology that move the focus clear it.
     pub(crate) pointer_focus: Option<NodeRef>,
@@ -2008,6 +2015,7 @@ impl Default for Ui {
             pointer: None,
             hover: None,
             pressed: None,
+            held: None,
             pointer_focus: None,
             focus_on_lift: false,
             touched: None,
@@ -2121,6 +2129,7 @@ impl Ui {
             doc,
             dom,
             focus: None,
+            pending_focus: None,
         };
         // Default focus goes to the copy the class the window gives shows.
         let class = screen.doc.pick(self.viewport, self.scale_factor);
@@ -2185,6 +2194,10 @@ impl Ui {
     /// Loads a font file under a name of the game's choosing, so screens ask for a role
     /// (`"font": "display"`, `"font": "body"`) and the game decides which file plays it.
     /// Registering a name again repoints it; text laid out afterwards uses the new face.
+    ///
+    /// In a weight or slant the file lacks, the name draws the loaded file of the same family that
+    /// comes nearest, and its own file if no other comes nearer. It never takes a font of another
+    /// family for a letter these files have.
     pub fn load_font_as(&mut self, name: &str, path: &DataPath) -> Result<(), Error> {
         amper_client_core::heap_scope!(Ui);
         self.text.load_font_as(name, path)
@@ -2302,12 +2315,19 @@ impl Ui {
             .screen(screen)
             .is_some_and(|s| s.doc.layer == LayerName::Modal)
         {
-            self.pressed = None;
+            self.end_press();
             self.hover = None;
             self.scroll_drag = None;
         }
         if self.stack.len() < self.stack.capacity() && self.screen(screen).is_some() {
-            self.screen_mut(screen).sheet_start = None;
+            let opened = self.screen_mut(screen);
+            opened.sheet_start = None;
+            if fresh {
+                // Nothing moved the lists while the screen was closed.
+                for instance in &mut opened.dom.instances {
+                    instance.velocity = 0.;
+                }
+            }
             self.stack.push(screen);
             self.play(screen, false);
             if fresh {
@@ -2349,7 +2369,7 @@ impl Ui {
             reduced,
         });
         if duration > 0. && (blocked || exit) {
-            self.pressed = None;
+            self.end_press();
             self.hover = None;
             self.scroll_drag = None;
             self.pointer_captured = false;
@@ -2406,6 +2426,13 @@ impl Ui {
             self.cue(id, self.screen(id).unwrap().doc.root, SoundEvent::Close);
             if self.play(id, true) {
                 return;
+            }
+            if self
+                .pressed
+                .and_then(|id| self.placed_node(id))
+                .is_some_and(|p| p.screen == id)
+            {
+                self.end_press();
             }
             self.stack.remove(i);
             self.placed.retain(|node| node.screen != id);
@@ -2606,7 +2633,8 @@ impl Ui {
         self.text.bake_atlas(name, em, samples)
     }
 
-    /// Install imported glyphs after loading the named font.
+    /// Install imported glyphs after loading the named font. Names that play the same file share
+    /// the glyphs of all atlases installed for it.
     pub fn install_font_atlas(
         &mut self,
         name: &str,
@@ -3013,6 +3041,10 @@ impl Ui {
             let scale = self.screen_scale(id).unwrap();
             let window = (viewport, scale, safe, scale_factor);
             let screen = self.screens.get_index_mut(id.0 as usize).unwrap().1;
+            let pending = screen.pending_focus.take();
+            if let Some(node) = pending {
+                screen.focus = Some(node);
+            }
             let class = screen.doc.pick(viewport, scale_factor);
             let restyled = screen.wear(class);
             // Each screen against the window it was last laid out for, so one pushed again
@@ -3049,19 +3081,37 @@ impl Ui {
                 mask: None,
                 inside: 0,
             };
-            Placement {
-                window: safe.size,
-                shake: self.shake,
-                reduce: self.reduce_motion,
-                out: &mut self.placed,
-                images: &self.images,
-                screen: id,
-                now: self.time.now,
-                scale,
+            let focus = screen.focus;
+            let entering = screen.playback.is_some_and(|play| !play.exit);
+            let start = self.placed.len();
+            self.place_screen(parent);
+            if pending.is_some()
+                && let Some(p) = focus.and_then(|node| self.placed_node(node))
+                // A fading or sliding screen may not take input yet, but it can already scroll.
+                && (self.focusable(p) || (entering && self.enabled_control(p)))
+                && self.reveal(p)
+            {
+                // Use the new scroll offsets for both hit testing and painting this frame.
+                self.placed.truncate(start);
+                self.place_screen(parent);
             }
-            .walk(screen, screen.dom.root, parent, Vec2::ZERO);
         }
         self.reveal_caret();
+    }
+
+    fn place_screen(&mut self, parent: Placed) {
+        let screen = self.screens.get_index(parent.screen.0 as usize).unwrap().1;
+        Placement {
+            window: parent.rect.size,
+            shake: self.shake,
+            reduce: self.reduce_motion,
+            out: &mut self.placed,
+            images: &self.images,
+            screen: parent.screen,
+            now: self.time.now,
+            scale: parent.scale,
+        }
+        .walk(screen, screen.dom.root, parent, Vec2::ZERO);
     }
 
     /// Scrolls the focused field's text so its caret stays inside the field.
@@ -3715,6 +3765,15 @@ impl Ui {
 }
 
 impl Ui {
+    /// Releases replaced browser atlases after submitting all draws since the last
+    /// upload. Call once before the next upload, including for a frame with no quads.
+    /// Skip this if any renderer or capture still has commands waiting to submit.
+    pub fn frame_submitted(&mut self) {
+        if let Some(renderer) = &mut self.renderer {
+            renderer.submitted();
+        }
+    }
+
     /// Upload the most recently composed quads to the render device.
     pub fn upload(&mut self, gpu: &GpuCx<'_>) {
         self.upload_with_targets(gpu, |_| None);
@@ -3737,6 +3796,9 @@ impl Ui {
         color: impl FnMut(TargetId) -> Option<&'a wgpu::TextureView>,
     ) -> FrameUploads {
         amper_client_core::heap_scope!(Ui);
+        if let Some(renderer) = &mut self.renderer {
+            renderer.begin_upload();
+        }
         if self.paint.instances.is_empty() {
             if let Some(renderer) = &mut self.renderer {
                 renderer.still = false;
@@ -3808,6 +3870,15 @@ impl PassContributor for Ui {
         self.upload(gpu);
     }
 
+    /// Only world UI that the scene can hide reads it.
+    fn reads_scene_depth(&self) -> bool {
+        let world = self.world_range.start as usize..self.world_range.end as usize;
+        self.paint
+            .instances
+            .get(world)
+            .is_none_or(|instances| instances.iter().any(|instance| instance.hidden_by_scene()))
+    }
+
     fn draw<'p>(&'p self, pass: PassId, rp: &mut wgpu::RenderPass<'p>) {
         self.draw_counted(pass, &mut FramePass::untracked(rp));
     }
@@ -3866,12 +3937,15 @@ impl Ui {
         &s.doc.nodes[s.dom.instances[p.i].def]
     }
 
+    fn enabled_control(&self, p: Placed) -> bool {
+        p.enabled && (self.spec(p).kind.focusable() || self.spec(p).interactive)
+    }
+
     /// A control scrolled out of a visible scroll container stays focusable; focusing it
     /// scrolls it back into view.
     fn focusable(&self, p: Placed) -> bool {
-        p.enabled
+        self.enabled_control(p)
             && p.opacity > 0.0
-            && (self.spec(p).kind.focusable() || self.spec(p).interactive)
             && (p.rotation.bounds(p.rect).intersects(p.clip)
                 || self.scroll_ancestors(p).next().is_some_and(|scroll| {
                     scroll.rotation.bounds(scroll.rect).intersects(scroll.clip)
@@ -3889,12 +3963,23 @@ impl Ui {
         )
     }
 
+    /// The nearest list still coasting visibly, `p` itself or one around it.
+    fn coasting(&self, p: Placed) -> Option<Placed> {
+        let limit = STILL_COASTS * self.scale_factor;
+        std::iter::once(p)
+            .chain(self.scroll_ancestors(p))
+            .find(|&list| list.enabled && self.instance(list).velocity.abs() > limit)
+    }
+
     /// Scrolls each container around `p` until its rect is in view, nearest container first.
-    fn reveal(&mut self, p: Placed) {
+    fn reveal(&mut self, p: Placed) -> bool {
+        let mut moved = false;
         let mut rect = p.rect;
         let mut ancestor = self.scroll_ancestors(p).next();
         while let Some(container) = ancestor {
             ancestor = self.scroll_ancestors(container).next();
+            // A list that still coasts would carry the control away again.
+            self.screen_mut(container.screen).dom.instances[container.i].velocity = 0.;
             let view = container.rect;
             // Align the top when the control is taller than the container.
             let delta = if rect.min.y < view.min.y || rect.size.y > view.size.y {
@@ -3907,9 +3992,12 @@ impl Ui {
             if delta != 0.0 {
                 let before = self.instance(container).scroll;
                 self.scroll_by(container, delta);
-                rect.min.y -= (self.instance(container).scroll - before) * container.scale;
+                let change = self.instance(container).scroll - before;
+                moved |= change != 0.;
+                rect.min.y -= change * container.scale;
             }
         }
+        moved
     }
 
     fn hit_placed(&self, point: Vec2) -> Option<Placed> {
@@ -3929,11 +4017,15 @@ impl Ui {
     }
 
     /// Fills `out` with what [Self::hit] tests, topmost first, or leaves it empty while no text
-    /// field can be pressed.
+    /// field can be pressed. A finger on a field in a coasting list only stops the list.
     #[cfg(any(target_arch = "wasm32", test))]
     pub(crate) fn touch_targets(&self, out: &mut Vec<TouchTarget>) {
         out.clear();
-        let is_field = |p: Placed| self.spec(p).kind == WidgetKind::TextInput && self.focusable(p);
+        let is_field = |p: Placed| {
+            self.spec(p).kind == WidgetKind::TextInput
+                && self.focusable(p)
+                && self.coasting(p).is_none()
+        };
         let in_reach = |p: &Placed| self.in_scope(p.screen) && self.takes_pointer(*p);
         if self.blocked() || !self.placed.iter().any(|p| in_reach(p) && is_field(*p)) {
             return;
@@ -3996,15 +4088,16 @@ impl Ui {
             let by_pointer = self.pressed.is_some() || self.pointer_focus.is_some();
             self.focus_placed(p);
             self.pointer_focus = by_pointer.then_some(node);
-            // The lift does not take it back.
-            self.focus_on_lift = false;
             self.reveal(p);
-        } else if self.placed.is_empty() {
-            for (_, s) in &mut self.screens {
-                if s.dom.instances.iter().any(|i| i.id == node) {
-                    s.focus = Some(node);
-                    break;
-                }
+        } else if let Some(index) = self
+            .screens
+            .values()
+            .position(|s| s.dom.instances.iter().any(|i| i.id == node))
+        {
+            // A screen that is not laid out yet, such as one just pushed, starts with this focus.
+            let id = ScreenId(index as u32);
+            if self.placed.iter().all(|p| p.screen != id) {
+                self.screen_mut(id).pending_focus = Some(node);
             }
         }
     }
@@ -4027,6 +4120,8 @@ impl Ui {
         }
         self.screen_mut(p.screen).focus = Some(id);
         self.pointer_focus = None;
+        // A finger that is still down does not take it back when it lifts.
+        self.focus_on_lift = false;
     }
 
     fn focused(&self) -> Option<Placed> {
@@ -4539,6 +4634,23 @@ impl Ui {
         }
     }
 
+    /// Forgets the press. A custom widget learns that no release will come.
+    pub(crate) fn end_press(&mut self) {
+        let held = self.held.take();
+        let Some(id) = self.pressed.take() else {
+            return;
+        };
+        if let Some(p) = self.placed_node(id) {
+            self.custom_input(p, &UiInput::PointerLeft);
+        } else if let Some(p) = held.filter(|p| {
+            let screen = self.screen(p.screen);
+            screen.is_some_and(|screen| p.i < screen.dom.instances.len())
+        }) {
+            // The node is gone, and with it whatever an action would name.
+            self.widget_input(p, id, &UiInput::PointerLeft);
+        }
+    }
+
     fn slider_at(&mut self, p: Placed, pointer: Vec2) {
         let value = ((p.rotation.inverse(pointer).x - p.rect.min.x) / p.rect.size.x.max(1.0))
             .clamp(0.0, 1.0);
@@ -4546,12 +4658,17 @@ impl Ui {
     }
 
     fn custom_input(&mut self, p: Placed, event: &UiInput) {
-        let node = self.spec(p);
-        let Some(index) = node.widget else {
-            return;
-        };
-        let instance = self.instance(p);
-        let id = instance.id;
+        if let Some(action) = self.widget_input(p, self.instance(p).id, event) {
+            let pointer = match event {
+                UiInput::Pointer(_) | UiInput::Press | UiInput::Release => self.pointer,
+                _ => None,
+            };
+            self.emit(p, action.name, pointer, action.value);
+        }
+    }
+
+    fn widget_input(&mut self, p: Placed, id: NodeRef, event: &UiInput) -> Option<UiAction> {
+        let index = self.spec(p).widget?;
         let (doc, widgets) = (&self.screens, &mut self.widgets);
         let screen = doc.get_index(p.screen.0 as usize).unwrap().1;
         let spec = &screen.doc.nodes[screen.dom.instances[p.i].def];
@@ -4562,30 +4679,30 @@ impl Ui {
             }
             _ => *event,
         };
-        if let Some(action) = widget.input(
+        widget.input(
             &NodeView {
                 id,
                 name: &spec.name,
                 size: p.rect.size,
             },
             &local,
-        ) {
-            let pointer = match event {
-                UiInput::Pointer(_) | UiInput::Press | UiInput::Release => self.pointer,
-                _ => None,
-            };
-            self.emit(p, action.name, pointer, action.value);
-        }
+        )
     }
 
+    /// The container a wheel moves: like a finger, the nearest one with something to scroll.
+    /// With none it is the topmost, which takes the event and stays where it is.
     fn scroll_target(&self, pointer: Vec2) -> Option<Placed> {
-        self.placed.iter().rev().copied().find(|&p| {
+        let top = self.placed.iter().rev().copied().find(|&p| {
             self.in_scope(p.screen)
                 && p.enabled
                 && p.rect.contains(p.rotation.inverse(pointer))
                 && p.clip.contains(pointer)
                 && self.spec(p).kind.scrolls()
-        })
+        })?;
+        std::iter::once(top)
+            .chain(self.scroll_ancestors(top))
+            .find(|&p| self.scroll_limit(p) > 0.)
+            .or(Some(top))
     }
 
     /// The finger that moves the pointer this frame, before the frame's pointer events.
@@ -4609,13 +4726,15 @@ impl Ui {
             return;
         }
         let moved = (at - p.rotation.inverse(start)).abs();
-        self.scroll_drag = (moved.y > moved.x).then(|| {
+        self.scroll_drag = None;
+        if moved.y > moved.x {
+            self.end_press();
             self.pressed = Some(drag.node);
-            ScrollDrag {
+            self.scroll_drag = Some(ScrollDrag {
                 finger: Some(true),
                 ..drag
-            }
-        });
+            });
+        }
     }
 
     fn fling(&mut self, p: Placed, pixels: f32, speed: f32) {
@@ -4694,6 +4813,9 @@ impl Ui {
                         if self.pressed != Some(drag.node) && delta.abs() < 4. {
                             return true;
                         }
+                        if self.pressed != Some(drag.node) {
+                            self.end_press();
+                        }
                         self.pressed = Some(drag.node);
                     }
                     self.fling(p, delta, 30.);
@@ -4711,7 +4833,7 @@ impl Ui {
                 self.pointer = None;
                 self.hover = None;
                 self.pointer_captured = false;
-                self.pressed = None;
+                self.end_press();
                 self.scroll_drag = None;
                 modal
             }
@@ -4724,14 +4846,43 @@ impl Ui {
                 let Some(p) = hit else {
                     return modal;
                 };
-                self.feedback(
-                    p,
-                    if p.enabled {
-                        SoundEvent::Press
-                    } else {
-                        SoundEvent::Error
-                    },
-                );
+                let slider = self.spec(p).kind == WidgetKind::Slider;
+                // A disabled row still scrolls its list, a disabled list the one around it.
+                let target = if self.finger.is_some() {
+                    // The nearest list with something to scroll, also from one of its rows.
+                    std::iter::once(p)
+                        .filter(|&p| self.spec(p).kind.scrolls())
+                        .chain(self.scroll_ancestors(p))
+                        .find(|&list| list.enabled && self.scroll_limit(list) > 0.)
+                } else if slider {
+                    None
+                } else if p.enabled && self.spec(p).kind.scrolls() {
+                    Some(p)
+                } else {
+                    self.scroll_ancestors(p)
+                        .find(|&a| a.enabled && self.spec(a).momentum)
+                };
+                if self.finger.is_some()
+                    && let Some(list) = self.coasting(p)
+                {
+                    // The finger stops the list, or drags it on, and presses nothing.
+                    self.screen_mut(list.screen).dom.instances[list.i].velocity = 0.;
+                    let node = self.instance(list).id;
+                    self.focus_on_lift = false;
+                    self.pressed = Some(node);
+                    self.held = None;
+                    self.scroll_drag = Some(ScrollDrag {
+                        node,
+                        y: list.rotation.inverse(self.pointer.unwrap()).y,
+                        finger: Some(true),
+                    });
+                    return true;
+                }
+                if p.enabled {
+                    self.feedback(p, SoundEvent::Press);
+                } else if self.finger.is_none() || target.is_none() {
+                    self.feedback(p, SoundEvent::Error);
+                }
                 if p.enabled {
                     let id = self.instance(p).id;
                     let focusable = self.focusable(p);
@@ -4744,28 +4895,18 @@ impl Ui {
                         self.pointer_focus = Some(id);
                     }
                     self.pressed = Some(id);
-                    let slider = self.spec(p).kind == WidgetKind::Slider;
-                    let target = if self.finger.is_some() {
-                        // The nearest list with something to scroll, also from one of its rows.
-                        std::iter::once(p)
-                            .filter(|&p| self.spec(p).kind.scrolls())
-                            .chain(self.scroll_ancestors(p))
-                            .find(|&list| self.scroll_limit(list) > 0.)
-                    } else if slider {
-                        None
-                    } else if self.spec(p).kind.scrolls() {
-                        Some(p)
-                    } else {
-                        self.scroll_ancestors(p).find(|&a| self.spec(a).momentum)
-                    };
-                    if let Some(container) = target {
-                        self.screen_mut(container.screen).dom.instances[container.i].velocity = 0.;
-                        self.scroll_drag = Some(ScrollDrag {
-                            node: self.instance(container).id,
-                            y: container.rotation.inverse(self.pointer.unwrap()).y,
-                            finger: self.finger.map(|_| false),
-                        });
-                    } else if slider {
+                    self.held = Some(p);
+                }
+                if let Some(container) = target {
+                    self.screen_mut(container.screen).dom.instances[container.i].velocity = 0.;
+                    self.scroll_drag = Some(ScrollDrag {
+                        node: self.instance(container).id,
+                        y: container.rotation.inverse(self.pointer.unwrap()).y,
+                        finger: self.finger.map(|_| false),
+                    });
+                }
+                if p.enabled {
+                    if slider && target.is_none() {
                         self.slider_at(p, self.pointer.unwrap());
                     }
                     self.custom_input(p, &event);
@@ -4776,14 +4917,16 @@ impl Ui {
                 self.pointer_captured = false;
                 let finger = self.scroll_drag.take().and_then(|drag| drag.finger);
                 let scrolled = finger == Some(true);
-                let pressed = self.pressed.take();
+                let pressed = self.pressed;
                 let focus = std::mem::take(&mut self.focus_on_lift);
                 let hit = self.pointer.and_then(|point| self.hit_placed(point));
-                if let Some(p) = hit
-                    && !scrolled
-                    && pressed == Some(self.instance(p).id)
-                    && p.enabled
-                {
+                let tapped =
+                    hit.filter(|&p| !scrolled && pressed == Some(self.instance(p).id) && p.enabled);
+                if tapped.is_none() {
+                    self.end_press();
+                }
+                self.pressed = None;
+                if let Some(p) = tapped {
                     if focus && self.focusable(p) {
                         self.focus_placed(p);
                         self.pointer_focus = pressed;
@@ -4794,6 +4937,13 @@ impl Ui {
                     }
                     self.custom_input(p, &event);
                     self.activate(p, self.pointer);
+                } else if let Some(p) = hit
+                    && finger == Some(false)
+                    && pressed.is_none()
+                    && !p.enabled
+                {
+                    // A tap on a disabled row: it waited to see whether the finger scrolls.
+                    self.feedback(p, SoundEvent::Error);
                 }
                 pressed.is_some() || hit.is_some() || modal
             }
@@ -4873,11 +5023,30 @@ impl Ui {
                     Direction::Up => &spec.nav.up,
                     Direction::Down => &spec.nav.down,
                 };
-                if let Some(name) = override_name {
-                    candidates.find(|&p| *self.spec(p).name == **name)
-                } else {
+                let named = |name: &str| candidates.clone().find(|&p| self.spec(p).name == name);
+                // A hidden or disabled control must not close the direction.
+                override_name.as_deref().and_then(named).or_else(|| {
                     let axis = direction.vector();
+                    // A slider consumes Left and Right. In a single row, only an explicit
+                    // vertical link can get focus back out of it without Tab.
+                    let single_row = override_name.is_some()
+                        && axis.x != 0.
+                        && candidates
+                            .clone()
+                            .all(|p| p.rect.center().y == current.rect.center().y);
                     candidates
+                        .clone()
+                        .filter(|&p| {
+                            if !single_row || self.spec(p).kind != WidgetKind::Slider {
+                                return true;
+                            }
+                            let nav = &self.spec(p).nav;
+                            [nav.up.as_deref(), nav.down.as_deref()]
+                                .into_iter()
+                                .flatten()
+                                .filter_map(named)
+                                .any(|q| q.i != p.i)
+                        })
                         .filter_map(|p| {
                             let offset = p.rect.center() - current.rect.center();
                             let ahead = offset.dot(axis);
@@ -4885,7 +5054,7 @@ impl Ui {
                         })
                         .min_by(|a, b| a.1.total_cmp(&b.1))
                         .map(|(p, _)| p)
-                }
+                })
             } else if let Some(target) = if backwards {
                 &self.spec(current).nav.previous
             } else {
@@ -5968,6 +6137,141 @@ mod skin_tests {
     }
 
     #[test]
+    fn a_wheel_over_a_list_with_nothing_to_scroll_moves_the_page_around_it() {
+        let page = |inner: u32| {
+            format!(
+                r#"{{"scroll":{{"id":"page","style":{{"size":[200,200]}},"children":[
+{{"scroll":{{"id":"list","style":{{"size":[200,100],"shrink":0}},"children":[
+{{"box":{{"id":"row","style":{{"size":[200,{inner}],"shrink":0}}}}}}]}}}},
+{{"box":{{"style":{{"size":[200,600],"shrink":0}}}}}}]}}}}"#
+            )
+        };
+        let turn = |ui: &mut Ui| {
+            ui.input(UiInput::Pointer(Vec2::splat(20.)));
+            assert!(ui.input(UiInput::Scroll(30.)));
+            frame(ui, 0.1);
+        };
+        let (mut ui, id) = fixture(&page(50));
+        frame(&mut ui, 0.);
+        turn(&mut ui);
+        assert_eq!(rect(&ui, id, "list").min.y, -30.);
+        // A list that can move takes the wheel, also at its end, and the page stays.
+        let (mut ui, id) = fixture(&page(140));
+        frame(&mut ui, 0.);
+        for shown in [-30., -40., -40.] {
+            turn(&mut ui);
+            assert_eq!(rect(&ui, id, "row").min.y, shown);
+            assert_eq!(rect(&ui, id, "list").min.y, 0.);
+        }
+    }
+
+    #[test]
+    fn a_direction_whose_named_control_cannot_take_focus_goes_to_the_nearest() {
+        let (mut ui, id) = fixture(
+            r#"{"box":{"style":{"flex":"row"},"children":[
+{"button":{"id":"a","nav":{"right":"play"},"style":{"size":[100,50]}}},
+{"button":{"id":"b","style":{"size":[100,50]}}},
+{"button":{"id":"play","enabled":"can","style":{"size":[100,50]}}}]}}"#,
+        );
+        frame(&mut ui, 0.);
+        for (enabled, target) in [(false, "b"), (true, "play")] {
+            let can = ui.model().declare("can", Kind::Bool);
+            ui.model().set_bool(can, enabled);
+            frame(&mut ui, 0.);
+            ui.focus(ui.node(id, "a").unwrap());
+            assert!(ui.input(UiInput::Move(Direction::Right)));
+            assert_eq!(ui.screen(id).unwrap().focus, ui.node(id, target));
+        }
+    }
+
+    #[test]
+    fn a_disabled_override_does_not_trap_focus_on_a_slider() {
+        let (mut ui, id) = fixture(
+            r#"{"box":{"style":{"flex":"row"},"children":[
+{"button":{"id":"a","nav":{"right":"play"},"style":{"size":[100,50]}}},
+{"slider":{"id":"level","style":{"size":[100,50]}}},
+{"button":{"id":"play","enabled":false,"style":{"size":[100,50]}}},
+{"button":{"id":"b","nav":{"left":"play"},"style":{"size":[100,50]}}}]}}"#,
+        );
+        frame(&mut ui, 0.);
+        ui.focus(ui.node(id, "a").unwrap());
+        for (direction, target) in [(Direction::Right, "b"), (Direction::Left, "a")] {
+            assert!(ui.input(UiInput::Move(direction)));
+            assert_eq!(
+                ui.instance(ui.focused().unwrap()).id,
+                ui.node(id, target).unwrap()
+            );
+        }
+        // A slider focused directly still takes Left at its lower limit.
+        let level = ui.node(id, "level").unwrap();
+        ui.focus(level);
+        assert!(ui.input(UiInput::Move(Direction::Left)));
+        assert_eq!(ui.instance(ui.focused().unwrap()).id, level);
+        assert!(ui.input(UiInput::Move(Direction::Right)));
+        assert_eq!(ui.instance(ui.focused().unwrap()).value, 0.05);
+    }
+
+    #[test]
+    fn a_screen_pushed_over_another_takes_focus_before_its_first_layout() {
+        let (mut ui, _) = fixture(r#"{"button":{"id":"open","style":{"size":[200,80]}}}"#);
+        frame(&mut ui, 0.);
+        let json =
+            br#"{"screen":"ask","layer":"modal","default_focus":"no","root":{"box":{"children":[
+            {"button":{"id":"no","style":{"size":[100,50]}}},
+            {"button":{"id":"yes","style":{"size":[100,50]}}}]}}}"#;
+        let ask = ui
+            .load_screen(&DataPath::from_bytes("ask.json", &json[..], 0))
+            .unwrap();
+        ui.push(ask);
+        let yes = ui.node(ask, "yes").unwrap();
+        ui.focus(yes);
+        frame(&mut ui, 0.1);
+        assert_eq!(ui.instance(ui.focused().unwrap()).id, yes);
+    }
+
+    #[test]
+    fn a_pushed_modal_reveals_the_requested_button_on_its_first_layout() {
+        let (mut ui, _) = fixture(r#"{"button":{"id":"open","style":{"size":[200,80]}}}"#);
+        frame(&mut ui, 0.);
+        let json = br#"{"screen":"ask","layer":"modal","default_focus":"no",
+            "root":{"scroll":{"style":{"size":[200,100]},"children":[
+            {"button":{"id":"no","style":{"size":[100,50],"shrink":0}}},
+            {"box":{"style":{"size":[100,200],"shrink":0}}},
+            {"button":{"id":"yes","on":{"activate":"confirm"},"style":{"size":[100,50],"shrink":0}}}
+            ]}}}"#;
+        let ask = ui
+            .load_screen(&DataPath::from_bytes("ask.json", &json[..], 0))
+            .unwrap();
+        ui.push(ask);
+        let yes = ui.node(ask, "yes").unwrap();
+        ui.focus(yes);
+        ui.layout([2560, 1440]);
+        assert_eq!(ui.hit(Vec2::new(50., 75.)), Some(yes));
+        assert!(ui.input(UiInput::Accept));
+        assert_eq!(ui.actions()[0].node, yes);
+        // The request is consumed once, so subsequent scrolling can move away.
+        ui.input(UiInput::Pointer(Vec2::new(50., 75.)));
+        assert!(ui.input(UiInput::Scroll(-200.)));
+        ui.layout([2560, 1440]);
+        assert_eq!(ui.hit(Vec2::new(50., 25.)), ui.node(ask, "no"));
+    }
+
+    #[test]
+    fn the_first_layout_reveals_focus_even_when_a_screen_fades_in() {
+        let (mut ui, id) = fixture(
+            r#"{"scroll":{"enter":{"fade":true,"duration":1},"style":{"size":[200,100]},"children":[
+                {"box":{"style":{"size":[100,200],"shrink":0}}},
+                {"button":{"id":"end","style":{"size":[100,50],"shrink":0}}}]}}"#,
+        );
+        let end = ui.node(id, "end").unwrap();
+        ui.focus(end);
+        frame(&mut ui, 0.);
+        assert_eq!(rect(&ui, id, "end").max().y, 100.);
+        frame(&mut ui, 1.1);
+        assert_eq!(ui.hit(Vec2::new(50., 75.)), Some(end));
+    }
+
+    #[test]
     fn enabling_reduced_motion_stops_a_fling() {
         let (mut ui, id) = fixture(
             r#"{"scroll":{"momentum":true,"style":{"size":[200,100]},"children":[{"box":{"id":"long","style":{"size":[200,600]}}}]}}"#,
@@ -6193,6 +6497,13 @@ mod skin_tests {
         frame(&mut ui, 103.);
         assert_eq!(ui.world_range.end, 3);
         assert_eq!(ui.paint.instances[0].colour()[3], 0.96);
+        assert!(ui.reads_scene_depth());
+        for instance in &mut ui.paint.instances {
+            instance.show_through_scene();
+        }
+        assert!(!ui.reads_scene_depth(), "nothing in the scene hides it");
+        frame(&mut ui, 104.);
+        assert!(!ui.reads_scene_depth(), "no world UI");
     }
 
     #[test]

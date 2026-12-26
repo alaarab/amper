@@ -339,7 +339,8 @@ impl VideoPlayer {
             self.refresh();
         }
     }
-    /// Returns events for this update only. Use a monotonic delta for silent native clips.
+    /// Returns events for this update only. Use a monotonic delta: native clips without sound, or
+    /// without an output to play it on, run by it.
     pub fn tick(
         &mut self,
         delta: Duration,
@@ -375,12 +376,8 @@ impl VideoPlayer {
         }
         #[cfg(not(target_arch = "wasm32"))]
         self.source.start_audio(audio, self.position, self.speed)?;
-        let elapsed = if opening {
-            0.
-        } else {
-            delta.as_secs_f64() * self.speed
-        };
-        self.position = self.source.clock(self.position, elapsed)?;
+        let elapsed = if opening { 0. } else { delta.as_secs_f64() };
+        self.position = self.source.clock(self.position, elapsed, self.speed)?;
         self.dispatch();
         self.receive()?;
         if let Some(end) = self.duration().filter(|d| self.position >= *d)

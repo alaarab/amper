@@ -25,19 +25,22 @@ impl Drop for Pipe {
         let _ = self.0.wait();
     }
 }
+/// Makes every command of this crate. Windows would open a console window for each one that a game
+/// without a console starts.
+fn command(program: &str) -> Command {
+    let mut command = Command::new(program);
+    command.args(["-v", "error", "-protocol_whitelist", "file"]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
+}
 fn decode(path: &Path, start: f64, args: &[&str]) -> io::Result<Pipe> {
-    let mut cmd = Command::new("ffmpeg");
-    cmd.args([
-        "-nostdin",
-        "-v",
-        "error",
-        "-protocol_whitelist",
-        "file",
-        "-threads",
-        "2",
-        "-filter_threads",
-        "1",
-    ]);
+    let mut cmd = command("ffmpeg");
+    cmd.args(["-nostdin", "-threads", "2", "-filter_threads", "1"]);
     // Seeking to zero can discard the first Opus packet with negative preroll.
     if start > 0. {
         cmd.args(["-ss", &start.to_string()]);
@@ -53,11 +56,17 @@ fn decode(path: &Path, start: f64, args: &[&str]) -> io::Result<Pipe> {
 }
 
 const HZ: u32 = 48000;
+/// Seconds of ticks for which decoded sound may lie untouched before the clip goes on without it.
+const STALL: f64 = 0.5;
+/// The most that one tick counts towards `STALL`, so that a long frame alone does not reach it.
+const STALL_STEP: f64 = 0.1;
 struct Sound {
     path: PathBuf,
     frames: usize,
     pipe: Option<Pipe>,
     start: usize,
+    /// Index after the last decoded sample frame, read by `Source::sound_waits`.
+    decoded: Arc<AtomicU64>,
 }
 impl Decoder for Sound {
     type Error = io::Error;
@@ -70,6 +79,7 @@ impl Decoder for Sound {
     fn seek(&mut self, index: usize) -> io::Result<usize> {
         self.start = index;
         self.pipe = None;
+        self.decoded.store(index as u64, Ordering::Relaxed);
         Ok(index)
     }
     fn decode(&mut self) -> io::Result<Vec<Frame>> {
@@ -98,6 +108,8 @@ impl Decoder for Sound {
             .as_mut()
             .unwrap()
             .read_exact(&mut bytes)?;
+        self.decoded
+            .fetch_add(bytes.len() as u64 / 8, Ordering::Relaxed);
         Ok(bytes
             .as_chunks::<8>()
             .0
@@ -143,15 +155,17 @@ impl Frames {
                 let filter = format!(
                     "fps={fps}:start_time=0:round=near,scale={w}:{h},tpad=stop=-1:stop_mode=clone"
                 );
-                let run = || -> io::Result<()> {
-                    let mut pipe = decode(
+                let pictures = |start: u64| {
+                    decode(
                         &path,
-                        first as f64 / fps,
+                        start as f64 / fps,
                         &[
                             "-map", "0:v:0", "-vf", &filter, "-pix_fmt", "rgba", "-f", "rawvideo",
                         ],
-                    )?;
-                    let out = pipe.0.stdout.as_mut().unwrap();
+                    )
+                };
+                let run = || -> io::Result<()> {
+                    let mut pipe = pictures(first)?;
                     let len = w as usize * h as usize * 4;
                     // Two prefetched frames, one on screen, one being filled.
                     let mut allocated = 0;
@@ -170,7 +184,21 @@ impl Frames {
                                 .recv_timeout(Duration::from_secs(5))
                                 .map_err(|_| io::Error::other("timed out recycling a frame"))?,
                         };
-                        out.read_exact(&mut pixels)?;
+                        if let Err(error) = pipe.0.stdout.as_mut().unwrap().read_exact(&mut pixels)
+                        {
+                            if index != first || error.kind() != io::ErrorKind::UnexpectedEof {
+                                return Err(error);
+                            }
+                            // Nothing at all to repeat: the sound goes on after the last picture, and
+                            // decoding started there. Start just before that picture instead. The
+                            // early frames are skipped below, and every later one repeats it.
+                            let start = last_picture(&path, fps)?.saturating_sub(3);
+                            if start >= first {
+                                return Err(error);
+                            }
+                            pipe = pictures(start)?;
+                            pipe.0.stdout.as_mut().unwrap().read_exact(&mut pixels)?;
+                        }
                         if index < target.load(Ordering::Relaxed) {
                             spare = Some(pixels);
                         } else if tx.send(Ok((index, pixels))).is_err() {
@@ -193,6 +221,34 @@ impl Frames {
         })
     }
 }
+/// The index of the last picture in the track, which can end long before the sound does.
+fn last_picture(path: &Path, fps: f64) -> io::Result<u64> {
+    // No clip is that long, so this reads from the last keyframe to the end.
+    let probe = command("ffprobe")
+        .args([
+            "-f",
+            "matroska",
+            "-select_streams",
+            "v:0",
+            "-read_intervals",
+            "99999%",
+            "-show_entries",
+            "packet=pts_time",
+            "-of",
+            "json",
+        ])
+        .arg(path)
+        .output()?;
+    let info: serde_json::Value = serde_json::from_slice(&probe.stdout)?;
+    info["packets"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|packet| packet["pts_time"].as_str()?.parse::<f64>().ok())
+        .reduce(f64::max)
+        .map(|seconds| (seconds * fps + 0.5) as u64)
+        .ok_or_else(|| io::Error::other("no picture near the end of the clip"))
+}
 fn last_index(duration: f64, fps: f64) -> u64 {
     ((duration * fps + 0.5) as u64).saturating_sub(1)
 }
@@ -206,6 +262,13 @@ pub(super) struct Source {
     audible: bool,
     volume: f32,
     handle: Option<StreamingSoundHandle<io::Error>>,
+    /// The decoder's progress for `handle`, see `Sound::decoded`.
+    decoded: Arc<AtomicU64>,
+    /// The position of `handle` at the last tick.
+    heard: f64,
+    /// Seconds of ticks since the output last took decoded sound. From `STALL` on the clip runs by
+    /// its own clock, and `handle` stays only to show when the output works again.
+    stalled: f64,
 }
 
 impl VideoPlayer {
@@ -215,12 +278,8 @@ impl VideoPlayer {
         if !path.is_file() {
             return Err("expected a local WebM file".into());
         }
-        let probe = Command::new("ffprobe")
+        let probe = command("ffprobe")
             .args([
-                "-v",
-                "error",
-                "-protocol_whitelist",
-                "file",
                 "-f",
                 "matroska",
                 "-show_entries",
@@ -273,6 +332,9 @@ impl VideoPlayer {
                 audible,
                 volume: 0.,
                 handle: None,
+                decoded: Arc::default(),
+                heard: 0.,
+                stalled: 0.,
             },
             size,
         ))
@@ -304,11 +366,13 @@ impl Source {
         if let Some(mut h) = self.handle.take() {
             h.stop(instant());
         }
+        self.stalled = 0.;
     }
     /// Starts missing audio at the requested second and rate for an audible clip before its end.
+    /// Without an output the clip plays silently, and its sound joins in once there is one.
     ///
     /// # Errors
-    /// Fails if the audio output or music bus is unavailable or playback cannot start.
+    /// Fails if the music bus is unavailable or playback cannot start.
     /// Decoder errors can surface later through `clock`.
     pub fn start_audio(
         &mut self,
@@ -316,23 +380,34 @@ impl Source {
         pos: f64,
         speed: f64,
     ) -> Result<(), Error> {
-        if self.audible && self.handle.is_none() && pos < self.duration {
+        if self.audible && self.handle.is_none() && pos < self.duration && audio.has_output() {
+            self.decoded = Arc::default();
             let sound = Sound {
                 path: self.path.clone(),
-                frames: (self.duration * HZ as f64).ceil() as usize,
+                frames: self.sound_frames(),
                 pipe: None,
                 start: 0,
+                decoded: self.decoded.clone(),
             };
-            self.handle = Some(
-                audio.play_stream(
-                    StreamingSoundData::from_decoder(sound)
-                        .volume(self.volume)
-                        .start_position(pos)
-                        .playback_rate(speed),
-                )?,
-            );
+            let handle = audio.play_stream(
+                StreamingSoundData::from_decoder(sound)
+                    .volume(self.volume)
+                    .start_position(pos)
+                    .playback_rate(speed),
+            )?;
+            self.heard = handle.position();
+            self.handle = Some(handle);
         }
         Ok(())
+    }
+    fn sound_frames(&self) -> usize {
+        (self.duration * HZ as f64).ceil() as usize
+    }
+    /// Whether decoded sound lies ready after this second. A working output takes it at once, so
+    /// this is false while the decoder starts or falls behind.
+    fn sound_waits(&self, second: f64) -> bool {
+        let decoded = self.decoded.load(Ordering::Relaxed);
+        decoded >= self.sound_frames() as u64 || decoded > (second * HZ as f64) as u64 + 2048
     }
     /// Resumes an existing audio stream. A new stream is started separately during playback.
     pub fn play(&mut self, _pos: f64, _speed: f64) -> Result<(), Error> {
@@ -367,10 +442,12 @@ impl Source {
         }
     }
     /// Schedules picture decoding from the requested second and stops audio for
-    /// resynchronization.
+    /// resynchronization. While the output stands still, the stream stays to show when it works again.
     pub fn seek(&mut self, pos: f64, _playing: bool, _speed: f64) -> Result<(), Error> {
         self.restart_picture(self.index(pos));
-        self.stop_audio();
+        if self.stalled < STALL {
+            self.stop_audio();
+        }
         Ok(())
     }
     fn restart_picture(&mut self, next: u64) {
@@ -385,21 +462,40 @@ impl Source {
         ((pos * self.fps) as u64).min(last_index(self.duration, self.fps))
     }
     /// Follows audio time without moving backward and returns the clip duration if audio stops.
-    /// Without a stream, adds the step in seconds up to the clip duration.
+    /// Without a stream, adds the elapsed seconds times the speed up to the clip duration. The same
+    /// happens once the output has left decoded sound untouched for `STALL`, as when the last sound
+    /// device is gone. When the output takes sound again, that late stream is stopped, and the next
+    /// tick starts a new one at the clip's position.
     ///
     /// # Errors
     /// Propagates errors queued by the audio stream.
-    pub fn clock(&mut self, pos: f64, step: f64) -> Result<f64, Error> {
-        if let Some(h) = &mut self.handle {
-            if let Some(err) = h.pop_error() {
-                return Err(err.into());
-            }
-            if h.state() == PlaybackState::Stopped {
-                return Ok(self.duration);
-            }
-            return Ok(pos.max(h.position()));
+    pub fn clock(&mut self, pos: f64, elapsed: f64, speed: f64) -> Result<f64, Error> {
+        let silent = (pos + elapsed * speed).min(self.duration);
+        let Some(h) = &mut self.handle else {
+            return Ok(silent);
+        };
+        if let Some(err) = h.pop_error() {
+            return Err(err.into());
         }
-        Ok((pos + step).min(self.duration))
+        let stopped = h.state() == PlaybackState::Stopped;
+        let heard = h.position();
+        let moved = heard != self.heard;
+        self.heard = heard;
+        if self.stalled >= STALL {
+            if moved || stopped {
+                self.stop_audio();
+            }
+            return Ok(silent);
+        }
+        if stopped {
+            return Ok(self.duration);
+        }
+        self.stalled = if moved || !self.sound_waits(heard) {
+            0.
+        } else {
+            self.stalled + elapsed.min(STALL_STEP)
+        };
+        Ok(pos.max(heard))
     }
     /// Whether the decoder has delivered a picture covering the requested second.
     pub fn ready(&self, pos: f64) -> bool {
@@ -480,6 +576,12 @@ mod tests {
     }
 
     #[test]
+    fn every_command_is_made_without_a_console_window() {
+        let source = include_str!("native.rs");
+        assert_eq!(source.matches(concat!("Command", "::new(")).count(), 1);
+    }
+
+    #[test]
     fn vp9_goldens_and_paused_seek() {
         let mut p = player();
         await_frame(&mut p, 0.);
@@ -513,6 +615,7 @@ mod tests {
             frames: 96000,
             pipe: None,
             start: 0,
+            decoded: Arc::default(),
         };
         audio.seek(0).unwrap();
         let mut consumed = 0;
@@ -636,6 +739,7 @@ mod tests {
                     frames: 96000,
                     pipe: None,
                     start: 0,
+                    decoded: Arc::default(),
                 }))
                 .unwrap(),
         );
@@ -694,6 +798,33 @@ mod tests {
     }
 
     #[test]
+    fn seeking_into_a_sound_tail_shows_the_last_picture() {
+        let path =
+            std::env::temp_dir().join(format!("amper-video-tail-{}.webm", std::process::id()));
+        // Copy one and a half seconds of the pictures and all two seconds of the sound.
+        let made = command("ffmpeg")
+            .args(["-nostdin", "-y", "-t", "1.5", "-i", SAMPLE, "-i", SAMPLE])
+            .args(["-map", "0:v:0", "-map", "1:a:0", "-c", "copy"])
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let mut p = VideoPlayer::open(&path, Preset::High, false).unwrap();
+        let end = p.duration().unwrap();
+        let last = last_picture(&path, p.source.fps).unwrap();
+        assert!(last + 3 < last_index(end, p.source.fps), "{last}");
+        for seconds in [end, end - 0.1] {
+            p.texture.rgba.clear();
+            p.seek(seconds).unwrap();
+            await_frame(&mut p, seconds);
+            assert!(!p.buffering());
+            assert!(p.texture.rgba[2] >= 250 && p.texture.rgba[0] <= 3);
+        }
+        drop(p);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
     fn frame_storage_is_reused_across_a_long_stream() {
         let mut p = player();
         // Extend the test picture with the same tail padding used for longer audio.
@@ -723,13 +854,108 @@ mod tests {
     }
 
     #[test]
-    fn unavailable_audio_releases_picture_worker() {
+    fn a_clip_with_sound_plays_to_its_end_without_an_output() {
         let mut p = VideoPlayer::open(SAMPLE, Preset::Medium, true).unwrap();
+        assert!(p.source.audible);
         let mut a = Audio::null(1, 0);
         await_frame(&mut p, 0.);
         p.play().unwrap();
-        assert!(p.tick(Duration::ZERO, &mut a).is_err());
-        assert!(!p.playing());
+        p.tick(Duration::ZERO, &mut a).unwrap();
+        p.tick(Duration::from_millis(150), &mut a).unwrap();
+        assert_eq!(p.position(), 0.15);
+        let end = p.duration().unwrap();
+        await_frame(&mut p, end);
+        assert_eq!(
+            p.tick(Duration::from_secs(3), &mut a).unwrap(),
+            [Event::Finished]
+        );
+        assert_eq!(p.position(), end);
+    }
+
+    #[test]
+    fn a_dead_output_leaves_the_clip_running_until_sound_returns() {
+        const TICK: Duration = Duration::from_millis(50);
+        let mut p = VideoPlayer::open(SAMPLE, Preset::Medium, true).unwrap();
+        // Takes sound only when the test renders, like a device that has gone away.
+        let mut a = Audio::offline(1).unwrap();
+        await_frame(&mut p, 0.);
+        p.play().unwrap();
+        p.tick(Duration::ZERO, &mut a).unwrap();
+        for _ in 0..500 {
+            if p.source.sound_waits(0.) {
+                break;
+            }
+            // wall-clock: poll backoff while the sound decoder fills its buffer
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(p.source.sound_waits(0.), "timeout decoding sound");
+
+        // A decoder that has delivered nothing yet, a pause and a high speed are no reason to go on.
+        let decoded = std::mem::take(&mut p.source.decoded);
+        for _ in 0..40 {
+            p.tick(TICK, &mut a).unwrap();
+        }
+        p.source.decoded = decoded;
+        p.pause();
+        for _ in 0..40 {
+            p.tick(TICK, &mut a).unwrap();
+        }
+        p.set_speed(4.).unwrap();
+        p.play().unwrap();
+        for _ in 0..5 {
+            p.tick(TICK, &mut a).unwrap();
+        }
+        assert_eq!(p.position(), 0.);
+        p.set_speed(1.).unwrap();
+        for _ in 0..15 {
+            p.tick(TICK, &mut a).unwrap();
+        }
+        assert!((0.3..0.6).contains(&p.position()), "{}", p.position());
+
+        // Neither a seek nor the loop's return to the start waits for the output again.
+        p.seek(0.2).unwrap();
+        await_frame(&mut p, 0.2);
+        p.tick(Duration::ZERO, &mut a).unwrap();
+        p.tick(TICK, &mut a).unwrap();
+        assert_eq!(p.position(), 0.25);
+
+        // The first block that the output takes ends the late sound, and a new one starts in time.
+        let mut block = [[0.; 2]; 480];
+        for _ in 0..3 {
+            assert!(a.render_offline(&mut block));
+        }
+        p.tick(Duration::ZERO, &mut a).unwrap();
+        assert!(p.source.handle.is_none());
+        p.tick(Duration::ZERO, &mut a).unwrap();
+        assert!(p.source.handle.is_some());
+        assert!((p.source.heard - 0.25).abs() < 0.001);
+        for _ in 0..500 {
+            assert!(a.render_offline(&mut block));
+            p.tick(Duration::ZERO, &mut a).unwrap();
+            if p.position() > 0.5 {
+                return;
+            }
+            // wall-clock: poll backoff while the new sound decoder starts
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("timeout waiting for the returned sound");
+    }
+
+    #[test]
+    fn unavailable_audio_releases_picture_worker() {
+        let mut p = VideoPlayer::open(SAMPLE, Preset::Medium, true).unwrap();
+        let mut a = Audio::offline(1).unwrap();
+        await_frame(&mut p, 0.);
+        p.source.path = "missing.webm".into();
+        p.play().unwrap();
+        for _ in 0..500 {
+            if p.tick(Duration::ZERO, &mut a).is_err() {
+                break;
+            }
+            // wall-clock: poll backoff while the sound decoder fails on its own thread
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!p.playing(), "timeout waiting for the audio error");
         assert!(p.texture.rgba[0] > 250);
         for _ in 0..500 {
             if Arc::strong_count(&p.source.frames.wanted) == 1 {

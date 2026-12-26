@@ -1110,6 +1110,12 @@ fn decode_jobs(
     decode(jobs)
 }
 
+/// Silence for a value that is not a number or is infinite, as a damaged or badly exported clip can have. A filter or a
+/// reverb would keep it for good and silence its bus.
+pub(crate) fn finite(sample: f32) -> f32 {
+    if sample.is_finite() { sample } else { 0.0 }
+}
+
 /// Converts mono and stereo packets to PCM. Other layouts are rejected as in Kira.
 fn append_frames(
     buffer: &GenericAudioBufferRef<'_>,
@@ -1125,7 +1131,7 @@ fn append_frames(
                     .plane(0)
                     .ok_or("missing audio plane")?
                     .iter()
-                    .map(|&sample| sample.into_sample());
+                    .map(|&sample| finite(sample.into_sample()));
                 match frames {
                     DecodedFrames::Mono(samples) => samples.extend(mono),
                     DecodedFrames::Stereo(frames) => frames.extend(mono.map(Frame::from_mono)),
@@ -1137,7 +1143,9 @@ fn append_frames(
                     .ok_or("missing audio plane")?
                     .iter()
                     .zip(buffer.plane(1).ok_or("missing audio plane")?)
-                    .map(|(&left, &right)| Frame::new(left.into_sample(), right.into_sample())),
+                    .map(|(&left, &right)| {
+                        Frame::new(finite(left.into_sample()), finite(right.into_sample()))
+                    }),
             ),
             _ => return Err("unsupported audio channel configuration".into()),
         }

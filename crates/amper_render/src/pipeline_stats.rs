@@ -610,6 +610,11 @@ pub struct FrameStats {
     /// Render passes begun for the frame. On a tiled GPU each one that loads the scene moves the
     /// whole picture between memory and the tiles.
     pub passes: usize,
+    /// Colour, depth and stencil attachments those passes read back from memory. A phone's GPU
+    /// copies each of them into its tiles first.
+    pub attachment_loads: usize,
+    /// Colour, depth and stencil attachments and resolve targets those passes write to memory.
+    pub attachment_stores: usize,
     /// Tracked draw commands including indexed and instanced draws.
     pub draws: usize,
     /// Subset of draws whose instance range contains more than one instance.
@@ -680,6 +685,9 @@ impl FrameStats {
     ) -> FramePass<'a, 'p> {
         let start = web_time::Instant::now();
         self.passes += 1;
+        let [loads, stores] = attachment_traffic(desc);
+        self.attachment_loads += loads;
+        self.attachment_stores += stores;
         FramePass {
             raw: Some(PassInner::Owned(encoder.begin_render_pass(desc))),
             stats: Some(self),
@@ -687,6 +695,33 @@ impl FrameStats {
             bound: Bound::default(),
         }
     }
+}
+
+/// How many attachments a pass loads from memory and stores to it.
+fn attachment_traffic(desc: &wgpu::RenderPassDescriptor<'_>) -> [usize; 2] {
+    fn operations<V>(ops: &wgpu::Operations<V>) -> [bool; 2] {
+        [
+            matches!(ops.load, wgpu::LoadOp::Load),
+            ops.store == wgpu::StoreOp::Store,
+        ]
+    }
+    let mut traffic = [0; 2];
+    let mut count = |[load, store]: [bool; 2]| {
+        traffic[0] += usize::from(load);
+        traffic[1] += usize::from(store);
+    };
+    for color in desc.color_attachments.iter().flatten() {
+        count(operations(&color.ops));
+        count([false, color.resolve_target.is_some()]);
+    }
+    if let Some(depth) = &desc.depth_stencil_attachment {
+        // Without operations the pass only reads what is there.
+        count(depth.depth_ops.as_ref().map_or([true, false], operations));
+        if depth.view.texture().format().has_stencil_aspect() {
+            count(depth.stencil_ops.as_ref().map_or([true, false], operations));
+        }
+    }
+    traffic
 }
 
 #[allow(

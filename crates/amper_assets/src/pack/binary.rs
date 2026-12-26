@@ -305,6 +305,9 @@ fn read_primitive(
     if material.is_some_and(|m| m as usize >= materials) {
         return Err("invalid APAK primitive material".into());
     }
+    if !bounds.min.is_finite() || !bounds.max.is_finite() || !bounds.min.cmple(bounds.max).all() {
+        return Err("invalid APAK primitive bounds".into());
+    }
     let vertices = reader.array::<Vertex>()?;
     let count = vertices.len();
     if count == 0 {

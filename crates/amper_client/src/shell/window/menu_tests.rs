@@ -13,6 +13,7 @@ use winit::platform::wayland::EventLoopBuilderExtWayland;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Case {
+    LiveLights,
     VideoRollback,
     VideoFifoKeep,
     Deadline,
@@ -21,6 +22,7 @@ enum Case {
     WarmPreset,
     FifoPreset,
     EncodeDeadline,
+    EncodeLoss,
     FifoResize,
     FifoMiss,
     FifoHide,
@@ -47,6 +49,7 @@ thread_local! {
     static STARTED: Cell<bool> = const { Cell::new(false) };
     static REQUESTED: Cell<Option<crate::settings::QualityPreset>> = const { Cell::new(None) };
     static HELD_SUBMISSION: RefCell<Option<Arc<std::sync::OnceLock<()>>>> = const { RefCell::new(None) };
+    static HEALTH: RefCell<Option<crate::shell::gpu::DeviceHealth>> = const { RefCell::new(None) };
     static HANDOFF_FRAMES: Cell<usize> = const { Cell::new(0) };
     static REQUESTS: Cell<usize> = const { Cell::new(0) };
     static WARMING: Cell<bool> = const { Cell::new(false) };
@@ -68,6 +71,16 @@ struct Probe(crate::render::ModelId);
 impl Game for Probe {
     fn simulate(&mut self, _: &mut SimCx<'_>) {}
     fn present(&mut self, cx: &mut PresentCx<'_>) {
+        if CASE.get() == Some(Case::LiveLights) {
+            for x in [-0.25, 0.25] {
+                cx.scene.light(crate::render::PointLight {
+                    position: glam::Vec3::new(x, 0., 0.),
+                    color: [1.; 3],
+                    intensity: 1.,
+                    radius: 1.,
+                });
+            }
+        }
         if !cx.render.pipelines_warm() {
             cx.shell.prewarm_models.push(self.0);
         } else if CASE.get() == Some(Case::ResidentReloadSuccess) {
@@ -107,8 +120,10 @@ impl Game for Probe {
         }
     }
     fn shell_event(&mut self, event: &ShellEvent, cx: &mut crate::app::ShellCx<'_>) {
-        if matches!(CASE.get(), Some(Case::FifoPreset | Case::EncodeDeadline))
-            && REQUESTS.get() == 1
+        if matches!(
+            CASE.get(),
+            Some(Case::FifoPreset | Case::EncodeDeadline | Case::EncodeLoss)
+        ) && REQUESTS.get() == 1
             && matches!(event, ShellEvent::Focused(false))
         {
             cx.settings.display.frame_cap = Some(73);
@@ -135,9 +150,13 @@ impl Game for Probe {
 }
 
 pub(super) fn after_encode() {
-    if CASE.get() == Some(Case::EncodeDeadline) {
+    if matches!(CASE.get(), Some(Case::EncodeDeadline | Case::EncodeLoss)) {
         assert_eq!(REQUESTS.get(), 2);
         assert!(!EXERCISED.replace(true));
+        // The deadline below fails the same frame.
+        if let Some(health) = HEALTH.take() {
+            health.lose_context();
+        }
         advance(1);
     }
 }
@@ -154,6 +173,43 @@ pub(super) fn drive<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 's
     let window = app.window.clone().unwrap();
     let event = |app: &mut App<G, F>, e| app.window_event(events, window.id(), e);
     let stage = app.live.as_ref().unwrap().startup.stage();
+    if case == Case::LiveLights {
+        let live = app.live.as_mut().unwrap();
+        if !live.first_scene_marked || live.window_size.waiting() || live.notify_applied {
+            return;
+        }
+        let stats = live.runtime.last_render();
+        if stats.draws == 0 {
+            return;
+        }
+        if !STARTED.replace(true) {
+            assert_eq!(stats.local_lights(), 2);
+            // A rebuild would also give the right light count, but recreate the post pipelines.
+            let post = live.renderer.pipeline_counts_for_test().post;
+            assert!(post > 0);
+            let dragged = [500, 300];
+            live.window_size.resized(dragged);
+            live.runtime.settings_mut().display.quality.point_lights = 1;
+            live.apply_requests(
+                &window,
+                &mut app.traces.borrow_mut(),
+                app.config.settings_key,
+            );
+            assert_eq!(live.confirm.applied().quality.point_lights, 1);
+            assert_eq!(live.renderer.pipeline_counts_for_test().post, post);
+            assert!(!live.window_size.waiting(), "the edit requested a resize");
+            assert_eq!(
+                live.window_size.scale_changed(false, menu_now()),
+                Some(dragged)
+            );
+            assert_eq!(live.window_size.refused(dragged, 1., menu_now()), None);
+            return;
+        }
+        assert_eq!(stats.local_lights(), 1);
+        EXERCISED.set(true);
+        events.exit();
+        return;
+    }
     if matches!(case, Case::VideoRollback | Case::VideoFifoKeep) {
         let live = app.live.as_mut().unwrap();
         app.limiter = Default::default();
@@ -204,7 +260,10 @@ pub(super) fn drive<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 's
         events.exit();
         return;
     }
-    if matches!(case, Case::FifoPreset | Case::EncodeDeadline) {
+    if matches!(
+        case,
+        Case::FifoPreset | Case::EncodeDeadline | Case::EncodeLoss
+    ) {
         let live = app.live.as_mut().unwrap();
         assert!(live.surface.waits_for_display());
         if stage == StartupStage::A {
@@ -219,8 +278,11 @@ pub(super) fn drive<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 's
             REQUESTS.set(1);
             event(app, WindowEvent::Focused(false));
             assert_eq!(REQUESTS.get(), 2);
-            if case == Case::EncodeDeadline {
+            if case != Case::FifoPreset {
                 let live = app.live.as_mut().unwrap();
+                if case == Case::EncodeLoss {
+                    HEALTH.set(Some(live.surface.gpu.health.clone()));
+                }
                 assert_eq!(
                     Some(live.runtime.menu_display.as_ref().unwrap().kept.preset),
                     REQUESTED.get()
@@ -580,13 +642,15 @@ pub(super) fn drive<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 's
     }
     EXERCISED.set(true);
     match case {
-        Case::VideoRollback
+        Case::LiveLights
+        | Case::VideoRollback
         | Case::VideoFifoKeep
         | Case::FifoResize
         | Case::FifoMiss
         | Case::FifoHide
         | Case::FifoPreset
         | Case::EncodeDeadline
+        | Case::EncodeLoss
         | Case::WarmPreset
         | Case::ResidentReload
         | Case::ResidentReloadSuccess
@@ -795,6 +859,12 @@ fn run_case(case: Case) {
         .join("../../.scratch")
         .join(format!("menu-surface-{}", std::process::id()));
     let previous = crate::settings::TEST_CONFIG.replace(Some(dir.clone()));
+    if case == Case::LiveLights {
+        let mut settings = Settings::default();
+        settings.display.window_mode = crate::shell::WindowMode::Windowed;
+        settings.display.resolution = Some(Default::default());
+        settings.save("amper_menu_surface_test").unwrap();
+    }
     CASE.set(Some(case));
     // wall-clock: epoch for the injected startup clock.
     NOW.set(Some(NativeInstant::now()));
@@ -811,7 +881,10 @@ fn run_case(case: Case) {
         },
         |cx| {
             cx.menu_first();
-            if matches!(CASE.get(), Some(Case::FifoPreset | Case::EncodeDeadline)) {
+            if matches!(
+                CASE.get(),
+                Some(Case::FifoPreset | Case::EncodeDeadline | Case::EncodeLoss)
+            ) {
                 use crate::settings::QualityPreset::{High, Low};
                 let d = &mut cx.settings.display;
                 d.set_preset(if d.preset == Low { High } else { Low });
@@ -854,6 +927,9 @@ fn run_case(case: Case) {
         Case::FifoResize | Case::FifoMiss | Case::EncodeDeadline => {
             Some("renderer startup timed out (stage Warm)")
         }
+        Case::EncodeLoss => Some(
+            "the graphics device was lost: the browser took the WebGL context away. Restart the game.",
+        ),
         Case::Deadline => Some("renderer startup timed out (stage A)"),
         Case::HiddenFxc | Case::VfxDeadline => Some("renderer startup timed out (stage Warming)"),
         _ => None,
@@ -874,8 +950,18 @@ fn run_case(case: Case) {
 }
 
 #[test]
+fn a_live_light_edit_reaches_the_next_frame_and_keeps_the_dragged_size() {
+    run_case(Case::LiveLights)
+}
+
+#[test]
 fn first_scene_encode_reaches_ceiling_before_present() {
     run_case(Case::EncodeDeadline)
+}
+
+#[test]
+fn a_device_lost_in_a_frame_explains_that_frames_error() {
+    run_case(Case::EncodeLoss)
 }
 
 #[test]

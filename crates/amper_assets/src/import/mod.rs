@@ -51,6 +51,13 @@ impl ParsedGlb {
         if bytes.len() > crate::pack::MAX_PACK_SIZE {
             return Err("glTF exceeds the size limit".into());
         }
+        // `gltf` subtracts the 12 bytes of the header from this length without a check.
+        if bytes.starts_with(b"glTF")
+            && let Some(&length) = bytes.get(8..).and_then(<[u8]>::first_chunk)
+            && u32::from_le_bytes(length) < 12
+        {
+            return Err("GLB is shorter than its own header".into());
+        }
         let Gltf { document, blob } = Gltf::from_slice_without_validation(bytes)?;
         let json = document.into_json();
         // gltf-json's primitive validation hook indexes POSITION before checking its bounds.

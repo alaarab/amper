@@ -86,6 +86,8 @@ fn project_decals(v: Fragment, initial: DecalPaint, pbr: bool) -> DecalPaint {
     return paint;
 }
 
+// The cut-out path: these test the alpha, then call what the solid path calls. `cut_out_path`
+// in geometry.rs compares this part, so that a game's edit of it is never left out.
 @fragment fn forward(v: Fragment, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     return stock_forward(v, front);
 }
@@ -98,6 +100,40 @@ fn stock_forward(v: Fragment, front: bool) -> vec4<f32> {
     receiver.normal = select(-v.normal,v.normal,front);
     // On D3D12 the indirect light view shares the stock path's call: see gi_resolve.wgsl.
     return stock_lit(v, stock_surface(receiver, vec4(0.0)), GI_SHARED_CALL && view);
+}
+
+// `view` returns the indirect light alone, for every surface, cut out or not.
+fn stock_lit(v: Fragment, paint: StockSurface, view: bool) -> vec4<f32> {
+    if paint.albedo.a < surface.params.x && !view { discard; }
+    return amper_solid_lit(v, paint, view);
+}
+
+fn pbr_terms(v: Fragment, front: bool, albedo: vec4<f32>) -> DebugTerms {
+    if albedo.a < surface.params.x { discard; }
+    return amper_solid_terms(v, front, albedo);
+}
+
+fn pbr_forward(v: Fragment, front: bool) -> vec4<f32> {
+    let albedo = pbr_base(v);
+    if albedo.a < surface.params.x { discard; }
+    return amper_solid_pbr(v, front, albedo);
+}
+// End of the cut-out path.
+
+// `forward` for a material that is never cut out. Nothing it calls has a `discard`: with one
+// in the shader, a tile-based GPU settles depth only after the fragment stage, and pays the
+// whole shader for surfaces that others hide.
+@fragment fn amper_opaque_forward(v: Fragment, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    return amper_solid_forward(v, front);
+}
+
+fn amper_solid_forward(v: Fragment, front: bool) -> vec4<f32> {
+    let view = frame.gi[1].w>0.;
+    if !GI_SHARED_CALL && view { return vec4(gi_sample(v.world,normalize(select(-v.normal,v.normal,front))),1.); }
+    if surface.mode.x > 0.0 && !(GI_SHARED_CALL && view) { return amper_solid_pbr(v, front, pbr_base(v)); }
+    var receiver = v;
+    receiver.normal = select(-v.normal,v.normal,front);
+    return amper_solid_lit(v, stock_surface(receiver, vec4(0.0)), GI_SHARED_CALL && view);
 }
 
 struct StockSurface {
@@ -135,12 +171,8 @@ fn stock_shading(v: Fragment, paint: StockSurface) -> vec4<f32> {
     return stock_lit(v, paint, false);
 }
 
-// `view` returns the indirect light alone, for every surface, cut out or not.
-fn stock_lit(v: Fragment, paint: StockSurface, view: bool) -> vec4<f32> {
+fn amper_solid_lit(v: Fragment, paint: StockSurface, view: bool) -> vec4<f32> {
     let albedo = paint.albedo;
-    if albedo.a < surface.params.x && !view {
-        discard;
-    }
     var light = vec3(1.0);
     if frame.shadow_settings.w == 0.0 {
         // Preview targets disable cascades and light the stock material with their own view.
@@ -436,8 +468,7 @@ fn material_light(b: Brdf, direction: vec3<f32>, color: vec3<f32>, attenuation: 
 const SSR_RECEIVER = false;
 var<private> ssr_roughness: f32;
 
-fn pbr_terms(v: Fragment, front: bool, albedo: vec4<f32>) -> DebugTerms {
-    if albedo.a < surface.params.x { discard; }
+fn amper_solid_terms(v: Fragment, front: bool, albedo: vec4<f32>) -> DebugTerms {
     let mr = textureSample(mask_map, map_sampler, material_uv(v, 4u));
     let metal = saturate(surface.params.z * mr.b);
     let rough = saturate(surface.params.w * mr.g);
@@ -510,9 +541,8 @@ fn pbr_base(v: Fragment) -> vec4<f32> {
     return surface.color * textureSample(base_map, surface_sampler, material_uv(v, 1u));
 }
 
-fn pbr_forward(v: Fragment, front: bool) -> vec4<f32> {
-    let albedo = pbr_base(v);
-    let t = pbr_terms(v, front, albedo);
+fn amper_solid_pbr(v: Fragment, front: bool, albedo: vec4<f32>) -> vec4<f32> {
+    let t = amper_solid_terms(v, front, albedo);
     let radiance = t.direct_diffuse + t.direct_specular + t.ambient + t.emission;
     return vec4(linear_to_display(radiance), diffusion_alpha(select(albedo.a, saturate(ssr_roughness) * (254.0 / 255.0), SSR_RECEIVER), masked_scatter(albedo)));
 }

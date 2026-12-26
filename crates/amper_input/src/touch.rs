@@ -290,7 +290,8 @@ pub struct TouchControlState {
 /// control keeps its first finger, and a finger no control captured falls through to the
 /// touch list, gestures and (by default) the emulated mouse pointer. Control values are
 /// published through the action system, so a game reads a button like a key and a stick
-/// like a gamepad stick; a control only drives an action whose context is active.
+/// like a gamepad stick; a control only drives an action whose context is active, and
+/// while that context is off it captures no new finger.
 ///
 /// When control areas overlap, the one added first captures. A captured finger reports no
 /// [gesture](Gesture), so a stick drag does not also pan a camera. Control areas and values
@@ -407,10 +408,17 @@ impl TouchControls {
     }
 
     /// Give the finger `id`, which went down at `logical`, to the first free control whose
-    /// area contains it. Returns the control that captured it.
-    pub(super) fn capture(&mut self, id: u64, logical: Vec2) -> Option<TouchControlId> {
+    /// area contains it and whose action is `usable`. Returns the control that captured it.
+    pub(super) fn capture(
+        &mut self,
+        id: u64,
+        logical: Vec2,
+        usable: impl Fn(ActionId) -> bool,
+    ) -> Option<TouchControlId> {
         let index = self.controls.iter().position(|control| {
-            control.touch.is_none() && control.area.contains(self.screen, logical)
+            control.touch.is_none()
+                && control.area.contains(self.screen, logical)
+                && usable(control.action)
         })?;
         let control = &mut self.controls[index];
         control.touch = Some(id);
@@ -520,6 +528,7 @@ impl Input {
                 pinch.span *= self.scale / scale;
             }
             self.scale = scale;
+            self.mouse = None;
             for event in self
                 .pointer_events
                 .iter_mut()
@@ -653,10 +662,15 @@ impl Input {
             // A start for a finger already down: the old one never lifted.
             self.end_touch(id, position, logical, TouchPhase::Cancelled);
         }
+        // A control whose context is off leaves the finger to what lies over it, such as a menu.
+        // One without an action in the map is read through its state alone and always works.
+        let map = &self.map;
+        let usable =
+            |action: ActionId| map.kind(action).is_none() || map.action_active(action.0 as usize);
         let control = self
             .controls
             .as_mut()
-            .and_then(|controls| controls.capture(id, logical));
+            .and_then(|controls| controls.capture(id, logical, usable));
         let point = TouchPoint {
             id,
             position,

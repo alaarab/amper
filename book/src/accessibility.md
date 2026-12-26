@@ -3,7 +3,7 @@
 ## Make a menu usable without a mouse
 
 1. Give each button a short label. Set `accessible_name` and `accessible_description` for an icon, field or custom control. Both accept a localised string such as `@menu.play`. Amper uses the id when there is no caption. Password values stay out of the tree.
-2. Set `default_focus` on the screen. Put controls in reading order. Use `"nav":{"right":"apply","next":"apply","previous":"cancel"}` to override directional and sequential moves.
+2. Set `default_focus` on the screen. Put controls in reading order. Use `"nav":{"right":"apply","next":"apply","previous":"cancel"}` to override directional and sequential moves. If the named control is hidden or disabled, the move goes to the nearest control that way, or to the next one in order.
 3. Create `MenuActions::new(input)` once. Call `set_contexts` when editing changes. Call `ui.clear_actions()` and then `dispatch` before gameplay handles input. If you handle input yourself, call `ui.dispatch_accessibility()` after clearing the old actions. Bind the menu actions to both keys and pad buttons.
 4. Test Tab, Shift+Tab, directional moves, accept and back. Open a modal and check that focus stays inside. Close it and check the previous screen.
 5. After layout, inspect `ui.accessibility_tree()` in a test. The client connects it to AccessKit on Windows, macOS and Linux. The browser exposes HTML controls and ARIA states. A custom host can use `accessibility::Bridge` before showing its window, forward events and call `sync` after layout.

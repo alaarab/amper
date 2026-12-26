@@ -6,7 +6,6 @@ use crate::{
     geometry::{entry, texture, uniform},
 };
 use std::sync::OnceLock;
-use wgpu::util::DeviceExt;
 
 impl crate::Scene {
     /// Associate dynamic draws with a persistent entity. Keep draw order within
@@ -32,7 +31,7 @@ fn motion_draws(jobs: &[Job]) -> impl Iterator<Item = (&Job, DrawKey)> {
     jobs.iter()
         .filter(|j| j.submission_slot != usize::MAX && j.clearance[0] >= 0.)
         .map(|j| {
-            let mut identity = j.key;
+            let mut identity = without_winding(j.key);
             identity.4 = 0;
             (j, identity)
         })
@@ -98,7 +97,8 @@ impl Renderer {
     /// Replace a primitive with a blended pose before skinning. Keep topology,
     /// joint indices, weights and conservative animation bounds unchanged.
     /// All draws of this model share the blend: give an instance that needs its own a copy from
-    /// [`Self::copy_model`]. Returns false on a size or ID mismatch.
+    /// [`Self::copy_model`]. Returns false on a size or ID mismatch, or if the device refuses
+    /// the memory.
     pub fn set_morph_vertices(
         &mut self,
         device: &Device,
@@ -119,11 +119,16 @@ impl Renderer {
         if size_of_val(vertices) as u64 != part.vertices.size() || vertices.is_empty() {
             return false;
         }
-        part.vertices = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        let buffer = device.create_buffer(&BufferDescriptor {
             label: Some("morph pose"),
-            contents: bytemuck::cast_slice(vertices),
+            size: part.vertices.size(),
             usage: BufferUsages::VERTEX,
+            mapped_at_creation: true,
         });
+        if crate::geometry::fill_mapped(&buffer, bytemuck::cast_slice(vertices)).is_err() {
+            return false;
+        }
+        part.vertices = buffer;
         true
     }
 
@@ -173,6 +178,7 @@ impl Renderer {
         let old = self.camera_effects.effective();
         self.camera_effects = effects;
         let new = effects.effective();
+        let mut dropped = None;
         if let Some(t) = &mut self.targets {
             let lens = t.lens.get_mut().unwrap();
             if new == Default::default()
@@ -180,10 +186,13 @@ impl Renderer {
                 || old.spatial_upscale != new.spatial_upscale
                 || (old.shutter_angle > 0.) != (new.shutter_angle > 0.)
             {
-                *lens = None;
+                dropped = lens.take();
             } else if let Some(lens) = lens {
                 lens.effects = new;
             }
+        }
+        if let Some(lens) = dropped {
+            self.replace(|| lens.textures());
         }
     }
     /// Call on camera cuts or changes to untagged submission order.
@@ -466,14 +475,14 @@ impl MotionInputs {
     }
 
     /// Writes this frame's inputs, into larger storage if they no longer fit. Pads `joints` to
-    /// whole rows when they take more than one.
+    /// whole rows when they take more than one. Returns any displaced pose texture for collection.
     fn write<'a>(
         slot: &'a mut Option<Self>,
         gpu: &GpuCx<'_>,
         pipeline: &RenderPipeline,
         matrices: &[Transform],
         joints: &mut Vec<Mat4>,
-    ) -> &'a Self {
+    ) -> (&'a Self, Option<Texture>) {
         let d = gpu.device;
         let layout = || pipeline.get_bind_group_layout(1);
         let inputs = slot.get_or_insert_with(|| {
@@ -487,9 +496,11 @@ impl MotionInputs {
         if inputs.transforms.size() < size_of_val(matrices) as u64 {
             inputs.transforms = Self::transforms(d, matrices.len());
         }
-        if inputs.capacity() < joints.len() {
-            (inputs.poses, inputs.group) = Self::poses(d, &layout(), joints.len());
-        }
+        let replaced = (inputs.capacity() < joints.len()).then(|| {
+            let (poses, group) = Self::poses(d, &layout(), joints.len());
+            inputs.group = group;
+            std::mem::replace(&mut inputs.poses, poses)
+        });
         gpu.queue
             .write_buffer(&inputs.transforms, 0, bytemuck::cast_slice(matrices));
         if !joints.is_empty() {
@@ -509,7 +520,7 @@ impl MotionInputs {
                 extent([columns as u32 * 4, rows as u32]),
             );
         }
-        inputs
+        (inputs, replaced)
     }
 }
 
@@ -549,6 +560,21 @@ fn samples(p: Preset) -> f32 {
 }
 
 impl Lens {
+    /// The textures only the lens has. Without temporal antialiasing it borrows the scene's
+    /// colour as its prior motion.
+    pub(super) fn textures(&self) -> Vec<Texture> {
+        let prior = self.temporal.as_ref().map(|_| &self.prior_velocity);
+        [&self.velocity, &self.resolved]
+            .into_iter()
+            .chain(prior)
+            .chain(&self.history)
+            .chain(&self.scaled)
+            .chain(self.tiles.iter().map(|(_, view)| view))
+            .map(|view| view.texture().clone())
+            .chain(self.motion.iter().map(|motion| motion.poses.clone()))
+            .collect()
+    }
+
     /// Allocates camera effect resources for the selected view and output dimensions.
     pub fn new(
         r: &Renderer,
@@ -655,7 +681,7 @@ impl Lens {
         t: &Targets,
         f: &FrameGpu<'_>,
         stats: &mut FrameStats,
-    ) -> (BindGroup, usize) {
+    ) -> (BindGroup, usize, Option<Texture>) {
         let e = self.effects;
         let p = r.format.preset;
         let lens = e.dof.unwrap_or_default();
@@ -687,7 +713,7 @@ impl Lens {
             ],
             inverse: vp.inverse(),
             previous: prev,
-            view: r.frame_view(f).unwrap_or(Mat4::IDENTITY),
+            view: f.view.expect("resolved camera"),
             lens: [
                 focus,
                 radius,
@@ -732,6 +758,7 @@ impl Lens {
             })
         };
         let mut draws = 0;
+        let mut replaced = None;
         let mut begin = r.timings.as_ref().map(|t| {
             let mut stamp = t.pass(12);
             stamp.end_of_pass_write_index = None;
@@ -787,7 +814,7 @@ impl Lens {
                     .map_or((None, j.submission_slot), |&(id, slot)| (Some(id), slot));
                 let rig = if id.is_none() { rig(j) } else { None };
                 let key = (identity, id, rig, slot);
-                let (model, mesh, primitive, _, _) = j.key;
+                let (model, mesh, primitive, ..) = j.key;
                 let (revision, m) = &r.models[&model];
                 let vertices = &m.meshes[mesh].primitives[primitive].vertices;
                 roots.insert(
@@ -821,11 +848,14 @@ impl Lens {
                     // Object-only blur leaves unnamed draws sharp; anti-aliasing still needs them.
                     bases: [base, old.base, u32::from(id.is_some()), 0],
                 });
+                // Velocity uses one unculled pipeline, but the current level
+                // still determines the index range.
+                let batch = without_winding(j.key);
                 match batches.last_mut() {
-                    Some((key, buffer, count)) if *key == j.key && *buffer == old.vertices => {
+                    Some((key, buffer, count)) if *key == batch && *buffer == old.vertices => {
                         *count += 1
                     }
-                    _ => batches.push((j.key, old.vertices.clone(), 1u32)),
+                    _ => batches.push((batch, old.vertices.clone(), 1u32)),
                 }
             }
             self.roots = roots;
@@ -855,13 +885,14 @@ impl Lens {
                 FrameStage::Post,
             );
             if !matrices.is_empty() {
-                let inputs =
+                let (inputs, previous) =
                     MotionInputs::write(&mut self.motion, gpu, pipe, &matrices, &mut self.joints);
+                replaced = previous;
                 pass.set_pipeline(pipe);
                 pass.set_bind_group(1, &inputs.group, &[]);
                 pass.set_bind_group(0, &bind(&t.color, &t.color, &t.color), &[]);
                 let mut first = 0;
-                for ((model, mesh, primitive, _, level), old, count) in batches {
+                for ((model, mesh, primitive, _, level, _), old, count) in batches {
                     let part = &r.models[&model].1.meshes[mesh].primitives[primitive];
                     pass.set_vertex_buffer(0, part.vertices.slice(..));
                     pass.set_vertex_buffer(
@@ -962,6 +993,7 @@ impl Lens {
                 t.bloom.as_ref().map(|b| &b.result),
             ),
             draws,
+            replaced,
         )
     }
 }
@@ -973,7 +1005,7 @@ mod pair_tests {
     #[test]
     fn motion_uses_resolved_indices_but_keeps_identity_across_detail_changes() {
         let mut job = Job {
-            key: (7, 1, 2, None, 2),
+            key: (7, 1, 2, None, 2, false),
             instance: Instance::new(Mat4::IDENTITY, None, [[0.; 4]; 2], [0; 3]),
             submission_slot: 3,
             lod_pose: None,
@@ -1101,6 +1133,58 @@ mod motion_tests {
     }
 
     #[test]
+    fn growing_motion_palettes_collect_only_the_displaced_texture() -> Result<(), Error> {
+        let (device, queue) = shared_texture_tests::device()?;
+        let gpu = GpuCx::new(&device, &queue);
+        let mut setup = RenderSetup::default();
+        let mut model = crate::primitives::cuboid();
+        model.meshes[0].skinned = true;
+        for vertex in &mut model.meshes[0].primitives[0].vertices {
+            vertex.weights[0] = 255;
+        }
+        setup.register_model(MODEL, model);
+        let mut r = Renderer::new(&gpu, TextureFormat::Rgba8Unorm, Preset::High, &setup)?;
+        r.collect_replaced();
+        r.set_camera_effects(CameraEffects {
+            shutter_angle: 180.,
+            ..Default::default()
+        });
+        let crowd = |renderer: &mut Renderer, count: u32| {
+            let mut scene = Scene::default();
+            let mut poses = PaletteArena::new(count as usize, 1);
+            for id in 0..count {
+                let rig = RigId(id);
+                poses.write_rig(rig).unwrap()[0] =
+                    Mat4::from_translation(Vec3::X * (id as f32 * 0.2));
+                scene.skinned(MODEL, crate::Lod::Lod0, rig, &Default::default());
+            }
+            shared_texture_tests::draw_with_palettes(
+                &gpu,
+                renderer,
+                &scene,
+                [64; 2],
+                &poses,
+                &Assets::default(),
+            )
+        };
+        crowd(&mut r, 1)?;
+        crowd(&mut r, 1)?;
+        r.destroy_replaced();
+        let old = storage(&r).1;
+        crowd(&mut r, 4)?;
+        let grown = storage(&r).1;
+        assert!(grown != old);
+        let queued = r.replaced.as_ref().unwrap();
+        assert!(queued.contains(&old));
+        assert!(!queued.contains(&grown));
+        r.destroy_replaced();
+        assert!(r.replaced.as_ref().unwrap().is_empty());
+        crowd(&mut r, 4)?;
+        assert!(storage(&r).1 == grown);
+        Ok(())
+    }
+
+    #[test]
     fn poses_grow_in_powers_of_two() -> Result<(), Error> {
         let (device, queue) = shared_texture_tests::device()?;
         let gpu = GpuCx::new(&device, &queue);
@@ -1109,7 +1193,8 @@ mod motion_tests {
         let mut poses = |joints: usize| {
             let mut joints = vec![Mat4::IDENTITY; joints];
             let matrices = [Transform::zeroed()];
-            let inputs = MotionInputs::write(&mut slot, &gpu, &pipeline, &matrices, &mut joints);
+            let (inputs, _) =
+                MotionInputs::write(&mut slot, &gpu, &pipeline, &matrices, &mut joints);
             queue.submit([]);
             (
                 inputs.poses.clone(),

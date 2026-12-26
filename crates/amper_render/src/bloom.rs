@@ -76,6 +76,13 @@ pub(crate) struct BloomTargets {
     pub result: TextureView,
 }
 
+impl BloomTargets {
+    /// The result is the last level.
+    pub(crate) fn views(&self) -> impl Iterator<Item = &TextureView> {
+        self.levels.iter().map(|level| &level.target)
+    }
+}
+
 struct Level {
     target: TextureView,
     bindings: BindGroup,

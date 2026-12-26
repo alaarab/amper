@@ -6,6 +6,7 @@ use amper_render::{
 };
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec2, Vec3, Vec4};
+use std::ops::Range;
 
 use crate::BASE_QUEUE;
 
@@ -233,7 +234,7 @@ struct Vertex {
     timing: [u32; 4],
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Key {
     shader: ShaderId,
     projected: bool,
@@ -245,7 +246,54 @@ struct Work {
     queue: i32,
     depth: f32,
     additive: bool,
-    vertex: u32,
+    vertices: Range<u32>,
+}
+
+impl Work {
+    fn draw_order(&self, other: &Self) -> std::cmp::Ordering {
+        self.queue
+            .cmp(&other.queue)
+            .then_with(|| other.depth.total_cmp(&self.depth))
+            .then(self.additive.cmp(&other.additive))
+            .then_with(|| {
+                if self.additive && other.additive {
+                    self.key.cmp(&other.key)
+                } else {
+                    std::cmp::Ordering::Equal
+                }
+            })
+            .then(self.vertices.start.cmp(&other.vertices.start))
+    }
+
+    fn source(&self) -> Range<usize> {
+        self.vertices.start as usize..self.vertices.end as usize
+    }
+
+    fn append(
+        &self,
+        unsorted: &[Vertex],
+        vertices: &mut Vec<Vertex>,
+        draws: &mut Vec<TransparentDraw>,
+        ranges: &mut Vec<(Key, Range<u32>)>,
+    ) {
+        let start = vertices.len() as u32;
+        vertices.extend_from_slice(&unsorted[self.source()]);
+        let end = vertices.len() as u32;
+        if let Some((key, range)) = ranges.last_mut()
+            && *key == self.key
+            && draws
+                .last()
+                .is_some_and(|draw| draw.queue == self.queue && draw.depth == self.depth)
+        {
+            range.end = end;
+        } else {
+            draws.push(TransparentDraw {
+                queue: self.queue,
+                depth: self.depth,
+            });
+            ranges.push((self.key, start..end));
+        }
+    }
 }
 
 struct Texture {
@@ -260,12 +308,15 @@ struct Shader {
     source: std::borrow::Cow<'static, str>,
     fragment: &'static str,
     coverage: &'static str,
+    /// Whether it may read the scene depth where the built-in shader would not.
+    reads_depth: bool,
     pipelines: Option<[RenderPipeline; 2]>,
     mask_pipelines: Option<[RenderPipeline; 2]>,
 }
 
 struct Resources {
     device: Device,
+    token: Option<amper_render::DeviceToken>,
     preset: Preset,
     depth_format: TextureFormat,
     vfx_capture_depth: Option<TextureFormat>,
@@ -288,7 +339,7 @@ pub(crate) struct Batch {
     unsorted: Vec<Vertex>,
     vertices: Vec<Vertex>,
     draws: Vec<TransparentDraw>,
-    ranges: Vec<(Key, std::ops::Range<u32>)>,
+    ranges: Vec<(Key, Range<u32>)>,
     resources: Option<Resources>,
     pub(crate) drops: [u64; 2],
 }
@@ -341,6 +392,7 @@ impl Batch {
                     source: QUAD_ABI.into(),
                     fragment: "builtin_fragment",
                     coverage: "builtin_coverage",
+                    reads_depth: false,
                     pipelines: None,
                     mask_pipelines: None,
                 },
@@ -421,6 +473,11 @@ impl Batch {
                 source: source.into(),
                 fragment: "game_fragment",
                 coverage: "game_coverage",
+                // The functions of the quad ABI read it by the quad's own fields. A shader that
+                // names these could change them.
+                reads_depth: ["scene_depth", "origin", "particle"]
+                    .iter()
+                    .any(|name| wgsl.contains(name)),
                 pipelines: None,
                 mask_pipelines: None,
             },
@@ -492,17 +549,38 @@ impl Batch {
             self.drops[usize::from(q.queue >= super::OVERLAY_QUEUE)] += 1;
             return;
         }
-        self.jobs.push(Work {
-            key: Key {
-                shader: q.shader,
-                texture: q.texture,
-                projected,
-            },
-            queue: q.queue,
-            depth: view.depth(sorted_at),
-            additive: q.additive,
-            vertex: self.unsorted.len() as u32,
-        });
+        let key = Key {
+            shader: q.shader,
+            texture: q.texture,
+            projected,
+        };
+        // Additive quads group by resource at zero depth. Only alpha uses the layer depth.
+        let depth = if q.additive {
+            0.0
+        } else {
+            view.depth(sorted_at)
+        };
+        let vertex = self.unsorted.len() as u32;
+        // Submission order breaks ties, so no other job can sort inside a contiguous run.
+        // Match signed zeros as total_cmp does, and keep NaNs in separate draws as before.
+        if let Some(last) = self.jobs.last_mut()
+            && last.vertices.end == vertex
+            && last.queue == q.queue
+            && last.additive == q.additive
+            && last.key == key
+            && !depth.is_nan()
+            && last.depth.to_bits() == depth.to_bits()
+        {
+            last.vertices.end += 1;
+        } else {
+            self.jobs.push(Work {
+                key,
+                queue: q.queue,
+                depth,
+                additive: q.additive,
+                vertices: vertex..vertex + 1,
+            });
+        }
         self.unsorted.push(Vertex {
             origin: q.origin.extend(q.projection_height).to_array(),
             right: q.right.extend(f32::from(particle)).to_array(),
@@ -526,13 +604,23 @@ impl Batch {
         self.draws.is_empty()
     }
 
+    /// Whether a prepared draw reads the scene depth.
+    pub fn reads_scene_depth(&self) -> bool {
+        let soft = self.particles.fade_rate() > 0.0;
+        self.ranges
+            .iter()
+            .any(|(key, _)| key.projected || self.shaders[key.shader.0 as usize].reads_depth)
+            || (soft && self.vertices.iter().any(|vertex| vertex.right[3] != 0.0))
+    }
+
     /// Each placed quad's origin and tint, and whether it adds its light.
     #[cfg(test)]
     pub(crate) fn placed(&self) -> impl Iterator<Item = (Vec3, [f32; 4], bool)> + '_ {
-        self.jobs.iter().map(|job| {
-            let vertex = &self.unsorted[job.vertex as usize];
-            let [x, y, z, _] = vertex.origin;
-            (Vec3::new(x, y, z), vertex.tint, job.additive)
+        self.jobs.iter().flat_map(move |job| {
+            self.unsorted[job.source()].iter().map(move |vertex| {
+                let [x, y, z, _] = vertex.origin;
+                (Vec3::new(x, y, z), vertex.tint, job.additive)
+            })
         })
     }
 
@@ -561,25 +649,7 @@ impl Batch {
         self.ensure_resources(gpu, scene);
         let device = gpu.device;
         let resources = self.resources.as_mut().expect("batch allocated");
-        self.jobs.sort_unstable_by(|a, b| {
-            a.queue
-                .cmp(&b.queue)
-                .then_with(|| {
-                    // Preserve depth order in a queue containing alpha draws. Pure additive queues
-                    // may group by resource. Ordinary recipe layers use separate alpha queue slots.
-                    let depth = |job: &Work| if job.additive { 0.0 } else { job.depth };
-                    depth(b).total_cmp(&depth(a))
-                })
-                .then(a.additive.cmp(&b.additive))
-                .then_with(|| {
-                    if a.additive && b.additive {
-                        a.key.cmp(&b.key)
-                    } else {
-                        std::cmp::Ordering::Equal
-                    }
-                })
-                .then(a.vertex.cmp(&b.vertex))
-        });
+        self.jobs.sort_unstable_by(Work::draw_order);
         for job in &self.jobs {
             let index = job.key.texture.0 as usize;
             let (name, texture) = self.textures.get_index_mut(index).expect("known texture");
@@ -602,47 +672,44 @@ impl Batch {
                     gpu.cache,
                 ));
             }
-            let i = self.vertices.len() as u32;
-            self.vertices.push(self.unsorted[job.vertex as usize]);
-            let depth = if job.additive { 0.0 } else { job.depth };
-            if let Some((key, range)) = self.ranges.last_mut()
-                && *key == job.key
-                && self
-                    .draws
-                    .last()
-                    .is_some_and(|draw| draw.queue == job.queue && draw.depth == depth)
-            {
-                range.end = i + 1;
-            } else {
-                self.draws.push(TransparentDraw {
-                    queue: job.queue,
-                    depth,
-                });
-                self.ranges.push((job.key, i..i + 1));
-            }
+            job.append(
+                &self.unsorted,
+                &mut self.vertices,
+                &mut self.draws,
+                &mut self.ranges,
+            );
         }
         self.write_buffers(gpu, scene, view, game)
     }
 
     fn ensure_resources(&mut self, gpu: &GpuCx<'_>, scene: &SceneGpu<'_>) {
         let device = gpu.device;
-        if self.resources.as_ref().is_none_or(|r| {
-            r.device != *device
-                || r.preset != scene.preset
-                || r.depth_format != scene.depth_format
-                || r.vfx_capture_depth != scene.vfx_capture_depth
-        }) {
-            self.resources = Some(Resources::new(device, scene, self.vertices.capacity()));
-            for shader in self.shaders.values_mut() {
-                shader.pipelines = None;
-                shader.mask_pipelines = None;
-            }
+        let new_device = self
+            .resources
+            .as_ref()
+            .is_none_or(|r| !gpu.is_same_device(&r.device, r.token.as_ref()));
+        if new_device {
+            self.resources = Some(Resources::new(gpu, scene, self.vertices.capacity()));
             for texture in self.textures.values_mut() {
                 texture.group = None;
                 texture.refused = false;
             }
         }
         let resources = self.resources.as_mut().expect("batch allocated");
+        // The layouts and image bindings are independent of the render formats.
+        if new_device
+            || resources.preset != scene.preset
+            || resources.depth_format != scene.depth_format
+            || resources.vfx_capture_depth != scene.vfx_capture_depth
+        {
+            resources.preset = scene.preset;
+            resources.depth_format = scene.depth_format;
+            resources.vfx_capture_depth = scene.vfx_capture_depth;
+            for shader in self.shaders.values_mut() {
+                shader.pipelines = None;
+                shader.mask_pipelines = None;
+            }
+        }
         if resources.frame.is_none() {
             let group = frame_group(
                 device,
@@ -821,7 +888,8 @@ impl PassContributor for Warmup<'_> {
 }
 
 impl Resources {
-    fn new(device: &Device, scene: &SceneGpu<'_>, capacity: usize) -> Self {
+    fn new(gpu: &GpuCx<'_>, scene: &SceneGpu<'_>, capacity: usize) -> Self {
+        let device = gpu.device;
         let buffer = |label, size, usage| {
             amper_client_core::heap_scope!(
                 Wgpu,
@@ -887,6 +955,7 @@ impl Resources {
         });
         Self {
             device: device.clone(),
+            token: gpu.token.cloned(),
             preset: scene.preset,
             depth_format: scene.depth_format,
             vfx_capture_depth: scene.vfx_capture_depth,
@@ -1234,6 +1303,171 @@ mod tests {
         assert!(fallback.depth(-Vec3::Z * 4.) > fallback.depth(Vec3::Z * 2.));
     }
 
+    // Submit the same scene both as runs and as the original one job per quad.
+    fn compare_particle_sort(batch: &mut Batch, layers: &[(Quad, f32, usize)]) -> (usize, usize) {
+        batch.clear();
+        let view = View {
+            // Preserve the sign of a zero z coordinate in the dot product.
+            depth_axis: Vec4::new(-0., -0., 1., -0.),
+            ..View::new(Mat4::IDENTITY, None)
+        };
+        let mut singles = Vec::new();
+        for &(mut quad, z, count) in layers {
+            let at = Vec3::new(0., 0., z);
+            for _ in 0..count {
+                let vertex = singles.len() as u32;
+                quad.timing.seed = vertex;
+                if count == 1 {
+                    quad.origin = at;
+                    batch.push(quad, &view);
+                } else {
+                    batch.push_particle(quad, &view, at);
+                }
+                singles.push(Work {
+                    key: Key {
+                        shader: quad.shader,
+                        projected: quad.projection_height > 0.,
+                        texture: quad.texture,
+                    },
+                    queue: quad.queue,
+                    depth: view.depth(at),
+                    additive: quad.additive,
+                    vertices: vertex..vertex + 1,
+                });
+            }
+        }
+        assert_eq!(batch.placed().count(), singles.len());
+        let depth = |job: &Work| if job.additive { 0. } else { job.depth };
+        let mut old = 0;
+        singles.sort_unstable_by(|a, b| {
+            old += 1;
+            a.queue
+                .cmp(&b.queue)
+                .then_with(|| depth(b).total_cmp(&depth(a)))
+                .then(a.additive.cmp(&b.additive))
+                .then_with(|| {
+                    if a.additive && b.additive {
+                        a.key.cmp(&b.key)
+                    } else {
+                        std::cmp::Ordering::Equal
+                    }
+                })
+                .then(a.vertices.start.cmp(&b.vertices.start))
+        });
+        let mut comparisons = 0;
+        batch.jobs.sort_unstable_by(|a, b| {
+            comparisons += 1;
+            a.draw_order(b)
+        });
+        for job in &batch.jobs {
+            job.append(
+                &batch.unsorted,
+                &mut batch.vertices,
+                &mut batch.draws,
+                &mut batch.ranges,
+            );
+        }
+        assert_eq!(batch.vertices.len(), singles.len());
+        for (vertex, expected) in batch.vertices.iter().zip(&singles) {
+            assert_eq!(vertex.timing[2], expected.vertices.start);
+        }
+        assert_eq!(batch.ranges.len(), batch.draws.len());
+        let mut draws = batch.ranges.iter().zip(&batch.draws);
+        let mut start = 0;
+        for group in
+            singles.chunk_by(|a, b| a.key == b.key && a.queue == b.queue && depth(a) == depth(b))
+        {
+            let ((key, range), draw) = draws.next().unwrap();
+            let end = start + group.len() as u32;
+            assert_eq!(*range, start..end);
+            assert_eq!(*key, group[0].key);
+            assert_eq!(draw.queue, group[0].queue);
+            assert_eq!(draw.depth.to_bits(), depth(&group[0]).to_bits());
+            start = end;
+        }
+        assert!(draws.next().is_none());
+        (comparisons, old)
+    }
+
+    #[test]
+    fn one_particle_layer_needs_no_sort_comparisons() {
+        let mut batch = Batch::new(1600);
+        for additive in [false, true] {
+            let quad = Quad {
+                additive,
+                ..Quad::default()
+            };
+            let (comparisons, old) = compare_particle_sort(&mut batch, &[(quad, 4., 1600)]);
+            assert_eq!(batch.jobs.len(), 1);
+            assert_eq!(comparisons, 0);
+            assert!(old >= 1599);
+        }
+    }
+
+    #[test]
+    fn particle_runs_match_individual_quads_in_mixed_queues() -> Result<(), Error> {
+        let mut batch = Batch::new(1600);
+        let texture = batch.register_texture("second", [1, 1], vec![255; 4])?;
+        let shader = batch.register_shader(
+            "second",
+            "fn shade(v: Fragment) -> vec4<f32> { return atlas_sample(v, v.uv); }",
+        )?;
+        let alpha = Quad {
+            additive: false,
+            ..Quad::default()
+        };
+        let other = Quad { texture, ..alpha };
+        let light = Quad::default();
+        compare_particle_sort(
+            &mut batch,
+            &[
+                (alpha, 1., 3),
+                (other, 1., 1),
+                (alpha, 1., 4),
+                (light, 2., 2),
+                (alpha, -0., 3),
+                (alpha, 0., 2),
+                (alpha, f32::NAN, 2),
+                (other, 0., 1),
+                (light, -5., 3),
+            ],
+        );
+        let mut seed = 123u32;
+        let mut random = |limit: u32| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 8) % limit
+        };
+        let mut layers = Vec::new();
+        for _ in 0..64 {
+            layers.clear();
+            for _ in 0..100 {
+                let quad = Quad {
+                    additive: random(2) == 0,
+                    queue: random(5) as i32 - 2,
+                    texture: if random(2) == 0 {
+                        texture
+                    } else {
+                        TextureId::default()
+                    },
+                    shader: if random(2) == 0 {
+                        shader
+                    } else {
+                        ShaderId::default()
+                    },
+                    projection_height: random(2) as f32,
+                    ..Quad::default()
+                };
+                layers.push((quad, random(7) as f32 - 3., 1 + random(16) as usize));
+            }
+            let (comparisons, old) = compare_particle_sort(&mut batch, &layers);
+            assert!(
+                comparisons < old,
+                "{comparisons} comparisons, formerly {old}"
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     fn full_quad_stream_counts_gameplay_and_cosmetic_drops() {
         let mut batch = Batch::new(1);
@@ -1337,7 +1571,7 @@ mod tests {
         let submission = amper_client_core::heap_scope!(Wgpu, queue.submit([encoder.finish()]));
         device.poll(PollType::Wait {
             submission_index: Some(submission),
-            timeout: None,
+            timeout: Some(std::time::Duration::from_secs(60)),
         })?;
         assert_eq!(fx.batch.draws().len(), 2);
         assert_eq!(
@@ -1353,6 +1587,19 @@ mod tests {
             (after.passes, after.draws, after.uploads.instance_bytes),
             (live.passes, live.draws, live.uploads.instance_bytes)
         );
+        let mut mobile =
+            Renderer::new(&gpu, output_format, Preset::Mobile, &RenderSetup::default())?;
+        fx.submit_warmup(&gpu, &mut mobile, output_format)?;
+        assert_eq!(fx.batch.textures["atlas"].group.as_ref().unwrap(), &atlas);
+        assert_ne!(
+            fx.batch.shaders["glow"].pipelines.as_ref().unwrap(),
+            &warmed
+        );
+        // A caller that names the device draws on the same one.
+        let token = amper_render::DeviceToken::new();
+        let named = GpuCx::new(&device, &queue).with_token(&token);
+        fx.submit_warmup(&named, &mut mobile, output_format)?;
+        assert_eq!(fx.batch.textures["atlas"].group.as_ref().unwrap(), &atlas);
         Ok(())
     }
 
@@ -1429,6 +1676,52 @@ mod tests {
         fx.frame_quads.push(Quad::default());
         prepare(&mut fx, &gpu, &second);
         assert_eq!(held(&fx), Some(second));
+        Ok(())
+    }
+
+    #[test]
+    fn only_quads_that_look_at_the_scene_depth_ask_for_it() -> Result<(), Error> {
+        let instance = Instance::default();
+        let Ok(adapter) =
+            pollster::block_on(instance.request_adapter(&RequestAdapterOptions::default()))
+        else {
+            skip("no GPU adapter for the scene depth test");
+            return Ok(());
+        };
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&DeviceDescriptor::default()))?;
+        let gpu = GpuCx::new(&device, &queue);
+        let mut fx = Vfx::default();
+        let glow = "fn shade(v: Fragment) -> vec4<f32> { return atlas_sample(v, v.uv); }";
+        let glow = fx.register_quad_shader("glow", glow)?;
+        let fade = "fn shade(v: Fragment) -> vec4<f32> {
+            return v.tint * textureLoad(scene_depth, vec2<i32>(v.clip.xy), 0).r;
+        }";
+        let fade = fx.register_quad_shader("fade", fade)?;
+        let depth = scene_depth(&device);
+        let plain = Quad::default();
+        let ground = Quad {
+            projection_height: 1.0,
+            ..plain
+        };
+        let [glow, fade] = [glow, fade].map(|shader| Quad { shader, ..plain });
+        for (quad, reads) in [(plain, false), (glow, false), (fade, true), (ground, true)] {
+            fx.batch.clear();
+            fx.frame_quads.clear();
+            fx.frame_quads.push(quad);
+            prepare(&mut fx, &gpu, &depth);
+            assert_eq!(fx.batch.draws().len(), 1);
+            assert_eq!(fx.reads_scene_depth(), reads);
+        }
+        fx.frame_quads.clear();
+        fx.frame_quads.push(plain);
+        fx.batch.particles.soft_distance = 0.5;
+        prepare(&mut fx, &gpu, &depth);
+        assert!(!fx.reads_scene_depth(), "only particles fade");
+        fx.batch.vertices[0].right[3] = 1.0;
+        assert!(fx.reads_scene_depth());
+        fx.batch.particles.soft_distance = 0.0;
+        assert!(!fx.reads_scene_depth(), "nothing fades");
         Ok(())
     }
 

@@ -32,6 +32,7 @@ for (const a of document.querySelectorAll('nav a')) {
     const target = new URL(url);
     target.searchParams.set('scene', new URL(a.href).searchParams.get('scene'));
     target.searchParams.delete('amper-retry');
+    target.searchParams.delete('amper-resumed');
     a.href = target;
 }
 const key = document.querySelector('#key');

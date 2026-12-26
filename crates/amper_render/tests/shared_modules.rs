@@ -9,7 +9,8 @@ use amper_assets::{
 use amper_client_core::{Error, PaletteArena};
 use amper_render::{
     FrameGpu, GpuCx, Look, MaterialModule, MaterialPass, MaterialPhase, ModelId, Preset,
-    RenderSetup, Renderer, Scene, SceneOverlays, pipeline_stats::PipelineCollector, wgpu::*,
+    RenderSetup, Renderer, Scene, SceneOverlays, StaticWorldDesc,
+    pipeline_stats::PipelineCollector, wgpu::*,
 };
 use glam::{Affine3A, Mat4, Vec3, camera::rh};
 use pollster::block_on;
@@ -204,6 +205,16 @@ fn counts(
 }
 
 fn capture(gpu: &GpuCx<'_>, renderer: &mut Renderer, scene: &Scene) -> Result<Vec<u8>, Error> {
+    let projection = rh::proj::directx::orthographic(-2.0, 2.0, -2.0, 2.0, 0.1, 10.0);
+    capture_through(gpu, renderer, scene, projection)
+}
+
+fn capture_through(
+    gpu: &GpuCx<'_>,
+    renderer: &mut Renderer,
+    scene: &Scene,
+    projection: Mat4,
+) -> Result<Vec<u8>, Error> {
     let size = Extent3d {
         width: SIDE,
         height: SIDE,
@@ -230,7 +241,6 @@ fn capture(gpu: &GpuCx<'_>, renderer: &mut Renderer, scene: &Scene) -> Result<Ve
         .create_command_encoder(&CommandEncoderDescriptor::default());
     let eye = Vec3::new(0.0, 0.0, 4.0);
     let view = rh::view::look_at_mat4(eye, Vec3::ZERO, Vec3::Y);
-    let projection = rh::proj::directx::orthographic(-2.0, 2.0, -2.0, 2.0, 0.1, 10.0);
     renderer.encode(
         gpu,
         &mut encoder,
@@ -351,6 +361,275 @@ fn module_with_the_builtin_source_reuses_the_default_programs() -> Result<(), Er
         module_counts.materials, default_counts.materials,
         "the built-in source and states should not build another material pipeline"
     );
+    Ok(())
+}
+
+/// The stock programs for opaque materials have a fragment of their own without `discard`. It
+/// must draw what the one that can cut out draws, which a module from the game still names.
+#[test]
+fn opaque_materials_look_the_same_without_the_cut_out_test() -> Result<(), Error> {
+    use amper_assets::{AlphaMode, Material, Shading};
+    let (device, queue) = device()?;
+    let gpu = GpuCx::new(&device, &queue);
+    let [stock, own] = [ModelId(0xff50), ModelId(0xff51)];
+    let draw = |shading, emissive, alpha, fragments: [&str; 2]| -> Result<[Vec<u8>; 3], Error> {
+        let mut model = quad();
+        model.meshes[0].primitives[0].material = Some(0);
+        model.materials.push(Material {
+            base_color: [0.7, 0.4, 0.2, 0.4],
+            emissive: [0.0, 0.1, 0.0],
+            metallic: 0.3,
+            roughness: 0.6,
+            alpha,
+            shading,
+            ..Default::default()
+        });
+        let mut setup = base_setup();
+        setup.register_model(stock, model.clone());
+        setup.register_model(own, model);
+        if emissive {
+            setup.set_emissive_material(stock);
+        } else {
+            setup.set_material_module(own, builtin_module());
+        }
+        let mut renderer = Renderer::new(&gpu, FORMAT, Preset::High, &setup)?;
+        for (id, fragment) in [stock, own].into_iter().zip(fragments) {
+            assert_eq!(
+                renderer.opaque_fragments(id),
+                [fragment],
+                "{shading:?} {id:?}"
+            );
+        }
+        let mut pictures = [vec![], vec![], vec![]];
+        for (picture, id) in pictures.iter_mut().zip([Some(stock), Some(own), None]) {
+            let mut scene = Scene::default();
+            if let Some(id) = id {
+                scene.mesh(id, Affine3A::IDENTITY, &Look::default());
+            }
+            *picture = capture(&gpu, &mut renderer, &scene)?;
+        }
+        Ok(pictures)
+    };
+    for shading in [Shading::Stylized, Shading::Pbr] {
+        let cut_out = AlphaMode::Mask(0.5);
+        let (solid, own) = ("amper_opaque_forward", "forward");
+        let [solid, cut, empty] = draw(shading, false, AlphaMode::Opaque, [solid, own])?;
+        assert_eq!(solid, cut, "{shading:?}");
+        assert_ne!(solid, empty, "{shading:?} drew nothing");
+        // A material with a cutoff above its alpha is all hole.
+        let [masked, _, empty] = draw(shading, false, cut_out, ["forward", own])?;
+        assert_eq!(masked, empty, "{shading:?}");
+        // Without a module of its own the other model has the stock program.
+        let names = ["amper_opaque_emissive", "amper_opaque_forward"];
+        let [glowing, _, empty] = draw(shading, true, AlphaMode::Opaque, names)?;
+        assert_ne!(glowing, empty, "{shading:?} glowing drew nothing");
+        let [glowing, _, empty] = draw(shading, true, cut_out, ["emissive_forward", "forward"])?;
+        assert_eq!(glowing, empty, "{shading:?} glowing");
+    }
+    Ok(())
+}
+
+/// The sky goes behind the opaque parts after they are drawn, except in a frame with a material
+/// that blends over what is there, moves its depth or places its vertices itself. One that blends
+/// by replacing, by a bias too small to see or with the stock position must look the same.
+#[test]
+fn the_sky_looks_the_same_drawn_before_or_after() -> Result<(), Error> {
+    let (device, queue) = device()?;
+    let gpu = GpuCx::new(&device, &queue);
+    let [after, blended, biased, placed] = [0xff50, 0xff51, 0xff52, 0xff53].map(ModelId);
+    let mut setup = base_setup();
+    for id in [after, blended, biased, placed] {
+        let mut module = MaterialModule::stock_opaque();
+        if id == placed {
+            module.source.to_mut().push_str(
+                "\n@vertex fn own_vertex(v: Vertex) -> Fragment { return world_vertex(v); }\n",
+            );
+        }
+        for pass in &mut module.passes {
+            if pass.phase == MaterialPhase::Opaque {
+                match id {
+                    _ if id == blended => pass.blend = Some(BlendState::REPLACE),
+                    _ if id == biased => pass.depth_bias.constant = 1,
+                    _ if id == placed => {
+                        pass.vertex = "own_vertex";
+                        pass.vertex_slack = 0.0;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        setup.register_model(id, quad());
+        setup.set_material_module(id, module);
+    }
+    let sky = amper_render::sky::Sky::default().load(|_| unreachable!())?;
+    let projection = rh::proj::directx::perspective(1.2, 1.0, 0.1, 100.0);
+    // Its edges cross pixels, and one corner leaves the picture.
+    let turned = glam::Quat::from_rotation_z(0.4) * glam::Quat::from_rotation_x(0.7);
+    let near = Affine3A::from_rotation_translation(turned, Vec3::new(1.1, 0.3, 0.5));
+    // The eye stands at 4, so this is 0.2 before the far plane.
+    let distant = Affine3A::from_scale_rotation_translation(
+        Vec3::new(40.0, 40.0, 1.0),
+        glam::Quat::IDENTITY,
+        Vec3::new(0.0, 0.0, -95.8),
+    );
+    for preset in [Preset::High, Preset::Mobile] {
+        let mut renderer = Renderer::new(&gpu, FORMAT, preset, &setup)?;
+        let mut picture = |part: Option<(ModelId, Affine3A)>| -> Result<(Vec<u8>, bool), Error> {
+            let mut scene = Scene::default();
+            scene.set_sky(&sky);
+            if let Some((id, at)) = part {
+                scene.mesh(id, at, &Look::default());
+            }
+            let image = capture_through(&gpu, &mut renderer, &scene, projection)?;
+            Ok((image, renderer.drew_sky_last()))
+        };
+        // The bake of the first frame may finish later than its picture.
+        picture(None)?;
+        let (empty, last) = picture(None)?;
+        assert!(last, "{preset:?}: nothing opaque");
+        for x in [1.0, -1.0] {
+            let side = Affine3A::from_scale(Vec3::new(x, 1.0, 1.0));
+            let (expected, last) = picture(Some((after, near * side)))?;
+            assert!(last, "{preset:?}, {x}");
+            assert!(expected != empty, "{preset:?}, {x}: no quad");
+            for id in [blended, biased, placed] {
+                let (image, last) = picture(Some((id, near * side)))?;
+                assert!(!last, "{preset:?}, {x}, {id:?}");
+                assert!(image == expected, "{preset:?}, {x}, {id:?}");
+            }
+            let (image, last) = picture(Some((after, distant * side)))?;
+            assert!(!last, "{preset:?}, {x}: at the far plane");
+            assert!(
+                image != empty,
+                "{preset:?}, {x}: the sky covers the far quad"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// An instance group splits its draws where mirrored placements stand between others. The sky
+/// still waits for all of them, or for none if the group reaches the far plane.
+#[test]
+fn the_sky_waits_for_a_group_with_mirrored_placements() -> Result<(), Error> {
+    use amper_render::multimesh::{MultiMesh, Placement};
+    let (device, queue) = device()?;
+    let gpu = GpuCx::new(&device, &queue);
+    let part = ModelId(0xff50);
+    let mut setup = base_setup();
+    setup.register_model(part, quad());
+    let sky = amper_render::sky::Sky::default().load(|_| unreachable!())?;
+    let projection = rh::proj::directx::perspective(1.2, 1.0, 0.1, 100.0);
+    let look = Look::default();
+    // Two rows of four one-sided quads, every second one mirrored.
+    let places = |scale: f32, spread: f32, z: f32| {
+        [0, 1, 2, 3, 4, 5, 6, 7].map(|i| {
+            let side = if i % 2 == 0 { scale } else { -scale };
+            let x = ((i % 4) as f32 - 1.5) * spread;
+            let y = ((i / 4) as f32 - 0.5) * spread;
+            Affine3A::from_scale_rotation_translation(
+                Vec3::new(side, scale, 1.0),
+                glam::Quat::IDENTITY,
+                Vec3::new(x, y, z),
+            )
+        })
+    };
+    let group = |places: [Affine3A; 8]| {
+        let mut scene = Scene::default();
+        scene.set_sky(&sky);
+        let [tint, custom] = look.payload();
+        let placements = places.map(|place| Placement::new(place, tint, custom));
+        // The corners of a quad lie the square root of two from its middle.
+        Arc::new(MultiMesh::new(placements, 1000.0, 1.5, 0.0))
+            .submit(&mut scene, part, [0.0; 3], None);
+        scene
+    };
+    let near = places(0.3, 0.9, 0.0);
+    let mut single = Scene::default();
+    single.set_sky(&sky);
+    let mut empty = Scene::default();
+    empty.set_sky(&sky);
+    for place in near {
+        single.mesh(part, place, &look);
+    }
+    let mut renderer = Renderer::new(&gpu, FORMAT, Preset::High, &setup)?;
+    assert_eq!(renderer.opaque_fragments(part), ["amper_opaque_forward"]);
+    let mut picture = |scene: &Scene| -> Result<(Vec<u8>, bool), Error> {
+        let image = capture_through(&gpu, &mut renderer, scene, projection)?;
+        Ok((image, renderer.drew_sky_last()))
+    };
+    // The bake of the first frame may finish later than its picture.
+    picture(&empty)?;
+    let (empty, _) = picture(&empty)?;
+    let (expected, last) = picture(&single)?;
+    assert!(last, "eight instances");
+    // The middle of each quad, so that none of them is culled as a back face.
+    for x in [-1.35, -0.45, 0.45, 1.35] {
+        for y in [-0.45, 0.45] {
+            let clip = projection.project_point3(Vec3::new(x, y, -4.0));
+            let [px, py] = [clip.x, -clip.y].map(|v| ((v * 0.5 + 0.5) * SIDE as f32) as u32);
+            assert_ne!(
+                pixel(&expected, px, py),
+                pixel(&empty, px, py),
+                "no quad at {x}, {y}"
+            );
+        }
+    }
+    let (image, last) = picture(&group(near))?;
+    assert!(last, "the group");
+    assert!(image == expected, "the group looks different");
+    let (image, last) = picture(&group(places(10.0, 30.0, -95.8)))?;
+    assert!(!last, "the group at the far plane");
+    assert!(image != empty, "the sky covers the far group");
+    Ok(())
+}
+
+/// Scattered placements and a static world are measured on ways of their own.
+#[test]
+fn scattered_and_static_parts_at_the_far_plane_keep_the_sky_first() -> Result<(), Error> {
+    use amper_render::multimesh::{MultiMesh, Placement};
+    const PART: ModelId = ModelId(0xff54);
+    let (device, queue) = device()?;
+    let gpu = GpuCx::new(&device, &queue);
+    // The eye stands at 4, so the far plane lies at -96.
+    let at = |z: f32| {
+        let size = Vec3::new(1.0 - z, 1.0 - z, 1.0);
+        Affine3A::from_scale_rotation_translation(size, glam::Quat::IDENTITY, Vec3::Z * z)
+    };
+    let [near, distant, beyond] = [0.0, -95.8, -300.0].map(at);
+    let mut setup = base_setup();
+    setup.register_model(PART, quad());
+    setup.set_material_module(PART, MaterialModule::stock_opaque());
+    let worlds = [near, distant].map(|root| {
+        setup.build_static_world(&StaticWorldDesc {
+            meshes: vec![(PART, root, Look::default())],
+        })
+    });
+    let sky = amper_render::sky::Sky::default().load(|_| unreachable!())?;
+    let projection = rh::proj::directx::perspective(1.2, 1.0, 0.1, 100.0);
+    let mut renderer = Renderer::new(&gpu, FORMAT, Preset::High, &setup)?;
+    let mut picture = |fill: &dyn Fn(&mut Scene)| -> Result<(Vec<u8>, bool), Error> {
+        let mut scene = Scene::default();
+        scene.set_sky(&sky);
+        fill(&mut scene);
+        let image = capture_through(&gpu, &mut renderer, &scene, projection)?;
+        Ok((image, renderer.drew_sky_last()))
+    };
+    // The bake of the first frame may finish later than its picture.
+    picture(&|_| {})?;
+    let (empty, _) = picture(&|_| {})?;
+    for (root, world, waits) in [(near, worlds[0], true), (distant, worlds[1], false)] {
+        let (image, last) = picture(&|scene| scene.set_world(world))?;
+        assert!(image != empty, "static, sky last: {waits}");
+        assert_eq!(last, waits, "static");
+        // The group beyond the far plane comes first and is not drawn, so it does not count.
+        let (image, last) = picture(&|scene| {
+            let places = [beyond, root].map(|root| Placement::new(root, [1.0; 4], [0.0; 4]));
+            Arc::new(MultiMesh::new(places, 1.0, 1.5, 0.0)).submit(scene, PART, [0.0; 3], None);
+        })?;
+        assert!(image != empty, "scattered, sky last: {waits}");
+        assert_eq!(last, waits, "scattered");
+    }
     Ok(())
 }
 

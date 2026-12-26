@@ -361,13 +361,16 @@ fn cost() {
         for _ in 0..60 {
             let m = rules.save();
             for _ in 0..4 {
+                // wall-clock: real time
                 let t = Instant::now();
                 rules.tick(&mut scene, &mut host).unwrap();
                 ticks.push(t.elapsed().as_secs_f64() * 1e6);
             }
+            // wall-clock: real time
             let t = Instant::now();
             rules.restore(&m, &mut scene).unwrap();
             back.push(t.elapsed().as_secs_f64() * 1e6);
+            // wall-clock: real time
             let t = Instant::now();
             rules.restore(&m, &mut scene).unwrap();
             quiet.push(t.elapsed().as_secs_f64() * 1e6);

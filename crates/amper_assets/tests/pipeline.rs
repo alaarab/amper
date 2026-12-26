@@ -452,7 +452,11 @@ fn rejects_invalid_index_and_position_accessors_instead_of_panicking() {
     });
     assert!(import(&glb(doc.clone(), bin.clone()), None, |_| unreachable!()).is_err());
     doc["meshes"][0]["primitives"][0]["attributes"]["POSITION"] = json!(2);
-    assert!(import(&glb(doc, bin), None, |_| unreachable!()).is_err());
+    let mut short = glb(doc, bin);
+    assert!(import(&short, None, |_| unreachable!()).is_err());
+    short[8..12].copy_from_slice(&11_u32.to_le_bytes());
+    let error = import(&short, None, |_| unreachable!()).unwrap_err();
+    assert!(error.to_string().contains("header"), "{error}");
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -625,6 +629,61 @@ fn streams_first_texture_mip_before_later_texture_headers() {
     }
     stream.push(&pack[next_header - 1..]).unwrap();
     assert_eq!(stream.finish().unwrap(), read_zpak(&pack).unwrap());
+}
+
+#[test]
+fn a_large_mip_decodes_in_steps_with_one_reservation() {
+    let model = Model {
+        textures: vec![Texture {
+            name: "paint".into(),
+            usage: TextureUsage::Data,
+            format: TextureFormat::Bc7,
+            mips: vec![Mip {
+                width: 1024,
+                height: 1024,
+                bytes: vec![7; 1 << 20],
+            }],
+        }],
+        ..Model::default()
+    };
+    let pack = write_zpak(&model, 1024, &RustBlockEncoder).unwrap();
+    let expected = amper_assets::Ktx2::new(&pack[texture_start(&pack)..])
+        .unwrap()
+        .read_mip(0)
+        .unwrap();
+    let mut stream = ZpakStream::with_source_len(pack.len());
+    let mut input = pack.as_slice();
+    let mut reserved = false;
+    let mut steps = 0;
+    for _ in 0..256 {
+        if let Some(bytes) = stream.next_mip_bytes() {
+            assert!(!reserved, "a second charge for the same level");
+            assert_eq!(bytes, expected.bytes.len());
+            reserved = true;
+        }
+        match stream.advance().unwrap() {
+            PackStep::NeedBytes => {
+                assert!(!reserved);
+                let (head, tail) = input.split_at(stream.input_needed());
+                stream.push(head).unwrap();
+                input = tail;
+            }
+            PackStep::Decoding if reserved => {
+                assert!(stream.source_capacity() > 0);
+                steps += 1;
+            }
+            PackStep::Model | PackStep::Decoding => {}
+            PackStep::Mip { level: 0, mip, .. } => {
+                assert!(steps >= 16, "only {steps} steps for one MiB");
+                assert_eq!(mip, &expected);
+                assert_eq!(stream.source_capacity(), 0);
+                assert_eq!(stream.finish().unwrap().textures, model.textures);
+                return;
+            }
+            other => panic!("unexpected step {other:?}"),
+        }
+    }
+    panic!("the texture level did not finish in 256 steps");
 }
 
 #[test]

@@ -567,7 +567,7 @@ impl SequencePose {
             sum += weight;
             skeleton.sample(&take.clip, seconds, false, temp);
             if self.ready {
-                pose.mix(temp, weight / sum)
+                pose.mix(temp, weight / sum, &[])
             } else {
                 pose.copy_from(temp);
                 self.ready = true

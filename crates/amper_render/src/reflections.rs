@@ -163,11 +163,16 @@ pub(crate) struct Inputs {
     receivers: Option<TextureView>,
 }
 impl Inputs {
-    pub(crate) fn texture_bytes(&self) -> u64 {
+    /// The levels are views of one texture.
+    pub(crate) fn views(&self) -> impl Iterator<Item = &TextureView> {
         self.snapshot
             .iter()
             .chain(&self.receivers)
             .chain(self.levels.first().map(|(view, _)| view))
+    }
+
+    pub(crate) fn texture_bytes(&self) -> u64 {
+        self.views()
             .map(|view| {
                 let texture = view.texture();
                 let bytes = u64::from(texture.format().block_copy_size(None).unwrap());

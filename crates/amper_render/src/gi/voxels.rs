@@ -470,3 +470,136 @@ fn terrain_submission_keeps_overlapping_chunks() {
     field.terrain[0].1 = Vec3::X;
     assert_eq!(field.update_ground(None, true), 1);
 }
+
+#[cfg(test)]
+type Voxels = Vec<[u32; 2]>;
+
+/// Draws one frame, which uploads the picture of a model and leaves its meshes for the next.
+/// Returns the voxels of the model before and after it, and whether pixels are gone.
+#[cfg(test)]
+fn half_uploaded(
+    preset: crate::Preset,
+    volume: bool,
+) -> Result<([Voxels; 2], bool), amper_client_core::Error> {
+    use crate::renderer::{Renderer, shared_texture_tests as views};
+    use amper_assets::{
+        AlphaMode, BlockEncoder, Material, Mip, RustBlockEncoder, Texture, TextureFormat,
+        TextureRef, TextureSupport, TextureUsage, Wrap, write_zpak,
+    };
+
+    let block = |color: [u8; 4]| {
+        let mip = Mip {
+            width: 4,
+            height: 4,
+            bytes: color.repeat(16),
+        };
+        RustBlockEncoder.encode_level(TextureFormat::Bc7Srgb, &mip)
+    };
+    // Green on the left, holes on the right.
+    let row = [
+        block([20, 200, 40, 255])?.repeat(256),
+        block([255, 255, 255, 0])?.repeat(256),
+    ];
+    let mut model = crate::primitives::cuboid();
+    model.textures = vec![Texture {
+        name: "leaf".into(),
+        usage: TextureUsage::Color,
+        format: TextureFormat::Bc7Srgb,
+        mips: vec![Mip {
+            width: 2048,
+            height: 2048,
+            bytes: row.concat().repeat(512),
+        }],
+    }];
+    model.materials = vec![Material {
+        alpha: AlphaMode::Mask(0.5),
+        base_color_texture: Some(TextureRef {
+            texture: 0,
+            uv_set: 0,
+            wrap: [Wrap::Repeat; 2],
+            min_filter: None,
+            mag_filter: None,
+        }),
+        ..Material::default()
+    }];
+    let primitive = &mut model.meshes[0].primitives[0];
+    primitive.material = Some(0);
+    for (index, vertex) in primitive.vertices.iter_mut().enumerate() {
+        // Every other face shows the holes.
+        vertex.uv = [if index / 4 % 2 == 0 { 16_000 } else { 49_000 }, 32_000];
+    }
+    let mut assets = Assets::default();
+    // Such a device gets 4 MiB of pixels that lighting can read.
+    assets.set_texture_support(TextureSupport {
+        bc: false,
+        astc: false,
+        max_edge: 8192,
+    });
+    let pack = write_zpak(&model, 2048, &RustBlockEncoder)?;
+    let source = amper_client_core::DataPath::from_bytes("leaf.zpak", pack, 0);
+    let id = assets.request_path(source, None, false)?;
+    // wall-clock: hang guard
+    let started = std::time::Instant::now();
+    while !assets.model_complete(id) {
+        assets.poll(|_| {});
+        assert_eq!(assets.error(id), None);
+        assert!(started.elapsed().as_secs() < 60, "the model does not load");
+        std::thread::yield_now();
+    }
+
+    let mut scene = crate::Scene::default();
+    let root = Affine3A::from_scale(Vec3::splat(4.));
+    scene.mesh(id, root, &crate::Look::default());
+    scene.gi_volume = volume.then(Default::default);
+    let voxels = |assets: &Assets| {
+        let mut field = Field::default();
+        field.update(&scene, assets, Vec3::ZERO, super::Volume::default());
+        field.values
+    };
+    let before = voxels(&assets);
+    let (device, queue) = views::device()?;
+    let gpu = crate::GpuCx::new(&device, &queue);
+    let setup = crate::RenderSetup {
+        preset,
+        ..Default::default()
+    };
+    let output = wgpu::TextureFormat::Rgba8Unorm;
+    let mut renderer = Renderer::new(&gpu, output, preset, &setup)?;
+    renderer.set_draw_upload_budget(Some(4 << 20));
+    views::draw_test_view_of(&gpu, &mut renderer, &scene, &assets)?;
+    assert_eq!(renderer.take_uploads().count(), 0, "the meshes are left");
+    for (id, revision, texture) in renderer.take_texture_uploads() {
+        assets.release_texture(id, revision, texture);
+    }
+    let after = voxels(&assets);
+    let released = assets.pixels_released(id);
+    views::draw_test_view_of(&gpu, &mut renderer, &scene, &assets)?;
+    assert_eq!(renderer.take_uploads().count(), 1);
+    Ok(([before, after], released))
+}
+
+#[test]
+fn a_half_uploaded_model_keeps_its_colours_and_holes_while_lighting_is_on()
+-> Result<(), amper_client_core::Error> {
+    let ([before, after], released) = half_uploaded(crate::Preset::High, true)?;
+    assert!(!released && before == after);
+    // The faces with holes let light through, the others are green.
+    let solid = after.iter().filter(|value| value[0] != 0);
+    assert!(solid.clone().count() > 0);
+    for [color, _] in solid {
+        let [red, green, ..] = color.to_le_bytes();
+        assert!(green > 2 * red, "{color:x}");
+    }
+    Ok(())
+}
+
+#[test]
+fn the_first_texture_goes_early_without_lighting() -> Result<(), amper_client_core::Error> {
+    use crate::Preset;
+    // The mobile preset has no real-time lighting, whatever the scene asks for.
+    for (preset, volume) in [(Preset::High, false), (Preset::Mobile, true)] {
+        let (_, released) = half_uploaded(preset, volume)?;
+        assert!(released, "{preset:?}");
+    }
+    Ok(())
+}

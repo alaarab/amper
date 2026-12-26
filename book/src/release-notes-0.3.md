@@ -197,6 +197,29 @@ and adding one `[patch.crates-io]` line for `wgpu-hal` to the root `Cargo.toml` 
   `AccessibilitySettings::screen_shake` is now a `ScreenShake` instead of an `f32`: use
   `f32::from(level)` for the old strength. Saved numbers load as the nearest level.
 
+## 0.3.28
+
+Tagged `v0.3.28`. Move from `v0.3.27` by changing the tag, **including** the `wgpu-hal` line under
+`[patch.crates-io]`. A library that depends on Amper itself has to move together with the game, or Cargo builds the
+engine twice. No public call was removed or renamed. This version brings shorter pauses while loading, less drawing on
+phones, sound that returns after a device was lost, and many fixes. The changelog lists them all.
+
+Check these in your game:
+
+- **Occlusion bakes.** Bake occluders with model geometry again. An older bake is reported as stale.
+- **Mirrored objects.** An object with a negative scale shows its outside. Look at models that were mirrored to show
+  their inside.
+- **Lamp shadows.** A large wall close to a lamp now throws its shadow to all sides, so the floor behind it is darker.
+- **Orthographic cameras on phones.** The Mobile preset now draws the whole scene. Compare the frame time in your
+  largest one, and set `RenderSetup::draw_distance` if you want a limit.
+- **Quality settings.** A new quality, and with it the question whether to keep it, comes a quarter of a second later.
+- **Skinned models.** A part that needs more joints than its pose has is left out. The log says "palette has".
+- **Little graphics memory in a browser.** When the memory runs out on WebGPU, the game stops and asks the player to
+  close other tabs and reload. Before, it went on with parts of the picture missing, so some players see this message
+  for the first time.
+- **A web page of your own.** The reload after the browser stopped the graphics is part of Amper's launcher page. A
+  page of your own has to answer the `device-lost` reason itself.
+
 ## 0.3.27
 
 Tagged `v0.3.27`. Move from `v0.3.26` by changing the tag, **including** the `wgpu-hal` line under

@@ -76,6 +76,7 @@ fn draw(runtime: &mut Runtime<Player>, key: Option<&'static str>) {
             &mut Clock::fixed(0.016),
             &mut Traces::default(),
             FrameOptions {
+                applied_display: None,
                 script: None,
                 recorder: None,
                 ui_format: crate::render::wgpu::TextureFormat::Rgba8UnormSrgb,
@@ -345,6 +346,9 @@ impl DisplayHost for Driver<'_> {
     fn video_submission(&self, d: &DisplaySettings) -> bool {
         self.runtime.video_pending.as_ref() == Some(d)
     }
+    fn drew(&self) -> bool {
+        self.host.drew()
+    }
     fn begin_revert(&mut self) -> bool {
         self.host.reverting = self.runtime.video_owned();
         self.host.reverting
@@ -355,6 +359,9 @@ impl DisplayHost for Driver<'_> {
     }
     fn rebuild_allowed(&self) -> bool {
         true
+    }
+    fn rebuild_settle(&self) -> std::time::Duration {
+        self.host.rebuild_settle()
     }
     fn rebuild(&mut self, d: &DisplaySettings, a: &DisplaySettings) -> Result<(), Error> {
         if self.host.reject_game_rebuild

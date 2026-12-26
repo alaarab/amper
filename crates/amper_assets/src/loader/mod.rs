@@ -137,10 +137,16 @@ pub struct Assets {
     worker: Option<Sender<Job>>,
     #[cfg(not(target_arch = "wasm32"))]
     backlog: native::BacklogOwner,
+    #[cfg(not(target_arch = "wasm32"))]
+    texture_support: Arc<std::sync::Mutex<Option<crate::TextureSupport>>>,
     peak_cpu_texture_bytes: usize,
     #[cfg(all(feature = "dev", not(target_arch = "wasm32")))]
     watcher: Option<watch::FileWatcher>,
 }
+
+/// One reload can follow from a renderer on a new device. A second one means that renderers take
+/// a model's data from each other, which would never end.
+const SHARED: u8 = 2;
 
 struct Slot {
     path: DataPath,
@@ -165,10 +171,40 @@ struct Slot {
     published_source: Option<(DataPath, Option<DataPath>)>,
     /// CPU upload data was dropped after the GPU took it.
     released: bool,
+    /// How often released data came back since this source was asked for.
+    recovered: u8,
+    /// The load under way brings released data back.
+    recovering: bool,
     error: Option<String>,
     progress: Progress,
     #[cfg(all(feature = "dev", not(target_arch = "wasm32")))]
     dependencies: Vec<PathBuf>,
+}
+
+impl Slot {
+    /// Stops the load in flight and forgets what was published. Revisions keep counting.
+    fn reset(&mut self) {
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.pack_request = None;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(pending) = self.superseded.take() {
+            pending.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.published = 0;
+        self.provisional = false;
+        self.model = None;
+        self.complete = false;
+        self.published_source = None;
+        self.released = false;
+        self.recovered = 0;
+        self.recovering = false;
+        self.error = None;
+        self.progress = Progress::default();
+        #[cfg(all(feature = "dev", not(target_arch = "wasm32")))]
+        self.dependencies.clear();
+    }
 }
 
 struct Job {
@@ -293,6 +329,8 @@ impl Assets {
             worker: None,
             #[cfg(not(target_arch = "wasm32"))]
             backlog: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            texture_support: Default::default(),
             peak_cpu_texture_bytes: 0,
             #[cfg(all(feature = "dev", not(target_arch = "wasm32")))]
             watcher: None,
@@ -307,6 +345,20 @@ impl Assets {
         self.backlog.0.set_limit(bytes);
         #[cfg(target_arch = "wasm32")]
         let _ = bytes;
+    }
+
+    /// Tells the native worker what the graphics device takes, for the models it starts from now on.
+    /// Levels of a pack that the device never uses are then not unpacked. Block textures in a format
+    /// it lacks arrive as RGBA8 at half resolution, which the renderer otherwise does in the frame
+    /// that uploads them, with both copies in memory. A windowed game has this set before it loads
+    /// anything, unless it keeps the pixels. The browser loader streams and ignores it.
+    pub fn set_texture_support(&mut self, support: crate::TextureSupport) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Ok(mut current) = self.texture_support.lock() {
+            *current = Some(support);
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = support;
     }
 
     /// Texture bytes the native worker has decoded that [`poll`](Self::poll) has not taken yet.
@@ -377,12 +429,15 @@ impl Assets {
         self.reserve_path(DataPath::new("generated-terrain"), None, false)
     }
 
-    /// Publish generated geometry using the same eviction epoch as disk models.
+    /// Publishes generated geometry, or a new version of it. The renderer replaces a version it
+    /// already draws in the same frame, whatever is left of its upload budget.
     pub fn publish_terrain(&mut self, id: ModelId, model: Model) {
-        self.unload(id);
         let slot = &mut self.slots[id.0 as usize];
-        slot.requested = slot.unloaded_through + 1;
-        slot.published = slot.requested;
+        // Not an unload: that takes the version on screen away before the new one is uploaded.
+        let revision = slot.requested.max(slot.unloaded_through) + 1;
+        slot.reset();
+        slot.requested = revision;
+        slot.published = revision;
         slot.model = Some(Arc::new(model));
         slot.complete = true;
     }
@@ -416,6 +471,8 @@ impl Assets {
             complete: false,
             published_source: None,
             released: false,
+            recovered: 0,
+            recovering: false,
             error: None,
             progress: Progress::default(),
             #[cfg(all(feature = "dev", not(target_arch = "wasm32")))]
@@ -470,8 +527,6 @@ impl Assets {
     ) -> Result<(), Error> {
         #[cfg(not(target_arch = "wasm32"))]
         let _ = stream_mips;
-        #[cfg(all(not(feature = "dev"), not(target_arch = "wasm32")))]
-        let _ = recovery;
         let slot = self.slots.get(id.0 as usize).ok_or("unknown model id")?;
         let requested = slot
             .requested
@@ -527,6 +582,10 @@ impl Assets {
         slot.requested = requested;
         slot.progress = Progress::default();
         slot.error = None;
+        slot.recovering = recovery;
+        if !recovery {
+            slot.recovered = 0;
+        }
         Ok(())
     }
 
@@ -542,24 +601,7 @@ impl Assets {
             return;
         }
         slot.unloaded_through = std::mem::take(&mut slot.requested);
-        #[cfg(target_arch = "wasm32")]
-        {
-            slot.pack_request = None;
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Some(pending) = slot.superseded.take() {
-            pending.store(true, std::sync::atomic::Ordering::Relaxed);
-        }
-        slot.published = 0;
-        slot.provisional = false;
-        slot.model = None;
-        slot.complete = false;
-        slot.published_source = None;
-        slot.released = false;
-        slot.error = None;
-        slot.progress = Progress::default();
-        #[cfg(all(feature = "dev", not(target_arch = "wasm32")))]
-        slot.dependencies.clear();
+        slot.reset();
         self.unload_epoch = self.unload_epoch.wrapping_add(1);
     }
 
@@ -676,6 +718,44 @@ impl Assets {
         self.reload_from(id, path, sidecar, stream_mips, true)
     }
 
+    /// Drops the pixels of one texture of a large model while the renderer still uploads the rest.
+    /// The windowed client does this itself. It is for a program that uses the renderer on its own.
+    ///
+    /// After each frame, call it for every entry of the renderer's `take_texture_uploads`, with the
+    /// revision and texture index given there. Do not call it for any other texture: the renderer
+    /// still reads those, and without their pixels the upload stops and the model has to load again.
+    /// Do not call it if you read the pixels yourself or upload the model with a second renderer.
+    ///
+    /// The size and format of the texture stay, and
+    /// [`pixels_released`](Self::pixels_released) is true from then on.
+    /// [`reload_released`](Self::reload_released) brings the pixels back. An unknown model or
+    /// texture and a revision that is not the published one change nothing.
+    ///
+    /// Does nothing for a model whose data had to load again twice: more than one renderer draws
+    /// it, and each would take from the others what they still have to upload. Nor for a generated
+    /// model, which has no source to load again from.
+    pub fn release_texture(&mut self, id: ModelId, revision: u64, texture: u32) {
+        amper_client_core::heap_scope!(Assets);
+        let Some(slot) = self.slots.get_mut(id.0 as usize) else {
+            return;
+        };
+        if !slot.complete
+            || slot.published != revision
+            || slot.recovered >= SHARED
+            || slot.published_source.is_none()
+        {
+            return;
+        }
+        let Some(model) = &mut slot.model else {
+            return;
+        };
+        if let Some(pixels) = Arc::make_mut(model).textures.get_mut(texture as usize) {
+            for mip in &mut pixels.mips {
+                slot.released |= !std::mem::take(&mut mip.bytes).is_empty();
+            }
+        }
+    }
+
     /// Drops the published model's texture mip bytes after the GPU holds them.
     /// Meshes, skin, clips and texture metadata remain available during reload.
     pub fn release_pixels(&mut self, id: ModelId) {
@@ -683,11 +763,11 @@ impl Assets {
         let Some(slot) = self.slots.get_mut(id.0 as usize) else {
             return;
         };
-        let Some(model) = slot
-            .model
-            .as_mut()
-            .filter(|_| slot.complete && !slot.released)
-        else {
+        let Some(model) = slot.model.as_mut().filter(|model| {
+            // Some textures may be gone already: `release_texture`.
+            let mut mips = model.textures.iter().flat_map(|texture| &texture.mips);
+            slot.complete && mips.any(|mip| !mip.bytes.is_empty())
+        }) else {
             return;
         };
         let mut dropped = 0;
@@ -737,13 +817,14 @@ impl Assets {
 
     /// Drops the CPU upload payload after a renderer has uploaded this complete revision.
     /// Primitive bounds, mesh and material metadata, skins and animation clips remain available.
+    /// Keeps the payload of a model that several renderers draw, see `release_texture`.
     #[doc(hidden)]
     pub fn release_uploaded(&mut self, id: ModelId, revision: u64) {
         amper_client_core::heap_scope!(Assets);
         let Some(slot) = self.slots.get(id.0 as usize) else {
             return;
         };
-        if !slot.complete || slot.published != revision {
+        if !slot.complete || slot.published != revision || slot.recovered >= SHARED {
             return;
         }
         self.release_pixels(id);
@@ -751,7 +832,10 @@ impl Assets {
         if let Some(model) = &mut slot.model {
             // The renderer has consumed this revision's stream events by now, so the slot
             // normally holds the only reference and the buffers are cut in place.
-            for primitive in Arc::make_mut(model)
+            let model = Arc::make_mut(model);
+            slot.released |= !model.lods.is_empty();
+            model.lods.clear();
+            for primitive in model
                 .meshes
                 .iter_mut()
                 .flat_map(|mesh| &mut mesh.primitives)
@@ -1029,6 +1113,10 @@ impl Assets {
                             slot.complete = true;
                             slot.published_source = Some((path, sidecar));
                             slot.released = false;
+                            // One that failed brought nothing that a renderer could take.
+                            if std::mem::take(&mut slot.recovering) {
+                                slot.recovered = slot.recovered.saturating_add(1);
+                            }
                             #[cfg(target_arch = "wasm32")]
                             {
                                 slot.released = discarded_pixels
@@ -1380,6 +1468,33 @@ mod tests {
                 return events;
             }
         }
+    }
+
+    #[test]
+    fn new_generated_geometry_replaces_the_old_without_unloading_it() {
+        let version = |name: &str| Model {
+            warnings: vec![name.to_owned()],
+            ..Model::default()
+        };
+        let mut assets = Assets::default();
+        let id = assets.reserve_terrain().unwrap();
+        assets.publish_terrain(id, version("first"));
+        let first = assets.revision(id).unwrap();
+        let epoch = assets.unload_epoch();
+
+        assets.publish_terrain(id, version("second"));
+        let second = assets.revision(id).unwrap();
+        assert!(second > first);
+        assert_eq!(assets.model(id).unwrap().warnings, ["second"]);
+        assert!(!assets.revision_unloaded(id, first), "still on screen");
+        assert_eq!(assets.unload_epoch(), epoch);
+
+        assets.unload(id);
+        assert!(assets.revision_unloaded(id, first) && assets.revision_unloaded(id, second));
+        assets.publish_terrain(id, version("third"));
+        let third = assets.revision(id).unwrap();
+        assert!(third > second && !assets.revision_unloaded(id, third));
+        assert!(assets.model_complete(id));
     }
 
     #[test]

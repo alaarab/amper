@@ -20,7 +20,7 @@ use crate::{
     clock::{Clock, Instant},
     input::CursorPresenter,
     platform::Platform,
-    settings::{DisplaySettings, Settings},
+    settings::{DisplaySettings, Settings, WindowSession},
 };
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 #[cfg(target_arch = "wasm32")]
@@ -174,6 +174,7 @@ where
         #[cfg(target_arch = "wasm32")]
         present_proxy,
         settings: Some(settings),
+        window_session: None,
         saved_display,
         #[cfg(not(target_arch = "wasm32"))]
         opening_audio,
@@ -192,6 +193,7 @@ where
         warming: None,
         started: None,
         live: None,
+        health: None,
         focused: true,
         occluded: false,
         #[cfg(not(target_arch = "wasm32"))]
@@ -738,10 +740,9 @@ impl<G: Game> Live<G> {
         {
             self.rollback = None;
         }
-        self.runtime.applied_scale = self.confirm.applied().render_scale;
         self.runtime.video_caps.recovering = self.confirm.recovering();
         self.prewarm_requests(requests.prewarm_models);
-        self.runtime.display_mut().confirm_remaining = self.confirm.remaining(now);
+        self.show_remaining(now);
         let changed = changed || refused;
         if requests.save_settings || changed {
             self.save_settings(key);
@@ -812,13 +813,21 @@ impl<G: Game> Live<G> {
         let now = Instant::now();
         let (confirm, mut host) = self.display_applier(window, traces);
         let applied = confirm.apply(&mut host, display, now);
-        self.confirm.publish(&mut self.runtime, false);
-        self.runtime.applied_scale = self.confirm.applied().render_scale;
-        self.runtime.display_mut().confirm_remaining = self.confirm.remaining(now);
+        self.confirm.publish(&mut self.runtime, applied.save);
+        self.show_remaining(now);
         if applied.save {
             self.save_settings(key);
         }
         applied.ok
+    }
+
+    /// Tells the game how long it can keep the change. A game may answer and save its own file at
+    /// once, so it hears of a change of its own only after a picture was drawn with it.
+    fn show_remaining(&mut self, now: Instant) {
+        let shown = self.runtime.video_owned()
+            || (self.runtime.display().applied.as_ref()).is_none_or(|applied| applied.presented);
+        self.runtime.display_mut().confirm_remaining =
+            self.confirm.remaining(now).filter(|_| shown);
     }
 
     /// Records a presented frame for the applied settings.
@@ -875,7 +884,7 @@ struct DisplayApplier<'a, G> {
 }
 
 impl<G: Game> DisplayApplier<'_, G> {
-    fn quality_renderer(&mut self, display: &DisplaySettings) -> Result<Renderer, Error> {
+    fn quality_renderer(&mut self, display: &DisplaySettings) -> Result<(), Error> {
         let collector = self.renderer.pipeline_collector().clone();
         // As at the start: what is on screen first, the rest behind it. The checks are the same
         // too, so a material the start accepted is never replaced by stock here.
@@ -883,27 +892,30 @@ impl<G: Game> DisplayApplier<'_, G> {
         let batched = self.startup.staged() && Compiling::supported(self.surface);
         #[cfg(target_arch = "wasm32")]
         let batched = false;
-        let mut renderer = Renderer::new_with_collector(
-            &self.surface.gpu,
-            self.surface.format(),
-            self.runtime.render_setup(),
-            Some(display),
-            collector,
-            if batched {
-                crate::render::Warmup::Batched
-            } else {
-                crate::render::Warmup::Now
-            },
-        )?;
-        #[cfg(not(target_arch = "wasm32"))]
-        if batched {
-            renderer.prepare_first(&self.surface.gpu, &self.runtime.asked_models())?;
-        }
-        // The VFX warmup is the fallible half. Do it before moving models so a failure keeps the old
-        // renderer whole, then hand over the uploads and prewarm models that were not resident yet.
+        let (gpu, format) = (&self.surface.gpu, self.surface.format());
         self.runtime
-            .warmup_renderer_vfx(&self.surface.gpu, &mut renderer)?;
-        Ok(renderer)
+            .rebuild_renderer(gpu, self.renderer, |runtime| {
+                let mut renderer = Renderer::new_with_collector(
+                    gpu,
+                    format,
+                    runtime.render_setup(),
+                    Some(display),
+                    collector,
+                    if batched {
+                        crate::render::Warmup::Batched
+                    } else {
+                        crate::render::Warmup::Now
+                    },
+                )?;
+                #[cfg(not(target_arch = "wasm32"))]
+                if batched {
+                    renderer.prepare_first(gpu, &runtime.asked_models())?;
+                }
+                // The VFX warmup is the fallible half. It runs before the models move, so a
+                // failure keeps the old renderer whole.
+                runtime.warmup_renderer_vfx(gpu, &mut renderer)?;
+                Ok(renderer)
+            })
     }
 }
 
@@ -914,6 +926,11 @@ impl<G: Game> DisplayHost for DisplayApplier<'_, G> {
 
     fn video_submission(&self, display: &DisplaySettings) -> bool {
         self.runtime.video_pending.as_ref() == Some(display)
+    }
+
+    fn drew(&self) -> bool {
+        let applied = self.runtime.display().applied.as_ref();
+        applied.is_none_or(|applied| applied.presented) && self.surface.gpu.health.check().is_ok()
     }
 
     fn begin_revert(&mut self) -> bool {
@@ -970,17 +987,11 @@ impl<G: Game> DisplayHost for DisplayApplier<'_, G> {
         display: &DisplaySettings,
         applied: &DisplaySettings,
     ) -> Result<(), Error> {
-        if display.render_profile() != applied.render_profile() {
-            let mut renderer = self.quality_renderer(display)?;
-            renderer.take_models(&self.surface.gpu, self.renderer);
-            if let Err(error) = self
-                .runtime
-                .prewarm_renderer_models(&self.surface.gpu, &mut renderer)
-            {
-                self.renderer.take_models(&self.surface.gpu, &mut renderer);
-                return Err(error);
-            }
-            *self.renderer = renderer;
+        if display.same_renderer(applied) {
+            self.renderer
+                .set_point_lights(display.quality.point_lights as usize);
+        } else {
+            self.quality_renderer(display)?;
             #[cfg(not(target_arch = "wasm32"))]
             self.runtime.report_materials(self.renderer);
         }
@@ -1000,6 +1011,13 @@ impl<G: Game> DisplayHost for DisplayApplier<'_, G> {
         if !self.reverting {
             outputs::forget_stale_name(&mut display, applied);
         }
+        let asked = display.clone();
+        #[cfg(not(target_arch = "wasm32"))]
+        let change = display::WindowChange::edit(
+            &display,
+            applied,
+            self.reverting && self.snapshot.is_none(),
+        );
         #[cfg(not(target_arch = "wasm32"))]
         let (fitted, restored_size, placed) = display::apply_with_snapshot(
             self.window,
@@ -1007,7 +1025,7 @@ impl<G: Game> DisplayHost for DisplayApplier<'_, G> {
             self.runtime.display_mut(),
             if self.reverting { self.snapshot } else { None },
             self.placement.borrow().place(),
-            false,
+            change,
         );
         #[cfg(not(target_arch = "wasm32"))]
         if self.reverting && self.snapshot.is_some() && restored_size.is_none() {
@@ -1019,10 +1037,15 @@ impl<G: Game> DisplayHost for DisplayApplier<'_, G> {
             &display,
             self.runtime.display_mut(),
             self.fullscreen,
+            Some(applied),
         );
         let display = fitted.display.clone();
+        if let Some(window) = WindowSession::active() {
+            window.borrow_mut().preview(&asked, &display);
+        }
+        // Asking for a size again would count the player's own as a refusal.
         #[cfg(not(target_arch = "wasm32"))]
-        {
+        if change != display::WindowChange::Kept {
             self.window_size.request(&display, Instant::now());
             if self.reverting {
                 self.window_size.restored(restored_size);
@@ -1313,6 +1336,9 @@ struct App<G, F> {
     #[cfg(target_arch = "wasm32")]
     present_proxy: EventLoopProxy<Wake>,
     settings: Option<Settings>,
+    /// Owns the session that saves look up. In the browser nothing else reads it.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    window_session: Option<Rc<RefCell<WindowSession>>>,
     saved_display: bool,
     /// The audio device, opening since before the window. The game's runtime takes it.
     #[cfg(not(target_arch = "wasm32"))]
@@ -1337,6 +1363,8 @@ struct App<G, F> {
     warming: Option<EagerWarmup>,
     started: Option<Started<G>>,
     live: Option<Live<G>>,
+    /// Outlives a start that fails and drops its surface.
+    health: Option<super::gpu::DeviceHealth>,
     focused: bool,
     occluded: bool,
     #[cfg(not(target_arch = "wasm32"))]
@@ -1376,7 +1404,16 @@ struct App<G, F> {
 }
 
 impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F> {
+    /// Reports an error the shell cannot recover from and ends the app. On iOS, which does not let
+    /// an app exit, it stays open without drawing and an alert says so.
     fn fail(&mut self, event_loop: &ActiveEventLoop, error: Error) {
+        if !self.lifecycle.stop() {
+            return;
+        }
+        let error = match &self.health {
+            Some(health) => health.explain(error),
+            None => error,
+        };
         #[cfg(target_arch = "wasm32")]
         {
             report(&error);
@@ -1390,6 +1427,17 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
                 live.startup.stage_b_failed(&error, true);
             }
             live.runtime.shell_failed(&error);
+            #[cfg(target_os = "ios")]
+            live.runtime.set_audio_suspended(true);
+        }
+        // The opening may already play before the game is live.
+        #[cfg(target_os = "ios")]
+        if let Some(started) = &mut self.started {
+            started.runtime.set_audio_suspended(true);
+        }
+        #[cfg(target_os = "ios")]
+        if let Some(window) = &self.window {
+            amper_platform::ios::show_stopped(window, &error.to_string());
         }
         self.error = Some(error);
         event_loop.exit();
@@ -1417,6 +1465,8 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
         let mut menu_first = false;
         #[cfg(not(target_arch = "wasm32"))]
         let muted = settings.audio.mute_unfocused && !self.focused;
+        #[cfg(not(target_arch = "wasm32"))]
+        let keep_pixels = self.config.keep_model_pixels;
         #[cfg(all(feature = "capture", not(target_arch = "wasm32")))]
         {
             let gain = (self.config.intro == crate::Intro::Amperhall && !self.skip_intro)
@@ -1441,6 +1491,10 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
             make,
             #[cfg(not(target_arch = "wasm32"))]
             |cx| {
+                if !keep_pixels {
+                    let support = crate::render::texture_support(&surface.gpu.device);
+                    cx.assets.set_texture_support(support);
+                }
                 if let Some(frame) = first {
                     // Android starts the sting with the animation after blocking setup.
                     let silent = muted || self.skip_intro || cfg!(target_os = "android");
@@ -1523,6 +1577,7 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
                     return Ok(());
                 };
                 let mut surface = ready?;
+                self.health = Some(surface.gpu.health.clone());
                 #[cfg(target_arch = "wasm32")]
                 {
                     if let Some(loss) = &self.context_loss {
@@ -1908,7 +1963,7 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
             self.sync_page_focus();
         }
         // A backgrounded app draws nothing until `resumed` rebuilds its surface.
-        if self.lifecycle.is_suspended() {
+        if !self.lifecycle.draws() {
             return Ok(());
         }
         #[cfg(target_os = "windows")]
@@ -2028,6 +2083,15 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
             #[cfg(not(target_arch = "wasm32"))]
             if let Some(voice) = self.sting.take() {
                 live.runtime.audio_mut().stop(voice, 0.15);
+            }
+        }
+        // Winit drops a resize that comes while the activity is paused, as when the screen is split.
+        #[cfg(target_os = "android")]
+        {
+            let size = display::drawable_size(window);
+            if size != live.surface.size && !size.contains(&0) {
+                live.discard_image();
+                live.surface.resize(size, window);
             }
         }
         // A lost device draws nothing and cannot be revived. Stop with its message.
@@ -2263,6 +2327,7 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
             &mut live.clock,
             &mut self.traces.borrow_mut(),
             FrameOptions {
+                applied_display: Some(live.confirm.applied()),
                 script: None,
                 recorder: None,
                 ui_format: live.surface.format(),
@@ -2571,7 +2636,7 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
         // Minimized, or showing a display the player has not kept: look again later.
         if self.window_status.minimized
             || live.runtime.menu_display.is_some()
-            || live.confirm.remaining(Instant::now()).is_some()
+            || live.confirm.on_trial()
             || live.confirm.recovering()
             || live.window_size.waiting()
         {
@@ -2587,8 +2652,16 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
             return;
         }
         let position = window.outer_position().ok().map(Into::into);
+        let chosen = self
+            .window_session
+            .as_ref()
+            .expect("open window")
+            .borrow()
+            .confirmed
+            .chosen_display(display);
         if placement.record(
             display,
+            chosen.resolution.map(|mode| [mode.width, mode.height]),
             window.inner_size().into(),
             position,
             window.is_maximized(),
@@ -2721,7 +2794,6 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
                     live.runtime.display_mut(),
                     #[cfg(target_arch = "wasm32")]
                     &self.fullscreen,
-                    #[cfg(not(target_arch = "wasm32"))]
                     None,
                 );
                 #[cfg(not(target_arch = "wasm32"))]
@@ -2807,6 +2879,9 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> Applicat
     for App<G, F>
 {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.lifecycle.is_stopped() {
+            return;
+        }
         // A resume after a suspend rebuilds the surface and never re-runs game init.
         if self.lifecycle.is_suspended() {
             self.resume_live(event_loop);
@@ -2891,15 +2966,19 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> Applicat
             &mut status,
             #[cfg(target_arch = "wasm32")]
             &self.fullscreen,
+            #[cfg(target_arch = "wasm32")]
+            None,
             #[cfg(not(target_arch = "wasm32"))]
             self.placement.borrow().place(),
         );
         #[cfg(not(target_arch = "wasm32"))]
         let (fitted, placed) = fitted;
-        let save_fitted = fitted.display != requested;
-        if save_fitted {
-            self.settings.as_mut().expect("initial settings").display = fitted.display.clone();
-        }
+        let settings = self.settings.as_mut().expect("initial settings");
+        let session = WindowSession::open(self.config.settings_key, &requested, &fitted.display);
+        settings.display = fitted.display.clone();
+        // The file gets the name and index of the chosen output, but never a substitute for it.
+        let save_output = session.borrow().confirmed.chosen_display(&fitted.display) != requested;
+        self.window_session = Some(session);
         let settings = fitted.display.clone();
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -2926,7 +3005,7 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> Applicat
         self.start_surface(event_loop, window);
         // A first-run window correction must not persist High before the native
         // adapter has selected the initial quality.
-        if save_fitted
+        if save_output
             && let Some(settings) = &self.settings
             && let Err(error) = settings.save(self.config.settings_key)
         {
@@ -2935,6 +3014,9 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> Applicat
     }
 
     fn memory_warning(&mut self, _: &ActiveEventLoop) {
+        if self.lifecycle.is_stopped() {
+            return;
+        }
         if let Some(live) = &mut self.live {
             // The event loop never delivers this while a frame is being recorded.
             live.runtime
@@ -3025,6 +3107,9 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> Applicat
         id: WindowId,
         #[cfg_attr(target_arch = "wasm32", allow(unused_mut))] mut event: WindowEvent,
     ) {
+        if self.lifecycle.is_stopped() {
+            return;
+        }
         let Some(window) = self
             .window
             .as_ref()
@@ -3159,7 +3244,8 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> Applicat
                 WindowEvent::ScaleFactorChanged {
                     inner_size_writer, ..
                 } => {
-                    if let Some([width, height]) = window_size.scale_changed(Instant::now())
+                    if let Some([width, height]) =
+                        window_size.scale_changed(window.is_maximized(), Instant::now())
                         && let Err(error) = inner_size_writer
                             .request_inner_size(winit::dpi::PhysicalSize::new(width, height))
                     {
@@ -3289,7 +3375,7 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> Applicat
 
     #[cfg(not(target_arch = "wasm32"))]
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        if self.lifecycle.is_suspended() {
+        if !self.lifecycle.draws() {
             event_loop.set_control_flow(ControlFlow::Wait);
             return;
         }
@@ -3708,11 +3794,22 @@ fn attributes(config: &AppConfig, _display: &DisplaySettings) -> Result<WindowAt
 #[cfg(not(target_arch = "wasm32"))]
 fn trace_capacity() -> usize {
     const CAPACITY: usize = 32_768;
-    if cfg!(feature = "dev") || std::env::args_os().any(|arg| arg == "--trace") {
+    let trace = trace_requested(std::env::args_os(), std::env::var_os("AMPER_TRACE"));
+    if cfg!(feature = "dev") || trace {
         CAPACITY
     } else {
         0
     }
+}
+
+/// Whether the command line or a nonempty `AMPER_TRACE` asks for frame tracing.
+/// Android starts a game without arguments, so only the variable works there.
+#[cfg(not(target_arch = "wasm32"))]
+fn trace_requested(
+    mut args: impl Iterator<Item = std::ffi::OsString>,
+    variable: Option<std::ffi::OsString>,
+) -> bool {
+    variable.is_some_and(|value| !value.is_empty()) || args.any(|arg| arg == "--trace")
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -3891,6 +3988,18 @@ fn report(error: &Error) {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tracing_needs_the_argument_or_a_nonempty_variable() {
+        let requested = |args: &[&str], variable: Option<&str>| {
+            trace_requested(args.iter().map(Into::into), variable.map(Into::into))
+        };
+        assert!(!requested(&["game"], None));
+        assert!(!requested(&["game", "--traced"], Some("")));
+        assert!(requested(&["game", "--trace"], None));
+        assert!(requested(&["game"], Some("1")));
+        assert!(requested(&[], Some("1")), "no arguments, as on Android");
+    }
 
     #[test]
     fn worker_poll_distinguishes_pending_error_disconnect_and_fxc_stall() {

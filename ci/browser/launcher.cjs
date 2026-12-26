@@ -54,8 +54,12 @@ async function check(browser, name, snapshot, site, client = false) {
         const url = "http://localhost/?keep=1" + (name === "forced" ? "&amper-backend=webgl2" : "") + hash;
         await page.goto(url);
         if (name === "lost") {
-            await page.waitForFunction(() => window.amper?.capabilities?.tier === "high");
-            await page.evaluate(() => window.testDevice.destroy());
+            const high = () => page.waitForFunction(() => window.amper?.capabilities?.tier === "high");
+            await high();
+            // The first loss reloads the page on WebGPU, a second one at once falls back.
+            await Promise.all([page.waitForEvent("load"), page.evaluate(() => { window.testDevice.destroy(); })]);
+            await high();
+            await page.evaluate(() => { window.testDevice.destroy(); });
         }
         await page.waitForFunction(tier => window.amper?.capabilities?.tier === tier, snapshot.tier);
         const json = await page.evaluate(() => JSON.stringify(window.amper.capabilities));
@@ -63,6 +67,7 @@ async function check(browser, name, snapshot, site, client = false) {
         assert(logs.includes(json));
         assert.equal(page.url(), url);
         const retry = ["reject", "lost", "render", "shell"].includes(name);
+        if (name === "lost") assert.equal(downloads.shift(), "webgpu");
         assert.deepEqual(downloads, snapshot.backend === "none" ? [] : retry ? ["webgpu", "webgl2"] : [snapshot.backend]);
         if (snapshot.backend === "none") {
             const alert = page.getByRole("alert");

@@ -37,8 +37,9 @@
    `scene.with_motion_id` ([Animated motion](animated-motion.md)). Call
    `cx.scene.cut_camera()` on the first frame after cuts and teleports.
    This clears motion, temporal anti-aliasing, ambient occlusion and volumetric
-   fog history even when the resolution stays the same. A cut during a debug
-   view also clears history before the next normal frame.
+   fog history even when the resolution stays the same, but automatic exposure
+   goes on adapting from the shot before. A cut during a debug view also clears
+   history before the next normal frame.
    Rigid transforms and skinned poses supply object motion. Custom
    vertex offsets and transparent layers have no separate
    vectors and use the opaque surface behind them.
@@ -48,6 +49,8 @@
 6. Read `renderer.camera_texture_bytes()` after a frame to check the extra
    texture budget. WebGL2 caps focus blur at six samples, skips motion blur
    and uses FXAA without jitter when you request TAA.
+   When more animated characters need a larger pose texture, the browser shell
+   frees the old texture after submitting the frame.
 
 ## Tune a shot
 

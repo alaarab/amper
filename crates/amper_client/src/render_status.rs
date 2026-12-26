@@ -298,8 +298,9 @@ impl RenderStatus {
         asked && !queued
     }
 
-    /// Bytes of models one frame may upload, 8 MiB unless set. A model is uploaded whole, so one
-    /// larger than this has a frame to itself.
+    /// Bytes of models one frame may upload, 8 MiB unless set. A model larger than this, and than
+    /// 4 MiB, is uploaded over several frames: its textures in steps, then its meshes in one
+    /// piece. It is neither drawn nor [`uploaded`](Self::uploaded) before the last of them.
     ///
     /// It covers [`upload_model`](Self::upload_model) and what the main scene draws: a model that
     /// no longer fits is drawn from a later frame on. Static worlds and render targets upload at

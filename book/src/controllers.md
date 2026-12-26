@@ -77,6 +77,10 @@ ui.push(screen);
 4. Defaults may intentionally use both signals from a trigger. Rebinding treats its button and axis as one control. Dispatch UI Back before raw capture. Consume that press. Call `panel.cancel_capture()` on focus loss or pad removal. While `panel.listening()`, route new physical presses to `panel.key(code, &mut input)` or `panel.pad(button, &mut input)`. Set `panel.family` from the assigned device. Call `panel.snapshot(&current, &previous, &mut input)` for that player only. It captures sticks and triggers when they cross half travel. Use Axis direction before binding a scalar key to a movement axis. Skip the press that opened capture. Use `panel.capture` for mouse buttons and chords. Escape cancels capture. Conflicts leave the previous binding intact.
 5. Call `panel.refresh(&mut ui, &input)` after changes. Cycle slots to add an alternative binding. Restore defaults resets this player's map. Discard or Back restores the settings from when the panel opened. Save and close commits them. Keep the panel open if writing to storage fails.
 
+When an update takes all of an action's saved keys, restoring the profile gives the action its
+free keyboard and mouse defaults back even if it still has a gamepad button. Gamepad bindings
+recover the same way. A device class the player cleared stays empty.
+
 ## Recognize touches
 
 1. Choose one gesture API for each interaction. The frame list from `Input::gestures` also reports single taps and pinches. Keep an `amper_input::gestures::Recognizer::default()`. Forward free touches to `feed(id, phase, logical_position, seconds, emit)`. Use logical pixels and a monotonic clock.

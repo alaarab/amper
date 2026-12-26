@@ -227,7 +227,7 @@ impl<G: Game> Capture<G> {
         self.oldest = (self.oldest + 1) % STAGING_SLOTS;
         self.queued -= 1;
         self.staging[slot]
-            .read(&self.headless.offscreen()?.gpu.device)
+            .read(&self.headless.offscreen()?.gpu)
             .map(Some)
     }
 }

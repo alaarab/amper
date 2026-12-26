@@ -105,6 +105,11 @@ presentation. The frame path reuses pre-sized storage.
 | `light` | A point light with `intensity`, `radius` (or `radius_meters`), `height`, `color` and optional `seconds`. Legacy light layers without intensity draw a billboard glow. Point lights affect the renderer's default material and opt-in game materials. |
 | `shake` | The loader accepts legacy camera trauma metadata. Camera kick remains presenter-owned. |
 
+When a mesh uses `boxes`, each box names a slot in that layer's `materials`.
+`Vfx::load_recipes` skips boxes with unknown names and logs one warning per
+recipe and material name, including across reloads. The other boxes and
+recipes still load. A mesh with an `asset` ignores `boxes`.
+
 Except with `alpha_over`, a mesh pixel darker than about `#2B2B2B` takes
 the layer tint. The shader checks the brightest channel after texture and
 vertex colour multiplication against 0.024 in linear RGB. If the tint is

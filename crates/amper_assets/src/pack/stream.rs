@@ -10,12 +10,13 @@ use super::{
 };
 use crate::compression::FrameDecode;
 use crate::texture::{MipHeader, MipIndex, validate_dfd};
-use crate::{Mip, Model, Texture, TextureLayout};
+use crate::{Mip, Model, Texture, TextureLayout, TextureSupport};
 
 /// Incremental pack decoder. Push downloaded bytes and advance at most one decode unit at a time.
 #[derive(Default)]
 pub struct ZpakStream {
     input: Input,
+    // Geometry and texture levels never decode at the same time.
     frame: Option<FrameDecode>,
     model: Option<Model>,
     entries: Vec<TextureEntry>,
@@ -24,6 +25,7 @@ pub struct ZpakStream {
     texture_header: Option<TextureHeader>,
     texture: Option<TextureState>,
     mips: Vec<Mip>,
+    support: Option<TextureSupport>,
 }
 
 /// What is known about the pack's total length before its bytes arrive.
@@ -156,6 +158,8 @@ struct TextureState {
     start: usize,
     end: usize,
     index: MipIndex,
+    /// Larger levels are stepped over.
+    first: usize,
 }
 
 /// Progress reported by one call to [`ZpakStream::advance`].
@@ -209,6 +213,12 @@ impl ZpakStream {
         }
     }
 
+    /// Leaves out the levels such a device never uses, without unpacking them, and converts a
+    /// texture it cannot take as [`Texture::to_rgba8_half`] does. For a reader of whole models.
+    pub(crate) fn set_support(&mut self, support: Option<TextureSupport>) {
+        self.support = support;
+    }
+
     /// Appends the next contiguous chunk of pack bytes.
     ///
     /// # Errors
@@ -247,12 +257,13 @@ impl ZpakStream {
         self.input.needed
     }
 
-    /// Source payload still owned by the decoder, including the active zstd model frame.
+    /// Source payload still owned by the decoder, including the active model or texture frame.
     pub fn source_capacity(&self) -> usize {
         self.input.bytes.capacity() + self.frame.as_ref().map_or(0, FrameDecode::source_capacity)
     }
 
-    /// Decoded payload of the next mip when its full encoded input is available.
+    /// Decoded bytes to reserve before starting the next mip. Keep the reservation across
+    /// [`PackStep::Decoding`] until [`PackStep::Mip`] delivers the level.
     pub fn next_mip_bytes(&self) -> Option<usize> {
         let state = self.texture.as_ref()?;
         let level = state.index.len().checked_sub(self.mips.len() + 1)?;
@@ -374,35 +385,61 @@ impl ZpakStream {
             let TextureHeader {
                 start, end, index, ..
             } = self.texture_header.take().expect("parsed texture header");
+            let index = index.expect("parsed texture index");
             self.texture = Some(TextureState {
                 start,
                 end,
-                index: index.expect("parsed texture index"),
+                first: self
+                    .support
+                    .map_or(0, |support| support.first_level(index.layout())),
+                index,
             });
             self.offset = end;
             return Ok(PackStep::Decoding);
         }
         let state = self.texture.as_ref().expect("indexed texture");
-        if self.mips.len() < state.index.len() {
+        if self.mips.len() < state.index.len() - state.first {
             let level = state.index.len() - self.mips.len() - 1;
-            let (range, _) = state.index.level_range(level);
+            let (range, decoded) = state.index.level_range(level);
             let range = state.start + range.start..state.start + range.end;
-            if self.input.position() != range.start {
-                self.input.skip(range.start);
-                return Ok(self.input.wait_step());
+            if self.frame.is_none() {
+                if self.input.position() > range.start {
+                    return Err("invalid APAK texture frame".into());
+                }
+                if self.input.position() != range.start {
+                    self.input.skip(range.start);
+                    return Ok(self.input.wait_step());
+                }
+                if !self.input.available(range.end) {
+                    return Ok(PackStep::NeedBytes);
+                }
+                if decoded > crate::compression::STEP && state.index.is_supercompressed() {
+                    self.frame = Some(FrameDecode::new(self.input.take(range.clone()), decoded)?);
+                }
             }
-            if !self.input.available(range.end) {
-                return Ok(PackStep::NeedBytes);
-            }
-            let mip = state
-                .index
-                .read_level(level, self.input.slice(range.clone()))?;
-            self.input.discard(range.end);
+            let layout = state.index.layout();
+            let mip = if let Some(frame) = &mut self.frame {
+                let Some(bytes) = frame.advance()? else {
+                    return Ok(PackStep::Decoding);
+                };
+                self.frame = None;
+                Mip {
+                    width: (layout.width >> level).max(1),
+                    height: (layout.height >> level).max(1),
+                    bytes,
+                }
+            } else {
+                let mip = state
+                    .index
+                    .read_level(level, self.input.slice(range.clone()))?;
+                self.input.discard(range.end);
+                mip
+            };
             self.mips.push(mip);
             return Ok(PackStep::Mip {
                 texture: texture as u32,
                 level: level as u32,
-                layout: state.index.layout(),
+                layout,
                 mip: self.mips.last().expect("appended mip"),
             });
         }
@@ -410,12 +447,23 @@ impl ZpakStream {
             return Ok(self.input.wait_step());
         }
         self.mips.reverse();
-        model.textures.push(Texture {
+        let mut texture = Texture {
             name: entry.name.clone(),
             usage: entry.usage,
             format: state.index.layout().format,
             mips: std::mem::take(&mut self.mips),
-        });
+        };
+        if self
+            .support
+            .is_some_and(|support| !support.takes(texture.format))
+        {
+            texture = if state.first == 0 {
+                texture.to_rgba8_half()?
+            } else {
+                texture.to_rgba8_full()?
+            };
+        }
+        model.textures.push(texture);
         self.texture = None;
         Ok(PackStep::Texture)
     }

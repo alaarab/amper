@@ -6,6 +6,7 @@ use serde::Deserialize;
 
 use crate::{
     Pose, Skeleton,
+    body::Evaluation,
     pose::{rotation_delta, shortest},
 };
 
@@ -332,7 +333,7 @@ pub(crate) fn point(matrix: Mat4) -> Vec3 {
     matrix.w_axis.truncate()
 }
 
-fn rotation(matrix: Mat4) -> Quat {
+pub(crate) fn rotation(matrix: Mat4) -> Quat {
     matrix.to_scale_rotation_translation().1.normalize()
 }
 
@@ -492,6 +493,16 @@ pub(crate) struct FootLocks {
     hip_height: f32,
 }
 
+/// One leg's transforms before foot placement moves it.
+struct Stance {
+    /// The rotation above the hip.
+    parent: Quat,
+    hip: Mat4,
+    knee: Mat4,
+    ankle: Mat4,
+    toe: Mat4,
+}
+
 struct Swing {
     from: Vec3,
     to: Vec3,
@@ -531,16 +542,13 @@ pub(crate) struct Step {
 
 impl FootLocks {
     /// Returns 0 for left or 1 for right, preferring the sole planted foot. On a tie the right
-    /// toe must be over 2 mm lower to win.
-    ///
-    /// # Panics
-    /// Panics if a tie requires a toe index outside `global`.
-    pub fn planted(&self, feet: &Feet, global: &[Mat4]) -> usize {
+    /// toe must be over 2 mm lower to win: only then does it ask for the height of both toes.
+    pub fn planted(&self, toe_heights: impl FnOnce() -> [f32; 2]) -> usize {
         match (self.legs[0].lock.planted, self.legs[1].lock.planted) {
             (true, false) => 0,
             (false, true) => 1,
             _ => {
-                let [left, right] = feet.legs.map(|leg| point(global[leg.toe]).y);
+                let [left, right] = toe_heights();
                 usize::from(right + 0.002 < left)
             }
         }
@@ -567,7 +575,13 @@ impl FootLocks {
         self.legs.each_ref().map(|leg| leg.lock.weight())
     }
 
-    fn support_contacts(&mut self, feet: &Feet, global: &[Mat4], step: &Step) -> [bool; 2] {
+    fn support_contacts(
+        &mut self,
+        feet: &Feet,
+        body: &mut Evaluation<'_>,
+        step: &Step,
+    ) -> [bool; 2] {
+        let mut toe_heights = || feet.legs.map(|leg| point(body.global(leg.toe)).y);
         if let Some(pivot) = &step.pivot {
             if self.swing.is_none() && self.have_feet {
                 let origin = point(step.root);
@@ -602,7 +616,7 @@ impl FootLocks {
             }
             self.settle = 0.13_f32.max(step.ease);
         } else if self.was_moving && self.support.is_none() {
-            self.support = Some(self.planted(feet, global));
+            self.support = Some(self.planted(&mut toe_heights));
             self.settle = 0.13_f32.max(step.ease);
         } else {
             self.settle -= step.dt;
@@ -613,7 +627,7 @@ impl FootLocks {
         // During idle the settled stance remains available for a turn command.
         // The free leg starts its step only once the new heading is commanded.
         if self.settle <= 0.0 {
-            let [left, right] = feet.legs.map(|leg| point(global[leg.toe]).y);
+            let [left, right] = toe_heights();
             let [displayed_left, displayed_right] = self.legs.each_ref().map(|leg| leg.toe.y);
             // A foot still descending from a turn cannot take over as support.
             let lower = if self.have_feet && (displayed_left - displayed_right).abs() > 0.08 {
@@ -628,14 +642,7 @@ impl FootLocks {
         [self.support == Some(0), self.support == Some(1)]
     }
 
-    pub(crate) fn apply(
-        &mut self,
-        feet: &Feet,
-        skeleton: &Skeleton,
-        pose: &mut Pose,
-        global: &mut [Mat4],
-        step: Step,
-    ) {
+    pub(crate) fn apply(&mut self, feet: &Feet, body: &mut Evaluation<'_>, step: Step) {
         let speed = step.velocity.length();
         let moving = speed > 0.3;
         // Keep the feet that land during a stop planted as the take hands
@@ -652,10 +659,10 @@ impl FootLocks {
             self.settle = 0.0;
             step.contacts
         } else {
-            self.support_contacts(feet, global, &step)
+            self.support_contacts(feet, body, &step)
         };
-        let center = point(global[feet.pelvis]);
-        let authored = feet.legs.map(|leg| point(global[leg.ankle]));
+        let center = point(body.global(feet.pelvis));
+        let authored = feet.legs.map(|leg| point(body.global(leg.ankle)));
         let travel = step.velocity.normalize_or_zero();
 
         let desired_yaw = step.warp;
@@ -679,16 +686,26 @@ impl FootLocks {
         let model_turn = Quat::from_rotation_y(step.yaw);
         let world_scale = step.root.y_axis.truncate().length();
         let drop_limit = feet.limits.drop * world_scale;
-        let parent_rotation = |index: usize, global: &[Mat4]| {
-            rotation(skeleton.parents[index].map_or(step.root, |parent| global[parent]))
-        };
-        if self.warp_yaw.abs() > 0.0008 {
-            let aimed = rotation(global[feet.torso]);
-            let parent = parent_rotation(feet.pelvis, global);
-            pose.rotations[feet.pelvis] =
-                parent.conjugate() * yaw * parent * pose.rotations[feet.pelvis];
-            skeleton.globals(pose, step.root, global);
-            pose.rotations[feet.torso] = parent_rotation(feet.torso, global).conjugate() * aimed;
+        // The torso keeps its heading when the pelvis turns.
+        let torso = (self.warp_yaw.abs() > 0.0008).then(|| {
+            let aimed = rotation(body.global(feet.torso));
+            let parent = rotation(body.parent(feet.pelvis));
+            let turned = parent.conjugate() * yaw * parent * body.pose().rotations[feet.pelvis];
+            body.set_rotation(feet.pelvis, turned);
+            rotation(body.parent(feet.torso)).conjugate() * aimed
+        });
+        // The legs as they stand below the turned pelvis. Everything after works from these, not
+        // from what it writes itself.
+        let pelvis_parent = body.parent(feet.pelvis);
+        let stance = feet.legs.map(|leg| Stance {
+            parent: rotation(body.parent(leg.hip)),
+            hip: body.global(leg.hip),
+            knee: body.global(leg.knee),
+            ankle: body.global(leg.ankle),
+            toe: body.global(leg.toe),
+        });
+        if let Some(torso) = torso {
+            body.set_rotation(feet.torso, torso);
         }
         let starting = moving && !self.was_moving && self.have_feet;
         let roll = step
@@ -709,11 +726,11 @@ impl FootLocks {
         if let Some(swing) = &mut self.swing {
             swing.age += step.dt;
         }
-        for (side, leg) in feet.legs.iter().enumerate() {
+        for (side, leg) in stance.iter().enumerate() {
             let state = &mut self.legs[side];
-            let hip = point(global[leg.hip]);
-            let knee = point(global[leg.knee]);
-            let ankle = point(global[leg.ankle]);
+            let hip = point(leg.hip);
+            let knee = point(leg.knee);
+            let ankle = point(leg.ankle);
             let reach = hip.distance(knee) + knee.distance(ankle);
             // Redirect the stride around each leg's neutral stance. Keep easing
             // the redirection when a transition turns off the orientation warp.
@@ -722,10 +739,10 @@ impl FootLocks {
             let free = center + offset + travel * ((self.stride - 1.0) * offset.dot(travel));
             // Contact intervals select the stance. A height check prevents grabbing a
             // foot during the airborne part of a transition into that interval.
-            let toe = point(global[leg.toe]);
+            let toe = point(leg.toe);
             let airborne = toe.y > step.ground[side] + 0.08 * world_scale;
             let was_grounded = state.toe.y <= step.ground[side] + 0.08 * world_scale;
-            let ankle_rotation = rotation(global[leg.ankle]);
+            let ankle_rotation = rotation(leg.ankle);
             let toe_offset = toe - ankle;
             let contact = if self.stopped {
                 !airborne || state.lock.planted || contacts[side]
@@ -852,7 +869,6 @@ impl FootLocks {
             drop.min(drop_limit),
             ((if drop > self.drop { 3.5_f32 } else { 1.5 }) * step.dt).min(0.040) * world_scale,
         );
-        let parent = skeleton.parents[feet.pelvis].map_or(step.root, |node| global[node]);
         let raw_height = center.y - point(step.root).y;
         let wanted_height = raw_height - self.drop;
         // The clip and reach correction both move the pelvis. Limit their
@@ -863,17 +879,21 @@ impl FootLocks {
             wanted_height
         };
         let pelvis_drop = raw_height - self.hip_height;
-        pose.translations[feet.pelvis] -= parent.inverse().transform_vector3(Vec3::Y * pelvis_drop);
+        let lowered = body.pose().translations[feet.pelvis]
+            - pelvis_parent
+                .inverse()
+                .transform_vector3(Vec3::Y * pelvis_drop);
+        body.set_translation(feet.pelvis, lowered);
 
         let forward = Quat::from_rotation_y(step.yaw) * Vec3::Z;
-        for (side, leg) in feet.legs.iter().enumerate() {
+        for (side, (leg, stance)) in feet.legs.iter().zip(&stance).enumerate() {
             let lower = Vec3::Y * pelvis_drop;
-            let hip = point(global[leg.hip]) - lower;
-            let knee = point(global[leg.knee]) - lower;
-            let ankle = point(global[leg.ankle]) - lower;
+            let hip = point(stance.hip) - lower;
+            let knee = point(stance.knee) - lower;
+            let ankle = point(stance.ankle) - lower;
             let lengths = [hip.distance(knee), knee.distance(ankle)];
-            let old_hip = rotation(global[leg.hip]);
-            let old_knee = rotation(global[leg.knee]);
+            let old_hip = rotation(stance.hip);
+            let old_knee = rotation(stance.knee);
             let mut hip_rotation = old_hip;
             let mut knee_rotation = old_knee;
             if goals[side].distance_squared(ankle) > 0.00000025
@@ -898,16 +918,15 @@ impl FootLocks {
             }
             let state = &mut self.legs[side];
             let ankle_rotation = swing_rotations[side].unwrap_or(roll_rotations[side]);
-            let parent = parent_rotation(leg.hip, global);
             let solved = [
-                parent.conjugate() * hip_rotation,
+                stance.parent.conjugate() * hip_rotation,
                 hip_rotation.conjugate() * knee_rotation,
                 knee_rotation.conjugate() * ankle_rotation,
             ];
             // Match the unlocked ankle's orientation to the animated pose only to the
             // degree the leg is corrected. With no correction these reduce to the clip.
             for (i, node) in [leg.hip, leg.knee, leg.ankle].into_iter().enumerate() {
-                let authored = pose.rotations[node];
+                let authored = body.pose().rotations[node];
                 let wanted = authored.conjugate() * solved[i];
                 let angle = rotation_delta(state.correction[i], wanted).length();
                 let correction_rate = if self.swing.is_some() { 1400.0 } else { 900.0 };
@@ -941,14 +960,14 @@ impl FootLocks {
                 }
                 state.correction[i] = next;
                 state.displayed[i] = output;
-                pose.rotations[node] = output;
+                body.set_rotation(node, output);
             }
         }
-        skeleton.globals(pose, step.root, global);
         for (leg, state) in feet.legs.iter().zip(&mut self.legs) {
-            state.ankle = point(global[leg.ankle]);
-            state.toe = point(global[leg.toe]);
-            state.rotation = rotation(global[leg.ankle]);
+            let ankle = body.global(leg.ankle);
+            state.ankle = point(ankle);
+            state.toe = point(body.global(leg.toe));
+            state.rotation = rotation(ankle);
         }
         self.have_feet = true;
         self.was_moving = moving;

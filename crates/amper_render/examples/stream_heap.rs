@@ -38,7 +38,7 @@ fn main() -> Result<(), amper_client_core::Error> {
                 None => (false, path.as_str()),
             };
             let stream = Some(ZpakStream::default());
-            Ok((File::open(path)?, stream, None, None, whole))
+            Ok((File::open(path)?, stream, None, None, whole, None))
         })
         .collect::<Result<Vec<_>, amper_client_core::Error>>()?;
     let streamed = streams.iter().filter(|stream| !stream.4).count();
@@ -104,7 +104,9 @@ fn main() -> Result<(), amper_client_core::Error> {
     };
     loop {
         let mut done = true;
-        for (i, (file, stream, geometry, source_lease, whole)) in streams.iter_mut().enumerate() {
+        for (i, (file, stream, geometry, source_lease, whole, mip_lease)) in
+            streams.iter_mut().enumerate()
+        {
             let Some(pack) = stream else { continue };
             done = false;
             let id = ModelId(u32::try_from(i)?);
@@ -135,14 +137,12 @@ fn main() -> Result<(), amper_client_core::Error> {
                         break;
                     }
                 }
-                let lease = if let Some(bytes) = pack.next_mip_bytes().filter(|_| !*whole) {
+                if let Some(bytes) = pack.next_mip_bytes().filter(|_| !*whole) {
                     let Some(lease) = decode_budget.try_reserve(bytes) else {
                         break;
                     };
-                    Some(lease)
-                } else {
-                    None
-                };
+                    *mip_lease = Some(lease);
+                }
                 let event = match pack.advance()? {
                     PackStep::NeedBytes => {
                         drop(source_lease.take());
@@ -182,7 +182,7 @@ fn main() -> Result<(), amper_client_core::Error> {
                         level,
                         layout,
                         mip: pack.take_mip().unwrap(),
-                        lease,
+                        lease: mip_lease.take(),
                     },
                     PackStep::Complete => {
                         if file.read(&mut [0])? != 0 {
