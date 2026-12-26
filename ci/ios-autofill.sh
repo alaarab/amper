@@ -64,7 +64,7 @@ failed=0
 for name in "${names[@]}"; do
   mkdir -p "$out/$name"
   xcrun simctl install "$udid" "$work/$name.app"
-  for test in ${AUTOFILL_TESTS:-testMargins testFillFromTheUsername testFillFromThePassword testFillNewAccount}; do
+  for test in ${AUTOFILL_TESTS:-testMargins testFillFromTheUsername testFillFromThePassword testFillNewAccount testTapBesideKeyboard}; do
     if ! check "$test" "$out/$name"; then
       echo "$name $test: FAILED"
       [ "$name" != this ] || failed=1
