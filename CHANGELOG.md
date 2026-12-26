@@ -97,6 +97,8 @@ change a JSON key.
 - On Windows, macOS and Linux sound returns after the last sound device was unplugged or switched off, for example a
   monitor that slept, and after a device that another program held becomes free. The game stayed silent until it was
   started again. Loops and music go on from their place, and one-shots asked for during the silence are skipped.
+- One-shots played on a rig while the window is minimized no longer fill the voices and sound all at once when it is
+  shown again.
 - Returning to the visible quality while a confirmed change waits now starts a trial that can expire.
 - Selecting presets in quick succession now applies the last preset's quality settings.
 - Render scale stays at its current value until the new quality takes effect.

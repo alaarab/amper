@@ -260,6 +260,39 @@ fn a_rig_cue_starts_at_its_real_gain_and_pan() {
     assert_eq!(on_rig.active_voices(Bus::Master), 0);
 }
 
+#[test]
+fn rig_cues_played_while_minimized_do_not_sound_together_afterwards() {
+    let mut audio = rendered(
+        4,
+        br#"{
+            "hit":{"files":["half.wav"],"bus":"sfx","limit":4},
+            "engine":{"files":["silent.wav"],"bus":"voice","loop":true}
+        }"#,
+    );
+    let rig = Emit::Rig(RigId(1));
+    let engine = play(&mut audio, "engine", rig);
+    // A minimized window presents, but has no spatial update to start them. Each cue lasts 5 ms.
+    for index in 1..=20 {
+        frame(&mut audio, f64::from(index) * 0.1);
+        play(&mut audio, "hit", rig);
+        assert!(audio.active_voices(Bus::Sfx) <= 3, "the cues pile up");
+    }
+    frame(&mut audio, 2.5);
+    let now = FrameTime {
+        index: 1,
+        now: 2.5,
+        ..FrameTime::default()
+    };
+    audio.update_spatial(now, Vec3::ZERO.into(), &RigAt(Vec3::ZERO), &[]);
+    assert_eq!(audio.active_voices(Bus::Sfx), 0);
+    assert!(render(&mut audio).iter().all(|&sample| sample == 0.0));
+    // The loop still runs, and a cue of a visible frame starts as usual.
+    assert!(audio.voice_mix(engine).is_some());
+    play(&mut audio, "hit", rig);
+    audio.update_spatial(now, Vec3::ZERO.into(), &RigAt(Vec3::ZERO), &[]);
+    assert!(render(&mut audio).iter().any(|&sample| sample != 0.0));
+}
+
 fn load(audio: &mut Audio, document: &[u8]) {
     audio
         .load_bank(&DataPath::from_bytes("bank.json", document, 0))

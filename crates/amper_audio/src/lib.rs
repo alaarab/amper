@@ -684,6 +684,10 @@ const DECODE_BUDGET_MS: f64 = 3.0;
 #[cfg(target_arch = "wasm32")]
 const RESUME_RETRY: f64 = 1.0;
 
+/// Seconds a one-shot on a rig waits beyond its own length for the update that starts it. A cue played after a frame's
+/// update waits for the next frame.
+const UNPLACED_GRACE: f64 = 0.25;
+
 /// An audio device being opened on its own thread, from [`Audio::open_output`].
 #[cfg(not(target_arch = "wasm32"))]
 pub struct OpeningOutput {
@@ -2262,7 +2266,11 @@ impl Audio {
         let output = &self.output;
         self.voices.retain(|voice| {
             if voice.pending.is_some() {
-                true
+                // A loop waits for the output or its first update. A one-shot that no update started in time is over:
+                // the window is minimized, and it must not sound late with all the others.
+                voice
+                    .ends_at
+                    .is_none_or(|end| end + UNPLACED_GRACE > self.now)
             } else if let Some(output) = output {
                 !output.finished(voice.bus, voice.handle)
             } else {
