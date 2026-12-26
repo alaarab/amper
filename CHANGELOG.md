@@ -5,6 +5,14 @@ All notable changes to Amper are recorded here. The format follows
 follow semantic versioning yet: one release may rename a method, add a field or
 change a JSON key.
 
+## [Unreleased]
+
+### Changed
+
+- The final picture and the overlays, UI included, are drawn in one render pass. On a phone this saves writing the whole
+  window to memory and reading it back in every frame. The picture is the same. With `RenderSetup::profile_passes` or
+  the live profiler they keep a pass each, so that both still have a time.
+
 ## [0.3.26] - 2026-12-26
 
 Two repairs for iPhone and iPad since 0.3.25. Nothing else changed.
