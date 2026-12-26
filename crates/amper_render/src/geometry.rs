@@ -3620,7 +3620,7 @@ impl GpuModel {
                     .meshes
                     .iter()
                     .flat_map(|mesh| &mesh.primitives)
-                    .any(|p| p.bindings.textures[1] == Some(texture));
+                    .any(|p| p.bindings.is_plain_normal_map(texture));
                 entry.insert(StreamTexture::new(uploads.gpu, layout, normal)?)
             }
         };
@@ -3882,6 +3882,12 @@ struct MaterialBindings {
 impl MaterialBindings {
     fn pbr(&self) -> bool {
         self.values[4][0] > 0.
+    }
+
+    /// Whether `texture` is the normal map and holds one normal. With a packed clearcoat it holds
+    /// two, in all four channels, and must not be read as one.
+    fn is_plain_normal_map(&self, texture: u32) -> bool {
+        self.textures[1] == Some(texture) && self.values[4][2] <= 1.
     }
 
     fn new<'a>(

@@ -110,7 +110,9 @@ impl BlockEncoder for Encoder {
     fn reencode_compressed(&self, texture: &Texture) -> bool {
         match self {
             Self::BuiltIn(packing) => packing.reencode_compressed(texture),
-            Self::Astc { .. } => !texture.format.is_astc(),
+            Self::Astc { small, .. } => {
+                !texture.format.is_astc() || (*small && texture.format.block_edge() > 4)
+            }
         }
     }
 }
@@ -215,6 +217,23 @@ mod tests {
         use TextureFormat::{Astc4x4, Astc4x4Srgb, Astc5x5, Astc5x5Srgb};
         assert_eq!(formats(false), [Astc5x5Srgb, Astc4x4, Astc5x5]);
         assert_eq!(formats(true), [Astc4x4Srgb, Astc4x4, Astc4x4]);
+    }
+
+    #[test]
+    fn a_pack_with_large_blocks_is_repacked_only_for_small_ones() {
+        let mut packed = texture(TextureUsage::Color);
+        let again = |texture: &Texture| {
+            [false, true].map(|small| {
+                let program = PathBuf::new();
+                Encoder::Astc { program, small }.reencode_compressed(texture)
+            })
+        };
+        packed.format = TextureFormat::Astc5x5Srgb;
+        assert_eq!(again(&packed), [false, true]);
+        packed.format = TextureFormat::Astc4x4Srgb;
+        assert_eq!(again(&packed), [false, false]);
+        packed.format = TextureFormat::Bc7Srgb;
+        assert_eq!(again(&packed), [true, true]);
     }
 
     #[test]

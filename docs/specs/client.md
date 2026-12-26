@@ -2405,7 +2405,7 @@ to compare the 256×256 test quad. Its BC7, opaque BC1 and RGBA8 packs measured
 ### Textures for phones
 
 Phones without BC show BC textures at half resolution: every iPhone before the
-A17 Pro and most Android phones. They all read ASTC. `amper pack --color-encoding
+A17 Pro and most Android phones. Their graphics chips read ASTC. `amper pack --color-encoding
 astc` stores color and data in 5×5 blocks and normal maps in 4×4 blocks, at 5.1
 and 8 bits a texel. Use `astc4x4` for a model on which 5×5 shows. Pack from the
 original images, because ASTC made from BC keeps the errors of both.
@@ -2417,7 +2417,7 @@ The encoder is Arm's `astcenc` (Apache-2.0, https://github.com/ARM-software/astc
 Install it on the machine that packs, on `PATH` or named in `AMPER_ASTCENC`. The
 engine does not contain it and games do not ship it. Without it the tool prints a
 warning and packs BC7. A device without ASTC decodes the pack to half-resolution
-RGBA8, so give desktop builds BC packs.
+RGBA8. So does a browser that does not offer ASTC. Give desktop builds BC packs.
 
 ## Browser load timing
 

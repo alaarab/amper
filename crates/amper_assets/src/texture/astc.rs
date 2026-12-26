@@ -45,12 +45,101 @@ pub(super) fn stored_channels(mip: &Mip, usage: TextureUsage) -> std::borrow::Co
     std::borrow::Cow::Owned(mip)
 }
 
+/// A block of one colour, the magenta the format asks for where a block has no meaning.
+const ERROR: [u8; 16] = [
+    0xFC, 0xFD, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF,
+];
+
+/// Whether the parts of a block fit its 128 bits. The decoder takes that for granted and goes
+/// out of bounds when they do not. The names are those of the ASTC specification.
+fn is_legal(block: &[u8; 16], edge: usize) -> bool {
+    let bits = u128::from_le_bytes(*block);
+    let field = |at: u32, count: u32| (bits >> at) as usize & ((1 << count) - 1);
+    // One colour for the whole block, or a reserved mode. The decoder handles both.
+    if field(0, 9) == 0x1FC || field(0, 4) == 0 || (field(0, 2) == 0 && field(6, 3) == 7) {
+        return true;
+    }
+    let (a, b) = (field(5, 2), field(7, 2));
+    let (mut dual_plane, mut high_precision) = (field(10, 1) == 1, field(9, 1));
+    let (range, [width, height]) = if field(0, 2) != 0 {
+        let size = match field(2, 2) {
+            0 => [b + 4, a + 2],
+            1 => [b + 8, a + 2],
+            2 => [a + 2, b + 8],
+            _ if field(8, 1) == 0 => [a + 2, (b & 1) + 6],
+            _ => [(b & 1) + 2, a + 2],
+        };
+        (field(0, 2) * 2 + field(4, 1), size)
+    } else {
+        let size = match b {
+            0 => [12, a + 2],
+            1 => [a + 2, 12],
+            2 => {
+                (dual_plane, high_precision) = (false, 0);
+                [a + 6, field(9, 2) + 6]
+            }
+            _ => [[6, 10], [10, 6]][a & 1],
+        };
+        (field(2, 2) * 2 + field(4, 1), size)
+    };
+    let weights = width * height * (1 + usize::from(dual_plane));
+    // Whole bits of a weight, then the bits that a group of trits or quints adds.
+    let (whole, extra) = match (high_precision, range) {
+        (0, 2) => (1, 0),
+        (0, 3) => (0, (weights * 8).div_ceil(5)),
+        (0, 4) => (2, 0),
+        (0, 5) => (0, (weights * 7).div_ceil(3)),
+        (0, 6) => (1, (weights * 8).div_ceil(5)),
+        (0, 7) => (3, 0),
+        (1, 2) => (1, (weights * 7).div_ceil(3)),
+        (1, 3) => (2, (weights * 8).div_ceil(5)),
+        (1, 4) => (4, 0),
+        (1, 5) => (2, (weights * 7).div_ceil(3)),
+        (1, 6) => (3, (weights * 8).div_ceil(5)),
+        (1, 7) => (5, 0),
+        _ => return false,
+    };
+    let weight_bits = weights * whole + extra;
+    let partitions = field(11, 2) + 1;
+    if width > edge
+        || height > edge
+        || weights > 64
+        || !(24..=96).contains(&weight_bits)
+        || (dual_plane && partitions == 4)
+    {
+        return false;
+    }
+    // The endpoints: two values for each class of colour mode above its number.
+    let (mut config_bits, values) = if partitions == 1 {
+        (17, field(15, 2) * 2 + 2)
+    } else {
+        match field(23, 2) {
+            0 => (29, (field(27, 2) * 2 + 2) * partitions),
+            base => {
+                let classes: usize = (0..partitions as u32)
+                    .map(|i| base - 1 + field(25 + i, 1))
+                    .sum();
+                (25 + 3 * partitions, classes * 2 + 2 * partitions)
+            }
+        }
+    };
+    config_bits += 2 * usize::from(dual_plane);
+    let left = 128_usize.saturating_sub(config_bits + weight_bits);
+    values <= 18 && left >= (values * 13).div_ceil(5)
+}
+
 /// Decodes a mip whose byte count the caller has checked.
 pub(super) fn decode(format: TextureFormat, usage: TextureUsage, mip: &Mip) -> Result<Mip, Error> {
     let [width, height] = [mip.width as usize, mip.height as usize];
     let edge = format.block_edge() as usize;
     let mut texels = vec![0; width * height];
-    texture2ddecoder::decode_astc(&mip.bytes, width, height, edge, edge, &mut texels)?;
+    let mut blocks = mip.bytes.clone();
+    for block in blocks.as_chunks_mut::<16>().0 {
+        if !is_legal(block, edge) {
+            *block = ERROR;
+        }
+    }
+    texture2ddecoder::decode_astc(&blocks, width, height, edge, edge, &mut texels)?;
     let bytes = (texels.into_iter())
         .flat_map(|texel: u32| {
             let [b, g, r, a] = texel.to_le_bytes();
