@@ -94,6 +94,7 @@ change a JSON key.
 
 ### Fixed
 
+- Sound can recover if the first device lookup panics during startup.
 - Calls pause the score and discard one-shots so they cannot play together when the call ends.
 - Sound returns after a call even if the original stream fails to restart.
 - Slow sound devices get at least 15 seconds to start and report ready only after requesting samples.

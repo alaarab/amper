@@ -383,7 +383,6 @@ pub(crate) struct Speaker {
     shared: Arc<Shared>,
     /// The stream that played at the last call of [`Speaker::running`].
     seen: AtomicU32,
-    rate: u32,
     driver: Option<Box<dyn Driver>>,
     #[cfg(not(test))]
     thread: Option<std::thread::Thread>,
@@ -393,23 +392,21 @@ pub(crate) struct Speaker {
 }
 
 impl Speaker {
-    /// Finds the device. Returns the rate to mix at, which can change with the device.
-    pub fn setup(mut driver: Box<dyn Driver>) -> (Self, u32) {
-        let rate = driver.find().map_or(RATE, |found| found.rate);
+    /// The keeper makes the first device lookup under its panic guard and adjusts the rate there.
+    pub fn setup(driver: Box<dyn Driver>) -> (Self, u32) {
         let speaker = Self {
             shared: Arc::default(),
             seen: AtomicU32::new(0),
-            rate,
             driver: Some(driver),
             #[cfg(not(test))]
             thread: None,
             #[cfg(test)]
             keeper: None,
         };
-        (speaker, rate)
+        (speaker, RATE)
     }
 
-    /// Opens the device and waits until it plays. Without one, starts to look for it.
+    /// Waits for the first attempt to open the device. Without one, starts to look for it.
     ///
     /// # Errors
     /// Fails if the thread cannot start.
@@ -418,7 +415,7 @@ impl Speaker {
     /// The speaker starts once.
     pub fn start(&mut self, renderer: Renderer) -> Result<(), Error> {
         let driver = self.driver.take().expect("a speaker starts once");
-        let keeper = Keeper::new(driver, Arc::clone(&self.shared), renderer, self.rate);
+        let keeper = Keeper::new(driver, Arc::clone(&self.shared), renderer, RATE);
         #[cfg(not(test))]
         {
             let (tried, first) = std::sync::mpsc::sync_channel(1);
@@ -433,7 +430,9 @@ impl Speaker {
         }
         #[cfg(test)]
         {
-            self.keeper.insert(Box::new(keeper)).attempt();
+            self.keeper
+                .insert(Box::new(keeper))
+                .guarded(Keeper::attempt);
         }
         Ok(())
     }
@@ -579,6 +578,7 @@ mod tests {
         opens: u32,
         /// What a refused stream was given, which nobody frees.
         leaked: Vec<Loan>,
+        panic_on_find: bool,
         finds: u32,
         stream: Option<(Loan, Line)>,
     }
@@ -649,6 +649,10 @@ mod tests {
         fn find(&mut self) -> Result<Found, Error> {
             let mut desk = self.0.lock().unwrap();
             desk.finds += 1;
+            if std::mem::take(&mut desk.panic_on_find) {
+                drop(desk);
+                panic!("device lookup failed");
+            }
             desk.device.clone().ok_or(Error::NoDefaultOutputDevice)
         }
 
@@ -997,6 +1001,22 @@ mod tests {
         assert!(!audio.has_output());
         check(&mut audio);
         frame(&mut audio, 1.1);
+        assert!(audio.has_output());
+        assert!(fake.loud().unwrap()[255] > 0.1);
+    }
+
+    #[test]
+    fn a_panic_on_the_first_lookup_does_not_end_the_search() {
+        let fake = Fake::with("speaker");
+        fake.0.lock().unwrap().panic_on_find = true;
+        let mut audio = audio(&fake);
+        assert!(!audio.has_output());
+        assert_eq!(fake.finds(), 1);
+        play(&mut audio, "hum", Emit::Ui);
+        fake.plug("speaker", 44_100);
+        frame(&mut audio, 0.5);
+        check(&mut audio);
+        frame(&mut audio, 0.6);
         assert!(audio.has_output());
         assert!(fake.loud().unwrap()[255] > 0.1);
     }
