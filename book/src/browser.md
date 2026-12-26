@@ -230,6 +230,14 @@ the far ID when appropriate. Register custom materials for both IDs. Standalone
 textures and audio use `defer_file`. Read `FileState::Ready` via `assets.file`,
 pass bytes to the texture decoder or audio bank and release the file.
 Check `assets.error(far)` and `FileState::Failed` to keep a fallback on errors.
+
+## Load large packs with less memory
+
+`Assets::request` and `request_path(path, None, false)` keep the whole unpacked pack until it is complete.
+`request_path(path, None, true)` hands each texture level to the renderer as it arrives, so a pack needs about half the
+memory while it loads. `model(id)` then returns the model before its textures. Show it once `model_complete(id)`
+returns true, or it appears without textures for a moment.
+
 ## Choosing browser texture formats
 
 For RGBA input, `amper pack --color-encoding bc7` uses the default BC7 color
