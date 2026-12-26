@@ -1,4 +1,5 @@
 //! Foot placement on shared poses, after jumps, under full-body clips and at other sizes.
+#![allow(clippy::disallowed_methods)]
 
 use amper_anim::{Anim, GraphId, LayerId, Play, RigConfig, RigId, UpdateRate};
 use amper_assets::{
