@@ -268,6 +268,56 @@ fn a_mistake_in_a_linked_folder_can_be_mended() {
 }
 
 #[test]
+fn a_mistake_outside_of_the_folder_can_be_mended() {
+    // Files that import see nothing of `amper.koob`, so these have the types themselves. That is
+    // enough to open and to poll, not for a step.
+    let code = r#"import { points } from "../shared/points"
+interface Vec3 { x: number, y: number, z: number }
+interface Quat { x: number, y: number, z: number, w: number }
+interface Place { position: Vec3, rotation: Quat, scale: Vec3 }
+interface Scene {
+  tick: int, seed: int, places: Place[], names: string[], signals: string[],
+  last: int, added: int[], removed: int[], free: int[]
+}
+interface Actions { names: string[], values: int[] }
+type Act = "play" | "blend" | "audio" | "spatial" | "stop" | "scene" | "signal" | "impulse"
+interface Command { act: Act, thing: int, name: string, value: number, at: Vec3 }
+interface World { scene: Scene, out: Command[], points: int }
+function start(): World {
+  const scene: Scene = {
+    tick: 0, seed: 0, places: [], names: [], signals: [], last: 0, added: [], removed: [], free: []
+  }
+  return { scene: scene, out: [], points: points() }
+}
+function update(world: World, actions: Actions, seconds: number): World {
+  return world
+}
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("rules");
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::create_dir(dir.path().join("shared")).unwrap();
+    let points = |value: &str| {
+        let text = format!("export function points(): int {{ return {value} }}\n");
+        std::fs::write(dir.path().join("shared/points.koob"), text).unwrap();
+    };
+    points("1");
+    std::fs::write(folder.join("rules.koob"), code).unwrap();
+    let mut rules = Rules::open(folder.as_path()).unwrap();
+    points("nothing");
+    let mistake = rules.poll().unwrap_err();
+    assert!(mistake.0.contains("points.koob:1"), "{mistake}");
+    // It isn't said again while it stands.
+    assert!((0..200).all(|_| !rules.poll().unwrap()));
+    // Another one is, soon.
+    points("nobody");
+    let mistake = (0..60).find_map(|_| rules.poll().err()).unwrap();
+    assert!(mistake.0.contains("nobody"), "{mistake}");
+    points("2");
+    assert!((0..60).any(|_| rules.poll().unwrap()));
+}
+
+#[test]
 fn generated_names_preserve_authored_objects() {
     let (_folder, mut rules, mut scene) = setup(RULES);
     let rock = scene.entities.remove("rock").unwrap();
