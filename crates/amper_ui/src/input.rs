@@ -1655,6 +1655,33 @@ mod tests {
     }
 
     #[test]
+    fn a_field_in_a_coasting_list_opens_no_keyboard() {
+        use TouchPhase::{Ended, Moved, Started};
+        let mut phone = Phone::new(
+            r#"{"scroll":{"momentum":true,"style":{"size":["100%","100%"]},"children":[{"box":{"style":{"size":["100%","auto"],"flex":"column"},"children":[
+                {"box":{"style":{"size":[800,1000],"shrink":0}}},
+                {"text_input":{"id":"name","style":{"size":[800,300],"shrink":0}}},
+                {"box":{"style":{"size":[800,4000],"shrink":0}}}]}}]}}"#,
+        );
+        let at = |y| Vec2::new(100., y);
+        let field = |phone: &Phone| {
+            let mut targets = Vec::new();
+            phone.ui.touch_targets(&mut targets);
+            crate::tree::TouchTarget::field_at(&targets, phone.at("name")).is_some()
+        };
+        assert!(field(&phone));
+        phone.frame(&[(1, Started, at(400.))]);
+        phone.frame(&[(1, Moved, at(360.))]);
+        phone.frame(&[(1, Moved, at(320.)), (1, Ended, at(320.))]);
+        phone.frame(&[]);
+        assert!(!field(&phone), "the list coasts");
+        for _ in 0..60 {
+            phone.frame(&[]);
+        }
+        assert!(field(&phone), "the list rests");
+    }
+
+    #[test]
     fn a_list_coasts_when_the_last_move_and_the_lift_share_a_frame() {
         let mut ui = Ui::default();
         let screen = ui.load_screen(&DataPath::from_bytes(

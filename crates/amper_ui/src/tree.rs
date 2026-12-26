@@ -3970,11 +3970,15 @@ impl Ui {
     }
 
     /// Fills `out` with what [Self::hit] tests, topmost first, or leaves it empty while no text
-    /// field can be pressed.
+    /// field can be pressed. A finger on a field in a coasting list only stops the list.
     #[cfg(any(target_arch = "wasm32", test))]
     pub(crate) fn touch_targets(&self, out: &mut Vec<TouchTarget>) {
         out.clear();
-        let is_field = |p: Placed| self.spec(p).kind == WidgetKind::TextInput && self.focusable(p);
+        let is_field = |p: Placed| {
+            self.spec(p).kind == WidgetKind::TextInput
+                && self.focusable(p)
+                && self.coasting(p).is_none()
+        };
         let in_reach = |p: &Placed| self.in_scope(p.screen) && self.takes_pointer(*p);
         if self.blocked() || !self.placed.iter().any(|p| in_reach(p) && is_field(*p)) {
             return;
