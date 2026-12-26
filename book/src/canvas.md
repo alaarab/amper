@@ -79,8 +79,9 @@
    All draws use straight alpha, including particles.
 
 9. Call `renderer.draw` with the device, queue, encoder, target, load operation
-   and mutable canvas. Encode multiple canvases before submission. Each draw stages a separate upload. The renderer keeps its destination buffers
-   between frames. Use the default WebGPU feature or select
+   and mutable canvas. Encode multiple canvases before submission. Each draw stages a separate upload.
+   After submission the renderer reuses up to four upload buffers as their copies finish.
+   It keeps its destination buffers between frames. Use the default WebGPU feature or select
    `--no-default-features --features webgl2` for a WebGL2 build.
    Run `cargo test -p amper_2d --example canvas batch_50k -- --nocapture`
    to measure packing and draw time on your machine.
