@@ -97,6 +97,7 @@ change a JSON key.
 
 ### Fixed
 
+- Ground picking with an infinite far plane keeps small horizontal offsets far from the world origin.
 - A mirrored camera set with one matrix keeps the correct up direction in custom materials.
 - The mouse wheel over a list with nothing to scroll moves the page around it. It did nothing there.
 - Each material of an effect mesh keeps only the textures it names. Every material held all textures of the model.
