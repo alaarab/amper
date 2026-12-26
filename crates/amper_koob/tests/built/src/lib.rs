@@ -138,3 +138,17 @@ fn a_slice_keeps_the_lists_in_its_items() {
     let right = "[1, 5, 3] [6, 5, 3] [7, 5, 3] [[4, 2], [3]] [[4, 5], [3]]";
     assert_eq!(both("slices"), [right; 2]);
 }
+
+#[path = "../../stress/model.rs"]
+mod model;
+
+#[test]
+fn built() {
+    model::play(code!("stress").built(), None);
+}
+
+#[test]
+#[ignore = "200,000 ticks, run separately in release mode"]
+fn long_built() {
+    model::endurance(code!("stress").built());
+}
