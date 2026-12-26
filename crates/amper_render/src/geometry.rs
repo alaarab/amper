@@ -3211,9 +3211,7 @@ pub(crate) struct GpuMesh {
 #[derive(Clone)]
 pub(crate) struct GpuPrimitive {
     pub vertices: Buffer,
-    // One draw has one winding. Keep the actual blend of its first indexed
-    // corner, so unused vertices and joints cannot choose the visible face.
-    skin: ([u8; 4], [u8; 4]),
+    skin: SkinBlends,
     pub normals: Buffer,
     pub indices: Buffer,
     pub index_format: IndexFormat,
@@ -3638,6 +3636,7 @@ impl GpuModel {
                             uploads,
                             (
                                 raw,
+                                mesh.skinned,
                                 model
                                     .lods
                                     .get(&(mesh_index, index))
@@ -3766,19 +3765,89 @@ impl GpuModel {
     }
 }
 
-impl GpuPrimitive {
-    pub(crate) fn skinned_mirror(&self, root: Mat4, joints: &[Mat4]) -> bool {
-        let (indices, weights) = self.skin;
-        let total = weights.into_iter().map(f32::from).sum::<f32>();
-        let mut blend = Mat4::ZERO;
-        for (index, weight) in indices.into_iter().zip(weights) {
-            if weight != 0
-                && let Some(joint) = joints.get(usize::from(index))
-            {
-                blend += *joint * (f32::from(weight) / total);
+// A draw has one winding. Keep a few distinct indexed blends in case the
+// pose collapses the first part of the primitive to hide it.
+#[derive(Clone, Default)]
+struct SkinBlends {
+    candidates: [([u8; 4], [u8; 4]); 4],
+}
+
+impl SkinBlends {
+    fn new(raw: &Primitive) -> Self {
+        let mut skin = Self::default();
+        let mut count = 0;
+        for vertex in raw
+            .indices
+            .iter()
+            .filter_map(|i| raw.vertices.get(i as usize))
+        {
+            let candidate = (vertex.joints, vertex.weights);
+            if vertex.weights != [0; 4] && !skin.candidates[..count].contains(&candidate) {
+                skin.candidates[count] = candidate;
+                count += 1;
+                if count == skin.candidates.len() {
+                    break;
+                }
             }
         }
-        amper_assets::occlusion::mirrored(&(root * blend))
+        skin
+    }
+
+    fn mirrored(&self, root: Mat4, joints: &[Mat4]) -> bool {
+        use amper_assets::occlusion::mirrored;
+        for (indices, weights) in self.candidates {
+            if weights == [0; 4] {
+                break;
+            }
+            let total = weights.into_iter().map(f32::from).sum::<f32>();
+            let mut blend = Mat4::ZERO;
+            for (index, weight) in indices.into_iter().zip(weights) {
+                if weight != 0
+                    && let Some(joint) = joints.get(usize::from(index))
+                {
+                    blend += *joint * (f32::from(weight) / total);
+                }
+            }
+            let mut placed = root * blend;
+            if mirrored(&placed) {
+                return true;
+            }
+            // A positive volume becomes negative when one axis flips. If
+            // neither sign clears the same tolerance, try the next blend.
+            placed.x_axis = -placed.x_axis;
+            if mirrored(&placed) {
+                return false;
+            }
+        }
+        false
+    }
+}
+
+#[test]
+fn collapsed_or_unweighted_corners_do_not_choose_the_visible_face() {
+    let mut model = crate::primitives::plane();
+    let part = &mut model.meshes[0].primitives[0];
+    part.vertices.extend_from_within(0..2);
+    part.indices = Indices::U16(vec![0, 1, 2, 3, 4, 5]);
+    let root = Mat4::from_scale(glam::Vec3::new(-1., 1., 1.));
+    let joints = [Mat4::from_scale(glam::Vec3::ZERO), Mat4::IDENTITY];
+    for v in &mut part.vertices[3..] {
+        v.joints[0] = 1;
+        v.weights[0] = 255;
+    }
+    for weight in [255, 0] {
+        for v in &mut part.vertices[..3] {
+            v.weights[0] = weight;
+        }
+        let skin = SkinBlends::new(part);
+        assert!(skin.mirrored(root, &joints));
+        assert!(!skin.mirrored(Mat4::IDENTITY, &joints));
+    }
+}
+
+impl GpuPrimitive {
+    pub(crate) fn skinned_mirror(&self, root: Mat4, joints: &[Mat4]) -> bool {
+        self.skin.mirrored(root, joints)
     }
 
     #[cfg(all(debug_assertions, feature = "dev", not(target_arch = "wasm32")))]
@@ -3838,7 +3907,7 @@ impl GpuPrimitive {
 
     fn upload(
         uploads: &AssetUploads<'_>,
-        (raw, lods): (&Primitive, &[amper_assets::MeshLod]),
+        (raw, skinned, lods): (&Primitive, bool, &[amper_assets::MeshLod]),
         material: Option<&Material>,
         textures: UploadTextures<'_>,
         program: (usize, &Program, [f32; 2]),
@@ -3922,13 +3991,11 @@ impl GpuPrimitive {
         let material = bindings.bind(gpu, program, defaults, get);
         Self {
             vertices,
-            skin: raw
-                .indices
-                .iter()
-                .next()
-                .and_then(|i| raw.vertices.get(i as usize))
-                .map(|v| (v.joints, v.weights))
-                .unwrap_or_default(),
+            skin: if skinned {
+                SkinBlends::new(raw)
+            } else {
+                SkinBlends::default()
+            },
             normals,
             indices,
             index_format,
