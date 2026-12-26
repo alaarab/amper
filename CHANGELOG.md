@@ -150,6 +150,12 @@ change a JSON key.
   the BT.709 matrix and carry matching colour tags, so strong reds and greens no longer shift in players.
 - `VideoPipe::finish` gives a slow encoder up to 70 seconds for the frames it still holds instead of always stopping it
   after ten, and its error says when the video is incomplete.
+- A browser game whose graphics the browser stopped, often in a phone's sleeping tab, reloads when the player comes
+  back. On WebGPU it stays there and no longer falls back to WebGL2 with fewer effects. On WebGL2 it stopped and blamed
+  the hardware acceleration, and the page did not send `amper-restart`; now it does, with `detail.backend` naming the
+  backend that comes next. If the graphics stop again within a minute, WebGPU falls back and WebGL2 shows a message.
+- On iPhone and iPad, a game that stops on an error such as a lost graphics device now says so in an alert. Before, it
+  tried again without end behind a frozen picture, used the whole processor and called `Game::shell_failed` each time.
 
 ## [0.3.26] - 2026-12-26
 

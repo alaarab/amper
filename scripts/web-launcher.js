@@ -3,6 +3,10 @@ const file = new URL(import.meta.url).pathname.split("/").pop();
 const amper = window.amper ??= {};
 const url = new URL(location.href);
 const retryKey = "amper-retry";
+// Marks a page that reloaded itself after its device was lost.
+const resumedKey = "amper-resumed";
+// How long such a page has to run before it may reload itself again, in milliseconds.
+const settled = 60000;
 const failures = ["adapter-failed", "device-failed", "device-lost", "render-failed", "device-timeout"];
 let restarting = false;
 
@@ -87,11 +91,15 @@ export default async function init() {
         const names = missing.map(key => key === "fetch-unavailable" ? "Fetch" : "WebAssembly");
         throw stop(`Enable ${names.join(" and ")} or update your browser.`, missing);
     }
-    let reason = url.searchParams.get(retryKey);
-    if (failures.includes(reason)) {
-        url.searchParams.delete(retryKey);
-        history.replaceState(history.state, "", url);
-    } else {
+    const retry = url.searchParams.get(retryKey);
+    const retried = failures.includes(retry);
+    const resumed = url.searchParams.has(resumedKey);
+    if (retried) url.searchParams.delete(retryKey);
+    if (resumed) url.searchParams.delete(resumedKey);
+    // A reload by hand starts afresh.
+    if (retried || resumed) history.replaceState(history.state, "", url);
+    let reason = retry;
+    if (!retried) {
         reason = url.searchParams.get("amper-backend") === "webgl2" ? "forced-webgl2"
             : hasSimd() ? await probe() : "simd-unavailable";
     }
@@ -107,6 +115,29 @@ export default async function init() {
         }
     }
 
+    // When the first scene was drawn.
+    let ranSince = null;
+    // Listeners run before the page goes away, so a game can store what it must not lose.
+    const announce = (event, next) =>
+        window.dispatchEvent(new CustomEvent("amper-restart", {detail: {reason: event, backend: next}}));
+    // The browser took the device of a game that ran, often while its tab was hidden. The same
+    // page works again after a reload. A hidden one waits, or it could lose the device again.
+    const resume = event => {
+        restarting = true;
+        announce(event, backend);
+        const reload = () => {
+            if (document.hidden) return;
+            document.removeEventListener("visibilitychange", reload);
+            const next = new URL(location.href);
+            next.searchParams.set(resumedKey, "1");
+            if (retried) next.searchParams.set(retryKey, retry);
+            history.replaceState(history.state, "", next);
+            location.reload();
+        };
+        document.addEventListener("visibilitychange", reload);
+        reload();
+    };
+
     let timer;
     amper.graphics = event => {
         if (restarting) return;
@@ -121,18 +152,24 @@ export default async function init() {
         } else if (event === "world-failed") {
             stop("Could not load terrain. Check the exported world directory.", [...reasons, event]);
         } else if (!failures.includes(event)) {
+            ranSince ??= Date.now();
             report(backend, event === "Mobile" ? "low" : event.toLowerCase(), reasons);
+        } else if (event === "device-lost" && ranSince !== null
+            && (!resumed || Date.now() - ranSince >= settled)) {
+            resume(event);
         } else if (backend === "webgpu") {
             // A canvas cannot change context type. Tear down the old wasm event loop too.
             restarting = true;
             const next = new URL(location.href);
             next.searchParams.set(retryKey, event);
-            // Listeners run before the page goes away, so a game can store what it must not lose.
-            window.dispatchEvent(new CustomEvent("amper-restart", {detail: {reason: event, backend: "webgl2"}}));
+            if (resumed) next.searchParams.set(resumedKey, "1");
+            announce(event, "webgl2");
             location.replace(next);
         } else {
             const detail = canvas?.getAttribute("data-amper-error");
-            stop(detail || "WebGL2 failed. Check hardware acceleration and reload.", [...reasons, event]);
+            const message = event === "device-lost" ? "The browser stopped the game’s graphics. Reload to go on."
+                : "WebGL2 failed. Check hardware acceleration and reload.";
+            stop(detail || message, [...reasons, event]);
         }
     };
     let canvas;

@@ -39,6 +39,100 @@ test("a listener hears about the WebGL2 restart before the page goes away", asyn
   ]);
 });
 
+// Opens a page of a game at `href` and keeps what it does to its address. `lose` takes its device.
+let opened = 0;
+async function open(href, hidden = false) {
+  const page = { href, log: [], alerts: [], window: new EventTarget() };
+  const canvas = Object.assign(new EventTarget(), { getAttribute: () => null });
+  page.document = Object.assign(new EventTarget(), {
+    hidden,
+    querySelectorAll: () => [canvas],
+    getElementById: () => null,
+    body: { prepend: el => page.alerts.push(el.textContent) },
+    createElement: tag => tag === "canvas" ? { getContext: () => ({ getExtension: () => null }) }
+      : { style: {}, setAttribute() {} },
+  });
+  Object.assign(globalThis, {
+    window: page.window,
+    document: page.document,
+    history: { state: null, replaceState: (state, title, next) => { page.href = String(next); } },
+    location: {
+      get href() { return page.href; },
+      replace: next => { page.href = String(next); page.log.push("replace"); },
+      reload: () => page.log.push("reload"),
+    },
+  });
+  Object.defineProperty(globalThis, "navigator", {
+    configurable: true,
+    value: { gpu: { requestAdapter: async () => ({}) } },
+  });
+  page.window.addEventListener("amper-restart", ({ detail }) => page.log.push(`store for ${detail.backend}`));
+  // The number makes every page load a new module.
+  const source = `${read("scripts/web-launcher.js")}\n// ${opened += 1}`
+    .replace("import(`./${backend}/${file}`)", `import("data:text/javascript,export default () => {}")`);
+  const { default: init } = await import(`data:text/javascript,${encodeURIComponent(source)}`);
+  await init();
+  page.draw = () => page.window.amper.graphics("High");
+  page.lose = () => {
+    if (page.window.amper.capabilities.backend === "webgl2") canvas.dispatchEvent(new Event("webglcontextlost"));
+    else page.window.amper.graphics("device-lost");
+  };
+  return page;
+}
+
+test("a game that loses its device later reloads on the same backend, once its tab is visible", async () => {
+  for (const [query, backend] of [["?keep=1", "webgpu"], ["?keep=1&amper-backend=webgl2", "webgl2"]]) {
+    const seen = await open(`http://localhost/game${query}#hash`);
+    seen.draw();
+    seen.lose();
+    seen.lose();
+    assert.deepEqual(seen.log, [`store for ${backend}`, "reload"]);
+    assert.equal(seen.href, `http://localhost/game${query}&amper-resumed=1#hash`);
+    assert.deepEqual(seen.alerts, []);
+
+    const slept = await open(`http://localhost/game${query}`, true);
+    slept.draw();
+    slept.lose();
+    assert.deepEqual(slept.log, [`store for ${backend}`], "a hidden page waits");
+    slept.document.hidden = false;
+    slept.document.dispatchEvent(new Event("visibilitychange"));
+    slept.document.dispatchEvent(new Event("visibilitychange"));
+    assert.deepEqual(slept.log, [`store for ${backend}`, "reload"]);
+  }
+});
+
+test("a page that reloaded and loses its device at once ends with a message", async () => {
+  const first = await open("http://localhost/game?amper-resumed=1");
+  assert.equal(first.href, "http://localhost/game", "a reload by hand starts afresh");
+  first.draw();
+  first.lose();
+  assert.deepEqual(first.log, ["store for webgl2", "replace"]);
+
+  const second = await open(first.href);
+  assert.equal(second.href, "http://localhost/game");
+  second.draw();
+  second.lose();
+  assert.deepEqual(second.log, []);
+  assert.deepEqual(second.alerts, ["The browser stopped the game’s graphics. Reload to go on."]);
+});
+
+test("a page that reloaded may do so again after it ran for a minute", async () => {
+  const now = Date.now;
+  let time = 1e6;
+  Date.now = () => time;
+  try {
+    const page = await open("http://localhost/game?amper-retry=device-failed&amper-resumed=1");
+    page.draw();
+    time += 60000;
+    page.lose();
+    assert.deepEqual(page.log, ["store for webgl2", "reload"]);
+    // The next page keeps to the backend that worked.
+    assert.equal(page.href, "http://localhost/game?amper-resumed=1&amper-retry=device-failed");
+  } finally {
+    Date.now = now;
+  }
+});
+
 test("the launcher follows the selected canvas on a page with several canvases", async () => {
   const window = new EventTarget();
   const first = new EventTarget();

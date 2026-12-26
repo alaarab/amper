@@ -243,7 +243,9 @@ pub trait Game: 'static {
     fn shell_event(&mut self, _ev: &ShellEvent, _cx: &mut ShellCx<'_>) {}
     /// The shell is stopping on an error it cannot recover from, such as a lost graphics
     /// device. Nothing more is drawn, so show `error` outside the window or record it.
-    /// A native process then exits with a failure status; a browser page keeps the message.
+    /// Called once. A native process then exits with a failure status and a browser page keeps the
+    /// message. iOS does not let an app exit: the client shows an alert with `error` over the last
+    /// picture, and [`Game::suspended`] still comes when the player leaves.
     fn shell_failed(&mut self, _error: &Error) {}
     /// The host needs memory now. Release optional resources synchronously.
     /// A settings save requested here finishes before the shell returns to the host.
