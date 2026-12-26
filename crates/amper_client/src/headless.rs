@@ -460,6 +460,7 @@ impl<G: Game> Headless<G> {
             &mut self.clock,
             &mut self.traces,
             FrameOptions {
+                applied_display: None,
                 script: Some(&self.script),
                 recorder: self.recorder.as_ref(),
                 ui_format: crate::render::wgpu::TextureFormat::Rgba8UnormSrgb,

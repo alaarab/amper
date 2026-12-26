@@ -94,7 +94,7 @@ pub(crate) struct DisplayConfirm {
     missing_since: Option<Instant>,
     /// A replacement window can be the next rollback target without being a disk preference.
     fallback: Option<DisplaySettings>,
-    /// A game edit that needs a new renderer, and since when it asks for that one.
+    /// The latest waiting request and when it first asked for this renderer.
     moving: Option<(DisplaySettings, Instant)>,
     /// Whether a request was handled. The first one was chosen in the start-up menu, so it has
     /// been still.
@@ -329,22 +329,6 @@ impl DisplayConfirm {
         self.fallback.as_ref().unwrap_or(&self.confirmed)
     }
 
-    /// Whether the renderer that `display` needs is the one on screen, or has been asked for
-    /// without a change for `settle`.
-    fn settled(&mut self, display: &DisplaySettings, settle: Duration, now: Instant) -> bool {
-        if display.same_renderer(&self.applied) || !self.started {
-            return true;
-        }
-        let since = match &self.moving {
-            Some((last, since)) if last.same_renderer(display) => *since,
-            _ => {
-                self.moving = Some((display.clone(), now));
-                now
-            }
-        };
-        now.saturating_duration_since(since) >= settle
-    }
-
     // Put the window back before any fallible GPU work. A partial rollback has no
     // deadline and never changes confirmed preferences, even on a later save.
     fn restore(&mut self, host: &mut impl DisplayHost) {
@@ -455,6 +439,7 @@ impl DisplayConfirm {
                 now.saturating_duration_since(since) >= Duration::from_secs(1)
             });
         let reverting = revert || expired || lost;
+        let pending = self.moving.take();
         let exact = reverting && host.begin_revert();
         if exact && (self.until.is_some() || self.recovering) {
             self.restore(host);
@@ -470,10 +455,11 @@ impl DisplayConfirm {
         }
         // Only a game edit may mean “select this preset” by name alone.
         // A rollback or page draft already contains the exact quality to use.
+        let previous = pending.as_ref().map_or(&self.applied, |(last, _)| last);
         if game
             && !reverting
-            && requested.preset != self.applied.preset
-            && requested.quality == self.applied.quality
+            && requested.preset != previous.preset
+            && requested.quality == previous.quality
         {
             requested.set_preset(requested.preset);
         }
@@ -483,16 +469,24 @@ impl DisplayConfirm {
         if *requested == self.applied {
             // A change reverted before handoff must not be applied later.
             host.clear_deferred();
-            self.moving = None;
+            // Returning to the visible display can itself undo a change kept during the wait.
+            if self.applied != *self.baseline() && self.until.is_none() {
+                self.until = Some(now + DISPLAY_CONFIRMATION);
+            }
         } else {
             let display = requested.clone();
             let warm = host.rebuild_allowed();
-            let still = !warm
-                || reverting
+            // An edit to a live setting changes the request without restarting the wait.
+            let since = match pending {
+                Some((last, since)) if last.same_renderer(&display) => since,
+                _ => now,
+            };
+            let still = reverting
                 || !may_wait
-                || self.settled(&display, host.rebuild_settle(), now);
+                || !self.started
+                || display.same_renderer(&self.applied)
+                || now.saturating_duration_since(since) >= host.rebuild_settle();
             if warm && still {
-                self.moving = None;
                 let applied = self.apply(host, display, now);
                 if !applied.ok && previous_fallback.is_some() {
                     // A rejected takeover leaves the private window on screen.
@@ -527,13 +521,14 @@ impl DisplayConfirm {
                 }
                 self.waiting = display != *self.baseline();
                 deferred = true;
-                if still {
-                    host.defer(display);
+                if !warm {
+                    host.defer(display.clone());
                 } else if self.until.is_some() {
                     // The player still edits. As with each change that applies, the time to
                     // answer starts over.
                     self.until = Some(now + DISPLAY_CONFIRMATION);
                 }
+                self.moving = Some((display, since));
             }
         }
         if confirm && !reverting {
@@ -559,6 +554,8 @@ impl DisplayConfirm {
         display: DisplaySettings,
         now: Instant,
     ) -> Applied {
+        self.moving = None;
+        self.waiting = false;
         let kept = self.kept_deferred && display == self.confirmed;
         let video = host.video_submission(&display);
         let fitted = display
@@ -1391,6 +1388,56 @@ mod tests {
     }
 
     const FRAME: Duration = Duration::from_millis(16);
+
+    #[test]
+    fn returning_to_the_visible_quality_still_needs_confirmation() {
+        let (mut confirm, mut host, now) = playing();
+        let visible = host.requested.clone();
+        host.requested.quality.bloom = !visible.quality.bloom;
+        let kept = host.requested.clone();
+        assert!(confirm.step(&mut host, true, false, now));
+        assert_eq!(confirm.confirmed(), &kept);
+        assert_eq!(confirm.applied(), &visible);
+
+        host.requested = visible;
+        let trial = now + FRAME;
+        assert!(!confirm.step(&mut host, false, false, trial));
+        assert_eq!(confirm.remaining(trial), Some(DISPLAY_CONFIRMATION));
+        confirm.step(&mut host, false, false, trial + SECOND);
+        assert_eq!(confirm.remaining(trial + SECOND), Some(14 * SECOND));
+        assert_eq!(host.rebuilds, 0);
+        assert!(!confirm.step(&mut host, false, false, trial + DISPLAY_CONFIRMATION));
+        assert_eq!(confirm.applied(), &kept);
+        assert_eq!(host.requested, kept);
+        assert_eq!(host.rebuilds, 1);
+    }
+
+    #[test]
+    fn preset_edits_follow_the_latest_waiting_quality() {
+        use crate::settings::QualityPreset::{High, Low, Medium};
+
+        let (_, mut host, now) = start(true);
+        host.requested.set_preset(High);
+        let mut confirm = DisplayConfirm::new(host.requested.clone());
+        host.settle = REBUILD_SETTLE;
+        confirm.step(&mut host, false, false, now);
+        host.requested.preset = Low;
+        confirm.step(&mut host, false, false, now + FRAME);
+        assert_eq!(host.requested.quality, Low.quality());
+        // A live budget edit becomes part of the request the next preset replaces.
+        host.requested.quality.point_lights = 3;
+        confirm.step(&mut host, false, false, now + 2 * FRAME);
+        host.requested.preset = Medium;
+        let last = now + 3 * FRAME;
+        confirm.step(&mut host, false, false, last);
+        assert_eq!(host.requested.quality, Medium.quality());
+        confirm.step(&mut host, false, false, now + FRAME + REBUILD_SETTLE);
+        assert_eq!(host.rebuilds, 0);
+        confirm.step(&mut host, false, false, last + REBUILD_SETTLE);
+        assert_eq!(host.rebuilds, 1);
+        assert_eq!(confirm.applied().preset, Medium);
+        assert_eq!(confirm.applied().quality, Medium.quality());
+    }
 
     #[test]
     fn a_dragged_quality_rebuilds_once_when_it_is_still() {

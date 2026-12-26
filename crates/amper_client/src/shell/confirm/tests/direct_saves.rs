@@ -76,6 +76,7 @@ fn draw(runtime: &mut Runtime<Player>, key: Option<&'static str>) {
             &mut Clock::fixed(0.016),
             &mut Traces::default(),
             FrameOptions {
+                applied_display: None,
                 script: None,
                 recorder: None,
                 ui_format: crate::render::wgpu::TextureFormat::Rgba8UnormSrgb,

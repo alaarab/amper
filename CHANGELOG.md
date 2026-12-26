@@ -48,6 +48,9 @@ change a JSON key.
 
 ### Fixed
 
+- Returning to the visible quality while a confirmed change waits now starts a trial that can expire.
+- Selecting presets in quick succession now applies the last preset's quality settings.
+- Render scale stays at its current value until the new quality takes effect.
 - Changing the quality, vsync, the frame cap or another setting no longer moves, resizes or restores a window the player
   dragged or maximized. Only a new window mode, resolution or monitor does.
 - In a browser, a new quality, window size or effect frees the buffers it replaces at once. They stayed until the page

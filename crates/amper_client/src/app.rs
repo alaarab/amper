@@ -695,6 +695,8 @@ impl<'a> ShellCx<'a> {
 }
 
 pub(crate) struct FrameOptions<'a> {
+    /// The display driving the live renderer. Headless frames have no window shell.
+    pub applied_display: Option<&'a DisplaySettings>,
     pub script: Option<&'a ScriptedInput>,
     pub recorder: Option<&'a Recorder>,
     pub ui_format: crate::render::wgpu::TextureFormat,
@@ -800,7 +802,7 @@ pub(crate) struct Runtime<G> {
     video_live: Option<DisplaySettings>,
     pub(crate) video_pending: Option<DisplaySettings>,
     pub(crate) video_kept: bool,
-    pub(crate) applied_scale: Option<f32>,
+    initial_scale: Option<f32>,
     pub(crate) video_save_failed: bool,
     pub(crate) video_caps: crate::video::Capabilities,
     platform: Box<dyn Platform>,
@@ -935,7 +937,7 @@ impl<G: Game> Runtime<G> {
         }
         let mut cues = crate::cues::Cues::default();
         let mut feel = crate::feel::Feel::default();
-        let applied_scale = settings.display.render_scale;
+        let initial_scale = settings.display.render_scale;
         #[cfg(all(debug_assertions, feature = "dev", not(target_arch = "wasm32")))]
         let mut time_controls = None;
         let game = boxed_game(
@@ -998,7 +1000,7 @@ impl<G: Game> Runtime<G> {
             video_live: None,
             video_pending: None,
             video_kept: false,
-            applied_scale,
+            initial_scale,
             video_save_failed: false,
             video_caps: Default::default(),
             platform,
@@ -1230,7 +1232,13 @@ impl<G: Game> Runtime<G> {
         if let Some(span) = &mut span {
             span.input();
         }
-        let scene_budget = self.scene_budget();
+        let preset = self.render_status.preset().unwrap_or_else(|| {
+            options
+                .applied_display
+                .unwrap_or(&self.settings.display)
+                .render_profile()
+                .0
+        });
         #[cfg(not(target_arch = "wasm32"))]
         let audio = &mut self.audio;
         #[cfg(target_arch = "wasm32")]
@@ -1264,11 +1272,7 @@ impl<G: Game> Runtime<G> {
         let present = amper_debug::scope("present");
         audio.begin_frame(time);
         self.scene.set_debug_view(self.settings.debug_view);
-        self.scene.set_instance_budget(scene_budget);
-        let preset = self
-            .render_status
-            .preset()
-            .unwrap_or_else(|| self.settings.display.render_profile().0);
+        self.scene.set_instance_budget(preset.instance_budget());
         if let Some(settings) = self.render.effect_light_settings(preset) {
             self.vfx.set_effect_light_settings(settings);
         }
@@ -1477,16 +1481,14 @@ impl<G: Game> Runtime<G> {
                 };
             }
             phase(&mut span, 7);
-            let visible = self.video_live.as_ref().unwrap_or(&self.settings.display);
-            #[cfg(not(target_arch = "wasm32"))]
-            let visible = self
-                .menu_display
-                .as_ref()
-                .map_or(visible, |menu| &menu.initial);
+            let visible = options
+                .applied_display
+                .or(self.video_live.as_ref())
+                .unwrap_or(&self.settings.display);
             let manual_scale = visible
                 .render_scale
                 .filter(|scale| {
-                    Some(*scale) == self.applied_scale
+                    (options.applied_display.is_some() || Some(*scale) == self.initial_scale)
                         && visible.quality.scale_range[1] > 1.
                         && !options.native_resolution
                         && scale.is_finite()
@@ -2038,15 +2040,6 @@ impl<G: Game> Runtime<G> {
         self.scene.stats()
     }
 
-    /// The soft instance budget of the preset the renderer runs, or of the display profile
-    /// before a renderer exists. A scene still grows past it.
-    fn scene_budget(&self) -> Option<usize> {
-        self.render_status.preset().map_or_else(
-            || self.settings.display.render_profile().0.instance_budget(),
-            |preset| preset.instance_budget(),
-        )
-    }
-
     /// The main scene as the game last submitted it, read-only.
     pub(crate) fn scene(&self) -> &Scene {
         &self.scene
@@ -2412,6 +2405,7 @@ mod tests {
 
     fn frame_options(minimized: bool) -> FrameOptions<'static> {
         FrameOptions {
+            applied_display: None,
             script: None,
             recorder: None,
             ui_format: crate::render::wgpu::TextureFormat::Rgba8UnormSrgb,
@@ -2423,6 +2417,51 @@ mod tests {
             draw_ui: false,
             native_resolution: true,
         }
+    }
+
+    #[test]
+    fn frames_keep_the_applied_scale_while_a_preset_waits() -> Result<(), Error> {
+        use crate::settings::QualityPreset::{High, Medium};
+
+        let mut runtime = Runtime::new(
+            &AppConfig::default(),
+            Settings::default(),
+            Box::new(crate::platform::Desktop),
+            None,
+            false,
+            |_| Ok(TestGame::default()),
+        )?;
+        runtime.settings.display.set_preset(Medium);
+        let mut applied = DisplaySettings::default();
+        applied.set_preset(High);
+        let mut clock = Clock::fixed(0.016);
+        let mut traces = Traces::default();
+        let mut draw = |display: &DisplaySettings| -> Result<_, Error> {
+            let mut scales = None;
+            runtime.frame(
+                &mut clock,
+                &mut traces,
+                FrameOptions {
+                    applied_display: Some(display),
+                    native_resolution: false,
+                    ..frame_options(false)
+                },
+                &mut (),
+                |(), _| (),
+                |(), frame| {
+                    scales = Some((frame.render_scale, frame.manual_scale));
+                    Ok(RenderSample::default())
+                },
+            )?;
+            Ok(scales.expect("frame drawn"))
+        };
+        assert_eq!(draw(&applied)?, (1., None));
+        applied.render_scale = Some(1.25);
+        applied.quality.scale_range = [0.5, 1.5];
+        assert_eq!(draw(&applied)?, (1.25, Some(1.25)));
+        applied.set_preset(Medium);
+        assert_eq!(draw(&applied)?, (0.85, None));
+        Ok(())
     }
 
     #[test]

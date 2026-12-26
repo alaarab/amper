@@ -738,7 +738,6 @@ impl<G: Game> Live<G> {
         {
             self.rollback = None;
         }
-        self.runtime.applied_scale = self.confirm.applied().render_scale;
         self.runtime.video_caps.recovering = self.confirm.recovering();
         self.prewarm_requests(requests.prewarm_models);
         self.runtime.display_mut().confirm_remaining = self.confirm.remaining(now);
@@ -813,7 +812,6 @@ impl<G: Game> Live<G> {
         let (confirm, mut host) = self.display_applier(window, traces);
         let applied = confirm.apply(&mut host, display, now);
         self.confirm.publish(&mut self.runtime, false);
-        self.runtime.applied_scale = self.confirm.applied().render_scale;
         self.runtime.display_mut().confirm_remaining = self.confirm.remaining(now);
         if applied.save {
             self.save_settings(key);
@@ -2270,6 +2268,7 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
             &mut live.clock,
             &mut self.traces.borrow_mut(),
             FrameOptions {
+                applied_display: Some(live.confirm.applied()),
                 script: None,
                 recorder: None,
                 ui_format: live.surface.format(),
