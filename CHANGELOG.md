@@ -42,6 +42,8 @@ change a JSON key.
 ### Fixed
 
 - When graphics memory runs out, drawing stops with a message that explains why and offers a reload in browsers.
+- `Headless` runs, films and screenshots end with an error when the graphics device is lost or its memory runs out. They
+  used to go on and return a black picture.
 - Uploading a model now frees the copies of its detail level indices in main memory.
 - Browsers can draw between steps while unpacking a large texture level from a model pack.
 - Scrollbars no longer show through a panel that covers their list.

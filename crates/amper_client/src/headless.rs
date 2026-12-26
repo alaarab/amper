@@ -308,6 +308,7 @@ impl<G: Game> Headless<G> {
                     Renderer::new(&offscreen.gpu, OFFSCREEN_FORMAT, runtime.render_setup())?
                 };
                 runtime.prepare_renderer(&offscreen.gpu, &mut renderer)?;
+                offscreen.gpu.health.check()?;
                 Ok((offscreen, renderer))
             })
             .transpose()?;
@@ -446,7 +447,8 @@ impl<G: Game> Headless<G> {
     ///
     /// # Errors
     ///
-    /// Propagates frame processing and rendering errors.
+    /// Propagates frame processing and rendering errors. Also fails once the graphics device is
+    /// lost or out of memory, because nothing is drawn after that.
     pub fn try_step(&mut self) -> Result<(), Error> {
         #[cfg(not(target_arch = "wasm32"))]
         let draw_ui = self.draw_ui && self.target.is_some();
@@ -456,7 +458,7 @@ impl<G: Game> Headless<G> {
         let target = &mut self.target;
         #[cfg(target_arch = "wasm32")]
         let target = &mut ();
-        self.runtime.frame(
+        let framed = self.runtime.frame(
             &mut self.clock,
             &mut self.traces,
             FrameOptions {
@@ -496,12 +498,17 @@ impl<G: Game> Headless<G> {
                     ..Default::default()
                 })
             },
-        )?;
+        );
         #[cfg(not(target_arch = "wasm32"))]
         if let Some((target, renderer)) = &mut self.target {
-            self.runtime
-                .finish_models(&target.gpu, renderer, self.keep_model_pixels);
+            if framed.is_ok() {
+                self.runtime
+                    .finish_models(&target.gpu, renderer, self.keep_model_pixels);
+            }
+            // A failed device explains an error of this frame.
+            target.gpu.health.check()?;
         }
+        framed?;
         #[cfg(all(feature = "agent", debug_assertions, not(target_arch = "wasm32")))]
         if self.target.is_some()
             && let Some(path) = amper_debug::agent::take_shot()
@@ -547,13 +554,16 @@ impl<G: Game> Headless<G> {
 
     /// Blocks until the GPU has finished every submitted frame, like a present with no queued frames.
     /// Benchmarks use it to time whole frames on backends without timestamp queries (GL).
+    ///
+    /// # Errors
+    ///
+    /// Fails if waiting fails, or once the graphics device is lost or out of memory.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn wait_gpu(&self) -> Result<(), Error> {
         if let Some((target, _)) = &self.target {
-            target
-                .gpu
-                .device
-                .poll(wgpu::PollType::wait_indefinitely())?;
+            let waited = target.gpu.device.poll(wgpu::PollType::wait_indefinitely());
+            target.gpu.health.check()?;
+            waited?;
         }
         Ok(())
     }
@@ -563,11 +573,16 @@ impl<G: Game> Headless<G> {
     ///
     /// # Errors
     ///
-    /// Propagates GPU timing readback failures.
+    /// Propagates GPU timing readback failures. Also fails once the graphics device is lost or
+    /// out of memory.
     pub fn render_timings(&self) -> Result<Vec<(&'static str, f64)>, Error> {
         self.target.as_ref().map_or_else(
             || Ok(Vec::new()),
-            |(target, renderer)| renderer.read_timings(&target.gpu),
+            |(target, renderer)| {
+                let timings = renderer.read_timings(&target.gpu);
+                target.gpu.health.check()?;
+                timings
+            },
         )
     }
 
@@ -629,14 +644,15 @@ impl<G: Game> Headless<G> {
         };
         let mut staging = Staging::new(&target.gpu.device, [texture.width(), texture.height()])?;
         staging.submit(&target.gpu, texture);
-        staging.read(&target.gpu.device).map(Some)
+        staging.read(&target.gpu).map(Some)
     }
 
     /// Read the current offscreen color pixels without advancing the game.
     ///
     /// # Errors
     ///
-    /// Fails without an offscreen GPU or if texture readback fails.
+    /// Fails without an offscreen GPU, if texture readback fails, or once the graphics device is
+    /// lost or out of memory. The picture would be black or incomplete.
     pub fn try_screenshot(&mut self) -> Result<Image, Error> {
         #[cfg(not(target_arch = "wasm32"))]
         if let Some((target, _)) = &mut self.target {
@@ -814,7 +830,7 @@ impl Offscreen {
         }
         let readback = self.readback.as_mut().expect("staging buffer");
         readback.submit(&self.gpu, &self.color);
-        readback.read(&self.gpu.device)
+        readback.read(&self.gpu)
     }
 }
 
@@ -5877,6 +5893,41 @@ mod tests {
             .try_into()
             .unwrap();
         assert!(r < 16 && g < 16 && b > 40, "center color: {r}, {g}, {b}");
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_failed_device_ends_a_run_instead_of_giving_a_picture() -> Result<(), Error> {
+        struct Empty;
+        impl Game for Empty {
+            fn simulate(&mut self, _: &mut SimCx<'_>) {}
+            fn present(&mut self, _: &mut PresentCx<'_>) {}
+        }
+
+        let mut client = Headless::new(
+            HeadlessConfig {
+                gpu: Gpu::Lavapipe,
+                size: [16, 16],
+                ..Default::default()
+            },
+            |_| Ok(Empty),
+        )?;
+        client.try_step()?;
+        client.wait_gpu()?;
+        client.try_screenshot()?;
+
+        // Only the report changes. The device still works, so nothing else can fail here.
+        let (target, _) = client.target.as_ref().expect("real GPU");
+        target.gpu.health.lose_context();
+        let reports = |result: Result<(), Error>| {
+            let error = result.expect_err("a failed device is an error").to_string();
+            assert!(error.contains("graphics device was lost"), "{error}");
+        };
+        reports(client.try_screenshot().map(drop));
+        reports(client.wait_gpu());
+        reports(client.render_timings().map(drop));
+        reports(client.try_step());
         Ok(())
     }
 

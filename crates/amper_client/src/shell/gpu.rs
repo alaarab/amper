@@ -160,7 +160,7 @@ impl DeviceHealth {
     /// Marks the device lost because the browser took the canvas's WebGL context away. wgpu is
     /// not told of that, and every call on the context then does nothing.
     #[cfg(any(target_arch = "wasm32", test))]
-    pub(super) fn lose_context(&self) {
+    pub(crate) fn lose_context(&self) {
         self.0.lose("the browser took the WebGL context away");
     }
 
