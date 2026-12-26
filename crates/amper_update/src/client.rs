@@ -3,7 +3,7 @@ use crate::{
     manifest::{hex, invalid},
     safe_path,
     swap::{
-        JOURNAL_TEMP, LOCK_TRIES, Recovered, Swap, away_paths, can_wait, check_staged,
+        BRIEF_TRIES, JOURNAL_TEMP, LOCK_TRIES, Recovered, Swap, away_paths, can_wait, check_staged,
         hand_over_failed, interrupted, lock, new_path, old_path, refused, repair_unless_waiting,
         running_program, undo_waiting, unprotected,
     },
@@ -123,7 +123,7 @@ pub fn download(
     refuse_when_off()?;
     let staging = dir.join(STAGING_DIR);
     fs::create_dir_all(dir)?;
-    let _held = lock(dir, 0)?;
+    let _held = lock(dir, BRIEF_TRIES)?;
     remove_staging(&staging)?;
     let result = stage(
         dir,
@@ -157,7 +157,7 @@ pub fn download_resumable(
 ) -> io::Result<()> {
     refuse_when_off()?;
     fs::create_dir_all(dir)?;
-    let _held = lock(dir, 0)?;
+    let _held = lock(dir, BRIEF_TRIES)?;
     stage(dir, plan, fetch, progress)
 }
 
@@ -388,8 +388,9 @@ pub fn cleanup(dir: &Path) {
     if !interrupted(dir) && !dir.join(LOCAL_MANIFEST).exists() {
         return;
     }
-    // Half a second: this must not wait for a whole update.
-    let Ok(_held) = lock(dir, 5) else { return };
+    let Ok(_held) = lock(dir, BRIEF_TRIES) else {
+        return;
+    };
     if !repair_unless_waiting(dir).unwrap_or(false) {
         return;
     }

@@ -5,6 +5,13 @@ All notable changes to Amper are recorded here. The format follows
 follow semantic versioning yet: one release may rename a method, add a field or
 change a JSON key.
 
+## [Unreleased]
+
+### Fixed
+
+- A download of an update waits half a second for the install's lock. A program that started at the wrong moment could
+  make it fail as if another copy were updating.
+
 ## [0.3.25] - 2026-12-26
 
 The engine since 0.3.24: the fixes of a full review, and rules in Koob as an optional crate.
