@@ -199,6 +199,10 @@ pub struct DebugSession {
     sender: SyncSender<Event>,
     deadline: Instant,
     pending: Option<Instant>,
+    /// When the reply to `inspect_rules` is overdue. It doesn't hold up the user's commands.
+    quiet: Option<Instant>,
+    /// A snapshot that the user asked for meanwhile. The game answers two at once only once.
+    snapshot: bool,
     refresh: Instant,
     output: Arc<Mutex<Output>>,
     drain_deadline: Option<Instant>,
@@ -272,6 +276,8 @@ impl DebugSession {
                 events,
                 deadline: Instant::now() + Duration::from_secs(90),
                 pending: None,
+                quiet: None,
+                snapshot: false,
                 refresh: Instant::now() + Duration::from_secs(2),
                 output: Default::default(),
                 drain_deadline: None,
@@ -314,6 +320,8 @@ impl DebugSession {
             sender,
             deadline: Instant::now() + Duration::from_secs(60),
             pending: None,
+            quiet: None,
+            snapshot: false,
             refresh: Instant::now() + Duration::from_secs(15),
             output: pipes,
             drain_deadline: None,
@@ -326,23 +334,25 @@ impl DebugSession {
         if self.socket.is_none() {
             return "Disconnected";
         }
-        if let Some(t) = self.pending {
-            return if Instant::now() > t {
-                "Reply overdue"
-            } else {
-                "Waiting for game"
-            };
+        if self.overdue() {
+            return "Reply overdue";
+        }
+        if self.pending.is_some() {
+            return "Waiting for game";
         }
         if paused { "Paused" } else { "Running" }
     }
     pub fn overdue(&self) -> bool {
-        self.socket.is_some() && self.pending.is_some_and(|t| Instant::now() > t)
+        let late = |t: Option<Instant>| t.is_some_and(|t| Instant::now() > t);
+        self.socket.is_some() && (late(self.pending) || late(self.quiet))
     }
     pub fn disconnect(&mut self) {
         if let Some(socket) = self.socket.take() {
             let _ = socket.shutdown(Shutdown::Both);
         }
         self.pending = None;
+        self.quiet = None;
+        self.snapshot = false;
     }
     pub(super) fn native_ready(&self) -> bool {
         self.child.is_some() && self.ready()
@@ -357,6 +367,24 @@ impl DebugSession {
         if !self.ready() {
             return Err(io::Error::other("Waiting for game"));
         }
+        if self.quiet.is_some() && cmd["op"] == "diagnostics" {
+            self.snapshot = true;
+        } else {
+            self.send(&cmd)?;
+        }
+        self.pending = Some(Instant::now() + Duration::from_secs(5));
+        Ok(())
+    }
+    /// Ask for the running rules, unless the game still owes an answer. The user's commands can
+    /// go out before the reply.
+    pub(super) fn inspect_rules(&mut self) -> io::Result<()> {
+        if self.ready() && self.quiet.is_none() {
+            self.send(&serde_json::json!({"op":"diagnostics"}))?;
+            self.quiet = Some(Instant::now() + Duration::from_secs(5));
+        }
+        Ok(())
+    }
+    fn send(&mut self, cmd: &Value) -> io::Result<()> {
         let line = format!("{cmd}\n");
         if line.len() >= 65536 {
             return Err(io::Error::other("Command too large. Not sent."));
@@ -372,7 +400,6 @@ impl DebugSession {
                 "Delivery uncertain. Disconnected: {e}"
             )));
         }
-        self.pending = Some(Instant::now() + Duration::from_secs(5));
         Ok(())
     }
     pub fn poll(&mut self, c: &mut Capture) -> io::Result<bool> {
@@ -382,7 +409,8 @@ impl DebugSession {
                     socket.set_write_timeout(Some(Duration::from_millis(50)))?;
                     socket.set_read_timeout(Some(Duration::from_secs(60)))?;
                     if self.child.is_none() {
-                        let (tx, rx) = mpsc::sync_channel(1);
+                        // A command of the user can follow a request for the rules at once.
+                        let (tx, rx) = mpsc::sync_channel(2);
                         self.web = Some(tx);
                         let stream = socket.try_clone()?;
                         let sender = self.sender.clone();
@@ -402,9 +430,16 @@ impl DebugSession {
         }
         for event in self.events.try_iter().take(64) {
             match event {
-                Event::Packet(p) => {
+                Event::Packet(mut p) => {
                     if p.kind == "reply" {
-                        self.pending = None
+                        // Other replies that can come first have no diagnostics. The game leaves
+                        // out `paused` where a snapshot is too large.
+                        if self.quiet.is_some() && (p.diagnostics.is_some() || p.paused.is_none()) {
+                            self.quiet = None;
+                            p.kind = "rules".into();
+                        } else {
+                            self.pending = None;
+                        }
                     }
                     c.apply(*p)
                 }
@@ -414,6 +449,9 @@ impl DebugSession {
                     c.log(!c.ended, reason)
                 }
             }
+        }
+        if self.quiet.is_none() && self.socket.is_some() && std::mem::take(&mut self.snapshot) {
+            self.send(&serde_json::json!({"op":"diagnostics"}))?;
         }
         let (lines, dropped, closed) = {
             let mut out = self.output.lock().unwrap();
@@ -567,6 +605,54 @@ mod tests {
         debugger.live = None;
         debugger.inspect_rules();
         assert!(debugger.script.rules.borrow().is_none());
+    }
+
+    #[test]
+    fn asking_for_rules_leaves_the_users_commands_alone() {
+        use std::path::Path;
+        let mut debugger = super::super::Debugger::new(Path::new("."), Path::new("scene.json"));
+        let mut live = DebugSession::spawn(
+            Command::new(std::env::current_exe().unwrap())
+                .args(["editor::debugger::wire::tests::test_game", "--nocapture"])
+                .env("AMPER_TEST_CHILD", "1"),
+        )
+        .unwrap();
+        await_packet(&mut live, &mut debugger.capture, |c| !c.nodes.is_empty());
+        debugger.live = Some(live);
+        debugger.script.set(true);
+        debugger.script.inspecting_rules.set(true);
+        let wait = |d: &mut super::super::Debugger, done: &dyn Fn(&Capture) -> bool| {
+            await_packet(d.live.as_mut().unwrap(), &mut d.capture, done);
+        };
+        // The reason why an edit was refused stays through the next look at the rules.
+        let edit = json!({"op":"edit","id":"missing","path":"/stats","value":37});
+        debugger.live.as_mut().unwrap().command(edit).unwrap();
+        wait(&mut debugger, &|c| c.rejection.is_some());
+        debugger.inspect_rules();
+        wait(&mut debugger, &|c| !c.diagnostics["rules"].is_null());
+        assert!(debugger.capture.rejection.is_some());
+        // A command right behind the request is accepted, and both get their answer.
+        for (op, paused) in [("pause", true), ("resume", false)] {
+            debugger.capture.diagnostics = Value::Null;
+            debugger.last_rules = None;
+            debugger.inspect_rules();
+            let live = debugger.live.as_mut().unwrap();
+            assert!(live.quiet.is_some());
+            live.command(json!({"op":op})).unwrap();
+            assert!(!live.ready());
+            wait(&mut debugger, &|c| {
+                c.paused == paused && !c.diagnostics["rules"].is_null()
+            });
+            assert!(debugger.live.as_ref().unwrap().quiet.is_none());
+        }
+        // So does a snapshot, which waits for the first reply.
+        debugger.last_rules = None;
+        debugger.inspect_rules();
+        debugger.command(json!({"op":"diagnostics"}));
+        assert!(debugger.capture.diagnostics.is_null());
+        wait(&mut debugger, &|c| !c.diagnostics["rules"].is_null());
+        let live = debugger.live.as_mut().unwrap();
+        assert!(live.quiet.is_none() && !live.snapshot);
     }
 
     #[test]

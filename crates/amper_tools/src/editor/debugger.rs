@@ -312,7 +312,7 @@ impl Debugger {
         {
             self.last_rules = Some(std::time::Instant::now());
             // Keep the visible stack and memory data until the new reply arrives.
-            if let Err(e) = live.command(json!({"op":"diagnostics"})) {
+            if let Err(e) = live.inspect_rules() {
                 self.error(e);
             }
         }
