@@ -16,5 +16,7 @@ morph poses and uploads of unrelated models. Replacing a model the layout
 uses refreshes its bounds and draws.
 
 After `Scene::set_world`, use `Scene::set_world_look` with a placement's
-index to change its look for one frame. The renderer batches these overrides
-separately so the other placements can still share a draw.
+index to change its look for one frame. The renderer batches overrides
+separately where it can. Copies at the same centre keep their order so a change
+of look preserves which one shows. A pass that depends on submission order
+can require the whole batch to be uploaded again.

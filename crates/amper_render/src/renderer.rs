@@ -353,6 +353,8 @@ pub struct Renderer {
     /// Dynamic jobs in submission order, indexed by `dynamic_order` for the sorted merge.
     dynamic_jobs: Vec<Job>,
     dynamic_order: Vec<usize>,
+    /// Centres of world overrides in the current batch, for finding coincident copies.
+    override_centers: Vec<[u32; 3]>,
     /// The main camera's levels of the frame's own draws, by who each draw is.
     lod_history: LodHistory,
     // The static world's levels in job order, which never changes.
@@ -1727,6 +1729,7 @@ impl Renderer {
                 .collect(),
             dynamic_jobs: Vec::with_capacity(1024),
             dynamic_order: Vec::new(),
+            override_centers: Vec::new(),
             lod_history: LodHistory::default(),
             world_lod_history: Vec::new(),
             pose_spheres: Vec::with_capacity(256),
@@ -4951,6 +4954,7 @@ impl Renderer {
             + vec_bytes(&self.uniforms.bytes)
             + vec_bytes(&self.dynamic_jobs)
             + vec_bytes(&self.dynamic_order)
+            + vec_bytes(&self.override_centers)
             + self.lod_history.heap_bytes()
             + vec_bytes(&self.world_lod_history)
             + vec_bytes(&self.scatter_ranges)
@@ -5369,6 +5373,10 @@ impl Renderer {
             orders += self.world_jobs.jobs.len();
         }
         self.jobs.extend(dynamic);
+        // Resolve ties before the level sort can separate the two instance buffers.
+        if !frame.scene.world_looks.is_empty() || !frame.scene.world_decal_masks.is_empty() {
+            self.group_jobs_by_source();
+        }
         // Only split batches with different index ranges. Keep the uploaded
         // static instance buffer for runs that remain contiguous.
         let scale = if target.is_some() {
@@ -5440,9 +5448,6 @@ impl Renderer {
                     (job.key.4, job.is_static(), job.static_index, job.order)
                 });
             }
-        }
-        if !frame.scene.world_looks.is_empty() || !frame.scene.world_decal_masks.is_empty() {
-            self.group_jobs_by_source();
         }
         self.job_orders = orders;
         stats.jobs += self.jobs.len();
@@ -5855,6 +5860,41 @@ impl Renderer {
         {
             if group.is_sorted_by_key(Job::is_static) {
                 continue;
+            }
+            let (model, mesh, primitive, ..) = group[0].key;
+            let part = &self.models[&model].1.meshes[mesh].primitives[primitive];
+            let program = &self.programs[part.program];
+            if program.pipelines.iter().any(|pass| {
+                !settles_by_depth(&pass.state) || reads_instance_index(program, &pass.state)
+            }) {
+                // Keep the entire batch in order when a pass can see the change.
+                for job in group {
+                    job.static_index = Job::DYNAMIC;
+                }
+                continue;
+            }
+
+            // Even a depth test can tie. Move copies at the same centre together
+            // so that an override cannot jump ahead of a coincident surface.
+            let center = |point: Vec3| {
+                point
+                    .to_array()
+                    .map(|v| if v == 0. { 0 } else { v.to_bits() })
+            };
+            let centers = &mut self.override_centers;
+            centers.clear();
+            centers.extend(
+                group
+                    .iter()
+                    .filter(|job| !job.is_static() && job.submission_slot == usize::MAX)
+                    .map(|job| center(job.instance.transform().transform_point3(part.center))),
+            );
+            centers.sort_unstable();
+            for job in group.iter_mut().filter(|job| job.is_static()) {
+                let point = self.world_jobs.jobs[job.static_index as usize].center;
+                if centers.binary_search(&center(point)).is_ok() {
+                    job.static_index = Job::DYNAMIC;
+                }
             }
             scratch.clear();
             scratch.extend(group.iter().filter(|job| !job.is_static()));
