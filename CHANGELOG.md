@@ -90,7 +90,8 @@ a phone. Tests check the counts of render passes, draws, uploads and bytes.
 - The mouse wheel over a list with nothing to scroll moves the page around it. It did nothing there.
 - On Windows, macOS and Linux sound returns after the last sound device was unplugged or switched off, for example a
   monitor that slept, and after a device that another program held becomes free. The game stayed silent until it was
-  started again. Loops and music go on from their place, and one-shots asked for during the silence are skipped.
+  started again. Loops and music go on from their place, and one-shots asked for during the silence are skipped. The
+  tests ran on Windows and Linux; it is not yet tested on a Mac.
 - A game started on a computer without a sound device plays sound once there is one. `Audio::enable_output` succeeds
   there, `Audio::has_output` is false until a device plays, and one-shots return no voice until then.
 - One-shots played on a rig while the window is minimized no longer fill the voices and sound all at once when it is
