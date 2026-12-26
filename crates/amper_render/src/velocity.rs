@@ -470,14 +470,14 @@ impl MotionInputs {
     }
 
     /// Writes this frame's inputs, into larger storage if they no longer fit. Pads `joints` to
-    /// whole rows when they take more than one.
+    /// whole rows when they take more than one. Returns any displaced pose texture for collection.
     fn write<'a>(
         slot: &'a mut Option<Self>,
         gpu: &GpuCx<'_>,
         pipeline: &RenderPipeline,
         matrices: &[Transform],
         joints: &mut Vec<Mat4>,
-    ) -> &'a Self {
+    ) -> (&'a Self, Option<Texture>) {
         let d = gpu.device;
         let layout = || pipeline.get_bind_group_layout(1);
         let inputs = slot.get_or_insert_with(|| {
@@ -491,9 +491,11 @@ impl MotionInputs {
         if inputs.transforms.size() < size_of_val(matrices) as u64 {
             inputs.transforms = Self::transforms(d, matrices.len());
         }
-        if inputs.capacity() < joints.len() {
-            (inputs.poses, inputs.group) = Self::poses(d, &layout(), joints.len());
-        }
+        let replaced = (inputs.capacity() < joints.len()).then(|| {
+            let (poses, group) = Self::poses(d, &layout(), joints.len());
+            inputs.group = group;
+            std::mem::replace(&mut inputs.poses, poses)
+        });
         gpu.queue
             .write_buffer(&inputs.transforms, 0, bytemuck::cast_slice(matrices));
         if !joints.is_empty() {
@@ -513,7 +515,7 @@ impl MotionInputs {
                 extent([columns as u32 * 4, rows as u32]),
             );
         }
-        inputs
+        (inputs, replaced)
     }
 }
 
@@ -674,7 +676,7 @@ impl Lens {
         t: &Targets,
         f: &FrameGpu<'_>,
         stats: &mut FrameStats,
-    ) -> (BindGroup, usize) {
+    ) -> (BindGroup, usize, Option<Texture>) {
         let e = self.effects;
         let p = r.format.preset;
         let lens = e.dof.unwrap_or_default();
@@ -751,6 +753,7 @@ impl Lens {
             })
         };
         let mut draws = 0;
+        let mut replaced = None;
         let mut begin = r.timings.as_ref().map(|t| {
             let mut stamp = t.pass(12);
             stamp.end_of_pass_write_index = None;
@@ -874,8 +877,9 @@ impl Lens {
                 FrameStage::Post,
             );
             if !matrices.is_empty() {
-                let inputs =
+                let (inputs, previous) =
                     MotionInputs::write(&mut self.motion, gpu, pipe, &matrices, &mut self.joints);
+                replaced = previous;
                 pass.set_pipeline(pipe);
                 pass.set_bind_group(1, &inputs.group, &[]);
                 pass.set_bind_group(0, &bind(&t.color, &t.color, &t.color), &[]);
@@ -981,6 +985,7 @@ impl Lens {
                 t.bloom.as_ref().map(|b| &b.result),
             ),
             draws,
+            replaced,
         )
     }
 }
@@ -1120,6 +1125,51 @@ mod motion_tests {
     }
 
     #[test]
+    fn growing_motion_palettes_collect_only_the_displaced_texture() -> Result<(), Error> {
+        let (device, queue) = shared_texture_tests::device()?;
+        let gpu = GpuCx::new(&device, &queue);
+        let mut setup = RenderSetup::default();
+        let mut model = crate::primitives::cuboid();
+        model.meshes[0].skinned = true;
+        for vertex in &mut model.meshes[0].primitives[0].vertices {
+            vertex.weights[0] = 255;
+        }
+        setup.register_model(MODEL, model);
+        let mut r = Renderer::new(&gpu, TextureFormat::Rgba8Unorm, Preset::High, &setup)?;
+        r.collect_replaced();
+        r.set_camera_effects(CameraEffects {
+            shutter_angle: 180.,
+            ..Default::default()
+        });
+        let crowd = |renderer: &mut Renderer, count: u32| {
+            let mut scene = Scene::default();
+            let mut poses = PaletteArena::new(count as usize, 1);
+            for id in 0..count {
+                let rig = RigId(id);
+                poses.write_rig(rig).unwrap()[0] =
+                    Mat4::from_translation(Vec3::X * (id as f32 * 0.2));
+                scene.skinned(MODEL, crate::Lod::Lod0, rig, &Default::default());
+            }
+            shared_texture_tests::draw_with_palettes(&gpu, renderer, &scene, [64; 2], &poses)
+        };
+        crowd(&mut r, 1)?;
+        crowd(&mut r, 1)?;
+        r.destroy_replaced();
+        let old = storage(&r).1;
+        crowd(&mut r, 4)?;
+        let grown = storage(&r).1;
+        assert!(grown != old);
+        let queued = r.replaced.as_ref().unwrap();
+        assert!(queued.contains(&old));
+        assert!(!queued.contains(&grown));
+        r.destroy_replaced();
+        assert!(r.replaced.as_ref().unwrap().is_empty());
+        crowd(&mut r, 4)?;
+        assert!(storage(&r).1 == grown);
+        Ok(())
+    }
+
+    #[test]
     fn poses_grow_in_powers_of_two() -> Result<(), Error> {
         let (device, queue) = shared_texture_tests::device()?;
         let gpu = GpuCx::new(&device, &queue);
@@ -1128,7 +1178,8 @@ mod motion_tests {
         let mut poses = |joints: usize| {
             let mut joints = vec![Mat4::IDENTITY; joints];
             let matrices = [Transform::zeroed()];
-            let inputs = MotionInputs::write(&mut slot, &gpu, &pipeline, &matrices, &mut joints);
+            let (inputs, _) =
+                MotionInputs::write(&mut slot, &gpu, &pipeline, &matrices, &mut joints);
             queue.submit([]);
             (
                 inputs.poses.clone(),

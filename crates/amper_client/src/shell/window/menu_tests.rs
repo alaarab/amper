@@ -13,6 +13,7 @@ use winit::platform::wayland::EventLoopBuilderExtWayland;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Case {
+    LiveLights,
     VideoRollback,
     VideoFifoKeep,
     Deadline,
@@ -68,6 +69,16 @@ struct Probe(crate::render::ModelId);
 impl Game for Probe {
     fn simulate(&mut self, _: &mut SimCx<'_>) {}
     fn present(&mut self, cx: &mut PresentCx<'_>) {
+        if CASE.get() == Some(Case::LiveLights) {
+            for x in [-0.25, 0.25] {
+                cx.scene.light(crate::render::PointLight {
+                    position: glam::Vec3::new(x, 0., 0.),
+                    color: [1.; 3],
+                    intensity: 1.,
+                    radius: 1.,
+                });
+            }
+        }
         if !cx.render.pipelines_warm() {
             cx.shell.prewarm_models.push(self.0);
         } else if CASE.get() == Some(Case::ResidentReloadSuccess) {
@@ -154,6 +165,40 @@ pub(super) fn drive<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 's
     let window = app.window.clone().unwrap();
     let event = |app: &mut App<G, F>, e| app.window_event(events, window.id(), e);
     let stage = app.live.as_ref().unwrap().startup.stage();
+    if case == Case::LiveLights {
+        let live = app.live.as_mut().unwrap();
+        if !live.first_scene_marked || live.window_size.waiting() || live.notify_applied {
+            return;
+        }
+        let stats = live.runtime.last_render();
+        if stats.draws == 0 {
+            return;
+        }
+        if !STARTED.replace(true) {
+            assert_eq!(stats.local_lights(), 2);
+            // A rebuild would also give the right light count, but recreate the post pipelines.
+            let post = live.renderer.pipeline_counts_for_test().post;
+            assert!(post > 0);
+            let dragged = [500, 300];
+            live.window_size.resized(dragged);
+            live.runtime.settings_mut().display.quality.point_lights = 1;
+            live.apply_requests(
+                &window,
+                &mut app.traces.borrow_mut(),
+                app.config.settings_key,
+            );
+            assert_eq!(live.confirm.applied().quality.point_lights, 1);
+            assert_eq!(live.renderer.pipeline_counts_for_test().post, post);
+            assert!(!live.window_size.waiting(), "the edit requested a resize");
+            assert_eq!(live.window_size.scale_changed(menu_now()), Some(dragged));
+            assert_eq!(live.window_size.refused(dragged, 1., menu_now()), None);
+            return;
+        }
+        assert_eq!(stats.local_lights(), 1);
+        EXERCISED.set(true);
+        events.exit();
+        return;
+    }
     if matches!(case, Case::VideoRollback | Case::VideoFifoKeep) {
         let live = app.live.as_mut().unwrap();
         app.limiter = Default::default();
@@ -795,6 +840,12 @@ fn run_case(case: Case) {
         .join("../../.scratch")
         .join(format!("menu-surface-{}", std::process::id()));
     let previous = crate::settings::TEST_CONFIG.replace(Some(dir.clone()));
+    if case == Case::LiveLights {
+        let mut settings = Settings::default();
+        settings.display.window_mode = crate::shell::WindowMode::Windowed;
+        settings.display.resolution = Some(Default::default());
+        settings.save("amper_menu_surface_test").unwrap();
+    }
     CASE.set(Some(case));
     // wall-clock: epoch for the injected startup clock.
     NOW.set(Some(NativeInstant::now()));
@@ -871,6 +922,11 @@ fn run_case(case: Case) {
     if dir.exists() {
         std::fs::remove_dir_all(dir).unwrap();
     }
+}
+
+#[test]
+fn a_live_light_edit_reaches_the_next_frame_and_keeps_the_dragged_size() {
+    run_case(Case::LiveLights)
 }
 
 #[test]

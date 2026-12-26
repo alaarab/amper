@@ -367,7 +367,7 @@ pub(super) fn same_window(display: &DisplaySettings, applied: &DisplaySettings) 
 
 /// What [`apply_with_snapshot`] may do to the window.
 #[cfg(not(target_arch = "wasm32"))]
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum WindowChange {
     /// The window has just been made. It goes where the player left it.
     Opening,
@@ -375,6 +375,22 @@ pub(super) enum WindowChange {
     Asked,
     /// The settings ask for the window that is there: see [`same_window`].
     Kept,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl WindowChange {
+    /// A rollback without its snapshot needs a new place on the primary output.
+    pub(super) fn edit(
+        display: &DisplaySettings,
+        applied: &DisplaySettings,
+        fallback: bool,
+    ) -> Self {
+        if !fallback && same_window(display, applied) {
+            Self::Kept
+        } else {
+            Self::Asked
+        }
+    }
 }
 
 /// Fits `display` to the live outputs, applies it to the window, and returns what it applied.
@@ -503,22 +519,33 @@ pub(super) fn apply_with_snapshot(
     (fitted, restored_size, placed)
 }
 
+/// Escape can leave fullscreen without changing the saved mode. Only opening the canvas
+/// or switching modes should queue a request for the next gesture.
+#[cfg(any(test, target_arch = "wasm32"))]
+fn browser_fullscreen(applied: Option<&DisplaySettings>, fitted: &DisplaySettings) -> Option<bool> {
+    let fullscreen = |display: &DisplaySettings| display.window_mode != WindowMode::Windowed;
+    let wanted = fullscreen(fitted);
+    (applied.map(fullscreen) != Some(wanted)).then_some(wanted)
+}
+
 /// Applies `display` to the canvas. The browser has no exclusive fullscreen or output list.
-/// With `kept` the canvas has its size already: see [`same_window`].
 #[cfg(target_arch = "wasm32")]
 pub fn apply_window_mode(
     window: &Window,
     display: &DisplaySettings,
     _status: &mut DisplayStatus,
     fullscreen: &std::rc::Rc<super::fullscreen::Fullscreen>,
-    kept: bool,
+    applied: Option<&DisplaySettings>,
 ) -> Fitted {
     use winit::platform::web::WindowExtWebSys;
 
     let fitted = outputs::fit(display, &[], None, false);
-    if let Some(canvas) = window.canvas() {
-        fullscreen.apply(&canvas, fitted.display.window_mode != WindowMode::Windowed);
+    if let Some(wanted) = browser_fullscreen(applied, &fitted.display)
+        && let Some(canvas) = window.canvas()
+    {
+        fullscreen.apply(&canvas, wanted);
     }
+    let kept = applied.is_some_and(|previous| same_window(display, previous));
     if !kept
         && fitted.display.window_mode == WindowMode::Windowed
         && let Some(mode) = fitted.display.resolution
@@ -1714,6 +1741,20 @@ mod tests {
     }
 
     #[test]
+    fn a_light_edit_after_escape_does_not_request_browser_fullscreen_again() {
+        let window = windowed(640, 360);
+        let mut full = window.clone();
+        full.window_mode = WindowMode::Borderless;
+        assert_eq!(browser_fullscreen(None, &full), Some(true));
+        let mut edited = full.clone();
+        edited.quality.point_lights = 3;
+        assert_eq!(browser_fullscreen(Some(&full), &edited), None);
+        assert_eq!(browser_fullscreen(Some(&edited), &window), Some(false));
+        assert_eq!(browser_fullscreen(Some(&window), &full), Some(true));
+        assert_eq!(browser_fullscreen(Some(&window), &windowed(800, 600)), None);
+    }
+
+    #[test]
     fn only_a_window_setting_asks_the_window_for_anything() {
         let applied = windowed(1600, 900);
         let mut display = applied.clone();
@@ -1724,6 +1765,17 @@ mod tests {
         display.frame_latency = 2;
         display.render_scale = Some(0.6);
         assert!(same_window(&display, &applied));
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            assert_eq!(
+                WindowChange::edit(&display, &applied, false),
+                WindowChange::Kept
+            );
+            assert_eq!(
+                WindowChange::edit(&display, &applied, true),
+                WindowChange::Asked
+            );
+        }
 
         let changes: [fn(&mut DisplaySettings); 4] = [
             |display| display.resolution = windowed(1280, 720).resolution,
@@ -1736,6 +1788,11 @@ mod tests {
             change(&mut other);
             assert!(!same_window(&other, &applied));
             assert!(!same_window(&applied, &other));
+            #[cfg(not(target_arch = "wasm32"))]
+            assert_eq!(
+                WindowChange::edit(&other, &applied, false),
+                WindowChange::Asked
+            );
         }
     }
 
@@ -1784,26 +1841,19 @@ fn a_dragged_window_keeps_its_size(window: &Window) {
     };
     let mut display = applied.clone();
     display.quality.bloom = !display.quality.bloom;
-    // The player's drag. A window manager that tiles refuses it, and there is nothing to test.
+    // A tiling window manager can choose its own size. That size must also survive the edit.
     let dragged = PhysicalSize::new(500, 300);
     let _ = window.request_inner_size(dragged);
     // wall-clock: the window manager is another process
     std::thread::sleep(std::time::Duration::from_millis(100));
-    if window.inner_size() != dragged {
-        return;
-    }
+    let before = window.inner_size();
+    let change = WindowChange::edit(&display, &applied, false);
+    assert_eq!(change, WindowChange::Kept);
     let mut status = DisplayStatus::default();
-    let (fitted, ..) = apply_with_snapshot(
-        window,
-        &display,
-        &mut status,
-        None,
-        None,
-        WindowChange::Kept,
-    );
+    let (fitted, ..) = apply_with_snapshot(window, &display, &mut status, None, None, change);
     // wall-clock: as above
     std::thread::sleep(std::time::Duration::from_millis(100));
-    assert_eq!(window.inner_size(), dragged);
+    assert_eq!(window.inner_size(), before);
     assert_eq!(fitted.display.resolution, applied.resolution);
 }
 

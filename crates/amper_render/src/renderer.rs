@@ -4763,10 +4763,13 @@ impl Renderer {
                     replaced.extend(old.textures());
                 }
             }
-            let (group, draws) = lens
+            let (group, draws, poses) = lens
                 .as_mut()
                 .unwrap()
                 .encode(self, gpu, encoder, targets, frame, stats);
+            if let (Some(old), Some(replaced)) = (poses, &mut self.replaced) {
+                replaced.push(old);
+            }
             total_draws += draws;
             Some(group)
         } else {
@@ -9284,6 +9287,17 @@ pub(crate) mod shared_texture_tests {
         scene: &crate::Scene,
         size: [u32; 2],
     ) -> Result<(), Error> {
+        draw_with_palettes(gpu, renderer, scene, size, &PaletteArena::new(0, 0))
+    }
+
+    /// Draws and submits a test view with the given joint palettes.
+    pub(super) fn draw_with_palettes(
+        gpu: &GpuCx<'_>,
+        renderer: &mut Renderer,
+        scene: &crate::Scene,
+        size: [u32; 2],
+        palettes: &PaletteArena,
+    ) -> Result<(), Error> {
         use glam::camera::rh;
         let output = target(
             gpu.device,
@@ -9305,7 +9319,7 @@ pub(crate) mod shared_texture_tests {
                 time: FrameTime::default(),
                 size,
                 scene,
-                palettes: &PaletteArena::new(0, 0),
+                palettes,
                 view_projection: projection * view,
                 view: Some(view),
                 eye: Some(eye),
