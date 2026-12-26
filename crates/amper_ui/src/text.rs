@@ -59,6 +59,8 @@ struct Page {
     pixels: Vec<u8>,
     shelf: Shelf,
     used: u64,
+    /// The atlas generation in which the page was last emptied.
+    emptied: u64,
     dirty: Option<Blit>,
 }
 
@@ -115,12 +117,34 @@ struct Atlas {
     frame: u64,
     generation: u64,
     retry_next_frame: bool,
+    /// Set while glyphs are prepared that no text shows yet: they take only spare room.
+    preparing: bool,
+    /// A prepared glyph found no spare room.
+    no_spare: bool,
 }
 
 impl Atlas {
     fn reset_page(&mut self, i: usize) {
         self.pages[i].reset();
         self.generation = self.generation.wrapping_add(1);
+        self.pages[i].emptied = self.generation;
+    }
+
+    /// The page to empty next, unless this frame uses them all. In play every page was used in the
+    /// last frame, so the one emptied longest ago follows: the pages take turns, and each loses
+    /// the glyphs nobody shows. Prepared glyphs never take a page that the last frame showed.
+    fn oldest(&self) -> Option<usize> {
+        let shown =
+            |used: u64| used == self.frame || self.preparing && used.wrapping_add(1) == self.frame;
+        (0..self.pages.len() - 1)
+            .filter(|&i| !shown(self.pages[i].used))
+            .min_by_key(|&i| (self.pages[i].used, self.pages[i].emptied))
+    }
+
+    fn evict(&mut self, i: usize) {
+        self.glyphs
+            .retain(|_, tile| tile.is_some_and(|tile| tile.page as usize != i));
+        self.reset_page(i);
     }
 
     fn add(
@@ -137,24 +161,21 @@ impl Atlas {
         // Reserve the last layer for stable SDF UVs. Coverage pages may be evicted
         // after their last frame of use, so current geometry always sees its glyphs.
         let last = self.pages.len() - 1;
-        let range = if sdf { last..last + 1 } else { 0..last };
-        let place = range
-            .clone()
-            .find_map(|i| self.pages[i].allocate(width, height).map(|area| (i, area)));
+        let mut range = if sdf { last..last + 1 } else { 0..last };
+        let place = range.find_map(|i| self.pages[i].allocate(width, height).map(|area| (i, area)));
         let (i, region) = match place {
             Some(place) => place,
             None if !sdf => {
-                let Some(i) = range
-                    .filter(|&i| self.pages[i].used != self.frame)
-                    .min_by_key(|&i| self.pages[i].used)
-                else {
-                    // A missing glyph or a coverage fallback may fit once pages can be evicted.
-                    self.retry_next_frame = true;
+                let Some(i) = self.oldest() else {
+                    if self.preparing {
+                        self.no_spare = true;
+                    } else {
+                        // A missing glyph or a coverage fallback may fit once pages can be evicted.
+                        self.retry_next_frame = true;
+                    }
                     return None;
                 };
-                self.glyphs
-                    .retain(|_, tile| tile.is_some_and(|tile| tile.page as usize != i));
-                self.reset_page(i);
+                self.evict(i);
                 (i, self.pages[i].allocate(width, height)?)
             }
             None => return None,
@@ -872,8 +893,10 @@ impl Text {
     }
 
     /// Rasterises up to `budget` queued ASCII glyphs, newest size first: that is the size
-    /// on screen once a resize settles.
+    /// on screen once a resize settles. It stops for good when there is no spare room: a glyph
+    /// that is needed after all is rasterised when it is drawn.
     fn warm_glyphs(&mut self, mut budget: usize) {
+        self.atlas.preparing = true;
         while budget > 0
             && let Some(mut job) = self.warming.pop_back()
         {
@@ -884,6 +907,11 @@ impl Text {
                 {
                     self.tile(glyph.key);
                 }
+                if std::mem::take(&mut self.atlas.no_spare) {
+                    self.warming.clear();
+                    self.atlas.preparing = false;
+                    return;
+                }
                 job.next += 1;
                 budget -= 1;
             }
@@ -891,6 +919,7 @@ impl Text {
                 self.warming.push_back(job);
             }
         }
+        self.atlas.preparing = false;
     }
 
     pub(crate) fn layout(
@@ -1901,6 +1930,38 @@ mod tests {
         assert_eq!(replacement.page, 0);
         assert_eq!(letters(&mut text), original);
         assert_eq!(text.tile_lookups, 2);
+    }
+
+    #[test]
+    fn pages_in_use_are_emptied_in_turn() {
+        let mut atlas = Atlas::default();
+        fill_coverage_pages(&mut atlas);
+        let mut emptied = Vec::new();
+        for _ in 0..6 {
+            atlas.frame += 1;
+            let tile = atlas.add(1, 1, Vec2::ZERO, &[255], false).unwrap();
+            emptied.push(tile.page);
+            // Text on every page is drawn, and no room is left.
+            fill_coverage_pages(&mut atlas);
+        }
+        assert_eq!(emptied, [0, 1, 2, 0, 1, 2]);
+    }
+
+    #[test]
+    fn preparing_letters_keeps_the_pages_on_screen() {
+        let mut text = inter();
+        text.begin();
+        let mut run = Run::default();
+        text.layout(0, &FontStyle::default(), 1., None, "A", &mut run);
+        assert!(!text.warming.is_empty());
+        fill_coverage_pages(&mut text.atlas);
+        let generation = text.atlas.generation;
+        text.begin();
+        assert_eq!(text.atlas.generation, generation, "no page was emptied");
+        assert!(text.warming.is_empty());
+        text.resolve(&mut run, 0);
+        assert!(run.glyphs[0].tile.is_some(), "drawn letters still get room");
+        assert!(!text.atlas.retry_next_frame);
     }
 
     #[test]
