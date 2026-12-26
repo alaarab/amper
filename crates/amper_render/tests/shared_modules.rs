@@ -371,7 +371,7 @@ fn opaque_materials_look_the_same_without_the_cut_out_test() -> Result<(), Error
     let (device, queue) = device()?;
     let gpu = GpuCx::new(&device, &queue);
     let [stock, own] = [ModelId(0xff50), ModelId(0xff51)];
-    let draw = |shading, emissive, alpha| -> Result<[Vec<u8>; 3], Error> {
+    let draw = |shading, emissive, alpha, fragments: [&str; 2]| -> Result<[Vec<u8>; 3], Error> {
         let mut model = quad();
         model.meshes[0].primitives[0].material = Some(0);
         model.materials.push(Material {
@@ -392,6 +392,13 @@ fn opaque_materials_look_the_same_without_the_cut_out_test() -> Result<(), Error
             setup.set_material_module(own, builtin_module());
         }
         let mut renderer = Renderer::new(&gpu, FORMAT, Preset::High, &setup)?;
+        for (id, fragment) in [stock, own].into_iter().zip(fragments) {
+            assert_eq!(
+                renderer.opaque_fragments(id),
+                [fragment],
+                "{shading:?} {id:?}"
+            );
+        }
         let mut pictures = [vec![], vec![], vec![]];
         for (picture, id) in pictures.iter_mut().zip([Some(stock), Some(own), None]) {
             let mut scene = Scene::default();
@@ -403,15 +410,19 @@ fn opaque_materials_look_the_same_without_the_cut_out_test() -> Result<(), Error
         Ok(pictures)
     };
     for shading in [Shading::Stylized, Shading::Pbr] {
-        let [solid, cut_out, empty] = draw(shading, false, AlphaMode::Opaque)?;
-        assert_eq!(solid, cut_out, "{shading:?}");
+        let cut_out = AlphaMode::Mask(0.5);
+        let (solid, own) = ("amper_opaque_forward", "forward");
+        let [solid, cut, empty] = draw(shading, false, AlphaMode::Opaque, [solid, own])?;
+        assert_eq!(solid, cut, "{shading:?}");
         assert_ne!(solid, empty, "{shading:?} drew nothing");
         // A material with a cutoff above its alpha is all hole.
-        let [masked, _, empty] = draw(shading, false, AlphaMode::Mask(0.5))?;
+        let [masked, _, empty] = draw(shading, false, cut_out, ["forward", own])?;
         assert_eq!(masked, empty, "{shading:?}");
-        let [glowing, _, empty] = draw(shading, true, AlphaMode::Opaque)?;
+        // Without a module of its own the other model has the stock program.
+        let names = ["amper_opaque_emissive", "amper_opaque_forward"];
+        let [glowing, _, empty] = draw(shading, true, AlphaMode::Opaque, names)?;
         assert_ne!(glowing, empty, "{shading:?} glowing drew nothing");
-        let [glowing, _, empty] = draw(shading, true, AlphaMode::Mask(0.5))?;
+        let [glowing, _, empty] = draw(shading, true, cut_out, ["emissive_forward", "forward"])?;
         assert_eq!(glowing, empty, "{shading:?} glowing");
     }
     Ok(())
