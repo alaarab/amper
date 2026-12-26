@@ -354,6 +354,29 @@ impl WindowSize {
     }
 }
 
+/// Whether `display` asks for the window that `applied` already gave the player. They may have
+/// dragged or maximized it since, or moved it to another output. The settings do not follow that,
+/// so a change of any other field must leave the window alone.
+pub(super) fn same_window(display: &DisplaySettings, applied: &DisplaySettings) -> bool {
+    display.window_mode == WindowMode::Windowed
+        && applied.window_mode == WindowMode::Windowed
+        && display.resolution == applied.resolution
+        && display.monitor == applied.monitor
+        && display.monitor_name == applied.monitor_name
+}
+
+/// What [`apply_with_snapshot`] may do to the window.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum WindowChange {
+    /// The window has just been made. It goes where the player left it.
+    Opening,
+    /// The settings may ask for another mode, size or output.
+    Asked,
+    /// The settings ask for the window that is there: see [`same_window`].
+    Kept,
+}
+
 /// Fits `display` to the live outputs, applies it to the window, and returns what it applied.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn apply_window_mode(
@@ -362,7 +385,8 @@ pub fn apply_window_mode(
     status: &mut DisplayStatus,
     place: Option<&Place>,
 ) -> (Fitted, Option<Place>) {
-    let (fitted, _, placed) = apply_with_snapshot(window, display, status, None, place, true);
+    let (fitted, _, placed) =
+        apply_with_snapshot(window, display, status, None, place, WindowChange::Opening);
     (fitted, placed)
 }
 
@@ -373,11 +397,11 @@ pub(super) fn apply_with_snapshot(
     status: &mut DisplayStatus,
     snapshot: Option<&WindowSnapshot>,
     place: Option<&Place>,
-    opening: bool,
+    change: WindowChange,
 ) -> (Fitted, Option<Resolution>, Option<Place>) {
     let (monitors, current) = list_outputs(window, status);
     let target = snapshot.and_then(|saved| saved.target(&monitors));
-    let fitted = target.map_or_else(
+    let mut fitted = target.map_or_else(
         || outputs::fit(display, &status.outputs, current, status.exclusive),
         |saved| saved.fit(display, status),
     );
@@ -390,6 +414,15 @@ pub(super) fn apply_with_snapshot(
                 .is_some_and(|m| Some(m) != fitted.mode))
     {
         return (fitted, None, None);
+    }
+    if change == WindowChange::Kept {
+        // The fit may bound the size to the output the player moved the window to. Nothing is
+        // asked of the window, so the settings keep the size they had.
+        fitted.display.resolution = display.resolution;
+        fitted
+            .fallback
+            .take_if(|fallback| *fallback == super::DisplayFallback::WindowBounded);
+        return (fitted, restored_size, None);
     }
     let monitor = fitted.monitor.map(|index| monitors[index].0.clone());
     let fullscreen = match fitted.display.window_mode {
@@ -422,7 +455,7 @@ pub(super) fn apply_with_snapshot(
         _ => fullscreen,
     };
     // A window already on screen stays where the player has it.
-    let returning = opening || window.fullscreen().is_some();
+    let returning = change == WindowChange::Opening || window.fullscreen().is_some();
     if window.fullscreen() != fullscreen {
         window.set_fullscreen(fullscreen);
     }
@@ -471,12 +504,14 @@ pub(super) fn apply_with_snapshot(
 }
 
 /// Applies `display` to the canvas. The browser has no exclusive fullscreen or output list.
+/// With `kept` the canvas has its size already: see [`same_window`].
 #[cfg(target_arch = "wasm32")]
 pub fn apply_window_mode(
     window: &Window,
     display: &DisplaySettings,
     _status: &mut DisplayStatus,
     fullscreen: &std::rc::Rc<super::fullscreen::Fullscreen>,
+    kept: bool,
 ) -> Fitted {
     use winit::platform::web::WindowExtWebSys;
 
@@ -484,7 +519,8 @@ pub fn apply_window_mode(
     if let Some(canvas) = window.canvas() {
         fullscreen.apply(&canvas, fitted.display.window_mode != WindowMode::Windowed);
     }
-    if fitted.display.window_mode == WindowMode::Windowed
+    if !kept
+        && fitted.display.window_mode == WindowMode::Windowed
         && let Some(mode) = fitted.display.resolution
     {
         let _ = window.request_inner_size(PhysicalSize::new(mode.width, mode.height));
@@ -1678,6 +1714,32 @@ mod tests {
     }
 
     #[test]
+    fn only_a_window_setting_asks_the_window_for_anything() {
+        let applied = windowed(1600, 900);
+        let mut display = applied.clone();
+        display.set_preset(crate::settings::QualityPreset::Low);
+        display.quality.point_lights = 3;
+        display.present_mode = PresentMode::Immediate;
+        display.frame_cap = Some(77);
+        display.frame_latency = 2;
+        display.render_scale = Some(0.6);
+        assert!(same_window(&display, &applied));
+
+        let changes: [fn(&mut DisplaySettings); 4] = [
+            |display| display.resolution = windowed(1280, 720).resolution,
+            |display| display.monitor = Some(1),
+            |display| display.monitor_name = Some("DP-2".into()),
+            |display| display.window_mode = WindowMode::Borderless,
+        ];
+        for change in changes {
+            let mut other = display.clone();
+            change(&mut other);
+            assert!(!same_window(&other, &applied));
+            assert!(!same_window(&applied, &other));
+        }
+    }
+
+    #[test]
     fn a_window_that_ends_at_another_size_is_reported_once() {
         // wall-clock: epoch, the base the test adds its own times to
         let now = Instant::now();
@@ -1706,6 +1768,43 @@ mod tests {
             None
         );
     }
+}
+
+/// Needs a window, and a process can have only one event loop, so the intro test calls it.
+#[cfg(all(test, target_os = "linux", feature = "intro"))]
+fn a_dragged_window_keeps_its_size(window: &Window) {
+    let applied = DisplaySettings {
+        window_mode: WindowMode::Windowed,
+        resolution: Some(Resolution {
+            width: 640,
+            height: 360,
+            refresh_millihz: None,
+        }),
+        ..Default::default()
+    };
+    let mut display = applied.clone();
+    display.quality.bloom = !display.quality.bloom;
+    // The player's drag. A window manager that tiles refuses it, and there is nothing to test.
+    let dragged = PhysicalSize::new(500, 300);
+    let _ = window.request_inner_size(dragged);
+    // wall-clock: the window manager is another process
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    if window.inner_size() != dragged {
+        return;
+    }
+    let mut status = DisplayStatus::default();
+    let (fitted, ..) = apply_with_snapshot(
+        window,
+        &display,
+        &mut status,
+        None,
+        None,
+        WindowChange::Kept,
+    );
+    // wall-clock: as above
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert_eq!(window.inner_size(), dragged);
+    assert_eq!(fitted.display.resolution, applied.resolution);
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -1834,6 +1933,7 @@ fn intro_surface_retry_reconfigure_and_suspend() {
             assert!(surface.worker.is_none() && surface.surface.is_none());
             surface.restore(&window).unwrap();
             assert!(surface.surface.is_some());
+            a_dragged_window_keeps_its_size(&window);
             events.exit();
         }
     }

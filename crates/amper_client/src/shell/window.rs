@@ -1000,6 +1000,10 @@ impl<G: Game> DisplayHost for DisplayApplier<'_, G> {
         if !self.reverting {
             outputs::forget_stale_name(&mut display, applied);
         }
+        let kept = display::same_window(&display, applied);
+        // Without its snapshot a rollback goes to a new place on the primary output.
+        #[cfg(not(target_arch = "wasm32"))]
+        let kept = kept && (!self.reverting || self.snapshot.is_some());
         #[cfg(not(target_arch = "wasm32"))]
         let (fitted, restored_size, placed) = display::apply_with_snapshot(
             self.window,
@@ -1007,7 +1011,11 @@ impl<G: Game> DisplayHost for DisplayApplier<'_, G> {
             self.runtime.display_mut(),
             if self.reverting { self.snapshot } else { None },
             self.placement.borrow().place(),
-            false,
+            if kept {
+                display::WindowChange::Kept
+            } else {
+                display::WindowChange::Asked
+            },
         );
         #[cfg(not(target_arch = "wasm32"))]
         if self.reverting && self.snapshot.is_some() && restored_size.is_none() {
@@ -1019,10 +1027,12 @@ impl<G: Game> DisplayHost for DisplayApplier<'_, G> {
             &display,
             self.runtime.display_mut(),
             self.fullscreen,
+            kept,
         );
         let display = fitted.display.clone();
+        // Asking for a size again would count the player's own as a refusal.
         #[cfg(not(target_arch = "wasm32"))]
-        {
+        if !kept {
             self.window_size.request(&display, Instant::now());
             if self.reverting {
                 self.window_size.restored(restored_size);
@@ -2721,6 +2731,8 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
                     live.runtime.display_mut(),
                     #[cfg(target_arch = "wasm32")]
                     &self.fullscreen,
+                    #[cfg(target_arch = "wasm32")]
+                    false,
                     #[cfg(not(target_arch = "wasm32"))]
                     None,
                 );
@@ -2891,6 +2903,8 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> Applicat
             &mut status,
             #[cfg(target_arch = "wasm32")]
             &self.fullscreen,
+            #[cfg(target_arch = "wasm32")]
+            false,
             #[cfg(not(target_arch = "wasm32"))]
             self.placement.borrow().place(),
         );

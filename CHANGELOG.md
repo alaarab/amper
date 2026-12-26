@@ -41,6 +41,8 @@ change a JSON key.
 
 ### Fixed
 
+- Changing the quality, vsync, the frame cap or another setting no longer moves, resizes or restores a window the player
+  dragged or maximized. Only a new window mode, resolution or monitor does.
 - Scrollbars no longer show through a panel that covers their list.
 - The interface gives picture memory back once enough pictures are unregistered, also in frames that draw no interface.
 - Resizing the window, or turning depth of field, motion blur or temporal anti-aliasing off and on again, no longer
