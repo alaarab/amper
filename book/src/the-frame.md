@@ -655,7 +655,8 @@ integrate height fog analytically. Their shafts sample visible sky
 toward an on-screen sun, so frame the sun in a perspective view and leave gaps open to
 the cleared depth buffer. These paths skip local volumes and point-light scattering.
 
-Particle settings affect built-in bursts, streams and volume layers. Flat sprites use
+Particle settings affect built-in bursts, streams and volumes simulated on the CPU.
+Particles simulated on the GPU ignore lighting and soft intersection fades. Flat sprites use
 a single normal. Turning on `sprite_normal` curves it over the sprite so a nearby point
 light catches one edge. The preset limits how many point lights contribute. With the
 settings above, smoke fades out over the last 40 cm before an opaque surface. Set
