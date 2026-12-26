@@ -737,6 +737,7 @@ impl Input {
                 self.queue_cursor(Vec2::new(position.x as f32, position.y as f32));
             }
             WindowEvent::CursorLeft { .. } => self.set_cursor_pixels(None),
+            WindowEvent::Resized(_) => self.mouse = None,
             WindowEvent::MouseWheel { delta, .. } => self.queue_wheel(*delta),
             WindowEvent::Focused(focused) => self.set_focused(*focused),
             WindowEvent::KeyboardInput { event, .. } => self.queue_keyboard_input(

@@ -528,6 +528,7 @@ impl Input {
                 pinch.span *= self.scale / scale;
             }
             self.scale = scale;
+            self.mouse = None;
             for event in self
                 .pointer_events
                 .iter_mut()

@@ -97,6 +97,7 @@ change a JSON key.
 
 ### Fixed
 
+- The first click after returning to a resized window or a new display scale no longer uses the old mouse position.
 - A saved gamepad button no longer prevents recovery of lost keyboard bindings, and vice versa.
 - A keyboard's Back key no longer triggers Escape.
 - The first click after coming back to the window or closing the platform's overlay has the place of the mouse, also if

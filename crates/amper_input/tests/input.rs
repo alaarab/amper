@@ -1239,6 +1239,33 @@ fn saved_bindings_recover_separately_for_keyboard_and_gamepad() {
     assert_eq!(load(vec![pad("East")]), [pad("South")]);
 }
 
+fn with_mouse_button() -> Input {
+    let mut input = mapped();
+    input
+        .rebind(input.action("dash"), 0, key("MouseLeft"))
+        .unwrap();
+    input
+}
+
+fn assert_click_at(input: &mut Input, position: Option<Vec2>) {
+    use winit::event::{DeviceId, ElementState, MouseButton};
+    for state in [ElementState::Pressed, ElementState::Released] {
+        input.queue_window_event(&WindowEvent::MouseInput {
+            device_id: DeviceId::dummy(),
+            button: MouseButton::Left,
+            state,
+        });
+    }
+    input.sample(FrameTime::default());
+    let click = input.pointer_events();
+    assert_eq!(click.len(), 2);
+    for (event, down) in click.iter().zip([true, false]) {
+        assert_eq!(event.button, Some((input.action("dash"), down)));
+        assert_eq!(event.position, position);
+        assert!(event.touch.is_none());
+    }
+}
+
 #[test]
 fn the_first_click_after_coming_back_is_where_the_mouse_rests() {
     // Leaving the window, and the platform's overlay.
@@ -1246,13 +1273,13 @@ fn the_first_click_after_coming_back_is_where_the_mouse_rests() {
         input.set_gameplay_suspended(!here);
     }];
     for leave in ways {
-        let mut input = mapped();
+        let mut input = with_mouse_button();
         input.queue_cursor(Vec2::splat(10.0));
         leave(&mut input, false);
         input.sample(FrameTime::default());
         assert_eq!(input.cursor_pixels(), None);
         leave(&mut input, true);
-        input.sample(FrameTime::default());
+        assert_click_at(&mut input, Some(Vec2::splat(10.0)));
         assert_eq!(input.cursor_pixels(), Some(Vec2::splat(10.0)));
 
         leave(&mut input, false);
@@ -1260,6 +1287,7 @@ fn the_first_click_after_coming_back_is_where_the_mouse_rests() {
         assert_eq!(input.cursor_pixels(), None);
         leave(&mut input, true);
         assert_eq!(input.cursor_pixels(), Some(Vec2::splat(20.0)));
+        assert_click_at(&mut input, Some(Vec2::splat(20.0)));
 
         // The mouse left the window meanwhile.
         leave(&mut input, false);
@@ -1268,7 +1296,31 @@ fn the_first_click_after_coming_back_is_where_the_mouse_rests() {
         });
         leave(&mut input, true);
         assert_eq!(input.cursor_pixels(), None);
+        assert_click_at(&mut input, None);
     }
+}
+
+#[test]
+fn a_resize_or_scale_change_invalidates_the_remembered_mouse_position() {
+    let mut input = with_mouse_button();
+    let mouse = Vec2::splat(100.0);
+    input.queue_cursor(mouse);
+    input.set_focused(false);
+    input.set_scale_factor(2.0);
+    input.set_focused(true);
+    assert_click_at(&mut input, None);
+
+    input.queue_cursor(mouse);
+    input.set_focused(false);
+    input.queue_window_event(&WindowEvent::Resized([800, 600].into()));
+    input.set_focused(true);
+    assert_click_at(&mut input, None);
+
+    input.queue_cursor(mouse);
+    input.set_focused(false);
+    input.set_scale_factor(2.0);
+    input.set_focused(true);
+    assert_click_at(&mut input, Some(mouse));
 }
 
 #[test]
