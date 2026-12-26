@@ -34,6 +34,7 @@ change a JSON key.
 
 - A rig works out each joint transform about once per frame instead of up to five times. Lean, pose hooks, foot
   placement, springs and look-at only bring up to date what they move. Poses are the same to the last bit.
+- A layer no longer samples or mixes bones that its mask leaves out.
 - The final picture and the overlays, UI included, are drawn in one render pass. On a phone this saves writing the whole
   window to memory and reading it back in every frame. The picture is the same. With `RenderSetup::profile_passes` or
   the live profiler they keep a pass each, so that both still have a time.

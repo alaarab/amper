@@ -790,6 +790,7 @@ impl LayerState {
                     extract_from: extract.then_some(previous_cycle),
                     looped: state.and_then(|s| s.looped),
                     additive: layer.additive,
+                    mask: &layer.mask,
                 };
                 delta = sample.apply(
                     tree,
@@ -957,12 +958,15 @@ impl LayerState {
                             .sample(&take.clip, at, false, &mut self.scratch);
                         model.reflect(&self.scratch, &mut self.pose);
                     }
-                } else if overridden {
-                    model
-                        .skeleton
-                        .sample_at_times(&take.clip, at, times, &mut self.pose);
                 } else {
-                    model.skeleton.sample(&take.clip, at, false, &mut self.pose);
+                    // `times` is empty unless a hook gave some.
+                    model.skeleton.sample_at_times(
+                        &take.clip,
+                        at,
+                        times,
+                        &layer.mask,
+                        &mut self.pose,
+                    );
                 }
                 if layer.additive {
                     if selection.mirrored {
@@ -1030,7 +1034,7 @@ impl LayerState {
         let blending = profiler.start();
         if layer.additive && !empty {
             if self.playback.is_some() {
-                self.pose.relative_to(&self.reference);
+                self.pose.relative_to(&self.reference, &layer.mask);
             } else {
                 self.pose.translations.fill(glam::Vec3::ZERO);
                 self.pose.rotations.fill(glam::Quat::IDENTITY);
@@ -1214,6 +1218,7 @@ struct BlendSample<'a> {
     extract_from: Option<f64>,
     looped: Option<bool>,
     additive: bool,
+    mask: &'a [f32],
 }
 
 impl BlendSample<'_> {
@@ -1239,9 +1244,13 @@ impl BlendSample<'_> {
                 let take = self.model.take(clip.clip).expect("bound blend clip");
                 let phase = Self::phase(self.cycle, *clip, self.looped.unwrap_or(take.looped));
                 let start = profiler.start();
-                self.model
-                    .skeleton
-                    .sample(&take.clip, phase * take.clip.duration, false, pose);
+                self.model.skeleton.sample_at_times(
+                    &take.clip,
+                    crate::pose::sample_time(phase * take.clip.duration, take.clip.duration, false),
+                    &[],
+                    self.mask,
+                    pose,
+                );
                 if self.additive {
                     reference.copy_from(&take.reference);
                 }
@@ -1280,9 +1289,9 @@ impl BlendSample<'_> {
                     );
                     let start = profiler.start();
                     motion = motion.mix(other, mix);
-                    pose.mix(&branch.pose, mix);
+                    pose.mix(&branch.pose, mix, self.mask);
                     if self.additive {
-                        reference.mix(&branch.reference, mix);
+                        reference.mix(&branch.reference, mix, self.mask);
                     }
                     AnimProfiler::record(&mut profiler.stats.blend_ms, start);
                 }

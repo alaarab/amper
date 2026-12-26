@@ -319,7 +319,7 @@ impl Model {
         out: &mut Pose,
     ) {
         self.skeleton
-            .sample_at_times(&take.clip, seconds, &[], scratch);
+            .sample_at_times(&take.clip, seconds, &[], &[], scratch);
         self.reflect(scratch, out);
         for (to, &time) in times.iter().enumerate() {
             let Some(time) = time else { continue };

@@ -44,15 +44,15 @@ impl Pose {
         }
     }
 
-    pub(crate) fn mix(&mut self, sample: &Self, t: f32) {
-        for i in 0..self.translations.len() {
+    pub(crate) fn mix(&mut self, sample: &Self, t: f32, mask: &[f32]) {
+        for i in (0..self.translations.len()).filter(|&i| !masked_out(mask, i)) {
             self.translations[i] = self.translations[i].lerp(sample.translations[i], t);
             self.rotations[i] = shortest(self.rotations[i], sample.rotations[i], t);
         }
     }
 
-    pub(crate) fn relative_to(&mut self, reference: &Self) {
-        for i in 0..self.translations.len() {
+    pub(crate) fn relative_to(&mut self, reference: &Self, mask: &[f32]) {
+        for i in (0..self.translations.len()).filter(|&i| !masked_out(mask, i)) {
             self.translations[i] -= reference.translations[i];
             self.rotations[i] =
                 (self.rotations[i] * reference.rotations[i].conjugate()).normalize();
@@ -70,6 +70,12 @@ impl Pose {
             }
         }
     }
+}
+
+/// Whether a layer with this mask leaves the bone alone. No mask takes every bone. [`Pose::blend`]
+/// and [`Pose::add`] never read such a bone, so nobody has to work it out.
+fn masked_out(mask: &[f32], bone: usize) -> bool {
+    mask.get(bone) == Some(&0.0)
 }
 
 /// Bone hierarchy and rest transforms with the source skin’s joints and sockets.
@@ -173,20 +179,32 @@ impl Skeleton {
 
     /// Sampling uses the asset importer's fixed-rate tracks and exact final endpoint.
     pub fn sample(&self, clip: &Clip, seconds: f32, looped: bool, out: &mut Pose) {
-        self.sample_at_times(clip, sample_time(seconds, clip.duration, looped), &[], out);
+        self.sample_at_times(
+            clip,
+            sample_time(seconds, clip.duration, looped),
+            &[],
+            &[],
+            out,
+        );
     }
 
+    /// Samples every bone at `time`, or at its own of `times`. A bone that `mask` leaves out keeps
+    /// its rest transform.
     pub(crate) fn sample_at_times(
         &self,
         clip: &Clip,
         time: f32,
         times: &[Option<f32>],
+        mask: &[f32],
         out: &mut Pose,
     ) {
         out.copy_from(&self.rest);
         let authored = sample_frames(clip, time);
         for track in &clip.tracks {
             let i = track.bone as usize;
+            if masked_out(mask, i) {
+                continue;
+            }
             let (a, b, t) = times
                 .get(i)
                 .copied()
@@ -271,4 +289,62 @@ pub(crate) fn shortest(a: Quat, b: Quat, t: f32) -> Quat {
 pub(crate) fn rotation_delta(from: Quat, to: Quat) -> Vec3 {
     let delta = (to * from.conjugate()).normalize();
     (if delta.w < 0.0 { -delta } else { delta }).to_scaled_axis()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::figure;
+
+    fn bits(pose: &Pose) -> Vec<u32> {
+        let translations = pose.translations.iter().flat_map(|t| t.to_array());
+        let rotations = pose.rotations.iter().flat_map(|r| r.to_array());
+        translations.chain(rotations).map(f32::to_bits).collect()
+    }
+
+    #[test]
+    fn a_layer_that_skips_masked_bones_gives_the_same_pose_to_the_bit() {
+        let asset = figure::figure(0.1);
+        let skeleton = Skeleton::from_skin(asset.skin.as_ref().expect("a skin")).expect("bones");
+        let [_, run, wave] = &asset.clips[..] else {
+            panic!("three clips")
+        };
+        let masks: [fn(usize) -> f32; 4] = [
+            |_| 1.0,
+            |bone| if bone % 3 == 0 { 0.0 } else { 0.7 },
+            |bone| if (2..10).contains(&bone) { 1.0 } else { -0.0 },
+            |_| 0.0,
+        ];
+        for (case, mask) in masks.into_iter().enumerate() {
+            let mask: Vec<_> = (0..skeleton.bone_count()).map(mask).collect();
+            for step in 0..20 {
+                let time = step as f32 * 0.021;
+                // Some bones at their own times, as a hook may ask.
+                let times: Vec<_> = (0..step % 2 * skeleton.bone_count())
+                    .map(|bone| (bone % 4 == 0).then_some(0.13))
+                    .collect();
+                let layer = |mask: &[f32]| {
+                    let [mut pose, mut other] = [(); 2].map(|_| Pose::rest(&skeleton));
+                    skeleton.sample_at_times(run, time, &times, mask, &mut pose);
+                    skeleton.sample_at_times(wave, 0.4 - time, &[], mask, &mut other);
+                    pose.mix(&other, 0.3, mask);
+                    let mut change = pose.clone();
+                    change.relative_to(&other, mask);
+                    (pose, change)
+                };
+                let [skipped, all] = [layer(&mask), layer(&[])];
+                let body = |(pose, change): &(Pose, Pose)| {
+                    let mut body = Pose::rest(&skeleton);
+                    skeleton.sample(run, 0.05, false, &mut body);
+                    body.blend(pose, &mask, 0.6);
+                    body.add(change, &mask, 0.8);
+                    bits(&body)
+                };
+                assert_eq!(body(&skipped), body(&all), "mask {case} at {time}");
+                for bone in (0..skeleton.bone_count()).filter(|&bone| mask[bone] == 0.0) {
+                    assert_eq!(skipped.0.rotations[bone], skeleton.rest.rotations[bone]);
+                }
+            }
+        }
+    }
 }
