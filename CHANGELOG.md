@@ -324,6 +324,14 @@ change a JSON key.
 - A dotted binding in a list row still reads the root slot when a row field has the same name.
 - For names without dots, a field declared with `Ui::declare_item_field` wins over a root slot of the same name.
 - A `nav` direction that names a hidden or disabled control falls back to spatial navigation.
+- Ragdolls with four or six legs now limit each clearly named knee independently.
+- Ragdolls use the named knee on a leg with a hock and leave the hock loose.
+- Without toes, a ragdoll knee follows a clear bend at the start of the fall and otherwise stays loose.
+- A limb turned halfway around at the start of a fall no longer jerks as the joint takes over.
+- Independent ragdoll roots that start overlapped no longer keep each other awake.
+- Ragdoll bones that just touch at the start can still collide during a fall.
+- Ragdolls reject a scaled root even when the first bone cancels its scale.
+- Ragdoll joints allow the starting pose and bones that overlap in that pose do not collide.
 
 ## [0.3.26] - 2026-12-26
 
