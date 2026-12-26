@@ -4296,23 +4296,49 @@ impl Renderer {
             self.environment.bloom_pending,
         );
         self.post.update_grain(gpu.queue, frame.time.now);
-        blit(
-            encoder,
-            "post",
-            output,
-            &self.post.pipeline,
-            camera_post.as_ref().unwrap_or(&targets.post),
-            timing(5),
-            (stats, FrameStage::Post),
-        );
+        let post_group = camera_post.as_ref().unwrap_or(&targets.post);
+        // The picture and the overlays share a pass: a phone's GPU would otherwise write the
+        // whole window to memory in between and read it back. Timers need a pass each.
+        let split = self.timings.is_some();
+        let post_time = timing(5);
+        if split {
+            blit(
+                encoder,
+                "post",
+                output,
+                &self.post.pipeline,
+                post_group,
+                post_time,
+                (stats, FrameStage::Post),
+            );
+        }
         {
             let desc = RenderPassDescriptor {
-                label: Some("overlays"),
-                color_attachments: &[attachment(output, None, LoadOp::Load)],
-                timestamp_writes: timing(6),
+                label: Some(if split {
+                    "overlays"
+                } else {
+                    "post and overlays"
+                }),
+                color_attachments: &[attachment(
+                    output,
+                    None,
+                    if split {
+                        LoadOp::Load
+                    } else {
+                        LoadOp::Clear(Color::BLACK)
+                    },
+                )],
+                timestamp_writes: split.then(|| timing(6)).flatten(),
                 ..Default::default()
             };
-            let mut pass = stats.begin_pass(encoder, &desc, FrameStage::Vfx);
+            let mut pass = stats.begin_pass(encoder, &desc, FrameStage::Post);
+            if !split {
+                pass.set_pipeline(&self.post.pipeline);
+                pass.set_bind_group(0, post_group, &[]);
+                pass.draw(0..3, 0..1);
+                timing(6);
+            }
+            pass.stage(FrameStage::Vfx);
             clip_scene(&mut pass, frame.size);
             if let Some(vfx) = vfx {
                 vfx.draw_counted(PassId::Ground, &mut pass);
