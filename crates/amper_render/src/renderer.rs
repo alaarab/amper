@@ -283,6 +283,7 @@ pub struct Renderer {
     /// The main view's sky radiance, once a target with a sky takes turns in the cube that
     /// materials sample. Before that the main view bakes into that cube itself.
     main_sky: Option<TextureView>,
+    panoramas: crate::sky::Panoramas,
     asset_upload_budget: AssetUploadBudget,
     #[cfg(all(debug_assertions, feature = "dev", not(target_arch = "wasm32")))]
     live_shaders: Vec<live::Shader>,
@@ -1612,6 +1613,7 @@ impl Renderer {
             defaults,
             sky: None,
             main_sky: None,
+            panoramas: Vec::new(),
             asset_upload_budget,
             stock_programs: default_modules.len(),
             staged_models: if staged {
@@ -3100,6 +3102,7 @@ impl Renderer {
                     .unwrap_or(self.lighting)
                     .sun,
                 frame.view_projection.inverse(),
+                &mut self.panoramas,
             );
             let energy = frame.scene.environment.unwrap_or_default().ambient_energy;
             uniform.sh = sky.sh.map(|v| (v * energy).extend(0.).to_array());
@@ -3653,6 +3656,7 @@ impl Renderer {
                     .unwrap_or(self.lighting)
                     .sun,
                 frame.view_projection.inverse(),
+                &mut self.panoramas,
             );
             if let Some(cube) = &self.main_sky {
                 crate::sky::copy_cube(encoder, cube, self.defaults.sky());

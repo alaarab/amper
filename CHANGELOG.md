@@ -11,6 +11,8 @@ change a JSON key.
 
 - Automatic exposure measures only the part of the window inside `Scene::viewport_clip`. In the scene editor the area
   behind the panels made the view too bright.
+- Render targets and the main view share the texture of the same sky panorama. Each converted and kept its own copy, up
+  to 64 MiB on High.
 
 ## [0.3.25] - 2026-12-26
 

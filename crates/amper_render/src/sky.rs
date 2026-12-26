@@ -463,12 +463,104 @@ fn reduce(img: &image::Rgb32FImage, limit: u32) -> image::Rgb32FImage {
     })
 }
 
+/// A panorama as the views draw and bake it.
+pub(crate) struct Panorama {
+    map: TextureView,
+    /// A smaller image the bake samples.
+    lit: Arc<image::Rgb32FImage>,
+}
+
+impl Panorama {
+    /// Prepares an image for a radiance cube with faces of `size` pixels.
+    fn new(gpu: &GpuCx<'_>, img: &Arc<image::Rgb32FImage>, size: u32) -> Self {
+        let fit = |limit: u32| {
+            if img.width() > limit {
+                Arc::new(reduce(img, limit))
+            } else {
+                img.clone()
+            }
+        };
+        let drawn = fit((size * 64).min(crate::renderer::content_limit(gpu.device)));
+        let colors = drawn.pixels().map(|p| Vec3::from(p.0));
+        Self {
+            map: map(gpu, drawn.dimensions(), colors),
+            // From the source, not from `drawn`: averaging twice rounds differently.
+            lit: fit(size * 4),
+        }
+    }
+}
+
+/// The panoramas in use by their image and cube size, for the views that show the same one.
+/// They belong to those views: the last one to go frees the texture.
+pub(crate) type Panoramas = Vec<(
+    std::sync::Weak<image::Rgb32FImage>,
+    u32,
+    std::sync::Weak<Panorama>,
+)>;
+
+fn shared_panorama(
+    gpu: &GpuCx<'_>,
+    img: &Arc<image::Rgb32FImage>,
+    size: u32,
+    shared: &mut Panoramas,
+) -> Arc<Panorama> {
+    shared.retain(|(img, _, panorama)| img.strong_count() > 0 && panorama.strong_count() > 0);
+    let known = shared
+        .iter()
+        .find(|(other, edge, _)| other.as_ptr() == Arc::as_ptr(img) && *edge == size)
+        .and_then(|(_, _, panorama)| panorama.upgrade());
+    known.unwrap_or_else(|| {
+        let panorama = Arc::new(Panorama::new(gpu, img, size));
+        shared.push((Arc::downgrade(img), size, Arc::downgrade(&panorama)));
+        panorama
+    })
+}
+
+fn map(
+    gpu: &GpuCx<'_>,
+    (width, height): (u32, u32),
+    colors: impl Iterator<Item = Vec3>,
+) -> TextureView {
+    use wgpu::util::DeviceExt;
+    let mut rgba = Vec::with_capacity(4 * width as usize * height as usize);
+    for color in colors {
+        rgba.extend(
+            color
+                .extend(1.)
+                .to_array()
+                .map(|f| f16::from_f32(f.min(65504.)).to_bits()),
+        );
+    }
+    gpu.device
+        .create_texture_with_data(
+            gpu.queue,
+            &TextureDescriptor {
+                label: Some("Sky panorama or optical table"),
+                size: Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: TextureDimension::D2,
+                format: TextureFormat::Rgba16Float,
+                usage: TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            },
+            util::TextureDataOrder::MipMajor,
+            bytemuck::cast_slice(&rgba),
+        )
+        .create_view(&Default::default())
+}
+
 pub(crate) struct Pass {
     pipeline: RenderPipeline,
     group: Option<BindGroup>,
     layout: BindGroupLayout,
     sampler: Sampler,
     original: Option<Arc<image::Rgb32FImage>>,
+    panorama: Option<Arc<Panorama>>,
     inv: Buffer,
     /// The view and parameters `inv` holds.
     sent: Option<[glam::Vec4; 10]>,
@@ -529,6 +621,7 @@ impl Pass {
             layout,
             sampler,
             original: None,
+            panorama: None,
             inv,
             sent: None,
             current: None,
@@ -538,59 +631,18 @@ impl Pass {
             lod: cube.texture().mip_level_count() as f32 - 1.,
         }
     }
-    fn bind_map(&mut self, gpu: &GpuCx<'_>, model: &Model, limit: u32) {
-        let mut rgba = Vec::new();
-        let mut push = |v: Vec3| {
-            rgba.extend(
-                v.extend(1.)
-                    .to_array()
-                    .map(|f| f16::from_f32(f.min(65504.)).to_bits()),
-            )
-        };
-        let (width, height) = if let Some(img) = &self.original {
-            let reduced;
-            let img = if img.width() > limit {
-                reduced = reduce(img, limit);
-                &reduced
-            } else {
-                img.as_ref()
-            };
-            for p in img.pixels() {
-                push(Vec3::from(p.0));
-            }
-            img.dimensions()
-        } else if model.lut.is_empty() {
-            push(Vec3::ZERO);
-            (1, 1)
+    fn bind_map(&mut self, gpu: &GpuCx<'_>, model: &Model) {
+        let own;
+        let map = if let Some(panorama) = &self.panorama {
+            &panorama.map
         } else {
-            for &v in &model.lut {
-                push(v)
-            }
-            (257, 1)
+            own = if model.lut.is_empty() {
+                map(gpu, (1, 1), std::iter::once(Vec3::ZERO))
+            } else {
+                map(gpu, (257, 1), model.lut.iter().copied())
+            };
+            &own
         };
-        use wgpu::util::DeviceExt;
-        let map = gpu
-            .device
-            .create_texture_with_data(
-                gpu.queue,
-                &TextureDescriptor {
-                    label: Some("Sky panorama or optical table"),
-                    size: Extent3d {
-                        width,
-                        height,
-                        depth_or_array_layers: 1,
-                    },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: TextureDimension::D2,
-                    format: TextureFormat::Rgba16Float,
-                    usage: TextureUsages::TEXTURE_BINDING,
-                    view_formats: &[],
-                },
-                util::TextureDataOrder::MipMajor,
-                bytemuck::cast_slice(&rgba),
-            )
-            .create_view(&Default::default());
         self.group = Some(gpu.device.create_bind_group(&BindGroupDescriptor {
             label: Some("sky"),
             layout: &self.layout,
@@ -599,7 +651,7 @@ impl Pass {
                     binding: 0,
                     resource: self.inv.as_entire_binding(),
                 },
-                view_entry(1, &map),
+                view_entry(1, map),
                 BindGroupEntry {
                     binding: 2,
                     resource: BindingResource::Sampler(&self.sampler),
@@ -615,10 +667,11 @@ impl Pass {
         source: &Source,
         light: crate::DirectionalLight,
         inv: glam::Mat4,
+        shared: &mut Panoramas,
     ) {
         let sun = light.direction.try_normalize().unwrap_or(Vec3::Y);
         let energy = light.color.clamp(Vec3::ZERO, Vec3::splat(1000.));
-        self.refresh(gpu, cube, source, sun, energy);
+        self.refresh(gpu, cube, source, (sun, energy), shared);
         let live = Model::new(source.clone(), sun, true).illuminate(energy);
         let mut params = [glam::Vec4::ZERO; 6];
         match source.sky {
@@ -659,8 +712,8 @@ impl Pass {
         gpu: &GpuCx<'_>,
         cube: &TextureView,
         source: &Source,
-        sun: Vec3,
-        energy: Vec3,
+        (sun, energy): (Vec3, Vec3),
+        shared: &mut Panoramas,
     ) {
         let queue = gpu.queue;
         let size = cube.texture().width() as usize;
@@ -691,12 +744,11 @@ impl Pass {
             let mut model = Model::new(source.clone(), sun, size == 16).illuminate(energy);
             if changed {
                 self.original = source.pixels.clone();
-                let limit = (size as u32 * 64).min(crate::renderer::content_limit(gpu.device));
-                self.bind_map(gpu, &model, limit);
-                if let Some(img) = &self.original
-                    && img.width() > size as u32 * 4
-                {
-                    model.source.pixels = Some(Arc::new(reduce(img, size as u32 * 4)));
+                self.panorama = (self.original.as_ref())
+                    .map(|img| shared_panorama(gpu, img, size as u32, shared));
+                self.bind_map(gpu, &model);
+                if let Some(panorama) = &self.panorama {
+                    model.source.pixels = Some(panorama.lit.clone());
                 }
             }
             self.pending = Some(Bake::new(model, size));
@@ -754,6 +806,19 @@ fn sun_cut(baked: Vec3, sun: Vec3) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "linux")]
+    fn device() -> Result<(Device, Queue), amper_client_core::Error> {
+        let mut desc = InstanceDescriptor::new_without_display_handle_from_env();
+        desc.backends = Backends::VULKAN;
+        let instance = Instance::new(desc);
+        let adapter = pollster::block_on(instance.request_adapter(&RequestAdapterOptions {
+            force_fallback_adapter: true,
+            ..Default::default()
+        }))?;
+        Ok(pollster::block_on(
+            adapter.request_device(&DeviceDescriptor::default()),
+        )?)
+    }
     #[test]
     fn only_a_cut_to_another_hour_skips_the_spread_bake() {
         // Two bakes in a row at 60 frames per second, with a day of 30 seconds.
@@ -765,26 +830,20 @@ mod tests {
     #[test]
     #[cfg(target_os = "linux")]
     fn a_reversal_drops_the_bake_under_way() -> Result<(), amper_client_core::Error> {
-        let mut desc = InstanceDescriptor::new_without_display_handle_from_env();
-        desc.backends = Backends::VULKAN;
-        let instance = Instance::new(desc);
-        let adapter = pollster::block_on(instance.request_adapter(&RequestAdapterOptions {
-            force_fallback_adapter: true,
-            ..Default::default()
-        }))?;
-        let (device, queue) =
-            pollster::block_on(adapter.request_device(&DeviceDescriptor::default()))?;
+        let (device, queue) = device()?;
         let gpu = GpuCx::new(&device, &queue);
         let preset = Preset::Mobile;
         let cube = cube(&gpu, preset);
         let mut pass = Pass::new(&gpu, preset, TextureFormat::Depth32Float, &cube);
         let source = Sky::default().load(|_| unreachable!())?;
+        let mut shared = Panoramas::new();
         let mut update = |hour, lit_for: f32, what: &str| {
             let light = crate::DirectionalLight {
                 direction: sun(hour),
                 ..Default::default()
             };
-            pass.update(&gpu, &cube, &source, light, glam::Mat4::IDENTITY);
+            let inverse = glam::Mat4::IDENTITY;
+            pass.update(&gpu, &cube, &source, light, inverse, &mut shared);
             let baked = pass.current.as_ref().unwrap().sun;
             assert!(baked.abs_diff_eq(sun(lit_for), 1e-5), "{what}: {baked}");
         };
@@ -797,6 +856,55 @@ mod tests {
             let lit_for = if frame < 6 { 11.1 } else { 11.11 };
             update(11.1 + frame as f32 * 0.01, lit_for, "a moving sun");
         }
+        Ok(())
+    }
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn views_with_one_panorama_share_its_map_and_free_it() -> Result<(), amper_client_core::Error> {
+        let (device, queue) = device()?;
+        let gpu = GpuCx::new(&device, &queue);
+        let preset = Preset::Mobile;
+        let cube = cube(&gpu, preset);
+        let view = || Pass::new(&gpu, preset, TextureFormat::Depth32Float, &cube);
+        let (mut first, mut second) = (view(), view());
+        let panorama = |color| Source {
+            sky: Sky::Panorama {
+                path: "room.hdr".into(),
+            },
+            pixels: Some(Arc::new(image::Rgb32FImage::from_pixel(
+                2048,
+                1024,
+                image::Rgb(color),
+            ))),
+        };
+        let mut shared = Panoramas::new();
+        let mut show = |pass: &mut Pass, source: &Source| {
+            let inverse = glam::Mat4::IDENTITY;
+            pass.update(
+                &gpu,
+                &cube,
+                source,
+                Default::default(),
+                inverse,
+                &mut shared,
+            );
+            pass.panorama.clone()
+        };
+        let room = panorama([4., 2., 1.]);
+        let map = show(&mut first, &room).unwrap();
+        assert!(Arc::ptr_eq(&map, &show(&mut second, &room).unwrap()));
+        assert_eq!(map.map.texture().width(), 1024);
+        assert_eq!(map.lit.width(), 64);
+        assert!(second.sh[0].abs_diff_eq(Vec3::new(4., 2., 1.), 0.0001));
+
+        let kept = Arc::downgrade(&map);
+        drop(map);
+        let hall = show(&mut first, &panorama([1.; 3])).unwrap();
+        assert!(!std::ptr::eq(Arc::as_ptr(&hall), kept.as_ptr()), "another");
+        assert_eq!(kept.strong_count(), 1);
+        let gradient = Sky::gradient().load(|_| unreachable!())?;
+        assert!(show(&mut second, &gradient).is_none());
+        assert_eq!(kept.strong_count(), 0, "the last view frees the map");
         Ok(())
     }
     #[test]
