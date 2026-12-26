@@ -178,7 +178,8 @@ The comparison ignores manual scale, the entire scale range and
 game-managed particles.
 Select the preset to restore its quality details.
 A game without a scene renderer gets disabled graphics rows. Bloom needs
-a scene bloom pass. HDR means internal scene rendering with 4x MSAA on
+a scene bloom pass. Glow has no effect on Mobile or when bloom is off.
+HDR means internal scene rendering with 4x MSAA on
 a supported adapter. It does not switch the monitor to HDR.
 Editing scale overrides the preset limits used in 0.3.1. Manual scale runs
 from 50% to 200%. Supersampling stops at the device texture limit or

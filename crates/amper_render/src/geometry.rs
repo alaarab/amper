@@ -699,6 +699,11 @@ impl Instance {
         }
     }
 
+    /// Where the instance stands, or `None` if joints place its vertices.
+    pub(crate) fn rigid_root(&self) -> Option<&[[f32; 4]; 3]> {
+        (self.palette == u32::MAX).then_some(&self.root)
+    }
+
     pub(crate) fn transform(&self) -> Mat4 {
         Mat4::from_cols(
             self.root[0].into(),
@@ -738,6 +743,29 @@ pub(crate) struct Pipeline {
     pub state: MaterialPass,
     pub gpu: LazyPipeline,
     variants: Option<SharedMaterialVariants>,
+    front_face: FrontFace,
+    /// None on the pipeline of mirrored draws itself.
+    mirror: Option<SharedMirror>,
+}
+
+#[cfg(target_arch = "wasm32")]
+type SharedMirror = std::rc::Rc<Mirror>;
+#[cfg(not(target_arch = "wasm32"))]
+type SharedMirror = Arc<Mirror>;
+
+/// The pass for draws whose transform turns the winding around, made when the first one appears.
+struct Mirror {
+    build: PipelineBuild,
+    pipeline: OnceLock<Pipeline>,
+}
+
+impl Mirror {
+    fn shared(build: PipelineBuild) -> SharedMirror {
+        SharedMirror::new(Self {
+            build,
+            pipeline: OnceLock::new(),
+        })
+    }
 }
 
 /// A material pipeline, created at once or on first use. Clones share one pipeline.
@@ -765,6 +793,7 @@ struct LazyPipelineState {
 /// its setup.
 pub(crate) const ASK_AGAIN: std::time::Duration = std::time::Duration::from_millis(50);
 
+#[derive(Clone)]
 struct PipelineBuild {
     device: Device,
     collector: crate::pipeline_stats::PipelineCollector,
@@ -774,6 +803,7 @@ struct PipelineBuild {
     layout: PipelineLayout,
     format: GeometryFormat,
     state: MaterialPass,
+    front_face: FrontFace,
     /// Report a rejected pipeline through [`LazyPipeline::failed`], not the device's handler.
     checked: bool,
 }
@@ -842,6 +872,7 @@ impl PipelineBuild {
             &self.layout,
             &self.format,
             &self.state,
+            self.front_face,
             false,
         )
     }
@@ -1149,6 +1180,23 @@ struct MaterialVariants {
 }
 
 impl MaterialVariants {
+    /// The same shader with none of its variants built.
+    fn unbuilt(&self) -> Self {
+        Self {
+            shader: self.shader.clone(),
+            source: Arc::clone(&self.source),
+            layout: self.layout.clone(),
+            checked: self.checked,
+            on_use: OnceLock::new(),
+            failed: OnceLock::new(),
+            checks: Default::default(),
+            target: OnceLock::new(),
+            diffusion: OnceLock::new(),
+            compile: Default::default(),
+            debug: OnceLock::new(),
+        }
+    }
+
     fn create(
         &self,
         device: &Device,
@@ -1237,8 +1285,9 @@ impl Pipeline {
         shader: &MaterialShader,
         source: &Arc<Cow<'static, str>>,
         layout: PipelineLayout,
-        checked: bool,
+        build: PipelineBuild,
     ) -> Self {
+        let checked = build.checked;
         let variants =
             (state.phase == MaterialPhase::Opaque && state.fragment.is_some()).then(|| {
                 SharedMaterialVariants::new(MaterialVariants {
@@ -1259,7 +1308,40 @@ impl Pipeline {
             state,
             gpu,
             variants,
+            front_face: build.front_face,
+            mirror: Some(Mirror::shared(build)),
         }
+    }
+
+    /// The pass to draw with, which is another one for draws whose transform turns the winding
+    /// around, so that they show and light their outside like any other. Only its GPU pipelines
+    /// count: draws of several passes share it, and each keeps its own stencil reference and
+    /// filter.
+    pub fn facing(&self, mirrored: bool) -> &Self {
+        let Some(mirror) = self.mirror.as_ref().filter(|_| mirrored) else {
+            return self;
+        };
+        mirror.pipeline.get_or_init(|| {
+            let mut build = mirror.build.clone();
+            build.front_face = FrontFace::Cw;
+            Self {
+                state: self.state.clone(),
+                gpu: LazyPipeline::deferred(build),
+                variants: self.variants.as_ref().map(|variants| {
+                    let variants = variants.unbuilt();
+                    let _ = variants.on_use.set(());
+                    SharedMaterialVariants::new(variants)
+                }),
+                front_face: FrontFace::Cw,
+                mirror: None,
+            }
+        })
+    }
+
+    /// Whether the device rejected the pipeline, or the one mirrored draws asked for.
+    fn rejected(&self) -> bool {
+        let mirrored = self.mirror.as_ref().and_then(|m| m.pipeline.get());
+        self.gpu.failed() || mirrored.is_some_and(|pipeline| pipeline.gpu.failed())
     }
 
     /// Creates or reuses an off-screen variant, returning none for blended passes or missing
@@ -1297,6 +1379,7 @@ impl Pipeline {
             &variants.layout,
             format,
             &self.state,
+            self.front_face,
             true,
         )
     }
@@ -1340,6 +1423,7 @@ impl Pipeline {
             &variants.layout,
             format,
             &state,
+            self.front_face,
             false,
         )
     }
@@ -1398,6 +1482,7 @@ impl Pipeline {
             &variants.layout,
             format,
             &state,
+            self.front_face,
             false,
         )
     }
@@ -1421,7 +1506,18 @@ pub(crate) struct Program {
     pub can_occlude: bool,
     /// A custom vertex entry point may read `instance_index`.
     pub reads_instance_index: bool,
+    /// A shader graph places the vertices, also those of the stock entry points.
+    graph_vertex: bool,
     extra: Vec<TextureView>,
+}
+
+impl Program {
+    /// Whether the depth a shadow pass draws depends on nothing but the mesh, the place of the
+    /// instance and the light's view. A fragment stage reads the material, and other vertex
+    /// stages can read the time or the game's uniforms.
+    pub(crate) fn casts_plainly(&self, pass: &MaterialPass) -> bool {
+        !self.graph_vertex && pass.vertex == "shadow_vertex" && pass.fragment.is_none()
+    }
 }
 
 /// A slack that is negative or not a number is read as unbounded.
@@ -2020,6 +2116,7 @@ impl ProgramCache {
                     &pipeline.layout,
                     format,
                     &pipeline.state,
+                    FrontFace::Ccw,
                     false,
                 ));
             }
@@ -2028,7 +2125,7 @@ impl ProgramCache {
         // as the same failure does when the pipelines are built one after another.
         crate::pipeline_stats::drain_on_threads(workers.min(planned.len()), build);
         for (planned, pipeline) in planned.into_iter().zip(pipelines) {
-            let gpu = LazyPipeline::ready(
+            let main = LazyPipeline::ready(
                 pipeline
                     .into_inner()
                     .expect("every planned pipeline is built"),
@@ -2037,13 +2134,25 @@ impl ProgramCache {
                 .shader_cache(planned.plain)
                 .get_mut(&planned.module.source)
                 .expect("planning compiled the module");
+            let build = PipelineBuild {
+                device: device.clone(),
+                collector: gpu.collector.clone(),
+                cache: gpu.cache.cloned(),
+                label: planned.module.label.to_string(),
+                shader: compiled.shader.module.clone(),
+                layout: planned.layout.clone(),
+                format: format.clone(),
+                state: planned.state,
+                front_face: FrontFace::Ccw,
+                checked: false,
+            };
             let shared = Pipeline::shared(
                 planned.shared,
-                gpu,
+                main,
                 &compiled.shader,
                 &compiled.source,
                 planned.layout,
-                false,
+                build,
             );
             compiled
                 .passes
@@ -2625,7 +2734,7 @@ impl Program {
     /// a program that was checked before.
     pub(crate) fn failed(&self) -> bool {
         self.pipelines.iter().any(|pipeline| {
-            pipeline.gpu.failed()
+            pipeline.rejected()
                 || pipeline.variants.as_ref().is_some_and(|variants| {
                     variants.take_checks();
                     variants.failed.get().is_some()
@@ -2711,6 +2820,8 @@ impl Program {
                         state,
                         gpu: pipeline.gpu.clone(),
                         variants: pipeline.variants.clone(),
+                        front_face: FrontFace::Ccw,
+                        mirror: pipeline.mirror.clone(),
                     };
                 }
                 // The debug-terms hook only shapes the lazily built debug pipeline: a pass that
@@ -2720,60 +2831,48 @@ impl Program {
                     .find(|pipeline| shares_pipeline(&pipeline.state, &compiled))
                 {
                     let gpu = pipeline.gpu.clone();
-                    let variants = pipeline.variants.as_ref().map(|shared| {
-                        SharedMaterialVariants::new(MaterialVariants {
-                            shader: shared.shader.clone(),
-                            source: Arc::clone(&shared.source),
-                            layout: shared.layout.clone(),
-                            checked: shared.checked,
-                            on_use: OnceLock::new(),
-                            failed: OnceLock::new(),
-                            checks: Default::default(),
-                            target: OnceLock::new(),
-                            diffusion: OnceLock::new(),
-                            compile: Default::default(),
-                            debug: OnceLock::new(),
-                        })
-                    });
+                    let variants = pipeline
+                        .variants
+                        .as_ref()
+                        .map(|shared| SharedMaterialVariants::new(shared.unbuilt()));
+                    // Its mirrored pass differs in the hook too, so it cannot be shared.
+                    let mirror = pipeline
+                        .mirror
+                        .as_ref()
+                        .map(|mirror| Mirror::shared(mirror.build.clone()));
                     shared_pipelines.push(Pipeline {
                         state: compiled,
                         gpu: gpu.clone(),
                         variants: variants.clone(),
+                        front_face: FrontFace::Ccw,
+                        mirror: mirror.clone(),
                     });
                     return Pipeline {
                         state,
                         gpu,
                         variants,
+                        front_face: FrontFace::Ccw,
+                        mirror,
                     };
                 }
                 let pipeline_layout =
                     pass_layout(device, layouts, &layout, &module.label, state.phase);
+                let build = PipelineBuild {
+                    device: device.clone(),
+                    collector: gpu.collector.clone(),
+                    cache: gpu.cache.cloned(),
+                    label: module.label.to_string(),
+                    shader: shader.module.clone(),
+                    layout: pipeline_layout.clone(),
+                    format: format.clone(),
+                    state: state.clone(),
+                    front_face: FrontFace::Ccw,
+                    checked,
+                };
                 let gpu = if defer {
-                    LazyPipeline::deferred(PipelineBuild {
-                        device: device.clone(),
-                        collector: gpu.collector.clone(),
-                        cache: gpu.cache.cloned(),
-                        label: module.label.to_string(),
-                        shader: shader.module.clone(),
-                        layout: pipeline_layout.clone(),
-                        format: format.clone(),
-                        state: state.clone(),
-                        checked,
-                    })
+                    LazyPipeline::deferred(build.clone())
                 } else {
-                    LazyPipeline::ready(material_pipeline(
-                        crate::pipeline_stats::PipelineCtx::with_cache(
-                            device,
-                            &gpu.collector,
-                            gpu.cache,
-                        ),
-                        &module.label,
-                        shader.module.get(),
-                        &pipeline_layout,
-                        format,
-                        &state,
-                        false,
-                    ))
+                    LazyPipeline::ready(build.create())
                 };
                 let shared = Pipeline::shared(
                     compiled,
@@ -2781,14 +2880,17 @@ impl Program {
                     shader,
                     compiled_material_source,
                     pipeline_layout,
-                    checked,
+                    build,
                 );
-                let (gpu, variants) = (shared.gpu.clone(), shared.variants.clone());
+                let gpu = shared.gpu.clone();
+                let (variants, mirror) = (shared.variants.clone(), shared.mirror.clone());
                 shared_pipelines.push(shared);
                 Pipeline {
                     state,
                     gpu,
                     variants,
+                    front_face: FrontFace::Ccw,
+                    mirror,
                 }
             })
             .collect();
@@ -2812,6 +2914,7 @@ impl Program {
             material_layout: module.material_layout(),
             reach,
             reads_instance_index: module.source.contains("instance_index"),
+            graph_vertex: module.source.contains("fn amper_graph_vertex("),
             // Depth-fail stencil operations and through-wall passes can contribute
             // even when their entire bounds are behind a solid surface.
             can_occlude: !module.source.contains("frag_depth")
@@ -2991,6 +3094,7 @@ fn pass_layout(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn material_pipeline(
     ctx: crate::pipeline_stats::PipelineCtx<'_>,
     label: &str,
@@ -2998,6 +3102,7 @@ fn material_pipeline(
     layout: &PipelineLayout,
     format: &GeometryFormat,
     state: &MaterialPass,
+    front_face: FrontFace,
     target: bool,
 ) -> RenderPipeline {
     let shadow = state.phase == MaterialPhase::Shadow;
@@ -3061,6 +3166,7 @@ fn material_pipeline(
                 compilation_options: Default::default(),
             }),
             primitive: PrimitiveState {
+                front_face,
                 cull_mode: state.cull,
                 ..Default::default()
             },

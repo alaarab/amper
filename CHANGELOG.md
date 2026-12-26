@@ -39,6 +39,8 @@ change a JSON key.
 - A phone draws a still menu at 30 frames per second instead of 60, to save battery and heat. The first touch, key or
   change on the screen brings the full rate back at once. It never happens in a match, while a scene, target or effect
   is drawn, while a text field is edited, while a controller is in use or while something loads.
+- A program that calls `Renderer::encode` or `encode_with_targets` itself has to submit every encoder that comes back
+  without an error, because later frames keep the lamp shadows in it. The client shell already does.
 
 ### Fixed
 
@@ -150,6 +152,20 @@ change a JSON key.
   the BT.709 matrix and carry matching colour tags, so strong reds and greens no longer shift in players.
 - `VideoPipe::finish` gives a slow encoder up to 70 seconds for the frames it still holds instead of always stopping it
   after ten, and its error says when the video is incomplete.
+- A large wall or floor that reaches behind a lamp casts that lamp's shadow to all sides. Light went through it outside
+  the direction that faced it straight on.
+- An object with a negative scale shows and lights its outside. It was drawn inside out, or lit from behind when its
+  material has two sides. Bake occluders again if a scene mirrors one-sided walls.
+- Water and wind of a `SceneBatch` no longer jump every 4.5 hours.
+- The shadow of a lamp is drawn again only where something changed. All faces of all lamps were drawn in every frame.
+  Skinned characters, instance groups, cutout materials and custom shadow shaders still count as changed.
+- Glow leaves scene brightness unchanged when bloom is unavailable.
+- Automatic exposure measures only the part of the window inside `Scene::viewport_clip`. In the scene editor the area
+  behind the panels made the view too bright.
+- Render targets and the main view share the texture of the same sky panorama. Each converted and kept its own copy, up
+  to 64 MiB on High.
+- A gradient or physical sky whose colours fade spreads its reflections and ambient light over six frames, like a moving
+  sun. It baked them completely in each frame. Another sky and large steps still show at once.
 
 ## [0.3.26] - 2026-12-26
 

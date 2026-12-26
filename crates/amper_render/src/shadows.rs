@@ -949,8 +949,45 @@ fn light_weight(light: &crate::PointLight, planes: &[Vec4; 6], camera: Mat4) -> 
     inside.max(0.) * size * size * (1. - 0.5 * from_middle)
 }
 
+/// What a shadow tile shows, as 128 bits. Equal marks mean equal contents.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Mark([u64; 2]);
+
+impl Default for Mark {
+    fn default() -> Self {
+        Self([0x243f_6a88_85a3_08d3, 0x1319_8a2e_0370_7344])
+    }
+}
+
+impl std::hash::Hasher for Mark {
+    fn finish(&self) -> u64 {
+        self.0[0]
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for part in bytes.chunks(8) {
+            let mut word = [0; 8];
+            word[..part.len()].copy_from_slice(part);
+            self.write_u64(u64::from_le_bytes(word));
+        }
+    }
+    fn write_u64(&mut self, word: u64) {
+        let [a, b] = &mut self.0;
+        *a = (*a ^ word).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        *a ^= *a >> 32;
+        *b = (b.rotate_left(23) ^ word).wrapping_mul(0xc2b2_ae3d_27d4_eb4f);
+        *b ^= *b >> 29;
+    }
+}
+
+impl Mark {
+    /// Adds a caster. The order does not count: it changes with the camera, the depth does not.
+    pub fn with(self, caster: Self) -> Self {
+        Self(std::array::from_fn(|i| self.0[i].wrapping_add(caster.0[i])))
+    }
+}
+
 /// Four columns, at most three rows. Reserve all six faces together so a
-/// point never exposes half an update. Every resident tile refreshes each frame.
+/// point never exposes half an update.
 pub(crate) struct LocalAtlas {
     pub tile: u32,
     pub budget: usize,
@@ -1081,6 +1118,26 @@ impl LocalAtlas {
 mod local_tests {
     use super::*;
     use crate::{PointLight, Scene};
+    #[test]
+    fn marks_count_casters_in_any_order() {
+        use std::hash::Hasher;
+        let caster = |x: f32| {
+            let mut mark = Mark::default();
+            mark.write(bytemuck::bytes_of(&[x, 0., 0.]));
+            mark
+        };
+        let of =
+            |places: &[f32]| (places.iter()).fold(Mark::default(), |mark, &x| mark.with(caster(x)));
+        assert_eq!(of(&[1., 2., 3.]), of(&[3., 1., 2.]));
+        for other in [
+            &[1., 2.][..],
+            &[1., 2., 4.],
+            &[1., 2., 3., 3.],
+            &[2., 2., 2.],
+        ] {
+            assert_ne!(of(&[1., 2., 3.]), of(other), "{other:?}");
+        }
+    }
     fn lamp(x: f32) -> PointLight {
         PointLight {
             position: Vec3::X * x,
