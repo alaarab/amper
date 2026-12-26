@@ -280,9 +280,9 @@ impl Table {
         world.write(&self.list, "thing", things.clone())?;
         self.things = things;
         self.stale = false;
-        self.read(world)
+        self.read(world).map_err(Error::from)
     }
-    fn read(&mut self, world: &Value) -> Result<(), Error> {
+    fn read(&mut self, world: &Value) -> Result<(), String> {
         for c in &mut self.columns {
             c.rules.read(world, &self.list, &c.field)?;
             c.scene = c.rules.clone();
@@ -308,6 +308,28 @@ impl Table {
         }
         Ok(())
     }
+    /// A moment can be saved before the next pull. Match shared fields by name,
+    /// even when the new program puts them in a different order.
+    pub fn remember(&mut self, world: &Value, old: &Self) -> Result<(), String> {
+        self.things = world.read(&self.list, "thing")?;
+        if old.stale || self.things != old.things {
+            self.things.clear();
+            return Ok(());
+        }
+        self.read(world)?;
+        for c in &mut self.columns {
+            if let Some(before) = old.columns.iter().find(|b| {
+                b.field == c.field
+                    && std::mem::discriminant(&b.scene) == std::mem::discriminant(&c.scene)
+            }) {
+                c.has.clone_from(&before.has);
+                c.scene.clone_from(&before.scene);
+            }
+        }
+        self.stale = false;
+        Ok(())
+    }
+
     /// Forgets the rows of objects that are gone. A new object may already have the same number,
     /// so the cached order goes too, even when every number stayed in the same place.
     pub fn retire(&mut self, world: &mut Value, gone: &[i64]) -> Result<(), Error> {

@@ -196,11 +196,14 @@ impl Rules {
     pub fn poll(&mut self) -> Result<bool, Error> {
         let old = &self.world;
         let next = self.script.reload_with(|script| {
-            let tables = tables(script)?;
+            let mut tables = tables(script)?;
             let fresh = script.call("start", [])?;
             let mut world = script.adopt_into(old, Some(fresh))?;
-            for table in &tables {
+            for table in &mut tables {
                 table.adopt(old, &mut world, script)?;
+                if let Some(previous) = self.tables.iter().find(|t| t.row == table.row) {
+                    table.remember(&world, previous)?;
+                }
             }
             Ok((world, Arc::<[Table]>::from(tables)))
         });

@@ -665,3 +665,21 @@ fn the_tick_counter_must_be_an_integer() {
     rules.tick(&mut scene, &mut Player::default()).unwrap();
     assert_eq!(rules.world().get("scene.tick").unwrap().int(), 1);
 }
+
+#[test]
+fn save_immediately_after_reload_keeps_shared_fields() {
+    let (folder, mut rules, mut scene) = setup(RULES);
+    let mut host = Player::default();
+    rules.tick(&mut scene, &mut host).unwrap();
+    let new = RULES
+        .replace("heat: number }", "heat: number, armor: int }")
+        .replace("heat: 0 }", "heat: 0, armor: 4 }");
+    std::fs::write(folder.path().join("rules.koob"), new).unwrap();
+    assert!(rules.poll().unwrap());
+    let saved = rules.save();
+    let before = scene.entities.clone();
+    scene.entities.remove("ship");
+    rules.tick(&mut scene, &mut host).unwrap();
+    rules.restore(&saved, &mut scene).unwrap();
+    assert_eq!(scene.entities, before);
+}
