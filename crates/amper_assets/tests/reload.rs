@@ -44,6 +44,21 @@ fn watched_file_reloads_behind_the_same_id_after_a_failed_update() {
     assert_eq!(assets.revision(id), Some(revision));
     assert_eq!(assets.model(id).unwrap().warnings, ["old"]);
 
+    // As long as the whole file, but one byte differs.
+    let mut damaged = pack("new");
+    *damaged.last_mut().unwrap() ^= 1;
+    put(&damaged);
+    let damage = |assets: &Assets| {
+        assets
+            .error(id)
+            .filter(|e| e.contains("damaged"))
+            .map(String::from)
+    };
+    wait_for(&mut assets, id, |assets| damage(assets).is_some());
+    assert!(damage(&assets).unwrap().contains("model.zpak"));
+    assert_eq!(assets.revision(id), Some(revision));
+    assert_eq!(assets.model(id).unwrap().warnings, ["old"]);
+
     put(&pack("new"));
     wait_for(&mut assets, id, |assets| {
         assets.revision(id).is_some_and(|r| r > revision)

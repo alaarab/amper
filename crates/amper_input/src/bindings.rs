@@ -647,14 +647,34 @@ impl ActionMap {
     /// mouse chord that needed a held modifier ends and waits for its button's release.
     /// Returns false when no key was down.
     pub(super) fn clear_keys(&mut self) -> bool {
-        let mut changed = std::mem::take(&mut self.modifier_keys) != 0;
+        let changed = std::mem::take(&mut self.modifier_keys) != 0;
         for control in &mut self.controls {
-            if matches!(control.chord.key, ControlKey::Key(_)) {
+            if !matches!(control.chord.key, ControlKey::Key(_))
+                && control.chord.modifiers != 0
+                && control.raw != Vec2::ZERO
+            {
+                control.awaiting_release = true;
+            }
+        }
+        self.release_keys(|_| true) || changed
+    }
+
+    pub(super) fn super_held(&self) -> bool {
+        self.modifiers() & SUPER != 0
+    }
+
+    /// Release every keyboard key except the modifiers. Returns false when none was down.
+    pub(super) fn clear_plain_keys(&mut self) -> bool {
+        self.release_keys(|key| modifier_key(key).is_none())
+    }
+
+    fn release_keys(&mut self, which: impl Fn(ControlKey) -> bool) -> bool {
+        let mut changed = false;
+        for control in &mut self.controls {
+            if matches!(control.chord.key, ControlKey::Key(_)) && which(control.chord.key) {
                 changed |= control.raw != Vec2::ZERO || control.awaiting_release;
                 control.raw = Vec2::ZERO;
                 control.awaiting_release = false;
-            } else if control.chord.modifiers != 0 && control.raw != Vec2::ZERO {
-                control.awaiting_release = true;
             }
         }
         changed
@@ -770,8 +790,13 @@ impl ActionMap {
         deadzones.validate()?;
         let mut warnings = Vec::new();
         let mut candidates = Vec::new();
+        // A device class the player left empty must stay empty.
+        let mut missing = vec![Vec::new(); self.actions.len()];
         for (index, (name, action)) in self.actions.iter().enumerate() {
             let saved = settings.bindings.shift_remove(name);
+            if let Some(saved) = &saved {
+                missing[index].extend(saved.iter().map(|binding| binding.device));
+            }
             let defaults: Vec<_> = action
                 .defaults
                 .iter()
@@ -825,7 +850,31 @@ impl ActionMap {
                 });
             } else {
                 seen.push((action.context, key, ActionId(index as u32)));
+                missing[index].retain(|&device| device != binding.device);
                 bindings[index].push((slot, binding));
+            }
+        }
+        // Restore free defaults only for classes that lost every saved binding.
+        for (index, action) in self.actions.values().enumerate() {
+            for (slot, binding) in action.defaults.iter().enumerate() {
+                if !missing[index].contains(&binding.device) {
+                    continue;
+                }
+                let key = Source::parse(binding, action.kind)
+                    .expect("validated default")
+                    .chord;
+                let taken = seen
+                    .iter()
+                    .any(|&(context, control, owner): &(_, Chord, _)| {
+                        context == action.context
+                            && (control == key
+                                || owner != ActionId(index as u32)
+                                    && control.physical() == key.physical())
+                    });
+                if !taken {
+                    seen.push((action.context, key, ActionId(index as u32)));
+                    bindings[index].push((slot, binding.clone()));
+                }
             }
         }
         let configs = bindings

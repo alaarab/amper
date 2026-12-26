@@ -107,7 +107,7 @@ pub use amper_assets::{ModelId, PartMask};
 use amper_client_core::{FrameTime, Observer, PaletteArena, Rgb, RigId, SocketId, Sockets};
 pub use bloom::BloomSettings;
 pub use debug_view::DebugView;
-pub use geometry::{InstanceFilter, MaterialModule, MaterialPass, MaterialPhase};
+pub use geometry::{InstanceFilter, MaterialModule, MaterialPass, MaterialPhase, texture_support};
 use glam::{Affine3A, Mat4, Vec3};
 pub use module_texture::{ModuleTexture, RetainedTexture, TextureHold, TextureSource};
 pub use post::{
@@ -222,22 +222,87 @@ pub(crate) struct CameraFrame {
     eye: Option<Vec3>,
 }
 
+/// Whether a view narrows towards an eye. In an orthographic view nothing on screen changes with
+/// the camera's distance.
+pub(crate) fn is_perspective(view_projection: Mat4) -> bool {
+    // Clip w varies with position at any nonzero scale of a perspective matrix.
+    view_projection.row(3).truncate() != Vec3::ZERO
+}
+
+/// Whether a perspective view has its far plane at infinity: depth 1 is then no place.
+pub(crate) fn is_endless(view_projection: Mat4) -> bool {
+    let (z, w) = (view_projection.row(2), view_projection.row(3));
+    is_perspective(view_projection) && z.truncate() == w.truncate()
+}
+
+/// Where a perspective view shows the point `ndc` once its clip W is `w`. W grows evenly with the
+/// distance in front of the camera and is zero at the eye. It does not need a far plane.
+pub(crate) fn point_at_w(view_projection: Mat4, ndc: glam::Vec2, w: f32) -> Vec3 {
+    let rows = [0, 1, 3].map(|row| view_projection.row(row));
+    let axes = rows.map(|row| row.truncate());
+    let offset = Vec3::from_array(rows.map(|row| row.w));
+    glam::Mat3::from_cols_array_2d(&axes.map(|axis| axis.to_array()))
+        .transpose()
+        .inverse()
+        * (ndc.extend(1.0) * w - offset)
+}
+
+/// Use the supplied view unchanged or derive it from the combined matrix and any known eye.
+/// Identity if the matrix has no inverse.
+pub(crate) fn view_or_derived(
+    given: Option<Mat4>,
+    view_projection: Mat4,
+    eye: Option<Vec3>,
+) -> Mat4 {
+    let derive = || {
+        let across = view_projection.row(0).truncate();
+        let perspective = is_perspective(view_projection);
+        let forward = if perspective {
+            view_projection.row(3).truncate().normalize()
+        } else {
+            let axis = across.cross(view_projection.row(1).truncate()).normalize();
+            axis * axis.dot(view_projection.row(2).truncate()).signum()
+        };
+        let eye = eye.unwrap_or_else(|| {
+            if perspective {
+                return point_at_w(view_projection, glam::Vec2::ZERO, 0.0);
+            }
+            // Orthographic depth cannot distinguish a camera translation from a shift
+            // of both clipping planes. Keep the origin when it lies on the centre ray.
+            let origin = view_projection.w_axis;
+            if origin.x == 0.0 && origin.y == 0.0 && (0.0..=origin.w).contains(&origin.z) {
+                Vec3::ZERO
+            } else {
+                view_projection.inverse().project_point3(Vec3::ZERO)
+            }
+        });
+        // A projection off the view axis adds some of the view direction to its first row.
+        let right = (across - forward * forward.dot(across)).normalize();
+        // A reflection reverses the cross product but preserves the projected up direction.
+        let up = right.cross(forward);
+        let up = up * up.dot(view_projection.row(1).truncate()).signum();
+        let view = Mat4::from_cols(
+            right.extend(-right.dot(eye)),
+            up.extend(-up.dot(eye)),
+            (-forward).extend(forward.dot(eye)),
+            glam::Vec4::W,
+        )
+        .transpose();
+        view.is_finite().then_some(view)
+    };
+    given.or_else(derive).unwrap_or(Mat4::IDENTITY)
+}
+
 impl CameraFrame {
-    /// `view` takes world to view space. Without it the axes come from `view_projection`,
-    /// which is exact for a projection centred on the view axis.
-    pub(crate) fn new(view_projection: Mat4, view: Option<Mat4>) -> Self {
-        let basis = view.unwrap_or(view_projection);
-        let right = basis.row(0).truncate().normalize_or(Vec3::X);
-        let back = right.cross(basis.row(1).truncate()).normalize_or(Vec3::Z);
-        let perspective = view_projection.row(3).truncate().length_squared() > 1e-12;
+    /// Parallel rays follow the view axes. Only perspective billboards turn towards the eye.
+    pub(crate) fn new(view_projection: Mat4, view: Mat4, eye: Option<Vec3>) -> Self {
+        let right = view.row(0).truncate().normalize_or(Vec3::X);
+        let back = right.cross(view.row(1).truncate()).normalize_or(Vec3::Z);
         Self {
             right,
             up: back.cross(right),
             back,
-            eye: view
-                .filter(|_| perspective)
-                .map(|view| view.inverse().w_axis.truncate())
-                .filter(|eye| eye.is_finite()),
+            eye: eye.filter(|eye| is_perspective(view_projection) && eye.is_finite()),
         }
     }
 
@@ -496,7 +561,8 @@ pub struct Scene {
     pub gi_rays: u32,
     /// Enable open-world GI volume placement.
     pub gi_open_world: bool,
-    /// Box blockers for indirect lighting, limited to [`gi::MAX_SOLIDS`] per frame.
+    /// Box blockers for indirect lighting. The first [`gi::MAX_SOLIDS`] valid ones are used. The
+    /// others are left out, and the log says so once.
     pub gi_solids: Vec<gi::Solid>,
     /// Normalized scene edges (left, top, right, bottom). UI stays full screen.
     pub viewport_clip: Option<[f32; 4]>,
@@ -1402,12 +1468,27 @@ pub(crate) enum WorldCommand {
     Drop(StaticWorldId),
 }
 
+impl WorldCommand {
+    pub(crate) fn id(self) -> StaticWorldId {
+        match self {
+            Self::Build(id) | Self::Replace(id) | Self::Drop(id) => id,
+        }
+    }
+}
+
 impl StaticWorlds {
+    /// Queues the latest change of a world. The renderer copies what the world holds by then, so
+    /// an earlier change that still waits, for example while the window is hidden, is not needed.
+    fn queue(&mut self, command: WorldCommand) {
+        self.commands.retain(|waiting| waiting.id() != command.id());
+        self.commands.push(command);
+    }
+
     /// Builds a world and queues it for the renderer. It draws once a scene sets it.
     pub fn build(&mut self, desc: &StaticWorldDesc) -> StaticWorldId {
         amper_client_core::heap_scope!(Render);
         let id = self.allocate(desc);
-        self.commands.push(WorldCommand::Build(id));
+        self.queue(WorldCommand::Build(id));
         id
     }
 
@@ -1422,7 +1503,7 @@ impl StaticWorlds {
             return false;
         }
         *slot = Some(desc.clone());
-        self.commands.push(WorldCommand::Replace(id));
+        self.queue(WorldCommand::Replace(id));
         true
     }
 
@@ -1435,7 +1516,7 @@ impl StaticWorlds {
         if slot.take().is_none() {
             return false;
         }
-        self.commands.push(WorldCommand::Drop(id));
+        self.queue(WorldCommand::Drop(id));
         true
     }
 
@@ -1521,9 +1602,9 @@ pub enum Preset {
     /// shadow cascade out to 28 m, 8 point lights, no draw distance and no instance budget.
     Medium,
     /// Phone and tablet quality: 0.7 render scale, no MSAA, 8-bit colour, one 512-texel
-    /// shadow cascade out to 20 m, four point lights, a 60 m draw distance and a soft
-    /// 2048-instance budget. A scene still grows past the budget; the first submission over
-    /// it logs once, and [`SceneStats::budget`] tells the game the number.
+    /// shadow cascade out to 20 m, four point lights, a 60 m draw distance for perspective
+    /// cameras and a soft 2048-instance budget. A scene still grows past the budget; the first
+    /// submission over it logs once, and [`SceneStats::budget`] tells the game the number.
     Mobile,
 }
 
@@ -1592,7 +1673,9 @@ impl Preset {
     }
 
     /// The main-view distance in metres past which geometry is culled, or `None` to draw to
-    /// the camera's far plane. The game can override it through [`RenderSetup::draw_distance`].
+    /// the camera's far plane. It limits perspective cameras only: an orthographic one shows
+    /// the same picture however far away it stands. The game can override it through
+    /// [`RenderSetup::draw_distance`].
     pub const fn draw_distance(self) -> Option<f32> {
         match self {
             Self::High | Self::Medium => None,
@@ -1690,7 +1773,9 @@ pub struct RenderSetup {
     /// for capture tools and tests that need a non-default bias.
     pub shadow_raster_bias: Option<(i32, f32)>,
     /// Overrides the preset's main-view draw distance, in metres. `None` uses
-    /// [`Preset::draw_distance`]; `Some(f32::INFINITY)` draws to the camera's far plane.
+    /// [`Preset::draw_distance`], which leaves orthographic cameras alone. A distance set here
+    /// counts from the eye of every camera, orthographic ones too; `Some(f32::INFINITY)` draws
+    /// to the camera's far plane.
     pub draw_distance: Option<f32>,
     /// Size of the game-defined frame uniform. Must be a multiple of 16.
     pub game_uniform_size: u64,
@@ -1816,10 +1901,17 @@ impl RenderSetup {
                 .map(|texture| size_of_val(texture.as_ref()) + texture.heap_bytes())
                 .sum::<usize>()
         };
+        let mut seen_modules = BTreeSet::new();
         let modules = self
             .modules
             .iter()
-            .map(|entry| entry.cpu_bytes(&mut count_textures))
+            .map(|entry| {
+                let mut bytes = entry.cpu_bytes(&mut count_textures);
+                if seen_modules.insert(Arc::as_ptr(&entry.module)) {
+                    bytes += size_of_val(entry.module.as_ref()) + entry.module.cpu_bytes();
+                }
+                bytes
+            })
             .sum::<usize>();
         let static_models = self
             .static_models
@@ -2091,7 +2183,7 @@ impl RenderSetup {
             .collect();
         self.modules.push(renderer::ModuleEntry {
             id,
-            module,
+            module: module.into(),
             owned,
             shared: shared_textures,
         });
@@ -2319,6 +2411,16 @@ impl<'a> GpuCx<'a> {
         self.token = Some(token);
         self
     }
+
+    /// Whether this is the device that `device` and `token` were taken from. Tokens decide when
+    /// both sides have one. wgpu's comparison is the fallback, and it is only reliable within one
+    /// `wgpu::Instance`.
+    pub fn is_same_device(&self, device: &wgpu::Device, token: Option<&DeviceToken>) -> bool {
+        match (token, self.token) {
+            (Some(known), Some(current)) => known == current,
+            _ => device == self.device,
+        }
+    }
 }
 
 /// Per-view inputs shared with [`PassContributor`] implementations during preparation.
@@ -2335,7 +2437,7 @@ pub struct FrameGpu<'a> {
     pub view_projection: Mat4,
     /// World-to-camera transform when available.
     pub view: Option<Mat4>,
-    /// Camera origin in world space when supplied.
+    /// Camera origin in world space, resolved before scene preparation.
     pub eye: Option<Vec3>,
     /// Requested resolution scale. The renderer caps it at the preset scale, clamps it to
     /// `0.5..=1.0` and rounds each scaled dimension to at least one pixel.
@@ -2413,13 +2515,15 @@ pub struct SceneGpu<'a> {
     pub preset: Preset,
     /// Format to match when creating a depth attachment pipeline.
     pub depth_format: wgpu::TextureFormat,
-    /// Opaque depth texture available to effect shaders.
+    /// Opaque depth texture available to effect shaders, for this frame only. It holds the frame's
+    /// depth only while [`PassContributor::reads_scene_depth`] is true. When the view changes size
+    /// or quality it is another texture, and a browser destroys the one before.
     pub scene_depth: &'a wgpu::TextureView,
     /// Depth format for an optional single-sample VFX coverage pass.
     pub vfx_capture_depth: Option<wgpu::TextureFormat>,
     /// Scene dimensions in pixels, width first.
     pub size: [u32; 2],
-    /// World-to-camera transform if supplied.
+    /// World-to-camera transform supplied by the caller or derived for this view.
     pub view: Option<Mat4>,
 }
 
@@ -2507,7 +2611,16 @@ pub trait PassContributor {
     fn opaque_snapshot(&self) -> Option<&wgpu::TextureView> {
         None
     }
-    /// Encode work that samples resolved opaque depth before transparent draws.
+    /// Whether anything this contributor draws or encodes in this frame reads
+    /// [`SceneGpu::scene_depth`] or the depth given to [`Self::draw_world_ui_counted`]. Asked
+    /// after it was prepared. The renderer copies the depth only if something reads it: while
+    /// every contributor returns false and no material or effect needs it either, the texture
+    /// keeps older contents. True by default.
+    fn reads_scene_depth(&self) -> bool {
+        true
+    }
+    /// Encode work that samples resolved opaque depth before transparent draws. While
+    /// [`Self::reads_scene_depth`] is false, it may run before the opaque draws.
     fn before_transparents(&self, _encoder: &mut wgpu::CommandEncoder) {}
 
     /// Updates view-dependent resources before recording draws.
@@ -2594,6 +2707,74 @@ mod scene_tests {
     }
 
     #[test]
+    fn projection_scale_does_not_change_the_camera_kind() {
+        let (view, _) = looking_down(Vec3::ZERO);
+        let perspective = perspective(1.0, 1.0, 0.1, 100.0) * view;
+        let ortho = orthographic(-1.0, 1.0, -1.0, 1.0, 0.1, 100.0) * view;
+        for scale in [1.0_f32, 1.0 / 1_048_576.0] {
+            assert!(is_perspective(perspective * scale));
+            assert!(!is_perspective(ortho * scale));
+        }
+    }
+
+    #[test]
+    fn a_combined_matrix_gives_the_view_it_was_made_with() {
+        use glam::camera::rh;
+        for i in 0..48 {
+            let turn = i as f32 * 0.7;
+            let eye = Vec3::new(3.0 * i as f32 - 70.0, 5.0, 40.0 - 2.0 * i as f32);
+            let ahead = Vec3::new(turn.sin(), -0.4, turn.cos());
+            let view = rh::view::look_at_mat4(eye, eye + ahead, Vec3::Y);
+            let mut projection = match i % 3 {
+                0 => perspective(1.0, 1.6, 0.1, 100.0),
+                1 => rh::proj::directx::perspective_infinite(0.7, 1.6, 0.1),
+                _ => orthographic(-8.0, 8.0, -5.0, 5.0, 0.5, 60.0),
+            };
+            if i % 3 == 0 {
+                // Off the view axis, as one eye of a headset sees.
+                projection.z_axis.x = 0.2;
+                projection.z_axis.y = -0.1;
+            }
+            let vp = projection * view;
+            let derived = view_or_derived(None, vp, None);
+            assert!(
+                [Vec3::X, Vec3::Y, Vec3::Z].iter().all(|&axis| {
+                    (derived.transform_vector3(axis) - view.transform_vector3(axis)).length() < 1e-3
+                }),
+                "{derived} instead of {view}"
+            );
+            let from = derived.inverse().w_axis.truncate();
+            // An orthographic matrix does not tell how far behind the near plane the camera is.
+            let place = if i % 3 == 2 {
+                eye + ahead.normalize() * 0.5
+            } else {
+                eye
+            };
+            assert!(from.distance(place) < 1e-2, "{from} instead of {place}");
+            // A view that the game gives is used as it is.
+            assert_eq!(view_or_derived(Some(view), vp, None), view);
+        }
+        assert_eq!(view_or_derived(None, Mat4::ZERO, None), Mat4::IDENTITY);
+    }
+
+    #[test]
+    fn a_mirrored_view_keeps_its_up_axis() {
+        let view = Mat4::from_scale(Vec3::new(-1.0, 1.0, 1.0));
+        for projection in [
+            perspective(1.0, 1.6, 0.1, 100.0),
+            orthographic(-8.0, 8.0, -5.0, 5.0, 0.1, 100.0),
+        ] {
+            let derived = view_or_derived(None, projection * view, None);
+            for axis in [Vec3::X, Vec3::Y, Vec3::Z] {
+                assert!(close(
+                    derived.transform_vector3(axis),
+                    view.transform_vector3(axis)
+                ));
+            }
+        }
+    }
+
+    #[test]
     fn a_facing_billboard_lies_in_the_view_plane_at_its_size_and_roll() {
         let at = Vec3::new(1.0, 2.0, -4.0);
         let (view, eye) = looking_down(Vec3::ZERO);
@@ -2601,7 +2782,8 @@ mod scene_tests {
         let back = (eye - Vec3::ZERO).normalize();
         // With and without the view matrix: the projection alone gives the same axes.
         for given in [Some(view), None] {
-            let camera = CameraFrame::new(ortho * view, given);
+            let vp = ortho * view;
+            let camera = CameraFrame::new(vp, view_or_derived(given, vp, None), None);
             let size = Vec3::new(2.0, 0.5, 1.0);
             let root = Affine3A::from_scale_rotation_translation(size, Quat::IDENTITY, at);
             let [x, y, z] = axes(camera.place(Billboard::Facing, root));
@@ -2633,7 +2815,8 @@ mod scene_tests {
         let back = eye.normalize();
         let ortho = CameraFrame::new(
             orthographic(-8.0, 8.0, -4.5, 4.5, 0.1, 50.0) * view,
-            Some(view),
+            view,
+            Some(eye),
         );
         // Upright: Y stays world up whatever the camera's pitch, and Z is level.
         let banner = Affine3A::from_scale_rotation_translation(
@@ -2660,8 +2843,11 @@ mod scene_tests {
         assert!((x.length() - 0.2).abs() < 1e-4);
 
         // In perspective it turns to the eye itself, not to the view direction.
-        let perspective =
-            CameraFrame::new(perspective(1.0, 16.0 / 9.0, 0.1, 100.0) * view, Some(view));
+        let perspective = CameraFrame::new(
+            perspective(1.0, 16.0 / 9.0, 0.1, 100.0) * view,
+            view,
+            Some(eye),
+        );
         let off_axis = Vec3::new(-6.0, 0.0, 2.0);
         let post = Affine3A::from_translation(off_axis);
         let [_, _, z] = axes(perspective.place(Billboard::Axis, post));
@@ -2951,4 +3137,20 @@ fn spot_cones_follow_sorted_lights() {
     scene.clear();
     scene.light(lamp);
     assert_eq!(scene.cones[0], [0.; 4]);
+}
+
+#[test]
+fn a_static_world_waits_with_its_latest_change_only() {
+    let mut worlds = StaticWorlds::default();
+    let desc = StaticWorldDesc::default();
+    let [kept, dropped] = [(); 2].map(|()| worlds.build(&desc));
+    for _ in 0..100 {
+        assert!(worlds.replace(kept, &desc));
+        assert!(worlds.replace(dropped, &desc));
+    }
+    assert!(worlds.drop(dropped));
+    assert!(matches!(
+        worlds.commands[..],
+        [WorldCommand::Replace(a), WorldCommand::Drop(b)] if a == kept && b == dropped
+    ));
 }

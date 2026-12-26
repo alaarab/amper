@@ -17,9 +17,15 @@ pub struct VideoPipe {
     written: Receiver<io::Result<()>>,
     size: [u32; 2],
     frame_bytes: usize,
+    /// Frames sent so far.
+    sent: u32,
 }
 
 const DEADLINE: Duration = Duration::from_secs(10);
+/// Extra time at the end for each frame that the encoder still holds.
+const FRAME_DEADLINE: Duration = Duration::from_secs(1);
+/// About the most frames that the encoder holds back to look ahead.
+const HELD_FRAMES: u32 = 60;
 
 fn wait(child: &mut Child, limit: Duration) -> io::Result<std::process::ExitStatus> {
     let start = Instant::now();
@@ -99,6 +105,11 @@ impl VideoPipe {
         }
         let child = command
             .args(["-threads", "5", "-c:v", "libx264", "-pix_fmt", pixel_format])
+            // Without these the encoder uses the matrix of standard definition, while players take
+            // a file without tags for BT.709. The stored values keep the captured sRGB curve.
+            .args(["-vf", "scale=out_color_matrix=bt709:out_range=tv"])
+            .args(["-colorspace", "bt709", "-color_primaries", "bt709"])
+            .args(["-color_trc", "iec61966-2-1", "-color_range", "tv"])
             .arg(output)
             .stdin(Stdio::piped())
             .spawn()
@@ -117,6 +128,7 @@ impl VideoPipe {
             written,
             size,
             frame_bytes,
+            sent: 0,
         };
         std::thread::Builder::new()
             .name("video-input".into())
@@ -162,13 +174,38 @@ impl VideoPipe {
             }
             return Err(error.into());
         }
+        self.sent = self.sent.saturating_add(1);
         Ok(())
     }
 
-    /// Closes FFmpeg's input, flushes the encoder, and checks its exit status.
-    pub fn finish(mut self) -> Result<(), Error> {
+    /// Closes FFmpeg's input, flushes the encoder, and checks its exit status. Waits up to ten
+    /// seconds, and one more for each frame that the encoder can still hold, at most 60.
+    ///
+    /// # Errors
+    ///
+    /// Reports a failed encoder, or one stopped at that limit. The file is then incomplete.
+    pub fn finish(self) -> Result<(), Error> {
+        self.close(DEADLINE, FRAME_DEADLINE)
+    }
+
+    fn close(mut self, base: Duration, per_frame: Duration) -> Result<(), Error> {
         self.input.take().ok_or("encoder stopped")?;
-        let status = wait(self.child.as_mut().expect("active video pipe"), DEADLINE)?;
+        let held = self.sent.min(HELD_FRAMES);
+        let limit = base + per_frame * held;
+        let child = self.child.as_mut().expect("active video pipe");
+        let status = wait(child, limit).map_err(|error| {
+            if error.kind() != io::ErrorKind::TimedOut {
+                return error;
+            }
+            // Dropping the pipe stops the encoder.
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!(
+                    "stopped the encoder after {:.1} s with up to {held} frames left; the video is incomplete",
+                    limit.as_secs_f64()
+                ),
+            )
+        })?;
         self.child = None;
         if !status.success() {
             return Err(format!("ffmpeg exited with {status}").into());
@@ -219,6 +256,76 @@ mod tests {
         assert!(blocked.finish().is_err());
         Ok(())
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_slow_encoder_gets_time_for_the_frames_it_holds() -> Result<(), Error> {
+        let slow = |frames: u32| -> Result<VideoPipe, Error> {
+            let mut pipe = VideoPipe::connect(
+                Command::new("sh")
+                    .args(["-c", "cat > /dev/null; exec sleep 0.5"])
+                    .stdin(Stdio::piped())
+                    .spawn()?,
+                [1, 1],
+                4,
+            )?;
+            for _ in 0..frames {
+                pipe.send(vec![0; 4], DEADLINE)?;
+            }
+            Ok(pipe)
+        };
+        let base = Duration::from_millis(20);
+        slow(2)?.close(base, DEADLINE)?;
+        // Without frames only the base is left, and the count has an upper bound.
+        for (frames, message) in [(0, "up to 0 frames"), (100, "up to 60 frames")] {
+            let error = slow(frames)?
+                .close(base, Duration::from_millis(1))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("stopped the encoder"), "{error}");
+            assert!(error.contains(message), "{error}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn recorded_colors_use_the_matrix_that_the_file_names() -> Result<(), Error> {
+        let path =
+            std::env::temp_dir().join(format!("amper-recorded-colors-{}.mp4", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let pixels = 1280 * 720;
+        let mut pipe = VideoPipe::new(&path, [1280, 720], 30)?;
+        pipe.send([255, 0, 0, 255].repeat(pixels), DEADLINE)?;
+        pipe.finish()?;
+
+        let probe = Command::new("ffprobe")
+            .args(["-v", "error", "-of", "json", "-show_entries"])
+            .arg("stream=color_range,color_space,color_transfer,color_primaries")
+            .arg(&path)
+            .output()?;
+        let info: serde_json::Value = serde_json::from_slice(&probe.stdout)?;
+        let stream = &info["streams"][0];
+        assert_eq!(stream["color_range"], "tv", "{stream}");
+        assert_eq!(stream["color_space"], "bt709", "{stream}");
+        assert_eq!(stream["color_transfer"], "iec61966-2-1", "{stream}");
+        assert_eq!(stream["color_primaries"], "bt709", "{stream}");
+
+        // The stored planes themselves, without a conversion back.
+        let stored = Command::new("ffmpeg")
+            .args(["-nostdin", "-v", "error", "-i"])
+            .arg(&path)
+            .args(["-pix_fmt", "yuv420p", "-f", "rawvideo", "pipe:1"])
+            .output()?
+            .stdout;
+        assert_eq!(stored.len(), pixels * 3 / 2);
+        let red = [stored[0], stored[pixels], stored[pixels * 5 / 4]];
+        for (value, expected) in red.into_iter().zip([63, 102, 240]) {
+            assert!(value.abs_diff(expected) <= 3, "{red:?}");
+        }
+        let _ = std::fs::remove_file(&path);
+        Ok(())
+    }
+
     #[test]
     fn output_paths_are_literal_absolute_files() -> Result<(), Error> {
         for name in ["-capture.mp4", "pipe:1.mp4", "tcp://server/out.mp4"] {

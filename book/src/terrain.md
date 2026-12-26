@@ -33,6 +33,7 @@
    red and green channels. Mobile and WebGL2 skip these maps.
 5. Load the file before you build the renderer. Give the terrain three unused
    model IDs per chunk. Pass `true` for `webgl2` on the fallback backend.
+   All chunks and detail levels of a field share one shader.
    Use `manifest.json()?` to save edits with stable field order.
 
    ```rust,ignore

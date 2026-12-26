@@ -17,7 +17,8 @@
    [Stream a large terrain](terrain-stream.md) with
    `Stream::fetch("./world", 49 * PAGE_BYTES, 0.7).await?`.
    Fetch is read only. Keep calling update and draw on animation frames.
-   A jump can show incomplete ground while new regions arrive.
+   A jump or a lost connection can show incomplete ground while regions
+   load. The sample keeps drawing during retries and allows a minute per stop.
    Set `cache.set_mesh_budget(Duration::from_millis(2))` to use the default.
    Zero pauses new meshes. One page can finish past the deadline.
    Fetch, decoding and GPU submission take additional time.
@@ -35,6 +36,9 @@
    and paint. Driver allocations and render targets are extra.
 
 ## Check the upload budget
+
+When `Assets::publish_terrain` replaces a streamed model, the renderer drops
+queued texture levels for the old revision even if decoding is paused.
 
 1. Call `LandscapeStream::draw` once per frame. Read `published_bytes()` after the call. It counts new vertex, index and paint data.
 2. Compare the count with `LandscapeStream::MAX_PAGE_BYTES` times the page limit. WebGL2 and Mobile allow one page, Medium allows two and High allows three. Extra work waits for later frames. The limit covers terrain replacements. Driver staging, device recovery and other assets can add traffic.

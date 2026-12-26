@@ -59,8 +59,8 @@ fn warm_start() -> Result<(), Error> {
         )?;
         let wall = start.elapsed().as_secs_f64() * 1000.;
         let counts = collector.counts();
-        assert_eq!(counts.total(), 96);
-        assert_eq!(counts.materials, 88);
+        assert_eq!(counts.total(), 100);
+        assert_eq!(counts.materials, 92);
         assert_eq!(counts.post, 8);
         assert_eq!(counts.shader_modules, 27);
         let (wgsl, modules) = collector.shader_times_ms();

@@ -36,11 +36,20 @@ pub(crate) struct CachePolicy;
 
 /// What a device's error callbacks reported.
 ///
-/// wgpu can run the callbacks on any thread, so they only set flags and store one message.
+/// Native callbacks can run on any thread, so they set flags and store one message.
 /// The frame loop reads a flag; the lock is taken when a callback fires and when the error
 /// is reported, never while a frame is drawn.
 #[derive(Clone, Default)]
 pub struct DeviceHealth(std::sync::Arc<HealthState>);
+
+const OUT_OF_MEMORY: &str = if cfg!(target_arch = "wasm32") {
+    "This device ran out of graphics memory. Close other tabs, then reload."
+} else {
+    "This device ran out of graphics memory. Close other applications, then restart the game."
+};
+
+/// The text of `wgpu::hal::DeviceError::OutOfMemory`, which the device-lost callback receives.
+const HAL_OUT_OF_MEMORY: &str = "Out of memory";
 
 #[derive(Default)]
 struct HealthState {
@@ -66,78 +75,113 @@ impl HealthState {
         self.failed.store(true, Ordering::Release);
     }
 
+    fn uncaptured(&self, error: &wgpu::Error) {
+        use std::sync::atomic::Ordering;
+
+        if self.lost.load(Ordering::Acquire) || self.failed.load(Ordering::Acquire) {
+            // Using a resource whose allocation failed can itself produce a validation error.
+            log::debug!("graphics error after device failure: {error}");
+            return;
+        }
+        match error {
+            wgpu::Error::OutOfMemory { .. } => {
+                self.fail(OUT_OF_MEMORY.into());
+                #[cfg(target_arch = "wasm32")]
+                {
+                    amper_graphics("out-of-memory");
+                    crate::assets::show_reload(OUT_OF_MEMORY);
+                }
+            }
+            _ if cfg!(target_arch = "wasm32") => {
+                let text = error.to_string();
+                // Each browser and backend words it in its own way.
+                if [
+                    "CreateRenderPipeline",
+                    "createRenderPipeline",
+                    "create_render_pipeline",
+                ]
+                .iter()
+                .any(|call| text.contains(call))
+                {
+                    crate::render::reject(text);
+                } else {
+                    log::error!("wgpu error: {text}");
+                    // Nothing can be drawn on a canvas the browser refused.
+                    #[cfg(target_arch = "wasm32")]
+                    if text.contains("Surface::configure") {
+                        crate::assets::show_reload(
+                            "This browser cannot draw a picture this large. Make the window smaller, then reload.",
+                        );
+                    }
+                }
+            }
+            // A validation error is a bug in the engine or the game. Stay loud.
+            wgpu::Error::Validation { .. } => panic!("wgpu error: {error}\n"),
+            error => self.fail(format!("the graphics device failed: {error}")),
+        }
+    }
+
+    /// What wgpu's device-lost callback says.
+    fn lost_by_wgpu(&self, reason: DeviceLostReason, message: &str) {
+        let message = message.trim();
+        // wgpu gives the device up when memory runs out in a submit, a pipeline or a mapping, and
+        // says so with this text on every native backend. It reports the loss before the error,
+        // which `uncaptured` then drops. In browsers WebGL2 gives the same text when the context
+        // is lost, and WebGPU passes on words of the browser's own, so neither counts there.
+        if cfg!(not(target_arch = "wasm32"))
+            && matches!(reason, DeviceLostReason::Unknown)
+            && message == HAL_OUT_OF_MEMORY
+        {
+            self.fail(OUT_OF_MEMORY.into());
+        }
+        self.lose(match reason {
+            DeviceLostReason::Destroyed => "it was destroyed",
+            DeviceLostReason::Unknown if message.is_empty() => "the driver stopped it",
+            DeviceLostReason::Unknown => message,
+        });
+    }
+
     fn lose(&self, cause: &str) {
         self.lost.store(true, std::sync::atomic::Ordering::Release);
         let action = if cfg!(target_arch = "wasm32") {
-            "Reload the page."
+            " Reload the page."
+        } else if cfg!(target_os = "ios") {
+            // The alert of `show_stopped` says what to do.
+            ""
         } else {
-            "Restart the game."
+            " Restart the game."
         };
         let mut first = self
             .message
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // The loss explains any error recorded just before it.
-        *first = Some(format!("the graphics device was lost: {cause}. {action}"));
+        let loss = format!("the graphics device was lost: {cause}.{action}");
+        // The loss explains any error recorded just before it, except exhausted memory. That is
+        // what a driver gives up on, and what the player can do something about.
+        if first.as_deref() == Some(OUT_OF_MEMORY) {
+            log::error!("{loss}");
+        } else {
+            *first = Some(loss);
+        }
     }
 }
 
 impl DeviceHealth {
     /// Replaces wgpu's handlers on `device`. The default uncaptured-error handler panics.
     fn watch(device: &Device) -> Self {
-        use std::sync::atomic::Ordering;
-
         let health = Self::default();
         let state = std::sync::Arc::clone(&health.0);
         device.set_device_lost_callback(move |reason, message| {
-            // Dropping or destroying a device also ends here. That is not a failure
-            // unless someone keeps drawing with it, and then the frame loop reports it.
+            // Destroying a device also ends here. Dropping it does not: wgpu then drops this
+            // callback without a call. So the message of a start that failed and dropped its
+            // device stays the one to report.
             #[cfg(all(target_arch = "wasm32", feature = "webgpu"))]
             amper_graphics("device-lost");
-            let message = message.trim();
-            state.lose(match reason {
-                DeviceLostReason::Destroyed => "it was destroyed",
-                DeviceLostReason::Unknown if message.is_empty() => "the driver stopped it",
-                DeviceLostReason::Unknown => message,
-            });
+            state.lost_by_wgpu(reason, &message);
         });
         let state = std::sync::Arc::clone(&health.0);
         device.on_uncaptured_error(std::sync::Arc::new(move |error: wgpu::Error| {
-            if state.lost.load(Ordering::Acquire) {
-                // Work sent to a lost device fails. The loss is already reported.
-                log::debug!("wgpu error after device loss: {error}");
-                return;
-            }
-            match error {
-                // The browser logs these and carries on. Keep that.
-                _ if cfg!(target_arch = "wasm32") => {
-                    let text = error.to_string();
-                    // Each browser and backend words it in its own way.
-                    if [
-                        "CreateRenderPipeline",
-                        "createRenderPipeline",
-                        "create_render_pipeline",
-                    ]
-                    .iter()
-                    .any(|call| text.contains(call))
-                    {
-                        crate::render::reject(text);
-                    } else {
-                        log::error!("wgpu error: {text}");
-                        // Nothing can be drawn on a canvas the browser refused.
-                        #[cfg(target_arch = "wasm32")]
-                        if text.contains("Surface::configure") {
-                            crate::assets::show_reload(
-                                "This browser cannot draw a picture this large. Make the window smaller, then reload.",
-                            );
-                        }
-                    }
-                }
-                // A validation error is a bug in the engine or the game. Stay loud.
-                wgpu::Error::Validation { .. } => panic!("wgpu error: {error}\n"),
-                // Out of memory and driver failures usually come with a device loss.
-                error => state.fail(format!("the graphics device failed: {error}")),
-            }
+            state.uncaptured(&error);
         }));
         health
     }
@@ -145,8 +189,30 @@ impl DeviceHealth {
     /// Marks the device lost because the browser took the canvas's WebGL context away. wgpu is
     /// not told of that, and every call on the context then does nothing.
     #[cfg(any(target_arch = "wasm32", test))]
-    pub(super) fn lose_context(&self) {
+    pub(crate) fn lose_context(&self) {
         self.0.lose("the browser took the WebGL context away");
+    }
+
+    /// What to report for `error`. A failed device explains the errors that follow from it, so its
+    /// own message comes first. The log keeps `error`, which can have a cause of its own.
+    pub(crate) fn explain(&self, error: Error) -> Error {
+        let Err(failure) = self.check() else {
+            return error;
+        };
+        let replaced = error.to_string();
+        if replaced != failure.to_string() {
+            log::error!("reported as a failure of the graphics device: {replaced}");
+        }
+        failure
+    }
+
+    /// `result` of work on this device, or the device's failure. See [`explain`](Self::explain).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn outcome<T>(&self, result: Result<T, Error>) -> Result<T, Error> {
+        match result {
+            Ok(value) => self.check().map(|()| value),
+            Err(error) => Err(self.explain(error)),
+        }
     }
 
     /// The device's first unrecoverable error, if it has one. Costs two atomic loads while healthy.
@@ -826,7 +892,7 @@ impl Renderer {
                 preset
             };
             let cx = gpu.cx(&collector);
-            Some(crate::render::Renderer::new_with_warmup(
+            let mut scene = crate::render::Renderer::new_with_warmup(
                 &cx,
                 format,
                 preset,
@@ -834,7 +900,12 @@ impl Renderer {
                 quality,
                 collector.clone(),
                 warmup,
-            )?)
+            )?;
+            // The tests do as a browser does: a texture used after it is destroyed fails them.
+            if cfg!(any(target_arch = "wasm32", test)) {
+                scene.collect_replaced();
+            }
+            Some(scene)
         };
         Ok(Self {
             triangle,
@@ -1080,6 +1151,17 @@ impl Renderer {
             .flat_map(|scene| scene.take_uploads())
     }
 
+    /// Textures of half-uploaded models whose pixels are no longer needed. See
+    /// [`take_texture_uploads`](crate::render::renderer::Renderer::take_texture_uploads).
+    pub fn take_texture_uploads(
+        &mut self,
+    ) -> impl Iterator<Item = (crate::render::ModelId, u64, u32)> + '_ {
+        self.scene
+            .as_mut()
+            .into_iter()
+            .flat_map(|scene| scene.take_texture_uploads())
+    }
+
     /// Released models this renderer could not upload. The host reloads each one.
     pub fn take_reload_requests(&mut self) -> Vec<crate::render::ModelId> {
         self.scene
@@ -1123,6 +1205,13 @@ impl Renderer {
         self.scene.as_ref().map(crate::render::Renderer::preset)
     }
 
+    /// See [`set_point_lights`](crate::render::Renderer::set_point_lights).
+    pub(crate) fn set_point_lights(&mut self, budget: usize) {
+        if let Some(scene) = &mut self.scene {
+            scene.set_point_lights(budget);
+        }
+    }
+
     /// The scene renderer's preset and shadow settings, as it runs them.
     pub(crate) fn scene_settings(&self) -> Option<(Preset, crate::render::ShadowSettings)> {
         self.scene
@@ -1152,16 +1241,35 @@ impl Renderer {
     /// This can run in the background, where iOS ends an app that sends work to the graphics
     /// chip. It submits nothing: the poll only collects what finished frames still held.
     pub(crate) fn release_memory(&mut self, gpu: &GpuDevice, vfx: &mut crate::vfx::Vfx) {
+        vfx.release_view_memory();
         if let Some(scene) = &mut self.scene {
             scene.release_view_memory(&gpu.device);
-        }
-        vfx.release_view_memory();
-        for image in self.targets.values_mut() {
-            if let Some(target) = &mut image.target {
-                target.rest();
+            for target in self
+                .targets
+                .values_mut()
+                .flat_map(|image| &mut image.target)
+            {
+                scene.rest_target(target);
             }
+            // Every frame is submitted by the time `draw` returns.
+            scene.destroy_replaced();
         }
         let _ = gpu.device.poll(PollType::Poll);
+    }
+
+    /// Frees the view's buffers of a renderer that another one replaces. The pictures of its
+    /// render targets stay: [`take_models`](Self::take_models) shares them.
+    pub(crate) fn retire(mut self, gpu: &GpuDevice) {
+        if let Some(mut scene) = self.scene.take() {
+            for target in self
+                .targets
+                .values_mut()
+                .flat_map(|image| &mut image.target)
+            {
+                scene.rest_target(target);
+            }
+            scene.retire(&gpu.device);
+        }
     }
 
     /// Encode and submit a frame into the supplied target view at the given pixel size.
@@ -1198,10 +1306,14 @@ impl Renderer {
             self.frame_stamp = self.frame_stamp.wrapping_add(1);
             let stamp = self.frame_stamp;
             self.targets.retain(|id, image| {
-                frame
+                let kept = frame
                     .targets
                     .get(id)
-                    .is_some_and(|submission| submission.generation == image.generation)
+                    .is_some_and(|submission| submission.generation == image.generation);
+                if !kept && let Some(target) = &mut image.target {
+                    scene.rest_target(target);
+                }
+                kept
             });
             self.invalid_sizes
                 .retain(|id| frame.targets.contains_key(id));
@@ -1281,7 +1393,7 @@ impl Renderer {
                     assets: frame.assets,
                     overlays: SceneOverlays {
                         vfx: Some(frame.vfx),
-                        ui: frame.ui.map(|ui| &*ui as &dyn PassContributor),
+                        ui: frame.ui.as_deref().map(|ui| ui as &dyn PassContributor),
                     },
                 },
                 targets,
@@ -1293,6 +1405,9 @@ impl Renderer {
             sample.palette_bytes += scene.palette_upload_bytes();
             sample.model_uploads += scene.model_uploads();
             submit(gpu, commands, &mut sample.render);
+            if let Some(ui) = frame.ui {
+                ui.frame_submitted();
+            }
             if amper_debug::active() {
                 scene.profile_submitted(&cx);
             }
@@ -1310,9 +1425,10 @@ impl Renderer {
                     .encoded
                     .is_some_and(|last| stamp.wrapping_sub(last) == TARGET_REST_FRAMES)
                 {
-                    target.rest();
+                    scene.rest_target(target);
                 }
             }
+            scene.destroy_replaced();
             return Ok(sample);
         }
         Ok(self.draw_without_scene(gpu, view, frame, commands, stats, false))
@@ -1401,13 +1517,16 @@ impl Renderer {
                 frame.vfx.draw_counted(PassId::Ground, &mut pass);
                 frame.vfx.draw_counted(PassId::Vfx, &mut pass);
             }
-            if let Some(ui) = frame.ui {
+            if let Some(ui) = frame.ui.as_deref() {
                 pass.stage(FrameStage::Ui);
                 ui.draw_counted(PassId::WorldUi, &mut pass);
                 ui.draw_counted(PassId::Ui, &mut pass);
             }
         }
         submit(gpu, commands, &mut stats);
+        if let Some(ui) = frame.ui {
+            ui.frame_submitted();
+        }
         RenderSample {
             render: stats,
             ..Default::default()
@@ -1861,6 +1980,59 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_allocation_is_reported_even_after_an_invalid_write() {
+        let health = DeviceHealth::default();
+        health.0.uncaptured(&wgpu::Error::OutOfMemory {
+            source: "allocation failed".into(),
+        });
+        health.0.uncaptured(&wgpu::Error::Validation {
+            source: "invalid texture".into(),
+            description: "write to an invalid texture".into(),
+        });
+        let error = health.check().unwrap_err().to_string();
+        assert!(error.contains("ran out of graphics memory"), "{error}");
+    }
+
+    #[test]
+    fn a_failed_device_explains_the_error_of_a_frame() {
+        let health = DeviceHealth::default();
+        let error = health.explain("a frame failed".into());
+        assert_eq!(error.to_string(), "a frame failed");
+        health.0.uncaptured(&wgpu::Error::OutOfMemory {
+            source: "allocation failed".into(),
+        });
+        let error = health.explain("a frame failed".into());
+        assert_eq!(error.to_string(), OUT_OF_MEMORY);
+    }
+
+    #[test]
+    fn a_failed_device_decides_the_outcome_of_its_work() {
+        let health = DeviceHealth::default();
+        assert_eq!(health.outcome(Ok(1)).unwrap(), 1);
+        let failed = || Err::<u32, Error>("a frame failed".into());
+        let error = health.outcome(failed()).unwrap_err();
+        assert_eq!(error.to_string(), "a frame failed");
+        health.0.fail("no memory left".into());
+        for result in [Ok(1), failed()] {
+            let error = health.outcome(result).unwrap_err();
+            assert_eq!(error.to_string(), "no memory left");
+        }
+    }
+
+    #[test]
+    fn dropping_a_device_is_no_failure() -> Result<(), Error> {
+        let instance = vulkan_instance();
+        let Ok(gpu) = pollster::block_on(GpuDevice::new(&instance, None, true)) else {
+            skip("no adapter to drop");
+            return Ok(());
+        };
+        let health = gpu.health.clone();
+        drop(gpu);
+        assert!(health.check().is_ok());
+        Ok(())
+    }
+
+    #[test]
     fn the_first_device_failure_is_the_one_reported() {
         let health = DeviceHealth::default();
         assert!(health.check().is_ok());
@@ -1886,6 +2058,58 @@ mod tests {
             .to_string();
         assert!(error.contains("graphics device was lost"), "{error}");
         assert!(error.contains("WebGL context"), "{error}");
+    }
+
+    #[test]
+    fn exhausted_memory_stays_the_reason_when_the_device_is_lost_over_it() {
+        use std::sync::atomic::Ordering;
+
+        let health = DeviceHealth::default();
+        health.0.uncaptured(&wgpu::Error::OutOfMemory {
+            source: "allocation failed".into(),
+        });
+        health.0.lose("the driver stopped it");
+        assert!(health.0.lost.load(Ordering::Acquire), "still a lost device");
+        let error = health.check().unwrap_err().to_string();
+        assert!(error.contains("ran out of graphics memory"), "{error}");
+    }
+
+    #[test]
+    fn a_device_lost_for_want_of_memory_says_so() {
+        use std::sync::atomic::Ordering;
+
+        assert_eq!(
+            wgpu::hal::DeviceError::OutOfMemory.to_string(),
+            HAL_OUT_OF_MEMORY
+        );
+        let report = |reason, message: &str| {
+            let health = DeviceHealth::default();
+            health.0.lost_by_wgpu(reason, message);
+            assert!(health.0.lost.load(Ordering::Acquire));
+            // The error of the call that lost the device follows the loss.
+            health.0.uncaptured(&wgpu::Error::OutOfMemory {
+                source: "Not enough memory left.".into(),
+            });
+            let failed = health.0.failed.load(Ordering::Acquire);
+            (failed, health.check().unwrap_err().to_string())
+        };
+        let unknown = DeviceLostReason::Unknown;
+        assert_eq!(
+            report(unknown, HAL_OUT_OF_MEMORY),
+            (true, OUT_OF_MEMORY.into())
+        );
+        for (reason, message, cause) in [
+            (unknown, "Device is lost", "Device is lost"),
+            (unknown, "", "the driver stopped it"),
+            (DeviceLostReason::Destroyed, "", "it was destroyed"),
+        ] {
+            let (failed, error) = report(reason, message);
+            assert!(!failed, "{error}");
+            assert!(
+                error.contains(&format!("device was lost: {cause}")),
+                "{error}"
+            );
+        }
     }
 
     #[test]

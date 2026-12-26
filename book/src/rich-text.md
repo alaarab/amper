@@ -1,8 +1,9 @@
 # Shape and translate text
 
 1. Load each font with `ui.load_font_as`. Load the regular face first.
-   Include bold and italic faces from the same family. Add fonts that cover
-   the languages you ship. Load a colour emoji font for emoji.
+   Include bold and italic faces from the same family. If the italic face is
+   variable and covers weight 700, `[b][i]text[/i][/b]` uses it at that weight.
+   Add fonts that cover the languages you ship. Load a colour emoji font for emoji.
    See [UI](ui.md) for ordered `font_fallbacks`, OpenType features,
    shadows and outlines on screen styles.
 2. Store a paragraph alongside your UI state. Register the image named

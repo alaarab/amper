@@ -21,6 +21,8 @@ pub(super) struct Score {
     intensity: Ramp,
     stems: Vec<Stem>,
     pub(super) duck: Option<Duck>,
+    /// When the output stopped, while it stands still and the music with it.
+    pub(super) stopped: Option<f64>,
 }
 
 #[derive(Default)]
@@ -64,6 +66,7 @@ pub(super) struct Duck {
 impl Audio {
     /// Queue a crossfade at the next beat or bar, returning its unscaled deadline.
     /// With no track, start now. Invalid tempo or meter leaves the queue alone.
+    /// While the output stands still the music does too, and the deadline moves on with it.
     pub fn music_on(
         &mut self,
         track: Option<SoundId>,
@@ -83,8 +86,9 @@ impl Audio {
             self.music(track, fade);
             return Some(self.now);
         };
-        let at = current.start + (((self.now - current.start) / period).floor() + 1.) * period;
-        if !at.is_finite() || at <= self.now {
+        let now = self.score.stopped.unwrap_or(self.now);
+        let at = current.start + (((now - current.start) / period).floor() + 1.) * period;
+        if !at.is_finite() || at <= now {
             return None;
         }
         self.score.queued = Some((at, track, fade));
@@ -181,8 +185,27 @@ impl Audio {
         d.gain.at(self.now)
     }
 
+    /// The output runs again: moves the beats on by the time the music stood still.
+    pub(super) fn resume_score(&mut self) {
+        let Some(stopped) = self.score.stopped.take() else {
+            return;
+        };
+        let lost = self.now - stopped;
+        for track in self.music.iter_mut().flatten() {
+            track.start = if track.start < stopped {
+                track.start + lost
+            } else {
+                self.now
+            };
+        }
+        if let Some((at, ..)) = &mut self.score.queued {
+            *at += lost;
+        }
+    }
+
     pub(super) fn advance_score(&mut self) {
         if let Some((at, track, fade)) = self.score.queued
+            && self.score.stopped.is_none()
             && self.now >= at
         {
             self.music(track, fade);

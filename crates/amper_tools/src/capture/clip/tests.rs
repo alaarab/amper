@@ -140,6 +140,45 @@ fn live_frames_use_the_same_ticks_and_digests_as_replay() {
 }
 
 #[test]
+fn mp4_colors_use_the_matrix_that_the_file_names() {
+    use std::process::Command;
+    let dir = tempfile::tempdir().unwrap();
+    let mut clip = example();
+    clip.output = dir.path().join("red.mp4");
+    clip.size = [64, 64];
+    record(&clip, |_, _| Ok([255, 0, 0, 255].repeat(64 * 64))).unwrap();
+
+    let probe = Command::new("ffprobe")
+        .args(["-v", "error", "-of", "json", "-show_entries"])
+        .arg("stream=color_range,color_space,color_transfer,color_primaries")
+        .arg(&clip.output)
+        .output()
+        .expect("ffprobe on PATH");
+    let info: serde_json::Value = serde_json::from_slice(&probe.stdout).unwrap();
+    let stream = &info["streams"][0];
+    assert_eq!(stream["color_range"], "tv", "{stream}");
+    assert_eq!(stream["color_space"], "bt709", "{stream}");
+    assert_eq!(stream["color_transfer"], "iec61966-2-1", "{stream}");
+    assert_eq!(stream["color_primaries"], "bt709", "{stream}");
+
+    // The stored planes themselves, without a conversion back.
+    let stored = Command::new("ffmpeg")
+        .args(["-nostdin", "-v", "error", "-i"])
+        .arg(&clip.output)
+        .args(["-frames:v", "1", "-pix_fmt", "yuv420p"])
+        .args(["-f", "rawvideo", "pipe:1"])
+        .output()
+        .unwrap()
+        .stdout;
+    let pixels = 64 * 64;
+    assert_eq!(stored.len(), pixels * 3 / 2);
+    let red = [stored[0], stored[pixels], stored[pixels * 5 / 4]];
+    for (value, expected) in red.into_iter().zip([63, 102, 240]) {
+        assert!(value.abs_diff(expected) <= 3, "{red:?}");
+    }
+}
+
+#[test]
 fn fixed_camera_needs_no_entity_and_rejects_degenerate_views() {
     let camera = |eye, fov| Camera::Fixed {
         eye,

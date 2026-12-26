@@ -271,6 +271,10 @@ impl MaterialModule {
             }
             if pass.phase == MaterialPhase::Shadow {
                 pass.fragment = template.fragment;
+            } else if template.fragment.is_some_and(is_solid) {
+                pass.fragment = pass
+                    .fragment
+                    .map(|f| solid_twin(&self.source, f).unwrap_or(f));
             } else if template.phase == MaterialPhase::Transparent {
                 pass.phase = template.phase;
                 pass.blend = template.blend;
@@ -280,6 +284,20 @@ impl MaterialModule {
             true
         });
         result
+    }
+
+    /// Names the entry points without a `discard` in the stock opaque passes, for a program that
+    /// draws only materials without an alpha cutoff. [`stock_opaque`](Self::stock_opaque) keeps
+    /// the cut-out ones: a game's module draws every material of its model.
+    pub(crate) fn solid(mut self) -> Self {
+        for pass in &mut self.passes {
+            if pass.phase == MaterialPhase::Opaque
+                && let Some(solid) = pass.fragment.and_then(|f| solid_twin(&self.source, f))
+            {
+                pass.fragment = Some(solid);
+            }
+        }
+        self
     }
 
     pub(crate) fn fallback(&self) -> Self {
@@ -436,6 +454,74 @@ impl MaterialModule {
 
 /// The engine's material for asset models without a game material.
 pub(crate) const DEFAULT_MATERIAL_WGSL: &str = include_str!("../shaders/default_material.wgsl");
+const EMISSIVE_MATERIAL_WGSL: &str = include_str!("../shaders/emissive_material.wgsl");
+
+/// The stock fragments that can cut a surface out, each with its twin that never does. A twin
+/// lets a tile-based GPU settle depth before it shades. The twins replace the first ones in the
+/// opaque programs only, and share their preview-target and debug pipelines.
+pub(crate) const SOLID_TWINS: [(&str, &str); 2] = [
+    ("forward", "amper_opaque_forward"),
+    ("emissive_forward", "amper_opaque_emissive"),
+];
+
+/// How `forward` and its solid twin start, in the stock material and in a material graph, which
+/// always takes the PBR path.
+pub(crate) const STOCK_ENTRIES: [(&str, &str); 2] = [
+    (
+        "return stock_forward(v, front);",
+        "return pbr_forward(v, front);",
+    ),
+    (
+        "return amper_solid_forward(v, front);",
+        "return amper_solid_pbr(v, front, pbr_base(v));",
+    ),
+];
+
+/// The step of `emissive_forward` that its solid twin leaves out besides the cut-out path.
+const STOCK_SHADING: &str = "fn stock_shading(v: Fragment, paint: StockSurface) -> vec4<f32> {
+    return stock_lit(v, paint, false);
+}";
+
+pub(crate) fn is_solid(fragment: &str) -> bool {
+    SOLID_TWINS.iter().any(|(_, solid)| *solid == fragment)
+}
+
+/// The fragment `solid` stands in for, or the name itself.
+pub(crate) fn cut_out_twin(fragment: &'static str) -> &'static str {
+    SOLID_TWINS
+        .iter()
+        .find(|(_, solid)| *solid == fragment)
+        .map_or(fragment, |(cut_out, _)| *cut_out)
+}
+
+/// The part of the stock material that the solid path leaves out.
+fn cut_out_path() -> &'static str {
+    let (_, path) = DEFAULT_MATERIAL_WGSL
+        .split_once("// The cut-out path:")
+        .expect("the stock material marks its cut-out path");
+    path.split_once("// End of the cut-out path.")
+        .expect("the stock material marks the end of its cut-out path")
+        .0
+}
+
+/// The solid twin of `fragment`, if `source` still has the stock text between the two. What a
+/// game changed in the cut-out path would be missing from the twin; what it changed anywhere
+/// else is in both.
+pub(crate) fn solid_twin(source: &str, fragment: &str) -> Option<&'static str> {
+    let (_, solid) = SOLID_TWINS.iter().find(|(name, _)| *name == fragment)?;
+    let path = cut_out_path();
+    let [(stock, graph), (solid_stock, solid_graph)] = STOCK_ENTRIES;
+    let intact = if fragment == "forward" {
+        (source.contains(path) && source.contains(solid_stock))
+            || (source.contains(&path.replace(stock, graph)) && source.contains(solid_graph))
+    } else {
+        // The glowing material adds a way into the cut-out path that has no twin of its own.
+        source.contains(path)
+            && source.contains(STOCK_SHADING)
+            && source.contains(EMISSIVE_MATERIAL_WGSL)
+    };
+    intact.then_some(*solid)
+}
 
 /// The WGSL a D3D12 device compiles. FXC, D3D12's shader compiler, inlines the indirect light at
 /// every call and takes minutes over the copies, so a D3D12 module reaches it through one shared
@@ -1262,6 +1348,23 @@ impl Pipeline {
         }
     }
 
+    /// Takes the off-screen, scatter and debug variants of the solid or cut-out twin, if one of
+    /// the `built` pipelines is that. Both programs draw them with the same fragments.
+    fn share_variants(&mut self, built: &[Self]) {
+        let named = |state: &MaterialPass| MaterialPass {
+            fragment: state.fragment.map(cut_out_twin),
+            ..state.clone()
+        };
+        let state = named(&self.state);
+        if self.variants.is_some()
+            && let Some(twin) = built.iter().find(|pipeline| {
+                pipeline.state.fragment != self.state.fragment && named(&pipeline.state) == state
+            })
+        {
+            self.variants = twin.variants.clone();
+        }
+    }
+
     /// Creates or reuses an off-screen variant, returning none for blended passes or missing
     /// variants.
     pub fn target(
@@ -1289,6 +1392,9 @@ impl Pipeline {
         ctx: crate::pipeline_stats::PipelineCtx<'_>,
         format: &GeometryFormat,
     ) -> RenderPipeline {
+        // Shared with the solid twin: a small picture is not worth a pipeline of its own.
+        let mut state = self.state.clone();
+        state.fragment = state.fragment.map(cut_out_twin);
         // A game may draw a portrait once and keep the picture, so this one is waited for.
         material_pipeline(
             ctx,
@@ -1296,7 +1402,7 @@ impl Pipeline {
             variants.shader.module.get(),
             &variants.layout,
             format,
-            &self.state,
+            &state,
             true,
         )
     }
@@ -1305,7 +1411,9 @@ impl Pipeline {
     fn diffusion_fragment(&self) -> Option<&'static str> {
         let source = &self.variants.as_ref()?.source;
         match self.state.fragment? {
-            "forward" if source.contains("fn stock_diffusion(") => Some("stock_diffusion"),
+            "forward" | "amper_opaque_forward" if source.contains("fn stock_diffusion(") => {
+                Some("stock_diffusion")
+            }
             "studio_forward" if source.contains("fn studio_diffusion(") => Some("studio_diffusion"),
             _ => None,
         }
@@ -1419,8 +1527,14 @@ pub(crate) struct Program {
     /// shadow passes. Negative infinity where the program has no such pass.
     pub reach: [f32; 2],
     pub can_occlude: bool,
+    /// Whether the opaque passes keep the nearest surface whole, colour and depth, and place it
+    /// where its bounds are, so that a sky drawn after them ends on the same picture as one drawn
+    /// before.
+    pub hides_sky: bool,
     /// A custom vertex entry point may read `instance_index`.
     pub reads_instance_index: bool,
+    /// The module names the scene depth or its bind group.
+    pub reads_scene_depth: bool,
     extra: Vec<TextureView>,
 }
 
@@ -1430,6 +1544,10 @@ pub(crate) fn cull_slack(slack: f32) -> f32 {
 }
 
 impl Program {
+    pub(crate) fn draws_opaque(&self) -> bool {
+        (self.pipelines.iter()).any(|pipeline| pipeline.state.phase == MaterialPhase::Opaque)
+    }
+
     /// Extra texture views bound from group 1, binding 6 onward. The tests that read it need lavapipe.
     #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn extra(&self) -> &[TextureView] {
@@ -2037,7 +2155,7 @@ impl ProgramCache {
                 .shader_cache(planned.plain)
                 .get_mut(&planned.module.source)
                 .expect("planning compiled the module");
-            let shared = Pipeline::shared(
+            let mut shared = Pipeline::shared(
                 planned.shared,
                 gpu,
                 &compiled.shader,
@@ -2045,11 +2163,9 @@ impl ProgramCache {
                 planned.layout,
                 false,
             );
-            compiled
-                .passes
-                .entry(planned.count)
-                .or_default()
-                .push(shared);
+            let built = compiled.passes.entry(planned.count).or_default();
+            shared.share_variants(built);
+            built.push(shared);
         }
     }
 }
@@ -2269,7 +2385,8 @@ impl<'p> WarmupJob<'p> {
                 return (Some(source), self.program.extra.len(), hook);
             }
             PassVariant::Diffusion => self.pipeline.diffusion_fragment(),
-            PassVariant::Main | PassVariant::Target => state.fragment,
+            PassVariant::Target => state.fragment.map(cut_out_twin),
+            PassVariant::Main => state.fragment,
         }
         .unwrap_or(state.vertex);
         (
@@ -2775,7 +2892,7 @@ impl Program {
                         false,
                     ))
                 };
-                let shared = Pipeline::shared(
+                let mut shared = Pipeline::shared(
                     compiled,
                     gpu,
                     shader,
@@ -2783,6 +2900,7 @@ impl Program {
                     pipeline_layout,
                     checked,
                 );
+                shared.share_variants(shared_pipelines);
                 let (gpu, variants) = (shared.gpu.clone(), shared.variants.clone());
                 shared_pipelines.push(shared);
                 Pipeline {
@@ -2812,6 +2930,12 @@ impl Program {
             material_layout: module.material_layout(),
             reach,
             reads_instance_index: module.source.contains("instance_index"),
+            reads_scene_depth: names_scene_depth(&module.source),
+            hides_sky: !module.source.contains("frag_depth")
+                && module
+                    .passes
+                    .iter()
+                    .all(|pass| pass.phase != MaterialPhase::Opaque || hides_sky(pass)),
             // Depth-fail stencil operations and through-wall passes can contribute
             // even when their entire bounds are behind a solid surface.
             can_occlude: !module.source.contains("frag_depth")
@@ -2831,8 +2955,13 @@ impl Program {
     pub fn emissive_module(stock: &MaterialModule) -> MaterialModule {
         let mut passes = stock.passes.clone();
         for pass in &mut passes {
-            if pass.fragment == Some("forward") {
-                pass.fragment = Some("emissive_forward");
+            let emissive = match pass.fragment {
+                Some("forward") => Some("emissive_forward"),
+                Some("amper_opaque_forward") => Some("amper_opaque_emissive"),
+                _ => None,
+            };
+            if emissive.is_some() {
+                pass.fragment = emissive;
                 pass.debug_terms = pass.debug_terms.map(|_| "emissive_debug_terms");
             }
         }
@@ -2887,6 +3016,7 @@ impl Program {
 /// its opaque passes, and none the format does not draw.
 fn pass_states(module: &MaterialModule, format: &GeometryFormat) -> Vec<MaterialPass> {
     let mut states = module.passes.clone();
+    let terrain = module.material_layout() == MaterialLayout::Terrain;
     if format.depth_normals
         && !states
             .iter()
@@ -2902,7 +3032,11 @@ fn pass_states(module: &MaterialModule, format: &GeometryFormat) -> Vec<Material
                     instance_filter: state.instance_filter,
                     vertex: state.vertex,
                     vertex_slack: state.vertex_slack,
-                    fragment: Some("depth_normals"),
+                    fragment: Some(match state.fragment {
+                        Some("terrain_fragment") if terrain => "amper_opaque_normals",
+                        Some(fragment) if is_solid(fragment) => "amper_opaque_normals",
+                        _ => "depth_normals",
+                    }),
                     cull: state.cull,
                     depth_write: true,
                     ..MaterialPass::new(
@@ -2948,6 +3082,39 @@ fn pass_states(module: &MaterialModule, format: &GeometryFormat) -> Vec<Material
                 && state.phase != MaterialPhase::SceneDepth
         })
         .collect()
+}
+
+/// Whether a module's own WGSL names the scene depth, or may declare a binding of its group under
+/// another name: with any group that is not plainly 0 or 1.
+fn names_scene_depth(source: &str) -> bool {
+    let other_group = |attribute: &str| {
+        let attribute = attribute.trim_start();
+        let Some(rest) = attribute.strip_prefix("group") else {
+            // A comment may hide the name.
+            return attribute.starts_with('/');
+        };
+        let index = (rest.trim_start().strip_prefix('('))
+            .and_then(|rest| rest.split_once(')'))
+            .map(|(index, _)| index.trim().trim_end_matches(',').trim_end());
+        !matches!(index, Some("0" | "0u" | "0i" | "1" | "1u" | "1i"))
+    };
+    source.contains("scene_depth") || source.split('@').skip(1).any(other_group)
+}
+
+/// See [`Program::hides_sky`]. A stencil test only leaves pixels out, which both orders show. A
+/// vertex entry of a game may write any depth, such as that of the far plane, and a depth bias may
+/// push a surface there.
+fn hides_sky(pass: &MaterialPass) -> bool {
+    matches!(pass.vertex, "mesh_vertex" | "vegetation_vertex")
+        && pass.depth_bias == DepthBiasState::default()
+        && pass.fragment.is_some()
+        && pass.depth_write
+        && pass.blend.is_none()
+        && pass.color_write == ColorWrites::ALL
+        && matches!(
+            pass.depth_compare,
+            CompareFunction::Less | CompareFunction::LessEqual
+        )
 }
 
 /// What decides a pass's pipeline: the pass without its per-draw fields.
@@ -3380,7 +3547,7 @@ impl GpuModel {
                         }
                         let bc5 = maps[1].is_some_and(|map| stores_normal_xy(map.format));
                         let uniform = MaterialBindings::uniform(
-                            gpu.device,
+                            gpu,
                             values,
                             bc5,
                             bindings.edge,
@@ -3743,7 +3910,6 @@ impl GpuPrimitive {
         smoothed: Option<&[[i16; 2]]>,
     ) -> Result<Self, Error> {
         let gpu = uploads.gpu;
-        let device = gpu.device;
         let (program_index, program, edge) = program;
         let vertices = uploads.buffer(
             "mesh vertices",
@@ -3814,7 +3980,7 @@ impl GpuPrimitive {
         let [ox, oy] = raw.uv_offset;
         let transforms = [[sx, sy, ox, oy], [su, sv, 0., 0.]];
         let mut bindings = MaterialBindings::new(
-            device,
+            gpu,
             transforms,
             material,
             defaults,
@@ -3911,7 +4077,7 @@ impl MaterialBindings {
     }
 
     fn new<'a>(
-        device: &Device,
+        gpu: &GpuCx<'_>,
         [uv, uv1]: [[f32; 4]; 2],
         material: Option<&Material>,
         defaults: &AssetDefaults,
@@ -3919,6 +4085,7 @@ impl MaterialBindings {
         emissive: bool,
         edge: [f32; 2],
     ) -> Self {
+        let device = gpu.device;
         let color = material.map_or([1.0; 4], |m| m.base_color);
         let params = material.map_or([-1.0, 1.0, 0.0, 1.0], |m| {
             let cutoff = if let AlphaMode::Mask(cutoff) = m.alpha {
@@ -3975,7 +4142,7 @@ impl MaterialBindings {
         } else {
             team.active(&textures.map(|index| index.and_then(&get)))
         };
-        let uniform = Self::uniform(device, values, bc5_normal, edge, active_team);
+        let uniform = Self::uniform(gpu, values, bc5_normal, edge, active_team);
         let wrap = |r: amper_assets::TextureRef| {
             r.wrap.map(|mode| match mode {
                 Wrap::Repeat => AddressMode::Repeat,
@@ -4002,7 +4169,7 @@ impl MaterialBindings {
     }
 
     fn uniform(
-        device: &Device,
+        gpu: &GpuCx<'_>,
         [color, uv, params, glow_ao, mode, coat, grain, scatter, uv1]: [[f32; 4]; 9],
         bc5_normal: bool,
         edge: [f32; 2],
@@ -4014,17 +4181,19 @@ impl MaterialBindings {
             edge[1],
             f32::from(team as u8),
         ];
-        amper_client_core::heap_scope!(
-            Wgpu,
-            device.create_buffer_init(&util::BufferInitDescriptor {
-                label: Some("material parameters"),
-                contents: bytemuck::cast_slice(&[
-                    color, uv, params, flags, glow_ao, mode, coat, grain, scatter, uv1
-                ]),
-                // Streamed maps can change the BC5 and team flags.
-                usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
-            })
-        )
+        amper_client_core::heap_scope!(Wgpu);
+        let data = [
+            color, uv, params, flags, glow_ao, mode, coat, grain, scatter, uv1,
+        ];
+        let buffer = gpu.device.create_buffer(&BufferDescriptor {
+            label: Some("material parameters"),
+            size: std::mem::size_of_val(&data) as u64,
+            usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        gpu.queue
+            .write_buffer(&buffer, 0, bytemuck::cast_slice(&data));
+        buffer
     }
 
     fn bind<'a>(
@@ -4445,6 +4614,16 @@ pub(crate) struct TextureCaps {
     max_edge: u32,
 }
 
+/// What `device` takes of a model's textures, for `Assets::set_texture_support`.
+pub fn texture_support(device: &Device) -> amper_assets::TextureSupport {
+    let caps = TextureCaps::new(device);
+    amper_assets::TextureSupport {
+        bc: caps.features.contains(Features::TEXTURE_COMPRESSION_BC),
+        astc: caps.features.contains(Features::TEXTURE_COMPRESSION_ASTC),
+        max_edge: caps.max_edge,
+    }
+}
+
 /// How a compressed texture is decoded on the CPU for a device that cannot take it.
 enum CpuDecode {
     /// From its second level on, or its only level at half the size.
@@ -4536,11 +4715,12 @@ fn uploadable<'a>(
     Ok((source, first))
 }
 
-/// A decoded texture on its way to the GPU, at most 4 MiB a step. It gives the texture
-/// [`upload_view`] gives, and lets go of each level's pixels once they are written.
+/// A texture on its way to the GPU, at most 4 MiB a step. It gives the texture [`upload_view`]
+/// gives. Of pixels it owns, it lets go of each level once it is written.
 pub(crate) struct TextureUpload {
-    source: amper_assets::Texture,
-    /// The level of `source` that is level zero of `image`.
+    /// The pixels, unless the caller keeps them and hands them to each step.
+    source: Option<amper_assets::Texture>,
+    /// The level of the pixels that is level zero of `image`.
     first: usize,
     image: Texture,
     level: u32,
@@ -4551,33 +4731,64 @@ pub(crate) struct TextureUpload {
 impl TextureUpload {
     /// Creates the texture. Its pixels follow in steps.
     pub fn new(uploads: &AssetUploads<'_>, source: amper_assets::Texture) -> Result<Self, Error> {
-        amper_client_core::heap_scope!(TextureStream);
         let device = uploads.gpu.device;
         let (source, first) = uploadable(device, Cow::Owned(source))?;
-        let source = source.into_owned();
+        let mut upload = Self::begin(device, &source, first);
+        upload.source = Some(source.into_owned());
+        Ok(upload)
+    }
+
+    /// As [`new`](Self::new), but the caller hands the levels of `source` to each step. Only
+    /// pixels the device cannot take are converted, and then owned.
+    fn of(uploads: &AssetUploads<'_>, source: &amper_assets::Texture) -> Result<Self, Error> {
+        let device = uploads.gpu.device;
+        let (source, first) = uploadable(device, Cow::Borrowed(source))?;
+        let mut upload = Self::begin(device, &source, first);
+        if let Cow::Owned(converted) = source {
+            upload.source = Some(converted);
+        }
+        Ok(upload)
+    }
+
+    fn begin(device: &Device, source: &amper_assets::Texture, first: usize) -> Self {
+        amper_client_core::heap_scope!(TextureStream);
         let base = &source.mips[first];
-        let image = create_model_texture(
-            device,
-            &source.name,
-            [base.width, base.height],
-            (source.mips.len() - first) as u32,
-            gpu_texture_format(source.format),
-        );
-        Ok(Self {
-            source,
+        Self {
+            source: None,
             first,
-            image,
+            image: create_model_texture(
+                device,
+                &source.name,
+                [base.width, base.height],
+                (source.mips.len() - first) as u32,
+                gpu_texture_format(source.format),
+            ),
             level: 0,
             row: 0,
-        })
+        }
     }
 
     /// Writes the next rows. Returns the view with the last ones, and is not called again then.
     pub fn step(&mut self, uploads: &AssetUploads<'_>) -> Option<TextureView> {
+        self.write(uploads, &[]).1
+    }
+
+    /// Writes the next rows, from `shared` unless the pixels are its own. Returns their bytes,
+    /// and the view with the last ones.
+    fn write(
+        &mut self,
+        uploads: &AssetUploads<'_>,
+        shared: &[amper_assets::Mip],
+    ) -> (usize, Option<TextureView>) {
         #[cfg(all(target_arch = "wasm32", feature = "load-profile"))]
         let _timer = amper_assets::load_profile::Stage::Upload.time();
         amper_client_core::heap_scope!(TextureStream);
-        let mip = &mut self.source.mips[self.first + self.level as usize];
+        let level = self.first + self.level as usize;
+        let mips = self
+            .source
+            .as_ref()
+            .map_or(shared, |own| own.mips.as_slice());
+        let (mip, last) = (&mips[level], level + 1 == mips.len());
         let format = self.image.format();
         let (bw, bh) = format.block_dimensions();
         let row_bytes = mip.width.div_ceil(bw) * format.block_copy_size(None).unwrap();
@@ -4585,15 +4796,109 @@ impl TextureUpload {
         let step = (AssetUploads::MAX_STAGING_BYTES as u32 / row_bytes).max(1);
         let end = rows.min(self.row + step);
         uploads.mip_rows(&self.image, self.level, mip, self.row..end);
+        let bytes = ((end - self.row) * row_bytes) as usize;
         if end < rows {
             self.row = end;
-            return None;
+            return (bytes, None);
         }
-        mip.bytes = Vec::new();
+        if let Some(own) = &mut self.source {
+            own.mips[level].bytes = Vec::new();
+        }
         self.level += 1;
         self.row = 0;
-        (self.first + self.level as usize == self.source.mips.len())
-            .then(|| self.image.create_view(&Default::default()))
+        (
+            bytes,
+            last.then(|| self.image.create_view(&Default::default())),
+        )
+    }
+}
+
+/// A model on its way to the GPU over several frames: its textures first, at most 4 MiB a step,
+/// then its meshes. It is no [`GpuModel`] before that, so nothing can draw half of it. The
+/// textures that are done need no pixels any more.
+pub(crate) struct ModelUpload {
+    textures: Vec<ModelTexture>,
+    current: Option<TextureUpload>,
+    /// Vertices the model had at the start.
+    vertices: usize,
+}
+
+fn vertices(model: &Model) -> usize {
+    let primitives = model.meshes.iter().flat_map(|mesh| &mesh.primitives);
+    primitives.map(|primitive| primitive.vertices.len()).sum()
+}
+
+impl ModelUpload {
+    /// Starts an upload of `model` that goes on over several frames.
+    pub fn new(model: &Model) -> Self {
+        Self {
+            textures: Vec::with_capacity(model.textures.len()),
+            current: None,
+            vertices: vertices(model),
+        }
+    }
+
+    /// Whether only the meshes are left.
+    pub fn has_textures(&self, model: &Model) -> bool {
+        self.textures.len() == model.textures.len()
+    }
+
+    /// Whether the model still holds what is left to upload.
+    pub fn can_go_on(&self, model: &Model) -> bool {
+        let converted = self
+            .current
+            .as_ref()
+            .is_some_and(|now| now.source.is_some());
+        vertices(model) == self.vertices
+            && model
+                .textures
+                .get(self.textures.len())
+                .is_none_or(|next| converted || next.mips.iter().all(|mip| !mip.bytes.is_empty()))
+    }
+
+    /// Writes the next rows of a texture. Returns their bytes, and which texture they completed.
+    /// # Errors
+    /// Fails for invalid texture data.
+    pub fn step(
+        &mut self,
+        uploads: &AssetUploads<'_>,
+        model: &Model,
+    ) -> Result<(usize, Option<u32>), Error> {
+        let index = self.textures.len();
+        let source = &model.textures[index];
+        let mut now = match self.current.take() {
+            Some(now) => now,
+            None => TextureUpload::of(uploads, source)?,
+        };
+        let (bytes, view) = now.write(uploads, &source.mips);
+        let Some(view) = view else {
+            self.current = Some(now);
+            return Ok((bytes, None));
+        };
+        let format = now.image.format();
+        self.textures.push(ModelTexture { view, format });
+        Ok((bytes, Some(index as u32)))
+    }
+
+    /// Uploads the meshes and binds the textures, all of which are there.
+    /// # Errors
+    /// Fails for mesh buffers larger than the device allows.
+    pub fn finish(
+        self,
+        uploads: &AssetUploads<'_>,
+        model: &Model,
+        custom: ModelStyle,
+        programs: &[Program],
+        defaults: &AssetDefaults,
+    ) -> Result<GpuModel, Error> {
+        GpuModel::upload_meshes(
+            uploads,
+            model,
+            custom,
+            programs,
+            defaults,
+            UploadTextures::Resident(&self.textures),
+        )
     }
 }
 
@@ -4651,6 +4956,17 @@ fn mesh_buffers_fit_at_the_limit_but_not_one_element_above() {
     assert!(mesh_buffer_size("indices", 6, 6).is_err());
 }
 
+/// Fills a buffer made with `mapped_at_creation`. Mapping fails when the device refused the
+/// allocation. The device has then reported the cause itself.
+pub(crate) fn fill_mapped(buffer: &Buffer, contents: &[u8]) -> Result<(), MapRangeError> {
+    buffer
+        .get_mapped_range_mut(..)?
+        .slice(..contents.len())
+        .copy_from_slice(contents);
+    buffer.unmap();
+    Ok(())
+}
+
 /// Batches asset uploads on GL, where wgpu can use a Rust heap allocation for
 /// each queued write. Normal frame writes still share the frame submission.
 pub(crate) struct AssetUploads<'a> {
@@ -4668,7 +4984,8 @@ impl AssetUploadBudget {
 }
 
 impl<'a> AssetUploads<'a> {
-    const MAX_STAGING_BYTES: usize = 4 * 1024 * 1024;
+    /// The most bytes that wait in staging memory before they are submitted.
+    pub const MAX_STAGING_BYTES: usize = 4 * 1024 * 1024;
 
     /// Pairs an upload queue with the staging budget shared by asset transfers.
     pub fn new(gpu: &'a GpuCx<'a>, budget: &'a AssetUploadBudget) -> Self {
@@ -4686,22 +5003,30 @@ impl<'a> AssetUploads<'a> {
         }
     }
 
-    fn buffer(&self, label: &str, contents: &[u8], usage: BufferUsages) -> Result<Buffer, Error> {
+    /// Uploads data whose size a game decides. A refused allocation is an error, not a panic.
+    pub(crate) fn buffer(
+        &self,
+        label: &str,
+        contents: &[u8],
+        usage: BufferUsages,
+    ) -> Result<Buffer, Error> {
         amper_client_core::heap_scope!(Wgpu);
         let size = mesh_buffer_size(
             label,
             contents.len(),
             self.gpu.device.limits().max_buffer_size,
         )?;
-        if self.budget.0.is_none() {
-            return Ok(self
-                .gpu
-                .device
-                .create_buffer_init(&util::BufferInitDescriptor {
-                    label: Some(label),
-                    contents,
-                    usage,
-                }));
+        if self.budget.0.is_none() && !cfg!(target_arch = "wasm32") {
+            let buffer = self.gpu.device.create_buffer(&BufferDescriptor {
+                label: Some(label),
+                size,
+                usage,
+                mapped_at_creation: size != 0,
+            });
+            if size != 0 {
+                fill_mapped(&buffer, contents)?;
+            }
+            return Ok(buffer);
         }
 
         const ALIGN: usize = COPY_BUFFER_ALIGNMENT as usize;
@@ -5141,6 +5466,166 @@ fn checked_workers_isolate_errors_and_share_repeated_sources() -> Result<(), Err
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+
+    /// Whether anything the fragment entry `name` runs can discard.
+    fn discards(source: &str, name: &str) -> bool {
+        fn block(module: &naga::Module, code: &naga::Block) -> bool {
+            code.iter().any(|statement| match statement {
+                naga::Statement::Kill => true,
+                naga::Statement::Block(inner) => block(module, inner),
+                naga::Statement::If { accept, reject, .. } => {
+                    block(module, accept) || block(module, reject)
+                }
+                naga::Statement::Switch { cases, .. } => {
+                    cases.iter().any(|case| block(module, &case.body))
+                }
+                naga::Statement::Loop {
+                    body, continuing, ..
+                } => block(module, body) || block(module, continuing),
+                naga::Statement::Call { function, .. } => {
+                    block(module, &module.functions[*function].body)
+                }
+                _ => false,
+            })
+        }
+        let module = naga::front::wgsl::parse_str(source)
+            .unwrap_or_else(|error| panic!("{name}: {}", error.emit_to_string(source)));
+        let entry = module.entry_points.iter().find(|e| e.name == name);
+        let entry = entry.unwrap_or_else(|| panic!("no entry point {name}"));
+        block(&module, &entry.function.body)
+    }
+
+    fn family() -> [MaterialModule; 3] {
+        [AlphaMode::Opaque, AlphaMode::Mask(0.5), AlphaMode::Blend]
+            .map(|alpha| Program::default_module(false, alpha))
+    }
+
+    fn main_fragment(module: &MaterialModule) -> &'static str {
+        let mut passes = module.passes.iter();
+        let main =
+            passes.find(|p| matches!(p.phase, MaterialPhase::Opaque | MaterialPhase::Transparent));
+        main.and_then(|pass| pass.fragment).expect("a main pass")
+    }
+
+    #[test]
+    fn solid_materials_never_reach_a_discard() {
+        let graph: crate::shader_graph::Graph =
+            serde_json::from_str(include_str!("../../../examples/editor/opal.shader.json"))
+                .unwrap();
+        let graph = graph.material().unwrap();
+        let [stock, mask, blend] = family();
+        let emissive = Program::emissive_module(&stock).solid();
+        let solid = stock.clone().solid();
+        let graph_solid = graph.graph_variant(&solid);
+        assert_eq!(main_fragment(&solid), "amper_opaque_forward");
+        assert_eq!(main_fragment(&emissive), "amper_opaque_emissive");
+        assert_eq!(main_fragment(&graph_solid), "amper_opaque_forward");
+        for preset in [Preset::High, Preset::Medium, Preset::Mobile] {
+            for texture_palette in [false, true] {
+                for module in [&solid, &emissive, &graph_solid] {
+                    let source = module.wgsl_source(preset, texture_palette);
+                    assert!(
+                        !discards(&source, main_fragment(module)),
+                        "{}",
+                        module.label
+                    );
+                    assert!(!discards(&source, "amper_opaque_normals"));
+                }
+                // What can be cut out still is.
+                for module in [&stock, &graph, &graph.graph_variant(&mask), &mask, &blend] {
+                    assert_eq!(main_fragment(module), "forward");
+                    let source = module.wgsl_source(preset, texture_palette);
+                    assert!(discards(&source, "forward"), "{}", module.label);
+                }
+                let source = Program::emissive_module(&mask).wgsl_source(preset, texture_palette);
+                assert!(discards(&source, "emissive_forward"));
+                assert!(discards(&source, "depth_normals"));
+                assert!(discards(&source, "shadow_mask"));
+            }
+        }
+    }
+
+    #[test]
+    fn a_reader_of_the_scene_depth_is_known_however_it_declares_it() {
+        for source in [
+            "let near = load_scene_depth(pixel);",
+            "@group(2) @binding(2) var depth: texture_2d<f32>;",
+            "@binding(2) @group( 2 ) var depth: texture_2d<f32>;",
+            "@ group\n(2u,) @binding(2) var depth: texture_2d<f32>;",
+            "const DEPTH = 2; @group(DEPTH) @binding(2) var depth: texture_2d<f32>;",
+            "@group(/* depth */ 2) @binding(2) var depth: texture_2d<f32>;",
+            "@group /* depth */ (2) @binding(2) var depth: texture_2d<f32>;",
+            "@group(0) @binding(2) var<uniform> own: vec4f; @group(1 + 1) @binding(2) var d: f32;",
+        ] {
+            assert!(names_scene_depth(source), "{source}");
+        }
+        for source in [
+            "",
+            "@group(0) @binding(2) var<uniform> own: vec4f;",
+            "@group( 1u, ) @binding(6) var own: texture_2d<f32>;",
+            "@fragment fn glass(v: Fragment) -> @location(0) vec4f { return vec4f(1.); }",
+        ] {
+            assert!(!names_scene_depth(source), "{source}");
+        }
+        assert!(!names_scene_depth(&MaterialModule::stock_opaque().source));
+    }
+
+    #[test]
+    fn an_edited_cut_out_path_keeps_its_entry_point() {
+        let edited = |from: &str, to: &str| {
+            let mut module = MaterialModule::stock_opaque();
+            assert!(module.source.contains(from), "{from}");
+            module.source = module.source.replace(from, to).into();
+            main_fragment(&module.solid())
+        };
+        // Both paths have this line.
+        let shared = edited("linear_to_display(radiance)", "radiance");
+        assert_eq!(shared, "amper_opaque_forward");
+        // The solid path would miss these.
+        for (from, to) in [
+            ("return stock_forward(v, front);", "return vec4(1.0);"),
+            ("let albedo = pbr_base(v);", "let albedo = vec4(1.0);"),
+        ] {
+            assert_eq!(edited(from, to), "forward", "{from}");
+        }
+    }
+
+    #[test]
+    fn an_edited_stock_shading_keeps_the_glowing_entry_point() {
+        let call = "return stock_lit(v, paint, false);";
+        let edit = |mut module: MaterialModule| {
+            assert_eq!(module.source.matches(call).count(), 1);
+            module.source = module.source.replace(call, "return vec4(1.0);").into();
+            main_fragment(&module.solid())
+        };
+        let [stock, ..] = family();
+        let glowing = Program::emissive_module(&stock);
+        assert_eq!(edit(glowing), "emissive_forward");
+        // Only the glowing material shades through this function.
+        assert_eq!(edit(stock), "amper_opaque_forward");
+    }
+
+    #[test]
+    fn a_solid_program_adds_only_its_main_pipelines() -> Result<(), Error> {
+        let (device, queue) = device()?;
+        let [stock, mask, _] = family();
+        let built = |modules: &[MaterialModule]| -> Result<_, Error> {
+            let gpu = GpuCx::new(&device, &queue);
+            let layouts = Layouts::new(&device, false);
+            let mut cache = ProgramCache::default();
+            for module in modules {
+                Program::with_textures(&gpu, &layouts, &format(), module, vec![], &mut cache)?
+                    .validate_variants(&gpu, &format());
+            }
+            Ok(gpu.collector.counts().materials)
+        };
+        let shared = built(&[stock.clone(), mask.clone()])?;
+        // The opaque pass and the depth and normal pass. Target, scatter and debug are shared.
+        for modules in [[stock.clone().solid(), mask.clone()], [mask, stock.solid()]] {
+            assert_eq!(built(&modules)?, shared + 2);
+        }
+        Ok(())
+    }
 
     fn device() -> Result<(Device, Queue), Error> {
         let mut descriptor = InstanceDescriptor::new_without_display_handle_from_env();
@@ -5689,6 +6174,33 @@ mod tests {
         assert_eq!(caps(true, 16).decoded_bytes(&odd), None);
         assert_eq!(caps(true, 8).decoded_bytes(&odd), Some((144 + 36 + 9) * 4));
         assert_eq!(caps(false, 8).decoded_bytes(&texture(Rgba8, &[8])), None);
+    }
+
+    #[test]
+    fn a_refused_mesh_buffer_returns_a_mapping_error() -> Result<(), Error> {
+        let (device, queue) = device()?;
+        let gpu = GpuCx::new(&device, &queue);
+        let budget = AssetUploadBudget::new(&device);
+        let uploads = AssetUploads::new(&gpu, &budget);
+        // Empty usage forces a failed allocation without exhausting device memory.
+        let scope = device.push_error_scope(ErrorFilter::Validation);
+        let result = uploads.buffer("mesh", &[0; 4], BufferUsages::empty());
+        assert!(pollster::block_on(scope.pop()).is_some());
+        assert!(result.is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_refused_placement_buffer_does_not_panic() -> Result<(), Error> {
+        use crate::multimesh::{MultiMesh, Placement};
+
+        let (device, _queue) = device()?;
+        let item = Placement::new(glam::Affine3A::IDENTITY, [1.; 4], [0.; 4]);
+        let mesh = MultiMesh::new([item], 1., 1., 0.);
+        // A destroyed device refuses every allocation.
+        device.destroy();
+        assert_eq!(mesh.upload(&device).size(), mesh.gpu_bytes() as u64);
+        Ok(())
     }
 
     #[cfg(all(debug_assertions, feature = "dev"))]

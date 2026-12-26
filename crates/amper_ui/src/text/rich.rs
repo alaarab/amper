@@ -246,7 +246,7 @@ impl Text {
         {
             paragraph.owner = Arc::downgrade(&self.owner);
             let mut layout = Layout::default();
-            let primary = attributes(&self.aliases, &paragraph.font);
+            let primary = attributes(self.fonts.db(), &self.aliases, &paragraph.font, None, None);
             let size = paragraph.pixels.max(1) as f32;
             let metrics = |px: f32| Metrics::new(px, px * 1.25 * (1. + paragraph.leading));
             self.shaping.set_metrics(metrics(size));
@@ -260,16 +260,16 @@ impl Text {
                     s,
                     &paragraph.font,
                     &paragraph.fallbacks,
-                    |name| {
-                        let mut attrs = attributes(&self.aliases, name)
-                            .metadata(i)
-                            .font_features(paragraph.features.clone());
-                        if ink.bold {
-                            attrs = attrs.weight(fontdb::Weight::BOLD)
-                        }
-                        if ink.italic {
-                            attrs = attrs.style(fontdb::Style::Italic)
-                        }
+                    |db, name| {
+                        let mut attrs = attributes(
+                            db,
+                            &self.aliases,
+                            name,
+                            ink.bold.then_some(fontdb::Weight::BOLD),
+                            ink.italic.then_some(fontdb::Style::Italic),
+                        )
+                        .metadata(i)
+                        .font_features(paragraph.features.clone());
                         if let Some(px) = ink.size {
                             attrs = attrs.metrics(metrics(px as f32))
                         }
@@ -432,6 +432,25 @@ mod tests {
         assert!(p.layout.glyphs.len() > count);
     }
     use super::*;
+    #[test]
+    fn a_family_name_comes_before_its_fallbacks() {
+        let mut text = super::super::tests::inter();
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/text/fixtures");
+        text.load_font_as("latin", &DataPath::new(dir.join("lato.ttf")))
+            .unwrap();
+        // Both files have all of these letters. The default face is the one loaded first.
+        for (font, fallback, expected) in [
+            ("TestLigature", "display", "latin"),
+            ("", "latin", "display"),
+        ] {
+            let mut p = RichText::new("office", font, 22);
+            p.set_fallbacks(vec![fallback.into()]);
+            text.queue_rich(&mut p, Rect::new(Vec2::ZERO, Vec2::splat(400.)), 0.);
+            let id = text.aliases[expected].id;
+            assert!(!p.layout.glyphs.is_empty());
+            assert!(p.layout.glyphs.iter().all(|g| g.key.font_id == id));
+        }
+    }
     #[test]
     fn mixed_layout() {
         let mut text = super::super::tests::inter();

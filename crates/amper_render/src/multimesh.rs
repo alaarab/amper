@@ -5,7 +5,7 @@ use crate::{
 };
 use glam::{Affine3A, Mat4, Vec3};
 use std::{collections::BTreeMap, ops::Range};
-use wgpu::{util::DeviceExt, *};
+use wgpu::*;
 
 /// WGSL source for solid, wind-animated and water batches.
 pub const SHADER: &str = include_str!("scatter.wgsl");
@@ -136,12 +136,21 @@ impl MultiMesh {
         self.data.len() * size_of::<Placement>()
     }
     /// Copies the grouped placements into a GPU vertex buffer.
+    /// If the device refuses the memory, it reports that and the buffer must not be drawn.
     pub fn upload(&self, device: &Device) -> Buffer {
-        device.create_buffer_init(&util::BufferInitDescriptor {
+        let contents: &[u8] = bytemuck::cast_slice(&self.data);
+        let buffer = device.create_buffer(&BufferDescriptor {
             label: Some("MultiMesh"),
-            contents: bytemuck::cast_slice(&self.data),
+            size: contents.len() as u64,
             usage: BufferUsages::VERTEX,
-        })
+            mapped_at_creation: !contents.is_empty(),
+        });
+        if !contents.is_empty()
+            && let Err(error) = crate::geometry::fill_mapped(&buffer, contents)
+        {
+            log::error!("could not upload the placements of an instance group: {error}");
+        }
+        buffer
     }
     /// Errors are cumulative object-space deviations, base first. Only reject fully hidden bounds.
     /// The height supplies the pixel scale for both axes.

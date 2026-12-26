@@ -13,6 +13,8 @@
 
 The main view checks draw distance against the closest point of each
 padded cell. Cells beyond that distance can still cast shadows.
+On Mobile the distance is 60 m for perspective cameras. An orthographic
+camera has none unless the game sets `RenderSetup::draw_distance`.
 
 Each camera selects visible cells at its own target size. All presets use
 the same opaque path, including WebGL2. Previews skip shadows and blended

@@ -7,15 +7,16 @@ use std::{
 use amper_client_core::{DataPath, Error};
 
 use super::{Assets, DECODE_BACKLOG_BYTES, Job, Message, Model};
-use crate::io::read_model_sources;
+use crate::{TextureSupport, io::read_model_sources};
 
 fn read_model_tracking(
     source: &DataPath,
     sidecar: Option<&DataPath>,
+    support: Option<TextureSupport>,
     dependencies: &mut Vec<PathBuf>,
     superseded: &dyn Fn() -> bool,
 ) -> Result<Model, Error> {
-    let (mut model, pngs) = read_model_sources(source, sidecar, dependencies, superseded)?;
+    let (mut model, pngs) = read_model_sources(source, sidecar, support, dependencies, superseded)?;
     for slot in pngs {
         if superseded() {
             return Err(source.error(crate::io::SUPERSEDED));
@@ -148,12 +149,16 @@ impl Assets {
         let (send, receive) = mpsc::channel::<Job>();
         let output = self.send.clone();
         let backlog = Arc::clone(&self.backlog.0);
+        let support = Arc::clone(&self.texture_support);
         thread::Builder::new()
             .name("amper-assets".into())
             .spawn(move || {
                 run_worker(receive, output, &backlog, |job, dependencies| {
                     let superseded = || job.superseded.load(Relaxed);
-                    read_model_tracking(&job.path, job.sidecar.as_ref(), dependencies, &superseded)
+                    let sidecar = job.sidecar.as_ref();
+                    // Read for each job: the device can be known only after the first requests.
+                    let support = support.lock().ok().and_then(|support| *support);
+                    read_model_tracking(&job.path, sidecar, support, dependencies, &superseded)
                 })
             })?;
         send.send(job)?;
@@ -226,7 +231,9 @@ mod tests {
         let worker = thread::spawn(move || {
             run_worker(receive, output, &Backlog::default(), |job, dependencies| {
                 assert_ne!(job.id.0, 0, "injected decoder panic");
-                read_model_tracking(&job.path, job.sidecar.as_ref(), dependencies, &|| false)
+                read_model_tracking(&job.path, job.sidecar.as_ref(), None, dependencies, &|| {
+                    false
+                })
             })
         });
         for id in [0, 1] {
@@ -295,7 +302,9 @@ mod tests {
                     started.send(()).unwrap();
                     released.recv().unwrap();
                 }
-                read_model_tracking(&job.path, job.sidecar.as_ref(), dependencies, &|| false)
+                read_model_tracking(&job.path, job.sidecar.as_ref(), None, dependencies, &|| {
+                    false
+                })
             });
             decoded
         });
@@ -406,7 +415,9 @@ mod tests {
         let backlog = Arc::clone(&owner.0);
         let worker = thread::spawn(move || {
             run_worker(receive, output, &backlog, |job, dependencies| {
-                read_model_tracking(&job.path, job.sidecar.as_ref(), dependencies, &|| false)
+                read_model_tracking(&job.path, job.sidecar.as_ref(), None, dependencies, &|| {
+                    false
+                })
             })
         });
         for id in 0..3 {
@@ -451,7 +462,7 @@ mod tests {
             steps.set(steps.get() + 1);
             false
         };
-        assert!(read_model_tracking(&path, None, &mut Vec::new(), &count).is_ok());
+        assert!(read_model_tracking(&path, None, None, &mut Vec::new(), &count).is_ok());
         let whole = steps.replace(0);
         assert!(whole > 4, "{whole} steps");
 
@@ -459,7 +470,8 @@ mod tests {
             steps.set(steps.get() + 1);
             steps.get() > 2
         };
-        let error = read_model_tracking(&path, None, &mut Vec::new(), &stop_after_two).unwrap_err();
+        let error =
+            read_model_tracking(&path, None, None, &mut Vec::new(), &stop_after_two).unwrap_err();
         assert!(error.to_string().contains("superseded"), "{error}");
         assert_eq!(
             steps.get(),

@@ -684,3 +684,37 @@ fn a_finger_held_through_a_context_switch_follows_the_handoff() {
         assert_eq!(input.state().pressed(jump), 1);
     }
 }
+
+#[test]
+fn a_menu_over_a_control_gets_the_tap_while_the_controls_context_is_off() {
+    let mut input = Input::default();
+    input
+        .load_actions(&DataPath::from_bytes(
+            "menu.json",
+            br#"{"contexts":{
+                "match":{"actions":{"jump":{"kind":"button"}}},
+                "menu":{"actions":{"ui_pointer":{"kind":"button","bindings":[
+                    {"device":"keyboard_mouse","control":"MouseLeft"}
+                ]}}}
+            }}"#
+            .as_slice(),
+            0,
+        ))
+        .unwrap();
+    let (jump, pointer) = (input.action("jump"), input.action("ui_pointer"));
+    let mut controls = TouchControls::new();
+    controls.button(jump, ControlArea::circle(at(100.0, 100.0), 40.0));
+    input.set_touch_controls(Some(controls));
+    let game = input.context("match").unwrap();
+    for (step, playing) in [(0.0, false), (1.0, true)] {
+        input.set_context(game, playing);
+        input.queue_touch(1, TouchPhase::Started, at(100.0, 100.0));
+        frame(&mut input, step);
+        assert_eq!(input.state().pressed(jump), u32::from(playing));
+        assert_eq!(input.state().pressed(pointer), u32::from(!playing));
+        let place = (!playing).then_some(at(100.0, 100.0));
+        assert_eq!(input.pointer_touch().map(|finger| finger.position), place);
+        input.queue_touch(1, TouchPhase::Ended, at(100.0, 100.0));
+        frame(&mut input, step + 0.1);
+    }
+}

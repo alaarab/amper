@@ -18,6 +18,7 @@ dev = ["dep:notify"]
 
 [dependencies]
 amper_edit.workspace = true
+web-time.workspace = true
 amper_nav = { path = "../amper_nav", version = "0.3.25" }
 half = "2.7"
 fdsm = "0.8"

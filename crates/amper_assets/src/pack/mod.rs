@@ -131,20 +131,23 @@ pub fn read_zpak(bytes: &[u8]) -> Result<Model, Error> {
     if bytes.len() > MAX_PACK_SIZE {
         return Err("APAK exceeds the size limit".into());
     }
-    read_zpak_from(bytes, bytes.len(), &|| false)
+    read_zpak_from(bytes, bytes.len(), None, &|| false)
 }
 
 /// Reads a pack of exactly `len` bytes, so sizes it declares are checked against the bytes present.
 /// `superseded` is asked before every decode step and ends the read when it answers yes.
+/// With `support`, the model comes as a device of that kind takes it.
 pub(crate) fn read_zpak_from(
     mut source: impl Read,
     len: usize,
+    support: Option<crate::TextureSupport>,
     superseded: &dyn Fn() -> bool,
 ) -> Result<Model, Error> {
     if len > MAX_PACK_SIZE {
         return Err("APAK exceeds the size limit".into());
     }
     let mut pack = ZpakStream::with_source_len(len);
+    pack.set_support(support);
     let mut remaining = len;
     loop {
         if superseded() {

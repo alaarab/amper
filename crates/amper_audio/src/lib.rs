@@ -45,6 +45,8 @@
 #![allow(clippy::disallowed_methods)]
 
 mod bank;
+#[cfg(not(target_arch = "wasm32"))]
+mod device;
 mod routing;
 pub use routing::{BusMix, Occlusion, Steal};
 mod fx;
@@ -371,7 +373,7 @@ pub struct AudioStats {
     /// One-shots skipped while waiting for browser audio to unlock.
     pub expired_before_unlock: u64,
     /// One-shots cut short or skipped because the output stopped running after it had started: the browser
-    /// suspended or interrupted the audio context.
+    /// suspended or interrupted the audio context, or a computer lost its sound device.
     pub dropped_while_suspended: u64,
     /// Deferred clips that failed to decode and left their cues silent, each logged once.
     pub decode_errors: u64,
@@ -385,7 +387,6 @@ pub struct Voice {
     handle: VoiceHandle,
     sound: SoundId,
     bus: BusId,
-    #[cfg(any(target_arch = "wasm32", test))]
     class: Class,
     priority: i32,
     order: u64,
@@ -393,6 +394,8 @@ pub struct Voice {
     resolved: Option<Vec3>,
     /// A rig cue no update has placed yet. Its position comes from the sockets, which only an update has.
     unplaced: bool,
+    /// An unplaced cue that was there when a frame began.
+    waited: bool,
     model: DistanceModel,
     doppler: bool,
     previous: Option<f32>,
@@ -476,6 +479,9 @@ struct Fading {
     /// Frame-clock time after which the slot is released even without the mixer's report.
     until: f64,
 }
+
+/// How long a one-shot that is playing waits for another device when its own is gone, in seconds.
+const DEVICE_GRACE: f64 = 1.0;
 
 /// How long past its fade a stopped voice may keep its slot when the mixer has not reported the fade finished,
 /// which happens while the device or the browser context is not running.
@@ -733,9 +739,11 @@ pub struct Audio {
     music: [Option<MusicTrack>; 2],
     current_music: Option<usize>,
     score: score::Score,
+    /// Frame-clock time at which the one-shots that wait for another device are stopped. Infinite when none do.
+    cut_at: f64,
     wants_output: bool,
-    /// Whether the output is running now. Native output runs from [Audio::enable_output] on. The browser's
-    /// context starts suspended and can stop again at any time, so this follows its state every frame.
+    /// Whether the output is running now, read every frame. It stands still while there is no sound device. The
+    /// browser's context starts suspended and can stop again at any time.
     ready: bool,
     /// Whether the output has ever run: tells a context that stopped from one still waiting for its gesture.
     unlocked: bool,
@@ -802,6 +810,7 @@ impl Audio {
             music: [None; 2],
             current_music: None,
             score: Default::default(),
+            cut_at: f64::INFINITY,
             wants_output: false,
             ready: false,
             unlocked: false,
@@ -840,6 +849,8 @@ impl Audio {
 
     /// Enables native device output or prepares browser output for [Self::unlock].
     /// Call during initialization, before loading banks or playing cues.
+    /// Without a sound device it succeeds too, and sound begins once there is one; see
+    /// `Audio::has_output`.
     pub fn enable_output(&mut self) -> Result<(), Error> {
         amper_client_core::heap_scope!(Audio);
         if self.wants_output {
@@ -851,8 +862,7 @@ impl Audio {
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.create_output()?;
-            self.ready = true;
-            self.unlocked = true;
+            self.output_enabled();
         }
         self.wants_output = true;
         Ok(())
@@ -925,10 +935,33 @@ impl Audio {
             }
         }
         self.install_output(output)?;
-        self.ready = true;
+        self.output_enabled();
+        Ok(())
+    }
+
+    /// Lets cues reach the output just installed, if its device plays.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn output_enabled(&mut self) {
+        let running = self.output.as_mut().and_then(|output| output.running());
+        self.ready = running.unwrap_or(true);
+        if let Some(output) = &mut self.output {
+            output.acknowledge();
+        }
         self.unlocked = true;
         self.wants_output = true;
-        Ok(())
+    }
+
+    /// Before the first frame nothing else notices that the device has begun to play, and the intro and a loading game
+    /// ask for sounds there. Only `begin_frame` reports that a device is gone: this does nothing while one plays.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn look_again(&mut self) {
+        if !self.ready
+            && self.wants_output
+            && let Some(output) = &mut self.output
+            && output.running() == Some(true)
+        {
+            self.output_running(true);
+        }
     }
 
     /// Call directly in a trusted browser pointer or keyboard handler, while user activation is active.
@@ -1503,6 +1536,8 @@ impl Audio {
         if !self.ready {
             self.sync_output();
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        self.look_again();
         #[cfg(target_arch = "wasm32")]
         if !self.decoding.is_empty() {
             self.decode_now(sound);
@@ -1636,8 +1671,7 @@ impl Audio {
         }
 
         // Voices still fading out hold every free slot: take one, so a burst of stops never rejects a cue. Each
-        // bus mixes its own slots, so a slot fading on another bus costs that fade nothing. Otherwise take the one
-        // nearest its end; the mixer fades what is left of it out in a few milliseconds beside the new voice.
+        // bus mixes its own slots. Prefer another bus so the new voice can start without displacing a tail.
         if self.voices.len() + self.fading.len() >= self.capacity
             && let Some(taken) = (0..self.fading.len()).min_by(|&a, &b| {
                 let (a, b) = (&self.fading[a], &self.fading[b]);
@@ -1647,6 +1681,12 @@ impl Audio {
             })
         {
             let fading = self.fading.swap_remove(taken);
+            // A start on another bus never reaches the old mixer to shorten its displaced fade.
+            if fading.bus != bus
+                && let Some(output) = &self.output
+            {
+                output.stop(fading.bus, fading.handle, STEAL_FADE);
+            }
             self.voices.release(fading.handle.slot());
         }
 
@@ -1655,13 +1695,13 @@ impl Audio {
             handle: VoiceHandle::INVALID,
             sound,
             bus,
-            #[cfg(any(target_arch = "wasm32", test))]
             class,
             priority,
             order: self.order,
             at,
             resolved,
             unplaced,
+            waited: false,
             model: self.space.model,
             doppler: self.space.doppler,
             previous,
@@ -1773,6 +1813,8 @@ impl Audio {
         }
         // This command replaces any track still queued for later.
         self.pending_music = None;
+        #[cfg(not(target_arch = "wasm32"))]
+        self.look_again();
         if self.wants_output && !self.ready {
             match track {
                 Some(id) if self.music_media(id).is_some() => {
@@ -1829,6 +1871,7 @@ impl Audio {
     }
 
     fn change_music(&mut self, track: Option<SoundId>, fade: f32) {
+        let now = self.score.stopped.unwrap_or(self.now);
         let previous = self.current_music;
         let playing = previous
             .and_then(|lane| self.music[lane])
@@ -1861,7 +1904,7 @@ impl Audio {
                 sound: id,
                 from: 0.0,
                 to: 1.0,
-                start: self.now,
+                start: now,
                 duration: fade,
             });
             Some(lane)
@@ -1876,9 +1919,9 @@ impl Audio {
                 output.fade_music(lane, fade);
             }
             self.music[lane] = Some(MusicTrack {
-                from: track.gain(self.now),
+                from: track.gain(now),
                 to: 0.0,
-                start: self.now,
+                start: now,
                 duration: fade,
                 ..track
             });
@@ -1888,9 +1931,10 @@ impl Audio {
     }
 
     fn retire_music(&mut self) {
+        let now = self.score.stopped.unwrap_or(self.now);
         for (i, track) in self.music.iter_mut().enumerate() {
             if Some(i) != self.current_music
-                && track.is_some_and(|track| self.now - track.start >= f64::from(track.duration))
+                && track.is_some_and(|track| now - track.start >= f64::from(track.duration))
             {
                 *track = None;
             }
@@ -1902,7 +1946,7 @@ impl Audio {
         self.music.map(|track| {
             track.map(|track| MusicLayer {
                 sound: track.sound,
-                gain: track.gain(self.now),
+                gain: track.gain(self.score.stopped.unwrap_or(self.now)),
             })
         })
     }
@@ -2001,12 +2045,17 @@ impl Audio {
     /// Silences the mixer while the host has the app in the background: the master bus drops to
     /// zero and cues that arrive are not heard, while voices, loops and music keep their place.
     /// Clearing it restores the volumes the sliders and [`Self::set_muted`] ask for, so a game's
-    /// mute setting survives a suspend and resume. The client shell calls this from its suspend
+    /// mute setting survives a suspend and resume. Meanwhile no sound device is looked for, and clearing it looks at
+    /// once whether there is one to play on. The client shell calls this from its suspend
     /// and resume handlers; a game can call it too.
     pub fn set_suspended(&mut self, suspended: bool) {
         if self.suspended != suspended {
             self.suspended = suspended;
             self.apply_volumes();
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(output) = &mut self.output {
+                output.rest(suspended);
+            }
         }
     }
 
@@ -2129,7 +2178,28 @@ impl Audio {
     /// Callers driving frames themselves must advance [FrameTime::index] between frames: the deferred decode pass
     /// runs once per index, so repeating the default index stalls attachment.
     pub fn begin_frame(&mut self, time: FrameTime) {
+        // A cue on a rig waits for the update of its frame, or of the next one if it was played after that. A frame
+        // without an update belongs to a minimized window, and its cues must not all sound late when it is shown.
+        self.voices.retain(|voice| {
+            !voice.unplaced
+                || voice.pending.is_none()
+                || voice.ends_at.is_none()
+                || !std::mem::replace(&mut voice.waited, true)
+        });
+        self.advance(time);
+    }
+
+    /// Discard unplaced one-shots when a minimized frame ends without a spatial update.
+    /// Loops still wait for the next update.
+    pub fn end_minimized_frame(&mut self) {
+        self.voices
+            .retain(|voice| !voice.unplaced || voice.ends_at.is_none());
+    }
+
+    fn advance(&mut self, time: FrameTime) {
         amper_client_core::heap_scope!(Audio);
+        #[cfg(not(target_arch = "wasm32"))]
+        let previous = self.now;
         if time.now.is_finite() {
             self.now = self.now.max(time.now);
         }
@@ -2137,10 +2207,29 @@ impl Audio {
             output.collect_retired();
         }
         self.retire_voices();
-        self.retire_music();
-        self.advance_score();
         #[cfg(target_arch = "wasm32")]
         self.sync_output();
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(output) = &mut self.output
+            && let Some(running) = output.running()
+        {
+            // A replacement cannot mix until acknowledged. Only the old stream contributed these frames.
+            let lost = self.ready && !running;
+            // A spatial update can repeat the frame time.
+            let played = if previous < self.now || lost {
+                output.ports.played.swap(0, Ordering::Acquire)
+            } else {
+                0
+            };
+            let rate = output.ports.rate.load(Ordering::Relaxed).max(1);
+            self.output_running(running);
+            if lost {
+                self.score.stopped =
+                    Some((previous + f64::from(played) / f64::from(rate)).min(self.now));
+            }
+        }
+        self.retire_music();
+        self.advance_score();
         if self.last_decode_frame != Some(time.index) {
             self.last_decode_frame = Some(time.index);
             self.attach_decoded();
@@ -2189,7 +2278,7 @@ impl Audio {
         sockets: Option<&dyn Sockets>,
         events: &[AnimEvent],
     ) {
-        self.begin_frame(time);
+        self.advance(time);
         listener.right = listener.right.try_normalize().unwrap_or(Vec3::X);
         self.listener = listener;
 
@@ -2250,24 +2339,26 @@ impl Audio {
     fn retire_voices(&mut self) {
         let output = &self.output;
         self.voices.retain(|voice| {
-            if voice.pending.is_some() {
-                true
-            } else if let Some(output) = output {
-                !output.finished(voice.bus, voice.handle)
-            } else {
-                voice.ends_at.is_none_or(|end| end > self.now)
-            }
+            // A pending voice waits for the output or for its first update.
+            voice.pending.is_some()
+                || match output {
+                    Some(output) => !output.finished(voice.bus, voice.handle),
+                    None => voice.ends_at.is_none_or(|end| end > self.now),
+                }
         });
         let (voices, now) = (&mut self.voices, self.now);
         self.fading.retain(|fading| {
-            let done = now >= fading.until
-                || output
-                    .as_ref()
-                    .is_none_or(|output| output.finished(fading.bus, fading.handle));
-            if done {
-                voices.release(fading.handle.slot());
+            if let Some(output) = output
+                && !output.finished(fading.bus, fading.handle)
+            {
+                if now < fading.until {
+                    return true;
+                }
+                // The mixer stood still, and would play the rest of the fade when it runs again.
+                output.stop(fading.bus, fading.handle, STEAL_FADE);
             }
-            !done
+            voices.release(fading.handle.slot());
+            false
         });
     }
 
@@ -2305,14 +2396,17 @@ impl Audio {
     }
 
     /// Applies a change in whether the output is running. The browser build calls it with the context's state
-    /// each frame, and before a cue while the context is not running; nothing else decides whether cues reach
-    /// the mixer.
+    /// each frame, and before a cue while the context is not running; computers call it each frame with whether a
+    /// sound device plays. Nothing else decides whether cues reach the mixer.
     ///
     /// Stopping: one-shots are removed, because the mixer would hold them frozen and play them all, late and at
-    /// once, when the context resumes; while stopped, new one-shots are dropped and loops and music are held.
+    /// once, when it runs again; while stopped, new one-shots are dropped and loops and music are held. A one-shot that
+    /// a sound device was playing first waits `DEVICE_GRACE` for another one, and goes on there.
     /// Running again: held loops and music start, and loops and music that were playing continue.
-    #[cfg(any(target_arch = "wasm32", test))]
     fn output_running(&mut self, running: bool) {
+        if self.now >= self.cut_at {
+            self.cut_one_shots(false);
+        }
         if running == self.ready {
             return;
         }
@@ -2321,6 +2415,7 @@ impl Audio {
         };
         self.ready = running;
         if running {
+            self.cut_at = f64::INFINITY;
             self.unlocked = true;
             drain_pending_cues(&mut self.voices, |voice, sample| {
                 output.start(voice.bus, voice.handle, sample);
@@ -2328,28 +2423,58 @@ impl Audio {
                     rule.trigger(voice.class.event(), self.now);
                 }
             });
+            self.resume_score();
             // Waits for clips that are still decoding instead of rejecting the request on unlock.
             self.flush_pending_music();
             self.apply_volumes();
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(output) = &mut self.output {
+                output.acknowledge();
+            }
         } else {
-            let mut dropped = 0;
-            self.voices.retain(|voice| {
-                if voice.ends_at.is_none() {
-                    return true;
-                }
-                if voice.pending.is_none() {
-                    // The mixer applies this before it renders again, so the cue never sounds late.
-                    output.stop(voice.bus, voice.handle, 0.0);
-                }
-                dropped += 1;
-                false
-            });
-            self.stats.dropped_while_suspended += dropped;
+            self.score.stopped = Some(self.now);
+            #[cfg(not(target_arch = "wasm32"))]
+            let wait = output.can_change();
+            #[cfg(target_arch = "wasm32")]
+            let wait = false;
+            // Their fades are not to be heard after the silence either.
+            for fading in self.fading.drain(..) {
+                output.stop(fading.bus, fading.handle, STEAL_FADE);
+                self.voices.release(fading.handle.slot());
+            }
+            self.cut_one_shots(wait);
         }
+    }
+
+    /// Removes the one-shots of an output that stands still. With `wait`, those the mixer had begun stay until
+    /// `DEVICE_GRACE` has passed.
+    fn cut_one_shots(&mut self, wait: bool) {
+        self.cut_at = if wait {
+            self.now + DEVICE_GRACE
+        } else {
+            f64::INFINITY
+        };
+        let Some(output) = &self.output else {
+            return;
+        };
+        let mut dropped = 0;
+        self.voices.retain(|voice| {
+            if voice.ends_at.is_none()
+                || (wait && voice.pending.is_none() && output.started(voice.bus, voice.handle))
+            {
+                return true;
+            }
+            if voice.pending.is_none() {
+                // The mixer applies this before it renders again, so the cue never sounds late.
+                output.stop(voice.bus, voice.handle, 0.0);
+            }
+            dropped += 1;
+            false
+        });
+        self.stats.dropped_while_suspended += dropped;
     }
 }
 
-#[cfg(any(target_arch = "wasm32", test))]
 fn drain_pending_cues(voices: &mut Pool<Voice>, mut start: impl FnMut(&Voice, Sample)) {
     // The voice pool bounds pending cues and supports cancellation. Its swap removals can reorder live entries.
     let mut pending: Vec<_> = voices

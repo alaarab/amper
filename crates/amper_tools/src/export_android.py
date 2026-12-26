@@ -65,6 +65,15 @@ def options(argv=None):
     return args
 
 
+# Android restarts an activity for every change that is not named here, and the game cannot live
+# through that: winit has one event loop per process. "resourcesUnused" would cover them all, but
+# only from Android 16 on. scripts/android-apk has the same list.
+CONFIG_CHANGES = "|".join((
+    "assetsPaths", "colorMode", "density", "fontScale", "fontWeightAdjustment", "grammaticalGender",
+    "keyboard", "keyboardHidden", "layoutDirection", "locale", "mcc", "mnc", "navigation",
+    "orientation", "screenLayout", "screenSize", "smallestScreenSize", "touchscreen", "uiMode"))
+
+
 def manifest(args):
     icon = ' android:icon="@mipmap/launcher"' if args.icon else ""
     permission = '<uses-permission android:name="android.permission.INTERNET" />' if args.internet else ""
@@ -76,8 +85,9 @@ def manifest(args):
   <application{icon} android:label={quoteattr(args.label or args.package)} android:hasCode="false"
       android:extractNativeLibs="false" android:debuggable="{str(not args.release).lower()}">
     <activity android:name="android.app.NativeActivity" android:exported="true"
+        android:enableOnBackInvokedCallback="false"
         android:screenOrientation="{args.orientation}"
-        android:configChanges="orientation|keyboardHidden|screenSize">
+        android:configChanges="{CONFIG_CHANGES}">
       <meta-data android:name="android.app.lib_name" android:value="{args.lib}" />
       <intent-filter>
         <action android:name="android.intent.action.MAIN" />

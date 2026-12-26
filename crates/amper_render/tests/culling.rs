@@ -8,7 +8,7 @@ use amper_client_core::{Error, PaletteArena};
 use amper_render::{
     FrameGpu, GpuCx, InstanceFilter, Lighting, Look, MaterialModule, MaterialPass, MaterialPhase,
     ModelId, Preset, RenderSetup, Renderer, Scene, SceneOverlays, StaticWorldDesc, StaticWorldId,
-    wgpu::*,
+    StaticWorlds, wgpu::*,
 };
 use glam::{Affine3A, Mat4, Vec3, camera::rh};
 use pollster::block_on;
@@ -160,16 +160,23 @@ struct Stage {
     device: Device,
     queue: Queue,
     renderer: Renderer,
+    assets: Assets,
+    /// How far above the ground the camera stands.
+    height: f32,
+    perspective: bool,
 }
 
 impl Stage {
     fn new(setup: &RenderSetup) -> Result<Self, Error> {
         let (device, queue) = device()?;
-        let renderer = Renderer::new(&GpuCx::new(&device, &queue), FORMAT, Preset::High, setup)?;
+        let renderer = Renderer::new(&GpuCx::new(&device, &queue), FORMAT, setup.preset, setup)?;
         Ok(Self {
             device,
             queue,
             renderer,
+            assets: Assets::default(),
+            height: 5.0,
+            perspective: false,
         })
     }
 
@@ -185,10 +192,17 @@ impl Stage {
     ) -> Result<Frame, Error> {
         let (device, queue) = (&self.device, &self.queue);
         let gpu = GpuCx::new(device, queue);
-        let eye = centre + Vec3::new(0.0, 5.0, 0.0);
+        let eye = centre + Vec3::new(0.0, self.height, 0.0);
         let view = rh::view::look_at_mat4(eye, centre, Vec3::Z);
-        let view_projection =
-            rh::proj::directx::orthographic(-VIEW, VIEW, -VIEW, VIEW, 4.2, 5.2) * view;
+        let (near, far) = (self.height - 0.8, self.height + 0.2);
+        let projection = if self.perspective {
+            #[allow(clippy::disallowed_methods, reason = "match the ground coverage")]
+            let angle = 2.0 * (VIEW / self.height).atan();
+            rh::proj::directx::perspective(angle, 1.0, near, far)
+        } else {
+            rh::proj::directx::orthographic(-VIEW, VIEW, -VIEW, VIEW, near, far)
+        };
+        let view_projection = projection * view;
         let size = Extent3d {
             width: SIDE,
             height: SIDE,
@@ -225,7 +239,7 @@ impl Stage {
                 eye: Some(eye),
                 render_scale: 1.0,
             },
-            &Assets::default(),
+            &self.assets,
             SceneOverlays::default(),
         )?;
         encoder.copy_texture_to_buffer(
@@ -402,6 +416,133 @@ fn a_draw_distance_culls_a_visible_slab_but_keeps_its_shadow_draw() -> Result<()
         culled.draws,
         drawn.draws
     );
+    Ok(())
+}
+
+#[test]
+fn the_presets_draw_distance_leaves_an_orthographic_camera_alone() -> Result<(), Error> {
+    use amper_render::multimesh::{MultiMesh, Placement};
+    // The slab is farther from the eye than Mobile's 60 m. The ground's bounding sphere is not.
+    let middle = |perspective, distance, group: bool| -> Result<f32, Error> {
+        let mut setup = setup();
+        setup.preset = Preset::Mobile;
+        setup.draw_distance = distance;
+        setup.register_model(SLAB, square(0.3));
+        setup.set_material_module(SLAB, caster());
+        let mut stage = Stage::new(&setup)?;
+        stage.height = 64.0;
+        stage.perspective = perspective;
+        let mut scene = Scene::default();
+        scene.mesh(GROUND, Affine3A::IDENTITY, &Look::default());
+        if group {
+            let placement = Placement::new(at(0.0, 0.0), [1.0; 4], [0.0; 4]);
+            Arc::new(MultiMesh::new([placement], 1.0, 0.43, 0.0))
+                .submit(&mut scene, SLAB, [0.0; 3], None);
+        } else {
+            scene.mesh(SLAB, at(0.0, 0.0), &Look::default());
+        }
+        Ok(stage.shoot(&scene, Vec3::ZERO)?.brightness(0.0, 0.15))
+    };
+    for group in [false, true] {
+        let orthographic = middle(false, None, group)?;
+        assert!(
+            orthographic < 16.0,
+            "an orthographic camera draws the slab, in a group {group}: {orthographic}"
+        );
+        let perspective = middle(true, None, group)?;
+        assert!(
+            perspective > 240.0,
+            "a perspective camera stops at 60 m, in a group {group}: {perspective}"
+        );
+        let chosen = middle(false, Some(60.0), group)?;
+        assert!(
+            chosen > 240.0,
+            "the game's own distance holds for every camera, in a group {group}: {chosen}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_secondary_room_alone_blocks_light_through_a_partition() -> Result<(), Error> {
+    use amper_render::gi::{DebugView, Solid, Volume};
+    let mut setup = setup();
+    let mut material = ground();
+    // Test a segment across the wall with the second grid's visibility data.
+    material.source = r"
+        @fragment fn lit(v: Fragment) -> @location(0) vec4f {
+            let p = vec3f(-0.5, 0., 0.);
+            let open = gi_visible(348u, p, vec3f(1., 0., 0.), vec3f(0., 1., 0.), 1u, p);
+            let blocked = frame.gi[3].y == 0. && frame.gi[423].y > 0. && !open;
+            return vec4f(vec3f(select(0., 1., blocked)), 1.);
+        }
+    "
+    .into();
+    setup.set_material_module(GROUND, material);
+    let mut stage = Stage::new(&setup)?;
+    let mut scene = Scene::default();
+    scene.mesh(GROUND, Affine3A::IDENTITY, &Look::default());
+    scene.gi_volume = Some((
+        Volume {
+            spacing: 0.,
+            ..Default::default()
+        },
+        DebugView::Off,
+    ));
+    scene.gi_secondary = Some(Volume::default());
+    scene.gi_solids.push(Solid {
+        center: Vec3::ZERO,
+        half_extent: Vec3::new(0.01, 1., 1.),
+        albedo: Vec3::ONE,
+    });
+    let blocked = stage.shoot(&scene, Vec3::ZERO)?.brightness(0., 0.15);
+    assert!(
+        blocked > 240.,
+        "the partition blocks the segment: {blocked}"
+    );
+    scene.gi_solids[0].center.x = 2.;
+    let open = stage.shoot(&scene, Vec3::ZERO)?.brightness(0., 0.15);
+    assert!(
+        open < 16.,
+        "moving the partition clears the segment: {open}"
+    );
+    Ok(())
+}
+
+#[test]
+fn new_generated_geometry_shows_at_once_when_the_upload_budget_is_spent() -> Result<(), Error> {
+    let mut assets = Assets::default();
+    let [other, page] = [assets.reserve_terrain()?, assets.reserve_terrain()?];
+    let mut setup = setup();
+    setup.set_material_module(other, caster());
+    setup.set_material_module(page, caster());
+    let mut stage = Stage::new(&setup)?;
+    stage.assets = assets;
+    stage.renderer.set_draw_upload_budget(Some(1));
+
+    let mut scene = Scene::default();
+    scene.mesh(GROUND, Affine3A::IDENTITY, &Look::default());
+    scene.mesh(page, at(0.0, 0.0), &Look::default());
+    stage.assets.publish_terrain(page, square(0.3));
+    let first = stage.shoot(&scene, Vec3::ZERO)?;
+    let centre = first.brightness(0.0, 0.15);
+    assert!(centre < 16.0, "the page is drawn: {centre}");
+    // The old page covers this strip on the sunward side. The smaller one leaves it lit.
+    let edge = first.brightness(-0.25, 0.03);
+    assert!(edge < 16.0, "the original page covers the strip: {edge}");
+
+    // Another model comes first and spends the budget. The page has a new version.
+    scene.clear();
+    scene.mesh(GROUND, Affine3A::IDENTITY, &Look::default());
+    scene.mesh(other, at(100.0, 100.0), &Look::default());
+    scene.mesh(page, at(0.0, 0.0), &Look::default());
+    stage.assets.publish_terrain(other, square(0.3));
+    stage.assets.publish_terrain(page, square(0.2));
+    let second = stage.shoot(&scene, Vec3::ZERO)?;
+    let centre = second.brightness(0.0, 0.15);
+    assert!(centre < 16.0, "the page does not vanish: {centre}");
+    let edge = second.brightness(-0.25, 0.03);
+    assert!(edge > 240.0, "the new page exposes the strip: {edge}");
     Ok(())
 }
 
@@ -683,6 +824,9 @@ fn mip_and_pose_updates_need_no_new_static_uploads_or_pipelines() -> Result<(), 
             device: device.clone(),
             queue: queue.clone(),
             renderer,
+            assets: Assets::default(),
+            height: 5.0,
+            perspective: false,
         };
         let mut model = square(0.3);
         model.meshes[0].primitives[0].material = Some(0);
@@ -782,6 +926,84 @@ fn a_kept_world_is_resolved_again_when_a_model_arrives_or_is_replaced() -> Resul
     assert_eq!((large.static_resolved, large.jobs), (53, 3));
     assert!(large.image != small.image);
     assert!(large.image == fresh(2, 0.3)?.image);
+    Ok(())
+}
+
+#[test]
+fn model_replacements_and_uploads_without_a_budget_do_not_wait() -> Result<(), Error> {
+    const MODELS: u32 = 40;
+    let id = |i: u32| ModelId(0x5000 + i);
+    let mut setup = setup();
+    let mut desc = world([]);
+    desc.meshes.extend((0..MODELS).map(|i| {
+        let place = at(-0.8 + 0.04 * i as f32, 0.0);
+        (id(i), place, Look::default())
+    }));
+
+    // A new revision of a model on screen does not wait, even if another one is missing.
+    desc.meshes
+        .push((id(MODELS), at(0.0, 0.5), Look::default()));
+    let scene = scene_of(setup.build_static_world(&desc));
+    let mut stage = Stage::new(&setup)?;
+    stage.renderer.set_draw_upload_budget(Some(usize::MAX));
+    stage.stream(id(0), 1, square(0.02))?;
+    assert_eq!(stage.shoot(&scene, Vec3::ZERO)?.static_resolved, 2);
+    stage.stream(id(0), 2, square(0.03))?;
+    assert_eq!(stage.shoot(&scene, Vec3::ZERO)?.static_resolved, 2);
+
+    // Without a budget, as in a capture, each frame shows every model there is.
+    stage.renderer.set_draw_upload_budget(None);
+    for i in 1..4 {
+        stage.stream(id(i), 1, square(0.02))?;
+        let resolved = stage.shoot(&scene, Vec3::ZERO)?.static_resolved;
+        assert_eq!(resolved, 2 + i as usize);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_dropped_world_gives_its_memory_back_and_another_one_still_draws() -> Result<(), Error> {
+    const SLABS: usize = 2000;
+    let mut setup = setup();
+    setup.register_model(SLAB, square(0.1));
+    let mut stage = Stage::new(&setup)?;
+    let mut worlds = StaticWorlds::default();
+    let desc = world(far_slabs(SLABS));
+    let first = worlds.build(&desc);
+    stage.renderer.apply_worlds(&mut worlds);
+    let drawn = stage.shoot(&scene_of(first), Vec3::ZERO)?;
+    assert_eq!(drawn.static_resolved, SLABS + 1);
+
+    // A frame without the world keeps it for the next one that has it.
+    stage.shoot(&Scene::default(), Vec3::ZERO)?;
+    assert_eq!(
+        stage.shoot(&scene_of(first), Vec3::ZERO)?.static_resolved,
+        0
+    );
+
+    assert!(worlds.drop(first));
+    stage.renderer.apply_worlds(&mut worlds);
+    let before = stage.renderer.presentation_copy_bytes();
+    stage.shoot(&Scene::default(), Vec3::ZERO)?;
+    let freed = before.saturating_sub(stage.renderer.presentation_copy_bytes());
+    assert!(freed > SLABS * 100, "{freed} bytes");
+
+    let second = worlds.build(&desc);
+    stage.renderer.apply_worlds(&mut worlds);
+    let again = stage.shoot(&scene_of(second), Vec3::ZERO)?;
+    assert_eq!(again.static_resolved, SLABS + 1);
+    assert!(again.image == drawn.image);
+
+    // This time a smaller world takes its place without an empty frame in between.
+    assert!(worlds.drop(second));
+    let small = worlds.build(&world(far_slabs(9)));
+    stage.renderer.apply_worlds(&mut worlds);
+    let before = stage.renderer.presentation_copy_bytes();
+    let replacement = stage.shoot(&scene_of(small), Vec3::ZERO)?;
+    assert_eq!(replacement.static_resolved, 10);
+    assert!(replacement.image == drawn.image);
+    let freed = before.saturating_sub(stage.renderer.presentation_copy_bytes());
+    assert!(freed > SLABS * 100, "{freed} bytes");
     Ok(())
 }
 

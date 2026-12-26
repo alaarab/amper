@@ -195,6 +195,12 @@ pub trait Widget {
     }
     fn measure(&self, node: &NodeView<'_>, avail: Vec2) -> Vec2;
     fn draw(&self, node: &NodeView<'_>, model: &Model, d: &mut Draw2d<'_>);
+    /// Handle a pointer event over the node, or [`UiInput::Accept`] while it has the focus.
+    ///
+    /// A [`UiInput::Press`] is followed by [`UiInput::Release`] when the pointer lifts over the
+    /// node, or by [`UiInput::PointerLeft`] when the press ends in any other way: it lifts
+    /// elsewhere, scrolls the list around the node, is cancelled, or a dialog opens. Stop
+    /// dragging on either.
     fn input(&mut self, _node: &NodeView<'_>, _ev: &UiInput) -> Option<UiAction> {
         None
     }

@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 use amper_client_core::{DataPath, Error, asset_path::relative_uri};
 
-use crate::{AnimSidecar, Model, import::ParsedGlb, pack::read_zpak_from};
+use crate::{AnimSidecar, Model, TextureSupport, import::ParsedGlb, pack::read_zpak_from};
 
 fn dependency_path(source: &DataPath, uri: &str) -> Result<PathBuf, Error> {
     let directory = source.as_path().parent().unwrap_or_else(|| Path::new(""));
@@ -21,17 +21,19 @@ pub fn glb_dependencies(source: &DataPath) -> Result<Vec<PathBuf>, Error> {
 
 /// Synchronous GLB or APAK loading. GLBs use the adjacent .anim.json when no sidecar is given.
 pub fn read_model(source: &DataPath, sidecar: Option<&DataPath>) -> Result<Model, Error> {
-    read_model_sources(source, sidecar, &mut Vec::new(), &|| false).map(|(model, _)| model)
+    read_model_sources(source, sidecar, None, &mut Vec::new(), &|| false).map(|(model, _)| model)
 }
 
 /// The error a load ends with when its slot stopped wanting it. Nobody is shown it: the result is dropped.
 pub(crate) const SUPERSEDED: &str = "asset request was superseded or unloaded";
 
 /// `superseded` is asked between decode steps of a pack and before a GLB import starts, which then runs to
-/// its end: the importer has no step to stop at.
+/// its end: the importer has no step to stop at. With `support`, block textures the device cannot take
+/// come as RGBA8 at half resolution, and a pack without the levels it never uses.
 pub(crate) fn read_model_sources(
     source: &DataPath,
     sidecar: Option<&DataPath>,
+    support: Option<TextureSupport>,
     dependencies: &mut Vec<PathBuf>,
     superseded: &dyn Fn() -> bool,
 ) -> Result<(Model, Vec<usize>), Error> {
@@ -41,12 +43,12 @@ pub(crate) fn read_model_sources(
             return Err(source.error("APAK already contains its sidecar"));
         }
         let model = match source.embedded_bytes() {
-            Some(bytes) => read_zpak_from(bytes.as_ref(), bytes.len(), superseded),
+            Some(bytes) => read_zpak_from(bytes.as_ref(), bytes.len(), support, superseded),
             None => std::fs::File::open(source.as_path())
                 .map_err(Error::from)
                 .and_then(|file| {
                     let len = usize::try_from(file.metadata()?.len())?;
-                    read_zpak_from(file, len, superseded)
+                    read_zpak_from(file, len, support, superseded)
                 }),
         };
         return model
@@ -86,6 +88,16 @@ pub(crate) fn read_model_sources(
                 }
                 Ok(DataPath::new(path).read()?.into_owned())
             })
+        })
+        .and_then(|(mut model, pngs)| {
+            if let Some(support) = support {
+                for texture in &mut model.textures {
+                    if !support.takes(texture.format) {
+                        *texture = texture.to_rgba8_half()?;
+                    }
+                }
+            }
+            Ok((model, pngs))
         })
         .map_err(|error| source.error(error))
 }

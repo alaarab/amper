@@ -26,8 +26,8 @@ use crate::{
     geometry::{
         AssetDefaults, AssetUploadBudget, AssetUploads, GeometryFormat, GpuModel, GpuPrimitive,
         Instance, InstanceFilter, Layouts, LazyPipeline, MaterialBuild, MaterialModule,
-        MaterialPass, MaterialPhase, ModelStyle, Program, ProgramCache, SharedTextures,
-        TextureCaps, TextureUpload, cull_slack, upload_view, view_entry,
+        MaterialPass, MaterialPhase, ModelStyle, ModelUpload, Program, ProgramCache,
+        SharedTextures, TextureCaps, TextureUpload, cull_slack, upload_view, view_entry,
     },
     module_texture::{OwnedTexture, RetainedTexture, Step, TextureHold, upload_while},
     pipeline_stats::{FramePass, FrameStage, FrameStats, FrameUploads, PipelineCtx},
@@ -41,6 +41,9 @@ pub(crate) mod live;
 #[path = "velocity.rs"]
 mod velocity;
 mod world_chunks;
+
+/// The stock programs of one family: opaque, cut out and blended, each one- and two-sided.
+const STOCK_PERMUTATIONS: usize = 6;
 
 fn prepare_batch(
     queue: &mut VecDeque<LazyPipeline>,
@@ -87,19 +90,34 @@ fn model_programs(
 }
 
 /// Bytes a model uploads: everything it holds but its clips. Texture levels that are decoded on
-/// the CPU first count with their decoded size, except in browsers.
+/// the CPU first count with their decoded size.
 fn upload_bytes(model: &amper_assets::Model, caps: TextureCaps) -> usize {
     let clips: usize = model.clips.iter().map(amper_assets::Clip::heap_bytes).sum();
     let mut bytes = model.heap_bytes() - clips;
-    if cfg!(not(target_arch = "wasm32")) {
-        for texture in &model.textures {
-            if let Some(decoded) = caps.decoded_bytes(texture) {
-                let packed: usize = texture.mips.iter().map(|mip| mip.bytes.capacity()).sum();
-                bytes = bytes - packed + decoded;
-            }
+    for texture in &model.textures {
+        if let Some(decoded) = caps.decoded_bytes(texture) {
+            let packed: usize = texture.mips.iter().map(|mip| mip.bytes.capacity()).sum();
+            bytes = bytes - packed + decoded;
         }
     }
     bytes
+}
+
+/// The part of [`upload_bytes`] that is not in textures.
+fn mesh_bytes(model: &amper_assets::Model) -> usize {
+    let clips: usize = model.clips.iter().map(amper_assets::Clip::heap_bytes).sum();
+    let mips = model.textures.iter().flat_map(|texture| &texture.mips);
+    let pixels: usize = mips.map(|mip| mip.bytes.capacity()).sum();
+    model.heap_bytes() - clips - pixels
+}
+
+/// A model above the upload budget that is not all on the GPU yet.
+struct HalfModel {
+    id: ModelId,
+    revision: u64,
+    upload: ModelUpload,
+    /// Of the last call that asked for it. It counts while the draws have none.
+    budget: usize,
 }
 
 /// A posed bound: (model, LOD, palette base) and the sphere that holds every skinned vertex.
@@ -110,7 +128,7 @@ type PoseSphere = ((u32, u8, usize), (Vec3, f32));
 pub struct FrameInputs {
     /// World-to-camera matrix before projection.
     pub view: Option<Mat4>,
-    /// World-space camera position for view-dependent shading.
+    /// World-space camera position for shading and visibility, also used to derive a missing view.
     pub eye: Option<Vec3>,
     /// Overrides the shader and VFX clocks in seconds; the split clock follows the first.
     /// Unset, both follow presentation time wrapped at [`SHADER_CLOCK_PERIOD`].
@@ -123,6 +141,26 @@ pub struct FrameInputs {
     pub shadows: Option<ShadowFrame>,
     /// Game-defined uniform bytes, in multiples of four up to the configured buffer size.
     pub game_uniform: Vec<u8>,
+}
+
+impl FrameGpu<'_> {
+    /// Resolve the main camera before jitter. A view override supersedes any lower-priority eye.
+    fn with_camera(&self, defaults: &FrameInputs) -> Self {
+        let inputs = &self.scene.frame_inputs;
+        let given = inputs.view.or(self.view).or(defaults.view);
+        let eye = inputs
+            .eye
+            .or(self.eye.filter(|_| inputs.view.is_none()))
+            .or(defaults
+                .eye
+                .filter(|_| inputs.view.is_none() && self.view.is_none()));
+        let view = crate::view_or_derived(given, self.view_projection, eye);
+        Self {
+            view: Some(view),
+            eye: Some(eye.unwrap_or_else(|| view.inverse().w_axis.truncate())),
+            ..*self
+        }
+    }
 }
 
 /// Game-chosen ID for a render target used in the UI.
@@ -260,16 +298,35 @@ const COMPILING_ASIDE: usize = 2;
 /// Total streamed texture bytes a main view may upload per submission.
 const STREAM_UPLOAD_BUDGET: usize = 4 << 20;
 
+fn stream_revision(event: &AssetEvent) -> Option<(ModelId, u64)> {
+    match event {
+        AssetEvent::GeometryReady { id, revision, .. }
+        | AssetEvent::MipReady { id, revision, .. }
+        | AssetEvent::Ready { id, revision } => Some((*id, *revision)),
+        _ => None,
+    }
+}
+
+/// Point lights the frame uniforms have room for.
+const MAX_POINT_LIGHTS: usize = 32;
+
 /// Fixed-pass scene renderer. Browsers create material pipelines as the scene uses them.
 pub struct Renderer {
     manual_scale: Option<f32>,
+    /// Textures the renderer no longer uses, for [`destroy_replaced`](Self::destroy_replaced).
+    /// `None` leaves them to the last handle, as a native device frees them.
+    replaced: Option<Vec<Texture>>,
     gi: [Option<crate::gi::Gi>; 2],
+    /// Whether a refused volume and refused boxes were logged.
+    gi_warned: [bool; 2],
     #[cfg(all(debug_assertions, feature = "dev", not(target_arch = "wasm32")))]
     live_textures: Vec<(std::path::PathBuf, crate::TextureSource, TextureView)>,
     format: GeometryFormat,
     settings: ShadowSettings,
     /// Main-view distance past which instances are culled, or `None` for the camera's far plane.
     draw_distance: Option<f32>,
+    /// The game set `draw_distance`, so it holds for orthographic cameras too.
+    draw_distance_chosen: bool,
     shadow_parameters: [f32; 4],
     contact_cap: f32,
     shadow_offsets: [[f32; 4]; 2],
@@ -332,6 +389,17 @@ pub struct Renderer {
     /// Bytes of models uploaded since the last encode began.
     model_upload_bytes: usize,
     draw_upload_budget: Option<usize>,
+    /// There is one at most, so only one model is on both sides at once.
+    half_model: Option<HalfModel>,
+    /// Models published again before all of the last version was uploaded. Until they are
+    /// unloaded they go in one piece: one that changes in every frame would never be complete.
+    restarted: Vec<ModelId>,
+    /// The front of the queue of [`upload_ahead`](Self::upload_ahead), which had no room in the
+    /// last frame. It goes first in the next one, so other uploads cannot take its room for good.
+    put_off: Option<ModelId>,
+    /// Textures whose pixels the uploads in steps no longer need, and whether real-time lighting
+    /// reads them.
+    texture_uploads: Vec<(ModelId, u64, u32, bool)>,
     counted_pipelines: (usize, f64),
     point_lights: usize,
     capture_classes: BTreeMap<u32, [u8; 3]>,
@@ -357,6 +425,9 @@ pub struct Renderer {
     picks: Vec<Pick>,
     /// One past the last order a job of this frame was given, drawn or not.
     job_orders: usize,
+    /// Whether an opaque draw among `draws` may come so near the far plane that a sky drawn after
+    /// it would cover it.
+    nears_far_plane: bool,
     instance_data: Vec<Instance>,
     draws: Vec<Draw>,
     transparent: Vec<TransparentJob>,
@@ -420,7 +491,7 @@ pub struct Renderer {
 /// the shared ones.
 pub(crate) struct ModuleEntry {
     pub id: ModelId,
-    pub module: MaterialModule,
+    pub module: Arc<MaterialModule>,
     pub owned: Vec<OwnedTexture<ModuleUpload>>,
     pub shared: Vec<Arc<amper_assets::Texture>>,
 }
@@ -543,8 +614,7 @@ impl ModuleEntry {
     ) -> usize {
         use amper_client_core::vec_bytes;
 
-        self.module.cpu_bytes()
-            + vec_bytes(&self.owned)
+        vec_bytes(&self.owned)
             + self
                 .owned
                 .iter()
@@ -622,13 +692,9 @@ enum StaticModelData {
     },
 }
 
-/// Whether `gpu` is the device that made an upload. Tokens decide when both sides have one.
-/// wgpu's comparison is the fallback, and it is only reliable within one `wgpu::Instance`.
+/// Whether `gpu` is the device that made an upload.
 fn same_device(device: &Device, token: Option<&crate::DeviceToken>, gpu: &GpuCx<'_>) -> bool {
-    match (token, gpu.token) {
-        (Some(uploaded), Some(current)) => uploaded == current,
-        _ => device == gpu.device,
-    }
+    gpu.is_same_device(device, token)
 }
 
 /// Views of shared module textures, with the device that holds them.
@@ -765,6 +831,7 @@ impl crate::RenderSetup {
 impl StaticModel {
     /// Packages a model and shader module under an existing model ID. The module's own textures
     /// bind first, then the shared ones.
+    #[cfg_attr(target_arch = "wasm32", allow(clippy::arc_with_non_send_sync))]
     pub fn new(
         id: ModelId,
         model: amper_assets::Model,
@@ -1006,6 +1073,78 @@ struct PendingWarmup {
 }
 
 impl Renderer {
+    /// Changes [`RenderQuality::point_lights`] for the next frame.
+    pub fn set_point_lights(&mut self, budget: usize) {
+        self.point_lights = budget.min(MAX_POINT_LIGHTS);
+    }
+
+    /// Collects the view textures that a new size, quality or effect replaces, for a host that
+    /// calls [`destroy_replaced`](Self::destroy_replaced) after every submission.
+    ///
+    /// A browser needs this. Dropping a texture there frees nothing until the page's garbage is
+    /// collected, and its collector does not see how much graphics memory waits for it.
+    pub fn collect_replaced(&mut self) {
+        self.replaced.get_or_insert_default();
+    }
+
+    /// Frees the collected textures now. Call it with nothing recorded but not yet submitted:
+    /// submitted work still finishes with them, and no later one may use them.
+    pub fn destroy_replaced(&mut self) {
+        for texture in self
+            .replaced
+            .iter_mut()
+            .flat_map(|replaced| replaced.drain(..))
+        {
+            texture.destroy();
+        }
+    }
+
+    /// Frees the view textures and shadow atlases of a renderer that another one replaces.
+    /// The rules are those of [`destroy_replaced`](Self::destroy_replaced). Models and their
+    /// textures, which the other may have taken over, and the pictures of render targets stay.
+    pub fn retire(mut self, device: &Device) {
+        self.release_view_memory(device);
+        let shadow = self.shadow.texture().clone();
+        self.replace(|| vec![shadow]);
+        self.destroy_replaced();
+    }
+
+    /// [`RenderTarget::rest`], with the freed buffers among the
+    /// [collected](Self::collect_replaced) ones.
+    pub fn rest_target(&mut self, target: &mut RenderTarget) {
+        if let Some(work) = target.attachments.work.take() {
+            self.replace(|| work.textures());
+        }
+    }
+
+    fn replace(&mut self, textures: impl FnOnce() -> Vec<Texture>) {
+        if let Some(replaced) = &mut self.replaced {
+            replaced.extend(textures());
+        }
+    }
+
+    /// The main view's textures, if the host collects them.
+    fn view_textures(&self) -> Vec<Texture> {
+        self.replaced
+            .as_ref()
+            .and(self.targets.as_ref())
+            .map_or_else(Vec::new, Targets::textures)
+    }
+
+    /// Collects those of `before` that the main view no longer has.
+    fn replace_view(&mut self, before: Vec<Texture>) {
+        if before.is_empty() {
+            return;
+        }
+        let now = self.view_textures();
+        self.replace(|| {
+            before
+                .into_iter()
+                .filter(|texture| !now.contains(texture))
+                .collect()
+        });
+    }
+
     /// GPU texture bytes reserved for screen-space reflections, excluding shared
     /// color, depth, probe cubemaps and driver padding.
     pub fn ssr_texture_bytes(&self) -> u64 {
@@ -1199,20 +1338,6 @@ impl Renderer {
         fallback.sh[0] = Vec3::from_array(setup.lighting.ambient);
         let lighting = setup.frame_inputs.lighting.unwrap_or(fallback);
         let workers = crate::pipeline_stats::pipeline_threads(device);
-        let build_ssao = || {
-            screen_occlusion.then(|| {
-                Ssao::new(
-                    device,
-                    ssao_normals,
-                    horizon,
-                    preset.color_format(),
-                    preset.samples(),
-                    &collector,
-                    gpu.cache,
-                )
-            })
-        };
-        let ssao = (workers < 2).then(build_ssao).flatten();
         let layouts = Layouts::new(device, texture_palette);
         let game_size = setup.game_uniform_size;
         if game_size == 0
@@ -1309,11 +1434,33 @@ impl Renderer {
                 .map(customize)
                 .collect::<Vec<_>>()
         });
+        // The hook saw the entry points it knows. From here on the programs for materials
+        // without an alpha cutoff, one- and two-sided, never `discard`.
+        let solid = |(index, module): (usize, MaterialModule)| {
+            if index % STOCK_PERMUTATIONS < 2 {
+                module.solid()
+            } else {
+                module
+            }
+        };
+        let customized = customized.map(|modules| {
+            modules
+                .into_iter()
+                .enumerate()
+                .map(solid)
+                .collect::<Vec<_>>()
+        });
+        let default_modules: Vec<_> = default_modules.into_iter().enumerate().map(solid).collect();
+        let emissive_modules: Vec<_> = emissive_modules
+            .into_iter()
+            .enumerate()
+            .map(solid)
+            .collect();
         let needs_stencil = default_modules
             .iter()
             .chain(&emissive_modules)
             .chain(customized.iter().flatten())
-            .chain(setup.modules.iter().map(|entry| &entry.module))
+            .chain(setup.modules.iter().map(|entry| entry.module.as_ref()))
             .chain(setup.static_models.iter().map(|model| &model.module))
             .flat_map(|module| &module.passes)
             .any(|pass| pass.stencil.is_enabled());
@@ -1343,6 +1490,20 @@ impl Renderer {
             capture_mask: setup.capture_vfx || !setup.capture_classes.is_empty(),
             capture_vfx: setup.capture_vfx,
         };
+        let build_ssao = || {
+            screen_occlusion.then(|| {
+                Ssao::new(
+                    device,
+                    ssao_normals,
+                    horizon,
+                    preset.color_format(),
+                    (preset.samples(), format.depth),
+                    &collector,
+                    gpu.cache,
+                )
+            })
+        };
+        let ssao = (workers < 2).then(build_ssao).flatten();
         // Pipeline preparation and final assembly must see the same revision.
         #[cfg(all(debug_assertions, feature = "dev", not(target_arch = "wasm32")))]
         let published: BTreeMap<_, _> = setup
@@ -1359,7 +1520,7 @@ impl Renderer {
             if let Some(module) = published.get(&entry.id.0) {
                 return module;
             }
-            &entry.module
+            entry.module.as_ref()
         };
         // The fullscreen passes share nothing with the materials. With threads, theirs builds
         // them while the material pipelines compile; without, they are built further down.
@@ -1592,10 +1753,11 @@ impl Renderer {
             }),
         };
         let mut renderer = Self {
+            replaced: None,
             environment: crate::environment::Live::new(
                 setup,
                 quality,
-                preset,
+                (preset, format.depth),
                 device,
                 workers,
                 initial,
@@ -1614,11 +1776,13 @@ impl Renderer {
                     preset,
                     fog,
                     setup.volumetric_fog,
+                    format.depth,
                 )
             }),
             format,
             settings,
             draw_distance,
+            draw_distance_chosen: setup.draw_distance.is_some(),
             shadow_parameters,
             contact_cap: contacts.map_or(0.0, |c| c.cap),
             shadow_offsets,
@@ -1630,6 +1794,7 @@ impl Renderer {
             warned_worlds: BTreeSet::new(),
             layouts,
             gi: [None, None],
+            gi_warned: [false; 2],
             uniforms,
             bake_atlases: Vec::new(),
             frame_groups,
@@ -1694,9 +1859,15 @@ impl Renderer {
             model_upload_ms: 0.0,
             model_upload_bytes: 0,
             draw_upload_budget: None,
+            half_model: None,
+            restarted: Vec::new(),
+            put_off: None,
+            texture_uploads: Vec::new(),
             // Setup made these, not a frame.
             counted_pipelines: collector.in_frames(),
-            point_lights: quality.map_or(preset.point_light_budget(), |q| q.point_lights.min(32)),
+            point_lights: quality.map_or(preset.point_light_budget(), |q| {
+                q.point_lights.min(MAX_POINT_LIGHTS)
+            }),
             capture_classes: setup
                 .capture_classes
                 .iter()
@@ -1717,6 +1888,7 @@ impl Renderer {
             world_runs: Vec::new(),
             picks: Vec::with_capacity(4096),
             job_orders: 0,
+            nears_far_plane: false,
             instance_data: Vec::with_capacity(4096),
             draws: Vec::with_capacity(256),
             transparent: Vec::with_capacity(128),
@@ -2225,6 +2397,7 @@ impl Renderer {
 
     /// The main-view distance past which instances are culled, or `None` to draw to the
     /// camera's far plane: the game's [`RenderSetup::draw_distance`] override, or the preset's.
+    /// The preset's own does not apply to an orthographic camera.
     pub fn draw_distance(&self) -> Option<f32> {
         self.draw_distance
     }
@@ -2259,12 +2432,7 @@ impl Renderer {
         }
         let commands = core::mem::take(&mut worlds.commands);
         for command in commands {
-            let id = match command {
-                crate::WorldCommand::Build(id)
-                | crate::WorldCommand::Replace(id)
-                | crate::WorldCommand::Drop(id) => id,
-            };
-            let index = id.0 as usize;
+            let index = command.id().0 as usize;
             if self.worlds.len() <= index {
                 self.worlds.resize_with(index + 1, || None);
                 self.world_revisions.resize(index + 1, 0);
@@ -2301,6 +2469,14 @@ impl Renderer {
         let Some((revision, model)) = revision.zip(assets.model(id)) else {
             return Ok(false);
         };
+        let half = self.half_model.as_ref();
+        if half.is_some_and(|half| (half.id, half.revision) == (id, revision)) {
+            // Somebody needs all of it now, so the rest goes at once.
+            self.upload_in_steps(gpu, assets, id, usize::MAX);
+            if self.models.current(assets, id, Some(revision)).is_some() {
+                return Ok(true);
+            }
+        }
         if !assets.model_complete(id) || self.failed_models.get(&id.0) == Some(&revision) {
             return Ok(false);
         }
@@ -2336,6 +2512,11 @@ impl Renderer {
         );
         self.model_upload_ms += started.elapsed().as_secs_f64() * 1_000.0;
         self.model_upload_bytes += bytes;
+        Ok(self.end_upload(id, revision, model))
+    }
+
+    /// Takes a finished upload in. False if it failed.
+    fn end_upload(&mut self, id: ModelId, revision: u64, model: Result<GpuModel, Error>) -> bool {
         match model {
             Ok(model) => {
                 self.failed_models.remove(&id.0);
@@ -2344,20 +2525,129 @@ impl Renderer {
                 self.models.insert(id.0, revision, model);
                 self.model_uploads += 1;
                 self.uploads.push((id, revision));
-                Ok(true)
+                true
             }
             Err(error) => {
                 log::warn!("model {} revision {revision}: {error}", id.0);
                 self.failed_models.insert(id.0, revision);
                 self.models.edit().remove(&id.0);
-                Ok(false)
+                false
             }
         }
     }
 
+    /// Whether this model is uploaded over several frames: it is above the budget, or began so.
+    /// One of up to 4 MiB, a single step, always goes whole. So does a new version of a model
+    /// that is already drawn, which must not vanish, and a restarted model.
+    fn goes_in_steps(&self, assets: &Assets, id: ModelId, budget: usize) -> bool {
+        if self.models.contains_key(&id.0)
+            || self.restarted.contains(&id)
+            || assets.revision(id).as_ref() == self.failed_models.get(&id.0)
+        {
+            return false;
+        }
+        self.half_model.as_ref().is_some_and(|half| half.id == id)
+            || !assets.pixels_released(id)
+                && assets.model(id).is_some_and(|model| {
+                    upload_bytes(model, self.texture_caps)
+                        > budget.max(AssetUploads::MAX_STAGING_BYTES)
+                })
+    }
+
+    /// Goes on with the upload over several frames until this frame uploaded about `budget`
+    /// bytes. Begins that of `id` if there is none; an earlier one ends first. The meshes go
+    /// last, in one piece. True once `id` needs no more steps: it is uploaded, it failed, or
+    /// what was left of it is gone from memory and has to load again.
+    fn upload_in_steps(
+        &mut self,
+        gpu: &GpuCx<'_>,
+        assets: &Assets,
+        id: ModelId,
+        budget: usize,
+    ) -> bool {
+        let half = self.half_model.take().or_else(|| {
+            Some(HalfModel {
+                id,
+                revision: assets.revision(id)?,
+                upload: ModelUpload::new(assets.model(id)?),
+                budget,
+            })
+        });
+        let Some(mut half) = half else {
+            return true;
+        };
+        half.budget = budget;
+        let own = half.id == id;
+        let current = assets.revision(half.id) == Some(half.revision);
+        let Some(model) = assets.model(half.id).filter(|_| current) else {
+            // Replaced or unloaded. The next call begins anew.
+            return false;
+        };
+        let uploads = AssetUploads::new(gpu, &self.asset_upload_budget);
+        let started = Instant::now();
+        let ended = loop {
+            if !half.upload.can_go_on(model) {
+                return own;
+            }
+            let meshes = half.upload.has_textures(model).then(|| mesh_bytes(model));
+            let spent = self.model_upload_bytes;
+            if spent > 0 && (spent >= budget || meshes.is_some_and(|bytes| spent + bytes > budget))
+            {
+                self.half_model = Some(half);
+                break None;
+            }
+            if let Some(bytes) = meshes {
+                self.model_upload_bytes += bytes;
+                let style = self.custom.get(&half.id.0).copied().unwrap_or_default();
+                let HalfModel {
+                    id,
+                    revision,
+                    upload,
+                    ..
+                } = half;
+                let model = upload.finish(&uploads, model, style, &self.programs, &self.defaults);
+                break Some((id, revision, model));
+            }
+            match half.upload.step(&uploads, model) {
+                Ok((bytes, done)) => {
+                    self.model_upload_bytes += bytes;
+                    if let Some(texture) = done {
+                        let lit = crate::gi::reads(model, texture);
+                        self.texture_uploads
+                            .push((half.id, half.revision, texture, lit));
+                    }
+                }
+                Err(error) => break Some((half.id, half.revision, Err(error))),
+            }
+        };
+        self.model_upload_ms += started.elapsed().as_secs_f64() * 1_000.0;
+        let Some((id, revision, model)) = ended else {
+            return false;
+        };
+        self.end_upload(id, revision, model);
+        own
+    }
+
+    /// Goes on with a half-uploaded model before anything else of this frame uploads. Otherwise
+    /// small uploads in every frame could keep its meshes, which need room in one frame, and all
+    /// models behind it waiting without end. It also ends the upload of a model that nothing
+    /// asks for any more. Without one, a model that was put off has its turn, for the same reason.
+    fn continue_half_model(&mut self, gpu: &GpuCx<'_>, assets: &Assets) {
+        if let Some(half) = &self.half_model {
+            let (id, budget) = (half.id, half.budget);
+            let budget = self.draw_upload_budget.unwrap_or(budget);
+            self.upload_in_steps(gpu, assets, id, budget);
+        } else if let Some(id) = self.put_off.take()
+            && let Err(error) = self.prepare_model(gpu, assets, id)
+        {
+            log::warn!("model {}: {error}", id.0);
+        }
+    }
+
     /// Uploads models from the front of `queue` that nothing has drawn yet, until about `budget`
-    /// bytes were uploaded, counting those the last encode uploaded for its draws. A model is
-    /// uploaded whole, so one larger than the budget has a call to itself. Models still loading
+    /// bytes were uploaded, counting those the last encode uploaded for its draws. A model above
+    /// the budget goes over several calls: its textures in steps of up to 4 MiB, then its meshes
+    /// in one piece. Another one without room goes first in the next encode. Models still loading
     /// stay queued. Uploaded, failed and unloaded ones leave.
     pub fn upload_ahead(
         &mut self,
@@ -2381,7 +2671,16 @@ impl Renderer {
                 queue.push_back(id);
                 continue;
             };
-            if self.over_upload_budget(model, budget) {
+            if self.goes_in_steps(assets, id, budget) {
+                let ended = self.upload_in_steps(gpu, assets, id, budget);
+                // Without a frame to go with, nothing else would free the waiting copies.
+                gpu.queue.submit([]);
+                if !ended {
+                    queue.push_front(id);
+                    break;
+                }
+            } else if self.over_upload_budget(model, budget) {
+                self.put_off = Some(id);
                 queue.push_front(id);
                 break;
             }
@@ -2396,11 +2695,15 @@ impl Renderer {
     }
 
     /// Limits the bytes of models that the main view's draws upload in one frame. A draw whose
-    /// model no longer fits is left out until a later frame has room; at least one model uploads
-    /// each frame. Without a limit, the default, a frame uploads everything it draws.
+    /// model no longer fits is left out until a later frame has room. A model above the limit and
+    /// above 4 MiB uploads over several frames and is drawn once it is complete. Without a limit,
+    /// the default, a frame uploads everything it draws. A model published again before all of it
+    /// was uploaded goes at once too.
     ///
     /// Static worlds, render targets and new revisions of a model that is already drawn upload
-    /// at once: a target can be drawn a single time, and a drawn model must not vanish.
+    /// at once: a target can be drawn a single time, and a drawn model must not vanish. With a
+    /// limit, the main view shows the models that arrive for a static world every 100 ms, and at
+    /// once when none is missing any more.
     pub fn set_draw_upload_budget(&mut self, bytes: Option<usize>) {
         self.draw_upload_budget = bytes;
     }
@@ -2410,14 +2713,19 @@ impl Renderer {
         spent > 0 && (spent >= budget || spent + upload_bytes(model, self.texture_caps) > budget)
     }
 
-    /// Whether a draw of this model waits for a later frame to upload it.
-    fn upload_waits(&self, assets: &Assets, id: ModelId) -> bool {
+    /// Whether a draw of this model waits for a later frame to upload it. One that goes over
+    /// several frames goes on here.
+    fn upload_waits(&mut self, gpu: &GpuCx<'_>, assets: &Assets, id: ModelId) -> bool {
         let Some(budget) = self.draw_upload_budget.filter(|_| !self.warming) else {
             return false;
         };
-        !self.models.contains_key(&id.0)
-            && assets.model_complete(id)
-            && !assets.pixels_released(id)
+        if self.models.contains_key(&id.0) || !assets.model_complete(id) {
+            return false;
+        }
+        if self.goes_in_steps(assets, id, budget) {
+            return !self.upload_in_steps(gpu, assets, id, budget);
+        }
+        !assets.pixels_released(id)
             && assets
                 .model(id)
                 .is_some_and(|model| self.over_upload_budget(model, budget))
@@ -2739,7 +3047,7 @@ impl Renderer {
 
     /// Applies queued streamed events until the frame's upload or decode budget is spent.
     /// The next mip can cross the budget, which lets large authored mips make progress.
-    fn pump_stream(&mut self, gpu: &GpuCx<'_>) {
+    fn pump_stream(&mut self, gpu: &GpuCx<'_>, assets: &Assets) {
         // Behind a warm-up `prepare_later` and `finish_drawn` do this.
         let waits = cfg!(not(target_arch = "wasm32")) && self.pending_warmup.is_some();
         if !waits && !self.pending_programs.is_empty() {
@@ -2749,6 +3057,16 @@ impl Renderer {
         #[cfg(all(debug_assertions, feature = "dev", not(target_arch = "wasm32")))]
         self.poll_shaders(gpu);
         while let Some(event) = self.stream_deferred.front() {
+            // Generated geometry can replace a stream without an unload. Even at zero
+            // decode budget, its old mips must let later geometry through.
+            if let Some((id, revision)) = stream_revision(event)
+                && assets
+                    .revision(id)
+                    .is_some_and(|current| current > revision)
+            {
+                self.stream_deferred.pop_front();
+                continue;
+            }
             if matches!(event, AssetEvent::MipReady { .. }) && self.stream_budget_spent() {
                 break;
             }
@@ -2800,6 +3118,11 @@ impl Renderer {
             .append(&mut previous.requested_reloads);
         self.reload_attempts.append(&mut previous.reload_attempts);
         self.uploads.append(&mut previous.uploads);
+        self.texture_uploads.append(&mut previous.texture_uploads);
+        if self.half_model.is_none() {
+            self.half_model = previous.half_model.take();
+        }
+        self.restarted.append(&mut previous.restarted);
         // Queued events keep their order; the revision filters drop any that are now stale.
         for event in previous.stream_deferred.drain(..).rev() {
             self.stream_deferred.push_front(event);
@@ -2811,13 +3134,24 @@ impl Renderer {
     /// makes the buffers again, and only effects that build up over frames, such as temporal
     /// anti-aliasing, start over. Records and submits nothing. Call it between frames.
     pub fn release_view_memory(&mut self, device: &Device) {
+        let before = self.view_textures();
         self.targets = None;
+        self.replace_view(before);
         if self.local_depth.texture().width() > 1 {
-            self.local_depth = local_shadow_atlas(device, [1; 2], self.format.shadow);
+            let empty = local_shadow_atlas(device, [1; 2], self.format.shadow);
+            let atlas = std::mem::replace(&mut self.local_depth, empty);
+            self.replace(|| vec![atlas.texture().clone()]);
         }
     }
 
     fn discard_unloaded(&mut self, assets: &Assets) {
+        self.restarted.retain(|&id| assets.revision(id).is_some());
+        let replaced = |half: &mut HalfModel| assets.revision(half.id) != Some(half.revision);
+        if let Some(half) = self.half_model.take_if(replaced)
+            && assets.revision(half.id).is_some()
+        {
+            self.restarted.push(half.id);
+        }
         let epoch = assets.unload_epoch();
         if self.asset_unload_epoch == epoch {
             return;
@@ -2842,11 +3176,8 @@ impl Renderer {
             .retain(|&id, revision| !unloaded(id, *revision));
         self.reload_requests
             .retain(|id| self.requested_reloads.contains_key(&id.0));
-        self.stream_deferred.retain(|event| match event {
-            AssetEvent::GeometryReady { id, revision, .. }
-            | AssetEvent::MipReady { id, revision, .. }
-            | AssetEvent::Ready { id, revision } => !unloaded(id.0, *revision),
-            _ => true,
+        self.stream_deferred.retain(|event| {
+            stream_revision(event).is_none_or(|(id, revision)| !unloaded(id.0, revision))
         });
     }
 
@@ -2923,6 +3254,18 @@ impl Renderer {
     /// Drained in place so the queue keeps its capacity between frames.
     pub fn take_uploads(&mut self) -> std::vec::Drain<'_, (ModelId, u64)> {
         self.uploads.drain(..)
+    }
+
+    /// Textures, by model, revision and index, that an upload over several frames has completed
+    /// since the last call. Their pixels can go before the rest of the model is uploaded:
+    /// [`Assets::release_texture`]. Those that real-time lighting reads are left out while it is
+    /// on, so they stay until the model is complete.
+    pub fn take_texture_uploads(&mut self) -> impl Iterator<Item = (ModelId, u64, u32)> + '_ {
+        let lighting = self.gi.iter().any(Option::is_some);
+        self.texture_uploads
+            .drain(..)
+            .filter(move |&(.., lit)| !(lighting && lit))
+            .map(|(id, revision, texture, _)| (id, revision, texture))
     }
 
     /// Released models this renderer could not upload, collected while preparing
@@ -3017,6 +3360,7 @@ impl Renderer {
         self.target_pass(target)?;
         validate_target_size(gpu.device, size)?;
         if target.size() != size {
+            self.rest_target(target);
             target.attachments = PreviewAttachments::new(gpu.device, self, size);
         }
         Ok(())
@@ -3069,7 +3413,8 @@ impl Renderer {
         let prep = Instant::now();
         if !self.warming {
             self.discard_unloaded(main.assets);
-            self.pump_stream(gpu);
+            self.continue_half_model(gpu, main.assets);
+            self.pump_stream(gpu, main.assets);
         }
         self.palette_upload_bytes = self.upload_shared_palette(gpu, main.frame.palettes);
         stats.record_cpu(FrameStage::Prep, prep.elapsed());
@@ -3286,20 +3631,28 @@ impl Renderer {
                 ..Default::default()
             };
             let mut render = stats.begin_pass(encoder, &desc, FrameStage::Opaque);
-            if frame.scene.sky.is_some()
-                && let Some((_, sky)) = &target.sky
-            {
+            let sky = target
+                .sky
+                .as_ref()
+                .filter(|_| frame.scene.sky.is_some())
+                .map(|(_, sky)| sky);
+            let sky_last = self.sky_last();
+            if !sky_last && let Some(sky) = sky {
                 sky.draw(&mut render);
             }
             render.set_bind_group(0, &groups[0], &[]);
             render.set_bind_group(2, &pass.samples, &[]);
-            self.draw_view(
+            let draws = self.draw_view(
                 &mut render,
                 MaterialPhase::Opaque,
                 &target.instances,
                 DrawView::Target(gpu.device, target),
                 gpu.cache,
-            )
+            );
+            if sky_last && let Some(sky) = sky {
+                sky.draw(&mut render);
+            }
+            draws
         };
         self.post
             .target_environment(gpu.queue, &work.post_params, frame.scene.environment);
@@ -3409,7 +3762,8 @@ impl Renderer {
         let prep = Instant::now();
         if !self.warming {
             self.discard_unloaded(assets);
-            self.pump_stream(gpu);
+            self.continue_half_model(gpu, assets);
+            self.pump_stream(gpu, assets);
         }
         self.palette_upload_bytes = self.upload_shared_palette(gpu, frame.palettes);
         stats.record_cpu(FrameStage::Prep, prep.elapsed());
@@ -3451,6 +3805,7 @@ impl Renderer {
         if next == old {
             return;
         }
+        let before = self.view_textures();
         self.environment.active = next;
         if next.ao != old.ao || next.grid != old.grid {
             self.reset_camera_history();
@@ -3552,6 +3907,7 @@ impl Renderer {
             timings.active[9] = next.ao.is_some();
             timings.active[10] = next.ao.is_some();
         }
+        self.replace_view(before);
     }
 
     fn encode_main(
@@ -3601,7 +3957,9 @@ impl Renderer {
             if let Some(fog) = &mut self.fog {
                 fog.reset();
             }
+            let before = self.view_textures();
             self.targets = Some(Targets::new(gpu.device, self, size));
+            self.replace_view(before);
             self.ao_previous.2 = 0;
         }
 
@@ -3626,26 +3984,17 @@ impl Renderer {
         if let Some(timings) = &mut self.timings {
             timings.active[12] = active;
         }
-        let jitter = if active && effects.taa && !velocity::GL {
+        let stable_projection = frame.view_projection;
+        let mut resolved = frame.with_camera(&self.inputs);
+        if active && effects.taa && !velocity::GL {
             let targets = self.targets.as_ref().unwrap();
-            velocity::jitter(
+            let jitter = velocity::jitter(
                 targets.lens.lock().unwrap().as_ref().map_or(0, |l| l.index),
                 size,
-            )
-        } else {
-            Mat4::IDENTITY
-        };
-        let stable_projection = frame.view_projection;
-        let adjusted;
-        let frame = if active && effects.taa && !velocity::GL {
-            adjusted = FrameGpu {
-                view_projection: jitter * frame.view_projection,
-                ..*frame
-            };
-            &adjusted
-        } else {
-            frame
-        };
+            );
+            resolved.view_projection = jitter * stable_projection;
+        }
+        let frame = &resolved;
         self.prepare_instances(gpu, frame, assets, None, stats, stable_projection)?;
         let sun = self.view_lighting(frame.scene, None).sun;
         let mut vfx_prep = std::time::Duration::ZERO;
@@ -3678,7 +4027,7 @@ impl Renderer {
                         scene_depth: &targets.scene_depth,
                         vfx_capture_depth: self.format.capture_vfx.then_some(self.format.shadow),
                         size,
-                        view: self.frame_view(frame),
+                        view: frame.view,
                     },
                 );
                 vfx_prep = start.elapsed();
@@ -3714,29 +4063,53 @@ impl Renderer {
             instance_bytes: upload_instances(gpu, &mut self.instances, &self.instance_data),
         });
         let preset = self.preset();
+        let gi_offset = (self.uniforms.frame_offset(0) + std::mem::offset_of!(Uniforms, gi)) as u64;
         if (preset == Preset::Mobile || cfg!(all(target_arch = "wasm32", feature = "webgl2")))
             && let Some(bake) = &frame.scene.gi_bake
         {
-            bake.upload(
-                gpu.queue,
-                &self.uniforms.buffer,
-                (self.uniforms.frame_offset(0) + std::mem::offset_of!(Uniforms, gi)) as u64,
+            bake.upload(gpu.queue, &self.uniforms.buffer, gi_offset);
+        }
+        // Scene input the grids cannot use is left out. It must not end the frame.
+        let grids = crate::gi::grids(frame.scene);
+        let solids = crate::gi::usable_solids(&frame.scene.gi_solids);
+        let left_out = frame.scene.gi_solids.len() - solids.len();
+        if grids[0].is_some() && left_out > 0 && !std::mem::replace(&mut self.gi_warned[1], true) {
+            log::warn!(
+                "{left_out} GI boxes are left out: expected up to {} finite ones with positive \
+                 extents and linear albedo in 0..1",
+                crate::gi::MAX_SOLIDS
             );
         }
-        for (slot, settings) in crate::gi::grids(frame.scene).into_iter().enumerate() {
-            if let Some((volume, debug)) = settings.filter(|(v, _)| v.budget_us > 0) {
+        let mut primary_encoded = false;
+        for (slot, settings) in grids.into_iter().enumerate() {
+            if let Some((wanted, debug)) = settings.filter(|(v, _)| v.budget_us > 0) {
+                let mut capture = frame.scene.gi_capture.as_ref().filter(|_| slot == 0);
+                let mut far = slot == 1 && frame.scene.gi_secondary.is_none();
+                if let Err(error) = wanted.validate() {
+                    // The cached volume keeps its role in the lighting blend.
+                    far = self.gi[slot].as_ref().is_some_and(|gi| gi.far);
+                    if !std::mem::replace(&mut self.gi_warned[0], true) {
+                        log::warn!("{error}, the last valid one stays: {wanted:?}");
+                    }
+                    // A bake of another region than the one asked for would mislead.
+                    if let Some(request) = capture.take() {
+                        let _ = request.set(Err(error));
+                    }
+                }
+                let before = self.gi[slot].as_ref().map(|gi| gi.volume);
+                let Some(volume) = crate::gi::usable_volume(wanted, before) else {
+                    continue;
+                };
                 let high_gi = preset == Preset::High;
                 if self.gi[slot].is_none() {
-                    self.gi[slot] =
-                        crate::gi::Gi::new(gpu, preset, volume, &frame.scene.gi_solids)?;
+                    self.gi[slot] = crate::gi::Gi::new(gpu, preset, volume, &solids)?;
                 }
                 if let Some(gi) = &mut self.gi[slot] {
-                    volume.validate()?;
                     gi.secondary = slot == 1;
-                    gi.far = slot == 1 && frame.scene.gi_secondary.is_none();
+                    gi.far = far;
                     gi.volume = volume;
                     // Explicit bakes cover every slot even at the smallest live budget.
-                    if slot == 0 && frame.scene.gi_capture.is_some() {
+                    if capture.is_some() {
                         gi.volume.budget_us = u32::MAX;
                     }
                     gi.sky = frame.scene.gi_sky;
@@ -3745,7 +4118,7 @@ impl Renderer {
                         0 => 32,
                         r => r,
                     };
-                    gi.set_solids(&frame.scene.gi_solids)?;
+                    gi.set_solids(&solids)?;
                     gi.debug = debug;
                     gi.sync(frame.scene, assets, gi_view.eye, gpu.queue);
                     // Match the selected order of the cone and penumbra uniforms.
@@ -3760,24 +4133,21 @@ impl Renderer {
                         *light = frame.scene.lights[self.local.selected[i]];
                         light.intensity *= self.local.strengths[i];
                     }
-                    gi.encode(
+                    let encoded = gi.encode(
                         gpu.queue,
                         encoder,
                         &gi_view,
                         &lights[..count],
-                        &self.uniforms.buffer,
-                        (self.uniforms.frame_offset(0)
-                            + std::mem::offset_of!(Uniforms, gi)
-                            + slot * crate::gi::WORDS * 16) as u64,
+                        (&self.uniforms.buffer, gi_offset),
+                        primary_encoded,
                     );
-                    if slot == 0
-                        && let Some(request) = &frame.scene.gi_capture
-                    {
+                    if slot == 0 {
+                        primary_encoded = encoded;
+                    }
+                    if let Some(request) = capture {
                         gi.capture(gpu.device, encoder, request.clone());
                     }
-                } else if slot == 0
-                    && let Some(request) = &frame.scene.gi_capture
-                {
+                } else if let Some(request) = capture {
                     let _ = request.set(Err("Bake on a compute-capable preview".into()));
                 }
             } else {
@@ -3806,7 +4176,8 @@ impl Renderer {
         if recording && self.timings.is_none() {
             self.timings = Timings::new(gpu.device, false, false, false, false);
         }
-        // An empty pass still loads and stores the multisampled colour and depth.
+        // A pass timer covers a whole pass, so while passes are timed each step keeps its own.
+        let separate = recording || self.explicit_timings;
         let outlined = self.draws.iter().any(|draw| {
             matches!(
                 draw.phase,
@@ -3814,7 +4185,10 @@ impl Renderer {
             )
         });
         if let Some(t) = &mut self.timings {
-            t.outlined = outlined;
+            // A debug view leaves the last times as they are.
+            if normal_frame {
+                *t.used.get_mut() = 0;
+            }
             t.limit = match preset {
                 Preset::Mobile => 2,
                 Preset::Medium => 3,
@@ -3968,7 +4342,11 @@ impl Renderer {
             });
             targets.diffusion = Some(crate::post::Diffusion::new(ctx.device, size, pipelines));
         }
-        targets.diffusion.take_if(|sss| !sss.in_use(diffuse));
+        if let Some(idle) = targets.diffusion.take_if(|sss| !sss.in_use(diffuse))
+            && let Some(replaced) = &mut self.replaced
+        {
+            replaced.extend(idle.views().map(|view| view.texture().clone()));
+        }
         if diffuse
             && let Some(sss) = &mut targets.diffusion
             && sss.inputs.is_none()
@@ -4050,35 +4428,100 @@ impl Renderer {
             pass.set_bind_group(0, &self.frame_groups[0], &[]);
             total_draws += self.draw(gpu.cache, &mut pass, MaterialPhase::DepthNormals);
         }
+        let bloom = self.bloom.as_ref().zip(targets.bloom.as_ref());
+        // Bloom reads the picture without the last jobs.
+        let split = self
+            .post
+            .highlights
+            .overlay_queue
+            .filter(|_| bloom.is_some())
+            .map_or(self.transparent.len(), |queue| {
+                self.transparent.partition_point(|job| job.queue < queue)
+            });
+        let (early, late) = self.transparent.split_at(split);
+        let mut snapshot = vfx
+            .filter(|_| normal_frame)
+            .and_then(|contributor| contributor.opaque_snapshot());
+        let foggy = !self.warming
+            && !self.environment.skip_fog(frame.scene)
+            && self.fog.is_some()
+            && targets.fog.is_some();
+        // The copy costs a pass, and it keeps outlines and transparent parts out of the opaque one.
+        // A debug view has no jobs of its own: the list is that of an older frame's draws.
+        let depth_read = normal_frame
+            && (self.warming
+                || foggy
+                || ao.is_some()
+                || self.reflections.is_some()
+                || active
+                || targets.mask.is_some()
+                || vfx.is_some_and(|contributor| contributor.reads_scene_depth())
+                || ui.is_some_and(|contributor| contributor.reads_scene_depth())
+                || self
+                    .transparent
+                    .iter()
+                    .any(|job| self.reads_scene_depth(job)));
+        // With nothing in between, the opaque pass draws the scene to its end and resolves it.
+        let finished = !separate
+            && normal_frame
+            && ao.is_none()
+            && diffusion.is_none()
+            && self.reflections.is_none()
+            && snapshot.is_none()
+            && !foggy
+            && (!depth_read || (!outlined && early.is_empty()));
+        let encoded = finished && !depth_read;
+        if encoded && let Some(contributor) = vfx {
+            contributor.before_transparents(encoder);
+        }
         {
+            let mut color = attachment(
+                targets.draw_color(),
+                targets
+                    .msaa
+                    .as_ref()
+                    .and_then(|_| ao.and_then(|(_, t)| Ssao::resolve(t)))
+                    .or_else(|| diffusion.map(|_| &targets.color))
+                    .or_else(|| targets.resolve().filter(|_| finished)),
+                LoadOp::Clear(if normal_frame {
+                    frame.scene.clear_override.unwrap_or(self.clear)
+                } else {
+                    Color::BLACK
+                }),
+            );
+            let mut depth = targets.depth(true);
+            if finished && late.is_empty() {
+                if targets.msaa.is_some()
+                    && let Some(color) = &mut color
+                {
+                    color.ops.store = StoreOp::Discard;
+                }
+                // Dropping only one of the two costs a pass that clears it again.
+                if !depth_read {
+                    if let Some(ops) = &mut depth.depth_ops {
+                        ops.store = StoreOp::Discard;
+                    }
+                    if let Some(ops) = &mut depth.stencil_ops {
+                        ops.store = StoreOp::Discard;
+                    }
+                }
+            }
             let desc = RenderPassDescriptor {
                 label: Some("opaque"),
-                color_attachments: &[attachment(
-                    targets.draw_color(),
-                    targets
-                        .msaa
-                        .as_ref()
-                        .and_then(|_| ao.and_then(|(_, t)| Ssao::resolve(t)))
-                        .or_else(|| diffusion.map(|_| &targets.color)),
-                    LoadOp::Clear(if normal_frame {
-                        frame.scene.clear_override.unwrap_or(self.clear)
-                    } else {
-                        Color::BLACK
-                    }),
-                )],
-                depth_stencil_attachment: Some(targets.depth(true)),
+                color_attachments: &[color],
+                depth_stencil_attachment: Some(depth),
                 timestamp_writes: timing(1),
                 ..Default::default()
             };
             let mut pass = stats.begin_pass(encoder, &desc, FrameStage::Opaque);
             clip_scene(&mut pass, size);
-            if normal_frame
-                && frame.scene.sky.is_some()
-                && !frame.scene.sky_reflections_only
-                && let Some(sky) = &self.sky
-            {
+            let sky = self.sky.as_ref().filter(|_| {
+                normal_frame && frame.scene.sky.is_some() && !frame.scene.sky_reflections_only
+            });
+            total_draws += usize::from(sky.is_some());
+            let sky_last = self.sky_last();
+            if !sky_last && let Some(sky) = sky {
                 sky.draw(&mut pass);
-                total_draws += 1;
             }
             pass.set_bind_group(0, &self.frame_groups[0], &[]);
             pass.set_bind_group(2, &targets.samples, &[]);
@@ -4093,6 +4536,15 @@ impl Renderer {
                 },
                 gpu.cache,
             );
+            if sky_last && let Some(sky) = sky {
+                sky.draw(&mut pass);
+            }
+            if finished && outlined {
+                total_draws += self.draw_outlines(&mut pass, targets, gpu.cache);
+            }
+            if finished {
+                total_draws += self.draw_transparents(early, &mut pass, targets, vfx, gpu.cache);
+            }
         }
         if let Some(sss) = diffusion {
             let [bind, vertical_bind] = sss.inputs.as_ref().expect("diffusion inputs");
@@ -4125,7 +4577,7 @@ impl Renderer {
             pass.draw(0..3, 0..1);
             total_draws += 1;
         }
-        if normal_frame || ao.is_some() {
+        if (normal_frame && depth_read) || ao.is_some() {
             blit(
                 encoder,
                 "scene depth copy",
@@ -4152,11 +4604,20 @@ impl Renderer {
                         self.ao_previous.2.wrapping_add(1),
                     );
                 }
-                ssao.composite(encoder, ao_targets, targets.draw_color(), timing(10), stats);
                 total_draws += 2;
             }
         }
         if !normal_frame {
+            if let Some((ssao, ao_targets)) = ao {
+                let desc = RenderPassDescriptor {
+                    label: Some("debug view occlusion"),
+                    color_attachments: &[attachment(targets.draw_color(), None, LoadOp::Load)],
+                    depth_stencil_attachment: Some(targets.unread_depth()),
+                    ..Default::default()
+                };
+                let mut pass = stats.begin_pass(encoder, &desc, FrameStage::Post);
+                ssao.draw(&mut pass, ao_targets);
+            }
             if let Some(resolve) = targets.resolve() {
                 stats.begin_pass(
                     encoder,
@@ -4187,25 +4648,7 @@ impl Renderer {
             );
             return Ok(total_draws + 1);
         }
-        if outlined {
-            let desc = RenderPassDescriptor {
-                label: Some("outline and silhouette"),
-                color_attachments: &[attachment(targets.draw_color(), None, LoadOp::Load)],
-                depth_stencil_attachment: Some(targets.depth(false)),
-                timestamp_writes: timing(3),
-                ..Default::default()
-            };
-            let mut pass = stats.begin_pass(encoder, &desc, FrameStage::Opaque);
-            clip_scene(&mut pass, size);
-            pass.set_bind_group(0, &self.frame_groups[0], &[]);
-            pass.set_bind_group(2, &targets.samples, &[]);
-            total_draws += self.draw(gpu.cache, &mut pass, MaterialPhase::Outline);
-            total_draws += self.draw(gpu.cache, &mut pass, MaterialPhase::Silhouette);
-        }
-        if !self.warming
-            && !self.environment.skip_fog(frame.scene)
-            && let Some((fog, inputs)) = self.fog.as_mut().zip(targets.fog.as_ref())
-        {
+        if foggy && let Some((fog, inputs)) = self.fog.as_mut().zip(targets.fog.as_ref()) {
             let hazy = frame.scene.sky.is_some() && !frame.scene.sky_reflections_only;
             let previous = self
                 .environment
@@ -4221,114 +4664,142 @@ impl Renderer {
                         fog.swap_medium((density, ambient))
                     }
                 });
-            fog.encode(
-                gpu.queue,
-                encoder,
-                inputs,
-                targets.draw_color(),
-                frame.view_projection,
-                stats,
-            );
+            fog.prepare(gpu.queue, encoder, inputs, frame.view_projection);
             if let Some(medium) = previous {
                 fog.swap_medium(medium);
             }
-            total_draws += 1;
         }
-        if normal_frame && let Some(snapshot) = vfx.and_then(|v| v.opaque_snapshot()) {
-            if let Some(msaa) = targets.msaa.as_ref() {
-                drop(encoder.begin_render_pass(&RenderPassDescriptor {
-                    label: Some("resolve opaque colour for refraction"),
-                    color_attachments: &[attachment(msaa, Some(snapshot), LoadOp::Load)],
-                    ..Default::default()
-                }));
+        // What is drawn over the opaque picture shares a pass. Transparent parts need their own
+        // when something copies the picture without them.
+        let steps =
+            [ao.is_some(), outlined, foggy, !early.is_empty()].map(|step| step && !finished);
+        let ends: &[usize] = if separate {
+            &[1, 2, 3, 4]
+        } else if snapshot.is_some() {
+            &[3, 4]
+        } else {
+            &[4]
+        };
+        let mut start = 0;
+        for &end in ends {
+            let covers = |step: usize| (start..end).contains(&step) && steps[step];
+            let [occlusion, outlines, fog, jobs] = [0, 1, 2, 3].map(covers);
+            start = end;
+            let last = end == steps.len();
+            if last {
+                if let Some(snapshot) = snapshot.take() {
+                    if let Some(msaa) = targets.msaa.as_ref() {
+                        let desc = RenderPassDescriptor {
+                            label: Some("resolve opaque colour for refraction"),
+                            color_attachments: &[attachment(msaa, Some(snapshot), LoadOp::Load)],
+                            timestamp_writes: timing(14),
+                            ..Default::default()
+                        };
+                        drop(stats.begin_pass(encoder, &desc, FrameStage::Opaque));
+                    } else {
+                        encoder.copy_texture_to_texture(
+                            targets.color.texture().as_image_copy(),
+                            snapshot.texture().as_image_copy(),
+                            Extent3d {
+                                width: size[0],
+                                height: size[1],
+                                depth_or_array_layers: 1,
+                            },
+                        );
+                    }
+                }
+                if !encoded && let Some(contributor) = vfx {
+                    contributor.before_transparents(encoder);
+                }
+            }
+            let drawn = occlusion || outlines || fog || jobs;
+            // Without anything to draw a pass is there only to resolve the samples.
+            if !drawn && (!last || finished || targets.msaa.is_none()) {
+                continue;
+            }
+            let resolve = if last {
+                targets.resolve()
+            } else if end == 3 && targets.msaa.is_some() {
+                snapshot.take()
             } else {
-                encoder.copy_texture_to_texture(
-                    targets.color.texture().as_image_copy(),
-                    snapshot.texture().as_image_copy(),
-                    Extent3d {
-                        width: size[0],
-                        height: size[1],
-                        depth_or_array_layers: 1,
-                    },
-                );
-            }
-        }
-        if let Some(contributor) = vfx {
-            contributor.before_transparents(encoder);
-        }
-        let bloom = self.bloom.as_ref().zip(targets.bloom.as_ref());
-        let split = self
-            .post
-            .highlights
-            .overlay_queue
-            .filter(|_| bloom.is_some())
-            .map_or(self.transparent.len(), |queue| {
-                self.transparent.partition_point(|job| job.queue < queue)
-            });
-        for (index, jobs) in [&self.transparent[..split], &self.transparent[split..]]
-            .into_iter()
-            .enumerate()
-        {
-            if index == 1 {
-                if let Some((filter, inputs)) = bloom {
-                    total_draws += filter.encode(encoder, inputs, timing(7), stats);
-                }
-                if jobs.is_empty() {
-                    break;
-                }
-            }
-            let mut color = attachment(targets.draw_color(), targets.resolve(), LoadOp::Load);
-            let mut depth = targets.depth(false);
+                None
+            };
+            let mut color = attachment(targets.draw_color(), resolve, LoadOp::Load);
+            let mut depth = if outlines || jobs {
+                targets.depth(false)
+            } else {
+                targets.unread_depth()
+            };
             // Later passes read the resolved colour and the encoded depth, so the last use of
             // the attachments themselves need not write them back to memory.
-            if index == 1 || split == self.transparent.len() {
-                if targets.msaa.is_some()
-                    && let Some(color) = &mut color
-                {
-                    color.ops.store = StoreOp::Discard;
-                }
-                if let Some(ops) = &mut depth.depth_ops {
-                    ops.store = StoreOp::Discard;
-                }
-                if let Some(ops) = &mut depth.stencil_ops {
-                    ops.store = StoreOp::Discard;
-                }
+            if last && late.is_empty() {
+                targets.drop_samples(&mut color, &mut depth);
             }
+            let (stage, slot) = match [occlusion, outlines, fog] {
+                [true, ..] => (FrameStage::Post, 10),
+                [_, true, _] => (FrameStage::Opaque, 3),
+                [_, _, true] => (FrameStage::Post, 13),
+                _ => (FrameStage::Transparent, 4),
+            };
             let desc = RenderPassDescriptor {
-                label: Some("transparents and resolve"),
+                label: Some(match (separate, stage) {
+                    (false, _) => "effects, transparents and resolve",
+                    (_, FrameStage::Transparent) => "transparents and resolve",
+                    (_, FrameStage::Opaque) => "outline and silhouette",
+                    _ if occlusion => "occlusion",
+                    _ => "fog",
+                }),
+                color_attachments: &[color],
+                depth_stencil_attachment: drawn.then_some(depth),
+                timestamp_writes: timing(slot),
+                ..Default::default()
+            };
+            let mut pass = stats.begin_pass(encoder, &desc, stage);
+            // Occlusion and fog cover the whole target, the scene keeps to its viewport.
+            let whole = |pass: &mut crate::pipeline_stats::FramePass<'_, '_>| {
+                if frame.scene.viewport_clip.is_some() {
+                    pass.set_scissor_rect(0, 0, size[0], size[1]);
+                }
+            };
+            if occlusion && let Some((ssao, ao_targets)) = ao {
+                ssao.draw(&mut pass, ao_targets);
+            }
+            if outlines {
+                pass.stage(FrameStage::Opaque);
+                clip_scene(&mut pass, size);
+                total_draws += self.draw_outlines(&mut pass, targets, gpu.cache);
+                whole(&mut pass);
+            }
+            if fog && let Some((fog, inputs)) = self.fog.as_ref().zip(targets.fog.as_ref()) {
+                pass.stage(FrameStage::Post);
+                fog.draw(&mut pass, inputs);
+                total_draws += 1;
+            }
+            if jobs {
+                clip_scene(&mut pass, size);
+                total_draws += self.draw_transparents(early, &mut pass, targets, vfx, gpu.cache);
+            }
+        }
+        if let Some((filter, inputs)) = bloom {
+            total_draws += filter.encode(encoder, inputs, timing(7), stats);
+        }
+        if !late.is_empty() {
+            let mut color = attachment(targets.draw_color(), targets.resolve(), LoadOp::Load);
+            let mut depth = targets.depth(false);
+            targets.drop_samples(&mut color, &mut depth);
+            let desc = RenderPassDescriptor {
+                label: Some("transparents after bloom"),
                 color_attachments: &[color],
                 depth_stencil_attachment: Some(depth),
-                timestamp_writes: if index == 0 { timing(4) } else { None },
+                // Timed as the transparent pass if no pass before bloom was.
+                timestamp_writes: (early.is_empty() && targets.msaa.is_none())
+                    .then(|| timing(4))
+                    .flatten(),
                 ..Default::default()
             };
             let mut pass = stats.begin_pass(encoder, &desc, FrameStage::Transparent);
             clip_scene(&mut pass, size);
-            for job in jobs {
-                pass.stage(match job.source {
-                    TransparentSource::Contributor(_) => FrameStage::Vfx,
-                    _ => FrameStage::Transparent,
-                });
-                match job.source {
-                    TransparentSource::SceneMultiply => self.scene_multiply.draw(&mut pass),
-                    TransparentSource::Material(index) => {
-                        pass.set_bind_group(0, &self.frame_groups[0], &[]);
-                        pass.set_bind_group(2, &targets.transparent_samples, &[]);
-                        self.encode_draw(
-                            &mut pass,
-                            &self.draws[index],
-                            &self.instances,
-                            DrawView::Main,
-                            gpu.cache,
-                        );
-                    }
-                    TransparentSource::Contributor(index) => {
-                        if let Some(vfx) = vfx {
-                            vfx.draw_transparent_counted(index, &mut pass);
-                        }
-                    }
-                }
-                total_draws += 1;
-            }
+            total_draws += self.draw_transparents(late, &mut pass, targets, vfx, gpu.cache);
         }
         self.post.area(gpu.queue, frame.scene.arena_ev);
         if !self.warming
@@ -4339,12 +4810,18 @@ impl Renderer {
         let mut lens = targets.lens.lock().unwrap();
         let camera_post = if active {
             if lens.as_ref().is_none_or(|l| l.output != frame.size) {
-                *lens = Some(velocity::Lens::new(self, gpu, targets, frame.size, effects));
+                let next = velocity::Lens::new(self, gpu, targets, frame.size, effects);
+                if let (Some(old), Some(replaced)) = (lens.replace(next), &mut self.replaced) {
+                    replaced.extend(old.textures());
+                }
             }
-            let (group, draws) = lens
+            let (group, draws, poses) = lens
                 .as_mut()
                 .unwrap()
                 .encode(self, gpu, encoder, targets, frame, stats);
+            if let (Some(old), Some(replaced)) = (poses, &mut self.replaced) {
+                replaced.push(old);
+            }
             total_draws += draws;
             Some(group)
         } else {
@@ -4358,10 +4835,9 @@ impl Renderer {
         self.post.update_grain(gpu.queue, frame.time.now);
         let post_group = camera_post.as_ref().unwrap_or(&targets.post);
         // The picture and the overlays share a pass: a phone's GPU would otherwise write the
-        // whole window to memory in between and read it back. Timers need a pass each.
-        let split = recording || self.explicit_timings;
+        // whole window to memory in between and read it back.
         let post_time = timing(5);
-        if split {
+        if separate {
             blit(
                 encoder,
                 "post",
@@ -4374,7 +4850,7 @@ impl Renderer {
         }
         {
             let desc = RenderPassDescriptor {
-                label: Some(if split {
+                label: Some(if separate {
                     "overlays"
                 } else {
                     "post and overlays"
@@ -4382,22 +4858,22 @@ impl Renderer {
                 color_attachments: &[attachment(
                     output,
                     None,
-                    if split {
+                    if separate {
                         LoadOp::Load
                     } else {
                         LoadOp::Clear(Color::BLACK)
                     },
                 )],
-                timestamp_writes: split.then(|| timing(6)).flatten(),
+                timestamp_writes: separate.then(|| timing(6)).flatten(),
                 ..Default::default()
             };
-            let stage = if split {
+            let stage = if separate {
                 FrameStage::Vfx
             } else {
                 FrameStage::Post
             };
             let mut pass = stats.begin_pass(encoder, &desc, stage);
-            if !split {
+            if !separate {
                 pass.set_pipeline(&self.post.pipeline);
                 pass.set_bind_group(0, post_group, &[]);
                 pass.draw(0..3, 0..1);
@@ -4521,7 +4997,7 @@ impl Renderer {
                     }
                     Some([a, b]) => ShadowFrame::fit_box(a, b, light, self.settings),
                     None => {
-                        let view = self.frame_view(frame).unwrap_or(Mat4::IDENTITY);
+                        let view = frame.view.expect("resolved camera");
                         ShadowFrame::fit(frame.view_projection, view, light, self.settings)
                     }
                 }
@@ -4535,28 +5011,8 @@ impl Renderer {
         target: Option<&TargetView>,
     ) -> (Uniforms, ShadowFrame) {
         let inputs = &frame.scene.frame_inputs;
-        let view = target
-            .map(|target| target.view)
-            .or_else(|| self.frame_view(frame))
-            .unwrap_or(Mat4::IDENTITY);
-        let eye = target
-            .map(|target| target.eye)
-            .or(inputs.eye)
-            .or_else(|| {
-                if inputs.view.is_some() {
-                    None
-                } else {
-                    frame.eye
-                }
-            })
-            .or_else(|| {
-                if inputs.view.is_some() || frame.view.is_some() {
-                    None
-                } else {
-                    self.inputs.eye
-                }
-            })
-            .unwrap_or_else(|| view.inverse().w_axis.truncate());
+        let view = frame.view.expect("resolved camera");
+        let eye = frame.eye.expect("resolved camera");
         let (shader_time, vfx_clock, split) = match inputs.clocks.or(self.inputs.clocks) {
             Some([shader, vfx]) => (shader, vfx, split_clock(f64::from(shader))),
             None => {
@@ -4812,15 +5268,6 @@ impl Renderer {
         })
     }
 
-    fn frame_view(&self, frame: &FrameGpu<'_>) -> Option<Mat4> {
-        frame
-            .scene
-            .frame_inputs
-            .view
-            .or(frame.view)
-            .or(self.inputs.view)
-    }
-
     /// CPU copies of draw and instance data, model draw metadata, and deferred asset events.
     pub fn presentation_copy_bytes(&self) -> usize {
         use amper_client_core::vec_bytes;
@@ -4921,9 +5368,8 @@ impl Renderer {
     ) -> Result<(), Error> {
         self.dynamic_jobs.clear();
         self.pose_spheres.clear();
-        let view = target
-            .map(|target| target.view)
-            .or_else(|| self.frame_view(frame));
+        self.nears_far_plane = false;
+        let far = crate::sky::FarPlane::new(frame.view_projection);
         // A preview target has its own camera and no shadows, and warmup draws every pipeline.
         let mut visibility = (!self.warming).then(|| {
             self.occlusion
@@ -4945,7 +5391,10 @@ impl Renderer {
                 &shadow,
                 self.settings,
                 frame.eye,
-                self.draw_distance,
+                // How far an orthographic camera stands says nothing about what it shows.
+                self.draw_distance.filter(|_| {
+                    self.draw_distance_chosen || crate::is_perspective(frame.view_projection)
+                }),
             )
         });
         let mut cascades = if target.is_some() {
@@ -4964,10 +5413,14 @@ impl Renderer {
             }
             cascades += v.faces;
         }
-        let depth_axis = crate::TransparentDraw::depth_axis(frame.view_projection, view);
+        let depth_axis = crate::TransparentDraw::depth_axis(frame.view_projection, frame.view);
         let depth_of = |center: Vec3| depth_axis.dot(center.extend(1.));
         // Billboards turn to the camera of the view being prepared: a preview target's own.
-        let camera = crate::CameraFrame::new(frame.view_projection, view);
+        let camera = crate::CameraFrame::new(
+            frame.view_projection,
+            frame.view.expect("resolved camera"),
+            frame.eye,
+        );
         // Every job takes the next order, built or not, so an order never depends on the view.
         let mut orders = 0;
         for (submission_slot, &submission) in frame.scene.instances.iter().enumerate() {
@@ -4987,7 +5440,7 @@ impl Renderer {
             let (model, variant) = match resident {
                 Some(model) => (model, None),
                 None => {
-                    if target.is_none() && self.upload_waits(assets, submission.model) {
+                    if target.is_none() && self.upload_waits(gpu, assets, submission.model) {
                         continue;
                     }
                     if !self.prepare_model(gpu, assets, submission.model)? {
@@ -5079,6 +5532,11 @@ impl Renderer {
                             if !reaches_a_view(&clearance, program.reach, cascades) {
                                 continue;
                             }
+                            if !self.nears_far_plane {
+                                self.nears_far_plane = clearance[0] + program.reach[0] >= 0.
+                                    && far.touches_sphere(center, radius + program.reach[0])
+                                    && program.draws_opaque();
+                            }
                             clearance
                         }
                         None => [f32::INFINITY; VIEWS],
@@ -5166,8 +5624,23 @@ impl Renderer {
             }
             None => None,
         };
+        // Release this view's buffers before a smaller world can inherit them.
+        if let Some(last) = self.world_jobs.world
+            && self.worlds.get(last).is_none_or(Option::is_none)
+        {
+            self.world_jobs = WorldJobs::default();
+            self.world_instances = buffer(
+                gpu.device,
+                "world instances",
+                size_of::<Instance>() as u64,
+                BufferUsages::VERTEX,
+            );
+        }
         if let Some(world) = world {
-            self.resolve_world(gpu, assets, world, stats)?;
+            // A target can be drawn a single time, and a renderer without a budget draws everything
+            // it has: neither waits for more models.
+            let may_wait = target.is_none() && self.draw_upload_budget.is_some();
+            self.resolve_world(gpu, assets, world, may_wait, stats)?;
         }
         let mut dynamic = self
             .dynamic_order
@@ -5203,6 +5676,15 @@ impl Renderer {
                         }
                         if !reaches_a_view(&clearance, job.reach, cascades) {
                             continue;
+                        }
+                        if !self.nears_far_plane
+                            && clearance[0] + job.reach[0] >= 0.
+                            && far.touches_sphere(job.center, job.radius + job.reach[0])
+                        {
+                            let (model, mesh, primitive, ..) = job.key;
+                            let mesh = &self.models[&model].1.meshes[mesh];
+                            let program = &self.programs[mesh.primitives[primitive].program];
+                            self.nears_far_plane = program.draws_opaque();
                         }
                         clearance
                     }
@@ -5531,7 +6013,6 @@ impl Renderer {
             // Depth tiles were built before temporal jitter. Keep their exact
             // camera check while still drawing with the jittered frame uniforms.
             let stable = FrameGpu {
-                view,
                 view_projection: stable_projection,
                 ..*frame
             };
@@ -5561,11 +6042,14 @@ impl Renderer {
     }
 
     /// Brings the kept world jobs up to date with the world, the uploaded models and the assets.
+    /// If it `may_wait`, models that arrive one after the other are shown together, see
+    /// [`WorldJobs::waits`].
     fn resolve_world(
         &mut self,
         gpu: &GpuCx<'_>,
         assets: &Assets,
         world: usize,
+        may_wait: bool,
         stats: &mut FrameStats,
     ) -> Result<(), Error> {
         let Some(revision) = self.world_revisions.get(world).copied() else {
@@ -5603,9 +6087,12 @@ impl Renderer {
             let now = self
                 .prepare_model(gpu, assets, model)?
                 .then(|| self.models[&model.0].1.world_generation);
-            stale |= now != previous;
+            stale |= previous.is_some() && now != previous;
+            self.world_jobs.arrived |= previous.is_none() && now.is_some();
             self.world_jobs.models[slot].1 = now;
         }
+        let kept = &self.world_jobs;
+        stale |= kept.arrived && !(may_wait && kept.waits(kept.now()));
         if stale {
             let Some(desc) = self.worlds[world].as_ref() else {
                 return Ok(());
@@ -5675,6 +6162,8 @@ impl Renderer {
                 ..FrameUploads::default()
             });
             stats.static_resolved += kept.jobs.len();
+            kept.arrived = false;
+            kept.at = Some(kept.now());
         }
         self.world_jobs.resolved = true;
         Ok(())
@@ -5808,6 +6297,69 @@ impl Renderer {
         self.draw_view(pass, phase, &self.instances, DrawView::Main, cache)
     }
 
+    fn draw_outlines(
+        &self,
+        pass: &mut FramePass<'_, '_>,
+        targets: &Targets,
+        cache: Option<&PipelineCache>,
+    ) -> usize {
+        pass.set_bind_group(0, &self.frame_groups[0], &[]);
+        pass.set_bind_group(2, &targets.samples, &[]);
+        self.draw(cache, pass, MaterialPhase::Outline)
+            + self.draw(cache, pass, MaterialPhase::Silhouette)
+    }
+
+    fn reads_scene_depth(&self, job: &TransparentJob) -> bool {
+        let TransparentSource::Material(index) = job.source else {
+            return false;
+        };
+        let (model, mesh, primitive, ..) = self.draws[index].key;
+        let part = &self.models[&model].1.meshes[mesh].primitives[primitive];
+        self.programs[part.program].reads_scene_depth
+    }
+
+    /// Draws the transparent jobs in their order and returns how many there were.
+    fn draw_transparents<'p>(
+        &self,
+        jobs: &[TransparentJob],
+        pass: &mut FramePass<'_, 'p>,
+        targets: &Targets,
+        vfx: Option<&'p dyn PassContributor>,
+        cache: Option<&PipelineCache>,
+    ) -> usize {
+        if !jobs.is_empty() && self.format.depth.has_stencil_aspect() {
+            // A new pass starts at zero, and a contributor counts on it. Here opaque parts and
+            // outlines may have been drawn before.
+            pass.set_stencil_reference(0);
+        }
+        for job in jobs {
+            pass.stage(match job.source {
+                TransparentSource::Contributor(_) => FrameStage::Vfx,
+                _ => FrameStage::Transparent,
+            });
+            match job.source {
+                TransparentSource::SceneMultiply => self.scene_multiply.draw(pass),
+                TransparentSource::Material(index) => {
+                    pass.set_bind_group(0, &self.frame_groups[0], &[]);
+                    pass.set_bind_group(2, &targets.transparent_samples, &[]);
+                    self.encode_draw(
+                        pass,
+                        &self.draws[index],
+                        &self.instances,
+                        DrawView::Main,
+                        cache,
+                    );
+                }
+                TransparentSource::Contributor(index) => {
+                    if let Some(vfx) = vfx {
+                        vfx.draw_transparent_counted(index, pass);
+                    }
+                }
+            }
+        }
+        jobs.len()
+    }
+
     /// Shadow draws carry the cascade whose bounds their instances passed.
     fn draw_cascade(
         &self,
@@ -5823,6 +6375,37 @@ impl Renderer {
             .filter(|draw| usize::from(draw.view) == 1 + cascade)
             .filter(|draw| self.encode_draw(pass, draw, &self.instances, DrawView::Main, cache))
             .count()
+    }
+
+    /// The fragment entry points that draw a model's opaque parts, one for each part and pass.
+    #[doc(hidden)]
+    pub fn opaque_fragments(&self, id: ModelId) -> Vec<&'static str> {
+        (self.models.get(&id.0).into_iter())
+            .flat_map(|(_, model)| &model.meshes)
+            .flat_map(|mesh| &mesh.primitives)
+            .flat_map(|part| &self.programs[part.program].pipelines)
+            .filter(|pipeline| pipeline.state.phase == MaterialPhase::Opaque)
+            .filter_map(|pipeline| pipeline.state.fragment)
+            .collect()
+    }
+
+    /// Whether a sky of the last frame waited for the opaque parts.
+    #[doc(hidden)]
+    pub fn drew_sky_last(&self) -> bool {
+        self.sky_last()
+    }
+
+    /// Whether the sky can wait until the opaque parts are drawn, and then fill only what they
+    /// left free. The picture is the same as with the sky below them.
+    fn sky_last(&self) -> bool {
+        let start = self
+            .draws
+            .partition_point(|d| d.phase < MaterialPhase::Opaque);
+        let stop = self
+            .draws
+            .partition_point(|d| d.phase <= MaterialPhase::Opaque);
+        let mut opaque = self.draws[start..stop].iter();
+        !self.nears_far_plane && opaque.all(|draw| self.programs[draw.program].hides_sky)
     }
 
     fn draw_view(
@@ -5944,7 +6527,7 @@ impl Renderer {
         mask.valid.then_some(&mask.image)
     }
 
-    fn pass_labels(&self) -> [&'static str; 13] {
+    fn pass_labels(&self) -> [&'static str; PASS_NAMES.len()] {
         let mut labels = PASS_NAMES;
         if self.ssao.as_ref().is_some_and(|ao| ao.horizon.is_some()) {
             labels[9] = "GTAO estimate";
@@ -5980,16 +6563,17 @@ impl Renderer {
         let staging = std::mem::replace(&mut t.staging, next);
         let mapped = staging.clone();
         let pool = t.pool.clone();
-        let outlined = t.outlined;
+        let used = t.uses();
         let period = f64::from(gpu.queue.get_timestamp_period());
         staging.slice(..).map_async(MapMode::Read, move |result| {
             if result.is_ok() {
                 if let Ok(data) = mapped.slice(..).get_mapped_range() {
-                    for (name, pair) in labels
+                    for (index, (name, pair)) in labels
                         .into_iter()
                         .zip(bytemuck::cast_slice::<_, u64>(&data).as_chunks::<2>().0)
+                        .enumerate()
                     {
-                        if pair[1] != 0 && pair[0] != 0 && (outlined || name != OUTLINE_PASS) {
+                        if pair[1] != 0 && pair[0] != 0 && used & (1u32 << index) != 0 {
                             amper_debug::pass(
                                 frame,
                                 name,
@@ -6179,6 +6763,140 @@ mod tests {
         );
     }
 
+    fn combined<'a>(
+        scene: &'a Scene,
+        palettes: &'a PaletteArena,
+        view_projection: Mat4,
+    ) -> FrameGpu<'a> {
+        FrameGpu {
+            time: FrameTime::default(),
+            size: [800, 600],
+            scene,
+            palettes,
+            view_projection,
+            view: None,
+            eye: None,
+            render_scale: 1.0,
+        }
+    }
+
+    #[test]
+    fn orthographic_shadows_and_focus_keep_the_origin_or_use_the_given_eye() {
+        use glam::camera::rh;
+        let settings = ShadowSettings::for_preset(Preset::High);
+        let projection = rh::proj::directx::orthographic(-8.0, 8.0, -5.0, 5.0, -50.0, 50.0);
+        let palettes = PaletteArena::new(0, 0);
+        for (eye, ahead) in [
+            (None, Vec3::NEG_Z),
+            (None, Vec3::X),
+            (Some(Vec3::new(7.0, 3.0, -12.0)), Vec3::X),
+        ] {
+            let mut scene = Scene::default();
+            scene.set_frame_inputs(FrameInputs {
+                eye,
+                ..Default::default()
+            });
+            let at = eye.unwrap_or(Vec3::ZERO);
+            let view = rh::view::look_at_mat4(at, at + ahead, Vec3::Y);
+            let vp = projection * view;
+            let frame = combined(&scene, &palettes, vp).with_camera(&FrameInputs::default());
+            let receiver = at + ahead * 5.0;
+            let derived = frame.view.unwrap();
+            assert_eq!(derived, view);
+            assert_eq!(derived.transform_point3(receiver).z, -5.0);
+            assert!(receiver.distance(frame.eye.unwrap()) < settings.distance);
+            let shadows = ShadowFrame::fit(vp, derived, Vec3::Y, settings);
+            assert!(
+                shadows
+                    .cascades
+                    .iter()
+                    .any(|c| receiver.distance(c.sphere.truncate()) < c.sphere.w)
+            );
+        }
+    }
+
+    #[test]
+    fn a_combined_perspective_view_obeys_the_mobile_draw_distance() {
+        use glam::camera::rh::proj::directx::perspective;
+        let scene = Scene::default();
+        let palettes = PaletteArena::new(0, 0);
+        let eye = Vec3::new(0.0, 0.0, 40.0);
+        let vp = perspective(1.0, 1.6, 0.1, 200.0) * Mat4::from_translation(-eye);
+        let frame = combined(&scene, &palettes, vp).with_camera(&FrameInputs::default());
+        let visibility = Visibility::new(
+            vp,
+            &ShadowFrame::default(),
+            ShadowSettings::for_preset(Preset::Mobile),
+            frame.eye,
+            Preset::Mobile.draw_distance(),
+        );
+        assert!(visibility.clearance(eye - Vec3::Z * 50.0, 1.0)[0] >= 0.0);
+        assert!(visibility.clearance(eye - Vec3::Z * 80.0, 1.0)[0] < 0.0);
+    }
+
+    #[test]
+    fn off_centre_views_share_their_particle_axes_and_billboard_eye() {
+        use glam::camera::rh::proj::directx::perspective;
+        let scene = Scene::default();
+        let palettes = PaletteArena::new(0, 0);
+        let eye = Vec3::new(2.0, 0.0, 0.0);
+        let view = Mat4::from_translation(-eye);
+        let root = glam::Affine3A::from_translation(Vec3::NEG_Z * 4.0);
+        for shift in [-0.3, 0.3] {
+            let mut projection = perspective(1.0, 1.6, 0.1, 100.0);
+            projection.z_axis.x = shift;
+            let vp = projection * view;
+            let frame = combined(&scene, &palettes, vp).with_camera(&FrameInputs::default());
+            let basis = frame.view.unwrap();
+            // Particle quads take the first two rows of the view passed to the scene.
+            assert!(basis.row(0).truncate().distance(Vec3::X) < 1e-5);
+            assert!(basis.row(1).truncate().distance(Vec3::Y) < 1e-5);
+            let camera = crate::CameraFrame::new(vp, basis, frame.eye);
+            let facing = camera.place(crate::Billboard::Facing, root);
+            assert_eq!(Vec3::from(facing.matrix3.z_axis), Vec3::Z);
+            let axis = camera.place(crate::Billboard::Axis, root);
+            let toward = (eye + Vec3::Z * 4.0).normalize();
+            assert!(Vec3::from(axis.matrix3.z_axis).distance(toward) < 1e-5);
+        }
+    }
+
+    #[test]
+    fn a_supplied_camera_keeps_its_bits_and_overrides_the_setup_eye() {
+        let mut scene = Scene::default();
+        let palettes = PaletteArena::new(0, 0);
+        let view = Mat4::from_rotation_y(0.7) * Mat4::from_translation(Vec3::new(3.0, -8.0, 2.0));
+        let eye = view.inverse().w_axis.truncate();
+        let vp = glam::camera::rh::proj::directx::perspective(1.0, 1.6, 0.1, 100.0) * view;
+        let defaults = FrameInputs {
+            eye: Some(Vec3::Y),
+            ..Default::default()
+        };
+        let frame = FrameGpu {
+            view: Some(view),
+            eye: Some(eye),
+            ..combined(&scene, &palettes, vp)
+        };
+        let resolved = frame.with_camera(&defaults);
+        assert_eq!(
+            resolved.view.unwrap().to_cols_array().map(f32::to_bits),
+            view.to_cols_array().map(f32::to_bits)
+        );
+        assert_eq!(
+            resolved.eye.unwrap().to_array().map(f32::to_bits),
+            eye.to_array().map(f32::to_bits)
+        );
+        scene.set_frame_inputs(FrameInputs {
+            view: Some(Mat4::IDENTITY),
+            ..Default::default()
+        });
+        let overridden = FrameGpu {
+            view: Some(view),
+            eye: Some(eye),
+            ..combined(&scene, &palettes, vp)
+        };
+        assert_eq!(overridden.with_camera(&defaults).eye, Some(Vec3::ZERO));
+    }
+
     #[test]
     fn a_draw_distance_empties_the_main_view_and_keeps_the_shadows() {
         use glam::camera::rh::proj::directx::orthographic;
@@ -6319,6 +7037,39 @@ mod tests {
         }
         let most = |count| Selector { count, ..selector }.most_runs();
         assert_eq!([0, 31, 32, 96, 10_000].map(most), [1, 1, 2, 4, 8]);
+    }
+
+    #[test]
+    fn a_world_waits_for_missing_models_only_while_it_shows_some() {
+        // wall-clock: epoch for the times this test passes in
+        let at = Instant::now();
+        let job = || WorldJob {
+            key: (0, 0, 0, None, 0),
+            instance: Instance::new(
+                Mat4::IDENTITY,
+                None,
+                crate::Look::default().payload(),
+                [0; 3],
+            ),
+            mesh: 0,
+            center: Vec3::ZERO,
+            radius: 1.,
+            reach: [0.; 2],
+            can_occlude: true,
+            transparent: false,
+            order: 0,
+        };
+        let world = |jobs: usize, last: Option<u64>| WorldJobs {
+            models: vec![(ModelId(0), Some(1)), (ModelId(1), last)],
+            at: Some(at),
+            jobs: (0..jobs).map(|_| job()).collect(),
+            ..Default::default()
+        };
+        let soon = at + WORLD_PAUSE / 2;
+        assert!(world(1, None).waits(soon));
+        assert!(!world(1, None).waits(at + WORLD_PAUSE), "the pause is over");
+        assert!(!world(1, Some(2)).waits(soon), "nothing is missing");
+        assert!(!world(0, None).waits(soon), "nothing is on screen yet");
     }
 
     #[test]
@@ -6843,6 +7594,10 @@ impl std::ops::Deref for Models {
     }
 }
 
+/// How long the models that arrive for a static world on screen are collected, while others are
+/// still missing. Each time, all its primitives are sorted and uploaded again.
+const WORLD_PAUSE: std::time::Duration = std::time::Duration::from_millis(100);
+
 /// The static world's primitives, resolved once and kept in batch order. A frame tests the
 /// bounds of those in the chunks a view can see and appends the ones that reach one.
 #[derive(Default)]
@@ -6854,6 +7609,12 @@ struct WorldJobs {
     revision: u64,
     /// Generation of each model the world uses, or None while unavailable.
     models: Vec<(ModelId, Option<u64>)>,
+    /// A model became available that `jobs` does not have yet.
+    arrived: bool,
+    /// When `jobs` was resolved.
+    at: Option<Instant>,
+    #[cfg(test)]
+    test_time: Option<Instant>,
     /// The index into `models` of each world mesh.
     slots: Vec<u32>,
     jobs: Vec<WorldJob>,
@@ -6861,6 +7622,26 @@ struct WorldJobs {
     chunks: world_chunks::WorldChunks,
     /// `jobs`' instance data, in the same order, uploaded once when the world resolves.
     instances: Vec<Instance>,
+}
+
+impl WorldJobs {
+    fn now(&self) -> Instant {
+        #[cfg(test)]
+        if let Some(now) = self.test_time {
+            return now;
+        }
+        Instant::now()
+    }
+
+    /// Whether the models that arrived wait for others: something of the world is on screen,
+    /// models are still missing, and the last resolve is less than [`WORLD_PAUSE`] ago.
+    fn waits(&self, now: Instant) -> bool {
+        !self.jobs.is_empty()
+            && self.models.iter().any(|(_, model)| model.is_none())
+            && self
+                .at
+                .is_some_and(|at| now.saturating_duration_since(at) < WORLD_PAUSE)
+    }
 }
 
 struct WorldJob {
@@ -7551,6 +8332,7 @@ struct FrameUniforms {
     uploaded: usize,
 }
 
+#[cfg_attr(target_arch = "wasm32", allow(clippy::arc_with_non_send_sync))]
 impl FrameUniforms {
     const FRAME_RANGES: usize = 5 + 12;
 
@@ -7946,6 +8728,14 @@ impl PreviewAttachments {
 }
 
 impl PreviewWork {
+    fn textures(&self) -> Vec<Texture> {
+        [&self.scene_color, &self.depth]
+            .into_iter()
+            .chain(&self.msaa)
+            .map(|view| view.texture().clone())
+            .collect()
+    }
+
     fn new(device: &Device, renderer: &Renderer, size: [u32; 2]) -> Self {
         let preset = renderer.format.preset;
         let scene_color = target(
@@ -8162,6 +8952,25 @@ fn sample_groups(
 }
 
 impl Targets {
+    /// Every texture of the main view. Some may be in the list twice.
+    fn textures(&self) -> Vec<Texture> {
+        let lens = self.lens.lock().unwrap();
+        let mask = self.mask.iter().flat_map(|mask| [&mask.view, &mask.depth]);
+        [&self.color, &self.depth, &self.scene_depth]
+            .into_iter()
+            .chain(&self.msaa)
+            .chain(self.diffusion.iter().flat_map(|sss| sss.views()))
+            .chain(self.reflections.iter().flat_map(|inputs| inputs.views()))
+            .chain(self.fog.iter().flat_map(|inputs| inputs.views()))
+            .chain(self.bloom.iter().flat_map(|bloom| bloom.views()))
+            .chain(self.meter.iter().flat_map(|meter| meter.views()))
+            .chain(self.ssao.iter().flat_map(|ssao| ssao.views()))
+            .chain(mask)
+            .map(|view| view.texture().clone())
+            .chain(lens.iter().flat_map(|lens| lens.textures()))
+            .collect()
+    }
+
     fn new(device: &Device, renderer: &Renderer, size: [u32; 2]) -> Self {
         let preset = renderer.format.preset;
         let samples = preset.samples();
@@ -8305,6 +9114,48 @@ impl Targets {
         self.msaa.as_ref().map(|_| &self.color)
     }
 
+    /// Depth for a pass that neither tests nor changes it. It keeps its contents.
+    fn unread_depth(&self) -> RenderPassDepthStencilAttachment<'_> {
+        RenderPassDepthStencilAttachment {
+            view: &self.depth,
+            depth_ops: None,
+            stencil_ops: None,
+        }
+    }
+
+    /// For the last pass over the scene: its samples and depth stay in the tiles.
+    fn drop_samples(
+        &self,
+        color: &mut Option<RenderPassColorAttachment<'_>>,
+        depth: &mut RenderPassDepthStencilAttachment<'_>,
+    ) {
+        if self.msaa.is_some()
+            && let Some(color) = color
+        {
+            color.ops.store = StoreOp::Discard;
+        }
+        // Without operations nothing in the pass looks at what the attachment holds, and a clear
+        // is the only load that costs nothing.
+        let unread = depth.depth_ops.is_none();
+        depth.depth_ops = Some(Operations {
+            load: if unread {
+                LoadOp::Clear(1.0)
+            } else {
+                LoadOp::Load
+            },
+            store: StoreOp::Discard,
+        });
+        depth.stencil_ops =
+            (self.depth.texture().format().has_stencil_aspect()).then_some(Operations {
+                load: if unread {
+                    LoadOp::Clear(0)
+                } else {
+                    LoadOp::Load
+                },
+                store: StoreOp::Discard,
+            });
+    }
+
     fn depth(&self, clear: bool) -> RenderPassDepthStencilAttachment<'_> {
         RenderPassDepthStencilAttachment {
             view: &self.depth,
@@ -8417,12 +9268,11 @@ pub(crate) fn blit(
     pass.draw(0..3, 0..1);
 }
 
-const OUTLINE_PASS: &str = "Outline/silhouette";
-const PASS_NAMES: [&str; 13] = [
+const PASS_NAMES: [&str; 15] = [
     "Shadow",
     "Opaque",
     "Scene depth",
-    OUTLINE_PASS,
+    "Outline/silhouette",
     "Transparent/resolve",
     "Post",
     "UI",
@@ -8432,6 +9282,8 @@ const PASS_NAMES: [&str; 13] = [
     "SSAO composite",
     "Capture mask",
     "Camera effects",
+    "Fog",
+    "Opaque snapshot",
 ];
 
 struct Timings {
@@ -8439,14 +9291,14 @@ struct Timings {
     allocated: usize,
     limit: usize,
     live: bool,
-    /// Whether the frame had an outline pass. Its slot keeps an older frame's times otherwise.
-    outlined: bool,
+    /// The slots this frame has a pass for, one bit each. The others keep an older frame's times.
+    used: std::sync::atomic::AtomicU32,
     query: QuerySet,
     buffer: Buffer,
     staging: Buffer,
     count: u32,
     #[cfg(not(target_arch = "wasm32"))]
-    active: [bool; 13],
+    active: [bool; PASS_NAMES.len()],
 }
 
 impl Timings {
@@ -8473,6 +9325,8 @@ impl Timings {
             _ssao,
             _mask,
             false,
+            true,
+            true,
         ];
         let bytes = u64::from(count) * 8;
         device
@@ -8483,7 +9337,7 @@ impl Timings {
                 allocated: 1,
                 limit: 4,
                 live: false,
-                outlined: true,
+                used: Default::default(),
                 query: device.create_query_set(&QuerySetDescriptor {
                     label: Some("scene pass timestamps"),
                     ty: QueryType::Timestamp,
@@ -8502,7 +9356,13 @@ impl Timings {
             })
     }
 
+    fn uses(&self) -> u32 {
+        self.used.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     fn pass(&self, index: u32) -> RenderPassTimestampWrites<'_> {
+        self.used
+            .fetch_or(1 << index, std::sync::atomic::Ordering::Relaxed);
         RenderPassTimestampWrites {
             query_set: &self.query,
             beginning_of_pass_write_index: Some(index * 2),
@@ -8533,12 +9393,14 @@ impl Timings {
             names[9] = "GTAO estimate";
             names[10] = "GTAO composite";
         }
+        let used = self.uses();
         let result = names
             .into_iter()
             .zip(query.as_chunks::<2>().0)
             .zip(self.active)
-            .filter(|((label, _), enabled)| *enabled && (self.outlined || *label != OUTLINE_PASS))
-            .map(|((label, times), _)| {
+            .enumerate()
+            .filter(|(index, (_, enabled))| *enabled && used & (1u32 << *index) != 0)
+            .map(|(_, ((label, times), _))| {
                 (
                     label,
                     times[1].saturating_sub(times[0]) as f64 * period / 1_000_000.0,
@@ -8585,11 +9447,50 @@ pub(crate) mod shared_texture_tests {
         renderer: &mut Renderer,
         scene: &crate::Scene,
     ) -> Result<(), Error> {
+        draw_sized_view(gpu, renderer, scene, [64; 2])
+    }
+
+    /// As [`draw_test_view`], with loaded models.
+    pub(crate) fn draw_test_view_of(
+        gpu: &GpuCx<'_>,
+        renderer: &mut Renderer,
+        scene: &crate::Scene,
+        assets: &Assets,
+    ) -> Result<(), Error> {
+        let palettes = PaletteArena::new(0, 0);
+        draw_with_palettes(gpu, renderer, scene, [64; 2], &palettes, assets)
+    }
+
+    fn draw_sized_view(
+        gpu: &GpuCx<'_>,
+        renderer: &mut Renderer,
+        scene: &crate::Scene,
+        size: [u32; 2],
+    ) -> Result<(), Error> {
+        draw_with_palettes(
+            gpu,
+            renderer,
+            scene,
+            size,
+            &PaletteArena::new(0, 0),
+            &Assets::default(),
+        )
+    }
+
+    /// Draws and submits a test view with the given joint palettes.
+    pub(super) fn draw_with_palettes(
+        gpu: &GpuCx<'_>,
+        renderer: &mut Renderer,
+        scene: &crate::Scene,
+        size: [u32; 2],
+        palettes: &PaletteArena,
+        assets: &Assets,
+    ) -> Result<(), Error> {
         use glam::camera::rh;
         let output = target(
             gpu.device,
             "test view",
-            [64; 2],
+            size,
             TextureFormat::Rgba8Unorm,
             1,
             TextureUsages::empty(),
@@ -8604,18 +9505,151 @@ pub(crate) mod shared_texture_tests {
             &output,
             &FrameGpu {
                 time: FrameTime::default(),
-                size: [64; 2],
+                size,
                 scene,
-                palettes: &PaletteArena::new(0, 0),
+                palettes,
                 view_projection: projection * view,
                 view: Some(view),
                 eye: Some(eye),
                 render_scale: 1.,
             },
-            &Assets::default(),
+            assets,
             Default::default(),
         )?;
         gpu.queue.submit([encoder.finish()]);
+        Ok(())
+    }
+
+    /// The bytes of all buffers and textures, once the device has finished its work.
+    fn allocated(device: &wgpu::Device) -> Result<u64, Error> {
+        device.poll(wgpu::PollType::wait_indefinitely())?;
+        Ok(device
+            .generate_allocator_report()
+            .expect("Vulkan reports its memory")
+            .total_allocated_bytes)
+    }
+
+    /// Small buffers come and go. One main view of these tests takes several times this.
+    const SLACK: u64 = 64 << 10;
+
+    fn blurred() -> crate::CameraEffects {
+        crate::CameraEffects {
+            shutter_angle: 180.,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn quality_changes_back_and_forth_keep_no_view_memory() -> Result<(), Error> {
+        let (device, queue) = device()?;
+        let gpu = GpuCx::new(&device, &queue);
+        let (setup, scene) = (RenderSetup::default(), crate::Scene::default());
+        let build = |preset| -> Result<Renderer, Error> {
+            let mut renderer = Renderer::new(&gpu, TextureFormat::Rgba8Unorm, preset, &setup)?;
+            renderer.collect_replaced();
+            renderer.set_camera_effects(blurred());
+            Ok(renderer)
+        };
+        // A browser holds on to dropped handles until it collects garbage, as this does.
+        let mut held = Vec::new();
+        let mut used = Vec::new();
+        let mut renderer = build(Preset::High)?;
+        draw_test_view(&gpu, &mut renderer, &scene)?;
+        for _ in 0..4 {
+            for preset in [Preset::Medium, Preset::High] {
+                held.extend(renderer.view_textures());
+                held.push(renderer.shadow.texture().clone());
+                let old = std::mem::replace(&mut renderer, build(preset)?);
+                old.retire(&device);
+                draw_test_view(&gpu, &mut renderer, &scene)?;
+            }
+            used.push(allocated(&device)?);
+        }
+        assert!(used[3] < used[0] + SLACK, "{used:?}");
+        assert!(held.len() > 8 * 4);
+        Ok(())
+    }
+
+    #[test]
+    fn new_sizes_and_effects_keep_no_view_memory() -> Result<(), Error> {
+        let (device, queue) = device()?;
+        let gpu = GpuCx::new(&device, &queue);
+        let scene = crate::Scene::default();
+        let format = TextureFormat::Rgba8Unorm;
+        let mut renderer = Renderer::new(&gpu, format, Preset::High, &RenderSetup::default())?;
+        renderer.collect_replaced();
+        let mut target = renderer.create_target(&gpu, [64; 2])?;
+        let mut held = Vec::new();
+        let mut used = Vec::new();
+        for _ in 0..4 {
+            for (size, effects) in [
+                ([64, 64], blurred()),
+                ([64, 64], Default::default()),
+                ([96, 48], blurred()),
+            ] {
+                held.extend(renderer.view_textures());
+                if let Some(work) = &target.attachments.work {
+                    held.extend(work.textures());
+                }
+                renderer.set_camera_effects(effects);
+                renderer.resize_target(&gpu, &mut target, size)?;
+                draw_sized_view(&gpu, &mut renderer, &scene, size)?;
+                renderer.destroy_replaced();
+                // Nothing the next frame draws with was destroyed.
+                draw_sized_view(&gpu, &mut renderer, &scene, size)?;
+            }
+            used.push(allocated(&device)?);
+        }
+        assert!(used[3] < used[0] + SLACK, "{used:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn models_that_arrive_one_by_one_do_not_resolve_the_world_each_time() -> Result<(), Error> {
+        const MODELS: u32 = 40;
+        let (device, queue) = device()?;
+        let gpu = GpuCx::new(&device, &queue);
+        let id = |i: u32| ModelId(0x5000 + i);
+        let mut setup = RenderSetup::default();
+        setup.register_model(id(0), quad());
+        let desc = StaticWorldDesc {
+            meshes: (0..=MODELS)
+                .map(|i| (id(i), glam::Affine3A::IDENTITY, crate::Look::default()))
+                .collect(),
+        };
+        let mut scene = Scene::default();
+        scene.set_world(setup.build_static_world(&desc));
+        let mut renderer = Renderer::new(&gpu, TextureFormat::Rgba8Unorm, Preset::High, &setup)?;
+        renderer.set_draw_upload_budget(Some(usize::MAX));
+        // wall-clock: epoch for the times this test passes in
+        let start = Instant::now();
+        renderer.world_jobs.test_time = Some(start);
+        draw_test_view(&gpu, &mut renderer, &scene)?;
+        assert_eq!(renderer.frame_stats().static_resolved, 1);
+
+        for i in 0..MODELS {
+            renderer.asset_event(
+                &gpu,
+                AssetEvent::GeometryReady {
+                    id: id(i + 1),
+                    revision: 1,
+                    model: Arc::new(quad()),
+                },
+            )?;
+            // Arrivals at 0, 11, ..., 99 ms in each 100 ms interval.
+            let ms = 100 * (i / 10) + 11 * (i % 10);
+            renderer.world_jobs.test_time =
+                Some(start + std::time::Duration::from_millis(u64::from(ms)));
+            draw_test_view(&gpu, &mut renderer, &scene)?;
+            let expected = match ms {
+                100 => 12,
+                200 => 22,
+                300 => 32,
+                399 => 41, // The last model completes the world before the next interval.
+                _ => 0,
+            };
+            assert_eq!(renderer.frame_stats().static_resolved, expected, "{ms} ms");
+        }
         Ok(())
     }
 
@@ -8791,6 +9825,57 @@ pub(crate) mod shared_texture_tests {
             },
         )?;
         assert!(renderer.presentation_copy_bytes() >= before + 8192);
+        Ok(())
+    }
+
+    #[test]
+    fn a_replaced_stream_cannot_hold_up_other_geometry_at_zero_budget() -> Result<(), Error> {
+        let (device, queue) = device()?;
+        let gpu = GpuCx::new(&device, &queue);
+        let mut renderer = Renderer::new(
+            &gpu,
+            TextureFormat::Rgba8Unorm,
+            Preset::Medium,
+            &RenderSetup::default(),
+        )?;
+        let mut assets = Assets::default();
+        let page = assets.reserve_terrain()?;
+        let other = assets.reserve_terrain()?;
+        assets.publish_terrain(page, quad());
+        let revision = assets.revision(page).unwrap();
+        let geometry = |id| AssetEvent::GeometryReady {
+            id,
+            revision,
+            model: Arc::new(quad()),
+        };
+        renderer.asset_event(&gpu, geometry(page))?;
+        renderer.set_stream_decode_budget(0);
+        renderer.asset_event(
+            &gpu,
+            AssetEvent::MipReady {
+                id: page,
+                revision,
+                texture: 0,
+                level: 0,
+                layout: amper_assets::TextureLayout {
+                    width: 2,
+                    height: 2,
+                    levels: 1,
+                    format: amper_assets::TextureFormat::Rgba8,
+                },
+                mip: texture().mips.pop().unwrap(),
+                lease: None,
+            },
+        )?;
+        renderer.asset_event(&gpu, geometry(other))?;
+        renderer.pump_stream(&gpu, &assets);
+        assert_eq!(renderer.deferred_stream_events(), 2);
+        assert!(!renderer.models.contains_key(&other.0));
+
+        assets.publish_terrain(page, quad());
+        renderer.pump_stream(&gpu, &assets);
+        assert_eq!(renderer.deferred_stream_events(), 0);
+        assert_eq!(renderer.models[&other.0].0, revision);
         Ok(())
     }
 
@@ -9075,6 +10160,42 @@ pub(crate) mod shared_texture_tests {
             first, second,
             "two constructors on one setup share one GPU texture per shared Arc"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn an_invalid_room_keeps_automatic_far_lighting() -> Result<(), Error> {
+        use crate::gi::{DebugView, Volume};
+        let (device, queue) = device()?;
+        let gpu = GpuCx::new(&device, &queue);
+        let mut renderer = Renderer::new(
+            &gpu,
+            TextureFormat::Rgba8Unorm,
+            Preset::High,
+            &RenderSetup::default(),
+        )?;
+        let mut scene = Scene {
+            gi_open_world: true,
+            gi_volume: Some((Volume::default(), DebugView::Off)),
+            ..Default::default()
+        };
+        draw_test_view(&gpu, &mut renderer, &scene)?;
+        let far = renderer.gi[1].as_ref().unwrap();
+        assert!(far.far);
+        let spacing = far.volume.spacing;
+
+        scene.gi_secondary = Some(Volume {
+            spacing: 0.,
+            ..Default::default()
+        });
+        draw_test_view(&gpu, &mut renderer, &scene)?;
+        let kept = renderer.gi[1].as_ref().unwrap();
+        assert_eq!(kept.volume.spacing, spacing);
+        assert!(kept.far);
+
+        scene.gi_secondary = Some(Volume::default());
+        draw_test_view(&gpu, &mut renderer, &scene)?;
+        assert!(!renderer.gi[1].as_ref().unwrap().far);
         Ok(())
     }
 

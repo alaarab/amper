@@ -139,6 +139,15 @@ impl CueMixerHandle {
         }
     }
 
+    /// Whether the mixer has taken the cue last started in this slot.
+    ///
+    /// # Panics
+    /// Requires an allocated slot with an unpoisoned command lock.
+    pub fn started(&self, handle: VoiceHandle) -> bool {
+        let slot = &self.0[handle.slot() as usize];
+        slot.command.lock().expect("audio command").start.is_none()
+    }
+
     /// Tests completion for this generation of the slot.
     ///
     /// # Panics
@@ -194,6 +203,16 @@ impl Sound for CueMixer {
                 if let Some(voice) = tail {
                     voice.fade_out(STEAL_FADE);
                 }
+            }
+            // Process old stops during the silent startup ramp, but keep a new click's attack.
+            if command
+                .start
+                .as_ref()
+                .is_some_and(|(_, sample)| !sample.looped)
+                && command.stop.is_none()
+                && self.ports.quiet.load(Ordering::Relaxed)
+            {
+                continue;
             }
             if let Some((generation, sample)) = command.start.take() {
                 *playing = Some(Playing {

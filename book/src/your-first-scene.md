@@ -239,6 +239,12 @@ comes from the current window size, which is why the projection is rebuilt on re
 right-handed view matrix and the DirectX-style clip-space depth range that `amper_render` expects. A game that
 keeps its own camera can compute different matrices and call the same function.
 
+With `set_view_projection`, the renderer derives the view from one matrix. An orthographic matrix
+cannot tell how far the eye is from the near plane. Without a view or eye override, the renderer
+assumes the eye is at the world origin if it projects to the centre of the picture between the
+clipping planes. Otherwise it uses the centre of the near plane. Use `set_matrices` or supply
+`FrameInputs::eye` to place the eye exactly for shadows and depth of field.
+
 `ui` stays empty because the scene has no interface. The [UI chapter](ui.md#binding-values) shows how to update a HUD.
 
 ## One frame without a window

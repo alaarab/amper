@@ -64,9 +64,13 @@ self.start = ready == total && effects == all;
 
 What you ask for is built next, before everything else. `Vfx::recipe_models` lists the models
 of an effect. A frame that draws a model too early is still complete: it waits for the
-pipelines and says so in the log. A change of the graphics preset works the same way and also
-takes the models you last asked for with the first ones. `amper:pipelines-ready` in the
-start-up log marks the end.
+pipelines and says so in the log. `amper:pipelines-ready` in the start-up log marks the end.
+
+On a desktop with Vulkan, D3D12 or Metal, after a menu-first start, a change of the graphics
+preset works the same way and also takes the models you last asked for with the first ones.
+On phones, on OpenGL and without a menu-first start, the picture stands still until all
+materials are ready. In a browser, a model is missing until its own are, and `pipelines_warm`
+stays true. There, offer the preset on a loading screen or in a menu without a scene.
 
 Before Warm, `present`, animation, `after_anim`, VFX updates and `ui` still run.
 The renderer skips scene encoding, scene targets, VFX overlays, scene profiling
@@ -123,7 +127,11 @@ exit, just as on the default path.
 
 On Windows, macOS and Linux the audio device opens on a thread of its own from the
 start of the shell, while the window and the graphics device are made. The constructor
-gets an `audio` with its output running, as before.
+gets an `audio` with its output running, as before. On a computer without a sound
+device it gets one too, and sound begins once there is a device. The same happens
+after the last device was unplugged: Amper looks for one while frames run, holds
+loops and music meanwhile and skips new one-shots. `Audio::has_output` tells
+whether a device plays.
 
 Native timings run from shell initialization to presentation bookkeeping.
 `amper:first-present` excludes the placeholder. On the default path it also
@@ -177,7 +185,8 @@ pub trait Game: 'static {
 ```
 
 `simulate`, `present` and `ui` are required. The other hooks shown here have defaults. `shell_failed` is called when the
-shell stops on an unrecoverable error such as a lost graphics device; nothing more is drawn after that.
+shell stops on an unrecoverable error such as a lost graphics device; nothing more is drawn after that. It is called once.
+iOS does not let an app exit, so there the shell shows an alert with the error over the last picture.
 
 ## Suspend and resume
 

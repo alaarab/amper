@@ -351,6 +351,7 @@ async fn load_pack(
     let signal = job.pack_signal.as_ref().expect("packed request");
     let mut pack = download.stream();
     let mut input_lease = None;
+    let mut mip_lease = None;
     let mut chunk = None;
     let mut pos = 0;
     loop {
@@ -361,11 +362,9 @@ async fn load_pack(
         }
         frame.yield_if_needed().await?;
         check_cancelled(signal)?;
-        let lease = if let Some(bytes) = pack.next_mip_bytes().filter(|_| job.stream_mips) {
-            Some(frame.reserve(&limits.decoded, bytes, signal).await?)
-        } else {
-            None
-        };
+        if let Some(bytes) = pack.next_mip_bytes().filter(|_| job.stream_mips) {
+            mip_lease = Some(frame.reserve(&limits.decoded, bytes, signal).await?);
+        }
         match pack.advance()? {
             PackStep::NeedBytes => {
                 // The preceding input unit has been consumed before asking for the next.
@@ -424,7 +423,7 @@ async fn load_pack(
                     level,
                     layout,
                     mip,
-                    lease,
+                    lease: mip_lease.take(),
                 })?;
             }
             PackStep::Complete => {

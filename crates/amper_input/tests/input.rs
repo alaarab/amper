@@ -1157,3 +1157,206 @@ fn external_gamepads_skip_automatic_platform_poll() {
     });
     assert!(polled);
 }
+
+#[test]
+fn an_action_that_loses_its_saved_key_to_a_new_default_gets_its_own_default_back() {
+    let load = |saved: Vec<Binding>| {
+        let mut input = Input::default();
+        input
+            .load_actions(&DataPath::from_bytes(
+                "update.json",
+                br#"{"contexts":{"match":{"actions":{
+                    "jump":{"kind":"button","bindings":[
+                        {"device":"keyboard_mouse","control":"Space"}
+                    ]},
+                    "dodge":{"kind":"button","bindings":[
+                        {"device":"keyboard_mouse","control":"KeyC"}
+                    ]}
+                }}}}"#
+                    .as_slice(),
+                0,
+            ))
+            .unwrap();
+        let settings = BindingSettings {
+            bindings: [("jump".into(), saved)].into_iter().collect(),
+            deadzones: None,
+        };
+        let warnings = input.load_settings(|| Ok(Some(settings))).unwrap();
+        let jump = input.bindings(input.action("jump")).unwrap().to_vec();
+        let dodge = input.bindings(input.action("dodge")).unwrap().to_vec();
+        assert_eq!(dodge, [key("KeyC")]);
+        (jump, warnings.len())
+    };
+    assert_eq!(load(vec![key("KeyC")]), (vec![key("Space")], 1));
+    // A choice that survives is all the player asked for.
+    assert_eq!(load(vec![key("KeyC"), key("KeyJ")]), (vec![key("KeyJ")], 1));
+    // Emptied on purpose.
+    assert_eq!(load(Vec::new()), (Vec::new(), 0));
+}
+
+#[test]
+fn saved_bindings_recover_separately_for_keyboard_and_gamepad() {
+    let pad = |name: &str| Binding {
+        device: DeviceClass::Gamepad,
+        control: name.into(),
+    };
+    let load = |saved: Vec<Binding>| {
+        let mut input = Input::default();
+        input
+            .load_actions(&DataPath::from_bytes(
+                "menu.json",
+                br#"{"contexts":{"menu":{"actions":{
+                    "accept":{"kind":"button","bindings":[
+                        {"device":"keyboard_mouse","control":"Enter"},
+                        {"device":"gamepad","control":"South"}
+                    ]},
+                    "cancel":{"kind":"button","bindings":[
+                        {"device":"keyboard_mouse","control":"KeyC"},
+                        {"device":"gamepad","control":"East"}
+                    ]}
+                }}}}"#
+                    .as_slice(),
+                0,
+            ))
+            .unwrap();
+        let settings = BindingSettings {
+            bindings: [("accept".into(), saved)].into_iter().collect(),
+            deadzones: None,
+        };
+        let warnings = input.load_settings(|| Ok(Some(settings))).unwrap();
+        assert_eq!(warnings.len(), 1);
+        input.bindings(input.action("accept")).unwrap().to_vec()
+    };
+    assert_eq!(
+        load(vec![key("KeyC"), pad("South")]),
+        [key("Enter"), pad("South")]
+    );
+    assert_eq!(
+        load(vec![key("KeyJ"), pad("East")]),
+        [key("KeyJ"), pad("South")]
+    );
+    assert_eq!(load(vec![key("KeyC")]), [key("Enter")]);
+    assert_eq!(load(vec![pad("East")]), [pad("South")]);
+}
+
+fn with_mouse_button() -> Input {
+    let mut input = mapped();
+    input
+        .rebind(input.action("dash"), 0, key("MouseLeft"))
+        .unwrap();
+    input
+}
+
+fn assert_click_at(input: &mut Input, position: Option<Vec2>) {
+    use winit::event::{DeviceId, ElementState, MouseButton};
+    for state in [ElementState::Pressed, ElementState::Released] {
+        input.queue_window_event(&WindowEvent::MouseInput {
+            device_id: DeviceId::dummy(),
+            button: MouseButton::Left,
+            state,
+        });
+    }
+    input.sample(FrameTime::default());
+    let click = input.pointer_events();
+    assert_eq!(click.len(), 2);
+    for (event, down) in click.iter().zip([true, false]) {
+        assert_eq!(event.button, Some((input.action("dash"), down)));
+        assert_eq!(event.position, position);
+        assert!(event.touch.is_none());
+    }
+}
+
+#[test]
+fn the_first_click_after_coming_back_is_where_the_mouse_rests() {
+    // Leaving the window, and the platform's overlay.
+    let ways: [fn(&mut Input, bool); 2] = [Input::set_focused, |input, here| {
+        input.set_gameplay_suspended(!here);
+    }];
+    for leave in ways {
+        let mut input = with_mouse_button();
+        input.queue_cursor(Vec2::splat(10.0));
+        leave(&mut input, false);
+        input.sample(FrameTime::default());
+        assert_eq!(input.cursor_pixels(), None);
+        leave(&mut input, true);
+        assert_click_at(&mut input, Some(Vec2::splat(10.0)));
+        assert_eq!(input.cursor_pixels(), Some(Vec2::splat(10.0)));
+
+        leave(&mut input, false);
+        input.queue_cursor(Vec2::splat(20.0));
+        assert_eq!(input.cursor_pixels(), None);
+        leave(&mut input, true);
+        assert_eq!(input.cursor_pixels(), Some(Vec2::splat(20.0)));
+        assert_click_at(&mut input, Some(Vec2::splat(20.0)));
+
+        // The mouse left the window meanwhile.
+        leave(&mut input, false);
+        input.queue_window_event(&WindowEvent::CursorLeft {
+            device_id: winit::event::DeviceId::dummy(),
+        });
+        leave(&mut input, true);
+        assert_eq!(input.cursor_pixels(), None);
+        assert_click_at(&mut input, None);
+    }
+}
+
+#[test]
+fn a_resize_or_scale_change_invalidates_the_remembered_mouse_position() {
+    let mut input = with_mouse_button();
+    let mouse = Vec2::splat(100.0);
+    input.queue_cursor(mouse);
+    input.set_focused(false);
+    input.set_scale_factor(2.0);
+    input.set_focused(true);
+    assert_click_at(&mut input, None);
+
+    input.queue_cursor(mouse);
+    input.set_focused(false);
+    input.queue_window_event(&WindowEvent::Resized([800, 600].into()));
+    input.set_focused(true);
+    assert_click_at(&mut input, None);
+
+    input.queue_cursor(mouse);
+    input.set_focused(false);
+    input.set_scale_factor(2.0);
+    input.set_focused(true);
+    assert_click_at(&mut input, Some(mouse));
+}
+
+#[test]
+fn a_tap_preserves_the_mouse_position_for_the_first_click_back() {
+    use amper_input::TouchPhase;
+    let mut input = with_mouse_button();
+    let mouse = Vec2::new(10.0, 20.0);
+    let tap = Vec2::new(80.0, 90.0);
+    input.queue_cursor(mouse);
+    input.queue_touch(1, TouchPhase::Started, tap);
+    input.queue_touch(1, TouchPhase::Ended, tap);
+    input.sample(FrameTime::default());
+    assert_eq!(input.cursor_pixels(), Some(tap));
+    assert_eq!(input.state().pressed(input.action("dash")), 1);
+
+    input.set_focused(false);
+    input.set_focused(true);
+    assert_click_at(&mut input, Some(mouse));
+}
+
+#[test]
+fn a_window_in_the_background_shows_the_mouse_after_playing_with_a_pad() {
+    let mut input = pads();
+    let pad = PadId(0);
+    input.replay_pad_events(&[
+        PadEvent::Connected(pad),
+        PadEvent::Button {
+            pad,
+            control: PadControl::South,
+            pressed: true,
+        },
+    ]);
+    assert_eq!(input.last_device(), DeviceClass::Gamepad);
+    assert!(!input.cursor_state(false, false).visible);
+    input.set_focused(false);
+    assert!(input.cursor_state(false, false).visible);
+    input.set_focused(true);
+    assert!(!input.cursor_state(false, false).visible);
+}

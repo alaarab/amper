@@ -55,6 +55,10 @@ Glow radius and shadow softness each take 0 to 16 reference pixels. A radius of 
 Omit `softness` or set it to zero for a hard shadow.
 An outline adds eight quads per visible glyph. All eight share the same glyph tile.
 An unchanged run keeps its tiles across frames. Drawing it keeps their atlas pages in use.
+When a letter finds no room, the next three frames each empty one page before drawing, stopping as soon as all
+letters fit. If letters are still missing, the space needed by distinct visible glyphs determines when to try
+again. When they look likely to fit, rounds start 16 frames apart. The gap doubles after each unsuccessful retry
+up to 256 frames. Larger sets wait the full 256 frames. Once all letters fit, the gap resets to 16 frames.
 
 ## Loading a screen
 
@@ -144,7 +148,8 @@ from left to right, wrapping as the available width changes.
 
 Scroll and list nodes can coast after a wheel or drag gesture. Reduced motion skips coasting.
 The optional scrollbar shows the visible fraction and position in the node's text colour.
-Use wheel or drag on content to move it.
+Use wheel or drag on content to move it. Over a list with nothing to scroll, the wheel
+moves the page around it.
 
 `MenuActions::dispatch` replays pointer presses and releases in order, even
 when several taps arrive between frames. `Input::pointer_events` exposes
@@ -158,6 +163,7 @@ move sets it. This needs `MenuActions::dispatch`; a mouse still drags rows only 
 Load `amper_ui::DIALOG_SCREEN` with `DataPath::from_bytes("dialog.json", DIALOG_SCREEN, 0)`.
 Push it to dim the screen and trap focus, initially on Cancel. Handle `apply` or `cancel`
 and pop the modal layer. Copy `crates/amper_ui/src/dialog.json` to customize the text or actions.
+Call `Ui::focus` after pushing a modal to choose a different control. The first layout scrolls it into view.
 A minimal variant uses the same layer and default focus.
 
 ```json
@@ -227,9 +233,9 @@ cx.watch_ui("data/ui")?;
 let hud = cx.ui.load_screen(&DataPath::new("data/ui/screens/hud.json"))?;
 ```
 
-The screen is rebuilt in place and keeps what the player would notice: model values, focus, scroll offsets, the
-text being typed and what the game set in code, matched by node `id`. Node references the game holds stay valid
-for nodes whose `id` is still there. A save that does not parse or validate leaves the screen as it was and shows
+The screen is rebuilt in place and keeps what the player would notice: model values, the chosen tab, focus, scroll
+offsets, the text being typed and what the game set in code, matched by node `id`. Node references the game holds
+stay valid for nodes whose `id` is still there. A save that does not parse or validate leaves the screen as it was and shows
 the error in a red notice until every file it reads is good again; while something is broken, saving any `.json`
 file (`.JSON` too) tries again. A broken theme, strings or fragment file the game handed to the UI with
 `Ui::screen_assets` shows in the notice as `(ui assets)`. Changes are read once a file has been still for a tenth of
@@ -422,7 +428,8 @@ The engine bundles no fonts. A game loads the files it has a licence for:
 - `Ui::load_font(path)` registers a face by its family name, such as `"Inter"`. A style selects it with
   `"font": "Inter"`. A weight suffix such as `"Inter Bold"` selects another loaded file of the same family.
 - `Ui::load_font_as(name, path)` registers a role, such as `"display"` or `"body"`. A style names the role and the
-  game decides which file plays it.
+  game decides which file plays it. If the role's file lacks a requested `weight`, a loaded variable face of the
+  same family, width and style can supply it. This also applies to `[b]` in rich text.
 
 The first font loaded is the default face. A style with no `font`, or with a name that no loaded font answers to,
 uses it. If a glyph is missing from the selected face, the UI tries another loaded font that has it, which is how
@@ -453,8 +460,12 @@ The font supplies the actual alternates. A nonempty map shapes the whole string,
 For counters that only need steady widths, leave features out to keep the numeric fast path.
 
 Floating numbers take their face, size, weight, colour and effects from the named token.
-They still follow the submitted scale and fade. Calling `WorldUi::set_number_style` takes
-priority and selects just the family, keeping the usual 42-pixel size and submitted colour.
+They follow the submitted scale and fade. The digits are made in steps of 1.25 and the quads shrink to the size
+in between. Letter spacing follows the requested scale even when the font stays at its minimum size. If the
+combined scale or spacing overflows, spacing and effects use the scale of the clamped font instead. If the
+spacing still overflows, the digits use their usual advance without extra spacing.
+Calling `WorldUi::set_number_style` takes priority and selects just the family, keeping the usual 42-pixel size
+and submitted colour.
 
 `hello_window` includes Inter with the example and ships its SIL Open Font License next to it. A game needs a
 font file before any text can be laid out; that is why the constructor loads one first.
@@ -524,7 +535,12 @@ Text, numbers, bars, colours, visibility and list lengths all have typed slots. 
 when the screen loads, not in the middle of a frame. A string beginning with `@` is a localization key resolved
 from the loaded string table.
 
-The model sets the list length and supplies fields for each row. A `list` with a fixed `row_height`
+The model sets the list length and supplies fields for each row. Within a row, a field declared with
+`Ui::declare_item_field` takes precedence over a root slot of the same name. Dotted names such as
+`hud.ready` always refer to root slots. When a nested `repeat` reads the root list `friends`, declare
+its fields on `friends`. Use `groups.friends` only when each group supplies its own list.
+
+A `list` with a fixed `row_height`
 scrolls through the full model and retains at most 2,048 rows at once, including nearby rows just
 outside the viewport. A plain `repeat` or a list without `row_height` displays the first 2,048 items.
 Give each row a unique key with `set_key`. If rows move between layout and input, actions
@@ -556,9 +572,11 @@ for action in cx.ui.actions() {
 The UI's own navigation comes from the input action map's `menu` context: `ui_up`, `ui_down`, `ui_left`,
 `ui_right`, `ui_accept`, `ui_back`, `ui_tab_next` and `ui_tab_prev`. Keyboard, gamepad and platform controller
 actions therefore drive menus the same way. Focus is spatial by default: for a direction, the UI picks the nearest
-candidate whose centre lies ahead, with per-node overrides and a default focus per screen. A modal traps focus in
-its own scope. During a match the HUD stays non-modal; pointer events pass through to the game except over
-interactive HUD widgets.
+candidate whose centre lies ahead, with per-node overrides and a default focus per screen. When an override
+points to a hidden or disabled control, the fallback skips sliders that offer no way out with the arrow keys.
+Left and Right stay on a focused slider even at its limits. A modal traps focus in its own scope.
+During a match the HUD stays non-modal and pointer events pass through to the game except over interactive
+HUD widgets.
 
 Text fields use the same focus and input path. On native, an IME bridge handles dead keys, composition, the system
 clipboard and cursor movement by grapheme cluster. In a browser, one hidden `<input>` takes the keyboard and the
@@ -576,6 +594,10 @@ The engine keeps a copy of every registered image's pixels in memory. For a larg
 `Ui::register_image_from(name, size, source)`, where `source` is a function that returns the pixels. The engine
 drops its copy once the graphics card has the picture and calls `source` again when it makes a new renderer, so
 `source` must stay able to supply them.
+
+The client releases replaced image and glyph atlases after submitting the frame.
+If you submit your own commands, call `ui.frame_submitted()` after submitting every draw
+from that upload, including previews and captures. Skip the call if a draw is still pending.
 
 ## World UI
 
@@ -618,6 +640,7 @@ The anchor is the top centre of the health bar. The name sits below it. Both use
 Alpha falls linearly from full at 12 world units to zero at 30. Off-screen anchors are skipped
 before layout. Plates share the world UI atlas draw. If any part touches a screen UI quad the
 whole plate is suppressed. Bounds are conservative, including transparent areas of images.
+The UI skips the overlap scan when the plate covers only empty cells of a 32 by 18 screen grid.
 Ordinary `bar` and `label` submissions keep their original compositing behaviour.
 
 ## Sprite sheets and nine-slice frames
@@ -643,6 +666,9 @@ When a node needs something the built-in widgets cannot draw, a game implements 
 draw and input for one node. The `custom` node names the registered widget, and the widget can use `Draw2d` through
 `Ui::immediate`. This is the escape hatch for cooldown sweeps, minimaps and other game-specific shapes. The UI still
 owns the node's layout and input routing; the game owns the pixels.
+
+A widget that starts a drag on `UiInput::Press` ends it on `UiInput::Release` and on `UiInput::PointerLeft`. The
+second arrives when the pointer lifts elsewhere, the list around the widget scrolls, or a dialog opens.
 
 The UI crate is documented in `crates/amper_ui/src/lib.rs`, and the full list of style keys is in
 `docs/specs/client.md` section 6.6. The examples in `crates/amper_client/examples/` are the shortest way to see a

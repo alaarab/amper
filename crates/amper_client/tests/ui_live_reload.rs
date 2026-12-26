@@ -136,6 +136,86 @@ fn a_screen_saved_while_the_client_runs_reloads_and_a_broken_save_waits_for_a_go
 
 #[cfg(debug_assertions)]
 #[test]
+fn a_screen_saved_while_time_is_paused_reloads() {
+    use amper_client::{time_controls::TimeControls, ui::KeyStroke};
+    use winit::keyboard::KeyCode;
+    let dir = std::env::temp_dir().join(format!("ui-paused-{}", std::process::id()));
+    let _clean = Clean(dir.clone());
+    fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("hud.json");
+    fs::write(&file, SCREEN).unwrap();
+    let mut client = Headless::new(HeadlessConfig::default(), |cx| {
+        cx.time_controls(TimeControls::default());
+        cx.watch_ui(&dir)?;
+        let screen = cx.ui.load_screen(&DataPath::new(&file))?;
+        cx.ui.push(screen);
+        Ok(Hud {
+            screen,
+            added: false,
+            errors: 0,
+        })
+    })
+    .unwrap();
+    client.step(2);
+    client.key(&KeyStroke::text(KeyCode::Space, "", true));
+    client.key(&KeyStroke::text(KeyCode::Space, "", false));
+    client.step(2);
+    fs::write(
+        &file,
+        SCREEN.replace(r#"{"button""#, r#"{"box":{"id":"added"}},{"button""#),
+    )
+    .unwrap();
+    until(&mut client, "the screen saved in the pause", |hud| {
+        hud.added
+    });
+}
+
+/// Editors save all open files at once. The cue names an effect from a file read after it.
+#[cfg(debug_assertions)]
+#[test]
+fn a_cue_saved_together_with_its_new_effect_loads() {
+    struct Cue {
+        fired: bool,
+    }
+    impl Game for Cue {
+        fn simulate(&mut self, _: &mut SimCx<'_>) {}
+        fn present(&mut self, cx: &mut PresentCx<'_>) {
+            let at = amper_client::cues::CueAt {
+                point: Some(amper_client::glam::Vec3::ZERO),
+                ..Default::default()
+            };
+            self.fired = cx.cues.fire("hit", at);
+        }
+        fn ui(&mut self, _: &mut UiCx<'_>) {}
+    }
+    let dir = std::env::temp_dir().join(format!("cue-batch-{}", std::process::id()));
+    let _clean = Clean(dir.clone());
+    fs::create_dir_all(&dir).unwrap();
+    let (cues, recipes) = (dir.join("cues.json"), dir.join("effects.json"));
+    fs::write(&cues, "{}").unwrap();
+    fs::write(&recipes, "[]").unwrap();
+    let mut client = Headless::new(HeadlessConfig::default(), |cx| {
+        cx.watch_assets(&dir)?;
+        cx.vfx.load_recipes(&DataPath::new(&recipes))?;
+        cx.watch_cues(&cues)?;
+        Ok(Cue { fired: false })
+    })
+    .unwrap();
+    client.step(2);
+    assert!(!client.game().fired);
+    fs::write(
+        &cues,
+        r#"{"hit":{"variants":[{"effect":"spark","soft_effect":"spark"}]}}"#,
+    )
+    .unwrap();
+    fs::write(&recipes, r#"{"recipe":"spark","anchor":"event","clock":"world","life":1,"priority":"minor","layers":[{"quad":{"shape":"glow"}}]}"#).unwrap();
+    // wall-clock: both changes arrive before the next frame, which gets them in one batch
+    std::thread::sleep(Duration::from_millis(400));
+    until(&mut client, "the new cue", |game| game.fired);
+}
+
+#[cfg(debug_assertions)]
+#[test]
 fn running_client_delivers_debounced_tuning_and_reloads_recipes_and_graphs() {
     use amper_client::{
         Error,

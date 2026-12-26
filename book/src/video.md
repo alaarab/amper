@@ -31,7 +31,9 @@
    ```
 
 5. Tick before composing UI. Pass elapsed real time as a Duration. Native audio
-   drives playback when present. Use the game's accessibility setting to show
+   drives playback when present. Without a sound output, or once the last sound
+   device has gone for half a second, the film goes on silently by the elapsed
+   time. Its sound joins in again when the output works. Use the game's accessibility setting to show
    captions. Forward changes to `movie.caption()` to your screen reader.
    Cue indices refer to `movie.cues()` in time order.
 

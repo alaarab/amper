@@ -16,6 +16,13 @@ fn device() -> Result<(Device, Queue), Error> {
 }
 
 fn device_with(required_features: Features) -> Result<(Device, Queue), Error> {
+    device_limited(required_features, Limits::downlevel_defaults())
+}
+
+fn device_limited(
+    required_features: Features,
+    required_limits: Limits,
+) -> Result<(Device, Queue), Error> {
     let mut descriptor = InstanceDescriptor::new_without_display_handle_from_env();
     descriptor.backends = if cfg!(target_os = "macos") {
         Backends::METAL
@@ -29,7 +36,7 @@ fn device_with(required_features: Features) -> Result<(Device, Queue), Error> {
     }))?;
     Ok(block_on(adapter.request_device(&DeviceDescriptor {
         required_features,
-        required_limits: Limits::downlevel_defaults(),
+        required_limits,
         ..Default::default()
     }))?)
 }
@@ -601,7 +608,11 @@ fn scene_water_compiles_once_across_sizes() -> Result<(), Error> {
 fn scatter_streams_survive_reordering() -> Result<(), Error> {
     use amper_client_core::PaletteArena;
     use amper_render::{FrameGpu, GpuCx, RenderSetup, Renderer, Scene, SceneOverlays};
-    let (d, q) = device()?;
+    let limits = Limits {
+        max_buffer_size: 32 << 20,
+        ..Limits::downlevel_defaults()
+    };
+    let (d, q) = device_limited(Features::empty(), limits)?;
     let gpu = GpuCx::new(&d, &q);
     let view = d
         .create_texture(&TextureDescriptor {
@@ -675,6 +686,9 @@ fn scatter_streams_survive_reordering() -> Result<(), Error> {
         },
     )?;
     assert_eq!(uploaded(&[&a, &a, &b])?, 0, "another model loaded");
+    // A group that the device cannot hold is an error of the frame, like a mesh.
+    let refused = uploaded(&[&group((32 << 20) / one + 1)]).unwrap_err();
+    assert!(refused.to_string().contains("MultiMesh"), "{refused}");
     Ok(())
 }
 

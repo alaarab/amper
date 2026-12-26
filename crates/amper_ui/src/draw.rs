@@ -278,10 +278,19 @@ impl Instance {
         self.colour = top;
         self.border = bottom;
     }
+
+    /// Whether the scene may hide this quad, for world UI.
+    pub(crate) fn hidden_by_scene(&self) -> bool {
+        self.parameters[3] >= 0.0
+    }
 }
 
 #[cfg(test)]
 impl Instance {
+    pub(crate) fn show_through_scene(&mut self) {
+        self.parameters[3] = -1.0;
+    }
+
     pub(crate) fn glyph_pixels(&self, pages: &[&[u8]]) -> Vec<Vec<f32>> {
         let [kind, page, radius, _] = self.parameters;
         let [x, y, right, bottom] = self.uv.map(|v| (v * GLYPH_SIDE as f32) as usize);
@@ -562,9 +571,8 @@ impl Shelf {
         [self.right, self.y + self.height]
     }
 
-    pub(crate) fn place(&mut self, width: u32, height: u32, side: u32) -> Option<[u32; 2]> {
-        let width = width.checked_add(2)?;
-        let height = height.checked_add(2)?;
+    /// The corner a padded area would get, and the height of the row it joins.
+    fn spot(&self, width: u32, height: u32, side: u32) -> Option<(u32, u32, u32)> {
         if width > side || height > side {
             return None;
         }
@@ -573,9 +581,17 @@ impl Shelf {
         } else {
             (self.x, self.y, self.height)
         };
-        if y + height > side {
-            return None;
-        }
+        (y + height <= side).then_some((x, y, previous_height))
+    }
+
+    pub(crate) fn fits(&self, width: u32, height: u32, side: u32) -> bool {
+        self.spot(width + 2, height + 2, side).is_some()
+    }
+
+    pub(crate) fn place(&mut self, width: u32, height: u32, side: u32) -> Option<[u32; 2]> {
+        let width = width.checked_add(2)?;
+        let height = height.checked_add(2)?;
+        let (x, y, previous_height) = self.spot(width, height, side)?;
         self.x = x + width;
         self.right = self.right.max(self.x);
         self.y = y;
@@ -1100,6 +1116,37 @@ const MULTIPLY_BLEND: BlendState = BlendState {
     alpha: BlendComponent::OVER,
 };
 
+// A caller can record a draw and keep its encoder across another upload.
+// Only explicitly destroy textures whose draws all have a known submission.
+#[derive(Default)]
+struct AtlasUse {
+    recorded: std::cell::Cell<bool>,
+    unconfirmed: bool,
+    replaced: Option<Texture>,
+}
+
+impl AtlasUse {
+    fn begin_upload(&mut self) {
+        self.unconfirmed |= self.recorded.take();
+        // A caller without a submission hook still gets normal handle lifetimes.
+        self.replaced = None;
+    }
+
+    fn replace(&mut self, old: Texture) {
+        if cfg!(any(target_arch = "wasm32", test)) && !self.unconfirmed {
+            self.replaced = Some(old);
+        }
+        self.unconfirmed = false;
+    }
+
+    fn submitted(&mut self) {
+        self.recorded.set(false);
+        if let Some(old) = self.replaced.take() {
+            old.destroy();
+        }
+    }
+}
+
 pub(crate) struct Renderer {
     pipeline: RenderPipeline,
     multiply_pipeline: RenderPipeline,
@@ -1118,7 +1165,9 @@ pub(crate) struct Renderer {
     pub(crate) still: bool,
     viewport: Buffer,
     atlas: Texture,
+    glyph_use: AtlasUse,
     images: Texture,
+    image_use: AtlasUse,
     image_pages: u32,
     sampler: Sampler,
     group: BindGroup,
@@ -1472,13 +1521,25 @@ impl Renderer {
             still: false,
             viewport,
             atlas,
+            glyph_use: AtlasUse::default(),
             images,
+            image_use: AtlasUse::default(),
             image_pages,
             sampler,
             group,
             size: [0; 2],
             srgb: format.is_srgb(),
         }
+    }
+
+    pub(crate) fn begin_upload(&mut self) {
+        self.glyph_use.begin_upload();
+        self.image_use.begin_upload();
+    }
+
+    pub(crate) fn submitted(&mut self) {
+        self.glyph_use.submitted();
+        self.image_use.submitted();
     }
 
     /// Fits the image texture to the pages in use, keeping what it holds. True if there is a
@@ -1504,7 +1565,8 @@ impl Renderer {
             if !new && was > 0 {
                 copy_layers(gpu, &self.images, &texture);
             }
-            self.images = texture;
+            self.image_use
+                .replace(std::mem::replace(&mut self.images, texture));
         }
         if resized || was != pages {
             // The page count is part of the viewport uniform: write it with the next quads.
@@ -1571,7 +1633,9 @@ impl Renderer {
         let glyphs_grew =
             self.atlas.depth_or_array_layers() < glyph_pages || self.atlas.height() < glyph_height;
         if glyphs_grew {
-            self.atlas = glyph_texture(gpu.device, glyph_pages, glyph_height);
+            let texture = glyph_texture(gpu.device, glyph_pages, glyph_height);
+            self.glyph_use
+                .replace(std::mem::replace(&mut self.atlas, texture));
         }
         if resized || glyphs_grew {
             self.rebind(gpu.device);
@@ -1753,6 +1817,9 @@ impl Renderer {
         if range.is_empty() {
             return;
         }
+        // Target masks also sample the image atlas.
+        self.glyph_use.recorded.set(true);
+        self.image_use.recorded.set(true);
         pass.set_vertex_buffer(0, self.instances.slice(..));
         pass.set_scissor_rect(0, 0, self.size[0], self.size[1]);
 
@@ -1967,6 +2034,11 @@ impl Images {
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 impl Renderer {
+    pub(crate) fn replaced_atlases(&self) -> usize {
+        usize::from(self.image_use.replaced.is_some())
+            + usize::from(self.glyph_use.replaced.is_some())
+    }
+
     pub(crate) fn image_pages(&self) -> u32 {
         self.image_pages
     }

@@ -79,15 +79,17 @@ impl Staging {
     ///
     /// # Errors
     ///
-    /// Reports device polling, mapping and channel failures.
+    /// Reports device polling, mapping and channel failures. Also fails once the device is lost
+    /// or out of memory, because the copied picture may then be black or incomplete.
     ///
     /// # Panics
     ///
     /// Panics without a pending submission.
-    pub fn read(&mut self, device: &Device) -> Result<Image, Error> {
+    pub fn read(&mut self, gpu: &GpuDevice) -> Result<Image, Error> {
         let (submission, receive) = self.pending.take().expect("submitted capture copy");
-        let result = self.read_mapped(device, submission, receive);
+        let result = self.read_mapped(&gpu.device, submission, receive);
         self.buffer.unmap();
+        gpu.health.check()?;
         result
     }
 
@@ -139,7 +141,7 @@ mod tests {
         let (send, receive) = sync_channel(1);
         drop(send);
         staging.pending = Some((submission, receive));
-        assert!(staging.read(&gpu.device).is_err());
+        assert!(staging.read(&gpu).is_err());
 
         let source = gpu.device.create_texture(&TextureDescriptor {
             label: Some("readback reuse"),
@@ -158,7 +160,12 @@ mod tests {
             extent([1, 1]),
         );
         staging.submit(&gpu, &source);
-        assert_eq!(staging.read(&gpu.device)?.rgba, [130, 170, 200, 255]);
+        assert_eq!(staging.read(&gpu)?.rgba, [130, 170, 200, 255]);
+
+        // Films and screenshots all read here, so none takes a failed device's picture.
+        staging.submit(&gpu, &source);
+        gpu.health.lose_context();
+        assert!(staging.read(&gpu).is_err());
         Ok(())
     }
 }
@@ -176,7 +183,7 @@ pub(crate) fn save_surface(
     }
     let mut staging = Staging::new(&gpu.device, [texture.width(), texture.height()])?;
     staging.submit(gpu, texture);
-    let mut image = staging.read(&gpu.device)?;
+    let mut image = staging.read(gpu)?;
     match texture.format().remove_srgb_suffix() {
         TextureFormat::Bgra8Unorm => {
             for pixel in image.rgba.as_chunks_mut::<4>().0 {

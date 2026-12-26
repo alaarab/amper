@@ -315,8 +315,7 @@ pub fn capture(
             false,
         );
         copy.submit(&gpu, &target);
-        let frame = copy.read(&gpu.device)?;
-        gpu.health.check()?;
+        let frame = copy.read(&gpu)?;
         if let Some(file) = &mut stream {
             file.write_all(&frame.rgba)?;
         } else {
@@ -951,8 +950,7 @@ mod tests {
                     false,
                 );
                 copy.submit(&gpu, &tex);
-                let image = copy.read(&gpu.device)?;
-                gpu.health.check()?;
+                let image = copy.read(&gpu)?;
                 if t == 0. {
                     assert!(
                         image

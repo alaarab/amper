@@ -893,7 +893,6 @@ amper_ui::UiAction
 amper_ui::UiAction::index
 amper_ui::UiAction::node
 amper_ui::Widget::draw
-amper_ui::Widget::input
 amper_ui::Widget::measure
 amper_ui::ability::AbilitySlot::declare
 amper_ui::ability::CooldownBinding::declare

@@ -17,7 +17,9 @@ test("a listener hears about the WebGL2 restart before the page goes away", asyn
   const canvas = new EventTarget();
   Object.assign(globalThis, {
     window,
-    document: { querySelector: () => canvas, querySelectorAll: () => [canvas], getElementById: () => null },
+    document: Object.assign(new EventTarget(), {
+      querySelector: () => canvas, querySelectorAll: () => [canvas], getElementById: () => null,
+    }),
     location: {
       href: "http://localhost/game?keep=1#hash",
       replace: url => order.push(["replace", String(url)]),
@@ -39,20 +41,234 @@ test("a listener hears about the WebGL2 restart before the page goes away", asyn
   ]);
 });
 
+// Opens a page of a game at `href` and keeps what it does to its address. `lose` takes its device.
+let opened = 0;
+async function open(href, hidden = false) {
+  const page = { href, log: [], alerts: [], window: new EventTarget() };
+  const canvas = Object.assign(new EventTarget(), { getAttribute: () => null });
+  page.document = Object.assign(new EventTarget(), {
+    hidden,
+    querySelectorAll: () => [canvas],
+    getElementById: () => null,
+    body: { prepend: el => page.alerts.push(el.textContent) },
+    createElement: tag => tag === "canvas" ? { getContext: () => ({ getExtension: () => null }) }
+      : { style: {}, setAttribute() {} },
+  });
+  Object.assign(globalThis, {
+    window: page.window,
+    document: page.document,
+    history: { state: null, replaceState: (state, title, next) => { page.href = String(next); } },
+    location: {
+      get href() { return page.href; },
+      replace: next => { page.href = String(next); page.log.push("replace"); },
+      reload: () => page.log.push("reload"),
+    },
+  });
+  Object.defineProperty(globalThis, "navigator", {
+    configurable: true,
+    value: { gpu: { requestAdapter: async () => ({}) } },
+  });
+  page.window.addEventListener("amper-restart", ({ detail }) => page.log.push(`store for ${detail.backend}`));
+  // The number makes every page load a new module.
+  const source = `${read("scripts/web-launcher.js")}\n// ${opened += 1}`
+    .replace("import(`./${backend}/${file}`)", `import("data:text/javascript,export default () => {}")`);
+  const { default: init } = await import(`data:text/javascript,${encodeURIComponent(source)}`);
+  await init();
+  page.show = visible => {
+    page.document.hidden = !visible;
+    page.document.dispatchEvent(new Event("visibilitychange"));
+  };
+  page.draw = () => page.window.amper.graphics("High");
+  page.lose = () => {
+    if (page.window.amper.capabilities.backend === "webgl2") canvas.dispatchEvent(new Event("webglcontextlost"));
+    else page.window.amper.graphics("device-lost");
+  };
+  return page;
+}
+
+test("a game that loses its device later reloads on the same backend, once its tab is visible", async () => {
+  for (const [query, backend] of [["?keep=1", "webgpu"], ["?keep=1&amper-backend=webgl2", "webgl2"]]) {
+    const seen = await open(`http://localhost/game${query}#hash`);
+    seen.draw();
+    seen.lose();
+    seen.lose();
+    assert.deepEqual(seen.log, [`store for ${backend}`, "reload"]);
+    assert.match(seen.href.replace(`http://localhost/game${query}`, ""), /^&amper-resumed=\d+#hash$/);
+    assert.deepEqual(seen.alerts, []);
+
+    const slept = await open(`http://localhost/game${query}`, true);
+    slept.draw();
+    slept.lose();
+    assert.deepEqual(slept.log, [`store for ${backend}`], "a hidden page waits");
+    slept.show(true);
+    slept.show(true);
+    assert.deepEqual(slept.log, [`store for ${backend}`, "reload"]);
+  }
+});
+
+test("a restart leaves the rest of the address as it was", async () => {
+  const address = "http://localhost/game?sign=a%20b%2Fc+d&flag&empty=#a%20b";
+  const [before, hash] = address.split("#");
+  const page = await open(address);
+  page.draw();
+  page.lose();
+  assert.match(page.href, /&amper-resumed=\d+#a%20b$/);
+  assert.equal(page.href.replace(/&amper-resumed=\d+/, ""), address);
+
+  const again = await open(page.href);
+  assert.equal(again.href, address);
+  again.draw();
+  again.lose();
+  assert.equal(again.href.replace(/&amper-resumed=\d+/, ""), `${before}&amper-retry=device-lost#${hash}`);
+  assert.equal((await open(again.href)).href, address);
+});
+
+test("a page that may not change its address ends with a message", async () => {
+  const page = await open("http://localhost/game");
+  globalThis.history.replaceState = () => { throw new Error("SecurityError"); };
+  page.draw();
+  page.lose();
+  assert.deepEqual(page.log, ["store for webgpu"]);
+  assert.deepEqual(page.alerts, ["The browser stopped the game’s graphics. Reload to go on."]);
+  assert.deepEqual(page.window.amper.capabilities.reasons, ["device-lost"]);
+});
+
+test("running out of graphics memory leaves the reload prompt in place", async () => {
+  const page = await open("http://localhost/game");
+  page.draw();
+  page.window.amper.graphics("out-of-memory");
+  // The device often goes with the memory. A reload would run into the same limit.
+  page.lose();
+  assert.deepEqual(page.log, []);
+  assert.deepEqual(page.alerts, [], "the game shows its own");
+  assert.deepEqual(page.window.amper.capabilities.reasons, ["out-of-memory"]);
+  assert.equal(page.window.amper.capabilities.backend, "none");
+});
+
+test("a page that reloaded and loses its device at once ends with a message", async () => {
+  const first = await open("http://localhost/game?amper-resumed=1");
+  assert.equal(first.href, "http://localhost/game", "a reload by hand starts afresh");
+  first.draw();
+  first.lose();
+  assert.deepEqual(first.log, ["store for webgl2", "replace"]);
+
+  const second = await open(first.href);
+  assert.equal(second.href, "http://localhost/game");
+  second.draw();
+  second.lose();
+  assert.deepEqual(second.log, []);
+  assert.deepEqual(second.alerts, ["The browser stopped the game’s graphics. Reload to go on."]);
+});
+
+test("a page that reloaded may do so again after it ran for a minute", async () => {
+  const now = Date.now;
+  let time = 1e6;
+  Date.now = () => time;
+  try {
+    const page = await open("http://localhost/game?amper-retry=device-failed&amper-resumed=1");
+    page.draw();
+    time += 60000;
+    page.lose();
+    assert.deepEqual(page.log, ["store for webgl2", "reload"]);
+    // The next page keeps to the backend that worked.
+    assert.equal(page.href, "http://localhost/game?amper-resumed=1060000&amper-retry=device-failed");
+  } finally {
+    Date.now = now;
+  }
+});
+
+test("a page that reloaded and sleeps again reloads again, but not without end", async () => {
+  const now = Date.now;
+  let time = 1e6;
+  Date.now = () => time;
+  try {
+    for (const [query, backend] of [["", "webgpu"], ["?amper-backend=webgl2", "webgl2"]]) {
+      let page = { href: `http://localhost/game${query}` };
+      const start = async () => {
+        page = await open(page.href);
+        page.draw();
+        time += 1000;
+        page.show(false);
+        time += 1000;
+      };
+      for (const [i, hidden] of [true, true, false].entries()) {
+        await start();
+        // The browser tells of the loss at once, or only when the player is back.
+        if (hidden) page.lose();
+        assert.deepEqual(page.log, hidden ? [`store for ${backend}`] : [], `loss ${i + 1}: a hidden page waits`);
+        page.show(true);
+        if (!hidden) page.lose();
+        assert.deepEqual(page.log, [`store for ${backend}`, "reload"], `loss ${i + 1}`);
+      }
+      await start();
+      page.lose();
+      if (backend === "webgpu") {
+        assert.deepEqual(page.log, ["store for webgl2"]);
+        page.show(true);
+        assert.deepEqual(page.log, ["store for webgl2", "replace"]);
+        await start();
+        page.lose();
+      }
+      assert.deepEqual(page.log, []);
+      assert.deepEqual(page.alerts, ["The browser stopped the game’s graphics. Reload to go on."]);
+      time += 1e6;
+
+      // Awake for longer than a moment, a page that reloaded has lost a device that does not hold.
+      page = await open(`http://localhost/game${query}${query ? "&" : "?"}amper-resumed=1`);
+      page.draw();
+      page.show(false);
+      page.show(true);
+      time += 5000;
+      page.lose();
+      assert.deepEqual(page.log, backend === "webgpu" ? ["store for webgl2", "replace"] : []);
+    }
+  } finally {
+    Date.now = now;
+  }
+});
+
+test("a page that loses its device again and again ends with a message", async () => {
+  const now = Date.now;
+  let time = 1e6;
+  Date.now = () => time;
+  try {
+    const reload = ["store for webgpu", "reload"];
+    let page = { href: "http://localhost/game" };
+    const lose = async after => {
+      page = await open(page.href);
+      page.draw();
+      time += after;
+      page.lose();
+      return page.log;
+    };
+    for (let i = 0; i < 3; i += 1) assert.deepEqual(await lose(61000), reload);
+    assert.deepEqual(await lose(61000), ["store for webgl2", "replace"]);
+    // The reloads on WebGPU count for the WebGL2 page too.
+    assert.deepEqual(await lose(1000), []);
+    assert.deepEqual(page.alerts, ["The browser stopped the game’s graphics. Reload to go on."]);
+
+    // Some minutes later they no longer do.
+    page = { href: "http://localhost/game" };
+    for (let i = 0; i < 6; i += 1) assert.deepEqual(await lose(101000), reload);
+  } finally {
+    Date.now = now;
+  }
+});
+
 test("the launcher follows the selected canvas on a page with several canvases", async () => {
   const window = new EventTarget();
   const first = new EventTarget();
   const game = new EventTarget();
   const alerts = [];
   let loading = true;
-  const document = {
+  const document = Object.assign(new EventTarget(), {
     querySelector: () => first,
     querySelectorAll: () => [first, game],
     getElementById: () => ({ remove() { loading = false; } }),
     body: { prepend: el => alerts.push(el) },
     createElement: tag => tag === "canvas" ? { getContext: () => ({ getExtension: () => null }) }
       : { style: {}, setAttribute(name, value) { this[name] = value; } },
-  };
+  });
   first.getAttribute = () => "wrong canvas";
   game.getAttribute = name => name === "data-amper-error" ? "Game context lost" : null;
   Object.assign(globalThis, { window, document, location: { href: "http://localhost/?amper-backend=webgl2" } });

@@ -13,5 +13,6 @@ find examples crates -name '*.apak' -size -100k | head -2 | xargs -r cp -t $c/mo
 find examples crates templates -name '*.material.json' -size -10k | head -3 | xargs -r cp -t $c/asset_json/
 find examples crates templates -name '*.anim.json' -size -20k | head -2 | xargs -r cp -t $c/asset_json/
 find examples crates templates -name '*.prefab.json' -size -20k | head -3 | xargs -r cp -t $c/scene/
+cp crates/amper_client/src/intro/Alegreya-Bold.ttf $c/asset_json/
 printf '{"version":"v1","files":[{"path":"game","size":1,"sha256":"%s"}]}' "$(printf 'a%.0s' {1..64})" > $c/update/seed
 printf '{"format":1}' > $c/save/seed

@@ -270,8 +270,8 @@ impl Ui {
     /// it uses, or its theme or strings. A screen that failed to reload before is tried again.
     ///
     /// A rebuilt screen keeps its place in the stack, the model (which the tree only reads),
-    /// and per node, matched by `id`: its [`NodeRef`], focus, scroll offset, text field state
-    /// (text, caret, selection, composition), a slider's, toggle's or select's value while the
+    /// the chosen tab, and per node, matched by `id`: its [`NodeRef`], focus, scroll offset,
+    /// text field state (text, caret, selection, composition), a slider's, toggle's or select's value while the
     /// widget kind stays the same, and what the game set on it (rotation, mask, tween, tiling,
     /// blend, letter spacing). Nodes without an `id`, and nodes inside list
     /// rows, start afresh. A file that does not parse or validate leaves the screen as it
@@ -512,6 +512,7 @@ fn notice_rect(viewport: Rect, text: Vec2, pad: f32) -> Rect {
 /// A screen's per-node state, kept across a reload by each node's `id`.
 struct Kept {
     focus: Option<NodeRef>,
+    tab: u32,
     nodes: BTreeMap<(String, usize), Node>,
 }
 
@@ -554,6 +555,7 @@ impl Kept {
             .collect();
         Self {
             focus: screen.focus,
+            tab: screen.dom.tab,
             nodes,
         }
     }
@@ -562,6 +564,15 @@ impl Kept {
         let matched: Vec<(usize, Node)> = named(screen)
             .filter_map(|(key, i)| Some((i, self.nodes.remove(&key)?)))
             .collect();
+        // The chosen tab, while the screen still has it.
+        if screen
+            .doc
+            .nodes
+            .iter()
+            .any(|node| node.tab == Some(self.tab))
+        {
+            screen.dom.tab = self.tab;
+        }
         let mut focus = None;
         // The reloaded screen's default focus names a node by the id it was just given.
         let mut default = screen.focus;
