@@ -97,6 +97,9 @@ change a JSON key.
 
 ### Fixed
 
+- The first click after coming back to the window or closing the platform's overlay has the place of the mouse, also if
+  the mouse did not move.
+- The mouse pointer stays visible over a game window in the background after playing with a controller.
 - A menu over an on-screen stick or button gets the taps at that place while the control's context is off. The hidden
   control took them. A finger a control already holds stays with it.
 - Android's Back button and gesture reach the game as `Escape`. They did nothing. Exported games also ask Android 16

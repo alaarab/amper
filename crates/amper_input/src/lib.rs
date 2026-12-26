@@ -268,6 +268,8 @@ pub struct Input {
     /// Holds a handoff carried in that no frame has published yet.
     frame_carried: [bool; MAX_ACTIONS],
     cursor: CursorState,
+    /// Where the window last saw the mouse, also while input is not accepted.
+    mouse: Option<Vec2>,
     wheel_pending: f32,
     wheel: f32,
     device: DeviceClass,
@@ -367,6 +369,7 @@ impl Input {
             frame_edges: [ActionEdges::default(); MAX_ACTIONS],
             frame_carried: [false; MAX_ACTIONS],
             cursor: CursorState::default(),
+            mouse: None,
             wheel_pending: 0.0,
             wheel: 0.0,
             device: DeviceClass::default(),
@@ -661,8 +664,9 @@ impl Input {
     }
 
     /// Feed a cursor move in physical window pixels, for window adapters and scripted input.
-    /// Ignored while input is not accepted.
+    /// While input is not accepted the place is only remembered, for when it is again.
     pub fn queue_cursor(&mut self, pixels: Vec2) {
+        self.mouse = Some(pixels);
         if self.accepting_input() && self.cursor.pixels != Some(pixels) {
             self.cursor.pixels = Some(pixels);
             self.device = DeviceClass::KeyboardMouse;
@@ -671,6 +675,7 @@ impl Input {
 
     /// Place the cursor in physical window pixels, for scripted clients and tests.
     pub fn set_cursor_pixels(&mut self, pixels: Option<Vec2>) {
+        self.mouse = pixels;
         self.cursor.pixels = pixels;
     }
 
@@ -702,7 +707,7 @@ impl Input {
         CursorState {
             pixels: self.cursor_pixels(),
             visible: self.latch.captured
-                || self.suspended
+                || !self.accepting_input()
                 || self.device == DeviceClass::KeyboardMouse,
             confined: self.accepting_input()
                 && (fullscreen || (!self.latch.captured && lock_in_match && self.in_match)),
@@ -715,17 +720,23 @@ impl Input {
     pub fn set_gameplay_suspended(&mut self, suspended: bool) {
         let was_accepting = self.accepting_input();
         self.suspended = suspended;
-        if was_accepting && !self.accepting_input() {
-            self.release_controls();
-        }
+        self.accepting_changed(was_accepting);
     }
 
     /// Updates window focus and releases controls when input stops being accepted.
     pub fn set_focused(&mut self, focused: bool) {
         let was_accepting = self.accepting_input();
         self.focused = focused;
-        if was_accepting && !self.accepting_input() {
-            self.release_controls();
+        self.accepting_changed(was_accepting);
+    }
+
+    fn accepting_changed(&mut self, before: bool) {
+        match (before, self.accepting_input()) {
+            (true, false) => self.release_controls(),
+            // Windows and Wayland report no move for a mouse that rested, and the next click
+            // needs its place.
+            (false, true) => self.cursor.pixels = self.mouse,
+            _ => {}
         }
     }
 
@@ -735,7 +746,7 @@ impl Input {
             WindowEvent::CursorMoved { position, .. } => {
                 self.queue_cursor(Vec2::new(position.x as f32, position.y as f32));
             }
-            WindowEvent::CursorLeft { .. } => self.cursor.pixels = None,
+            WindowEvent::CursorLeft { .. } => self.set_cursor_pixels(None),
             WindowEvent::MouseWheel { delta, .. } => self.queue_wheel(*delta),
             WindowEvent::Focused(focused) => self.set_focused(*focused),
             WindowEvent::KeyboardInput { event, .. } if !event.repeat => {

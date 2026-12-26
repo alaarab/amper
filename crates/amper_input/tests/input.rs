@@ -1193,3 +1193,55 @@ fn an_action_that_loses_its_saved_key_to_a_new_default_gets_its_own_default_back
     // Emptied on purpose.
     assert_eq!(load(Vec::new()), (Vec::new(), 0));
 }
+
+#[test]
+fn the_first_click_after_coming_back_is_where_the_mouse_rests() {
+    // Leaving the window, and the platform's overlay.
+    let ways: [fn(&mut Input, bool); 2] = [Input::set_focused, |input, here| {
+        input.set_gameplay_suspended(!here);
+    }];
+    for leave in ways {
+        let mut input = mapped();
+        input.queue_cursor(Vec2::splat(10.0));
+        leave(&mut input, false);
+        input.sample(FrameTime::default());
+        assert_eq!(input.cursor_pixels(), None);
+        leave(&mut input, true);
+        input.sample(FrameTime::default());
+        assert_eq!(input.cursor_pixels(), Some(Vec2::splat(10.0)));
+
+        leave(&mut input, false);
+        input.queue_cursor(Vec2::splat(20.0));
+        assert_eq!(input.cursor_pixels(), None);
+        leave(&mut input, true);
+        assert_eq!(input.cursor_pixels(), Some(Vec2::splat(20.0)));
+
+        // The mouse left the window meanwhile.
+        leave(&mut input, false);
+        input.queue_window_event(&WindowEvent::CursorLeft {
+            device_id: winit::event::DeviceId::dummy(),
+        });
+        leave(&mut input, true);
+        assert_eq!(input.cursor_pixels(), None);
+    }
+}
+
+#[test]
+fn a_window_in_the_background_shows_the_mouse_after_playing_with_a_pad() {
+    let mut input = pads();
+    let pad = PadId(0);
+    input.replay_pad_events(&[
+        PadEvent::Connected(pad),
+        PadEvent::Button {
+            pad,
+            control: PadControl::South,
+            pressed: true,
+        },
+    ]);
+    assert_eq!(input.last_device(), DeviceClass::Gamepad);
+    assert!(!input.cursor_state(false, false).visible);
+    input.set_focused(false);
+    assert!(input.cursor_state(false, false).visible);
+    input.set_focused(true);
+    assert!(!input.cursor_state(false, false).visible);
+}
