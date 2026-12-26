@@ -30,7 +30,8 @@ change a JSON key.
   packs BC7. A device without ASTC decodes to RGBA8 at half resolution. `pack.color_encoding` in `art.json` takes the
   same names.
 - `TextureFormat::is_astc` and `TextureFormat::block_edge`.
-- `Audio::has_output` tells whether the device plays sound at all.
+- `Audio::has_output` tells whether sound is switched on and has a device to play on. Browsers do not have it, because a
+  page cannot tell whether there is a device.
 - `PresentCx::render_target_waits` tells whether a render target's last submission is still to be drawn.
 - `Renderer::set_point_lights` changes the point light budget of a finished renderer.
 - `Renderer::collect_replaced`, `destroy_replaced`, `rest_target` and `retire` let a host free replaced view textures at
