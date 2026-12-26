@@ -239,6 +239,16 @@ Without BC the loader decodes to half-resolution RGBA8. A BC-capable device
 with a misaligned top level decodes at full resolution. The same file serves
 both paths. No variant manifest is required.
 
+`amper pack --dense` compresses the finished pack a second time for a smaller download. The content is
+identical and the client needs no change, but packing takes longer and the file gets a new name.
+Unpacking also takes three to four times as long, which a slow phone can notice more than the shorter download.
+Measure your own loading screen before you ship it.
+
+Run `cargo test --locked -p amper_client --example browser_check -- --nocapture`
+to compare the 256×256 test quad. Its BC7, opaque BC1 and RGBA8 packs measured
+67,213, 34,319 and 254,432 bytes respectively. The base mips take 65,536,
+32,768 and 262,144 bytes before driver allocation overhead.
+
 ### Textures for phones
 
 Phones without BC show BC textures at half resolution: every iPhone before the
@@ -256,15 +266,6 @@ engine does not contain it and games do not ship it. Without it the tool prints 
 warning and packs BC7. A device without ASTC decodes the pack to half-resolution
 RGBA8, so give desktop builds BC packs.
 
-`amper pack --dense` compresses the finished pack a second time for a smaller download. The content is
-identical and the client needs no change, but packing takes longer and the file gets a new name.
-Unpacking also takes three to four times as long, which a slow phone can notice more than the shorter download.
-Measure your own loading screen before you ship it.
-
-Run `cargo test --locked -p amper_client --example browser_check -- --nocapture`
-to compare the 256×256 test quad. Its BC7, opaque BC1 and RGBA8 packs measured
-67,213, 34,319 and 254,432 bytes respectively. The base mips take 65,536,
-32,768 and 262,144 bytes before driver allocation overhead.
 ## Browser load timing
 
 Enable the client feature `load-profile` (included in `dev`) on wasm. Read
