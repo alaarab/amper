@@ -2306,7 +2306,7 @@ impl Ui {
             .screen(screen)
             .is_some_and(|s| s.doc.layer == LayerName::Modal)
         {
-            self.pressed = None;
+            self.end_press();
             self.hover = None;
             self.scroll_drag = None;
         }
@@ -2353,7 +2353,7 @@ impl Ui {
             reduced,
         });
         if duration > 0. && (blocked || exit) {
-            self.pressed = None;
+            self.end_press();
             self.hover = None;
             self.scroll_drag = None;
             self.pointer_captured = false;
@@ -2410,6 +2410,13 @@ impl Ui {
             self.cue(id, self.screen(id).unwrap().doc.root, SoundEvent::Close);
             if self.play(id, true) {
                 return;
+            }
+            if self
+                .pressed
+                .and_then(|id| self.placed_node(id))
+                .is_some_and(|p| p.screen == id)
+            {
+                self.end_press();
             }
             self.stack.remove(i);
             self.placed.retain(|node| node.screen != id);
@@ -4559,6 +4566,13 @@ impl Ui {
         }
     }
 
+    /// Forgets the press. A custom widget learns that no release will come.
+    pub(crate) fn end_press(&mut self) {
+        if let Some(p) = self.pressed.take().and_then(|id| self.placed_node(id)) {
+            self.custom_input(p, &UiInput::PointerLeft);
+        }
+    }
+
     fn slider_at(&mut self, p: Placed, pointer: Vec2) {
         let value = ((p.rotation.inverse(pointer).x - p.rect.min.x) / p.rect.size.x.max(1.0))
             .clamp(0.0, 1.0);
@@ -4635,13 +4649,15 @@ impl Ui {
             return;
         }
         let moved = (at - p.rotation.inverse(start)).abs();
-        self.scroll_drag = (moved.y > moved.x).then(|| {
+        self.scroll_drag = None;
+        if moved.y > moved.x {
+            self.end_press();
             self.pressed = Some(drag.node);
-            ScrollDrag {
+            self.scroll_drag = Some(ScrollDrag {
                 finger: Some(true),
                 ..drag
-            }
-        });
+            });
+        }
     }
 
     fn fling(&mut self, p: Placed, pixels: f32, speed: f32) {
@@ -4720,6 +4736,9 @@ impl Ui {
                         if self.pressed != Some(drag.node) && delta.abs() < 4. {
                             return true;
                         }
+                        if self.pressed != Some(drag.node) {
+                            self.end_press();
+                        }
                         self.pressed = Some(drag.node);
                     }
                     self.fling(p, delta, 30.);
@@ -4737,7 +4756,7 @@ impl Ui {
                 self.pointer = None;
                 self.hover = None;
                 self.pointer_captured = false;
-                self.pressed = None;
+                self.end_press();
                 self.scroll_drag = None;
                 modal
             }
@@ -4821,11 +4840,14 @@ impl Ui {
                 let pressed = self.pressed.take();
                 let focus = std::mem::take(&mut self.focus_on_lift);
                 let hit = self.pointer.and_then(|point| self.hit_placed(point));
-                if let Some(p) = hit
-                    && !scrolled
-                    && pressed == Some(self.instance(p).id)
-                    && p.enabled
+                let tapped =
+                    hit.filter(|&p| !scrolled && pressed == Some(self.instance(p).id) && p.enabled);
+                if tapped.is_none()
+                    && let Some(p) = pressed.and_then(|id| self.placed_node(id))
                 {
+                    self.custom_input(p, &UiInput::PointerLeft);
+                }
+                if let Some(p) = tapped {
                     if focus && self.focusable(p) {
                         self.focus_placed(p);
                         self.pointer_focus = pressed;

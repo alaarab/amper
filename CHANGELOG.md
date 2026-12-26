@@ -309,6 +309,8 @@ change a JSON key.
 - A finger scrolls a list also from a disabled row, and a mouse one with `momentum`. The error sound of a disabled row
   waits until a finger taps it.
 - A finger that stops a coasting list no longer presses the row it lands on.
+- A custom `Widget` gets `UiInput::PointerLeft` when a press on it ends in any other way than a release over it. Before,
+  it heard nothing and could stay held.
 
 ## [0.3.26] - 2026-12-26
 
