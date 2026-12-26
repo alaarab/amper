@@ -50,6 +50,7 @@ struct SignIn {
     screen: ScreenId,
     menu: MenuActions,
     fields: String,
+    pressed: Option<u32>,
 }
 
 impl SignIn {
@@ -74,6 +75,21 @@ impl SignIn {
         } else {
             text.into_owned()
         };
+        // Set, the form is in the middle, so it moves with the keyboard, and has a button.
+        let centred = std::env::var_os("AMPER_SIGN_IN_CENTRED").is_some();
+        let text = if centred {
+            text.replace(
+                r#""align":"center","gap""#,
+                r#""align":"center","justify":"center","gap""#,
+            )
+            .replace(
+                r#"      {"text":{"bind":"status""#,
+                r#"      {"button":{"id":"go","on":{"activate":"go"},"style":{"size":[320,44]}}},
+      {"text":{"bind":"status""#,
+            )
+        } else {
+            text
+        };
         let screen = cx.ui.load_screen(&DataPath::from_bytes(
             "sign_in.screen.json",
             text.into_bytes(),
@@ -91,6 +107,7 @@ impl SignIn {
             screen,
             menu: MenuActions::new(cx.input),
             fields: String::new(),
+            pressed: centred.then_some(0),
         })
     }
 }
@@ -102,6 +119,9 @@ impl Game for SignIn {
 
     fn ui(&mut self, cx: &mut UiCx<'_>) {
         self.menu.dispatch(cx.input, cx.ui);
+        if let Some(pressed) = &mut self.pressed {
+            *pressed += cx.ui.actions().len() as u32;
+        }
         // The simulator check (ci/ios-autofill.sh) reads the safe area from this file.
         let area = cx.ui.safe_area();
         let [width, height] = cx.ui.viewport();
@@ -123,8 +143,8 @@ impl Game for SignIn {
             }
             self.area = area;
         }
-        // And the middle of each field, as parts of the view, to touch it there.
-        let fields: Vec<String> = ["username", "password"]
+        // And the middle of each field and the button, as parts of the view, to touch it there.
+        let fields: Vec<String> = ["username", "password", "go"]
             .iter()
             .filter_map(|id| cx.ui.node_rect(cx.ui.node(self.screen, id)?))
             .map(|rect| {
@@ -147,7 +167,10 @@ impl Game for SignIn {
             .unwrap_or_default()
             .chars()
             .count();
-        let text = format!("username \"{user}\", password {chars} characters");
+        let mut text = format!("username \"{user}\", password {chars} characters");
+        if let Some(pressed) = self.pressed {
+            text += &format!(", pressed {pressed}");
+        }
         if cx.ui.model().text(self.status) != Some(&text) {
             // The AutoFill check (ci/ios-autofill.sh) reads the form from this file.
             if let Some(path) = std::env::var_os("AMPER_SIGN_IN_STATE") {
