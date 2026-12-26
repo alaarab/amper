@@ -13,6 +13,8 @@ change a JSON key.
   compiles their graphics pipelines again. The same holds for diffuse scattering after a resize.
 - Motion blur and temporal anti-aliasing keep the buffers for moving objects from frame to frame. They made new ones
   every frame.
+- On WebGL2, bloom, auto exposure, ambient occlusion and fog now appear when a scene switches them on during play.
+  The renderer started their compilation again in every frame, so they could stay off for good and slow the game down.
 - A `SceneBatch` of water keeps its graphics pipeline when the window size changes, and the pipeline statistics count
   it.
 
