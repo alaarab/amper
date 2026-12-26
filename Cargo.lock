@@ -490,6 +490,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "amper_koob_network"
+version = "0.3.25"
+dependencies = [
+ "amper_core",
+ "amper_derive",
+ "amper_koob",
+ "amper_koob_build",
+]
+
+[[package]]
 name = "amper_lobby"
 version = "0.3.25"
 dependencies = [

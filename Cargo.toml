@@ -13,6 +13,7 @@ members = [
     "crates/amper_koob",
     "crates/amper_koob_build",
     "crates/amper_koob/tests/built",
+    "crates/amper_koob/tests/network",
     "examples/practice-koob",
     "crates/amper_net",
     "crates/amper_server",

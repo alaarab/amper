@@ -1,15 +1,20 @@
 //! Exercise the generated records against the compiled rules and the network codec.
+#![cfg(test)]
 use amper_core::wire::{BitReader, BitWriter, Delta, Wire, WireCx};
 use amper_koob::{
-    Engine,
+    Engine, Rules,
     network::{Network, check_join},
 };
 
 pub mod packets {
-    include!(concat!(env!("OUT_DIR"), "/tests/packets.network.rs"));
+    include!(concat!(env!("OUT_DIR"), "/packets.network.rs"));
 }
 pub mod single {
-    include!(concat!(env!("OUT_DIR"), "/tests/single.network.rs"));
+    include!(concat!(env!("OUT_DIR"), "/single.network.rs"));
+}
+
+pub mod rules {
+    include!(concat!(env!("OUT_DIR"), "/rules.network.rs"));
 }
 
 use packets::{
@@ -47,7 +52,7 @@ fn round_trip<T: Wire + Delta>(base: &T, value: &T) {
 
 #[test]
 fn nested_records_and_case_payloads_survive_calls_and_deltas() {
-    let script = amper_koob::code!("tests/packets")
+    let script = amper_koob::code!("packets")
         .built()
         .script(Engine::default())
         .unwrap();
@@ -108,7 +113,7 @@ fn nested_records_and_case_payloads_survive_calls_and_deltas() {
 
 #[test]
 fn single_precision_keeps_signed_zero_and_nan_bits_on_the_wire() {
-    let script = amper_koob::code!("tests/single")
+    let script = amper_koob::code!("single")
         .built()
         .script(Engine::default())
         .unwrap();
@@ -144,4 +149,95 @@ fn a_join_must_match_the_whole_fingerprint() {
     assert!(check_join(id, &single::COMPATIBILITY.to_le_bytes()).is_err());
     assert!(check_join(id, &(id ^ (1 << 60)).to_le_bytes()).is_err());
     assert!(check_join(id, &[]).is_err());
+}
+
+/// `amper.koob` isn't in Git, so a fresh checkout only builds if `Network::rules` writes it.
+#[test]
+fn rules_with_the_types_of_amper_give_network_types() {
+    let world = Rules::open(amper_koob::code!("rules").built()).unwrap();
+    let last = rules::Move::from_koob(world.world().get("last").unwrap()).unwrap();
+    assert_eq!(last, rules::Move::default());
+}
+
+/// Whatever arrives gives an error or a value within the limits that the rules can take.
+#[test]
+fn hostile_packets_never_panic() {
+    let script = amper_koob::code!("packets")
+        .built()
+        .script(Engine::default())
+        .unwrap();
+    let cx = WireCx::default();
+    let mut seed = 99_u64;
+    let mut below = |n: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % n as u64) as usize
+    };
+    let point = Point {
+        x: Number(1.5),
+        count: 3,
+        lit: true,
+        mode: Mode::Done,
+    };
+    let real = Packet {
+        title: Text("title".into()),
+        origin: point,
+        changes: List(vec![
+            Change::Move(point, 1),
+            Change::Clear,
+            Change::Labels(List(vec![Text("x".into())]), Number(2.)),
+        ]),
+        rows: List(vec![List(vec![1, 2]), List(vec![])]),
+    };
+    let mut buf = [0; 4096];
+    let sent = [false, true].map(|delta| {
+        let mut writer = BitWriter::new(&mut buf);
+        if delta {
+            let base = Packet::default();
+            real.write_change(&base, &mut writer, &cx).unwrap();
+        } else {
+            real.write(&mut writer, &cx).unwrap();
+        }
+        writer.as_bytes().to_vec()
+    });
+    let (mut taken, mut refused) = (0, 0);
+    for i in 0..40_000 {
+        let delta = i % 2;
+        let bytes = match i % 3 {
+            // Random bytes, and bytes that make long counts or many zeros.
+            0 => (0..below(1200)).map(|_| below(256) as u8).collect(),
+            1 => (0..below(1200))
+                .map(|_| [0, 255, 64, 1][below(4)])
+                .collect(),
+            // A real packet with up to three wrong bits.
+            _ => {
+                let mut bytes = sent[delta].clone();
+                for _ in 0..=below(3) {
+                    let at = below(bytes.len());
+                    bytes[at] ^= 1 << below(8);
+                }
+                bytes
+            }
+        };
+        let mut reader = BitReader::new(&bytes);
+        let packet = if delta == 1 {
+            Packet::read_change(&Packet::default(), &mut reader, &cx)
+        } else {
+            Packet::read(&mut reader, &cx)
+        };
+        let Ok(packet) = packet else {
+            refused += 1;
+            continue;
+        };
+        taken += 1;
+        assert!(packet.title.0.len() <= 256 && packet.changes.0.len() <= 64);
+        assert!(packet.rows.0.len() <= 64 && packet.rows.0.iter().all(|r| r.0.len() <= 64));
+        if taken % 8 == 0 {
+            let value = packet.to_koob(&script).unwrap();
+            let back = script.call("echo", [value]).unwrap();
+            assert!(packet.same(&Packet::from_koob(back).unwrap()));
+        }
+    }
+    assert!(taken > 1000 && refused > 1000, "{taken} {refused}");
 }

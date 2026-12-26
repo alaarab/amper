@@ -13,7 +13,4 @@ fn main() {
             ],
         )
         .build();
-
-    amper_koob_build::network("tests/packets", &["Packet"]);
-    amper_koob_build::network("tests/single", &["Sample"]);
 }
