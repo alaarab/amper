@@ -28,6 +28,9 @@ pub(super) enum Type<'a> {
     Named(&'a Record),
 }
 
+/// The structs of Koob's own library, which are the first in every table. It has no enums.
+const LIBRARY: [&str; 2] = ["Input", "Finger"];
+
 const FORMAT_ERROR: &str = "unknown Koob build format (expected version 3)";
 
 impl Table {
@@ -70,6 +73,14 @@ impl Table {
         }
         let mut records = Vec::new();
         reader.records(false, &mut records)?;
+        if !records
+            .iter()
+            .map(|r| r.name.as_str())
+            .take(LIBRARY.len())
+            .eq(LIBRARY)
+        {
+            return Err("Koob's library has other types than amper_koob_build knows".into());
+        }
         let structs = records.len();
         reader.records(true, &mut records)?;
         let lists = (0..reader.int()?)
@@ -97,6 +108,33 @@ impl Table {
             9 => Type::Named(self.records.get(i).ok_or(FORMAT_ERROR)?),
             10 => Type::Named(self.records.get(self.structs + i).ok_or(FORMAT_ERROR)?),
             _ => return Err("unsupported network field type"),
+        })
+    }
+
+    /// A type that the rules declare. Koob's own could stand for one that is missing otherwise.
+    pub fn declared(&self, name: &str) -> Result<&Record, String> {
+        let own = &self.records[LIBRARY.len()..];
+        own.iter().find(|r| r.name == name).ok_or_else(|| {
+            let library = if LIBRARY.contains(&name) {
+                format!(
+                    ". Koob's own {name} can't be sent by itself: declare a type under another name"
+                )
+            } else {
+                ", check the names for `network` in the build script".into()
+            };
+            format!("the rules declare no type {name}{library}")
+        })
+    }
+
+    /// Why a name doesn't say which type is meant, if there are more of them.
+    pub fn ambiguous(&self, name: &str) -> Option<String> {
+        let all = self.records.iter().filter(|r| r.name == name).count();
+        (all > 1).then(|| {
+            if LIBRARY.contains(&name) {
+                format!("Koob has a type {name} of its own, so give yours another name")
+            } else {
+                format!("{all} files declare a type {name}, so give each its own name")
+            }
         })
     }
 
@@ -175,8 +213,11 @@ type Shape<'a> = (&'a str, bool, &'a [(&'a str, &'a [usize])]);
 impl Table {
     /// What a file `rules/order.koob` with these types gives.
     pub fn of(text: &str, records: &[Shape]) -> Self {
-        let mut all: Vec<_> = records
+        const FIELDS: &[(&str, &[usize])] = &[("x", &[1])];
+        let library = LIBRARY.map(|name| (name, false, FIELDS));
+        let mut all: Vec<_> = library
             .iter()
+            .chain(records)
             .map(|&(name, cases, fields)| Record {
                 name: name.into(),
                 cases,
@@ -191,7 +232,8 @@ impl Table {
             files: vec![("rules/order.koob".into(), text.into())],
             structs: all.iter().filter(|record| !record.cases).count(),
             records: all,
-            lists: vec![9],
+            // One list, of the first struct here.
+            lists: vec![LIBRARY.len() * 16 + 9],
         }
     }
 }

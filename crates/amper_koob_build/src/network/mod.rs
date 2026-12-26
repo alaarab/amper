@@ -88,12 +88,7 @@ impl<'a> Network<'a> {
             helpers: false,
         };
         for &name in self.names {
-            let record = table
-                .records
-                .iter()
-                .find(|r| r.name == name)
-                .ok_or_else(|| format!("no Koob type named {name}"))?;
-            generator.record(record)?;
+            generator.record(table.declared(name)?)?;
         }
         for binding in &self.bindings {
             let name = binding.name;
@@ -209,8 +204,8 @@ impl<'a> Generator<'a> {
         {
             return Err(format!("unsupported network type name {name}"));
         }
-        if self.table.records.iter().filter(|r| r.name == name).count() != 1 {
-            return Err(format!("ambiguous network type {name}"));
+        if let Some(why) = self.table.ambiguous(name) {
+            return Err(why);
         }
         if record.fields.is_empty() {
             return Err(format!("empty network type {name}"));
@@ -299,12 +294,12 @@ mod tests {
     #[test]
     fn an_error_names_the_file_and_the_type_but_no_line() {
         let rules = Network::new("rules", &["Order"]);
-        let mut table = order(8);
+        let mut table = order(0);
         for (code, cause) in [
             (8, "maps have no network encoding"),
             (7, "recursive network type Order"),
         ] {
-            table.records[0].fields[0].1 = vec![code];
+            table = order(code);
             let error = rules.generate(&table).unwrap_err();
             assert_eq!(error, format!("rules/order.koob: Order.items: {cause}"));
         }
@@ -312,6 +307,37 @@ mod tests {
         table.files.push(("rules/a.koob".into(), String::new()));
         let error = rules.generate(&table).unwrap_err();
         assert!(error.starts_with("rules: Order.items: "), "{error}");
+    }
+
+    #[test]
+    fn a_type_of_koobs_library_never_stands_for_one_of_the_rules() {
+        let input = Network::new("rules", &["Input"]);
+        let int: &[(&str, &[usize])] = &[("x", &[0])];
+        assert_eq!(
+            input.generate(&order(0)).unwrap_err(),
+            "rules/order.koob: the rules declare no type Input. Koob's own Input can't be sent \
+             by itself: declare a type under another name"
+        );
+        // An imported file can have one too, and then the name means both.
+        let table = Table::of("", &[("Input", false, int)]);
+        assert_eq!(
+            input.generate(&table).unwrap_err(),
+            "rules/order.koob: Koob has a type Input of its own, so give yours another name"
+        );
+        let table = Table::of("", &[("Order", false, int), ("Order", false, int)]);
+        assert_eq!(
+            Network::new("rules", &["Order"])
+                .generate(&table)
+                .unwrap_err(),
+            "rules/order.koob: 2 files declare a type Order, so give each its own name"
+        );
+        assert_eq!(
+            Network::new("rules", &["Ordr"])
+                .generate(&order(0))
+                .unwrap_err(),
+            "rules/order.koob: the rules declare no type Ordr, check the names for `network` \
+             in the build script"
+        );
     }
 
     #[test]
