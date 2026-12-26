@@ -273,6 +273,7 @@ pub struct Renderer {
     warned_worlds: BTreeSet<u32>,
     layouts: Layouts,
     uniforms: FrameUniforms,
+    bake_atlases: BakeAtlases,
     frame_groups: [BindGroup; FrameUniforms::FRAME_RANGES],
     palette: Palette,
     instances: Buffer,
@@ -1607,6 +1608,7 @@ impl Renderer {
             layouts,
             gi: [None, None],
             uniforms,
+            bake_atlases: Vec::new(),
             frame_groups,
             palette,
             instances,
@@ -2760,6 +2762,17 @@ impl Renderer {
         }
     }
 
+    /// Drops the main view's buffers and the shadow atlas of the local lights, for a system
+    /// that is short of memory. Models, their textures and pipelines stay. The next encode
+    /// makes the buffers again, and only effects that build up over frames, such as temporal
+    /// anti-aliasing, start over. Records and submits nothing. Call it between frames.
+    pub fn release_view_memory(&mut self, device: &Device) {
+        self.targets = None;
+        if self.local_depth.texture().width() > 1 {
+            self.local_depth = local_shadow_atlas(device, [1; 2], self.format.shadow);
+        }
+    }
+
     fn discard_unloaded(&mut self, assets: &Assets) {
         let epoch = assets.unload_epoch();
         if self.asset_unload_epoch == epoch {
@@ -3082,7 +3095,11 @@ impl Renderer {
             .uniforms
             .grid
             .upload_parameters(gpu, &frame.scene.graph_values)?;
-        if target.uniforms.sync_bake(gpu, frame.scene) || resized {
+        if target
+            .uniforms
+            .sync_bake(gpu, frame.scene, &mut self.bake_atlases)
+            || resized
+        {
             target.groups = None;
         }
         target.uniforms.set_game(game);
@@ -3511,7 +3528,11 @@ impl Renderer {
             .uniforms
             .grid
             .upload_parameters(gpu, &frame.scene.graph_values)?;
-        if self.uniforms.sync_bake(gpu, frame.scene) || resized {
+        if self
+            .uniforms
+            .sync_bake(gpu, frame.scene, &mut self.bake_atlases)
+            || resized
+        {
             self.frame_groups = self.palette.bind(gpu.device, &self.layouts, &self.uniforms);
         }
         let SceneOverlays { mut vfx, ui } = overlays;
@@ -3914,6 +3935,7 @@ impl Renderer {
             });
             targets.diffusion = Some(crate::post::Diffusion::new(ctx.device, size, pipelines));
         }
+        targets.diffusion.take_if(|sss| !sss.in_use(diffuse));
         if diffuse
             && let Some(sss) = &mut targets.diffusion
             && sss.inputs.is_none()
@@ -7137,12 +7159,19 @@ struct EffectUniforms {
     previous_inverse: Mat4,
 }
 
+/// The atlases of baked light in use, for the views that draw with the same bake. They belong
+/// to those views: the last one to go frees the texture.
+type BakeAtlases = Vec<(
+    std::sync::Weak<amper_assets::bake::BakedGi>,
+    std::sync::Weak<TextureView>,
+)>;
+
 /// Frame, shadow cascade, and game uniforms share one buffer. Each bind
 /// group still sees an independently aligned frame range and the same game range.
 struct FrameUniforms {
     grid: crate::decal::Grid,
     bake: Option<std::sync::Weak<amper_assets::bake::BakedGi>>,
-    atlas: TextureView,
+    atlas: Arc<TextureView>,
     buffer: Buffer,
     bytes: Vec<u8>,
     stride: usize,
@@ -7172,12 +7201,24 @@ impl FrameUniforms {
         })
     }
 
-    fn sync_bake(&mut self, gpu: &GpuCx<'_>, scene: &Scene) -> bool {
+    fn sync_bake(&mut self, gpu: &GpuCx<'_>, scene: &Scene, shared: &mut BakeAtlases) -> bool {
         let next = scene.baked_gi.as_ref().filter(|gi| gi.layout().side > 0);
         match (&self.bake, next) {
             (None, None) => return false,
             (Some(old), Some(current)) if old.as_ptr() == Arc::as_ptr(current) => return false,
             _ => {}
+        }
+        self.bake = next.map(Arc::downgrade);
+        shared.retain(|(bake, atlas)| bake.strong_count() > 0 && atlas.strong_count() > 0);
+        let known = next.and_then(|gi| {
+            let (_, atlas) = shared
+                .iter()
+                .find(|(bake, _)| bake.as_ptr() == Arc::as_ptr(gi))?;
+            atlas.upgrade()
+        });
+        if let Some(atlas) = known {
+            self.atlas = atlas;
+            return true;
         }
         let side = next.map_or(1, |gi| gi.layout().side as u32);
         let texture = Self::atlas(gpu.device, side);
@@ -7193,8 +7234,10 @@ impl FrameUniforms {
                 texture.size(),
             );
         }
-        self.bake = next.map(Arc::downgrade);
-        self.atlas = texture.create_view(&Default::default());
+        self.atlas = Arc::new(texture.create_view(&Default::default()));
+        if let Some(gi) = next {
+            shared.push((Arc::downgrade(gi), Arc::downgrade(&self.atlas)));
+        }
         true
     }
 
@@ -7207,7 +7250,7 @@ impl FrameUniforms {
         Self {
             grid: crate::decal::Grid::new(device, usages),
             bake: None,
-            atlas: Self::atlas(device, 1).create_view(&Default::default()),
+            atlas: Arc::new(Self::atlas(device, 1).create_view(&Default::default())),
             buffer: buffer(
                 device,
                 "scene uniforms",
@@ -8164,6 +8207,46 @@ pub(crate) mod shared_texture_tests {
         ))?)
     }
 
+    /// Draws and submits a 64 pixel view of the origin from four metres in front.
+    pub(crate) fn draw_test_view(
+        gpu: &GpuCx<'_>,
+        renderer: &mut Renderer,
+        scene: &crate::Scene,
+    ) -> Result<(), Error> {
+        use glam::camera::rh;
+        let output = target(
+            gpu.device,
+            "test view",
+            [64; 2],
+            TextureFormat::Rgba8Unorm,
+            1,
+            TextureUsages::empty(),
+        );
+        let eye = Vec3::Z * 4.;
+        let view = rh::view::look_at_mat4(eye, Vec3::ZERO, Vec3::Y);
+        let projection = rh::proj::directx::orthographic(-1., 1., -1., 1., 0.1, 10.);
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        renderer.encode(
+            gpu,
+            &mut encoder,
+            &output,
+            &FrameGpu {
+                time: FrameTime::default(),
+                size: [64; 2],
+                scene,
+                palettes: &PaletteArena::new(0, 0),
+                view_projection: projection * view,
+                view: Some(view),
+                eye: Some(eye),
+                render_scale: 1.,
+            },
+            &Assets::default(),
+            Default::default(),
+        )?;
+        gpu.queue.submit([encoder.finish()]);
+        Ok(())
+    }
+
     #[test]
     fn invalid_materials_still_draw_across_presets() -> Result<(), Error> {
         let (device, queue) = device()?;
@@ -8651,6 +8734,86 @@ pub(crate) mod shared_texture_tests {
         scene.shadowed_point_light(1, light);
         assert_eq!(edge(&scene), [2048, 1536]);
         assert_eq!(edge(&crate::Scene::default()), [2048, 1536], "kept after");
+        Ok(())
+    }
+
+    #[test]
+    fn views_with_one_bake_share_its_atlas_and_free_it() -> Result<(), Error> {
+        use amper_assets::bake::{BakedGi, Layout};
+        let (device, queue) = device()?;
+        let gpu = GpuCx::new(&device, &queue);
+        let layout = Layout {
+            volumes: vec![amper_assets::bake::Volume {
+                min: -Vec3::ONE,
+                max: Vec3::ONE,
+                spacing: 2.,
+            }],
+            side: 8,
+            tile: 4,
+            charts: [("plane".into(), [0, 2])].into(),
+        };
+        let bake = || -> Result<_, Error> {
+            let probes = vec![[Vec3::ZERO; 4]; 8];
+            let gi = BakedGi::new(layout.clone(), probes, vec![0; 64 * 4])?;
+            Ok(Some(Arc::new(gi)))
+        };
+        let views = || FrameUniforms::new(&device, 0, Vec::new());
+        let (mut first, mut second) = (views(), views());
+        let mut shared = BakeAtlases::new();
+        let mut scene = crate::Scene {
+            baked_gi: bake()?,
+            ..Default::default()
+        };
+        assert!(first.sync_bake(&gpu, &scene, &mut shared));
+        assert!(second.sync_bake(&gpu, &scene, &mut shared));
+        assert!(Arc::ptr_eq(&first.atlas, &second.atlas));
+        assert!(!first.sync_bake(&gpu, &scene, &mut shared));
+
+        let old = Arc::downgrade(&first.atlas);
+        scene.baked_gi = bake()?;
+        assert!(first.sync_bake(&gpu, &scene, &mut shared));
+        assert!(!Arc::ptr_eq(&first.atlas, &second.atlas), "another bake");
+        scene.baked_gi = None;
+        assert!(second.sync_bake(&gpu, &scene, &mut shared));
+        assert_eq!(old.strong_count(), 0, "the last view frees the atlas");
+        Ok(())
+    }
+
+    #[test]
+    fn scattering_targets_go_when_nothing_scatters_any_more() -> Result<(), Error> {
+        let (device, queue) = device()?;
+        let gpu = GpuCx::new(&device, &queue);
+        let mut setup = RenderSetup::default();
+        let mut model = crate::primitives::cuboid();
+        model.materials = vec![amper_assets::Material {
+            shading: amper_assets::Shading::Pbr,
+            lobes: amper_assets::Lobes {
+                scattering: 1.,
+                ..Default::default()
+            },
+            ..Default::default()
+        }];
+        model.meshes[0].primitives[0].material = Some(0);
+        let id = ModelId(7);
+        setup.register_model(id, model);
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let mut renderer = Renderer::new(&gpu, format, Preset::High, &setup)?;
+        let mut skin = crate::Scene::default();
+        skin.mesh(id, glam::Affine3A::IDENTITY, &Default::default());
+        let empty = crate::Scene::default();
+        draw_test_view(&gpu, &mut renderer, &skin)?;
+        let counts = renderer.pipeline_counts();
+        let kept = |r: &Renderer| r.targets.as_ref().unwrap().diffusion.is_some();
+        assert!(kept(&renderer));
+        for _ in 0..59 {
+            draw_test_view(&gpu, &mut renderer, &empty)?;
+        }
+        assert!(kept(&renderer), "a short absence keeps them");
+        draw_test_view(&gpu, &mut renderer, &empty)?;
+        assert!(!kept(&renderer));
+        draw_test_view(&gpu, &mut renderer, &skin)?;
+        assert!(kept(&renderer));
+        assert_eq!(renderer.pipeline_counts(), counts);
         Ok(())
     }
 

@@ -2830,6 +2830,102 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn lavapipe_a_memory_warning_frees_the_view_and_the_next_picture_is_the_same()
+    -> Result<(), Error> {
+        use crate::render::{PointLight, TargetId, TargetView, primitives, wgpu::Color};
+
+        const BOX: ModelId = ModelId(10);
+        const PORTRAIT: TargetId = TargetId(0);
+        struct Lamp {
+            portrait: bool,
+            bytes: u64,
+        }
+
+        impl Game for Lamp {
+            fn simulate(&mut self, _: &mut SimCx<'_>) {}
+            fn present(&mut self, cx: &mut PresentCx<'_>) {
+                if let Some(memory) = cx.render.gpu_memory(0) {
+                    self.bytes = memory.allocated_bytes;
+                }
+                cx.camera.set_view_projection(Mat4::IDENTITY);
+                // Every picture starts without history, so any two are comparable.
+                cx.scene.cut_camera();
+                let at = Affine3A::from_scale_rotation_translation(
+                    Vec3::splat(0.4),
+                    Quat::IDENTITY,
+                    Vec3::new(0.0, 0.0, 0.5),
+                );
+                cx.scene.mesh(BOX, at, &Look::default());
+                let lamp = PointLight {
+                    position: Vec3::new(0.3, 0.5, 0.1),
+                    color: [1.0; 3],
+                    intensity: 2.0,
+                    radius: 3.0,
+                };
+                cx.scene.shadowed_point_light(1, lamp);
+                if self.portrait {
+                    let view = TargetView {
+                        view: Mat4::IDENTITY,
+                        projection: Mat4::IDENTITY,
+                        eye: Vec3::ZERO,
+                        clear: Color::GREEN,
+                        lighting: None,
+                    };
+                    cx.render_target(PORTRAIT, [64, 64], view);
+                }
+            }
+            fn ui(&mut self, _: &mut UiCx<'_>) {}
+        }
+
+        let mut client = Headless::new(
+            HeadlessConfig {
+                gpu: Gpu::Lavapipe,
+                size: [512, 512],
+                ..Default::default()
+            },
+            |cx| {
+                cx.render.preset = Preset::High;
+                cx.render.register_model(BOX, primitives::cuboid());
+                cx.ui.register_target_image("portrait", PORTRAIT);
+                let screen = cx.ui.load_screen(&DataPath::from_bytes(
+                    "portrait.screen.json",
+                    &br#"{"screen":"portrait","layer":"hud","root":{"image":{"image":"portrait","style":{"size":[64,64]}}}}"#[..],
+                    0,
+                ))?;
+                cx.ui.push(screen);
+                Ok(Lamp {
+                    portrait: true,
+                    bytes: 0,
+                })
+            },
+        )?;
+        for _ in 0..3 {
+            client.try_step()?;
+        }
+        // From here on the portrait is a picture that nothing draws again.
+        client.game().portrait = false;
+        client.try_step()?;
+        let before = client.try_screenshot()?;
+        let held = client.game().bytes;
+
+        let (target, renderer) = client.target.as_mut().expect("real GPU");
+        client
+            .runtime
+            .release_graphics_memory(&target.gpu, renderer);
+        client.runtime.memory_warning();
+        client.try_step()?;
+        let freed = client.game().bytes;
+        // The shadow atlas is 12 MiB, and four samples of 8 bytes colour take 8 MiB.
+        assert!(
+            freed + 20 * 1024 * 1024 <= held,
+            "{held} bytes before the warning, {freed} after"
+        );
+        assert_eq!(client.try_screenshot()?, before);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn lavapipe_model_uploads_before_anything_draws_it() -> Result<(), Error> {
         struct Ahead {
             models: [ModelId; 2],
