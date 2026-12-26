@@ -68,22 +68,27 @@ final class AutofillTests: XCTestCase {
 
     func testFillFromTheUsername() { fillTwice(password: false) }
     func testFillFromThePassword() { fillTwice(password: true) }
+
+    /// iOS may not offer saved logins on a form for a new account. If it does, both halves go
+    /// where they belong, and if not, the form stays empty.
     func testFillNewAccount() {
         game.launchEnvironment["AMPER_SIGN_IN_NEW"] = "1"
-        fillTwice(password: false, prefix: "new-account-")
+        start("new-account")
+        select(password: false)
+        let offered = game.buttons.matching(NSPredicate(format: "label CONTAINS[c] 'password'")).count > 0
+        note("new-account: saved logins offered: \(offered)")
+        XCTAssertTrue(game.keyboards.firstMatch.exists)
+        if offered { fill(login: 0, label: "new-account") }
+        let wanted = offered ? filled[0] : "username \"\", password 0 characters"
+        let got = holds(wanted)
+        note("new-account: \(got)")
+        XCTAssertEqual(got, wanted)
+        game.terminate()
     }
 
-    private func fillTwice(password: Bool, prefix: String = "") {
-        let name = prefix + (password ? "password-first" : "username-first")
-        for path in [state, fields] { try? FileManager.default.removeItem(atPath: path) }
-        game.launchEnvironment["AMPER_SIGN_IN_STATE"] = state
-        game.launchEnvironment["AMPER_SIGN_IN_FIELDS"] = fields
-        game.launchEnvironment["AMPER_SIGN_IN_USER"] = ""
-        XCUIDevice.shared.orientation = .portrait
-        game.launch()
-        sleep(4)
-        picture(name + "-start")
-        tree(name + "-start", [game])
+    private func fillTwice(password: Bool) {
+        let name = password ? "password-first" : "username-first"
+        start(name)
         select(password: password)
         for round in 0..<3 {
             let edited = password != (round % 2 == 1)
@@ -96,6 +101,18 @@ final class AutofillTests: XCTestCase {
             XCTAssertEqual(got, filled[round % 2], label)
         }
         game.terminate()
+    }
+
+    private func start(_ name: String) {
+        for path in [state, fields] { try? FileManager.default.removeItem(atPath: path) }
+        game.launchEnvironment["AMPER_SIGN_IN_STATE"] = state
+        game.launchEnvironment["AMPER_SIGN_IN_FIELDS"] = fields
+        game.launchEnvironment["AMPER_SIGN_IN_USER"] = ""
+        XCUIDevice.shared.orientation = .portrait
+        game.launch()
+        sleep(4)
+        picture(name + "-start")
+        tree(name + "-start", [game])
     }
 
     /// The camera's room is at the top of an upright iPhone and beside a sideways one, however
