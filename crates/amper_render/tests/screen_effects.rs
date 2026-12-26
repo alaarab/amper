@@ -1036,6 +1036,8 @@ fn passes_move_only_what_a_scene_needs() -> Result<(), Error> {
         ("glass", once),
         ("foggy", after_depth(1)),
         ("soft", after_depth(3)),
+        // Nothing draws after the copy, so the scene is still finished in one pass.
+        ("read by the interface", [4, 0, 6]),
     ];
     let transparent = |entry: &'static str, color: &str| MaterialModule {
         label: entry.into(),
@@ -1058,6 +1060,8 @@ fn passes_move_only_what_a_scene_needs() -> Result<(), Error> {
             "vec4(0., load_scene_depth(vec2<i32>(v.clip.xy)) * 0.5, 0., 0.5)",
         ),
     ];
+    // It reads the scene depth, as every contributor does that does not say otherwise.
+    let reader = Overlay::new(&device, PassId::Ui, [0., 0., 64., 16.]);
     for preset in [Preset::High, Preset::Medium, Preset::Mobile] {
         let renderer = |timed: bool| {
             let (mut setup, _) = corner();
@@ -1101,7 +1105,10 @@ fn passes_move_only_what_a_scene_needs() -> Result<(), Error> {
             } else {
                 scene.skip_fog();
             }
-            let overlays = SceneOverlays::default;
+            let overlays = || SceneOverlays {
+                ui: (name == "read by the interface").then_some(&reader as &dyn PassContributor),
+                ..Default::default()
+            };
             let picture = capture(&gpu, &mut joined, &scene, overlays())?;
             let stats = joined.frame_stats();
             let moved = [

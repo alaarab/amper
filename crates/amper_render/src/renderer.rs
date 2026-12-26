@@ -4160,11 +4160,14 @@ impl Renderer {
                 {
                     color.ops.store = StoreOp::Discard;
                 }
-                if let Some(ops) = &mut depth.stencil_ops {
-                    ops.store = StoreOp::Discard;
-                }
-                if !depth_read && let Some(ops) = &mut depth.depth_ops {
-                    ops.store = StoreOp::Discard;
+                // Dropping only one of the two costs a pass that clears it again.
+                if !depth_read {
+                    if let Some(ops) = &mut depth.depth_ops {
+                        ops.store = StoreOp::Discard;
+                    }
+                    if let Some(ops) = &mut depth.stencil_ops {
+                        ops.store = StoreOp::Discard;
+                    }
                 }
             }
             let desc = RenderPassDescriptor {
