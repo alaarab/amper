@@ -927,14 +927,23 @@ fn a_still_world_with_gaps_uploads_nothing_after_its_first_frame() -> Result<(),
     // Another slab in the place of the first: the later one shows, wherever the world keeps it.
     slabs.push((place(0), look([0.0, 0.0, 1.0])));
 
+    // The shared source names the instance index, and such a world keeps the order it was listed in.
+    let mut material = tinted();
+    material.source = r"
+        @fragment fn tint(v: Fragment) -> @location(0) vec4<f32> {
+            return vec4(v.payload_a.rgb, 0.5);
+        }
+    "
+    .into();
     let mut setup = setup();
     setup.register_model(SLAB, square(0.05));
-    setup.set_material_module(SLAB, tinted());
+    setup.set_material_module(SLAB, material);
     let world = setup.build_static_world(&world(slabs.iter().copied()));
     let mut stage = Stage::new(&setup)?;
     let first = stage.shoot(&scene_of(world), Vec3::ZERO)?;
     let again = stage.shoot(&scene_of(world), Vec3::ZERO)?;
     assert!(first.instance_bytes > 0, "the world is uploaded once");
+    assert_eq!(again.static_resolved, 0, "the resolved world is kept");
     assert_eq!(again.instance_bytes, 0, "the gaps are drawn around");
 
     let mut submitted = Scene::default();
@@ -944,11 +953,10 @@ fn a_still_world_with_gaps_uploads_nothing_after_its_first_frame() -> Result<(),
     }
     let submitted = Stage::new(&setup)?.shoot(&submitted, Vec3::ZERO)?;
     assert!(submitted.instance_bytes > 0);
-    assert!(
-        again.draws > submitted.draws,
-        "each gap splits the draw: {} and {}",
+    assert_eq!(
         again.draws,
-        submitted.draws
+        submitted.draws + 2,
+        "each of the two gaps splits the draw"
     );
     assert!(first.image == submitted.image);
     assert!(again.image == submitted.image);
