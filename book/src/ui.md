@@ -530,7 +530,8 @@ from the loaded string table.
 
 The model sets the list length and supplies fields for each row. Within a row, a field declared with
 `Ui::declare_item_field` takes precedence over a root slot of the same name. Dotted names such as
-`hud.ready` always refer to root slots.
+`hud.ready` always refer to root slots. When a nested `repeat` reads the root list `friends`, declare
+its fields on `friends`. Use `groups.friends` only when each group supplies its own list.
 
 A `list` with a fixed `row_height`
 scrolls through the full model and retains at most 2,048 rows at once, including nearby rows just

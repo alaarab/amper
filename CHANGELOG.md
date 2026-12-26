@@ -96,6 +96,7 @@ change a JSON key.
 
 ### Fixed
 
+- A nested repeat that reads a root list now uses the fields declared for that list.
 - A dotted binding in a list row still reads the root slot when a row field has the same name.
 - The mouse wheel over a list with nothing to scroll moves the page around it. It did nothing there.
 - Each material of an effect mesh keeps only the textures it names. Every material held all textures of the model.

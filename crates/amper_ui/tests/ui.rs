@@ -152,6 +152,37 @@ fn a_dotted_name_in_a_row_still_reads_the_root_slot() {
 }
 
 #[test]
+fn a_nested_repeat_of_a_root_list_uses_that_lists_declared_fields() {
+    let mut ui = Ui::default();
+    let online = ui.model().declare("online", Kind::Bool);
+    let groups = ui.model().declare("groups", Kind::List);
+    let friends = ui.model().declare("friends", Kind::List);
+    ui.declare_item_field("friends", "online", Kind::Bool);
+    ui.model().set_len(groups, 1);
+    ui.model().set_len(friends, 2);
+    for (i, shown) in [true, false].into_iter().enumerate() {
+        let mut friend = ui.model().item(friends, i);
+        let field = friend.declare("online", Kind::Bool);
+        friend.set_bool(field, shown);
+    }
+    let hud = ui
+        .load_screen(&screen(
+            r#"{"screen":"hud","layer":"hud","root":{"repeat":{"list":"groups","item":{
+                "repeat":{"list":"friends","item":{"box":{"visible":"online",
+                    "interactive":true,"style":{"size":[100,50]}}}}
+            }}}}"#,
+        ))
+        .unwrap();
+    ui.push(hud);
+    for global in [false, true] {
+        ui.model().set_bool(online, global);
+        ui.layout([2560, 1440]);
+        assert!(ui.hit(Vec2::new(10., 25.)).is_some());
+        assert!(ui.hit(Vec2::new(10., 75.)).is_none());
+    }
+}
+
+#[test]
 fn row_widgets_follow_their_key_between_layout_and_dispatch() {
     use amper_ui::{Draw2d, Model, NodeView, TextRef, UiAction, Widget};
 

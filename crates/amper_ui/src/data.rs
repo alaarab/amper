@@ -2551,13 +2551,12 @@ impl Compiler<'_> {
         {
             return Err("row_height must be positive and belongs on a list".into());
         }
-        let item_scope = list_name.map(|name| {
-            if name.contains('.') || scope.is_empty() {
-                name.to_owned()
-            } else {
-                format!("{scope}.{name}")
-            }
-        });
+        let item_scope = list_name
+            .zip(list.as_ref())
+            .map(|(name, binding)| match binding {
+                Binding::Root(_) => name.to_owned(),
+                Binding::Item(field) => format!("{scope}.{}", field.name),
+            });
         let item = p.item.zip(item_scope);
         let coordinates = p.coordinates;
         let name = if p.id.is_empty() {
