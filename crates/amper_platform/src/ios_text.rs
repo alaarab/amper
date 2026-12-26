@@ -17,7 +17,7 @@
 #![allow(unsafe_code)]
 
 use objc2::{
-    Encode, Encoding, MainThreadMarker, MainThreadOnly, define_class, msg_send,
+    Encode, Encoding, MainThreadMarker, MainThreadOnly, define_class, extern_class, msg_send,
     rc::{Retained, autoreleasepool},
     runtime::{AnyClass, AnyObject, NSObject, Sel},
 };
@@ -109,6 +109,49 @@ unsafe impl Encode for Rect {
     );
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Point {
+    x: f64,
+    y: f64,
+}
+// SAFETY: the layout matches CGPoint on 64-bit iOS, where CGFloat is f64.
+unsafe impl Encode for Point {
+    const ENCODING: Encoding = Encoding::Struct("CGPoint", &[f64::ENCODING, f64::ENCODING]);
+}
+
+extern_class!(
+    /// UIKit's view class, for [`Holder`] to inherit from.
+    // SAFETY: UIView descends from NSObject and is used on the main thread only.
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "UIView"]
+    struct UiView;
+);
+
+define_class!(
+    // SAFETY: UIView may be subclassed, and the class adds no ivars.
+    #[unsafe(super(UiView))]
+    #[name = "AmperTextFieldHolder"]
+    #[thread_kind = MainThreadOnly]
+    struct Holder;
+
+    impl Holder {
+        // SAFETY: UIKit's signature. The result is UIView's own answer, or nil where that is
+        // this view: only the fields take touches, the rest go to the game below.
+        #[unsafe(method(hitTest:withEvent:))]
+        fn hit_test(&self, point: Point, event: *mut AnyObject) -> *mut AnyObject {
+            let hit: *mut AnyObject =
+                unsafe { msg_send![super(self), hitTest: point, withEvent: event] };
+            if std::ptr::eq(hit.cast_const().cast::<Self>(), self) {
+                std::ptr::null_mut()
+            } else {
+                hit
+            }
+        }
+    }
+);
+
 #[link(name = "UIKit", kind = "framework")]
 unsafe extern "C" {
     static UITextContentTypeUsername: &'static NSString;
@@ -137,6 +180,8 @@ define_class!(
 /// The two native fields, above winit's view. Main thread only.
 pub struct TextFields {
     view: Retained<AnyObject>,
+    /// The view controller whose view holds the fields.
+    owner: Retained<AnyObject>,
     /// The form's fields in reading order: a password comes after its username.
     fields: [Retained<AnyObject>; 2],
     /// Which of `fields` is edited; the other one is the partner.
@@ -170,9 +215,11 @@ impl TextFields {
         unsafe {
             let view = Retained::retain(view)?;
             let delegate: Retained<Delegate> = msg_send![Delegate::alloc(mtm), init];
-            let fields = [new_field(&view, &delegate)?, new_field(&view, &delegate)?];
+            let owner = new_owner(&view, mtm)?;
+            let fields = [new_field(&owner, &delegate)?, new_field(&owner, &delegate)?];
             Some(Self {
                 view,
+                owner,
                 fields,
                 edited: 0,
                 delegate,
@@ -200,9 +247,9 @@ impl TextFields {
     pub fn focus(&mut self, field: &Field<'_>, partner: Option<&Field<'_>>) {
         RETURNS.set(false);
         self.away_until = None;
-        // SAFETY: the view and the delegate are live, and this is the main thread.
+        // SAFETY: the owner and the delegate are live, and this is the main thread.
         let made = unsafe {
-            new_field(&self.view, &self.delegate).zip(new_field(&self.view, &self.delegate))
+            new_field(&self.owner, &self.delegate).zip(new_field(&self.owner, &self.delegate))
         };
         let Some((first, second)) = made else { return };
         let old = std::mem::replace(&mut self.fields, [first, second]);
@@ -448,8 +495,12 @@ impl TextFields {
             let Some(window) = window else { return false };
             let root: Option<Retained<AnyObject>> = msg_send![&*window, rootViewController];
             let Some(root) = root else { return false };
-            let shown: Option<Retained<AnyObject>> = msg_send![&*root, presentedViewController];
-            shown.is_some()
+            // UIKit may show it from the fields' own view controller.
+            [&root, &self.owner].into_iter().any(|controller| {
+                let shown: Option<Retained<AnyObject>> =
+                    msg_send![&**controller, presentedViewController];
+                shown.is_some()
+            })
         }
     }
 
@@ -468,19 +519,45 @@ impl Drop for TextFields {
         // SAFETY: live UITextFields on the main thread.
         unsafe {
             self.fields.iter().for_each(|field| remove(field));
+            let holder: Retained<AnyObject> = msg_send![&*self.owner, view];
+            let _: () = msg_send![&*holder, removeFromSuperview];
         }
     }
 }
 
-/// A hidden field with clear text above `view`, which takes no touches yet.
+/// A view controller for the fields, whose clear view covers `view` and lets touches through
+/// to it.
 ///
 /// It goes beside the view, into its window. Winit's view takes typed text itself, and iOS fills
 /// only the edited field of a form inside such a view: the other half of the login is lost.
+/// Fields without a view controller are offered no strong password.
 ///
 /// # Safety
 ///
 /// `view` is a live UIView and this runs on the main thread.
-unsafe fn new_field(view: &AnyObject, delegate: &Delegate) -> Option<Retained<AnyObject>> {
+unsafe fn new_owner(view: &AnyObject, mtm: MainThreadMarker) -> Option<Retained<AnyObject>> {
+    // SAFETY: the caller's guarantee; plain UIKit calls.
+    unsafe {
+        let owner: Retained<AnyObject> = msg_send![class(c"UIViewController")?, new];
+        let holder: Retained<Holder> = msg_send![Holder::alloc(mtm), init];
+        let _: () = msg_send![&*owner, setView: &*holder];
+        let window: Option<Retained<AnyObject>> = msg_send![view, window];
+        let parent = window.as_deref().unwrap_or(view);
+        let bounds: Rect = msg_send![parent, bounds];
+        let _: () = msg_send![&*holder, setFrame: bounds];
+        // UIViewAutoresizingFlexibleWidth and FlexibleHeight.
+        let _: () = msg_send![&*holder, setAutoresizingMask: 2usize | 16];
+        let _: () = msg_send![parent, addSubview: &*holder];
+        Some(owner)
+    }
+}
+
+/// A hidden field with clear text in `owner`'s view.
+///
+/// # Safety
+///
+/// `owner` is a live UIViewController and this runs on the main thread.
+unsafe fn new_field(owner: &AnyObject, delegate: &Delegate) -> Option<Retained<AnyObject>> {
     // SAFETY: the caller's guarantee; plain UIKit calls.
     unsafe {
         let clear: Retained<AnyObject> = msg_send![class(c"UIColor")?, clearColor];
@@ -493,9 +570,8 @@ unsafe fn new_field(view: &AnyObject, delegate: &Delegate) -> Option<Retained<An
         let _: () = msg_send![&*field, setDelegate: delegate];
         let _: () = msg_send![&*field, setHidden: true];
         let _: () = msg_send![&*field, setUserInteractionEnabled: false];
-        let window: Option<Retained<AnyObject>> = msg_send![view, window];
-        let parent = window.as_deref().unwrap_or(view);
-        let _: () = msg_send![parent, addSubview: &*field];
+        let holder: Retained<AnyObject> = msg_send![owner, view];
+        let _: () = msg_send![&*holder, addSubview: &*field];
         Some(field)
     }
 }
