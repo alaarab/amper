@@ -6,7 +6,7 @@ use amper_client_core::Error;
 
 use crate::{
     ClipBytes,
-    bank::probe,
+    bank::{finite, probe},
     opus::{OpusTrack, is_opus},
 };
 use kira::{
@@ -188,6 +188,9 @@ impl MusicDecoder {
                 return Err("unsupported music packet layout or size".into());
             }
             decoded.copy_to_vec_interleaved(&mut self.packet);
+            for sample in &mut self.packet {
+                *sample = finite(*sample);
+            }
             self.played_frames |= !self.packet.is_empty();
         }
         Ok(())

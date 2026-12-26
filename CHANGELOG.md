@@ -181,6 +181,30 @@ a phone. Tests check the counts of render passes, draws, uploads and bytes.
 
 ### Fixed
 
+- On Windows, macOS and Linux sound returns after the last sound device was unplugged or switched off, for example a
+  monitor that slept, and after a device that another program held becomes free. The game stayed silent until it was
+  started again. Loops and music go on from their place. A one-shot that was playing goes on too if a device plays
+  again within a second, and one-shots asked for during the silence are skipped. The sound rises within 20 ms instead
+  of starting with a click.
+- Sound also returns when it stopped without a word from the system, for example after the Windows audio service was
+  restarted or a computer with Linux woke from sleep. A device that keeps failing is tried less often after a minute.
+- On iPhone, iPad and Android the sound no longer stays away until the game is started again when the output cannot be
+  opened at once, for example right after a headset was unplugged, during a call that changes the sample rate, or after
+  the system restarted its audio service. The game looks for it twice a second while it is shown, and at once when the
+  player comes back to it.
+- A call pauses the music and ends the one-shots that play, so they no longer sound together when the call is over.
+- The tests of these sound fixes run on Windows, Linux and macOS with a simulated device. Real headsets, calls and
+  sleeping computers are not tested yet.
+- A game started on a computer without a sound device plays sound once there is one. `Audio::enable_output` succeeds
+  there, `Audio::has_output` is false until a device plays, and one-shots return no voice until then.
+- A sound stopped with a fade no longer comes back for the rest of its fade when the sound device or the browser's
+  audio returns after an interruption.
+- Music queued with `Audio::music_on` still changes on the beat after the output stood still for a while, and both
+  tracks of a crossfade keep their levels.
+- One-shots played on a rig while the window is minimized no longer fill the voices and sound all at once when it is
+  shown again.
+- A sound clip with samples that are not numbers no longer silences its bus until the game is started again. Those
+  samples are silent.
 - At text quality Medium and High, a style with a `weight` and `[b]` in rich text draw a variable font at that weight.
   The letters had the spacing of the bold and the shape of the regular weight.
 - A name given with `Ui::load_font_as` plays the file it was loaded from, also when two files share their family, weight

@@ -2,7 +2,7 @@
 use super::*;
 
 /// 240 frames of 48 kHz mono 8-bit PCM at one level: 192 is 0.5 and 128 is silence.
-fn level_wave(byte: u8) -> Arc<[u8]> {
+pub(super) fn level_wave(byte: u8) -> Arc<[u8]> {
     let mut bytes = tests::pcm_wave(240, 1);
     bytes[44..].fill(byte);
     bytes.into()
@@ -168,6 +168,28 @@ fn a_burst_of_fading_stops_never_rejects_a_cue() {
 }
 
 #[test]
+fn a_displaced_fade_on_another_bus_cannot_resume_after_its_deadline() {
+    let mut audio = rendered(
+        1,
+        br#"{
+        "hum":{"files":["half.wav"],"bus":"ui","loop":true},
+        "next":{"files":["silent.wav"],"bus":"sfx","loop":true}
+    }"#,
+    );
+    let hum = play(&mut audio, "hum", Emit::Ui);
+    near(render(&mut audio)[255], 0.5);
+    audio.stop(hum, 2.0);
+    play(&mut audio, "next", Emit::Ui);
+    audio.output_running(false);
+    frame(&mut audio, 10.0);
+    audio.output_running(true);
+    // Only the brief tail covered by the device's quiet start may remain.
+    near(render(&mut audio)[0], 0.5);
+    near(render(&mut audio)[255], 0.0);
+    assert!(render(&mut audio).iter().all(|&sample| sample == 0.0));
+}
+
+#[test]
 fn fades_and_displaced_voices_do_not_allocate() {
     let mut audio = rendered(4, FADES);
     let quarter = audio.sound("quarter").unwrap();
@@ -258,6 +280,122 @@ fn a_rig_cue_starts_at_its_real_gain_and_pan() {
     );
     on_rig.update_spatial(FrameTime::default(), listener, &sockets, &[]);
     assert_eq!(on_rig.active_voices(Bus::Master), 0);
+}
+
+#[test]
+fn a_clip_with_samples_that_are_not_numbers_does_not_silence_its_bus() {
+    // 32-bit float WAV: 256 mono frames of 0.25, some of them NaN or infinite.
+    let mut samples = [0.25_f32; 256];
+    samples[10] = f32::NAN;
+    samples[11] = f32::INFINITY;
+    samples[12] = f32::NEG_INFINITY;
+    let mut wave = b"RIFF".to_vec();
+    wave.extend(1060_u32.to_le_bytes());
+    wave.extend(b"WAVEfmt \x10\0\0\0\x03\0\x01\0");
+    wave.extend(48_000_u32.to_le_bytes());
+    wave.extend(192_000_u32.to_le_bytes());
+    wave.extend(b"\x04\0\x20\0data");
+    wave.extend(1024_u32.to_le_bytes());
+    wave.extend(samples.iter().flat_map(|sample| sample.to_le_bytes()));
+
+    let mut audio = Audio::with_capacity(4);
+    audio
+        .register_bus(BusSpec::new("radio").low_pass_hz(2000.))
+        .unwrap();
+    audio.enable_output().unwrap();
+    let bank = br#"{
+        "damaged":{"files":["damaged.wav"],"bus":"radio"},
+        "good":{"files":["good.wav"],"bus":"radio","loop":true}
+    }"#;
+    audio
+        .load_bank_with(&DataPath::from_bytes("bank.json", &bank[..], 0), |file| {
+            Ok(if file.ends_with("damaged.wav") {
+                wave.clone().into()
+            } else {
+                level_wave(192)
+            })
+        })
+        .unwrap();
+    play(&mut audio, "damaged", Emit::Ui);
+    for _ in 0..3 {
+        assert!(render(&mut audio).iter().all(|sample| sample.is_finite()));
+    }
+    play(&mut audio, "good", Emit::Ui);
+    for _ in 0..3 {
+        render(&mut audio);
+    }
+    assert!(render(&mut audio)[255] > 0.1);
+}
+
+#[test]
+fn rig_cues_played_while_minimized_do_not_sound_together_afterwards() {
+    let mut audio = rendered(
+        4,
+        br#"{
+            "hit":{"files":["half.wav"],"bus":"sfx","limit":4},
+            "engine":{"files":["silent.wav"],"bus":"voice","loop":true}
+        }"#,
+    );
+    let rig = Emit::Rig(RigId(1));
+    let engine = play(&mut audio, "engine", rig);
+    // A minimized window presents, but has no spatial update to start them. Each cue lasts 5 ms.
+    for index in 1..=20 {
+        frame(&mut audio, f64::from(index) * 0.1);
+        play(&mut audio, "hit", rig);
+        assert!(audio.active_voices(Bus::Sfx) <= 2, "the cues pile up");
+        audio.end_minimized_frame();
+        assert_eq!(audio.active_voices(Bus::Sfx), 0);
+    }
+    // Shown again 50 ms after the last cue.
+    frame(&mut audio, 2.05);
+    let now = FrameTime {
+        index: 1,
+        now: 2.05,
+        ..FrameTime::default()
+    };
+    audio.update_spatial(now, Vec3::ZERO.into(), &RigAt(Vec3::ZERO), &[]);
+    assert_eq!(audio.active_voices(Bus::Sfx), 0);
+    for _ in 0..4 {
+        assert!(render(&mut audio).iter().all(|&sample| sample == 0.0));
+    }
+    frame(&mut audio, 2.2);
+    assert_eq!(audio.active_voices(Bus::Sfx), 0);
+    // The loop still runs, and a cue of a visible frame starts as usual.
+    assert!(audio.voice_mix(engine).is_some());
+    play(&mut audio, "hit", rig);
+    audio.update_spatial(now, Vec3::ZERO.into(), &RigAt(Vec3::ZERO), &[]);
+    assert!(render(&mut audio).iter().any(|&sample| sample != 0.0));
+}
+
+#[test]
+fn the_last_minimized_frame_discards_even_a_full_burst_of_hits() {
+    let mut audio = rendered(
+        4,
+        br#"{"hit":{"files":["half.wav"],"bus":"sfx","limit":4}}"#,
+    );
+    let rig = Emit::Rig(RigId(1));
+    frame(&mut audio, 1.0);
+    for _ in 0..4 {
+        play(&mut audio, "hit", rig);
+    }
+    assert_eq!(audio.active_voices(Bus::Sfx), 4);
+    audio.end_minimized_frame();
+    frame(&mut audio, 1.05);
+    let update = |audio: &mut Audio| {
+        audio.update_spatial(
+            FrameTime::default(),
+            Vec3::ZERO.into(),
+            &RigAt(Vec3::ZERO),
+            &[],
+        );
+    };
+    update(&mut audio);
+    assert!(render(&mut audio).iter().all(|&sample| sample == 0.0));
+    // A cue played after a visible frame's update still reaches the next one.
+    play(&mut audio, "hit", rig);
+    frame(&mut audio, 1.06);
+    update(&mut audio);
+    assert!(render(&mut audio).iter().any(|&sample| sample != 0.0));
 }
 
 fn load(audio: &mut Audio, document: &[u8]) {

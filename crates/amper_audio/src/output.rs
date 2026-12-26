@@ -38,11 +38,21 @@ use std::sync::Mutex;
 
 #[cfg(not(target_arch = "wasm32"))]
 impl crate::Audio {
-    /// Whether [`Self::play_stream`] has an output to play on. False until output is enabled, and on a
-    /// computer without a sound device. Browsers do not have this method, because a page cannot tell
+    /// Whether [`Self::play_stream`] has an output to play on. False until output is enabled, and without a sound
+    /// device: from the frame after the last one is unplugged until one plays again. Browsers do not have this method, because a page cannot tell
     /// whether there is a device: its audio context exists without one.
     pub fn has_output(&self) -> bool {
-        self.output.is_some()
+        self.output.is_some() && self.ready
+    }
+
+    /// Follow a system audio interruption without closing the stream the system will restart.
+    #[cfg(any(target_os = "ios", test))]
+    pub fn set_interrupted(&mut self, interrupted: bool) {
+        if let Some(output) = &mut self.output
+            && let offline::Render::Device(speaker) = output.manager.backend_mut()
+        {
+            speaker.interrupt(interrupted);
+        }
     }
 
     /// Play a streaming decoder on the music bus and expose its sample clock.
@@ -96,6 +106,7 @@ where
     ) -> Result<Self, Error> {
         let (filter, cutoff) = LowPass::new();
         let ports = crate::layout::Ports::new();
+        ports.gain(0, volumes[Bus::Master.index()]);
         let main_track_builder = MainTrackBuilder::new()
             .sound_capacity(1)
             .with_built_effect(Box::new(crate::layout::Master(ports.clone(), None)))
@@ -267,7 +278,7 @@ where
     ///
     /// # Panics
     /// Requires a valid bus and slot with an unpoisoned command lock.
-    pub fn stop(&mut self, bus: impl Into<BusId>, handle: VoiceHandle, fade: f32) {
+    pub fn stop(&self, bus: impl Into<BusId>, handle: VoiceHandle, fade: f32) {
         let bus = bus.into();
         self.cues[bus.index()].stop(handle, fade);
     }
@@ -280,6 +291,14 @@ where
         for mixer in &self.cues {
             mixer.collect_retired();
         }
+    }
+
+    /// Whether the mixer has taken the cue last started in this slot.
+    ///
+    /// # Panics
+    /// Requires a valid bus and slot with an unpoisoned command lock.
+    pub fn started(&self, bus: BusId, handle: VoiceHandle) -> bool {
+        self.cues[bus.index()].started(handle)
     }
 
     /// Tests whether the mixer finished this voice generation.
@@ -544,10 +563,15 @@ mod web;
 /// A backend that renders only when a test asks for a block.
 #[cfg(any(test, not(target_arch = "wasm32")))]
 pub(crate) mod offline {
+    #[cfg(not(target_arch = "wasm32"))]
+    use crate::device::Speaker;
+    #[cfg(target_arch = "wasm32")]
+    use kira::DefaultBackend as Speaker;
     use kira::backend::{Backend, Renderer};
 
     pub(crate) enum Render {
-        Device(kira::DefaultBackend),
+        #[cfg_attr(all(test, target_arch = "wasm32"), allow(dead_code))]
+        Device(Speaker),
         Offline(Option<Box<Renderer>>),
     }
 
@@ -558,6 +582,29 @@ pub(crate) mod offline {
         Device,
         #[cfg_attr(test, default)]
         Offline,
+        #[cfg(test)]
+        #[cfg(not(target_arch = "wasm32"))]
+        Given(Box<dyn crate::device::Driver>),
+    }
+
+    impl Render {
+        /// Whether a device plays now. Counts as the frame without which no missing device is looked for. `None`
+        /// for output that is rendered by hand.
+        #[cfg(not(target_arch = "wasm32"))]
+        pub(crate) fn running(&self) -> Option<bool> {
+            if let Self::Device(speaker) = self {
+                return Some(speaker.running());
+            }
+            None
+        }
+
+        /// Whether to leave the device alone, because the app is in the background.
+        #[cfg(not(target_arch = "wasm32"))]
+        pub(crate) fn rest(&self, resting: bool) {
+            if let Self::Device(speaker) = self {
+                speaker.rest(resting);
+            }
+        }
     }
 
     impl Backend for Render {
@@ -565,11 +612,23 @@ pub(crate) mod offline {
         type Error = <kira::DefaultBackend as Backend>::Error;
 
         fn setup(settings: Settings, size: usize) -> Result<(Self, u32), Self::Error> {
-            if matches!(settings, Settings::Offline) {
-                return Ok((Self::Offline(None), 48_000));
+            let _ = size;
+            match settings {
+                Settings::Offline => Ok((Self::Offline(None), 48_000)),
+                #[cfg(not(test))]
+                #[cfg(not(target_arch = "wasm32"))]
+                Settings::Device => {
+                    let (speaker, rate) =
+                        Speaker::setup(Box::new(crate::device::System::default()));
+                    Ok((Self::Device(speaker), rate))
+                }
+                #[cfg(test)]
+                #[cfg(not(target_arch = "wasm32"))]
+                Settings::Given(driver) => {
+                    let (speaker, rate) = Speaker::setup(driver);
+                    Ok((Self::Device(speaker), rate))
+                }
             }
-            let (device, rate) = kira::DefaultBackend::setup(Default::default(), size)?;
-            Ok((Self::Device(device), rate))
         }
 
         fn start(&mut self, renderer: Renderer) -> Result<(), Self::Error> {
@@ -632,6 +691,62 @@ pub(crate) mod offline {
             renderer.on_start_processing();
             renderer.process(frames.as_flattened_mut(), 2);
             true
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    impl super::Output<Render> {
+        /// [`Render::running`] of this output's backend. Call it once a frame.
+        pub(crate) fn running(&mut self) -> Option<bool> {
+            self.manager.backend_mut().running()
+        }
+
+        /// Whether another device can take over soon. During a call none does, and a browser's context, which tests
+        /// play with output rendered by hand, has no device to change.
+        pub(crate) fn can_change(&mut self) -> bool {
+            matches!(self.manager.backend_mut(), Render::Device(speaker) if !speaker.interrupted())
+        }
+
+        pub(crate) fn acknowledge(&mut self) {
+            if let Render::Device(speaker) = self.manager.backend_mut() {
+                speaker.acknowledge(&self.ports);
+            }
+        }
+
+        /// [`Render::rest`] of this output's backend.
+        pub(crate) fn rest(&mut self, resting: bool) {
+            self.manager.backend_mut().rest(resting);
+        }
+    }
+
+    #[cfg(test)]
+    #[cfg(not(target_arch = "wasm32"))]
+    impl crate::Audio {
+        /// [`crate::Audio::enable_output`] with a test's sound device.
+        pub(crate) fn enable_driver(
+            &mut self,
+            driver: Box<dyn crate::device::Driver>,
+        ) -> Result<(), amper_client_core::Error> {
+            self.output = Some(Box::new(super::Output::with_backend(
+                self.capacity,
+                &self.applied,
+                &self.buses,
+                Settings::Given(driver),
+            )?));
+            self.output_enabled();
+            Ok(())
+        }
+    }
+
+    #[cfg(test)]
+    #[cfg(not(target_arch = "wasm32"))]
+    impl super::Output<Render> {
+        /// The look at the device that the keeper's thread takes, now.
+        pub(crate) fn check_device(&mut self) -> std::time::Duration {
+            let Render::Device(speaker) = self.manager.backend_mut() else {
+                unreachable!()
+            };
+            speaker.check()
         }
     }
 
