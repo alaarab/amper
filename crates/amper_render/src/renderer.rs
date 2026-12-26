@@ -6221,6 +6221,129 @@ mod tests {
         }
     }
 
+    fn lod_draw_named(name: u32) -> (DrawKey, DrawOwner) {
+        // Few keys and transforms, so that some draws are equal.
+        let root = Mat4::from_translation(Vec3::X * (name / 3) as f32);
+        let owner = if name.is_multiple_of(7) {
+            DrawOwner::Named(u64::from(name / 14), 0)
+        } else {
+            DrawOwner::Stands(None, root.to_cols_array().map(f32::to_bits))
+        };
+        ((name % 2, 0, 0, None, 0), owner)
+    }
+
+    /// The history written plainly: a copy each frame and a search through all of it.
+    #[derive(Default)]
+    struct PlainHistory {
+        levels: Vec<Option<LodEntry>>,
+        before: Vec<Option<LodEntry>>,
+    }
+
+    impl PlainHistory {
+        fn begin(&mut self, orders: usize) {
+            self.before.clone_from(&self.levels);
+            self.levels.resize(orders, None);
+        }
+
+        fn level(&mut self, order: usize, key: DrawKey, owner: DrawOwner) -> u8 {
+            let here = self.before.get(order).copied().flatten();
+            let here = here.filter(|entry| entry.0 == key);
+            if let Some((_, was, level)) = here
+                && was == owner
+            {
+                return level;
+            }
+            let same =
+                |entry: &Option<LodEntry>| entry.is_some_and(|(k, o, _)| k == key && o == owner);
+            if let Some(at) = self.before.iter().position(same) {
+                if self.levels.get(at) == Some(&self.before[at]) {
+                    self.levels[at] = None;
+                }
+                return self.before[at].unwrap().2;
+            }
+            match (owner, here) {
+                (DrawOwner::Stands(..), Some((_, _, level))) => level,
+                _ => 0,
+            }
+        }
+    }
+
+    #[test]
+    fn detail_history_answers_like_a_search_through_the_last_frame() {
+        let mut seed = 1u32;
+        let mut random = |below: u32| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) % below
+        };
+        let mut history = LodHistory::default();
+        let mut plain = PlainHistory::default();
+        let mut scene: Vec<u32> = (0..40).collect();
+        let mut found = 0;
+        for frame in 0..600 {
+            for _ in 0..random(4) {
+                let at = random(scene.len() as u32 + 1) as usize;
+                match random(4) {
+                    0 => scene.insert(at, random(90)),
+                    1 if scene.len() > 1 => {
+                        scene.remove(at.min(scene.len() - 1));
+                    }
+                    2 if frame % 50 == 0 => scene.truncate(at.max(1)),
+                    _ => {
+                        let at = at.min(scene.len() - 1);
+                        scene[at] = random(90);
+                    }
+                }
+            }
+            history.begin(scene.len());
+            plain.begin(scene.len());
+            for (order, &name) in scene.iter().enumerate() {
+                // A culled draw is neither asked about nor kept.
+                if random(5) == 0 {
+                    continue;
+                }
+                let (key, owner) = lod_draw_named(name);
+                let level = history.level(order, key, owner);
+                assert_eq!(level, plain.level(order, key, owner), "{frame} {order}");
+                found += u32::from(level > 0);
+                let next = if random(6) == 0 {
+                    random(4) as u8
+                } else {
+                    level
+                };
+                history.keep(order, key, owner, next);
+                plain.levels[order] = Some((key, owner, next));
+            }
+            let kept = history.levels.len();
+            assert!(history.levels == plain.levels[..kept]);
+            assert!(plain.levels[kept..].iter().all(Option::is_none));
+        }
+        assert!(found > 1000, "levels are remembered: {found}");
+    }
+
+    #[test]
+    fn detail_history_only_touches_the_draws_that_moved() {
+        let mut history = LodHistory::default();
+        history.begin(2000);
+        assert_eq!(history.heap_bytes(), 0, "no draw has detail levels");
+        let mut frame = |mover: f32| {
+            history.begin(2000);
+            for order in 0..2000 {
+                let x = if order == 700 { mover } else { order as f32 };
+                let root = Mat4::from_translation(Vec3::new(x, 1.0, 0.0));
+                let owner = DrawOwner::Stands(None, root.to_cols_array().map(f32::to_bits));
+                let key = lod_draw_named(0).0;
+                let level = history.level(order, key, owner);
+                history.keep(order, key, owner, level.max(1));
+            }
+            history.changed.len()
+        };
+        assert_eq!(frame(0.25), 2000, "every draw is new");
+        assert_eq!(frame(0.25), 0, "nothing moved");
+        assert_eq!(frame(0.5), 1, "one draw moved");
+        assert_eq!(frame(0.75), 1);
+        assert_eq!(frame(0.75), 0);
+    }
+
     #[test]
     fn shader_clock_keeps_millisecond_steps_for_three_hours() {
         for now in [1_000.0, 3_600.0, 10_800.0] {
@@ -6343,23 +6466,75 @@ impl DrawOwner {
     }
 }
 
+/// A draw and the detail level it had.
+type LodEntry = (DrawKey, DrawOwner, u8);
+
 /// The detail level each draw had, so that one between two thresholds keeps its own when others
 /// join or leave in front of it.
 #[derive(Default)]
 struct LodHistory {
     /// By job order. Culled draws leave their entry as it was.
-    levels: Vec<Option<(DrawKey, DrawOwner, u8)>>,
-    before: Vec<Option<(DrawKey, DrawOwner, u8)>>,
-    /// `before` sorted by draw, built when the first draw is not where it was.
+    levels: Vec<Option<LodEntry>>,
+    /// `levels` as the frame found them.
+    before: Vec<Option<LodEntry>>,
+    /// The filled places of `before`, sorted by draw and then by place.
     sorted: Vec<u32>,
-    indexed: bool,
+    /// The places where `levels` may differ from `before`.
+    changed: Vec<u32>,
+}
+
+/// The draw an entry stands for, without its level.
+fn lod_draw(entries: &[Option<LodEntry>], at: u32) -> Option<(&DrawKey, &DrawOwner)> {
+    entries[at as usize]
+        .as_ref()
+        .map(|(key, owner, _)| (key, owner))
 }
 
 impl LodHistory {
+    /// Brings `before` and `sorted` up to date with what the last frame changed. A frame in
+    /// which every draw kept its place and level costs nothing here.
     fn begin(&mut self, orders: usize) {
-        self.before.clone_from(&self.levels);
-        self.levels.resize(orders, None);
-        self.indexed = false;
+        let Self {
+            levels,
+            before,
+            sorted,
+            changed,
+        } = self;
+        if before.len() > levels.len() {
+            before.truncate(levels.len());
+            sorted.retain(|&at| (at as usize) < levels.len());
+        }
+        before.resize(levels.len(), None);
+        changed.sort_unstable();
+        changed.dedup();
+        // A new level alone leaves the draw where it is in `sorted`.
+        changed.retain(|&at| {
+            let Some(now) = levels.get(at as usize) else {
+                return false;
+            };
+            let moved = lod_draw(before, at) != lod_draw(levels, at);
+            before[at as usize] = *now;
+            moved
+        });
+        if !changed.is_empty() {
+            sorted.retain(|at| changed.binary_search(at).is_err());
+            changed.retain(|&at| before[at as usize].is_some());
+            changed
+                .sort_unstable_by(|&a, &b| (lod_draw(before, a), a).cmp(&(lod_draw(before, b), b)));
+            // Merge from the back, so that each kept index moves once.
+            let mut end = sorted.len();
+            sorted.resize(end + changed.len(), 0);
+            for (left, &at) in changed.iter().enumerate().rev() {
+                let from = sorted[..end].partition_point(|&other| {
+                    (lod_draw(before, other), other) < (lod_draw(before, at), at)
+                });
+                sorted.copy_within(from..end, from + left + 1);
+                sorted[from + left] = at;
+                end = from;
+            }
+            changed.clear();
+        }
+        levels.truncate(orders);
     }
 
     /// The level this draw had. One that moved and has no motion ID is taken for the draw of the
@@ -6376,29 +6551,24 @@ impl LodHistory {
         {
             return level;
         }
-        let Self {
-            levels,
-            before,
-            sorted,
-            indexed,
-        } = self;
-        let draw = |at: u32| before[at as usize].map(|(key, owner, _)| (key, owner));
-        if !*indexed {
-            *indexed = true;
-            sorted.clear();
-            sorted.extend((0..before.len() as u32).filter(|&at| before[at as usize].is_some()));
-            sorted.sort_unstable_by_key(|&at| (draw(at), at));
-        }
-        let first = sorted.partition_point(|&at| draw(at) < Some((key, owner)));
-        if let Some(&at) = sorted.get(first)
-            && draw(at) == Some((key, owner))
+        let wanted = Some((&key, &owner));
+        let first = self
+            .sorted
+            .partition_point(|&at| lod_draw(&self.before, at) < wanted);
+        if let Some(&place) = self.sorted.get(first)
+            && lod_draw(&self.before, place) == wanted
         {
-            let at = at as usize;
+            let at = place as usize;
             // Its old place must not answer for it later, unless another draw took that place.
-            if levels.get(at).is_some_and(|entry| *entry == before[at]) {
-                levels[at] = None;
+            if self
+                .levels
+                .get(at)
+                .is_some_and(|entry| *entry == self.before[at])
+            {
+                self.levels[at] = None;
+                self.changed.push(place);
             }
-            return before[at].map_or(0, |(_, _, level)| level);
+            return self.before[at].map_or(0, |(_, _, level)| level);
         }
         match (owner, here) {
             (DrawOwner::Stands(..), Some((_, _, level))) => level,
@@ -6407,12 +6577,23 @@ impl LodHistory {
     }
 
     fn keep(&mut self, order: usize, key: DrawKey, owner: DrawOwner, level: u8) {
-        self.levels[order] = Some((key, owner, level));
+        // Grown on demand: a scene without detail levels keeps no history.
+        if self.levels.len() <= order {
+            self.levels.resize(order + 1, None);
+        }
+        let entry = Some((key, owner, level));
+        if self.levels[order] != entry {
+            self.levels[order] = entry;
+            self.changed.push(order as u32);
+        }
     }
 
     fn heap_bytes(&self) -> usize {
         use amper_client_core::vec_bytes;
-        vec_bytes(&self.levels) + vec_bytes(&self.before) + vec_bytes(&self.sorted)
+        vec_bytes(&self.levels)
+            + vec_bytes(&self.before)
+            + vec_bytes(&self.sorted)
+            + vec_bytes(&self.changed)
     }
 }
 
