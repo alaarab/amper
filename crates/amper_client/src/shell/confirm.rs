@@ -32,6 +32,11 @@ pub(crate) trait DisplayHost {
     fn requested(&mut self) -> &mut DisplaySettings;
     /// False while the renderer warms. A change waits until this turns true.
     fn rebuild_allowed(&self) -> bool;
+    /// Whether the graphics device is gone, which ends the session. A change that fails with it
+    /// says nothing about the change.
+    fn device_lost(&self) -> bool {
+        false
+    }
     /// Change only the window and presentation settings, without touching the renderer.
     fn window(
         &mut self,
@@ -494,6 +499,10 @@ impl DisplayConfirm {
                     self.fallback = previous_fallback;
                     return false;
                 }
+                if !applied.ok && self.kept_deferred && host.device_lost() {
+                    // Also when the game keeps the change once more in this frame.
+                    return false;
+                }
                 save = applied.save;
                 // The rollback target was fitted to the current outputs. Keep that as confirmed.
                 if applied.ok
@@ -595,6 +604,11 @@ impl DisplayConfirm {
                 self.applied = fitted;
                 Applied { ok: true, save }
             }
+            // The next start tries the kept display, which this device never could.
+            Err(error) if kept && host.device_lost() => {
+                host.rejected(error.to_string());
+                Applied::default()
+            }
             Err(error) => {
                 self.reject(host, &error);
                 // A kept display that cannot be applied is not the confirmed one any more.
@@ -675,6 +689,7 @@ mod tests {
         rebuild_time: Duration,
         settle: Duration,
         warm: bool,
+        lost: bool,
         outputs: Vec<DisplayOutput>,
         deferred: Option<DisplaySettings>,
         applies: u32,
@@ -705,6 +720,9 @@ mod tests {
         }
         fn rebuild_allowed(&self) -> bool {
             self.warm
+        }
+        fn device_lost(&self) -> bool {
+            self.lost
         }
         #[cfg(not(target_arch = "wasm32"))]
         fn fitted_output(&mut self) -> Option<(usize, &[DisplayOutput])> {
@@ -1341,6 +1359,7 @@ mod tests {
             rebuild_time: Duration::ZERO,
             settle: Duration::ZERO,
             warm,
+            lost: false,
             outputs: vec![output("DP-1", 0)],
             deferred: None,
             applies: 0,
@@ -1465,6 +1484,31 @@ mod tests {
             assert_eq!(confirm.applied().quality.shadow_size, 1099);
             assert_eq!(host.requested, *confirm.applied());
             assert_eq!(host.deferred, None);
+        }
+    }
+
+    #[test]
+    fn a_kept_quality_outlives_a_device_lost_while_it_applies() {
+        for lost in [true, false] {
+            for keep_again in [false, true] {
+                let (mut confirm, mut host, now) = playing();
+                host.requested.quality.shadow_size = 1000;
+                let kept = host.requested.clone();
+                assert!(confirm.step(&mut host, true, false, now));
+                assert_eq!(confirm.confirmed(), &kept);
+
+                host.failures = 1;
+                host.lost = lost;
+                let save = confirm.step(&mut host, keep_again, false, now + REBUILD_SETTLE);
+                assert_eq!(host.rebuilds, 1);
+                // The settings file has the kept quality already. One that a working device
+                // refuses goes back to the quality on screen, which is saved.
+                assert_eq!(save, !lost);
+                let old = DisplaySettings::default();
+                assert_eq!(confirm.confirmed(), if lost { &kept } else { &old });
+                assert_eq!(host.requested, if lost { kept } else { old });
+                assert!(host.error.is_some());
+            }
         }
     }
 

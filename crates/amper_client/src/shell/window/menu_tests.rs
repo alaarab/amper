@@ -625,7 +625,8 @@ pub(super) fn drive<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 's
     }
     EXERCISED.set(true);
     match case {
-        Case::VideoRollback
+        Case::LiveLights
+        | Case::VideoRollback
         | Case::VideoFifoKeep
         | Case::FifoResize
         | Case::FifoMiss
