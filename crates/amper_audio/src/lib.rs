@@ -2168,6 +2168,8 @@ impl Audio {
 
     fn advance(&mut self, time: FrameTime) {
         amper_client_core::heap_scope!(Audio);
+        #[cfg(not(target_arch = "wasm32"))]
+        let previous = self.now;
         if time.now.is_finite() {
             self.now = self.now.max(time.now);
         }
@@ -2178,8 +2180,23 @@ impl Audio {
         #[cfg(target_arch = "wasm32")]
         self.sync_output();
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some(running) = self.output.as_mut().and_then(|output| output.running()) {
+        if let Some(output) = &mut self.output
+            && let Some(running) = output.running()
+        {
+            // A replacement cannot mix until acknowledged. Only the old stream contributed these frames.
+            let lost = self.ready && !running;
+            // A spatial update can repeat the frame time.
+            let played = if previous < self.now || lost {
+                output.ports.played.swap(0, Ordering::Acquire)
+            } else {
+                0
+            };
+            let rate = output.ports.rate.load(Ordering::Relaxed).max(1);
             self.output_running(running);
+            if lost {
+                self.score.stopped =
+                    Some((previous + f64::from(played) / f64::from(rate)).min(self.now));
+            }
         }
         self.retire_music();
         self.advance_score();

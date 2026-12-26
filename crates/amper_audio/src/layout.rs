@@ -288,6 +288,10 @@ pub(crate) struct Ports {
     swap: Mutex<Swap>,
     active: AtomicU32,
     callbacks: AtomicU32,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) played: AtomicU32,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) rate: AtomicU32,
     pub(crate) quiet: std::sync::atomic::AtomicBool,
 }
 impl Ports {
@@ -305,6 +309,10 @@ impl Ports {
             swap: Mutex::default(),
             active: AtomicU32::new(0),
             callbacks: AtomicU32::new(0),
+            #[cfg(not(target_arch = "wasm32"))]
+            played: AtomicU32::new(0),
+            #[cfg(not(target_arch = "wasm32"))]
+            rate: AtomicU32::new(0),
             quiet: Default::default(),
         })
     }
