@@ -715,3 +715,28 @@ fn scatter_shear_keeps_fine_detail() {
         Some((0..1, 0))
     );
 }
+
+#[test]
+fn scatter_depth_displacement_keeps_fine_detail_off_axis() {
+    let vp = glam::camera::rh::proj::directx::perspective(90_f32.to_radians(), 1., 0.1, 500.);
+    let level = |x| {
+        let transform = Affine3A::from_translation(Vec3::new(x, 0., -7.));
+        let mesh = MultiMesh::new([Placement::new(transform, [1.; 4], [0.; 4])], 1., 0.1, 0.);
+        mesh.visible(vp, 1000, Preset::High, &[0., 0.0125], |_| false)
+            .next()
+    };
+    assert_eq!(level(0.), Some((0..1, 1)));
+    assert_eq!(level(6.), Some((0..1, 0)));
+}
+
+#[test]
+fn scatter_detail_accounts_for_horizontal_scale() {
+    let item = Placement::new(Affine3A::IDENTITY, [1.; 4], [0.; 4]);
+    let mesh = MultiMesh::new([item], 1., 0.1, 0.);
+    let vp = Mat4::from_scale(Vec3::new(2., 1., 1.));
+    assert_eq!(
+        mesh.visible(vp, 200, Preset::High, &[0., 0.006], |_| false)
+            .next(),
+        Some((0..1, 0))
+    );
+}

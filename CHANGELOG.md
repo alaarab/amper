@@ -54,6 +54,10 @@ change a JSON key.
 - Render targets and the main view share the texture of the same baked light. Each had its own copy.
 - A memory warning from iOS or Android now also frees the graphics buffers that the next frame can make again. Before,
   it freed only sounds.
+- Registered instance groups now share the main view’s model upload budget.
+- The renderer reuses one list of visible ranges across instance groups and frames.
+- Instance groups keep finer detail when horizontal or depth changes would move points too far on screen.
+- A model upload now returns an error if a mesh buffer exceeds the device limit.
 
 ## [0.3.25] - 2026-12-26
 
