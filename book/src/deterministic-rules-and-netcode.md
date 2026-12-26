@@ -231,7 +231,8 @@ unchanged entity costs nothing and a changed one costs its slot, a mask and the 
 stream and pending reliable events on the control stream, even between scheduled snapshots. After calling
 `ServerMatch::finish` directly, advance at least one more step to queue these frames. Keep polling and
 advancing while clients acknowledge the final view. A replacement connection gets the final state with
-fresh event sequences. Store the outcome in the replicated view so it survives a reconnect.
+fresh event sequences. A final frame that cannot be sent is tried again; the player stays attached. The match still
+needs the players' datagrams after the end: they carry the acknowledgement and no longer reach the world. Store the outcome in the replicated view so it survives a reconnect.
 
 **Overflow.** A priority accumulator scores entities by type, distance and staleness and defers updates that do not
 fit. When the oldest reliable event no longer fits in a snapshot, it travels on the control stream

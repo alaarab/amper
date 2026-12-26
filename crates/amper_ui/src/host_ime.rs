@@ -578,6 +578,17 @@ mod tests {
     }
 
     #[test]
+    fn a_new_finger_beside_the_field_ends_editing() {
+        let (mut ui, screen, _) = form(SIGN_IN);
+        let user = ui.node(screen, "user").unwrap();
+        ui.focus(user);
+        ui.touch_started(ui.node_rect(user).unwrap().center());
+        assert!(ui.is_editing());
+        ui.touch_started(glam::Vec2::new(1000., 600.));
+        assert!(!ui.is_editing());
+    }
+
+    #[test]
     fn edits_for_a_field_that_lost_focus_are_dropped() {
         let (mut ui, screen, mut input) = form(SIGN_IN);
         let mut ime = HostIme::default();

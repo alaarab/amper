@@ -197,6 +197,36 @@ and adding one `[patch.crates-io]` line for `wgpu-hal` to the root `Cargo.toml` 
   `AccessibilitySettings::screen_shake` is now a `ScreenShake` instead of an `f32`: use
   `f32::from(level)` for the old strength. Saved numbers load as the nearest level.
 
+## 0.3.25
+
+Tagged `v0.3.25`. Move from `v0.3.24` by changing the tag, **including** the `wgpu-hal` line under
+`[patch.crates-io]`. No public call was removed or renamed, and network packets, replay files and save files keep their
+format. This version brings the fixes of a full review of the engine. The changelog lists them all.
+
+Check these in your game:
+
+- **Far groups on phones.** Registered instance groups more than 60 m away are no longer drawn on Mobile. Set
+  `RenderSetup::draw_distance` to keep them. `Some(f32::INFINITY)` draws them all.
+- **The end of a match.** Advance a `ServerMatch` at least once after `finish`, and best until the players have
+  acknowledged the end. Those advances send the last state and events, in the step that ends the match and before
+  anything the game sends after `advance`. Keep passing the players' packets to the match, because they carry the
+  acknowledgement.
+- **Large commands.** A command that does not fit into a packet by itself is dropped at once and counted in
+  `command_full`.
+- **Orthographic cameras.** Transparent quads and effects sort by depth instead of by the order they were added.
+- **Update downloads.** `download` and `download_resumable` return `WouldBlock` when another copy of the game is
+  updating.
+- **Touches the game routes itself.** If the game sends touches to `Ui::input`, call `Ui::touch_started` for each new
+  finger, so that a tap beside a text field closes the keyboard.
+
+Worth using:
+
+- `Game::memory_warning` tells a game that the phone runs low on memory. `Audio::release_idle_samples` then frees
+  sounds that are not playing.
+- On iOS the keyboard now closes whenever no field is being edited.
+- Rules in Koob, a compiled language with the syntax of TypeScript, as the optional crate `amper_koob`. A game that
+  does not depend on it does not build it.
+
 ## 0.3.24
 
 Tagged `v0.3.24`. Move from `v0.3.23` by changing the tag, **including** the `wgpu-hal` line under

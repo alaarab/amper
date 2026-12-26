@@ -210,7 +210,7 @@ pub fn run() -> Result<(), Error> {
     let generation = config.protocol.generation;
     let mut matches = ServerLoop::<World, Replicator, BOTS, 0>::with_capacity(1);
     let mut authority = ServerMatch::new(
-        World::new(&(), 1),
+        World::new(&rules::BUILT_IN, 1),
         Replicator,
         generation,
         SEATS,

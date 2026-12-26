@@ -3884,7 +3884,11 @@ impl Ui {
 
     /// A finger went down at `point`. Away from every control it stops text entry, so a
     /// player can close the on-screen keyboard. A control takes focus through its press.
-    pub(crate) fn touch_started(&mut self, point: Vec2) {
+    ///
+    /// [`MenuActions`](crate::MenuActions) calls this. A game that sends touches to
+    /// [`input`](Self::input) itself calls it for each new finger, before the press. `point` is
+    /// in physical pixels, as in [`UiInput::Pointer`](crate::UiInput::Pointer).
+    pub fn touch_started(&mut self, point: Vec2) {
         if !self.blocked() && self.hit_placed(point).is_none_or(|p| !self.focusable(p)) {
             self.end_editing();
         }
