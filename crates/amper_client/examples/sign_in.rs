@@ -118,6 +118,7 @@ impl Game for SignIn {
     fn present(&mut self, _: &mut PresentCx<'_>) {}
 
     fn ui(&mut self, cx: &mut UiCx<'_>) {
+        cx.ui.clear_actions();
         self.menu.dispatch(cx.input, cx.ui);
         if let Some(pressed) = &mut self.pressed {
             *pressed += cx.ui.actions().len() as u32;
