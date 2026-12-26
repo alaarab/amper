@@ -161,6 +161,7 @@ move sets it. This needs `MenuActions::dispatch`; a mouse still drags rows only 
 Load `amper_ui::DIALOG_SCREEN` with `DataPath::from_bytes("dialog.json", DIALOG_SCREEN, 0)`.
 Push it to dim the screen and trap focus, initially on Cancel. Handle `apply` or `cancel`
 and pop the modal layer. Copy `crates/amper_ui/src/dialog.json` to customize the text or actions.
+Call `Ui::focus` after pushing a modal to choose a different control. The first layout scrolls it into view.
 A minimal variant uses the same layer and default focus.
 
 ```json

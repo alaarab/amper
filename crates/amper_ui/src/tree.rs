@@ -1539,6 +1539,7 @@ struct Screen {
     doc: Compiled,
     dom: Dom,
     focus: Option<NodeRef>,
+    pending_focus: Option<NodeRef>,
 }
 
 impl Screen {
@@ -2114,6 +2115,7 @@ impl Ui {
             doc,
             dom,
             focus: None,
+            pending_focus: None,
         };
         // Default focus goes to the copy the class the window gives shows.
         let class = screen.doc.pick(self.viewport, self.scale_factor);
@@ -3011,6 +3013,10 @@ impl Ui {
             let scale = self.screen_scale(id).unwrap();
             let window = (viewport, scale, safe, scale_factor);
             let screen = self.screens.get_index_mut(id.0 as usize).unwrap().1;
+            let pending = screen.pending_focus.take();
+            if let Some(node) = pending {
+                screen.focus = Some(node);
+            }
             let class = screen.doc.pick(viewport, scale_factor);
             let restyled = screen.wear(class);
             // Each screen against the window it was last laid out for, so one pushed again
@@ -3047,19 +3053,35 @@ impl Ui {
                 mask: None,
                 inside: 0,
             };
-            Placement {
-                window: safe.size,
-                shake: self.shake,
-                reduce: self.reduce_motion,
-                out: &mut self.placed,
-                images: &self.images,
-                screen: id,
-                now: self.time.now,
-                scale,
+            let focus = screen.focus;
+            let start = self.placed.len();
+            self.place_screen(parent);
+            if pending.is_some()
+                && let Some(p) = focus.and_then(|node| self.placed_node(node))
+                && self.focusable(p)
+                && self.reveal(p)
+            {
+                // Use the new scroll offsets for both hit testing and painting this frame.
+                self.placed.truncate(start);
+                self.place_screen(parent);
             }
-            .walk(screen, screen.dom.root, parent, Vec2::ZERO);
         }
         self.reveal_caret();
+    }
+
+    fn place_screen(&mut self, parent: Placed) {
+        let screen = self.screens.get_index(parent.screen.0 as usize).unwrap().1;
+        Placement {
+            window: parent.rect.size,
+            shake: self.shake,
+            reduce: self.reduce_motion,
+            out: &mut self.placed,
+            images: &self.images,
+            screen: parent.screen,
+            now: self.time.now,
+            scale: parent.scale,
+        }
+        .walk(screen, screen.dom.root, parent, Vec2::ZERO);
     }
 
     /// Scrolls the focused field's text so its caret stays inside the field.
@@ -3909,7 +3931,8 @@ impl Ui {
     }
 
     /// Scrolls each container around `p` until its rect is in view, nearest container first.
-    fn reveal(&mut self, p: Placed) {
+    fn reveal(&mut self, p: Placed) -> bool {
+        let mut moved = false;
         let mut rect = p.rect;
         let mut ancestor = self.scroll_ancestors(p).next();
         while let Some(container) = ancestor {
@@ -3926,9 +3949,12 @@ impl Ui {
             if delta != 0.0 {
                 let before = self.instance(container).scroll;
                 self.scroll_by(container, delta);
-                rect.min.y -= (self.instance(container).scroll - before) * container.scale;
+                let change = self.instance(container).scroll - before;
+                moved |= change != 0.;
+                rect.min.y -= change * container.scale;
             }
         }
+        moved
     }
 
     fn hit_placed(&self, point: Vec2) -> Option<Placed> {
@@ -4024,7 +4050,7 @@ impl Ui {
             // A screen that is not laid out yet, such as one just pushed, starts with this focus.
             let id = ScreenId(index as u32);
             if self.placed.iter().all(|p| p.screen != id) {
-                self.screen_mut(id).focus = Some(node);
+                self.screen_mut(id).pending_focus = Some(node);
             }
         }
     }
@@ -6079,6 +6105,33 @@ mod skin_tests {
         ui.focus(yes);
         frame(&mut ui, 0.1);
         assert_eq!(ui.instance(ui.focused().unwrap()).id, yes);
+    }
+
+    #[test]
+    fn a_pushed_modal_reveals_the_requested_button_on_its_first_layout() {
+        let (mut ui, _) = fixture(r#"{"button":{"id":"open","style":{"size":[200,80]}}}"#);
+        frame(&mut ui, 0.);
+        let json = br#"{"screen":"ask","layer":"modal","default_focus":"no",
+            "root":{"scroll":{"style":{"size":[200,100]},"children":[
+            {"button":{"id":"no","style":{"size":[100,50],"shrink":0}}},
+            {"box":{"style":{"size":[100,200],"shrink":0}}},
+            {"button":{"id":"yes","on":{"activate":"confirm"},"style":{"size":[100,50],"shrink":0}}}
+            ]}}}"#;
+        let ask = ui
+            .load_screen(&DataPath::from_bytes("ask.json", &json[..], 0))
+            .unwrap();
+        ui.push(ask);
+        let yes = ui.node(ask, "yes").unwrap();
+        ui.focus(yes);
+        ui.layout([2560, 1440]);
+        assert_eq!(ui.hit(Vec2::new(50., 75.)), Some(yes));
+        assert!(ui.input(UiInput::Accept));
+        assert_eq!(ui.actions()[0].node, yes);
+        // The request is consumed once, so subsequent scrolling can move away.
+        ui.input(UiInput::Pointer(Vec2::new(50., 75.)));
+        assert!(ui.input(UiInput::Scroll(-200.)));
+        ui.layout([2560, 1440]);
+        assert_eq!(ui.hit(Vec2::new(50., 25.)), ui.node(ask, "no"));
     }
 
     #[test]

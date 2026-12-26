@@ -96,6 +96,7 @@ change a JSON key.
 
 ### Fixed
 
+- A newly pushed screen scrolls the control requested with `Ui::focus` into view on its first layout.
 - A disabled navigation target no longer redirects focus to a slider that traps it in a single row.
 - A nested repeat that reads a root list now uses the fields declared for that list.
 - A dotted binding in a list row still reads the root slot when a row field has the same name.
