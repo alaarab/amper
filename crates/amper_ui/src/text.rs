@@ -980,6 +980,13 @@ impl Text {
         self.atlas.preparing = false;
     }
 
+    /// The font size of a style at a scale, in whole pixels.
+    pub(crate) fn font_pixels(&self, style: &FontStyle, scale: f32) -> u16 {
+        let base = (f32::from(style.size) * scale).round().clamp(1.0, 512.0);
+        let floor = (f32::from_bits(style.min_text_px_bits) * self.scale_factor).ceil();
+        base.max(floor) as u16
+    }
+
     pub(crate) fn layout(
         &mut self,
         index: usize,
@@ -989,10 +996,8 @@ impl Text {
         text: &str,
         run: &mut Run,
     ) {
-        let base = (f32::from(style.size) * scale).round().clamp(1.0, 512.0);
-        let floor = (f32::from_bits(style.min_text_px_bits) * self.scale_factor).ceil();
         let px = TextSize::new(
-            base.max(floor) as u16,
+            self.font_pixels(style, scale),
             f32::from_bits(style.line_height_bits),
         );
         let width = width.map(|w| w.round().max(1.0));
@@ -1565,7 +1570,9 @@ impl Text {
         }
     }
 
-    /// The run was laid out at `scale`. Motion scales its quads about the origin.
+    /// The run was laid out at `scale`. Motion scales its quads about the origin. A `resized` run
+    /// stands at another size than its own, so its face comes from distance fields even without
+    /// effects: their edges stay sharp.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn draw_label_effects(
         &mut self,
@@ -1575,10 +1582,11 @@ impl Text {
         motion: f32,
         colour: Rgba,
         effects: LabelEffects,
+        resized: bool,
         paint: &mut Paint,
     ) {
         let effects = effects.layers();
-        if effects.clone().next().is_none() {
+        if !resized && effects.clone().next().is_none() {
             self.draw(run, origin, motion, colour, paint);
             return;
         }
