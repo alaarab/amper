@@ -683,3 +683,23 @@ fn save_immediately_after_reload_keeps_shared_fields() {
     rules.restore(&saved, &mut scene).unwrap();
     assert_eq!(scene.entities, before);
 }
+
+#[test]
+fn replaying_a_spawn_does_not_inherit_later_components() {
+    let (_folder, mut rules, mut scene) = setup(RULES);
+    let mut host = Player::default();
+    rules.tick(&mut scene, &mut host).unwrap();
+    let saved = rules.save();
+    host.0 = vec![("fire", 1)];
+    rules.tick(&mut scene, &mut host).unwrap();
+    let before = scene.entities.clone();
+    scene
+        .entities
+        .get_mut("made-1-2")
+        .unwrap()
+        .components
+        .insert("Late".into(), Component::new());
+    rules.restore(&saved, &mut scene).unwrap();
+    rules.tick(&mut scene, &mut host).unwrap();
+    assert_eq!(scene.entities, before);
+}

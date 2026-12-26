@@ -225,7 +225,10 @@ impl View {
                     changes.entry(old(&n).into()).or_insert(None);
                 }
                 if !new(&n).is_empty() {
-                    let kept = self.removed.get(new(&n)).cloned().unwrap_or_default();
+                    let kept = saved
+                        .and_then(|_| self.removed.get(new(&n)))
+                        .cloned()
+                        .unwrap_or_default();
                     let e = Entity {
                         transform: transform(poses[n]),
                         ..kept
