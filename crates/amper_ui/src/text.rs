@@ -1177,6 +1177,22 @@ impl Text {
         Ok(())
     }
 
+    /// Whether a variable font draws this glyph at another weight than its default. Fields hold
+    /// the default outline only.
+    fn other_weight(&mut self, key: CacheKey) -> bool {
+        self.fonts
+            .get_font(key.font_id, key.font_weight)
+            .is_some_and(|font| {
+                font.as_swash()
+                    .variations()
+                    .find_by_tag(u32::from_be_bytes(*b"wght"))
+                    .is_some_and(|axis| {
+                        let weight = f32::from(key.font_weight.0);
+                        weight.clamp(axis.min_value(), axis.max_value()) != axis.default_value()
+                    })
+            })
+    }
+
     fn msdf(&mut self, mut key: CacheKey, em: u16) -> Option<Tile> {
         let scale = f32::from_bits(key.font_size_bits) / f32::from(em);
         // One field serves every position, so the fraction of a pixel moves the quad instead.
@@ -1187,6 +1203,9 @@ impl Text {
         let cache = (key, u32::MAX);
         let tile = if let Some(cached) = self.atlas.glyphs.get(&cache) {
             (*cached)?
+        } else if self.other_weight(key) {
+            self.atlas.glyphs.insert(cache, None);
+            return None;
         } else {
             let tile = if let Some(([w, h], offset, rgb)) = self
                 .imports
@@ -1767,6 +1786,32 @@ mod tests {
         assert!(text.cpu_atlas_bytes() < (GLYPH_SIDE * GLYPH_SIDE) as usize);
     }
     use super::*;
+
+    #[test]
+    fn only_the_default_weight_of_a_variable_font_uses_a_distance_field() {
+        let mut variable = Text::default();
+        variable
+            .load_font(&crate::test_font("NotoSansArabic.ttf"))
+            .unwrap();
+        for (mut text, weight, field) in [
+            (variable, [None, Some(400), Some(700)], [true, true, false]),
+            (inter(), [None, Some(400), Some(700)], [true; 3]),
+        ] {
+            text.quality = amper_render::Preset::High;
+            let drawn = weight.map(|weight| {
+                let style = FontStyle {
+                    weight,
+                    ..Default::default()
+                };
+                let digit = text.ascii(b'1', &style, TextSize::new(20, 1.25)).unwrap();
+                let key = digit.glyph.unwrap().key;
+                let field = text.msdf(key, 48).is_some();
+                assert!(field || text.tile(key).unwrap().channels == 1);
+                field
+            });
+            assert_eq!(drawn, field);
+        }
+    }
 
     #[test]
     fn distance_field_text_keeps_the_fraction_of_a_pixel() {
