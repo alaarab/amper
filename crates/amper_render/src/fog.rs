@@ -2,9 +2,8 @@
 use crate::{
     Preset,
     geometry::{entry, texture, uniform, view_entry},
-    pipeline_stats::{FrameStage, FrameStats, PipelineCtx},
+    pipeline_stats::{FramePass, PipelineCtx},
     post::fullscreen_with_state,
-    renderer::attachment,
 };
 use glam::{Mat4, Vec3};
 use wgpu::*;
@@ -206,6 +205,7 @@ impl Fog {
         preset: Preset,
         settings: &FogSettings,
         volumetric: bool,
+        depth: TextureFormat,
     ) -> Self {
         let d = ctx.device;
         let grid = volumetric && Self::supports_grid(d, preset);
@@ -250,7 +250,7 @@ impl Fog {
             &apply,
             if grid { "resolve_grid" } else { "analytic" },
             &layout,
-            (preset.samples(), None),
+            (preset.samples(), Some(depth)),
             ColorTargetState {
                 format: preset.color_format(),
                 blend: Some(BlendState::PREMULTIPLIED_ALPHA_BLENDING),
@@ -372,15 +372,14 @@ impl Fog {
         }
     }
 
-    /// Records fog composition for the camera, updating the volumetric grid when enabled.
-    pub fn encode(
+    /// Uploads the medium for the camera and updates the volumetric grid when enabled. Goes
+    /// before the pass that [`Fog::draw`] is recorded in.
+    pub fn prepare(
         &mut self,
         queue: &Queue,
         encoder: &mut CommandEncoder,
         inputs: &Inputs,
-        color: &TextureView,
         vp: Mat4,
-        stats: &mut FrameStats,
     ) {
         self.params.control[1] = if self.frame == 0 { 0. } else { self.weight };
         self.params.control[2] = ((self.frame % 256) as f32 * 0.618034).fract();
@@ -403,12 +402,10 @@ impl Fog {
             self.params.inverse = vp.inverse();
             self.frame = self.frame.wrapping_add(1);
         }
-        let desc = RenderPassDescriptor {
-            label: Some("fog"),
-            color_attachments: &[attachment(color, None, LoadOp::Load)],
-            ..Default::default()
-        };
-        let mut pass = stats.begin_pass(encoder, &desc, FrameStage::Post);
+    }
+
+    /// Lays the fog over the whole picture. The pass has the scene's depth attached, untested.
+    pub fn draw(&self, pass: &mut FramePass<'_, '_>, inputs: &Inputs) {
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &inputs.apply, &[]);
         pass.draw(0..3, 0..1);

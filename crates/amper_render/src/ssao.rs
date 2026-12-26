@@ -1,12 +1,12 @@
 //! Screen-space ambient occlusion and normal reconstruction.
 
-use crate::pipeline_stats::{FrameStage, FrameStats};
+use crate::pipeline_stats::{FramePass, FrameStage, FrameStats};
 use wgpu::*;
 
 use crate::{
     geometry::{texture, uniform, view_entry},
     post::{fullscreen, fullscreen_with_state, multiply_color_target},
-    renderer::{attachment, blit, target},
+    renderer::{blit, target},
 };
 
 /// Ambient occlusion algorithm. The legacy SSAO path requires authored settings.
@@ -228,7 +228,7 @@ impl Ssao {
         normals: SsaoNormals,
         horizon: Option<Horizon>,
         color: TextureFormat,
-        samples: u32,
+        (samples, depth_format): (u32, TextureFormat),
         collector: &crate::pipeline_stats::PipelineCollector,
         cache: Option<&PipelineCache>,
     ) -> Self {
@@ -308,7 +308,7 @@ impl Ssao {
             if gtao { GTAO_WGSL } else { SSAO_WGSL },
             if gtao { "gtao_composite" } else { "composite" },
             &composite_layout,
-            (samples, None),
+            (samples, Some(depth_format)),
             output,
         );
         Self {
@@ -506,26 +506,9 @@ impl Ssao {
         }
     }
 
-    /// Applies the filtered occlusion result to scene colour.
-    pub fn composite(
-        &self,
-        encoder: &mut CommandEncoder,
-        targets: &SsaoTargets,
-        color: &TextureView,
-        timing: Option<RenderPassTimestampWrites<'_>>,
-        stats: &mut FrameStats,
-    ) {
-        let desc = RenderPassDescriptor {
-            label: Some(if self.horizon.is_some() {
-                "GTAO composite"
-            } else {
-                "SSAO composite"
-            }),
-            color_attachments: &[attachment(color, None, LoadOp::Load)],
-            timestamp_writes: timing,
-            ..Default::default()
-        };
-        let mut pass = stats.begin_pass(encoder, &desc, FrameStage::Post);
+    /// Applies the filtered occlusion result to scene colour. The pass has the scene's depth
+    /// attached, untested.
+    pub fn draw(&self, pass: &mut FramePass<'_, '_>, targets: &SsaoTargets) {
         pass.set_pipeline(&self.composite);
         pass.set_bind_group(0, &targets.composite, &[]);
         pass.draw(0..3, 0..1);

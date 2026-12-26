@@ -45,6 +45,10 @@ change a JSON key.
   camera whose far plane is more than about 80,000 times as far away as its near plane.
 - A frame without transparent parts has no render pass for them. With MSAA the last pass that draws the scene then also
   resolves it, so its samples stay in the tiles of a phone's GPU. The picture is the same.
+- Ambient occlusion, outlines, silhouettes, fog and transparent parts are drawn in one render pass instead of up to
+  four. On a phone this saves reading the picture from memory and writing it back for each of them. A `PassContributor`
+  with an `opaque_snapshot` keeps a pass of its own for the transparent parts. With `RenderSetup::profile_passes` or the
+  live profiler every step keeps its own pass and time. The picture is the same.
 - `FrameStats::attachment_loads` and `FrameStats::attachment_stores` count what the render passes of a frame read from
   memory and write to it. The pass times leave out a pass that the frame did not have.
 - A phone draws a still menu at 30 frames per second instead of 60, to save battery and heat. The first touch, key or

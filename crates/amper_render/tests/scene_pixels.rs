@@ -3939,9 +3939,7 @@ fn a_frame_without_outlines_skips_their_passes_and_repeats_exactly() -> Result<(
         let first = frame(&gpu, &mut renderer, &plain, 0.)?;
         let passes = renderer.frame_stats().passes;
         let other = frame(&gpu, &mut renderer, &outlined, 0.)?;
-        // Without outlines the opaque pass also resolves the samples.
-        let more = if preset.samples() > 1 { 2 } else { 1 };
-        assert_eq!(renderer.frame_stats().passes, passes + more);
+        assert_eq!(renderer.frame_stats().passes, passes + 1);
         assert!(first != other);
         // The attachments are not written back, so nothing of the last frame can show.
         assert!(first == frame(&gpu, &mut renderer, &plain, 0.)?);
