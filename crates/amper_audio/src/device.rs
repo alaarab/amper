@@ -103,7 +103,10 @@ pub(crate) struct Loan {
 impl Loan {
     /// Mixes the next interleaved samples. For the audio callback: it never waits for a lock and never allocates.
     pub fn render(&mut self, samples: &mut [f32], channels: u16) {
-        let shared = &self.line.shared;
+        let Some(shared) = self.line.shared.upgrade() else {
+            samples.fill(0.0);
+            return;
+        };
         if shared.interrupted.load(Ordering::SeqCst) {
             samples.fill(0.0);
             return;
@@ -176,8 +179,10 @@ impl Loan {
 
 impl Drop for Loan {
     fn drop(&mut self) {
-        if let Some(renderer) = self.renderer.take() {
-            *self.line.shared.renderer() = Some(renderer);
+        if let Some(renderer) = self.renderer.take()
+            && let Some(shared) = self.line.shared.upgrade()
+        {
+            *shared.renderer() = Some(renderer);
         }
         // Without its callback a stream plays nothing more, whether or not the system reported an error.
         self.line.broke();
@@ -192,7 +197,8 @@ pub(crate) struct Line {
     stale: Arc<AtomicBool>,
     /// Counts the stream's callbacks.
     pulse: Arc<AtomicU32>,
-    shared: Arc<Shared>,
+    // A failed registration can retain the callback forever. It must not keep the mixer alive.
+    shared: std::sync::Weak<Shared>,
 }
 
 impl Line {
@@ -208,10 +214,12 @@ impl Line {
     }
 
     fn hang_up(&self) {
-        let _ =
-            self.shared
-                .live
-                .compare_exchange(self.number, 0, Ordering::SeqCst, Ordering::SeqCst);
+        if let Some(shared) = self.shared.upgrade() {
+            let _ =
+                shared
+                    .live
+                    .compare_exchange(self.number, 0, Ordering::SeqCst, Ordering::SeqCst);
+        }
     }
 }
 
@@ -274,7 +282,7 @@ impl Keeper {
             broken: Arc::default(),
             stale: Arc::default(),
             pulse: Arc::default(),
-            shared: Arc::clone(&self.shared),
+            shared: Arc::downgrade(&self.shared),
         };
         let loan = Loan {
             renderer: None,
@@ -1077,6 +1085,13 @@ mod tests {
         fake.0.lock().unwrap().leaked[0].render(&mut late, 2);
         assert_eq!(late, [0.0; 256]);
         assert!(fake.loud().unwrap()[255] > 0.1);
+        let shared = fake.0.lock().unwrap().leaked[0].line.shared.clone();
+        assert!(shared.upgrade().is_some());
+        drop(audio);
+        assert!(shared.upgrade().is_none());
+        late.fill(1.0);
+        fake.0.lock().unwrap().leaked[0].render(&mut late, 2);
+        assert_eq!(late, [0.0; 256]);
     }
 
     #[test]

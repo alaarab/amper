@@ -94,6 +94,7 @@ change a JSON key.
 
 ### Fixed
 
+- A failed attempt to open a sound device no longer keeps the mixer alive after shutdown.
 - Restoring a window no longer plays a burst of rig cues from the last minimized frame.
 - A device loss between frames no longer brings a queued music change forward by the time spent in silence.
 - Both sides of a music crossfade keep their gains and playback slots while the output is stopped.
