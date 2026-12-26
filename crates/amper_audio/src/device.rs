@@ -273,7 +273,7 @@ impl Keeper {
                 return self.pace();
             }
             self.shared.live.store(0, Ordering::SeqCst);
-            self.playing = None;
+            drop(self.playing.take());
         } else if !frames {
             // The game stands still, perhaps on a sleeping computer: leave the hardware alone.
             return self.wait();
@@ -310,16 +310,23 @@ impl Keeper {
         }
     }
 
+    /// Runs a step that calls into the system. Some of its libraries panic, for example when the audio service is gone
+    /// while a stream closes. The stream then counts as lost, and the next check goes on.
+    fn guarded(&mut self, step: fn(&mut Self) -> Duration) -> Duration {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| step(self)))
+            .unwrap_or_else(|_| self.wait())
+    }
+
     #[cfg(not(test))]
     fn run(mut self, tried: std::sync::mpsc::SyncSender<()>) {
-        let mut wait = self.attempt();
+        let mut wait = self.guarded(Self::attempt);
         let _ = tried.send(());
         loop {
             std::thread::park_timeout(wait);
             if self.shared.stop.load(Ordering::SeqCst) {
                 return;
             }
-            wait = self.check();
+            wait = self.guarded(Self::check);
         }
     }
 }
@@ -415,7 +422,10 @@ impl Speaker {
 
     #[cfg(test)]
     pub fn check(&mut self) -> Duration {
-        self.keeper.as_mut().expect("started").check()
+        self.keeper
+            .as_mut()
+            .expect("started")
+            .guarded(Keeper::check)
     }
 }
 
@@ -495,6 +505,8 @@ mod tests {
         refusals: u32,
         /// It opens, but loses every stream at once.
         broken: bool,
+        /// The next stream to close panics.
+        panics: bool,
         opens: u32,
         /// What a refused stream was given, which nobody frees.
         leaked: Vec<Loan>,
@@ -592,7 +604,12 @@ mod tests {
 
     impl Drop for Open {
         fn drop(&mut self) {
-            self.0.0.lock().unwrap().stream = None;
+            let panics = {
+                let mut desk = self.0.0.lock().unwrap();
+                desk.stream = None;
+                std::mem::take(&mut desk.panics)
+            };
+            assert!(!panics, "the test's stream panics while it closes");
         }
     }
 
@@ -908,6 +925,22 @@ mod tests {
         assert!(!audio.has_output());
         check(&mut audio);
         frame(&mut audio, 1.1);
+        assert!(audio.has_output());
+        assert!(fake.loud().unwrap()[255] > 0.1);
+    }
+
+    #[test]
+    fn a_panic_while_a_stream_closes_does_not_end_the_search() {
+        let fake = Fake::with("headset");
+        let mut audio = audio(&fake);
+        play(&mut audio, "hum", Emit::Ui);
+        fake.0.lock().unwrap().panics = true;
+        fake.unplug();
+        fake.plug("speaker", 48_000);
+        for now in 1..4 {
+            frame(&mut audio, f64::from(now));
+            check(&mut audio);
+        }
         assert!(audio.has_output());
         assert!(fake.loud().unwrap()[255] > 0.1);
     }
