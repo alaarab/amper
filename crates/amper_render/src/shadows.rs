@@ -798,8 +798,12 @@ mod tests {
             let view = rh::view::look_at_mat4(eye, eye + ahead - Vec3::Y * 0.4, Vec3::Y);
             let camera = projection * view;
             let given = ShadowFrame::fit(camera, view, sun, settings);
-            let derived =
-                ShadowFrame::fit(camera, crate::view_or_derived(None, camera), sun, settings);
+            let derived = ShadowFrame::fit(
+                camera,
+                crate::view_or_derived(None, camera, None),
+                sun,
+                settings,
+            );
             assert_eq!((given.count(), derived.count()), (2, 2), "{ahead}");
             for (a, b) in given.cascades.iter().zip(&derived.cascades).take(2) {
                 assert!(

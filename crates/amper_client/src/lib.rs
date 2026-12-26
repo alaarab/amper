@@ -176,8 +176,10 @@ pub mod camera {
         }
 
         /// Supply a world-to-clip transform and discard separate view and projection matrices.
-        /// The renderer works out the view from it. [`Self::view`] and [`Self::eye`] stay unknown;
-        /// give both matrices to [`Self::set_matrices`] where you can.
+        /// The renderer derives the view, but [`Self::view`] and [`Self::eye`] stay unknown.
+        /// An orthographic matrix leaves the eye ambiguous. Without a view or eye override,
+        /// the renderer assumes the world origin if it projects to the centre within the depth
+        /// range, otherwise the centre of the near plane. Use [`Self::set_matrices`] for an exact eye.
         pub fn set_view_projection(&mut self, matrix: Mat4) {
             self.view_projection = Some(matrix);
             self.view = None;

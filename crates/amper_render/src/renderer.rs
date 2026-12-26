@@ -128,7 +128,7 @@ type PoseSphere = ((u32, u8, usize), (Vec3, f32));
 pub struct FrameInputs {
     /// World-to-camera matrix before projection.
     pub view: Option<Mat4>,
-    /// World-space camera position for view-dependent shading.
+    /// World-space camera position for shading and visibility, also used to derive a missing view.
     pub eye: Option<Vec3>,
     /// Overrides the shader and VFX clocks in seconds; the split clock follows the first.
     /// Unset, both follow presentation time wrapped at [`SHADER_CLOCK_PERIOD`].
@@ -141,6 +141,26 @@ pub struct FrameInputs {
     pub shadows: Option<ShadowFrame>,
     /// Game-defined uniform bytes, in multiples of four up to the configured buffer size.
     pub game_uniform: Vec<u8>,
+}
+
+impl FrameGpu<'_> {
+    /// Resolve the main camera before jitter. A view override supersedes any lower-priority eye.
+    fn with_camera(&self, defaults: &FrameInputs) -> Self {
+        let inputs = &self.scene.frame_inputs;
+        let given = inputs.view.or(self.view).or(defaults.view);
+        let eye = inputs
+            .eye
+            .or(self.eye.filter(|_| inputs.view.is_none()))
+            .or(defaults
+                .eye
+                .filter(|_| inputs.view.is_none() && self.view.is_none()));
+        let view = crate::view_or_derived(given, self.view_projection, eye);
+        Self {
+            view: Some(view),
+            eye: Some(eye.unwrap_or_else(|| view.inverse().w_axis.truncate())),
+            ..*self
+        }
+    }
 }
 
 /// Game-chosen ID for a render target used in the UI.
@@ -3964,26 +3984,17 @@ impl Renderer {
         if let Some(timings) = &mut self.timings {
             timings.active[12] = active;
         }
-        let jitter = if active && effects.taa && !velocity::GL {
+        let stable_projection = frame.view_projection;
+        let mut resolved = frame.with_camera(&self.inputs);
+        if active && effects.taa && !velocity::GL {
             let targets = self.targets.as_ref().unwrap();
-            velocity::jitter(
+            let jitter = velocity::jitter(
                 targets.lens.lock().unwrap().as_ref().map_or(0, |l| l.index),
                 size,
-            )
-        } else {
-            Mat4::IDENTITY
-        };
-        let stable_projection = frame.view_projection;
-        let adjusted;
-        let frame = if active && effects.taa && !velocity::GL {
-            adjusted = FrameGpu {
-                view_projection: jitter * frame.view_projection,
-                ..*frame
-            };
-            &adjusted
-        } else {
-            frame
-        };
+            );
+            resolved.view_projection = jitter * stable_projection;
+        }
+        let frame = &resolved;
         self.prepare_instances(gpu, frame, assets, None, stats, stable_projection)?;
         let sun = self.view_lighting(frame.scene, None).sun;
         let mut vfx_prep = std::time::Duration::ZERO;
@@ -4016,7 +4027,7 @@ impl Renderer {
                         scene_depth: &targets.scene_depth,
                         vfx_capture_depth: self.format.capture_vfx.then_some(self.format.shadow),
                         size,
-                        view: self.frame_view(frame),
+                        view: frame.view,
                     },
                 );
                 vfx_prep = start.elapsed();
@@ -4986,7 +4997,7 @@ impl Renderer {
                     }
                     Some([a, b]) => ShadowFrame::fit_box(a, b, light, self.settings),
                     None => {
-                        let view = self.camera_view(frame);
+                        let view = frame.view.expect("resolved camera");
                         ShadowFrame::fit(frame.view_projection, view, light, self.settings)
                     }
                 }
@@ -5000,25 +5011,8 @@ impl Renderer {
         target: Option<&TargetView>,
     ) -> (Uniforms, ShadowFrame) {
         let inputs = &frame.scene.frame_inputs;
-        let view = target.map_or_else(|| self.camera_view(frame), |target| target.view);
-        let eye = target
-            .map(|target| target.eye)
-            .or(inputs.eye)
-            .or_else(|| {
-                if inputs.view.is_some() {
-                    None
-                } else {
-                    frame.eye
-                }
-            })
-            .or_else(|| {
-                if inputs.view.is_some() || frame.view.is_some() {
-                    None
-                } else {
-                    self.inputs.eye
-                }
-            })
-            .unwrap_or_else(|| view.inverse().w_axis.truncate());
+        let view = frame.view.expect("resolved camera");
+        let eye = frame.eye.expect("resolved camera");
         let (shader_time, vfx_clock, split) = match inputs.clocks.or(self.inputs.clocks) {
             Some([shader, vfx]) => (shader, vfx, split_clock(f64::from(shader))),
             None => {
@@ -5274,20 +5268,6 @@ impl Renderer {
         })
     }
 
-    fn frame_view(&self, frame: &FrameGpu<'_>) -> Option<Mat4> {
-        frame
-            .scene
-            .frame_inputs
-            .view
-            .or(frame.view)
-            .or(self.inputs.view)
-    }
-
-    /// [`Self::frame_view`], or the view that the combined matrix tells if the game gave none.
-    fn camera_view(&self, frame: &FrameGpu<'_>) -> Mat4 {
-        crate::view_or_derived(self.frame_view(frame), frame.view_projection)
-    }
-
     /// CPU copies of draw and instance data, model draw metadata, and deferred asset events.
     pub fn presentation_copy_bytes(&self) -> usize {
         use amper_client_core::vec_bytes;
@@ -5390,9 +5370,6 @@ impl Renderer {
         self.pose_spheres.clear();
         self.nears_far_plane = false;
         let far = crate::sky::FarPlane::new(frame.view_projection);
-        let view = target
-            .map(|target| target.view)
-            .or_else(|| self.frame_view(frame));
         // A preview target has its own camera and no shadows, and warmup draws every pipeline.
         let mut visibility = (!self.warming).then(|| {
             self.occlusion
@@ -5436,10 +5413,14 @@ impl Renderer {
             }
             cascades += v.faces;
         }
-        let depth_axis = crate::TransparentDraw::depth_axis(frame.view_projection, view);
+        let depth_axis = crate::TransparentDraw::depth_axis(frame.view_projection, frame.view);
         let depth_of = |center: Vec3| depth_axis.dot(center.extend(1.));
         // Billboards turn to the camera of the view being prepared: a preview target's own.
-        let camera = crate::CameraFrame::new(frame.view_projection, view);
+        let camera = crate::CameraFrame::new(
+            frame.view_projection,
+            frame.view.expect("resolved camera"),
+            frame.eye,
+        );
         // Every job takes the next order, built or not, so an order never depends on the view.
         let mut orders = 0;
         for (submission_slot, &submission) in frame.scene.instances.iter().enumerate() {
@@ -6032,7 +6013,6 @@ impl Renderer {
             // Depth tiles were built before temporal jitter. Keep their exact
             // camera check while still drawing with the jittered frame uniforms.
             let stable = FrameGpu {
-                view,
                 view_projection: stable_projection,
                 ..*frame
             };
@@ -6781,6 +6761,140 @@ mod tests {
             [f32::INFINITY; VIEWS],
             "a bound that is not a number is drawn"
         );
+    }
+
+    fn combined<'a>(
+        scene: &'a Scene,
+        palettes: &'a PaletteArena,
+        view_projection: Mat4,
+    ) -> FrameGpu<'a> {
+        FrameGpu {
+            time: FrameTime::default(),
+            size: [800, 600],
+            scene,
+            palettes,
+            view_projection,
+            view: None,
+            eye: None,
+            render_scale: 1.0,
+        }
+    }
+
+    #[test]
+    fn orthographic_shadows_and_focus_keep_the_origin_or_use_the_given_eye() {
+        use glam::camera::rh;
+        let settings = ShadowSettings::for_preset(Preset::High);
+        let projection = rh::proj::directx::orthographic(-8.0, 8.0, -5.0, 5.0, -50.0, 50.0);
+        let palettes = PaletteArena::new(0, 0);
+        for (eye, ahead) in [
+            (None, Vec3::NEG_Z),
+            (None, Vec3::X),
+            (Some(Vec3::new(7.0, 3.0, -12.0)), Vec3::X),
+        ] {
+            let mut scene = Scene::default();
+            scene.set_frame_inputs(FrameInputs {
+                eye,
+                ..Default::default()
+            });
+            let at = eye.unwrap_or(Vec3::ZERO);
+            let view = rh::view::look_at_mat4(at, at + ahead, Vec3::Y);
+            let vp = projection * view;
+            let frame = combined(&scene, &palettes, vp).with_camera(&FrameInputs::default());
+            let receiver = at + ahead * 5.0;
+            let derived = frame.view.unwrap();
+            assert_eq!(derived, view);
+            assert_eq!(derived.transform_point3(receiver).z, -5.0);
+            assert!(receiver.distance(frame.eye.unwrap()) < settings.distance);
+            let shadows = ShadowFrame::fit(vp, derived, Vec3::Y, settings);
+            assert!(
+                shadows
+                    .cascades
+                    .iter()
+                    .any(|c| receiver.distance(c.sphere.truncate()) < c.sphere.w)
+            );
+        }
+    }
+
+    #[test]
+    fn a_combined_perspective_view_obeys_the_mobile_draw_distance() {
+        use glam::camera::rh::proj::directx::perspective;
+        let scene = Scene::default();
+        let palettes = PaletteArena::new(0, 0);
+        let eye = Vec3::new(0.0, 0.0, 40.0);
+        let vp = perspective(1.0, 1.6, 0.1, 200.0) * Mat4::from_translation(-eye);
+        let frame = combined(&scene, &palettes, vp).with_camera(&FrameInputs::default());
+        let visibility = Visibility::new(
+            vp,
+            &ShadowFrame::default(),
+            ShadowSettings::for_preset(Preset::Mobile),
+            frame.eye,
+            Preset::Mobile.draw_distance(),
+        );
+        assert!(visibility.clearance(eye - Vec3::Z * 50.0, 1.0)[0] >= 0.0);
+        assert!(visibility.clearance(eye - Vec3::Z * 80.0, 1.0)[0] < 0.0);
+    }
+
+    #[test]
+    fn off_centre_views_share_their_particle_axes_and_billboard_eye() {
+        use glam::camera::rh::proj::directx::perspective;
+        let scene = Scene::default();
+        let palettes = PaletteArena::new(0, 0);
+        let eye = Vec3::new(2.0, 0.0, 0.0);
+        let view = Mat4::from_translation(-eye);
+        let root = glam::Affine3A::from_translation(Vec3::NEG_Z * 4.0);
+        for shift in [-0.3, 0.3] {
+            let mut projection = perspective(1.0, 1.6, 0.1, 100.0);
+            projection.z_axis.x = shift;
+            let vp = projection * view;
+            let frame = combined(&scene, &palettes, vp).with_camera(&FrameInputs::default());
+            let basis = frame.view.unwrap();
+            // Particle quads take the first two rows of the view passed to the scene.
+            assert!(basis.row(0).truncate().distance(Vec3::X) < 1e-5);
+            assert!(basis.row(1).truncate().distance(Vec3::Y) < 1e-5);
+            let camera = crate::CameraFrame::new(vp, basis, frame.eye);
+            let facing = camera.place(crate::Billboard::Facing, root);
+            assert_eq!(Vec3::from(facing.matrix3.z_axis), Vec3::Z);
+            let axis = camera.place(crate::Billboard::Axis, root);
+            let toward = (eye + Vec3::Z * 4.0).normalize();
+            assert!(Vec3::from(axis.matrix3.z_axis).distance(toward) < 1e-5);
+        }
+    }
+
+    #[test]
+    fn a_supplied_camera_keeps_its_bits_and_overrides_the_setup_eye() {
+        let mut scene = Scene::default();
+        let palettes = PaletteArena::new(0, 0);
+        let view = Mat4::from_rotation_y(0.7) * Mat4::from_translation(Vec3::new(3.0, -8.0, 2.0));
+        let eye = view.inverse().w_axis.truncate();
+        let vp = glam::camera::rh::proj::directx::perspective(1.0, 1.6, 0.1, 100.0) * view;
+        let defaults = FrameInputs {
+            eye: Some(Vec3::Y),
+            ..Default::default()
+        };
+        let frame = FrameGpu {
+            view: Some(view),
+            eye: Some(eye),
+            ..combined(&scene, &palettes, vp)
+        };
+        let resolved = frame.with_camera(&defaults);
+        assert_eq!(
+            resolved.view.unwrap().to_cols_array().map(f32::to_bits),
+            view.to_cols_array().map(f32::to_bits)
+        );
+        assert_eq!(
+            resolved.eye.unwrap().to_array().map(f32::to_bits),
+            eye.to_array().map(f32::to_bits)
+        );
+        scene.set_frame_inputs(FrameInputs {
+            view: Some(Mat4::IDENTITY),
+            ..Default::default()
+        });
+        let overridden = FrameGpu {
+            view: Some(view),
+            eye: Some(eye),
+            ..combined(&scene, &palettes, vp)
+        };
+        assert_eq!(overridden.with_camera(&defaults).eye, Some(Vec3::ZERO));
     }
 
     #[test]

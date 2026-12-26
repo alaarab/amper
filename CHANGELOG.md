@@ -97,6 +97,9 @@ change a JSON key.
 
 ### Fixed
 
+- Orthographic shadows and focus respect a supplied eye and keep centred views at the origin.
+- A perspective camera set with one matrix now respects the draw distance.
+- Billboards and particles follow the camera axes even when a combined projection is off centre.
 - Ground picking with an infinite far plane keeps small horizontal offsets far from the world origin.
 - A mirrored camera set with one matrix keeps the correct up direction in custom materials.
 - The mouse wheel over a list with nothing to scroll moves the page around it. It did nothing there.

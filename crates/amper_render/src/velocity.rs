@@ -713,7 +713,7 @@ impl Lens {
             ],
             inverse: vp.inverse(),
             previous: prev,
-            view: r.camera_view(f),
+            view: f.view.expect("resolved camera"),
             lens: [
                 focus,
                 radius,
