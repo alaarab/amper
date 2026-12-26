@@ -426,7 +426,8 @@ The engine bundles no fonts. A game loads the files it has a licence for:
 - `Ui::load_font(path)` registers a face by its family name, such as `"Inter"`. A style selects it with
   `"font": "Inter"`. A weight suffix such as `"Inter Bold"` selects another loaded file of the same family.
 - `Ui::load_font_as(name, path)` registers a role, such as `"display"` or `"body"`. A style names the role and the
-  game decides which file plays it.
+  game decides which file plays it. If the role's file lacks a requested `weight`, a loaded variable face of the
+  same family, width and style can supply it. This also applies to `[b]` in rich text.
 
 The first font loaded is the default face. A style with no `font`, or with a name that no loaded font answers to,
 uses it. If a glyph is missing from the selected face, the UI tries another loaded font that has it, which is how
