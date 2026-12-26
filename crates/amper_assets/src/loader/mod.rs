@@ -751,7 +751,10 @@ impl Assets {
         if let Some(model) = &mut slot.model {
             // The renderer has consumed this revision's stream events by now, so the slot
             // normally holds the only reference and the buffers are cut in place.
-            for primitive in Arc::make_mut(model)
+            let model = Arc::make_mut(model);
+            slot.released |= !model.lods.is_empty();
+            model.lods.clear();
+            for primitive in model
                 .meshes
                 .iter_mut()
                 .flat_map(|mesh| &mut mesh.primitives)

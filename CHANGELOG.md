@@ -42,6 +42,7 @@ change a JSON key.
 ### Fixed
 
 - When graphics memory runs out, drawing stops with a message that explains why and offers a reload in browsers.
+- Uploading a model now frees the copies of its detail level indices in main memory.
 - Scrollbars no longer show through a panel that covers their list.
 - The interface gives picture memory back once enough pictures are unregistered, also in frames that draw no interface.
 - Resizing the window, or turning depth of field, motion blur or temporal anti-aliasing off and on again, no longer

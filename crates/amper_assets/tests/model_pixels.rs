@@ -3,9 +3,9 @@
 mod support;
 
 use amper_assets::{
-    AlphaMode, AnimSidecar, Assets, Bounds, Clip, ClipMarkers, Indices, Material, Mesh, Mip, Model,
-    ModelId, Primitive, RustBlockEncoder, Texture, TextureFormat, TextureRef, TextureUsage, Vertex,
-    Wrap, write_zpak,
+    AlphaMode, AnimSidecar, Assets, Bounds, Clip, ClipMarkers, Indices, Material, Mesh, MeshLod,
+    Mip, Model, ModelId, Primitive, RustBlockEncoder, Texture, TextureFormat, TextureRef,
+    TextureUsage, Vertex, Wrap, write_zpak,
 };
 use amper_client_core::{
     DataPath,
@@ -331,7 +331,15 @@ fn external_reload_releases_source_pixels_and_mesh_staging() {
 
 #[test]
 fn upload_retains_embedded_only_reload_by_default() {
-    let packed = write_zpak(&textured_model(), 8, &RustBlockEncoder).unwrap();
+    let mut model = textured_model();
+    model.lods.insert(
+        (0, 0),
+        vec![MeshLod {
+            error: 0.025,
+            indices: vec![0, 1, 2],
+        }],
+    );
+    let packed = write_zpak(&model, 8, &RustBlockEncoder).unwrap();
     let size = packed.len();
     let mut assets = Assets::default();
     let id = assets
@@ -344,9 +352,12 @@ fn upload_retains_embedded_only_reload_by_default() {
     wait_for(&mut assets, id, |a| a.model_complete(id));
     let revision = assets.revision(id).unwrap();
     let before = assets.model(id).unwrap().heap_bytes();
+    assert_eq!(assets.model(id).unwrap().lods, model.lods);
     assets.release_uploaded(id, revision);
+    assert!(assets.model(id).unwrap().lods.is_empty());
     assert_eq!(assets.retained_model_source_bytes(), size);
     assets.reload_released(id).unwrap();
     wait_for(&mut assets, id, |a| a.revision(id) != Some(revision));
+    assert_eq!(assets.model(id).unwrap().lods, model.lods);
     assert_eq!(assets.model(id).unwrap().heap_bytes(), before);
 }

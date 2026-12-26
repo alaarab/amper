@@ -43,6 +43,9 @@ These upload at once, whatever their size:
 - a new version of a model that is already on screen,
 - everything in a capture, and in a headless run unless the game sets a budget.
 
+Once the complete model is uploaded, the loader frees its copies of the vertices and indices,
+including the index lists in `Model::lods`. Reloading the model restores them.
+
 ## What unloading frees
 
 - The meshes and textures, in ordinary and in graphics memory.
