@@ -50,8 +50,6 @@ change a JSON key.
 
 - Returning to the visible quality while a confirmed change waits now starts a trial that can expire.
 - Selecting presets in quick succession now applies the last preset's quality settings.
-- A quality that the player kept stays in the settings file when the driver takes the graphics device away while it is
-  applied. The old quality was saved over it. One that the device cannot run still goes back.
 - Render scale stays at its current value until the new quality takes effect.
 - After Escape leaves browser fullscreen, changing quality no longer brings fullscreen back on the next click.
 - Browsers now free the old pose texture when motion blur needs room for more animated characters.

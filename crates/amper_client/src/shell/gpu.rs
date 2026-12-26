@@ -149,14 +149,6 @@ impl DeviceHealth {
         self.0.lose("the browser took the WebGL context away");
     }
 
-    /// Whether the driver took the device away. False if the device reported an error first, such
-    /// as no memory left, because the last change may have caused that.
-    pub(crate) fn only_lost(&self) -> bool {
-        use std::sync::atomic::Ordering;
-
-        self.0.lost.load(Ordering::Acquire) && !self.0.failed.load(Ordering::Acquire)
-    }
-
     /// The device's first unrecoverable error, if it has one. Costs two atomic loads while healthy.
     pub fn check(&self) -> Result<(), Error> {
         use std::sync::atomic::Ordering;
@@ -1930,19 +1922,6 @@ mod tests {
             .to_string();
         assert!(error.contains("graphics device was lost"), "{error}");
         assert!(error.contains("WebGL context"), "{error}");
-    }
-
-    #[test]
-    fn a_loss_after_another_error_is_not_only_a_loss() {
-        let health = DeviceHealth::default();
-        assert!(!health.only_lost());
-        health.0.lose("the driver stopped it");
-        assert!(health.only_lost());
-
-        let health = DeviceHealth::default();
-        health.0.fail("no memory left".into());
-        health.0.lose("Out of memory");
-        assert!(!health.only_lost());
     }
 
     #[test]
