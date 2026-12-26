@@ -125,9 +125,7 @@ impl Bindings {
         }
         for (id, effect) in self.frame.pending.drain(..) {
             match &effect {
-                Effect::Audio(key) | Effect::Spatial(key, _)
-                    if self.sounds.contains_key(key) =>
-                {
+                Effect::Audio(key) | Effect::Spatial(key, _) if self.sounds.contains_key(key) => {
                     let at = if let Effect::Spatial(_, position) = &effect {
                         Emit::World(*position)
                     } else {
