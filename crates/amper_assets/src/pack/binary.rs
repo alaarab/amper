@@ -286,35 +286,6 @@ fn validate_metadata(
         {
             return Err("invalid APAK material texture binding".into());
         }
-        // JSON has no infinity, but a number too large for an `f32` reads as one.
-        let lobes = &m.lobes;
-        let cutoff = match m.alpha {
-            crate::AlphaMode::Mask(cutoff) => cutoff,
-            _ => 0.0,
-        };
-        let numbers = [
-            m.metallic,
-            m.roughness,
-            m.emissive_strength,
-            m.normal_scale,
-            m.occlusion_strength,
-            cutoff,
-            lobes.clearcoat,
-            lobes.coat_roughness,
-            lobes.coat_x,
-            lobes.coat_y,
-            lobes.anisotropy,
-            lobes.flow_degrees,
-            lobes.scattering,
-            lobes.transmittance,
-            lobes.transmission_depth,
-            lobes.scattering_radius,
-            lobes.wax_mix,
-        ];
-        let numbers = numbers.iter().chain(&m.base_color).chain(&m.emissive);
-        if numbers.copied().any(|v| !f32::is_finite(v)) {
-            return Err("invalid APAK material number".into());
-        }
     }
     Ok(())
 }
@@ -336,9 +307,6 @@ fn read_primitive(
     }
     if !bounds.min.is_finite() || !bounds.max.is_finite() || !bounds.min.cmple(bounds.max).all() {
         return Err("invalid APAK primitive bounds".into());
-    }
-    if uv_scale.iter().chain(&uv_offset).any(|v| !v.is_finite()) {
-        return Err("invalid APAK texture coordinate range".into());
     }
     let vertices = reader.array::<Vertex>()?;
     let count = vertices.len();

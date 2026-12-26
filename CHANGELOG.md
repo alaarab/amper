@@ -130,11 +130,11 @@ change a JSON key.
 - Rich text is sharp again when its rectangle or scroll position is not on a whole pixel.
 - A render target that is submitted once is drawn in the next frame that is drawn, also if the window was hidden or
   the renderer not ready, and its picture survives a change of the quality.
-- A damaged font whose stored glyph box is empty or inside out no longer reads outside memory. That glyph is drawn
-  without its distance field.
+- A damaged font whose stored glyph box is empty or inside out, or which states no units per em, no longer reads outside
+  memory. That glyph is drawn without its distance field.
 - Packs compare the checksums they always carried. A damaged file now ends with an error that names it, instead of
   loading with wrong pixels or shapes. Compressed data without a checksum loads as before.
-- Packs whose bounds are inside out, or whose bounds, material or texture coordinate numbers are too large, are refused.
+- Packs whose bounds are inside out are refused.
 - A GLB that claims to be shorter than its own header gives an error instead of a panic in development builds.
 - When the list of an unfinished terrain save cannot be read, the error names that file.
 - On Linux and macOS, a terrain save now also writes its folder to disk, so a power cut cannot keep only part of its

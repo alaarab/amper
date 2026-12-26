@@ -234,13 +234,14 @@ fn recover(root: &Path) -> io::Result<()> {
     let journal = root.join("pending.json");
     if journal.try_exists()? {
         // The staged pages stay beside it, so nothing here is deleted on a guess.
-        let keys: Vec<Key> = serde_json::from_reader(io::BufReader::new(fs::File::open(&journal)?))
-            .map_err(|error| {
-                let path = journal.display();
-                let text =
-                    format!("{path}: the list of an unfinished save cannot be read: {error}");
-                io::Error::new(io::ErrorKind::InvalidData, text)
-            })?;
+        let named = |error: io::Error| {
+            let path = journal.display();
+            let text = format!("{path}: the list of an unfinished save cannot be read: {error}");
+            io::Error::new(error.kind(), text)
+        };
+        let list = fs::File::open(&journal).map_err(named)?;
+        let keys: Vec<Key> = serde_json::from_reader(io::BufReader::new(list))
+            .map_err(|error| named(error.into()))?;
         // The journal must last before the first page moves, and every page before the journal goes.
         sync_dir(root);
         for key in keys {

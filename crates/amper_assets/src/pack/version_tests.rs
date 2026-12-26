@@ -402,14 +402,14 @@ fn a_model_with_impossible_bounds_or_numbers_is_refused() {
     let mut model = fixture();
     model.materials[0].emissive_strength = 7.25;
     assert_eq!(read(&model, b":7.25", b":7.25"), Ok(()));
-    // Too large for an `f32`, so it reads as infinity.
+    // Too large for an `f32`. The JSON reader refuses it, so no infinity gets through.
     let error = read(&model, b":7.25", b":9e99").unwrap_err();
-    assert!(error.contains("material number"), "{error}");
+    assert!(error.contains("out of range"), "{error}");
 
     let mut model = fixture();
     model.meshes[0].primitives[0].uv_offset[0] = 7.25;
     let error = read(&model, b"[7.25", b"[9e99").unwrap_err();
-    assert!(error.contains("texture coordinate"), "{error}");
+    assert!(error.contains("out of range"), "{error}");
 
     let mut model = fixture();
     model.meshes[0].primitives[0].bounds.max.y = 0.0;

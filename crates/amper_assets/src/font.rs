@@ -95,7 +95,8 @@ pub fn import_msdf(bytes: &[u8], index: u32, glyph: u16, em: u16) -> Option<Font
     let y = (-f64::from(b.y_max) * s).floor() - pad;
     let w = (f64::from(b.x_max) * s - x + pad).ceil() as u32;
     let h = (-f64::from(b.y_min) * s - y + pad).ceil() as u32;
-    if em == 0 || w > 256 || h > 256 {
+    // A size is 0 as well when a damaged file states no units per em.
+    if em == 0 || !(1..=256).contains(&w) || !(1..=256).contains(&h) {
         return None;
     }
     let mut outline = Outline::default();
@@ -171,6 +172,7 @@ mod tests {
         };
         assert_eq!(data[table(b"head") + 51], 1, "offsets of four bytes");
         // The header of a glyph: contour count, then the least x and y, then the greatest x and y.
+        let units = table(b"head") + 18;
         let header = table(b"glyf") + long(table(b"loca") + 4 * usize::from(a));
         for greatest in [header + 6, header + 8] {
             let least = greatest - 4;
@@ -182,6 +184,8 @@ mod tests {
             data[greatest..greatest + 2].copy_from_slice(&kept);
         }
         assert!(import_msdf(&data, 0, a, 32).is_some());
+        data[units..units + 2].fill(0);
+        assert!(import_msdf(&data, 0, a, 32).is_none());
     }
 }
 
