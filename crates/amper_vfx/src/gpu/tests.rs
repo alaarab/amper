@@ -415,7 +415,7 @@ fn emitters_keep_their_storage_when_an_earlier_one_ends() -> Result<(), Error> {
     let gpu = GpuCx::new(&device, &queue);
     let depth = view_depth(&device);
     let scene = view_scene(&depth);
-    let mut fx = effect(1, false)?;
+    let mut fx = Vfx::with_capacity(1);
     let layers = [100, 200, 300].map(|n| serde_json::json!({"burst": {"count": n, "gpu": {}}}));
     let recipe = serde_json::json!({
         "recipe": "mist", "life": 2, "anchor": "point", "priority": "ambient", "clock": "world",
@@ -429,7 +429,9 @@ fn emitters_keep_their_storage_when_an_earlier_one_ends() -> Result<(), Error> {
         Anchor::Point(pos),
         &Default::default(),
     );
-    fx.instances.get_mut(handle).unwrap().resolved = Some(Anchored::point(pos));
+    let mist = fx.instances.get_mut(handle).unwrap();
+    mist.resolved = Some(Anchored::point(pos));
+    mist.layer_ages.fill(0.4);
     let view = crate::batch::View::new(Mat4::IDENTITY, None);
     let mut upload = |ended: usize| {
         fx.compute.begin(&device, scene.preset);
