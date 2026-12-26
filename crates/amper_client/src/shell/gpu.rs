@@ -171,6 +171,12 @@ impl DeviceHealth {
         self.0.lose("the browser took the WebGL context away");
     }
 
+    /// What to report for `error`. A failed device explains the errors that follow from it, so its
+    /// own message comes first.
+    pub(super) fn explain(&self, error: Error) -> Error {
+        self.check().err().unwrap_or(error)
+    }
+
     /// The device's first unrecoverable error, if it has one. Costs two atomic loads while healthy.
     pub fn check(&self) -> Result<(), Error> {
         use std::sync::atomic::Ordering;
@@ -1894,6 +1900,18 @@ mod tests {
         });
         let error = health.check().unwrap_err().to_string();
         assert!(error.contains("ran out of graphics memory"), "{error}");
+    }
+
+    #[test]
+    fn a_failed_device_explains_the_error_of_a_frame() {
+        let health = DeviceHealth::default();
+        let error = health.explain("a frame failed".into());
+        assert_eq!(error.to_string(), "a frame failed");
+        health.0.uncaptured(&wgpu::Error::OutOfMemory {
+            source: "allocation failed".into(),
+        });
+        let error = health.explain("a frame failed".into());
+        assert_eq!(error.to_string(), OUT_OF_MEMORY);
     }
 
     #[test]

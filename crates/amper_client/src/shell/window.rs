@@ -192,6 +192,7 @@ where
         warming: None,
         started: None,
         live: None,
+        health: None,
         focused: true,
         occluded: false,
         #[cfg(not(target_arch = "wasm32"))]
@@ -1337,6 +1338,8 @@ struct App<G, F> {
     warming: Option<EagerWarmup>,
     started: Option<Started<G>>,
     live: Option<Live<G>>,
+    /// Outlives a start that fails and drops its surface.
+    health: Option<super::gpu::DeviceHealth>,
     focused: bool,
     occluded: bool,
     #[cfg(not(target_arch = "wasm32"))]
@@ -1377,6 +1380,10 @@ struct App<G, F> {
 
 impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F> {
     fn fail(&mut self, event_loop: &ActiveEventLoop, error: Error) {
+        let error = match &self.health {
+            Some(health) => health.explain(error),
+            None => error,
+        };
         #[cfg(target_arch = "wasm32")]
         {
             report(&error);
@@ -1523,6 +1530,7 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
                     return Ok(());
                 };
                 let mut surface = ready?;
+                self.health = Some(surface.gpu.health.clone());
                 #[cfg(target_arch = "wasm32")]
                 {
                     if let Some(loss) = &self.context_loss {
