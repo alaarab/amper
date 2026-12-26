@@ -84,6 +84,11 @@ pub fn import_msdf(bytes: &[u8], index: u32, glyph: u16, em: u16) -> Option<Font
     let id = GlyphId::new(glyph.into());
     let location = LocationRef::default();
     let b = face.glyph_metrics(Size::unscaled(), location).bounds(id)?;
+    // TrueType fonts store this box beside the outline, so a damaged file can turn it inside out.
+    // Without this check the tile could get a width of 0, which `fdsm` reads out of bounds.
+    if b.x_min >= b.x_max || b.y_min >= b.y_max {
+        return None;
+    }
     let s = f64::from(em) / f64::from(face.head().ok()?.units_per_em());
     let pad = f64::from(RANGE) / 2. + 1.;
     let x = (f64::from(b.x_min) * s).floor() - pad;
@@ -144,6 +149,39 @@ mod tests {
         assert!(tile.pixels.pixels().any(|p| p[0] != p[1]));
         assert!(tile.pixels.pixels().any(|p| p.0.iter().all(|&v| v > 128)));
         assert!(import_msdf(&[], 0, 0, 32).is_none());
+    }
+
+    #[test]
+    fn a_glyph_box_turned_inside_out_or_empty_gives_no_tile() {
+        let mut data =
+            include_bytes!("../../../tests/golden/ui-kit/fonts/Inter-Regular.ttf").to_vec();
+        let id = |character| {
+            let face = FontRef::from_index(&data, 0).unwrap();
+            face.charmap().map(character).unwrap().to_u32() as u16
+        };
+        let (a, space) = (id('A'), id(' '));
+        assert!(import_msdf(&data, 0, space, 32).is_none());
+
+        let long = |at: usize| u32::from_be_bytes(*data[at..].first_chunk().unwrap()) as usize;
+        let table = |tag: &[u8; 4]| {
+            let record = (12_usize..)
+                .step_by(16)
+                .find(|&at| data[at..].starts_with(tag));
+            long(record.unwrap() + 8)
+        };
+        assert_eq!(data[table(b"head") + 51], 1, "offsets of four bytes");
+        // The header of a glyph: contour count, then the least x and y, then the greatest x and y.
+        let header = table(b"glyf") + long(table(b"loca") + 4 * usize::from(a));
+        for greatest in [header + 6, header + 8] {
+            let least = greatest - 4;
+            let kept = [data[greatest], data[greatest + 1]];
+            for value in [i16::MIN.to_be_bytes(), [data[least], data[least + 1]]] {
+                data[greatest..greatest + 2].copy_from_slice(&value);
+                assert!(import_msdf(&data, 0, a, 32).is_none());
+            }
+            data[greatest..greatest + 2].copy_from_slice(&kept);
+        }
+        assert!(import_msdf(&data, 0, a, 32).is_some());
     }
 }
 

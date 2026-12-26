@@ -129,6 +129,8 @@ change a JSON key.
 - Rich text is sharp again when its rectangle or scroll position is not on a whole pixel.
 - A render target that is submitted once is drawn in the next frame that is drawn, also if the window was hidden or
   the renderer not ready, and its picture survives a change of the quality.
+- A damaged font whose stored glyph box is empty or inside out no longer reads outside memory. That glyph is drawn
+  without its distance field.
 
 ## [0.3.26] - 2026-12-26
 
