@@ -509,6 +509,11 @@ pub struct Scene {
     decals: Vec<Decal>,
     decal_mask: u8,
     attachments: Vec<(SocketAttachment, Look, InstancePayload, PartMask, u8)>,
+    /// How many of `attachments`, from the front, are among `instances` already.
+    resolved: usize,
+    /// The last [`Scene::resolve_sockets`]: `resolved` before it, and the range it added to
+    /// `instances`.
+    last_resolve: (usize, core::ops::Range<usize>),
     world: Option<StaticWorldId>,
     world_modes: Vec<OcclusionMode>,
     world_looks: Vec<(usize, Look)>,
@@ -613,6 +618,8 @@ impl Scene {
             multimeshes: Vec::new(),
             motion_ids: Default::default(),
             attachments: Vec::new(),
+            resolved: 0,
+            last_resolve: Default::default(),
             decals: Vec::new(),
             decal_mask: 255,
             world: None,
@@ -973,9 +980,11 @@ impl Scene {
     /// the main scene and active render targets after updating animation.
     pub fn resolve_sockets(&mut self, sockets: &dyn Sockets) {
         amper_client_core::heap_scope!(Render);
-        // Draining moves attachments into `instances` without raising the count: the peak was
-        // recorded when each one was attached.
-        for (draw, look, payload, parts, decal_mask) in self.attachments.drain(..) {
+        // A resolved attachment counts as its instance only, so this does not raise the count:
+        // the peak was recorded when each one was attached.
+        let first = self.instances.len();
+        let resolved = core::mem::replace(&mut self.resolved, self.attachments.len());
+        for &(draw, look, payload, parts, decal_mask) in &self.attachments[resolved..] {
             let Some(socket) = sockets.socket(draw.rig, draw.socket) else {
                 continue;
             };
@@ -995,6 +1004,18 @@ impl Scene {
             });
             self.observer
                 .emit(SceneCall::Mesh(draw.model, root, look, payload));
+        }
+        self.last_resolve = (resolved, first..self.instances.len());
+    }
+
+    /// Takes back the last [`Self::resolve_sockets`], for a scene that was not drawn and waits
+    /// for a later frame: its attachments then follow the pose of that frame. Does nothing if
+    /// the scene got more instances since.
+    pub fn unresolve_sockets(&mut self) {
+        let (resolved, added) = core::mem::take(&mut self.last_resolve);
+        if added.end == self.instances.len() && resolved < self.resolved {
+            self.instances.truncate(added.start);
+            self.resolved = resolved;
         }
     }
 
@@ -1274,7 +1295,7 @@ impl Scene {
     /// Number of ordinary instances and socket attachments queued this frame, excluding static
     /// worlds.
     pub fn instance_count(&self) -> usize {
-        self.instances.len() + self.attachments.len()
+        self.instances.len() + self.attachments.len() - self.resolved
     }
     /// Clears per-frame submissions and overrides but keeps the selected world, GI bake and
     /// lifetime statistics. Call [`Self::clear_world`] to remove the world.
@@ -1295,6 +1316,8 @@ impl Scene {
         self.multimeshes.clear();
         self.motion_ids.clear();
         self.attachments.clear();
+        self.resolved = 0;
+        self.last_resolve = Default::default();
         self.world_modes.clear();
         self.world_looks.clear();
         self.world_decal_masks.clear();
@@ -2722,6 +2745,50 @@ mod scene_tests {
                 SceneCall::Mesh(model, Affine3A::from_translation(Vec3::Y), look, custom),
             ]
         );
+    }
+
+    #[test]
+    fn a_scene_that_was_not_drawn_takes_its_attachments_to_the_next_pose() {
+        struct Rigs(Option<Vec3>);
+        impl Sockets for Rigs {
+            fn root(&self, _: RigId) -> Option<Affine3A> {
+                None
+            }
+
+            fn socket(&self, _: RigId, _: SocketId) -> Option<Affine3A> {
+                self.0.map(Affine3A::from_translation)
+            }
+        }
+
+        let mut scene = Scene::default();
+        let look = Look::default();
+        scene.mesh(ModelId(1), Affine3A::IDENTITY, &look);
+        scene.attach_mesh(
+            SocketAttachment {
+                model: ModelId(2),
+                lod: Lod::Lod0,
+                rig: RigId(0),
+                socket: SocketId(0),
+                local: Affine3A::IDENTITY,
+                variant: None,
+            },
+            &look,
+            look.payload(),
+        );
+        for at in [Vec3::X, Vec3::Y] {
+            scene.resolve_sockets(&Rigs(Some(at)));
+            assert_eq!(scene.instances.len(), 2);
+            assert_eq!(scene.instances[1].root.translation, at.into());
+            assert_eq!(scene.instance_count(), 2);
+            scene.unresolve_sockets();
+            assert_eq!(scene.instance_count(), 2);
+        }
+        scene.resolve_sockets(&Rigs(None));
+        assert_eq!(scene.instances.len(), 1, "the rig is gone");
+
+        scene.clear();
+        scene.unresolve_sockets();
+        assert_eq!(scene.instance_count(), 0);
     }
 
     #[test]

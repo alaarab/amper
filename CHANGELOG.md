@@ -5,6 +5,17 @@ All notable changes to Amper are recorded here. The format follows
 follow semantic versioning yet: one release may rename a method, add a field or
 change a JSON key.
 
+## [Unreleased]
+
+### Added
+
+- `PresentCx::render_target_waits` tells whether a render target's last submission is still to be drawn.
+
+### Fixed
+
+- A render target that is submitted once is drawn in the next frame that is drawn, also if the window was hidden or
+  the renderer not ready, and its picture survives a change of the quality.
+
 ## [0.3.25] - 2026-12-26
 
 The engine since 0.3.24: the fixes of a full review, and rules in Koob as an optional crate.

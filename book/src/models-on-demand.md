@@ -53,6 +53,11 @@ Draw a portrait once with `cx.render_target` and show it with `Ui::register_targ
 After 60 frames the target frees its working buffers and keeps the picture, even if the model is unloaded.
 `cx.remove_render_target` frees the picture too.
 
+If the window is hidden or the renderer is not ready, the portrait waits for the next frame that is drawn. It then
+shows the pose of that frame. Keep its model and its rig, and keep the rig seen, until `cx.render_target_waits`
+returns false: a model without them is left out of the picture. The picture stays when the player changes the
+quality. If the graphics device is lost, draw the portrait again.
+
 ## Find what pauses a game
 
 Start a desktop build with `--trace`, load what you want to measure, and quit. `.scratch/frame-trace/frames.csv`

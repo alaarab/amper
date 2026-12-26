@@ -712,7 +712,8 @@ pub struct Renderer {
 const TARGET_REST_FRAMES: u64 = 60;
 
 struct TargetImage {
-    target: RenderTarget,
+    // None for a picture from the renderer before a rebuild, until the target is drawn again.
+    target: Option<RenderTarget>,
     // Which lifetime of the ID owns this cached target.
     generation: u64,
     // Frame stamp of the last successful encode. The UI uses the current attachment
@@ -987,10 +988,23 @@ impl Renderer {
             .map_or(0, |scene| scene.deferred_stream_events())
     }
 
-    /// Moves model uploads from the previous renderer on this device.
+    /// Moves model uploads from the previous renderer on this device, and shares the finished
+    /// pictures of its render targets: a game may have drawn them only once.
     pub fn take_models(&mut self, gpu: &GpuDevice, previous: &mut Self) {
         if let (Some(scene), Some(previous)) = (&mut self.scene, &mut previous.scene) {
             scene.take_models(&gpu.cx(&self.collector), previous);
+        }
+        for (&id, image) in &previous.targets {
+            if let (Some(rendered), Entry::Vacant(entry)) =
+                (&image.rendered, self.targets.entry(id))
+            {
+                entry.insert(TargetImage {
+                    target: None,
+                    generation: image.generation,
+                    encoded: None,
+                    rendered: Some(rendered.clone()),
+                });
+            }
         }
     }
 
@@ -1138,13 +1152,14 @@ impl Renderer {
                     }
                     continue;
                 }
-                if let Entry::Vacant(entry) = self.targets.entry(id) {
-                    entry.insert(TargetImage {
-                        target: scene.create_target(&cx, size)?,
-                        generation: submission.generation,
-                        encoded: None,
-                        rendered: None,
-                    });
+                let image = self.targets.entry(id).or_insert_with(|| TargetImage {
+                    target: None,
+                    generation: submission.generation,
+                    encoded: None,
+                    rendered: None,
+                });
+                if image.target.is_none() {
+                    image.target = Some(scene.create_target(&cx, size)?);
                 }
             }
             // Resize and stamp valid submissions. The encode below walks this map directly,
@@ -1159,15 +1174,17 @@ impl Renderer {
                 if validate_target_size(&gpu.device, size).is_err() {
                     continue;
                 }
-                scene.resize_target(&cx, &mut image.target, size)?;
-                image.encoded = Some(stamp);
+                if let Some(target) = &mut image.target {
+                    scene.resize_target(&cx, target, size)?;
+                    image.encoded = Some(stamp);
+                }
             }
             let (ui_upload, ui_elapsed) = if let Some(ui) = &mut frame.ui {
                 let started = Instant::now();
                 let uploads = ui.upload_counted(&cx, |id| {
                     let image = self.targets.get(&id)?;
                     if image.encoded == Some(stamp) {
-                        Some(image.target.color())
+                        image.target.as_ref().map(RenderTarget::color)
                     } else {
                         image.rendered.as_ref()
                     }
@@ -1184,7 +1201,7 @@ impl Renderer {
                 let (_, mut view) = submission.pending?;
                 view.lighting = view.lighting.or_else(|| frame.scene.lighting_override());
                 Some(TargetBatchItem {
-                    target: &mut image.target,
+                    target: image.target.as_mut()?,
                     view,
                     scene: &submission.scene,
                 })
@@ -1213,9 +1230,13 @@ impl Renderer {
             if amper_debug::active() {
                 scene.profile_submitted(&cx);
             }
+            sample.targets_done = true;
             for image in self.targets.values_mut() {
+                let Some(target) = &mut image.target else {
+                    continue;
+                };
                 if image.encoded == Some(stamp) {
-                    let color = image.target.color();
+                    let color = target.color();
                     if image.rendered.as_ref() != Some(color) {
                         image.rendered = Some(color.clone());
                     }
@@ -1223,7 +1244,7 @@ impl Renderer {
                     .encoded
                     .is_some_and(|last| stamp.wrapping_sub(last) == TARGET_REST_FRAMES)
                 {
-                    image.target.rest();
+                    target.rest();
                 }
             }
             return Ok(sample);

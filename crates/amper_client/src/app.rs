@@ -291,7 +291,8 @@ impl InitCx<'_> {
     /// Simulation, input, audio and asset loading run from the first frame. Until
     /// [`RenderStatus::pipelines_warm`] returns true, drawing includes the clear, any
     /// diagnostic triangle and both UI layers. Scene targets are unavailable to UI.
-    /// Submit the scene and targets anew on the first warm frame.
+    /// Submit the scene anew on the first warm frame. The last submission of each target waits
+    /// for it.
     pub fn menu_first(&mut self) {
         self.menu_first = true;
     }
@@ -469,7 +470,13 @@ impl PresentCx<'_> {
         self.scene.set_debug_view(view);
     }
 
-    /// Submits a view at the requested pixel size and returns its scene for this frame.
+    /// Submits a view at the requested pixel size and returns its scene to fill this frame.
+    ///
+    /// One submission is enough for a picture that stays. If this frame is not drawn, because
+    /// the window is hidden or the renderer is not ready, the view waits for the next frame
+    /// that is, unless the target is submitted again or removed before. A view that waits is
+    /// drawn as the game then is: a rig in its pose of that frame, and without the models whose
+    /// rig was removed or is not seen. Keep them until [`Self::render_target_waits`] is false.
     pub fn render_target(&mut self, id: TargetId, size: [u32; 2], view: TargetView) -> &mut Scene {
         amper_client_core::heap_scope!(Render);
         let target = match self.targets.entry(id) {
@@ -478,14 +485,26 @@ impl PresentCx<'_> {
                 *self.target_generation = self.target_generation.wrapping_add(1);
                 entry.insert(TargetSubmission {
                     pending: None,
+                    waiting: false,
                     generation: *self.target_generation,
                     scene: Scene::with_capacity(self.scene_capacity),
                 })
             }
         };
+        // A new submission replaces the one that no frame has drawn.
+        if core::mem::take(&mut target.waiting) {
+            target.clear();
+        }
         target.scene.set_instance_budget(self.scene_budget);
         target.pending = Some((size, view));
         &mut target.scene
+    }
+
+    /// Whether the target's last submission is not drawn yet.
+    pub fn render_target_waits(&self, id: TargetId) -> bool {
+        self.targets
+            .get(&id)
+            .is_some_and(|target| target.pending.is_some())
     }
 
     /// Removes the target and releases its retained image.
@@ -498,9 +517,19 @@ impl PresentCx<'_> {
 
 pub(crate) struct TargetSubmission {
     pub pending: Option<([u32; 2], TargetView)>,
+    // `pending` is from an earlier frame that was not drawn.
+    waiting: bool,
     // Distinguishes this target lifetime from an earlier one with the same ID.
     pub generation: u64,
     pub scene: Scene,
+}
+
+impl TargetSubmission {
+    fn clear(&mut self) {
+        self.pending = None;
+        self.scene.clear();
+        self.scene.clear_world();
+    }
 }
 
 /// The post-animation context: final sockets, animation events and mutable VFX, audio, camera
@@ -695,6 +724,8 @@ pub(crate) struct RenderSample {
     pub presented: bool,
     pub palette_bytes: usize,
     pub model_uploads: usize,
+    /// The submitted render targets need no later frame.
+    pub targets_done: bool,
 }
 
 /// The public settings are the pending value. Keep only the renderer's
@@ -1538,10 +1569,17 @@ impl<G: Game> Runtime<G> {
             );
         }
         self.scene.clear();
+        // A frame that failed is not repeated: it could fail each time.
+        let targets_wait = matches!(&result, Ok(sample) if !sample.targets_done);
         for target in self.targets.values_mut() {
-            if target.pending.take().is_some() {
-                target.scene.clear();
-                target.scene.clear_world();
+            if target.pending.is_none() {
+                continue;
+            }
+            if targets_wait {
+                target.scene.unresolve_sockets();
+                target.waiting = true;
+            } else {
+                target.clear();
             }
         }
         self.timelines.end_frame();
@@ -2180,6 +2218,7 @@ mod tests {
         glam::Vec3,
         input::{ActionId, ActionValue},
         platform::PlatformKind,
+        render::wgpu::Color,
         vfx::{Anchor, RecipeId, SpawnParams},
     };
 
@@ -2455,6 +2494,104 @@ mod tests {
         }
         assert!(panel.is_finished(), "panel timeout");
         panel.join().unwrap();
+        Ok(())
+    }
+
+    #[test]
+    fn a_target_submitted_once_waits_for_a_frame_that_is_drawn() -> Result<(), Error> {
+        struct Portraits {
+            submit: Vec<(u32, usize)>,
+            waits: bool,
+        }
+
+        impl Game for Portraits {
+            fn simulate(&mut self, _: &mut SimCx<'_>) {}
+            fn present(&mut self, cx: &mut PresentCx<'_>) {
+                self.waits = cx.render_target_waits(TargetId(0));
+                for (width, meshes) in self.submit.drain(..) {
+                    let scene = cx.render_target(
+                        TargetId(0),
+                        [width, 8],
+                        TargetView {
+                            view: crate::glam::Mat4::IDENTITY,
+                            projection: crate::glam::Mat4::IDENTITY,
+                            eye: Vec3::ZERO,
+                            clear: Color::BLACK,
+                            lighting: None,
+                        },
+                    );
+                    for _ in 0..meshes {
+                        scene.mesh(
+                            crate::render::ModelId(0),
+                            crate::glam::Affine3A::IDENTITY,
+                            &crate::render::Look::default(),
+                        );
+                    }
+                }
+            }
+            fn ui(&mut self, _: &mut UiCx<'_>) {}
+        }
+
+        let mut runtime = Runtime::new(
+            &AppConfig::default(),
+            Settings::default(),
+            Box::new(crate::platform::Desktop),
+            None,
+            false,
+            |_| {
+                Ok(Portraits {
+                    submit: Vec::new(),
+                    waits: false,
+                })
+            },
+        )?;
+        let mut clock = Clock::fixed(0.016);
+        let mut traces = Traces::default();
+        // Runs one frame and returns what a renderer is given: the width and the instances.
+        let mut frame =
+            |runtime: &mut Runtime<Portraits>, submit: &[(u32, usize)], hidden, done| {
+                let mut given = None;
+                runtime.game.submit = submit.to_vec();
+                runtime.frame(
+                    &mut clock,
+                    &mut traces,
+                    frame_options(hidden),
+                    &mut (),
+                    |(), _| (),
+                    |(), frame| {
+                        given = frame.targets.get(&TargetId(0)).and_then(|target| {
+                            let (size, _) = target.pending?;
+                            Some((size[0], target.scene.instance_count()))
+                        });
+                        Ok(RenderSample {
+                            targets_done: done,
+                            ..Default::default()
+                        })
+                    },
+                )?;
+                Ok::<_, Error>(given)
+            };
+
+        // Hidden, then without a surface image, then drawn, and then not again.
+        assert_eq!(frame(&mut runtime, &[(8, 3)], true, false)?, None);
+        assert_eq!(frame(&mut runtime, &[], false, false)?, Some((8, 3)));
+        assert!(runtime.game.waits);
+        assert_eq!(frame(&mut runtime, &[], false, true)?, Some((8, 3)));
+        assert_eq!(frame(&mut runtime, &[], false, true)?, None);
+        assert!(!runtime.game.waits);
+
+        // Submitted each frame while hidden, only the last one is kept.
+        for meshes in 1..5 {
+            assert_eq!(frame(&mut runtime, &[(16, meshes)], true, false)?, None);
+            let held = &runtime.targets[&TargetId(0)].scene;
+            assert_eq!(held.instance_count(), meshes);
+        }
+        assert_eq!(
+            frame(&mut runtime, &[(32, 1), (32, 1)], false, true)?,
+            Some((32, 2)),
+            "a new submission replaces the waiting one, and two of one frame add up"
+        );
+        assert_eq!(frame(&mut runtime, &[], false, true)?, None);
         Ok(())
     }
 
