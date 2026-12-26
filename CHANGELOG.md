@@ -15,6 +15,7 @@ change a JSON key.
 - `TextureFormat` has four new variants, `Astc4x4`, `Astc4x4Srgb`, `Astc5x5` and `Astc5x5Srgb`. A `match` over it
   without a wildcard needs them.
 - Packs with ASTC textures need this version or a later one to load. All other packs stay as they are.
+- A pack with changed bytes no longer loads. If one of your packs reports a checksum that does not match, pack it again.
 - Recipe files with an unknown telegraph shape no longer load, and the error names the shape. Check the recipes of your
   effects.
 
@@ -131,6 +132,8 @@ change a JSON key.
   the renderer not ready, and its picture survives a change of the quality.
 - A damaged font whose stored glyph box is empty or inside out no longer reads outside memory. That glyph is drawn
   without its distance field.
+- Packs compare the checksums they always carried. A damaged file now ends with an error that names it, instead of
+  loading with wrong pixels or shapes. Compressed data without a checksum loads as before.
 
 ## [0.3.26] - 2026-12-26
 

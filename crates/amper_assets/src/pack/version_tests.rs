@@ -371,6 +371,24 @@ fn the_checked_in_pack_still_decodes_to_its_known_model() {
         }
     }
 }
+
+#[test]
+fn a_changed_checksum_in_the_model_or_the_last_mip_fails_the_pack() {
+    let bytes = golden();
+    let model_end = super::payload_bounds(&bytes[..super::HEADER_SIZE])
+        .unwrap()
+        .0;
+    for end in [model_end, bytes.len()] {
+        let mut damaged = bytes.clone();
+        damaged[end - 1] ^= 1;
+        let errors = [
+            read_zpak(&damaged).unwrap_err().to_string(),
+            stream(&damaged).unwrap_err(),
+        ];
+        assert!(errors.iter().all(|e| e.contains("checksum")), "{errors:?}");
+    }
+}
+
 #[test]
 fn a_pack_of_another_version_fails_naming_both_versions() {
     let mut bytes = golden();
