@@ -15,6 +15,7 @@ change a JSON key.
   every frame.
 - A `SceneBatch` of water keeps its graphics pipeline when the window size changes, and the pipeline statistics count
   it.
+- The buffers for diffuse scattering are freed after 60 frames in which nothing scatters light.
 
 ## [0.3.25] - 2026-12-26
 

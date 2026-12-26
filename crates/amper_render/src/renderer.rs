@@ -3914,6 +3914,7 @@ impl Renderer {
             });
             targets.diffusion = Some(crate::post::Diffusion::new(ctx.device, size, pipelines));
         }
+        targets.diffusion.take_if(|sss| !sss.in_use(diffuse));
         if diffuse
             && let Some(sss) = &mut targets.diffusion
             && sss.inputs.is_none()
@@ -8133,6 +8134,46 @@ pub(crate) mod shared_texture_tests {
         ))?)
     }
 
+    /// Draws and submits a 64 pixel view of the origin from four metres in front.
+    pub(crate) fn draw_test_view(
+        gpu: &GpuCx<'_>,
+        renderer: &mut Renderer,
+        scene: &crate::Scene,
+    ) -> Result<(), Error> {
+        use glam::camera::rh;
+        let output = target(
+            gpu.device,
+            "test view",
+            [64; 2],
+            TextureFormat::Rgba8Unorm,
+            1,
+            TextureUsages::empty(),
+        );
+        let eye = Vec3::Z * 4.;
+        let view = rh::view::look_at_mat4(eye, Vec3::ZERO, Vec3::Y);
+        let projection = rh::proj::directx::orthographic(-1., 1., -1., 1., 0.1, 10.);
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        renderer.encode(
+            gpu,
+            &mut encoder,
+            &output,
+            &FrameGpu {
+                time: FrameTime::default(),
+                size: [64; 2],
+                scene,
+                palettes: &PaletteArena::new(0, 0),
+                view_projection: projection * view,
+                view: Some(view),
+                eye: Some(eye),
+                render_scale: 1.,
+            },
+            &Assets::default(),
+            Default::default(),
+        )?;
+        gpu.queue.submit([encoder.finish()]);
+        Ok(())
+    }
+
     #[test]
     fn invalid_materials_still_draw_across_presets() -> Result<(), Error> {
         let (device, queue) = device()?;
@@ -8620,6 +8661,44 @@ pub(crate) mod shared_texture_tests {
         scene.shadowed_point_light(1, light);
         assert_eq!(edge(&scene), [2048, 1536]);
         assert_eq!(edge(&crate::Scene::default()), [2048, 1536], "kept after");
+        Ok(())
+    }
+
+    #[test]
+    fn scattering_targets_go_when_nothing_scatters_any_more() -> Result<(), Error> {
+        let (device, queue) = device()?;
+        let gpu = GpuCx::new(&device, &queue);
+        let mut setup = RenderSetup::default();
+        let mut model = crate::primitives::cuboid();
+        model.materials = vec![amper_assets::Material {
+            shading: amper_assets::Shading::Pbr,
+            lobes: amper_assets::Lobes {
+                scattering: 1.,
+                ..Default::default()
+            },
+            ..Default::default()
+        }];
+        model.meshes[0].primitives[0].material = Some(0);
+        let id = ModelId(7);
+        setup.register_model(id, model);
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let mut renderer = Renderer::new(&gpu, format, Preset::High, &setup)?;
+        let mut skin = crate::Scene::default();
+        skin.mesh(id, glam::Affine3A::IDENTITY, &Default::default());
+        let empty = crate::Scene::default();
+        draw_test_view(&gpu, &mut renderer, &skin)?;
+        let counts = renderer.pipeline_counts();
+        let kept = |r: &Renderer| r.targets.as_ref().unwrap().diffusion.is_some();
+        assert!(kept(&renderer));
+        for _ in 0..59 {
+            draw_test_view(&gpu, &mut renderer, &empty)?;
+        }
+        assert!(kept(&renderer), "a short absence keeps them");
+        draw_test_view(&gpu, &mut renderer, &empty)?;
+        assert!(!kept(&renderer));
+        draw_test_view(&gpu, &mut renderer, &skin)?;
+        assert!(kept(&renderer));
+        assert_eq!(renderer.pipeline_counts(), counts);
         Ok(())
     }
 

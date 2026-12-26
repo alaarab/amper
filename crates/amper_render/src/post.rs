@@ -1003,6 +1003,8 @@ pub(crate) struct Diffusion {
     pub view: TextureView,
     pub pipelines: DiffusionPipelines,
     pub inputs: Option<[BindGroup; 2]>,
+    /// Frames since something last scattered light.
+    idle: u32,
 }
 
 /// The two directional blur passes. They do not depend on the size, so a renderer makes them
@@ -1040,7 +1042,16 @@ impl Diffusion {
             view,
             pipelines: pipelines.clone(),
             inputs: None,
+            idle: 0,
         }
+    }
+
+    /// Notes whether this frame scatters light. False once enough frames did not, when the
+    /// targets are only in the way.
+    pub fn in_use(&mut self, scatters: bool) -> bool {
+        const REST_FRAMES: u32 = 60;
+        self.idle = if scatters { 0 } else { self.idle + 1 };
+        self.idle < REST_FRAMES
     }
 
     /// Binds the scene's colour, samples and depth again after one of them changed.
