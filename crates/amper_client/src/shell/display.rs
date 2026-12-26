@@ -315,8 +315,13 @@ impl WindowSize {
     }
 
     /// The physical size to write back when the scale factor changes, so the window keeps its pixels.
-    pub fn scale_changed(&mut self, now: crate::clock::Instant) -> Option<[u32; 2]> {
-        self.asked = self.held.map(|_| now);
+    /// A maximized window gets the size of its new output instead, which is no refusal.
+    pub fn scale_changed(
+        &mut self,
+        maximized: bool,
+        now: crate::clock::Instant,
+    ) -> Option<[u32; 2]> {
+        self.asked = self.held.filter(|_| !maximized).map(|_| now);
         self.held.or(self.opened)
     }
 
@@ -1726,18 +1731,18 @@ mod tests {
         size.request(&windowed(1600, 900), now);
         assert!(size.waiting());
         // The compositor announces scale 2: the shell writes the same pixels back.
-        assert_eq!(size.scale_changed(now), Some([1600, 900]));
+        assert_eq!(size.scale_changed(false, now), Some([1600, 900]));
         assert_eq!(size.refused([1600, 900], 2.0, now), None);
         // A size the player dragged to is the one a later scale change keeps.
         size.resized([1000, 700]);
-        assert_eq!(size.scale_changed(now), Some([1000, 700]));
+        assert_eq!(size.scale_changed(false, now), Some([1000, 700]));
         // Borderless and a window without a resolution have no size to keep.
         size.request(&DisplaySettings::default(), now);
-        assert_eq!(size.scale_changed(now), None);
+        assert_eq!(size.scale_changed(false, now), None);
         let mut free = windowed(1, 1);
         free.resolution = None;
         size.request(&free, now);
-        assert_eq!(size.scale_changed(now), None);
+        assert_eq!(size.scale_changed(false, now), None);
     }
 
     #[test]
@@ -1812,7 +1817,12 @@ mod tests {
             None
         );
         // The size it gave is the one held from then on.
-        assert_eq!(size.scale_changed(late), Some([3840, 1500]));
+        assert_eq!(size.scale_changed(false, late), Some([3840, 1500]));
+        // Maximized on another output: the size there is held, and was never refused.
+        assert_eq!(size.scale_changed(true, late), Some([3840, 1500]));
+        assert!(!size.waiting());
+        size.resized([2560, 1380]);
+        assert_eq!(size.scale_changed(false, late), Some([2560, 1380]));
 
         // A fractional scale rounds to the logical pixel: that is not a refusal.
         size.request(&windowed(1600, 900), now);

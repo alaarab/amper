@@ -198,7 +198,10 @@ pub(super) fn drive<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 's
             assert_eq!(live.confirm.applied().quality.point_lights, 1);
             assert_eq!(live.renderer.pipeline_counts_for_test().post, post);
             assert!(!live.window_size.waiting(), "the edit requested a resize");
-            assert_eq!(live.window_size.scale_changed(menu_now()), Some(dragged));
+            assert_eq!(
+                live.window_size.scale_changed(false, menu_now()),
+                Some(dragged)
+            );
             assert_eq!(live.window_size.refused(dragged, 1., menu_now()), None);
             return;
         }

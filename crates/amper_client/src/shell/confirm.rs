@@ -1067,7 +1067,7 @@ mod tests {
         assert!(!tracker.waiting());
         assert_eq!(tracker.refused([960, 540], 1., now + 2 * SECOND), None);
         // A later scale-factor event can independently rearm the size tracker.
-        tracker.scale_changed(now + 3 * SECOND);
+        tracker.scale_changed(false, now + 3 * SECOND);
         let given = tracker.refused([960, 540], 1., now + 4 * SECOND).unwrap();
         assert!(!state.size_refused(&mut host.requested, given));
         assert_eq!(state.applied().resolution.unwrap().width, 960);

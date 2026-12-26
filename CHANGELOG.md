@@ -97,6 +97,8 @@ change a JSON key.
 
 ### Fixed
 
+- A maximized window that moves to a monitor with another scale no longer replaces the resolution in `settings.display`
+  or reports that its size was refused.
 - A start without the chosen monitor no longer changes the saved display settings. The same goes for a window that does
   not fit the screen, a size the window system refuses and exclusive fullscreen where there is none. The choice is back
   as soon as it is possible again. `settings.display` and the Video page show what is in use now, and a change the player

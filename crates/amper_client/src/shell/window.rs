@@ -3203,7 +3203,8 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> Applicat
                 WindowEvent::ScaleFactorChanged {
                     inner_size_writer, ..
                 } => {
-                    if let Some([width, height]) = window_size.scale_changed(Instant::now())
+                    if let Some([width, height]) =
+                        window_size.scale_changed(window.is_maximized(), Instant::now())
                         && let Err(error) = inner_size_writer
                             .request_inner_size(winit::dpi::PhysicalSize::new(width, height))
                     {
