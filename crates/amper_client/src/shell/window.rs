@@ -813,7 +813,7 @@ impl<G: Game> Live<G> {
         let now = Instant::now();
         let (confirm, mut host) = self.display_applier(window, traces);
         let applied = confirm.apply(&mut host, display, now);
-        self.confirm.publish(&mut self.runtime, false);
+        self.confirm.publish(&mut self.runtime, applied.save);
         self.runtime.display_mut().confirm_remaining = self.confirm.remaining(now);
         if applied.save {
             self.save_settings(key);
@@ -1027,7 +1027,7 @@ impl<G: Game> DisplayHost for DisplayApplier<'_, G> {
         );
         let display = fitted.display.clone();
         if let Some(window) = WindowSession::active() {
-            window.borrow_mut().confirmed.fitted(&asked, &display);
+            window.borrow_mut().preview(&asked, &display);
         }
         // Asking for a size again would count the player's own as a refusal.
         #[cfg(not(target_arch = "wasm32"))]

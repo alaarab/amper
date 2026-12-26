@@ -179,7 +179,9 @@ and `Game::shell_event` holds the last confirmed preferences. The preview
 and any fallback window stay private to the shell. Read `cx.display.applied`
 for the fitted monitor, mode and framebuffer. The monitor is the output
 chosen by the fitter. The window system may place the window elsewhere.
-You can save audio or input changes with `cx.settings.save(key)` during a trial. After Keep, the next
+You can save audio or input changes with `cx.settings.save(key)` during a trial.
+A smaller monitor in a preview leaves the saved resolution alone, even on timeout.
+After Keep, the next
 callback sees the new confirmed preferences. Save the live settings your
 callback receives. Saving a copy kept from an earlier frame overwrites newer
 choices, including a display the player has since kept.

@@ -97,6 +97,7 @@ change a JSON key.
 
 ### Fixed
 
+- Saving during a monitor preview or reverting it keeps the previously chosen resolution.
 - A maximized window that moves to a monitor with another scale no longer replaces the resolution in `settings.display`
   or reports that its size was refused.
 - Starting with a missing monitor, a smaller window or unavailable fullscreen keeps the saved display choice.

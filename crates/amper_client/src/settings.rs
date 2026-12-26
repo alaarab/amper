@@ -63,6 +63,7 @@ thread_local! {
 pub(crate) struct WindowSession {
     key: &'static str,
     pub(crate) confirmed: WindowChoice,
+    trial: Option<WindowChoice>,
 }
 
 impl WindowSession {
@@ -74,6 +75,7 @@ impl WindowSession {
         let window = Rc::new(RefCell::new(Self {
             key,
             confirmed: WindowChoice::new(asked, used),
+            trial: None,
         }));
         WINDOW.set(Rc::downgrade(&window));
         window
@@ -81,6 +83,20 @@ impl WindowSession {
 
     pub(crate) fn active() -> Option<Rc<RefCell<Self>>> {
         WINDOW.with_borrow(Weak::upgrade)
+    }
+
+    pub(crate) fn preview(&mut self, asked: &DisplaySettings, used: &DisplaySettings) {
+        self.trial
+            .get_or_insert_with(|| self.confirmed.clone())
+            .fitted(asked, used);
+    }
+
+    pub(crate) fn finish(&mut self, kept: bool) {
+        if let Some(trial) = self.trial.take()
+            && kept
+        {
+            self.confirmed = trial;
+        }
     }
 }
 
@@ -1749,6 +1765,47 @@ mod tests {
         }
         drop(window);
         assert!(WindowSession::active().is_none());
+        TEST_CONFIG.set(None);
+        std::fs::remove_dir_all(config)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_monitor_trial_only_changes_the_saved_fit_on_keep() -> Result<(), Error> {
+        let config = std::env::temp_dir().join(format!("settings-preview-{}", std::process::id()));
+        TEST_CONFIG.set(Some(config.clone()));
+        let windowed = |width, height, monitor| DisplaySettings {
+            window_mode: WindowMode::Windowed,
+            resolution: Some(Resolution {
+                width,
+                height,
+                refresh_millihz: None,
+            }),
+            monitor,
+            ..Default::default()
+        };
+        let chosen = windowed(2560, 1440, None);
+        let mut settings = Settings {
+            display: windowed(1920, 1080, None),
+            ..Default::default()
+        };
+        let session = WindowSession::open("game", &chosen, &settings.display);
+        let asked = windowed(1920, 1080, Some(1));
+        let trial = windowed(1280, 720, Some(1));
+        for keep in [false, true] {
+            session.borrow_mut().preview(&asked, &trial);
+            settings.save("game")?;
+            assert_eq!(Settings::load("game")?.display, chosen);
+            session.borrow_mut().finish(keep);
+            if keep {
+                settings.display.clone_from(&trial);
+            }
+            settings.save_confirmed("game", false)?;
+            assert_eq!(
+                Settings::load("game")?.display,
+                windowed(2560, 1440, settings.display.monitor)
+            );
+        }
         TEST_CONFIG.set(None);
         std::fs::remove_dir_all(config)?;
         Ok(())

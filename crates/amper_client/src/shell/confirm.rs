@@ -238,7 +238,12 @@ impl DisplayConfirm {
             let asked = self.applied.clone();
             let save = self.size_refused(runtime.requested_display(), size);
             if let Some(window) = crate::settings::WindowSession::active() {
-                window.borrow_mut().confirmed.fitted(&asked, &self.applied);
+                let mut window = window.borrow_mut();
+                if save {
+                    window.confirmed.fitted(&asked, &self.applied);
+                } else {
+                    window.preview(&asked, &self.applied);
+                }
             }
             save
         });
@@ -322,8 +327,13 @@ impl DisplayConfirm {
         runtime: &mut crate::app::Runtime<G>,
         kept: bool,
     ) {
-        if self.until.is_none() && !self.waiting && runtime.video_pending.take().is_some() && kept {
-            runtime.video_kept = true;
+        if self.until.is_none() && !self.waiting {
+            if let Some(window) = crate::settings::WindowSession::active() {
+                window.borrow_mut().finish(kept);
+            }
+            if runtime.video_pending.take().is_some() && kept {
+                runtime.video_kept = true;
+            }
         }
         runtime.publish_confirmed(
             &self.confirmed,
