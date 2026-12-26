@@ -465,6 +465,7 @@ dependencies = [
 name = "amper_koob"
 version = "0.3.25"
 dependencies = [
+ "amper_client",
  "amper_edit",
  "amper_physics",
  "amper_script",

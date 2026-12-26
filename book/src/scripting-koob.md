@@ -55,6 +55,25 @@ stay as they are. Both can run in one game, on objects of their own.
    test("an enemy walks", () => { ... })
    ```
 
+## Use the client host
+
+With the `client` feature of `amper_script`, register sounds and animation clips in
+`amper_script::client::Bindings`. Call `bindings.sample(cx)` to read actions, then
+`rules.tick(scene, bindings.host())?` and `bindings.dispatch(handle_simulation)`.
+Call `bindings.present(cx, unknown)` when drawing. Without a window or sound device,
+`bindings.present_to(&mut audio, &mut anim, unknown)` works with `Audio::null`.
+
+`play` requests a clip. `level` requests a scene change (called `scene` in Rhai).
+`audio` plays a centered sound and `spatial` plays at a world position. Both use the
+mixer's default gain. `stop` targets the latest voice for that object and sound.
+A stop before playback reaches `unknown`, as does a missing registration. So can a stop
+for a sound that has already ended.
+An object keeps its name for effects on its last tick. A sound request for
+a slot that is already empty reaches `unknown` without starting a voice.
+For music or a click that belongs to no object, use -1 as its number:
+`Amper.audio(-1, "music")`. Ticks that are played again after a restore send their
+effects again, so give them a host that drops what was already heard.
+
 ## Rules that nothing may break
 
 `never` says what must not happen after any step:
