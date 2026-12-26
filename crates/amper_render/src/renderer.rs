@@ -5053,7 +5053,7 @@ impl Renderer {
             indices.clear();
             indices.extend(0..self.dynamic_jobs.len());
         }
-        let key = |&i: &usize| (self.dynamic_jobs[i].key, i);
+        let key = |&i: &usize| (without_winding(self.dynamic_jobs[i].key), i);
         if !indices.is_sorted_by_key(key) {
             indices.sort_unstable_by_key(key);
         }
@@ -5122,7 +5122,9 @@ impl Renderer {
                     None => [f32::INFINITY; VIEWS],
                 };
                 // The frame's own instances were submitted first, so they lead an equal key.
-                while let Some(dynamic) = dynamic.next_if(|dynamic| dynamic.key <= job.key) {
+                while let Some(dynamic) = dynamic
+                    .next_if(|dynamic| without_winding(dynamic.key) <= without_winding(job.key))
+                {
                     self.jobs.push(*dynamic);
                 }
                 let mut instance = job.instance;
@@ -5174,7 +5176,10 @@ impl Renderer {
             self.lod_history.begin(dynamic_count);
             self.world_lod_history.resize(world_count, None);
         }
-        for group in self.jobs.chunk_by_mut(|a, b| a.key == b.key) {
+        for group in self
+            .jobs
+            .chunk_by_mut(|a, b| without_winding(a.key) == without_winding(b.key))
+        {
             let (id, mesh, primitive, ..) = group[0].key;
             let mesh = &self.models[&id].1.meshes[mesh];
             let part = &mesh.primitives[primitive];
@@ -5236,6 +5241,8 @@ impl Renderer {
         self.instance_data.clear();
         self.draws.clear();
         let mut warmed = Vec::new();
+        // Only adjacent instances of the same winding can share a draw. Sorting
+        // them by winding would change which colour wins a depth tie.
         for jobs in self
             .jobs
             .chunk_by(|a, b| a.key == b.key && a.is_static() == b.is_static())
@@ -5546,7 +5553,8 @@ impl Renderer {
                     }
                 }
             }
-            kept.jobs.sort_unstable_by_key(|job| (job.key, job.order));
+            kept.jobs
+                .sort_unstable_by_key(|job| (without_winding(job.key), job.order));
             kept.chunks.rebuild(&kept.jobs);
             kept.instances.clear();
             kept.instances
@@ -6832,9 +6840,10 @@ fn sort_draws(draws: &mut [Draw]) {
         (
             draw.phase,
             group,
-            draw.key,
+            without_winding(draw.key),
             draw.pipeline,
             draw.view,
+            draw.order,
             draw.instance,
         )
     });

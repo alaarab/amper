@@ -22,6 +22,7 @@ change a JSON key.
 - Mirrored pipelines are created on the first mirrored frame and reused on later frames.
 - Casters entirely beyond the near plane of a sun shadow map still shade visible surfaces.
 - Mirroring an instance preserves its detail level between the two switching thresholds.
+- Coincident opaque instances keep their submission order when their winding differs.
 
 ## [0.3.25] - 2026-12-26
 

@@ -501,6 +501,49 @@ fn a_primitive_dissolves_rims_and_pulses_by_its_look() -> Result<(), Error> {
     Ok(())
 }
 
+#[test]
+fn coincident_opaque_quads_keep_submission_order_across_windings() -> Result<(), Error> {
+    use amper_render::multimesh::{MultiMesh, Placement};
+    let (device, queue) = device()?;
+    let gpu = GpuCx::new(&device, &queue);
+    let mut setup = RenderSetup::default();
+    setup.set_clear_color([0., 0., 0., 1.]);
+    setup.register_model(GROUND, primitives::plane());
+    setup.set_material_module(GROUND, primitives::unlit_material([1.; 3]));
+    let mirror = Affine3A::from_scale(Vec3::new(-1., 1., 1.));
+    let red = Look {
+        color: RED,
+        ..Look::default()
+    };
+    let blue = Look {
+        color: [0., 0., 1.],
+        ..Look::default()
+    };
+    let quads = [(GROUND, mirror, red), (GROUND, Affine3A::IDENTITY, blue)];
+    let mut dynamic = Scene::default();
+    for (id, transform, look) in quads {
+        dynamic.mesh(id, transform, &look);
+    }
+    let mut world = Scene::default();
+    world.set_world(setup.build_static_world(&amper_render::StaticWorldDesc {
+        meshes: quads.to_vec(),
+    }));
+    let mut scatter = Scene::default();
+    let placements = quads.map(|(_, transform, look)| {
+        let [tint, custom] = look.payload();
+        Placement::new(transform, tint, custom)
+    });
+    let group = std::sync::Arc::new(MultiMesh::new(placements, 4., 1., 0.));
+    group.submit(&mut scatter, GROUND, [0.; 3], None);
+    let mut renderer = Renderer::new(&gpu, FORMAT, Preset::Medium, &setup)?;
+    for (kind, scene) in [("dynamic", dynamic), ("world", world), ("scatter", scatter)] {
+        let pixels = frame(&gpu, &mut renderer, &scene, 0.)?;
+        let [r, _, b, _] = at(&pixels, 0, 0);
+        assert!(b > 150 && r < 30, "{kind}: red {r}, blue {b}");
+    }
+    Ok(())
+}
+
 /// A closed solid with no symmetry, lit from one side. `x` of -1 mirrors its vertices and winds
 /// its triangles the other way, so that it is an ordinary model of the mirrored shape.
 fn lopsided(x: f32, double_sided: bool) -> Model {
