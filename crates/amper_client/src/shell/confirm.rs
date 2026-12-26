@@ -1469,6 +1469,30 @@ mod tests {
     }
 
     #[test]
+    fn a_kept_quality_that_cannot_be_applied_goes_back_in_the_settings_file() {
+        // A quality that takes the device down must not be the one the next start builds. So this
+        // holds for every failure, a lost device included.
+        for keep_again in [false, true] {
+            let (mut confirm, mut host, now) = playing();
+            let old = host.requested.clone();
+            host.requested.quality.shadow_size = 1000;
+            let kept = host.requested.clone();
+            assert!(confirm.step(&mut host, true, false, now));
+            assert_eq!(confirm.confirmed(), &kept);
+
+            host.failures = 1;
+            let applying = now + REBUILD_SETTLE;
+            assert!(confirm.step(&mut host, keep_again, false, applying));
+            assert_eq!(host.rebuilds, 1);
+            assert!(host.error.is_some());
+            assert_eq!(confirm.confirmed(), &old);
+            assert_eq!(confirm.applied(), &old);
+            assert_eq!(host.requested, old);
+            assert_eq!(confirm.remaining(applying), None);
+        }
+    }
+
+    #[test]
     fn a_waiting_quality_can_be_taken_back() {
         let (mut confirm, mut host, now) = playing();
         host.requested.quality.shadow_size = 1000;
