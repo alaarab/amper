@@ -98,6 +98,9 @@ change a JSON key.
 - Popping a screen with an exit animation now plays its close sound once when the exit starts.
 - The shadow of a lamp is drawn again only where something changed. All faces of all lamps were drawn in every frame.
   Skinned characters, instance groups, cutout materials and custom shadow shaders still count as changed.
+- Outlined interface text now looks up each glyph tile once for all eight outline steps and the face.
+- Unchanged text reuses its glyph tiles across frames and refreshes them when the atlas recycles a page.
+- Distant changes to interface quads no longer force an upload of every quad between them.
 
 ## [0.3.25] - 2026-12-26
 

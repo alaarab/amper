@@ -1,6 +1,7 @@
 use amper_client_core::{Error, IdMap};
 use amper_render::pipeline_stats::{FramePass, FrameUploads};
 use amper_render::{GpuCx, TargetId, WorldUiDepth, wgpu::*};
+use arrayvec::ArrayVec;
 use bytemuck::{Pod, Zeroable};
 use glam::Vec2;
 use std::{collections::BTreeMap, ops::Range};
@@ -101,17 +102,46 @@ impl Rotation {
     }
 }
 
-/// The quads of `new` from the first to the last that `old` does not already hold in its place.
-fn changed(old: &[Instance], new: &[Instance]) -> std::ops::Range<usize> {
-    let differs = |at: &usize| {
-        old.get(*at)
-            .is_none_or(|old| bytemuck::bytes_of(old) != bytemuck::bytes_of(&new[*at]))
+/// Keep at most seven gaps worth skipping between the first and last changed quads.
+fn changed(old: &[Instance], new: &[Instance]) -> ArrayVec<Range<usize>, 8> {
+    let mut ranges = ArrayVec::<Range<usize>, 8>::new();
+    let mut changes = (0..old.len().min(new.len()))
+        .filter(|&i| bytemuck::bytes_of(&old[i]) != bytemuck::bytes_of(&new[i]))
+        // A new tail is one contiguous change.
+        .chain((new.len() > old.len()).then_some(old.len()));
+    let Some(first) = changes.next() else {
+        return ranges;
     };
-    let Some(first) = (0..new.len()).find(differs) else {
-        return 0..0;
-    };
-    let last = (first..new.len()).rfind(differs).unwrap_or(first);
-    first..last + 1
+    let mut start = first;
+    let mut end = first + 1;
+    for at in changes {
+        if at - end >= 16 {
+            ranges.push(start..end);
+            start = at;
+            if ranges.is_full() {
+                // Join the closest neighbours, including the new gap in the choice.
+                let gap = |i: usize| ranges[i].start - ranges[i - 1].end;
+                let i = (1..ranges.len()).min_by_key(|&i| gap(i)).unwrap();
+                if at - end <= gap(i) {
+                    start = ranges.pop().unwrap().start;
+                } else {
+                    let next = ranges.remove(i);
+                    ranges[i - 1].end = next.end;
+                }
+            }
+        }
+        end = at + 1;
+    }
+    if new.len() > old.len() {
+        end = new.len();
+    }
+    ranges.push(start..end);
+    // One write when splitting saves at most an eighth of the span.
+    if ranges.len() > 1 && ranges.iter().map(Range::len).sum::<usize>() * 8 >= (end - first) * 7 {
+        ranges.truncate(1);
+        ranges[0].end = end;
+    }
+    ranges
 }
 
 #[test]
@@ -120,13 +150,54 @@ fn only_the_quads_between_the_first_and_last_change_are_sent() {
         let quad = |&mark| bytemuck::pod_read_unaligned(&[mark; size_of::<Instance>()]);
         marks.iter().map(quad).collect()
     };
-    let sent = |old: &[u8], new: &[u8]| changed(&quads(old), &quads(new));
+    let sent = |old: &[u8], new: &[u8]| {
+        let ranges = changed(&quads(old), &quads(new));
+        match ranges.as_slice() {
+            [] => 0..0,
+            [range] if !range.is_empty() => range.clone(),
+            _ => panic!("expected at most one nonempty upload"),
+        }
+    };
     assert_eq!(sent(&[], &[1, 2]), 0..2);
     assert_eq!(sent(&[1, 2, 3], &[1, 2, 3]), 0..0);
     assert_eq!(sent(&[1, 2, 3], &[1, 2]), 0..0);
     assert_eq!(sent(&[1, 2, 3, 4], &[1, 9, 3, 9]), 1..4);
     assert_eq!(sent(&[1, 2, 3, 4], &[1, 9, 3, 4]), 1..2);
     assert_eq!(sent(&[1, 2], &[1, 2, 3, 4]), 2..4);
+}
+
+#[test]
+fn distant_quad_changes_send_two_small_ranges() {
+    let old = vec![Instance::zeroed(); 3001];
+    let mut new = old.clone();
+    new[1].colour[0] = 1.;
+    new[3000].colour[0] = 1.;
+    assert_eq!(changed(&old, &new).as_slice(), [1..2, 3000..3001]);
+    assert_eq!(changed(&old[..3000], &new).as_slice(), [1..2, 3000..3001]);
+    new[17].colour[0] = 1.;
+    assert_eq!(changed(&old, &new).as_slice(), [1..18, 3000..3001]);
+}
+
+#[test]
+fn quad_uploads_bound_the_write_count_and_keep_dense_changes_together() {
+    let old = vec![Instance::zeroed(); 512];
+    let mut new = old.clone();
+    for i in (0..256).step_by(32) {
+        new[i].colour[0] = 1.;
+    }
+    new[511].colour[0] = 1.;
+    let ranges = changed(&old, &new);
+    assert_eq!(ranges.len(), 8);
+    assert_eq!(ranges[7], 511..512);
+    assert_eq!(ranges.iter().map(Range::len).sum::<usize>(), 9 + 31);
+
+    for quad in &mut new {
+        quad.colour[0] = 1.;
+    }
+    new[200..220].copy_from_slice(&old[200..220]);
+    let ranges = changed(&old, &new);
+    assert_eq!(ranges.len(), 1);
+    assert_eq!(ranges[0], 0..512);
 }
 
 #[repr(C)]
@@ -1537,17 +1608,19 @@ impl Renderer {
             && changed.is_empty()
             && self.drawn == paint.instances.len();
         self.drawn = paint.instances.len();
-        if !changed.is_empty() {
-            let known = self.sent.len().min(changed.end);
-            self.sent[changed.start..known].copy_from_slice(&paint.instances[changed.start..known]);
+        let mut instance_bytes = 0;
+        for range in changed {
+            instance_bytes += range.len() * size_of::<Instance>();
+            let known = self.sent.len().min(range.end);
+            self.sent[range.start..known].copy_from_slice(&paint.instances[range.start..known]);
             self.sent
-                .extend_from_slice(&paint.instances[known..changed.end]);
+                .extend_from_slice(&paint.instances[known..range.end]);
             amper_client_core::heap_scope!(
                 Wgpu,
                 gpu.queue.write_buffer(
                     &self.instances,
-                    (changed.start * size_of::<Instance>()) as u64,
-                    bytemuck::cast_slice(&paint.instances[changed.clone()]),
+                    (range.start * size_of::<Instance>()) as u64,
+                    bytemuck::cast_slice(&paint.instances[range]),
                 )
             );
         }
@@ -1575,7 +1648,7 @@ impl Renderer {
         }
         FrameUploads {
             uniform_bytes: usize::from(viewport_changed) * size_of::<[f32; 4]>(),
-            instance_bytes: changed.len() * size_of::<Instance>(),
+            instance_bytes,
         }
     }
 

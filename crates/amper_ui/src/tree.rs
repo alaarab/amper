@@ -3396,7 +3396,7 @@ impl Ui {
                     {
                         self.paint.clip_text(rect);
                         self.text.fit(
-                            &instance.run,
+                            &mut instance.run,
                             self.fonts.get_index(spec.visual.font).unwrap().0,
                             Fit {
                                 wrap: spec.visual.wrap,
@@ -3406,7 +3406,7 @@ impl Ui {
                             instance.fitted.get_or_insert_with(Box::default),
                         )
                     } else {
-                        &instance.run
+                        &mut instance.run
                     };
                     let input = spec.kind == WidgetKind::TextInput;
                     let mut available = rect.size;
@@ -3440,7 +3440,7 @@ impl Ui {
                     if focused && let Some(edit) = &instance.edit {
                         paint_edit(
                             &mut self.paint,
-                            &instance.run,
+                            run,
                             edit,
                             at,
                             motion_scale,
@@ -3679,7 +3679,7 @@ impl Ui {
                 },
             );
             self.text.draw(
-                &instance.run,
+                &mut instance.run,
                 (min + padding).round(),
                 1.0,
                 [1.0; 4],
@@ -7266,6 +7266,19 @@ mod skin_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn outlined_text_looks_up_each_letter_once() {
+        let (mut ui, _) = fixture(
+            r#"{"text":{"text":"ABCDEFGHIJ","style":{"font_size":40,"text_outline":{"colour":[1,0,0]}}}}"#,
+        );
+        // Exclude font warming from the draw count.
+        ui.layout([2560, 1440]);
+        ui.text.tile_lookups = 0;
+        frame(&mut ui, 0.);
+        assert_eq!(ui.text.tile_lookups, 10);
+        assert_eq!(ui.paint.instances.len(), 90);
     }
 
     #[test]
