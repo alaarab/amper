@@ -103,6 +103,7 @@ change a JSON key.
   restarted or a computer with Linux woke from sleep. A device that keeps failing is tried less often after a minute.
 - A sound stopped with a fade no longer comes back for the rest of its fade when the sound device or the browser's
   audio returns after an interruption.
+- Music queued with `Audio::music_on` still changes on the beat after the output stood still for a while.
 - A game started on a computer without a sound device plays sound once there is one. `Audio::enable_output` succeeds
   there, `Audio::has_output` is false until a device plays, and one-shots return no voice until then.
 - One-shots played on a rig while the window is minimized no longer fill the voices and sound all at once when it is

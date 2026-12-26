@@ -2162,13 +2162,13 @@ impl Audio {
         }
         self.retire_voices();
         self.retire_music();
-        self.advance_score();
         #[cfg(target_arch = "wasm32")]
         self.sync_output();
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(running) = self.output.as_mut().and_then(|output| output.running()) {
             self.output_running(running);
         }
+        self.advance_score();
         if self.last_decode_frame != Some(time.index) {
             self.last_decode_frame = Some(time.index);
             self.attach_decoded();
@@ -2357,10 +2357,12 @@ impl Audio {
                     rule.trigger(voice.class.event(), self.now);
                 }
             });
+            self.resume_score();
             // Waits for clips that are still decoding instead of rejecting the request on unlock.
             self.flush_pending_music();
             self.apply_volumes();
         } else {
+            self.score.stopped = Some(self.now);
             let mut dropped = 0;
             self.voices.retain(|voice| {
                 if voice.ends_at.is_none() {

@@ -747,6 +747,40 @@ mod tests {
     }
 
     #[test]
+    fn a_track_queued_for_a_beat_waits_for_that_beat_after_an_interruption() {
+        let fake = Fake::with("headset");
+        let mut audio = audio(&fake);
+        let (theme, next) = (audio.sound("theme"), audio.sound("hum"));
+        let current = |audio: &Audio| {
+            let lane = audio.current_music.unwrap();
+            audio.music[lane].map(|track| track.sound)
+        };
+        audio.music(theme, 0.0);
+        frame(&mut audio, 0.25);
+        // Half a beat to go.
+        assert_eq!(
+            audio.music_on(next, 0.0, 120.0, crate::Boundary::Beat),
+            Some(0.5)
+        );
+        fake.unplug();
+        frame(&mut audio, 0.25);
+        check(&mut audio);
+        frame(&mut audio, 5.0);
+        assert_eq!(current(&audio), theme);
+        fake.plug("headset", 48_000);
+        check(&mut audio);
+        frame(&mut audio, 10.25);
+        frame(&mut audio, 10.375);
+        assert_eq!(current(&audio), theme);
+        frame(&mut audio, 10.5);
+        assert_eq!(current(&audio), next);
+        assert_eq!(
+            audio.music_on(theme, 0.0, 120.0, crate::Boundary::Beat),
+            Some(11.0)
+        );
+    }
+
+    #[test]
     fn a_device_that_refuses_to_open_is_tried_again() {
         let fake = Fake::with("speakers");
         let mut audio = audio(&fake);
