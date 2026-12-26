@@ -8065,6 +8065,7 @@ struct FrameUniforms {
     uploaded: usize,
 }
 
+#[cfg_attr(target_arch = "wasm32", allow(clippy::arc_with_non_send_sync))]
 impl FrameUniforms {
     const FRAME_RANGES: usize = 5 + 12;
 
