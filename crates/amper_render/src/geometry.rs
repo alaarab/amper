@@ -5570,7 +5570,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(all(debug_assertions, feature = "dev"))]
     #[test]
     fn decoded_levels_count_with_their_uncompressed_size() {
         use amper_assets::TextureFormat::{Bc1, Rgba8};
@@ -5607,6 +5606,7 @@ mod tests {
         assert_eq!(caps(false, 8).decoded_bytes(&texture(Rgba8, &[8])), None);
     }
 
+    #[cfg(all(debug_assertions, feature = "dev"))]
     #[test]
     fn a_large_level_uploads_in_steps_and_goes_on_at_its_next_row() -> Result<(), Error> {
         use crate::renderer::shared_texture_tests::levels;
