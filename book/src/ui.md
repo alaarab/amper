@@ -528,7 +528,11 @@ Text, numbers, bars, colours, visibility and list lengths all have typed slots. 
 when the screen loads, not in the middle of a frame. A string beginning with `@` is a localization key resolved
 from the loaded string table.
 
-The model sets the list length and supplies fields for each row. A `list` with a fixed `row_height`
+The model sets the list length and supplies fields for each row. Within a row, a field declared with
+`Ui::declare_item_field` takes precedence over a root slot of the same name. Dotted names such as
+`hud.ready` always refer to root slots.
+
+A `list` with a fixed `row_height`
 scrolls through the full model and retains at most 2,048 rows at once, including nearby rows just
 outside the viewport. A plain `repeat` or a list without `row_height` displays the first 2,048 items.
 Give each row a unique key with `set_key`. If rows move between layout and input, actions

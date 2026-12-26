@@ -96,10 +96,10 @@ change a JSON key.
 
 ### Fixed
 
+- A dotted binding in a list row still reads the root slot when a row field has the same name.
 - The mouse wheel over a list with nothing to scroll moves the page around it. It did nothing there.
 - Each material of an effect mesh keeps only the textures it names. Every material held all textures of the model.
-- A field declared with `Ui::declare_item_field` wins in its list over a model slot of the same name. Every row showed
-  the slot, also in the friends list of the online screens.
+- For names without dots, a field declared with `Ui::declare_item_field` wins over a root slot of the same name.
 - Saving a screen's file keeps the chosen tab. The first tab showed after each save.
 - `Ui::focus` takes a control of a screen that was just pushed over another one. It was ignored before the first layout.
 - A `nav` direction that names a hidden or disabled control goes to the nearest control that way. It did nothing.

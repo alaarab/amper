@@ -130,6 +130,28 @@ fn a_declared_row_field_wins_over_a_slot_of_the_same_name() {
 }
 
 #[test]
+fn a_dotted_name_in_a_row_still_reads_the_root_slot() {
+    let mut ui = Ui::default();
+    let ready = ui.model().declare("hud.ready", Kind::Bool);
+    let rows = ui.model().declare("rows", Kind::List);
+    ui.declare_item_field("rows", "hud.ready", Kind::Bool);
+    ui.model().set_len(rows, 1);
+    let hud = ui
+        .load_screen(&screen(
+            r#"{"screen":"hud","layer":"hud","root":{"repeat":{"list":"rows","item":{
+                "box":{"visible":"hud.ready","interactive":true,"style":{"size":[100,50]}}
+            }}}}"#,
+        ))
+        .unwrap();
+    ui.push(hud);
+    for shown in [true, false] {
+        ui.model().set_bool(ready, shown);
+        ui.layout([2560, 1440]);
+        assert_eq!(ui.hit(Vec2::new(10., 25.)).is_some(), shown);
+    }
+}
+
+#[test]
 fn row_widgets_follow_their_key_between_layout_and_dispatch() {
     use amper_ui::{Draw2d, Model, NodeView, TextRef, UiAction, Widget};
 

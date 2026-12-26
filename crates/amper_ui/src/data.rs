@@ -2414,7 +2414,8 @@ impl Compiler<'_> {
         let bind = |name: &str,
                     kinds: &'static [Kind],
                     inferred: &mut IdMap<(String, String), Vec<Kind>>| {
-            let declared = !scope.is_empty()
+            let item_field = !scope.is_empty() && !name.contains('.');
+            let declared = item_field
                 && self
                     .item_kinds
                     .get(scope)
@@ -2427,7 +2428,7 @@ impl Compiler<'_> {
                     ));
                 }
                 Ok(Binding::Root(id))
-            } else if !scope.is_empty() && !name.contains('.') {
+            } else if item_field {
                 if let Some(fields) = self.item_kinds.get(scope) {
                     let actual = fields
                         .get(name)
