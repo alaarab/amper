@@ -12,6 +12,7 @@ change a JSON key.
 - World labels, bars and numbers no longer pile up in memory while the window is minimized or covered, or in
   `Headless::fast_forward`, and no longer all appear at once afterwards. What a game submits in such a frame is dropped,
   so a damage number that starts while the window is hidden can be missing unless the game submits it again.
+- Loading a font file again, for example when the language changes, no longer keeps another copy of it in memory.
 
 ## [0.3.25] - 2026-12-26
 
