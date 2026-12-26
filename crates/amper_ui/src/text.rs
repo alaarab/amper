@@ -35,6 +35,7 @@ struct Warming {
 #[derive(Clone, Copy)]
 struct Glyph {
     key: CacheKey,
+    tile: Option<Tile>,
     at: Vec2,
     cluster: usize,
     end: usize,
@@ -109,12 +110,19 @@ impl Page {
 struct Atlas {
     pages: [Page; GLYPH_PAGES as usize],
     layers: u32,
-    // Looked up for every glyph of every frame, by keys the engine makes itself.
+    // Keys come from the shaper and the requested field size.
     glyphs: IdMap<(CacheKey, u32), Option<Tile>, rustc_hash::FxBuildHasher>,
     frame: u64,
+    generation: u64,
+    retry_next_frame: bool,
 }
 
 impl Atlas {
+    fn reset_page(&mut self, i: usize) {
+        self.pages[i].reset();
+        self.generation = self.generation.wrapping_add(1);
+    }
+
     fn add(
         &mut self,
         width: u32,
@@ -136,12 +144,17 @@ impl Atlas {
         let (i, region) = match place {
             Some(place) => place,
             None if !sdf => {
-                let i = range
+                let Some(i) = range
                     .filter(|&i| self.pages[i].used != self.frame)
-                    .min_by_key(|&i| self.pages[i].used)?;
+                    .min_by_key(|&i| self.pages[i].used)
+                else {
+                    // A missing glyph or a coverage fallback may fit once pages can be evicted.
+                    self.retry_next_frame = true;
+                    return None;
+                };
                 self.glyphs
                     .retain(|_, tile| tile.is_some_and(|tile| tile.page as usize != i));
-                self.pages[i].reset();
+                self.reset_page(i);
                 (i, self.pages[i].allocate(width, height)?)
             }
             None => return None,
@@ -202,6 +215,8 @@ struct Digit {
 struct FastRun {
     digits: [Digit; FAST.len()],
     line_height: f32,
+    /// The printable ASCII glyphs were asked for too.
+    letters: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -234,10 +249,22 @@ pub struct TextMetrics {
     pub truncated: bool,
 }
 
+struct Resolved {
+    owner: std::sync::Arc<()>,
+    generation: u64,
+    em: u16,
+    pages: [bool; GLYPH_PAGES as usize],
+}
+
 #[derive(Default)]
 pub(crate) struct Run {
+    /// Extra advance in reference units, independent of the current font and its digit cache.
+    pub(crate) spacing_override: Option<f32>,
+    /// Shows digits only, so that the letters of its size are not worth preparing.
+    pub(crate) digits_only: bool,
     truncated: bool,
     glyphs: Vec<Glyph>,
+    resolved: Option<Resolved>,
     pub(crate) text: String,
     format: Option<RunFormat>,
     pub(crate) size: Vec2,
@@ -268,6 +295,11 @@ fn caret_edges(x: f32, width: f32, rtl: bool) -> [f32; 2] {
 }
 
 impl Run {
+    pub(crate) fn spacing(&self, style: &FontStyle) -> f32 {
+        self.spacing_override
+            .unwrap_or(f32::from_bits(style.spacing_bits))
+    }
+
     #[cfg(all(feature = "dev", not(target_arch = "wasm32")))]
     pub(crate) fn line_caret(&self, top: f32, byte: usize) -> f32 {
         self.glyphs
@@ -396,6 +428,11 @@ pub(crate) struct Text {
     swash: SwashCache,
     shaping: Buffer,
     atlas: Atlas,
+    #[cfg(test)]
+    pub(crate) tile_lookups: usize,
+    /// Runs laid out or fitted because the cached one did not match.
+    #[cfg(test)]
+    pub(crate) laid_out: usize,
     fast: IdMap<(usize, TextSize), FastRun>,
     warming: std::collections::VecDeque<Warming>,
     sdf: [(Option<Tile>, f32); SDF.len()],
@@ -427,6 +464,10 @@ impl Default for Text {
             swash: SwashCache::new(),
             shaping: Buffer::new_empty(Metrics::new(22.0, 27.5)),
             atlas: Atlas::default(),
+            #[cfg(test)]
+            tile_lookups: 0,
+            #[cfg(test)]
+            laid_out: 0,
             fast: IdMap::new(),
             warming: std::collections::VecDeque::with_capacity(WARM_QUEUE),
             sdf: [(None, 0.0); SDF.len()],
@@ -533,6 +574,11 @@ impl Text {
     }
 
     #[cfg(test)]
+    pub(crate) fn cached_tiles(&self) -> usize {
+        self.atlas.glyphs.len()
+    }
+
+    #[cfg(test)]
     pub(crate) fn atlas_pixels(&self) -> impl Iterator<Item = &[u8]> {
         self.atlas.pages.iter().map(|page| page.pixels.as_slice())
     }
@@ -620,19 +666,35 @@ impl Text {
     }
 
     fn load_face(&mut self, path: &DataPath) -> Result<Face, Error> {
-        let bytes = path.read()?.into_owned();
-        let capacity = bytes.capacity();
-        let ids = self
+        let bytes = path.read()?;
+        // The database never lets go of a file, so one that is loaded again keeps its faces.
+        let loaded = self
             .fonts
-            .db_mut()
-            .load_font_source(fontdb::Source::Binary(std::sync::Arc::new(bytes)));
-        let db = self.fonts.db_mut();
-        let [first, ..] = ids.as_slice() else {
-            return Err(path.error("font has no usable faces"));
+            .db()
+            .faces()
+            .filter(|face| {
+                matches!(&face.source, fontdb::Source::Binary(data)
+                    if AsRef::<[u8]>::as_ref(&**data) == &*bytes)
+            })
+            .min_by_key(|face| face.index)
+            .map(|face| face.id);
+        let mut added = 0;
+        let first = if let Some(id) = loaded {
+            id
+        } else {
+            let bytes = bytes.into_owned();
+            added = bytes.capacity();
+            let ids = self
+                .fonts
+                .db_mut()
+                .load_font_source(fontdb::Source::Binary(std::sync::Arc::new(bytes)));
+            *ids.first()
+                .ok_or_else(|| path.error("font has no usable faces"))?
         };
-        let Some(face) = db.face(*first).and_then(|face| {
+        let db = self.fonts.db_mut();
+        let Some(face) = db.face(first).and_then(|face| {
             Some(Face {
-                id: *first,
+                id: first,
                 family: face.families.first()?.0.clone(),
                 weight: face.weight,
                 style: face.style,
@@ -640,7 +702,7 @@ impl Text {
         }) else {
             return Err(path.error("font face has no family name"));
         };
-        self.font_file_bytes += capacity;
+        self.font_file_bytes += added;
         if self.revision == 0 {
             // The first font loaded is the default face and the fallback for unknown names.
             db.set_sans_serif_family(face.family.clone());
@@ -670,6 +732,9 @@ impl Text {
 
     pub(crate) fn begin(&mut self) {
         self.atlas.frame = self.atlas.frame.wrapping_add(1);
+        if std::mem::take(&mut self.atlas.retry_next_frame) {
+            self.atlas.generation = self.atlas.generation.wrapping_add(1);
+        }
         self.warm_glyphs(WARM_PER_FRAME);
     }
 
@@ -735,6 +800,7 @@ impl Text {
             let p = glyph.physical((0.0, run.line_y), 1.0);
             Glyph {
                 key: p.cache_key,
+                tile: None,
                 at: Vec2::new(p.x as f32, p.y as f32),
                 cluster: 0,
                 end: 1,
@@ -757,14 +823,37 @@ impl Text {
     /// fast number run now, and the printable ASCII glyphs in the atlas so that new text
     /// does not rasterise mid-frame. During the first frame (load) the glyphs are
     /// rasterised here; a size first seen later, as on a resize or while the UI scale is
-    /// dragged, is rasterised a few glyphs per frame instead of all in that frame.
-    fn warm(&mut self, index: usize, style: &FontStyle, pixels: TextSize) {
-        if self.fast.contains_key(&(index, pixels)) {
+    /// dragged, is rasterised a few glyphs per frame instead of all in that frame. Without
+    /// `letters` only the number run is prepared.
+    fn warm(&mut self, index: usize, style: &FontStyle, pixels: TextSize, letters: bool) {
+        if !self.fast.contains_key(&(index, pixels)) {
+            self.measure_digits(index, style, pixels);
+        }
+        let fast = &mut self.fast[&(index, pixels)];
+        if !letters || std::mem::replace(&mut fast.letters, true) {
             return;
         }
+        if !matches!(self.quality, amper_render::Preset::Mobile) {
+            return;
+        }
+        if self.warming.len() == WARM_QUEUE {
+            self.warming.pop_front();
+        }
+        self.warming.push_back(Warming {
+            style: style.clone(),
+            pixels,
+            next: b' ',
+        });
+        if self.atlas.frame == 0 {
+            self.warm_glyphs(usize::MAX);
+        }
+    }
+
+    fn measure_digits(&mut self, index: usize, style: &FontStyle, pixels: TextSize) {
         let mut fast = FastRun {
             digits: [Digit::default(); FAST.len()],
             line_height: f32::from(pixels.line),
+            letters: false,
         };
         for (digit, &c) in fast.digits.iter_mut().zip(FAST) {
             if let Some(shaped) = self.ascii(c, style, pixels) {
@@ -780,20 +869,6 @@ impl Text {
             digit.advance = width;
         }
         self.fast.insert((index, pixels), fast);
-        if !matches!(self.quality, amper_render::Preset::Mobile) {
-            return;
-        }
-        if self.warming.len() == WARM_QUEUE {
-            self.warming.pop_front();
-        }
-        self.warming.push_back(Warming {
-            style: style.clone(),
-            pixels,
-            next: b' ',
-        });
-        if self.atlas.frame == 0 {
-            self.warm_glyphs(usize::MAX);
-        }
     }
 
     /// Rasterises up to `budget` queued ASCII glyphs, newest size first: that is the size
@@ -834,7 +909,7 @@ impl Text {
             f32::from_bits(style.line_height_bits),
         );
         let width = width.map(|w| w.round().max(1.0));
-        let spacing = f32::from_bits(style.spacing_bits) * scale;
+        let spacing = run.spacing(style) * scale;
         let key = (
             index,
             px,
@@ -845,17 +920,22 @@ impl Text {
         if run.format == Some(key) && run.text == text {
             return;
         }
+        #[cfg(test)]
+        {
+            self.laid_out += 1;
+        }
         run.format = Some(key);
         run.text.clear();
         run.text.push_str(text);
         run.glyphs.clear();
+        run.resolved = None;
         run.size = Vec2::ZERO;
         if self.revision == 0 {
             return;
         }
         let fast_digits = style.features.features.is_empty();
         if fast_digits || style.tabular {
-            self.warm(index, style, px);
+            self.warm(index, style, px, !run.digits_only);
         }
         if width.is_none()
             && fast_digits
@@ -910,6 +990,7 @@ impl Text {
                 let physical = glyph.physical((shift, line.line_y), 1.0);
                 run.glyphs.push(Glyph {
                     key: physical.cache_key,
+                    tile: None,
                     at: Vec2::new(physical.x as f32, physical.y as f32),
                     cluster: glyph.start,
                     end: glyph.end,
@@ -928,11 +1009,11 @@ impl Text {
     /// Reflow against the final box, keeping the intrinsic run available for layout.
     pub(crate) fn fit<'a>(
         &mut self,
-        source: &'a Run,
+        source: &'a mut Run,
         style: &FontStyle,
         fit: Fit,
         cache: &'a mut FittedRun,
-    ) -> &'a Run {
+    ) -> &'a mut Run {
         let Fit {
             wrap,
             overflow,
@@ -948,7 +1029,11 @@ impl Text {
             && cache.fit == Some(fit)
             && cache.run.text == source.text
         {
-            return &cache.run;
+            return &mut cache.run;
+        }
+        #[cfg(test)]
+        {
+            self.laid_out += 1;
         }
         cache.source_format = source.format;
         cache.fit = Some(fit);
@@ -957,6 +1042,7 @@ impl Text {
         run.truncated = false;
         run.text.clone_from(&source.text);
         run.glyphs.clear();
+        run.resolved = None;
         run.size = Vec2::ZERO;
         let Some((_, px, _, revision, spacing)) = source.format else {
             return run;
@@ -1064,6 +1150,7 @@ impl Text {
             let physical = glyph.physical((0.0, top + line.line_y), 1.0);
             Glyph {
                 key: physical.cache_key,
+                tile: None,
                 at: Vec2::new(physical.x as f32, physical.y as f32),
                 cluster: glyph.start,
                 end: glyph.end,
@@ -1075,18 +1162,27 @@ impl Text {
         run.size.y = run.size.y.max(top + line.line_top + line.line_height);
     }
 
+    fn field_em(&self) -> u16 {
+        if cfg!(feature = "webgl2") {
+            return 0;
+        }
+        match self.quality {
+            amper_render::Preset::Mobile => 0,
+            amper_render::Preset::Medium => 32,
+            _ => 48,
+        }
+    }
+
     fn tile(&mut self, key: CacheKey) -> Option<Tile> {
-        if !cfg!(feature = "webgl2") && key.flags.is_empty() {
-            let em = match self.quality {
-                amper_render::Preset::Mobile => 0,
-                amper_render::Preset::Medium => 32,
-                _ => 48,
-            };
-            if em != 0
-                && let Some(tile) = self.msdf(key, em)
-            {
-                return Some(tile);
-            }
+        self.tile_at(key, self.field_em())
+    }
+
+    fn tile_at(&mut self, key: CacheKey, em: u16) -> Option<Tile> {
+        if em != 0
+            && key.flags.is_empty()
+            && let Some(tile) = self.msdf(key, em)
+        {
+            return Some(tile);
         }
         self.tile_with_field(key, 0)
     }
@@ -1147,6 +1243,10 @@ impl Text {
     }
 
     fn msdf(&mut self, mut key: CacheKey, em: u16) -> Option<Tile> {
+        #[cfg(test)]
+        {
+            self.tile_lookups += 1;
+        }
         let scale = f32::from_bits(key.font_size_bits) / f32::from(em);
         // One field serves every position, so the fraction of a pixel moves the quad instead.
         let fraction = Vec2::new(key.x_bin.as_float(), key.y_bin.as_float());
@@ -1191,6 +1291,10 @@ impl Text {
     }
 
     fn tile_with_field(&mut self, key: CacheKey, spread: u32) -> Option<Tile> {
+        #[cfg(test)]
+        {
+            self.tile_lookups += 1;
+        }
         let cache = (key, spread);
         if let Some(tile) = self.atlas.glyphs.get(&cache).copied() {
             let tile = tile?;
@@ -1249,16 +1353,48 @@ impl Text {
         Some(tile)
     }
 
+    // Hard shadows, outline steps and the face draw in layer order from the same tiles.
+    // Gradients use coverage even when the other layers use distance fields.
+    fn resolve(&mut self, run: &mut Run, em: u16) {
+        if let Some(resolved) = &run.resolved
+            && resolved.generation == self.atlas.generation
+            && resolved.em == em
+            && std::sync::Arc::ptr_eq(&resolved.owner, &self.owner)
+        {
+            for (page, used) in self.atlas.pages.iter_mut().zip(resolved.pages) {
+                if used {
+                    page.used = self.atlas.frame;
+                }
+            }
+            return;
+        }
+        let mut pages = [false; GLYPH_PAGES as usize];
+        for glyph in &mut run.glyphs {
+            glyph.tile = self.tile_at(glyph.key, em);
+            if let Some(tile) = glyph.tile {
+                pages[tile.page as usize] = true;
+            }
+        }
+        // A lookup can evict another page. Every page we just used is pinned for this frame.
+        run.resolved = Some(Resolved {
+            owner: self.owner.clone(),
+            generation: self.atlas.generation,
+            em,
+            pages,
+        });
+    }
+
     pub(crate) fn draw(
         &mut self,
-        run: &Run,
+        run: &mut Run,
         origin: Vec2,
         scale: f32,
         colour: Rgba,
         paint: &mut Paint,
     ) {
+        self.resolve(run, self.field_em());
         for glyph in &run.glyphs {
-            if let Some(tile) = self.tile(glyph.key) {
+            if let Some(tile) = glyph.tile {
                 draw_tile(paint, tile, origin + glyph.at * scale, scale, colour, false);
             }
         }
@@ -1266,13 +1402,14 @@ impl Text {
 
     pub(crate) fn draw_gradient(
         &mut self,
-        run: &Run,
+        run: &mut Run,
         origin: Vec2,
         scale: f32,
         colour: Rgba,
         gradient: [Rgba; 2],
         paint: &mut Paint,
     ) {
+        self.resolve(run, 0);
         let ends = gradient.map(|ink| std::array::from_fn(|i| ink[i] * colour[i]));
         for line in run.glyphs.chunk_by(|a, b| a.line_top == b.line_top) {
             // Include clipped glyphs in the line bounds so scrolling cannot shift the colours.
@@ -1280,7 +1417,7 @@ impl Text {
             let mut first = f32::INFINITY;
             let mut last = f32::NEG_INFINITY;
             for glyph in line {
-                if let Some(tile) = self.tile_with_field(glyph.key, 0) {
+                if let Some(tile) = glyph.tile {
                     let at = origin + glyph.at * scale;
                     let y = at.y + tile.offset.y * scale;
                     first = first.min(y + 0.5 * scale);
@@ -1332,18 +1469,21 @@ impl Text {
         }
     }
 
+    /// The run was laid out at `scale`. Motion scales its quads about the origin.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn draw_label_effects(
         &mut self,
-        run: &Run,
+        run: &mut Run,
         origin: Vec2,
         scale: f32,
+        motion: f32,
         colour: Rgba,
         effects: LabelEffects,
         paint: &mut Paint,
     ) {
         let effects = effects.layers();
         if effects.clone().next().is_none() {
-            self.draw(run, origin, 1.0, colour, paint);
+            self.draw(run, origin, motion, colour, paint);
             return;
         }
         let reach = effects
@@ -1374,16 +1514,16 @@ impl Text {
             .chain(std::iter::once((Vec2::ZERO, colour, [0.0; 2], true)));
         for (offset, colour, edge, face) in layers {
             for glyph in &run.glyphs {
-                let at = origin + glyph.at + offset;
+                let at = origin + (glyph.at + offset) * motion;
                 if face
                     && let Some(tile) = self.tile(glyph.key)
                     && tile.channels > 1
                 {
-                    draw_tile(paint, tile, at, 1., colour, false);
+                    draw_tile(paint, tile, at, motion, colour, false);
                 } else if let Some(tile) = self.tile_with_field(glyph.key, spread) {
-                    draw_glyph(paint, tile, at, 1.0, colour, Some(edge));
+                    draw_glyph(paint, tile, at, motion, colour, Some(edge));
                 } else if face && let Some(tile) = self.tile(glyph.key) {
-                    draw_tile(paint, tile, at, 1.0, colour, false);
+                    draw_tile(paint, tile, at, motion, colour, false);
                 }
             }
         }
@@ -1394,7 +1534,7 @@ impl Text {
             return;
         }
         self.sdf_family = Some(family.to_owned());
-        self.atlas.pages[GLYPH_PAGES as usize - 1].reset();
+        self.atlas.reset_page(GLYPH_PAGES as usize - 1);
         self.sdf.fill((None, 0.0));
         let style = FontStyle {
             family: family.to_owned(),
@@ -1716,6 +1856,96 @@ mod tests {
         }
     }
 
+    fn fill_coverage_pages(atlas: &mut Atlas) {
+        // Make all shelves full without allocating the unused pixels.
+        let side = GLYPH_SIDE - 2;
+        for page in &mut atlas.pages[..GLYPH_PAGES as usize - 1] {
+            page.shelf = Shelf::default();
+            page.shelf.place(side, side, GLYPH_SIDE).unwrap();
+            page.used = atlas.frame;
+        }
+    }
+
+    #[test]
+    fn cached_letters_pin_their_page_and_survive_eviction() {
+        let mut text = inter();
+        let mut run = Run::default();
+        text.layout(0, &FontStyle::default(), 1., None, "AB", &mut run);
+        let mut paint = Paint {
+            clip: Rect::new(Vec2::ZERO, Vec2::splat(200.)),
+            ..Default::default()
+        };
+        let mut letters = |text: &mut Text| {
+            paint.clear();
+            text.draw(&mut run, Vec2::ZERO, 1., [1.; 4], &mut paint);
+            let pages = text.atlas_pixels().collect::<Vec<_>>();
+            paint
+                .instances
+                .iter()
+                .map(|q| q.glyph_pixels(&pages))
+                .collect::<Vec<_>>()
+        };
+        text.begin();
+        let original = letters(&mut text);
+        assert_eq!(original.len(), 2);
+        assert_ne!(original[0], original[1]);
+        text.begin();
+        text.tile_lookups = 0;
+        assert_eq!(letters(&mut text), original);
+        assert_eq!(text.tile_lookups, 0);
+        assert_eq!(text.atlas.pages[0].used, text.atlas.frame);
+
+        fill_coverage_pages(&mut text.atlas);
+        text.begin();
+        let replacement = text.atlas.add(1, 1, Vec2::ZERO, &[255], false).unwrap();
+        assert_eq!(replacement.page, 0);
+        assert_eq!(letters(&mut text), original);
+        assert_eq!(text.tile_lookups, 2);
+    }
+
+    #[test]
+    fn a_full_atlas_retries_missing_letters_next_frame() {
+        let mut text = inter();
+        text.begin();
+        let mut run = Run::default();
+        text.layout(0, &FontStyle::default(), 1., None, "A", &mut run);
+        text.warming.clear();
+        fill_coverage_pages(&mut text.atlas);
+        text.resolve(&mut run, 0);
+        assert!(run.glyphs[0].tile.is_none());
+        text.begin();
+        text.resolve(&mut run, 0);
+        assert!(run.glyphs[0].tile.is_some());
+    }
+
+    #[test]
+    fn cached_tiles_keep_subpixel_offsets_and_follow_size_and_quality() {
+        let mut text = inter();
+        text.quality = amper_render::Preset::Medium;
+        let style = FontStyle {
+            family: "display".into(),
+            size: 40,
+            ..Default::default()
+        };
+        let mut run = Run::default();
+        text.layout(0, &style, 1., None, "11", &mut run);
+        text.resolve(&mut run, 32);
+        text.begin();
+        text.tile_lookups = 0;
+        text.resolve(&mut run, 32);
+        assert_eq!(text.tile_lookups, 0);
+        let first = run.glyphs[0].tile.unwrap();
+        let second = run.glyphs[1].tile.unwrap();
+        let shift = (first.offset.x - second.offset.x) * first.scale;
+        assert!((shift - 0.25).abs() < 1e-4);
+
+        text.layout(0, &style, 2., None, "11", &mut run);
+        text.resolve(&mut run, 32);
+        assert_eq!(run.glyphs[0].tile.unwrap().scale, first.scale * 2.);
+        text.resolve(&mut run, 0);
+        assert_eq!(run.glyphs[0].tile.unwrap().channels, 1);
+    }
+
     #[test]
     fn scalable_atlas_reuses_the_same_outline() {
         let mut text = inter();
@@ -1852,6 +2082,28 @@ mod tests {
         assert!(run.caret(0) > run.caret("ع".len()));
         assert!(run.caret("ع".len()) > run.caret("عرب".len()));
         assert!(run.caret("عرب".len()).abs() < 0.01);
+    }
+
+    #[test]
+    fn a_font_loaded_again_keeps_one_copy_and_still_repoints_its_role() {
+        let mut text = Text::default();
+        let fonts = ["Inter-Regular.ttf", "NotoSansArabic.ttf"].map(crate::test_font);
+        let mut load = |font| {
+            text.load_font_as("body", font).unwrap();
+            (
+                text.aliases["body"].id,
+                text.fonts.db().len(),
+                text.font_file_bytes,
+            )
+        };
+        let (inter, one, _) = load(&fonts[0]);
+        let (noto, two, bytes) = load(&fonts[1]);
+        assert_ne!(inter, noto);
+        assert!(two > one);
+        for _ in 0..3 {
+            assert_eq!(load(&fonts[0]), (inter, two, bytes));
+            assert_eq!(load(&fonts[1]), (noto, two, bytes));
+        }
     }
 
     #[test]

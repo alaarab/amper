@@ -79,6 +79,7 @@ use serde::Deserialize;
 
 const MAX_LAYERS: usize = 32;
 const TRAIL_SAMPLES: usize = 16;
+const DEFAULT_TRAIL_SECONDS: f32 = 0.205;
 const QUAD_CAPACITY: usize = 2112;
 /// Room for the most lights any preset draws. The list grows past it: only the scene knows which
 /// lights a view shows, so it must receive them all.
@@ -320,7 +321,8 @@ pub struct Instance {
     layer_ages: [f32; MAX_LAYERS],
     beam_lengths: [Option<BeamLength>; MAX_LAYERS],
     beam_length: Option<BeamLength>,
-    trail: Trail,
+    /// Where each trail layer has been, on that layer's own clock.
+    trails: Vec<Trail>,
     /// Where the emitters with world-space particles were.
     paths: Vec<gpu::Path>,
     fresh: bool,
@@ -574,29 +576,38 @@ impl BeamLength {
 struct TrailPoint {
     tip: Option<Vec3>,
     position: Vec3,
-    ages: [f32; MAX_LAYERS],
+    /// The layer's age when the anchor was here.
+    age: f32,
 }
 
+/// The recent anchor samples of one trail layer.
 #[derive(Default)]
 struct Trail {
+    layer: usize,
     points: [TrailPoint; TRAIL_SAMPLES],
     next: usize,
     len: usize,
 }
 
 impl Trail {
-    fn append(&mut self, position: Vec3, tip: Option<Vec3>, ages: [f32; MAX_LAYERS]) {
-        if self.iter().last().is_some_and(|last| {
-            ages == last.ages
-                || (tip == last.tip && position.distance_squared(last.position) < 0.000001)
-        }) {
+    /// Adds a sample. The newest one moves with the anchor until it is far enough from the one
+    /// before it, so the samples always span `seconds` of the layer's clock.
+    fn append(&mut self, point: TrailPoint, seconds: f32) {
+        let newest = (self.next + TRAIL_SAMPLES - 1) % TRAIL_SAMPLES;
+        let last = self.points[newest];
+        if self.len > 0
+            && (point.age == last.age
+                || (point.tip == last.tip
+                    && point.position.distance_squared(last.position) < 0.000001))
+        {
             return;
         }
-        self.points[self.next] = TrailPoint {
-            position,
-            tip,
-            ages,
-        };
+        let before = self.points[(newest + TRAIL_SAMPLES - 1) % TRAIL_SAMPLES];
+        if self.len >= 2 && last.age - before.age < seconds / (TRAIL_SAMPLES - 2) as f32 {
+            self.points[newest] = point;
+            return;
+        }
+        self.points[self.next] = point;
         self.next = (self.next + 1) % TRAIL_SAMPLES;
         self.len = (self.len + 1).min(TRAIL_SAMPLES);
     }
@@ -612,9 +623,17 @@ struct LayerFrame {
     age: f32,
     progress: f32,
     release: f32,
+    overlap_gain: f32,
     tint: [f32; 4],
     queue: i32,
     explicit_queue: bool,
+}
+
+fn scale_rgb(mut color: [f32; 4], gain: f32) -> [f32; 4] {
+    for channel in &mut color[..3] {
+        *channel *= gain;
+    }
+    color
 }
 
 impl Instance {
@@ -642,7 +661,14 @@ impl Instance {
             layer_ages,
             beam_lengths: [None; MAX_LAYERS],
             beam_length: None,
-            trail: Trail::default(),
+            // One exact allocation when the effect starts, none while it plays.
+            trails: Vec::with_capacity(
+                recipe
+                    .layers
+                    .iter()
+                    .filter(|layer| matches!(layer, Layer::Trail(_)))
+                    .count(),
+            ),
             paths: Vec::new(),
             fresh: true,
             kept: true,
@@ -651,6 +677,32 @@ impl Instance {
             tint_alpha: 1.0,
             holder: Holder::Nobody,
             endless: false,
+        }
+    }
+
+    /// Adds the anchor to the history of every trail layer whose clock has moved.
+    fn record_trails(&mut self, recipe: &Recipe, position: Vec3, tip: Option<Vec3>) {
+        for (index, layer) in recipe.layers.iter().enumerate() {
+            let Layer::Trail(layer) = layer else { continue };
+            let slot = self
+                .trails
+                .iter()
+                .position(|trail| trail.layer == index)
+                .unwrap_or_else(|| {
+                    self.trails.push(Trail {
+                        layer: index,
+                        ..Trail::default()
+                    });
+                    self.trails.len() - 1
+                });
+            self.trails[slot].append(
+                TrailPoint {
+                    tip,
+                    position,
+                    age: self.layer_ages[index],
+                },
+                layer.common.seconds.unwrap_or(DEFAULT_TRAIL_SECONDS),
+            );
         }
     }
 
@@ -749,6 +801,58 @@ impl Recipe {
                 .any(|layer| matches!(layer, Layer::Mesh(mesh) if mesh.state_bound()))
     }
 
+    /// Takes over the models of `old`. `prepared`: models were installed already, so a mesh
+    /// without one stays invisible until a restart.
+    fn reuse_meshes(&mut self, old: &Self, prepared: bool) {
+        let mut previous: Vec<_> = old
+            .layers
+            .iter()
+            .filter_map(|layer| match layer {
+                Layer::Mesh(mesh) => Some((mesh.as_ref(), false)),
+                _ => None,
+            })
+            .collect();
+        if !prepared && previous.iter().all(|(mesh, _)| mesh.models.is_empty()) {
+            return;
+        }
+
+        // Match appearances before assigning any fallback, so a moved layer
+        // keeps its own models even when another layer changed.
+        let mut edited = Vec::new();
+        for layer in &mut self.layers {
+            let Layer::Mesh(mesh) = layer else { continue };
+            let queue = mesh.common.queue(self.draw_order);
+            let same = previous
+                .iter_mut()
+                .filter(|(prior, _)| {
+                    prior.visual == mesh.visual && prior.common.queue(old.draw_order) == queue
+                })
+                .min_by_key(|(_, used)| *used);
+            if let Some((prior, used)) = same {
+                *used = true;
+                mesh.models.clone_from(&prior.models);
+                mesh.restart_required = prior.restart_required;
+            } else {
+                edited.push(mesh);
+            }
+        }
+        let warned = previous.iter().any(|(mesh, _)| mesh.restart_required);
+        let mut remaining = previous.into_iter().filter(|(_, used)| !used);
+        let restart = !edited.is_empty();
+        for mesh in edited {
+            if let Some((prior, _)) = remaining.next() {
+                mesh.models.clone_from(&prior.models);
+            }
+            mesh.restart_required = true;
+        }
+        if restart && !warned {
+            log::warn!(
+                "VFX recipe {:?} changed its meshes. Restart to show the change.",
+                self.recipe
+            );
+        }
+    }
+
     fn release_seconds(&self) -> f32 {
         self.release.unwrap_or(0.09)
     }
@@ -765,19 +869,20 @@ impl Recipe {
         });
         let mut tint = instance.color(layer.color);
         tint[3] *= layer.tint_alpha * instance.tint_alpha;
-        if layer.queue(self.draw_order) < OVERLAY_QUEUE
-            && !matches!(self.layers[index], Layer::Telegraph(_))
-        {
-            for channel in &mut tint[..3] {
-                *channel *= instance.overlap_gain.unwrap_or(1.);
-            }
-        }
+        let queue = layer.queue(self.draw_order);
+        let overlap_gain =
+            if queue < OVERLAY_QUEUE && !matches!(self.layers[index], Layer::Telegraph(_)) {
+                instance.overlap_gain.unwrap_or(1.)
+            } else {
+                1.
+            };
         Some(LayerFrame {
             age,
             progress: (age / lifetime).clamp(0.0, 1.0),
             release,
-            tint,
-            queue: layer.queue(self.draw_order),
+            tint: scale_rgb(tint, overlap_gain),
+            overlap_gain,
+            queue,
             explicit_queue: layer.queue.is_some(),
         })
     }
@@ -855,6 +960,8 @@ pub struct Vfx {
     #[cfg(all(debug_assertions, feature = "dev", not(target_arch = "wasm32")))]
     recipe_files: std::collections::BTreeSet<std::path::PathBuf>,
     recipes: IdMap<String, Recipe>,
+    /// Whether [`Vfx::prepare_meshes`] has installed the models of the loaded recipes.
+    meshes_prepared: bool,
     instances: Pool<Instance>,
     /// Live instance handles in spawn order, the order eviction takes among equals.
     active: Vec<VfxHandle>,
@@ -891,7 +998,8 @@ impl Default for Vfx {
 }
 
 impl Vfx {
-    /// Applies to built-in burst, stream and volume particles.
+    /// Applies to built-in bursts, streams and volumes simulated on the CPU.
+    /// GPU simulation ignores lighting and soft intersection fades.
     pub fn set_particle_settings(&mut self, settings: ParticleSettings) {
         self.batch.particles = settings;
     }
@@ -905,6 +1013,7 @@ impl Vfx {
             overlap: None,
             centers: Vec::new(),
             recipes: IdMap::new(),
+            meshes_prepared: false,
             instances: Pool::with_capacity(instances),
             active: Vec::with_capacity(instances),
             retained: Pool::with_capacity(instances),
@@ -936,7 +1045,8 @@ impl Vfx {
                 .instances
                 .iter()
                 .map(|instance| {
-                    vec_bytes(&instance.paths)
+                    vec_bytes(&instance.trails)
+                        + vec_bytes(&instance.paths)
                         + instance
                             .paths
                             .iter()
@@ -981,6 +1091,11 @@ impl Vfx {
     /// Mesh material slots default to `"blend":"additive"`. Use `alpha_over` for
     /// premultiplied surface colour and coverage, including dark smoke. The legacy
     /// `alpha` mode adds 0.30 to emission and still composites additively.
+    /// Except with `alpha_over`, pixels darker than about `#2B2B2B` take the
+    /// layer tint, or orange if the tint is also that dark.
+    ///
+    /// Reloads reuse prepared models. Restart after editing mesh geometry,
+    /// materials or the draw queue to replace the previous models.
     ///
     /// Optional `emission_limit` must be finite and positive. Outside Medium it caps
     /// the opaque brightness multiplier (normally 1.28) or the brightest additive
@@ -1028,7 +1143,10 @@ impl Vfx {
             self.recipe_files
                 .insert(std::path::absolute(path.as_path())?);
         }
-        for r in recipes {
+        for mut r in recipes {
+            if let Some(old) = self.recipes.get(&r.recipe) {
+                r.reuse_meshes(old, self.meshes_prepared);
+            }
             self.recipes.insert(r.recipe.clone(), r);
         }
         Ok(())
@@ -1064,6 +1182,7 @@ impl Vfx {
         for recipe in self.recipes.values_mut() {
             for layer in &mut recipe.layers {
                 let Layer::Mesh(mesh) = layer else { continue };
+                mesh.restart_required = false;
                 let layer_queue = mesh.common.queue(recipe.draw_order);
                 if let Some((_, _, models)) = registered
                     .iter()
@@ -1092,6 +1211,7 @@ impl Vfx {
                 registered.push((&mesh.visual, layer_queue, mesh.models.clone()));
             }
         }
+        self.meshes_prepared = true;
         Ok((next_model_id, missing))
     }
 
@@ -1114,7 +1234,16 @@ impl Vfx {
             .copied()
     }
 
-    /// Registers an sRGB, tightly packed RGBA8 atlas or decal at load time.
+    /// Frees the storage of GPU particles and the scene depth effects sample, for a system
+    /// that is short of memory. The next frame makes both again and draws the same picture.
+    pub fn release_view_memory(&mut self) {
+        self.batch.release_depth(None);
+        self.compute.release();
+    }
+
+    /// Registers an sRGB, tightly packed RGBA8 atlas or decal at load time. Keep both sides
+    /// within 2048 pixels, which every device can hold. Effects with an image larger than the
+    /// player's device allows are not drawn, and the log names it once.
     pub fn register_texture(
         &mut self,
         name: &str,
@@ -1132,6 +1261,7 @@ impl Vfx {
     }
 
     /// Upload registered atlases and exercise quad pipelines through the renderer's scene pass.
+    /// Also builds particle pipelines for eligible recipes on devices with compute support.
     /// Call during loading, after registration and renderer creation, with its output format.
     pub fn warmup(
         &mut self,
@@ -1193,7 +1323,9 @@ impl Vfx {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("VFX warmup"),
             });
-        let mut warmup = batch::Warmup(&mut self.batch);
+        let particles =
+            self.recipes.values().any(gpu::needs_pipelines) && gpu::Emitters::supported(gpu.device);
+        let mut warmup = batch::Warmup(&mut self.batch, particles.then_some(&mut self.compute));
         let result = renderer.encode_warmup(
             gpu,
             &mut encoder,
@@ -1486,6 +1618,14 @@ impl Vfx {
         self.instances.len()
     }
 
+    /// Whether no effect is alive, waiting for a slot or drawn in this frame.
+    pub fn is_idle(&self) -> bool {
+        self.instances.is_empty()
+            && self.retained.is_empty()
+            && self.frame_quads.is_empty()
+            && self.frame_telegraphs.is_empty()
+    }
+
     /// Discards frame-local requests when the client skips rendering.
     pub fn discard_immediate(&mut self) {
         self.pending_quad_game = batch::FrameData::default();
@@ -1757,7 +1897,7 @@ fn advance(
     }
     instance.fresh = false;
     if r.tip_socket.is_some() && at.is_none() {
-        instance.trail = Trail::default();
+        instance.trails.clear();
     }
     if trail_moved_in_time && let Some(at) = instance.resolved {
         let tip = if let Some(index) = r.tip_socket {
@@ -1765,14 +1905,14 @@ fn advance(
                 return true;
             };
             let Some(tip) = sockets.socket(rig, SocketId(index)) else {
-                instance.trail = Trail::default();
+                instance.trails.clear();
                 return true;
             };
             Some(tip.translation.into())
         } else {
             None
         };
-        instance.trail.append(at.position, tip, instance.layer_ages);
+        instance.record_trails(r, at.position, tip);
     }
     true
 }
@@ -1855,6 +1995,7 @@ impl amper_render::PassContributor for Vfx {
         scene: &amper_render::SceneGpu<'_>,
     ) -> FrameUploads {
         self.compute.begin(gpu.device, scene.preset);
+        self.batch.release_depth(Some(scene.scene_depth));
         if self.frame_quads.is_empty()
             && self.frame_telegraphs.is_empty()
             && self.instances.is_empty()
@@ -2013,21 +2154,85 @@ fn effects_out_of_view_leave_the_lights_of_visible_ones() -> Result<(), Error> {
     Ok(())
 }
 
+#[test]
+fn a_first_mesh_added_by_a_reload_asks_for_a_restart() -> Result<(), Error> {
+    let mesh = r#",{"mesh":{"materials":{"spark":{}},
+        "boxes":[{"material":"spark","center":[0,0,0],"size":[1,1,1]}]}}"#;
+    let recipe = |mesh: &str| {
+        let json = format!(
+            r#"{{"recipe":"spark","anchor":"event","clock":"world","life":1,"priority":"minor",
+            "layers":[{{"quad":{{"shape":"glow"}}}}{mesh}]}}"#
+        );
+        DataPath::from_bytes("spark.json", json.into_bytes(), 0)
+    };
+    for prepared in [false, true] {
+        let mut fx = Vfx::with_capacity(1);
+        fx.load_recipes(&recipe(""))?;
+        if prepared {
+            fx.prepare_meshes(&mut RenderSetup::default(), 100, |_| Ok(None))?;
+        }
+        fx.load_recipes(&recipe(mesh))?;
+        let layers = &definition(&fx.recipes, fx.recipe("spark")).layers;
+        assert!(matches!(&layers[1], Layer::Mesh(m) if m.restart_required == prepared));
+    }
+    Ok(())
+}
+
+#[test]
+fn recipe_reload_matches_moved_meshes_before_falling_back() -> Result<(), Error> {
+    let mesh = |queue| {
+        serde_json::json!({"mesh":{
+            "queue":queue,"materials":{"spark":{}},
+            "boxes":[{"material":"spark","center":[0,0,0],"size":[1,1,1]}]
+        }})
+    };
+    let recipe = |queues: [i32; 2]| {
+        let json = serde_json::json!({
+            "recipe":"spark","anchor":"event","clock":"world","life":1,"priority":"minor",
+            "layers":queues.map(mesh)
+        });
+        DataPath::from_bytes("spark.json", json.to_string().into_bytes(), 0)
+    };
+    let mut fx = Vfx::with_capacity(1);
+    fx.load_recipes(&recipe([3010, 3011]))?;
+    let id = fx.recipe("spark").unwrap();
+    fx.prepare_meshes(&mut RenderSetup::default(), 100, |_| Ok(None))?;
+    let models: Vec<_> = fx.recipe_models(id).collect();
+    assert_eq!(models.len(), 2);
+    assert_ne!(models[0], models[1]);
+    for queues in [[3012, 3010], [3012, 3010], [3013, 3010]] {
+        fx.load_recipes(&recipe(queues))?;
+        assert!(fx.recipe_models(id).eq(models.iter().rev().copied()));
+        let layers = &definition(&fx.recipes, Some(id)).layers;
+        assert!(matches!(&layers[0], Layer::Mesh(m) if m.restart_required));
+        assert!(matches!(&layers[1], Layer::Mesh(m) if !m.restart_required));
+    }
+    Ok(())
+}
+
 #[cfg(all(debug_assertions, feature = "dev", not(target_arch = "wasm32")))]
 #[test]
 fn recipe_reload_keeps_ids_and_rejects_a_partial_bundle() {
     let file = std::env::temp_dir().join(format!("recipe-{}.json", std::process::id()));
-    let json = r#"{"recipe":"spark","anchor":"event","clock":"world","life":1,"priority":"minor","layers":[{"quad":{"shape":"glow"}}]}"#;
+    let json = r#"{"recipe":"spark","anchor":"event","clock":"world","life":1,"priority":"minor",
+        "layers":[{"quad":{"shape":"glow"}},{"mesh":{"materials":{"spark":{}},
+        "boxes":[{"material":"spark","center":[0,0,0],"size":[1,1,1]}]}}]}"#;
     std::fs::write(&file, json).unwrap();
     let mut fx = Vfx::default();
     fx.load_recipes(&DataPath::new(&file)).unwrap();
     let id = fx.recipe("spark").unwrap();
+    fx.prepare_meshes(&mut RenderSetup::default(), 100, |_| Ok(None))
+        .unwrap();
+    let models: Vec<_> = fx.recipe_models(id).collect();
+    assert_eq!(models.len(), 1);
     std::fs::write(&file, json.replace(":1", ":2")).unwrap();
     fx.reload_recipes(&file).unwrap();
     assert_eq!(definition(&fx.recipes, Some(id)).life, 2.0);
+    assert!(fx.recipe_models(id).eq(models.iter().copied()));
     std::fs::write(&file, format!("[{json},{}]", json.replace(":1", ":0"))).unwrap();
     assert!(fx.reload_recipes(&file).is_err());
     assert_eq!(definition(&fx.recipes, Some(id)).life, 2.0);
+    assert!(fx.recipe_models(id).eq(models));
     std::fs::remove_file(file).unwrap();
 }
 
@@ -2066,11 +2271,7 @@ impl Vfx {
             if recipe.tip_socket.is_some()
                 && let Some(at) = instance.resolved
             {
-                instance.trail.append(
-                    at.position,
-                    Some(at.position + Vec3::Y * 0.5),
-                    instance.layer_ages,
-                );
+                instance.record_trails(recipe, at.position, Some(at.position + Vec3::Y * 0.5));
             }
         }
         self.compute.reset(preset);

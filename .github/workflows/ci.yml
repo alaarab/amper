@@ -44,6 +44,11 @@ jobs:
           chmod +x "$dir/bin/gltf_validator"
           echo "$dir/bin" >> "$GITHUB_PATH"
       - run: cargo clippy --workspace --all-targets -- -D warnings
+      # Linting needs no Mac: this crate has no C code to build and links nothing.
+      - name: Lint the XR crate for macOS
+        run: |
+          rustup target add aarch64-apple-darwin
+          cargo clippy --locked -p amper_xr --all-targets --target aarch64-apple-darwin -- -D warnings
       # Software Vulkan handles portable tests. Exact captures need the pinned Mesa image, and gi::tests::gameplay
       # asserts frame-time budgets that a shared 4-core runner can't hold; the gitboy heavy pipeline runs all three.
       - run: cargo test --workspace --no-fail-fast -- --skip lavapipe_ --skip cosmetic_variants_golden --skip debug_views --skip gi::tests::gameplay

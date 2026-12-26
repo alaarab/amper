@@ -9,6 +9,7 @@ use std::{
     io::ErrorKind,
     path::PathBuf,
     sync::atomic::{AtomicUsize, Ordering::Relaxed},
+    time::{Duration, SystemTime},
 };
 
 const MAGIC: &[u8; 8] = b"AMPDX12S";
@@ -16,6 +17,10 @@ const VERSION: u32 = 1;
 const HEADER: usize = 8 + 4 + 32 + 32 + 4;
 const FILE_LIMIT: usize = 8 * 1024 * 1024;
 const DIR_LIMIT: u64 = 128 * 1024 * 1024;
+/// What a full directory is brought down to, so that not every new shader has to make room.
+const DIR_ROOM: u64 = DIR_LIMIT / 4 * 3;
+/// The age at which a temporary file is one that a crash left behind.
+const ABANDONED: Duration = Duration::from_secs(60 * 60);
 
 pub(crate) struct Store {
     dir: PathBuf,
@@ -78,6 +83,64 @@ impl Store {
         payload
     }
 
+    /// Whether `needed` more bytes fit. In a full directory it first deletes the files of this
+    /// store that were written longest ago. Other files count but always stay.
+    fn make_room(
+        &self,
+        needed: u64,
+        remove: impl Fn(PathBuf) -> std::io::Result<()>,
+    ) -> Result<bool, Error> {
+        let mut total = needed;
+        let mut own_total = 0_u64;
+        let mut own = Vec::new();
+        for entry in fs::read_dir(&self.dir)? {
+            let entry = entry?;
+            let metadata = match entry.metadata() {
+                Ok(metadata) => metadata,
+                // Renamed or removed since the directory was read.
+                Err(error) if error.kind() == ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
+            };
+            total = total.saturating_add(metadata.len());
+            let written = metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+            // Another thread may still be writing a young temporary file.
+            let finished = |name: &str| {
+                !name.starts_with('.') || written.elapsed().is_ok_and(|age| age > ABANDONED)
+            };
+            if metadata.is_file()
+                && entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| own_name(name) && finished(name))
+            {
+                own_total = own_total.saturating_add(metadata.len());
+                own.push((written, metadata.len(), entry));
+            }
+        }
+        if total <= DIR_LIMIT {
+            return Ok(true);
+        }
+        // Without room even then, the shaders that are there are worth more than none.
+        if total.saturating_sub(own_total) > DIR_LIMIT {
+            return Ok(false);
+        }
+        own.sort_by_key(|&(written, ..)| written);
+        for (_, size, entry) in own {
+            if total <= DIR_ROOM {
+                break;
+            }
+            match remove(entry.path()) {
+                Ok(()) => total = total.saturating_sub(size),
+                // Another thread or copy of the game deleted it first.
+                Err(error) if error.kind() == ErrorKind::NotFound => {
+                    total = total.saturating_sub(size);
+                }
+                Err(error) => log::debug!("DX12 shader cache file stays: {error}"),
+            }
+        }
+        Ok(total <= DIR_LIMIT)
+    }
+
     /// Pipelines are built on several threads, and another copy of the game may use the same
     /// directory. Nobody waits for anyone: each shader has a file of its own, written under a
     /// name nobody else uses and then renamed. Shaders written at the same moment do not count
@@ -87,18 +150,8 @@ impl Store {
             return Ok(());
         }
         create_private_dir(&self.dir)?;
-        let mut total = (HEADER + payload.len()) as u64;
-        for entry in fs::read_dir(&self.dir)? {
-            let size = match entry?.metadata() {
-                Ok(metadata) => metadata.len(),
-                // Renamed or removed since the directory was read.
-                Err(error) if error.kind() == ErrorKind::NotFound => 0,
-                Err(error) => return Err(error.into()),
-            };
-            total = total.saturating_add(size);
-            if total > DIR_LIMIT {
-                return Ok(());
-            }
+        if !self.make_room((HEADER + payload.len()) as u64, fs::remove_file)? {
+            return Ok(());
         }
         let digest = Sha256::digest(key);
         let mut bytes = Vec::with_capacity(HEADER + payload.len());
@@ -110,6 +163,27 @@ impl Store {
         bytes.extend_from_slice(payload);
         write_path(&self.path(&digest), &bytes)
     }
+}
+
+/// Whether this store writes files of that name: a digest, or the temporary file of one, which
+/// a crash can leave behind (`.<digest>.<process>.<time>.<number>.tmp`).
+fn own_name(name: &str) -> bool {
+    let digest = |name: &str| {
+        name.len() == 64
+            && name
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    };
+    let number = |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
+    let temporary = |name: &str| {
+        let parts: Vec<_> = name.split('.').collect();
+        parts.len() == 4 && digest(parts[0]) && parts[1..].iter().all(|part| number(part))
+    };
+    digest(name)
+        || name
+            .strip_prefix('.')
+            .and_then(|name| name.strip_suffix(".tmp"))
+            .is_some_and(temporary)
 }
 
 fn decode<'a>(bytes: &'a [u8], digest: &[u8]) -> Option<&'a [u8]> {
@@ -157,6 +231,7 @@ pub(crate) fn install(policy: Option<&Policy>) -> Option<std::sync::Arc<Store>> 
 mod tests {
     use super::*;
     use crate::{pipeline_cache::tests::TempDir, settings::Settings};
+    use std::path::Path;
 
     fn fixture() -> (TempDir, Store) {
         let root = TempDir::new("shader");
@@ -276,6 +351,91 @@ mod tests {
         fs::File::create(store.dir.join("existing"))?.set_len(DIR_LIMIT - HEADER as u64)?;
         store.save(b"key", b"x")?;
         assert!(!file.exists());
+        Ok(())
+    }
+
+    /// Fills the store to its limit with 16 files, written one second apart.
+    fn fill(store: &Store) -> Result<Vec<PathBuf>, Error> {
+        create_private_dir(&store.dir)?;
+        (0..16_u8)
+            .map(|age| {
+                let file = path(store, &[age]);
+                sized(&file, FILE_LIMIT as u64, u64::from(age) + 1)?;
+                Ok(file)
+            })
+            .collect()
+    }
+
+    fn sized(path: &Path, bytes: u64, written: u64) -> Result<(), Error> {
+        let file = fs::File::create(path)?;
+        file.set_len(bytes)?;
+        file.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(written))?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_full_store_deletes_only_its_own_oldest_files() -> Result<(), Error> {
+        let (_root, store) = fixture();
+        let files = fill(&store)?;
+        let digest = files[0].file_name().unwrap().to_str().unwrap();
+        // Older than every shader, but not written by this store.
+        let foreign = [
+            ".lock".to_owned(),
+            "notes.txt".to_owned(),
+            format!("{digest}.bak"),
+            format!(".{digest}.tmp"),
+            "A".repeat(64),
+        ]
+        .map(|name| store.dir.join(name));
+        for file in &foreign {
+            sized(file, 1, 0)?;
+        }
+        let folder = store.dir.join("0".repeat(64));
+        fs::create_dir(&folder)?;
+        let abandoned = store.dir.join(format!(".{digest}.12.34.0.tmp"));
+        sized(&abandoned, 1, 0)?;
+        let writing = store.dir.join(format!(".{digest}.12.34.1.tmp"));
+        fs::write(&writing, b"x")?;
+
+        store.save(b"new", b"bytecode")?;
+        assert_eq!(store.load(b"new").as_deref(), Some(&b"bytecode"[..]));
+        assert!(!abandoned.exists() && writing.exists());
+        assert!(foreign.iter().all(|file| file.exists()) && folder.exists());
+        // Four files are a quarter of the limit; the fifth makes up for the small ones.
+        let kept: Vec<_> = files.iter().map(|file| file.exists()).collect();
+        assert_eq!(kept, [vec![false; 5], vec![true; 11]].concat());
+        Ok(())
+    }
+
+    #[test]
+    fn files_that_vanish_or_cannot_be_deleted_do_not_stop_the_store() -> Result<(), Error> {
+        let (_root, store) = fixture();
+        let files = fill(&store)?;
+        let room = store.make_room(1, |path| {
+            if path == files[0] {
+                return Err(ErrorKind::PermissionDenied.into());
+            }
+            fs::remove_file(&path)?;
+            if path == files[1] {
+                return Err(ErrorKind::NotFound.into());
+            }
+            Ok(())
+        })?;
+        assert!(room);
+        let kept: Vec<_> = files.iter().map(|file| file.exists()).collect();
+        assert_eq!(kept, [vec![true], vec![false; 5], vec![true; 10]].concat());
+
+        // Nothing can be deleted: the shader is not kept, and that is no error.
+        for file in &files {
+            sized(file, FILE_LIMIT as u64, 1)?;
+        }
+        assert!(!store.make_room(1, |_| Err(ErrorKind::PermissionDenied.into()))?);
+        assert!(files.iter().all(|file| file.exists()));
+
+        // Other files take up the whole limit: deleting shaders would not help.
+        sized(&store.dir.join("existing"), DIR_LIMIT, 0)?;
+        assert!(!store.make_room(1, fs::remove_file)?);
+        assert!(files.iter().all(|file| file.exists()));
         Ok(())
     }
 

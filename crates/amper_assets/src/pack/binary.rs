@@ -12,6 +12,8 @@ use crate::{
 #[cfg(target_endian = "big")]
 compile_error!("APAK numeric sections require a little-endian target");
 
+const MAX_COLOR_SETS: usize = 8;
+
 #[derive(Serialize, Deserialize)]
 struct Metadata {
     skin: Option<Skin>,
@@ -105,8 +107,14 @@ pub(super) fn write_model(model: &Model) -> Result<Vec<u8>, Error> {
             } else {
                 writer.tag(0);
             }
+            if p.colors.len() > MAX_COLOR_SETS {
+                return Err("too many APAK vertex color sets".into());
+            }
             writer.count(p.colors.len())?;
             for colors in &p.colors {
+                if colors.len() != p.vertices.len() {
+                    return Err("invalid APAK vertex color count".into());
+                }
                 writer.array(colors)?;
             }
             for level in levels {
@@ -298,25 +306,35 @@ fn read_primitive(
         return Err("invalid APAK primitive material".into());
     }
     let vertices = reader.array::<Vertex>()?;
+    let count = vertices.len();
+    if count == 0 {
+        return Err("invalid APAK geometry".into());
+    }
     let indices = match reader.tag()? {
         0 => Indices::U16(reader.array()?),
         1 => Indices::U32(reader.array()?),
         _ => return Err("unknown APAK index type".into()),
     };
-    let count = vertices.len();
     let uv1: Option<Vec<[f32; 2]>> = match reader.tag()? {
         0 => None,
         1 => Some(reader.array()?),
         _ => return Err("invalid APAK UV1 flag".into()),
     };
-    let colors = (0..reader.count()?)
-        .map(|_| reader.array::<[u8; 4]>())
-        .collect::<Result<Vec<_>, _>>()?;
-    if count == 0
-        || indices.is_empty()
+    let sets = reader.count()?;
+    if sets > MAX_COLOR_SETS {
+        return Err("too many APAK vertex color sets".into());
+    }
+    let mut colors = Vec::with_capacity(sets);
+    for _ in 0..sets {
+        let (rgba, tail) = reader.blob()?.as_chunks::<4>();
+        if !tail.is_empty() || rgba.len() != count {
+            return Err("invalid APAK vertex color count".into());
+        }
+        colors.push(rgba.to_vec());
+    }
+    if indices.is_empty()
         || !indices.len().is_multiple_of(3)
         || indices.iter().any(|i| i as usize >= count)
-        || colors.iter().any(|c| c.len() != count)
         || uv1
             .as_ref()
             .is_some_and(|uv| uv.len() != count || uv.iter().flatten().any(|v| !v.is_finite()))

@@ -1,17 +1,87 @@
 use super::*;
-use std::{cell::RefCell, rc::Rc, sync::Arc};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+    sync::Arc,
+};
 use wasm_bindgen::{JsCast, closure::Closure};
 use web_sys::{Event, HtmlElement};
 use winit::{event::WindowEvent, event_loop::ActiveEventLoop, window::Window};
 
 struct Entry {
     element: HtmlElement,
-    node: Node,
+    // Position in the last synced tree, so each node is stored only once.
+    index: usize,
     _handlers: Vec<Closure<dyn FnMut(Event)>>,
 }
+impl Entry {
+    fn sync_field(&self, key: NodeId, node: &Node, active: Option<&web_sys::Element>) {
+        if key.0 >= 1 << 63
+            && node.role() == Role::TextInput
+            && let Some(input) = self.element.dyn_ref::<web_sys::HtmlInputElement>()
+        {
+            sync_text(input, node, active);
+        }
+    }
+}
+
+fn sync_text(input: &web_sys::HtmlInputElement, node: &Node, active: Option<&web_sys::Element>) {
+    sync_browser_field(
+        node,
+        active == Some(input.as_ref()),
+        || input.value(),
+        |value| {
+            let selection = input
+                .selection_start()
+                .ok()
+                .flatten()
+                .zip(input.selection_end().ok().flatten());
+            input.set_value(value);
+            if let Some((start, end)) = selection {
+                let _ = input.set_selection_range(start, end);
+            }
+        },
+    );
+}
+
 impl Drop for Entry {
     fn drop(&mut self) {
         self.element.remove()
+    }
+}
+
+// The page can move siblings without changing the UI. Watch only direct
+// children of the body, where the hidden controls live.
+struct OrderWatch {
+    observer: web_sys::MutationObserver,
+    _callback: Closure<dyn FnMut()>,
+    changed: Rc<Cell<bool>>,
+}
+
+impl OrderWatch {
+    fn new(body: &HtmlElement) -> Option<Self> {
+        let changed = Rc::new(Cell::new(false));
+        let dirty = changed.clone();
+        let callback = Closure::<dyn FnMut()>::new(move || dirty.set(true));
+        let observer = web_sys::MutationObserver::new(callback.as_ref().unchecked_ref()).ok()?;
+        let options = web_sys::MutationObserverInit::new();
+        options.set_child_list(true);
+        observer.observe_with_options(body, &options).ok()?;
+        Some(Self {
+            observer,
+            _callback: callback,
+            changed,
+        })
+    }
+
+    fn changed(&self) -> bool {
+        self.changed.replace(false) || self.observer.take_records().length() != 0
+    }
+}
+
+impl Drop for OrderWatch {
+    fn drop(&mut self) {
+        self.observer.disconnect();
     }
 }
 
@@ -69,8 +139,10 @@ pub struct Bridge {
     canvas: Option<HtmlElement>,
     entries: BTreeMap<NodeId, Entry>,
     queue: Rc<RefCell<Vec<ActionRequest>>>,
-    focus: Option<NodeId>,
-    navigating: Rc<std::cell::Cell<bool>>,
+    snapshot: Option<BrowserTree>,
+    active: Option<web_sys::Element>,
+    order: Option<OrderWatch>,
+    navigating: Rc<Cell<bool>>,
     navigation: Rc<RefCell<Vec<crate::UiInput>>>,
     arrows: Rc<RefCell<Vec<(NodeId, String)>>>,
 }
@@ -98,22 +170,39 @@ impl Bridge {
             return;
         };
         let Some(body) = doc.body() else { return };
-        let tree = ui.accessibility_tree();
-        self.navigating.set(true);
+        let update = ui.browser_update(self.snapshot.as_mut());
+        // The first sync always supplies a tree.
+        let current = update.as_ref().or(self.snapshot.as_ref()).unwrap();
+        let tree = &current.tree;
         let active = doc.active_element();
+        if update.is_none()
+            && active == self.active
+            && self.order.as_ref().is_some_and(|order| !order.changed())
+            && self.entries.len() + 1 == tree.nodes.len()
+        {
+            // A script can change an input's value without dispatching an event.
+            for (&key, entry) in self.entries.range(NodeId(1 << 63)..) {
+                entry.sync_field(key, &tree.nodes[entry.index].1, active.as_ref());
+            }
+            return;
+        }
+        self.navigating.set(true);
+        let prior = self.snapshot.as_ref().unwrap_or(current);
+        let old_node = |entry: &Entry| &prior.tree.nodes[entry.index].1;
         let in_mirror = self
             .entries
             .values()
             .any(|e| active.as_ref() == Some(e.element.as_ref()));
         let mut previous: Option<HtmlElement> = None;
         let mut old = std::mem::take(&mut self.entries);
-        for (key, node) in tree.nodes {
+        for (index, (key, node)) in tree.nodes.iter().enumerate() {
+            let key = *key;
             if key == ROOT {
                 continue;
             }
             let mut reuse = old.remove(&key).filter(|e| {
-                e.node.role() == node.role()
-                    && e.node.is_disabled() == node.is_disabled()
+                old_node(e).role() == node.role()
+                    && old_node(e).is_disabled() == node.is_disabled()
                     && [
                         Action::Focus,
                         Action::Click,
@@ -123,18 +212,12 @@ impl Bridge {
                         Action::ScrollDown,
                     ]
                     .iter()
-                    .all(|&a| e.node.supports_action(a) == node.supports_action(a))
+                    .all(|&a| old_node(e).supports_action(a) == node.supports_action(a))
             });
-            if reuse.as_ref().is_some_and(|e| {
-                e.node == node
-                    && !(node.role() == Role::TextInput
-                        && key.0 >= 1 << 63
-                        && active.as_ref() != Some(e.element.as_ref())
-                        && e.element
-                            .dyn_ref::<web_sys::HtmlInputElement>()
-                            .is_some_and(|input| input.value() != node.value().unwrap_or_default()))
-            }) {
-                let entry = reuse.take().unwrap();
+            if reuse.as_ref().is_some_and(|e| old_node(e) == node) {
+                let mut entry = reuse.take().unwrap();
+                entry.index = index;
+                entry.sync_field(key, node, active.as_ref());
                 if let Some(prev) = &previous
                     && prev.next_sibling().as_ref() != Some(entry.element.as_ref())
                 {
@@ -277,7 +360,7 @@ impl Bridge {
             } else if let Some(s) = node.label() {
                 attr("aria-label", s)
             }
-            if node.value() != reuse.as_ref().and_then(|e| e.node.value()) {
+            if node.value() != reuse.as_ref().and_then(|e| old_node(e).value()) {
                 el.set_text_content(node.value())
             }
             if node.is_disabled() {
@@ -326,23 +409,12 @@ impl Bridge {
             if let Some(input) = el.dyn_ref::<web_sys::HtmlInputElement>() {
                 if let Some(v) = node.numeric_value() {
                     input.set_value(&v.to_string())
-                } else if let Some(s) = node.value()
-                    && active.as_ref() != Some(el.as_ref())
-                    && input.value() != s
-                {
-                    let selection = input
-                        .selection_start()
-                        .ok()
-                        .flatten()
-                        .zip(input.selection_end().ok().flatten());
-                    input.set_value(s);
-                    if let Some((start, end)) = selection {
-                        let _ = input.set_selection_range(start, end);
-                    }
+                } else {
+                    sync_text(input, node, active.as_ref());
                 }
             }
             if let Some(mut entry) = reuse {
-                entry.node = node;
+                entry.index = index;
                 if let Some(prev) = &previous
                     && prev.next_sibling().as_ref() != Some(el.as_ref())
                 {
@@ -505,13 +577,27 @@ impl Bridge {
                 key,
                 Entry {
                     element: el,
-                    node,
+                    index,
                     _handlers: handlers,
                 },
             );
         }
+        // Remove the elements left over now, so their records are ignored too.
+        drop(old);
+        if let Some(order) = &self.order {
+            // Ignore our own changes before dispatching focus events.
+            order.changed.set(false);
+            let _ = order.observer.take_records();
+        } else {
+            self.order = OrderWatch::new(&body);
+        }
+        self.active.clone_from(&active);
         if let Some(entry) = self.entries.get(&tree.focus) {
-            let changed = self.focus != Some(tree.focus) && !ui.focused_by_pointer(tree.focus);
+            let changed = self
+                .snapshot
+                .as_ref()
+                .is_none_or(|last| last.tree.focus != tree.focus)
+                && !ui.focused_by_pointer(tree.focus);
             // WebIme owns the keyboard until it returns focus to the canvas.
             // Moving focus to a mirror button here would strand gameplay keys there.
             let game = active.as_ref().is_none_or(|a| {
@@ -520,13 +606,17 @@ impl Bridge {
             if (changed && game || in_mirror)
                 && doc.active_element().as_ref() != Some(entry.element.as_ref())
             {
+                self.active = Some(entry.element.clone().unchecked_into());
                 let _ = entry.element.focus();
             }
         } else if in_mirror && let Some(canvas) = &self.canvas {
             // The menu closed. Without the keyboard on the canvas, the game's keys go nowhere.
+            self.active = Some(canvas.clone().unchecked_into());
             let _ = canvas.focus();
         }
-        self.focus = Some(tree.focus);
+        if let Some(next) = update {
+            self.snapshot = Some(next);
+        }
         self.navigating.set(false);
     }
 }
