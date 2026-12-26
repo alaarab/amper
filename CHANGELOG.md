@@ -39,6 +39,7 @@ change a JSON key.
 ### Fixed
 
 - Scrollbars no longer show through a panel that covers their list.
+- The interface gives picture memory back once enough pictures are unregistered, also in frames that draw no interface.
 
 ## [0.3.26] - 2026-12-26
 

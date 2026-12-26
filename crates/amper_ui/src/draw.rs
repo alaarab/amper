@@ -722,6 +722,11 @@ impl Images {
         (self.pages.len() as u32).min(self.page_limit)
     }
 
+    /// Forgets empty pages at the end, so the next texture can be smaller.
+    fn trim(&mut self) {
+        while self.pages.pop_if(|page| page.live == 0).is_some() {}
+    }
+
     fn allocate(&mut self, w: u32, h: u32) -> Result<ImageRegion, Error> {
         for (page, atlas) in self
             .pages
@@ -776,6 +781,7 @@ impl Images {
             };
             if let Some(previous) = previous {
                 self.pages[previous.page as usize].release(previous.blit);
+                self.trim();
                 *self.names.get_mut(name).unwrap() = image;
             } else {
                 self.names.insert(name.to_owned(), image);
@@ -833,6 +839,7 @@ impl Images {
             return false;
         };
         self.pages[region.page as usize].release(region.blit);
+        self.trim();
         true
     }
 
@@ -847,6 +854,7 @@ impl Images {
                 true
             }
         });
+        self.trim();
         before - self.names.len() - self.targets.len()
     }
 
@@ -1094,6 +1102,18 @@ fn array_layers(pages: u32, gl: bool) -> u32 {
     if gl { pages.max(2) } else { pages.max(1) }
 }
 
+/// How many image pages the texture should hold when it has `held` and `needed` are in use.
+/// It gives memory back only when half would do, so it does not grow and shrink in turn,
+/// and keeps one page once it had any.
+fn image_layers(held: u32, needed: u32) -> u32 {
+    let needed = needed.max(held.min(1));
+    if needed * 2 <= held {
+        needed
+    } else {
+        needed.max(held)
+    }
+}
+
 fn glyph_texture(device: &Device, pages: u32, height: u32) -> Texture {
     texture(
         device,
@@ -1104,11 +1124,14 @@ fn glyph_texture(device: &Device, pages: u32, height: u32) -> Texture {
     )
 }
 
-fn image_texture(device: &Device, pages: u32, height: u32) -> Texture {
+fn image_texture_layers(device: &Device, pages: u32) -> u32 {
     let gl = device.adapter_info().backend == Backend::Gl;
     // The limit clamp only guards an adapter that cannot hold two array layers, where the
     // D2Array glyph binding is unsupported anyway.
-    let layers = array_layers(pages, gl).min(device.limits().max_texture_array_layers.max(1));
+    array_layers(pages, gl).min(device.limits().max_texture_array_layers.max(1))
+}
+
+fn image_texture(device: &Device, pages: u32, height: u32) -> Texture {
     texture(
         device,
         "UI image atlas",
@@ -1117,12 +1140,12 @@ fn image_texture(device: &Device, pages: u32, height: u32) -> Texture {
         } else {
             [IMAGE_SIDE, height]
         },
-        layers,
+        image_texture_layers(device, pages),
         TextureFormat::Rgba8Unorm,
     )
 }
 
-/// Copies what an outgrown atlas holds into the same place of its replacement.
+/// Copies what an atlas holds into the same place of its replacement.
 fn copy_layers(gpu: &GpuCx<'_>, old: &Texture, new: &Texture) {
     let layers = old.depth_or_array_layers().min(new.depth_or_array_layers());
     amper_client_core::heap_scope!(Wgpu, {
@@ -1399,6 +1422,59 @@ impl Renderer {
         }
     }
 
+    /// Fits the image texture to the pages in use, keeping what it holds. True if there is a
+    /// new texture, which must be bound.
+    fn fit_images(&mut self, gpu: &GpuCx<'_>, images: &Images, new: bool) -> bool {
+        let pages = image_layers(self.image_pages, images.allocated_layers());
+        let mut height = images.height();
+        if pages >= self.image_pages {
+            height = height.max(self.images.height());
+        }
+        let was = std::mem::replace(&mut self.image_pages, pages);
+        // Another page count can need the same layers, because GL pads one page to two.
+        let resized = pages > 0
+            && (self.images.height() < height
+                || was != pages
+                    && (was == 0
+                        || height < self.images.height()
+                        || self.images.depth_or_array_layers()
+                            != image_texture_layers(gpu.device, pages)));
+        if resized {
+            let texture = image_texture(gpu.device, pages, height);
+            // A new renderer's texture holds nothing yet, and one without pages is a placeholder.
+            if !new && was > 0 {
+                copy_layers(gpu, &self.images, &texture);
+            }
+            self.images = texture;
+        }
+        if resized || was != pages {
+            // The page count is part of the viewport uniform: write it with the next quads.
+            self.size = [0; 2];
+        }
+        resized
+    }
+
+    /// Gives empty image pages back in a frame that draws nothing.
+    pub(crate) fn shrink_images(&mut self, gpu: &GpuCx<'_>, images: &Images) {
+        if image_layers(self.image_pages, images.allocated_layers()) < self.image_pages
+            && self.fit_images(gpu, images, false)
+        {
+            self.rebind(gpu.device);
+        }
+    }
+
+    fn rebind(&mut self, device: &Device) {
+        self.group = bind_textures(
+            device,
+            &self.pipeline,
+            &self.viewport,
+            &self.atlas,
+            &self.images,
+            &self.sampler,
+        );
+        self.target_groups.clear();
+    }
+
     pub(crate) fn upload(
         &mut self,
         gpu: &GpuCx<'_>,
@@ -1408,18 +1484,8 @@ impl Renderer {
         text: &mut crate::text::Text,
         new: bool,
     ) -> FrameUploads {
-        let image_pages = images.allocated_layers();
-        let image_height = images.height().max(self.images.height());
-        let grew = self.image_pages < image_pages
-            || (image_pages > 0 && self.images.height() < image_height);
-        if grew {
-            let grown = image_texture(gpu.device, image_pages, image_height);
-            // A new renderer's texture holds nothing yet, and one without pages is a placeholder.
-            if !new && self.image_pages > 0 {
-                copy_layers(gpu, &self.images, &grown);
-            }
-            self.images = grown;
-        }
+        let resized = self.fit_images(gpu, images, new);
+        let image_pages = self.image_pages;
         let glyph_pages = text.atlas_layers();
         let glyph_height = text.atlas_height().max(self.atlas.height());
         let glyphs_grew =
@@ -1427,21 +1493,12 @@ impl Renderer {
         if glyphs_grew {
             self.atlas = glyph_texture(gpu.device, glyph_pages, glyph_height);
         }
-        if grew || glyphs_grew {
-            self.group = bind_textures(
-                gpu.device,
-                &self.pipeline,
-                &self.viewport,
-                &self.atlas,
-                &self.images,
-                &self.sampler,
-            );
-            self.image_pages = image_pages;
-            self.target_groups.clear();
+        if resized || glyphs_grew {
+            self.rebind(gpu.device);
         }
         // A replacement texture needs even the clean pages from previous frames.
         text.upload(self, gpu.queue, new || glyphs_grew);
-        let viewport_changed = self.size != size || grew;
+        let viewport_changed = self.size != size;
         if viewport_changed {
             let [w, h] = size;
             amper_client_core::heap_scope!(
@@ -1822,6 +1879,15 @@ impl Images {
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 impl Renderer {
+    pub(crate) fn image_pages(&self) -> u32 {
+        self.image_pages
+    }
+
+    /// Layers the image texture really has.
+    pub(crate) fn image_layers(&self) -> u32 {
+        self.images.depth_or_array_layers()
+    }
+
     pub(crate) fn assert_atlas_heights(&self, height: u32) {
         assert_eq!(self.images.height(), height);
         assert_eq!(self.atlas.height(), height);
@@ -1983,6 +2049,35 @@ mod tests {
             assert_eq!(images.allocate(510, 510).unwrap().page, i / 16);
         }
         assert!(images.allocate(510, 510).is_err());
+    }
+
+    #[test]
+    fn image_pages_go_back_when_half_would_do() -> Result<(), Error> {
+        assert_eq!(image_layers(0, 0), 0);
+        assert_eq!(image_layers(0, 3), 3);
+        assert_eq!(image_layers(3, 8), 8);
+        assert_eq!(image_layers(8, 5), 8);
+        assert_eq!(image_layers(8, 4), 4);
+        assert_eq!(image_layers(8, 0), 1);
+        assert_eq!(image_layers(1, 0), 1);
+
+        // Only pages at the end can go: images keep their place.
+        let mut images = Images::default();
+        let size = [1200, 1200];
+        let rgba = vec![255; (size[0] * size[1] * 4) as usize];
+        for name in ["a", "b", "c", "d"] {
+            images.register(name, size, &rgba)?;
+        }
+        assert_eq!(images.allocated_layers(), 4);
+        images.unregister("c");
+        assert_eq!(images.allocated_layers(), 4);
+        images.unregister("d");
+        assert_eq!(images.allocated_layers(), 2);
+        images.register("b", [8, 8], &[255; 8 * 8 * 4])?;
+        assert_eq!(images.allocated_layers(), 1);
+        images.clear("");
+        assert_eq!(images.allocated_layers(), 0);
+        Ok(())
     }
 
     #[test]
