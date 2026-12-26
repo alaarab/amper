@@ -260,10 +260,14 @@ impl Timelines {
         self.for_each_timeline(|timeline| timeline.elapsed += timeline.scaled_dt(start, end));
     }
 
+    fn rig_slot(&self, rig: RigId) -> Result<usize, usize> {
+        self.rigs.binary_search_by_key(&rig, |&(id, _)| id)
+    }
+
     /// Releases history for a rig that is no longer alive.
     pub fn remove_rig(&mut self, rig: RigId) {
-        if let Some(i) = self.rigs.iter().position(|(id, _)| *id == rig) {
-            self.rigs.swap_remove(i);
+        if let Ok(i) = self.rig_slot(rig) {
+            self.rigs.remove(i);
         }
     }
 
@@ -286,11 +290,7 @@ impl Timelines {
             return self.fixed.get(index);
         }
         if let TimelineId::Rig(rig) = t {
-            return self
-                .rigs
-                .iter()
-                .find(|(id, _)| *id == rig)
-                .map(|(_, timeline)| timeline);
+            return Some(&self.rigs[self.rig_slot(rig).ok()?].1);
         }
         None
     }
@@ -356,9 +356,10 @@ impl Timelines {
         if rig == RigId(u32::MAX) {
             return false;
         }
-        if let Some((_, timeline)) = self.rigs.iter_mut().find(|(id, _)| *id == rig) {
-            return timeline.request(self.start, h, self.limits);
-        }
+        let slot = match self.rig_slot(rig) {
+            Ok(i) => return self.rigs[i].1.request(self.start, h, self.limits),
+            Err(i) => i,
+        };
         if self.rigs.len() == self.rigs.capacity() {
             return false;
         }
@@ -369,7 +370,7 @@ impl Timelines {
         if !timeline.request(self.start, h, self.limits) {
             return false;
         }
-        self.rigs.push((rig, timeline));
+        self.rigs.insert(slot, (rig, timeline));
         true
     }
 }
@@ -383,6 +384,49 @@ impl Default for Timelines {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rig_clocks_stay_sorted_and_independent_after_removal() {
+        let mut clocks = Timelines::new(400);
+        let frame = FrameTime {
+            dt: 1.0 / 32.0,
+            ..Default::default()
+        };
+        let hold = |scale| HitStop {
+            seconds: 2.0 * frame.dt,
+            scale,
+        };
+        let rate = |id: u32| id as f32 / 512.0;
+        clocks.begin(frame);
+        for i in 0..400 {
+            let id = (i * 137) % 400;
+            assert!(clocks.hold(TimelineId::Rig(RigId(id)), hold(rate(id))));
+        }
+        assert!(clocks.rigs.is_sorted_by_key(|&(id, _)| id));
+        assert!(clocks.hold(TimelineId::Rig(RigId(201)), hold(0.0)));
+        assert!(clocks.hold(TimelineId::World, hold(0.5)));
+        clocks.end_frame();
+        clocks.remove_rig(RigId(101));
+        clocks.retain_rigs(|id| !id.0.is_multiple_of(4));
+        assert!(clocks.rigs.is_sorted_by_key(|&(id, _)| id));
+
+        clocks.begin(frame);
+        let check = |clock, scale| {
+            assert_eq!(clocks.scale(clock), scale);
+            assert_eq!(clocks.dt(clock), frame.dt * scale);
+            assert_eq!(clocks.elapsed(clock), f64::from(frame.dt * scale));
+        };
+        check(TimelineId::World, 0.5);
+        for id in 0_u32..400 {
+            let scale = match id {
+                101 => 1.0,
+                201 => 0.0,
+                _ if id.is_multiple_of(4) => 1.0,
+                _ => rate(id),
+            };
+            check(TimelineId::Rig(RigId(id)), scale);
+        }
+    }
 
     #[test]
     fn elapsed_uses_the_display_origin_and_does_not_sum_rounded_deltas() {
