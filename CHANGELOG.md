@@ -32,6 +32,8 @@ change a JSON key.
 
 ### Fixed
 
+- On iOS the on-screen keyboard closes when nothing is being edited any more, also when iOS moved it to the form's
+  other field, refused to close it, or gave it back after a system sheet or a pause.
 - The last state and the last events of a match now reach every player, also between two snapshots or after packet
   loss.
 - A recovery keyframe no longer makes other players' objects vanish for a moment.

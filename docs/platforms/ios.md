@@ -72,6 +72,10 @@ indicator's. A screen whose content is taller than what is left above the
 keyboard keeps its focused field visible only if the field sits in that space,
 so keep sign-in and chat forms short.
 
+The keyboard stays only while a game field is being edited. When the field's
+screen goes, or iOS gives the keyboard back after a system sheet or a pause,
+the client closes it on the next frame, and tries again if iOS refuses.
+
 ## Paste and password AutoFill
 
 While a game field is edited, a UIKit text field with clear text and caret

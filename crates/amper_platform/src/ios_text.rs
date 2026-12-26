@@ -136,9 +136,8 @@ pub struct TextFields {
     last: [Retained<NSString>; 2],
     read: String,
     frames: [Option<Rect>; 2],
-    shown: bool,
     /// The first field took the keyboard and nothing here has dropped it.
-    holds_keyboard: bool,
+    took_keyboard: bool,
 }
 
 impl TextFields {
@@ -177,8 +176,7 @@ impl TextFields {
                 last: [NSString::new(), NSString::new()],
                 read: String::new(),
                 frames: [None; 2],
-                shown: false,
-                holds_keyboard: false,
+                took_keyboard: false,
             })
         }
     }
@@ -210,19 +208,38 @@ impl TextFields {
         self.frames = [None; 2];
         self.place(field.rect, partner.map(|partner| partner.rect));
         // SAFETY: as above.
-        self.holds_keyboard = unsafe { msg_send![&*self.fields[0], becomeFirstResponder] };
-        self.shown = true;
+        self.took_keyboard = unsafe { msg_send![&*self.fields[0], becomeFirstResponder] };
     }
 
-    /// Empties and hides both fields and drops the keyboard.
+    /// The fields, then winit's view, which shows a keyboard too when UIKit makes it the
+    /// first responder.
+    fn responders(&self) -> [&AnyObject; 3] {
+        [&self.fields[0], &self.fields[1], &self.view]
+    }
+
+    /// Whether one of the fields or winit's view has the keyboard.
+    pub fn holds_keyboard(&self) -> bool {
+        // SAFETY: UIResponder calls on live views on the main thread.
+        self.responders()
+            .into_iter()
+            .any(|view| unsafe { msg_send![view, isFirstResponder] })
+    }
+
+    /// Empties and hides both fields and drops the keyboard, whichever of them has it.
+    /// UIKit may refuse; `holds_keyboard` tells.
     pub fn blur(&mut self) {
-        self.holds_keyboard = false;
-        if !std::mem::take(&mut self.shown) {
-            return;
-        }
-        // SAFETY: live UITextFields on the main thread.
+        self.took_keyboard = false;
+        // SAFETY: live views on the main thread.
         unsafe {
-            let _: bool = msg_send![&*self.fields[0], resignFirstResponder];
+            for view in self.responders() {
+                let holds: bool = msg_send![view, isFirstResponder];
+                if holds {
+                    let dropped: bool = msg_send![view, resignFirstResponder];
+                    if !dropped {
+                        let _: bool = msg_send![view, endEditing: true];
+                    }
+                }
+            }
             for field in &self.fields {
                 let _: () = msg_send![&**field, setHidden: true];
             }
@@ -354,10 +371,9 @@ impl TextFields {
     /// Whether the player closed the keyboard since `focus`, such as with iPad's hide key.
     pub fn dismissed(&mut self) -> bool {
         // SAFETY: a UIResponder call on a live UITextField on the main thread.
-        let closed =
-            self.holds_keyboard && !unsafe { msg_send![&*self.fields[0], isFirstResponder] };
-        self.holds_keyboard &= !closed;
-        closed
+        let has_it: bool = unsafe { msg_send![&*self.fields[0], isFirstResponder] };
+        // The keyboard may also come up after `focus` was told no.
+        std::mem::replace(&mut self.took_keyboard, has_it) && !has_it
     }
 
     /// Whether an input method is composing text it has not committed.
@@ -374,8 +390,8 @@ impl Drop for TextFields {
     fn drop(&mut self) {
         // SAFETY: live UITextFields on the main thread.
         unsafe {
-            let _: bool = msg_send![&*self.fields[0], resignFirstResponder];
             for field in &self.fields {
+                let _: bool = msg_send![&**field, resignFirstResponder];
                 let _: () = msg_send![&**field, setDelegate: std::ptr::null::<AnyObject>()];
                 let _: () = msg_send![&**field, removeFromSuperview];
             }
