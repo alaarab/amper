@@ -18,7 +18,9 @@
    budgets take longer to settle. Adjust **Gain** for indirect brightness.
 6. Add a **GI Box** for a thin partition if light leaks through. Give it
    thickness and match the visible surface. Up to 24 axis-aligned boxes
-   can block interpolation between a surface and a probe. Two 16³
+   can block interpolation between a surface and a probe. Boxes past
+   the 24th are left out, as are those without thickness, and the log
+   says so once. Two 16³
    visibility grids reject paths across intervening mesh cells. The
    inner grid uses full voxel resolution. The outer grid uses half.
    Two surfaces in one cell can still leak.

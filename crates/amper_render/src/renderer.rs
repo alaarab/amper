@@ -264,6 +264,8 @@ const STREAM_UPLOAD_BUDGET: usize = 4 << 20;
 pub struct Renderer {
     manual_scale: Option<f32>,
     gi: [Option<crate::gi::Gi>; 2],
+    /// Whether a refused volume and refused boxes were logged.
+    gi_warned: [bool; 2],
     #[cfg(all(debug_assertions, feature = "dev", not(target_arch = "wasm32")))]
     live_textures: Vec<(std::path::PathBuf, crate::TextureSource, TextureView)>,
     format: GeometryFormat,
@@ -1633,6 +1635,7 @@ impl Renderer {
             warned_worlds: BTreeSet::new(),
             layouts,
             gi: [None, None],
+            gi_warned: [false; 2],
             uniforms,
             bake_atlases: Vec::new(),
             frame_groups,
@@ -3727,20 +3730,43 @@ impl Renderer {
                 (self.uniforms.frame_offset(0) + std::mem::offset_of!(Uniforms, gi)) as u64,
             );
         }
-        for (slot, settings) in crate::gi::grids(frame.scene).into_iter().enumerate() {
-            if let Some((volume, debug)) = settings.filter(|(v, _)| v.budget_us > 0) {
+        // Scene input the grids cannot use is left out. It must not end the frame.
+        let grids = crate::gi::grids(frame.scene);
+        let solids = crate::gi::usable_solids(&frame.scene.gi_solids);
+        let left_out = frame.scene.gi_solids.len() - solids.len();
+        if grids[0].is_some() && left_out > 0 && !std::mem::replace(&mut self.gi_warned[1], true) {
+            log::warn!(
+                "{left_out} GI boxes are left out: expected up to {} finite ones with positive \
+                 extents and linear albedo in 0..1",
+                crate::gi::MAX_SOLIDS
+            );
+        }
+        for (slot, settings) in grids.into_iter().enumerate() {
+            if let Some((wanted, debug)) = settings.filter(|(v, _)| v.budget_us > 0) {
+                let mut capture = frame.scene.gi_capture.as_ref().filter(|_| slot == 0);
+                if let Err(error) = wanted.validate() {
+                    if !std::mem::replace(&mut self.gi_warned[0], true) {
+                        log::warn!("{error}, the last valid one stays: {wanted:?}");
+                    }
+                    // A bake of another region than the one asked for would mislead.
+                    if let Some(request) = capture.take() {
+                        let _ = request.set(Err(error));
+                    }
+                }
+                let before = self.gi[slot].as_ref().map(|gi| gi.volume);
+                let Some(volume) = crate::gi::usable_volume(wanted, before) else {
+                    continue;
+                };
                 let high_gi = preset == Preset::High;
                 if self.gi[slot].is_none() {
-                    self.gi[slot] =
-                        crate::gi::Gi::new(gpu, preset, volume, &frame.scene.gi_solids)?;
+                    self.gi[slot] = crate::gi::Gi::new(gpu, preset, volume, &solids)?;
                 }
                 if let Some(gi) = &mut self.gi[slot] {
-                    volume.validate()?;
                     gi.secondary = slot == 1;
                     gi.far = slot == 1 && frame.scene.gi_secondary.is_none();
                     gi.volume = volume;
                     // Explicit bakes cover every slot even at the smallest live budget.
-                    if slot == 0 && frame.scene.gi_capture.is_some() {
+                    if capture.is_some() {
                         gi.volume.budget_us = u32::MAX;
                     }
                     gi.sky = frame.scene.gi_sky;
@@ -3749,7 +3775,7 @@ impl Renderer {
                         0 => 32,
                         r => r,
                     };
-                    gi.set_solids(&frame.scene.gi_solids)?;
+                    gi.set_solids(&solids)?;
                     gi.debug = debug;
                     gi.sync(frame.scene, assets, gi_view.eye, gpu.queue);
                     // Match the selected order of the cone and penumbra uniforms.
@@ -3774,14 +3800,10 @@ impl Renderer {
                             + std::mem::offset_of!(Uniforms, gi)
                             + slot * crate::gi::WORDS * 16) as u64,
                     );
-                    if slot == 0
-                        && let Some(request) = &frame.scene.gi_capture
-                    {
+                    if let Some(request) = capture {
                         gi.capture(gpu.device, encoder, request.clone());
                     }
-                } else if slot == 0
-                    && let Some(request) = &frame.scene.gi_capture
-                {
+                } else if let Some(request) = capture {
                     let _ = request.set(Err("Bake on a compute-capable preview".into()));
                 }
             } else {

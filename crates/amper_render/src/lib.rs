@@ -502,7 +502,8 @@ pub struct Scene {
     pub gi_rays: u32,
     /// Enable open-world GI volume placement.
     pub gi_open_world: bool,
-    /// Box blockers for indirect lighting, limited to [`gi::MAX_SOLIDS`] per frame.
+    /// Box blockers for indirect lighting. The first [`gi::MAX_SOLIDS`] valid ones are used. The
+    /// others are left out, and the log says so once.
     pub gi_solids: Vec<gi::Solid>,
     /// Normalized scene edges (left, top, right, bottom). UI stays full screen.
     pub viewport_clip: Option<[f32; 4]>,
