@@ -35,6 +35,8 @@ change a JSON key.
 - A phone draws a still menu at 30 frames per second instead of 60, to save battery and heat. The first touch, key or
   change on the screen brings the full rate back at once. It never happens in a match, while a scene, target or effect
   is drawn, while a text field is edited, while a controller is in use or while something loads.
+- A program that calls `Renderer::encode` or `encode_with_targets` itself has to submit every encoder that comes back
+  without an error, because later frames keep the lamp shadows in it. The client shell already does.
 
 ### Fixed
 

@@ -42,8 +42,10 @@
 ## Keep still lamps cheap
 
 A face is drawn again only when something in it changed: the place or range of
-the lamp, or an object that joined, left, moved or changed its shape. Colour and
-brightness of a lamp cost nothing here. A face with one of these objects in
+the lamp, or an object that joined, left, moved or changed its shape. An object also
+changes its shape when the camera picks another detail level for it. Colour and
+brightness of a lamp cost nothing here as long as the lamp keeps its tiles. A
+brighter lamp can take the tiles of another one. A face with one of these objects in
 reach is drawn in every frame: skinned characters, instance groups, cutout
 materials, and materials whose shadow pass has a fragment stage, its own vertex
 stage or a shader graph that moves vertices. Finding out what changed still

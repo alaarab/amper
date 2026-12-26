@@ -3025,6 +3025,8 @@ impl Renderer {
     /// sized and uploaded once. Independently encoded targets use [`encode_target`](Self::encode_target)
     /// and their own palette storage.
     ///
+    /// The caller submits the encoder: later frames keep the lamp shadows it draws.
+    ///
     /// A renderer encodes at most one main view per queue submission: calling this again
     /// before submitting overwrites shared GPU inputs such as frame uniforms and palettes.
     pub fn encode_with_targets<'a>(
@@ -3337,6 +3339,8 @@ impl Renderer {
         self.timings = timings;
         self.ao_previous = ao_previous;
         self.local.owners = shadow_owners;
+        // The synthetic scene may have drawn over the tiles.
+        self.local_marks = [None; 12];
         (
             self.frame_stats,
             self.counted_pipelines,
@@ -3363,8 +3367,9 @@ impl Renderer {
         })
     }
 
-    /// Encodes the complete scene and final overlay. The caller submits the encoder: later frames
-    /// keep the lamp shadows it draws.
+    /// Encodes the complete scene and final overlay.
+    ///
+    /// The caller submits the encoder: later frames keep the lamp shadows it draws.
     ///
     /// A renderer encodes at most one main view per queue submission: calling this again
     /// before submitting overwrites shared GPU inputs such as frame uniforms and palettes.
@@ -3906,6 +3911,7 @@ impl Renderer {
                 if let Some(clear) = clear {
                     pass.set_pipeline(clear);
                     pass.draw(0..3, 0..1);
+                    total_draws += 1;
                 }
                 pass.set_bind_group(0, &self.frame_groups[5 + i], &[]);
                 total_draws += self.draw_cascade(gpu.cache, &mut pass, view);
