@@ -55,8 +55,10 @@ Glow radius and shadow softness each take 0 to 16 reference pixels. A radius of 
 Omit `softness` or set it to zero for a hard shadow.
 An outline adds eight quads per visible glyph. All eight share the same glyph tile.
 An unchanged run keeps its tiles across frames. Drawing it keeps their atlas pages in use.
-When a new letter finds no room, the next frames empty one page each before they draw, so it can appear up to three
-frames late. Only text that needs more than all pages at once stays without some letters.
+When a letter finds no room, the next three frames each empty one page before drawing, stopping as soon as all
+letters fit. If letters are still missing, the space needed by distinct visible glyphs determines when to try
+again. When they look likely to fit, rounds start 16 frames apart. The gap doubles after each unsuccessful retry
+up to 256 frames. Larger sets wait the full 256 frames. Once all letters fit, the gap resets to 16 frames.
 
 ## Loading a screen
 
@@ -455,9 +457,12 @@ The font supplies the actual alternates. A nonempty map shapes the whole string,
 For counters that only need steady widths, leave features out to keep the numeric fast path.
 
 Floating numbers take their face, size, weight, colour and effects from the named token.
-They still follow the submitted scale and fade. Any scale is fine: the digits are made in steps of 1.25 and the quads
-shrink to the size in between. Calling `WorldUi::set_number_style` takes
-priority and selects just the family, keeping the usual 42-pixel size and submitted colour.
+They follow the submitted scale and fade. The digits are made in steps of 1.25 and the quads shrink to the size
+in between. Letter spacing follows the requested scale even when the font stays at its minimum size. If the
+combined scale or spacing overflows, spacing and effects use the scale of the clamped font instead. If the
+spacing still overflows, the digits use their usual advance without extra spacing.
+Calling `WorldUi::set_number_style` takes priority and selects just the family, keeping the usual 42-pixel size
+and submitted colour.
 
 `hello_window` includes Inter with the example and ships its SIL Open Font License next to it. A game needs a
 font file before any text can be laid out; that is why the constructor loads one first.

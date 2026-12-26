@@ -21,6 +21,8 @@ const SDF: &[u8] = b"0123456789+-%k";
 const SPREAD: u32 = 8;
 /// Frames between two attempts to make room for text that needs more than all pages.
 const CROWDED_PAUSE: u32 = 256;
+/// Initial gap between rounds when the visible glyphs look small enough to fit.
+const CROWDED_CHANGE: u32 = 16;
 /// ASCII glyphs rasterised per frame for sizes first laid out after load.
 const WARM_PER_FRAME: usize = 48;
 /// Sizes waiting to be warmed. A resize or a UI-scale drag passes through many sizes; the
@@ -110,6 +112,11 @@ impl Page {
     }
 }
 
+struct MissingGlyph {
+    size: [u32; 2],
+    requested: u64,
+}
+
 #[derive(Default)]
 struct Atlas {
     pages: [Page; GLYPH_PAGES as usize],
@@ -119,10 +126,14 @@ struct Atlas {
     frame: u64,
     generation: u64,
     retry_next_frame: bool,
-    /// Frames in a row that had no room for a glyph.
+    /// Frames since the start of this round, zero outside crowding.
     crowded: u32,
+    gap: u32,
+    /// Padded areas of distinct tiles drawn this frame while crowded. Failed placements
+    /// already have their own set in `missing`.
+    visible: IdMap<(CacheKey, u32), u32, rustc_hash::FxBuildHasher>,
     /// The size of each glyph that found no room, so that it is not rasterised in every frame.
-    missing: IdMap<(CacheKey, u32), [u32; 2], rustc_hash::FxBuildHasher>,
+    missing: IdMap<(CacheKey, u32), MissingGlyph, rustc_hash::FxBuildHasher>,
     /// The size of the last area that found no room.
     refused: [u32; 2],
     /// Set while glyphs are prepared that no text shows yet: they take only spare room.
@@ -155,26 +166,70 @@ impl Atlas {
         self.reset_page(i);
     }
 
-    /// Empties a page before anything is drawn, after a frame in which a glyph found no room.
-    /// Text that stays on screen pins its pages before the new text asks, so without this a page
-    /// with one visible glyph would keep its dead ones for good. Three frames empty all pages. If
-    /// the glyphs on screen need more than that, the next attempt waits.
+    fn note_tile(&mut self, glyph: (CacheKey, u32), tile: Tile) {
+        if self.crowded != 0 {
+            // Colour and distance fields stack their planes with two rows between them.
+            let height = if tile.channels == 1 {
+                tile.region.h
+            } else {
+                (tile.region.h + 2) * u32::from(tile.channels)
+            };
+            self.visible
+                .insert(glyph, (tile.region.w + 2) * (height + 2));
+        }
+    }
+
+    fn cached(&mut self, glyph: (CacheKey, u32)) -> Option<Option<Tile>> {
+        let cached = *self.glyphs.get(&glyph)?;
+        if let Some(tile) = cached {
+            self.pages[tile.page as usize].used = self.frame;
+            self.note_tile(glyph, tile);
+        }
+        Some(cached)
+    }
+
+    /// Called after discarding failures that were not requested again.
+    fn visible_area(&self) -> u64 {
+        let found = self.visible.values().map(|&area| u64::from(area));
+        let missing = self.missing.values().map(|glyph| {
+            let [w, h] = glyph.size;
+            u64::from((w + 2) * (h + 2))
+        });
+        found.chain(missing).sum()
+    }
+
+    /// A single visible glyph can pin a page of obsolete tiles. Give each evictable page
+    /// one turn before waiting for another round.
     fn make_room(&mut self) {
-        if self.crowded % CROWDED_PAUSE < GLYPH_PAGES - 1
+        // Shelf leaves the tail of each row unused and raises it to its tallest tile.
+        // Allow a quarter for these gaps, equivalent to losing one tile per four across.
+        const ROOM: u64 = ((GLYPH_PAGES - 1) * GLYPH_SIDE * GLYPH_SIDE * 3 / 4) as u64;
+        if self.crowded == 0 {
+            self.gap = CROWDED_CHANGE;
+        } else if self.crowded >= CROWDED_PAUSE
+            || (self.crowded >= self.gap && self.visible_area() <= ROOM)
+        {
+            self.crowded = 0;
+            self.gap = (self.gap * 2).min(CROWDED_PAUSE);
+        }
+        self.visible.clear();
+        if self.crowded < GLYPH_PAGES - 1
             && let Some(i) = self.oldest()
         {
             self.evict(i);
         }
-        self.crowded = self.crowded.wrapping_add(1);
+        self.crowded += 1;
         self.generation = self.generation.wrapping_add(1);
     }
 
     /// Whether a glyph that found no room before finds none now either. It is asked for again in
     /// the next frame.
     fn still_missing(&mut self, glyph: &(CacheKey, u32)) -> bool {
-        let Some(&[width, height]) = self.missing.get(glyph) else {
+        let Some(missing) = self.missing.get_mut(glyph) else {
             return false;
         };
+        missing.requested = self.frame;
+        let [width, height] = missing.size;
         let room = self.oldest().is_some()
             || self.pages[..self.pages.len() - 1]
                 .iter()
@@ -186,10 +241,18 @@ impl Atlas {
     /// Keeps the tile of a glyph, or its size if it found no room. One that is larger than a page
     /// never finds any.
     fn keep(&mut self, glyph: (CacheKey, u32), tile: Option<Tile>) -> Option<Tile> {
-        if tile.is_some() {
+        if let Some(placed) = tile {
+            self.missing.swap_remove(&glyph);
             self.glyphs.insert(glyph, tile);
+            self.note_tile(glyph, placed);
         } else if self.refused.iter().all(|&side| side <= GLYPH_SIDE - 2) {
-            self.missing.insert(glyph, self.refused);
+            self.missing.insert(
+                glyph,
+                MissingGlyph {
+                    size: self.refused,
+                    requested: self.frame,
+                },
+            );
         }
         tile
     }
@@ -740,6 +803,7 @@ impl Text {
             .sum::<usize>()
             + map_entry_bytes(&self.atlas.glyphs)
             + map_entry_bytes(&self.atlas.missing)
+            + map_entry_bytes(&self.atlas.visible)
     }
 
     pub(crate) fn cpu_font_bytes(&self) -> usize {
@@ -925,12 +989,20 @@ impl Text {
     }
 
     pub(crate) fn begin(&mut self) {
-        self.atlas.frame = self.atlas.frame.wrapping_add(1);
+        let previous = self.atlas.frame;
+        self.atlas.frame = previous.wrapping_add(1);
         if std::mem::take(&mut self.atlas.retry_next_frame) {
+            self.atlas
+                .missing
+                .retain(|_, glyph| glyph.requested == previous);
             // The room is for text on screen, so no glyphs are prepared.
             self.atlas.make_room();
         } else {
-            self.atlas.crowded = 0;
+            if self.atlas.crowded != 0 {
+                self.atlas.crowded = 0;
+                self.atlas.gap = CROWDED_CHANGE;
+                self.atlas.visible.clear();
+            }
             self.atlas.missing.clear();
             self.warm_glyphs(WARM_PER_FRAME);
         }
@@ -1118,12 +1190,23 @@ impl Text {
         text: &str,
         run: &mut Run,
     ) {
-        let px = TextSize::new(
-            self.font_pixels(style, scale),
-            f32::from_bits(style.line_height_bits),
-        );
-        let width = width.map(|w| w.round().max(1.0));
+        let font = self.font_pixels(style, scale);
         let spacing = run.spacing(style) * scale;
+        self.layout_pixels(index, style, (font, spacing), width, text, run);
+    }
+
+    /// Lay out a run with independently scaled font size and letter spacing in pixels.
+    pub(crate) fn layout_pixels(
+        &mut self,
+        index: usize,
+        style: &FontStyle,
+        (font, spacing): (u16, f32),
+        width: Option<f32>,
+        text: &str,
+        run: &mut Run,
+    ) {
+        let px = TextSize::new(font, f32::from_bits(style.line_height_bits));
+        let width = width.map(|w| w.round().max(1.0));
         let key = (
             index,
             px,
@@ -1483,7 +1566,14 @@ impl Text {
             })
     }
 
-    fn msdf(&mut self, mut key: CacheKey, em: u16) -> Option<Tile> {
+    fn msdf_key(mut key: CacheKey, em: u16) -> (CacheKey, u32) {
+        key.font_size_bits = f32::from(em).to_bits();
+        key.x_bin = cosmic_text::SubpixelBin::Zero;
+        key.y_bin = cosmic_text::SubpixelBin::Zero;
+        (key, u32::MAX)
+    }
+
+    fn msdf(&mut self, key: CacheKey, em: u16) -> Option<Tile> {
         #[cfg(test)]
         {
             self.tile_lookups += 1;
@@ -1491,12 +1581,9 @@ impl Text {
         let scale = f32::from_bits(key.font_size_bits) / f32::from(em);
         // One field serves every position, so the fraction of a pixel moves the quad instead.
         let fraction = Vec2::new(key.x_bin.as_float(), key.y_bin.as_float());
-        key.font_size_bits = f32::from(em).to_bits();
-        key.x_bin = cosmic_text::SubpixelBin::Zero;
-        key.y_bin = cosmic_text::SubpixelBin::Zero;
-        let cache = (key, u32::MAX);
-        let tile = if let Some(cached) = self.atlas.glyphs.get(&cache) {
-            (*cached)?
+        let cache = Self::msdf_key(key, em);
+        let tile = if let Some(cached) = self.atlas.cached(cache) {
+            cached?
         } else if self.other_weight(key) {
             self.atlas.glyphs.insert(cache, None);
             return None;
@@ -1532,7 +1619,6 @@ impl Text {
             };
             self.atlas.keep(cache, tile)?
         };
-        self.atlas.pages[tile.page as usize].used = self.atlas.frame;
         Some(Tile {
             scale,
             offset: tile.offset + fraction / scale,
@@ -1546,10 +1632,8 @@ impl Text {
             self.tile_lookups += 1;
         }
         let cache = (key, spread);
-        if let Some(tile) = self.atlas.glyphs.get(&cache).copied() {
-            let tile = tile?;
-            self.atlas.pages[tile.page as usize].used = self.atlas.frame;
-            return Some(tile);
+        if let Some(tile) = self.atlas.cached(cache) {
+            return tile;
         }
         if self.atlas.still_missing(&cache) {
             return None;
@@ -1617,6 +1701,18 @@ impl Text {
             for (page, used) in self.atlas.pages.iter_mut().zip(resolved.pages) {
                 if used {
                     page.used = self.atlas.frame;
+                }
+            }
+            if self.atlas.crowded != 0 {
+                for glyph in &run.glyphs {
+                    if let Some(tile) = glyph.tile {
+                        let cache = if tile.channels == 3 {
+                            Self::msdf_key(glyph.key, em)
+                        } else {
+                            (glyph.key, 0)
+                        };
+                        self.atlas.note_tile(cache, tile);
+                    }
                 }
             }
             return;
@@ -1722,9 +1818,7 @@ impl Text {
         }
     }
 
-    /// The run was laid out at `scale`. Motion scales its quads about the origin. A `resized` run
-    /// stands at another size than its own, so its face comes from distance fields even without
-    /// effects: their edges stay sharp.
+    /// Motion scales the face and its effects together about the origin.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn draw_label_effects(
         &mut self,
@@ -1734,11 +1828,10 @@ impl Text {
         motion: f32,
         colour: Rgba,
         effects: LabelEffects,
-        resized: bool,
         paint: &mut Paint,
     ) {
         let effects = effects.layers();
-        if !resized && effects.clone().next().is_none() {
+        if effects.clone().next().is_none() {
             self.draw(run, origin, motion, colour, paint);
             return;
         }
@@ -2214,19 +2307,24 @@ mod tests {
         run
     }
 
-    #[test]
-    fn new_letters_find_room_while_old_ones_stay_on_every_page() {
-        let mut text = inter();
-        text.begin();
-        // Each page is full, and one of its letters stays on screen.
-        let mut old: Vec<_> = ["A", "B", "C"].map(|c| letter(&mut text, c)).into();
+    fn pin_full_pages(text: &mut Text, old: &mut [Run]) {
         for (page, run) in old.iter_mut().enumerate() {
             text.resolve(run, 0);
             assert_eq!(run.glyphs[0].tile.unwrap().page as usize, page);
             let shelf = &mut text.atlas.pages[page].shelf;
-            let rest = GLYPH_SIDE - shelf.occupied()[1] - 2;
-            shelf.place(GLYPH_SIDE - 2, rest, GLYPH_SIDE).unwrap();
+            if shelf.occupied()[1] < GLYPH_SIDE {
+                let rest = GLYPH_SIDE - shelf.occupied()[1] - 2;
+                shelf.place(GLYPH_SIDE - 2, rest, GLYPH_SIDE).unwrap();
+            }
         }
+    }
+
+    #[test]
+    fn new_letters_find_room_while_old_ones_stay_on_every_page() {
+        let mut text = inter();
+        text.begin();
+        let mut old = ["A", "B", "C"].map(|c| letter(&mut text, c));
+        pin_full_pages(&mut text, &mut old);
         let mut new = letter(&mut text, "D");
         text.resolve(&mut new, 0);
         assert!(new.glyphs[0].tile.is_none());
@@ -2246,11 +2344,242 @@ mod tests {
     }
 
     #[test]
+    fn a_new_letter_that_fits_gets_room_during_the_crowding_pause() {
+        let mut text = inter();
+        text.begin();
+        let mut old = ["A", "B", "C"].map(|c| letter(&mut text, c));
+        let mut missing = letter(&mut text, "D");
+        for _ in 0..GLYPH_PAGES {
+            pin_full_pages(&mut text, &mut old);
+            text.resolve(&mut missing, 0);
+            assert!(missing.glyphs[0].tile.is_none());
+            text.begin();
+        }
+        // A single letter pins each full page. Only the last request changes.
+        let mut new = letter(&mut text, "E");
+        for (page, run) in old.iter_mut().enumerate() {
+            text.resolve(run, 0);
+            assert_eq!(run.glyphs[0].tile.unwrap().page as usize, page);
+        }
+        text.resolve(&mut new, 0);
+        assert!(new.glyphs[0].tile.is_none());
+        for _ in 0..CROWDED_CHANGE {
+            text.begin();
+            for run in &mut old {
+                text.resolve(run, 0);
+                assert!(run.glyphs[0].tile.is_some());
+            }
+            text.resolve(&mut new, 0);
+        }
+        assert!(new.glyphs[0].tile.is_some());
+    }
+
+    // Four padded tiles across and four down, on either page size.
+    fn squares(text: &mut Text) -> impl Fn(&mut Atlas, u16) -> bool + use<> {
+        let mut key = letter(text, "A").glyphs[0].key;
+        key.font_size_bits = 512f32.to_bits();
+        key.x_bin = cosmic_text::SubpixelBin::Zero;
+        key.y_bin = cosmic_text::SubpixelBin::Zero;
+        let side = GLYPH_SIDE / 4 - 2;
+        let pixels = vec![255; (side * side) as usize];
+        move |atlas: &mut Atlas, glyph_id| {
+            let mut glyph = key;
+            glyph.glyph_id = glyph_id;
+            let cache = (glyph, 0);
+            if let Some(tile) = atlas.cached(cache) {
+                return tile.is_some();
+            }
+            if atlas.still_missing(&cache) {
+                return false;
+            }
+            let tile = atlas.add(side, side, Vec2::ZERO, &pixels, false);
+            atlas.keep(cache, tile).is_some()
+        }
+    }
+
+    #[test]
+    fn fewer_letters_during_eviction_free_a_page_on_the_next_round() {
+        let mut text = inter();
+        text.begin();
+        let draw = squares(&mut text);
+        for _ in 0..2 {
+            for id in 1..=49 {
+                assert_eq!(draw(&mut text.atlas, id), id != 49);
+            }
+            text.begin();
+        }
+        // The first page was refilled before letters 2 through 16 disappeared.
+        // Letter 1 still pins it while the other two pages take their turns.
+        let mut shown = false;
+        for frame in 1..=CROWDED_CHANGE + 3 {
+            assert!(draw(&mut text.atlas, 1));
+            for id in 17..=48 {
+                assert!(draw(&mut text.atlas, id));
+            }
+            shown = draw(&mut text.atlas, 49);
+            if frame <= 2 {
+                assert!(!shown);
+                assert_eq!(
+                    text.atlas.visible_area(),
+                    34 * u64::from(GLYPH_SIDE / 4).pow(2)
+                );
+            }
+            text.begin();
+        }
+        assert!(shown);
+        assert_eq!(text.atlas.crowded, 0);
+    }
+
+    #[test]
+    fn copies_of_one_letter_take_less_room_than_three_distinct_letters() {
+        let mut text = inter();
+        text.begin();
+        let draw = squares(&mut text);
+        for _ in 0..2 {
+            for id in 1..=49 {
+                assert_eq!(draw(&mut text.atlas, id), id != 49);
+            }
+            text.begin();
+        }
+        let area = u64::from(GLYPH_SIDE / 4).pow(2);
+        for _ in 1..CROWDED_CHANGE {
+            for id in (1..=5).chain(17..=49) {
+                assert_eq!(draw(&mut text.atlas, id), id != 49);
+            }
+            assert_eq!(text.atlas.visible_area(), 38 * area);
+            text.begin();
+        }
+        for id in [1, 2, 4, 4, 4].into_iter().chain(17..=49) {
+            assert_eq!(draw(&mut text.atlas, id), id != 49);
+        }
+        assert_eq!(text.atlas.visible_area(), 36 * area);
+        text.begin();
+        for id in [1, 2, 4].into_iter().chain(17..=49) {
+            assert!(draw(&mut text.atlas, id));
+        }
+    }
+
+    #[test]
+    fn a_cached_run_counts_once_in_either_draw_order() {
+        let mut text = inter();
+        text.begin();
+        let mut run = Run::default();
+        let mut draw = |text: &mut Text, index| {
+            let style = FontStyle {
+                size: [22, 40][index],
+                ..Default::default()
+            };
+            text.layout(index, &style, 1., None, "A", &mut run);
+            text.resolve(&mut run, 0);
+        };
+        draw(&mut text, 0);
+        assert_eq!(text.atlas.visible.capacity(), 0);
+        text.atlas.crowded = 1;
+        text.tile_lookups = 0;
+        for index in [0, 0, 1] {
+            draw(&mut text, index);
+        }
+        assert_eq!(text.tile_lookups, 1);
+        assert_eq!(text.atlas.visible.len(), 2);
+        let area = text.atlas.visible_area();
+        text.atlas.visible.clear();
+        text.tile_lookups = 0;
+        for index in [0, 1, 0] {
+            draw(&mut text, index);
+        }
+        assert_eq!(text.tile_lookups, 3);
+        assert_eq!(text.atlas.visible.len(), 2);
+        assert_eq!(text.atlas.visible_area(), area);
+    }
+
+    #[test]
+    fn a_cached_distance_field_counts_all_three_planes_once() {
+        let mut text = inter();
+        text.begin();
+        let mut run = letter(&mut text, "11");
+        text.atlas.crowded = 1;
+        text.resolve(&mut run, 32);
+        let tile = run.glyphs[0].tile.unwrap();
+        assert_eq!(tile.channels, 3);
+        let area = u64::from((tile.region.w + 2) * ((tile.region.h + 2) * 3 + 2));
+        assert_eq!(text.atlas.visible_area(), area);
+        text.resolve(&mut run, 32);
+        assert_eq!(text.atlas.visible_area(), area);
+    }
+
+    #[test]
+    fn letters_that_change_every_frame_do_not_empty_pages_every_frame() {
+        let mut text = inter();
+        text.begin();
+        let draw = squares(&mut text);
+        let mut emptied = 0;
+        for frame in 0..CROWDED_PAUSE {
+            for id in 1..=48 {
+                assert!(draw(&mut text.atlas, id));
+            }
+            assert!(!draw(&mut text.atlas, 49 + frame as u16));
+            let before = text.atlas.pages.each_ref().map(|page| page.emptied);
+            text.begin();
+            emptied += u32::from(before != text.atlas.pages.each_ref().map(|page| page.emptied));
+        }
+        assert_eq!(emptied, 3);
+    }
+
+    #[test]
+    fn unsuccessful_rounds_double_the_gap_until_every_letter_fits() {
+        let mut text = inter();
+        text.begin();
+        let mut run = letter(&mut text, "A");
+        for gap in [16, 32, 64, 128, 256, 256] {
+            for frame in 0..gap {
+                // Even a small set can fail to pack. Leave no usable shelf space.
+                fill_coverage_pages(&mut text.atlas);
+                text.resolve(&mut run, 0);
+                assert!(run.glyphs[0].tile.is_none());
+                let before = text.atlas.pages.each_ref().map(|page| page.emptied);
+                text.begin();
+                let after = text.atlas.pages.each_ref().map(|page| page.emptied);
+                assert_eq!(before != after, frame < 3, "gap {gap}, frame {frame}");
+                assert_eq!(text.atlas.gap, gap);
+            }
+        }
+        text.resolve(&mut run, 0);
+        assert!(run.glyphs[0].tile.is_some());
+        text.begin();
+        assert_eq!(text.atlas.gap, CROWDED_CHANGE);
+        assert_eq!(text.atlas.crowded, 0);
+        assert!(text.atlas.visible.is_empty());
+    }
+
+    #[test]
+    fn missing_letters_are_forgotten_when_gone_or_placed() {
+        let mut text = inter();
+        text.begin();
+        let mut kept = letter(&mut text, "A");
+        for c in ["B", "C", "D", "E", "F"] {
+            let mut other = letter(&mut text, c);
+            fill_coverage_pages(&mut text.atlas);
+            text.resolve(&mut kept, 0);
+            text.resolve(&mut other, 0);
+            assert!(text.atlas.missing.len() <= 3);
+            text.begin();
+            assert_eq!(text.atlas.missing.len(), 2);
+        }
+        assert_eq!(text.rasterised, 6);
+        text.resolve(&mut kept, 0);
+        assert!(kept.glyphs[0].tile.is_some());
+        assert!(!text.atlas.missing.contains_key(&(kept.glyphs[0].key, 0)));
+    }
+
+    #[test]
     fn text_that_needs_more_than_all_pages_is_not_made_again_every_frame() {
         let mut text = inter();
         text.begin();
         let mut run = letter(&mut text, "A");
-        fill_coverage_pages(&mut text.atlas);
+        let draw = squares(&mut text);
+        for id in 1..=48 {
+            assert!(draw(&mut text.atlas, id));
+        }
         text.resolve(&mut run, 0);
         assert_eq!(text.rasterised, 1);
         let mut emptied = 0;
@@ -2262,7 +2591,9 @@ mod tests {
                 .filter(|page| page.shelf.occupied() == [0; 2])
                 .count();
             // The text drawn first fills every page again.
-            fill_coverage_pages(&mut text.atlas);
+            for id in 1..=48 {
+                assert!(draw(&mut text.atlas, id));
+            }
             text.resolve(&mut run, 0);
             assert!(run.glyphs[0].tile.is_none());
         }

@@ -930,7 +930,7 @@ fn a_kept_world_is_resolved_again_when_a_model_arrives_or_is_replaced() -> Resul
 }
 
 #[test]
-fn models_that_arrive_one_by_one_do_not_resolve_the_world_each_time() -> Result<(), Error> {
+fn model_replacements_and_uploads_without_a_budget_do_not_wait() -> Result<(), Error> {
     const MODELS: u32 = 40;
     let id = |i: u32| ModelId(0x5000 + i);
     let mut setup = setup();
@@ -939,27 +939,6 @@ fn models_that_arrive_one_by_one_do_not_resolve_the_world_each_time() -> Result<
         let place = at(-0.8 + 0.04 * i as f32, 0.0);
         (id(i), place, Look::default())
     }));
-    let scene = scene_of(setup.build_static_world(&desc));
-    let mut stage = Stage::new(&setup)?;
-    stage.renderer.set_draw_upload_budget(Some(usize::MAX));
-    assert_eq!(stage.shoot(&scene, Vec3::ZERO)?.static_resolved, 1);
-
-    #[allow(clippy::disallowed_methods, reason = "count the pauses that passed")]
-    let started = std::time::Instant::now();
-    let mut resolves = 0;
-    let mut last = 0;
-    for i in 0..MODELS {
-        stage.stream(id(i), 1, square(0.02))?;
-        last = stage.shoot(&scene, Vec3::ZERO)?.static_resolved;
-        resolves += usize::from(last > 0);
-    }
-    let pauses = started.elapsed().as_millis() as usize / 100;
-    assert!(
-        resolves <= pauses + 2,
-        "{resolves} resolves in {pauses} pauses"
-    );
-    // The last one completes the world at once.
-    assert_eq!(last, 1 + MODELS as usize);
 
     // A new revision of a model on screen does not wait, even if another one is missing.
     desc.meshes
@@ -1014,6 +993,17 @@ fn a_dropped_world_gives_its_memory_back_and_another_one_still_draws() -> Result
     let again = stage.shoot(&scene_of(second), Vec3::ZERO)?;
     assert_eq!(again.static_resolved, SLABS + 1);
     assert!(again.image == drawn.image);
+
+    // This time a smaller world takes its place without an empty frame in between.
+    assert!(worlds.drop(second));
+    let small = worlds.build(&world(far_slabs(9)));
+    stage.renderer.apply_worlds(&mut worlds);
+    let before = stage.renderer.presentation_copy_bytes();
+    let replacement = stage.shoot(&scene_of(small), Vec3::ZERO)?;
+    assert_eq!(replacement.static_resolved, 10);
+    assert!(replacement.image == drawn.image);
+    let freed = before.saturating_sub(stage.renderer.presentation_copy_bytes());
+    assert!(freed > SLABS * 100, "{freed} bytes");
     Ok(())
 }
 

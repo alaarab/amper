@@ -67,6 +67,9 @@ memory of a pack in the right format. See `amper pack --color-encoding`.
 
 ## What unloading frees
 
+After you drop a static world, each view frees its instance buffers the next time it draws, even if it draws
+another world right away.
+
 - The meshes and textures, in ordinary and in graphics memory.
 - The skeleton, clips and graph bindings, once no rig uses the model. A rig that stays keeps them.
 - Not the bytes of a pack embedded with `DataPath::from_bytes`. Use files, or point the ID at a

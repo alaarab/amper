@@ -269,6 +269,15 @@ change a JSON key.
 - `amper_xr` compiles for macOS and iOS. `amper_xr::native` is left out there, because it needs Vulkan.
 - A model asked for with `upload_model` or `prepare_models` no longer waits without end when the scene uploads another
   one in every frame.
+- Floating numbers stay visible when multiplying by the UI scale or letter spacing would overflow.
+- Missing letters get another chance to appear sooner when the text shrinks while pages are being cleared.
+- Repeated copies of a letter count only once when deciding whether the visible text will fit.
+- Changing the draw order of labels on a crowded screen no longer restarts page clearing.
+- Floating numbers without an outline or shadow keep their usual edges as they scale.
+- Spaced digits in floating numbers no longer jump apart as the scale changes near the minimum font size.
+- Floating numbers stay visible when rounding a very large scale up to the next font size would overflow.
+- Scrolling through more letters than fit on screen no longer keeps a growing list of missing letters in memory.
+- Drawing a smaller world immediately after dropping a large one now frees the large world's buffers.
 
 ## [0.3.26] - 2026-12-26
 

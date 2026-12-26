@@ -208,26 +208,27 @@ const NUMBER_STEP: f32 = 1.25;
 fn number_step(scale: f32) -> f32 {
     let steps = scale.ln() / NUMBER_STEP.ln();
     // A step itself stays on its step in spite of rounding.
-    NUMBER_STEP.powi((steps - 0.001).ceil() as i32)
+    let step = NUMBER_STEP.powi((steps - 0.001).ceil() as i32);
+    if step.is_finite() { step } else { scale }
 }
 
 /// The runs of the themed numbers on screen, so that a number is laid out once and not in every
 /// frame. Equal numbers share one.
 #[derive(Default)]
 struct NumberRuns {
-    /// By value, plus sign and the bits of the layout scale, with the frame that last drew it.
-    shown: IdMap<(i64, bool, u32), (Run, u64)>,
+    /// By value, plus sign, font pixels and spacing, with the frame that last drew it.
+    shown: IdMap<(i64, bool, u16, u32), (Run, u64)>,
     /// Buffers of numbers that are gone, never more than numbers are shown.
     spare: Vec<Run>,
     frame: u64,
 }
 
 impl NumberRuns {
-    fn get(&mut self, value: i64, plus: bool, scale: f32) -> &mut Run {
+    fn get(&mut self, value: i64, plus: bool, font: u16, spacing: f32) -> &mut Run {
         let spare = &mut self.spare;
         let (run, frame) = self
             .shown
-            .entry((value, plus, scale.to_bits()))
+            .entry((value, plus, font, spacing.to_bits()))
             .or_insert_with(|| (spare.pop().unwrap_or_default(), 0));
         *frame = self.frame;
         run.digits_only = true;
@@ -644,22 +645,42 @@ impl WorldUi {
                         let wanted = scale * number.scale;
                         if wanted > 0. {
                             let step = scale * number_step(number.scale);
-                            let pixels = |scale| f32::from(text.font_pixels(&style.font, scale));
-                            let shrink = pixels(wanted) / pixels(step);
+                            let font = text.font_pixels(&style.font, step);
+                            let shrink =
+                                f32::from(text.font_pixels(&style.font, wanted)) / f32::from(font);
+                            // Spacing and effects shrink with the quads, even at the minimum size.
+                            let gap = f32::from_bits(style.font.spacing_bits);
+                            let mut layout_scale = wanted / shrink;
+                            let mut spacing = gap * layout_scale;
+                            if !layout_scale.is_finite() || !spacing.is_finite() {
+                                // The combined scale or the gap can overflow even though the
+                                // font has already reached its pixel limit.
+                                layout_scale = f32::from(font) / f32::from(style.font.size);
+                                spacing = gap * layout_scale;
+                                if !spacing.is_finite() {
+                                    spacing = 0.;
+                                }
+                            }
                             // The pop scales the quads too, so that a number has one font size.
                             let pop = pop * shrink;
-                            let run = self.numbers.get(number.value, options.plus, step);
-                            text.layout(usize::MAX - index, &style.font, step, None, &value, run);
+                            let run = self.numbers.get(number.value, options.plus, font, spacing);
+                            text.layout_pixels(
+                                usize::MAX - index,
+                                &style.font,
+                                (font, spacing),
+                                None,
+                                &value,
+                                run,
+                            );
                             let origin = anchor
                                 - Vec2::new(run.size.x * 0.5 * pop, rise + run.baseline() * pop);
                             text.draw_label_effects(
                                 run,
                                 origin.round(),
-                                wanted / shrink,
+                                layout_scale,
                                 pop,
                                 alpha(style.colour, opacity),
                                 style.effects,
-                                shrink != 1.0,
                                 paint,
                             );
                         }
@@ -793,7 +814,7 @@ fn draw_label(
 ) {
     text.layout(usize::MAX - style, font, scale, None, value, run);
     let origin = (anchor - Vec2::X * run.size.x * 0.5).round();
-    text.draw_label_effects(run, origin, scale, 1.0, colour, effects, false, paint);
+    text.draw_label_effects(run, origin, scale, 1.0, colour, effects, paint);
 }
 
 pub fn project(matrix: Mat4, viewport: Vec2, world: Vec3) -> Option<Vec2> {
@@ -1124,6 +1145,16 @@ mod tests {
         numbers: &[(i64, f32, Option<f32>)],
         scale: f32,
     ) -> Vec<Rect> {
+        scaled_quads_at(world, text, numbers, scale, 1.)
+    }
+
+    fn scaled_quads_at(
+        world: &mut WorldUi,
+        text: &mut Text,
+        numbers: &[(i64, f32, Option<f32>)],
+        scale: f32,
+        ui_scale: f32,
+    ) -> Vec<Rect> {
         let viewport = Vec2::splat(1000.0);
         let mut paint = Paint {
             clip: Rect::new(Vec2::ZERO, viewport),
@@ -1143,7 +1174,7 @@ mod tests {
         }
         world.advance();
         text.begin();
-        world.draw(Mat4::IDENTITY, viewport, 1.0, false, text, &mut paint);
+        world.draw(Mat4::IDENTITY, viewport, ui_scale, false, text, &mut paint);
         let bounds = paint.instances.iter().map(|quad| quad.bounds());
         bounds
             .map(|[x, y, right, bottom]| {
@@ -1180,6 +1211,44 @@ mod tests {
     }
 
     #[test]
+    fn number_spacing_follows_the_requested_scale_at_the_minimum_font_size() {
+        let (mut world, mut text) = themed(serde_json::json!({}));
+        let font = &mut world.theme_number.as_mut().unwrap().0.font;
+        font.size = 22;
+        font.min_text_px_bits = 40.0f32.to_bits();
+        font.spacing_bits = 8.0f32.to_bits();
+        let mut width = |scale| {
+            let quads = scaled_quads(&mut world, &mut text, &[(1_111_111_111, 0.5, None)], scale);
+            assert_eq!(quads.len(), 20);
+            world.numbers.shown.values().next().unwrap().0.size.x
+        };
+        let start = width(1.);
+        assert!((width(1.001) - start).abs() <= 1.);
+        // Same font step, but each of the nine gaps has grown by one pixel.
+        assert_eq!(width(1.125) - start, 9.);
+    }
+
+    #[test]
+    fn resized_numbers_without_effects_only_draw_the_face() {
+        let (mut world, mut text) = themed(serde_json::json!({}));
+        world.theme_number.as_mut().unwrap().0.effects = LabelEffects::default();
+        let number = [(1, 0.5, None)];
+        let rest = scaled_quads(&mut world, &mut text, &number, 1.);
+        assert_eq!(rest.len(), 1);
+        assert_eq!(text.cached_tiles(), 1);
+        let resized = scaled_quads(&mut world, &mut text, &number, 1.001);
+        assert_eq!(resized.len(), 1);
+        assert_eq!(
+            text.cached_tiles(),
+            2,
+            "one face per size and no extra field"
+        );
+        let step = scaled_quads(&mut world, &mut text, &number, 1.25);
+        assert_eq!(step.len(), 1);
+        assert!((resized[0].size - step[0].size * 0.8).abs().max_element() < 0.001);
+    }
+
+    #[test]
     fn numbers_at_any_scale_share_the_digits_of_a_few_sizes() {
         let (mut world, mut text) = themed(serde_json::json!({}));
         let number = [(10, 0.5, None)];
@@ -1198,6 +1267,44 @@ mod tests {
         // Five sizes with a face and a field for each of the two digits.
         let tiles = text.cached_tiles();
         assert!(tiles <= 20, "{tiles} tiles");
+    }
+
+    #[test]
+    fn the_largest_finite_number_scale_still_draws_at_the_font_limit() {
+        assert_eq!(number_step(f32::MAX), f32::MAX);
+        let (mut world, mut text) = themed(serde_json::json!({}));
+        world.theme_number.as_mut().unwrap().0.effects = LabelEffects::default();
+        let number = [(8, 0.5, None)];
+        let clamped = scaled_quads(&mut world, &mut text, &number, 16.);
+        assert_eq!(clamped.len(), 1);
+        assert_eq!(
+            scaled_quads(&mut world, &mut text, &number, f32::MAX),
+            clamped
+        );
+    }
+
+    #[test]
+    fn numbers_keep_their_clamped_size_when_ui_scale_or_spacing_overflows() {
+        let (mut world, mut text) = themed(serde_json::json!({}));
+        world.theme_number.as_mut().unwrap().0.effects = LabelEffects::default();
+        let number = [(88, 0.5, None)];
+        let ui_scale = 2.;
+        let limit = 512. / 48. / ui_scale;
+        // The combined scale, the spacing alone, or even the clamped spacing can overflow.
+        for (scale, gap, expected) in [
+            (f32::MAX, 0f32, 0f32),
+            (f32::MAX / 2., 8., 8.),
+            (f32::MAX, f32::MAX, 0.),
+        ] {
+            world.theme_number.as_mut().unwrap().0.font.spacing_bits = expected.to_bits();
+            let clamped = scaled_quads_at(&mut world, &mut text, &number, limit, ui_scale);
+            assert_eq!(clamped.len(), 2);
+            world.theme_number.as_mut().unwrap().0.font.spacing_bits = gap.to_bits();
+            assert_eq!(
+                scaled_quads_at(&mut world, &mut text, &number, scale, ui_scale),
+                clamped
+            );
+        }
     }
 
     #[test]
