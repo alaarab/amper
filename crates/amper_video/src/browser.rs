@@ -131,7 +131,7 @@ impl Source {
     ///
     /// # Errors
     /// Reports a rejected playback promise.
-    pub fn clock(&self, _pos: f64, _step: f64) -> Result<f64, Error> {
+    pub fn clock(&self, _pos: f64, _elapsed: f64, _speed: f64) -> Result<f64, Error> {
         if self.rejected.get() {
             return Err("video play rejected; pause and retry from a user gesture".into());
         }

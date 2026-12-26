@@ -38,6 +38,12 @@ use std::sync::Mutex;
 
 #[cfg(not(target_arch = "wasm32"))]
 impl crate::Audio {
+    /// Whether [`Self::play_stream`] has an output to play on. False until output is enabled, and on a
+    /// computer without a sound device.
+    pub fn has_output(&self) -> bool {
+        self.output.is_some()
+    }
+
     /// Play a streaming decoder on the music bus and expose its sample clock.
     pub fn play_stream(
         &mut self,

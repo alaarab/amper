@@ -129,6 +129,11 @@ change a JSON key.
 - Rich text is sharp again when its rectangle or scroll position is not on a whole pixel.
 - A render target that is submitted once is drawn in the next frame that is drawn, also if the window was hidden or
   the renderer not ready, and its picture survives a change of the quality.
+- Native films with sound play silently to their end on a computer without a sound output instead of failing. When the
+  last sound device goes away during a film, the picture goes on after half a second, and the sound joins in again at
+  the film's position once the output works.
+- On Windows, films no longer open console windows when they start, seek or loop.
+- Seeking a native film to a point where only its sound goes on shows the last picture instead of failing.
 
 ## [0.3.26] - 2026-12-26
 
