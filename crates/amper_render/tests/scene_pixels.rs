@@ -3109,6 +3109,19 @@ fn baked_diffuse_survives_a_shadowed_lamp_and_bloom() -> Result<(), Error> {
     Ok(())
 }
 
+/// A floor for lamp shadows. Stylized surfaces have a full base light, which would hide them.
+fn lamp_floor() -> amper_assets::Model {
+    let mut model = primitives::plane();
+    model.meshes[0].primitives[0].material = Some(0);
+    model.materials = vec![amper_assets::Material {
+        shading: amper_assets::Shading::Pbr,
+        base_color: [0.3, 0.3, 0.3, 1.],
+        metallic: 0.,
+        ..Default::default()
+    }];
+    model
+}
+
 #[test]
 fn lamp_shadows_are_drawn_again_only_where_something_changed() -> Result<(), Error> {
     const WINDY: ModelId = ModelId(0xff48);
@@ -3118,6 +3131,7 @@ fn lamp_shadows_are_drawn_again_only_where_something_changed() -> Result<(), Err
     let mut setup = setup();
     setup.post.ssao = None;
     let caster = primitives::lit_material_shadowed([1.; 3]);
+    setup.register_model(GROUND, lamp_floor());
     setup.set_material_module(GROUND, MaterialModule::stock_opaque());
     setup.set_material_module(BALL, caster.clone());
     setup.set_material_module(UNIT, caster.clone());
@@ -3225,6 +3239,7 @@ fn a_lamp_shadow_follows_the_detail_level_the_camera_picks() -> Result<(), Error
     let gpu = GpuCx::new(&device, &queue);
     let mut setup = setup();
     setup.post.ssao = None;
+    setup.register_model(GROUND, lamp_floor());
     setup.set_material_module(GROUND, MaterialModule::stock_opaque());
     // The second level is one of the square's two triangles, further on in the same index buffer.
     let mut sheet = primitives::plane();
