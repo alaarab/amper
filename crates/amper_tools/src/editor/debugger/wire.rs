@@ -199,8 +199,13 @@ pub struct DebugSession {
     sender: SyncSender<Event>,
     deadline: Instant,
     pending: Option<Instant>,
-    /// When the reply to `inspect_rules` is overdue. It doesn't hold up the user's commands.
+    /// When `inspect_rules` stops waiting for its reply. It doesn't hold up the user's commands.
     quiet: Option<Instant>,
+    /// How many of its replies never came since the game last sent something. Each makes the next wait longer, so that a game that
+    /// stands still doesn't collect requests.
+    lost: u32,
+    /// Why the last one had no rules.
+    pub trouble: Option<String>,
     /// A snapshot that the user asked for meanwhile. The game answers two at once only once.
     snapshot: bool,
     refresh: Instant,
@@ -277,6 +282,8 @@ impl DebugSession {
                 deadline: Instant::now() + Duration::from_secs(90),
                 pending: None,
                 quiet: None,
+                lost: 0,
+                trouble: None,
                 snapshot: false,
                 refresh: Instant::now() + Duration::from_secs(2),
                 output: Default::default(),
@@ -321,6 +328,8 @@ impl DebugSession {
             deadline: Instant::now() + Duration::from_secs(60),
             pending: None,
             quiet: None,
+            lost: 0,
+            trouble: None,
             snapshot: false,
             refresh: Instant::now() + Duration::from_secs(15),
             output: pipes,
@@ -343,8 +352,7 @@ impl DebugSession {
         if paused { "Paused" } else { "Running" }
     }
     pub fn overdue(&self) -> bool {
-        let late = |t: Option<Instant>| t.is_some_and(|t| Instant::now() > t);
-        self.socket.is_some() && (late(self.pending) || late(self.quiet))
+        self.socket.is_some() && (self.lost > 0 || self.pending.is_some_and(|t| Instant::now() > t))
     }
     pub fn disconnect(&mut self) {
         if let Some(socket) = self.socket.take() {
@@ -380,7 +388,7 @@ impl DebugSession {
     pub(super) fn inspect_rules(&mut self) -> io::Result<()> {
         if self.ready() && self.quiet.is_none() {
             self.send(&serde_json::json!({"op":"diagnostics"}))?;
-            self.quiet = Some(Instant::now() + Duration::from_secs(5));
+            self.quiet = Some(Instant::now() + Duration::from_secs(5 << self.lost.min(6)));
         }
         Ok(())
     }
@@ -431,12 +439,19 @@ impl DebugSession {
         for event in self.events.try_iter().take(64) {
             match event {
                 Event::Packet(mut p) => {
+                    self.lost = 0;
                     if p.kind == "reply" {
                         // Other replies that can come first have no diagnostics. The game leaves
                         // out `paused` where a snapshot is too large.
                         if self.quiet.is_some() && (p.diagnostics.is_some() || p.paused.is_none()) {
                             self.quiet = None;
                             p.kind = "rules".into();
+                            // It is asked four times a second, but logged only once.
+                            let error = p.error.take();
+                            if error != self.trouble {
+                                p.error.clone_from(&error);
+                                self.trouble = error;
+                            }
                         } else {
                             self.pending = None;
                         }
@@ -449,6 +464,10 @@ impl DebugSession {
                     c.log(!c.ended, reason)
                 }
             }
+        }
+        if self.quiet.is_some_and(|t| Instant::now() > t) {
+            self.quiet = None;
+            self.lost += 1;
         }
         if self.quiet.is_none() && self.socket.is_some() && std::mem::take(&mut self.snapshot) {
             self.send(&serde_json::json!({"op":"diagnostics"}))?;
@@ -653,6 +672,58 @@ mod tests {
         wait(&mut debugger, &|c| !c.diagnostics["rules"].is_null());
         let live = debugger.live.as_mut().unwrap();
         assert!(live.quiet.is_none() && !live.snapshot);
+    }
+
+    #[test]
+    fn a_lost_reply_blocks_nothing() {
+        let mut live = DebugSession::spawn(
+            Command::new(std::env::current_exe().unwrap())
+                .args(["editor::debugger::wire::tests::test_game", "--nocapture"])
+                .env("AMPER_TEST_CHILD", "1"),
+        )
+        .unwrap();
+        let mut c = Capture::default();
+        await_packet(&mut live, &mut c, |c| !c.nodes.is_empty());
+        // The game never got this one. A snapshot of the user waits behind it.
+        live.quiet = Some(Instant::now() + Duration::from_secs(60));
+        live.command(json!({"op":"diagnostics"})).unwrap();
+        live.poll(&mut c).unwrap();
+        assert!(live.snapshot && !live.ready());
+        // wall-clock: epoch for a wait that is over.
+        live.quiet = Some(Instant::now() - Duration::from_secs(1));
+        live.poll(&mut c).unwrap();
+        assert!(live.lost == 1 && live.overdue() && !live.snapshot);
+        await_packet(&mut live, &mut c, |c| !c.diagnostics["rules"].is_null());
+        assert!(!live.overdue());
+        // The rules are asked for again, and Pause works.
+        c.diagnostics = Value::Null;
+        live.inspect_rules().unwrap();
+        live.command(json!({"op":"pause"})).unwrap();
+        await_packet(&mut live, &mut c, |c| {
+            c.paused && !c.diagnostics["rules"].is_null()
+        });
+    }
+
+    #[test]
+    fn a_snapshot_that_is_too_large_is_logged_once() {
+        let (mut live, _) = DebugSession::browser().unwrap();
+        let mut c = Capture::default();
+        let mut reply = |live: &mut DebugSession, packet: Value| {
+            live.quiet = Some(Instant::now() + Duration::from_secs(60));
+            let packet = serde_json::from_value(packet).unwrap();
+            live.sender.send(Event::Packet(Box::new(packet))).unwrap();
+            live.poll(&mut c).unwrap();
+            c.errors
+        };
+        let large = json!({"v":1,"type":"reply","error":"Snapshot exceeds the 4 MiB packet limit"});
+        for _ in 0..5 {
+            assert_eq!(reply(&mut live, large.clone()), 1);
+            assert!(live.trouble.as_ref().unwrap().contains("4 MiB"));
+        }
+        let good = json!({"v":1,"type":"reply","paused":false,"diagnostics":{"rules":null}});
+        assert_eq!(reply(&mut live, good), 1);
+        assert!(live.trouble.is_none());
+        assert_eq!(reply(&mut live, large), 2);
     }
 
     #[test]
