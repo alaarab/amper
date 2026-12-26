@@ -1,7 +1,7 @@
 //! Foot placement on shared poses, after jumps, under full-body clips and at other sizes.
 #![allow(clippy::disallowed_methods)]
 
-use amper_anim::{Anim, GraphId, LayerId, Play, RigConfig, RigId, UpdateRate};
+use amper_anim::{Anim, GraphId, LayerId, Play, PoseHooks, RigConfig, RigId, UpdateRate};
 use amper_assets::{
     AnimSidecar, Bone, BoneTrack, Clip, ClipMarkers, Model, ModelId, Skin, Socket, Track, Trs,
 };
@@ -135,6 +135,15 @@ fn legs() -> Model {
     }
 }
 
+/// The left foot stands 11 cm lower than the root and the right foot.
+struct Stair;
+
+impl PoseHooks for Stair {
+    fn ground_height(&mut self, _: RigId, ball: Vec3) -> Option<f32> {
+        Some(if ball.x > 0.0 { 0.09 } else { 0.2 })
+    }
+}
+
 struct Stage {
     anim: Anim,
     graph: GraphId,
@@ -168,6 +177,7 @@ impl Stage {
         rig
     }
 
+    /// Only states with `terrain` ask for the height of the stair.
     fn step(&mut self, frames: usize) {
         for _ in 0..frames {
             let time = FrameTime {
@@ -178,7 +188,8 @@ impl Stage {
                 fixed: true,
             };
             self.clocks.begin(time);
-            self.anim.update(time, &self.clocks, &mut self.palettes);
+            self.anim
+                .update_with_hooks(time, &self.clocks, &mut self.palettes, Some(&mut Stair));
             self.clocks.end_frame();
             self.frame += 1;
         }
@@ -380,6 +391,37 @@ fn a_step_in_an_action_after_a_run_is_taken_back() -> Result<(), Error> {
     stage.step(60);
     for (ball, home) in stage.balls(rig).into_iter().zip(home) {
         assert!(ball.abs_diff_eq(home, 0.03), "{ball} beside {home}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_standing_action_leaves_the_lower_foot_on_a_stair() -> Result<(), Error> {
+    let mut stage = Stage::new(
+        br#"{"graph":"stair","layers":[
+            {"name":"base","timeline":"world",
+                "states":{"idle":{"clip":"stand","loop":true,"terrain":true}}},
+            {"name":"act","timeline":"world","driven":true}]}"#,
+    )?;
+    let [still, acting, leaping] = std::array::from_fn(|_| stage.add(RigConfig::default()));
+    stage.step(60);
+    let low = stage.balls(still)[0].y;
+    assert!((low - 0.09).abs() < 0.02, "the lower foot is at {low}");
+    stage.play(acting, "stand");
+    stage.play_once(leaping, "leap");
+    for frame in 0..120 {
+        if frame == 60 {
+            stage.stop(acting);
+            stage.stop(leaping);
+        }
+        stage.step(1);
+        stage.assert_stands_like(acting, still, Vec3::ZERO);
+        // The leap is over after 24 frames. Its way back stays on the stair.
+        let landed = stage.balls(leaping)[0].y;
+        assert!(
+            frame < 40 || (landed - low).abs() < 0.04,
+            "frame {frame}: {landed} instead of {low}"
+        );
     }
     Ok(())
 }

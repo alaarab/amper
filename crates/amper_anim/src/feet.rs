@@ -524,6 +524,8 @@ pub(crate) struct Step {
     pub stride_warp: bool,
     pub stride_yaw: Option<f32>,
     pub ground: [f32; 2],
+    /// Where the clip has its floor, however uneven the ground below it is.
+    pub clip_floor: [f32; 2],
     pub queried: [bool; 2],
     pub terrain: [Option<f32>; 2],
     pub contacts: [bool; 2],
@@ -741,13 +743,15 @@ impl FootLocks {
             let covered = step.cover >= 0.5;
             let marked = step.marks.filter(|_| covered).map(|marks| marks[side]);
             let was_released = state.released;
+            // The clip knows nothing of the ground, so only its own floor tells what it lifts.
+            let lifted = toe.y > step.clip_floor[side] + 0.08 * world_scale;
             let easing = state.lock.blend > 0.0;
             let away = easing && state.lock.anchor.distance(free) > 0.5 * reach;
             state.released = match marked {
                 Some(contact) => !contact,
-                None if covered && (airborne || away) => true,
+                None if covered && (lifted || away) => true,
                 None if covered || moving => {
-                    let down = toe.y <= step.ground[side] + 0.01 * world_scale;
+                    let down = toe.y <= step.clip_floor[side] + 0.01 * world_scale;
                     was_released && (easing || (step.cover > 0.0 && !down))
                 }
                 None => (was_released || state.borrowed) && (easing || step.cover > 0.0),
@@ -873,8 +877,11 @@ impl FootLocks {
             }
             if let Some(terrain) = step.terrain[side] {
                 let floor = terrain - toe_offset.y;
-                let stands = contact || (support && !state.released);
-                goal.y = if step.queried[side] && stands && self.swing.is_none() {
+                let stands = step.queried[side] && self.swing.is_none();
+                goal.y = if stands && support && state.released {
+                    // As high above this ground as the clip has it above its own.
+                    (goal.y + terrain - step.clip_floor[side]).max(floor)
+                } else if stands && (contact || support) {
                     floor
                 } else {
                     goal.y.max(floor)

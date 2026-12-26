@@ -503,6 +503,9 @@ impl Rig {
                     .then_some(state.contacts)
             });
             let mut ground = ground;
+            let clip_floor = base
+                .floor
+                .map(|floor| root.transform_point3(Vec3::Y * floor).y);
             let query = base_state.is_some_and(|state| state.terrain);
             for (side, (height, weight)) in self.terrain.iter_mut().enumerate() {
                 let sample = if query && let Some(hook) = hooks {
@@ -521,8 +524,7 @@ impl Rig {
                     *weight = (*weight - delta).max(0.);
                 }
                 if *weight > 0. {
-                    let floor = ground[side]
-                        .unwrap_or_else(|| root.transform_point3(Vec3::Y * base.floor[side]).y);
+                    let floor = ground[side].unwrap_or(clip_floor[side]);
                     ground[side] = Some(floor + (*height - floor) * *weight);
                 }
             }
@@ -546,10 +548,8 @@ impl Rig {
                     warp,
                     stride_warp: moving_cycle,
                     stride_yaw,
-                    ground: std::array::from_fn(|side| {
-                        ground[side]
-                            .unwrap_or_else(|| root.transform_point3(Vec3::Y * base.floor[side]).y)
-                    }),
+                    ground: std::array::from_fn(|side| ground[side].unwrap_or(clip_floor[side])),
+                    clip_floor,
                     queried: self.terrain.map(|(_, weight)| weight > 0.),
                     terrain: ground,
                     contacts: base.contacts,
