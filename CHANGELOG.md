@@ -7,7 +7,7 @@ change a JSON key.
 
 ## [0.3.26] - 2026-12-26
 
-Two repairs for iPhone and iPad since 0.3.25. Nothing else changed.
+Repairs for the phones' text fields and safe area since 0.3.25. Nothing else changed.
 
 ### Upgrading from 0.3.25
 
@@ -25,6 +25,9 @@ Two repairs for iPhone and iPad since 0.3.25. Nothing else changed.
 - Each half of a login goes to the field it was meant for. After the player moved between the two fields, the password
   could land in the username field, because the native fields swapped their roles. They keep them now, also when the
   login arrives after the password manager's sheet closed.
+- With the on-screen keyboard up, the first tap on a button such as Sign in presses it. Before, on iOS, the keyboard
+  closed as soon as the finger went down, the screen moved, and the finger lifted beside the button. In phone apps a
+  finger now moves the focus when it lifts, so scrolling a form from one of its fields opens no keyboard either.
 - An iPhone held sideways always reports the camera's room at its sides. iOS 27.2 kept the insets of an upright phone.
 
 ## [0.3.25] - 2026-12-26
