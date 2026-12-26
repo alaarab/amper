@@ -3139,7 +3139,10 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_portrait_drawn_once_survives_a_new_renderer() -> Result<(), Error> {
-        use crate::render::{TargetId, TargetView, wgpu::Color};
+        use crate::{
+            render::{TargetId, TargetView, wgpu::Color},
+            shell::gpu::Renderer,
+        };
 
         struct Portrait(Option<Color>);
         impl Game for Portrait {
