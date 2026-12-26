@@ -1206,6 +1206,61 @@ fn a_still_world_with_gaps_uploads_nothing_after_its_first_frame() -> Result<(),
 }
 
 #[test]
+fn a_static_world_draws_gaps_in_each_winding_run_from_the_first_upload() -> Result<(), Error> {
+    let mut setup = setup();
+    let mut slab = square(0.005);
+    slab.meshes[0].primitives[0].indices = Indices::U16(vec![0, 2, 1, 0, 3, 2]);
+    setup.register_model(SLAB, slab);
+    let mut material = tinted();
+    material.passes[0].cull = Some(Face::Back);
+    material.source = r"
+        @fragment fn tint(v: Fragment) -> @location(0) vec4<f32> {
+            return vec4(v.payload_a.rgb, 1.0);
+        }
+    "
+    .into();
+    setup.set_material_module(SLAB, material);
+
+    // In spatial order, three runs of 36 with one filtered slab in each.
+    // Submit the coincident pair first. The mirrored copy must win the tie
+    // even though the first run starts with the last slab submitted.
+    let mut plain = Scene::default();
+    let mut meshes = Vec::new();
+    let mirror = Affine3A::from_scale(Vec3::new(-1., 1., 1.));
+    for i in [35, 36]
+        .into_iter()
+        .chain((0..108).rev().filter(|&i| i != 35 && i != 36))
+    {
+        let slot = if i == 36 { 35 } else { i };
+        let place = at((slot as f32 - 54.) * 0.014, 0.);
+        let mirrored = (36..72).contains(&i);
+        let mut shade = look(if mirrored { [0., 0., 1.] } else { [1., 0., 0.] });
+        if i % 36 == 17 {
+            shade.opacity = 0.;
+        }
+        plain.mesh(SLAB, place, &shade);
+        meshes.push((SLAB, if mirrored { place * mirror } else { place }, shade));
+    }
+    let scene = scene_of(setup.build_static_world(&StaticWorldDesc { meshes }));
+    let mut stage = Stage::new(&setup)?;
+    let reference = stage.shoot(&plain, Vec3::ZERO)?;
+    let first = stage.shoot(&scene, Vec3::ZERO)?;
+    assert!(first.instance_bytes > 0);
+    assert!(stage.renderer.frame_stats().pipelines > 0);
+    let again = stage.shoot(&scene, Vec3::ZERO)?;
+    let stats = stage.renderer.frame_stats();
+    assert_eq!(
+        (again.static_resolved, again.instance_bytes, stats.pipelines),
+        (0, 0, 0)
+    );
+    assert_eq!(stats.instanced_draws, 6);
+    assert_eq!(again.draws, reference.draws + 5);
+    assert!(first.image == reference.image);
+    assert!(again.image == reference.image);
+    Ok(())
+}
+
+#[test]
 fn overflowing_shadow_diameter_does_not_consume_an_instance() {
     let mut scene = Scene::default();
     scene.ground_shadow(ModelId(1), Vec3::ZERO, f32::MAX, 1.);
