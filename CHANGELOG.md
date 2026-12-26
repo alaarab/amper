@@ -308,6 +308,8 @@ change a JSON key.
 - Nameplates in clear areas of the screen no longer check every HUD quad for overlap.
 - A finger scrolls a list also from a disabled row, and a mouse one with `momentum`. The error sound of a disabled row
   waits until a finger taps it.
+- A list with `momentum` coasts at the speed the finger or mouse had when it let go, at every frame rate. Before, it
+  mostly stopped dead, unless the last move and the lift came in the same frame.
 - A finger that stops a coasting list no longer presses the row it lands on.
 - A custom `Widget` gets `UiInput::PointerLeft` when a press on it ends in any other way than a release over it. Before,
   it heard nothing and could stay held.

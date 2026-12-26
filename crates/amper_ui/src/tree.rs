@@ -1878,6 +1878,59 @@ struct ScrollDrag {
     finger: Option<bool>,
 }
 
+/// The last moments of a drag, which tell how fast the pointer went when it let go.
+#[derive(Default)]
+struct DragTrack {
+    /// Time in seconds and height in pixels, one for each frame, oldest first.
+    at: [(f64, f32); Self::FRAMES],
+    len: usize,
+    moved: f64,
+}
+
+impl DragTrack {
+    /// Enough for `WINDOW` at 360 frames per second.
+    const FRAMES: usize = 32;
+    /// How far back the speed is measured, in seconds.
+    const WINDOW: f64 = 0.08;
+    /// A pointer that rested longer than this before it let go leaves the list where it is. The
+    /// lift often comes a frame after the last move, so a shorter rest does not count.
+    const REST: f64 = 0.05;
+
+    fn push(&mut self, now: f64, y: f32) {
+        let last = self.len.checked_sub(1).map(|last| self.at[last]);
+        if last.is_none_or(|(_, before)| before != y) {
+            self.moved = now;
+        }
+        if last.is_some_and(|(time, _)| time >= now) {
+            self.len -= 1;
+        } else if self.len == Self::FRAMES {
+            self.at.copy_within(1.., 0);
+            self.len -= 1;
+        }
+        self.at[self.len] = (now, y);
+        self.len += 1;
+    }
+
+    /// Pixels per second up the screen, which is down the list.
+    fn speed(&self, now: f64) -> f32 {
+        if self.len == 0 || now - self.moved > Self::REST {
+            return 0.;
+        }
+        let y = self.at[self.len - 1].1;
+        let mut before = self.at[..self.len]
+            .iter()
+            .rev()
+            .filter(|(time, _)| *time < self.moved);
+        let Some(mut from) = before.next() else {
+            return 0.;
+        };
+        for sample in before.take_while(|(time, _)| *time >= self.moved - Self::WINDOW) {
+            from = sample;
+        }
+        (from.1 - y) / (self.moved - from.0) as f32
+    }
+}
+
 /// Loaded screens and the retained UI runtime. Load a screen, push it on a layer, feed input
 /// and bind the model, then lay out and compose once per frame.
 pub struct Ui {
@@ -1941,6 +1994,7 @@ pub struct Ui {
     focus_on_lift: bool,
     pointer_captured: bool,
     scroll_drag: Option<ScrollDrag>,
+    drag_track: DragTrack,
     /// The finger that moves the pointer this frame, if it is one: where it went down, and
     /// whether it has moved further than a tap may.
     finger: Option<(Vec2, bool)>,
@@ -2013,6 +2067,7 @@ impl Default for Ui {
             focus_on_lift: false,
             pointer_captured: false,
             scroll_drag: None,
+            drag_track: DragTrack::default(),
             finger: None,
             stats: UiStats::default(),
             #[cfg(feature = "dev")]
@@ -4660,13 +4715,14 @@ impl Ui {
         }
     }
 
-    fn fling(&mut self, p: Placed, pixels: f32, speed: f32) {
-        self.scroll_by(p, pixels);
+    /// Lets the list go on by itself, at `speed` pixels per second to begin with.
+    fn coast(&mut self, p: Placed, speed: f32) {
         if self.spec(p).momentum && !self.reduce_motion {
-            self.screen_mut(p.screen).dom.instances[p.i].velocity =
-                (pixels * speed).clamp(-4500., 4500.);
+            let most = 4500. * self.scale_factor;
+            self.screen_mut(p.screen).dom.instances[p.i].velocity = speed.clamp(-most, most);
         }
     }
+
     /// How far the content of `p` can scroll, in its own units.
     fn scroll_limit(&self, p: Placed) -> f32 {
         let screen = self.screen(p.screen).unwrap();
@@ -4717,6 +4773,12 @@ impl Ui {
                 }
                 self.hover = hit.map(|p| self.instance(p).id);
                 self.follow_finger(point);
+                if let Some(drag) = self.scroll_drag
+                    && let Some(p) = self.placed_node(drag.node)
+                {
+                    let y = p.rotation.inverse(point).y;
+                    self.drag_track.push(self.time.now, y);
+                }
                 // A finger that may still scroll the list leaves the slider's value alone.
                 if self.scroll_drag.is_none()
                     && let Some(p) = self.pressed.and_then(|id| self.placed_node(id))
@@ -4741,7 +4803,7 @@ impl Ui {
                         }
                         self.pressed = Some(drag.node);
                     }
-                    self.fling(p, delta, 30.);
+                    self.scroll_by(p, delta);
                     self.scroll_drag = Some(ScrollDrag { y, ..drag });
                     return true;
                 }
@@ -4763,6 +4825,7 @@ impl Ui {
             UiInput::Press => {
                 let hit = self.pointer.and_then(|point| self.hit_placed(point));
                 self.pointer_captured = hit.is_some() || modal;
+                self.drag_track.len = 0;
                 let Some(p) = hit else {
                     return modal;
                 };
@@ -4789,11 +4852,13 @@ impl Ui {
                     // The finger stops the list, or drags it on, and presses nothing.
                     self.screen_mut(list.screen).dom.instances[list.i].velocity = 0.;
                     let node = self.instance(list).id;
+                    let y = list.rotation.inverse(self.pointer.unwrap()).y;
+                    self.drag_track.push(self.time.now, y);
                     self.focus_on_lift = false;
                     self.pressed = Some(node);
                     self.scroll_drag = Some(ScrollDrag {
                         node,
-                        y: list.rotation.inverse(self.pointer.unwrap()).y,
+                        y,
                         finger: Some(true),
                     });
                     return true;
@@ -4819,9 +4884,11 @@ impl Ui {
                 }
                 if let Some(container) = target {
                     self.screen_mut(container.screen).dom.instances[container.i].velocity = 0.;
+                    let y = container.rotation.inverse(self.pointer.unwrap()).y;
+                    self.drag_track.push(self.time.now, y);
                     self.scroll_drag = Some(ScrollDrag {
                         node: self.instance(container).id,
-                        y: container.rotation.inverse(self.pointer.unwrap()).y,
+                        y,
                         finger: self.finger.map(|_| false),
                     });
                 }
@@ -4835,9 +4902,17 @@ impl Ui {
             }
             UiInput::Release => {
                 self.pointer_captured = false;
-                let finger = self.scroll_drag.take().and_then(|drag| drag.finger);
+                let drag = self.scroll_drag.take();
+                let finger = drag.and_then(|drag| drag.finger);
                 let scrolled = finger == Some(true);
                 let pressed = self.pressed.take();
+                if let Some(drag) = drag
+                    && finger != Some(false)
+                    && pressed == Some(drag.node)
+                    && let Some(list) = self.placed_node(drag.node)
+                {
+                    self.coast(list, self.drag_track.speed(self.time.now));
+                }
                 let focus = std::mem::take(&mut self.focus_on_lift);
                 let hit = self.pointer.and_then(|point| self.hit_placed(point));
                 let tapped =
@@ -4870,7 +4945,8 @@ impl Ui {
             }
             UiInput::Scroll(amount) => {
                 if let Some(p) = self.pointer.and_then(|point| self.scroll_target(point)) {
-                    self.fling(p, amount, 6.);
+                    self.scroll_by(p, amount);
+                    self.coast(p, amount * 6.);
                     true
                 } else {
                     modal
