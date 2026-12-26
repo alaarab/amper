@@ -1050,6 +1050,70 @@ mod tests {
         eprintln!("skipping: {reason}");
     }
 
+    use crate::{Anchor, SpawnParams};
+    use amper_client_core::{DataPath, RigId, SocketId, Sockets, Timelines};
+    use glam::Affine3A;
+
+    struct NoRigs;
+    impl Sockets for NoRigs {
+        fn root(&self, _: RigId) -> Option<Affine3A> {
+            None
+        }
+        fn socket(&self, _: RigId, _: SocketId) -> Option<Affine3A> {
+            None
+        }
+    }
+
+    #[test]
+    fn trail_covers_its_envelope_at_low_and_high_frame_rates() -> Result<(), Error> {
+        for rate in [60_u64, 240] {
+            let mut fx = Vfx::with_capacity(1);
+            fx.load_recipes(&DataPath::from_bytes(
+                "trail.json",
+                &br#"{
+                "recipe":"trail","anchor":"event","clock":"world","life":1,"priority":"minor",
+                "layers":[{"trail":{}}]
+            }"#[..],
+                0,
+            ))?;
+            let handle = fx.spawn(
+                fx.recipe("trail").unwrap(),
+                Anchor::Point(Vec3::ZERO),
+                &SpawnParams::default(),
+            );
+            let mut timelines = Timelines::default();
+            let dt = 1. / rate as f32;
+            for index in 0..=rate / 2 {
+                let frame = crate::FrameTime {
+                    index,
+                    now: index as f64 / rate as f64,
+                    dt,
+                    real_dt: dt,
+                    ..Default::default()
+                };
+                timelines.begin(frame);
+                fx.keep(
+                    handle,
+                    Anchor::Point(Vec3::X * (index as f32 * dt)),
+                    &crate::LiveParams::default(),
+                );
+                fx.update(frame, &timelines, &NoRigs);
+                timelines.end_frame();
+            }
+            fx.build_quads(&View::new(Mat4::IDENTITY, None), Preset::Medium);
+            let quads = &fx.batch.unsorted;
+            let tail = quads.first().unwrap();
+            assert!((0.5 - tail.origin[0] - 0.205).abs() < 0.205 / 14.);
+            assert!(tail.tint[3] < 0.09);
+            let head = quads.last().unwrap();
+            assert!((head.origin[0] + head.right[0] - 0.5).abs() < 1e-6);
+            if rate == 60 {
+                assert_eq!(quads.len(), 13);
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn orthographic_alpha_quads_use_camera_distance() {
         let mut batch = Batch::new(2);
@@ -1261,20 +1325,6 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn coverage_includes_visible_recipe_quads_and_transparent_meshes() -> Result<(), Error> {
-        use crate::{Anchor, SpawnParams};
-        use amper_client_core::{DataPath, RigId, SocketId, Sockets, Timelines};
-        use glam::Affine3A;
-
-        struct NoRigs;
-        impl Sockets for NoRigs {
-            fn root(&self, _: RigId) -> Option<Affine3A> {
-                None
-            }
-            fn socket(&self, _: RigId, _: SocketId) -> Option<Affine3A> {
-                None
-            }
-        }
-
         let mut instance_desc = InstanceDescriptor::new_without_display_handle_from_env();
         instance_desc.backends = Backends::VULKAN;
         let instance = Instance::new(instance_desc);

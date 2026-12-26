@@ -79,6 +79,7 @@ use serde::Deserialize;
 
 const MAX_LAYERS: usize = 32;
 const TRAIL_SAMPLES: usize = 16;
+const DEFAULT_TRAIL_SECONDS: f32 = 0.205;
 const QUAD_CAPACITY: usize = 2112;
 /// Room for the most lights any preset draws. The list grows past it: only the scene knows which
 /// lights a view shows, so it must receive them all.
@@ -585,18 +586,45 @@ struct Trail {
 }
 
 impl Trail {
-    fn append(&mut self, position: Vec3, tip: Option<Vec3>, ages: [f32; MAX_LAYERS]) {
-        if self.iter().last().is_some_and(|last| {
-            ages == last.ages
-                || (tip == last.tip && position.distance_squared(last.position) < 0.000001)
-        }) {
-            return;
-        }
-        self.points[self.next] = TrailPoint {
+    fn append(
+        &mut self,
+        position: Vec3,
+        tip: Option<Vec3>,
+        ages: [f32; MAX_LAYERS],
+        recipe: &Recipe,
+    ) {
+        let point = TrailPoint {
             position,
             tip,
             ages,
         };
+        let newest = (self.next + TRAIL_SAMPLES - 1) % TRAIL_SAMPLES;
+        let last = &self.points[newest];
+        if self.len > 0
+            && (ages == last.ages
+                || (tip == last.tip && position.distance_squared(last.position) < 0.000001))
+        {
+            return;
+        }
+        // Keep a moving head and space the fixed points on the longest trail's clock.
+        if self.len >= 2
+            && let Some((index, envelope)) = recipe
+                .layers
+                .iter()
+                .enumerate()
+                .filter_map(|(i, layer)| match layer {
+                    Layer::Trail(l) => Some((i, l.common.seconds.unwrap_or(DEFAULT_TRAIL_SECONDS))),
+                    _ => None,
+                })
+                .max_by(|a, b| a.1.total_cmp(&b.1))
+        {
+            let before = &self.points[(newest + TRAIL_SAMPLES - 1) % TRAIL_SAMPLES];
+            if last.ages[index] - before.ages[index] < envelope / (TRAIL_SAMPLES - 2) as f32 {
+                self.points[newest] = point;
+                return;
+            }
+        }
+        self.points[self.next] = point;
         self.next = (self.next + 1) % TRAIL_SAMPLES;
         self.len = (self.len + 1).min(TRAIL_SAMPLES);
     }
@@ -605,6 +633,28 @@ impl Trail {
         let first = (self.next + TRAIL_SAMPLES - self.len) % TRAIL_SAMPLES;
         (0..self.len).map(move |i| self.points[(first + i) % TRAIL_SAMPLES])
     }
+}
+
+#[test]
+fn longest_trail_spaces_samples_on_its_own_clock() {
+    let recipe: Recipe = serde_json::from_str(
+        r#"{
+        "recipe":"trail","anchor":"event","clock":"world","life":1,"priority":"minor",
+        "layers":[{"trail":{}},{"trail":{"seconds":0.5,"time_scale":0.5}}]
+    }"#,
+    )
+    .unwrap();
+    let mut trail = Trail::default();
+    let mut ages = [0.; MAX_LAYERS];
+    for step in 0..=240 {
+        let time = step as f32 / 240.;
+        ages[0] = time;
+        ages[1] = time * 0.5;
+        trail.append(Vec3::X * time, None, ages, &recipe);
+    }
+    let mut points = trail.iter();
+    assert_eq!(points.next().unwrap().position, Vec3::ZERO);
+    assert_eq!(points.last().unwrap().position, Vec3::X);
 }
 
 #[derive(Clone, Copy)]
@@ -1772,7 +1822,9 @@ fn advance(
         } else {
             None
         };
-        instance.trail.append(at.position, tip, instance.layer_ages);
+        instance
+            .trail
+            .append(at.position, tip, instance.layer_ages, r);
     }
     true
 }
@@ -2070,6 +2122,7 @@ impl Vfx {
                     at.position,
                     Some(at.position + Vec3::Y * 0.5),
                     instance.layer_ages,
+                    recipe,
                 );
             }
         }

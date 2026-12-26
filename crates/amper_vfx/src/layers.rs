@@ -321,7 +321,7 @@ impl Draw<'_> {
 
     fn trail(&mut self, layer: &QuadLayer, f: LayerFrame, index: usize) {
         let mut q = self.quad(layer, f, RIBBON);
-        let envelope = layer.common.seconds.unwrap_or(0.205);
+        let envelope = layer.common.seconds.unwrap_or(crate::DEFAULT_TRAIL_SECONDS);
         let width = layer
             .width
             .or(layer.span)
