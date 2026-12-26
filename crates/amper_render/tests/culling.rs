@@ -800,6 +800,7 @@ fn models_that_arrive_one_by_one_do_not_resolve_the_world_each_time() -> Result<
     stage.renderer.set_draw_upload_budget(Some(usize::MAX));
     assert_eq!(stage.shoot(&scene, Vec3::ZERO)?.static_resolved, 1);
 
+    #[allow(clippy::disallowed_methods, reason = "count the pauses that passed")]
     let started = std::time::Instant::now();
     let mut resolves = 0;
     let mut last = 0;
