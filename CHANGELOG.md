@@ -41,6 +41,7 @@ change a JSON key.
 
 ### Fixed
 
+- Changing quality on the same device no longer uploads effect textures again.
 - The 2D canvas now reuses upload buffers once their submitted copies finish.
 - Browsers release replaced image and glyph atlases after the interface frame is submitted.
 - A failed terrain page now waits longer between retries while other pages keep loading.
