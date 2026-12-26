@@ -615,3 +615,28 @@ fn exposing_one_field_keeps_the_other_rows_private_values() {
         [1., 2.]
     );
 }
+
+#[test]
+fn making_an_inspector_component_leaves_physics_alone() {
+    let source = RULES.replace("function newShip(): Ship { return",
+        "function newShip(): Ship uses Engine {\n  const d = Amper.slide(1, { x: 60, y: 0, z: 0 })\n  return")
+        .replace("speed: 1,", "speed: 1 + d.x,");
+    let (_folder, mut rules, mut scene) = setup(&source);
+    rules.tick(&mut scene, &mut Player::default()).unwrap();
+    let mut physics = Physics::default();
+    let world = &mut physics.world;
+    let body = world
+        .bodies
+        .insert(RigidBodyBuilder::kinematic_position_based());
+    let ship =
+        world
+            .colliders
+            .insert_with_parent(ColliderBuilder::ball(0.5), body, &mut world.bodies);
+    world.step(&mut vec![]);
+    physics.characters.insert("ship".into(), ship);
+    let before = world.snapshot();
+    let physics = Arc::new(Mutex::new(physics));
+    rules.physics(physics.clone());
+    rules.component("Ship", &["speed"]).unwrap();
+    assert!(physics.lock().unwrap().world.snapshot() == before);
+}

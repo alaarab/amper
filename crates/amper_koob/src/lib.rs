@@ -419,7 +419,10 @@ impl Rules {
     pub fn component(&self, row: &str, fields: &[&str]) -> Result<Component, Error> {
         let table = self.tables.iter().find(|table| table.row == row);
         let missing = || Error(format!("the World has no list of {row}"));
-        table.ok_or_else(missing)?.component(&self.script, fields)
+        let result = table.ok_or_else(missing)?.component(&self.script, fields);
+        // Previewing a constructor in the inspector must not move a character.
+        self.undo_physics();
+        result
     }
 
     /// The pose of every object by number, for a renderer that reads them all.
