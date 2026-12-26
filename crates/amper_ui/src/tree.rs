@@ -2320,7 +2320,14 @@ impl Ui {
             self.scroll_drag = None;
         }
         if self.stack.len() < self.stack.capacity() && self.screen(screen).is_some() {
-            self.screen_mut(screen).sheet_start = None;
+            let opened = self.screen_mut(screen);
+            opened.sheet_start = None;
+            if fresh {
+                // Nothing moved the lists while the screen was closed.
+                for instance in &mut opened.dom.instances {
+                    instance.velocity = 0.;
+                }
+            }
             self.stack.push(screen);
             self.play(screen, false);
             if fresh {
@@ -3971,6 +3978,8 @@ impl Ui {
         let mut ancestor = self.scroll_ancestors(p).next();
         while let Some(container) = ancestor {
             ancestor = self.scroll_ancestors(container).next();
+            // A list that still coasts would carry the control away again.
+            self.screen_mut(container.screen).dom.instances[container.i].velocity = 0.;
             let view = container.rect;
             // Align the top when the control is taller than the container.
             let delta = if rect.min.y < view.min.y || rect.size.y > view.size.y {

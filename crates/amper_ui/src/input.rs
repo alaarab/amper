@@ -1700,6 +1700,46 @@ mod tests {
     }
 
     #[test]
+    fn a_coasting_list_rests_when_its_screen_opens_again_or_a_row_is_focused() {
+        use TouchPhase::{Ended, Moved, Started};
+        let row = r#"{"button":{"on":{"activate":"buy"},"style":{"size":[800,300],"shrink":0}}}"#;
+        let last = row.replacen(r#""on""#, r#""id":"last","on""#, 1);
+        let rows = [row; 39].join(",");
+        let at = |y| Vec2::new(100., y);
+        for reopened in [true, false] {
+            let mut phone = Phone::new(&format!(
+                r#"{{"scroll":{{"momentum":true,"style":{{"size":["100%","100%"]}},"children":[{{"box":{{"id":"rows","style":{{"size":["100%","auto"],"flex":"column"}},"children":[{rows},{last}]}}}}]}}}}"#
+            ));
+            // Pulled down at the end of the list, so that it coasts away from the last row.
+            let row = phone.ui.node(phone.screen, "last").unwrap();
+            phone.ui.focus(row);
+            phone.frame(&[]);
+            phone.frame(&[(1, Started, at(300.))]);
+            phone.frame(&[(1, Moved, at(500.))]);
+            phone.frame(&[(1, Moved, at(700.)), (1, Ended, at(700.))]);
+            let lifted = phone.at("rows").y;
+            phone.frame(&[]);
+            assert!(phone.at("rows").y > lifted + 5., "the list coasts");
+
+            if reopened {
+                phone.ui.pop(crate::LayerName::Menu);
+                phone.ui.push(phone.screen);
+            }
+            phone.ui.focus(row);
+            phone.layout();
+            let shown = phone.at("rows").y;
+            for _ in 0..30 {
+                phone.frame(&[]);
+            }
+            assert_eq!(phone.at("rows").y, shown);
+            let place = phone.at("last");
+            assert!((0. ..720.).contains(&place.y), "{place}");
+            phone.frame(&[(1, Started, place)]);
+            assert_eq!(phone.frame(&[(1, Ended, place)]), 1);
+        }
+    }
+
+    #[test]
     fn a_finger_on_a_list_inside_a_coasting_page_stops_the_page() {
         use TouchPhase::{Ended, Moved, Started};
         let row = r#"{"button":{"on":{"activate":"buy"},"style":{"size":[800,300],"shrink":0}}}"#;

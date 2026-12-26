@@ -181,6 +181,8 @@ a phone. Tests check the counts of render passes, draws, uploads and bytes.
 
 ### Fixed
 
+- A list that was still coasting when its screen closed stands still when the screen opens again. A focused row that
+  was scrolled into view no longer glides out of it.
 - Starting with a missing monitor, a smaller window or unavailable fullscreen keeps the display the player chose, and
   the game returns to it once it is possible again. Applying another choice in Video replaces it, also when that is
   what the game already uses.
