@@ -2830,8 +2830,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn lavapipe_a_memory_warning_frees_the_view_and_the_next_picture_is_the_same()
-    -> Result<(), Error> {
+    fn a_memory_warning_frees_the_view_and_the_next_picture_is_the_same() -> Result<(), Error> {
         use crate::render::{PointLight, TargetId, TargetView, primitives, wgpu::Color};
 
         const BOX: ModelId = ModelId(10);

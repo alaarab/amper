@@ -479,7 +479,7 @@ fn emitters_keep_their_storage_when_an_earlier_one_ends() -> Result<(), Error> {
     mist.resolved = Some(Anchored::point(pos));
     mist.layer_ages.fill(0.4);
     let view = crate::batch::View::new(Mat4::IDENTITY, None);
-    let mut upload = |ended: usize| {
+    let upload = |fx: &mut Vfx, ended: usize| {
         fx.compute.begin(&device, scene.preset);
         fx.build_quads(&view, scene.preset);
         let counts: Vec<_> = fx.compute.jobs.iter().map(|job| job.count).collect();
@@ -492,9 +492,16 @@ fn emitters_keep_their_storage_when_an_earlier_one_ends() -> Result<(), Error> {
             .map(|slot| slot.particles.clone())
             .collect::<Vec<_>>()
     };
-    let all = upload(0);
-    assert!(upload(1) == all[1..], "the other two keep theirs");
-    assert_eq!(upload(0).len(), 3);
+    let all = upload(&mut fx, 0);
+    assert!(upload(&mut fx, 1) == all[1..], "the other two keep theirs");
+    assert_eq!(upload(&mut fx, 0).len(), 3);
+    fx.release_view_memory();
+    assert!(fx.compute.resources.as_ref().unwrap().slots.is_empty());
+    assert_eq!(
+        upload(&mut fx, 0).len(),
+        3,
+        "the next frame makes them again"
+    );
     Ok(())
 }
 
