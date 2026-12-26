@@ -152,16 +152,17 @@ impl Ragdoll {
                 SharedShape::ball(radius)
             };
             world.attach(h, ColliderBuilder::new(shape.clone()).density(900.));
-            // A joint that holds nothing, only to keep the pair from colliding.
+            // A disabled joint still filters contacts without linking the bodies for sleep.
             for (j, (other, other_shape)) in shapes.iter().enumerate() {
                 if skeleton.parents[i] != Some(j)
                     && let Ok(Some(hit)) = contact(&iso, &*shape, other, &**other_shape, 0.)
                     && hit.dist < 0.
                 {
-                    let apart = GenericJointBuilder::new(JointAxesMask::empty());
-                    world
-                        .joints
-                        .insert(bodies[j], h, apart.contacts_enabled(false), true);
+                    let mut apart = GenericJointBuilder::new(JointAxesMask::empty())
+                        .contacts_enabled(false)
+                        .build();
+                    apart.set_enabled(false);
+                    world.joints.insert(bodies[j], h, apart, false);
                 }
             }
             shapes.push((iso, shape));

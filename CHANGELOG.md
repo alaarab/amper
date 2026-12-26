@@ -94,6 +94,7 @@ change a JSON key.
 
 ### Fixed
 
+- Independent ragdoll roots that start overlapped no longer keep each other awake.
 - Ragdoll bones that just touch at the start can still collide during a fall.
 - Ragdolls reject a scaled root even when the first bone cancels its scale.
 - A ragdoll no longer jerks when it starts. Its joints allow the pose it is given, and bones that overlap in that pose
