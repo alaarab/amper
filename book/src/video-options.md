@@ -151,8 +151,9 @@ renderer, and building it stops the picture for a moment. The shell waits until 
 values have not changed for a quarter of a second, so a slider that writes every frame
 causes one rebuild. All other fields of the same edit wait with them, including render scale.
 If you change the preset again during the wait, the shell uses the latest selection.
-If you confirm during the wait, the countdown ends at once, and the edit is saved after a
-picture was drawn with it. A quality that the device cannot draw therefore never reaches
+The countdown in `confirm_remaining` starts once a picture was drawn with the new quality.
+You can confirm earlier, in the frame of the edit or during the wait. The edit is then saved
+after that picture. A quality that the device cannot draw therefore never reaches
 the settings file. Another edit during the wait needs its own confirmation. The point
 light budget needs no new renderer and changes with the next frame.
 For a slider, send `confirm_display` when the player releases it, not for each step:

@@ -99,6 +99,8 @@ pub(crate) struct DisplayConfirm {
     kept_trial: bool,
     /// A deferred change the player has not kept yet. Its deadline starts when it applies.
     waiting: bool,
+    /// The change still waits to stand still, so there is nothing to keep yet.
+    settling: bool,
     recovering: bool,
     #[cfg(not(target_arch = "wasm32"))]
     trial_output: Option<(usize, Option<String>)>,
@@ -180,7 +182,8 @@ impl DisplayConfirm {
 
     /// Time left to keep the pending change. A deferred change holds the full time until it applies.
     pub fn remaining(&self, now: Instant) -> Option<Duration> {
-        if self.kept_early.is_some() || self.kept_trial {
+        // A game may save its settings itself as soon as it sees the countdown.
+        if self.settling || self.kept_early.is_some() || self.kept_trial {
             return None;
         }
         match self.until {
@@ -191,6 +194,12 @@ impl DisplayConfirm {
             ),
             None => self.waiting.then_some(DISPLAY_CONFIRMATION),
         }
+    }
+
+    /// Whether the applied display is not kept for good yet, also while no countdown shows.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn on_trial(&self) -> bool {
+        self.until.is_some()
     }
 
     pub(super) fn recovering(&self) -> bool {
@@ -474,6 +483,7 @@ impl DisplayConfirm {
                 now.saturating_duration_since(since) >= Duration::from_secs(1)
             });
         let kept_early = self.kept_early.take();
+        self.settling = false;
         let kept_trial =
             std::mem::take(&mut self.kept_trial) && self.until.is_some() && !revert && !lost;
         let drew = kept_trial && host.drew();
@@ -572,6 +582,7 @@ impl DisplayConfirm {
             } else {
                 self.waiting = display != *self.baseline();
                 if warm && self.waiting {
+                    self.settling = true;
                     untried = true;
                     self.kept_early = if confirm {
                         Some(display.clone())
@@ -1536,7 +1547,7 @@ mod tests {
                 // A game may keep every step of its slider. None was on screen yet.
                 assert!(!confirm.step(&mut host, keep, false, now));
                 assert_eq!(confirm.confirmed(), &DisplaySettings::default());
-                assert_eq!(confirm.remaining(now).is_some(), !keep);
+                assert_eq!(confirm.remaining(now), None);
             }
             let edited = now;
             while now + FRAME < edited + REBUILD_SETTLE {
@@ -1607,7 +1618,7 @@ mod tests {
             host.drew = false;
             let mut at = now;
             confirm.step(&mut host, false, false, at);
-            assert_eq!(confirm.remaining(at), Some(DISPLAY_CONFIRMATION));
+            assert_eq!(confirm.remaining(at), None);
             let mut keep = true;
             // The rebuild reports success, but the device may be gone: nothing was drawn.
             while at < now + REBUILD_SETTLE + 10 * FRAME {
@@ -1626,6 +1637,22 @@ mod tests {
             assert!(!confirm.step(&mut host, false, false, at + DISPLAY_CONFIRMATION * 2));
             assert_eq!(confirm.applied(), &new);
         }
+    }
+
+    #[test]
+    fn the_countdown_starts_when_the_quality_applies() {
+        // A game that writes its own file when it sees the countdown must not write an untried
+        // quality.
+        let (mut confirm, mut host, now) = playing();
+        host.requested.quality.shadow_size = 1000;
+        for wait in [Duration::ZERO, FRAME, REBUILD_SETTLE - FRAME] {
+            confirm.step(&mut host, false, false, now + wait);
+            assert_eq!(confirm.remaining(now + wait), None);
+        }
+        let applying = now + REBUILD_SETTLE;
+        confirm.step(&mut host, false, false, applying);
+        assert_eq!(host.rebuilds, 1);
+        assert_eq!(confirm.remaining(applying), Some(DISPLAY_CONFIRMATION));
     }
 
     #[test]

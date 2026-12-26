@@ -742,7 +742,7 @@ impl<G: Game> Live<G> {
         }
         self.runtime.video_caps.recovering = self.confirm.recovering();
         self.prewarm_requests(requests.prewarm_models);
-        self.runtime.display_mut().confirm_remaining = self.confirm.remaining(now);
+        self.show_remaining(now);
         let changed = changed || refused;
         if requests.save_settings || changed {
             self.save_settings(key);
@@ -814,11 +814,20 @@ impl<G: Game> Live<G> {
         let (confirm, mut host) = self.display_applier(window, traces);
         let applied = confirm.apply(&mut host, display, now);
         self.confirm.publish(&mut self.runtime, applied.save);
-        self.runtime.display_mut().confirm_remaining = self.confirm.remaining(now);
+        self.show_remaining(now);
         if applied.save {
             self.save_settings(key);
         }
         applied.ok
+    }
+
+    /// Tells the game how long it can keep the change. A game may answer and save its own file at
+    /// once, so it hears of a change of its own only after a picture was drawn with it.
+    fn show_remaining(&mut self, now: Instant) {
+        let shown = self.runtime.video_owned()
+            || (self.runtime.display().applied.as_ref()).is_none_or(|applied| applied.presented);
+        self.runtime.display_mut().confirm_remaining =
+            self.confirm.remaining(now).filter(|_| shown);
     }
 
     /// Records a presented frame for the applied settings.
@@ -2627,7 +2636,7 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
         // Minimized, or showing a display the player has not kept: look again later.
         if self.window_status.minimized
             || live.runtime.menu_display.is_some()
-            || live.confirm.remaining(Instant::now()).is_some()
+            || live.confirm.on_trial()
             || live.confirm.recovering()
             || live.window_size.waiting()
         {

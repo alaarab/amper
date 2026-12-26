@@ -72,6 +72,7 @@ pub struct DisplayStatus {
     /// Time left to keep a display change with `ShellRequests::confirm_display` before the shell
     /// reverts it. `None` when no change is waiting. The shell updates it once a frame on its own
     /// clock; a change deferred while the renderer warms holds the full time until it applies.
+    /// `None` while a new quality waits to stand still, and until a picture was drawn with it.
     pub confirm_remaining: Option<std::time::Duration>,
 }
 
