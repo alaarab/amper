@@ -7379,15 +7379,18 @@ fn place_world_selector(
     };
     let first = runs.len();
     for job in picked() {
-        match runs[first..].last_mut() {
-            Some((start, count)) if *start + *count == job.static_index => *count += 1,
-            _ if runs.len() - first == most => {
-                runs.truncate(first);
-                instance_data.extend(picked().map(|job| job.instance));
-                return false;
-            }
-            _ => runs.push((job.static_index, 1)),
+        if let Some((start, count)) = runs[first..].last_mut()
+            && *start + *count == job.static_index
+        {
+            *count += 1;
+            continue;
         }
+        if runs.len() - first == most {
+            runs.truncate(first);
+            instance_data.extend(picked().map(|job| job.instance));
+            return false;
+        }
+        runs.push((job.static_index, 1));
     }
     true
 }
