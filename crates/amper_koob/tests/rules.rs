@@ -655,3 +655,13 @@ fn a_reordered_place_cannot_swap_position_and_scale() {
     rules.tick(&mut scene, &mut host).unwrap();
     assert_eq!(scene.entities["ship"].transform.translation.x, 2.);
 }
+
+#[test]
+fn the_tick_counter_must_be_an_integer() {
+    let (folder, mut rules, mut scene) = setup(RULES);
+    let types = amper_koob::TYPES.replace("tick: int", "tick: number");
+    std::fs::write(folder.path().join("amper.koob"), types).unwrap();
+    rules.poll().unwrap_err();
+    rules.tick(&mut scene, &mut Player::default()).unwrap();
+    assert_eq!(rules.world().get("scene.tick").unwrap().int(), 1);
+}

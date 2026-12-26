@@ -452,9 +452,12 @@ fn tables(script: &Script) -> Result<Vec<Table>, String> {
             return Err(format!("World needs {name}: {kind}"));
         }
     }
-    // Poses cross as arrays.
+    // The tick counter is read as an integer, and poses cross as arrays.
     // Even empty columns check the field names, order and enum cases.
     let world = script.make("World")?;
+    if !matches!(world.get("scene.tick")?, Value::Int(_)) {
+        return Err("Scene needs tick: int".into());
+    }
     world.read::<view::Place>("scene.places", "")?;
     world.read::<view::Command>("out", "")?;
     Table::all(script)
