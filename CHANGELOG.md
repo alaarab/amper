@@ -94,11 +94,22 @@ change a JSON key.
 
 ### Fixed
 
+- A failed attempt to open a sound device no longer keeps the mixer alive after shutdown.
+- Restoring a window no longer plays a burst of rig cues from the last minimized frame.
+- A device loss between frames no longer brings a queued music change forward by the time spent in silence.
+- Both sides of a music crossfade keep their gains and playback slots while the output is stopped.
+- A stopped loop whose slot went to another bus no longer returns with a long fade after an outage.
+- Sound fades in at the same speed at every sample rate without swallowing new clicks or leaking stopped loops.
+- A returning sound device waits for pending music changes and a closing device can no longer take the mixer.
+- Sound can recover if the first device lookup panics during startup.
+- Calls pause the score and discard one-shots so they cannot play together when the call ends.
+- Sound returns after a call even if the original stream fails to restart.
+- Slow sound devices get at least 15 seconds to start and report ready only after requesting samples.
 - On Windows, macOS and Linux sound returns after the last sound device was unplugged or switched off, for example a
   monitor that slept, and after a device that another program held becomes free. The game stayed silent until it was
   started again. Loops and music go on from their place, and one-shots asked for during the silence are skipped. A
-  change to another device also cuts the one-shots that play at that moment. The sound rises within 20 ms instead of
-  starting with a click.
+  one-shot that was playing goes on too if another device plays within a second. The sound rises within 20 ms instead
+  of starting with a click.
 - Sound also returns when it stopped without a word from the system, for example after the Windows audio service was
   restarted or a computer with Linux woke from sleep. A device that keeps failing is tried less often after a minute.
 - A sound stopped with a fade no longer comes back for the rest of its fade when the sound device or the browser's

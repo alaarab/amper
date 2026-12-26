@@ -288,6 +288,11 @@ pub(crate) struct Ports {
     swap: Mutex<Swap>,
     active: AtomicU32,
     callbacks: AtomicU32,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) played: AtomicU32,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) rate: AtomicU32,
+    pub(crate) quiet: std::sync::atomic::AtomicBool,
 }
 impl Ports {
     /// Creates shared bus buffers and a pending renderer slot.
@@ -304,8 +309,18 @@ impl Ports {
             swap: Mutex::default(),
             active: AtomicU32::new(0),
             callbacks: AtomicU32::new(0),
+            #[cfg(not(target_arch = "wasm32"))]
+            played: AtomicU32::new(0),
+            #[cfg(not(target_arch = "wasm32"))]
+            rate: AtomicU32::new(0),
+            quiet: Default::default(),
         })
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn master_muted(&self) -> bool {
+        f32::from_bits(self.bus[0].gain.load(Relaxed)) == 0.0
+    }
+
     /// Publishes a linear bus gain to the render thread.
     ///
     /// # Panics

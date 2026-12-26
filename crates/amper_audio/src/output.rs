@@ -45,6 +45,16 @@ impl crate::Audio {
         self.output.is_some() && self.ready
     }
 
+    /// Follow a system audio interruption without closing the stream the system will restart.
+    #[cfg(any(target_os = "ios", test))]
+    pub fn set_interrupted(&mut self, interrupted: bool) {
+        if let Some(output) = &mut self.output
+            && let offline::Render::Device(speaker) = output.manager.backend_mut()
+        {
+            speaker.interrupt(interrupted);
+        }
+    }
+
     /// Play a streaming decoder on the music bus and expose its sample clock.
     pub fn play_stream(
         &mut self,
@@ -96,6 +106,7 @@ where
     ) -> Result<Self, Error> {
         let (filter, cutoff) = LowPass::new();
         let ports = crate::layout::Ports::new();
+        ports.gain(0, volumes[Bus::Master.index()]);
         let main_track_builder = MainTrackBuilder::new()
             .sound_capacity(1)
             .with_built_effect(Box::new(crate::layout::Master(ports.clone(), None)))
@@ -280,6 +291,14 @@ where
         for mixer in &self.cues {
             mixer.collect_retired();
         }
+    }
+
+    /// Whether the mixer has taken the cue last started in this slot.
+    ///
+    /// # Panics
+    /// Requires a valid bus and slot with an unpoisoned command lock.
+    pub fn started(&self, bus: BusId, handle: VoiceHandle) -> bool {
+        self.cues[bus.index()].started(handle)
     }
 
     /// Tests whether the mixer finished this voice generation.
@@ -680,6 +699,18 @@ pub(crate) mod offline {
         /// [`Render::running`] of this output's backend. Call it once a frame.
         pub(crate) fn running(&mut self) -> Option<bool> {
             self.manager.backend_mut().running()
+        }
+
+        /// Whether another device can take over soon. During a call none does, and a browser's context, which tests
+        /// play with output rendered by hand, has no device to change.
+        pub(crate) fn can_change(&mut self) -> bool {
+            matches!(self.manager.backend_mut(), Render::Device(speaker) if !speaker.interrupted())
+        }
+
+        pub(crate) fn acknowledge(&mut self) {
+            if let Render::Device(speaker) = self.manager.backend_mut() {
+                speaker.acknowledge(&self.ports);
+            }
         }
 
         /// [`Render::rest`] of this output's backend.

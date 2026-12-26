@@ -524,6 +524,11 @@ struct Outstanding(std::cell::Cell<Recovery>);
 
 #[cfg(any(target_os = "ios", test))]
 impl Outstanding {
+    // An end without "should resume" leaves this true until the player leaves the app and comes back.
+    fn interrupted(&self) -> bool {
+        matches!(self.0.get(), Recovery::Interrupted)
+    }
+
     fn began(&self) {
         self.0.set(Recovery::Interrupted);
     }
@@ -709,6 +714,10 @@ mod interruption {
         OUTSTANDING.with(|state| state.recover(activate, post_end));
     }
 
+    pub(super) fn interrupted() -> bool {
+        OUTSTANDING.with(super::Outstanding::interrupted)
+    }
+
     pub(super) fn poll(callbacks: u32) {
         OUTSTANDING.with(|state| {
             state.poll(callbacks, std::time::Instant::now(), || {
@@ -759,6 +768,12 @@ mod interruption {
 #[cfg(target_os = "ios")]
 pub fn resume_audio() {
     interruption::resume();
+}
+
+/// Whether an interruption still holds the audio session. Read on the main thread.
+#[cfg(target_os = "ios")]
+pub fn audio_interrupted() -> bool {
+    interruption::interrupted()
 }
 
 /// Check for mixer progress on an active frame. When the session came
@@ -958,7 +973,9 @@ mod tests {
 
         state.began();
         assert!(!recovers(false), "a call still holds the session");
+        assert!(state.interrupted());
         assert!(recovers(true), "iOS reported no end");
+        assert!(!state.interrupted());
         assert!(!recovers(true), "sound is back");
 
         state.began();
@@ -993,7 +1010,9 @@ mod tests {
         };
         state.began();
         poll(0, 8);
+        assert!(state.interrupted());
         state.ended(true, || true);
+        assert!(!state.interrupted());
         poll(100, 8);
         poll(150, 8);
         assert_eq!(attempts.get(), 0);
@@ -1009,6 +1028,10 @@ mod tests {
             poll(second * 1000, 9);
         }
         assert_eq!(attempts.get(), 4, "at most three retries per activation");
+        assert!(
+            !state.interrupted(),
+            "the session is active even if the unit stalled"
+        );
         state.began();
         state.ended(false, || panic!("resume was not allowed"));
         poll(14000, 9);
