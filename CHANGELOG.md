@@ -15,6 +15,12 @@ a phone. Tests check the counts of render passes, draws, uploads and bytes.
 
 ### Upgrading from 0.3.27
 
+- Bake occluders again. A bake with model geometry made before this version is reported as a stale occlusion bake,
+  because a mirrored wall in it could hide objects through its back. Bakes of box and quad proxies alone still load.
+- Look at mirrored objects in your game, and at one-sided models that were mirrored to turn them inside out on purpose.
+  Many mirrored copies between ordinary ones of the same model cost more draws; put them in a group of their own.
+- A program that calls `Renderer::encode` or `encode_with_targets` itself has to submit every encoder that comes back
+  without an error, because later frames keep the lamp shadows in it. The client shell already does.
 - No public call was removed or renamed. `FrameStats` has two new fields.
 - In a browser, a view texture is destroyed once a frame has replaced it. A `PassContributor` must use
   `SceneGpu::scene_depth` only in the frame that hands it over, and compare it before it reuses a bind group.
@@ -120,6 +126,12 @@ a phone. Tests check the counts of render passes, draws, uploads and bytes.
 
 ### Speed and memory
 
+- The shadow of a lamp is drawn again only where something changed. All faces of all lamps were drawn in every frame.
+  Skinned characters, instance groups, cutout materials and custom shadow shaders still count as changed.
+- Render targets and the main view share the texture of the same sky panorama. Each converted and kept its own copy, up
+  to 64 MiB on High.
+- A fading gradient or physical sky costs less per frame. The background still changes at once, but reflections, ambient
+  light and the sky's part of the fog colour follow together every six frames. Large jumps still show at once.
 - Outlines, silhouettes, ambient occlusion, fog and transparent parts are drawn in one render pass instead of up to
   four, and a frame that has none of them has no pass for them. With MSAA the last pass that draws the scene also
   resolves it. A phone then no longer writes the picture to memory and reads it back for each step. A `PassContributor`
@@ -181,6 +193,16 @@ a phone. Tests check the counts of render passes, draws, uploads and bytes.
 
 ### Fixed
 
+- A large wall or floor that reaches behind a lamp casts that lamp's shadow to all sides. Light went through it outside
+  the direction that faced it straight on.
+- A mirrored object, one with a negative scale, shows and lights its outside. It was drawn inside out, or lit from
+  behind when its material has two sides. The same holds for characters whose joints mirror a part.
+- A skinned part that needs more joints than its palette has is skipped, with one line in the log. It read the joints of
+  another character.
+- Water and wind of a `SceneBatch` no longer jump every 4.5 hours.
+- Something that stands wholly between the sun and the start of its shadow map casts a shadow.
+- Automatic exposure measures only the part of the window inside `Scene::viewport_clip`. In the scene editor the area
+  behind the panels made the view too bright.
 - A list that was still coasting when its screen closed stands still when the screen opens again. A focused row that
   was scrolled into view no longer glides out of it.
 - Starting with a missing monitor, a smaller window or unavailable fullscreen keeps the display the player chose, and
