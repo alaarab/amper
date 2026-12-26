@@ -264,7 +264,8 @@ impl Renderer2D {
             if !quads.is_empty() {
                 let upload = self.upload_buffer(d, header + bytes);
                 // Mapping fails when the device refused the memory, which it reports itself.
-                // The copies below then do nothing. A reused buffer can be larger than the batch.
+                // The copies below then make the device refuse all commands of this frame.
+                // A reused buffer can be larger than the batch.
                 if let Ok(mut view) = upload.get_mapped_range_mut(..header + bytes) {
                     let header = header as usize;
                     if header > 0 {

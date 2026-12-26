@@ -294,7 +294,7 @@ impl<G: Game> Headless<G> {
                 use crate::shell::gpu::{OFFSCREEN_FORMAT, Renderer};
                 let info = offscreen.gpu.adapter.get_info();
                 traces.set_adapter(format!("{:?}", info.backend), info.name);
-                let mut renderer = if use_display {
+                let built = if use_display {
                     let display = runtime.settings_mut().display.clone();
                     Renderer::new_with_collector(
                         &offscreen.gpu,
@@ -303,13 +303,17 @@ impl<G: Game> Headless<G> {
                         Some(&display),
                         Default::default(),
                         crate::render::Warmup::Now,
-                    )?
+                    )
                 } else {
-                    Renderer::new(&offscreen.gpu, OFFSCREEN_FORMAT, runtime.render_setup())?
+                    Renderer::new(&offscreen.gpu, OFFSCREEN_FORMAT, runtime.render_setup())
                 };
-                runtime.prepare_renderer(&offscreen.gpu, &mut renderer)?;
+                let built = built.and_then(|mut renderer| {
+                    runtime.prepare_renderer(&offscreen.gpu, &mut renderer)?;
+                    Ok(renderer)
+                });
+                // A failed device explains an error of the start.
                 offscreen.gpu.health.check()?;
-                Ok((offscreen, renderer))
+                Ok((offscreen, built?))
             })
             .transpose()?;
         Ok(Self {
@@ -6223,6 +6227,7 @@ mod tests {
         impl Game for Empty {
             fn simulate(&mut self, _: &mut SimCx<'_>) {}
             fn present(&mut self, _: &mut PresentCx<'_>) {}
+            fn ui(&mut self, _: &mut UiCx<'_>) {}
         }
 
         let mut client = Headless::new(

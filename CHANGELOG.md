@@ -254,9 +254,13 @@ change a JSON key.
   WebGL2 does not report it.
 - `Headless` runs, films and screenshots end with an error when the graphics device is lost or its memory runs out. They
   used to go on and return a black picture.
-- Memory that the device refuses for instance groups, morph poses or canvas quads no longer panics. The run ends with the
-  same message as for a mesh.
 - Outside browsers, the log now says why streamed music stopped when its file is damaged.
+- Outside browsers, memory that the device refuses for instance groups, morph poses or canvas quads no longer panics. The
+  run ends with the message about graphics memory. In browsers this covers only instance groups the game registered.
+- An error that follows from a lost device or from refused graphics memory is reported with that reason, also when the
+  game fails to start.
+- The picture server of `capture::headless` starts a new client after a request that failed. It used to go on with the
+  failed one, so every later request of that size failed too.
 
 ## [0.3.26] - 2026-12-26
 

@@ -44,7 +44,8 @@ the request and returns a `Headless<G>` at its size. Load packs and register
 models there. Setup receives the retained client and the request before every
 shot. Reset input and game state, apply the fixture, camera and UI, and reject
 unsupported settings. The helper steps the frames and saves the screenshot.
-Its clock continues across requests. A size change rebuilds the client.
+Its clock continues across requests. A size change rebuilds the client, and so
+does a request whose setup, frames or screenshot failed.
 Restart after changing packs or code.
 
 To use the CLI wrapper, pass `--game-cmd /path/to/executable` on both commands.
