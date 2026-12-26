@@ -33,6 +33,8 @@ const EAGER_CHECKS: u32 = 120;
 const STALLED_CHECKS: u32 = 8;
 /// Give a new device at least fifteen seconds to start, even if the keeper wakes early.
 const STARTUP: Duration = Duration::from_secs(15);
+/// How long the start waits for a new device to ask for samples, so that the first sounds of a game are not skipped.
+const FIRST_CALLBACK: Duration = Duration::from_millis(250);
 /// The rate to mix at until there is a device.
 const RATE: u32 = 48_000;
 
@@ -91,6 +93,15 @@ struct Shared {
 impl Shared {
     fn renderer(&self) -> MutexGuard<'_, Option<Renderer>> {
         self.renderer.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Waits until the stream that has just opened asks for samples, at most for `FIRST_CALLBACK`. Without a stream it
+    /// does not wait. `elapsed` pauses and returns the time since the start.
+    fn wait_for_callback(&self, mut elapsed: impl FnMut() -> Duration) {
+        while self.live.load(Ordering::SeqCst) != 0
+            && self.starting.load(Ordering::SeqCst) != 0
+            && elapsed() < FIRST_CALLBACK
+        {}
     }
 }
 
@@ -409,6 +420,12 @@ impl Keeper {
     #[cfg(not(test))]
     fn run(mut self, tried: std::sync::mpsc::SyncSender<()>) {
         let mut wait = self.guarded(Self::attempt);
+        // wall-clock: bounded wait for a device that has just started
+        let start = std::time::Instant::now();
+        self.shared.wait_for_callback(|| {
+            std::thread::sleep(Duration::from_millis(1));
+            start.elapsed()
+        });
         let _ = tried.send(());
         loop {
             std::thread::park_timeout(wait);
@@ -448,7 +465,8 @@ impl Speaker {
         (speaker, RATE)
     }
 
-    /// Waits for the first attempt to open the device. Without one, starts to look for it.
+    /// Waits for the first attempt to open the device, and shortly for its first callback. Without a device, starts to
+    /// look for one.
     ///
     /// # Errors
     /// Fails if the thread cannot start.
@@ -1230,6 +1248,59 @@ mod tests {
         assert!(audio.has_output());
         assert_eq!(audio.active_voices(Bus::Master), 1);
         assert!(fake.loud().unwrap()[255] > 0.1);
+    }
+
+    #[test]
+    fn a_sound_before_the_first_frame_plays_once_the_device_asks_for_samples() {
+        let slow = || {
+            let fake = Fake::with("headset");
+            fake.0.lock().unwrap().slow = true;
+            let audio = audio(&fake);
+            assert!(!audio.has_output());
+            (fake, audio)
+        };
+        let (fake, mut one_shot) = slow();
+        let shot = one_shot.sound("shot").unwrap();
+        let try_shot = |audio: &mut Audio| audio.play(shot, Emit::Ui, &PlayParams::default());
+        assert!(try_shot(&mut one_shot).is_none());
+        fake.hear().unwrap();
+        assert!(try_shot(&mut one_shot).is_some());
+        assert!(one_shot.has_output());
+        assert!((0..8).any(|_| fake.hear().unwrap().iter().any(|&s| s > 0.05)));
+
+        let (fake, mut music) = slow();
+        music.music(music.sound("hum"), 0.0);
+        fake.hear().unwrap();
+        // It replaces the track that still waits, which must not start first.
+        let theme = music.sound("theme");
+        music.music(theme, 0.0);
+        assert!(music.has_output());
+        assert_eq!(music.music_layers()[0].map(|layer| layer.sound), theme);
+        assert!(music.music_layers()[1].is_none());
+    }
+
+    #[test]
+    fn the_start_waits_for_the_first_callback_but_not_for_ever() {
+        let shared = Shared::default();
+        // Looks at the clock until the wait ends. The device calls back during look `plays_at`.
+        let looks = |plays_at: u32| {
+            let mut looks = 0;
+            shared.wait_for_callback(|| {
+                looks += 1;
+                if looks == plays_at {
+                    shared.starting.store(0, Ordering::SeqCst);
+                }
+                assert!(looks < 1000, "the wait has no end");
+                Duration::from_millis(10) * looks
+            });
+            looks
+        };
+        shared.starting.store(1, Ordering::SeqCst);
+        assert_eq!(looks(0), 0, "no stream opened");
+        shared.live.store(1, Ordering::SeqCst);
+        assert_eq!(looks(0), 25, "the device never calls");
+        assert_eq!(looks(3), 3);
+        assert_eq!(looks(0), 0, "the device plays");
     }
 
     #[test]

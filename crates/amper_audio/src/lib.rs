@@ -945,6 +945,19 @@ impl Audio {
         self.wants_output = true;
     }
 
+    /// Before the first frame nothing else notices that the device has begun to play, and the intro and a loading game
+    /// ask for sounds there. Only `begin_frame` reports that a device is gone: this does nothing while one plays.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn look_again(&mut self) {
+        if !self.ready
+            && self.wants_output
+            && let Some(output) = &mut self.output
+            && output.running() == Some(true)
+        {
+            self.output_running(true);
+        }
+    }
+
     /// Call directly in a trusted browser pointer or keyboard handler, while user activation is active.
     /// Creates or resumes WebAudio synchronously. The browser may finish resuming asynchronously.
     /// [Self::begin_frame] drains pending cues once the context is running.
@@ -1517,6 +1530,8 @@ impl Audio {
         if !self.ready {
             self.sync_output();
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        self.look_again();
         #[cfg(target_arch = "wasm32")]
         if !self.decoding.is_empty() {
             self.decode_now(sound);
@@ -1792,6 +1807,8 @@ impl Audio {
         }
         // This command replaces any track still queued for later.
         self.pending_music = None;
+        #[cfg(not(target_arch = "wasm32"))]
+        self.look_again();
         if self.wants_output && !self.ready {
             match track {
                 Some(id) if self.music_media(id).is_some() => {
