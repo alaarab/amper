@@ -349,6 +349,12 @@ change a JSON key.
   release, so letting go of the last Command key now releases the other non-modifier keys.
 - A saved key that an update gives to another action no longer leaves the player's action without any key. If none of
   its saved keys is left, the action gets back its defaults that are free. One the player emptied stays empty.
+- Sun shadows sharpen when a camera without a far plane zooms into a world box.
+- Orthographic shadows and focus respect a supplied eye and keep centred views at the origin.
+- A perspective camera set with one matrix now respects the draw distance.
+- Billboards and particles follow the camera axes even when a combined projection is off centre.
+- Ground picking with an infinite far plane keeps small horizontal offsets far from the world origin.
+- A mirrored camera set with one matrix keeps the correct up direction in custom materials.
 
 ## [0.3.26] - 2026-12-26
 

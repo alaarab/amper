@@ -497,10 +497,10 @@ impl ShadowFrame {
 
 /// The bounds across the light of what a view shows of a box: the corners of the box's faces
 /// clipped to the view, and those of the view's faces clipped to the box. `None` if the view
-/// shows nothing of it, cannot be inverted or has no far plane.
+/// shows nothing of it or cannot be inverted.
 fn box_in_view(min: Vec3, max: Vec3, view: Mat4, light_view: Mat4) -> Option<[glam::Vec2; 2]> {
     let inverse = view.inverse();
-    if !inverse.is_finite() || crate::is_endless(view) {
+    if !inverse.is_finite() {
         return None;
     }
     let sides = [
@@ -522,8 +522,18 @@ fn box_in_view(min: Vec3, max: Vec3, view: Mat4, light_view: Mat4) -> Option<[gl
     ];
     let corner = |i: usize| Vec3::new((i & 1) as f32, (i >> 1 & 1) as f32, (i >> 2) as f32);
     let of_box: [Vec3; 8] = std::array::from_fn(|i| min + (max - min) * corner(i));
+    // Close an infinite view one metre beyond both the box and the near plane.
+    let far = crate::is_endless(view).then(|| {
+        let w = view.row(3);
+        let last = Vec3::select(w.truncate().cmpge(Vec3::ZERO), max, min);
+        let near = w.w - view.row(2).w;
+        w.dot(last.extend(1.0)).max(near) + w.truncate().length()
+    });
     let of_view: [Vec3; 8] = std::array::from_fn(|i| {
         let at = corner(i);
+        if let Some(w) = far.filter(|_| i >= 4) {
+            return crate::point_at_w(view, at.truncate() * 2.0 - glam::Vec2::ONE, w);
+        }
         inverse.project_point3(Vec3::new(at.x * 2.0 - 1.0, at.y * 2.0 - 1.0, at.z))
     });
     if !of_view.iter().all(|point| point.is_finite()) {
@@ -798,8 +808,12 @@ mod tests {
             let view = rh::view::look_at_mat4(eye, eye + ahead - Vec3::Y * 0.4, Vec3::Y);
             let camera = projection * view;
             let given = ShadowFrame::fit(camera, view, sun, settings);
-            let derived =
-                ShadowFrame::fit(camera, crate::view_or_derived(None, camera), sun, settings);
+            let derived = ShadowFrame::fit(
+                camera,
+                crate::view_or_derived(None, camera, None),
+                sun,
+                settings,
+            );
             assert_eq!((given.count(), derived.count()), (2, 2), "{ahead}");
             for (a, b) in given.cascades.iter().zip(&derived.cascades).take(2) {
                 assert!(
@@ -965,7 +979,33 @@ mod tests {
         let camera = rh::proj::directx::perspective_infinite(0.3, 1.6, 0.1) * view;
         let seen = ShadowFrame::fit_box_in_view(min, max, Vec3::Y, settings, camera);
         let whole = ShadowFrame::fit_box(min, max, Vec3::Y, settings);
+        let deep = rh::proj::directx::perspective(0.3, 1.6, 0.1, 64.0) * view;
+        let finite = ShadowFrame::fit_box_in_view(min, max, Vec3::Y, settings, deep);
+        assert_eq!(seen.cascades[0].clip, finite.cascades[0].clip);
+        assert!(seen.cascades[0].texel_size < whole.cascades[0].texel_size);
+        assert!(sampled(&seen, Vec3::ZERO).is_some());
+
+        // When the camera looks away, the fallback still covers the whole box.
+        let away = rh::view::look_at_mat4(eye, eye + Vec3::Y, Vec3::Z);
+        let camera = rh::proj::directx::perspective_infinite(0.3, 1.6, 0.1) * away;
+        let seen = ShadowFrame::fit_box_in_view(min, max, Vec3::Y, settings, camera);
         assert_eq!(seen.cascades[0].clip, whole.cascades[0].clip);
+    }
+
+    #[test]
+    fn an_infinite_view_zooms_into_a_kilometre_box() {
+        use glam::camera::rh;
+        let (min, max) = (Vec3::new(-500.0, 0.0, -500.0), Vec3::new(500.0, 1.0, 500.0));
+        let settings = ShadowSettings::for_preset(Preset::Medium);
+        let view = rh::view::look_at_mat4(Vec3::Y * 10.0, Vec3::ZERO, Vec3::Z);
+        let vp = rh::proj::directx::perspective_infinite(1.0, 1.0, 0.1) * view;
+        let fit = ShadowFrame::fit_box_in_view(min, max, Vec3::Y, settings, vp);
+        assert!(fit.cascades[0].texel_size < 0.02);
+        for x in [-5.0, 5.0] {
+            for z in [-5.0, 5.0] {
+                assert!(sampled(&fit, Vec3::new(x, 0.0, z)).is_some());
+            }
+        }
     }
 
     #[test]
