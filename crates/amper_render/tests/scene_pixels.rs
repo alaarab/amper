@@ -1720,11 +1720,16 @@ fn pbr_normal_uses_its_own_uv_wrap_and_scale() -> Result<(), Error> {
     let flat = linear_strip(&pbr_panel(&gpu, model.clone(), 0., 1.)?, 0)[0];
     model.materials[0].normal_scale = 1.;
     model.materials[0].normal_texture.as_mut().unwrap().wrap = [Wrap::Repeat; 2];
-    let repeated = linear_strip(&pbr_panel(&gpu, model, 0., 1.)?, 0)[0];
+    let repeated = linear_strip(&pbr_panel(&gpu, model.clone(), 0., 1.)?, 0)[0];
     assert!(
         flat > 70. && tilted < 20. && (flat - repeated).abs() < 2.,
         "{flat} {tilted} {repeated}"
     );
+    // Clamping to 1 before wrapping also picks the first texel at 1.25.
+    let primitive = &mut model.meshes[0].primitives[0];
+    primitive.uv1.as_mut().unwrap().fill([1.75, 0.]);
+    let second = linear_strip(&pbr_panel(&gpu, model, 0., 1.)?, 0)[0];
+    assert!((tilted - second).abs() < 2., "{tilted} {second}");
     Ok(())
 }
 

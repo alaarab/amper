@@ -327,6 +327,8 @@ metallic respectively. Occlusion uses red and affects only indirect light.
 A tangent-space normal uses `normal_scale`. Emission uses the emissive
 factor times strength and works automatically in PBR. Keep factors at one
 where a texture should supply the entire value. Each map can use UV0 or UV1.
+Both sets support tiling with repeat wrapping. For baked lightmaps, keep
+UV1 inside the unit square.
 
 Set shading before packing to preserve the choice on disk. Older packs and
 fresh imports default to stylized shading. Both modes use the stock passes

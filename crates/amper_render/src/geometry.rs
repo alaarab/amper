@@ -3669,6 +3669,13 @@ impl GpuModel {
     }
 }
 
+// Keep the original signed 16-bit precision on each axis that fits, including lightmaps.
+fn uv1_scale(coords: &[[f32; 2]]) -> [f32; 2] {
+    coords
+        .iter()
+        .fold([1.; 2], |[x, y], &[u, v]| [u.abs().max(x), v.abs().max(y)])
+}
+
 impl GpuPrimitive {
     #[cfg(all(debug_assertions, feature = "dev", not(target_arch = "wasm32")))]
     pub(crate) fn preview_binding(
@@ -3743,20 +3750,17 @@ impl GpuPrimitive {
             bytemuck::cast_slice(&raw.vertices),
             BufferUsages::VERTEX,
         );
+        let uv1 = raw.uv1.as_deref().unwrap_or_default();
+        let [su, sv] = uv1_scale(uv1);
         let outline_normals = raw
             .vertices
             .iter()
             .enumerate()
             .map(|(i, v)| {
                 let [x, y] = smoothed.map_or(v.normal, |normals| normals[i]);
-                let [u, w] = raw
-                    .uv1
-                    .as_ref()
-                    .and_then(|uv| uv.get(i))
-                    .copied()
-                    .unwrap_or_default()
-                    .map(|f| (f * 32767.).round() as i16);
-                [x, y, u, w]
+                let [u, v] = uv1.get(i).copied().unwrap_or_default();
+                let [u, v] = [u / su, v / sv].map(|f| (f * 32767.).round() as i16);
+                [x, y, u, v]
             })
             .collect::<Vec<_>>();
         let normals = buffer(
@@ -3806,8 +3810,18 @@ impl GpuPrimitive {
             UploadTextures::Resident(textures) => textures.get(index as usize),
             UploadTextures::Streamed => None,
         };
-        let mut bindings =
-            MaterialBindings::new(device, raw, material, defaults, get, program.emissive, edge);
+        let [sx, sy] = raw.uv_scale;
+        let [ox, oy] = raw.uv_offset;
+        let transforms = [[sx, sy, ox, oy], [su, sv, 0., 0.]];
+        let mut bindings = MaterialBindings::new(
+            device,
+            transforms,
+            material,
+            defaults,
+            get,
+            program.emissive,
+            edge,
+        );
         let material = bindings.bind(gpu, program, defaults, get);
         Self {
             vertices,
@@ -3871,7 +3885,7 @@ struct MaterialBindings {
     team: TeamChannel,
     active_team: TeamChannel,
     uniform: Buffer,
-    values: [[f32; 4]; 8],
+    values: [[f32; 4]; 9],
     sampler: Sampler,
     emission_sampler: Option<Sampler>,
     pbr_samplers: [Option<Sampler>; 5],
@@ -3887,7 +3901,7 @@ impl MaterialBindings {
 
     fn new<'a>(
         device: &Device,
-        raw: &Primitive,
+        [uv, uv1]: [[f32; 4]; 2],
         material: Option<&Material>,
         defaults: &AssetDefaults,
         get: impl Fn(u32) -> Option<&'a ModelTexture>,
@@ -3903,12 +3917,6 @@ impl MaterialBindings {
             };
             [cutoff, m.normal_scale, m.metallic, m.roughness]
         });
-        let uv = [
-            raw.uv_scale[0],
-            raw.uv_scale[1],
-            raw.uv_offset[0],
-            raw.uv_offset[1],
-        ];
         let albedo = material.and_then(|m| m.base_color_texture);
         let normal = material.and_then(|m| m.normal_texture);
         // Stock shading only needs the cutoff. Reuse its remaining slots so
@@ -3948,7 +3956,7 @@ impl MaterialBindings {
         let l = material.map(|m| m.lobes.active()).unwrap_or_default();
         let [coat, grain, scatter] =
             layer_values(l, material.is_some_and(|m| m.alpha != AlphaMode::Blend));
-        let values = [color, uv, params, glow_ao, mode, coat, grain, scatter];
+        let values = [color, uv, params, glow_ao, mode, coat, grain, scatter, uv1];
         let textures = maps.map(|reference| reference.map(|r| r.texture));
         let team = material.map_or(TeamChannel::Off, |m| TeamChannel::new(m, emissive));
         let active_team = if team == TeamChannel::Off {
@@ -3984,7 +3992,7 @@ impl MaterialBindings {
 
     fn uniform(
         device: &Device,
-        [color, uv, params, glow_ao, mode, coat, grain, scatter]: [[f32; 4]; 8],
+        [color, uv, params, glow_ao, mode, coat, grain, scatter, uv1]: [[f32; 4]; 9],
         bc5_normal: bool,
         edge: [f32; 2],
         team: TeamChannel,
@@ -4000,7 +4008,7 @@ impl MaterialBindings {
             device.create_buffer_init(&util::BufferInitDescriptor {
                 label: Some("material parameters"),
                 contents: bytemuck::cast_slice(&[
-                    color, uv, params, flags, glow_ao, mode, coat, grain, scatter
+                    color, uv, params, flags, glow_ao, mode, coat, grain, scatter, uv1
                 ]),
                 // Streamed maps can change the BC5 and team flags.
                 usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
@@ -4694,6 +4702,15 @@ pub(crate) fn write_image(
         },
         crate::renderer::extent(size),
     );
+}
+
+#[cfg(test)]
+#[test]
+fn uv1_scale_expands_only_tiled_axes() {
+    assert_eq!(uv1_scale(&[]), [1., 1.]);
+    assert_eq!(uv1_scale(&[[-1., 0.25], [0.5, 1.]]), [1., 1.]);
+    assert_eq!(uv1_scale(&[[-7., 0.25], [1.75, 1.]]), [7., 1.]);
+    assert_eq!(uv1_scale(&[[0., -2.], [0.5, 4.]]), [1., 4.]);
 }
 
 #[cfg(test)]
