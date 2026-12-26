@@ -875,7 +875,7 @@ struct DisplayApplier<'a, G> {
 }
 
 impl<G: Game> DisplayApplier<'_, G> {
-    fn quality_renderer(&mut self, display: &DisplaySettings) -> Result<Renderer, Error> {
+    fn quality_renderer(&mut self, display: &DisplaySettings) -> Result<(), Error> {
         let collector = self.renderer.pipeline_collector().clone();
         // As at the start: what is on screen first, the rest behind it. The checks are the same
         // too, so a material the start accepted is never replaced by stock here.
@@ -883,27 +883,30 @@ impl<G: Game> DisplayApplier<'_, G> {
         let batched = self.startup.staged() && Compiling::supported(self.surface);
         #[cfg(target_arch = "wasm32")]
         let batched = false;
-        let mut renderer = Renderer::new_with_collector(
-            &self.surface.gpu,
-            self.surface.format(),
-            self.runtime.render_setup(),
-            Some(display),
-            collector,
-            if batched {
-                crate::render::Warmup::Batched
-            } else {
-                crate::render::Warmup::Now
-            },
-        )?;
-        #[cfg(not(target_arch = "wasm32"))]
-        if batched {
-            renderer.prepare_first(&self.surface.gpu, &self.runtime.asked_models())?;
-        }
-        // The VFX warmup is the fallible half. Do it before moving models so a failure keeps the old
-        // renderer whole, then hand over the uploads and prewarm models that were not resident yet.
+        let (gpu, format) = (&self.surface.gpu, self.surface.format());
         self.runtime
-            .warmup_renderer_vfx(&self.surface.gpu, &mut renderer)?;
-        Ok(renderer)
+            .rebuild_renderer(gpu, self.renderer, |runtime| {
+                let mut renderer = Renderer::new_with_collector(
+                    gpu,
+                    format,
+                    runtime.render_setup(),
+                    Some(display),
+                    collector,
+                    if batched {
+                        crate::render::Warmup::Batched
+                    } else {
+                        crate::render::Warmup::Now
+                    },
+                )?;
+                #[cfg(not(target_arch = "wasm32"))]
+                if batched {
+                    renderer.prepare_first(gpu, &runtime.asked_models())?;
+                }
+                // The VFX warmup is the fallible half. It runs before the models move, so a
+                // failure keeps the old renderer whole.
+                runtime.warmup_renderer_vfx(gpu, &mut renderer)?;
+                Ok(renderer)
+            })
     }
 }
 
@@ -970,17 +973,11 @@ impl<G: Game> DisplayHost for DisplayApplier<'_, G> {
         display: &DisplaySettings,
         applied: &DisplaySettings,
     ) -> Result<(), Error> {
-        if display.render_profile() != applied.render_profile() {
-            let mut renderer = self.quality_renderer(display)?;
-            renderer.take_models(&self.surface.gpu, self.renderer);
-            if let Err(error) = self
-                .runtime
-                .prewarm_renderer_models(&self.surface.gpu, &mut renderer)
-            {
-                self.renderer.take_models(&self.surface.gpu, &mut renderer);
-                return Err(error);
-            }
-            *self.renderer = renderer;
+        if display.same_renderer(applied) {
+            self.renderer
+                .set_point_lights(display.quality.point_lights as usize);
+        } else {
+            self.quality_renderer(display)?;
             #[cfg(not(target_arch = "wasm32"))]
             self.runtime.report_materials(self.renderer);
         }
@@ -1000,6 +997,10 @@ impl<G: Game> DisplayHost for DisplayApplier<'_, G> {
         if !self.reverting {
             outputs::forget_stale_name(&mut display, applied);
         }
+        let kept = display::same_window(&display, applied);
+        // Without its snapshot a rollback goes to a new place on the primary output.
+        #[cfg(not(target_arch = "wasm32"))]
+        let kept = kept && (!self.reverting || self.snapshot.is_some());
         #[cfg(not(target_arch = "wasm32"))]
         let (fitted, restored_size, placed) = display::apply_with_snapshot(
             self.window,
@@ -1007,7 +1008,11 @@ impl<G: Game> DisplayHost for DisplayApplier<'_, G> {
             self.runtime.display_mut(),
             if self.reverting { self.snapshot } else { None },
             self.placement.borrow().place(),
-            false,
+            if kept {
+                display::WindowChange::Kept
+            } else {
+                display::WindowChange::Asked
+            },
         );
         #[cfg(not(target_arch = "wasm32"))]
         if self.reverting && self.snapshot.is_some() && restored_size.is_none() {
@@ -1019,10 +1024,12 @@ impl<G: Game> DisplayHost for DisplayApplier<'_, G> {
             &display,
             self.runtime.display_mut(),
             self.fullscreen,
+            kept,
         );
         let display = fitted.display.clone();
+        // Asking for a size again would count the player's own as a refusal.
         #[cfg(not(target_arch = "wasm32"))]
-        {
+        if !kept {
             self.window_size.request(&display, Instant::now());
             if self.reverting {
                 self.window_size.restored(restored_size);
@@ -2732,6 +2739,8 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
                     live.runtime.display_mut(),
                     #[cfg(target_arch = "wasm32")]
                     &self.fullscreen,
+                    #[cfg(target_arch = "wasm32")]
+                    false,
                     #[cfg(not(target_arch = "wasm32"))]
                     None,
                 );
@@ -2905,6 +2914,8 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> Applicat
             &mut status,
             #[cfg(target_arch = "wasm32")]
             &self.fullscreen,
+            #[cfg(target_arch = "wasm32")]
+            false,
             #[cfg(not(target_arch = "wasm32"))]
             self.placement.borrow().place(),
         );

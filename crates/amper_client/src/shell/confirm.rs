@@ -6,10 +6,18 @@ use std::time::Duration;
 /// How long an applied display change waits for the player to keep it.
 pub(crate) const DISPLAY_CONFIRMATION: Duration = Duration::from_secs(15);
 
+/// How long a game leaves a setting alone before the renderer is rebuilt for it. A slider sends a
+/// new value every frame, and each rebuild stops the picture.
+const REBUILD_SETTLE: Duration = Duration::from_millis(250);
+
 /// What the display rules need from the shell that owns the window and renderer.
 pub(crate) trait DisplayHost {
     /// Only the exact draft submitted by Video may use its extended scale range.
     fn video_submission(&self, display: &DisplaySettings) -> bool;
+    /// See [`REBUILD_SETTLE`]. Tests of the other rules do not wait.
+    fn rebuild_settle(&self) -> Duration {
+        REBUILD_SETTLE
+    }
     /// Read the clock after both renderer and window application completed.
     fn preview_ready_at(&self, started: Instant) -> Instant {
         started
@@ -86,6 +94,11 @@ pub(crate) struct DisplayConfirm {
     missing_since: Option<Instant>,
     /// A replacement window can be the next rollback target without being a disk preference.
     fallback: Option<DisplaySettings>,
+    /// A game edit that needs a new renderer, and since when it asks for that one.
+    moving: Option<(DisplaySettings, Instant)>,
+    /// Whether a request was handled. The first one was chosen in the start-up menu, so it has
+    /// been still.
+    started: bool,
 }
 
 impl DisplayConfirm {
@@ -316,6 +329,22 @@ impl DisplayConfirm {
         self.fallback.as_ref().unwrap_or(&self.confirmed)
     }
 
+    /// Whether the renderer that `display` needs is the one on screen, or has been asked for
+    /// without a change for `settle`.
+    fn settled(&mut self, display: &DisplaySettings, settle: Duration, now: Instant) -> bool {
+        if display.same_renderer(&self.applied) || !self.started {
+            return true;
+        }
+        let since = match &self.moving {
+            Some((last, since)) if last.same_renderer(display) => *since,
+            _ => {
+                self.moving = Some((display.clone(), now));
+                now
+            }
+        };
+        now.saturating_duration_since(since) >= settle
+    }
+
     // Put the window back before any fallible GPU work. A partial rollback has no
     // deadline and never changes confirmed preferences, even on a later save.
     fn restore(&mut self, host: &mut impl DisplayHost) {
@@ -400,6 +429,14 @@ impl DisplayConfirm {
         now: Instant,
     ) -> bool {
         let game = matches!(request, DisplayRequest::Game { .. });
+        // The page submits once, and a takeover ends a trial that must not come back.
+        let may_wait = matches!(
+            request,
+            DisplayRequest::Game {
+                takeover: false,
+                ..
+            }
+        );
         let (confirm, revert, previous_fallback) = match request {
             DisplayRequest::Video { keep, revert } => (keep, revert, None),
             DisplayRequest::Game {
@@ -446,9 +483,16 @@ impl DisplayConfirm {
         if *requested == self.applied {
             // A change reverted before handoff must not be applied later.
             host.clear_deferred();
+            self.moving = None;
         } else {
             let display = requested.clone();
-            if host.rebuild_allowed() {
+            let warm = host.rebuild_allowed();
+            let still = !warm
+                || reverting
+                || !may_wait
+                || self.settled(&display, host.rebuild_settle(), now);
+            if warm && still {
+                self.moving = None;
                 let applied = self.apply(host, display, now);
                 if !applied.ok && previous_fallback.is_some() {
                     // A rejected takeover leaves the private window on screen.
@@ -477,13 +521,19 @@ impl DisplayConfirm {
                 self.reject(host, &error);
             } else {
                 if confirm && !reverting {
-                    // The player kept a change that is still waiting for the renderer.
+                    // The player kept a change that still waits to be applied.
                     self.confirmed.clone_from(&display);
                     self.kept_deferred = true;
                 }
                 self.waiting = display != *self.baseline();
                 deferred = true;
-                host.defer(display);
+                if still {
+                    host.defer(display);
+                } else if self.until.is_some() {
+                    // The player still edits. As with each change that applies, the time to
+                    // answer starts over.
+                    self.until = Some(now + DISPLAY_CONFIRMATION);
+                }
             }
         }
         if confirm && !reverting {
@@ -498,6 +548,7 @@ impl DisplayConfirm {
         if reverting {
             self.until = None;
         }
+        self.started = true;
         save
     }
 
@@ -625,6 +676,7 @@ mod tests {
         reject_game_rebuild: bool,
         rebuilds: u32,
         rebuild_time: Duration,
+        settle: Duration,
         warm: bool,
         outputs: Vec<DisplayOutput>,
         deferred: Option<DisplaySettings>,
@@ -633,6 +685,9 @@ mod tests {
     }
 
     impl DisplayHost for Host {
+        fn rebuild_settle(&self) -> Duration {
+            self.settle
+        }
         fn preview_ready_at(&self, started: Instant) -> Instant {
             started + self.rebuild_time
         }
@@ -670,7 +725,7 @@ mod tests {
             display: &DisplaySettings,
             applied: &DisplaySettings,
         ) -> Result<(), Error> {
-            if display.render_profile() != applied.render_profile() {
+            if !display.same_renderer(applied) {
                 self.rebuilds += 1;
                 if self.persistent_failure {
                     return Err("persistent renderer failure".into());
@@ -1287,6 +1342,7 @@ mod tests {
             reject_game_rebuild: false,
             rebuilds: 0,
             rebuild_time: Duration::ZERO,
+            settle: Duration::ZERO,
             warm,
             outputs: vec![output("DP-1", 0)],
             deferred: None,
@@ -1324,6 +1380,76 @@ mod tests {
         assert!(!confirm.step(&mut host, false, false, now + 4 * SECOND));
         assert_eq!(host.applies, 1);
         assert_eq!(confirm.remaining(now + 4 * SECOND), Some(11 * SECOND));
+    }
+
+    /// A game that edits its settings live, once the first frame has passed.
+    fn playing() -> (DisplayConfirm, Host, Instant) {
+        let (mut confirm, mut host, now) = start(true);
+        host.settle = REBUILD_SETTLE;
+        confirm.step(&mut host, false, false, now);
+        (confirm, host, now)
+    }
+
+    const FRAME: Duration = Duration::from_millis(16);
+
+    #[test]
+    fn a_dragged_quality_rebuilds_once_when_it_is_still() {
+        for keep in [false, true] {
+            let (mut confirm, mut host, mut now) = playing();
+            for shadow_size in 1000..1100 {
+                now += FRAME;
+                host.requested.quality.shadow_size = shadow_size;
+                // A game may keep every step of its slider.
+                assert_eq!(confirm.step(&mut host, keep, false, now), keep);
+                assert_eq!(confirm.confirmed().quality.shadow_size == shadow_size, keep);
+                assert_eq!(confirm.remaining(now).is_some(), !keep);
+            }
+            let edited = now;
+            while now + FRAME < edited + REBUILD_SETTLE {
+                now += FRAME;
+                // What needs no rebuild does not start the wait over.
+                host.requested.frame_cap = Some(30 + u32::from(now == edited + FRAME));
+                assert!(!confirm.step(&mut host, false, false, now));
+            }
+            assert_eq!((host.rebuilds, host.applies), (0, 0));
+            now += FRAME;
+            confirm.step(&mut host, false, false, now);
+            assert_eq!((host.rebuilds, host.applies), (1, 1));
+            assert_eq!(confirm.applied().quality.shadow_size, 1099);
+            assert_eq!(host.requested, *confirm.applied());
+            assert_eq!(host.deferred, None);
+        }
+    }
+
+    #[test]
+    fn a_waiting_quality_can_be_taken_back() {
+        let (mut confirm, mut host, now) = playing();
+        host.requested.quality.shadow_size = 1000;
+        confirm.step(&mut host, false, false, now);
+        assert!(!confirm.step(&mut host, false, true, now + FRAME));
+        assert_eq!(host.requested, DisplaySettings::default());
+        assert_eq!(confirm.remaining(now + FRAME), None);
+        // The next one waits its own time.
+        host.requested.quality.shadow_size = 1000;
+        confirm.step(&mut host, false, false, now + REBUILD_SETTLE);
+        assert_eq!(host.rebuilds, 0);
+        confirm.step(&mut host, false, false, now + 2 * REBUILD_SETTLE);
+        assert_eq!(host.rebuilds, 1);
+        // A revert does not wait.
+        confirm.step(&mut host, false, true, now + 3 * REBUILD_SETTLE);
+        assert_eq!(host.rebuilds, 2);
+        assert_eq!(confirm.applied(), &DisplaySettings::default());
+    }
+
+    #[test]
+    fn point_lights_apply_at_once_without_a_rebuild() {
+        let (mut confirm, mut host, now) = playing();
+        for point_lights in [3, 4, 5] {
+            host.requested.quality.point_lights = point_lights;
+            confirm.step(&mut host, false, false, now);
+            assert_eq!(confirm.applied().quality.point_lights, point_lights);
+        }
+        assert_eq!((host.rebuilds, host.applies), (0, 3));
     }
 
     #[test]

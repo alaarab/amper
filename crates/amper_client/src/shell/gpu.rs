@@ -826,7 +826,7 @@ impl Renderer {
                 preset
             };
             let cx = gpu.cx(&collector);
-            Some(crate::render::Renderer::new_with_warmup(
+            let mut scene = crate::render::Renderer::new_with_warmup(
                 &cx,
                 format,
                 preset,
@@ -834,7 +834,12 @@ impl Renderer {
                 quality,
                 collector.clone(),
                 warmup,
-            )?)
+            )?;
+            // The tests do as a browser does: a texture used after it is destroyed fails them.
+            if cfg!(any(target_arch = "wasm32", test)) {
+                scene.collect_replaced();
+            }
+            Some(scene)
         };
         Ok(Self {
             triangle,
@@ -1123,6 +1128,13 @@ impl Renderer {
         self.scene.as_ref().map(crate::render::Renderer::preset)
     }
 
+    /// See [`set_point_lights`](crate::render::Renderer::set_point_lights).
+    pub(crate) fn set_point_lights(&mut self, budget: usize) {
+        if let Some(scene) = &mut self.scene {
+            scene.set_point_lights(budget);
+        }
+    }
+
     /// The scene renderer's preset and shadow settings, as it runs them.
     pub(crate) fn scene_settings(&self) -> Option<(Preset, crate::render::ShadowSettings)> {
         self.scene
@@ -1152,16 +1164,35 @@ impl Renderer {
     /// This can run in the background, where iOS ends an app that sends work to the graphics
     /// chip. It submits nothing: the poll only collects what finished frames still held.
     pub(crate) fn release_memory(&mut self, gpu: &GpuDevice, vfx: &mut crate::vfx::Vfx) {
+        vfx.release_view_memory();
         if let Some(scene) = &mut self.scene {
             scene.release_view_memory(&gpu.device);
-        }
-        vfx.release_view_memory();
-        for image in self.targets.values_mut() {
-            if let Some(target) = &mut image.target {
-                target.rest();
+            for target in self
+                .targets
+                .values_mut()
+                .flat_map(|image| &mut image.target)
+            {
+                scene.rest_target(target);
             }
+            // Every frame is submitted by the time `draw` returns.
+            scene.destroy_replaced();
         }
         let _ = gpu.device.poll(PollType::Poll);
+    }
+
+    /// Frees the view's buffers of a renderer that another one replaces. The pictures of its
+    /// render targets stay: [`take_models`](Self::take_models) shares them.
+    pub(crate) fn retire(mut self, gpu: &GpuDevice) {
+        if let Some(mut scene) = self.scene.take() {
+            for target in self
+                .targets
+                .values_mut()
+                .flat_map(|image| &mut image.target)
+            {
+                scene.rest_target(target);
+            }
+            scene.retire(&gpu.device);
+        }
     }
 
     /// Encode and submit a frame into the supplied target view at the given pixel size.
@@ -1198,10 +1229,14 @@ impl Renderer {
             self.frame_stamp = self.frame_stamp.wrapping_add(1);
             let stamp = self.frame_stamp;
             self.targets.retain(|id, image| {
-                frame
+                let kept = frame
                     .targets
                     .get(id)
-                    .is_some_and(|submission| submission.generation == image.generation)
+                    .is_some_and(|submission| submission.generation == image.generation);
+                if !kept && let Some(target) = &mut image.target {
+                    scene.rest_target(target);
+                }
+                kept
             });
             self.invalid_sizes
                 .retain(|id| frame.targets.contains_key(id));
@@ -1310,9 +1345,10 @@ impl Renderer {
                     .encoded
                     .is_some_and(|last| stamp.wrapping_sub(last) == TARGET_REST_FRAMES)
                 {
-                    target.rest();
+                    scene.rest_target(target);
                 }
             }
+            scene.destroy_replaced();
             return Ok(sample);
         }
         Ok(self.draw_without_scene(gpu, view, frame, commands, stats, false))

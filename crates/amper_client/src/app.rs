@@ -1769,6 +1769,27 @@ impl<G: Game> Runtime<G> {
         renderer.release_memory(gpu, &mut self.vfx);
     }
 
+    /// Replaces `renderer` with the one `build` makes, for another quality. The old view's
+    /// buffers go first, so a device never holds both. If the build fails, the old renderer
+    /// stays, and makes its buffers again with the next frame.
+    pub(crate) fn rebuild_renderer(
+        &mut self,
+        gpu: &GpuDevice,
+        renderer: &mut Renderer,
+        build: impl FnOnce(&mut Self) -> Result<Renderer, Error>,
+    ) -> Result<(), Error> {
+        self.release_graphics_memory(gpu, renderer);
+        let mut next = build(self)?;
+        next.take_models(gpu, renderer);
+        if let Err(error) = self.prewarm_renderer_models(gpu, &mut next) {
+            renderer.take_models(gpu, &mut next);
+            next.retire(gpu);
+            return Err(error);
+        }
+        std::mem::replace(renderer, next).retire(gpu);
+        Ok(())
+    }
+
     pub(crate) fn memory_warning(&mut self) {
         #[cfg(not(target_arch = "wasm32"))]
         self.audio.release_idle_samples();

@@ -173,6 +173,7 @@ impl Renderer {
         let old = self.camera_effects.effective();
         self.camera_effects = effects;
         let new = effects.effective();
+        let mut dropped = None;
         if let Some(t) = &mut self.targets {
             let lens = t.lens.get_mut().unwrap();
             if new == Default::default()
@@ -180,10 +181,13 @@ impl Renderer {
                 || old.spatial_upscale != new.spatial_upscale
                 || (old.shutter_angle > 0.) != (new.shutter_angle > 0.)
             {
-                *lens = None;
+                dropped = lens.take();
             } else if let Some(lens) = lens {
                 lens.effects = new;
             }
+        }
+        if let Some(lens) = dropped {
+            self.replace(|| lens.textures());
         }
     }
     /// Call on camera cuts or changes to untagged submission order.
@@ -549,6 +553,21 @@ fn samples(p: Preset) -> f32 {
 }
 
 impl Lens {
+    /// The textures only the lens has. Without temporal antialiasing it borrows the scene's
+    /// colour as its prior motion.
+    pub(super) fn textures(&self) -> Vec<Texture> {
+        let prior = self.temporal.as_ref().map(|_| &self.prior_velocity);
+        [&self.velocity, &self.resolved]
+            .into_iter()
+            .chain(prior)
+            .chain(&self.history)
+            .chain(&self.scaled)
+            .chain(self.tiles.iter().map(|(_, view)| view))
+            .map(|view| view.texture().clone())
+            .chain(self.motion.iter().map(|motion| motion.poses.clone()))
+            .collect()
+    }
+
     /// Allocates camera effect resources for the selected view and output dimensions.
     pub fn new(
         r: &Renderer,

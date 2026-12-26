@@ -435,6 +435,43 @@ fn terrain_sun_shadows(gpu: &GpuCx<'_>) -> Result<(), Error> {
 }
 
 #[test]
+fn a_new_light_budget_draws_what_a_new_renderer_draws() -> Result<(), Error> {
+    let (device, queue) = device()?;
+    let gpu = GpuCx::new(&device, &queue);
+    let mut setup = setup();
+    setup.set_material_module(GROUND, primitives::lit_material([1.; 3]));
+    let mut scene = ground(Look::default());
+    for x in [-0.6, 0., 0.6] {
+        scene.light(amper_render::PointLight {
+            position: Vec3::new(x, 0.3, 0.),
+            color: [1., 0.2, 0.2],
+            intensity: 1.,
+            radius: 0.5,
+        });
+    }
+    let build = |point_lights| {
+        let quality = amper_render::RenderQuality {
+            shadow_size: 512,
+            point_lights,
+            soft_shadows: false,
+            bloom: false,
+            ao: None,
+            ssgi: false,
+        };
+        Renderer::new_with_quality(&gpu, FORMAT, Preset::Medium, &setup, Some(quality))
+    };
+    let mut live = build(1)?;
+    let one = frame(&gpu, &mut live, &scene, 0.)?;
+    live.set_point_lights(3);
+    let three = frame(&gpu, &mut live, &scene, 0.)?;
+    assert!(three != one);
+    assert!(three == frame(&gpu, &mut build(3)?, &scene, 0.)?);
+    live.set_point_lights(1);
+    assert!(one == frame(&gpu, &mut live, &scene, 0.)?);
+    Ok(())
+}
+
+#[test]
 fn lit_cube_casts_a_shadow_only_with_the_opt_in_material() -> Result<(), Error> {
     let (device, queue) = device()?;
     let gpu = GpuCx::new(&device, &queue);

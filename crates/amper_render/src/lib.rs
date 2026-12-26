@@ -2425,7 +2425,8 @@ pub struct SceneGpu<'a> {
     pub preset: Preset,
     /// Format to match when creating a depth attachment pipeline.
     pub depth_format: wgpu::TextureFormat,
-    /// Opaque depth texture available to effect shaders.
+    /// Opaque depth texture available to effect shaders, for this frame only. When the view
+    /// changes size or quality it is another texture, and a browser destroys the one before.
     pub scene_depth: &'a wgpu::TextureView,
     /// Depth format for an optional single-sample VFX coverage pass.
     pub vfx_capture_depth: Option<wgpu::TextureFormat>,

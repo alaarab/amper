@@ -17,6 +17,8 @@ change a JSON key.
 - Packs with ASTC textures need this version or a later one to load. All other packs stay as they are.
 - Recipe files with an unknown telegraph shape no longer load, and the error names the shape. Check the recipes of your
   effects.
+- In a browser, a view texture is destroyed as soon as another replaces it. A `PassContributor` must use
+  `SceneGpu::scene_depth` only in the frame that hands it over, and compare it before it reuses a bind group.
 
 ### Added
 
@@ -30,6 +32,9 @@ change a JSON key.
 - `TextureFormat::is_astc` and `TextureFormat::block_edge`.
 - `Audio::has_output` tells whether the device plays sound at all.
 - `PresentCx::render_target_waits` tells whether a render target's last submission is still to be drawn.
+- `Renderer::set_point_lights` changes the point light budget of a finished renderer.
+- `Renderer::collect_replaced`, `destroy_replaced`, `rest_target` and `retire` let a host free replaced view textures at
+  once. The client shell does so in browsers.
 
 ### Changed
 
@@ -39,9 +44,17 @@ change a JSON key.
 - A phone draws a still menu at 30 frames per second instead of 60, to save battery and heat. The first touch, key or
   change on the screen brings the full rate back at once. It never happens in a match, while a scene, target or effect
   is drawn, while a text field is edited, while a controller is in use or while something loads.
+- A game's own quality controls rebuild the renderer once a value has not changed for a quarter of a second, not at every
+  step of a slider. A new point light budget needs no rebuild and changes with the next frame.
 
 ### Fixed
 
+- Changing the quality, vsync, the frame cap or another setting no longer moves, resizes or restores a window the player
+  dragged or maximized. Only a new window mode, resolution or monitor does.
+- In a browser, a new quality, window size or effect frees the buffers it replaces at once. They stayed until the page
+  collected its garbage, so changing the quality a few times could use up a phone's memory.
+- A quality change frees the buffers of the old view before it builds the new renderer, so a phone does not need memory
+  for both.
 - Scrollbars no longer show through a panel that covers their list.
 - An orthographic camera no longer loses the far part of the picture on the Mobile preset. The preset's 60 m draw
   distance counted from the camera, however far away it stood. It now limits perspective cameras only. A distance set

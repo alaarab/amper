@@ -2929,6 +2929,93 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn a_new_quality_frees_the_old_view_first_and_leaves_nothing_behind() -> Result<(), Error> {
+        use crate::{
+            gpu_memory::GpuMemory,
+            render::{Warmup, pipeline_stats::PipelineCollector, primitives},
+            settings::QualityPreset,
+            shell::gpu::Renderer,
+        };
+
+        struct Still;
+        impl Game for Still {
+            fn simulate(&mut self, _: &mut SimCx<'_>) {}
+            fn present(&mut self, cx: &mut PresentCx<'_>) {
+                cx.camera.set_view_projection(Mat4::IDENTITY);
+                cx.scene.cut_camera();
+                let at = Affine3A::from_scale(Vec3::splat(0.4));
+                cx.scene.mesh(ModelId(10), at, &Look::default());
+            }
+            fn ui(&mut self, _: &mut UiCx<'_>) {}
+        }
+
+        let mut client = Headless::new(
+            HeadlessConfig {
+                gpu: Gpu::Lavapipe,
+                size: [512, 512],
+                ..Default::default()
+            },
+            |cx| {
+                cx.render.register_model(ModelId(10), primitives::cuboid());
+                Ok(Still)
+            },
+        )?;
+        let mut kept = Vec::new();
+        let mut shown = Vec::new();
+        for _ in 0..3 {
+            for preset in [QualityPreset::High, QualityPreset::Low] {
+                let drawing = client
+                    .gpu_memory(0)
+                    .expect("Vulkan reports")
+                    .allocated_bytes;
+                let mut display = DisplaySettings::default();
+                display.set_preset(preset);
+                let (target, renderer) = client.target.as_mut().expect("real GPU");
+                let gpu = &target.gpu;
+                let mut building = 0;
+                client.runtime.rebuild_renderer(gpu, renderer, |runtime| {
+                    building = GpuMemory::read(&gpu.device, 0)
+                        .expect("Vulkan reports")
+                        .allocated_bytes;
+                    Renderer::new_with_collector(
+                        gpu,
+                        OFFSCREEN_FORMAT,
+                        runtime.render_setup(),
+                        Some(&display),
+                        PipelineCollector::default(),
+                        Warmup::Now,
+                    )
+                })?;
+                client.try_step()?;
+                shown.push(client.try_screenshot()?);
+                kept.push(
+                    client
+                        .gpu_memory(0)
+                        .expect("Vulkan reports")
+                        .allocated_bytes,
+                );
+                // Colour, depth and the resolved depth of 512x512 pixels are 3 MiB on Low.
+                if shown.len() > 1 {
+                    assert!(
+                        building + 2 * 1024 * 1024 <= drawing,
+                        "{drawing} bytes while drawing, {building} at the rebuild"
+                    );
+                }
+            }
+        }
+        assert!(shown[..2] == shown[4..], "the pictures are the same");
+        for (first, last) in kept[..2].iter().zip(&kept[4..]) {
+            // Upload buffers come and go.
+            assert!(
+                *last < first + 1024 * 1024,
+                "{kept:?} bytes after each change"
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn lavapipe_model_uploads_before_anything_draws_it() -> Result<(), Error> {
         struct Ahead {
             models: [ModelId; 2],

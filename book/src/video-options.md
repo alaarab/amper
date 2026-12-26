@@ -71,6 +71,8 @@ that order. Closing before the first scene leaves direct saves on disk.
    maximized state the player left, on a connected output, unless the settings have since
    chosen another size or output. The engine keeps this in `window.json` next to the
    settings, so `resolution` still holds what the player chose, not what they dragged to.
+   Only a new window mode, resolution or monitor moves or resizes a window. Every other
+   change leaves it as it is.
    A game does not have to save dragged sizes itself. On Wayland the window system controls placement and
    may restrict fullscreen modes. On Steam Deck, the page checks the compositor's output and mode
    list. Native phones and tablets omit the window, monitor and resolution
@@ -130,6 +132,15 @@ During a game trial, your menu reads its pending display in `cx.settings.display
 Calling `Settings::save()` writes that pending display too. Revert and expiry
 restore the live settings but usually leave the file alone. Use the shell's
 save request to save other preferences with the confirmed display.
+
+A new preset, shadow size or filter, MSAA, HDR, bloom, ambient occlusion or SSGI needs a new
+renderer, and building it stops the picture for a moment. The shell waits until these
+values have not changed for a quarter of a second, so a slider that writes every frame
+causes one rebuild. All other fields of the same edit wait with them. If you confirm
+during the wait, the edit is saved at once and applied after it. The point light budget
+needs no new renderer and changes with the next frame.
+For a slider, send `confirm_display` when the player releases it, not for each step:
+each confirmation writes the settings file.
 
 Game requests can retain the confirmed manual scale and range while changing
 other fields. Only Video can submit a new scale or range above 100%.

@@ -348,6 +348,17 @@ impl DisplaySettings {
         )
     }
 
+    /// Whether the renderer of `other` can draw this. The budget of point lights is the only
+    /// part of the profile that a finished renderer can change.
+    pub(crate) fn same_renderer(&self, other: &Self) -> bool {
+        let fixed = |display: &Self| {
+            let (preset, mut quality) = display.render_profile();
+            quality.point_lights = 0;
+            (preset, quality)
+        };
+        fixed(self) == fixed(other)
+    }
+
     pub(crate) fn render_scale(&self) -> f32 {
         self.scale_with_ceiling(2.0)
     }

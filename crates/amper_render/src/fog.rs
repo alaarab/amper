@@ -165,6 +165,13 @@ pub(crate) struct Fog {
 pub(crate) struct Inputs {
     apply: BindGroup,
     grid: Option<([BindGroup; 2], [u32; 2])>,
+    volumes: Vec<TextureView>,
+}
+
+impl Inputs {
+    pub(crate) fn views(&self) -> impl Iterator<Item = &TextureView> {
+        self.volumes.iter()
+    }
 }
 
 // Reuse the material frame ABI and the exact atlas addressing and fade rules.
@@ -307,6 +314,7 @@ impl Fog {
             return Inputs {
                 apply: group(layout, &[view_entry(2, depth)]),
                 grid: None,
+                volumes: Vec::new(),
             };
         };
         let (tile, n) = (8, 64);
@@ -369,6 +377,7 @@ impl Fog {
                 ],
             ),
             grid: Some((groups, [width.div_ceil(8), height.div_ceil(8)])),
+            volumes: history.into_iter().chain([sum]).collect(),
         }
     }
 
