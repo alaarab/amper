@@ -6171,7 +6171,7 @@ mod skin_tests {
         assert_eq!(ui.paint.instances[0].colour()[3], 0.96);
         assert!(ui.reads_scene_depth());
         for instance in &mut ui.paint.instances {
-            instance.parameters[3] = -1.0;
+            instance.show_through_scene();
         }
         assert!(!ui.reads_scene_depth(), "nothing in the scene hides it");
         frame(&mut ui, 104.);
