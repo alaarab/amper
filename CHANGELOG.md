@@ -28,6 +28,7 @@ change a JSON key.
   packs BC7. A device without ASTC decodes to RGBA8 at half resolution. `pack.color_encoding` in `art.json` takes the
   same names.
 - `TextureFormat::is_astc` and `TextureFormat::block_edge`.
+- `Audio::has_output` tells whether the device plays sound at all.
 - `PresentCx::render_target_waits` tells whether a render target's last submission is still to be drawn.
 
 ### Changed
