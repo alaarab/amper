@@ -131,7 +131,8 @@ pub struct RigConfig {
     /// relative to its own root. Any number of instances draw from it, each placed by the
     /// root it passes to `Scene::skinned_at`, so a crowd costs one rig update per pose and
     /// not one per unit ([`PosePool`] hands these out). `set_root` does nothing to it, and
-    /// its sockets are in the same model space.
+    /// its sockets are in the same model space. Its feet play the clip as it is, without
+    /// foot placement.
     pub model_space: bool,
 }
 
@@ -1006,7 +1007,8 @@ impl Anim {
                         commands: &mut unit.commands,
                         aim: unit.aim,
                         ground: unit.ground,
-                        foot_placement_enabled: unit.foot_placement_enabled,
+                        // The units that draw a shared pose move; the pose itself has no ground.
+                        foot_placement_enabled: unit.foot_placement_enabled && !pose_rig,
                         time,
                         world_dt,
                         rig_dt,

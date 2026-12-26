@@ -1,0 +1,224 @@
+//! Foot placement on shared poses, after jumps, under full-body clips and at other sizes.
+
+use amper_anim::{Anim, GraphId, LayerId, Play, RigConfig, RigId, UpdateRate};
+use amper_assets::{
+    AnimSidecar, Bone, BoneTrack, Clip, ClipMarkers, Model, ModelId, Skin, Socket, Track, Trs,
+};
+use amper_client_core::{DataPath, Error, FrameTime, PaletteArena, Sockets, Timelines};
+use glam::{Affine3A, Quat, Vec3};
+
+const MODEL: ModelId = ModelId(0);
+const STEP: f32 = 1.0 / 60.0;
+const PELVIS: usize = 1;
+const SPINE: usize = 2;
+const GRAPH: &[u8] = br#"{
+  "graph":"feet","params":{"speed":"f32"},
+  "layers":[
+    {"name":"base","timeline":"world","states":{"idle":{"clip":"stand","loop":true}}},
+    {"name":"act","timeline":"world","driven":true}
+  ]
+}"#;
+
+/// A pelvis 1 m up on two straight legs of 0.8 m, with a socket on each ball joint.
+fn legs() -> Model {
+    let bone = |name: &str, parent, translation| Bone {
+        name: name.into(),
+        parent,
+        rest: Trs {
+            translation,
+            rotation: Quat::IDENTITY,
+            scale: Vec3::ONE,
+        },
+    };
+    let down = Vec3::Y * -0.4;
+    let ball = Vec3::Z * 0.15;
+    let still = |bone, translation| BoneTrack {
+        bone,
+        translation: Some(Track::Constant(translation)),
+        rotation: None,
+    };
+    let swing = |bone, angle: f32| BoneTrack {
+        bone,
+        translation: None,
+        rotation: Some(Track::Samples(
+            [angle, -angle, angle].map(Quat::from_rotation_x).to_vec(),
+        )),
+    };
+    let clip = |name: &str, tracks| Clip {
+        name: name.into(),
+        fps: 5,
+        duration: 0.4,
+        sample_count: 3,
+        tracks,
+    };
+    let shifted = |x| {
+        vec![
+            still(3, Vec3::X * (0.1 + x)),
+            still(7, Vec3::X * (-0.1 + x)),
+        ]
+    };
+    let mut sidecar = AnimSidecar {
+        fps: 5,
+        ..Default::default()
+    };
+    sidecar.clips.insert(
+        "marked".into(),
+        ClipMarkers {
+            frames: 2,
+            looped: true,
+            contacts: [("foot_r".to_owned(), vec![[0.0, 2.0]])].into(),
+            ..Default::default()
+        },
+    );
+    Model {
+        skin: Some(Skin {
+            bones: vec![
+                bone("root", None, Vec3::ZERO),
+                bone("pelvis", Some(0), Vec3::Y),
+                bone("spine_01", Some(1), Vec3::Y * 0.2),
+                bone("thigh_l", Some(1), Vec3::X * 0.1),
+                bone("calf_l", Some(3), down),
+                bone("foot_l", Some(4), down),
+                bone("ball_l", Some(5), ball),
+                bone("thigh_r", Some(1), Vec3::X * -0.1),
+                bone("calf_r", Some(7), down),
+                bone("foot_r", Some(8), down),
+                bone("ball_r", Some(9), ball),
+            ],
+            sockets: [("socket_ball_l", 6), ("socket_ball_r", 10)]
+                .map(|(name, bone)| Socket {
+                    name: name.into(),
+                    bone,
+                })
+                .to_vec(),
+            joints: vec![],
+        }),
+        clips: vec![
+            clip("stand", vec![]),
+            clip("walk", vec![swing(3, 0.4), swing(7, -0.4)]),
+            clip("hop", vec![still(1, Vec3::Y * 1.5)]),
+            clip("slide", shifted(0.03)),
+            clip("marked", shifted(0.1)),
+            clip(
+                "crouch",
+                vec![BoneTrack {
+                    bone: 1,
+                    translation: Some(Track::Samples([1.0, 0.4, 0.4].map(|y| Vec3::Y * y).into())),
+                    rotation: None,
+                }],
+            ),
+        ],
+        sidecar,
+        ..Default::default()
+    }
+}
+
+struct Stage {
+    anim: Anim,
+    graph: GraphId,
+    act: LayerId,
+    clocks: Timelines,
+    palettes: PaletteArena,
+    frame: u64,
+}
+
+impl Stage {
+    fn new(graph: &'static [u8]) -> Result<Self, Error> {
+        let mut anim = Anim::with_capacity(8);
+        anim.register_model(MODEL, &legs())?;
+        let graph = anim.load_graph(
+            &DataPath::from_bytes("feet.json", graph, 0),
+            &Default::default(),
+        )?;
+        Ok(Self {
+            act: anim.layer(graph, "act").expect("the driven layer"),
+            anim,
+            graph,
+            clocks: Timelines::new(8),
+            palettes: PaletteArena::new(8, 1),
+            frame: 0,
+        })
+    }
+
+    fn add(&mut self, config: RigConfig) -> RigId {
+        let rig = self.anim.add_rig(MODEL, self.graph, &config);
+        assert_eq!(self.anim.binding_error(MODEL, self.graph), None);
+        rig
+    }
+
+    fn step(&mut self, frames: usize) {
+        for _ in 0..frames {
+            let time = FrameTime {
+                index: self.frame,
+                now: self.frame as f64 * f64::from(STEP),
+                dt: STEP,
+                real_dt: STEP,
+                fixed: true,
+            };
+            self.clocks.begin(time);
+            self.anim.update(time, &self.clocks, &mut self.palettes);
+            self.clocks.end_frame();
+            self.frame += 1;
+        }
+    }
+
+    fn place(&mut self, rig: RigId, at: Vec3) {
+        self.anim.rig(rig).set_root(Affine3A::from_translation(at));
+    }
+
+    fn play(&mut self, rig: RigId, clip: &str) {
+        let clip = self.anim.clip(MODEL, clip).expect("clip");
+        let play = Play {
+            looped: true,
+            ..Default::default()
+        };
+        self.anim.rig(rig).play(self.act, clip, &play);
+    }
+
+    /// The left and right ball joints.
+    fn balls(&self, rig: RigId) -> [Vec3; 2] {
+        ["socket_ball_l", "socket_ball_r"].map(|name| {
+            let socket = self.anim.socket_id(name).expect("socket");
+            self.anim
+                .socket(rig, socket)
+                .expect("ball")
+                .translation
+                .into()
+        })
+    }
+
+    /// Demands that `rig` stands as `like` does, `offset` away from it.
+    fn assert_stands_like(&self, rig: RigId, like: RigId, offset: Vec3) {
+        for (ball, like) in self.balls(rig).into_iter().zip(self.balls(like)) {
+            assert!(
+                (ball - offset).abs_diff_eq(like, 2e-3),
+                "{ball} is not {offset} from {like}"
+            );
+        }
+        let height = |rig| self.anim.pose(rig).expect("pose").translations[PELVIS].y;
+        assert!((height(rig) - height(like)).abs() < 2e-3);
+    }
+}
+
+#[test]
+fn a_shared_pose_walks_as_its_clip_does() -> Result<(), Error> {
+    let mut stage = Stage::new(GRAPH)?;
+    let config = RigConfig {
+        model_space: true,
+        ..Default::default()
+    };
+    let [shared, plain] = [stage.add(config.clone()), stage.add(config)];
+    stage.anim.rig(plain).set_foot_placement_enabled(false);
+    for rig in [shared, plain] {
+        stage.play(rig, "walk");
+    }
+    let mut span = [f32::INFINITY, f32::NEG_INFINITY];
+    for _ in 0..60 {
+        stage.step(1);
+        assert_eq!(stage.balls(shared), stage.balls(plain));
+        let z = stage.balls(shared)[0].z;
+        span = [span[0].min(z), span[1].max(z)];
+    }
+    assert!(span[1] - span[0] > 0.5, "the foot swings: {span:?}");
+    Ok(())
+}
