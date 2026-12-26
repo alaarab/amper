@@ -45,6 +45,16 @@ impl crate::Audio {
         self.output.is_some() && self.ready
     }
 
+    /// Follow a system audio interruption without closing the stream the system will restart.
+    #[cfg(any(target_os = "ios", test))]
+    pub fn set_interrupted(&mut self, interrupted: bool) {
+        if let Some(output) = &mut self.output
+            && let offline::Render::Device(speaker) = output.manager.backend_mut()
+        {
+            speaker.interrupt(interrupted);
+        }
+    }
+
     /// Play a streaming decoder on the music bus and expose its sample clock.
     pub fn play_stream(
         &mut self,

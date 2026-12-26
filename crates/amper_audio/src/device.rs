@@ -52,9 +52,6 @@ pub(crate) struct Found {
 pub(crate) trait Driver: Send {
     /// Whether the keeper must compare the default device with the one that plays. False if a stream follows it alone.
     fn watched(&self) -> bool;
-    /// Whether a stream without callbacks is dead. False where the system pauses one, as iOS does during a call, and
-    /// something else starts it again.
-    fn stalls(&self) -> bool;
     /// The default output device now.
     fn find(&mut self) -> Result<Found, Error>;
     /// Plays on the device found last, until the result is dropped.
@@ -75,6 +72,10 @@ struct Shared {
     beat: AtomicU32,
     /// The app is in the background.
     resting: AtomicBool,
+    /// An interruption holds the session. Keep the stream until the system can restart it.
+    interrupted: AtomicBool,
+    /// Waiting for the first callback after an interruption.
+    resuming: AtomicBool,
     /// The app came back from there.
     woken: AtomicBool,
     stop: AtomicBool,
@@ -102,6 +103,15 @@ impl Loan {
     /// Mixes the next interleaved samples. For the audio callback: it never waits for a lock and never allocates.
     pub fn render(&mut self, samples: &mut [f32], channels: u16) {
         let shared = &self.line.shared;
+        if shared.interrupted.load(Ordering::SeqCst) {
+            samples.fill(0.0);
+            return;
+        }
+        if shared.resuming.load(Ordering::SeqCst)
+            && shared.live.load(Ordering::SeqCst) == self.line.number
+        {
+            shared.resuming.store(false, Ordering::SeqCst);
+        }
         if self.line.pulse.fetch_add(1, Ordering::Relaxed) == 0 {
             let _ = shared.starting.compare_exchange(
                 self.line.number,
@@ -110,8 +120,11 @@ impl Loan {
                 Ordering::SeqCst,
             );
         }
+        if shared.known.load(Ordering::SeqCst) != self.line.number {
+            samples.fill(0.0);
+            return;
+        }
         if self.renderer.is_none()
-            && shared.known.load(Ordering::SeqCst) == self.line.number
             && let Ok(mut place) = shared.renderer.try_lock()
         {
             self.renderer = place.take();
@@ -269,6 +282,12 @@ impl Keeper {
             // Waking up ends the wait early.
             return PATIENT_CHECK;
         }
+        if self.shared.interrupted.load(Ordering::SeqCst) {
+            if let Some(playing) = &mut self.playing {
+                playing.stalled = 0;
+            }
+            return CHECK;
+        }
         let beat = self.shared.beat.load(Ordering::Relaxed);
         let mut frames = std::mem::replace(&mut self.beat, beat) != beat;
         if self.shared.woken.swap(false, Ordering::SeqCst) {
@@ -286,7 +305,6 @@ impl Keeper {
             let lost = self.shared.live.load(Ordering::SeqCst) != playing.line.number
                 || playing.line.stale.load(Ordering::SeqCst)
                 || (playing.stalled >= STALLED_CHECKS
-                    && self.driver.stalls()
                     && (self.shared.starting.load(Ordering::SeqCst) == 0
                         || playing.opened_at.elapsed() >= STARTUP));
             let moved = !lost
@@ -428,6 +446,8 @@ impl Speaker {
         let live = self.shared.live.load(Ordering::SeqCst);
         let seen = self.seen.load(Ordering::Relaxed);
         if live == 0
+            || self.shared.interrupted.load(Ordering::SeqCst)
+            || self.shared.resuming.load(Ordering::SeqCst)
             || self.shared.starting.load(Ordering::SeqCst) != 0
             || (seen != 0 && seen != live)
         {
@@ -437,6 +457,18 @@ impl Speaker {
         self.seen.store(live, Ordering::Relaxed);
         self.shared.known.store(live, Ordering::SeqCst);
         true
+    }
+
+    #[cfg(any(target_os = "ios", test))]
+    pub(crate) fn interrupt(&self, interrupted: bool) {
+        if self.shared.interrupted.load(Ordering::SeqCst) != interrupted {
+            if interrupted {
+                self.shared.known.store(0, Ordering::SeqCst);
+            } else {
+                self.shared.resuming.store(true, Ordering::SeqCst);
+            }
+            self.shared.interrupted.store(interrupted, Ordering::SeqCst);
+        }
     }
 
     /// Leaves the device alone while the app is in the background. When it is back, looks at once whether the device
@@ -483,12 +515,6 @@ impl Driver for System {
         // (https://github.com/tesselode/kira/issues/38). Android's default device and rate are constants here, and a
         // stream reports there that its device changed.
         cfg!(not(any(target_os = "macos", target_os = "android")))
-    }
-
-    fn stalls(&self) -> bool {
-        // An interruption stops the stream. amper_platform starts it again. A new one could take the sound from music
-        // that the player just chose.
-        cfg!(not(target_os = "ios"))
     }
 
     fn find(&mut self) -> Result<Found, Error> {
@@ -550,8 +576,6 @@ mod tests {
         slow: bool,
         /// The next stream to close panics.
         panics: bool,
-        /// It pauses its stream during a call.
-        pauses: bool,
         opens: u32,
         /// What a refused stream was given, which nobody frees.
         leaked: Vec<Loan>,
@@ -620,10 +644,6 @@ mod tests {
     impl Driver for Fake {
         fn watched(&self) -> bool {
             true
-        }
-
-        fn stalls(&self) -> bool {
-            !self.0.lock().unwrap().pauses
         }
 
         fn find(&mut self) -> Result<Found, Error> {
@@ -1051,14 +1071,49 @@ mod tests {
     #[test]
     fn a_stream_that_the_system_pauses_during_a_call_stays() {
         let fake = Fake::with("speaker");
-        fake.0.lock().unwrap().pauses = true;
         let mut audio = audio(&fake);
         play(&mut audio, "hum", Emit::Ui);
+        let alone = fake.loud().unwrap();
+        play(&mut audio, "shot", Emit::Ui);
+        audio.set_interrupted(true);
+        let shot = audio.sound("shot").unwrap();
         for now in 1..100 {
             frame(&mut audio, f64::from(now));
             check(&mut audio);
+            assert!(!audio.has_output());
+            assert!(audio.play(shot, Emit::Ui, &PlayParams::default()).is_none());
+            assert_eq!(audio.score.stopped, Some(1.0));
         }
         assert_eq!(fake.opens(), 1);
+        audio.set_interrupted(false);
+        frame(&mut audio, 100.0);
+        assert!(!audio.has_output());
+        assert_eq!(fake.hear().unwrap(), [0.0; 256]);
+        frame(&mut audio, 100.1);
+        assert!(audio.has_output());
+        same(&fake.hear().unwrap(), &alone);
+        assert!(fake.loud().unwrap()[255] > 0.1);
+    }
+
+    #[test]
+    fn a_stream_that_does_not_restart_after_a_call_is_replaced() {
+        let fake = Fake::with("speaker");
+        let mut audio = audio(&fake);
+        play(&mut audio, "hum", Emit::Ui);
+        fake.loud().unwrap();
+        audio.set_interrupted(true);
+        frame(&mut audio, 1.0);
+        check(&mut audio);
+        audio.set_interrupted(false);
+        for tick in 0..=STALLED_CHECKS {
+            frame(&mut audio, 2.0 + f64::from(tick) * 0.5);
+            assert!(!audio.has_output());
+            check(&mut audio);
+        }
+        assert_eq!(fake.opens(), 2);
+        fake.hear().unwrap();
+        frame(&mut audio, 7.0);
+        assert!(audio.has_output());
         assert!(fake.loud().unwrap()[255] > 0.1);
     }
 

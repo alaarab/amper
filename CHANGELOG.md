@@ -94,6 +94,8 @@ change a JSON key.
 
 ### Fixed
 
+- Calls pause the score and discard one-shots so they cannot play together when the call ends.
+- Sound returns after a call even if the original stream fails to restart.
 - Slow sound devices get at least 15 seconds to start and report ready only after requesting samples.
 - On Windows, macOS and Linux sound returns after the last sound device was unplugged or switched off, for example a
   monitor that slept, and after a device that another program held becomes free. The game stayed silent until it was
