@@ -4353,11 +4353,13 @@ impl Renderer {
             if last {
                 if let Some(snapshot) = snapshot.take() {
                     if let Some(msaa) = targets.msaa.as_ref() {
-                        drop(encoder.begin_render_pass(&RenderPassDescriptor {
+                        let desc = RenderPassDescriptor {
                             label: Some("resolve opaque colour for refraction"),
                             color_attachments: &[attachment(msaa, Some(snapshot), LoadOp::Load)],
+                            timestamp_writes: timing(14),
                             ..Default::default()
-                        }));
+                        };
+                        drop(stats.begin_pass(encoder, &desc, FrameStage::Opaque));
                     } else {
                         encoder.copy_texture_to_texture(
                             targets.color.texture().as_image_copy(),
@@ -4397,11 +4399,11 @@ impl Renderer {
             if last && late.is_empty() {
                 targets.drop_samples(&mut color, &mut depth);
             }
-            let (stage, time) = match [occlusion, outlines, fog] {
-                [true, ..] => (FrameStage::Post, Some(10)),
-                [_, true, _] => (FrameStage::Opaque, Some(3)),
-                [_, _, true] => (FrameStage::Post, None),
-                _ => (FrameStage::Transparent, Some(4)),
+            let (stage, slot) = match [occlusion, outlines, fog] {
+                [true, ..] => (FrameStage::Post, 10),
+                [_, true, _] => (FrameStage::Opaque, 3),
+                [_, _, true] => (FrameStage::Post, 13),
+                _ => (FrameStage::Transparent, 4),
             };
             let desc = RenderPassDescriptor {
                 label: Some(match (separate, stage) {
@@ -4413,7 +4415,7 @@ impl Renderer {
                 }),
                 color_attachments: &[color],
                 depth_stencil_attachment: drawn.then_some(depth),
-                timestamp_writes: time.and_then(&timing),
+                timestamp_writes: timing(slot),
                 ..Default::default()
             };
             let mut pass = stats.begin_pass(encoder, &desc, stage);
@@ -6182,7 +6184,7 @@ impl Renderer {
         mask.valid.then_some(&mask.image)
     }
 
-    fn pass_labels(&self) -> [&'static str; 13] {
+    fn pass_labels(&self) -> [&'static str; PASS_NAMES.len()] {
         let mut labels = PASS_NAMES;
         if self.ssao.as_ref().is_some_and(|ao| ao.horizon.is_some()) {
             labels[9] = "GTAO estimate";
@@ -8698,7 +8700,7 @@ pub(crate) fn blit(
     pass.draw(0..3, 0..1);
 }
 
-const PASS_NAMES: [&str; 13] = [
+const PASS_NAMES: [&str; 15] = [
     "Shadow",
     "Opaque",
     "Scene depth",
@@ -8712,6 +8714,8 @@ const PASS_NAMES: [&str; 13] = [
     "SSAO composite",
     "Capture mask",
     "Camera effects",
+    "Fog",
+    "Opaque snapshot",
 ];
 
 struct Timings {
@@ -8726,7 +8730,7 @@ struct Timings {
     staging: Buffer,
     count: u32,
     #[cfg(not(target_arch = "wasm32"))]
-    active: [bool; 13],
+    active: [bool; PASS_NAMES.len()],
 }
 
 impl Timings {
@@ -8753,6 +8757,8 @@ impl Timings {
             _ssao,
             _mask,
             false,
+            true,
+            true,
         ];
         let bytes = u64::from(count) * 8;
         device

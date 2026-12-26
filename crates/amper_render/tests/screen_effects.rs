@@ -1269,6 +1269,71 @@ fn transparent_parts_start_with_a_stencil_reference_of_zero() -> Result<(), Erro
     Ok(())
 }
 
+/// Asks for a copy of the opaque picture and draws nothing.
+struct Snapshot(TextureView);
+
+impl PassContributor for Snapshot {
+    fn opaque_snapshot(&self) -> Option<&TextureView> {
+        Some(&self.0)
+    }
+
+    fn reads_scene_depth(&self) -> bool {
+        false
+    }
+
+    fn prepare(&mut self, _: &GpuCx<'_>, _: &FrameGpu<'_>) {}
+
+    fn draw<'p>(&'p self, _: PassId, _: &mut RenderPass<'p>) {}
+}
+
+#[test]
+fn fog_and_the_opaque_snapshot_have_a_time_and_a_count() -> Result<(), Error> {
+    let (device, queue) = device_with(Features::TIMESTAMP_QUERY)?;
+    let gpu = GpuCx::new(&device, &queue);
+    let (mut setup, mut scene) = corner();
+    setup.post.ao = amper_render::Ao::Off;
+    setup.post.ssao = None;
+    setup.fog = Some(Default::default());
+    setup.volumetric_fog = false;
+    setup.profile_passes = true;
+    let mut renderer = Renderer::new(&gpu, FORMAT, Preset::High, &setup)?;
+    let snapshot = device.create_texture(&TextureDescriptor {
+        label: Some("snapshot"),
+        size: Extent3d {
+            width: SIDE,
+            height: SIDE,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: TextureDimension::D2,
+        format: Preset::High.color_format(),
+        usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let mut contributor = Snapshot(snapshot.create_view(&Default::default()));
+    // Shadow, opaque, the snapshot, the resolve, the picture and the overlays. Fog adds the depth
+    // copy, and its own pass resolves the snapshot along the way.
+    for (foggy, passes) in [(true, 7), (false, 6)] {
+        if foggy {
+            scene.set_fog_medium(0.3, [0., 0., 1.]);
+        } else {
+            scene.skip_fog();
+        }
+        let overlays = SceneOverlays {
+            vfx: Some(&mut contributor),
+            ui: None,
+        };
+        capture(&gpu, &mut renderer, &scene, overlays)?;
+        assert_eq!(renderer.frame_stats().passes, passes, "foggy: {foggy}");
+        let times = renderer.read_timings(&gpu)?;
+        let timed = |name: &str| times.iter().any(|(label, _)| *label == name);
+        assert_eq!(timed("Fog"), foggy);
+        assert_eq!(timed("Opaque snapshot"), !foggy);
+    }
+    Ok(())
+}
+
 /// The transparent jobs of the last normal frame name draws that a debug view may not have.
 #[test]
 fn a_debug_view_ignores_the_transparent_parts_of_the_frame_before() -> Result<(), Error> {
