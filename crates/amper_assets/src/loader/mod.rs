@@ -137,6 +137,8 @@ pub struct Assets {
     worker: Option<Sender<Job>>,
     #[cfg(not(target_arch = "wasm32"))]
     backlog: native::BacklogOwner,
+    #[cfg(not(target_arch = "wasm32"))]
+    texture_support: Arc<std::sync::Mutex<Option<crate::TextureSupport>>>,
     peak_cpu_texture_bytes: usize,
     #[cfg(all(feature = "dev", not(target_arch = "wasm32")))]
     watcher: Option<watch::FileWatcher>,
@@ -293,6 +295,8 @@ impl Assets {
             worker: None,
             #[cfg(not(target_arch = "wasm32"))]
             backlog: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            texture_support: Default::default(),
             peak_cpu_texture_bytes: 0,
             #[cfg(all(feature = "dev", not(target_arch = "wasm32")))]
             watcher: None,
@@ -307,6 +311,20 @@ impl Assets {
         self.backlog.0.set_limit(bytes);
         #[cfg(target_arch = "wasm32")]
         let _ = bytes;
+    }
+
+    /// Tells the native worker what the graphics device takes, for the models it starts from now on.
+    /// Levels of a pack that the device never uses are then not unpacked. Block textures in a format
+    /// it lacks arrive as RGBA8 at half resolution, which the renderer otherwise does in the frame
+    /// that uploads them, with both copies in memory. A windowed game has this set before it loads
+    /// anything, unless it keeps the pixels. The browser loader streams and ignores it.
+    pub fn set_texture_support(&mut self, support: crate::TextureSupport) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Ok(mut current) = self.texture_support.lock() {
+            *current = Some(support);
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = support;
     }
 
     /// Texture bytes the native worker has decoded that [`poll`](Self::poll) has not taken yet.

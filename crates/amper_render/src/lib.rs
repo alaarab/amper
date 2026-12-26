@@ -107,7 +107,7 @@ pub use amper_assets::{ModelId, PartMask};
 use amper_client_core::{FrameTime, Observer, PaletteArena, Rgb, RigId, SocketId, Sockets};
 pub use bloom::BloomSettings;
 pub use debug_view::DebugView;
-pub use geometry::{InstanceFilter, MaterialModule, MaterialPass, MaterialPhase};
+pub use geometry::{InstanceFilter, MaterialModule, MaterialPass, MaterialPhase, texture_support};
 use glam::{Affine3A, Mat4, Vec3};
 pub use module_texture::{ModuleTexture, RetainedTexture, TextureHold, TextureSource};
 pub use post::{

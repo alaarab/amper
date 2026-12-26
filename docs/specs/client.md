@@ -529,6 +529,11 @@ Steam Deck, mobile, browser and headless defaults stay the same.
   model uploads through the renderer's programs. `Assets::decode_backlog_bytes`, `peak_decode_backlog_bytes`,
   `decode_stalled` and `peak_cpu_texture_bytes` report it. Pixels a game loads and never draws are not uploaded,
   so not released, and are outside this bound.
+- **What the device takes.** The window tells `Assets` which block formats the device has and its largest texture
+  (`Assets::set_texture_support`) before the game loads anything. The native worker then steps over the levels of a pack
+  the device never uses, without unpacking them, and converts a texture whose format it lacks to RGBA8, one at a time.
+  The model arrives as `Texture::to_rgba8_half` would give it, and the backlog and the upload budget count its true
+  size. Without the call (headless runs, `keep_model_pixels`) the renderer converts during the upload, as before.
 - **Uploads over several frames.** A finished model above the frame's upload budget and above 4 MiB (one step) uploads
   its textures in steps and its meshes last, in one piece. The renderer keeps one such model at a time apart from the
   models it draws, so no draw, world or variant can find half of one. After each frame the host drops the pixels of

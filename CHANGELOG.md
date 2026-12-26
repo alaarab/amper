@@ -28,6 +28,7 @@ change a JSON key.
   packs BC7. A device without ASTC decodes to RGBA8 at half resolution. `pack.color_encoding` in `art.json` takes the
   same names.
 - `TextureFormat::is_astc` and `TextureFormat::block_edge`.
+- `Assets::set_texture_support`, `TextureSupport`, and `render::texture_support`, which fills it in for a device.
 - `PresentCx::render_target_waits` tells whether a render target's last submission is still to be drawn.
 
 ### Changed
@@ -41,6 +42,9 @@ change a JSON key.
 - A model above the upload budget uploads over several frames and frees each texture once it is uploaded. It used to go
   in one frame, which paused the game and held the model in memory about three times. It appears once it is complete,
   a few frames later than before. Static worlds, render targets and captures still upload at once.
+- On a phone or computer without the texture format of a pack, the full resolution, which it never shows, is no longer
+  unpacked and kept. The conversion to RGBA8 moved from the frame that uploads the model to the loading thread. In a
+  windowed game `Assets::model` then has the converted textures, unless `AppConfig::keep_model_pixels` is set.
 
 ### Fixed
 

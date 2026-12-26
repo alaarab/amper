@@ -4445,6 +4445,16 @@ pub(crate) struct TextureCaps {
     max_edge: u32,
 }
 
+/// What `device` takes of a model's textures, for `Assets::set_texture_support`.
+pub fn texture_support(device: &Device) -> amper_assets::TextureSupport {
+    let caps = TextureCaps::new(device);
+    amper_assets::TextureSupport {
+        bc: caps.features.contains(Features::TEXTURE_COMPRESSION_BC),
+        astc: caps.features.contains(Features::TEXTURE_COMPRESSION_ASTC),
+        max_edge: caps.max_edge,
+    }
+}
+
 /// How a compressed texture is decoded on the CPU for a device that cannot take it.
 enum CpuDecode {
     /// From its second level on, or its only level at half the size.

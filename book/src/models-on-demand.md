@@ -46,6 +46,13 @@ prepare large ones on the loading screen:
 - a new version of a model that is already on screen,
 - everything in a capture, and in a headless run unless the game sets a budget.
 
+## Textures the device cannot take
+
+A device without the block format of a pack shows its textures as RGBA8 at half resolution. The loading thread converts
+them and leaves out the full resolution, so the model that `assets.model(id)` returns has the smaller textures. The same
+holds for levels above the largest texture the device allows. Such a model still takes up to four times the graphics
+memory of a pack in the right format. See `amper pack --color-encoding`.
+
 ## What unloading frees
 
 - The meshes and textures, in ordinary and in graphics memory.
