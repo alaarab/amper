@@ -73,7 +73,8 @@
    glow also use CPU simulation. CPU bursts and streams keep up to 64
    particles and respect `world_space`. They ignore the rest of the GPU
    block and extra velocity. CPU volumes ignore `world_space` and
-   support up to 1,024 particles.
+   support up to 1,024 particles. Consecutive CPU particles with the same draw settings
+   sort as a group and keep their submission order within the group.
 
 Load recipes before warm-up so the renderer can build the particle pipelines
 when a layer and the device support GPU simulation. Particles simulated on

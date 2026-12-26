@@ -300,6 +300,8 @@ change a JSON key.
 - When the list of an unfinished terrain save cannot be read, the error names that file.
 - On Linux and macOS, a terrain save now also writes its folder to disk, so a power cut cannot keep only part of its
   renames.
+- Consecutive particles with the same draw settings now sort together and keep their original order.
+- Nameplates in clear areas of the screen no longer check every HUD quad for overlap.
 
 ## [0.3.26] - 2026-12-26
 
