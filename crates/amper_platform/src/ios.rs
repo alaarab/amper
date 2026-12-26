@@ -524,6 +524,7 @@ struct Outstanding(std::cell::Cell<Recovery>);
 
 #[cfg(any(target_os = "ios", test))]
 impl Outstanding {
+    // An end without "should resume" leaves this true until the player leaves the app and comes back.
     fn interrupted(&self) -> bool {
         matches!(self.0.get(), Recovery::Interrupted)
     }
