@@ -7,6 +7,169 @@ change a JSON key.
 
 ## [Unreleased]
 
+What this version saves on phones (memory, drawing time, heat and battery) is calculated from the code, not measured on
+a phone. Tests check the counts of render passes, draws, uploads and bytes.
+
+### Upgrading from 0.3.27
+
+- No public call was removed or renamed. `FrameStats` has two new fields.
+- In a browser, a view texture is destroyed once a frame has replaced it. A `PassContributor` must use
+  `SceneGpu::scene_depth` only in the frame that hands it over, and compare it before it reuses a bind group.
+- A web page that listens to `amper-restart` now also gets it before a reload on the same backend. Read
+  `detail.backend`, which can be `webgpu` or `webgl2`. A hidden page stays until the player comes back.
+- The renderer is rebuilt once a quality setting has not changed for a quarter of a second, not at every step of a
+  slider. Send `confirm_display` when the player releases a slider, because each one writes the settings file.
+- On the Mobile preset, an orthographic camera now shows the whole scene. The preset's draw distance of 60 m counted
+  from the camera, however far away it stood, and cut off the far part of the picture. It now limits perspective cameras
+  only. Set `RenderSetup::draw_distance` if you want a limit for an orthographic camera.
+- Some text looks different, because fonts now play the file and weight a style names. Look at styles with a `weight`
+  or `[b]`, at names given with `Ui::load_font_as`, and at text with fallback fonts. See Fixed.
+- A model larger than the upload budget and than 4 MiB appears a few frames later than before. On a loading screen, wait
+  for `cx.render.prepare_models` or `cx.render.uploaded`.
+- Outside browsers, a device without the texture format of a pack gets the converted RGBA8 textures from
+  `Assets::model`, not those of the pack. Set `AppConfig::keep_model_pixels` if the game reads the original ones.
+- `Headless` runs, films and screenshots end with an error when the graphics device is lost or its memory runs out. They
+  used to go on and return a black picture.
+- Keep calling `update` on a terrain stream after an error, and keep drawing. A failed page is tried again after one
+  second, then after twice as long each time, up to 30 seconds. The call in which a try fails returns the error, the
+  first one if several fail, and the other pages go on loading.
+- On Android, load packs with `app::android_asset` instead of `read_asset`, which keeps all bytes of the file in memory.
+
+### Added
+
+- `app::android_asset` gives an Android game a packaged file as an ordinary path. The file is copied to private storage
+  once for each installed version, by `amper_platform::android::unpack_asset`, so a pack no longer stays in memory for
+  as long as the game runs. If the storage is full, the bytes stay in memory as before.
+- `PassContributor::reads_scene_depth` tells whether a contributor reads the scene depth. It is true by default, so a
+  contributor of your own works as before. Return false to save the copy of the depth. `before_transparents` can then
+  run before the opaque parts are drawn.
+- `FrameStats::attachment_loads` and `attachment_stores` count the attachments that the render passes of a frame read
+  from memory and write to it.
+- The environment variable `AMPER_TRACE` switches frame tracing on, like `--trace`. Android starts a game without
+  arguments, so tracing was not possible there without the `dev` feature.
+- `Audio::has_output` tells whether sound is switched on and has a device to play on. Browsers do not have it.
+- For a program that uses the renderer or the interface without the client shell, which does all of this itself:
+  `Renderer::set_point_lights` changes the point light budget without a new renderer. `Renderer::collect_replaced`,
+  `destroy_replaced`, `rest_target` and `retire` free replaced view textures at once. `Renderer::take_texture_uploads`
+  names the textures that are uploaded while the rest of their model is not. `Ui::frame_submitted` frees replaced
+  atlases in a browser. `GpuCx::is_same_device` compares devices.
+- `Assets::set_texture_support` tells the loader outside browsers which texture formats and sizes a device takes.
+  `render::texture_support` fills in the `TextureSupport` for it.
+- `FontAtlas::extend` adds the letters of another atlas of the same font, and `font::weight_range` reads the weights of
+  a variable font.
+- `amper_platform::ios::show_stopped` shows the alert of a game that stopped on an error.
+
+### What players get
+
+- A browser game whose graphics the browser stopped, often in a phone's sleeping tab, reloads when the player comes
+  back. On WebGPU it stays there and no longer falls back to WebGL2 with fewer effects. On WebGL2 it used to stop and
+  blame the hardware acceleration. If the graphics stop again within a minute while the player looks, or for the
+  fourth time in five minutes, WebGPU falls back and WebGL2 shows a message. The rest of the page's address stays as it
+  was, also when a game falls back.
+- On iPhone and iPad, a game that stops on an error such as a lost graphics device now says so in an alert. Before, it
+  tried again without end behind a frozen picture, used the whole processor and called `Game::shell_failed` each time.
+- When graphics memory runs out, drawing stops with a message that explains why, also if the memory was meant for
+  instance groups, morph poses or canvas quads, which used to panic. Browsers with WebGPU also offer a reload. WebGL2
+  does not report it.
+- Changing the quality, vsync, the frame cap or another setting no longer moves, resizes or restores a window the player
+  dragged or maximized. Only a new window mode, resolution or monitor does. After Escape leaves browser fullscreen, a
+  changed setting no longer brings it back on the next click.
+- New text no longer stays without letters while older text on screen keeps every letter page in use. It was most likely
+  with Chinese, Japanese or Korean names, several sizes, and in browsers, where the pages are smaller. Full pages are now
+  emptied in turn, not always the one with the letters of the interface, and letters prepared for a new size no longer
+  push out letters on the screen.
+- Native films with sound play silently to their end on a computer without a sound output instead of failing. When the
+  last sound device goes away during a film, the picture goes on after half a second, and the sound joins in again at
+  the film's position once the output works.
+- On Windows, films no longer open console windows when they start, seek or loop.
+- A page of streamed terrain no longer vanishes for some frames when it changes its detail while other models load.
+  `Assets::publish_terrain` replaces the geometry that is drawn instead of unloading it first.
+
+### Speed and memory
+
+- Outlines, silhouettes, ambient occlusion, fog and transparent parts are drawn in one render pass instead of up to
+  four, and a frame that has none of them has no pass for them. With MSAA the last pass that draws the scene also
+  resolves it. A phone then no longer writes the picture to memory and reads it back for each step. A `PassContributor`
+  with an `opaque_snapshot` keeps a pass of its own for the transparent parts, and so do the effects that bloom leaves
+  out (`overlay_queue`). With `RenderSetup::profile_passes` or the live profiler every step keeps its own pass and time.
+  The picture is the same.
+- The scene depth is copied only in frames in which something reads it: fog, ambient occlusion, reflections, camera
+  effects, the capture mask, effects on the ground, soft or GPU particles, world UI that the scene can hide, a
+  contributor that does not say otherwise, or a transparent material that names the depth or has a bind group of its
+  own. In other frames the opaque pass also draws the outlines and transparent parts, unless the frame has diffuse
+  scattering or an `opaque_snapshot`. A phone then draws the scene in one pass. The picture is the same.
+- Stock, glowing, graph and terrain materials without an alpha cutoff are drawn with a fragment shader that cannot
+  discard, so a phone's GPU can skip the shader of surfaces that others hide. The picture is the same. Material modules
+  of a game keep the entry points they name. If no material of the model is cut out, name `amper_opaque_forward` instead
+  of `forward` in the opaque pass to get the same. Each stock or graph family builds two more pipelines at the start, or
+  four with `SsaoNormals::Prepass`.
+- The sky is drawn after the opaque parts of the scene and fills only what they left free. The picture is the same. A
+  frame draws the sky first, as before, if the material of an opaque part blends, masks colours, does not write the
+  depth or compares it in an unusual way, has a depth bias, writes `frag_depth`, has a vertex entry point of its own or
+  comes from a shader graph that moves vertices. So does a frame in which the bounds of something opaque reach the
+  camera's far plane, even if its surface does not. The bounds are a sphere around each part, or the box of a group of
+  scattered ones: a flat ground 400 m wide reaches 283 m in every direction. Divide a large ground or set the far plane
+  farther behind the scene to have the sky drawn last.
+- A model larger than the upload budget and than 4 MiB uploads over several frames and frees each texture once it is
+  uploaded. It used to go in one frame, which paused the game and held the model in memory about three times
+  (calculated). A model for a static world, a render target or a capture still uploads in one go, and so does one named
+  in `prewarm_models` and a new version of a model on screen. After the upload, the copies of the detail level indices
+  are freed too.
+- Outside browsers, a device without the texture format of a pack no longer unpacks and keeps the full resolution, which
+  it never shows. The conversion to RGBA8 moved from the frame that uploads the model to the loading thread.
+- A new quality frees the buffers of the old view before it builds the new renderer, so a device does not need graphics
+  memory for both. Effect textures are not uploaded again.
+- Browsers free replaced view textures, pose textures and the interface's image and letter pages once the frame is
+  submitted. They stayed until the page collected its garbage, so changing the quality a few times could use up a
+  phone's memory.
+- Browsers can draw between steps while unpacking a large texture level from a model pack.
+- A new point light budget needs no new renderer and changes with the next frame.
+- A static world that is on screen while its models still load shows new ones every 100 ms, and at once when the last
+  one is there. It was sorted and uploaded as a whole for each model that arrived. Captures and headless runs without
+  an upload budget still show each model in the next frame.
+- A static world that a game replaces again and again while its window is hidden is copied once when the window comes
+  back, not once for each change. A dropped one gives its memory back with the next picture of each view that drew it,
+  not only once that view draws another world.
+- Damage numbers in a theme's `number_style` share the digits of a few sizes, whatever `Number::scale` a game gives
+  them. Each pixel size drew its own digits, which pushed other text out of memory again and again in a fight.
+- Loading a font file again under the name that plays it already no longer lays out all text again.
+- Buffers and shaders are used again: the buffer of an instance group that is moved or recoloured and keeps its number
+  of instances, up to four upload buffers of the 2D canvas, and one field shader for all chunks and detail levels of a
+  terrain.
+
+### Fixed
+
+- At text quality Medium and High, a style with a `weight` and `[b]` in rich text draw a variable font at that weight.
+  The letters had the spacing of the bold and the shape of the regular weight.
+- A name given with `Ui::load_font_as` plays the file it was loaded from, also when two files share their family, weight
+  and style. The width of a face counts too, and loading a name again repoints it in that case as well. For a `weight`
+  or `[b]` that its file lacks, it takes a cut of the same family if one is loaded, and otherwise draws its own file. On
+  Linux, iOS and Windows such text could come out in a font of another family.
+- Text with fallback fonts whose `font` is a family name, or empty for the default face, takes every letter from that
+  font first. Digits and spaces came from the first fallback that had them.
+- When two names play the same font file, `Ui::install_font_atlas` for the second one adds its glyphs. It dropped those
+  of the first, which were then drawn during play.
+- A quality that the player kept stays in the settings file when the driver takes the graphics device away while it is
+  applied. The old quality was saved over it. One that the device cannot run still goes back.
+- Selecting presets in quick succession applies the quality of the last one, and the render scale stays as it is until
+  the new quality takes effect. Going back to the visible quality while a kept change waits asks for its own
+  confirmation, which can expire.
+- Scaling a perspective matrix by a small positive factor no longer removes the 60 m draw distance on Mobile.
+- More than 24 boxes in `Scene::gi_solids`, a box without thickness or an invalid GI volume no longer ends the game. The
+  first 24 valid boxes are used and the last valid volume stays. The log names each case once.
+- An invalid second GI volume no longer makes distant probes override nearby lighting, and thin GI boxes still block
+  light in a second room when the first volume cannot run.
+- Terrain saves flush edited pages and the recovery journal to disk before they rename them.
+- Replacing a streamed model with generated geometry no longer stalls other models when texture decoding is paused.
+- Seeking a native film to a point where only its sound goes on shows the last picture instead of failing.
+- Videos made with `VideoPipe` or `amper capture clip` keep the captured colours: they are converted with the BT.709
+  matrix and carry matching colour tags, so strong reds and greens no longer shift in players.
+- `VideoPipe::finish` gives a slow encoder up to 70 seconds for the frames it still holds instead of always stopping it
+  after ten, and its error says when the video is incomplete.
+- Outside browsers, the log says why streamed music stopped when its file is damaged.
+
+## [0.3.27]
+
 ### Upgrading from 0.3.26
 
 - On phones and tablets, a menu in which nothing moves is drawn at 30 frames per second. It needs
@@ -17,8 +180,6 @@ change a JSON key.
 - Packs with ASTC textures need this version or a later one to load. All other packs stay as they are.
 - Recipe files with an unknown telegraph shape no longer load, and the error names the shape. Check the recipes of your
   effects.
-- In a browser, a view texture is destroyed as soon as another replaces it. A `PassContributor` must use
-  `SceneGpu::scene_depth` only in the frame that hands it over, and compare it before it reuses a bind group.
 
 ### Added
 
@@ -30,95 +191,20 @@ change a JSON key.
   packs BC7. A device without ASTC decodes to RGBA8 at half resolution. `pack.color_encoding` in `art.json` takes the
   same names.
 - `TextureFormat::is_astc` and `TextureFormat::block_edge`.
-- `Audio::has_output` tells whether the device plays sound at all.
 - `PresentCx::render_target_waits` tells whether a render target's last submission is still to be drawn.
-- `Renderer::set_point_lights` changes the point light budget of a finished renderer.
-- `Renderer::collect_replaced`, `destroy_replaced`, `rest_target` and `retire` let a host free replaced view textures at
-  once. The client shell does so in browsers.
-- `app::android_asset` gives an Android game a packaged file as an ordinary path. The file is copied to private storage
-  once for each installed version, so a pack no longer stays in memory for as long as the game runs.
-  `amper_platform::android::unpack_asset` does the copy.
-- `Assets::set_texture_support`, `TextureSupport`, and `render::texture_support`, which fills it in for a device.
-- The environment variable `AMPER_TRACE` switches frame tracing on, like `--trace`. Android starts a game without
-  arguments, so tracing was not possible there without the `dev` feature.
 
 ### Changed
 
 - The final picture and the overlays, UI included, are drawn in one render pass. On a phone this saves writing the whole
   window to memory and reading it back in every frame. The picture is the same. With `RenderSetup::profile_passes` or
   the live profiler they keep a pass each, so that both still have a time.
-- Stock, glowing, graph and terrain materials without an alpha cutoff are drawn with a fragment shader that cannot
-  discard. A phone GPU then skips the shader of surfaces that others hide. The picture is the same. Material modules of
-  a game keep the entry points they name. A game whose model has no cut-out material can name `amper_opaque_forward`
-  instead of `forward` in its own opaque pass. Each stock or graph family builds two more pipelines at the start, or
-  four with `SsaoNormals::Prepass`.
-- The sky is drawn after the opaque parts of the scene and fills only what they left free. The picture is the same. A
-  frame draws the sky first, as before, if an opaque pass in it blends, skips the depth, has a depth bias, writes
-  `frag_depth`, has a vertex entry point of its own or comes from a shader graph that moves vertices. So does a frame in
-  which the bounds of something opaque reach the camera's far plane, even if its surface does not. The bounds are a
-  sphere around each part, or the box of a group of scattered ones: a flat ground 400 m wide reaches 283 m in every
-  direction. Divide a large ground or set the far plane farther behind the scene to have the sky drawn last.
-- A frame without transparent parts has no render pass for them. With MSAA the last pass that draws the scene then also
-  resolves it, so its samples stay in the tiles of a phone's GPU. The picture is the same.
-- Ambient occlusion, outlines, silhouettes, fog and transparent parts are drawn in one render pass instead of up to
-  four. On a phone this saves reading the picture from memory and writing it back for each of them. A `PassContributor`
-  with an `opaque_snapshot` keeps a pass of its own for the transparent parts. With `RenderSetup::profile_passes` or the
-  live profiler every step keeps its own pass and time. The picture is the same.
-- The scene depth is copied for effects only in frames in which something reads it: fog, ambient occlusion, reflections,
-  camera effects, decals on the ground, soft or GPU particles, world UI that the scene can hide, or a material that
-  names it. In all other frames outlines and transparent parts are drawn at the end of the opaque pass, so on a phone
-  the scene needs one pass and never leaves the tiles before it is finished. The picture is the same.
-- `PassContributor::reads_scene_depth` tells whether a contributor reads the scene depth. It is true by default, so an
-  own contributor works as before. Return false from it to save the copy.
-- `FrameStats::attachment_loads` and `FrameStats::attachment_stores` count what the render passes of a frame read from
-  memory and write to it. The pass times leave out a pass that the frame did not have.
 - A phone draws a still menu at 30 frames per second instead of 60, to save battery and heat. The first touch, key or
   change on the screen brings the full rate back at once. It never happens in a match, while a scene, target or effect
   is drawn, while a text field is edited, while a controller is in use or while something loads.
-- A game's own quality controls rebuild the renderer once a value has not changed for a quarter of a second, not at every
-  step of a slider. A new point light budget needs no rebuild and changes with the next frame.
-- A model above the upload budget uploads over several frames and frees each texture once it is uploaded. It used to go
-  in one frame, which paused the game and held the model in memory about three times. It appears once it is complete,
-  a few frames later than before. A model for a static world, a render target or a capture still uploads in one go, and
-  so does one named in `prewarm_models`.
-- On a phone or computer without the texture format of a pack, the full resolution, which it never shows, is no longer
-  unpacked and kept. The conversion to RGBA8 moved from the frame that uploads the model to the loading thread. In a
-  windowed game `Assets::model` then has the converted textures, unless `AppConfig::keep_model_pixels` is set.
 
 ### Fixed
 
-- Returning to the visible quality while a confirmed change waits now starts a trial that can expire.
-- Selecting presets in quick succession now applies the last preset's quality settings.
-- A quality that the player kept stays in the settings file when the driver takes the graphics device away while it is
-  applied. The old quality was saved over it. One that the device cannot run still goes back.
-- Render scale stays at its current value until the new quality takes effect.
-- After Escape leaves browser fullscreen, changing quality no longer brings fullscreen back on the next click.
-- Browsers now free the old pose texture when motion blur needs room for more animated characters.
-- Changing the quality, vsync, the frame cap or another setting no longer moves, resizes or restores a window the player
-  dragged or maximized. Only a new window mode, resolution or monitor does.
-- In a browser, a new quality, window size or effect frees the buffers it replaces at once. They stayed until the page
-  collected its garbage, so changing the quality a few times could use up a phone's memory.
-- A quality change frees the buffers of the old view before it builds the new renderer, so a phone does not need memory
-  for both.
-- Terrain saves now flush edited pages and the recovery journal to disk before renaming them.
-- Moving or recolouring a group of instances can now reuse its graphics buffer.
-- Changing quality on the same device no longer uploads effect textures again.
-- The 2D canvas now reuses upload buffers once their submitted copies finish.
-- Browsers release replaced image and glyph atlases after the interface frame is submitted.
-- A failed terrain page now waits longer between retries while other pages keep loading.
-- Terrain chunks and detail levels now share one copy of the field shader.
 - Scrollbars no longer show through a panel that covers their list.
-- An orthographic camera no longer loses the far part of the picture on the Mobile preset. The preset's 60 m draw
-  distance counted from the camera, however far away it stood. It now limits perspective cameras only. A distance set
-  in `RenderSetup::draw_distance` still holds for every camera.
-- Scaling a perspective matrix by a small positive factor no longer removes the 60 m draw distance on Mobile.
-- More than 24 boxes in `Scene::gi_solids`, a box without thickness or an invalid GI volume no longer ends the game. The
-  first 24 valid boxes are used and the last valid volume stays. The log names each case once.
-- An invalid second GI volume no longer makes distant probes override nearby lighting in an open world.
-- Thin GI boxes still block light in a second room when the first volume cannot run.
-- A page of streamed terrain no longer vanishes for some frames when it changes its detail while other models load.
-  `Assets::publish_terrain` replaces the geometry that is drawn instead of unloading it first.
-- Replacing a streamed model with generated geometry no longer stalls other models when texture decoding is paused.
 - The interface gives picture memory back once enough pictures are unregistered, also in frames that draw no interface.
 - Resizing the window, or turning depth of field, motion blur or temporal anti-aliasing off and on again, no longer
   compiles their graphics pipelines again. The same holds for diffuse scattering after a resize.
@@ -176,10 +262,7 @@ change a JSON key.
 - World labels, bars and numbers no longer pile up in memory while the window is minimized or covered, or in
   `Headless::fast_forward`, and no longer all appear at once afterwards. What a game submits in such a frame is dropped,
   so a damage number that starts while the window is hidden can be missing unless the game submits it again.
-- Loading a font file again, for example when the language changes, no longer keeps another copy of it in memory. If
-  the name played that file already, text is not laid out again either.
-- When two names play the same font file, `Ui::install_font_atlas` for the second one adds its glyphs. It dropped those
-  of the first, which were then drawn during play.
+- Loading a font file again, for example when the language changes, no longer keeps another copy of it in memory.
 - On Windows with D3D12, a full shader store deletes its oldest shaders instead of never saving a new one again.
 - In browsers, a model whose streamed data still waits for its turn is no longer downloaded a second time.
 - In browsers other than Safari, assets keep loading during play in a game that nearly fills every frame. Idle time
@@ -206,57 +289,9 @@ change a JSON key.
 - Text with `overflow` no longer blinks or gains a `…` for single frames while its screen or widget changes size.
 - Damage numbers in a theme's `number_style` keep their digits while they pop and from frame to frame. Each size of the
   pop drew the whole alphabet, and numbers with `features` were shaped again in every frame.
-- Damage numbers in a theme's `number_style` share the digits of a few sizes, whatever `Number::scale` a game gives
-  them. Each pixel size drew its own digits, which pushed other text out of memory again and again in a fight.
-- A static world that is on screen while its models still load shows new ones every 100 ms, and at once when the last
-  one is there. It was sorted and uploaded as a whole for each model that arrived. Captures and headless runs without
-  an upload budget still show each model in the next frame.
-- A static world that a game replaces again and again while its window is hidden is copied once when the window comes
-  back, not once for each change.
-- The main view and each render target free the memory of a dropped static world with the next picture they draw. They
-  kept it until they drew another world.
-- New text no longer stays without letters while older text on screen keeps every letter page in use. It was most likely
-  with Chinese, Japanese or Korean names, several sizes, and in browsers, where the pages are smaller.
-- When the pages for letters are full, they are emptied in turn. It was always the first one, which holds the letters of
-  the interface, while letters nobody shows stayed on the others. Letters prepared for a new size no longer push out
-  letters on the screen.
 - Rich text is sharp again when its rectangle or scroll position is not on a whole pixel.
-- At text quality Medium and High, a style with a `weight` and `[b]` in rich text draw a variable font at that weight.
-  The letters had the spacing of the bold and the shape of the regular weight.
-- A name given with `Ui::load_font_as` plays the file it was loaded from, also when two files share their family, weight
-  and style. The width of a face counts too, and loading a name again repoints it in that case as well. For a `weight`
-  or `[b]` that its file lacks, it takes a cut of the same family if one is loaded, and otherwise draws its own file. On
-  Linux, iOS and Windows such text could come out in a font of another family.
-- Text with fallback fonts whose `font` is a family name, or empty for the default face, takes every letter from that
-  font first. Digits and spaces came from the first fallback that had them.
 - A render target that is submitted once is drawn in the next frame that is drawn, also if the window was hidden or
   the renderer not ready, and its picture survives a change of the quality.
-- Native films with sound play silently to their end on a computer without a sound output instead of failing. When the
-  last sound device goes away during a film, the picture goes on after half a second, and the sound joins in again at
-  the film's position once the output works.
-- On Windows, films no longer open console windows when they start, seek or loop.
-- Seeking a native film to a point where only its sound goes on shows the last picture instead of failing.
-- Videos made with `VideoPipe` or `amper capture clip` keep the captured colours: they are converted with
-  the BT.709 matrix and carry matching colour tags, so strong reds and greens no longer shift in players.
-- `VideoPipe::finish` gives a slow encoder up to 70 seconds for the frames it still holds instead of always stopping it
-  after ten, and its error says when the video is incomplete.
-- On iPhone and iPad, a game that stops on an error such as a lost graphics device now says so in an alert. Before, it
-  tried again without end behind a frozen picture, used the whole processor and called `Game::shell_failed` each time.
-- A browser game whose graphics the browser stopped, often in a phone's sleeping tab, reloads when the player comes
-  back. On WebGPU it stays there and no longer falls back to WebGL2 with fewer effects. On WebGL2 it stopped and blamed
-  the hardware acceleration, and the page did not send `amper-restart`; now it does, with `detail.backend` naming the
-  backend that comes next. If the graphics stop again within a minute while the player looks, or for the
-  fourth time in five minutes, WebGPU falls back and WebGL2 shows a message. The rest of the page's address stays as it
-  was, also when a game falls back.
-- Uploading a model now frees the copies of its detail level indices in main memory.
-- Browsers can draw between steps while unpacking a large texture level from a model pack.
-- When graphics memory runs out, drawing stops with a message that explains why. Browsers with WebGPU also offer a reload.
-  WebGL2 does not report it.
-- `Headless` runs, films and screenshots end with an error when the graphics device is lost or its memory runs out. They
-  used to go on and return a black picture.
-- Memory that the device refuses for instance groups, morph poses or canvas quads no longer panics. The run ends with the
-  same message as for a mesh.
-- Outside browsers, the log now says why streamed music stopped when its file is damaged.
 
 ## [0.3.26] - 2026-12-26
 
