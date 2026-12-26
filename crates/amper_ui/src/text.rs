@@ -22,6 +22,9 @@ const SDF: &[u8] = b"0123456789+-%k";
 const SPREAD: u32 = 8;
 /// Frames between two attempts to make room for text that needs more than all pages.
 const CROWDED_PAUSE: u32 = 256;
+/// Frames until other text on screen may start the attempts again. Damage numbers change the
+/// letters in nearly every frame, and each attempt draws a page of glyphs again.
+const CROWDED_CHANGE: u32 = 16;
 /// ASCII glyphs rasterised per frame for sizes first laid out after load.
 const WARM_PER_FRAME: usize = 48;
 /// Sizes waiting to be warmed. A resize or a UI-scale drag passes through many sizes; the
@@ -179,7 +182,7 @@ impl Atlas {
         let demand = std::mem::take(&mut self.demand);
         // Compare a full frame without eviction with the text we last made room for.
         // A change of draw order alone must not restart the retries.
-        if self.crowded >= GLYPH_PAGES && demand != self.tried_demand {
+        if self.crowded >= CROWDED_CHANGE && demand != self.tried_demand {
             self.crowded = 0;
         }
         if self.crowded < GLYPH_PAGES - 1 {
@@ -2168,7 +2171,7 @@ mod tests {
         }
         text.resolve(&mut new, 0);
         assert!(new.glyphs[0].tile.is_none());
-        for _ in 1..GLYPH_PAGES {
+        for _ in 0..CROWDED_CHANGE {
             text.begin();
             for run in &mut old {
                 text.resolve(run, 0);
@@ -2177,6 +2180,20 @@ mod tests {
             text.resolve(&mut new, 0);
         }
         assert!(new.glyphs[0].tile.is_some());
+    }
+
+    #[test]
+    fn letters_that_change_every_frame_do_not_empty_pages_every_frame() {
+        let mut atlas = Atlas::default();
+        let mut emptied = 0;
+        for frame in 0..CROWDED_CHANGE * 10 {
+            atlas.frame += 1;
+            let before = atlas.pages.each_ref().map(|page| page.emptied);
+            atlas.make_room();
+            emptied += u32::from(before != atlas.pages.each_ref().map(|page| page.emptied));
+            atlas.demand = u64::from(frame) + 1;
+        }
+        assert!((4..=40).contains(&emptied), "{emptied}");
     }
 
     #[test]
