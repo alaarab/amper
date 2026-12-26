@@ -132,6 +132,10 @@ change a JSON key.
 - GLB textures from PNG images now get smaller levels on native loads and fit the 2048-pixel content limit in browsers.
 - Packs now reject more than eight vertex colour sets per primitive and check each set against the vertex count as it arrives.
 - Import warnings now name each material whose texture transform is ignored.
+- Text with `overflow` no longer blinks or gains a `…` for single frames while its screen or widget changes size.
+- Damage numbers in a theme's `number_style` keep their digits while they pop and from frame to frame. Each size of the
+  pop drew the whole alphabet, and numbers with `features` were shaped again in every frame.
+- Rich text is sharp again when its rectangle or scroll position is not on a whole pixel.
 
 ## [0.3.25] - 2026-12-26
 

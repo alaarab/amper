@@ -3390,6 +3390,11 @@ impl Ui {
                 }
                 if spec.kind.has_text() {
                     let motion_scale = placed.scale / scale;
+                    // The box in whole pixels before any motion. The moving rectangle is rounded
+                    // to other pixels in every frame, so the text would fit in some and not in
+                    // others.
+                    let layout = screen.dom.tree.layout(instance.node).unwrap();
+                    let still = (Vec2::new(layout.size.width, layout.size.height) * scale).round();
                     let run = if let Some(overflow) = spec.visual.overflow
                         && spec.kind != WidgetKind::TextInput
                         && motion_scale > 0.0
@@ -3401,7 +3406,7 @@ impl Ui {
                             Fit {
                                 wrap: spec.visual.wrap,
                                 overflow,
-                                bounds: rect.size / motion_scale,
+                                bounds: still,
                             },
                             instance.fitted.get_or_insert_with(Box::default),
                         )
@@ -3409,7 +3414,11 @@ impl Ui {
                         &mut instance.run
                     };
                     let input = spec.kind == WidgetKind::TextInput;
-                    let mut available = rect.size;
+                    let mut available = if spec.visual.overflow.is_some() && !input {
+                        still * motion_scale
+                    } else {
+                        rect.size
+                    };
                     if input {
                         available.x = (available.x - TEXT_INSET * placed.scale).max(0.0);
                     }
@@ -6516,6 +6525,42 @@ mod skin_tests {
             let clip = metrics("clip");
             assert!(clip.measured.x > clip.available.x && clip.truncated);
         }
+    }
+
+    #[test]
+    fn text_stays_whole_while_its_screen_grows() {
+        // A line, a paragraph as high as its lines, and a label that never fits its box.
+        let (mut ui, screen) = fixture(
+            r#"{"box":{"enter":{"scale":0.9,"duration":0.25},"children":[
+                {"text":{"id":"line","text":"Continue","style":{
+                    "anchor":"top_left","left":101,"top":53,"overflow":"ellipsis"}}},
+                {"text":{"id":"wrapped","text":"WWWW WWWW WWWW","style":{
+                    "anchor":"top_left","left":77,"top":211,"size":[140,"auto"],"font_size":32,
+                    "wrap":true,"overflow":"ellipsis"}}},
+                {"text":{"id":"cut","text":"WWWWWWWW","style":{
+                    "anchor":"top_left","left":303,"top":407,"size":[89,64],"font_size":32,
+                    "overflow":"ellipsis"}}}
+            ]}}"#,
+        );
+        // The letters as their places in the atlas, in drawing order.
+        let letters = |ui: &Ui| {
+            let glyphs = ui.paint.instances.iter().filter(|quad| quad.is_glyph());
+            glyphs.map(|quad| quad.uv()).collect::<Vec<_>>()
+        };
+        frame(&mut ui, 0.);
+        let first = letters(&ui);
+        assert!(first.len() > "Continue".len() + 12);
+        let laid_out = ui.text.laid_out;
+        for step in 1..=16 {
+            frame(&mut ui, f64::from(step) / 60.);
+            assert_eq!(ui.transition_done(screen), step > 14, "step {step}");
+            assert_eq!(letters(&ui), first, "step {step}");
+            for (name, truncated) in [("line", false), ("wrapped", false), ("cut", true)] {
+                let metrics = ui.text_metrics(ui.node(screen, name).unwrap()).unwrap();
+                assert_eq!(metrics.truncated, truncated, "{name} in step {step}");
+            }
+        }
+        assert_eq!(ui.text.laid_out, laid_out);
     }
 
     #[test]

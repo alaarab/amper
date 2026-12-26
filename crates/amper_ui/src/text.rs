@@ -215,6 +215,8 @@ struct Digit {
 struct FastRun {
     digits: [Digit; FAST.len()],
     line_height: f32,
+    /// The printable ASCII glyphs were asked for too.
+    letters: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -258,6 +260,8 @@ struct Resolved {
 pub(crate) struct Run {
     /// Extra advance in reference units, independent of the current font and its digit cache.
     pub(crate) spacing_override: Option<f32>,
+    /// Shows digits only, so that the letters of its size are not worth preparing.
+    pub(crate) digits_only: bool,
     truncated: bool,
     glyphs: Vec<Glyph>,
     resolved: Option<Resolved>,
@@ -426,6 +430,9 @@ pub(crate) struct Text {
     atlas: Atlas,
     #[cfg(test)]
     pub(crate) tile_lookups: usize,
+    /// Runs laid out or fitted because the cached one did not match.
+    #[cfg(test)]
+    pub(crate) laid_out: usize,
     fast: IdMap<(usize, TextSize), FastRun>,
     warming: std::collections::VecDeque<Warming>,
     sdf: [(Option<Tile>, f32); SDF.len()],
@@ -459,6 +466,8 @@ impl Default for Text {
             atlas: Atlas::default(),
             #[cfg(test)]
             tile_lookups: 0,
+            #[cfg(test)]
+            laid_out: 0,
             fast: IdMap::new(),
             warming: std::collections::VecDeque::with_capacity(WARM_QUEUE),
             sdf: [(None, 0.0); SDF.len()],
@@ -562,6 +571,11 @@ impl Text {
             }
         }
         bounds
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cached_tiles(&self) -> usize {
+        self.atlas.glyphs.len()
     }
 
     #[cfg(test)]
@@ -809,14 +823,37 @@ impl Text {
     /// fast number run now, and the printable ASCII glyphs in the atlas so that new text
     /// does not rasterise mid-frame. During the first frame (load) the glyphs are
     /// rasterised here; a size first seen later, as on a resize or while the UI scale is
-    /// dragged, is rasterised a few glyphs per frame instead of all in that frame.
-    fn warm(&mut self, index: usize, style: &FontStyle, pixels: TextSize) {
-        if self.fast.contains_key(&(index, pixels)) {
+    /// dragged, is rasterised a few glyphs per frame instead of all in that frame. Without
+    /// `letters` only the number run is prepared.
+    fn warm(&mut self, index: usize, style: &FontStyle, pixels: TextSize, letters: bool) {
+        if !self.fast.contains_key(&(index, pixels)) {
+            self.measure_digits(index, style, pixels);
+        }
+        let fast = &mut self.fast[&(index, pixels)];
+        if !letters || std::mem::replace(&mut fast.letters, true) {
             return;
         }
+        if !matches!(self.quality, amper_render::Preset::Mobile) {
+            return;
+        }
+        if self.warming.len() == WARM_QUEUE {
+            self.warming.pop_front();
+        }
+        self.warming.push_back(Warming {
+            style: style.clone(),
+            pixels,
+            next: b' ',
+        });
+        if self.atlas.frame == 0 {
+            self.warm_glyphs(usize::MAX);
+        }
+    }
+
+    fn measure_digits(&mut self, index: usize, style: &FontStyle, pixels: TextSize) {
         let mut fast = FastRun {
             digits: [Digit::default(); FAST.len()],
             line_height: f32::from(pixels.line),
+            letters: false,
         };
         for (digit, &c) in fast.digits.iter_mut().zip(FAST) {
             if let Some(shaped) = self.ascii(c, style, pixels) {
@@ -832,20 +869,6 @@ impl Text {
             digit.advance = width;
         }
         self.fast.insert((index, pixels), fast);
-        if !matches!(self.quality, amper_render::Preset::Mobile) {
-            return;
-        }
-        if self.warming.len() == WARM_QUEUE {
-            self.warming.pop_front();
-        }
-        self.warming.push_back(Warming {
-            style: style.clone(),
-            pixels,
-            next: b' ',
-        });
-        if self.atlas.frame == 0 {
-            self.warm_glyphs(usize::MAX);
-        }
     }
 
     /// Rasterises up to `budget` queued ASCII glyphs, newest size first: that is the size
@@ -897,6 +920,10 @@ impl Text {
         if run.format == Some(key) && run.text == text {
             return;
         }
+        #[cfg(test)]
+        {
+            self.laid_out += 1;
+        }
         run.format = Some(key);
         run.text.clear();
         run.text.push_str(text);
@@ -908,7 +935,7 @@ impl Text {
         }
         let fast_digits = style.features.features.is_empty();
         if fast_digits || style.tabular {
-            self.warm(index, style, px);
+            self.warm(index, style, px, !run.digits_only);
         }
         if width.is_none()
             && fast_digits
@@ -1003,6 +1030,10 @@ impl Text {
             && cache.run.text == source.text
         {
             return &mut cache.run;
+        }
+        #[cfg(test)]
+        {
+            self.laid_out += 1;
         }
         cache.source_format = source.format;
         cache.fit = Some(fit);
@@ -1438,18 +1469,21 @@ impl Text {
         }
     }
 
+    /// The run was laid out at `scale`. Motion scales its quads about the origin.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn draw_label_effects(
         &mut self,
         run: &mut Run,
         origin: Vec2,
         scale: f32,
+        motion: f32,
         colour: Rgba,
         effects: LabelEffects,
         paint: &mut Paint,
     ) {
         let effects = effects.layers();
         if effects.clone().next().is_none() {
-            self.draw(run, origin, 1.0, colour, paint);
+            self.draw(run, origin, motion, colour, paint);
             return;
         }
         let reach = effects
@@ -1480,16 +1514,16 @@ impl Text {
             .chain(std::iter::once((Vec2::ZERO, colour, [0.0; 2], true)));
         for (offset, colour, edge, face) in layers {
             for glyph in &run.glyphs {
-                let at = origin + glyph.at + offset;
+                let at = origin + (glyph.at + offset) * motion;
                 if face
                     && let Some(tile) = self.tile(glyph.key)
                     && tile.channels > 1
                 {
-                    draw_tile(paint, tile, at, 1., colour, false);
+                    draw_tile(paint, tile, at, motion, colour, false);
                 } else if let Some(tile) = self.tile_with_field(glyph.key, spread) {
-                    draw_glyph(paint, tile, at, 1.0, colour, Some(edge));
+                    draw_glyph(paint, tile, at, motion, colour, Some(edge));
                 } else if face && let Some(tile) = self.tile(glyph.key) {
-                    draw_tile(paint, tile, at, 1.0, colour, false);
+                    draw_tile(paint, tile, at, motion, colour, false);
                 }
             }
         }
