@@ -9,6 +9,7 @@ change a JSON key.
 
 ### Fixed
 
+- Changing letter spacing reuses font metrics and keeps the font size of the current size class.
 - Reloading a closing screen keeps its exit animation running and removes it on time.
 - Popping a screen with an exit animation now plays its close sound once when the exit starts.
 

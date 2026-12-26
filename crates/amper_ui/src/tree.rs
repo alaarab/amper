@@ -754,7 +754,6 @@ struct Instance {
     edit: Option<Edit>,
     tile_override: Option<Option<f32>>,
     multiply_override: Option<bool>,
-    font_override: Option<usize>,
     rotation_override: Option<(f32, Vec2)>,
     mask_override: Option<Option<String>>,
     tween: Option<Tween>,
@@ -840,7 +839,6 @@ impl Dom {
             edit: (spec.kind == WidgetKind::TextInput).then(Edit::default),
             tile_override: None,
             multiply_override: None,
-            font_override: None,
             rotation_override: None,
             mask_override: None,
             tween: None,
@@ -1168,7 +1166,7 @@ impl Dom {
             } else {
                 None
             };
-            let index = instance.font_override.unwrap_or(spec.visual.font);
+            let index = spec.visual.font;
             let font = cx.fonts.get_index(index).unwrap().0;
             cx.text
                 .layout(index, font, cx.scale, width, bound_text, &mut instance.run);
@@ -1228,7 +1226,7 @@ impl Dom {
         instance.velocity = 0.;
         instance.tile_override = None;
         instance.multiply_override = None;
-        instance.font_override = None;
+        instance.run.spacing_override = None;
         instance.rotation_override = None;
         instance.mask_override = None;
         instance.tween = None;
@@ -2648,14 +2646,7 @@ impl Ui {
         }
         for (_, screen) in &mut self.screens {
             if let Some(i) = screen.dom.instances.iter_mut().find(|i| i.id == node) {
-                let mut font = self
-                    .fonts
-                    .get_index(screen.doc.nodes[i.def].visual.font)
-                    .unwrap()
-                    .0
-                    .clone();
-                font.spacing_bits = spacing.to_bits();
-                i.font_override = Some(self.fonts.insert_full(font, ()).0);
+                i.run.spacing_override = Some(spacing);
                 return true;
             }
         }
@@ -3234,10 +3225,7 @@ impl Ui {
                         self.paint.clip_text(rect);
                         self.text.fit(
                             &instance.run,
-                            self.fonts
-                                .get_index(instance.font_override.unwrap_or(spec.visual.font))
-                                .unwrap()
-                                .0,
+                            self.fonts.get_index(spec.visual.font).unwrap().0,
                             Fit {
                                 wrap: spec.visual.wrap,
                                 overflow,
@@ -6416,6 +6404,41 @@ mod skin_tests {
         frame(&mut ui, 0.1);
         assert_ne!(rect(&ui, screen, "title").size.x, before);
         assert!(ui.load_font_as("", &font("Inter-Regular.ttf")).is_err());
+    }
+
+    #[test]
+    fn letter_spacing_reuses_digit_metrics_and_follows_the_class_font() {
+        let mut ui = Ui::default();
+        ui.load_font(&crate::test_font("Inter-Regular.ttf"))
+            .unwrap();
+        let screen = ui.load_screen(&DataPath::from_bytes(
+            "spacing.json",
+            &br#"{"screen":"hud","layer":"hud","size_classes":[{"name":"wide","min_width":3000}],
+                "root":{"text":{"id":"score","text":"123","style":{"font_size":24},
+                    "size_classes":{"wide":{"style":{"font_size":48}}}}}}"#[..],
+            0,
+        )).unwrap();
+        ui.push(screen);
+        ui.layout([2560, 1440]);
+        let score = ui.node(screen, "score").unwrap();
+        let styles = ui.fonts.len();
+        let bytes = ui.text.cpu_font_bytes();
+        for i in 1..=10_000 {
+            assert!(ui.set_letter_spacing(score, i as f32 / 2500.));
+            ui.layout([2560, 1440]);
+        }
+        assert_eq!(ui.fonts.len(), styles);
+        assert_eq!(ui.text.cpu_font_bytes(), bytes);
+
+        ui.compose([3200, 1440], Mat4::IDENTITY);
+        let spaced = ui.text_metrics(score).unwrap();
+        assert_eq!(spaced.font_size, 48.);
+        assert!(ui.set_letter_spacing(score, 0.));
+        ui.compose([3200, 1440], Mat4::IDENTITY);
+        assert_eq!(
+            spaced.measured.x,
+            ui.text_metrics(score).unwrap().measured.x + 8.
+        );
     }
 
     #[test]

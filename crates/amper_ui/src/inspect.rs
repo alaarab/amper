@@ -497,8 +497,7 @@ impl Ui {
             out.push(("colour", colour(visual.colour)));
         }
         if spec.kind.has_text() {
-            let index = instance.font_override.unwrap_or(visual.font);
-            if let Some((font, ())) = self.fonts.get_index(index) {
+            if let Some((font, ())) = self.fonts.get_index(visual.font) {
                 let family = if font.family.is_empty() {
                     "(default)"
                 } else {
@@ -509,7 +508,7 @@ impl Ui {
                 if let Some(metrics) = instance.text_metrics {
                     out.push(("drawn_px", number(metrics.font_size)));
                 }
-                let spacing = f32::from_bits(font.spacing_bits);
+                let spacing = instance.run.spacing(font);
                 if spacing != 0.0 {
                     out.push(("letter_spacing", number(spacing)));
                 }

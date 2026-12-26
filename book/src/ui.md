@@ -477,6 +477,7 @@ after layout and user scaling, so a label can wrap onto more lines. The theme's 
 still sets the minimum in reference units.
 
 A style can set its own floor from 0 to 256. Zero turns off the theme floor for that node.
+`Ui::set_letter_spacing` sets the gap between glyphs in reference units and follows the font of the current size class.
 Use `line_height` to set the distance between baselines as a multiple of the font size.
 It defaults to 1.2 and accepts values from 0.5 to 4.
 

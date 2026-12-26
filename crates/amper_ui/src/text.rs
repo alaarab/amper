@@ -236,6 +236,8 @@ pub struct TextMetrics {
 
 #[derive(Default)]
 pub(crate) struct Run {
+    /// Extra advance in reference units, independent of the current font and its digit cache.
+    pub(crate) spacing_override: Option<f32>,
     truncated: bool,
     glyphs: Vec<Glyph>,
     pub(crate) text: String,
@@ -268,6 +270,11 @@ fn caret_edges(x: f32, width: f32, rtl: bool) -> [f32; 2] {
 }
 
 impl Run {
+    pub(crate) fn spacing(&self, style: &FontStyle) -> f32 {
+        self.spacing_override
+            .unwrap_or(f32::from_bits(style.spacing_bits))
+    }
+
     #[cfg(all(feature = "dev", not(target_arch = "wasm32")))]
     pub(crate) fn line_caret(&self, top: f32, byte: usize) -> f32 {
         self.glyphs
@@ -834,7 +841,7 @@ impl Text {
             f32::from_bits(style.line_height_bits),
         );
         let width = width.map(|w| w.round().max(1.0));
-        let spacing = f32::from_bits(style.spacing_bits) * scale;
+        let spacing = run.spacing(style) * scale;
         let key = (
             index,
             px,
