@@ -1771,6 +1771,9 @@ pub struct Ui {
     pub(crate) pointer_focus: Option<NodeRef>,
     /// A finger holds a control that takes the focus only when it lifts as a tap.
     focus_on_lift: bool,
+    /// Where the last finger went down, until the next press. A press there is that finger's,
+    /// also in a game that sends its own touches to `input`.
+    touched: Option<Vec2>,
     pointer_captured: bool,
     scroll_drag: Option<ScrollDrag>,
     /// The finger that moves the pointer this frame, if it is one: where it went down, and
@@ -1842,6 +1845,7 @@ impl Default for Ui {
             pressed: None,
             pointer_focus: None,
             focus_on_lift: false,
+            touched: None,
             pointer_captured: false,
             scroll_drag: None,
             finger: None,
@@ -3804,6 +3808,8 @@ impl Ui {
             let by_pointer = self.pressed.is_some() || self.pointer_focus.is_some();
             self.focus_placed(p);
             self.pointer_focus = by_pointer.then_some(node);
+            // The lift does not take it back.
+            self.focus_on_lift = false;
             self.reveal(p);
         } else if self.placed.is_empty() {
             for (_, s) in &mut self.screens {
@@ -3893,6 +3899,13 @@ impl Ui {
     /// [`input`](Self::input) itself calls it for each new finger, before the press. `point` is
     /// in physical pixels, as in [`UiInput::Pointer`](crate::UiInput::Pointer).
     pub fn touch_started(&mut self, point: Vec2) {
+        self.touched = Some(point);
+        self.finger_down(point);
+    }
+
+    /// The part of [`touch_started`](Self::touch_started) for `MenuActions`, which names the
+    /// finger of each press with `set_finger`.
+    pub(crate) fn finger_down(&mut self, point: Vec2) {
         if !self.blocked()
             && self.pressed.is_none()
             && self.hit_placed(point).is_none_or(|p| !self.focusable(p))
@@ -4497,6 +4510,9 @@ impl Ui {
             }
             UiInput::Press => {
                 let hit = self.pointer.and_then(|point| self.hit_placed(point));
+                let touched = self.touched.take();
+                let by_finger =
+                    self.finger.is_some() || (touched.is_some() && touched == self.pointer);
                 self.pointer_captured = hit.is_some() || modal;
                 let Some(p) = hit else {
                     return modal;
@@ -4515,8 +4531,7 @@ impl Ui {
                     // A new focus can open or close a phone's keyboard, which moves the screen
                     // away from under the finger. So a finger moves the focus when it lifts. In a
                     // browser the keyboard moves nothing, and `WebIme` hands over at the press.
-                    self.focus_on_lift =
-                        focusable && self.finger.is_some() && !cfg!(target_arch = "wasm32");
+                    self.focus_on_lift = focusable && by_finger && !cfg!(target_arch = "wasm32");
                     if focusable && !self.focus_on_lift {
                         self.focus_placed(p);
                         self.pointer_focus = Some(id);

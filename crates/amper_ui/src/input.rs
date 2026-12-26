@@ -134,7 +134,7 @@ impl MenuActions {
             {
                 // Other fingers can dismiss the keyboard too.
                 for touch in starts.by_ref() {
-                    ui.touch_started(touch.position);
+                    ui.finger_down(touch.position);
                     if touch.id == finger.id {
                         break;
                     }
@@ -159,7 +159,7 @@ impl MenuActions {
             }
         }
         for touch in starts {
-            ui.touch_started(touch.position);
+            ui.finger_down(touch.position);
         }
         ui.set_finger(input.pointer_touch());
         let cursor = input.cursor_pixels();
@@ -1482,11 +1482,47 @@ mod tests {
             "the form moves after the tap"
         );
 
-        // The mouse moves the focus with its press.
+        // The mouse moves the focus with its press, once the frame of the lift is over.
+        phone.edit("pass");
+        phone.frame(&[]);
+        phone.ui.input(UiInput::Pointer(go));
+        phone.ui.input(UiInput::Press);
+        assert!(!phone.ui.is_editing());
+    }
+
+    #[test]
+    fn a_game_that_sends_its_own_touches_gets_the_first_tap() {
+        let mut phone = Phone::new(CENTRED);
+        phone.edit("pass");
+        let go = phone.at("go");
+        phone.ui.clear_actions();
+        phone.ui.touch_started(go);
+        phone.ui.input(UiInput::Pointer(go));
+        phone.ui.input(UiInput::Press);
+        phone.layout();
+        assert!(phone.ui.is_editing(), "the finger has not lifted");
+        phone.ui.input(UiInput::Release);
+        assert_eq!(phone.ui.actions().len(), 1);
+        assert!(!phone.ui.is_editing());
+
+        // The next press there is a mouse's.
         phone.edit("pass");
         phone.ui.input(UiInput::Pointer(go));
         phone.ui.input(UiInput::Press);
         assert!(!phone.ui.is_editing());
+    }
+
+    #[test]
+    fn a_lift_leaves_the_focus_that_the_game_moved_during_the_press() {
+        use TouchPhase::{Ended, Started};
+        let mut phone = Phone::new(CENTRED);
+        let go = phone.at("go");
+        phone.frame(&[(1, Started, go)]);
+        let pass = phone.ui.node(phone.screen, "pass").unwrap();
+        phone.ui.focus(pass);
+        assert!(phone.ui.is_editing());
+        phone.frame(&[(1, Ended, go)]);
+        assert!(phone.ui.is_editing(), "the game's choice stays");
     }
 
     #[test]
