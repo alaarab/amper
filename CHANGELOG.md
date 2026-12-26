@@ -42,6 +42,9 @@ change a JSON key.
 ### Fixed
 
 - Scrollbars no longer show through a panel that covers their list.
+- An orthographic camera no longer loses the far part of the picture on the Mobile preset. The preset's 60 m draw
+  distance counted from the camera, however far away it stood. It now limits perspective cameras only. A distance set
+  in `RenderSetup::draw_distance` still holds for every camera.
 - The interface gives picture memory back once enough pictures are unregistered, also in frames that draw no interface.
 - Resizing the window, or turning depth of field, motion blur or temporal anti-aliasing off and on again, no longer
   compiles their graphics pipelines again. The same holds for diffuse scattering after a resize.

@@ -160,16 +160,21 @@ struct Stage {
     device: Device,
     queue: Queue,
     renderer: Renderer,
+    /// How far above the ground the camera stands.
+    height: f32,
+    perspective: bool,
 }
 
 impl Stage {
     fn new(setup: &RenderSetup) -> Result<Self, Error> {
         let (device, queue) = device()?;
-        let renderer = Renderer::new(&GpuCx::new(&device, &queue), FORMAT, Preset::High, setup)?;
+        let renderer = Renderer::new(&GpuCx::new(&device, &queue), FORMAT, setup.preset, setup)?;
         Ok(Self {
             device,
             queue,
             renderer,
+            height: 5.0,
+            perspective: false,
         })
     }
 
@@ -185,10 +190,16 @@ impl Stage {
     ) -> Result<Frame, Error> {
         let (device, queue) = (&self.device, &self.queue);
         let gpu = GpuCx::new(device, queue);
-        let eye = centre + Vec3::new(0.0, 5.0, 0.0);
+        let eye = centre + Vec3::new(0.0, self.height, 0.0);
         let view = rh::view::look_at_mat4(eye, centre, Vec3::Z);
-        let view_projection =
-            rh::proj::directx::orthographic(-VIEW, VIEW, -VIEW, VIEW, 4.2, 5.2) * view;
+        let (near, far) = (self.height - 0.8, self.height + 0.2);
+        let projection = if self.perspective {
+            let angle = 2.0 * (VIEW / self.height).atan();
+            rh::proj::directx::perspective(angle, 1.0, near, far)
+        } else {
+            rh::proj::directx::orthographic(-VIEW, VIEW, -VIEW, VIEW, near, far)
+        };
+        let view_projection = projection * view;
         let size = Extent3d {
             width: SIDE,
             height: SIDE,
@@ -402,6 +413,50 @@ fn a_draw_distance_culls_a_visible_slab_but_keeps_its_shadow_draw() -> Result<()
         culled.draws,
         drawn.draws
     );
+    Ok(())
+}
+
+#[test]
+fn the_presets_draw_distance_leaves_an_orthographic_camera_alone() -> Result<(), Error> {
+    use amper_render::multimesh::{MultiMesh, Placement};
+    // The slab is farther from the eye than Mobile's 60 m. The ground's bounding sphere is not.
+    let middle = |perspective, distance, group: bool| -> Result<f32, Error> {
+        let mut setup = setup();
+        setup.preset = Preset::Mobile;
+        setup.draw_distance = distance;
+        setup.register_model(SLAB, square(0.3));
+        setup.set_material_module(SLAB, caster());
+        let mut stage = Stage::new(&setup)?;
+        stage.height = 64.0;
+        stage.perspective = perspective;
+        let mut scene = Scene::default();
+        scene.mesh(GROUND, Affine3A::IDENTITY, &Look::default());
+        if group {
+            let placement = Placement::new(at(0.0, 0.0), [1.0; 4], [0.0; 4]);
+            Arc::new(MultiMesh::new([placement], 1.0, 0.43, 0.0))
+                .submit(&mut scene, SLAB, [0.0; 3], None);
+        } else {
+            scene.mesh(SLAB, at(0.0, 0.0), &Look::default());
+        }
+        Ok(stage.shoot(&scene, Vec3::ZERO)?.brightness(0.0, 0.15))
+    };
+    for group in [false, true] {
+        let orthographic = middle(false, None, group)?;
+        assert!(
+            orthographic < 16.0,
+            "an orthographic camera draws the slab, in a group {group}: {orthographic}"
+        );
+        let perspective = middle(true, None, group)?;
+        assert!(
+            perspective > 240.0,
+            "a perspective camera stops at 60 m, in a group {group}: {perspective}"
+        );
+        let chosen = middle(false, Some(60.0), group)?;
+        assert!(
+            chosen > 240.0,
+            "the game's own distance holds for every camera, in a group {group}: {chosen}"
+        );
+    }
     Ok(())
 }
 
@@ -683,6 +738,8 @@ fn mip_and_pose_updates_need_no_new_static_uploads_or_pipelines() -> Result<(), 
             device: device.clone(),
             queue: queue.clone(),
             renderer,
+            height: 5.0,
+            perspective: false,
         };
         let mut model = square(0.3);
         model.meshes[0].primitives[0].material = Some(0);

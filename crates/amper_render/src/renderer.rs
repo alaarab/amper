@@ -270,6 +270,8 @@ pub struct Renderer {
     settings: ShadowSettings,
     /// Main-view distance past which instances are culled, or `None` for the camera's far plane.
     draw_distance: Option<f32>,
+    /// The game set `draw_distance`, so it holds for orthographic cameras too.
+    draw_distance_chosen: bool,
     shadow_parameters: [f32; 4],
     contact_cap: f32,
     shadow_offsets: [[f32; 4]; 2],
@@ -1619,6 +1621,7 @@ impl Renderer {
             format,
             settings,
             draw_distance,
+            draw_distance_chosen: setup.draw_distance.is_some(),
             shadow_parameters,
             contact_cap: contacts.map_or(0.0, |c| c.cap),
             shadow_offsets,
@@ -2225,6 +2228,7 @@ impl Renderer {
 
     /// The main-view distance past which instances are culled, or `None` to draw to the
     /// camera's far plane: the game's [`RenderSetup::draw_distance`] override, or the preset's.
+    /// The preset's own does not apply to an orthographic camera.
     pub fn draw_distance(&self) -> Option<f32> {
         self.draw_distance
     }
@@ -4945,7 +4949,10 @@ impl Renderer {
                 &shadow,
                 self.settings,
                 frame.eye,
-                self.draw_distance,
+                // How far an orthographic camera stands says nothing about what it shows.
+                self.draw_distance.filter(|_| {
+                    self.draw_distance_chosen || crate::is_perspective(frame.view_projection)
+                }),
             )
         });
         let mut cascades = if target.is_some() {
