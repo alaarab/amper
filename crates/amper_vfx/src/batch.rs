@@ -630,7 +630,7 @@ impl Batch {
         let new_device = self
             .resources
             .as_ref()
-            .is_none_or(|r| r.device != *device || r.token.as_ref() != gpu.token);
+            .is_none_or(|r| !gpu.is_same_device(&r.device, r.token.as_ref()));
         if new_device {
             self.resources = Some(Resources::new(gpu, scene, self.vertices.capacity()));
             for texture in self.textures.values_mut() {
@@ -1373,6 +1373,11 @@ mod tests {
             fx.batch.shaders["glow"].pipelines.as_ref().unwrap(),
             &warmed
         );
+        // A caller that names the device draws on the same one.
+        let token = amper_render::DeviceToken::new();
+        let named = GpuCx::new(&device, &queue).with_token(&token);
+        fx.submit_warmup(&named, &mut mobile, output_format)?;
+        assert_eq!(fx.batch.textures["atlas"].group.as_ref().unwrap(), &atlas);
         Ok(())
     }
 

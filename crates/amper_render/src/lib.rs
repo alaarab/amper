@@ -2326,6 +2326,16 @@ impl<'a> GpuCx<'a> {
         self.token = Some(token);
         self
     }
+
+    /// Whether this is the device that `device` and `token` were taken from. Tokens decide when
+    /// both sides have one. wgpu's comparison is the fallback, and it is only reliable within one
+    /// `wgpu::Instance`.
+    pub fn is_same_device(&self, device: &wgpu::Device, token: Option<&DeviceToken>) -> bool {
+        match (token, self.token) {
+            (Some(known), Some(current)) => known == current,
+            _ => device == self.device,
+        }
+    }
 }
 
 /// Per-view inputs shared with [`PassContributor`] implementations during preparation.

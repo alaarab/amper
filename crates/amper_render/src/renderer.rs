@@ -621,13 +621,9 @@ enum StaticModelData {
     },
 }
 
-/// Whether `gpu` is the device that made an upload. Tokens decide when both sides have one.
-/// wgpu's comparison is the fallback, and it is only reliable within one `wgpu::Instance`.
+/// Whether `gpu` is the device that made an upload.
 fn same_device(device: &Device, token: Option<&crate::DeviceToken>, gpu: &GpuCx<'_>) -> bool {
-    match (token, gpu.token) {
-        (Some(uploaded), Some(current)) => uploaded == current,
-        _ => device == gpu.device,
-    }
+    gpu.is_same_device(device, token)
 }
 
 /// Views of shared module textures, with the device that holds them.
