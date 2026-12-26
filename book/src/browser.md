@@ -239,6 +239,23 @@ Without BC the loader decodes to half-resolution RGBA8. A BC-capable device
 with a misaligned top level decodes at full resolution. The same file serves
 both paths. No variant manifest is required.
 
+### Textures for phones
+
+Phones without BC show BC textures at half resolution: every iPhone before the
+A17 Pro and most Android phones. They all read ASTC. `amper pack --color-encoding
+astc` stores color and data in 5×5 blocks and normal maps in 4×4 blocks, at 5.1
+and 8 bits a texel. Use `astc4x4` for a model on which 5×5 shows. Pack from the
+original images, because ASTC made from BC keeps the errors of both.
+
+Sides of 64 texels and more shrink to a multiple of the block, 1024 to 1020 for
+5×5. Smaller textures use 4×4 blocks. Texture coordinates do not change.
+
+The encoder is Arm's `astcenc` (Apache-2.0, https://github.com/ARM-software/astc-encoder).
+Install it on the machine that packs, on `PATH` or named in `AMPER_ASTCENC`. The
+engine does not contain it and games do not ship it. Without it the tool prints a
+warning and packs BC7. A device without ASTC decodes the pack to half-resolution
+RGBA8, so give desktop builds BC packs.
+
 `amper pack --dense` compresses the finished pack a second time for a smaller download. The content is
 identical and the client needs no change, but packing takes longer and the file gets a new name.
 Unpacking also takes three to four times as long, which a slow phone can notice more than the shorter download.

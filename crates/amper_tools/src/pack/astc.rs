@@ -1,0 +1,234 @@
+//! ASTC textures for phones, encoded by Arm's `astcenc` (Apache-2.0). It runs as a program of its
+//! own and only here: no game links or ships it.
+use std::{
+    ffi::OsStr,
+    fs,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+};
+
+use amper_assets::{BlockEncoder, Mip, Texture, TextureFormat, TexturePacking, TextureUsage};
+use amper_client_core::Error;
+
+/// Names the encoder has in Arm's releases and in package managers. All give the same blocks.
+const PROGRAMS: [&str; 6] = [
+    "astcenc",
+    "astcenc-native",
+    "astcenc-avx2",
+    "astcenc-sse4.1",
+    "astcenc-sse2",
+    "astcenc-neon",
+];
+
+/// What `--color-encoding` selects.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ColorEncoding {
+    /// One of the built-in encoders.
+    BuiltIn(TexturePacking),
+    /// ASTC 5 × 5 blocks, with 4 × 4 for normal maps.
+    Astc,
+    /// ASTC 4 × 4 blocks for every texture, where 5 × 5 shows.
+    Astc4x4,
+}
+
+impl ColorEncoding {
+    /// The values `--color-encoding` and `pack.color_encoding` take.
+    pub const NAMES: &str = "bc7, legacy, rgba8, astc or astc4x4";
+
+    /// # Errors
+    ///
+    /// Rejects a name outside [`Self::NAMES`].
+    pub fn from_name(name: &str) -> Result<Self, Error> {
+        Ok(match name {
+            "bc7" => Self::BuiltIn(TexturePacking::Bc7),
+            "legacy" => Self::BuiltIn(TexturePacking::LegacyBc),
+            "rgba8" => Self::BuiltIn(TexturePacking::UncompressedColor),
+            "astc" => Self::Astc,
+            "astc4x4" => Self::Astc4x4,
+            _ => {
+                return Err(format!("unknown color encoding (expected {})", Self::NAMES).into());
+            }
+        })
+    }
+
+    /// The encoder for this machine. ASTC without `astcenc` falls back to BC7 with a warning.
+    pub fn encoder(self) -> Encoder {
+        let small = match self {
+            Self::BuiltIn(packing) => return Encoder::BuiltIn(packing),
+            Self::Astc => false,
+            Self::Astc4x4 => true,
+        };
+        let named = std::env::var_os("AMPER_ASTCENC").map(PathBuf::from);
+        let program = match named {
+            Some(program) => Some(program).filter(|program| answers(program)),
+            None => PROGRAMS.map(PathBuf::from).into_iter().find(|p| answers(p)),
+        };
+        let Some(program) = program else {
+            eprintln!(
+                "warning: astcenc not found, so textures are packed as BC7. Phones without BC \
+                 show them at half resolution. Put Arm's astcenc on PATH or name it in \
+                 AMPER_ASTCENC."
+            );
+            return Encoder::BuiltIn(TexturePacking::Bc7);
+        };
+        Encoder::Astc { program, small }
+    }
+}
+
+/// The texture encoder of one pack run.
+pub(crate) enum Encoder {
+    BuiltIn(TexturePacking),
+    Astc {
+        program: PathBuf,
+        /// 4 × 4 blocks for every texture.
+        small: bool,
+    },
+}
+
+impl BlockEncoder for Encoder {
+    fn format(&self, texture: &Texture) -> TextureFormat {
+        let small = match self {
+            Self::BuiltIn(packing) => return packing.format(texture),
+            Self::Astc { small, .. } => *small,
+        };
+        match (texture.usage, small) {
+            (TextureUsage::Color, false) => TextureFormat::Astc5x5Srgb,
+            (TextureUsage::Color, true) => TextureFormat::Astc4x4Srgb,
+            // 5 × 5 bends normals further than BC5 does, 4 × 4 less.
+            (TextureUsage::Normal, _) | (_, true) => TextureFormat::Astc4x4,
+            (TextureUsage::Data | TextureUsage::Scalar, false) => TextureFormat::Astc5x5,
+        }
+    }
+
+    fn encode_level(&self, format: TextureFormat, mip: &Mip) -> Result<Vec<u8>, Error> {
+        match self {
+            Self::BuiltIn(packing) => packing.encode_level(format, mip),
+            Self::Astc { program, .. } => encode(program, format, mip),
+        }
+    }
+
+    fn reencode_compressed(&self, texture: &Texture) -> bool {
+        match self {
+            Self::BuiltIn(packing) => packing.reencode_compressed(texture),
+            Self::Astc { .. } => !texture.format.is_astc(),
+        }
+    }
+}
+
+fn answers(program: &Path) -> bool {
+    Command::new(program)
+        .arg("-version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+fn encode(program: &Path, format: TextureFormat, mip: &Mip) -> Result<Vec<u8>, Error> {
+    let folder = tempfile::tempdir()?;
+    let [input, output] = ["mip.png", "mip.astc"].map(|name| folder.path().join(name));
+    let mut writer = png::Encoder::new(
+        std::io::BufWriter::new(fs::File::create(&input)?),
+        mip.width,
+        mip.height,
+    );
+    writer.set_color(png::ColorType::Rgba);
+    writer.set_depth(png::BitDepth::Eight);
+    let mut writer = writer.write_header()?;
+    writer.write_image_data(&mip.bytes)?;
+    writer.finish()?;
+    let mode = if format.is_srgb() { "-cs" } else { "-cl" };
+    let edge = format.block_edge();
+    let block = format!("{edge}x{edge}");
+    let result = Command::new(program)
+        .args([OsStr::new(mode), input.as_os_str(), output.as_os_str()])
+        .args([block.as_str(), "-thorough", "-silent"])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|error| format!("{}: {error}", program.display()))?;
+    if !result.status.success() {
+        return Err(format!(
+            "{} failed ({}): {}",
+            program.display(),
+            result.status,
+            String::from_utf8_lossy(&result.stderr).trim()
+        )
+        .into());
+    }
+    blocks(&fs::read(&output)?, format, mip)
+}
+
+/// The blocks of an `.astc` file, once its header agrees with what was asked for.
+fn blocks(file: &[u8], format: TextureFormat, mip: &Mip) -> Result<Vec<u8>, Error> {
+    let edge = format.block_edge() as u8;
+    let size = |side: u32| {
+        let [a, b, c, _] = side.to_le_bytes();
+        [a, b, c]
+    };
+    let mut header = vec![0x13, 0xAB, 0xA1, 0x5C, edge, edge, 1];
+    header.extend([mip.width, mip.height, 1].map(size).as_flattened());
+    match file.strip_prefix(header.as_slice()) {
+        Some(blocks) if blocks.len() == format.byte_len(mip.width, mip.height)? => {
+            Ok(blocks.to_vec())
+        }
+        _ => Err("astcenc wrote a file of another size or block".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn texture(usage: TextureUsage) -> Texture {
+        let color = usage == TextureUsage::Color;
+        Texture {
+            name: "map".into(),
+            usage,
+            format: if color {
+                TextureFormat::Rgba8Srgb
+            } else {
+                TextureFormat::Rgba8
+            },
+            mips: vec![Mip {
+                width: 1,
+                height: 1,
+                bytes: vec![255; 4],
+            }],
+        }
+    }
+
+    #[test]
+    fn normal_maps_keep_the_small_blocks() {
+        let formats = |small| {
+            let encoder = Encoder::Astc {
+                program: PathBuf::new(),
+                small,
+            };
+            [
+                TextureUsage::Color,
+                TextureUsage::Normal,
+                TextureUsage::Data,
+            ]
+            .map(|usage| encoder.format(&texture(usage)))
+        };
+        use TextureFormat::{Astc4x4, Astc4x4Srgb, Astc5x5, Astc5x5Srgb};
+        assert_eq!(formats(false), [Astc5x5Srgb, Astc4x4, Astc5x5]);
+        assert_eq!(formats(true), [Astc4x4Srgb, Astc4x4, Astc4x4]);
+    }
+
+    #[test]
+    fn only_blocks_of_the_requested_layout_are_taken() {
+        let mip = Mip {
+            width: 10,
+            height: 5,
+            bytes: Vec::new(),
+        };
+        let mut file = vec![0x13, 0xAB, 0xA1, 0x5C, 5, 5, 1, 10, 0, 0, 5, 0, 0, 1, 0, 0];
+        file.extend(0..32);
+        let taken = blocks(&file, TextureFormat::Astc5x5, &mip).unwrap();
+        assert_eq!(taken, (0..32).collect::<Vec<u8>>());
+        assert!(blocks(&file, TextureFormat::Astc4x4, &mip).is_err());
+        assert!(blocks(&file[..47], TextureFormat::Astc5x5, &mip).is_err());
+    }
+}
