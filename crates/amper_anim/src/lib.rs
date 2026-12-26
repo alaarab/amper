@@ -131,7 +131,8 @@ pub struct RigConfig {
     /// relative to its own root. Any number of instances draw from it, each placed by the
     /// root it passes to `Scene::skinned_at`, so a crowd costs one rig update per pose and
     /// not one per unit ([`PosePool`] hands these out). `set_root` does nothing to it, and
-    /// its sockets are in the same model space.
+    /// its sockets are in the same model space. Its feet play the clip as it is, without
+    /// foot placement.
     pub model_space: bool,
 }
 
@@ -298,13 +299,19 @@ struct Unit {
     foot_placement_enabled: bool,
     rate: UpdateRate,
     seen: bool,
-    /// Back in sight since its last evaluation: it has not moved from where it was left.
+    /// Back in sight, or back to a size, since its last evaluation: it has not moved from
+    /// where it was left.
     resumed: bool,
     /// World and rig timeline seconds since the last evaluation.
     pending: [f32; 2],
     /// The root the rig's pose was last evaluated at.
     evaluated_root: Affine3A,
     rig: Option<Rig>,
+}
+
+/// Whether a root can be turned back, so that a pose in the world can be made with it.
+fn has_size(root: Affine3A) -> bool {
+    root.is_finite() && root.matrix3.determinant().abs() > 1e-18
 }
 
 /// What takes a pose evaluated at one root to where the root is now, when it has moved.
@@ -990,10 +997,15 @@ impl Anim {
             let model = &entry.data;
             if due {
                 profiler.stats.rigs += 1;
+                // A root without a size has no directions to pose in. The pose is made at the
+                // last good one and carried from there, and the feet start anew after it.
+                let sized = pose_rig || has_size(unit.root);
                 let root = if pose_rig {
                     Affine3A::IDENTITY
-                } else {
+                } else if sized {
                     unit.root
+                } else {
+                    unit.evaluated_root
                 };
                 let [world_dt, rig_dt] = std::mem::take(&mut unit.pending);
                 rig.update(
@@ -1006,7 +1018,8 @@ impl Anim {
                         commands: &mut unit.commands,
                         aim: unit.aim,
                         ground: unit.ground,
-                        foot_placement_enabled: unit.foot_placement_enabled,
+                        // The units that draw a shared pose move; the pose itself has no ground.
+                        foot_placement_enabled: unit.foot_placement_enabled && !pose_rig && sized,
                         time,
                         world_dt,
                         rig_dt,
@@ -1016,7 +1029,8 @@ impl Anim {
                     &mut hooks,
                     &mut profiler,
                 );
-                unit.evaluated_root = unit.root;
+                unit.evaluated_root = root;
+                unit.resumed = !sized;
             } else {
                 profiler.stats.held += 1;
             }

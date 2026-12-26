@@ -695,7 +695,7 @@ crowd of hundreds inside the frame.
 **Pose rigs.** A rig added with `RigConfig { model_space: true, .. }` has no place in the world: it is evaluated at
 the identity and publishes its palette relative to its own root. Any number of instances draw from it with
 `Scene::skinned_at(model, lod, rig, root, look, payload)`, each placed by the root it passes. `set_root` does nothing
-to a pose rig and its sockets are in model space. An ordinary rig publishes in world space and its instance's root
+to a pose rig and its sockets are in model space. Its feet are not placed or locked. An ordinary rig publishes in world space and its instance's root
 is unused, as before.
 
 **`PosePool`** hands pose rigs out by `PoseKey { model, clip, bucket }`, so the game never counts rigs:

@@ -120,6 +120,14 @@ change a JSON key.
 - Overlap dimming now also affects secondary particle colours, death bursts and flipbook accents.
 - Reloading an effect keeps its prepared mesh models and warns once if a change requires a restart.
 - Recipe files with an unknown telegraph shape no longer load, and the error names the shape.
+- Characters that share a pose (`PosePool`, `RigConfig::model_space`) no longer keep one foot pinned while they walk.
+- A character that is moved to another place at once, or comes back into sight, stands there with both feet. One leg no
+  longer reaches for the old place.
+- A jump, roll or fall that plays on a full-body layer over a standing character no longer keeps one foot on the ground.
+  When the clip has contact marks, they decide which foot stands.
+- A character whose size is 0 for a frame, for example while it grows in, gets its legs back afterwards.
+- The chest no longer leans for a single frame when a running character comes back into sight.
+- The feet and hips of large and small characters move at the pace of their size.
 
 ## [0.3.25] - 2026-12-26
 

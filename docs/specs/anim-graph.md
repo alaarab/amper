@@ -570,6 +570,10 @@ The toes are the sidecar's `toes` (default `ball_l`, `ball_r`, or
 the ankle when missing) and the torso is `spine_01`. If any of those is missing the rig has no foot placement and
 no lean, and that is not an error.
 
+While a later layer that is not additive shows the legs (a weight of at least 0.5 at both ankles), the contact marks
+of its clip decide which foot stands. Without marks the contacts of the locomotion layer go on, except for a foot
+that the clip lifts by more than 8 cm or moves by more than half a leg.
+
 A game whose rigs name their legs differently loads a foot placement file once, before adding rigs, with
 `Anim::load_foot_placement_presets(&DataPath)`. It replaces the table for the rigs added after it. Each rig then
 names a unit of the table in `RigConfig::foot_placement`:
