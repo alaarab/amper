@@ -219,6 +219,15 @@ pub fn generate_painted(
     write(root.join("regions.json"), &index)
 }
 
+/// Makes renames in `dir` last through a power cut, where the system can. Windows has no such call.
+fn sync_dir(dir: &Path) {
+    if cfg!(unix)
+        && let Ok(dir) = fs::File::open(dir)
+    {
+        let _ = dir.sync_all();
+    }
+}
+
 // All replacements exist before publishing the journal. A missing staged
 // file during replay means its rename already completed.
 fn recover(root: &Path) -> io::Result<()> {
@@ -232,6 +241,8 @@ fn recover(root: &Path) -> io::Result<()> {
                     format!("{path}: the list of an unfinished save cannot be read: {error}");
                 io::Error::new(io::ErrorKind::InvalidData, text)
             })?;
+        // The journal must last before the first page moves, and every page before the journal goes.
+        sync_dir(root);
         for key in keys {
             let path = file(root, key);
             let staged = path.with_extension("next");
@@ -239,6 +250,7 @@ fn recover(root: &Path) -> io::Result<()> {
                 fs::rename(staged, path)?
             }
         }
+        sync_dir(root);
         fs::remove_file(journal)?;
     }
     Ok(())

@@ -137,6 +137,8 @@ change a JSON key.
 - Packs whose bounds are inside out, or whose bounds, material or texture coordinate numbers are too large, are refused.
 - A GLB that claims to be shorter than its own header gives an error instead of a panic in development builds.
 - When the list of an unfinished terrain save cannot be read, the error names that file.
+- On Linux and macOS, a terrain save now also writes its folder to disk, so a power cut cannot keep only part of its
+  renames.
 
 ## [0.3.26] - 2026-12-26
 
