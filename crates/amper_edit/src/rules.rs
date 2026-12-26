@@ -15,7 +15,8 @@ pub enum Version {
 /// A reload error. Some errors concern the whole program and have no location.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Problem {
-    /// File relative to the rules folder and one-based line.
+    /// File and one-based line. The file is relative to the rules folder, or its whole path if it
+    /// is somewhere else.
     pub location: Option<(String, usize)>,
     /// Compiler or reload message.
     pub message: String,

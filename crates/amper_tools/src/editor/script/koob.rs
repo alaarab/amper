@@ -75,11 +75,13 @@ impl Panel {
         let scene = main.parent().unwrap_or(Path::new("."));
         let project = open.project.get().map_or(scene, PathBuf::as_path);
         (self.files, self.cut) = files(&project.join("rules"), true);
-        if self.files.is_empty() && scene != project {
-            (self.files, self.cut) = files(&scene.join("rules"), true);
-        }
-        if self.files.is_empty() {
-            (self.files, self.cut) = files(scene, false);
+        // What one folder left out is still missing if the files come from the next.
+        for (root, nested) in [(scene.join("rules"), true), (scene.to_owned(), false)] {
+            if self.files.is_empty() && !(nested && scene == project) {
+                let (files, cut) = files(&root, nested);
+                self.files = files;
+                self.cut |= cut;
+            }
         }
         if !self.files.contains_key(&self.name) {
             self.name = self.files.keys().next().cloned().unwrap_or_default();

@@ -2341,12 +2341,12 @@ fn koob_page_says_what_it_leaves_out() -> io::Result<()> {
     }
     open.held.set(true);
     open.trouble.replace(Some("Snapshot exceeds".into()));
+    // In a folder of their own, as nobody knows which of them come first.
+    std::fs::create_dir(root.join("more"))?;
     for i in 0..1025 {
-        std::fs::write(root.join(format!("{i}.txt")), "")?;
+        std::fs::write(root.join("more").join(format!("{i}.txt")), "")?;
     }
-    let tab = Script::new(open.clone(), &path);
-    let name = koob::Panel::open(&tab).map(|panel| panel.name().to_owned());
-    let (labels, _) = page(&open, &name.unwrap_or_default());
+    let (labels, _) = page(&open, "a.koob");
     for said in [
         "paused, nothing reloads",
         "Snapshot exceeds",
@@ -2354,5 +2354,14 @@ fn koob_page_says_what_it_leaves_out() -> io::Result<()> {
     ] {
         assert!(labels.contains(said), "{said}: {labels}");
     }
+    // The files beside the scene come instead, and those of `rules` can still be missing.
+    std::fs::remove_dir_all(&root)?;
+    std::fs::create_dir(&root)?;
+    for i in 0..1025 {
+        std::fs::write(root.join(format!("{i}.txt")), "")?;
+    }
+    std::fs::write(dir.path().join("beside.koob"), "// beside")?;
+    let (labels, code) = page(&open, "beside.koob");
+    assert!(code[0].contains("// beside") && labels.contains("Not all files"));
     Ok(())
 }

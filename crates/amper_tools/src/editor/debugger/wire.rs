@@ -674,6 +674,48 @@ mod tests {
         assert!(live.quiet.is_none() && !live.snapshot);
     }
 
+    /// "Refresh" and "Disconnect" have the same place.
+    #[test]
+    fn a_click_refreshes_or_disconnects() {
+        use super::super::{Bounds, Debugger, EditorPanel, PanelCx, Vec2};
+        let game = TcpListener::bind("127.0.0.1:0").unwrap();
+        for lost in [0, 1] {
+            let (mut live, _) = DebugSession::browser().unwrap();
+            live.listener = None;
+            live.socket = Some(TcpStream::connect(game.local_addr().unwrap()).unwrap());
+            live.lost = lost;
+            let path = std::path::Path::new("scene.json");
+            let mut debugger = Debugger::new(std::path::Path::new("."), path);
+            debugger.open = true;
+            debugger.live = Some(live);
+            debugger.show(
+                &mut PanelCx {
+                    resource_bounds: None,
+                    scene: &mut amper_edit::JsonScene::new(path.into(), Default::default()),
+                    editor: &mut Default::default(),
+                    frame: &mut Default::default(),
+                    cursor: Some(Vec2::new(500., 45.)),
+                    pressed: true,
+                    held: false,
+                    released: false,
+                    focused: &mut false,
+                    keys: &[],
+                    wheel: 0.,
+                },
+                Bounds {
+                    x: 0.,
+                    y: 0.,
+                    width: 1100.,
+                    height: 400.,
+                },
+            );
+            let live = debugger.live.unwrap();
+            assert_eq!(live.connected(), lost == 0);
+            assert_eq!(live.pending.is_some(), lost == 0);
+            assert_eq!(debugger.capture.errors, lost as usize);
+        }
+    }
+
     #[test]
     fn a_lost_reply_blocks_nothing() {
         let mut live = DebugSession::spawn(

@@ -29,9 +29,12 @@ impl Reload {
                         let (path, rest) = line.split_once(".koob:")?;
                         let (number, text) = rest.split_once(':')?;
                         let path = PathBuf::from(format!("{path}.koob"));
+                        // An imported file elsewhere keeps its whole path. The folder can have
+                        // one of the same name.
+                        let whole = || std::path::absolute(&path).unwrap_or_else(|_| path.clone());
                         let file = path
                             .strip_prefix(folder)
-                            .unwrap_or_else(|_| Path::new(path.file_name().unwrap_or_default()));
+                            .map_or_else(|_| whole(), Path::to_owned);
                         Some(Problem {
                             location: Some((
                                 file.to_string_lossy().replace('\\', "/"),
@@ -146,5 +149,26 @@ fn preview(script: &Script, value: Value, depth: usize) -> String {
         format!("{}…", &text[..text.floor_char_boundary(240)])
     } else {
         text
+    }
+}
+
+#[test]
+fn a_mistake_outside_of_the_folder_keeps_its_whole_path() {
+    let whole = std::path::absolute("shared/points.koob").unwrap();
+    let whole = whole.to_string_lossy().replace('\\', "/");
+    for folder in ["rules", "./rules", "x/../rules"] {
+        let mut reload = Reload::new(Some(Path::new(folder)));
+        let error = format!("shared/points.koob:1: one\n{folder}/points.koob:2: two\n2 errors");
+        reload.record::<()>(&Err(error));
+        let places: Vec<_> = reload
+            .problems
+            .into_iter()
+            .map(|p| p.location.unwrap())
+            .collect();
+        assert_eq!(
+            places,
+            [(whole.clone(), 1), ("points.koob".into(), 2)],
+            "{folder}"
+        );
     }
 }

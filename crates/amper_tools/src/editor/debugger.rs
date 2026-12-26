@@ -611,7 +611,11 @@ impl EditorPanel<PanelCx<'_>> for Debugger {
             }
         }
         u.line((12., 68.), (w - 12., 68.), 1., GRID);
-        if self.live.as_ref().is_some_and(DebugSession::ready)
+        // "Disconnect" takes this place while a reply is overdue.
+        if self
+            .live
+            .as_ref()
+            .is_some_and(|live| live.ready() && !live.overdue())
             && u.button(470., 36., 90., "Refresh", false)
         {
             self.command(json!({"op":"inspect"}))
