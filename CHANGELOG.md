@@ -10,6 +10,7 @@ change a JSON key.
 ### Fixed
 
 - Outlined interface text now looks up each glyph tile once for all eight outline steps and the face.
+- Unchanged text reuses its glyph tiles across frames and refreshes them when the atlas recycles a page.
 
 ## [0.3.25] - 2026-12-26
 

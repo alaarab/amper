@@ -110,12 +110,19 @@ impl Page {
 struct Atlas {
     pages: [Page; GLYPH_PAGES as usize],
     layers: u32,
-    // Looked up for every glyph of every frame, by keys the engine makes itself.
+    // Keys come from the shaper and the requested field size.
     glyphs: IdMap<(CacheKey, u32), Option<Tile>, rustc_hash::FxBuildHasher>,
     frame: u64,
+    generation: u64,
+    retry_next_frame: bool,
 }
 
 impl Atlas {
+    fn reset_page(&mut self, i: usize) {
+        self.pages[i].reset();
+        self.generation = self.generation.wrapping_add(1);
+    }
+
     fn add(
         &mut self,
         width: u32,
@@ -137,12 +144,17 @@ impl Atlas {
         let (i, region) = match place {
             Some(place) => place,
             None if !sdf => {
-                let i = range
+                let Some(i) = range
                     .filter(|&i| self.pages[i].used != self.frame)
-                    .min_by_key(|&i| self.pages[i].used)?;
+                    .min_by_key(|&i| self.pages[i].used)
+                else {
+                    // A missing glyph or a coverage fallback may fit once pages can be evicted.
+                    self.retry_next_frame = true;
+                    return None;
+                };
                 self.glyphs
                     .retain(|_, tile| tile.is_some_and(|tile| tile.page as usize != i));
-                self.pages[i].reset();
+                self.reset_page(i);
                 (i, self.pages[i].allocate(width, height)?)
             }
             None => return None,
@@ -235,11 +247,18 @@ pub struct TextMetrics {
     pub truncated: bool,
 }
 
+struct Resolved {
+    owner: std::sync::Arc<()>,
+    generation: u64,
+    em: u16,
+    pages: [bool; GLYPH_PAGES as usize],
+}
+
 #[derive(Default)]
 pub(crate) struct Run {
     truncated: bool,
     glyphs: Vec<Glyph>,
-    resolved: Option<(u64, u16)>,
+    resolved: Option<Resolved>,
     pub(crate) text: String,
     format: Option<RunFormat>,
     pub(crate) size: Vec2,
@@ -676,6 +695,9 @@ impl Text {
 
     pub(crate) fn begin(&mut self) {
         self.atlas.frame = self.atlas.frame.wrapping_add(1);
+        if std::mem::take(&mut self.atlas.retry_next_frame) {
+            self.atlas.generation = self.atlas.generation.wrapping_add(1);
+        }
         self.warm_glyphs(WARM_PER_FRAME);
     }
 
@@ -1280,14 +1302,32 @@ impl Text {
     // Hard shadows, outline steps and the face draw in layer order from the same tiles.
     // Gradients use coverage even when the other layers use distance fields.
     fn resolve(&mut self, run: &mut Run, em: u16) {
-        let key = (self.atlas.frame, em);
-        if run.resolved == Some(key) {
+        if let Some(resolved) = &run.resolved
+            && resolved.generation == self.atlas.generation
+            && resolved.em == em
+            && std::sync::Arc::ptr_eq(&resolved.owner, &self.owner)
+        {
+            for (page, used) in self.atlas.pages.iter_mut().zip(resolved.pages) {
+                if used {
+                    page.used = self.atlas.frame;
+                }
+            }
             return;
         }
+        let mut pages = [false; GLYPH_PAGES as usize];
         for glyph in &mut run.glyphs {
             glyph.tile = self.tile_at(glyph.key, em);
+            if let Some(tile) = glyph.tile {
+                pages[tile.page as usize] = true;
+            }
         }
-        run.resolved = Some(key);
+        // A lookup can evict another page. Every page we just used is pinned for this frame.
+        run.resolved = Some(Resolved {
+            owner: self.owner.clone(),
+            generation: self.atlas.generation,
+            em,
+            pages,
+        });
     }
 
     pub(crate) fn draw(
@@ -1437,7 +1477,7 @@ impl Text {
             return;
         }
         self.sdf_family = Some(family.to_owned());
-        self.atlas.pages[GLYPH_PAGES as usize - 1].reset();
+        self.atlas.reset_page(GLYPH_PAGES as usize - 1);
         self.sdf.fill((None, 0.0));
         let style = FontStyle {
             family: family.to_owned(),
@@ -1757,6 +1797,96 @@ mod tests {
             let reused = text.atlas.add(1, 1, Vec2::ZERO, &[1], false).unwrap();
             assert_ne!(reused.layer, numbers);
         }
+    }
+
+    fn fill_coverage_pages(atlas: &mut Atlas) {
+        // Make all shelves full without allocating the unused pixels.
+        let side = GLYPH_SIDE - 2;
+        for page in &mut atlas.pages[..GLYPH_PAGES as usize - 1] {
+            page.shelf = Shelf::default();
+            page.shelf.place(side, side, GLYPH_SIDE).unwrap();
+            page.used = atlas.frame;
+        }
+    }
+
+    #[test]
+    fn cached_letters_pin_their_page_and_survive_eviction() {
+        let mut text = inter();
+        let mut run = Run::default();
+        text.layout(0, &FontStyle::default(), 1., None, "AB", &mut run);
+        let mut paint = Paint {
+            clip: Rect::new(Vec2::ZERO, Vec2::splat(200.)),
+            ..Default::default()
+        };
+        let mut letters = |text: &mut Text| {
+            paint.clear();
+            text.draw(&mut run, Vec2::ZERO, 1., [1.; 4], &mut paint);
+            let pages = text.atlas_pixels().collect::<Vec<_>>();
+            paint
+                .instances
+                .iter()
+                .map(|q| q.glyph_pixels(&pages))
+                .collect::<Vec<_>>()
+        };
+        text.begin();
+        let original = letters(&mut text);
+        assert_eq!(original.len(), 2);
+        assert_ne!(original[0], original[1]);
+        text.begin();
+        text.tile_lookups = 0;
+        assert_eq!(letters(&mut text), original);
+        assert_eq!(text.tile_lookups, 0);
+        assert_eq!(text.atlas.pages[0].used, text.atlas.frame);
+
+        fill_coverage_pages(&mut text.atlas);
+        text.begin();
+        let replacement = text.atlas.add(1, 1, Vec2::ZERO, &[255], false).unwrap();
+        assert_eq!(replacement.page, 0);
+        assert_eq!(letters(&mut text), original);
+        assert_eq!(text.tile_lookups, 2);
+    }
+
+    #[test]
+    fn a_full_atlas_retries_missing_letters_next_frame() {
+        let mut text = inter();
+        text.begin();
+        let mut run = Run::default();
+        text.layout(0, &FontStyle::default(), 1., None, "A", &mut run);
+        text.warming.clear();
+        fill_coverage_pages(&mut text.atlas);
+        text.resolve(&mut run, 0);
+        assert!(run.glyphs[0].tile.is_none());
+        text.begin();
+        text.resolve(&mut run, 0);
+        assert!(run.glyphs[0].tile.is_some());
+    }
+
+    #[test]
+    fn cached_tiles_keep_subpixel_offsets_and_follow_size_and_quality() {
+        let mut text = inter();
+        text.quality = amper_render::Preset::Medium;
+        let style = FontStyle {
+            family: "display".into(),
+            size: 40,
+            ..Default::default()
+        };
+        let mut run = Run::default();
+        text.layout(0, &style, 1., None, "11", &mut run);
+        text.resolve(&mut run, 32);
+        text.begin();
+        text.tile_lookups = 0;
+        text.resolve(&mut run, 32);
+        assert_eq!(text.tile_lookups, 0);
+        let first = run.glyphs[0].tile.unwrap();
+        let second = run.glyphs[1].tile.unwrap();
+        let shift = (first.offset.x - second.offset.x) * first.scale;
+        assert!((shift - 0.25).abs() < 1e-4);
+
+        text.layout(0, &style, 2., None, "11", &mut run);
+        text.resolve(&mut run, 32);
+        assert_eq!(run.glyphs[0].tile.unwrap().scale, first.scale * 2.);
+        text.resolve(&mut run, 0);
+        assert_eq!(run.glyphs[0].tile.unwrap().channels, 1);
     }
 
     #[test]

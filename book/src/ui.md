@@ -50,6 +50,7 @@ This style adds a glow behind a soft shadow and keeps the outline sharp.
 Glow radius and shadow softness each take 0 to 16 reference pixels. A radius of zero hides the glow.
 Omit `softness` or set it to zero for a hard shadow.
 An outline adds eight quads per visible glyph. All eight share the same glyph tile.
+An unchanged run keeps its tiles across frames. Drawing it keeps their atlas pages in use.
 
 ## Loading a screen
 
