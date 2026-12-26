@@ -4954,8 +4954,6 @@ impl Renderer {
                 for (primitive_index, primitive) in mesh.primitives.iter().enumerate() {
                     let order = orders;
                     orders += 1;
-                    let program = &self.programs[primitive.program];
-                    skinned_primitives += usize::from(rig.is_some());
                     if let Some((_, pose, _)) = joints
                         && pose.len() < primitive.required_joints()
                     {
@@ -4970,6 +4968,8 @@ impl Renderer {
                         }
                         continue;
                     }
+                    let program = &self.programs[primitive.program];
+                    skinned_primitives += usize::from(rig.is_some());
                     // A posed mesh leaves its bind bounds: a skinned primitive is tested
                     // with the sphere its joints can carry the LOD's bounds to.
                     let clearance = match &visibility {

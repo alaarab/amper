@@ -600,6 +600,8 @@ fn a_short_palette_skips_only_the_primitive_that_would_read_the_next_rig() -> Re
     let mut second = parts[0].clone();
     second.vertices[3].weights = [0, 255, 0, 0];
     parts.push(second);
+    // The coarser mesh has no other primitive to draw.
+    model.meshes[1].primitives[0].vertices[0].joints[0] = 1;
     setup.register_model(UNIT, model);
     setup.set_material_module(UNIT, primitives::unlit_material([1.; 3]));
     let mut renderer = Renderer::new(&gpu, FORMAT, Preset::Medium, &setup)?;
@@ -608,6 +610,8 @@ fn a_short_palette_skips_only_the_primitive_that_would_read_the_next_rig() -> Re
     let root = Affine3A::from_scale(Vec3::new(-1., 1., 1.));
     let look = Look::default();
     scene.skinned_at(UNIT, Lod::Lod0, rig, root, &look, look.payload());
+    let mut coarse = Scene::default();
+    coarse.skinned_at(UNIT, Lod::Lod1, rig, root, &look, look.payload());
     let mut palettes = PaletteArena::new(2, 2);
     for count in [1, 1, 2] {
         palettes.begin_frame();
@@ -618,6 +622,10 @@ fn a_short_palette_skips_only_the_primitive_that_would_read_the_next_rig() -> Re
         palettes.write_model_joints(RigId(2), 1).unwrap()[0] = glam::Mat4::IDENTITY;
         frame_with(&gpu, &mut renderer, &scene, 0., &palettes)?;
         assert_eq!(renderer.frame_stats().jobs, count);
+        frame_with(&gpu, &mut renderer, &coarse, 0., &palettes)?;
+        let stats = renderer.frame_stats();
+        assert_eq!(stats.jobs, count - 1);
+        assert_eq!(stats.culled_skinned, 0);
     }
     Ok(())
 }
