@@ -9,6 +9,7 @@ change a JSON key.
 
 ### Fixed
 
+- Scenes inherit changes to renderer lighting until the override is cleared.
 - Glow leaves scene brightness unchanged when bloom is unavailable.
 
 ## [0.3.25] - 2026-12-26

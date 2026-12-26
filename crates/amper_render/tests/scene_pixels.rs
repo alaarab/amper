@@ -253,6 +253,42 @@ fn ground(look: Look) -> Scene {
 }
 
 #[test]
+fn renderer_lighting_fills_in_for_the_scene_and_clears_to_setup() -> Result<(), Error> {
+    use amper_render::{FrameInputs, LightingFrame};
+
+    let (device, queue) = device()?;
+    let gpu = GpuCx::new(&device, &queue);
+    let inputs = |color| {
+        let mut lighting = LightingFrame::default();
+        lighting.sun.color = color;
+        FrameInputs {
+            lighting: Some(lighting),
+            ..Default::default()
+        }
+    };
+    let mut setup = setup();
+    setup.frame_inputs = inputs(Vec3::X);
+    let mut renderer = Renderer::new(&gpu, FORMAT, Preset::Medium, &setup)?;
+    let mut scene = ground(Look::default());
+    let center = |renderer: &mut Renderer, scene: &Scene| -> Result<_, Error> {
+        Ok(at(&frame(&gpu, renderer, scene, 0.)?, 0, 0))
+    };
+    let original = center(&mut renderer, &scene)?;
+    assert!(original[0] > original[1]);
+    renderer.set_frame_inputs(inputs(Vec3::Y))?;
+    let updated = center(&mut renderer, &scene)?;
+    assert!(updated[1] > updated[0]);
+    scene.set_frame_inputs(inputs(Vec3::Z));
+    let own = center(&mut renderer, &scene)?;
+    assert!(own[2] > own[1]);
+    scene.set_frame_inputs(FrameInputs::default());
+    assert_eq!(center(&mut renderer, &scene)?, updated);
+    renderer.set_frame_inputs(FrameInputs::default())?;
+    assert_eq!(center(&mut renderer, &scene)?, original);
+    Ok(())
+}
+
+#[test]
 fn sun_toward_y_lights_an_upward_quad() -> Result<(), Error> {
     let (device, queue) = device()?;
     let gpu = GpuCx::new(&device, &queue);

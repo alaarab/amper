@@ -3095,10 +3095,7 @@ impl Renderer {
                 gpu,
                 cube,
                 source,
-                view.lighting
-                    .or(frame.scene.frame_inputs.lighting)
-                    .unwrap_or(self.lighting)
-                    .sun,
+                self.view_lighting(frame.scene, Some(view)).sun,
                 frame.view_projection.inverse(),
             );
             let energy = frame.scene.environment.unwrap_or_default().ambient_energy;
@@ -3582,6 +3579,7 @@ impl Renderer {
             frame
         };
         self.prepare_instances(gpu, frame, assets, None, stats, stable_projection)?;
+        let sun = self.view_lighting(frame.scene, None).sun;
         let mut vfx_prep = std::time::Duration::ZERO;
         if normal_frame {
             let targets = self.targets.as_ref().expect("targets allocated above");
@@ -3604,12 +3602,7 @@ impl Renderer {
                     gpu,
                     frame,
                     &SceneGpu {
-                        sun: frame
-                            .scene
-                            .frame_inputs
-                            .lighting
-                            .unwrap_or(self.lighting)
-                            .sun,
+                        sun,
                         points,
                         cones: &cones[..points.len()],
                         preset,
@@ -3642,18 +3635,7 @@ impl Renderer {
             let sky = self
                 .sky
                 .get_or_insert_with(|| crate::sky::Pass::new(gpu, preset, self.format.depth, cube));
-            sky.update(
-                gpu,
-                cube,
-                source,
-                frame
-                    .scene
-                    .frame_inputs
-                    .lighting
-                    .unwrap_or(self.lighting)
-                    .sun,
-                frame.view_projection.inverse(),
-            );
+            sky.update(gpu, cube, source, sun, frame.view_projection.inverse());
             if let Some(cube) = &self.main_sky {
                 crate::sky::copy_cube(encoder, cube, self.defaults.sky());
             }
@@ -4402,6 +4384,14 @@ impl Renderer {
         Ok(game_uniform)
     }
 
+    fn view_lighting(&self, scene: &Scene, target: Option<&TargetView>) -> LightingFrame {
+        target
+            .and_then(|view| view.lighting)
+            .or(scene.frame_inputs.lighting)
+            .or(self.inputs.lighting)
+            .unwrap_or(self.lighting)
+    }
+
     /// The main view's shadow cascades.
     fn fitted_shadows(&self, frame: &FrameGpu<'_>) -> ShadowFrame {
         let inputs = &frame.scene.frame_inputs;
@@ -4412,7 +4402,7 @@ impl Renderer {
             .or(self.inputs.shadows)
             .filter(|shadows| shadows.count() <= self.settings.count)
             .unwrap_or_else(|| {
-                let sun = inputs.lighting.unwrap_or(self.lighting).sun;
+                let sun = self.view_lighting(frame.scene, None).sun;
                 let light = sun.direction.try_normalize().unwrap_or(Vec3::Y);
                 match self.settings.world_box {
                     Some([a, b]) if self.settings.world_box_in_view => {
@@ -4464,10 +4454,7 @@ impl Renderer {
                 (now, now, split_clock(frame.time.now))
             }
         };
-        let lighting = target
-            .and_then(|target| target.lighting)
-            .or(inputs.lighting)
-            .unwrap_or(self.lighting);
+        let lighting = self.view_lighting(frame.scene, target);
         let light = lighting.sun.direction.try_normalize().unwrap_or(Vec3::Y);
         let shadow = if target.is_some() {
             ShadowFrame::default()
