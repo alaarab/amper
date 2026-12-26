@@ -351,6 +351,7 @@ mod tests {
             complete: false,
             published_source: None,
             released: false,
+            recovered: 0,
             error: None,
             progress: Default::default(),
             dependencies: Vec::new(),
