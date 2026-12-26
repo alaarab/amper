@@ -2272,6 +2272,9 @@ impl Renderer {
         if !assets.model_complete(id) || self.failed_models.get(&id.0) == Some(&revision) {
             return Ok(false);
         }
+        if self.stream_queued(id, revision) {
+            return Ok(false);
+        }
         if assets.pixels_released(id) {
             // One request per released revision; a failure clears it so the model is retried.
             if self.requested_reloads.get(&id.0) == Some(&revision) {
@@ -2417,6 +2420,23 @@ impl Renderer {
         self.apply_asset_event(gpu, event)
     }
 
+    /// Whether the resident upload stays when the geometry of `revision` arrives.
+    fn keeps_upload(&self, id: ModelId, revision: u64) -> bool {
+        self.models
+            .get(&id.0)
+            .is_some_and(|(old, model)| *old >= revision || !model.is_streaming())
+    }
+
+    /// Whether an event that still waits in the queue begins the upload of this revision.
+    /// Every frame drains the queue, so the answer turns false even if that upload fails.
+    fn stream_queued(&self, id: ModelId, revision: u64) -> bool {
+        !self.keeps_upload(id, revision)
+            && self.stream_deferred.iter().any(|event| {
+                matches!(event, AssetEvent::GeometryReady { id: queued, revision: of, .. }
+                    if *queued == id && *of == revision)
+            })
+    }
+
     fn stream_budget_spent(&self) -> bool {
         self.stream_decoded >= self.stream_decode_budget
             || self.stream_uploaded >= STREAM_UPLOAD_BUDGET
@@ -2430,11 +2450,7 @@ impl Renderer {
                 revision,
                 model,
             } => {
-                if self
-                    .models
-                    .get(&id.0)
-                    .is_some_and(|(old, model)| *old >= revision || !model.is_streaming())
-                {
+                if self.keeps_upload(id, revision) {
                     return Ok(());
                 }
                 let model = GpuModel::begin_stream(

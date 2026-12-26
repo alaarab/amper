@@ -3950,16 +3950,16 @@ mod tests {
         )
     }
 
-    /// Forwards every event of the pack once, returning how many were sent.
+    /// Forwards every event of the pack once as `id` at `revision`, returning how many were sent.
     #[cfg(target_os = "linux")]
     fn forward_streamed_decode_events(
         client: &mut Headless<StreamedDecodeScene>,
+        id: ModelId,
+        revision: u64,
         bytes: &[u8],
     ) -> Result<usize, Error> {
         use assets::{AssetEvent, PackStep, ZpakStream};
 
-        let id = client.game().0;
-        let revision = client.assets().revision(id).unwrap();
         let mut stream = ZpakStream::default();
         stream.push(bytes)?;
         let mut forwarded = 0;
@@ -4017,7 +4017,9 @@ mod tests {
         let mut client = streamed_decode_client(&bytes)?;
         let (_, renderer) = client.target.as_mut().expect("real GPU");
         renderer.set_stream_decode_budget(1);
-        let forwarded = forward_streamed_decode_events(&mut client, &bytes)?;
+        let id = client.game().0;
+        let revision = client.assets().revision(id).unwrap();
+        let forwarded = forward_streamed_decode_events(&mut client, id, revision, &bytes)?;
         // The geometry and the first mip apply at once; the remaining mips and Ready wait.
         assert_eq!(
             deferred_streamed_events(&client),
@@ -4055,7 +4057,9 @@ mod tests {
         let mut client = streamed_decode_client(&bytes)?;
         let (_, renderer) = client.target.as_mut().expect("real GPU");
         renderer.set_stream_decode_budget(1);
-        let forwarded = forward_streamed_decode_events(&mut client, &bytes)?;
+        let id = client.game().0;
+        let revision = client.assets().revision(id).unwrap();
+        let forwarded = forward_streamed_decode_events(&mut client, id, revision, &bytes)?;
         let queued = forwarded - 2;
         assert_eq!(deferred_streamed_events(&client), queued);
 
@@ -4085,6 +4089,77 @@ mod tests {
         let image = client.try_screenshot()?;
         let [r, g, b, _] = pixel_at(&image, 32, 20);
         assert!(b > 200 && r < 20 && g < 20, "streamed paint: {r}, {g}, {b}");
+        Ok(())
+    }
+
+    /// A client whose drawn model lost its CPU pixels while its stream, sent as the revision
+    /// that `sent` makes of the published one, waits behind the mips of another model.
+    #[cfg(target_os = "linux")]
+    fn stream_behind_another(
+        sent: impl Fn(u64) -> u64,
+    ) -> Result<(Headless<StreamedDecodeScene>, u64), Error> {
+        let bytes = streamed_decode_pack()?;
+        let mut client = streamed_decode_client(&bytes)?;
+        let drawn = client.game().0;
+        let assets = client.runtime.assets_mut();
+        let first = assets.request_path(
+            DataPath::from_bytes("stream-first.zpak", bytes.clone(), 0),
+            None,
+            false,
+        )?;
+        poll_assets_until(assets, &[first], |assets| assets.model(first).is_some())?;
+        assets.release_pixels(drawn);
+        assert!(assets.pixels_released(drawn));
+        let revisions = [first, drawn].map(|id| assets.revision(id).unwrap());
+
+        let (_, renderer) = client.target.as_mut().expect("real GPU");
+        renderer.set_stream_decode_budget(1);
+        forward_streamed_decode_events(&mut client, first, revisions[0], &bytes)?;
+        let before = deferred_streamed_events(&client);
+        assert!(before > 0, "the first model's mips spend the budget");
+        let events =
+            forward_streamed_decode_events(&mut client, drawn, sent(revisions[1]), &bytes)?;
+        assert_eq!(deferred_streamed_events(&client), before + events);
+        Ok((client, revisions[1]))
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_model_whose_stream_is_queued_is_not_loaded_again() -> Result<(), Error> {
+        let (mut client, revision) = stream_behind_another(|published| published)?;
+        let id = client.game().0;
+        // The first frame only resets the budget, and draws the model while its stream waits.
+        client.try_step()?;
+        assert_eq!(client.assets().requested_revision(id), Some(revision));
+        let mut previous = deferred_streamed_events(&client);
+        assert!(previous > 0, "the stream waits for later frames");
+        while previous > 0 {
+            client.try_step()?;
+            let current = deferred_streamed_events(&client);
+            assert!(
+                current < previous,
+                "each frame must drain at least one event: {previous} -> {current}"
+            );
+            previous = current;
+        }
+
+        let image = client.try_screenshot()?;
+        let [r, g, b, _] = pixel_at(&image, 32, 20);
+        assert!(b > 200 && r < 20 && g < 20, "streamed paint: {r}, {g}, {b}");
+        assert_eq!(client.assets().requested_revision(id), Some(revision));
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_queued_stream_of_a_replaced_revision_does_not_hold_the_model_back() -> Result<(), Error> {
+        let (mut client, revision) = stream_behind_another(|published| published - 1)?;
+        let id = client.game().0;
+        client.try_step()?;
+        assert!(
+            client.assets().requested_revision(id) > Some(revision),
+            "nothing in the queue uploads the published revision, so it loads again"
+        );
         Ok(())
     }
 
