@@ -91,6 +91,8 @@ change a JSON key.
 - Distant changes to interface quads no longer force an upload of every quad between them.
 - With vsync on Vulkan, the picture no longer stops for good after the window was minimized or covered a few times.
 - With a frame cap, the game no longer stops for a moment about two seconds after loading or other slow frames.
+- Moving a control no longer rewrites its accessibility attributes in the browser.
+- The browser now reuses unchanged accessibility information while still handling focus and text edits from the page.
 
 ## [0.3.26] - 2026-12-26
 

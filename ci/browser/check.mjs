@@ -913,6 +913,39 @@ const sendOnce = async (key, when) => {
   expect(after === sent.length + 1, `${when}: ${key} pressed Send ${after - sent.length} times`);
 };
 
+check("menu-mirror", async () => {
+  await menuWithFocus();
+  await evaluate(`(() => {
+    const probe = window.__mirror = { button: document.activeElement, reads: 0, writes: 0 };
+    const sibling = Object.getOwnPropertyDescriptor(Node.prototype, "nextSibling").get;
+    Object.defineProperty(probe.button, "nextSibling", {
+      configurable: true,
+      get() { probe.reads++; return sibling.call(this); },
+    });
+    probe.observer = new MutationObserver(records => { probe.writes += records.length; });
+    for (const el of document.querySelectorAll('[id^="amper-node-"]')) {
+      probe.observer.observe(el, { attributes: true, childList: true });
+    }
+  })()`);
+  await nextFrame("the unchanged menu is mirrored");
+  const { reads, writes } = await evaluate(`(() => {
+    const { button, observer, reads, writes } = window.__mirror;
+    observer.disconnect();
+    delete button.nextSibling;
+    delete window.__mirror;
+    return { reads, writes };
+  })()`);
+  expect(reads === 0, "the unchanged menu walked its hidden controls");
+  expect(writes === 0, `the unchanged menu wrote to its mirror ${writes} times`);
+
+  // A page can reorder the controls without firing a focus or input event.
+  await evaluate(`document.activeElement.before(document.querySelector('[id^="amper-node-"][role="slider"]'))`);
+  await nextFrame("the menu restores its reading order");
+  expect(await evaluate(`document.activeElement.tagName === "BUTTON" &&
+    document.activeElement.nextSibling?.getAttribute("role") === "slider"`), "the mirror lost its order or focus");
+  return "an unchanged menu leaves its controls alone and repairs their order after a page edit";
+});
+
 check("menu-focus", async () => {
   // Space presses a focused button when it comes up, unlike Enter.
   await menuWithFocus();
