@@ -995,10 +995,10 @@ impl<G: Game> DisplayHost for DisplayApplier<'_, G> {
         if !self.reverting {
             outputs::forget_stale_name(&mut display, applied);
         }
-        let kept = display::same_window(&display, applied);
         // Without its snapshot a rollback goes to a new place on the primary output.
         #[cfg(not(target_arch = "wasm32"))]
-        let kept = kept && (!self.reverting || self.snapshot.is_some());
+        let kept =
+            display::same_window(&display, applied) && (!self.reverting || self.snapshot.is_some());
         #[cfg(not(target_arch = "wasm32"))]
         let (fitted, restored_size, placed) = display::apply_with_snapshot(
             self.window,
@@ -1022,7 +1022,7 @@ impl<G: Game> DisplayHost for DisplayApplier<'_, G> {
             &display,
             self.runtime.display_mut(),
             self.fullscreen,
-            kept,
+            Some(applied),
         );
         let display = fitted.display.clone();
         // Asking for a size again would count the player's own as a refusal.
@@ -2727,9 +2727,6 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
                     live.runtime.display_mut(),
                     #[cfg(target_arch = "wasm32")]
                     &self.fullscreen,
-                    #[cfg(target_arch = "wasm32")]
-                    false,
-                    #[cfg(not(target_arch = "wasm32"))]
                     None,
                 );
                 #[cfg(not(target_arch = "wasm32"))]
@@ -2900,7 +2897,7 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> Applicat
             #[cfg(target_arch = "wasm32")]
             &self.fullscreen,
             #[cfg(target_arch = "wasm32")]
-            false,
+            None,
             #[cfg(not(target_arch = "wasm32"))]
             self.placement.borrow().place(),
         );

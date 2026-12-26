@@ -77,6 +77,7 @@ that order. Closing before the first scene leaves direct saves on disk.
    may restrict fullscreen modes. On Steam Deck, the page checks the compositor's output and mode
    list. Native phones and tablets omit the window, monitor and resolution
    rows. Browsers also omit VSync, frame latency and the unfocused cap.
+   After Escape leaves browser fullscreen, changing graphics settings leaves the page windowed.
    Both still offer frame caps and graphics options.
    With VSync on, Vulkan on Windows always queues two frames, whatever
    the frame latency setting says: with one, some drivers stop presenting

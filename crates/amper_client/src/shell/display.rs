@@ -503,22 +503,33 @@ pub(super) fn apply_with_snapshot(
     (fitted, restored_size, placed)
 }
 
+/// Escape can leave fullscreen without changing the saved mode. Only opening the canvas
+/// or switching modes should queue a request for the next gesture.
+#[cfg(any(test, target_arch = "wasm32"))]
+fn browser_fullscreen(applied: Option<&DisplaySettings>, fitted: &DisplaySettings) -> Option<bool> {
+    let fullscreen = |display: &DisplaySettings| display.window_mode != WindowMode::Windowed;
+    let wanted = fullscreen(fitted);
+    (applied.map(fullscreen) != Some(wanted)).then_some(wanted)
+}
+
 /// Applies `display` to the canvas. The browser has no exclusive fullscreen or output list.
-/// With `kept` the canvas has its size already: see [`same_window`].
 #[cfg(target_arch = "wasm32")]
 pub fn apply_window_mode(
     window: &Window,
     display: &DisplaySettings,
     _status: &mut DisplayStatus,
     fullscreen: &std::rc::Rc<super::fullscreen::Fullscreen>,
-    kept: bool,
+    applied: Option<&DisplaySettings>,
 ) -> Fitted {
     use winit::platform::web::WindowExtWebSys;
 
     let fitted = outputs::fit(display, &[], None, false);
-    if let Some(canvas) = window.canvas() {
-        fullscreen.apply(&canvas, fitted.display.window_mode != WindowMode::Windowed);
+    if let Some(wanted) = browser_fullscreen(applied, &fitted.display)
+        && let Some(canvas) = window.canvas()
+    {
+        fullscreen.apply(&canvas, wanted);
     }
+    let kept = applied.is_some_and(|previous| same_window(display, previous));
     if !kept
         && fitted.display.window_mode == WindowMode::Windowed
         && let Some(mode) = fitted.display.resolution
@@ -1711,6 +1722,20 @@ mod tests {
         free.resolution = None;
         size.request(&free, now);
         assert_eq!(size.scale_changed(now), None);
+    }
+
+    #[test]
+    fn a_light_edit_after_escape_does_not_request_browser_fullscreen_again() {
+        let window = windowed(640, 360);
+        let mut full = window.clone();
+        full.window_mode = WindowMode::Borderless;
+        assert_eq!(browser_fullscreen(None, &full), Some(true));
+        let mut edited = full.clone();
+        edited.quality.point_lights = 3;
+        assert_eq!(browser_fullscreen(Some(&full), &edited), None);
+        assert_eq!(browser_fullscreen(Some(&edited), &window), Some(false));
+        assert_eq!(browser_fullscreen(Some(&window), &full), Some(true));
+        assert_eq!(browser_fullscreen(Some(&window), &windowed(800, 600)), None);
     }
 
     #[test]
