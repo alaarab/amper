@@ -3809,11 +3809,10 @@ impl PassContributor for Ui {
     /// Only world UI that the scene can hide reads it.
     fn reads_scene_depth(&self) -> bool {
         let world = self.world_range.start as usize..self.world_range.end as usize;
-        self.paint.instances.get(world).is_none_or(|instances| {
-            instances
-                .iter()
-                .any(|instance| instance.parameters[3] >= 0.0)
-        })
+        self.paint
+            .instances
+            .get(world)
+            .is_none_or(|instances| instances.iter().any(|instance| instance.hidden_by_scene()))
     }
 
     fn draw<'p>(&'p self, pass: PassId, rp: &mut wgpu::RenderPass<'p>) {
