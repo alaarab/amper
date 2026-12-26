@@ -93,6 +93,9 @@ fn encode_level(format: TextureFormat, mip: &Mip) -> Result<Vec<u8>, Error> {
         TextureFormat::Bc1Alpha | TextureFormat::Bc1AlphaSrgb => {
             return Err("the offline encoder uses BC3 or BC7 for graded alpha".into());
         }
+        format if format.is_astc() => {
+            return Err("the built-in encoder does not write ASTC".into());
+        }
         _ => {}
     }
     let mut output = vec![0; format.byte_len(mip.width, mip.height)?];
@@ -351,9 +354,18 @@ fn decode_channel(bytes: &[u8]) -> [u8; 16] {
     std::array::from_fn(|i| palette[((bits >> (16 + 3 * i)) & 7) as usize])
 }
 
+/// The Z byte of a unit normal whose X and Y bytes are stored.
+pub(super) fn normal_z(x: u8, y: u8) -> u8 {
+    let [x, y] = [x, y].map(|v| f32::from(v) * (2.0 / 255.0) - 1.0);
+    ((1.0 - x * x - y * y).max(0.0).sqrt() * 127.5 + 127.5).round() as u8
+}
+
 pub(super) fn decode(format: TextureFormat, usage: TextureUsage, mip: &Mip) -> Result<Mip, Error> {
     if format.byte_len(mip.width, mip.height)? != mip.bytes.len() {
-        return Err("invalid BC mip size".into());
+        return Err("invalid compressed mip size".into());
+    }
+    if format.is_astc() {
+        return super::astc::decode(format, usage, mip);
     }
     let wide = mip.width.div_ceil(4) as usize;
     let mut bytes = vec![0; TextureFormat::Rgba8.byte_len(mip.width, mip.height)?];
@@ -369,9 +381,7 @@ pub(super) fn decode(format: TextureFormat, usage: TextureUsage, mip: &Mip) -> R
                 let g = decode_channel(&block[8..]);
                 std::array::from_fn(|i| {
                     let z = if usage == TextureUsage::Normal {
-                        let x = f32::from(r[i]) * (2.0 / 255.0) - 1.0;
-                        let y = f32::from(g[i]) * (2.0 / 255.0) - 1.0;
-                        ((1.0 - x * x - y * y).max(0.0).sqrt() * 127.5 + 127.5).round() as u8
+                        normal_z(r[i], g[i])
                     } else {
                         0
                     };

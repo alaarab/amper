@@ -1,4 +1,5 @@
 //! Texture formats, mip generation and PNG and KTX2 decoding.
+mod astc;
 mod bc;
 mod bc7;
 mod ktx;
@@ -52,6 +53,14 @@ pub enum TextureFormat {
     Bc7,
     /// BC7 blocks of sRGB with linear alpha.
     Bc7Srgb,
+    /// ASTC 4 × 4 blocks of linear RGBA.
+    Astc4x4,
+    /// ASTC 4 × 4 blocks of sRGB with linear alpha.
+    Astc4x4Srgb,
+    /// ASTC 5 × 5 blocks of linear RGBA.
+    Astc5x5,
+    /// ASTC 5 × 5 blocks of sRGB with linear alpha.
+    Astc5x5Srgb,
 }
 
 /// Full texture dimensions and level count, available before its first streamed mip.
@@ -293,7 +302,7 @@ impl Texture {
         }
     }
 
-    /// CPU fallback for adapters that lack BC support. Prefer the authored half-resolution mip.
+    /// CPU fallback for adapters that lack the texture's block format. Prefer the authored half-resolution mip.
     pub fn to_rgba8_half(&self) -> Result<Self, Error> {
         amper_client_core::heap_scope!(TextureStream);
         let base = self.mips.first().ok_or("texture has no mips")?;
@@ -367,13 +376,36 @@ impl TextureFormat {
     pub fn is_srgb(self) -> bool {
         matches!(
             self,
-            Self::Rgba8Srgb | Self::Bc1Srgb | Self::Bc1AlphaSrgb | Self::Bc3Srgb | Self::Bc7Srgb
+            Self::Rgba8Srgb
+                | Self::Bc1Srgb
+                | Self::Bc1AlphaSrgb
+                | Self::Bc3Srgb
+                | Self::Bc7Srgb
+                | Self::Astc4x4Srgb
+                | Self::Astc5x5Srgb
         )
     }
 
-    /// Returns whether the format stores texels in compressed 4 × 4 blocks.
+    /// Returns whether the format stores texels in compressed blocks.
     pub fn is_block_compressed(self) -> bool {
-        !matches!(self, Self::Rgba8 | Self::Rgba8Srgb)
+        self.block_edge() > 1
+    }
+
+    /// Returns whether the format is one of the ASTC formats.
+    pub fn is_astc(self) -> bool {
+        matches!(
+            self,
+            Self::Astc4x4 | Self::Astc4x4Srgb | Self::Astc5x5 | Self::Astc5x5Srgb
+        )
+    }
+
+    /// Returns the texels along one side of a block, which is 1 for uncompressed formats.
+    pub fn block_edge(self) -> u32 {
+        match self {
+            Self::Rgba8 | Self::Rgba8Srgb => 1,
+            Self::Astc5x5 | Self::Astc5x5Srgb => 5,
+            _ => 4,
+        }
     }
 
     fn block_size(self) -> usize {
@@ -392,7 +424,7 @@ impl TextureFormat {
         if !(1..=8192).contains(&width) || !(1..=8192).contains(&height) {
             return Err("invalid or oversized texture dimensions".into());
         }
-        let block = if self.is_block_compressed() { 4 } else { 1 };
+        let block = self.block_edge();
         Ok(width.div_ceil(block) as usize * height.div_ceil(block) as usize * self.block_size())
     }
 }

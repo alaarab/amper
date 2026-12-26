@@ -4,10 +4,28 @@ use std::{
     thread,
 };
 
-use amper_client_core::Error;
+use amper_client_core::{DataPath, Error};
 
 use super::{Assets, DECODE_BACKLOG_BYTES, Job, Message, Model};
-use crate::io::read_model_tracking;
+use crate::io::read_model_sources;
+
+fn read_model_tracking(
+    source: &DataPath,
+    sidecar: Option<&DataPath>,
+    dependencies: &mut Vec<PathBuf>,
+    superseded: &dyn Fn() -> bool,
+) -> Result<Model, Error> {
+    let (mut model, pngs) = read_model_sources(source, sidecar, dependencies, superseded)?;
+    for slot in pngs {
+        if superseded() {
+            return Err(source.error(crate::io::SUPERSEDED));
+        }
+        model.textures[slot]
+            .try_generate_mips()
+            .map_err(|error| source.error(error))?;
+    }
+    Ok(model)
+}
 
 /// Texture bytes the worker has decoded and `Assets::poll` has not taken yet.
 ///
@@ -197,7 +215,6 @@ fn run_worker(
 mod tests {
     use super::*;
     use crate::{RustBlockEncoder, write_zpak};
-    use amper_client_core::DataPath;
     use std::{sync::Arc, time::Duration};
 
     #[test]

@@ -203,6 +203,22 @@ fn stream_event_allowed(slot: &Slot, revision: u64) -> bool {
     slot.published == 0 || slot.published == revision
 }
 
+/// How long decoding waits for an idle period it can use, in milliseconds.
+#[cfg(any(target_arch = "wasm32", test))]
+const IDLE_WAIT_MS: f64 = 100.0;
+
+/// The milliseconds decoding may take now, or `None` to wait for the next idle period. `idle` is what is left of the
+/// idle period, `None` if none came. Less than 2 ms is not worth it. After [`IDLE_WAIT_MS`] decoding takes 4 ms anyway,
+/// as at an animation frame: a page that nearly fills every frame has only short periods, and must still load.
+#[cfg(any(target_arch = "wasm32", test))]
+fn decode_slice(idle: Option<f64>, waited: f64) -> Option<f64> {
+    match idle {
+        Some(left) if left >= 2.0 => Some(left - 0.5),
+        Some(_) if waited < IDLE_WAIT_MS => None,
+        _ => Some(4.0),
+    }
+}
+
 enum Message {
     #[cfg(target_arch = "wasm32")]
     Progress {
@@ -809,6 +825,16 @@ impl Assets {
             .sum()
     }
 
+    /// Whether a requested model or file has yet to arrive. A failed one no longer counts.
+    pub fn is_loading(&self) -> bool {
+        self.files.is_loading()
+            || self.slots.iter().any(|slot| {
+                slot.requested != 0
+                    && slot.error.is_none()
+                    && (slot.published != slot.requested || !slot.complete)
+            })
+    }
+
     /// Failure message for the current request, cleared when a new load starts.
     /// An unknown ID or a slot without a failure yields `None`.
     pub fn error(&self, id: ModelId) -> Option<&str> {
@@ -1044,6 +1070,19 @@ impl Assets {
 mod tests {
     use super::*;
     use amper_client_core::DataPath;
+
+    #[test]
+    fn short_idle_periods_do_not_stop_decoding_for_good() {
+        assert_eq!(decode_slice(Some(10.0), 0.0), Some(9.5));
+        assert_eq!(decode_slice(Some(1.9), 0.0), None);
+        assert_eq!(decode_slice(None, 50.0), Some(4.0));
+        // A page with 1 ms to spare in each frame of a 60 Hz screen.
+        let mut frames = (1..=60u32).map(|frame| f64::from(frame) * 1000.0 / 60.0);
+        let slice = frames.find_map(|waited| Some((waited, decode_slice(Some(1.0), waited)?)));
+        let (waited, slice) = slice.expect("decoding goes on within a second");
+        assert!(waited < IDLE_WAIT_MS + 20.0, "waited {waited} ms");
+        assert_eq!(slice, 4.0);
+    }
 
     #[test]
     fn presenting_poll_leaves_a_queued_completion_for_the_runtime() {

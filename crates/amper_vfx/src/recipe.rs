@@ -195,6 +195,14 @@ impl Layer {
                 }
                 Ok(())
             }
+            Self::Telegraph(layer) => {
+                if let Some(name) = layer.shape.as_deref()
+                    && !matches!(name, "circle" | "ring" | "cone" | "line" | "dash" | "rect")
+                {
+                    return Err(format!("unknown telegraph shape {name:?}").into());
+                }
+                Ok(())
+            }
             Self::Mesh(layer) => layer.validate(),
             Self::Flipbook(layer) => {
                 layer.atlas.validate()?;
@@ -519,6 +527,7 @@ mod tests {
         for value in [
             r#"{"quad":{"primitive":"obsolete","shape":"ring"}}"#,
             r#"{"burst":{"primitive":"spark","shape":"obsolete"}}"#,
+            r#"{"telegraph":{"shape":"obsolete"}}"#,
         ] {
             let layer: Layer = serde_json::from_str(value).unwrap();
             assert!(
@@ -534,6 +543,37 @@ mod tests {
             "glow",
         ] {
             assert!(crate::layers::silhouette(name).is_some());
+        }
+    }
+
+    #[test]
+    fn telegraph_load_names_unknown_shapes_and_defaults_to_circle() {
+        let mut fx = crate::Vfx::with_capacity(1);
+        let mut load = |shape: Option<&str>| {
+            let mut telegraph = serde_json::json!({});
+            if let Some(name) = shape {
+                telegraph["shape"] = name.into();
+            }
+            let recipe = serde_json::json!({
+                "recipe":"warning","anchor":"point","clock":"world","life":1,"priority":"minor",
+                "layers":[{"telegraph":telegraph}]
+            });
+            fx.load_recipes(&crate::DataPath::from_bytes(
+                "warning.json",
+                recipe.to_string().into_bytes(),
+                0,
+            ))
+        };
+        load(None).unwrap();
+        for name in ["circle", "ring", "cone", "line", "dash", "rect"] {
+            load(Some(name)).unwrap();
+        }
+        for name in ["rectangle", "Cone"] {
+            let error = load(Some(name)).unwrap_err().to_string();
+            assert!(
+                error.contains("unknown telegraph shape") && error.contains(name),
+                "{error}"
+            );
         }
     }
 

@@ -138,6 +138,9 @@ A failed update logs a warning and leaves the previous version available. Fix it
   Removing, reordering or changing existing parameter types requires a restart.
 * Recipe bundles validate as a whole. Entries update by name, preserving IDs. Removing
   a name from the file leaves its old definition available until restart.
+  Timing edits keep prepared mesh models. If you change the mesh asset, boxes,
+  material slots or draw queue, the old models stay visible and a warning
+  tells you to restart to see the change. A first mesh layer stays hidden until then.
 
 ## Time controls
 

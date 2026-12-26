@@ -5,7 +5,7 @@ use amper_client_core::Error;
 use amper_client_core::glam::Vec3;
 use ktx2::{Format, Header, LevelIndex, Reader, SupercompressionScheme};
 
-use super::{BlockEncoder, Mip, Texture, TextureFormat, TextureLayout, TextureUsage};
+use super::{BlockEncoder, Mip, Texture, TextureFormat, TextureLayout, TextureUsage, astc};
 use crate::compression::{compress, decompress};
 
 /// A borrowed KTX2 reader that can unpack mip levels independently.
@@ -97,6 +97,10 @@ pub(super) fn parse_header(h: Header) -> Result<TextureFormat, Error> {
         Some(Format::BC5_UNORM_BLOCK) => TextureFormat::Bc5,
         Some(Format::BC7_UNORM_BLOCK) => TextureFormat::Bc7,
         Some(Format::BC7_SRGB_BLOCK) => TextureFormat::Bc7Srgb,
+        Some(Format::ASTC_4x4_UNORM_BLOCK) => TextureFormat::Astc4x4,
+        Some(Format::ASTC_4x4_SRGB_BLOCK) => TextureFormat::Astc4x4Srgb,
+        Some(Format::ASTC_5x5_UNORM_BLOCK) => TextureFormat::Astc5x5,
+        Some(Format::ASTC_5x5_SRGB_BLOCK) => TextureFormat::Astc5x5Srgb,
         _ => return Err("unsupported KTX2 pixel format".into()),
     };
     format.byte_len(h.pixel_width, h.pixel_height)?;
@@ -218,6 +222,8 @@ pub(super) fn decode_level(
 
 /// Writes KTX2 bytes with each axis capped at `max_dimension` texels.
 /// RGBA8 inputs get a new mip chain while compressed inputs retain the levels that fit.
+/// An encoder that chooses ASTC gets a top level of whole blocks: sides of 64 texels and more
+/// shrink to the next multiple of the block, and smaller textures use 4 × 4 blocks.
 ///
 /// # Errors
 /// Returns an error for a zero cap, invalid mips, no fitting compressed level or an encoding failure.
@@ -242,6 +248,12 @@ pub fn encode_texture(
             .ok_or("compressed texture has no mip within the requested cap")?;
         if encoder.reencode_compressed(texture) {
             let format = encoder_format(texture, encoder)?;
+            if format.is_astc() {
+                // ASTC levels need sides the source levels do not have, so they are built anew.
+                let rgba = super::bc::decode(texture.format, texture.usage, &texture.mips[first])?;
+                let source = texture.decoded(vec![rgba]);
+                return encode_texture(&source, max_dimension, encoder);
+            }
             return write_ktx(
                 format,
                 texture.mips[first..].iter().map(|mip| {
@@ -261,17 +273,28 @@ pub fn encode_texture(
                 .map(|m| Ok((m.width, m.height, m.bytes.len(), compress(&m.bytes)))),
         );
     }
-    let format = encoder_format(texture, encoder)?;
+    let mut format = encoder_format(texture, encoder)?;
     let mut mip = base.clone();
     while mip.width.max(mip.height) > max_dimension {
         mip = downsample(&mip, texture.usage)?;
+    }
+    if format.is_astc() {
+        format = astc::for_size(format, mip.width, mip.height);
+        let size = astc::whole_blocks(format, mip.width, mip.height);
+        if size != [mip.width, mip.height] {
+            mip = resize(&mip, texture.usage, size)?;
+        }
     }
     let levels = mip.width.max(mip.height).ilog2() + 1;
     write_ktx(
         format,
         (0..levels).map(|level| {
             let (width, height) = (mip.width, mip.height);
-            let blocks = encoder.encode_level(format, &mip)?;
+            let blocks = if format.is_astc() {
+                encoder.encode_level(format, &astc::stored_channels(&mip, texture.usage))?
+            } else {
+                encoder.encode_level(format, &mip)?
+            };
             if blocks.len() != format.byte_len(width, height)? {
                 return Err("texture encoder returned an invalid mip size".into());
             }
@@ -326,6 +349,10 @@ fn write_ktx(
         TextureFormat::Bc5 => Format::BC5_UNORM_BLOCK,
         TextureFormat::Bc7 => Format::BC7_UNORM_BLOCK,
         TextureFormat::Bc7Srgb => Format::BC7_SRGB_BLOCK,
+        TextureFormat::Astc4x4 => Format::ASTC_4x4_UNORM_BLOCK,
+        TextureFormat::Astc4x4Srgb => Format::ASTC_4x4_SRGB_BLOCK,
+        TextureFormat::Astc5x5 => Format::ASTC_5x5_UNORM_BLOCK,
+        TextureFormat::Astc5x5Srgb => Format::ASTC_5x5_SRGB_BLOCK,
     };
     let (dfd, type_size) = ktx2::dfd::Basic::from_format(vk)?;
     let dfd = ktx2::dfd::Block::Basic(dfd);
@@ -378,6 +405,96 @@ pub(super) fn downsample(mip: &Mip, usage: TextureUsage) -> Result<Mip, Error> {
         height,
         bytes,
     })
+}
+
+/// `mip` at a slightly different size, filtered with a three-lobe Lanczos window in linear light.
+fn resize(mip: &Mip, usage: TextureUsage, size: [u32; 2]) -> Result<Mip, Error> {
+    mip.validate_rgba()?;
+    let [from_x, from_y] = [mip.width as usize, mip.height as usize];
+    let [to_x, to_y] = size.map(|side| side as usize);
+    let color = usage == TextureUsage::Color;
+    let (to_linear, to_srgb) = (&*LINEAR, &*SRGB);
+    let source: Vec<[f32; 4]> = (mip.bytes.as_chunks::<4>().0.iter())
+        .map(|&[r, g, b, a]| {
+            let alpha = f32::from(a) / 255.0;
+            let rgb = [r, g, b].map(|v| {
+                if color {
+                    to_linear[usize::from(v)] * alpha
+                } else {
+                    f32::from(v) / 255.0
+                }
+            });
+            [rgb[0], rgb[1], rgb[2], alpha]
+        })
+        .collect();
+    let sum = |taps: &[(usize, f32)], at: &dyn Fn(usize) -> [f32; 4]| {
+        let mut total = [0.0; 4];
+        for &(i, weight) in taps {
+            for (total, value) in total.iter_mut().zip(at(i)) {
+                *total += value * weight;
+            }
+        }
+        total
+    };
+    let columns = lanczos(from_x, to_x);
+    let mut wide = Vec::with_capacity(to_x * from_y);
+    for row in source.chunks_exact(from_x) {
+        wide.extend(columns.iter().map(|taps| sum(taps, &|i| row[i])));
+    }
+    let mut bytes = Vec::with_capacity(to_x * to_y * 4);
+    for taps in lanczos(from_y, to_y) {
+        for x in 0..to_x {
+            let texel = sum(&taps, &|y| wide[y * to_x + x]);
+            let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+            let rgb = [texel[0], texel[1], texel[2]];
+            let [r, g, b] = match usage {
+                TextureUsage::Color => {
+                    let alpha = texel[3].max(f32::EPSILON);
+                    rgb.map(|v| to_srgb.sample((v / alpha).clamp(0.0, 1.0)))
+                }
+                TextureUsage::Normal => {
+                    let n = Vec3::from_array(rgb) * 2.0 - Vec3::ONE;
+                    let n = n.try_normalize().unwrap_or(Vec3::Z) * 0.5 + Vec3::splat(0.5);
+                    n.to_array().map(byte)
+                }
+                _ => rgb.map(byte),
+            };
+            bytes.extend([r, g, b, byte(texel[3])]);
+        }
+    }
+    Ok(Mip {
+        width: size[0],
+        height: size[1],
+        bytes,
+    })
+}
+
+/// For each of `to` texels, the source texels it reads and their weights, which sum to one.
+fn lanczos(from: usize, to: usize) -> Vec<Vec<(usize, f32)>> {
+    let scale = from as f32 / to as f32;
+    // A smaller result reads more texels, so detail it cannot hold does not alias.
+    let stretch = scale.max(1.0);
+    let sinc = |x: f32| {
+        let x = x * std::f32::consts::PI;
+        if x.abs() < 1e-4 { 1.0 } else { x.sin() / x }
+    };
+    (0..to)
+        .map(|i| {
+            let center = (i as f32 + 0.5) * scale - 0.5;
+            let first = (center - 3.0 * stretch).ceil() as i64;
+            let last = (center + 3.0 * stretch).floor() as i64;
+            let mut taps: Vec<_> = (first..=last)
+                .map(|at| {
+                    let x = (at as f32 - center) / stretch;
+                    let index = at.clamp(0, from as i64 - 1) as usize;
+                    (index, sinc(x) * sinc(x / 3.0))
+                })
+                .collect();
+            let total: f32 = taps.iter().map(|tap| tap.1).sum();
+            taps.iter_mut().for_each(|tap| tap.1 /= total);
+            taps
+        })
+        .collect()
 }
 
 /// The size of the level below `mip`.
@@ -649,5 +766,79 @@ mod tests {
                 "sample {v}"
             );
         }
+    }
+
+    /// Stands in for the external encoder: blocks of zeros in the layout asked for.
+    struct Phone;
+
+    impl BlockEncoder for Phone {
+        fn format(&self, _: &Texture) -> TextureFormat {
+            TextureFormat::Astc5x5Srgb
+        }
+
+        fn encode_level(&self, format: TextureFormat, mip: &Mip) -> Result<Vec<u8>, Error> {
+            Ok(vec![0; format.byte_len(mip.width, mip.height)?])
+        }
+
+        fn reencode_compressed(&self, texture: &Texture) -> bool {
+            !texture.format.is_astc()
+        }
+    }
+
+    fn painted(width: u32, height: u32) -> Texture {
+        Texture {
+            name: "paint".into(),
+            usage: TextureUsage::Color,
+            format: TextureFormat::Rgba8Srgb,
+            mips: vec![Mip {
+                width,
+                height,
+                bytes: [200, 100, 50, 255].repeat((width * height) as usize),
+            }],
+        }
+    }
+
+    #[test]
+    fn astc_levels_start_at_whole_blocks() {
+        let layout = |texture: &Texture, max| {
+            let ktx = encode_texture(texture, max, &Phone).unwrap();
+            let ktx = Ktx2::new(&ktx).unwrap();
+            let top = ktx.read_mip(0).unwrap();
+            (ktx.format(), top.width, top.height, ktx.level_count())
+        };
+        let large = TextureFormat::Astc5x5Srgb;
+        assert_eq!(layout(&painted(128, 64), 1024), (large, 125, 60, 7));
+        assert_eq!(layout(&painted(256, 256), 128), (large, 125, 125, 7));
+        // Too small to lose a texel.
+        let small = TextureFormat::Astc4x4Srgb;
+        assert_eq!(layout(&painted(32, 32), 1024), (small, 32, 32, 6));
+        // A source with BC blocks is of no use to a phone without BC.
+        let bc = encode_texture(&painted(128, 128), 128, &crate::TexturePacking::Bc7).unwrap();
+        let bc = Texture::from_bytes("paint".into(), TextureUsage::Color, &bc).unwrap();
+        assert_eq!(layout(&bc, 1024), (large, 125, 125, 7));
+    }
+
+    #[test]
+    fn a_resize_keeps_flat_colour_and_the_place_of_an_edge() {
+        let flat = painted(64, 64);
+        let resized = resize(&flat.mips[0], TextureUsage::Color, [60, 60]).unwrap();
+        assert!(
+            (resized.bytes.as_chunks::<4>().0.iter()).all(|texel| {
+                (texel.iter().zip([200, 100, 50, 255])).all(|(&a, b)| a.abs_diff(b) <= 1)
+            }),
+            "a flat colour changed"
+        );
+        let mut half = flat.mips[0].clone();
+        for (i, texel) in half.bytes.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            *texel = if i % 64 < 32 {
+                [0, 0, 0, 255]
+            } else {
+                [255; 4]
+            };
+        }
+        let resized = resize(&half, TextureUsage::Data, [60, 60]).unwrap();
+        let row = &resized.bytes.as_chunks::<4>().0[..60];
+        assert!(row[..29].iter().all(|texel| texel[0] < 32), "{row:?}");
+        assert!(row[31..].iter().all(|texel| texel[0] > 223), "{row:?}");
     }
 }

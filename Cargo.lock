@@ -196,7 +196,7 @@ dependencies = [
 
 [[package]]
 name = "amper_2d"
-version = "0.3.25"
+version = "0.3.27"
 dependencies = [
  "amper_nav",
  "amper_render",
@@ -216,7 +216,7 @@ dependencies = [
 
 [[package]]
 name = "amper_accounts"
-version = "0.3.25"
+version = "0.3.27"
 dependencies = [
  "amper_client_core",
  "amper_debug",
@@ -245,7 +245,7 @@ dependencies = [
 
 [[package]]
 name = "amper_anim"
-version = "0.3.25"
+version = "0.3.27"
 dependencies = [
  "amper_assets",
  "amper_client_core",
@@ -258,7 +258,7 @@ dependencies = [
 
 [[package]]
 name = "amper_assets"
-version = "0.3.25"
+version = "0.3.27"
 dependencies = [
  "amper_client_core",
  "amper_edit",
@@ -281,6 +281,7 @@ dependencies = [
  "serde_path_to_error",
  "sha2",
  "skrifa 0.44.0",
+ "texture2ddecoder",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
@@ -288,7 +289,7 @@ dependencies = [
 
 [[package]]
 name = "amper_audio"
-version = "0.3.25"
+version = "0.3.27"
 dependencies = [
  "amper_client_core",
  "cpal",
@@ -304,7 +305,7 @@ dependencies = [
 
 [[package]]
 name = "amper_blockout"
-version = "0.3.25"
+version = "0.3.27"
 dependencies = [
  "amper_core",
  "amper_physics",
@@ -315,7 +316,7 @@ dependencies = [
 
 [[package]]
 name = "amper_client"
-version = "0.3.25"
+version = "0.3.27"
 dependencies = [
  "amper_anim",
  "amper_assets",
@@ -358,7 +359,7 @@ dependencies = [
 
 [[package]]
 name = "amper_client_core"
-version = "0.3.25"
+version = "0.3.27"
 dependencies = [
  "bytemuck",
  "glam 0.34.3",
@@ -369,14 +370,14 @@ dependencies = [
 
 [[package]]
 name = "amper_core"
-version = "0.3.25"
+version = "0.3.27"
 dependencies = [
  "libm",
 ]
 
 [[package]]
 name = "amper_crash"
-version = "0.3.25"
+version = "0.3.27"
 dependencies = [
  "amper_provenance",
  "backtrace",
@@ -392,7 +393,7 @@ dependencies = [
 
 [[package]]
 name = "amper_debug"
-version = "0.3.25"
+version = "0.3.27"
 dependencies = [
  "serde",
  "serde_json",
@@ -403,7 +404,7 @@ dependencies = [
 
 [[package]]
 name = "amper_derive"
-version = "0.3.25"
+version = "0.3.27"
 dependencies = [
  "amper_core",
  "arrayvec",
@@ -415,7 +416,7 @@ dependencies = [
 
 [[package]]
 name = "amper_dylib"
-version = "0.3.25"
+version = "0.3.27"
 dependencies = [
  "amper_client",
  "amper_hot",
@@ -423,7 +424,7 @@ dependencies = [
 
 [[package]]
 name = "amper_edit"
-version = "0.3.25"
+version = "0.3.27"
 dependencies = [
  "amper_derive",
  "glam 0.34.3",
@@ -437,7 +438,7 @@ dependencies = [
 
 [[package]]
 name = "amper_hot"
-version = "0.3.25"
+version = "0.3.27"
 dependencies = [
  "amper_edit",
  "amper_physics",
@@ -448,7 +449,7 @@ dependencies = [
 
 [[package]]
 name = "amper_input"
-version = "0.3.25"
+version = "0.3.27"
 dependencies = [
  "amper_client_core",
  "arrayvec",
@@ -463,7 +464,7 @@ dependencies = [
 
 [[package]]
 name = "amper_koob"
-version = "0.3.25"
+version = "0.3.27"
 dependencies = [
  "amper_client",
  "amper_edit",
@@ -476,14 +477,14 @@ dependencies = [
 
 [[package]]
 name = "amper_koob_build"
-version = "0.3.25"
+version = "0.3.27"
 dependencies = [
  "koob",
 ]
 
 [[package]]
 name = "amper_koob_built"
-version = "0.3.25"
+version = "0.3.27"
 dependencies = [
  "amper_edit",
  "amper_koob",
@@ -493,7 +494,7 @@ dependencies = [
 
 [[package]]
 name = "amper_lobby"
-version = "0.3.25"
+version = "0.3.27"
 dependencies = [
  "amper_accounts",
  "amper_net",
@@ -505,7 +506,7 @@ dependencies = [
 
 [[package]]
 name = "amper_nav"
-version = "0.3.25"
+version = "0.3.27"
 dependencies = [
  "serde",
  "serde_json",
@@ -513,7 +514,7 @@ dependencies = [
 
 [[package]]
 name = "amper_net"
-version = "0.3.25"
+version = "0.3.27"
 dependencies = [
  "amper_accounts",
  "amper_client_core",
@@ -553,7 +554,7 @@ dependencies = [
 
 [[package]]
 name = "amper_physics"
-version = "0.3.25"
+version = "0.3.27"
 dependencies = [
  "amper_2d",
  "amper_assets",
@@ -573,7 +574,7 @@ dependencies = [
 
 [[package]]
 name = "amper_platform"
-version = "0.3.25"
+version = "0.3.27"
 dependencies = [
  "amper_client_core",
  "amper_input",
@@ -592,7 +593,7 @@ dependencies = [
 
 [[package]]
 name = "amper_plugin"
-version = "0.3.25"
+version = "0.3.27"
 dependencies = [
  "amper_edit",
  "amper_script",
@@ -607,7 +608,7 @@ dependencies = [
 
 [[package]]
 name = "amper_provenance"
-version = "0.3.25"
+version = "0.3.27"
 dependencies = [
  "serde",
  "serde_json",
@@ -617,7 +618,7 @@ dependencies = [
 
 [[package]]
 name = "amper_render"
-version = "0.3.25"
+version = "0.3.27"
 dependencies = [
  "amper_anim",
  "amper_assets",
@@ -643,7 +644,7 @@ dependencies = [
 
 [[package]]
 name = "amper_save"
-version = "0.3.25"
+version = "0.3.27"
 dependencies = [
  "amper_core",
  "js-sys",
@@ -659,7 +660,7 @@ dependencies = [
 
 [[package]]
 name = "amper_script"
-version = "0.3.25"
+version = "0.3.27"
 dependencies = [
  "amper_client",
  "amper_edit",
@@ -671,7 +672,7 @@ dependencies = [
 
 [[package]]
 name = "amper_server"
-version = "0.3.25"
+version = "0.3.27"
 dependencies = [
  "amper_accounts",
  "amper_core",
@@ -685,7 +686,7 @@ dependencies = [
 
 [[package]]
 name = "amper_tools"
-version = "0.3.25"
+version = "0.3.27"
 dependencies = [
  "amper_2d",
  "amper_anim",
@@ -736,7 +737,7 @@ dependencies = [
 
 [[package]]
 name = "amper_ui"
-version = "0.3.25"
+version = "0.3.27"
 dependencies = [
  "accesskit",
  "accesskit_winit",
@@ -765,7 +766,7 @@ dependencies = [
 
 [[package]]
 name = "amper_update"
-version = "0.3.25"
+version = "0.3.27"
 dependencies = [
  "ed25519-dalek",
  "log",
@@ -777,7 +778,7 @@ dependencies = [
 
 [[package]]
 name = "amper_vfx"
-version = "0.3.25"
+version = "0.3.27"
 dependencies = [
  "amper_assets",
  "amper_client_core",
@@ -785,6 +786,7 @@ dependencies = [
  "amper_render",
  "bytemuck",
  "glam 0.34.3",
+ "log",
  "naga 30.0.2",
  "pollster",
  "serde",
@@ -793,7 +795,7 @@ dependencies = [
 
 [[package]]
 name = "amper_video"
-version = "0.3.25"
+version = "0.3.27"
 dependencies = [
  "amper_assets",
  "amper_audio",
@@ -811,7 +813,7 @@ dependencies = [
 
 [[package]]
 name = "amper_xr"
-version = "0.3.25"
+version = "0.3.27"
 dependencies = [
  "amper_input",
  "amper_physics",
@@ -2555,7 +2557,7 @@ dependencies = [
 
 [[package]]
 name = "editable-dynamic"
-version = "0.3.25"
+version = "0.3.27"
 dependencies = [
  "amper_core",
  "amper_dylib",
@@ -4265,7 +4267,7 @@ dependencies = [
 [[package]]
 name = "koob"
 version = "0.1.3"
-source = "git+https://github.com/alaarab/koob?rev=33085ccf76387022d2f2ba3d2c1d027d7982fa4b#33085ccf76387022d2f2ba3d2c1d027d7982fa4b"
+source = "git+https://github.com/alaarab/koob?tag=v0.1.3#b79dd42a886107e0f22c2f099db1bc4d18b79888"
 dependencies = [
  "ab_glyph",
  "blake3",
@@ -5957,7 +5959,7 @@ checksum = "4a6394b9e965e73d0a289ee54f589087e2c676aedf60885baf52c76b771e4958"
 
 [[package]]
 name = "practice_koob"
-version = "0.3.25"
+version = "0.3.27"
 dependencies = [
  "amper_client",
  "amper_core",
@@ -7764,6 +7766,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "06794f8f6c5c898b3275aebefa6b8a1cb24cd2c6c79397ab15774837a0bc5755"
 dependencies = [
  "winapi-util",
+]
+
+[[package]]
+name = "texture2ddecoder"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "427ae8ec7f2f0fdd3146b77cfa44bea880caf066f7e55398a8467afe2645c832"
+dependencies = [
+ "paste",
 ]
 
 [[package]]

@@ -195,7 +195,7 @@ fn measure_pack(
     let mut model =
         read_model(&DataPath::new(glb), sidecar.map(DataPath::new).as_ref()).map_err(fail)?;
     let max = config.pack.max_texture_size;
-    let bytes = write_zpak(&model, max, &config.pack.texture_packing()?).map_err(fail)?;
+    let bytes = write_zpak(&model, max, &config.pack.encoding()?.encoder()).map_err(fail)?;
     let mut decoded = read_zpak(&bytes).map_err(fail)?;
     let mut measured = count(&model);
     measured.colour_problem = colour_problem(&decoded);
