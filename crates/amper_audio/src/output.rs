@@ -552,7 +552,13 @@ pub(crate) mod offline {
     use kira::backend::{Backend, Renderer};
 
     pub(crate) enum Render {
-        #[cfg_attr(all(test, target_arch = "wasm32"), allow(dead_code))]
+        #[cfg_attr(
+            all(
+                test,
+                any(target_arch = "wasm32", target_os = "ios", target_os = "android")
+            ),
+            allow(dead_code)
+        )]
         Device(Speaker),
         Offline(Option<Box<Renderer>>),
     }
