@@ -135,6 +135,7 @@ change a JSON key.
 - Packs compare the checksums they always carried. A damaged file now ends with an error that names it, instead of
   loading with wrong pixels or shapes. Compressed data without a checksum loads as before.
 - Packs whose bounds are inside out, or whose bounds, material or texture coordinate numbers are too large, are refused.
+- A GLB that claims to be shorter than its own header gives an error instead of a panic in development builds.
 
 ## [0.3.26] - 2026-12-26
 

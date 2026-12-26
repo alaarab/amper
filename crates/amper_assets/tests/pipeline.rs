@@ -452,7 +452,11 @@ fn rejects_invalid_index_and_position_accessors_instead_of_panicking() {
     });
     assert!(import(&glb(doc.clone(), bin.clone()), None, |_| unreachable!()).is_err());
     doc["meshes"][0]["primitives"][0]["attributes"]["POSITION"] = json!(2);
-    assert!(import(&glb(doc, bin), None, |_| unreachable!()).is_err());
+    let mut short = glb(doc, bin);
+    assert!(import(&short, None, |_| unreachable!()).is_err());
+    short[8..12].copy_from_slice(&11_u32.to_le_bytes());
+    let error = import(&short, None, |_| unreachable!()).unwrap_err();
+    assert!(error.to_string().contains("header"), "{error}");
 }
 
 #[cfg(not(target_arch = "wasm32"))]
