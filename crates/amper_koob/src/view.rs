@@ -244,6 +244,7 @@ impl View {
         commit(JsonScene::new(Default::default(), entities), scene)?;
         self.remember(removed);
         self.set_names(names);
+        self.started = true;
         self.poses = Arc::new(poses);
         Ok(())
     }

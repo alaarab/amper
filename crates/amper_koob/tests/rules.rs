@@ -721,3 +721,17 @@ fn restore_sees_inspector_changes_since_the_last_tick() {
     rules.restore(&saved, &mut scene).unwrap();
     assert_eq!(scene.entities, before);
 }
+
+#[test]
+fn restoring_before_the_first_tick_stages_start_again() {
+    let (_folder, mut rules, mut scene) = setup(&with_start_object());
+    let mut host = Player(vec![("right", 1)], vec![]);
+    let before = scene.entities.clone();
+    let saved = rules.save();
+    rules.tick(&mut scene, &mut host).unwrap();
+    let after = scene.entities.clone();
+    rules.restore(&saved, &mut scene).unwrap();
+    assert_eq!(scene.entities, before);
+    rules.tick(&mut scene, &mut host).unwrap();
+    assert_eq!(scene.entities, after);
+}

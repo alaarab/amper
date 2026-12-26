@@ -24,7 +24,7 @@
 mod code;
 mod table;
 mod view;
-use amper_edit::{Component, SceneAdapter};
+use amper_edit::{Component, Document, JsonScene, SceneAdapter};
 use amper_physics::{
     Snapshot, World,
     character::Character,
@@ -38,7 +38,7 @@ pub use koob::{Engine, Quick, Script, Value};
 use std::{
     collections::BTreeSet,
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
 };
 use table::Table;
 pub use view::Pose;
@@ -89,6 +89,8 @@ pub struct Rules {
     view: View,
     tables: Arc<[Table]>,
     reach: Arc<Mutex<Reach>>,
+    // Before the first tick the scene has yet to be supplied.
+    initial: Arc<OnceLock<Document>>,
     /// Signals from outside since the last step.
     signals: BTreeSet<String>,
 }
@@ -106,6 +108,7 @@ struct Step {
 /// there until one of them changes.
 #[derive(Clone)]
 pub struct Moment {
+    initial: Option<Arc<OnceLock<Document>>>,
     generation: Arc<()>,
     world: Value,
     signals: BTreeSet<String>,
@@ -179,6 +182,7 @@ impl Rules {
         let script = code.script(engine(&reach))?;
         Ok(Self {
             generation: Arc::new(()),
+            initial: Arc::default(),
             tables: tables(&script)?.into(),
             world: script.call("start", [])?,
             view: View::default(),
@@ -243,6 +247,7 @@ impl Rules {
     pub fn save(&self) -> Moment {
         Moment {
             generation: self.generation.clone(),
+            initial: (!self.view.started).then(|| self.initial.clone()),
             world: self.world.clone(),
             signals: self.signals.clone(),
             tables: self.tables.clone(),
@@ -257,7 +262,15 @@ impl Rules {
             return Err(Error("this moment belongs to different rules".into()));
         }
         let world = moment.world.clone();
-        self.view.restore(&world, &moment.tables, scene)?;
+        if let Some(initial) = &moment.initial {
+            if let Some(doc) = initial.get() {
+                view::commit(JsonScene::new(Default::default(), doc.clone()), scene)?;
+            }
+            self.view = View::default();
+            self.initial = initial.clone();
+        } else {
+            self.view.restore(&world, &moment.tables, scene)?;
+        }
         self.tables = moment.tables.clone();
         self.reach.lock().unwrap().names = self.view.names();
         self.world = world;
@@ -281,8 +294,14 @@ impl Rules {
             self.prepare(scene, host)
         } else {
             let mut staged = view::stage(scene);
+            let initial = (Arc::strong_count(&self.initial) > 1 && self.initial.get().is_none())
+                .then(|| staged.entities.clone());
             self.prepare(&mut staged, host).and_then(|step| {
                 view::commit(staged, scene)?;
+                if let Some(doc) = initial {
+                    let _ = self.initial.set(doc);
+                }
+                self.initial = Arc::default();
                 Ok(step)
             })
         };
