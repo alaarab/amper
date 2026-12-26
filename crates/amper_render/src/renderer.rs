@@ -331,8 +331,6 @@ pub struct Renderer {
     lod_history: LodHistory,
     // The static world's levels in job order, which never changes.
     world_lod_history: Vec<Option<(DrawKey, u8)>>,
-    /// Scratch for grouping a key's dynamic and static jobs without allocating per frame.
-    job_scratch: Vec<Job>,
     /// This frame's posed bounds by (model, LOD, palette base), sorted by that key.
     pose_spheres: Vec<PoseSphere>,
     occlusion: crate::occlusion::DepthBuffer,
@@ -1680,7 +1678,6 @@ impl Renderer {
             dynamic_order: Vec::new(),
             lod_history: LodHistory::default(),
             world_lod_history: Vec::new(),
-            job_scratch: Vec::new(),
             pose_spheres: Vec::with_capacity(256),
             occlusion: Default::default(),
             world_jobs: WorldJobs::default(),
@@ -4761,7 +4758,6 @@ impl Renderer {
             + vec_bytes(&self.dynamic_order)
             + self.lod_history.heap_bytes()
             + vec_bytes(&self.world_lod_history)
-            + vec_bytes(&self.job_scratch)
             + vec_bytes(&self.pose_spheres)
             + vec_bytes(&self.world_jobs.models)
             + vec_bytes(&self.world_jobs.slots)
@@ -5242,22 +5238,13 @@ impl Renderer {
                 group.sort_unstable_by_key(|job| (job.key.4, job.order));
             }
         }
-        // A frame's look override makes one world job dynamic. Keep each key's jobs in one
-        // batch: group the dynamic ones first, preserving their order, which `order` carries.
-        let mixed = self
-            .jobs
-            .windows(2)
-            .any(|pair| pair[0].key == pair[1].key && pair[0].is_static() != pair[1].is_static());
-        if mixed {
-            self.group_jobs_by_source();
-        }
         self.job_orders = orders;
         stats.jobs += self.jobs.len();
         self.instance_data.clear();
         self.draws.clear();
         let mut warmed = Vec::new();
-        // Only adjacent instances of the same winding can share a draw. Sorting
-        // them by winding would change which colour wins a depth tie.
+        // A world override changes buffers. Keep both buffer and winding
+        // runs in submission order so depth ties still pick the same colour.
         for jobs in self
             .jobs
             .chunk_by(|a, b| a.key == b.key && a.is_static() == b.is_static())
@@ -5583,33 +5570,6 @@ impl Renderer {
         }
         self.world_jobs.resolved = true;
         Ok(())
-    }
-
-    /// Groups each key's dynamic jobs before its static ones, preserving the order within
-    /// each group. A look override makes one world job dynamic, and a batch is one slice of
-    /// `jobs`; this keeps the two kinds in one batch without allocating per frame.
-    fn group_jobs_by_source(&mut self) {
-        let mut start = 0;
-        while start < self.jobs.len() {
-            let key = self.jobs[start].key;
-            let mut end = start + 1;
-            while end < self.jobs.len() && self.jobs[end].key == key {
-                end += 1;
-            }
-            let run = &mut self.jobs[start..end];
-            if run
-                .windows(2)
-                .any(|pair| pair[0].is_static() != pair[1].is_static())
-            {
-                self.job_scratch.clear();
-                self.job_scratch
-                    .extend(run.iter().filter(|job| !job.is_static()));
-                self.job_scratch
-                    .extend(run.iter().filter(|job| job.is_static()));
-                run.copy_from_slice(&self.job_scratch);
-            }
-            start = end;
-        }
     }
 
     fn prepare_transparents(
