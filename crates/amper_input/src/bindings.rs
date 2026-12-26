@@ -647,14 +647,30 @@ impl ActionMap {
     /// mouse chord that needed a held modifier ends and waits for its button's release.
     /// Returns false when no key was down.
     pub(super) fn clear_keys(&mut self) -> bool {
-        let mut changed = std::mem::take(&mut self.modifier_keys) != 0;
+        let changed = std::mem::take(&mut self.modifier_keys) != 0;
         for control in &mut self.controls {
-            if matches!(control.chord.key, ControlKey::Key(_)) {
+            if !matches!(control.chord.key, ControlKey::Key(_))
+                && control.chord.modifiers != 0
+                && control.raw != Vec2::ZERO
+            {
+                control.awaiting_release = true;
+            }
+        }
+        self.release_keys(|_| true) || changed
+    }
+
+    /// Release every keyboard key except the modifiers. Returns false when none was down.
+    pub(super) fn clear_plain_keys(&mut self) -> bool {
+        self.release_keys(|key| modifier_key(key).is_none())
+    }
+
+    fn release_keys(&mut self, which: impl Fn(ControlKey) -> bool) -> bool {
+        let mut changed = false;
+        for control in &mut self.controls {
+            if matches!(control.chord.key, ControlKey::Key(_)) && which(control.chord.key) {
                 changed |= control.raw != Vec2::ZERO || control.awaiting_release;
                 control.raw = Vec2::ZERO;
                 control.awaiting_release = false;
-            } else if control.chord.modifiers != 0 && control.raw != Vec2::ZERO {
-                control.awaiting_release = true;
             }
         }
         changed

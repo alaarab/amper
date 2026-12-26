@@ -97,6 +97,8 @@ change a JSON key.
 
 ### Fixed
 
+- In a browser on a Mac, a key let go while Command is down no longer stays held. The browser does not report such a
+  release, so letting go of Command now releases every key that is not a modifier.
 - A saved key that an update gives to another action no longer leaves the player's action without any key. If none of
   its saved keys is left, the action gets back its defaults that are free. One the player emptied stays empty.
 - The mouse wheel over a list with nothing to scroll moves the page around it. It did nothing there.

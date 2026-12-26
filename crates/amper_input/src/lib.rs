@@ -321,6 +321,22 @@ pub struct Input {
     platform_held: [bool; MAX_ACTIONS],
     /// The axis of each action a script holds through `set_action`.
     scripted: [Option<Vec2>; MAX_ACTIONS],
+    /// The host reports no release of a key let go while Command is down.
+    command_hides_releases: bool,
+}
+
+/// Whether this is a browser on a Mac: those send no `keyup` of other keys while Command is down.
+/// Elsewhere every release arrives, and a tap on the Windows key must not end a held key.
+#[cfg(target_arch = "wasm32")]
+fn mac_browser() -> bool {
+    web_sys::window()
+        .and_then(|window| window.navigator().user_agent().ok())
+        .is_some_and(|agent| agent.contains("Macintosh"))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn mac_browser() -> bool {
+    false
 }
 
 impl Default for Input {
@@ -377,6 +393,7 @@ impl Input {
             platform_context_changed: false,
             platform_held: [false; MAX_ACTIONS],
             scripted: [None; MAX_ACTIONS],
+            command_hides_releases: mac_browser(),
         }
     }
 
@@ -731,8 +748,17 @@ impl Input {
     }
 
     /// Feed a physical keyboard transition, for window adapters and scripted input.
+    /// In a browser on a Mac, letting go of Command also releases every key that is not a
+    /// modifier: the browser does not say which of them were let go while Command was down.
     pub fn queue_key(&mut self, key: KeyCode, held: bool) {
         self.feed_digital(ControlKey::Key(key), held);
+        if self.command_hides_releases
+            && !held
+            && matches!(key, KeyCode::SuperLeft | KeyCode::SuperRight)
+            && self.map.clear_plain_keys()
+        {
+            self.resolve_actions();
+        }
     }
 
     /// Release every held keyboard key, as when a text field takes the keyboard: the
@@ -1139,5 +1165,51 @@ impl Input {
         self.replayed_snapshots = gamepad::SnapshotPads::default();
         self.release_gamepad();
         self.controller_changed();
+    }
+}
+
+#[test]
+fn letting_go_of_command_in_a_mac_browser_releases_the_other_keys() {
+    for mac in [true, false] {
+        let mut input = Input::default();
+        input.command_hides_releases = mac;
+        input
+            .load_actions(&DataPath::from_bytes(
+                "command.json",
+                br#"{"contexts":{"play":{"actions":{
+                    "walk":{"kind":"button","bindings":[
+                        {"device":"keyboard_mouse","control":"KeyW"}
+                    ]},
+                    "sprint":{"kind":"button","bindings":[
+                        {"device":"keyboard_mouse","control":"ShiftLeft"}
+                    ]},
+                    "fire":{"kind":"button","bindings":[
+                        {"device":"keyboard_mouse","control":"MouseLeft"}
+                    ]}
+                }}}}"#
+                    .as_slice(),
+                0,
+            ))
+            .unwrap();
+        let [walk, sprint, fire] = ["walk", "sprint", "fire"].map(|name| input.action(name));
+        for key in [KeyCode::ShiftLeft, KeyCode::KeyW] {
+            input.queue_key(key, true);
+        }
+        input.feed_button(winit::event::MouseButton::Left, true, None);
+        input.sample(FrameTime::default());
+        input.queue_key(KeyCode::SuperLeft, true);
+        input.sample(FrameTime::default());
+        assert!(input.state().held(walk));
+        // W goes up here, and a browser on a Mac does not say so.
+        input.queue_key(KeyCode::SuperLeft, false);
+        input.sample(FrameTime::default());
+        assert_eq!(input.state().held(walk), !mac);
+        assert_eq!(input.state().released(walk), u32::from(mac));
+        assert!(input.state().held(sprint) && input.state().held(fire));
+        if mac {
+            input.queue_key(KeyCode::KeyW, true);
+            input.sample(FrameTime::default());
+            assert_eq!(input.state().pressed(walk), 1);
+        }
     }
 }
