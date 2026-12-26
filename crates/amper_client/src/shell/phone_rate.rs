@@ -95,9 +95,91 @@ impl PhoneRate {
     }
 }
 
+/// How long a menu stays still before its rate drops. Longer than a second, so that a countdown
+/// of seconds never drops.
+const SETTLE: Duration = Duration::from_secs(2);
+
+/// Draws a menu in which nothing moves at the low rate, to save battery and heat.
+#[derive(Debug, Default)]
+pub(crate) struct StillMenu {
+    since: Option<Duration>,
+}
+
+impl StillMenu {
+    /// Records a frame drawn at `now`, and whether it showed a still menu.
+    pub(crate) fn drew(&mut self, now: Duration, still: bool) {
+        self.since = if still {
+            self.since.or(Some(now))
+        } else {
+            None
+        };
+    }
+
+    /// The player or the host did something: the next frame comes at the full rate, at once.
+    pub(crate) fn woke(&mut self) {
+        self.since = None;
+    }
+
+    /// The cap to use now, given the one that applies while something moves.
+    pub(crate) fn cap(&self, now: Duration, wanted: Option<u32>) -> Option<u32> {
+        match self.since {
+            Some(since) if now.saturating_sub(since) >= SETTLE => Some(
+                wanted
+                    .filter(|&hz| hz > 0)
+                    .map_or(MOBILE_LOW_FRAME_CAP, |hz| hz.min(MOBILE_LOW_FRAME_CAP)),
+            ),
+            _ => wanted,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_still_menu_drops_after_two_seconds_and_any_change_or_touch_ends_it() {
+        let at = Duration::from_millis;
+        let mut menu = StillMenu::default();
+        assert_eq!(menu.cap(at(9_000), Some(60)), Some(60), "nothing drawn yet");
+        menu.drew(at(0), true);
+        menu.drew(at(1_900), true);
+        assert_eq!(menu.cap(at(1_900), Some(60)), Some(60));
+        assert_eq!(menu.cap(at(2_000), Some(60)), Some(30));
+        assert_eq!(menu.cap(at(2_000), None), Some(30));
+        assert_eq!(menu.cap(at(2_000), Some(0)), Some(30));
+        assert_eq!(menu.cap(at(2_000), Some(20)), Some(20));
+        menu.woke();
+        assert_eq!(menu.cap(at(2_001), Some(60)), Some(60), "touched");
+        menu.drew(at(2_002), true);
+        assert_eq!(menu.cap(at(4_002), Some(60)), Some(30));
+        menu.drew(at(4_003), false);
+        assert_eq!(menu.cap(at(4_004), Some(60)), Some(60), "something moved");
+    }
+
+    #[test]
+    fn a_countdown_of_seconds_never_drops() {
+        let mut menu = StillMenu::default();
+        for frame in 0..600_u64 {
+            let now = Duration::from_millis(frame * 17);
+            assert_eq!(menu.cap(now, Some(60)), Some(60));
+            menu.drew(now, frame % 59 != 0);
+        }
+    }
+
+    #[test]
+    fn the_first_frame_after_a_touch_does_not_wait() {
+        let at = Duration::from_millis;
+        let mut menu = StillMenu::default();
+        let mut pacer = super::super::frame_pacer::FramePacer::default();
+        menu.drew(at(0), true);
+        pacer.set_cap(menu.cap(at(3_000), Some(60)));
+        pacer.drew(at(3_000));
+        assert!(!pacer.due(at(3_005)));
+        menu.woke();
+        pacer.set_cap(menu.cap(at(3_005), Some(60)));
+        assert!(pacer.due(at(3_005)));
+    }
 
     /// Draws for `seconds` with `gap` milliseconds between frames and returns the last cap.
     fn play(rate: &mut PhoneRate, now: &mut Duration, seconds: u64, gap: u64) -> Option<u32> {
