@@ -5238,6 +5238,9 @@ impl Renderer {
                 group.sort_unstable_by_key(|job| (job.key.4, job.order));
             }
         }
+        if !frame.scene.world_looks.is_empty() || !frame.scene.world_decal_masks.is_empty() {
+            self.group_jobs_by_source();
+        }
         self.job_orders = orders;
         stats.jobs += self.jobs.len();
         self.instance_data.clear();
@@ -5432,8 +5435,7 @@ impl Renderer {
             }
         };
 
-        // A world override changes buffers. Keep both buffer and winding
-        // runs in submission order so depth ties still pick the same colour.
+        // Keep winding runs in submission order within each instance buffer.
         for group in self.jobs.chunk_by(|a, b| {
             without_winding(a.key) == without_winding(b.key) && a.is_static() == b.is_static()
         }) {
@@ -5601,6 +5603,25 @@ impl Renderer {
         }
         self.world_jobs.resolved = true;
         Ok(())
+    }
+
+    // Overrides use the frame's instance buffer. Group them with the dynamic
+    // jobs without reordering windings within either source.
+    fn group_jobs_by_source(&mut self) {
+        // The merge has finished with this storage.
+        let scratch = &mut self.dynamic_jobs;
+        for group in self
+            .jobs
+            .chunk_by_mut(|a, b| without_winding(a.key) == without_winding(b.key))
+        {
+            if group.is_sorted_by_key(Job::is_static) {
+                continue;
+            }
+            scratch.clear();
+            scratch.extend(group.iter().filter(|job| !job.is_static()));
+            scratch.extend(group.iter().filter(|job| job.is_static()));
+            group.copy_from_slice(scratch);
+        }
     }
 
     fn prepare_transparents(

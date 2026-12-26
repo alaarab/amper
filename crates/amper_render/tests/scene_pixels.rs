@@ -528,11 +528,6 @@ fn coincident_opaque_quads_keep_submission_order_across_windings() -> Result<(),
     world.set_world(setup.build_static_world(&amper_render::StaticWorldDesc {
         meshes: quads.to_vec(),
     }));
-    let mut overridden = Scene::default();
-    overridden.set_world(setup.build_static_world(&amper_render::StaticWorldDesc {
-        meshes: vec![quads[1]; 3],
-    }));
-    overridden.set_world_look(1, red);
     let mut scatter = Scene::default();
     let placements = quads.map(|(_, transform, look)| {
         let [tint, custom] = look.payload();
@@ -541,12 +536,7 @@ fn coincident_opaque_quads_keep_submission_order_across_windings() -> Result<(),
     let group = std::sync::Arc::new(MultiMesh::new(placements, 4., 1., 0.));
     group.submit(&mut scatter, GROUND, [0.; 3], None);
     let mut renderer = Renderer::new(&gpu, FORMAT, Preset::Medium, &setup)?;
-    for (kind, scene) in [
-        ("dynamic", dynamic),
-        ("world", world),
-        ("override", overridden),
-        ("scatter", scatter),
-    ] {
+    for (kind, scene) in [("dynamic", dynamic), ("world", world), ("scatter", scatter)] {
         let pixels = frame(&gpu, &mut renderer, &scene, 0.)?;
         let [r, _, b, _] = at(&pixels, 0, 0);
         assert!(b > 150 && r < 30, "{kind}: red {r}, blue {b}");

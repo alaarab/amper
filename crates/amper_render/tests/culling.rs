@@ -652,6 +652,38 @@ fn world_meshes_no_view_can_see_are_never_built() -> Result<(), Error> {
 }
 
 #[test]
+fn scattered_world_look_overrides_add_only_one_draw() -> Result<(), Error> {
+    let mut setup = setup();
+    setup.register_model(SLAB, square(0.025));
+    setup.set_material_module(SLAB, tinted());
+    let mut layout = StaticWorldDesc {
+        meshes: (0..500)
+            .map(|i| {
+                let x = (i % 25) as f32 * 0.06 - 0.72;
+                let z = (i / 25) as f32 * 0.06 - 0.57;
+                (SLAB, at(x, z), Look::default())
+            })
+            .collect(),
+    };
+    let mut scene = scene_of(setup.build_static_world(&layout));
+    let red = look([1., 0., 0.]);
+    for i in (2..500).step_by(5) {
+        scene.set_world_look(i, red);
+        layout.meshes[i].2 = red;
+    }
+    // The same colours baked into the world need just one slab draw.
+    let baked = scene_of(setup.build_static_world(&layout));
+    let mut stage = Stage::new(&setup)?;
+    let reference = stage.shoot(&baked, Vec3::ZERO)?;
+    let overridden = stage.shoot(&scene, Vec3::ZERO)?;
+    assert_eq!(overridden.jobs, 500);
+    assert_eq!(stage.renderer.frame_stats().instanced_draws, 2);
+    assert_eq!(overridden.draws, reference.draws + 1);
+    assert_eq!(overridden.image, reference.image);
+    Ok(())
+}
+
+#[test]
 fn a_kept_world_follows_the_camera_the_looks_and_the_world_in_use() -> Result<(), Error> {
     let red = look([1.0, 0.0, 0.0]);
     let hidden = Look {

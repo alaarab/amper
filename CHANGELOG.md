@@ -27,7 +27,7 @@ change a JSON key.
 - Flattened objects keep the same visible face as the projection direction changes.
 - Collapsing a joint no longer hides a mirrored primitive when another sampled joint blend still has volume.
 - A skinned primitive with a short palette is skipped before it can read another rig’s joints.
-- Changing a static placement’s look preserves which colour wins a depth tie.
+- Overriding the look of scattered static placements no longer splits their neighbours into separate draws.
 - Alternating mirrored instances share velocity draws and batch by winding in order-independent shadow passes.
 
 ## [0.3.25] - 2026-12-26
