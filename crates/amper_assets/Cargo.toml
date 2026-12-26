@@ -26,7 +26,7 @@ image = { version = "0.25", default-features = false }
 skrifa = "0.44"
 meshopt-pure = { version = "1.3.0", default-features = false }
 amper_client_core.workspace = true
-gltf.workspace = true
+gltf = { workspace = true, features = ["extensions"] }
 bytemuck.workspace = true
 ktx2.workspace = true
 ruzstd.workspace = true

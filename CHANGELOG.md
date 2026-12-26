@@ -117,6 +117,10 @@ change a JSON key.
 - Rig hit-stop clocks now use binary search to avoid scanning every clock in a crowd.
 - When a model arrives after its rigs, asset sync now reports why binding failed once per model and graph.
 - After a model or graph reload, sockets now follow the rig's world position immediately, even out of sight.
+- Each glTF primitive now keeps only the vertices it uses and computes its own bounds within the model's decoded geometry limit.
+- GLB textures from PNG images now get smaller levels on native loads and fit the 2048-pixel content limit in browsers.
+- Packs now reject more than eight vertex colour sets per primitive and check each set against the vertex count as it arrives.
+- Import warnings now name each material whose texture transform is ignored.
 
 ## [0.3.26] - 2026-12-26
 
