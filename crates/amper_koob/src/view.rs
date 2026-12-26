@@ -81,6 +81,11 @@ fn same(a: &Entity, b: &Entity) -> bool {
     a == b || format!("{a:?}") == format!("{b:?}")
 }
 
+/// The names of an object's parents.
+fn above(id: &str) -> impl Iterator<Item = &str> {
+    id.match_indices('/').map(|(at, _)| &id[..at])
+}
+
 impl View {
     /// What a failed step goes back to. The cache of removed entities stays out of it: a second
     /// owner would make every removal copy the whole cache.
@@ -241,6 +246,11 @@ impl View {
         order.sort_unstable_by_key(|&n| &names[n]);
         let mut changes = BTreeMap::new();
         let mut moved = vec![];
+        // A parent and its children have to change together, and so has a prefab.
+        let mut together = vec![];
+        let mut still = vec![];
+        let nested = names.iter().filter(|id| id.contains('/'));
+        let parents: BTreeSet<&str> = nested.flat_map(|id| above(id)).collect();
         for n in order {
             let id = &names[n];
             let row = |k: usize| rows[k].get(&(n as i64)).copied();
@@ -248,8 +258,17 @@ impl View {
             if let Some(e) = &old {
                 let mut each = tables.iter().enumerate();
                 if each.all(|(k, table)| table.holds(row(k), &e.components)) {
-                    if pose(&e.transform).map(f32::to_bits) != poses[n].map(f32::to_bits) {
-                        moved.push((id.as_str(), transform(poses[n])));
+                    let child = e.prefab.as_ref().is_some_and(|p| p.child.is_some());
+                    let tied = e.local || e.prefab.is_some() || id.contains('/');
+                    let to = (id.as_str(), transform(poses[n]));
+                    if pose(&e.transform).map(f32::to_bits) == poses[n].map(f32::to_bits) {
+                        if child {
+                            still.push(to);
+                        }
+                    } else if tied || parents.contains(id.as_str()) {
+                        together.push(to);
+                    } else {
+                        moved.push(to);
                     }
                     continue;
                 }
@@ -291,16 +310,23 @@ impl View {
                 changes.insert(id, None);
             }
         }
-        // Objects that only moved take the way of a tick. With others they stay one batch, since
-        // a parent and its children have to change together.
-        if !changes.is_empty() {
-            for (id, pose) in moved.drain(..) {
-                if let Some(mut e) = scene.read(id).filter(|_| !changes.contains_key(id)) {
-                    e.transform = pose;
-                    changes.insert(id.to_owned(), Some(e));
-                }
+        // What moved alone takes the way of a tick, which doesn't check the rest of an object.
+        let include = |id: &str, pose, changes: &mut BTreeMap<_, _>| {
+            if let Some(mut e) = scene.read(id).filter(|_| !changes.contains_key(id)) {
+                e.transform = pose;
+                changes.insert(id.to_owned(), Some(e));
+            }
+        };
+        for (id, pose) in together {
+            include(id, pose, &mut changes);
+        }
+        // A prefab takes the children along that aren't in the batch, also those that are right.
+        for (id, pose) in still {
+            if above(id).any(|parent| changes.contains_key(parent)) {
+                include(id, pose, &mut changes);
             }
         }
+        moved.retain(|(id, _)| !changes.contains_key(*id));
         write(scene, changes, &moved)?;
         self.remember(removed);
         self.set_names(names);
