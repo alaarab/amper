@@ -164,8 +164,8 @@ change a JSON key.
   behind the panels made the view too bright.
 - Render targets and the main view share the texture of the same sky panorama. Each converted and kept its own copy, up
   to 64 MiB on High.
-- A gradient or physical sky whose colours fade spreads its reflections and ambient light over six frames, like a moving
-  sun. It baked them completely in each frame. Another sky and large steps still show at once.
+- A fading gradient or physical sky costs less per frame. The background still changes at once, but reflections, ambient
+  light and the sky's part of the fog colour follow together every six frames. Large jumps still show at once.
 
 ## [0.3.26] - 2026-12-26
 
