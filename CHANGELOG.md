@@ -52,6 +52,8 @@ change a JSON key.
   dragged or maximized. Only a new window mode, resolution or monitor does.
 - In a browser, a new quality, window size or effect frees the buffers it replaces at once. They stayed until the page
   collected its garbage, so changing the quality a few times could use up a phone's memory.
+- The 15 seconds to keep a game's own display change start when the change is done. A slow rebuild took them from the
+  player.
 - A quality change frees the buffers of the old view before it builds the new renderer, so a phone does not need memory
   for both.
 - Scrollbars no longer show through a panel that covers their list.
