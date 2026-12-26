@@ -10,6 +10,8 @@ change a JSON key.
 ### Fixed
 
 - Characters that share a pose (`PosePool`, `RigConfig::model_space`) no longer keep one foot pinned while they walk.
+- A character that is moved to another place at once, or comes back into sight, stands there with both feet. One leg no
+  longer reaches for the old place.
 
 ## [0.3.25] - 2026-12-26
 

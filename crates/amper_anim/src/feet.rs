@@ -546,6 +546,18 @@ impl FootLocks {
         }
     }
 
+    /// Lets go of everything that is a place in the world, for a rig that is somewhere else now.
+    /// What belongs to the body itself, such as the knee's correction, goes on.
+    pub(crate) fn forget_place(&mut self) {
+        for leg in &mut self.legs {
+            leg.lock = Lock::default();
+        }
+        self.support = None;
+        self.swing = None;
+        self.settle = 0.0;
+        self.have_feet = false;
+    }
+
     pub(crate) fn contacts(&self) -> [bool; 2] {
         self.legs.each_ref().map(|leg| leg.lock.planted)
     }

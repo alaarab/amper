@@ -240,7 +240,16 @@ impl Rig {
         let skeleton = &model.skeleton;
         let root = Mat4::from(root_xf);
         let position = point(root);
-        let tracked = self.initialized && !resumed;
+        // Its feet and its speed start anew where a rig was put down.
+        let leaped = resumed
+            || (self.initialized
+                && self.feet.is_some()
+                && is_leap(
+                    position.distance(self.motion.root),
+                    root.y_axis.truncate().length(),
+                    world_dt,
+                ));
+        let tracked = self.initialized && !leaped;
         let root_rotation = root.to_scale_rotation_translation().1.normalize();
         let fwd = self.feet.as_ref().map_or(Vec3::Z, |feet| feet.forward);
         let facing = (root_rotation * fwd).normalize_or_zero();
@@ -420,6 +429,9 @@ impl Rig {
 
         let ik = profiler.start();
         if foot_placement_enabled && let Some((feet, ease)) = feet.as_ref().zip(foot_ease) {
+            if leaped {
+                self.locks.forget_place();
+            }
             let reverse = base_state.is_some_and(|state| state.reverse);
             let stepped_yaw = base_state
                 .and_then(|state| state.orient_warp)
@@ -476,6 +488,8 @@ impl Rig {
                 if let Some(y) = sample.filter(|y| y.is_finite()) {
                     *height = y;
                     *weight = (*weight + delta).min(1.);
+                } else if leaped {
+                    *weight = 0.;
                 } else {
                     *weight = (*weight - delta).max(0.);
                 }
@@ -519,7 +533,7 @@ impl Rig {
                 },
             );
             for (side, active) in self.locks.contacts().into_iter().enumerate() {
-                if active && !old_contacts[side] {
+                if active && !old_contacts[side] && !leaped {
                     events.push(AnimEvent::FootContact {
                         rig: id,
                         foot: side as u8,
@@ -618,6 +632,24 @@ impl Rig {
         self.previous.copy_from(&self.pose);
         self.initialized = true;
     }
+}
+
+/// Whether a rig of this size was put somewhere else instead of moving there: half a metre
+/// more than 40 m/s cover in the time.
+fn is_leap(distance: f32, scale: f32, seconds: f32) -> bool {
+    distance > 0.5 * scale + 40.0 * seconds
+}
+
+#[test]
+fn runs_and_dashes_are_not_leaps() {
+    // Every frame, at a quarter of the rate, and across a stall.
+    for seconds in [1.0 / 240.0, 1.0 / 60.0, 4.0 / 60.0, 0.25] {
+        for speed in [5.0, 12.0, 40.0] {
+            assert!(!is_leap(speed * seconds, 1.0, seconds));
+        }
+        assert!(is_leap(20.0, 1.0, seconds));
+    }
+    assert!(is_leap(1.5, 1.0, 1.0 / 60.0));
 }
 
 pub(crate) fn dt(timelines: &Timelines, id: TimelineId, time: FrameTime) -> f32 {

@@ -222,3 +222,40 @@ fn a_shared_pose_walks_as_its_clip_does() -> Result<(), Error> {
     assert!(span[1] - span[0] > 0.5, "the foot swings: {span:?}");
     Ok(())
 }
+
+#[test]
+fn a_rig_put_somewhere_else_takes_its_feet_along() -> Result<(), Error> {
+    let far = Vec3::new(20.0, 3.0, -7.0);
+    let mut stage = Stage::new(GRAPH)?;
+    let [still, moved, hidden] = std::array::from_fn(|_| stage.add(RigConfig::default()));
+    stage.step(30);
+    stage.place(moved, far);
+    stage.anim.rig(hidden).set_seen(false);
+    stage.step(1);
+    assert!(stage.anim.events().is_empty(), "nobody took a step");
+    stage.assert_stands_like(moved, still, far);
+
+    stage.place(hidden, far);
+    stage.anim.rig(hidden).set_seen(true);
+    for _ in 0..30 {
+        stage.step(1);
+        assert!(stage.anim.events().is_empty(), "nobody took a step");
+        stage.assert_stands_like(moved, still, far);
+        stage.assert_stands_like(hidden, still, far);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_fast_dash_keeps_a_planted_foot_where_it_is() -> Result<(), Error> {
+    let mut stage = Stage::new(GRAPH)?;
+    let rig = stage.add(RigConfig::default());
+    stage.step(30);
+    let before = stage.balls(rig)[0];
+    // One frame at 15 m/s, as a dash or root motion may start.
+    stage.place(rig, Vec3::Z * 0.25);
+    stage.step(10);
+    let after = stage.balls(rig)[0];
+    assert!(before.distance(after) < 0.05, "{before} then {after}");
+    Ok(())
+}
