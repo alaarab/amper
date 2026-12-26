@@ -1,0 +1,21 @@
+[package]
+name = "amper_koob_network"
+description = "Tests the types that a game sends"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+[dev-dependencies]
+amper_core.workspace = true
+amper_derive.workspace = true
+amper_koob = { path = "../.." }
+
+[build-dependencies]
+amper_koob_build = { path = "../../../amper_koob_build" }
+
+[lints]
+workspace = true

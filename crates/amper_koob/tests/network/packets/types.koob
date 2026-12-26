@@ -1,0 +1,7 @@
+enum Mode { Idle, Going, Done }
+interface Point { x: number, count: int, lit: boolean, mode: Mode }
+enum Change { Move(Point, int), Clear, Labels(string[], number) }
+interface Packet { title: string, origin: Point, changes: Change[], rows: int[][] }
+
+function echo(packet: Packet): Packet { return packet }
+function point(p: Point): Point { return p }

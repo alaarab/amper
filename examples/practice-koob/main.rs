@@ -11,20 +11,10 @@ use amper_koob::{Engine, Quick, Script};
 use practice::rules::{Checkpoint, Command, Moves};
 use std::sync::{LazyLock, Mutex};
 
-// Both names and order are part of the movement interface.
-#[allow(non_snake_case)]
-mod movement {
-    amper_koob::koob::fields! {
-        pub struct Actor {
-            pub x: i64, pub z: i64, pub aimX: i64, pub aimZ: i64,
-            pub dash: i64, pub dashX: i64, pub dashZ: i64,
-        }
-        pub struct Order {
-            pub moveX: i64, pub moveZ: i64, pub aimX: i64, pub aimZ: i64, pub press: i64,
-        }
-    }
+pub mod movement {
+    include!(concat!(env!("OUT_DIR"), "/rules.network.rs"));
 }
-use movement::{Actor, Order};
+use movement::{Actor, Command as Order};
 type Step = Quick<(Actor, Order), Actor>;
 
 /// The code, and its `step`. The predicting client and the authority share them.
@@ -38,34 +28,9 @@ static RULES: LazyLock<Mutex<(Script, Step)>> = LazyLock::new(|| {
 });
 
 fn step(actor: Checkpoint, command: Command) -> Checkpoint {
-    let held = command.held;
-    let from = Actor {
-        x: actor.x.into(),
-        z: actor.z.into(),
-        aimX: actor.aim_x.into(),
-        aimZ: actor.aim_z.into(),
-        dash: actor.dash.into(),
-        dashX: actor.dash_x.into(),
-        dashZ: actor.dash_z.into(),
-    };
-    let order = Order {
-        moveX: held.move_x.into(),
-        moveZ: held.move_z.into(),
-        aimX: held.aim_x.into(),
-        aimZ: held.aim_z.into(),
-        press: command.press.into(),
-    };
-    let result = RULES.lock().unwrap().1.call((from, order));
-    match result {
-        Ok(next) => Checkpoint {
-            x: next.x as i16,
-            z: next.z as i16,
-            aim_x: next.aimX as i16,
-            aim_z: next.aimZ as i16,
-            dash: next.dash as u8,
-            dash_x: next.dashX as i8,
-            dash_z: next.dashZ as i8,
-        },
+    let result = RULES.lock().unwrap().1.call((actor.into(), command.into()));
+    match result.and_then(Checkpoint::try_from) {
+        Ok(next) => next,
         Err(e) => {
             // The actor waits where it is until the rules are right again.
             log::error!("{e}");
@@ -198,4 +163,63 @@ fn only_the_dodge_bit_starts_a_dash() {
             "press {press}"
         );
     }
+}
+
+#[test]
+fn movement_rejects_an_out_of_range_checkpoint() {
+    let actor = Actor {
+        x: i64::from(i16::MAX) + 1,
+        ..Actor::default()
+    };
+    assert!(Checkpoint::try_from(actor).is_err());
+    let actor = Actor {
+        dash: -1,
+        ..Actor::default()
+    };
+    assert!(Checkpoint::try_from(actor).is_err());
+}
+
+#[test]
+fn movement_preserves_the_wire_bytes() {
+    use amper_core::wire::{BitWriter, Delta, Wire, WireCx};
+    use practice::rules::Held;
+
+    let command = Command {
+        held: Held {
+            move_x: -127,
+            move_z: 26,
+            aim_x: i16::MIN,
+            aim_z: i16::MAX,
+        },
+        press: 2,
+    };
+    let command = Command::try_from(Order::from(command)).unwrap();
+    let mut actor = Checkpoint {
+        x: 901,
+        z: -256,
+        ..Checkpoint::default()
+    };
+    let mut buffer = [0; 512];
+    let mut writer = BitWriter::new(&mut buffer);
+    let cx = WireCx::default();
+    command
+        .held
+        .write_change(&Held::default(), &mut writer, &cx)
+        .unwrap();
+    command.press.write(&mut writer, &cx).unwrap();
+    for _ in 0..3 {
+        let next = step(actor, command);
+        next.write(&mut writer, &cx).unwrap();
+        next.write_change(&actor, &mut writer, &cx).unwrap();
+        actor = next;
+    }
+    amper_core::wire::check_golden(
+        &writer,
+        465,
+        &[
+            31, 168, 1, 0, 248, 255, 39, 32, 172, 217, 30, 0, 128, 255, 127, 6, 129, 26, 255, 178,
+            146, 0, 0, 252, 255, 51, 8, 212, 208, 202, 220, 14, 0, 192, 255, 191, 130, 64, 141, 73,
+            89, 73, 20, 200, 95, 38, 7, 0, 224, 255, 31, 65, 160, 198, 164, 172, 36, 8, 0,
+        ],
+    );
 }

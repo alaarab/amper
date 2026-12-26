@@ -11,6 +11,8 @@
     reason = "a build script reads and writes files"
 )]
 use std::path::Path;
+mod network;
+pub use network::{Network, network};
 
 /// What the rules get from Amper, as the file `amper.koob`.
 pub const TYPES: &str = include_str!("amper.koob");

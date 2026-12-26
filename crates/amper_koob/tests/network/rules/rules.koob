@@ -1,0 +1,4 @@
+interface Move { turn: int, fire: boolean }
+interface World { scene: Scene, out: Command[], last: Move }
+function start(): World { return { scene: Amper.scene(), out: [], last: { turn: 0, fire: false } } }
+function update(world: World, actions: Actions, seconds: number): World { return world }

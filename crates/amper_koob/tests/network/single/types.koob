@@ -1,0 +1,3 @@
+const FLOAT_BITS = 32
+interface Sample { value: number }
+function echo(sample: Sample): Sample { return sample }
