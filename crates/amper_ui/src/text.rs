@@ -110,6 +110,11 @@ impl Page {
     }
 }
 
+struct MissingGlyph {
+    size: [u32; 2],
+    requested: u64,
+}
+
 #[derive(Default)]
 struct Atlas {
     pages: [Page; GLYPH_PAGES as usize],
@@ -122,7 +127,7 @@ struct Atlas {
     /// Frames in a row that had no room for a glyph.
     crowded: u32,
     /// The size of each glyph that found no room, so that it is not rasterised in every frame.
-    missing: IdMap<(CacheKey, u32), [u32; 2], rustc_hash::FxBuildHasher>,
+    missing: IdMap<(CacheKey, u32), MissingGlyph, rustc_hash::FxBuildHasher>,
     /// The size of the last area that found no room.
     refused: [u32; 2],
     /// Set while glyphs are prepared that no text shows yet: they take only spare room.
@@ -172,9 +177,11 @@ impl Atlas {
     /// Whether a glyph that found no room before finds none now either. It is asked for again in
     /// the next frame.
     fn still_missing(&mut self, glyph: &(CacheKey, u32)) -> bool {
-        let Some(&[width, height]) = self.missing.get(glyph) else {
+        let Some(missing) = self.missing.get_mut(glyph) else {
             return false;
         };
+        missing.requested = self.frame;
+        let [width, height] = missing.size;
         let room = self.oldest().is_some()
             || self.pages[..self.pages.len() - 1]
                 .iter()
@@ -187,9 +194,16 @@ impl Atlas {
     /// never finds any.
     fn keep(&mut self, glyph: (CacheKey, u32), tile: Option<Tile>) -> Option<Tile> {
         if tile.is_some() {
+            self.missing.swap_remove(&glyph);
             self.glyphs.insert(glyph, tile);
         } else if self.refused.iter().all(|&side| side <= GLYPH_SIDE - 2) {
-            self.missing.insert(glyph, self.refused);
+            self.missing.insert(
+                glyph,
+                MissingGlyph {
+                    size: self.refused,
+                    requested: self.frame,
+                },
+            );
         }
         tile
     }
@@ -806,8 +820,12 @@ impl Text {
     }
 
     pub(crate) fn begin(&mut self) {
-        self.atlas.frame = self.atlas.frame.wrapping_add(1);
+        let previous = self.atlas.frame;
+        self.atlas.frame = previous.wrapping_add(1);
         if std::mem::take(&mut self.atlas.retry_next_frame) {
+            self.atlas
+                .missing
+                .retain(|_, glyph| glyph.requested == previous);
             // The room is for text on screen, so no glyphs are prepared.
             self.atlas.make_room();
         } else {
@@ -2091,6 +2109,26 @@ mod tests {
         let shown: Vec<_> = (0..6).map(|_| frame()).collect();
         assert!(shown[2..].iter().all(|(shown, _)| *shown), "{shown:?}");
         assert!(shown[3..].iter().all(|(_, g)| *g == shown[2].1), "settled");
+    }
+
+    #[test]
+    fn missing_letters_are_forgotten_when_gone_or_placed() {
+        let mut text = inter();
+        text.begin();
+        let mut kept = letter(&mut text, "A");
+        for c in ["B", "C", "D", "E", "F"] {
+            let mut other = letter(&mut text, c);
+            fill_coverage_pages(&mut text.atlas);
+            text.resolve(&mut kept, 0);
+            text.resolve(&mut other, 0);
+            assert!(text.atlas.missing.len() <= 3);
+            text.begin();
+            assert_eq!(text.atlas.missing.len(), 2);
+        }
+        assert_eq!(text.rasterised, 6);
+        text.resolve(&mut kept, 0);
+        assert!(kept.glyphs[0].tile.is_some());
+        assert!(!text.atlas.missing.contains_key(&(kept.glyphs[0].key, 0)));
     }
 
     #[test]

@@ -41,6 +41,7 @@ change a JSON key.
 
 ### Fixed
 
+- Scrolling through more letters than fit on screen no longer keeps a growing list of missing letters in memory.
 - Drawing a smaller world immediately after dropping a large one now frees the large world's buffers.
 - Scrollbars no longer show through a panel that covers their list.
 - The interface gives picture memory back once enough pictures are unregistered, also in frames that draw no interface.
