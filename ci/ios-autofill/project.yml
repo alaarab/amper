@@ -1,0 +1,52 @@
+# A stand-in password manager and a UI test for the sign_in sample. ci/ios-autofill.sh runs it.
+name: AutofillCheck
+options:
+  bundleIdPrefix: dev.amper
+  deploymentTarget: {iOS: "18.0"}
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    CODE_SIGN_STYLE: Manual
+    CODE_SIGN_IDENTITY: "-"
+    CODE_SIGNING_REQUIRED: NO
+    TARGETED_DEVICE_FAMILY: "1"
+targets:
+  Vault:
+    type: application
+    platform: iOS
+    sources: [Vault]
+    dependencies: [{target: Provider}]
+    info:
+      path: build/Vault.plist
+      properties: {UILaunchScreen: {}}
+    entitlements:
+      path: build/Vault.entitlements
+      properties: {com.apple.developer.authentication-services.autofill-credential-provider: true}
+    settings: {base: {PRODUCT_BUNDLE_IDENTIFIER: dev.amper.vault}}
+  Provider:
+    type: app-extension
+    platform: iOS
+    sources: [Provider]
+    info:
+      path: build/Provider.plist
+      properties:
+        CFBundleDisplayName: Vault
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.authentication-services-credential-provider-ui
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).ProviderViewController
+          NSExtensionAttributes:
+            ASCredentialProviderExtensionCapabilities: {ProvidesPasswords: true}
+    entitlements:
+      path: build/Provider.entitlements
+      properties: {com.apple.developer.authentication-services.autofill-credential-provider: true}
+    settings: {base: {PRODUCT_BUNDLE_IDENTIFIER: dev.amper.vault.provider}}
+  AutofillUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources: [UITests]
+    dependencies: [{target: Vault}]
+    settings: {base: {GENERATE_INFOPLIST_FILE: YES, TEST_TARGET_NAME: Vault}}
+schemes:
+  AutofillCheck:
+    build: {targets: {Vault: all, AutofillUITests: [test]}}
+    test: {targets: [AutofillUITests]}

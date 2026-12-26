@@ -80,6 +80,12 @@ impl Game for SignIn {
             .chars()
             .count();
         let text = format!("username \"{user}\", password {chars} characters");
-        cx.ui.model().set_text(self.status, &text);
+        if cx.ui.model().text(self.status) != Some(&text) {
+            // The AutoFill check (ci/ios-autofill.sh) reads the form from this file.
+            if let Some(path) = std::env::var_os("AMPER_SIGN_IN_STATE") {
+                let _ = std::fs::write(path, &text);
+            }
+            cx.ui.model().set_text(self.status, &text);
+        }
     }
 }
