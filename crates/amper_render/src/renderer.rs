@@ -4334,6 +4334,7 @@ impl Renderer {
                 ..Default::default()
             };
             let mut pass = stats.begin_pass(encoder, &desc, FrameStage::Opaque);
+            clip_scene(&mut pass, size);
             pass.set_bind_group(0, &self.frame_groups[0], &[]);
             total_draws += self.draw(gpu.cache, &mut pass, MaterialPhase::CaptureMask);
             if self.format.capture_vfx {

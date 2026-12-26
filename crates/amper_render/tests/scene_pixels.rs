@@ -3257,6 +3257,48 @@ fn read_targets<const N: usize>(
 }
 
 #[test]
+fn capture_classes_and_effects_share_the_scene_clip() -> Result<(), Error> {
+    let (device, queue) = device()?;
+    let gpu = GpuCx::new(&device, &queue);
+    let mut setup = RenderSetup::default();
+    setup.register_model(GROUND, primitives::plane());
+    setup.set_capture_class(GROUND, [255, 0, 0]);
+    setup.enable_vfx_capture();
+    let mut module = primitives::unlit_material([1.; 3]);
+    // The same white quad writes effect coverage into green over its red class.
+    module.passes.push(MaterialPass {
+        cull: None,
+        color_write: ColorWrites::GREEN,
+        ..MaterialPass::new(
+            MaterialPhase::VfxCoverage,
+            "mesh_vertex",
+            Some("primitive_unlit"),
+        )
+    });
+    setup.set_material_module(GROUND, module);
+    let mut renderer = Renderer::new(&gpu, FORMAT, Preset::High, &setup)?;
+    renderer.set_main_view_scale(Some(0.5));
+    let mut scene = ground(Look::default());
+    scene.viewport_clip = Some([0., 0., 0.5, 1.]);
+    frame(&gpu, &mut renderer, &scene, 0.)?;
+
+    let mask = renderer.capture_mask().expect("class mask");
+    assert_eq!(mask.width(), SIDE / 2);
+    let encoder = device.create_command_encoder(&Default::default());
+    let bytes = read_targets(&device, &queue, encoder, [mask])?;
+    for x in 0..mask.width() {
+        let i = ((mask.height() / 2 * SIDE + x) * 4) as usize;
+        let expected = if x < mask.width() / 2 {
+            [255, 255, 0]
+        } else {
+            [0; 3]
+        };
+        assert_eq!(&bytes[i..i + 3], &expected, "column {x}");
+    }
+    Ok(())
+}
+
+#[test]
 fn skinned_targets_rebind_after_standalone_bake_change() -> Result<(), Error> {
     use amper_render::{MainView, TargetBatchItem, TargetFrame};
     let (device, queue) = device()?;
