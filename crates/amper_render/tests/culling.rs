@@ -196,6 +196,7 @@ impl Stage {
         let view = rh::view::look_at_mat4(eye, centre, Vec3::Z);
         let (near, far) = (self.height - 0.8, self.height + 0.2);
         let projection = if self.perspective {
+            #[allow(clippy::disallowed_methods, reason = "match the ground coverage")]
             let angle = 2.0 * (VIEW / self.height).atan();
             rh::proj::directx::perspective(angle, 1.0, near, far)
         } else {
